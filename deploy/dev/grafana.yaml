@@ -37,7 +37,11 @@ data:
         url: http://prometheus.monitoring:9090
         isDefault: true
         jsonData:
-          timeInterval: 15s
+          # Must match Prometheus's scrape_interval: it is the floor Grafana
+          # uses for $__rate_interval and for a panel's minimum step. Left at
+          # 15s it would quietly smooth every panel back to 15s no matter how
+          # often the data actually arrived.
+          timeInterval: 5s
       - name: Loki
         uid: loki
         type: loki

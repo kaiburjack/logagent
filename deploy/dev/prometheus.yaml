@@ -52,10 +52,23 @@ metadata:
 data:
   prometheus.yml: |
     global:
-      scrape_interval: 15s
-      evaluation_interval: 15s
+      # 5s. This is a development cluster with one node and a handful of
+      # targets, where the point of the metrics is watching a change land --
+      # and at 15s a burst that lasts twenty seconds is three points.
+      #
+      # It costs three times the samples. The 4GB cap below, not the 15d, is
+      # what will end up terminating retention at this rate.
+      scrape_interval: 5s
+      evaluation_interval: 5s
 
     scrape_configs:
+      # Prometheus itself. Its storage is a real volume now and its sample rate
+      # tripled, so how fast the database is growing is a question somebody
+      # will want answered before the disk answers it for them.
+      - job_name: prometheus
+        static_configs:
+          - targets: [localhost:9090]
+
       # Per-container CPU and memory, from each kubelet's cAdvisor. Scraped
       # through the apiserver proxy rather than the kubelet directly, so that
       # one RBAC rule covers it and no kubelet certificate has to be trusted.

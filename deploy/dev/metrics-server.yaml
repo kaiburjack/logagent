@@ -150,7 +150,16 @@ spec:
         - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname
         - --kubelet-insecure-tls
         - --kubelet-use-node-status-port
-        - --metric-resolution=15s
+        # 10s, not the 5s everything else uses, and this is a floor rather
+        # than a preference. Two things pin it there. metrics-server reads the
+        # kubelet, whose cAdvisor housekeeping updates every 10s, so asking
+        # more often re-reads numbers that have not changed; and it refuses to
+        # start unless the resolution is strictly greater than the kubelet
+        # request timeout, which defaults to 10s -- hence the explicit 5s
+        # below. Going faster would mean a kubelet flag, which in kind means
+        # recreating the node, and the node is where the volumes live.
+        - --metric-resolution=10s
+        - --kubelet-request-timeout=5s
         image: registry.k8s.io/metrics-server/metrics-server:v0.9.0
         imagePullPolicy: IfNotPresent
         livenessProbe:
