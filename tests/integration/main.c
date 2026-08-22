@@ -4804,6 +4804,308 @@ static void scenario_route_istio_ingress_exception(void)
     env_done(&e);
 }
 
+
+/* A container's last bytes with no newline after them.
+ *
+ * The newline is never coming: the file has been rotated away and whoever was
+ * writing to it has gone. Those bytes are still a log line and they still ship
+ * -- and, less obviously, the source has to be closable with them in it. The
+ * close gate used to require an empty line buffer, so a file that ended
+ * mid-line kept its descriptor, its inotify watch and its slot in the source
+ * table for the life of the process. */
+static void scenario_rotation_without_a_final_newline(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    env_start(&e, "beginning");
+
+    it_append_cri(p, TS, "stdout", "F", "complete-line");
+    if (!expect_lines(&e, 1, 8000))
+        goto out;
+
+    /* No trailing newline: a CRI record that stops half way. */
+    char partial[256];
+    int  n = snprintf(partial, sizeof(partial), "%s stdout F truncated-tail", TS);
+    CHECK(it_append(p, partial, (size_t)n) == 0);
+
+    char rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", p);
+    CHECK(rename(p, rotated) == 0);
+
+    /* The scan finds it gone, the linger expires, and what is left is emitted
+     * rather than held. */
+    if (expect_lines(&e, 2, 15000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "truncated-tail"));
+        it_free_lines(&l);
+    }
+
+    /* And the file is actually let go of, which is the half that leaked. */
+    CHECK(it_wait_metric(e.port, "logagent_files_open", 0, 8000));
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+/* A record whose stream labels do not fit is dropped, once, and the sink keeps
+ * going.
+ *
+ * Both "the stream table is full" and "these labels are too long" used to be
+ * the same -1 from stream_index_for(), and loki_tick() retried both. The first
+ * clears when the batch goes out; the second never clears, so the record sat at
+ * the head of the queue for ever -- the queue filled, the tailer stopped, and
+ * because the record was never acknowledged the checkpoint never advanced, so
+ * restarting read the same line and wedged again. */
+static void scenario_loki_label_set_too_long(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port,
+                "    label_fields: [f1, f2, f3, f4]\n"
+                "parse:\n"
+                "  json: { enabled: true }\n");
+    env_start_config(&e);
+
+    /* Four fields, each capped at 127 bytes of value inside build_labels, is
+     * over the 512-byte label budget however short the keys are. */
+    char big[128];
+    memset(big, 'x', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+
+    char line[1024];
+    snprintf(line, sizeof(line),
+             "{\"msg\":\"oversized\",\"f1\":\"%s\",\"f2\":\"%s\",\"f3\":\"%s\",\"f4\":\"%s\"}",
+             big, big, big, big);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"before\"}");
+    it_append_cri(log, TS, "stdout", "F", line);
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"after\"}");
+
+    /* The two that can be labelled arrive; the one that cannot is counted as
+     * dropped rather than blocking the two behind it. */
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", 1, 8000));
+
+    /* And the sink is still working afterwards, which is the part that used to
+     * be permanently untrue. */
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"later\"}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 8000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* An exclusion that arrives while a container is logging stops it.
+ *
+ * A file that starts failing the filter used to be marked retired and then read
+ * on regardless -- the read gate never looked at why it was retired -- so a
+ * container that kept writing kept shipping and the exclusion did nothing at
+ * all for as long as it stayed busy. */
+static void scenario_filter_stops_a_live_file(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 200ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    append_numbered(log, "kept", 1, 3);
+    if (!expect_lines(&e, 3, 8000))
+        goto out;
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 200ms\n"
+               "  exclude:\n"
+               "    - { container: app }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    CHECK(it_wait_metric(e.port, "logagent_files_retired_by_filter_total", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_files_open", 0, 8000));
+
+    /* The container carries on logging. Nothing from here should ship. */
+    append_numbered(log, "excluded", 1, 4);
+    it_wait_settled(e.out, 400, 3000);
+
+    {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 3);
+        CHECK(!has_message(&l, "excluded-1"));
+        CHECK(!has_message(&l, "excluded-4"));
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A reload frees the whole of the old configuration -- the struct and the arena
+ * every string in it lives in -- and long-lived components had kept pointers
+ * into both: the watcher's pods_dir, the tailer's enrich.workload list, and the
+ * Loki sink's label_fields. Nothing re-pointed them and nothing noticed, since
+ * freed bytes read correctly until the allocator hands them out again.
+ *
+ * So this keeps tailing across a reload with every one of those in use. It
+ * passes either way on a normal build; under ASan it is the whole test. */
+/* One format string, used four times: env_config() takes a printf format and
+ * -Wformat=2 wants a literal at every call site. */
+#define RELOAD_CFG \
+    "input:\n" \
+    "  start_position: beginning\n" \
+    "  scan_interval: 200ms\n" \
+    "parse:\n" \
+    "  json: { enabled: true }\n" \
+    "enrich:\n" \
+    "  workload_metrics: true\n" \
+    "  kubernetes:\n" \
+    "    enabled: true\n" \
+    "    plaintext: true\n" \
+    "    startup_grace: 200ms\n" \
+    "    endpoint: \"127.0.0.1:%d\"\n" \
+    "    token_file: \"%s\"\n" \
+    "  workload:\n" \
+    "    app:       [app, app.kubernetes.io/name]\n" \
+    "    instance:  [app.kubernetes.io/instance]\n" \
+    "    component: [app.kubernetes.io/component]\n" \
+    "sinks:\n" \
+    "  - name: loki\n" \
+    "    type: loki\n" \
+    "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n" \
+    "    batch_timeout: 100ms\n" \
+    "    label_fields: [tier]\n" \
+    "  - { name: out, type: stdout, path: \"%s\" }\n" \
+    "routes:\n" \
+    "  - { match: {}, sinks: [loki, out] }\n" \
+    "telemetry: { log_level: %s }\n"
+
+/* A reload frees the whole of the old configuration -- the struct and the arena
+ * every string in it lives in -- and three long-lived components had kept
+ * pointers into them: the watcher's pods_dir, the tailer's enrich.workload
+ * list, and the Loki sink's label_fields. Nothing re-pointed any of them, and
+ * nothing noticed, because freed bytes go on reading correctly right up until
+ * the allocator hands them to somebody else.
+ *
+ * So this keeps tailing across two reloads with all three in use, and picks up
+ * a container that appears *after* the reload -- a source whose workload has
+ * never been resolved, which is what makes the tailer walk that list rather
+ * than take the generation short-circuit. It passes either way on a normal
+ * build; under ASan it is the whole test. */
+static void scenario_reload_keeps_borrowed_config_alive(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                     "\"items\":[{\"metadata\":{\"uid\":\"" UID_A
+                     "\",\"namespace\":\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"1\","
+                     "\"labels\":{\"app.kubernetes.io/name\":\"prometheus\","
+                     "\"app.kubernetes.io/instance\":\"prometheus-prod\","
+                     "\"app.kubernetes.io/component\":\"alertmanager\"}}}]}");
+
+    it_stub loki;
+    int     loki_port = g_next_port++;
+    CHECK(it_stub_start(&loki, loki_port, e.root, 204));
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    env_config(&e, RELOAD_CFG, api_port, token, loki_port, e.out, "warn");
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"before\",\"tier\":\"web\"}");
+    if (!expect_lines(&e, 1, 8000))
+        goto out;
+
+    /* Same settings, different log level: accepted, and the old arena freed. */
+    env_config(&e, RELOAD_CFG, api_port, token, loki_port, e.out, "info");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+
+    /* A container that did not exist when the configuration was loaded. Its
+     * workload has never been resolved, so the tailer reads enrich.workload
+     * for it -- the label names, out of the arena that has just been freed. */
+    char *side = it_make_container_dir(e.root, "prod", "api-0", UID_A, "sidecar", "0.log");
+    it_append_cri(side, TS, "stdout", "F", "{\"msg\":\"after\",\"tier\":\"web\"}");
+    if (!expect_lines(&e, 2, 10000))
+        goto out2;
+
+    /* And it resolved to the right thing, not merely without crashing. */
+    {
+        it_lines l   = it_read_lines(e.out);
+        char    *app = it_json_str(l.line[1], "app");
+        char    *ins = it_json_str(l.line[1], "instance");
+        char    *cmp = it_json_str(l.line[1], "component");
+        CHECK_STR(app ? app : "", "prometheus");
+        CHECK_STR(ins ? ins : "", "prometheus-prod");
+        CHECK_STR(cmp ? cmp : "", "alertmanager");
+        free(app);
+        free(ins);
+        free(cmp);
+        it_free_lines(&l);
+    }
+
+    /* A second reload, so the arena that was live at the first one goes too,
+     * and the watcher keeps scanning pods_dir across both. */
+    env_config(&e, RELOAD_CFG, api_port, token, loki_port, e.out, "warn");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 2, 5000));
+
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"later\",\"tier\":\"web\"}");
+    CHECK(expect_lines(&e, 3, 10000));
+
+    /* The Loki sink built a stream label out of label_fields on every one of
+     * those, which is the third borrowed pointer. */
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 8000));
+
+out2:
+    free(side);
+out:
+    env_stop(&e);
+    it_stub_stop(&loki);
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -4842,6 +5144,10 @@ int main(int argc, char **argv)
     test_run("CRI partial reassembly", scenario_partial_reassembly);
     test_run("rotation", scenario_rotation);
     test_run("rotation late write", scenario_rotation_late_write);
+    test_run("rotation without a final newline", scenario_rotation_without_a_final_newline);
+    test_run("loki label set too long", scenario_loki_label_set_too_long);
+    test_run("filter stops a live file", scenario_filter_stops_a_live_file);
+    test_run("reload keeps borrowed config alive", scenario_reload_keeps_borrowed_config_alive);
     test_run("truncation", scenario_truncation);
     test_run("unlinked file is drained", scenario_unlinked_file_is_drained);
     test_run("clean restart resumes exactly", scenario_clean_restart_resumes_exactly);

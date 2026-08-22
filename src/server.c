@@ -17,6 +17,12 @@
 #define HTTP_MAX_CONNS    16
 #define HTTP_MAX_REQUEST  8192
 #define HTTP_IDLE_MS      10000
+/* The whole of one request, however busy it looks. The idle deadline alone can
+ * be pushed out for ever by a peer that sends a byte every few seconds, and the
+ * listener is unauthenticated: sixteen such peers take every slot, and then
+ * /metrics stops answering and the readiness probe fails with the agent itself
+ * perfectly healthy. */
+#define HTTP_REQUEST_MS   30000
 #define HTTP_REAP_MS      5000
 
 typedef struct {
@@ -25,7 +31,8 @@ typedef struct {
     buf          in;
     buf          out;
     size_t       sent;
-    uint64_t     deadline_ms;
+    uint64_t     deadline_ms;      /* idle: pushed out by actual progress */
+    uint64_t     hard_deadline_ms; /* absolute: stamped once, at accept */
     bool         in_use;
 } http_conn;
 
@@ -224,6 +231,7 @@ static void conn_flush(http_conn *c)
         ssize_t n = write(c->fd, c->out.p + c->sent, c->out.len - c->sent);
         if (n > 0) {
             c->sent += (size_t)n;
+            c->deadline_ms = loop_now_ms(c->srv->loop) + HTTP_IDLE_MS;
             continue;
         }
         if (n < 0 && errno == EINTR)
@@ -241,7 +249,6 @@ static void conn_flush(http_conn *c)
 static void conn_event(void *ud, uint32_t events)
 {
     http_conn *c = ud;
-    c->deadline_ms = loop_now_ms(c->srv->loop) + HTTP_IDLE_MS;
 
     if (events & (EPOLLERR | EPOLLHUP)) {
         conn_close(c);
@@ -269,6 +276,9 @@ static void conn_event(void *ud, uint32_t events)
         conn_close(c);
         return;
     }
+    /* Bytes actually arrived, so this peer is making progress rather than
+     * merely being readable. Only that pushes the idle deadline out. */
+    c->deadline_ms = loop_now_ms(c->srv->loop) + HTTP_IDLE_MS;
 
     if (c->in.len > HTTP_MAX_REQUEST) {
         (void)respond(&c->out, 431, "Request Header Fields Too Large", "text/plain",
@@ -323,8 +333,9 @@ static void on_accept(void *ud, uint32_t events)
         c->in          = (buf)BUF_INIT;
         c->out         = (buf)BUF_INIT;
         c->sent        = 0;
-        c->deadline_ms = loop_now_ms(srv->loop) + HTTP_IDLE_MS;
-        c->in_use      = true;
+        c->deadline_ms      = loop_now_ms(srv->loop) + HTTP_IDLE_MS;
+        c->hard_deadline_ms = loop_now_ms(srv->loop) + HTTP_REQUEST_MS;
+        c->in_use           = true;
 
         if (loop_add_fd(srv->loop, fd, EPOLLIN, conn_event, c) != 0) {
             close(fd);
@@ -339,7 +350,7 @@ static void reap_idle(void *ud)
     uint64_t     now = loop_now_ms(srv->loop);
     for (size_t i = 0; i < HTTP_MAX_CONNS; i++) {
         http_conn *c = &srv->conns[i];
-        if (c->in_use && now >= c->deadline_ms)
+        if (c->in_use && (now >= c->deadline_ms || now >= c->hard_deadline_ms))
             conn_close(c);
     }
 }

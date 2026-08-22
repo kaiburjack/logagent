@@ -1478,6 +1478,17 @@ static bool differs(const char *a, const char *b)
     return strcmp(a, b) != 0;
 }
 
+static bool label_fields_differ(const sink_config *a, const sink_config *b)
+{
+    if (a->label_field_count != b->label_field_count)
+        return true;
+    for (uint32_t i = 0; i < a->label_field_count; i++) {
+        if (differs(a->label_fields[i], b->label_fields[i]))
+            return true;
+    }
+    return false;
+}
+
 bool config_reload_ok(const config *cur, const config *next, char *err, size_t errcap)
 {
     struct {
@@ -1535,6 +1546,7 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
             { a->insecure != b->insecure, "insecure" },
             { a->structured_metadata != b->structured_metadata, "structured_metadata" },
             { a->labels != b->labels, "labels" },
+            { label_fields_differ(a, b), "label_fields" },
             { a->queue_records != b->queue_records, "queue_records" },
             { a->queue_bytes != b->queue_bytes, "queue_bytes" },
             { a->batch_bytes != b->batch_bytes, "batch_bytes" },

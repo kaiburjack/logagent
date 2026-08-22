@@ -219,6 +219,19 @@ static void test_rfc3339_reject(void)
 
     /* A truncated buffer must not be read past its length. */
     CHECK(!rfc3339_parse("2026-08-21T00:00:00Z", 15, &ns));
+
+    /* Nanoseconds in a uint64 run out part-way through 2554-07-21T23:34:33Z,
+     * and the fraction is part of the sum. Checking the seconds alone left a
+     * one-second window whose timestamps wrapped round to 1970. */
+    CHECK(rfc3339_parse("2554-07-21T23:34:33.709551615Z", 30, &ns));
+    CHECK_U64(ns, UINT64_C(18446744073709551615));
+    CHECK(!rfc3339_parse("2554-07-21T23:34:33.709551616Z", 30, &ns));
+    CHECK(!rfc3339_parse("2554-07-21T23:34:33.999999999Z", 30, &ns));
+    CHECK(!rfc3339_parse("2554-07-21T23:34:34Z", 20, &ns));
+
+    /* The second before the boundary is still fine. */
+    CHECK(rfc3339_parse("2554-07-21T23:34:32.999999999Z", 30, &ns));
+    CHECK_U64(ns, UINT64_C(18446744072999999999));
 }
 
 static void test_rfc3339_format(void)

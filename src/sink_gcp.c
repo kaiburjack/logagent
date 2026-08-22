@@ -107,7 +107,8 @@ typedef struct {
     uint64_t    next_try_ms;
     loop_timer *timer;
 
-    bool waiting_for_token; /* so the wait is logged once, not every tick */
+    bool     waiting_for_token; /* so the wait is logged once, not every tick */
+    uint64_t token_serial;      /* which token the batch in flight was signed with */
 
     metric *m_writes;
     metric *m_retries;
@@ -372,6 +373,7 @@ static void gcp_done(void *ud, const http_response *r);
 static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
 {
     snprintf(gs->auth, sizeof(gs->auth), "Bearer %s", token);
+    gs->token_serial = gcemeta_token_serial(gs->meta);
 
     http_header hdrs[2] = {
         { "Content-Type", "application/json; charset=utf-8" },
@@ -487,7 +489,13 @@ static void gcp_done(void *ud, const http_response *r)
 
     /* 401 and 403 are not permanent the way a malformed request is: a token
      * expires, and Workload Identity bindings are edited while the agent runs.
-     * They go back in the queue behind a fresh token. */
+     * They go back in the queue behind a fresh token -- which has to be asked
+     * for. Cloud Logging has just told us this token is not accepted, and it
+     * is cached until its own expiry, so without this every retry re-sends the
+     * rejected one and the sink fails for the rest of the token's lifetime. */
+    if (r->ok && (r->status == 401 || r->status == 403))
+        gcemeta_invalidate_token(gs->meta, gs->token_serial);
+
     bool permanent = r->ok && r->status >= 400 && r->status < 500 && r->status != 429 &&
                      r->status != 408 && r->status != 401 && r->status != 403;
 

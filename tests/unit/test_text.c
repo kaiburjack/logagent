@@ -156,6 +156,23 @@ static void test_istio_message_excludes_trailing_pairs(void)
 }
 
 /* And without one, which is what most of them look like. */
+/* A message with a tab in it. istio does not usually emit one, but the format
+ * gives the message no way to escape a tab, so anything a workload logs through
+ * it can contain one -- and everything past the fourth tab-separated chunk used
+ * to be dropped from the message entirely rather than kept. */
+static void test_istio_tabs_inside_the_message(void)
+{
+    parsed_line pl = run(TEXT_ISTIO,
+                         "2026-08-22T13:20:12.346879Z\tinfo\tads\t"
+                         "column one\tcolumn two\tcolumn three");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "scope", "ads"));
+
+    const char *want = "column one\tcolumn two\tcolumn three";
+    CHECK_U64(pl.msg_len, strlen(want));
+    CHECK(pl.msg_len == strlen(want) && memcmp(pl.msg, want, pl.msg_len) == 0);
+}
+
 static void test_istio_operational_without_scope(void)
 {
     parsed_line pl = run(TEXT_ISTIO, "2026-08-22T13:20:12.346879Z\tinfo\tFLAG: --concurrency=\"0\"");
@@ -272,6 +289,7 @@ void suite_text(void)
     test_run("text/istio-operational", test_istio_operational_line);
     test_run("text/istio-trailing-pairs",
              test_istio_message_excludes_trailing_pairs);
+    test_run("text/istio-tabs-in-message", test_istio_tabs_inside_the_message);
     test_run("text/istio-no-scope", test_istio_operational_without_scope);
     test_run("text/istio-go-standard", test_istio_go_standard_line);
     test_run("text/envoy-access-log", test_envoy_access_log);

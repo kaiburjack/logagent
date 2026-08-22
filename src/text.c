@@ -268,8 +268,13 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
     token chunk[4];
     uint32_t n = 0;
     for (size_t i = 0; i <= body_len && n < LA_ARRAY_LEN(chunk);) {
-        const char *tab = memchr(body + i, '\t', body_len - i);
-        size_t      end = tab ? (size_t)(tab - body) : body_len;
+        /* The last slot takes everything that is left. Splitting into it as
+         * usual and then stopping would drop the remainder of the line from
+         * the message entirely -- which is what happens to any istio line
+         * whose message contains a tab of its own. */
+        bool        last = n + 1 == LA_ARRAY_LEN(chunk);
+        const char *tab  = last ? NULL : memchr(body + i, '\t', body_len - i);
+        size_t      end  = tab ? (size_t)(tab - body) : body_len;
         chunk[n].s      = body + i;
         chunk[n].len    = end - i;
         n++;

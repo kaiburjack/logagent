@@ -60,6 +60,7 @@ struct pipeline {
 
     /* The text parser for the file the last record came from. */
     const source *tmemo_src;
+    ino_t         tmemo_ino;
     uint32_t      tmemo_gen;
     text_mode     tmemo_mode;
 };
@@ -108,8 +109,14 @@ static void set_workload_labels(pipeline *p, bool on)
  * answer that never changes. */
 static text_mode text_mode_for(pipeline *p, const source *src)
 {
-    if (p->tmemo_src != src || p->tmemo_gen != p->cfg->generation) {
+    /* Keyed on the inode as well as the pointer, the way the metric memo in
+     * tailer.c is: a retired source is freed and the next one can land on the
+     * same address, and "same pointer, same config generation" would then hand
+     * a new container the parser resolved for the old one. */
+    if (p->tmemo_src != src || p->tmemo_ino != src->ino ||
+        p->tmemo_gen != p->cfg->generation) {
         p->tmemo_src  = src;
+        p->tmemo_ino  = src->ino;
         p->tmemo_gen  = p->cfg->generation;
         p->tmemo_mode = config_text_for(p->cfg, &src->pod);
     }
@@ -385,11 +392,6 @@ bool pipeline_emit(void *ud, const entry *e)
         pl.msg_len = e->msg_len;
     }
 
-    if (pl.matched) {
-        metric_inc(pm(p, e->src, PM_JSON));
-        metric_add(pm(p, e->src, PM_FIELDS), pl.field_count);
-    }
-
     source_resolve_workload(e->src, &p->meta, p->cfg->enrich.workload);
     resolve_sink_override(p, e->src);
 
@@ -440,6 +442,15 @@ bool pipeline_emit(void *ud, const entry *e)
         metric_inc(pm(p, e->src, PM_BP_INFLIGHT));
         stalled(p);
         return false;
+    }
+
+    /* Past the point of no return: this line is now this pipeline's, and will
+     * not be offered again. Counting it any earlier counted it once per
+     * backpressure retry, so a sink that was briefly full inflated the parse
+     * counters of every source behind it. */
+    if (pl.matched) {
+        metric_inc(pm(p, e->src, PM_JSON));
+        metric_add(pm(p, e->src, PM_FIELDS), pl.field_count);
     }
 
     record_spec spec = {

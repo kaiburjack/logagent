@@ -1,6 +1,7 @@
 /* k8s.c -- see k8s.h. */
 #include "k8s.h"
 
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -208,12 +209,40 @@ static pod_entry *cache_find_by_name(const k8s *k, const char *ns, const char *n
  *
  * Namespace and name come out of the same directory, do match, and are unique
  * within a namespace at any one moment, which is all this needs. */
+/* Whether a log directory's UID field is an apiserver UID rather than a
+ * kubelet manifest hash. A UUID is 8-4-4-4-12 hex with dashes; the hash is
+ * thirty-two hex digits with none. */
+static bool looks_like_uuid(const char *s)
+{
+    size_t i = 0;
+    for (; s[i]; i++) {
+        if (i >= 36)
+            return false;
+        bool want_dash = (i == 8 || i == 13 || i == 18 || i == 23);
+        if (want_dash != (s[i] == '-'))
+            return false;
+        if (!want_dash && !isxdigit((unsigned char)s[i]))
+            return false;
+    }
+    return i == 36;
+}
+
 static const pod_entry *pod_lookup(const k8s *k, const pod_identity *id)
 {
     const pod_entry *e = id->pod_uid ? cache_find(k, id->pod_uid) : NULL;
-    if (!e && id->namespace_ && id->pod)
-        e = cache_find_by_name(k, id->namespace_, id->pod);
-    return e;
+    if (e || !id->namespace_ || !id->pod)
+        return e;
+
+    /* The fallback is only for the case it was written for. A pod whose
+     * directory carries a real UID and is not in the cache is a pod the
+     * apiserver has not told us about -- most often one that has just been
+     * deleted, whose last lines are still being drained. Answering that with
+     * whatever pod holds the name now would attribute one workload's logs to
+     * another, and a StatefulSet reuses names on every rollout. */
+    if (id->pod_uid && looks_like_uuid(id->pod_uid))
+        return NULL;
+
+    return cache_find_by_name(k, id->namespace_, id->pod);
 }
 
 static void entry_free(pod_entry *e)

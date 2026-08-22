@@ -69,6 +69,8 @@ typedef struct {
     int         sigfd;
     int         cfg_ifd;
     loop_timer *reload_timer;
+    loop_timer *checkpoint_timer;
+    uint64_t    checkpoint_ticks;
 
     bool     ready;
     uint64_t start_real_ns;
@@ -150,6 +152,38 @@ static config *load_config(const char *path, bool explicit_path, bool *out_from_
     return config_load(path, err, errcap);
 }
 
+static void on_checkpoint_timer(void *ud);
+
+static void watcher_config_from(const agent *a, const config *cfg, watcher_config *out)
+{
+    *out = (watcher_config){
+        .pods_dir          = cfg->input.pods_dir,
+        .start_at_end      = cfg->input.start_at_end,
+        .max_open_files    = cfg->input.max_open_files,
+        .inflight_per_file = cfg->input.inflight_per_file,
+        .scan_interval_ms  = cfg->input.scan_interval_ms,
+        .read_chunk        = cfg->input.read_chunk,
+        .max_line_bytes    = cfg->input.max_line_bytes,
+        .max_record_bytes  = cfg->input.max_record_bytes,
+        .iteration_budget  = cfg->input.iteration_budget,
+        .rotated_linger_ms = cfg->input.rotated_linger_ms,
+        .workload_metrics  = cfg->enrich.workload_metrics,
+        .accept            = pipeline_accept_file,
+        .accept_ud         = a->pipe,
+        .self_fds          = { STDOUT_FILENO, STDERR_FILENO },
+        .self_fd_count     = 2,
+    };
+    /* Any sink writing to a local file goes on the same list. Pointing one at
+     * a path inside the log tree is a configuration mistake, but it is one
+     * that would otherwise amplify without bound rather than merely duplicate. */
+    for (unsigned i = 0; i < a->sink_count && out->self_fd_count < LA_ARRAY_LEN(out->self_fds);
+         i++) {
+        int fd = sink_local_fd(a->sinks[i]);
+        if (fd >= 0)
+            out->self_fds[out->self_fd_count++] = fd;
+    }
+}
+
 static void reload_config(agent *a)
 {
     char err[CONFIG_ERROR_MAX] = { 0 };
@@ -179,12 +213,31 @@ static void reload_config(agent *a)
     /* Point everything at the new configuration before releasing the old one.
      * Sources cache their multiline rule, which lives in the old arena; the
      * generation change is what makes them re-resolve instead of following a
-     * pointer into freed memory. */
-    config *old         = a->cfg;
+     * pointer into freed memory.
+     *
+     * Everything that holds anything of the configuration's has to be named
+     * here. The failure is silent and it is not a crash for a long time: a
+     * component keeps reading bytes that were freed and still read correctly,
+     * until the allocator hands them to somebody else. */
+    config  *old        = a->cfg;
+    uint64_t old_cp_ms  = old->checkpoint.interval_ms;
     a->cfg              = next;
     a->config_from_file = true;
     pipeline_configure(a->pipe, next, a->sinks, a->sink_count);
     log_set_level(next->telemetry.level);
+
+    if (a->watcher) {
+        watcher_config wcfg;
+        watcher_config_from(a, next, &wcfg);
+        watcher_reconfigure(a->watcher, &wcfg);
+        watcher_set_pod_meta(a->watcher, &a->meta, next->enrich.workload);
+    }
+    if (next->checkpoint.interval_ms != old_cp_ms && a->checkpoint_timer) {
+        loop_timer_cancel(a->loop, a->checkpoint_timer);
+        a->checkpoint_timer = loop_timer_add(a->loop, next->checkpoint.interval_ms,
+                                             next->checkpoint.interval_ms, on_checkpoint_timer, a);
+    }
+
     config_free(old);
 
     metric_inc(a->m.reloads);
@@ -362,6 +415,17 @@ static void sample_gauges(void *ud)
 static void on_checkpoint_timer(void *ud)
 {
     agent *a = ud;
+
+    /* Collect positions whose file is gone, from time to time rather than only
+     * at startup. Every rotated-away file leaves an entry behind, so on a node
+     * that rotates often the position file grows without bound and every flush
+     * rewrites and fsyncs all of it. Once a minute is often enough: the cost is
+     * one stat() per remembered position and nothing is lost by being late. */
+    if (++a->checkpoint_ticks * a->cfg->checkpoint.interval_ms >= 60000) {
+        a->checkpoint_ticks = 0;
+        checkpoint_gc(a->cp);
+    }
+
     watcher_checkpoint(a->watcher);
 }
 
@@ -471,11 +535,8 @@ static void register_metrics(agent *a)
 
 /* Runs the sinks until their queues empty or the deadline passes, so a normal
  * SIGTERM does not throw away records that were already read. */
-static void drain(agent *a)
+static void drain(agent *a, uint64_t deadline)
 {
-    uint64_t budget   = a->cfg->shutdown.drain_timeout_ms;
-    uint64_t deadline = now_mono_ms() + budget;
-
     /* The tailer is not run here -- whatever has not been read stays on disk
      * and is picked up from the checkpoint next time. What is drained is what
      * has already left the files, because those records are the ones whose
@@ -501,7 +562,7 @@ static void drain(agent *a)
             return;
         if (now_mono_ms() >= deadline) {
             log_warn("shutdown: giving up on the queues after %llums",
-                     (unsigned long long)budget);
+                     (unsigned long long)a->cfg->shutdown.drain_timeout_ms);
             return;
         }
         /* A network sink completes through epoll, so the loop has to keep
@@ -516,12 +577,18 @@ static void drain(agent *a)
  * every file at once. */
 static void flush_and_drain(agent *a)
 {
+    /* One deadline for the whole shutdown. Taking it per call gave each of the
+     * five drains below a fresh full budget, so shutdown.drain_timeout was
+     * really a fifth of what it bounded -- long enough past a pod's grace
+     * period to be killed part-way through instead of finishing. */
+    uint64_t deadline = now_mono_ms() + a->cfg->shutdown.drain_timeout_ms;
+
     for (int round = 0; round < 4; round++) {
         if (watcher_flush(a->watcher) == 0)
             break;
-        drain(a);
+        drain(a, deadline);
     }
-    drain(a);
+    drain(a, deadline);
 }
 
 int main(int argc, char **argv)
@@ -698,32 +765,8 @@ int main(int argc, char **argv)
                  "files are held unread (see logagent_files_deferred) and routing rules that "
                  "need metadata will not match");
 
-    watcher_config wcfg = {
-        .pods_dir          = a.cfg->input.pods_dir,
-        .start_at_end      = a.cfg->input.start_at_end,
-        .max_open_files    = a.cfg->input.max_open_files,
-        .inflight_per_file = a.cfg->input.inflight_per_file,
-        .scan_interval_ms  = a.cfg->input.scan_interval_ms,
-        .read_chunk        = a.cfg->input.read_chunk,
-        .max_line_bytes    = a.cfg->input.max_line_bytes,
-        .max_record_bytes  = a.cfg->input.max_record_bytes,
-        .iteration_budget  = a.cfg->input.iteration_budget,
-        .rotated_linger_ms = a.cfg->input.rotated_linger_ms,
-        .workload_metrics  = a.cfg->enrich.workload_metrics,
-        .accept            = pipeline_accept_file,
-        .accept_ud         = a.pipe,
-        .self_fds          = { STDOUT_FILENO, STDERR_FILENO },
-        .self_fd_count     = 2,
-    };
-    /* Any sink writing to a local file goes on the same list. Pointing one at
-     * a path inside the log tree is a configuration mistake, but it is one
-     * that would otherwise amplify without bound rather than merely duplicate. */
-    for (unsigned i = 0; i < a.sink_count && wcfg.self_fd_count < LA_ARRAY_LEN(wcfg.self_fds);
-         i++) {
-        int fd = sink_local_fd(a.sinks[i]);
-        if (fd >= 0)
-            wcfg.self_fds[wcfg.self_fd_count++] = fd;
-    }
+    watcher_config wcfg;
+    watcher_config_from(&a, a.cfg, &wcfg);
 
     a.watcher = watcher_new(a.loop, &wcfg, a.cp, pipeline_emit, a.pipe);
     if (!a.watcher)
@@ -744,8 +787,9 @@ int main(int argc, char **argv)
 
     if (!loop_timer_add(a.loop, 1000, 1000, sample_gauges, &a))
         goto out;
-    if (!loop_timer_add(a.loop, a.cfg->checkpoint.interval_ms, a.cfg->checkpoint.interval_ms,
-                        on_checkpoint_timer, &a))
+    a.checkpoint_timer = loop_timer_add(a.loop, a.cfg->checkpoint.interval_ms,
+                                        a.cfg->checkpoint.interval_ms, on_checkpoint_timer, &a);
+    if (!a.checkpoint_timer)
         goto out;
 
     loop_set_work(a.loop, agent_work, &a);

@@ -83,7 +83,13 @@ typedef struct {
     void          *rule_ud;
 
     pod_meta    meta;
-    const struct label_fallbacks *workload;
+
+    /* Which pod labels name each workload dimension. Copied, names and all:
+     * the array lives inside the configuration struct and the names live in
+     * its YAML arena, and a reload frees both while this tailer carries on.
+     * `workload` points into `workload_names`, which is what owns them. */
+    label_fallbacks workload[WL_COUNT];
+    char           *workload_names[WL_COUNT][WORKLOAD_MAX_LABELS];
 
     metric_family *fam[TM_COUNT];
 

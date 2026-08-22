@@ -133,6 +133,36 @@ static void test_numeric_timestamps(void)
     CHECK(!pl.has_ts);
 }
 
+/* Every unit bracket ends in a multiply, and every one of those multiplies can
+ * carry a value that is well inside the bracket past what a uint64 of
+ * nanoseconds holds -- where unsigned arithmetic wraps silently to a date in
+ * 1970 rather than failing. The floating-point path beside it has always
+ * refused these; the integer path did not. */
+static void test_numeric_timestamp_overflow(void)
+{
+    setup();
+    parsed_line pl;
+
+    CHECK(run("{\"ts\":99999999999}", &pl)); /* seconds, x1e9 */
+    CHECK(!pl.has_ts);
+
+    CHECK(run("{\"ts\":99999999999999}", &pl)); /* milliseconds, x1e6 */
+    CHECK(!pl.has_ts);
+
+    CHECK(run("{\"ts\":99999999999999999}", &pl)); /* microseconds, x1e3 */
+    CHECK(!pl.has_ts);
+
+    /* The last second that does fit still parses, so the check is a ceiling
+     * and not a blanket refusal of large numbers. */
+    CHECK(run("{\"ts\":18446744073}", &pl));
+    CHECK(pl.has_ts && pl.ts_ns == UINT64_C(18446744073000000000));
+
+    /* Nanoseconds are not multiplied and so cannot overflow at all. The
+     * largest a JSON integer goes here is INT64_MAX, which is the year 2262. */
+    CHECK(run("{\"ts\":9223372036854775807}", &pl));
+    CHECK(pl.has_ts && pl.ts_ns == UINT64_C(9223372036854775807));
+}
+
 static void test_severity_spellings(void)
 {
     setup();
@@ -276,6 +306,7 @@ void suite_parse(void)
     test_run("parse/lifts-core-keys", test_lifts_message_severity_time);
     test_run("parse/key-priority", test_key_priority);
     test_run("parse/numeric-timestamps", test_numeric_timestamps);
+    test_run("parse/numeric-timestamp-overflow", test_numeric_timestamp_overflow);
     test_run("parse/severity-spellings", test_severity_spellings);
     test_run("parse/field-lifting", test_field_lifting);
     test_run("parse/field-limits", test_field_limits);

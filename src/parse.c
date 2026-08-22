@@ -46,14 +46,29 @@ static bool ts_from_number(const json_value *v, uint64_t *out_ns)
         if (v->u.num.i <= 0)
             return false;
         uint64_t u = (uint64_t)v->u.num.i;
-        if (u < 100000000000ULL)
-            *out_ns = u * 1000000000ULL; /* seconds */
-        else if (u < 100000000000000ULL)
-            *out_ns = u * 1000000ULL; /* milliseconds */
-        else if (u < 100000000000000000ULL)
-            *out_ns = u * 1000ULL; /* microseconds */
-        else
+        /* Each of these multiplies can carry the value past what a uint64 of
+         * nanoseconds holds -- the year 2554 -- and unsigned overflow wraps
+         * silently to a date in 1970 rather than failing. The unit brackets
+         * below make that unreachable for a plausible epoch, but the number
+         * comes from a log line and does not have to be plausible: a JSON
+         * integer is bounded only by what json.c will parse. Refused the same
+         * way the floating-point path just below refuses it, which leaves
+         * has_ts false so the CRI stamp is used instead. */
+        if (u < 100000000000ULL) { /* seconds */
+            if (u > UINT64_MAX / 1000000000ULL)
+                return false;
+            *out_ns = u * 1000000000ULL;
+        } else if (u < 100000000000000ULL) { /* milliseconds */
+            if (u > UINT64_MAX / 1000000ULL)
+                return false;
+            *out_ns = u * 1000000ULL;
+        } else if (u < 100000000000000000ULL) { /* microseconds */
+            if (u > UINT64_MAX / 1000ULL)
+                return false;
+            *out_ns = u * 1000ULL;
+        } else {
             *out_ns = u; /* nanoseconds */
+        }
         return true;
     }
 

@@ -86,6 +86,7 @@ struct gcemeta {
     bool      facts_done;
 
     char    *token;
+    uint64_t token_serial;     /* bumped for every token handed out */
     uint64_t token_expires_ms; /* monotonic; 0 when there is no token */
     uint64_t token_refresh_ms;
 
@@ -204,6 +205,7 @@ static bool parse_token(gcemeta *g, const char *body, size_t len, uint64_t now_m
 
     free(g->token);
     g->token            = copy;
+    g->token_serial++;
     g->token_expires_ms = now_ms + (uint64_t)secs * 1000;
     g->token_refresh_ms = now_ms + (uint64_t)secs * 1000 * GM_REFRESH_FRACTION / 100;
 
@@ -371,6 +373,25 @@ const gce_facts *gcemeta_facts(const gcemeta *g)
 const char *gcemeta_token(const gcemeta *g)
 {
     return g->token;
+}
+
+uint64_t gcemeta_token_serial(const gcemeta *g)
+{
+    return g->token_serial;
+}
+
+void gcemeta_invalidate_token(gcemeta *g, uint64_t serial)
+{
+    if (!g->token || serial != g->token_serial)
+        return;
+
+    log_info("gce metadata: the access token was rejected; fetching another");
+    free(g->token);
+    g->token            = NULL;
+    g->token_expires_ms = 0;
+    g->token_refresh_ms = 0;
+    /* Clear the backoff as well: this is not the metadata server failing. */
+    g->next_ms = 0;
 }
 
 const char *gcemeta_error(const gcemeta *g)

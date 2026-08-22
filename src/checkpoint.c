@@ -1,6 +1,8 @@
 #include "checkpoint.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -143,6 +145,18 @@ bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t *out
 void checkpoint_update(checkpoint *cp, const source *src)
 {
     cp_entry *e = find(cp, src->dev, src->ino);
+    if (e && e->path && src->path && strcmp(e->path, src->path) != 0) {
+        /* The inode is now reachable at a different name. checkpoint_gc()
+         * identifies a stale entry by stat()ing its path, so an entry left
+         * pointing at the old name is either collected while still live or
+         * kept forever, depending on what took that name over. */
+        char *dup = strdup(src->path);
+        if (dup) {
+            free(e->path);
+            e->path   = dup;
+            cp->dirty = true;
+        }
+    }
     if (!e) {
         if (!insert(cp, src->dev, src->ino, src->safe_offset, src->path))
             return;
@@ -176,6 +190,37 @@ void checkpoint_gc(checkpoint *cp)
         cp->dirty = true;
         log_debug("checkpoint: dropped %u stale position(s)", removed);
     }
+}
+
+/* fsync of the directory an entry was created or renamed in. Without it the
+ * rename below is not durable: the file's own contents are on the disk, but the
+ * directory entry pointing at them need not be, so a power cut can leave the
+ * previous positions in place. The failure mode is replay rather than loss --
+ * duplicate records after an unclean shutdown -- which is the one worth paying
+ * one fsync per interval to avoid. */
+static int fsync_parent(const char *path)
+{
+    char dir[PATH_MAX];
+    str_copy(dir, sizeof(dir), path);
+
+    char *slash = strrchr(dir, '/');
+    if (!slash)
+        str_copy(dir, sizeof(dir), ".");
+    else if (slash == dir)
+        dir[1] = '\0'; /* the file is directly under / */
+    else
+        *slash = '\0';
+
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        log_warn("checkpoint: cannot open %s to sync it: %s", dir, strerror(errno));
+        return -1;
+    }
+    int rc = fsync(fd);
+    if (rc != 0)
+        log_warn("checkpoint: fsync of %s failed: %s", dir, strerror(errno));
+    close(fd);
+    return rc;
 }
 
 int checkpoint_flush(checkpoint *cp)
@@ -215,6 +260,8 @@ int checkpoint_flush(checkpoint *cp)
         log_error("checkpoint: rename to %s failed: %s", cp->path, strerror(errno));
         rc = -1;
     }
+    if (rc == 0)
+        rc = fsync_parent(cp->path);
     if (rc != 0) {
         unlink(tmp_path.p);
     } else {

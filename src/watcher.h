@@ -99,6 +99,16 @@ void watcher_set_multiline(watcher *w, tailer_rule_fn fn, void *ud);
 void watcher_set_pod_meta(watcher *w, const pod_meta *meta,
                           const struct label_fallbacks *workload);
 
+/* Applies a reloaded configuration to a running watcher.
+ *
+ * Only the settings that can change under a live tree are read: how often to
+ * scan, how long to hold a rotated file, how many files to keep open, how much
+ * to read per iteration, where new files start, and whether the counters carry
+ * workload labels. Everything else in watcher_config sizes something that
+ * already exists -- the read buffer, the in-flight ring, the tree being
+ * scanned -- and config_reload_ok() refuses a change to it by name. */
+void watcher_reconfigure(watcher *w, const watcher_config *cfg);
+
 uint32_t watcher_source_count(const watcher *w);
 
 #endif /* LOGAGENT_WATCHER_H */

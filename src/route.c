@@ -40,13 +40,18 @@ bool match_rule_matches_path(const match_rule *m, const pod_identity *id)
  * the key is absent entirely, by that absence: "not a 2xx" is true of a line
  * that has no response code at all, which is the reading people expect and the
  * one that does not silently swallow records. */
-static bool condition_holds(const kv_condition *c, const char *have)
+static bool condition_holds_n(const kv_condition *c, const char *have, size_t len)
 {
     if (!have)
         return c->negated;
     if (!c->value)
         return !c->negated; /* presence test */
-    return glob_match(c->value, have) != c->negated;
+    return glob_match_n(c->value, have, len) != c->negated;
+}
+
+static bool condition_holds(const kv_condition *c, const char *have)
+{
+    return condition_holds_n(c, have, have ? strlen(have) : 0);
 }
 
 static match_result meta_condition(const char *(*get)(void *, const pod_identity *, const char *),
@@ -70,12 +75,12 @@ static bool field_condition(const kv_condition *c, const log_field *fields, uint
     for (uint32_t i = 0; i < count; i++) {
         if (fields[i].key_len != klen || memcmp(fields[i].key, c->key, klen) != 0)
             continue;
-        /* Values are not NUL-terminated, and glob_match wants a string. */
-        char   tmp[256];
-        size_t n = fields[i].val_len < sizeof(tmp) - 1 ? fields[i].val_len : sizeof(tmp) - 1;
-        memcpy(tmp, fields[i].val, n);
-        tmp[n] = '\0';
-        return condition_holds(c, tmp);
+        /* Matched against its own length. Copying into a 256-byte buffer
+         * first meant a longer value was compared truncated -- so
+         * `msg: "*denied*"` quietly stopped matching once the interesting part
+         * of the line moved past byte 255 -- and a value containing a NUL was
+         * cut at it. */
+        return condition_holds_n(c, fields[i].val, fields[i].val_len);
     }
     return condition_holds(c, NULL);
 }

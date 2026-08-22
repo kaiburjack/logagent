@@ -79,9 +79,10 @@ typedef struct {
     char *tenant;
     char  node[256];
 
-    uint32_t    label_mask;
-    const char *label_fields[SINK_MAX_LABEL_FIELDS];
-    uint32_t    label_field_count;
+    uint32_t label_mask;
+    char    *label_fields[SINK_MAX_LABEL_FIELDS]; /* owned; see sink_loki_new */
+    uint32_t label_field_count;
+    bool     unlabellable_warned; /* the "labels do not fit" warning is once */
     bool     structured_metadata;
     uint32_t batch_entries;
     uint64_t batch_bytes;
@@ -280,6 +281,12 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
 
 /* ----------------------------------------------------------------- batch -- */
 
+/* stream_index_for() failures. The difference matters: one clears when the
+ * batch goes out, the other never clears, and treating the second as the first
+ * is an infinite retry on the record at the head of the queue. */
+#define STREAM_BATCH_FULL   (-1) /* no room for another stream in this batch */
+#define STREAM_UNLABELLABLE (-2) /* this record's labels do not fit, ever */
+
 static int stream_index_for(loki_sink *ls, const record *r)
 {
     /* The memo holds only while a file's records all share a label set. With
@@ -293,7 +300,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
     char   labels[LOKI_LABELS_MAX];
     size_t len;
     if (!build_labels(ls, r, labels, sizeof(labels), &len))
-        return -1;
+        return STREAM_UNLABELLABLE;
 
     for (uint32_t i = 0; i < ls->stream_count; i++) {
         if (ls->streams[i].labels_len == len && memcmp(ls->streams[i].labels, labels, len) == 0) {
@@ -306,7 +313,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
 
     if (ls->stream_count >= LOKI_MAX_STREAMS) {
         ls->streams_full = true;
-        return -1;
+        return STREAM_BATCH_FULL;
     }
 
     loki_stream *st = &ls->streams[ls->stream_count];
@@ -345,7 +352,6 @@ static void batch_release(loki_sink *ls)
     ls->rec_bytes    = 0;
     ls->stream_count = 0;
     ls->streams_full = false;
-    ls->flush_now    = false;
     ls->memo_src     = NULL;
     ls->memo_idx     = -1;
     buf_reset(&ls->raw);
@@ -684,16 +690,41 @@ static bool loki_tick(sink *s, uint64_t now_ms)
         /* Resolve the stream before taking ownership: if the stream table is
          * full the record stays in the queue and goes into the next batch. */
         int si = stream_index_for(ls, r);
-        if (si < 0)
+        if (si == STREAM_BATCH_FULL)
             break;
+        if (si == STREAM_UNLABELLABLE) {
+            /* Nothing about this record will change: its label set is over the
+             * limit and will still be over the limit next time. Leaving it at
+             * the head of the queue stops the sink for good -- the queue fills,
+             * the tailer is refused, and because the record is never acked the
+             * checkpoint never advances, so a restart reads the same line and
+             * wedges again. Drop it, count it, and say so once. */
+            record *bad = rqueue_pop(&s->q);
+            if (!ls->unlabellable_warned) {
+                ls->unlabellable_warned = true;
+                char who[SOURCE_DESCRIBE_MAX];
+                log_warn("sink %s: dropping record(s) from %s whose stream labels exceed %d "
+                         "bytes; shorten the sink's labels or label_fields",
+                         s->name, source_describe(bad->src, who, sizeof who), LOKI_LABELS_MAX);
+            }
+            metric_inc(s->m.dropped);
+            record_release(bad);
+            continue;
+        }
 
         if (ls->rec_count == 0)
             ls->first_added_ms = now_ms;
         batch_append(ls, rqueue_pop(&s->q), si);
     }
 
-    if (ls->rec_count == 0)
+    if (ls->rec_count == 0) {
+        /* Nothing left to take: the flush that was asked for has happened.
+         * Clearing this in batch_release() instead meant a shutdown that
+         * needed two batches sat out a full batch_timeout waiting for the
+         * second one, having already been told not to wait. */
+        ls->flush_now = false;
         return false;
+    }
 
     bool full = ls->rec_count >= ls->batch_entries || ls->rec_bytes >= ls->batch_bytes ||
                 ls->streams_full || ls->flush_now;
@@ -734,6 +765,8 @@ static void loki_destroy(sink *s)
     free(ls->recs);
     free(ls->next);
     free(ls->tenant);
+    for (uint32_t i = 0; i < ls->label_field_count; i++)
+        free(ls->label_fields[i]);
     buf_free(&ls->raw);
     buf_free(&ls->packed);
     free(ls);
@@ -779,11 +812,16 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     if (!ls)
         return NULL;
 
-    ls->loop                = l;
-    ls->label_mask         = sc->labels;
-    ls->label_field_count  = sc->label_field_count;
-    for (uint32_t i = 0; i < sc->label_field_count; i++)
-        ls->label_fields[i] = sc->label_fields[i];
+    ls->loop       = l;
+    ls->label_mask = sc->labels;
+    /* strdup'd, like tenant below: these point into the configuration's YAML
+     * arena, the sink is built once and never rebuilt, and a reload frees that
+     * arena underneath it. */
+    for (uint32_t i = 0; i < sc->label_field_count; i++) {
+        if (!(ls->label_fields[i] = strdup(sc->label_fields[i])))
+            goto fail;
+        ls->label_field_count++;
+    }
     ls->structured_metadata = sc->structured_metadata;
     ls->batch_entries       = sc->batch_entries;
     ls->batch_bytes         = sc->batch_bytes;
@@ -841,6 +879,8 @@ fail:
     free(ls->recs);
     free(ls->next);
     free(ls->tenant);
+    for (uint32_t i = 0; i < ls->label_field_count; i++)
+        free(ls->label_fields[i]);
     free(ls);
     return NULL;
 }

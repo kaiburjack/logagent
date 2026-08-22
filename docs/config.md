@@ -695,8 +695,12 @@ input:
 
 An excluded container costs nothing at all: no descriptor, no inotify watch, no reads. Filters
 are re-evaluated on every directory scan, so editing a pod's labels takes effect without a
-restart — a file that starts failing the filter is drained and closed rather than cut off
-mid-entry.
+restart.
+
+A file that *starts* failing the filter stops there: no more of it is read, whatever is already
+half-assembled is emitted so nothing is cut off mid-entry, and the descriptor and the watch are
+released. It is not drained to the end first — the container is still writing, and everything it
+writes from the moment the rule changed is exactly what the rule says not to collect.
 
 ### Metadata that is not known yet
 
@@ -820,13 +824,21 @@ A reload is all-or-nothing. The new file is parsed and validated into a complete
 object first; if anything is wrong the running configuration is untouched and the error names
 the line. File positions and open descriptors are never disturbed.
 
-These need a restart, and saying so is better than pretending to apply them:
+These need a restart, and saying so is better than pretending to apply them. Each sizes
+something that already exists — a buffer, a ring, an open socket, the tree being scanned — and
+none of it can be rebuilt underneath work that is already in flight. A reload that changes one
+is refused whole, naming the setting:
 
 `input.pods_dir` · `input.read_chunk` · `input.max_line_bytes` · `input.max_record_bytes` ·
 `input.inflight_per_file` · `checkpoint.path` · `telemetry.listen` · the set of sinks,
-including a sink's `type` and `url`
+including a sink's `type`, `url`, `labels` and `label_fields`
 
-Everything else — routes, filters, parsing, multiline, log level — applies in place.
+Everything else applies in place: routes, filters, parsing, multiline and the log level, and
+also `input.scan_interval`, `input.rotated_linger`, `input.max_open_files`,
+`input.iteration_budget`, `input.start_position`, `enrich.*` and `checkpoint.interval`.
+
+There is no third category. A setting that is neither refused by name nor applied would be a
+setting the agent accepts and ignores, which is the failure mode that costs an afternoon.
 
 ## Log levels
 

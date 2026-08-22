@@ -455,8 +455,13 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
     /* Nanoseconds in a uint64 run out on 2554-07-21, and the year here comes
      * from four digits of somebody's log line, so 9999 is reachable and wraps
      * silently. The same boundary the JSON number path enforces: a date we
-     * cannot represent is refused, not folded into a plausible-looking one. */
-    if (secs > 18446744073LL)
+     * cannot represent is refused, not folded into a plausible-looking one.
+     *
+     * The fraction is part of the sum and therefore part of the check. On the
+     * last representable second, 2554-07-21T23:34:33Z, everything from
+     * .709551616 up wraps to 1970 -- a one-second window that a check on the
+     * seconds alone lets straight through. */
+    if (secs > 18446744073LL || (secs == 18446744073LL && frac > 709551615u))
         return false;
 
     *out_ns = (uint64_t)secs * 1000000000u + frac;

@@ -133,6 +133,11 @@ struct source {
      * meaningful while `retired`. */
     uint64_t idle_since_ms;
     bool     seen;       /* found by the most recent scan */
+    /* The input filter has since said no about this file. It is not drained
+     * like a rotated one: reading on would ship exactly the records the filter
+     * exists to keep out. What is already buffered is flushed and the file is
+     * closed, and a later scan will not adopt it back. */
+    bool     excluded;
 
     /* line assembly: bytes read but not yet terminated by a newline */
     buf  pending;

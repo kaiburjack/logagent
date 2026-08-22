@@ -55,12 +55,36 @@ bool tailer_init(tailer *t, size_t read_chunk, size_t max_line_bytes, size_t max
     return true;
 }
 
+static void workload_clear(tailer *t)
+{
+    for (unsigned d = 0; d < WL_COUNT; d++) {
+        for (uint32_t i = 0; i < t->workload[d].count; i++) {
+            free(t->workload_names[d][i]);
+            t->workload_names[d][i] = NULL;
+            t->workload[d].labels[i] = NULL;
+        }
+        t->workload[d].count = 0;
+    }
+}
+
 void tailer_set_pod_meta(tailer *t, const pod_meta *meta,
                          const struct label_fallbacks *workload)
 {
-    t->meta      = *meta;
-    t->workload = workload;
-    t->memo_src  = NULL;
+    t->meta = *meta;
+
+    workload_clear(t);
+    for (unsigned d = 0; workload && d < WL_COUNT; d++) {
+        const label_fallbacks *f = &workload[d];
+        for (uint32_t i = 0; i < f->count && i < WORKLOAD_MAX_LABELS; i++) {
+            char *name = strdup(f->labels[i]);
+            if (!name)
+                break; /* a shorter list resolves less, which beats a dangling one */
+            t->workload_names[d][t->workload[d].count]  = name;
+            t->workload[d].labels[t->workload[d].count] = name;
+            t->workload[d].count++;
+        }
+    }
+    t->memo_src = NULL;
 }
 
 void tailer_set_workload_labels(tailer *t, bool on)
@@ -105,13 +129,15 @@ void tailer_set_multiline(tailer *t, tailer_rule_fn fn, void *ud)
 
 void tailer_free(tailer *t)
 {
+    workload_clear(t);
     free(t->chunk);
     t->chunk = NULL;
 }
 
 bool tailer_has_buffered(const source *src)
 {
-    return src->join_active || (src->partial_active && src->partial.len > 0);
+    return src->join_active || (src->partial_active && src->partial.len > 0) ||
+           src->pending.len > 0;
 }
 
 /* Applies the record size cap and hands the result to the pipeline. */
@@ -486,6 +512,24 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
 
 bool tailer_flush(tailer *t, source *src)
 {
+    /* Bytes read with no newline after them. For a file that is going away the
+     * newline is never coming, so emitting them truncated loses less than
+     * holding them -- and holding them is worse than it sounds: the watcher
+     * cannot close a source with anything left in `pending`, so the descriptor,
+     * the inotify watch and the source itself would be kept for the life of the
+     * process. */
+    if (src->pending.len > 0) {
+        if (src->skipping) {
+            /* The tail of a line already emitted at max_line_bytes. */
+            src->skipping = false;
+            buf_reset(&src->pending);
+        } else {
+            if (!handle_line(t, src, src->pending.p, src->pending.len, src->read_offset, true))
+                return false;
+            buf_reset(&src->pending);
+        }
+    }
+
     if (src->partial_active && src->partial.len > 0) {
         /* The file is going away with an unterminated entry in it. Emitting
          * what we have loses less than discarding it. */

@@ -57,6 +57,19 @@ const gce_facts *gcemeta_facts(const gcemeta *g);
  * again later; nobody waits. */
 const char *gcemeta_token(const gcemeta *g);
 
+/* Identifies the token gcemeta_token() is currently handing out. A caller that
+ * sends a request stamps this, and quotes it back if the endpoint rejects the
+ * token -- so a rejection can only ever discard the token it was about, and
+ * two batches failing on the same stale token cause one refetch, not two. */
+uint64_t gcemeta_token_serial(const gcemeta *g);
+
+/* Throw away the token with this serial and fetch another at the next tick.
+ * A 401 means the endpoint disagrees with us about the token being good, and
+ * without this the same rejected token is re-sent until it expires on its own
+ * -- which is the whole of a Workload Identity binding being repaired while
+ * the agent keeps failing. Does nothing if the token has already moved on. */
+void gcemeta_invalidate_token(gcemeta *g, uint64_t serial);
+
 /* The last thing that went wrong, or NULL. Cleared by a success. */
 const char *gcemeta_error(const gcemeta *g);
 

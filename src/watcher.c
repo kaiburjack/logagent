@@ -56,6 +56,11 @@ typedef struct {
 struct watcher {
     evloop        *loop;
     watcher_config cfg;
+    /* cfg.pods_dir points into the configuration's YAML arena, and a reload
+     * frees that arena while this watcher lives on -- nothing re-points it.
+     * The watcher therefore owns its own copy and cfg.pods_dir is aimed at it,
+     * the same convention checkpoint_open() uses for its path. */
+    char          *pods_dir;
     checkpoint    *cp;
     tailer         t;
 
@@ -298,8 +303,26 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     if (existing) {
         existing->seen = true;
         /* A retired source whose inode reappeared at a live path is simply
-         * still in use (the same file was seen again after a transient miss). */
-        existing->retired = false;
+         * still in use (the same file was seen again after a transient miss).
+         * One retired by the input filter is not: it was stopped, not missed. */
+        if (!existing->excluded)
+            existing->retired = false;
+
+        /* A file with no watch is invisible to inotify, and IN_MODIFY on its
+         * own watch is the only thing that ever clears `eof` for a live file --
+         * so without this it would be read once and then skipped forever. That
+         * happens whenever inotify_add_watch() failed, which on a busy node
+         * means max_user_watches, and whenever the watch was dropped
+         * underneath us. Re-arm it here, and let the scan interval be the
+         * polling fallback until it takes: comparing the fresh size against
+         * what has been read is exactly the question IN_MODIFY answers. */
+        if (existing->wd < 0) {
+            existing->wd = add_watch(w, path, FILE_WATCH_MASK, WATCH_FILE, existing);
+            if ((uint64_t)st->st_size > existing->read_offset) {
+                existing->maybe_more = true;
+                existing->eof        = false;
+            }
+        }
         return;
     }
 
@@ -513,9 +536,10 @@ void watcher_scan(watcher *w)
                 continue;
             if (w->cfg.accept(w->cfg.accept_ud, &src->pod) != FILTER_REJECT)
                 continue;
-            log_info("watcher: %s no longer passes the input filter, draining it", src->path);
-            src->retired    = true;
-            src->maybe_more = true;
+            log_info("watcher: %s no longer passes the input filter, stopping it", src->path);
+            src->retired       = true;
+            src->excluded      = true;
+            src->idle_since_ms = now_mono_ms();
             metric_inc(w->m.retired_by_filter);
         }
     }
@@ -533,6 +557,21 @@ void watcher_scan(watcher *w)
 static void handle_event(watcher *w, const struct inotify_event *e)
 {
     metric_inc(w->m.inotify_events);
+
+    /* The kernel dropped events because the queue filled, and does not say
+     * which. Any file may have grown without us being told, and any directory
+     * may have gained a file, so the only safe reading is that everything is
+     * stale. This arrives with wd == -1 and would otherwise fall out of the
+     * lookup below as an unknown watch. */
+    if (e->mask & IN_Q_OVERFLOW) {
+        log_warn("inotify: the event queue overflowed; rescanning everything");
+        w->rescan_pending = true;
+        for (uint32_t i = 0; i < w->count; i++) {
+            w->sources[i]->maybe_more = true;
+            w->sources[i]->eof        = false;
+        }
+        return;
+    }
 
     if (e->mask & (IN_IGNORED | IN_UNMOUNT)) {
         watch_entry *slot = watch_slot(w, e->wd, false);
@@ -626,10 +665,17 @@ static void reap(watcher *w)
          * `maybe_more` on its own also stops it being closed in the same
          * iteration it was retired in, which is the narrower version of the
          * same race. */
-        bool quiet = src->eof && !src->maybe_more &&
-                     now - src->idle_since_ms >= w->cfg.rotated_linger_ms;
+        /* An excluded file is not waited on: there is nothing to be gained
+         * by holding a descriptor open for records that must not be shipped. */
+        bool quiet = src->excluded || (src->eof && !src->maybe_more &&
+                                       now - src->idle_since_ms >= w->cfg.rotated_linger_ms);
 
-        if (src->retired && quiet && src->pending.len == 0 && src->fd >= 0) {
+        /* `pending` is deliberately not part of this condition. A file whose
+         * last bytes carry no newline would otherwise never be closed at all,
+         * leaking its descriptor, its watch and its slot for the life of the
+         * process; tailer_flush() emits that residue as a truncated record, and
+         * the retry below comes back for it if a sink queue refused it. */
+        if (src->retired && quiet && src->fd >= 0) {
             tailer_flush(&w->t, src);
             checkpoint_update(w->cp, src);
             drop_watch(w, src->wd);
@@ -681,7 +727,7 @@ bool watcher_work(void *ud)
 
     for (uint32_t i = 0; i < w->count; i++) {
         source *src = w->sources[(w->cursor + i) % w->count];
-        if (src->fd < 0 || (src->eof && !src->maybe_more))
+        if (src->fd < 0 || src->excluded || (src->eof && !src->maybe_more))
             continue;
         if (budget == 0) {
             more = true;
@@ -731,6 +777,13 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     w->loop = loop;
     w->cfg  = *cfg;
     w->cp   = cp;
+
+    w->pods_dir = strdup(cfg->pods_dir);
+    if (!w->pods_dir) {
+        free(w);
+        return NULL;
+    }
+    w->cfg.pods_dir = w->pods_dir;
 
     /* Resolve our own output files before anything is scanned. Only regular
      * files matter: in a container, stdout is a pipe to the runtime and cannot
@@ -848,7 +901,26 @@ void watcher_free(watcher *w)
     free(w->watches);
     free(w->sources);
     free(w->deferred_files);
+    free(w->pods_dir);
     free(w);
+}
+
+void watcher_reconfigure(watcher *w, const watcher_config *cfg)
+{
+    w->cfg.start_at_end      = cfg->start_at_end;
+    w->cfg.max_open_files    = cfg->max_open_files;
+    w->cfg.iteration_budget  = cfg->iteration_budget;
+    w->cfg.rotated_linger_ms = cfg->rotated_linger_ms;
+    w->cfg.workload_metrics  = cfg->workload_metrics;
+    tailer_set_workload_labels(&w->t, cfg->workload_metrics);
+
+    if (cfg->scan_interval_ms != w->cfg.scan_interval_ms) {
+        w->cfg.scan_interval_ms = cfg->scan_interval_ms;
+        if (w->scan_timer)
+            loop_timer_cancel(w->loop, w->scan_timer);
+        w->scan_timer = loop_timer_add(w->loop, cfg->scan_interval_ms, cfg->scan_interval_ms,
+                                       on_scan_timer, w);
+    }
 }
 
 void watcher_checkpoint(watcher *w)

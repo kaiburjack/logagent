@@ -79,6 +79,7 @@ static void reset_request(http_client *hc)
     hc->phase    = HP_IDLE;
     hc->done     = NULL;
     hc->ud       = NULL;
+    hc->on_chunk = NULL;
     hc->body     = NULL;
     hc->body_len = 0;
     hc->sent     = 0;
@@ -396,11 +397,32 @@ static void try_complete(http_client *hc, bool at_eof)
                 return;
             }
             /* decode_chunked appends to out_body; hand that over instead. */
+            uint32_t seq = hc->seq;
             if (hc->out_body.len && !hc->on_chunk(hc->ud, hc->out_body.p, hc->out_body.len)) {
                 finish_error(hc, "the response was abandoned by its reader");
                 return;
             }
+            /* The reader is allowed to give up on this request from inside the
+             * callback, and does: an ERROR event on a watch drops the
+             * connection there and then. Everything below belongs to a request
+             * that is no longer running. */
+            if (hc->seq != seq || hc->phase != HP_RECEIVING)
+                return;
             buf_reset(&hc->out_body);
+
+            /* Forget what has been decoded and handed over. A watch is a
+             * response that is not supposed to end, so without this hc->in
+             * holds every byte the apiserver has ever sent -- the identity
+             * path trims in drain_to_caller() for exactly this reason, and
+             * chunked framing took a different route past it. What is left is
+             * the tail of a chunk that has not arrived in full yet. */
+            if (hc->chunk_pos > hc->head_end) {
+                size_t keep = hc->in.len - hc->chunk_pos;
+                memmove(hc->in.p + hc->head_end, hc->in.p + hc->chunk_pos, keep);
+                hc->in.len    = hc->head_end + keep;
+                hc->chunk_pos = hc->head_end;
+            }
+
             if (complete)
                 finish_ok(hc);
             else if (at_eof)
@@ -408,10 +430,13 @@ static void try_complete(http_client *hc, bool at_eof)
             return;
         }
 
+        uint32_t seq = hc->seq;
         if (!drain_to_caller(hc)) {
             finish_error(hc, "the response was abandoned by its reader");
             return;
         }
+        if (hc->seq != seq || hc->phase != HP_RECEIVING)
+            return;
         if (at_eof)
             finish_ok(hc);
         return;
@@ -483,6 +508,15 @@ static void try_recv(http_client *hc)
             return;
         }
         hc->in.len += (size_t)r;
+
+        /* A streaming request's deadline is an *idle* deadline -- see http.h.
+         * A watch that is working is silent for minutes at a time between
+         * events, so what has to be detected is a peer that has stopped
+         * saying anything at all, not one that is taking a long time to
+         * finish. Every byte received pushes it out again. A non-streaming
+         * request keeps the absolute deadline it was given. */
+        if (hc->on_chunk)
+            hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
 
         if (!hc->head_end) {
             /* Locating the blank line. Search from a little before the new
@@ -623,6 +657,21 @@ void http_disconnect(http_client *hc)
     if (hc->c)
         conn_close(hc->c);
     hc->close_after = false;
+
+    /* Dropping the socket abandons whatever was travelling over it. The
+     * caller asked for that, so there is no completion to report -- but the
+     * request still has to be cleared, or the client stays in a phase that
+     * refuses every later request and only the deadline gets it out.
+     *
+     * done() is deliberately not called. The one caller that drops a live
+     * request does so from inside its own chunk callback (the apiserver
+     * reporting an expired watch), and calling back into it from here would
+     * re-enter a request it has already given up on. Bumping seq is what
+     * tells those unwinding frames to stop touching this client. */
+    if (hc->phase != HP_IDLE) {
+        hc->seq++;
+        reset_request(hc);
+    }
 }
 
 static bool request(http_client *hc, const char *method, const char *path,

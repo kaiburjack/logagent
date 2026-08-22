@@ -216,7 +216,12 @@ uint64_t loop_now_ms(const evloop *l)
 
 static int next_timeout_ms(const evloop *l, bool work_pending)
 {
-    if (work_pending || l->stop)
+    /* `stop` deliberately does not shorten the wait. loop_run() re-tests it at
+     * the top of every iteration, so it gains nothing there -- but the shutdown
+     * drain keeps calling loop_run_once() after loop_stop(), and treating stop
+     * as "do not sleep" turned that into a busy poll of a whole core for as
+     * long as the drain lasted. */
+    if (work_pending)
         return 0;
 
     uint64_t best  = 0;
