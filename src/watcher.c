@@ -493,8 +493,9 @@ void watcher_scan(watcher *w)
         source *src = w->sources[i];
         if (src->seen || src->retired)
             continue;
-        src->retired    = true;
-        src->maybe_more = true;
+        src->retired       = true;
+        src->maybe_more    = true;
+        src->idle_since_ms = now_mono_ms();
         char who[SOURCE_DESCRIBE_MAX];
         log_debug("watcher: %s rotated away at offset %llu, draining what is left (%s)",
                   source_describe(src, who, sizeof who), (unsigned long long)src->read_offset,
@@ -606,10 +607,29 @@ static void on_tick_timer(void *ud)
  * been acknowledged. */
 static void reap(watcher *w)
 {
+    uint64_t now = now_mono_ms();
+
     for (uint32_t i = 0; i < w->count;) {
         source *src = w->sources[i];
 
-        if (src->retired && src->eof && src->pending.len == 0 && src->fd >= 0) {
+        /* `eof` means the last read came back empty, which is not the same as
+         * the file being finished: whoever holds the descriptor may write to
+         * it after the rename, and closing here drops the inotify watch along
+         * with the fd, so anything written afterwards is never seen.
+         *
+         * The sequence that loses records, and it takes a busy node to hit:
+         * read five lines, the kubelet renames the file, read zero because the
+         * writer has not flushed yet, close -- and then three lines land on an
+         * inode nothing is watching and no scan will find again.
+         *
+         * So a retired file is held until it has been quiet for a while.
+         * `maybe_more` on its own also stops it being closed in the same
+         * iteration it was retired in, which is the narrower version of the
+         * same race. */
+        bool quiet = src->eof && !src->maybe_more &&
+                     now - src->idle_since_ms >= w->cfg.rotated_linger_ms;
+
+        if (src->retired && quiet && src->pending.len == 0 && src->fd >= 0) {
             tailer_flush(&w->t, src);
             checkpoint_update(w->cp, src);
             drop_watch(w, src->wd);
@@ -674,6 +694,8 @@ bool watcher_work(void *ud)
         bool   blocked = false;
         size_t n       = tailer_pump(&w->t, src, slice, &blocked);
         budget -= n;
+        if (n > 0)
+            src->idle_since_ms = now;
 
         if (blocked) {
             /* Backpressure: a sink queue or the in-flight ring is full. Do not

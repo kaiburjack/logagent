@@ -133,6 +133,14 @@ typedef struct {
     uint32_t    inflight_per_file;
     uint64_t    scan_interval_ms;
     size_t      iteration_budget;
+
+    /* How long a rotated-away file is held open after it last produced
+     * anything. Reaching the end of a file is not the same as nobody writing
+     * to it again -- the process that owns it still has the descriptor -- and
+     * closing early loses those lines permanently, because the rotated name is
+     * not a *.log and no later scan finds it. Costs one descriptor and one
+     * inotify watch per rotated file for this long. */
+    uint64_t    rotated_linger_ms;
     filter_set  filter;
 } input_config;
 

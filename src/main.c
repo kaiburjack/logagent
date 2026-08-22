@@ -708,6 +708,7 @@ int main(int argc, char **argv)
         .max_line_bytes    = a.cfg->input.max_line_bytes,
         .max_record_bytes  = a.cfg->input.max_record_bytes,
         .iteration_budget  = a.cfg->input.iteration_budget,
+        .rotated_linger_ms = a.cfg->input.rotated_linger_ms,
         .workload_metrics  = a.cfg->enrich.workload_metrics,
         .accept            = pipeline_accept_file,
         .accept_ud         = a.pipe,

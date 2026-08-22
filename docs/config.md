@@ -23,7 +23,9 @@ input:
   read_chunk: 64KB
   max_line_bytes: 256KB
   max_record_bytes: 256KB
-  iteration_budget: 1MB        # bytes read per event-loop pass, across all files
+  iteration_budget: 1MB
+  rotated_linger: 2s         # hold a rotated-away file open this long after
+                             # it last produced anything        # bytes read per event-loop pass, across all files
   max_open_files: 512
   inflight_per_file: 256
   scan_interval: 10s
@@ -227,6 +229,24 @@ routing never waits for anything.
 A relisting every `resync` reconciles the cache even if the watch silently
 misses an event; the watch itself is re-established whenever the apiserver
 closes it, which it does routinely.
+
+### Rotation
+
+The kubelet rotates a container's log by renaming `0.log` aside and starting a
+new one at the same path. The agent holds the old file open by descriptor, so
+the rename itself loses nothing.
+
+Reaching the end of that file is not the same as nobody writing to it again.
+The process that owns it still has the descriptor, and a line written a moment
+after the rename is ordinary. `input.rotated_linger` (default 2s) is how long a
+rotated-away file is held open after it last produced anything; before it
+existed, an empty read closed the file immediately, and closing drops the
+inotify watch along with the descriptor. Anything written afterwards landed on
+an inode nothing was watching and no scan would find again, because the rotated
+name is not a `*.log`.
+
+The cost of waiting is one descriptor and one inotify watch per rotated file,
+for that long after it goes quiet.
 
 ### The application name
 

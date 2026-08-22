@@ -32,6 +32,20 @@ typedef struct {
     size_t      max_line_bytes;
     size_t      max_record_bytes;
     size_t      iteration_budget; /* bytes read per event-loop iteration */
+
+    /* How long a rotated-away file is held open after it last produced
+     * anything.
+     *
+     * Reaching the end of a file is not the same as nobody writing to it
+     * again: the process that owns it still has the descriptor, and a line
+     * written a moment after the kubelet renamed the file is an ordinary
+     * thing rather than a strange one. Closing on the first empty read loses
+     * exactly those lines and loses them permanently -- the rotated name is
+     * not a *.log, so no later scan ever finds the file again.
+     *
+     * The cost of waiting is one descriptor and one inotify watch per rotated
+     * file, for this long after it goes quiet. */
+    uint64_t    rotated_linger_ms;
     /* Label the tailer's counters with the application and container they
      * belong to. See enrich.workload_metrics. */
     bool        workload_metrics;

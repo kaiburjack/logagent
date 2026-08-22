@@ -16,6 +16,20 @@ kind: Pod
 metadata:
   name: builder
   namespace: logagent-build
+  # The recommended label set, and deliberately not a bare "app": this pod is
+  # the one thing in the cluster the agent could not name, which made it the
+  # honest test of whether the fallbacks work. app resolves through
+  # app.kubernetes.io/name, and component gives it a second dimension nothing
+  # else here has.
+  #
+  # "logagent-builder" rather than "logagent" because the DaemonSet already
+  # answers to that, and two unrelated workloads under one name merge their
+  # metric series and their log streams.
+  labels:
+    app.kubernetes.io/name: logagent-builder
+    app.kubernetes.io/component: builder
+    app.kubernetes.io/part-of: logagent
+    app.kubernetes.io/managed-by: devpod
 spec:
   # Tests bind listening sockets and write into /tmp; nothing here needs the
   # host, apart from the source tree.

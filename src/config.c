@@ -537,6 +537,8 @@ static bool bind_input(binder *b, yaml_node *root)
                    &in->max_record_bytes) ||
         !bind_size(b, n, "iteration_budget", "input.iteration_budget", 4096, 256u << 20,
                    &in->iteration_budget) ||
+        !bind_duration(b, n, "rotated_linger", "input.rotated_linger", 0, 300000,
+                       &in->rotated_linger_ms) ||
         !bind_u32(b, n, "max_open_files", "input.max_open_files", 1, 65536,
                   &in->max_open_files) ||
         !bind_u32(b, n, "inflight_per_file", "input.inflight_per_file", 8, 65536,
@@ -1224,6 +1226,10 @@ config *config_defaults(void)
     c->input.inflight_per_file = 256;
     c->input.scan_interval_ms  = 10000;
     c->input.iteration_budget  = 1024u * 1024u;
+    /* Long enough for a writer that was mid-line when the kubelet renamed the
+     * file, short enough that a node rotating hundreds of files does not hold
+     * hundreds of descriptors for long. */
+    c->input.rotated_linger_ms = 2000;
 
     c->checkpoint.path        = "/var/lib/logagent/positions";
     c->checkpoint.interval_ms = 5000;

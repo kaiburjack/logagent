@@ -128,6 +128,10 @@ struct source {
     bool     maybe_more; /* inotify or a short read says there may be more */
     bool     retired;    /* path no longer resolves here: drain, then close */
     bool     eof;        /* drained to end of file */
+    /* When a rotated-away file last had anything to say: set when the scan
+     * stops finding it, and again on every read that returns bytes. Only
+     * meaningful while `retired`. */
+    uint64_t idle_since_ms;
     bool     seen;       /* found by the most recent scan */
 
     /* line assembly: bytes read but not yet terminated by a newline */

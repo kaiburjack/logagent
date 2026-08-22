@@ -173,6 +173,23 @@ static bool expect_lines(env *e, size_t want, int timeout_ms)
         return true;
     test_failf(__FILE__, __LINE__, "expected %zu record(s), got %zu", want,
                it_count_lines(e->out));
+
+    /* What did arrive, by message. A count on its own says a case failed; the
+     * messages say which record is missing, which is the difference between
+     * "the agent is slow" and "the agent lost the lines written to the
+     * rotated inode". The agent's own log is usually empty here -- these cases
+     * run it at warn, and a healthy agent has nothing to say at warn -- so
+     * without this a flake prints a number and nothing else. */
+    it_lines l = it_read_lines(e->out);
+    fprintf(stderr, "       arrived (%zu):", l.count);
+    for (size_t i = 0; i < l.count && i < 40; i++) {
+        char *m = it_json_str(l.line[i], "message");
+        fprintf(stderr, " %s", m ? m : "?");
+        free(m);
+    }
+    fputc('\n', stderr);
+    it_free_lines(&l);
+
     show_agent_log(e);
     return false;
 }
@@ -403,6 +420,53 @@ static void scenario_rotation(void)
         /* Nothing should be delivered twice across the rotation. */
         CHECK_U64(count_message(&l, "pre-1"), 1);
         CHECK_U64(count_message(&l, "post-4"), 1);
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+/* The narrow version of the rotation case, made deterministic.
+ *
+ * The agent is given time to read the renamed file to its end and to notice
+ * that the scan no longer finds it, and only then is the rotated inode written
+ * to. That is the sequence a busy node produces by accident -- the kubelet
+ * renames, the agent reads zero because the writer has not flushed, and the
+ * writer flushes a moment later -- and before the linger it cost those lines
+ * permanently: closing the file drops the inotify watch with it, and the
+ * rotated name is not a *.log for any later scan to find.
+ */
+static void scenario_rotation_late_write(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    env_start(&e, "end");
+
+    append_numbered(p, "pre", 1, 3);
+    if (!expect_lines(&e, 3, 8000))
+        goto out;
+
+    char rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", p);
+    CHECK(rename(p, rotated) == 0);
+
+    /* Long enough for a scan to run, find the file gone, retire it, and read
+     * it to EOF -- everything that used to happen before the close. */
+    it_wait_settled(e.out, 400, 3000);
+    it_sleep_ms(500);
+
+    /* Now write, to the inode the agent is holding and to nothing else. */
+    append_numbered(rotated, "late", 1, 4);
+
+    if (expect_lines(&e, 7, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "late-1"));
+        CHECK(has_message(&l, "late-4"));
+        CHECK_U64(count_message(&l, "late-1"), 1);
         it_free_lines(&l);
     }
 
@@ -4777,6 +4841,7 @@ int main(int argc, char **argv)
     test_run("stdout and stderr streams", scenario_stream_and_stderr);
     test_run("CRI partial reassembly", scenario_partial_reassembly);
     test_run("rotation", scenario_rotation);
+    test_run("rotation late write", scenario_rotation_late_write);
     test_run("truncation", scenario_truncation);
     test_run("unlinked file is drained", scenario_unlinked_file_is_drained);
     test_run("clean restart resumes exactly", scenario_clean_restart_resumes_exactly);
