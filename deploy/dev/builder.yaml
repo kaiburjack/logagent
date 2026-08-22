@@ -22,10 +22,44 @@ spec:
   containers:
     - name: builder
       image: gcc:16-trixie
-      command: ["sleep", "infinity"]
+      # `make analyze` wants a second compiler and cppcheck. They are installed
+      # here rather than baked into an image because a development-only pod is
+      # not worth an artifact to build, tag and push -- but they do have to be
+      # installed, because every analyze target skips itself when its tool is
+      # missing, and a check that quietly does nothing is worse than no check.
+      command: ["sh", "-c"]
+      args:
+        - |
+          # dpkg's unpacking chatter goes to a file, not to the container log.
+          # This pod's log is read by a person wondering what state it is in,
+          # and two hundred lines of "Selecting previously unselected package"
+          # answers a question nobody asked.
+          export DEBIAN_FRONTEND=noninteractive
+          echo "builder: installing analysis tools"
+          if apt-get update -qq > /tmp/tools-install.log 2>&1 &&
+             apt-get install -y -qq --no-install-recommends \
+                 clang cppcheck shellcheck valgrind >> /tmp/tools-install.log 2>&1; then
+            echo "builder: ready -- $(clang --version | head -1), $(cppcheck --version)"
+          else
+            # No network, most likely. Say so and carry on: the build and the
+            # tests need none of this, and every analyze target reports the
+            # tool it is missing rather than pretending to have run.
+            echo "builder: analysis tools unavailable, make analyze will skip"
+            echo "builder: see /tmp/tools-install.log"
+          fi
+          echo "builder: source is bind-mounted at /work; run things with devpod.sh"
+          touch /tmp/tools-ready
+          exec sleep infinity
       workingDir: /work
       volumeMounts:
         - {name: work, mountPath: /work}
+      # Nothing gates on the pod being Ready except devpod.sh, which waits for
+      # it before running anything -- which is exactly the wait needed, or the
+      # first `make analyze` after `devpod.sh up` races the apt-get above.
+      readinessProbe:
+        exec: {command: ["test", "-f", "/tmp/tools-ready"]}
+        periodSeconds: 2
+        failureThreshold: 150
       resources:
         requests: {cpu: "1", memory: "1Gi"}
         limits: {cpu: "6", memory: "8Gi"}

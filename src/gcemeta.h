@@ -57,9 +57,6 @@ const gce_facts *gcemeta_facts(const gcemeta *g);
  * again later; nobody waits. */
 const char *gcemeta_token(const gcemeta *g);
 
-/* True once both the facts and a token are in hand. */
-bool gcemeta_ready(const gcemeta *g);
-
 /* The last thing that went wrong, or NULL. Cleared by a success. */
 const char *gcemeta_error(const gcemeta *g);
 

@@ -43,7 +43,7 @@ typedef struct metric_family metric_family;
 struct metric {
     metric        *next;
     metric_family *family;
-    const char    *label_values[METRIC_MAX_LABELS];
+    char          *label_values[METRIC_MAX_LABELS]; /* owned; freed with the series */
     uint64_t       value;
 };
 

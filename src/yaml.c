@@ -358,7 +358,7 @@ static const char *flow_key(flow *f)
         }
         return s;
     }
-    return n ? (char *)n->u.scalar.s : NULL;
+    return n ? n->u.scalar.s : NULL;
 }
 
 static yaml_node *flow_map(flow *f, int depth)

@@ -625,11 +625,6 @@ void http_disconnect(http_client *hc)
     hc->close_after = false;
 }
 
-bool http_busy(const http_client *hc)
-{
-    return hc->phase != HP_IDLE;
-}
-
 static bool request(http_client *hc, const char *method, const char *path,
                     const http_header *headers, size_t header_count,
                     const void *body, size_t body_len, http_chunk_fn on_chunk,

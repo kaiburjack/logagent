@@ -30,8 +30,6 @@
 
 #define DEFAULT_CONFIG_PATH "/etc/logagent/config.yaml"
 
-/* How long shutdown waits for queued records to reach their sinks. */
-#define DRAIN_TIMEOUT_MS 5000u
 /* A ConfigMap update arrives as a burst of inotify events; wait for it to
  * settle before reading the file, or we would read it mid-swap. */
 #define RELOAD_DEBOUNCE_MS 500u

@@ -373,11 +373,6 @@ const char *gcemeta_token(const gcemeta *g)
     return g->token;
 }
 
-bool gcemeta_ready(const gcemeta *g)
-{
-    return g->facts_done && g->token != NULL;
-}
-
 const char *gcemeta_error(const gcemeta *g)
 {
     return g->have_err ? g->err : NULL;

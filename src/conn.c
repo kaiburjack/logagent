@@ -85,12 +85,6 @@ static void dns_metrics_init(void)
                        NULL);
 }
 
-void conn_dns_flush(void)
-{
-    memset(g_dns, 0, sizeof(g_dns));
-    g_dns_next = 0;
-}
-
 static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage *out,
                        socklen_t *out_len, char *err, size_t errcap)
 {
@@ -276,7 +270,7 @@ static int bio_send(void *ctx, const unsigned char *b, size_t len)
     ssize_t n = send(c->fd, b, len, MSG_NOSIGNAL);
     if (n >= 0)
         return (int)n;
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+    if (errno_would_block(errno) || errno == EINTR)
         return MBEDTLS_ERR_SSL_WANT_WRITE;
     if (errno == EPIPE || errno == ECONNRESET)
         return MBEDTLS_ERR_NET_CONN_RESET;
@@ -295,7 +289,7 @@ static int bio_recv(void *ctx, unsigned char *b, size_t len)
          * can be told apart in conn_read() rather than guessed at. */
         return 0;
     }
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+    if (errno_would_block(errno) || errno == EINTR)
         return MBEDTLS_ERR_SSL_WANT_READ;
     if (errno == ECONNRESET)
         return MBEDTLS_ERR_NET_CONN_RESET;
@@ -711,7 +705,7 @@ ssize_t conn_write(conn *c, const void *p, size_t n)
         c->pending_ptr = NULL;
         return r;
     }
-    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+    if (r < 0 && (errno_would_block(errno) || errno == EINTR)) {
         c->pending_ptr = p;
         c->pending_len = n;
         return CONN_AGAIN;
@@ -763,7 +757,7 @@ ssize_t conn_read(conn *c, void *p, size_t n)
         return r;
     if (r == 0)
         return CONN_EOF;
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+    if (errno_would_block(errno) || errno == EINTR)
         return CONN_AGAIN;
     fail(c, "read from %s:%u: %s", c->host, (unsigned)c->port, strerror(errno));
     return CONN_ERROR;

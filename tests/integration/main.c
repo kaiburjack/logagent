@@ -1354,8 +1354,15 @@ static void scenario_loki_retries_5xx(void)
 
     write_lines(log, 3, "this has to survive a 503");
 
-    /* Long enough for the first attempt and at least one backed-off retry. */
-    it_sleep_ms(1500);
+    /* Wait for the retry rather than for a length of time: the point of the
+     * case is that a second attempt happens, and polling for it says so a
+     * second sooner than a sleep picked to be safely longer than the backoff.
+     * This case is on the critical path of the whole suite.
+     *
+     * The stub's request count, not the retries metric: the metric is bumped
+     * when a retry is scheduled, and waiting on it lets the assertions below
+     * run before the request it counts has arrived. */
+    CHECK(it_stub_wait_requests(&stub, 2, 5000));
 
     unsigned long long sent = 0, dropped = 0, retries = 0;
     it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent);

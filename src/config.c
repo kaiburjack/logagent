@@ -322,7 +322,7 @@ static bool bind_condition(binder *b, yaml_node *map, const char *key, const cha
     const char *end = eq;
     out->negated    = false;
 
-    if (eq && eq > s && eq[-1] == '!') {
+    if (eq && eq != s && eq[-1] == '!') {
         out->negated = true;
         end          = eq - 1;
     }

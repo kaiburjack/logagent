@@ -56,7 +56,7 @@ bool sink_quiet(const sink *s)
 {
     if (!rqueue_empty(&s->q))
         return false;
-    return s->vt->quiet ? s->vt->quiet((sink *)s) : true;
+    return s->vt->quiet ? s->vt->quiet(s) : true;
 }
 
 void sink_sample_gauges(sink *s)
@@ -67,7 +67,7 @@ void sink_sample_gauges(sink *s)
 
 int sink_local_fd(const sink *s)
 {
-    return s->vt->local_fd ? s->vt->local_fd((sink *)s) : -1;
+    return s->vt->local_fd ? s->vt->local_fd(s) : -1;
 }
 
 void sink_destroy(sink *s)

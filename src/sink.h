@@ -28,11 +28,11 @@ typedef struct {
     bool (*tick)(sink *s, uint64_t now_ms);
     void (*destroy)(sink *s);
     /* The descriptor of a local file this sink writes to, if any. Optional. */
-    int (*local_fd)(sink *s);
+    int (*local_fd)(const sink *s);
     /* Whether everything this sink was given has been delivered. Optional;
      * without it an empty queue counts as delivered, which is true only for a
      * sink that hands each record on before returning. Optional. */
-    bool (*quiet)(sink *s);
+    bool (*quiet)(const sink *s);
     /* "Send what you have, now." Optional; ignored by a sink that does not
      * batch. See sink_request_flush(). */
     void (*flush)(sink *s);

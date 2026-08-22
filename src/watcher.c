@@ -89,8 +89,6 @@ struct watcher {
     } self_files[LA_ARRAY_LEN(((watcher_config *)0)->self_fds)];
     unsigned self_file_count;
 
-    char scratch[PATH_MAX];
-
     struct {
         metric *files_open;
         metric *files_discovered;
@@ -687,7 +685,14 @@ bool watcher_work(void *ud)
             more = true;
     }
 
-    w->cursor = (w->cursor + 1) % w->count;
+    /* w->count cannot be zero here -- the guard at the top returns early and
+     * only reap(), below, ever shrinks it. The analyzer cannot see that:
+     * tailer_flush_expired() takes &w->t, a pointer into this struct, so from
+     * another translation unit it might have written anything. Checking costs
+     * a predictable branch and turns an invariant a comment asserts into one
+     * the compiler can see. */
+    if (w->count > 0)
+        w->cursor = (w->cursor + 1) % w->count;
     reap(w);
     return more;
 }

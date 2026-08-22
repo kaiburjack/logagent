@@ -23,28 +23,68 @@ void it_sleep_ms(int ms)
     nanosleep(&ts, NULL);
 }
 
-/* Every wait in here is a poll, so a generous deadline costs nothing when
- * things are working -- it is reached only when something is already wrong.
- * The suite runs its cases concurrently, dozens of agents at a time, so a
- * timeout that is comfortable on an idle machine is marginal on a loaded one:
- * the case that flaked was a rotation waiting eight seconds for records that
- * arrived in nine. Scaling every deadline in one place beats tuning them
- * individually and getting it wrong again next time.
+/* Waiting for something to grow.
  *
- * Set LOGAGENT_ITEST_TIMEOUT_SCALE to change it; the failure path gets slower
- * and nothing else does. */
+ * The suite runs its cases concurrently, dozens of agents at a time, so a
+ * deadline that is comfortable on an idle machine is marginal on a loaded one:
+ * the case that flaked was a rotation waiting eight seconds for records that
+ * arrived in nine. Multiplying every deadline fixes that and makes every real
+ * failure cost the multiple -- forty seconds to be told a count was wrong.
+ *
+ * So the deadline measures the wrong thing. What separates "slow" from
+ * "stuck" is not how long we have waited but whether anything is still
+ * arriving: an agent under load delivers late, an agent that is broken
+ * delivers nothing more at all. These helpers give the caller's timeout to
+ * each *stall* and restart it whenever the count moves, which is unbounded
+ * patience for a loaded machine and a prompt answer for a real failure.
+ *
+ * IT_WAIT_CEILING_MS bounds the pathological case where something delivers one
+ * record at a time forever.
+ *
+ * The value the caller passes is a plain millisecond figure again;
+ * LOGAGENT_ITEST_TIMEOUT_SCALE still stretches it for a machine slower than
+ * the ones this was written on. */
+#define IT_WAIT_CEILING_MS 60000
+
 static int scaled(int timeout_ms)
 {
     static int scale;
     if (scale == 0) {
         const char *env = getenv("LOGAGENT_ITEST_TIMEOUT_SCALE");
-        scale           = env && *env ? atoi(env) : 5;
+        scale           = env && *env ? atoi(env) : 1;
         if (scale < 1)
             scale = 1;
     }
     return timeout_ms * scale;
 }
 
+/* Polls `probe` until it reports `want` or better, giving up only once
+ * `stall_ms` have passed with no change at all. */
+static bool wait_for_progress(unsigned long long (*probe)(const void *ud), const void *ud,
+                              unsigned long long want, int stall_ms)
+{
+    stall_ms = scaled(stall_ms);
+
+    unsigned long long last    = probe(ud);
+    int                stalled = 0;
+    for (int waited = 0; waited <= IT_WAIT_CEILING_MS; waited += 20) {
+        unsigned long long now = probe(ud);
+        if (now >= want)
+            return true;
+        if (now != last) {
+            last    = now;
+            stalled = 0;
+        } else if (stalled >= stall_ms) {
+            return false;
+        }
+        it_sleep_ms(20);
+        stalled += 20;
+    }
+    return false;
+}
+
+/* Not progress-sensitive: a listening socket has no partial state to observe,
+ * so this is the one wait that is just a deadline. */
 bool it_wait_port(int port, int timeout_ms)
 {
     timeout_ms = scaled(timeout_ms);
@@ -329,15 +369,14 @@ void it_free_lines(it_lines *l)
     l->count = 0;
 }
 
+static unsigned long long probe_lines(const void *ud)
+{
+    return it_count_lines((const char *)ud);
+}
+
 bool it_wait_lines(const char *path, size_t want, int timeout_ms)
 {
-    timeout_ms = scaled(timeout_ms);
-    for (int waited = 0; waited <= timeout_ms; waited += 20) {
-        if (it_count_lines(path) >= want)
-            return true;
-        it_sleep_ms(20);
-    }
-    return false;
+    return wait_for_progress(probe_lines, path, want, timeout_ms);
 }
 
 void it_wait_settled(const char *path, int quiet_ms, int timeout_ms)
@@ -503,16 +542,22 @@ bool it_metric(int port, const char *name, unsigned long long *out)
     return found;
 }
 
+typedef struct {
+    int         port;
+    const char *name;
+} metric_probe;
+
+static unsigned long long probe_metric(const void *ud)
+{
+    const metric_probe *mp = ud;
+    unsigned long long  v;
+    return it_metric(mp->port, mp->name, &v) ? v : 0;
+}
+
 bool it_wait_metric(int port, const char *name, unsigned long long want, int timeout_ms)
 {
-    timeout_ms = scaled(timeout_ms);
-    for (int waited = 0; waited <= timeout_ms; waited += 20) {
-        unsigned long long v;
-        if (it_metric(port, name, &v) && v >= want)
-            return true;
-        it_sleep_ms(20);
-    }
-    return false;
+    metric_probe mp = { .port = port, .name = name };
+    return wait_for_progress(probe_metric, &mp, want, timeout_ms);
 }
 
 /* ------------------------------------------------------------ stub sink -- */
@@ -1026,15 +1071,14 @@ unsigned long long it_stub_body_bytes(const it_stub *s)
     return bytes;
 }
 
+static unsigned long long probe_stub_requests(const void *ud)
+{
+    return it_stub_requests((const it_stub *)ud);
+}
+
 bool it_stub_wait_requests(const it_stub *s, unsigned want, int timeout_ms)
 {
-    timeout_ms = scaled(timeout_ms);
-    for (int waited = 0; waited <= timeout_ms; waited += 20) {
-        if (it_stub_requests(s) >= want)
-            return true;
-        it_sleep_ms(20);
-    }
-    return false;
+    return wait_for_progress(probe_stub_requests, s, want, timeout_ms);
 }
 
 void it_stub_stop(it_stub *s)

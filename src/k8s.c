@@ -625,24 +625,9 @@ void k8s_pod_meta(k8s *k, pod_meta *out)
     out->ud         = k;
 }
 
-uint32_t k8s_generation(const k8s *k)
-{
-    return k->generation;
-}
-
-const char *k8s_pod_label(const k8s *k, const pod_identity *id, const char *key)
-{
-    return meta_label((void *)(uintptr_t)k, id, key);
-}
-
 bool k8s_ready(const k8s *k)
 {
     return k->listed;
-}
-
-const char *k8s_error(const k8s *k)
-{
-    return k->have_err ? k->err : NULL;
 }
 
 uint64_t k8s_tick(k8s *k, uint64_t now_ms)

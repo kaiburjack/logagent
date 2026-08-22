@@ -10,6 +10,10 @@
 #   scripts/devpod.sh check          the full pass: unit, integration, smoke,
 #                                    loki-check, tls-check
 #   scripts/devpod.sh sh             interactive shell in the builder
+#
+# Everything `run` and `check` do is mirrored into the builder's container log,
+# so `kubectl logs -f -n logagent-build builder` -- or k9s -- is a live view of
+# what the pod is being asked to do.
 #   scripts/devpod.sh down           delete the cluster
 #
 # The checkout is bind-mounted the whole way down -- workstation, podman VM,
@@ -36,6 +40,35 @@ export KIND_EXPERIMENTAL_PROVIDER
 
 k() { kubectl --context "$CTX" "$@"; }
 
+# Runs a command in the builder, mirroring it and everything it prints into the
+# container's own log.
+#
+# `kubectl exec` starts a process whose output goes down the exec stream and
+# nowhere else, so a pod whose entire purpose is running our commands has a log
+# that stops talking after startup -- which is exactly when somebody looks at
+# it. Writing to /proc/1/fd/1 puts it where `kubectl logs builder` and k9s can
+# see it, and tee keeps it on our terminal too.
+#
+# The exit status has to survive the pipe, and POSIX sh has no pipefail: the
+# status is stashed in a file and read back afterwards. The command runs inside
+# its own ( ) because the pipe already makes a subshell of the braces -- a
+# command ending in `exit`, which is how `check` reports, would otherwise take
+# that subshell down with it and leave the status file holding whatever the
+# previous run put there. Hence also the rm: a missing file is a failure, not
+# an invitation to report the last command's success again.
+builder_exec() {
+    k -n "$NS" exec "$POD" -- sh -c '
+        log=/proc/1/fd/1
+        rm -f /tmp/devpod.rc
+        printf "\n=== devpod: %s\n" "$1" > $log
+        cd /work || exit 1
+        { ( eval "$1" ); echo $? > /tmp/devpod.rc; } 2>&1 | tee $log
+        rc=$(cat /tmp/devpod.rc 2>/dev/null || echo 1)
+        printf "=== devpod: exit %s\n" "$rc" > $log
+        exit "$rc"
+    ' -- "$1"
+}
+
 # `kind get clusters` is unusable with podman 6.x: kind asks for the cluster
 # label with a Go template that podman's newer `ps` output no longer satisfies
 # (.Labels became a slice), and the command exits 125. Ask the engine for the
@@ -58,7 +91,22 @@ up)
         kind create cluster --config "$tmp"
         rm -f "$tmp"
     fi
-    k apply -f "$REPO/deploy/dev/builder.yaml"
+    # A Pod's spec is immutable apart from its image, so a builder created
+    # before a change to this manifest cannot be updated into the new one --
+    # apply fails and says so. Replace it instead: it holds nothing but a
+    # bind mount of the checkout.
+    if ! out=$(k apply -f "$REPO/deploy/dev/builder.yaml" 2>&1); then
+        case "$out" in
+            *"pod updates may not change"*)
+                echo "devpod: builder spec changed; replacing the pod"
+                k -n "$NS" delete pod "$POD" --ignore-not-found --wait=true
+                k apply -f "$REPO/deploy/dev/builder.yaml"
+                ;;
+            *) echo "$out" >&2; exit 1 ;;
+        esac
+    else
+        echo "$out"
+    fi
     k apply -f "$REPO/deploy/dev/loki.yaml"
     k -n "$NS" wait --for=condition=Ready "pod/$POD" --timeout=600s
     k -n loki-dev wait --for=condition=Available deploy/loki --timeout=600s
@@ -67,7 +115,7 @@ up)
 run)
     shift
     [ $# -gt 0 ] || { echo "usage: devpod.sh run <command>" >&2; exit 2; }
-    k -n "$NS" exec "$POD" -- sh -c "cd /work && $*"
+    builder_exec "$*"
     ;;
 check)
     # What has to be green before a milestone counts as done.
@@ -77,7 +125,7 @@ check)
     # four of them are mostly waiting, so running them in sequence is most of
     # a minute of an idle machine. Output is printed per check when everything
     # is done, because five interleaved streams are unreadable.
-    k -n "$NS" exec "$POD" -- sh -c 'cd /work &&
+    builder_exec '
         make -j8 build/logagent build/unit_tests build/itest > /tmp/build.log 2>&1 ||
             { cat /tmp/build.log; exit 1; }
 

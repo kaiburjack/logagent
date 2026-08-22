@@ -641,9 +641,9 @@ static void gcp_flush(sink *s)
     ((gcp_sink *)s)->flush_now = true;
 }
 
-static bool gcp_quiet(sink *s)
+static bool gcp_quiet(const sink *s)
 {
-    gcp_sink *gs = (gcp_sink *)s;
+    const gcp_sink *gs = (const gcp_sink *)s;
     return gs->rec_count == 0 && rqueue_empty(&s->q);
 }
 

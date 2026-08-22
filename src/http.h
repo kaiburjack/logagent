@@ -70,7 +70,6 @@ typedef struct {
 http_client *http_new(evloop *l, const http_config *cfg);
 void         http_free(http_client *hc);
 
-bool http_busy(const http_client *hc);
 
 /* Sends one request. The body is *borrowed*: it must stay put and unchanged
  * until done() is called, which is what lets a sink hand over an encoded batch

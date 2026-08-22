@@ -30,9 +30,6 @@ bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t *out
 /* Copies a source's current safe offset into the in-memory table. */
 void checkpoint_update(checkpoint *cp, const source *src);
 
-/* Forgets an inode entirely (used when a file is gone for good). */
-void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino);
-
 /* Writes the table out if anything changed. Returns 0 on success. */
 int checkpoint_flush(checkpoint *cp);
 
@@ -40,8 +37,6 @@ int checkpoint_flush(checkpoint *cp);
  * has the recorded inode, so the file cannot grow without bound. */
 void checkpoint_gc(checkpoint *cp);
 
-uint32_t checkpoint_size(const checkpoint *cp);
-bool     checkpoint_dirty(const checkpoint *cp);
 
 /* Whether a position file was already on disk when this one was opened. False
  * means the agent has never collected on this node, which is the only time it

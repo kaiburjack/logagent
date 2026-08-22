@@ -69,20 +69,8 @@ uint64_t k8s_tick(k8s *k, uint64_t now_ms);
 /* Fills in the pod_meta view that route.c and the filters already speak. */
 void k8s_pod_meta(k8s *k, pod_meta *out);
 
-/* Bumped on every change to the cache. Consumers that resolve something per
- * pod -- the "app" label on a source, say -- compare it rather than looking up
- * again for every record. */
-uint32_t k8s_generation(const k8s *k);
-
-/* One label's value for one pod, or NULL if the pod is unknown or has no such
- * label. The two are different and the caller usually cares which. */
-const char *k8s_pod_label(const k8s *k, const pod_identity *id, const char *key);
-
 /* Whether the first LIST has completed. Until then nothing is known about any
  * pod, which filters treat as "ask again later". */
 bool k8s_ready(const k8s *k);
-
-/* The last failure, or NULL. */
-const char *k8s_error(const k8s *k);
 
 #endif /* LOGAGENT_K8S_H */

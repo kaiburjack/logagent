@@ -102,7 +102,7 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
             continue;
         if (!(m->label_values[i] = strdup(want[i]))) {
             for (unsigned k = 0; k < i; k++)
-                free((void *)m->label_values[k]);
+                free(m->label_values[k]);
             memset(m, 0, sizeof(*m));
             return NULL;
         }
@@ -140,7 +140,7 @@ static int append_escaped(buf *out, const char *s, bool escape_quote)
                     return -1;
                 break;
             }
-            /* fall through */
+            LA_FALLTHROUGH;
         default:
             if (buf_putc(out, *p) != 0)
                 return -1;
@@ -197,7 +197,7 @@ void metrics_reset(void)
 {
     for (size_t i = 0; i < g_series_count; i++)
         for (unsigned k = 0; k < METRIC_MAX_LABELS; k++)
-            free((void *)g_series[i].label_values[k]);
+            free(g_series[i].label_values[k]);
     memset(g_series, 0, sizeof(g_series));
     memset(g_families, 0, sizeof(g_families));
     g_series_count         = 0;

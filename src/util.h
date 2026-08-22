@@ -6,6 +6,7 @@
 #ifndef LOGAGENT_UTIL_H
 #define LOGAGENT_UTIL_H
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -13,10 +14,22 @@
 
 #if defined(__GNUC__)
 #  define LA_PRINTF(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
+/* The va_list form. An argument index of zero means "this is a printf format
+ * string, but there are no varargs here to check it against" -- which both
+ * checks the callers and tells the compiler the format reaching vsnprintf
+ * inside is a format, not an attacker-supplied string. */
+#  define LA_VPRINTF(fmt_idx)         __attribute__((format(printf, fmt_idx, 0)))
 #  define LA_UNUSED                   __attribute__((unused))
+/* A "fall through" comment is enough for GCC and invisible to clang, which
+ * then reports every deliberate fallthrough as a suspected bug. The attribute
+ * satisfies both, so a case that means to fall through says so in a way every
+ * compiler reads. */
+#  define LA_FALLTHROUGH              __attribute__((fallthrough))
 #else
 #  define LA_PRINTF(fmt_idx, arg_idx)
+#  define LA_VPRINTF(fmt_idx)
 #  define LA_UNUSED
+#  define LA_FALLTHROUGH              do {} while (0)
 #endif
 
 #define LA_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
@@ -66,7 +79,7 @@ int  buf_append(buf *b, const void *data, size_t n);
 int  buf_puts(buf *b, const char *s);
 int  buf_putc(buf *b, char c);
 int  buf_printf(buf *b, const char *fmt, ...) LA_PRINTF(2, 3);
-int  buf_vprintf(buf *b, const char *fmt, va_list ap);
+int  buf_vprintf(buf *b, const char *fmt, va_list ap) LA_VPRINTF(2);
 /* Appends s as the *contents* of a JSON string (no surrounding quotes),
  * escaping per RFC 8259. Invalid UTF-8 bytes become U+FFFD. */
 int  buf_append_json_escaped(buf *b, const char *s, size_t n);
@@ -108,5 +121,21 @@ bool parse_duration(const char *s, uint64_t *out_ms);
 
 /* strlcpy semantics: always NUL-terminates, returns strlen(src). */
 size_t str_copy(char *dst, size_t dst_size, const char *src);
+
+/* ---------------------------------------------------------------- errno -- */
+
+/* POSIX permits EAGAIN and EWOULDBLOCK to be the same value, and on Linux they
+ * are. Spelled out at each call site that is `e == 11 || e == 11`, which is
+ * both pointless and, to -Wlogical-op, indistinguishable from the copy-paste
+ * bug that flag exists to catch. Written once, the portability is kept and the
+ * warning stays useful everywhere else. */
+static inline bool errno_would_block(int e)
+{
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+    return e == EAGAIN || e == EWOULDBLOCK;
+#else
+    return e == EAGAIN;
+#endif
+}
 
 #endif /* LOGAGENT_UTIL_H */

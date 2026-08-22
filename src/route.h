@@ -45,7 +45,7 @@
 /* Sinks are addressed by bit position in the configured order. Eight is well
  * past what a node needs: each one is an independent queue and an independent
  * copy of every record routed to it. */
-#define ROUTE_MAX_SINKS 8
+#define ROUTE_MAX_SINKS 8u
 
 /* The pod cache, filled from the apiserver watch. All three callbacks may be
  * NULL, which is the state before that watch exists: then nothing is known,

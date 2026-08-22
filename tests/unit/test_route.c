@@ -55,15 +55,6 @@ static pod_meta meta_for(fake_cache *c)
 
 /* ------------------------------------------------------------ path rules -- */
 
-/* The route inputs, built from the pieces each case cares about. Grouping
- * them in the API keeps the call sites from growing an argument every time a
- * rule learns a new condition; this puts that back for the tests. */
-static route_input rin(const pod_identity *id, log_stream stream, log_severity sev)
-{
-    route_input in = { .id = id, .stream = stream, .severity = sev };
-    return in;
-}
-
 static void test_empty_rule_matches_everything(void)
 {
     match_rule m = { 0 };

@@ -228,7 +228,7 @@ static void conn_flush(http_conn *c)
         }
         if (n < 0 && errno == EINTR)
             continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (n < 0 && errno_would_block(errno)) {
             loop_mod_fd(c->srv->loop, c->fd, EPOLLOUT);
             return;
         }
@@ -260,7 +260,7 @@ static void conn_event(void *ud, uint32_t events)
         return;
     }
     if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        if (errno_would_block(errno) || errno == EINTR)
             return;
         conn_close(c);
         return;
@@ -299,7 +299,7 @@ static void on_accept(void *ud, uint32_t events)
         if (fd < 0) {
             if (errno == EINTR)
                 continue;
-            if (errno != EAGAIN && errno != EWOULDBLOCK)
+            if (!errno_would_block(errno))
                 log_warn("server: accept failed: %s", strerror(errno));
             return;
         }

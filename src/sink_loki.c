@@ -727,9 +727,9 @@ static void loki_flush(sink *s)
 
 /* Not quiet until the batch in hand has been acknowledged: those records have
  * left the queue but their offsets have not been checkpointed. */
-static bool loki_quiet(sink *s)
+static bool loki_quiet(const sink *s)
 {
-    return ((loki_sink *)s)->rec_count == 0;
+    return ((const loki_sink *)s)->rec_count == 0;
 }
 
 static const sink_vtable LOKI_VTABLE = {

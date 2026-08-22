@@ -1,0 +1,58 @@
+# cppcheck findings that are answers rather than problems.
+#
+# Every entry needs a reason. A suppression file nobody remembers the shape of
+# is how a real finding ends up hidden behind twenty that never were -- so when
+# a line here stops being true, delete it rather than growing another.
+
+# ------------------------------------------------------------------- src/ --
+
+# cppcheck analyses one configuration at a time and picks the TLS=1 one, in
+# which conn_tls_available() is a `return true`. In a TLS=0 build the same
+# condition is what stops an https sink from silently downgrading, which is the
+# entire reason it is there.
+knownConditionTrueFalse:src/conn.c
+
+# LOGAGENT_VERSION reaches the compiler from the Makefile. cppcheck sees a bare
+# identifier being pasted into a string and cannot tell it is defined.
+unknownMacro:src/http.c
+
+# `sign * (oh * 3600 + om * 60)` widens int to int64. Both operands come from
+# two-digit fields already range-checked to <= 23 and <= 59, so the largest
+# value the expression can take is 86340 -- five orders of magnitude inside
+# what an int holds.
+truncLongCastAssignment:src/util.c
+
+# finish() snapshots hc->done and hc->ud before reset_request() clears them,
+# precisely so the callback may start the next request. Narrowing the scope as
+# suggested moves those reads after the reset, which is the bug the ordering
+# exists to prevent.
+variableScope:src/http.c
+
+# tm() is called ten times in tailer.c and cppcheck sees none of them. Worth
+# keeping the check for the rest of the tree: it is what found nine exported
+# functions that had no callers left anywhere.
+unusedFunction:src/tailer.c
+
+# Where const belongs on a local, mostly. Real, and not worth a diff that
+# touches every function in the tree to settle.
+constParameterCallback
+constParameterPointer
+constVariablePointer
+constVariable
+
+# ----------------------------------------------------------------- tests/ --
+
+# The unit tests assert with CHECK, which records a failure and carries on, so
+# cppcheck is right that the line after `CHECK(p != NULL)` can dereference a
+# null pointer -- the case crashes instead of reporting. Nothing is lost
+# silently, because the harness counts a child that died as a failure; making
+# every assertion return early is a change to the whole suite, not a setting.
+nullPointerRedundantCheck:tests/*
+nullPointerArithmeticRedundantCheck:tests/*
+
+# A fixture written through one name and read through another: the tests build
+# a match_rule array, hand filter_check a filter_set pointing into it, then
+# rewrite an element between assertions. cppcheck does not follow the alias
+# into another translation unit and reports the writes as never read.
+unreadVariable:tests/*
+redundantAssignment:tests/*

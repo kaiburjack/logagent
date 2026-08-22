@@ -141,9 +141,9 @@ static void stdout_destroy(sink *s)
     free(ss);
 }
 
-static int stdout_local_fd(sink *s)
+static int stdout_local_fd(const sink *s)
 {
-    return fileno(((stdout_sink *)s)->out);
+    return fileno(((const stdout_sink *)s)->out);
 }
 
 static const sink_vtable STDOUT_VTABLE = {

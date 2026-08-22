@@ -98,9 +98,6 @@ void conn_want_write(conn *c, bool yes);
 /* Enforces the connect and handshake deadline. Call from the owner's tick. */
 void conn_tick(conn *c, uint64_t now_ms);
 
-/* Drops cached DNS answers. Tests only. */
-void conn_dns_flush(void);
-
 /* Whether this build has TLS compiled in. Without it, conn_open() on a TLS
  * config fails with an explanatory error rather than connecting in the
  * clear. */
