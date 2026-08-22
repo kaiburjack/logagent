@@ -40,7 +40,7 @@ buffer:
   max_bytes: 16MB              # per sink
 
 enrich:
-  app_label: app                        # which pod label names the application
+  app_label: [app, app.kubernetes.io/name, k8s-app]   # first one the pod has wins
   sink_annotation: logagent.dev/sinks   # a pod may name its own destinations
   workload_metrics: false               # label counters by workload
   kubernetes:
@@ -202,7 +202,7 @@ on every record -- needs it to be reachable:
 
 ```yaml
 enrich:
-  app_label: app
+  app_label: [app, app.kubernetes.io/name, k8s-app]
   kubernetes:
     enabled: true
     resync: 10m
@@ -226,10 +226,35 @@ closes it, which it does routinely.
 
 ### The application name
 
-`enrich.app_label` names the pod label that identifies the application. The
-default is `app`, which is what Istio, `kubectl create deployment` and most
-charts set; teams following the recommended label set want
-`app.kubernetes.io/name` instead.
+`enrich.app_label` names the pod label that identifies the application. It
+takes one name or an ordered list of them, and the **first label a pod actually
+carries wins**:
+
+```yaml
+enrich:
+  app_label: app                 # one name
+  app_label: [app, tier, owner]  # or several, tried in order
+```
+
+The default is a list, because no single name is right for a whole cluster:
+
+```yaml
+app_label:
+  - app                          # Istio, kubectl's generators, most charts
+  - app.kubernetes.io/name       # the recommended label set
+  - k8s-app                      # kube-system, since before either existed
+  - app.kubernetes.io/instance
+```
+
+A real cluster runs all of these at once, and a pod that spells it differently
+from the one name you asked for previously had no application name at all --
+not on its records, not on its metrics, and nothing said so. `app` stays first
+so that every cluster that already resolved keeps resolving the same way; the
+rest are only consulted for pods that would otherwise go unnamed.
+
+A label that is present but empty counts as carried, and stops the search. A
+workload that set `app: ""` said something, and reporting the next label
+instead would name it something its own manifest does not.
 
 Whatever it resolves to travels with every record from that pod:
 

@@ -55,10 +55,12 @@ bool tailer_init(tailer *t, size_t read_chunk, size_t max_line_bytes, size_t max
     return true;
 }
 
-void tailer_set_pod_meta(tailer *t, const pod_meta *meta, const char *app_label)
+void tailer_set_pod_meta(tailer *t, const pod_meta *meta, const char *const *app_labels,
+                         uint32_t app_label_count)
 {
     t->meta      = *meta;
-    t->app_label = app_label;
+    t->app_labels      = app_labels;
+    t->app_label_count = app_label_count;
     t->memo_src  = NULL;
 }
 
@@ -73,12 +75,16 @@ void tailer_set_workload_labels(tailer *t, bool on)
 /* The series for one of this tailer's families, for the file `src` belongs to.
  * With the workload dimension off this is a plain array lookup; with it on it
  * is one too, except on the first line of each file. */
-static metric *tm(tailer *t, const source *src, unsigned which)
+/* Takes a mutable source because it modifies one: resolving the application
+ * name caches it. This used to say const and launder it through a uintptr_t at
+ * the call below, which is a promise made in the signature and broken one line
+ * later. */
+static metric *tm(tailer *t, source *src, unsigned which)
 {
     if (!t->workload_labels)
         return t->memo[which];
 
-    source_resolve_app((source *)(uintptr_t)src, &t->meta, t->app_label);
+    source_resolve_app(src, &t->meta, t->app_labels, t->app_label_count);
 
     if (t->memo_src != src || t->memo_ino != src->ino || t->memo_gen != src->app_gen) {
         const char *values[SOURCE_LABEL_COUNT];

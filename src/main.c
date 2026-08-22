@@ -728,7 +728,8 @@ int main(int argc, char **argv)
     if (!a.watcher)
         goto out;
     watcher_set_multiline(a.watcher, pipeline_multiline, a.pipe);
-    watcher_set_pod_meta(a.watcher, &a.meta, a.cfg->enrich.app_label);
+    watcher_set_pod_meta(a.watcher, &a.meta, a.cfg->enrich.app_labels,
+                         a.cfg->enrich.app_label_count);
 
     /* Record the starting positions before serving anything, so that a crash
      * seconds after start still resumes instead of skipping ahead. */

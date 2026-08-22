@@ -194,7 +194,7 @@ bool source_set_app(source *src, const char *app);
  * counts bytes before the first record exists, and a byte counted under the
  * wrong application is a byte counted wrongly. */
 void source_resolve_app(source *src, const struct pod_meta *meta,
-                        const char *app_label);
+                        const char *const *app_labels, uint32_t app_label_count);
 
 /* Marks a slot acknowledged and advances the safe offset over any completed
  * prefix. Safe to call in any order. */

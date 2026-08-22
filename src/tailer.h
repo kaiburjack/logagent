@@ -83,7 +83,8 @@ typedef struct {
     void          *rule_ud;
 
     pod_meta    meta;
-    const char *app_label;
+    const char *const *app_labels;
+    uint32_t           app_label_count;
 
     metric_family *fam[TM_COUNT];
 
@@ -108,7 +109,8 @@ void tailer_set_workload_labels(tailer *t, bool on);
 
 /* The pod cache the tailer resolves each file's application from, and which
  * label carries it. Without this the counters are labelled "unknown". */
-void tailer_set_pod_meta(tailer *t, const pod_meta *meta, const char *app_label);
+void tailer_set_pod_meta(tailer *t, const pod_meta *meta, const char *const *app_labels,
+                         uint32_t app_label_count);
 void tailer_free(tailer *t);
 
 /* Reads and emits from one source, consuming at most `budget` bytes of file.

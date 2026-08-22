@@ -510,6 +510,57 @@ static void test_reload_rules(void)
 
 /* The example from the documentation has to parse; it is the first thing
  * anyone copies. */
+/* app_label takes one name or an ordered list of them, and the default is a
+ * list: a cluster runs "app", "app.kubernetes.io/name" and "k8s-app" at once,
+ * and asking for one of the three leaves the pods using the other two with no
+ * application name at all. */
+static void test_app_labels(void)
+{
+    config *c = config_defaults();
+    CHECK(c != NULL);
+    if (c) {
+        CHECK(c->enrich.app_label_count >= 3);
+        /* "app" stays first: reordering renames every workload in every
+         * cluster that already resolved. */
+        CHECK_STR(c->enrich.app_labels[0], "app");
+        bool has_recommended = false;
+        for (uint32_t i = 0; i < c->enrich.app_label_count; i++)
+            if (strcmp(c->enrich.app_labels[i], "app.kubernetes.io/name") == 0)
+                has_recommended = true;
+        CHECK(has_recommended);
+        config_free(c);
+    }
+
+    /* One name, the spelling that was the only one accepted before. */
+    c = load("enrich:\n  app_label: service\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK_U64(c->enrich.app_label_count, 1);
+        CHECK_STR(c->enrich.app_labels[0], "service");
+        config_free(c);
+    }
+
+    /* A list, in the order given: the whole point is that the order is the
+     * caller's to choose. */
+    c = load("enrich:\n"
+             "  app_label: [mine, app.kubernetes.io/name, app]\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK_U64(c->enrich.app_label_count, 3);
+        CHECK_STR(c->enrich.app_labels[0], "mine");
+        CHECK_STR(c->enrich.app_labels[1], "app.kubernetes.io/name");
+        CHECK_STR(c->enrich.app_labels[2], "app");
+        config_free(c);
+    }
+
+    reject("enrich:\n  app_label: \"\"\n", "app_label");
+    reject("enrich:\n  app_label: [ok, \"\"]\n", "app_label");
+    reject("enrich:\n  app_label: { a: b }\n", "app_label");
+    reject("enrich:\n"
+           "  app_label: [a, b, c, d, e, f, g, h, i]\n",
+           "app_label");
+}
+
 static void test_documented_example(void)
 {
     config *c = load(
@@ -567,6 +618,7 @@ void suite_config(void)
     test_run("config/cloud-logging-sink", test_cloud_logging_sink);
     test_run("config/scope-errors", test_scope_errors);
     test_run("config/multiline-pattern-errors", test_multiline_pattern_errors);
+    test_run("config/app-labels", test_app_labels);
     test_run("config/reload-rules", test_reload_rules);
     test_run("config/documented-example", test_documented_example);
 }

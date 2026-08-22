@@ -249,16 +249,28 @@ bool source_set_app(source *src, const char *app)
 }
 
 void source_resolve_app(source *src, const struct pod_meta *meta,
-                        const char *app_label)
+                        const char *const *app_labels, uint32_t app_label_count)
 {
-    if (!meta || !meta->label || !app_label)
+    if (!meta || !meta->label || !app_labels || app_label_count == 0)
         return;
 
     uint32_t gen = meta->generation ? meta->generation(meta->ud) : 1;
     if (src->app_gen == gen)
         return;
     src->app_gen = gen;
-    source_set_app(src, meta->label(meta->ud, &src->pod, app_label));
+
+    /* First label this pod actually carries. A label present but empty counts
+     * as carried: a workload that set app="" said something, even if what it
+     * said is not useful, and falling through to the next name would report a
+     * different application than the pod's own manifest names. */
+    for (uint32_t i = 0; i < app_label_count; i++) {
+        const char *v = meta->label(meta->ud, &src->pod, app_labels[i]);
+        if (v) {
+            source_set_app(src, v);
+            return;
+        }
+    }
+    source_set_app(src, NULL);
 }
 
 uint64_t source_slot_offset(const source *src, uint64_t seq)

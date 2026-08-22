@@ -390,7 +390,8 @@ bool pipeline_emit(void *ud, const entry *e)
         metric_add(pm(p, e->src, PM_FIELDS), pl.field_count);
     }
 
-    source_resolve_app(e->src, &p->meta, p->cfg->enrich.app_label);
+    source_resolve_app(e->src, &p->meta, p->cfg->enrich.app_labels,
+                       p->cfg->enrich.app_label_count);
     resolve_sink_override(p, e->src);
 
     route_input in = {

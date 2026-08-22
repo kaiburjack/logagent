@@ -591,6 +591,35 @@ static bool bind_buffer(binder *b, yaml_node *root)
     return true;
 }
 
+/* app_label takes either one name or a list of them to try in order. A
+ * scalar is accepted because that is what it was, and because "app_label: app"
+ * reads better than a one-element list for the many clusters where one name is
+ * the whole answer. */
+static bool bind_app_labels(binder *b, yaml_node *map, enrich_config *en)
+{
+    yaml_node *n = yaml_map_get(map, "app_label");
+    if (!n)
+        return true;
+
+    if (n->kind == YAML_SCALAR) {
+        if (n->u.scalar.len == 0) {
+            berr(b, n->line, "enrich.app_label must not be empty");
+            return false;
+        }
+        en->app_labels[0]  = n->u.scalar.s;
+        en->app_label_count = 1;
+        return true;
+    }
+    if (n->kind != YAML_SEQ) {
+        berr(b, n->line, "enrich.app_label must be a label name or a list of them");
+        return false;
+    }
+
+    en->app_label_count = 0;
+    return bind_string_list(b, map, "app_label", "enrich.app_label", en->app_labels,
+                            &en->app_label_count, ENRICH_MAX_APP_LABELS);
+}
+
 static bool bind_shutdown(binder *b, yaml_node *root)
 {
     yaml_node *n = yaml_map_get(root, "shutdown");
@@ -614,7 +643,7 @@ static bool bind_enrich(binder *b, yaml_node *root)
     enrich_config *en = &b->c->enrich;
 
     if (!bind_string(b, n, "sink_annotation", "enrich.sink_annotation", &en->sink_annotation) ||
-        !bind_string(b, n, "app_label", "enrich.app_label", &en->app_label) ||
+        !bind_app_labels(b, n, en) ||
         !bind_bool(b, n, "workload_metrics", "enrich.workload_metrics", &en->workload_metrics))
         return false;
 
@@ -1178,7 +1207,18 @@ config *config_defaults(void)
     c->enrich.max_labels_per_pod = 32;
     c->enrich.max_pods           = 512;
     c->enrich.startup_grace_ms   = 2000;
-    c->enrich.app_label          = "app";
+    /* Ordered by how likely a pod is to carry it, not by which is the most
+     * correct: "app" first keeps every cluster that already worked working,
+     * and the rest are only consulted for pods that would otherwise have no
+     * application name at all. */
+    static const char *const APP_LABELS[] = {
+        "app",
+        "app.kubernetes.io/name",
+        "k8s-app",
+        "app.kubernetes.io/instance",
+    };
+    for (size_t i = 0; i < LA_ARRAY_LEN(APP_LABELS); i++)
+        c->enrich.app_labels[c->enrich.app_label_count++] = APP_LABELS[i];
     c->enrich.sink_annotation    = "logagent.dev/sinks";
     c->enrich.workload_metrics   = false;
 

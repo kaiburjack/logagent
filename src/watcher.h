@@ -82,7 +82,8 @@ void watcher_set_multiline(watcher *w, tailer_rule_fn fn, void *ud);
 
 /* The pod cache, for resolving each file's application. Forwarded to the
  * tailer, which needs it before the first byte is counted. */
-void watcher_set_pod_meta(watcher *w, const pod_meta *meta, const char *app_label);
+void watcher_set_pod_meta(watcher *w, const pod_meta *meta, const char *const *app_labels,
+                          uint32_t app_label_count);
 
 uint32_t watcher_source_count(const watcher *w);
 

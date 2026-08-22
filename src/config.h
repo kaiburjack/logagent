@@ -158,6 +158,10 @@ typedef struct {
     uint64_t drain_timeout_ms;
 } shutdown_config;
 
+/* Enough for the three conventions plus whatever a cluster invented for
+ * itself. Past that, the pods are not going to agree anyway. */
+#define ENRICH_MAX_APP_LABELS 8
+
 typedef struct {
     /* Watch the apiserver for the pods on this node, so that labels and
      * annotations are available to filters, routing and the sinks. */
@@ -178,11 +182,20 @@ typedef struct {
      * delegation is not wanted. */
     const char *sink_annotation;
 
-    /* Which label carries the application's name. "app" is the convention
-     * Istio, kubectl's own generators and most charts follow; teams on the
-     * recommended labels want "app.kubernetes.io/name" instead, and both are
-     * one setting apart. */
-    const char *app_label;
+    /* Which label carries the application's name, in the order to try them.
+     *
+     * One setting cannot be right for a whole cluster: "app" is what Istio,
+     * kubectl's own generators and most charts set, "app.kubernetes.io/name"
+     * is what the recommended label set says, "k8s-app" is what the things in
+     * kube-system have used since before either existed -- and a real cluster
+     * runs all three at once. Asking for one and getting nothing when a pod
+     * spells it differently means those pods lose their identity entirely,
+     * which is worse than any of the three being the wrong first guess.
+     *
+     * First label the pod actually carries wins. A pod carrying none of them
+     * has no application name, as before. */
+    const char *app_labels[ENRICH_MAX_APP_LABELS];
+    uint32_t    app_label_count;
 
     /* Label every counter that belongs to one container's log with the
      * application and the container it came from, so "which workload is
