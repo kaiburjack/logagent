@@ -23,8 +23,32 @@ void it_sleep_ms(int ms)
     nanosleep(&ts, NULL);
 }
 
+/* Every wait in here is a poll, so a generous deadline costs nothing when
+ * things are working -- it is reached only when something is already wrong.
+ * The suite runs its cases concurrently, dozens of agents at a time, so a
+ * timeout that is comfortable on an idle machine is marginal on a loaded one:
+ * the case that flaked was a rotation waiting eight seconds for records that
+ * arrived in nine. Scaling every deadline in one place beats tuning them
+ * individually and getting it wrong again next time.
+ *
+ * Set LOGAGENT_ITEST_TIMEOUT_SCALE to change it; the failure path gets slower
+ * and nothing else does. */
+static int scaled(int timeout_ms)
+{
+    static int scale;
+    if (scale == 0) {
+        const char *env = getenv("LOGAGENT_ITEST_TIMEOUT_SCALE");
+        scale           = env && *env ? atoi(env) : 5;
+        if (scale < 1)
+            scale = 1;
+    }
+    return timeout_ms * scale;
+}
+
 bool it_wait_port(int port, int timeout_ms)
 {
+    timeout_ms = scaled(timeout_ms);
+
     struct sockaddr_in addr = { 0 };
     addr.sin_family         = AF_INET;
     addr.sin_port           = htons((uint16_t)port);
@@ -307,6 +331,7 @@ void it_free_lines(it_lines *l)
 
 bool it_wait_lines(const char *path, size_t want, int timeout_ms)
 {
+    timeout_ms = scaled(timeout_ms);
     for (int waited = 0; waited <= timeout_ms; waited += 20) {
         if (it_count_lines(path) >= want)
             return true;
@@ -317,6 +342,8 @@ bool it_wait_lines(const char *path, size_t want, int timeout_ms)
 
 void it_wait_settled(const char *path, int quiet_ms, int timeout_ms)
 {
+    timeout_ms = scaled(timeout_ms);
+
     size_t last  = it_count_lines(path);
     int    quiet = 0;
     for (int waited = 0; waited <= timeout_ms; waited += 20) {
@@ -478,6 +505,7 @@ bool it_metric(int port, const char *name, unsigned long long *out)
 
 bool it_wait_metric(int port, const char *name, unsigned long long want, int timeout_ms)
 {
+    timeout_ms = scaled(timeout_ms);
     for (int waited = 0; waited <= timeout_ms; waited += 20) {
         unsigned long long v;
         if (it_metric(port, name, &v) && v >= want)
@@ -1000,6 +1028,7 @@ unsigned long long it_stub_body_bytes(const it_stub *s)
 
 bool it_stub_wait_requests(const it_stub *s, unsigned want, int timeout_ms)
 {
+    timeout_ms = scaled(timeout_ms);
     for (int waited = 0; waited <= timeout_ms; waited += 20) {
         if (it_stub_requests(s) >= want)
             return true;
