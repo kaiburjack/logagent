@@ -1,0 +1,407 @@
+#include <stdlib.h>
+#include <string.h>
+
+#include "suites.h"
+#include "test.h"
+#include "util.h"
+
+/* 2026-08-21T00:00:00Z, computed independently of the code under test:
+ * 20686 days since the epoch * 86400. */
+#define T_20260821 UINT64_C(1787270400)
+
+static void test_arena_basic(void)
+{
+    arena a;
+    arena_init(&a, 1024);
+
+    char *p1 = arena_alloc(&a, 10);
+    char *p2 = arena_alloc(&a, 10);
+    CHECK(p1 != NULL && p2 != NULL);
+    CHECK(p2 >= p1 + 10);
+    CHECK_U64((uintptr_t)p1 % 16, 0); /* 16-byte alignment */
+    CHECK_U64((uintptr_t)p2 % 16, 0);
+
+    char *z = arena_calloc(&a, 32);
+    CHECK(z != NULL);
+    for (int i = 0; i < 32; i++)
+        CHECK_U64((unsigned char)z[i], 0);
+
+    char *s = arena_strdup(&a, "hello");
+    CHECK_STR(s, "hello");
+    char *n = arena_strndup(&a, "hello world", 5);
+    CHECK_STR(n, "hello");
+
+    CHECK(arena_bytes(&a) >= 1024);
+    arena_free(&a);
+    CHECK_U64(arena_bytes(&a), 0);
+}
+
+static void test_arena_large_alloc(void)
+{
+    arena a;
+    arena_init(&a, 1024);
+
+    /* A small allocation, then one far larger than a block: the big one must
+     * get its own block without discarding the room left in the current one. */
+    char *small = arena_alloc(&a, 16);
+    CHECK(small != NULL);
+    memset(small, 'x', 16);
+
+    char *big = arena_alloc(&a, 100000);
+    CHECK(big != NULL);
+    memset(big, 'y', 100000);
+
+    char *after = arena_alloc(&a, 16);
+    CHECK(after != NULL);
+    /* The follow-up allocation should still come from the original block. */
+    CHECK(after >= small && after < small + 1024);
+
+    for (int i = 0; i < 16; i++)
+        CHECK_U64((unsigned char)small[i], 'x');
+
+    arena_free(&a);
+}
+
+static void test_arena_reset(void)
+{
+    arena a;
+    arena_init(&a, 256);
+    for (int i = 0; i < 100; i++)
+        CHECK(arena_alloc(&a, 200) != NULL);
+
+    size_t grown = arena_bytes(&a);
+    CHECK(grown > 256 * 10);
+
+    arena_reset(&a);
+    CHECK(arena_bytes(&a) < grown);
+    CHECK(arena_alloc(&a, 16) != NULL); /* still usable */
+    arena_free(&a);
+}
+
+static void test_buf_basic(void)
+{
+    buf b = BUF_INIT;
+    CHECK_U64(buf_puts(&b, "abc"), 0);
+    CHECK_U64(buf_putc(&b, 'd'), 0);
+    CHECK_U64(buf_printf(&b, "-%d-%s", 42, "x"), 0);
+    CHECK_MEM(b.p, b.len, "abcd-42-x");
+
+    buf_consume(&b, 4);
+    CHECK_MEM(b.p, b.len, "-42-x");
+
+    buf_consume(&b, 100); /* over-consume empties rather than underflows */
+    CHECK_U64(b.len, 0);
+
+    buf_reset(&b);
+    CHECK_U64(b.len, 0);
+    CHECK(b.cap > 0); /* reset keeps capacity */
+    buf_free(&b);
+    CHECK(b.p == NULL);
+    CHECK_U64(b.cap, 0);
+}
+
+static void test_buf_large_printf(void)
+{
+    buf b = BUF_INIT;
+    char big[5000];
+    memset(big, 'q', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+
+    CHECK_U64(buf_printf(&b, "%s", big), 0);
+    CHECK_U64(b.len, sizeof(big) - 1);
+    CHECK_U64((unsigned char)b.p[0], 'q');
+    CHECK_U64((unsigned char)b.p[b.len - 1], 'q');
+    buf_free(&b);
+}
+
+static void check_escape(const char *in, size_t in_len, const char *want)
+{
+    buf b = BUF_INIT;
+    CHECK_U64(buf_append_json_escaped(&b, in, in_len), 0);
+    CHECK_MEM(b.p, b.len, want);
+    buf_free(&b);
+}
+
+static void test_json_escape(void)
+{
+    check_escape("plain", 5, "plain");
+    check_escape("a\"b", 3, "a\\\"b");
+    check_escape("a\\b", 3, "a\\\\b");
+    check_escape("a\nb\tc\rd", 7, "a\\nb\\tc\\rd");
+    check_escape("\b\f", 2, "\\b\\f");
+    check_escape("\x01\x1f", 2, "\\u0001\\u001f");
+    check_escape("del\x7f", 4, "del\x7f"); /* 0x7f needs no escape in JSON */
+
+    /* Embedded NULs are legal in a log line and must survive as an escape. */
+    check_escape("a\0b", 3, "a\\u0000b");
+
+    /* Valid UTF-8 passes through untouched. */
+    check_escape("h\xC3\xA9llo", 6, "h\xC3\xA9llo");
+    check_escape("\xE2\x82\xAC", 3, "\xE2\x82\xAC");         /* euro sign */
+    check_escape("\xF0\x9F\x98\x80", 4, "\xF0\x9F\x98\x80"); /* emoji */
+
+    /* Invalid sequences become U+FFFD, one per offending byte, so that a
+     * container emitting binary garbage cannot produce an unparseable batch. */
+    check_escape("\xff", 1, "\xEF\xBF\xBD");
+    check_escape("\xC3", 1, "\xEF\xBF\xBD");                        /* truncated 2-byte */
+    check_escape("\xC0\xAF", 2, "\xEF\xBF\xBD\xEF\xBF\xBD");        /* overlong */
+    check_escape("\xED\xA0\x80", 3,                                 /* surrogate half */
+                 "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD");
+    check_escape("ok\xffgo", 5, "ok\xEF\xBF\xBDgo");
+}
+
+static void test_rfc3339_parse(void)
+{
+    uint64_t ns = 0;
+
+    CHECK(rfc3339_parse("1970-01-01T00:00:00Z", 20, &ns));
+    CHECK_U64(ns, 0);
+
+    CHECK(rfc3339_parse("2000-01-01T00:00:00Z", 20, &ns));
+    CHECK_U64(ns, UINT64_C(946684800) * 1000000000u);
+
+    CHECK(rfc3339_parse("2026-08-21T00:00:00Z", 20, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u);
+
+    /* Full CRI precision. */
+    CHECK(rfc3339_parse("2026-08-21T00:00:00.123456789Z", 30, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u + 123456789u);
+
+    /* Fewer fractional digits scale correctly. */
+    CHECK(rfc3339_parse("2026-08-21T00:00:00.5Z", 22, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u + 500000000u);
+    CHECK(rfc3339_parse("2026-08-21T00:00:00.000000001Z", 30, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u + 1u);
+
+    /* More than nanosecond precision truncates rather than failing. */
+    CHECK(rfc3339_parse("2026-08-21T00:00:00.1234567891Z", 31, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u + 123456789u);
+
+    /* Numeric offsets, with and without the colon. */
+    CHECK(rfc3339_parse("2026-08-21T02:00:00+02:00", 25, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u);
+    CHECK(rfc3339_parse("2026-08-20T22:00:00-0200", 24, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u);
+
+    /* Lowercase t/z and a space separator are all seen in the wild. */
+    CHECK(rfc3339_parse("2026-08-21t00:00:00z", 20, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u);
+    CHECK(rfc3339_parse("2026-08-21 00:00:00Z", 20, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u);
+
+    /* Leap second clamps instead of being rejected. */
+    CHECK(rfc3339_parse("2016-12-31T23:59:60Z", 20, &ns));
+    CHECK_U64(ns, UINT64_C(1483228799) * 1000000000u);
+
+    /* Leap-year handling. */
+    CHECK(rfc3339_parse("2024-02-29T00:00:00Z", 20, &ns));
+    CHECK(!rfc3339_parse("2023-02-29T00:00:00Z", 20, &ns));
+    CHECK(!rfc3339_parse("2100-02-29T00:00:00Z", 20, &ns)); /* not a leap year */
+}
+
+static void test_rfc3339_reject(void)
+{
+    uint64_t ns = 0;
+    CHECK(!rfc3339_parse("", 0, &ns));
+    CHECK(!rfc3339_parse("not a timestamp at all", 22, &ns));
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00", 19, &ns));    /* no zone */
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00.Z", 21, &ns));  /* dot, no digits */
+    CHECK(!rfc3339_parse("2026-13-01T00:00:00Z", 20, &ns));   /* month 13 */
+    CHECK(!rfc3339_parse("2026-00-01T00:00:00Z", 20, &ns));   /* month 0 */
+    CHECK(!rfc3339_parse("2026-04-31T00:00:00Z", 20, &ns));   /* April has 30 */
+    CHECK(!rfc3339_parse("2026-08-21T24:00:00Z", 20, &ns));   /* hour 24 */
+    CHECK(!rfc3339_parse("2026-08-21T00:60:00Z", 20, &ns));   /* minute 60 */
+    CHECK(!rfc3339_parse("2026-08-21T00:00:61Z", 20, &ns));   /* second 61 */
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00Zx", 21, &ns));  /* trailing junk */
+    CHECK(!rfc3339_parse("2026/08/21T00:00:00Z", 20, &ns));   /* wrong separators */
+    CHECK(!rfc3339_parse("1969-12-31T23:59:59Z", 20, &ns));   /* pre-epoch */
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00+99:00", 25, &ns));
+
+    /* A truncated buffer must not be read past its length. */
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00Z", 15, &ns));
+}
+
+static void test_rfc3339_format(void)
+{
+    char out[32];
+
+    CHECK_U64(rfc3339_format(0, out, sizeof(out)), 30);
+    CHECK_STR(out, "1970-01-01T00:00:00.000000000Z");
+
+    CHECK(rfc3339_format(T_20260821 * 1000000000u + 123456789u, out, sizeof(out)) == 30);
+    CHECK_STR(out, "2026-08-21T00:00:00.123456789Z");
+
+    CHECK(rfc3339_format(UINT64_C(946684800) * 1000000000u, out, sizeof(out)) == 30);
+    CHECK_STR(out, "2000-01-01T00:00:00.000000000Z");
+
+    /* A buffer that cannot hold the result writes nothing. */
+    char small[8] = { 'k' };
+    CHECK_U64(rfc3339_format(0, small, sizeof(small)), 0);
+    CHECK_U64((unsigned char)small[0], 'k');
+}
+
+static void test_rfc3339_roundtrip(void)
+{
+    /* Every parse/format pair must agree across a wide span of dates. */
+    static const char *stamps[] = {
+        "1970-01-01T00:00:00.000000000Z", "1999-12-31T23:59:59.999999999Z",
+        "2000-02-29T12:34:56.000000001Z", "2024-02-29T23:59:59.500000000Z",
+        "2026-08-21T09:15:42.123456789Z", "2038-01-19T03:14:08.000000000Z",
+        "2106-02-07T06:28:16.000000000Z", "2200-12-31T00:00:00.000000000Z",
+    };
+    for (size_t i = 0; i < LA_ARRAY_LEN(stamps); i++) {
+        uint64_t ns = 0;
+        CHECK(rfc3339_parse(stamps[i], strlen(stamps[i]), &ns));
+        char out[32];
+        CHECK_U64(rfc3339_format(ns, out, sizeof(out)), 30);
+        CHECK_STR(out, stamps[i]);
+    }
+}
+
+static void test_glob(void)
+{
+    CHECK(glob_match("*", ""));
+    CHECK(glob_match("*", "anything"));
+    CHECK(glob_match("kube-*", "kube-system"));
+    CHECK(!glob_match("kube-*", "default"));
+    CHECK(glob_match("*-system", "kube-system"));
+    CHECK(glob_match("*system*", "kube-system-x"));
+    CHECK(glob_match("a?c", "abc"));
+    CHECK(!glob_match("a?c", "ac"));
+    CHECK(!glob_match("a?c", "abbc"));
+    CHECK(glob_match("*.log", "0.log"));
+    CHECK(!glob_match("*.log", "0.log.gz"));
+    CHECK(glob_match("exact", "exact"));
+    CHECK(!glob_match("exact", "exacts"));
+    CHECK(!glob_match("exact", "exac"));
+    CHECK(glob_match("", ""));
+    CHECK(!glob_match("", "x"));
+    CHECK(glob_match("**", "abc"));
+    CHECK(glob_match("*a*b*c*", "xxaxxbxxcxx"));
+    CHECK(!glob_match("*a*b*c*", "xxaxxcxxbxx"));
+}
+
+/* Bracket expressions are what let a multiline rule recognise a date prefix
+ * without a regex engine. */
+static void test_glob_classes(void)
+{
+    CHECK(glob_match("[abc]", "b"));
+    CHECK(!glob_match("[abc]", "d"));
+    CHECK(glob_match("[a-z]", "q"));
+    CHECK(!glob_match("[a-z]", "Q"));
+    CHECK(glob_match("[!0-9]", "x"));
+    CHECK(!glob_match("[!0-9]", "5"));
+    CHECK(glob_match("[^0-9]", "x"));
+
+    CHECK(glob_match("[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*",
+                     "2026-08-21T09:00:00Z hello"));
+    CHECK(!glob_match("[0-9][0-9][0-9][0-9]-*", "hello 2026"));
+
+    /* A ']' first in the set is a literal, and so is a trailing '-'. */
+    CHECK(glob_match("[]]", "]"));
+    CHECK(glob_match("[a-]", "-"));
+    CHECK(glob_match("[a-]", "a"));
+
+    /* An unterminated class is matched literally, the way a shell does it:
+     * a typo in a config pattern must not silently match everything. */
+    CHECK(glob_match("[abc", "[abc"));
+    CHECK(!glob_match("[abc", "a"));
+
+    /* Escapes make the metacharacters themselves matchable. */
+    CHECK(glob_match("a\\*b", "a*b"));
+    CHECK(!glob_match("a\\*b", "axxb"));
+    CHECK(glob_match("\\[x", "[x"));
+
+    /* Combined with '*', backtracking still has to work. */
+    CHECK(glob_match("*[0-9]", "abc7"));
+    CHECK(!glob_match("*[0-9]", "abc"));
+}
+
+/* The length-bounded form is the one the tailer uses: log lines are not
+ * NUL-terminated. */
+static void test_glob_bounded(void)
+{
+    CHECK(glob_match_n("abc", "abcdef", 3));
+    CHECK(!glob_match_n("abc", "abcdef", 4));
+    CHECK(glob_match_n("ab*", "abcdef", 6));
+    CHECK(glob_match_n("*", "", 0));
+    CHECK(!glob_match_n("?", "", 0));
+
+    /* A NUL inside the subject is just another byte. */
+    CHECK(glob_match_n("a?c", "a\0c", 3));
+
+    /* The classic backtracking blow-up: must return, and quickly. */
+    CHECK(!glob_match("*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+}
+
+static void test_parse_size(void)
+{
+    uint64_t v = 0;
+    CHECK(parse_size("0", &v) && v == 0);
+    CHECK(parse_size("512", &v) && v == 512);
+    CHECK(parse_size("512B", &v) && v == 512);
+    CHECK(parse_size("64KB", &v) && v == 65536);
+    CHECK(parse_size("64kb", &v) && v == 65536);
+    CHECK(parse_size("64K", &v) && v == 65536);
+    CHECK(parse_size("64KiB", &v) && v == 65536);
+    CHECK(parse_size("4MB", &v) && v == 4u * 1024 * 1024);
+    CHECK(parse_size("1GB", &v) && v == 1024u * 1024 * 1024);
+    CHECK(parse_size("1 MB", &v) && v == 1024u * 1024);
+
+    CHECK(!parse_size("", &v));
+    CHECK(!parse_size("MB", &v));
+    CHECK(!parse_size("12x", &v));
+    CHECK(!parse_size("12KBB", &v));
+    CHECK(!parse_size("-5", &v));
+    CHECK(!parse_size("99999999999999999999999", &v)); /* overflow */
+}
+
+static void test_parse_duration(void)
+{
+    uint64_t v = 0;
+    CHECK(parse_duration("0", &v) && v == 0);
+    CHECK(parse_duration("250ms", &v) && v == 250);
+    CHECK(parse_duration("5s", &v) && v == 5000);
+    CHECK(parse_duration("10m", &v) && v == 600000);
+    CHECK(parse_duration("2h", &v) && v == 7200000);
+    CHECK(parse_duration("1 s", &v) && v == 1000);
+
+    CHECK(!parse_duration("5", &v)); /* a unit is required */
+    CHECK(!parse_duration("", &v));
+    CHECK(!parse_duration("s", &v));
+    CHECK(!parse_duration("5sec", &v));
+    CHECK(!parse_duration("5 m s", &v));
+}
+
+static void test_str_copy(void)
+{
+    char dst[8];
+    CHECK_U64(str_copy(dst, sizeof(dst), "abc"), 3);
+    CHECK_STR(dst, "abc");
+
+    CHECK_U64(str_copy(dst, sizeof(dst), "0123456789"), 10); /* returns source length */
+    CHECK_STR(dst, "0123456");                               /* truncated, terminated */
+
+    CHECK_U64(str_copy(dst, 0, "abc"), 3); /* zero-size destination is untouched */
+    CHECK_STR(dst, "0123456");
+}
+
+void suite_util(void)
+{
+    test_run("arena/basic", test_arena_basic);
+    test_run("arena/large-alloc", test_arena_large_alloc);
+    test_run("arena/reset", test_arena_reset);
+    test_run("buf/basic", test_buf_basic);
+    test_run("buf/large-printf", test_buf_large_printf);
+    test_run("json/escape", test_json_escape);
+    test_run("rfc3339/parse", test_rfc3339_parse);
+    test_run("rfc3339/reject", test_rfc3339_reject);
+    test_run("rfc3339/format", test_rfc3339_format);
+    test_run("rfc3339/roundtrip", test_rfc3339_roundtrip);
+    test_run("glob", test_glob);
+    test_run("glob-classes", test_glob_classes);
+    test_run("glob-bounded", test_glob_bounded);
+    test_run("parse_size", test_parse_size);
+    test_run("parse_duration", test_parse_duration);
+    test_run("str_copy", test_str_copy);
+}

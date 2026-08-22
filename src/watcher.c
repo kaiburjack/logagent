@@ -1,0 +1,847 @@
+#include "watcher.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "log.h"
+#include "metrics.h"
+#include "util.h"
+
+/* Structural changes anywhere in the tree trigger a rescan. */
+#define DIR_WATCH_MASK (IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM | IN_DELETE_SELF | IN_MOVE_SELF)
+/* A tracked file only needs to say "there are new bytes". */
+#define FILE_WATCH_MASK (IN_MODIFY)
+
+/* How often the loop is woken to look for multiline groups whose flush timeout
+ * has passed, and for retired files whose last entry could not be handed over
+ * straight away. Four wake-ups a second on an idle node costs nothing and puts
+ * a bound on how long a finished stack trace can sit unshipped. */
+#define WATCHER_TICK_MS 250
+
+typedef enum {
+    WATCH_NONE = 0,
+    WATCH_DIR,
+    WATCH_FILE,
+} watch_kind;
+
+typedef struct {
+    watch_kind kind;
+    source    *src; /* WATCH_FILE: borrowed, never a reference */
+} watch_entry;
+
+/* A file we have found but cannot yet decide about, because a filter asks
+ * about a pod label or annotation that the pod cache does not have.
+ *
+ * The offset is the point of the whole structure. Deferring costs nothing only
+ * if adopting later starts where adopting now would have: a file that was
+ * already on disk at startup must still begin at its end, and one that
+ * appeared while we were running must still begin at byte zero -- even if the
+ * decision to read it arrives minutes later. */
+typedef struct {
+    dev_t    dev;
+    ino_t    ino;
+    uint64_t offset;
+    bool     seen;
+} deferred;
+
+struct watcher {
+    evloop        *loop;
+    watcher_config cfg;
+    checkpoint    *cp;
+    tailer         t;
+
+    int          inotify_fd;
+    watch_entry *watches; /* indexed by watch descriptor */
+    size_t       watch_cap;
+
+    source **sources;
+    uint32_t count;
+    uint32_t cap;
+
+    deferred *deferred_files;
+    uint32_t  deferred_count;
+    uint32_t  deferred_cap;
+    uint32_t cursor; /* round-robin start, so no file can starve another */
+
+    bool        rescan_pending;
+    bool        initial_scan_done;
+    bool        open_limit_warned;
+    bool        self_warned;
+    uint32_t    scan_filtered;
+    uint32_t    scan_deferred;
+    loop_timer *scan_timer;
+    loop_timer *tick_timer;
+
+    /* Resolved from cfg.self_fds at startup: the files the agent writes to
+     * itself, which must never be tailed no matter what the tree says. */
+    struct {
+        dev_t dev;
+        ino_t ino;
+    } self_files[LA_ARRAY_LEN(((watcher_config *)0)->self_fds)];
+    unsigned self_file_count;
+
+    char scratch[PATH_MAX];
+
+    struct {
+        metric *files_open;
+        metric *files_discovered;
+        metric *files_retired;
+        metric *scans;
+        metric *inotify_events;
+        metric *open_errors;
+        metric *watch_errors;
+        metric *limit_hits;
+        metric *filtered;
+        metric *deferred;
+        metric *retired_by_filter;
+    } m;
+};
+
+/* ------------------------------------------------------------- watches -- */
+
+static watch_entry *watch_slot(watcher *w, int wd, bool grow)
+{
+    if (wd < 0)
+        return NULL;
+    size_t idx = (size_t)wd;
+    if (idx >= w->watch_cap) {
+        if (!grow)
+            return NULL;
+        size_t want = w->watch_cap ? w->watch_cap : 64;
+        while (want <= idx)
+            want *= 2;
+        watch_entry *e = realloc(w->watches, want * sizeof(*e));
+        if (!e)
+            return NULL;
+        memset(e + w->watch_cap, 0, (want - w->watch_cap) * sizeof(*e));
+        w->watches   = e;
+        w->watch_cap = want;
+    }
+    return &w->watches[idx];
+}
+
+/* inotify_add_watch is idempotent per inode, so this doubles as "ensure". */
+static int add_watch(watcher *w, const char *path, uint32_t mask, watch_kind kind, source *src)
+{
+    int wd = inotify_add_watch(w->inotify_fd, path, mask);
+    if (wd < 0) {
+        if (errno != ENOENT) {
+            log_warn("inotify: cannot watch %s: %s", path, strerror(errno));
+            metric_inc(w->m.watch_errors);
+        }
+        return -1;
+    }
+    watch_entry *e = watch_slot(w, wd, true);
+    if (!e) {
+        inotify_rm_watch(w->inotify_fd, wd);
+        return -1;
+    }
+    e->kind = kind;
+    e->src  = src;
+    return wd;
+}
+
+static void drop_watch(watcher *w, int wd)
+{
+    if (wd < 0)
+        return;
+    watch_entry *e = watch_slot(w, wd, false);
+    if (e) {
+        e->kind = WATCH_NONE;
+        e->src  = NULL;
+    }
+    inotify_rm_watch(w->inotify_fd, wd);
+}
+
+/* ------------------------------------------------------------ deferred -- */
+
+static deferred *deferred_find(watcher *w, dev_t dev, ino_t ino)
+{
+    for (uint32_t i = 0; i < w->deferred_count; i++) {
+        if (w->deferred_files[i].dev == dev && w->deferred_files[i].ino == ino)
+            return &w->deferred_files[i];
+    }
+    return NULL;
+}
+
+static bool deferred_add(watcher *w, dev_t dev, ino_t ino, uint64_t offset)
+{
+    /* Bounded by the same limit as open files: a cluster where every pod is
+     * excluded must not be able to grow this without end. */
+    if (w->deferred_count >= w->cfg.max_open_files)
+        return false;
+
+    if (w->deferred_count == w->deferred_cap) {
+        uint32_t  cap = w->deferred_cap ? w->deferred_cap * 2 : 32;
+        deferred *d   = realloc(w->deferred_files, (size_t)cap * sizeof(*d));
+        if (!d)
+            return false;
+        w->deferred_files = d;
+        w->deferred_cap   = cap;
+    }
+    deferred *d = &w->deferred_files[w->deferred_count++];
+    d->dev      = dev;
+    d->ino      = ino;
+    d->offset   = offset;
+    d->seen     = true;
+    return true;
+}
+
+static void deferred_remove(watcher *w, dev_t dev, ino_t ino)
+{
+    for (uint32_t i = 0; i < w->deferred_count; i++) {
+        if (w->deferred_files[i].dev != dev || w->deferred_files[i].ino != ino)
+            continue;
+        w->deferred_files[i] = w->deferred_files[w->deferred_count - 1];
+        w->deferred_count--;
+        return;
+    }
+}
+
+/* Drops entries that the latest scan did not see: the file is gone. */
+static void deferred_sweep(watcher *w)
+{
+    for (uint32_t i = 0; i < w->deferred_count;) {
+        if (w->deferred_files[i].seen) {
+            i++;
+            continue;
+        }
+        w->deferred_files[i] = w->deferred_files[w->deferred_count - 1];
+        w->deferred_count--;
+    }
+}
+
+/* ------------------------------------------------------------- sources -- */
+
+static source *find_source(watcher *w, dev_t dev, ino_t ino)
+{
+    for (uint32_t i = 0; i < w->count; i++) {
+        if (w->sources[i]->dev == dev && w->sources[i]->ino == ino)
+            return w->sources[i];
+    }
+    return NULL;
+}
+
+static bool push_source(watcher *w, source *src)
+{
+    if (w->count == w->cap) {
+        uint32_t cap = w->cap ? w->cap * 2 : 32;
+        source **s   = realloc(w->sources, (size_t)cap * sizeof(*s));
+        if (!s)
+            return false;
+        w->sources = s;
+        w->cap     = cap;
+    }
+    w->sources[w->count++] = src;
+    return true;
+}
+
+static void remove_source_at(watcher *w, uint32_t idx)
+{
+    source *src = w->sources[idx];
+    w->sources[idx] = w->sources[w->count - 1];
+    w->count--;
+    if (w->cursor >= w->count)
+        w->cursor = 0;
+
+    if (src->wd >= 0) {
+        drop_watch(w, src->wd);
+        src->wd = -1;
+    }
+    if (src->fd >= 0) {
+        close(src->fd);
+        src->fd = -1;
+    }
+    char who[SOURCE_DESCRIBE_MAX];
+    log_debug("watcher: stopped tailing %s after %llu byte(s)",
+              source_describe(src, who, sizeof who), (unsigned long long)src->read_offset);
+    source_release(src);
+    metric_inc(w->m.files_retired);
+}
+
+/* Picks the offset a newly discovered file should start from. */
+static uint64_t initial_offset(watcher *w, const struct stat *st, const char *path)
+{
+    uint64_t offset;
+    if (checkpoint_lookup(w->cp, st->st_dev, st->st_ino, &offset)) {
+        if (offset > (uint64_t)st->st_size) {
+            /* The file shrank while we were not running. */
+            log_info("checkpoint for %s is past end of file, restarting from 0", path);
+            return 0;
+        }
+        return offset;
+    }
+    /* No checkpoint for this inode. On a genuinely first run, files already on
+     * the node are skipped so that installing the agent does not replay the
+     * whole rotation window.
+     *
+     * Once a position file exists, that reasoning no longer applies: an
+     * unknown inode is either a new container or a file we were reading when
+     * we were killed before checkpointing it. Both must be read from the
+     * start, or a crash would silently swallow everything written while the
+     * agent was down. */
+    if (!w->initial_scan_done && w->cfg.start_at_end && !checkpoint_existed(w->cp))
+        return (uint64_t)st->st_size;
+    return 0;
+}
+
+static void adopt_file(watcher *w, const char *path, const struct stat *st)
+{
+    source *existing = find_source(w, st->st_dev, st->st_ino);
+    if (existing) {
+        existing->seen = true;
+        /* A retired source whose inode reappeared at a live path is simply
+         * still in use (the same file was seen again after a transient miss). */
+        existing->retired = false;
+        return;
+    }
+
+    for (unsigned k = 0; k < w->self_file_count; k++) {
+        if (st->st_dev != w->self_files[k].dev || st->st_ino != w->self_files[k].ino)
+            continue;
+        if (!w->self_warned) {
+            w->self_warned = true;
+            log_warn("watcher: %s is my own output; not tailing it", path);
+        }
+        return;
+    }
+
+    /* The filter runs before anything is opened. A file whose path does not
+     * parse is offered with empty identity fields, which no glob matches, so
+     * an include list excludes it -- deliberately: you cannot ask for
+     * "namespace: prod-*" and be handed files nobody can identify. */
+    filter_result verdict = FILTER_ACCEPT;
+    if (w->cfg.accept) {
+        pod_identity id = { 0 };
+        source_parse_path(path, &id);
+        verdict = w->cfg.accept(w->cfg.accept_ud, &id);
+        pod_identity_free(&id);
+    }
+
+    if (verdict == FILTER_REJECT) {
+        w->scan_filtered++;
+        deferred_remove(w, st->st_dev, st->st_ino);
+        log_debug("watcher: %s excluded by a filter", path);
+        return;
+    }
+
+    /* Where this file would start if it were adopted right now. Computed on
+     * first sight and then remembered, so a deferred decision does not turn a
+     * pre-existing file into a replay of its whole backlog. */
+    deferred *pending = deferred_find(w, st->st_dev, st->st_ino);
+    uint64_t  offset  = pending ? pending->offset : initial_offset(w, st, path);
+
+    if (verdict == FILTER_UNKNOWN) {
+        w->scan_deferred++;
+        if (pending) {
+            pending->seen = true;
+        } else if (deferred_add(w, st->st_dev, st->st_ino, offset)) {
+            log_debug("watcher: %s waiting on pod metadata before being tailed", path);
+        } else if (!w->open_limit_warned) {
+            w->open_limit_warned = true;
+            log_warn("watcher: too many files awaiting pod metadata, ignoring %s (and others)",
+                     path);
+        }
+        return;
+    }
+
+    if (w->count >= w->cfg.max_open_files) {
+        metric_inc(w->m.limit_hits);
+        if (!w->open_limit_warned) {
+            log_warn("watcher: at the %u file limit, not tracking %s (and others)",
+                     w->cfg.max_open_files, path);
+            w->open_limit_warned = true;
+        }
+        return;
+    }
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        log_warn("watcher: cannot open %s: %s", path, strerror(errno));
+        metric_inc(w->m.open_errors);
+        return;
+    }
+
+    source *src = source_new(path, st->st_dev, st->st_ino, w->cfg.inflight_per_file);
+    if (!src) {
+        close(fd);
+        return;
+    }
+    src->fd   = fd;
+    src->seen = true;
+
+    deferred_remove(w, st->st_dev, st->st_ino);
+    source_seek(src, offset);
+
+    if (!push_source(w, src)) {
+        source_release(src);
+        return;
+    }
+
+    src->wd = add_watch(w, path, FILE_WATCH_MASK, WATCH_FILE, src);
+    metric_inc(w->m.files_discovered);
+    char who[SOURCE_DESCRIBE_MAX];
+    log_debug("watcher: tailing %s from offset %llu (%s)", source_describe(src, who, sizeof who),
+              (unsigned long long)offset, path);
+}
+
+/* ---------------------------------------------------------------- scan -- */
+
+static bool entry_is_dir(const char *parent, const struct dirent *de, char *path, size_t path_cap)
+{
+    if (snprintf(path, path_cap, "%s/%s", parent, de->d_name) >= (int)path_cap)
+        return false;
+    if (de->d_type == DT_DIR)
+        return true;
+    if (de->d_type != DT_UNKNOWN && de->d_type != DT_LNK)
+        return false;
+
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool is_current_log(const char *name)
+{
+    /* Exactly "<something>.log": this excludes the kubelet's rotated
+     * "0.log.20260821-120000" and its compressed "*.gz" siblings. */
+    size_t n = strlen(name);
+    return n > 4 && memcmp(name + n - 4, ".log", 4) == 0;
+}
+
+static void scan_container_dir(watcher *w, const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+
+    add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, NULL);
+
+    const struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.' || !is_current_log(de->d_name))
+            continue;
+
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) >= (int)sizeof(path))
+            continue;
+
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+        adopt_file(w, path, &st);
+    }
+    closedir(d);
+}
+
+static void scan_pod_dir(watcher *w, const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+
+    add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, NULL);
+
+    const struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        char path[PATH_MAX];
+        if (entry_is_dir(dir, de, path, sizeof(path)))
+            scan_container_dir(w, path);
+    }
+    closedir(d);
+}
+
+void watcher_scan(watcher *w)
+{
+    metric_inc(w->m.scans);
+
+    for (uint32_t i = 0; i < w->count; i++)
+        w->sources[i]->seen = false;
+    for (uint32_t i = 0; i < w->deferred_count; i++)
+        w->deferred_files[i].seen = false;
+    w->scan_filtered = 0;
+    w->scan_deferred = 0;
+
+    DIR *d = opendir(w->cfg.pods_dir);
+    if (!d) {
+        log_warn("watcher: cannot open %s: %s", w->cfg.pods_dir, strerror(errno));
+    } else {
+        add_watch(w, w->cfg.pods_dir, DIR_WATCH_MASK, WATCH_DIR, NULL);
+        const struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.')
+                continue;
+            char path[PATH_MAX];
+            if (entry_is_dir(w->cfg.pods_dir, de, path, sizeof(path)))
+                scan_pod_dir(w, path);
+        }
+        closedir(d);
+    }
+
+    /* Anything the scan did not find has been renamed or deleted. Keep reading
+     * it -- the fd still refers to the original inode -- but stop expecting it
+     * to reappear. */
+    for (uint32_t i = 0; i < w->count; i++) {
+        source *src = w->sources[i];
+        if (src->seen || src->retired)
+            continue;
+        src->retired    = true;
+        src->maybe_more = true;
+        char who[SOURCE_DESCRIBE_MAX];
+        log_debug("watcher: %s rotated away at offset %llu, draining what is left (%s)",
+                  source_describe(src, who, sizeof who), (unsigned long long)src->read_offset,
+                  src->path);
+    }
+
+    /* A filter can start saying no about a file we are already reading: a pod
+     * annotation is edited, or the pod cache finally learns about it. Retire
+     * it rather than pretend the rule only applies to new files -- it drains
+     * what it already has and then closes. */
+    if (w->cfg.accept) {
+        for (uint32_t i = 0; i < w->count; i++) {
+            source *src = w->sources[i];
+            if (!src->seen || src->retired)
+                continue;
+            if (w->cfg.accept(w->cfg.accept_ud, &src->pod) != FILTER_REJECT)
+                continue;
+            log_info("watcher: %s no longer passes the input filter, draining it", src->path);
+            src->retired    = true;
+            src->maybe_more = true;
+            metric_inc(w->m.retired_by_filter);
+        }
+    }
+
+    deferred_sweep(w);
+
+    w->initial_scan_done = true;
+    metric_set(w->m.files_open, w->count);
+    metric_set(w->m.filtered, w->scan_filtered);
+    metric_set(w->m.deferred, w->deferred_count);
+}
+
+/* ------------------------------------------------------------- inotify -- */
+
+static void handle_event(watcher *w, const struct inotify_event *e)
+{
+    metric_inc(w->m.inotify_events);
+
+    if (e->mask & (IN_IGNORED | IN_UNMOUNT)) {
+        watch_entry *slot = watch_slot(w, e->wd, false);
+        if (slot) {
+            if (slot->kind == WATCH_FILE && slot->src)
+                slot->src->wd = -1;
+            slot->kind = WATCH_NONE;
+            slot->src  = NULL;
+        }
+        return;
+    }
+
+    const watch_entry *slot = watch_slot(w, e->wd, false);
+    if (!slot || slot->kind == WATCH_NONE)
+        return;
+
+    if (slot->kind == WATCH_FILE) {
+        if (slot->src && (e->mask & IN_MODIFY)) {
+            slot->src->maybe_more = true;
+            slot->src->eof        = false;
+        }
+        return;
+    }
+
+    if (e->mask & DIR_WATCH_MASK)
+        w->rescan_pending = true;
+}
+
+static void on_inotify(void *ud, uint32_t events)
+{
+    watcher *w = ud;
+    (void)events;
+
+    /* Aligned because the kernel hands back a packed stream of variable-length
+     * inotify_event structs that we walk in place. */
+    _Alignas(struct inotify_event) char buffer[8192];
+
+    for (;;) {
+        ssize_t n = read(w->inotify_fd, buffer, sizeof(buffer));
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return; /* EAGAIN: drained */
+        }
+        if (n == 0)
+            return;
+
+        for (char *p = buffer; p < buffer + n;) {
+            const struct inotify_event *e = (const struct inotify_event *)(void *)p;
+            handle_event(w, e);
+            p += sizeof(*e) + e->len;
+        }
+    }
+}
+
+static void on_scan_timer(void *ud)
+{
+    watcher *w        = ud;
+    w->rescan_pending = true;
+}
+
+/* Nothing to do here: the point is only to bring the loop back so that the
+ * work function runs and can notice expired multiline groups. */
+static void on_tick_timer(void *ud)
+{
+    (void)ud;
+}
+
+/* ---------------------------------------------------------------- work -- */
+
+/* Retires sources that are drained, and frees the ones whose records have all
+ * been acknowledged. */
+static void reap(watcher *w)
+{
+    for (uint32_t i = 0; i < w->count;) {
+        source *src = w->sources[i];
+
+        if (src->retired && src->eof && src->pending.len == 0 && src->fd >= 0) {
+            tailer_flush(&w->t, src);
+            checkpoint_update(w->cp, src);
+            drop_watch(w, src->wd);
+            src->wd = -1;
+            close(src->fd);
+            src->fd = -1;
+        }
+
+        /* The flush above can be refused when a sink queue is full. The file
+         * is closed by then, so nothing else will come back for it: retry here
+         * until the last entry has been handed over. */
+        if (src->fd < 0 && tailer_has_buffered(src))
+            tailer_flush(&w->t, src);
+
+        /* Hold on until every record has been acknowledged, so the final
+         * checkpoint for this inode reflects what actually shipped. */
+        if (src->fd < 0 && !tailer_has_buffered(src) && source_inflight(src) == 0) {
+            checkpoint_update(w->cp, src);
+            remove_source_at(w, i);
+            continue;
+        }
+        i++;
+    }
+    metric_set(w->m.files_open, w->count);
+}
+
+bool watcher_work(void *ud)
+{
+    watcher *w = ud;
+
+    if (w->rescan_pending) {
+        w->rescan_pending = false;
+        watcher_scan(w);
+    }
+    if (w->count == 0)
+        return false;
+
+    /* A multiline group is normally closed by the next entry that starts one.
+     * A container that falls silent right after a stack trace would leave it
+     * buffered indefinitely, so a timeout closes it too. */
+    uint64_t now = now_mono_ms();
+    for (uint32_t i = 0; i < w->count; i++) {
+        if (w->sources[i]->join_active)
+            tailer_flush_expired(&w->t, w->sources[i], now);
+    }
+
+    size_t budget = w->cfg.iteration_budget;
+    bool   more   = false;
+
+    for (uint32_t i = 0; i < w->count; i++) {
+        source *src = w->sources[(w->cursor + i) % w->count];
+        if (src->fd < 0 || (src->eof && !src->maybe_more))
+            continue;
+        if (budget == 0) {
+            more = true;
+            break;
+        }
+
+        /* A per-source slice, so one very chatty container cannot consume the
+         * whole iteration budget while others wait. */
+        size_t slice   = LA_MIN(budget, w->cfg.read_chunk * 4);
+        bool   blocked = false;
+        size_t n       = tailer_pump(&w->t, src, slice, &blocked);
+        budget -= n;
+
+        if (blocked) {
+            /* Backpressure: a sink queue or the in-flight ring is full. Do not
+             * ask the loop to spin -- the sinks are what will unblock us. */
+            src->maybe_more = true;
+            continue;
+        }
+        if (n == slice)
+            more = true;
+    }
+
+    w->cursor = (w->cursor + 1) % w->count;
+    reap(w);
+    return more;
+}
+
+/* ---------------------------------------------------------- public API -- */
+
+watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, tailer_emit_fn emit,
+                     void *emit_ud)
+{
+    watcher *w = calloc(1, sizeof(*w));
+    if (!w)
+        return NULL;
+
+    w->loop = loop;
+    w->cfg  = *cfg;
+    w->cp   = cp;
+
+    /* Resolve our own output files before anything is scanned. Only regular
+     * files matter: in a container, stdout is a pipe to the runtime and cannot
+     * collide with anything on disk. */
+    for (unsigned i = 0; i < cfg->self_fd_count && i < LA_ARRAY_LEN(w->self_files); i++) {
+        struct stat st;
+        if (fstat(cfg->self_fds[i], &st) == 0 && S_ISREG(st.st_mode)) {
+            w->self_files[w->self_file_count].dev = st.st_dev;
+            w->self_files[w->self_file_count].ino = st.st_ino;
+            w->self_file_count++;
+        }
+    }
+
+    if (!tailer_init(&w->t, cfg->read_chunk, cfg->max_line_bytes, cfg->max_record_bytes, emit,
+                     emit_ud)) {
+        free(w);
+        return NULL;
+    }
+    tailer_set_workload_labels(&w->t, cfg->workload_metrics);
+
+    w->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (w->inotify_fd < 0) {
+        log_error("inotify_init1 failed: %s", strerror(errno));
+        tailer_free(&w->t);
+        free(w);
+        return NULL;
+    }
+    if (loop_add_fd(loop, w->inotify_fd, EPOLLIN, on_inotify, w) != 0) {
+        close(w->inotify_fd);
+        tailer_free(&w->t);
+        free(w);
+        return NULL;
+    }
+
+    w->m.files_open = metrics_series(
+        metrics_define("logagent_files_open", METRIC_GAUGE, "Log files currently tracked.", NULL),
+        NULL);
+    w->m.files_discovered =
+        metrics_series(metrics_define("logagent_files_discovered_total", METRIC_COUNTER,
+                                      "Log files picked up since start.", NULL),
+                       NULL);
+    w->m.files_retired =
+        metrics_series(metrics_define("logagent_files_retired_total", METRIC_COUNTER,
+                                      "Log files finished with and closed.", NULL),
+                       NULL);
+    w->m.scans = metrics_series(
+        metrics_define("logagent_scans_total", METRIC_COUNTER, "Full tree rescans.", NULL), NULL);
+    w->m.inotify_events =
+        metrics_series(metrics_define("logagent_inotify_events_total", METRIC_COUNTER,
+                                      "inotify events processed.", NULL),
+                       NULL);
+    w->m.open_errors = metrics_series(
+        metrics_define("logagent_file_open_errors_total", METRIC_COUNTER,
+                       "Log files that could not be opened.", NULL),
+        NULL);
+    w->m.watch_errors = metrics_series(
+        metrics_define("logagent_watch_errors_total", METRIC_COUNTER,
+                       "inotify watches that could not be established.", NULL),
+        NULL);
+    w->m.limit_hits = metrics_series(
+        metrics_define("logagent_file_limit_hits_total", METRIC_COUNTER,
+                       "Files skipped because the open-file limit was reached.", NULL),
+        NULL);
+
+    w->m.filtered = metrics_series(
+        metrics_define("logagent_files_filtered", METRIC_GAUGE,
+                       "Files not opened because input.include/exclude ruled them out.", NULL),
+        NULL);
+    w->m.deferred = metrics_series(
+        metrics_define("logagent_files_deferred", METRIC_GAUGE,
+                       "Files waiting on pod metadata before a filter can decide about them.",
+                       NULL),
+        NULL);
+    w->m.retired_by_filter = metrics_series(
+        metrics_define("logagent_files_retired_by_filter_total", METRIC_COUNTER,
+                       "Files that stopped being tailed because a filter began to exclude them.",
+                       NULL),
+        NULL);
+
+    watcher_scan(w);
+    w->scan_timer =
+        loop_timer_add(loop, cfg->scan_interval_ms, cfg->scan_interval_ms, on_scan_timer, w);
+    w->tick_timer = loop_timer_add(loop, WATCHER_TICK_MS, WATCHER_TICK_MS, on_tick_timer, w);
+    return w;
+}
+
+void watcher_set_multiline(watcher *w, tailer_rule_fn fn, void *ud)
+{
+    tailer_set_multiline(&w->t, fn, ud);
+}
+
+void watcher_set_pod_meta(watcher *w, const pod_meta *meta, const char *app_label)
+{
+    tailer_set_pod_meta(&w->t, meta, app_label);
+}
+
+void watcher_free(watcher *w)
+{
+    if (!w)
+        return;
+
+    if (w->scan_timer)
+        loop_timer_cancel(w->loop, w->scan_timer);
+    if (w->tick_timer)
+        loop_timer_cancel(w->loop, w->tick_timer);
+    while (w->count > 0)
+        remove_source_at(w, w->count - 1);
+
+    if (w->inotify_fd >= 0) {
+        loop_del_fd(w->loop, w->inotify_fd);
+        close(w->inotify_fd);
+    }
+    tailer_free(&w->t);
+    free(w->watches);
+    free(w->sources);
+    free(w->deferred_files);
+    free(w);
+}
+
+void watcher_checkpoint(watcher *w)
+{
+    for (uint32_t i = 0; i < w->count; i++)
+        checkpoint_update(w->cp, w->sources[i]);
+    if (checkpoint_flush(w->cp) != 0)
+        log_warn("checkpoint: flush failed");
+}
+
+uint32_t watcher_flush(watcher *w)
+{
+    uint32_t stuck = 0;
+    for (uint32_t i = 0; i < w->count; i++) {
+        if (!tailer_flush(&w->t, w->sources[i]))
+            stuck++;
+    }
+    return stuck;
+}
+
+uint32_t watcher_source_count(const watcher *w)
+{
+    return w->count;
+}

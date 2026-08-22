@@ -1,0 +1,16 @@
+# A stock Spring Boot application, for testing logagent against logs a real
+# framework produces rather than ones a test wrote to look real.
+#
+#   podman build -t logdemo:dev deploy/dev/springapp
+#
+# Nothing is tuned: no logback.xml, no JSON encoder, no pattern override. What
+# comes out is Spring Boot's default console format, stack traces and all.
+FROM docker.io/library/maven:3-eclipse-temurin-21 AS build
+WORKDIR /src
+COPY pom.xml .
+COPY src ./src
+RUN mvn -B -q -DskipTests package
+
+FROM docker.io/library/eclipse-temurin:21-jre
+COPY --from=build /src/target/logdemo-0.0.1-SNAPSHOT.jar /app.jar
+ENTRYPOINT ["java", "-jar", "/app.jar"]

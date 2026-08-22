@@ -1,0 +1,114 @@
+/* metrics.h -- Prometheus counters and gauges.
+ *
+ * Families and series are registered once at start-up and live in static
+ * storage, so the hot path is a pointer dereference and an add with no
+ * lookup, no allocation and (single-threaded) no atomics.
+ *
+ * A family declares up to METRIC_MAX_LABELS label keys. Most declare one --
+ * per sink, per reason, per stream -- but anything counted about a particular
+ * container's log declares three, so that "which workload is producing all
+ * this" and "which workload is dropping records" are queries rather than
+ * inferences:
+ *
+ *      logagent_bytes_read_total{namespace="prod",pod="api-0",container="server",
+ *                                app="checkout"}
+ *      logagent_records_dropped_total{reason="routing_rule",namespace="prod",...}
+ *
+ * A series may leave later values NULL, and those labels are then not
+ * rendered. That is how the workload dimension stays off until it is asked
+ * for: the same call site produces an unlabelled series when the values are
+ * NULL and a labelled one when they are not.
+ *
+ * Resolving a series is a scan of the family's series list, so callers on the
+ * hot path resolve once per *file* and remember the answer -- see the memos in
+ * tailer.c and pipeline.c -- rather than once per record.
+ */
+#ifndef LOGAGENT_METRICS_H
+#define LOGAGENT_METRICS_H
+
+#include <stdint.h>
+
+#include "util.h"
+
+#define METRIC_MAX_LABELS 5
+
+typedef enum {
+    METRIC_COUNTER,
+    METRIC_GAUGE,
+} metric_kind;
+
+typedef struct metric        metric;
+typedef struct metric_family metric_family;
+
+struct metric {
+    metric        *next;
+    metric_family *family;
+    const char    *label_values[METRIC_MAX_LABELS];
+    uint64_t       value;
+};
+
+struct metric_family {
+    const char *name;
+    const char *help;
+    const char *label_keys[METRIC_MAX_LABELS];
+    unsigned    label_count;
+    metric_kind kind;
+    metric     *series;
+};
+
+/* Registers a family with no labels (NULL) or one. Returns NULL only if the
+ * static table is exhausted, which is a programming error rather than a
+ * runtime condition. */
+metric_family *metrics_define(const char *name, metric_kind kind, const char *help,
+                              const char *label_key);
+
+/* Registers a family with several label keys, in the order their values are
+ * passed to metrics_seriesv(). */
+metric_family *metrics_definev(const char *name, metric_kind kind, const char *help,
+                               const char *const *label_keys, unsigned label_count);
+
+/* Returns the series for a label value, creating it on first use. Pass NULL
+ * for an unlabelled family. Returns NULL if the table is full; every mutator
+ * tolerates a NULL metric so callers need not check. */
+metric *metrics_series(metric_family *family, const char *label_value);
+
+/* The series for a tuple of label values; any of them may be NULL. */
+metric *metrics_seriesv(metric_family *family, const char *const *label_values,
+                        unsigned label_count);
+
+static inline void metric_add(metric *m, uint64_t delta)
+{
+    if (m)
+        m->value += delta;
+}
+
+static inline void metric_inc(metric *m)
+{
+    if (m)
+        m->value++;
+}
+
+static inline void metric_set(metric *m, uint64_t value)
+{
+    if (m)
+        m->value = value;
+}
+
+static inline void metric_sub(metric *m, uint64_t delta)
+{
+    if (m)
+        m->value = m->value > delta ? m->value - delta : 0;
+}
+
+static inline uint64_t metric_get(const metric *m)
+{
+    return m ? m->value : 0;
+}
+
+/* Renders the whole registry in Prometheus text exposition format. */
+int metrics_render(buf *out);
+
+/* Drops every family and series. Tests only. */
+void metrics_reset(void);
+
+#endif /* LOGAGENT_METRICS_H */

@@ -1,0 +1,696 @@
+#include "util.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* ---------------------------------------------------------------- arena -- */
+
+#define ARENA_ALIGN 16u
+
+struct arena_block {
+    arena_block *next;
+    size_t       cap;
+    size_t       used;
+    /* The header is 24 bytes on LP64, so without this the payload would start
+     * 8 bytes past a 16-byte boundary and every "aligned" offset inside it
+     * would be misaligned by 8. */
+    _Alignas(ARENA_ALIGN) char data[];
+};
+
+void arena_init(arena *a, size_t block_size)
+{
+    a->head       = NULL;
+    a->block_size = block_size ? block_size : ARENA_DEFAULT_BLOCK;
+    a->total      = 0;
+}
+
+static arena_block *arena_new_block(arena *a, size_t cap)
+{
+    arena_block *b = malloc(sizeof(*b) + cap);
+    if (!b)
+        return NULL;
+    b->next = NULL;
+    b->cap  = cap;
+    b->used = 0;
+    a->total += sizeof(*b) + cap;
+    return b;
+}
+
+void *arena_alloc(arena *a, size_t n)
+{
+    if (n == 0)
+        n = 1;
+    size_t need = (n + (ARENA_ALIGN - 1)) & ~(size_t)(ARENA_ALIGN - 1);
+    if (need < n) /* rounding overflowed */
+        return NULL;
+
+    arena_block *b = a->head;
+    if (b && b->cap - b->used >= need) {
+        void *p = b->data + b->used;
+        b->used += need;
+        return p;
+    }
+
+    /* A large request gets a dedicated block spliced in *behind* the head so
+     * the head block's remaining space stays available for small allocations. */
+    if (need > a->block_size / 2) {
+        arena_block *big = arena_new_block(a, need);
+        if (!big)
+            return NULL;
+        big->used = need;
+        if (b) {
+            big->next = b->next;
+            b->next   = big;
+        } else {
+            a->head = big;
+        }
+        return big->data;
+    }
+
+    arena_block *nb = arena_new_block(a, a->block_size);
+    if (!nb)
+        return NULL;
+    nb->next = a->head;
+    a->head  = nb;
+    nb->used = need;
+    return nb->data;
+}
+
+void *arena_calloc(arena *a, size_t n)
+{
+    void *p = arena_alloc(a, n);
+    if (p)
+        memset(p, 0, n);
+    return p;
+}
+
+char *arena_strndup(arena *a, const char *s, size_t n)
+{
+    char *p = arena_alloc(a, n + 1);
+    if (!p)
+        return NULL;
+    if (n)
+        memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+char *arena_strdup(arena *a, const char *s)
+{
+    return arena_strndup(a, s, strlen(s));
+}
+
+void arena_reset(arena *a)
+{
+    arena_block *b = a->head;
+    if (!b) {
+        a->total = 0;
+        return;
+    }
+    for (arena_block *n = b->next; n;) {
+        arena_block *next = n->next;
+        a->total -= sizeof(*n) + n->cap;
+        free(n);
+        n = next;
+    }
+    b->next = NULL;
+    b->used = 0;
+}
+
+void arena_free(arena *a)
+{
+    for (arena_block *b = a->head; b;) {
+        arena_block *next = b->next;
+        free(b);
+        b = next;
+    }
+    a->head  = NULL;
+    a->total = 0;
+}
+
+size_t arena_bytes(const arena *a)
+{
+    return a->total;
+}
+
+/* ------------------------------------------------------------------ buf -- */
+
+int buf_reserve(buf *b, size_t extra)
+{
+    if (b->cap - b->len >= extra)
+        return 0;
+    size_t need = b->len + extra;
+    if (need < b->len)
+        return -1;
+    size_t cap = b->cap ? b->cap : 64;
+    while (cap < need) {
+        if (cap > SIZE_MAX / 2)
+            return -1;
+        cap *= 2;
+    }
+    char *p = realloc(b->p, cap);
+    if (!p)
+        return -1;
+    b->p   = p;
+    b->cap = cap;
+    return 0;
+}
+
+int buf_append(buf *b, const void *data, size_t n)
+{
+    if (n == 0)
+        return 0;
+    if (buf_reserve(b, n) != 0)
+        return -1;
+    memcpy(b->p + b->len, data, n);
+    b->len += n;
+    return 0;
+}
+
+int buf_puts(buf *b, const char *s)
+{
+    return buf_append(b, s, strlen(s));
+}
+
+int buf_putc(buf *b, char c)
+{
+    if (buf_reserve(b, 1) != 0)
+        return -1;
+    b->p[b->len++] = c;
+    return 0;
+}
+
+int buf_vprintf(buf *b, const char *fmt, va_list ap)
+{
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap2);
+    va_end(ap2);
+    if (n < 0)
+        return -1;
+    if (buf_reserve(b, (size_t)n + 1) != 0)
+        return -1;
+    int w = vsnprintf(b->p + b->len, (size_t)n + 1, fmt, ap);
+    if (w < 0)
+        return -1;
+    b->len += (size_t)w;
+    return 0;
+}
+
+int buf_printf(buf *b, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int rc = buf_vprintf(b, fmt, ap);
+    va_end(ap);
+    return rc;
+}
+
+/* Returns the length of the UTF-8 sequence starting at p, or 0 if the bytes
+ * are not a valid, shortest-form, non-surrogate encoding. */
+static size_t utf8_seq_len(const unsigned char *p, size_t avail)
+{
+    unsigned char c = p[0];
+    if (c < 0x80)
+        return 1;
+    if ((c & 0xE0) == 0xC0) {
+        if (avail < 2 || (p[1] & 0xC0) != 0x80 || c < 0xC2)
+            return 0;
+        return 2;
+    }
+    if ((c & 0xF0) == 0xE0) {
+        if (avail < 3 || (p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80)
+            return 0;
+        if (c == 0xE0 && p[1] < 0xA0) /* overlong */
+            return 0;
+        if (c == 0xED && p[1] >= 0xA0) /* UTF-16 surrogate half */
+            return 0;
+        return 3;
+    }
+    if ((c & 0xF8) == 0xF0) {
+        if (avail < 4 || (p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80)
+            return 0;
+        if (c == 0xF0 && p[1] < 0x90) /* overlong */
+            return 0;
+        if (c > 0xF4 || (c == 0xF4 && p[1] >= 0x90)) /* beyond U+10FFFF */
+            return 0;
+        return 4;
+    }
+    return 0;
+}
+
+int buf_append_json_escaped(buf *b, const char *s, size_t n)
+{
+    static const char hex[] = "0123456789abcdef";
+    const unsigned char *p = (const unsigned char *)s;
+    size_t i = 0;
+
+    if (buf_reserve(b, n) != 0) /* the common case needs no further expansion */
+        return -1;
+
+    while (i < n) {
+        unsigned char c = p[i];
+        if (c >= 0x80) {
+            size_t seq = utf8_seq_len(p + i, n - i);
+            if (seq == 0) {
+                /* Log bytes are arbitrary; keep the record shippable. */
+                if (buf_append(b, "\xEF\xBF\xBD", 3) != 0)
+                    return -1;
+                i++;
+                continue;
+            }
+            if (buf_append(b, p + i, seq) != 0)
+                return -1;
+            i += seq;
+            continue;
+        }
+        i++;
+        switch (c) {
+        case '"':  if (buf_append(b, "\\\"", 2) != 0) return -1; break;
+        case '\\': if (buf_append(b, "\\\\", 2) != 0) return -1; break;
+        case '\n': if (buf_append(b, "\\n", 2) != 0) return -1; break;
+        case '\r': if (buf_append(b, "\\r", 2) != 0) return -1; break;
+        case '\t': if (buf_append(b, "\\t", 2) != 0) return -1; break;
+        case '\b': if (buf_append(b, "\\b", 2) != 0) return -1; break;
+        case '\f': if (buf_append(b, "\\f", 2) != 0) return -1; break;
+        default:
+            if (c < 0x20) {
+                char esc[6] = { '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xF] };
+                if (buf_append(b, esc, 6) != 0)
+                    return -1;
+            } else {
+                if (buf_putc(b, (char)c) != 0)
+                    return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+void buf_reset(buf *b)
+{
+    b->len = 0;
+}
+
+void buf_free(buf *b)
+{
+    free(b->p);
+    b->p   = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+void buf_consume(buf *b, size_t n)
+{
+    if (n >= b->len) {
+        b->len = 0;
+        return;
+    }
+    memmove(b->p, b->p + n, b->len - n);
+    b->len -= n;
+}
+
+/* ----------------------------------------------------------------- time -- */
+
+uint64_t now_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+uint64_t now_real_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
+/* Howard Hinnant civil-date algorithms: no libc calls, no timezone database. */
+static int64_t days_from_civil(int y, int m, int d)
+{
+    y -= (m <= 2);
+    int era = (y >= 0 ? y : y - 399) / 400;
+    int yoe = y - era * 400;              /* [0, 399] */
+    int mp  = (m + 9) % 12;               /* March = 0 */
+    int doy = (153 * mp + 2) / 5 + d - 1; /* [0, 365] */
+    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (int64_t)era * 146097 + doe - 719468;
+}
+
+static void civil_from_days(int64_t z, int *y, int *m, int *d)
+{
+    z += 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    int64_t doe = z - era * 146097;                                      /* [0, 146096] */
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; /* [0, 399] */
+    int64_t yy  = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);               /* [0, 365] */
+    int64_t mp  = (5 * doy + 2) / 153;                                   /* [0, 11] */
+    int64_t dd  = doy - (153 * mp + 2) / 5 + 1;                          /* [1, 31] */
+    int64_t mm  = mp + (mp < 10 ? 3 : -9);                               /* [1, 12] */
+    *y = (int)(yy + (mm <= 2));
+    *m = (int)mm;
+    *d = (int)dd;
+}
+
+static bool is_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static bool two_digits(const char *s, int *out)
+{
+    if (!is_digit(s[0]) || !is_digit(s[1]))
+        return false;
+    *out = (s[0] - '0') * 10 + (s[1] - '0');
+    return true;
+}
+
+static int days_in_month(int y, int m)
+{
+    static const int dm[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (m == 2) {
+        bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        return leap ? 29 : 28;
+    }
+    return dm[m - 1];
+}
+
+bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
+{
+    if (len < 20)
+        return false;
+
+    if (!is_digit(s[0]) || !is_digit(s[1]) || !is_digit(s[2]) || !is_digit(s[3]))
+        return false;
+    int year = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+
+    int month, day, hour, minute, sec;
+    if (s[4] != '-' || !two_digits(s + 5, &month) || s[7] != '-' || !two_digits(s + 8, &day))
+        return false;
+    if (s[10] != 'T' && s[10] != 't' && s[10] != ' ')
+        return false;
+    if (!two_digits(s + 11, &hour) || s[13] != ':' || !two_digits(s + 14, &minute) ||
+        s[16] != ':' || !two_digits(s + 17, &sec))
+        return false;
+
+    if (month < 1 || month > 12 || day < 1 || day > days_in_month(year, month))
+        return false;
+    if (hour > 23 || minute > 59 || sec > 60)
+        return false;
+    if (sec == 60) /* leap second: clamp rather than reject */
+        sec = 59;
+
+    size_t   i    = 19;
+    uint32_t frac = 0;
+    if (i < len && s[i] == '.') {
+        i++;
+        size_t start = i;
+        int    scale = 100000000; /* the first digit is worth 1e8 ns */
+        while (i < len && is_digit(s[i])) {
+            if (scale > 0) {
+                frac += (uint32_t)((s[i] - '0') * scale);
+                scale /= 10;
+            }
+            i++;
+        }
+        if (i == start) /* '.' with no digits after it */
+            return false;
+    }
+
+    int64_t offset_sec = 0;
+    if (i >= len)
+        return false;
+    if (s[i] == 'Z' || s[i] == 'z') {
+        i++;
+    } else if (s[i] == '+' || s[i] == '-') {
+        int sign = s[i] == '-' ? -1 : 1;
+        i++;
+        int oh, om;
+        if (i + 2 > len || !two_digits(s + i, &oh))
+            return false;
+        i += 2;
+        if (i < len && s[i] == ':')
+            i++;
+        if (i + 2 > len || !two_digits(s + i, &om))
+            return false;
+        i += 2;
+        if (oh > 23 || om > 59)
+            return false;
+        offset_sec = sign * (oh * 3600 + om * 60);
+    } else {
+        return false;
+    }
+    if (i != len)
+        return false;
+
+    int64_t secs = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + sec -
+                   offset_sec;
+    if (secs < 0) /* pre-epoch timestamps are not something we ship */
+        return false;
+
+    *out_ns = (uint64_t)secs * 1000000000u + frac;
+    return true;
+}
+
+static char *put_digits(char *p, unsigned v, int width)
+{
+    for (int i = width - 1; i >= 0; i--) {
+        p[i] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    return p + width;
+}
+
+size_t rfc3339_format(uint64_t ns, char *out, size_t cap)
+{
+    if (cap < 31)
+        return 0;
+
+    uint64_t secs = ns / 1000000000u;
+    uint32_t frac = (uint32_t)(ns % 1000000000u);
+    int64_t  days = (int64_t)(secs / 86400u);
+    uint32_t sod  = (uint32_t)(secs % 86400u);
+
+    int y, m, d;
+    civil_from_days(days, &y, &m, &d);
+
+    char *p = out;
+    p    = put_digits(p, (unsigned)y, 4);
+    *p++ = '-';
+    p    = put_digits(p, (unsigned)m, 2);
+    *p++ = '-';
+    p    = put_digits(p, (unsigned)d, 2);
+    *p++ = 'T';
+    p    = put_digits(p, sod / 3600u, 2);
+    *p++ = ':';
+    p    = put_digits(p, (sod / 60u) % 60u, 2);
+    *p++ = ':';
+    p    = put_digits(p, sod % 60u, 2);
+    *p++ = '.';
+    p    = put_digits(p, frac, 9);
+    *p++ = 'Z';
+    *p   = '\0';
+    return (size_t)(p - out);
+}
+
+/* --------------------------------------------------------------- string -- */
+
+/* Returns the position just past the ']' of the bracket expression that starts
+ * at p, or NULL if there is no closing bracket -- in which case the '[' is
+ * matched literally, which is what shells do and what keeps a typo in a config
+ * pattern from silently matching everything. */
+static const char *class_end(const char *p)
+{
+    const char *q = p + 1;
+    if (*q == '!' || *q == '^')
+        q++;
+    if (*q == ']') /* a ']' immediately after the (negated) open is literal */
+        q++;
+    while (*q && *q != ']') {
+        if (*q == '\\' && q[1])
+            q++;
+        q++;
+    }
+    return *q == ']' ? q + 1 : NULL;
+}
+
+static bool class_match(const char *p, unsigned char c)
+{
+    const char *q      = p + 1;
+    bool        negate = false;
+    bool        hit    = false;
+
+    if (*q == '!' || *q == '^') {
+        negate = true;
+        q++;
+    }
+
+    for (bool first = true; *q && (*q != ']' || first); first = false) {
+        if (*q == '\\' && q[1])
+            q++;
+        unsigned char lo = (unsigned char)*q++;
+
+        /* "a-z", but a trailing '-' before the close is a literal '-'. */
+        if (*q == '-' && q[1] && q[1] != ']') {
+            q++;
+            if (*q == '\\' && q[1])
+                q++;
+            unsigned char hi = (unsigned char)*q++;
+            if (c >= lo && c <= hi)
+                hit = true;
+        } else if (c == lo) {
+            hit = true;
+        }
+    }
+    return hit != negate;
+}
+
+bool glob_match_n(const char *pattern, const char *s, size_t n)
+{
+    const char *star  = NULL; /* pattern position just after the last '*' */
+    size_t      retry = 0;    /* subject position that '*' last consumed up to */
+    size_t      i     = 0;
+
+    while (i < n) {
+        if (*pattern == '*') {
+            star  = ++pattern;
+            retry = i;
+            continue; /* a run of '*' collapses; a trailing one ends the loop */
+        }
+
+        unsigned char c    = (unsigned char)s[i];
+        const char   *next = NULL;
+        bool          hit  = false;
+
+        if (*pattern == '?') {
+            hit  = true;
+            next = pattern + 1;
+        } else if (*pattern == '[' && (next = class_end(pattern)) != NULL) {
+            hit = class_match(pattern, c);
+        } else if (*pattern == '\\' && pattern[1]) {
+            hit  = (unsigned char)pattern[1] == c;
+            next = pattern + 2;
+        } else if (*pattern != '\0') {
+            hit  = (unsigned char)*pattern == c;
+            next = pattern + 1;
+        }
+
+        if (hit) {
+            pattern = next;
+            i++;
+        } else if (star) {
+            /* Backtrack: let the last '*' swallow one more byte. Iterative, so
+             * a pattern like "*a*a*a*..." cannot blow the stack. */
+            pattern = star;
+            i       = ++retry;
+        } else {
+            return false;
+        }
+    }
+
+    while (*pattern == '*')
+        pattern++;
+    return *pattern == '\0';
+}
+
+bool glob_match(const char *pattern, const char *s)
+{
+    return glob_match_n(pattern, s, strlen(s));
+}
+
+bool parse_size(const char *s, uint64_t *out_bytes)
+{
+    while (*s == ' ' || *s == '\t')
+        s++;
+    if (!is_digit(*s))
+        return false;
+
+    uint64_t v = 0;
+    while (is_digit(*s)) {
+        if (v > (UINT64_MAX - 9) / 10)
+            return false;
+        v = v * 10 + (uint64_t)(*s - '0');
+        s++;
+    }
+    while (*s == ' ' || *s == '\t')
+        s++;
+
+    char unit[4] = { 0 };
+    for (size_t i = 0; i < 3 && s[i]; i++)
+        unit[i] = (char)tolower((unsigned char)s[i]);
+
+    uint64_t mult;
+    if (unit[0] == '\0')
+        mult = 1u;
+    else if (strcmp(unit, "b") == 0)
+        mult = 1u;
+    else if (strcmp(unit, "k") == 0 || strcmp(unit, "kb") == 0 || strcmp(unit, "kib") == 0)
+        mult = 1024u;
+    else if (strcmp(unit, "m") == 0 || strcmp(unit, "mb") == 0 || strcmp(unit, "mib") == 0)
+        mult = 1048576u;
+    else if (strcmp(unit, "g") == 0 || strcmp(unit, "gb") == 0 || strcmp(unit, "gib") == 0)
+        mult = 1073741824u;
+    else
+        return false;
+
+    if (s[strlen(unit)] != '\0')
+        return false;
+    if (v > UINT64_MAX / mult)
+        return false;
+
+    *out_bytes = v * mult;
+    return true;
+}
+
+bool parse_duration(const char *s, uint64_t *out_ms)
+{
+    while (*s == ' ' || *s == '\t')
+        s++;
+    if (!is_digit(*s))
+        return false;
+
+    uint64_t v = 0;
+    while (is_digit(*s)) {
+        if (v > (UINT64_MAX - 9) / 10)
+            return false;
+        v = v * 10 + (uint64_t)(*s - '0');
+        s++;
+    }
+    while (*s == ' ' || *s == '\t')
+        s++;
+
+    uint64_t mult;
+    if (strcmp(s, "ms") == 0)
+        mult = 1u;
+    else if (strcmp(s, "s") == 0)
+        mult = 1000u;
+    else if (strcmp(s, "m") == 0)
+        mult = 60u * 1000u;
+    else if (strcmp(s, "h") == 0)
+        mult = 60u * 60u * 1000u;
+    else if (*s == '\0' && v == 0) /* a bare 0 needs no unit */
+        mult = 1u;
+    else
+        return false;
+
+    if (v > UINT64_MAX / mult)
+        return false;
+    *out_ms = v * mult;
+    return true;
+}
+
+size_t str_copy(char *dst, size_t dst_size, const char *src)
+{
+    size_t len = strlen(src);
+    if (dst_size) {
+        size_t n = LA_MIN(len, dst_size - 1);
+        memcpy(dst, src, n);
+        dst[n] = '\0';
+    }
+    return len;
+}

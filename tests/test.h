@@ -1,0 +1,74 @@
+/* test.h -- a deliberately tiny assert harness.
+ *
+ * No framework, no registration macros, no forked test processes: a suite is a
+ * function that calls test_run() for each case, and a case is a function full
+ * of CHECK()s. Failures are reported and counted, never fatal, so one broken
+ * parser does not hide the state of everything after it.
+ */
+#ifndef LOGAGENT_TEST_H
+#define LOGAGENT_TEST_H
+
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern unsigned test_checks;
+extern unsigned test_failures;
+
+void test_run(const char *name, void (*fn)(void));
+
+/* Runs only the cases whose name contains `substring`. NULL runs everything. */
+void test_filter(const char *substring);
+
+/* Runs up to `jobs` cases at once, each in a child process, with output kept
+ * in submission order. One -- the default -- runs them in process, which is
+ * what the unit suites want and what a debugger wants. */
+void test_set_jobs(unsigned jobs);
+
+/* Called in each child before its case runs, with the case's index. The
+ * integration suite uses it to give every case a port range of its own. */
+void test_set_child_init(void (*fn)(unsigned index));
+int  test_report(void);
+void test_failf(const char *file, int line, const char *fmt, ...);
+
+#define CHECK(cond)                                             \
+    do {                                                        \
+        test_checks++;                                          \
+        if (!(cond))                                            \
+            test_failf(__FILE__, __LINE__, "CHECK(%s)", #cond); \
+    } while (0)
+
+#define CHECK_U64(actual, expected)                                                    \
+    do {                                                                               \
+        test_checks++;                                                                 \
+        uint64_t la_a_ = (uint64_t)(actual), la_e_ = (uint64_t)(expected);             \
+        if (la_a_ != la_e_)                                                            \
+            test_failf(__FILE__, __LINE__, "%s: got %" PRIu64 ", want %" PRIu64,       \
+                       #actual, la_a_, la_e_);                                         \
+    } while (0)
+
+#define CHECK_STR(actual, expected)                                                    \
+    do {                                                                               \
+        test_checks++;                                                                 \
+        const char *la_a_ = (actual), *la_e_ = (expected);                             \
+        if (!la_a_ || strcmp(la_a_, la_e_) != 0)                                       \
+            test_failf(__FILE__, __LINE__, "%s: got \"%s\", want \"%s\"", #actual,     \
+                       la_a_ ? la_a_ : "(null)", la_e_);                               \
+    } while (0)
+
+/* Compares a possibly non-NUL-terminated region against a C string. */
+#define CHECK_MEM(ptr, len, expected)                                                  \
+    do {                                                                               \
+        test_checks++;                                                                 \
+        size_t      la_l_ = (size_t)(len);                                             \
+        const char *la_e_ = (expected);                                                \
+        size_t      la_el_ = strlen(la_e_);                                            \
+        if (la_l_ != la_el_ || memcmp((ptr), la_e_, la_l_) != 0)                       \
+            test_failf(__FILE__, __LINE__, "%s: got \"%.*s\" (%zu), want \"%s\"",      \
+                       #ptr, (int)la_l_, (const char *)(ptr), la_l_, la_e_);           \
+    } while (0)
+
+#endif /* LOGAGENT_TEST_H */

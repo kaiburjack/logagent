@@ -1,0 +1,171 @@
+#include <string.h>
+
+#include "json.h"
+#include "suites.h"
+#include "test.h"
+
+static arena g_arena;
+
+static json_value *parse(const char *text)
+{
+    arena_reset(&g_arena);
+    return json_parse(&g_arena, text, strlen(text));
+}
+
+static void check_str(const json_value *v, const char *want)
+{
+    CHECK(v != NULL && v->kind == JSON_STRING);
+    if (v && v->kind == JSON_STRING)
+        CHECK_MEM(v->u.str.s, v->u.str.len, want);
+}
+
+static void test_scalars(void)
+{
+    CHECK(parse("null")->kind == JSON_NULL);
+    CHECK(parse("true")->u.b == true);
+    CHECK(parse("false")->u.b == false);
+    check_str(parse("\"\""), "");
+    check_str(parse("  \"padded\"  "), "padded");
+
+    json_value *n = parse("42");
+    CHECK(n->kind == JSON_NUMBER && n->u.num.is_int);
+    CHECK_U64((uint64_t)n->u.num.i, 42);
+    CHECK_MEM(n->u.num.raw, n->u.num.raw_len, "42");
+
+    n = parse("-17");
+    CHECK(n->u.num.is_int && n->u.num.i == -17);
+
+    n = parse("1.5e3");
+    CHECK(n->kind == JSON_NUMBER && !n->u.num.is_int);
+    CHECK_U64((uint64_t)n->u.num.d, 1500);
+}
+
+/* A nanosecond timestamp needs 61 bits and does not survive a double, which is
+ * why the integer and the original text are both kept. */
+static void test_large_integers(void)
+{
+    json_value *n = parse("1755763200123456789");
+    CHECK(n != NULL && n->kind == JSON_NUMBER);
+    if (!n || n->kind != JSON_NUMBER)
+        return;
+    CHECK(n->u.num.is_int);
+    CHECK_U64((uint64_t)n->u.num.i, 1755763200123456789ULL);
+    CHECK_MEM(n->u.num.raw, n->u.num.raw_len, "1755763200123456789");
+}
+
+static void test_objects_and_arrays(void)
+{
+    json_value *v = parse("{\"a\":1,\"b\":[true,null,\"x\"],\"c\":{\"d\":\"e\"}}");
+    CHECK(v != NULL && v->kind == JSON_OBJECT);
+    if (!v || v->kind != JSON_OBJECT)
+        return;
+    CHECK_U64(v->u.obj.count, 3);
+
+    const json_value *arr = json_object_get(v, "b");
+    CHECK(arr && arr->kind == JSON_ARRAY);
+    if (arr && arr->kind == JSON_ARRAY) {
+        CHECK_U64(arr->u.arr.count, 3);
+        CHECK(arr->u.arr.items[0]->kind == JSON_BOOL);
+        CHECK(arr->u.arr.items[1]->kind == JSON_NULL);
+        check_str(arr->u.arr.items[2], "x");
+    }
+
+    const json_value *obj = json_object_get(v, "c");
+    check_str(json_object_get(obj, "d"), "e");
+    CHECK(json_object_get(v, "nope") == NULL);
+
+    /* Members keep document order, which is what the field lifter relies on. */
+    CHECK_MEM(v->u.obj.first->key, v->u.obj.first->key_len, "a");
+}
+
+static void test_string_escapes(void)
+{
+    check_str(parse("\"a\\\"b\""), "a\"b");
+    check_str(parse("\"a\\\\b\""), "a\\b");
+    check_str(parse("\"\\n\\t\\r\\b\\f\\/\""), "\n\t\r\b\f/");
+    check_str(parse("\"\\u0041\\u00e9\""), "A\xC3\xA9");
+    /* A surrogate pair becomes one four-byte code point. */
+    check_str(parse("\"\\ud83d\\ude00\""), "\xF0\x9F\x98\x80");
+    /* A lone surrogate cannot be encoded and becomes U+FFFD. */
+    check_str(parse("\"\\ud83d\""), "\xEF\xBF\xBD");
+
+    /* An escaped NUL is legal JSON and must survive with its length intact. */
+    json_value *v = parse("\"a\\u0000b\"");
+    CHECK(v != NULL && v->kind == JSON_STRING);
+    if (v && v->kind == JSON_STRING) {
+        CHECK_U64(v->u.str.len, 3);
+        CHECK(memcmp(v->u.str.s, "a\0b", 3) == 0);
+    }
+}
+
+static void test_rejections(void)
+{
+    static const char *const BAD[] = {
+        "",          "{",        "}",         "[",         "]",        "{\"a\"}",
+        "{\"a\":}",  "{a:1}",    "[1,]",      "{\"a\":1,}", "01",      "-",
+        ".5",        "1.",       "1e",        "tru",       "nul",     "\"unterminated",
+        "\"\\q\"",   "{\"a\":1} trailing",   "[1 2]",      "\"raw\nnewline\"",
+    };
+
+    for (size_t i = 0; i < sizeof(BAD) / sizeof(BAD[0]); i++)
+        CHECK(parse(BAD[i]) == NULL);
+}
+
+/* Log lines are overwhelmingly not JSON; that has to be cheap and correct. */
+static void test_parse_object_only(void)
+{
+    arena_reset(&g_arena);
+    CHECK(json_parse_object(&g_arena, "hello world", 11) == NULL);
+    CHECK(json_parse_object(&g_arena, "[1,2]", 5) == NULL);
+    CHECK(json_parse_object(&g_arena, "\"a\"", 3) == NULL);
+    CHECK(json_parse_object(&g_arena, "  {\"a\":1}", 9) != NULL);
+    CHECK(json_parse_object(&g_arena, "", 0) == NULL);
+}
+
+static void test_depth_limit(void)
+{
+    buf b = BUF_INIT;
+    for (int i = 0; i < 200; i++)
+        buf_putc(&b, '[');
+    for (int i = 0; i < 200; i++)
+        buf_putc(&b, ']');
+
+    arena_reset(&g_arena);
+    CHECK(json_parse(&g_arena, b.p, b.len) == NULL);
+    buf_free(&b);
+}
+
+static void test_writer(void)
+{
+    buf b = BUF_INIT;
+
+    CHECK(json_write(&b, parse("{\"a\":1,\"b\":[true,null],\"c\":\"x\"}")) == 0);
+    CHECK_MEM(b.p, b.len, "{\"a\":1,\"b\":[true,null],\"c\":\"x\"}");
+
+    /* Numbers go back out exactly as they came in, not through a double. */
+    buf_reset(&b);
+    CHECK(json_write(&b, parse("{\"t\":1755763200123456789}")) == 0);
+    CHECK_MEM(b.p, b.len, "{\"t\":1755763200123456789}");
+
+    buf_reset(&b);
+    CHECK(json_write_string(&b, "quote\"and\nnewline", 17) == 0);
+    CHECK_MEM(b.p, b.len, "\"quote\\\"and\\nnewline\"");
+
+    buf_free(&b);
+}
+
+void suite_json(void)
+{
+    arena_init(&g_arena, 16 * 1024);
+
+    test_run("json/scalars", test_scalars);
+    test_run("json/large-integers", test_large_integers);
+    test_run("json/objects-and-arrays", test_objects_and_arrays);
+    test_run("json/string-escapes", test_string_escapes);
+    test_run("json/rejections", test_rejections);
+    test_run("json/object-only", test_parse_object_only);
+    test_run("json/depth-limit", test_depth_limit);
+    test_run("json/writer", test_writer);
+
+    arena_free(&g_arena);
+}

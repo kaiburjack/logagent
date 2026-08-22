@@ -1,0 +1,36 @@
+# The Linux build environment.
+#
+# logagent is Linux-only (epoll, inotify, signalfd), so it is compiled and
+# tested inside the cluster even when the workstation is a Mac. The pod mounts
+# the same /work the kind node got from the workstation, so there is nothing to
+# copy: edit on the host, compile here.
+#
+#   scripts/devpod.sh up | run <cmd> | sh | down
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: logagent-build
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: builder
+  namespace: logagent-build
+spec:
+  # Tests bind listening sockets and write into /tmp; nothing here needs the
+  # host, apart from the source tree.
+  containers:
+    - name: builder
+      image: gcc:16-trixie
+      command: ["sleep", "infinity"]
+      workingDir: /work
+      volumeMounts:
+        - {name: work, mountPath: /work}
+      resources:
+        requests: {cpu: "1", memory: "1Gi"}
+        limits: {cpu: "6", memory: "8Gi"}
+  volumes:
+    - name: work
+      hostPath:
+        path: /work
+        type: Directory

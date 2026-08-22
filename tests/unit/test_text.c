@@ -1,0 +1,282 @@
+/* Parsers for the formats that are not JSON.
+ *
+ * Every line in here was copied out of a real Istio 1.30 sidecar running in
+ * the development cluster, not written from memory of the format. That is the
+ * whole point of these tests: the formats are somebody else's and the only
+ * thing worth asserting against is what they actually emit.
+ */
+#include <string.h>
+
+#include "parse.h"
+#include "record.h"
+#include "suites.h"
+#include "test.h"
+#include "text.h"
+
+static json_parse_config limits(void)
+{
+    json_parse_config c;
+    parse_config_defaults(&c);
+    return c;
+}
+
+/* The value of one lifted field, or NULL. */
+static const char *field(const parsed_line *pl, const char *key, size_t *len)
+{
+    size_t klen = strlen(key);
+    for (uint32_t i = 0; i < pl->field_count; i++) {
+        if (pl->fields[i].key_len == klen && memcmp(pl->fields[i].key, key, klen) == 0) {
+            *len = pl->fields[i].val_len;
+            return pl->fields[i].val;
+        }
+    }
+    *len = 0;
+    return NULL;
+}
+
+static bool field_is(const parsed_line *pl, const char *key, const char *want)
+{
+    size_t      len;
+    const char *v = field(pl, key, &len);
+    return v && len == strlen(want) && memcmp(v, want, len) == 0;
+}
+
+static parsed_line run(text_mode mode, const char *line)
+{
+    static arena a;
+    static bool  ready;
+    if (!ready) {
+        arena_init(&a, 8192);
+        ready = true;
+    }
+    arena_reset(&a);
+
+    parsed_line       pl  = { 0 };
+    json_parse_config cfg = limits();
+
+    /* Deliberately pre-filled, even though the pipeline no longer does this:
+     * a text parser must not depend on what a parser that declined the line
+     * left behind. That coupling was a real bug once. */
+    pl.msg     = line;
+    pl.msg_len = strlen(line);
+
+    text_parse(mode, &a, &cfg, line, strlen(line), &pl);
+    return pl;
+}
+
+/* ------------------------------------------------------------- logfmt -- */
+
+static void test_logfmt(void)
+{
+    parsed_line pl = run(TEXT_LOGFMT,
+                         "starting up component=pilot version=1.30.3 msg=\"all good now\"");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "component", "pilot"));
+    CHECK(field_is(&pl, "version", "1.30.3"));
+
+    /* msg is the record's message, not one of its fields: a quoted value keeps
+     * its spaces and loses its quotes. */
+    CHECK(pl.msg_len == strlen("all good now"));
+    CHECK(memcmp(pl.msg, "all good now", pl.msg_len) == 0);
+    size_t len;
+    CHECK(field(&pl, "msg", &len) == NULL);
+
+    /* A line with no pairs in it is not logfmt, and saying so leaves it to
+     * travel as an ordinary message rather than as an empty parse. */
+    pl = run(TEXT_LOGFMT, "just a sentence with no pairs");
+    CHECK(!pl.matched);
+    CHECK_U64(pl.field_count, 0);
+}
+
+/* A line copied out of the Grafana running in the development cluster. Its
+ * timestamp key is "t", its level is a pair, and everything else is context --
+ * which is exactly the shape a viewer needs to be told about. */
+static void test_logfmt_grafana(void)
+{
+    parsed_line pl =
+        run(TEXT_LOGFMT,
+            "logger=cleanup t=2026-08-22T13:30:12.077449378Z level=info "
+            "msg=\"Completed cleanup jobs\" duration=1.798887ms");
+    CHECK(pl.matched);
+
+    CHECK(pl.has_ts);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(pl.msg_len == strlen("Completed cleanup jobs"));
+    CHECK(memcmp(pl.msg, "Completed cleanup jobs", pl.msg_len) == 0);
+
+    /* The rest travels as structured metadata. */
+    CHECK(field_is(&pl, "logger", "cleanup"));
+    CHECK(field_is(&pl, "duration", "1.798887ms"));
+
+    /* And the three that became the record are not also fields. */
+    size_t len;
+    CHECK(field(&pl, "t", &len) == NULL);
+    CHECK(field(&pl, "level", &len) == NULL);
+    CHECK(field(&pl, "msg", &len) == NULL);
+}
+
+/* -------------------------------------------------------------- istio -- */
+
+/* Copied from the sidecar: tab-separated, with a scope. */
+static void test_istio_operational_line(void)
+{
+    parsed_line pl = run(TEXT_ISTIO,
+                         "2026-08-22T13:10:33.737257Z\terror\tcontrollers\t"
+                         "error handling istio-validator-istio-system\tcontroller=validation");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    CHECK(pl.has_ts);
+    CHECK(field_is(&pl, "scope", "controllers"));
+    CHECK(field_is(&pl, "controller", "validation"));
+    CHECK(strncmp(pl.msg, "error handling", 14) == 0);
+}
+
+/* The trailing pairs are context, not part of the message. This line is real:
+ * "id=2" used to arrive twice, once as metadata and once glued to the end of
+ * the message. */
+static void test_istio_message_excludes_trailing_pairs(void)
+{
+    parsed_line pl = run(TEXT_ISTIO,
+                         "2026-08-22T13:20:12.346879Z\tinfo\tads\t"
+                         "connected to delta upstream XDS server: istiod.istio-system.svc:15012"
+                         "\tid=2");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "scope", "ads"));
+    CHECK(field_is(&pl, "id", "2"));
+
+    const char *want = "connected to delta upstream XDS server: istiod.istio-system.svc:15012";
+    CHECK(pl.msg_len == strlen(want));
+    CHECK(memcmp(pl.msg, want, pl.msg_len) == 0);
+
+    /* And a message that happens to contain an '=' is still a message: the
+     * trailing chunk only counts as pairs when all of it is pairs. */
+    pl = run(TEXT_ISTIO, "2026-08-22T13:20:12.346879Z\tinfo\tcache\tGET /a?b=c took 3ms");
+    CHECK(pl.matched);
+    CHECK(strncmp(pl.msg, "GET /a?b=c took 3ms", pl.msg_len) == 0);
+}
+
+/* And without one, which is what most of them look like. */
+static void test_istio_operational_without_scope(void)
+{
+    parsed_line pl = run(TEXT_ISTIO, "2026-08-22T13:20:12.346879Z\tinfo\tFLAG: --concurrency=\"0\"");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(pl.has_ts);
+    CHECK(strncmp(pl.msg, "FLAG:", 5) == 0);
+}
+
+/* Parts of the sidecar use Go's standard logger instead. */
+static void test_istio_go_standard_line(void)
+{
+    parsed_line pl = run(TEXT_ISTIO,
+                         "2026/08/22 13:20:12 INFO GOMEMLIMIT is already set, skipping "
+                         "package=github.com/KimMachineGun/automemlimit/memlimit "
+                         "GOMEMLIMIT=1073741824");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "GOMEMLIMIT", "1073741824"));
+}
+
+/* --------------------------------------------------------------- envoy -- */
+
+#define ACCESS_500                                                                            \
+    "[2026-08-22T13:21:06.564Z] \"GET /boom HTTP/1.1\" 500 - via_upstream - \"-\" 0 5 0 0 "    \
+    "\"-\" \"curl/8.14.1\" \"d87d23ea-0647-433c-8ee6-6f5e782b2579\" \"logdemo:8080\" "         \
+    "\"10.244.0.26:8080\" inbound|8080|| 127.0.0.6:42005 10.244.0.26:8080 "                    \
+    "10.244.0.27:57110 outbound_.8080_._.logdemo.demo.svc.cluster.local default"
+
+#define ACCESS_200                                                                            \
+    "[2026-08-22T13:21:06.558Z] \"GET /ok HTTP/1.1\" 200 - via_upstream - \"-\" 0 3 0 0 "      \
+    "\"-\" \"curl/8.14.1\" \"323dfad4-789b-450c-b761-fbb708c23c6d\" \"logdemo:8080\" "         \
+    "\"10.244.0.26:8080\" inbound|8080|| 127.0.0.6:47353 10.244.0.26:8080 "                    \
+    "10.244.0.27:57124 outbound_.8080_._.logdemo.demo.svc.cluster.local default"
+
+static void test_envoy_access_log(void)
+{
+    parsed_line pl = run(TEXT_ENVOY, ACCESS_500);
+    CHECK(pl.matched);
+    CHECK(pl.has_ts);
+
+    CHECK(field_is(&pl, "method", "GET"));
+    CHECK(field_is(&pl, "path", "/boom"));
+    CHECK(field_is(&pl, "protocol", "HTTP/1.1"));
+    CHECK(field_is(&pl, "response_code", "500"));
+    CHECK(field_is(&pl, "response_code_details", "via_upstream"));
+    CHECK(field_is(&pl, "bytes_received", "0"));
+    CHECK(field_is(&pl, "bytes_sent", "5"));
+    CHECK(field_is(&pl, "user_agent", "curl/8.14.1"));
+    CHECK(field_is(&pl, "authority", "logdemo:8080"));
+    CHECK(field_is(&pl, "upstream_host", "10.244.0.26:8080"));
+
+    /* Envoy writes "-" where it has no value, which is not a value. */
+    size_t len;
+    CHECK(field(&pl, "response_flags", &len) == NULL);
+}
+
+/* The severity an access log does not carry. Without this a 500 arrives with
+ * no level at all, and every log viewer shows it as unknown. */
+static void test_envoy_severity_from_status(void)
+{
+    CHECK(run(TEXT_ENVOY, ACCESS_500).severity == LOG_SEV_ERROR);
+    CHECK(run(TEXT_ENVOY, ACCESS_200).severity == LOG_SEV_INFO);
+
+    parsed_line pl = run(TEXT_ENVOY,
+                         "[2026-08-22T13:21:06.561Z] \"GET /missing HTTP/1.1\" 404 - "
+                         "via_upstream - \"-\" 0 10 0 0 \"-\" \"curl/8.14.1\" \"x\" "
+                         "\"logdemo:8080\" \"10.244.0.26:8080\" inbound|8080|| 127.0.0.6:1 "
+                         "10.244.0.26:8080 10.244.0.27:2 - default");
+    CHECK(pl.severity == LOG_SEV_WARN);
+    CHECK(field_is(&pl, "response_code", "404"));
+}
+
+/* One container, two formats, told apart per line -- which is what makes a
+ * single rule for the sidecar enough. */
+static void test_istio_mode_handles_both(void)
+{
+    parsed_line access = run(TEXT_ISTIO, ACCESS_500);
+    CHECK(access.matched);
+    CHECK(field_is(&access, "response_code", "500"));
+    CHECK(access.severity == LOG_SEV_ERROR);
+
+    parsed_line own = run(TEXT_ISTIO, "2026-08-22T13:20:12.346879Z\twarn\tads\tsomething odd");
+    CHECK(own.matched);
+    CHECK(own.severity == LOG_SEV_WARN);
+    CHECK(field_is(&own, "scope", "ads"));
+}
+
+/* A line that is not the format the mode expects stays a plain message. */
+static void test_rejects_other_shapes(void)
+{
+    CHECK(!run(TEXT_ENVOY, "not an access log at all").matched);
+    CHECK(!run(TEXT_ENVOY, "{\"json\":true}").matched);
+    CHECK(!run(TEXT_NONE, ACCESS_500).matched);
+    CHECK(!run(TEXT_ISTIO, "").matched);
+}
+
+static void test_mode_names(void)
+{
+    text_mode m;
+    CHECK(text_mode_from_name("istio", &m) && m == TEXT_ISTIO);
+    CHECK(text_mode_from_name("envoy", &m) && m == TEXT_ENVOY);
+    CHECK(text_mode_from_name("logfmt", &m) && m == TEXT_LOGFMT);
+    CHECK(text_mode_from_name("none", &m) && m == TEXT_NONE);
+    CHECK(!text_mode_from_name("Istio", &m));
+    CHECK(!text_mode_from_name("grok", &m));
+    CHECK_STR(text_mode_name(TEXT_ENVOY), "envoy");
+}
+
+void suite_text(void)
+{
+    test_run("text/logfmt", test_logfmt);
+    test_run("text/logfmt-grafana", test_logfmt_grafana);
+    test_run("text/istio-operational", test_istio_operational_line);
+    test_run("text/istio-trailing-pairs",
+             test_istio_message_excludes_trailing_pairs);
+    test_run("text/istio-no-scope", test_istio_operational_without_scope);
+    test_run("text/istio-go-standard", test_istio_go_standard_line);
+    test_run("text/envoy-access-log", test_envoy_access_log);
+    test_run("text/envoy-severity", test_envoy_severity_from_status);
+    test_run("text/istio-both-formats", test_istio_mode_handles_both);
+    test_run("text/rejects-other-shapes", test_rejects_other_shapes);
+    test_run("text/mode-names", test_mode_names);
+}

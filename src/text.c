@@ -1,0 +1,530 @@
+/* text.c -- see text.h. */
+#include "text.h"
+
+#include <string.h>
+
+#include "record.h"
+#include "util.h"
+
+/* ------------------------------------------------------------- helpers -- */
+
+/* A slice of the line being parsed. */
+typedef struct {
+    const char *s;
+    size_t      len;
+} token;
+
+static bool add_field(parsed_line *out, const json_parse_config *cfg, const char *key,
+                      size_t key_len, const char *val, size_t val_len)
+{
+    if (out->field_count >= PARSE_MAX_FIELDS || out->field_count >= cfg->max_fields)
+        return false;
+    if (key_len == 0)
+        return false;
+    if (val_len > cfg->max_field_bytes)
+        val_len = cfg->max_field_bytes;
+
+    out->fields[out->field_count].key     = key;
+    out->fields[out->field_count].key_len = (uint32_t)key_len;
+    out->fields[out->field_count].val     = val;
+    out->fields[out->field_count].val_len = (uint32_t)val_len;
+    out->field_count++;
+    return true;
+}
+
+static bool key_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == '.' || c == '-';
+}
+
+/* key=value, key="value with spaces". Anything that is not a pair is skipped
+ * rather than treated as an error: a logfmt line is usually a sentence with
+ * some pairs at the end. */
+static uint32_t lift_logfmt(parsed_line *out, const json_parse_config *cfg, const char *s,
+                            size_t len)
+{
+    uint32_t added = 0;
+
+    for (size_t i = 0; i < len;) {
+        if (!key_char(s[i])) {
+            i++;
+            continue;
+        }
+        size_t key_start = i;
+        while (i < len && key_char(s[i]))
+            i++;
+        if (i >= len || s[i] != '=' || i == key_start) {
+            /* Not a pair; skip to the next separator so a word containing no
+             * '=' is not rescanned character by character. */
+            while (i < len && s[i] != ' ' && s[i] != '\t')
+                i++;
+            continue;
+        }
+
+        size_t key_len = i - key_start;
+        i++; /* the '=' */
+
+        size_t val_start;
+        size_t val_len;
+        if (i < len && s[i] == '"') {
+            i++;
+            val_start = i;
+            while (i < len && s[i] != '"')
+                i++;
+            val_len = i - val_start;
+            if (i < len)
+                i++; /* the closing quote */
+        } else {
+            val_start = i;
+            while (i < len && s[i] != ' ' && s[i] != '\t')
+                i++;
+            val_len = i - val_start;
+        }
+
+        if (add_field(out, cfg, s + key_start, key_len, s + val_start, val_len))
+            added++;
+    }
+    return added;
+}
+
+/* Whether `key` is one of a configured list. */
+static bool key_in(const char *const *keys, uint32_t count, const char *key, size_t key_len)
+{
+    for (uint32_t i = 0; i < count; i++)
+        if (strlen(keys[i]) == key_len && memcmp(keys[i], key, key_len) == 0)
+            return true;
+    return false;
+}
+
+/* logfmt as a first-class format rather than as a bag of pairs.
+ *
+ * Grafana, Loki and most of the Go ecosystem write
+ *
+ *   logger=cleanup t=2026-08-22T13:30:12Z level=info msg="Completed cleanup jobs" duration=1.8ms
+ *
+ * which carries everything a record needs: a timestamp, a severity and a
+ * message, plus context. Treating those three as ordinary fields would leave
+ * the record with no level, no time of its own, and the whole line as its
+ * message -- which is exactly how such logs look in a viewer that does not
+ * know the format. So the same key lists the JSON path uses decide which pairs
+ * are the record itself and which are context. */
+static bool parse_logfmt_line(const json_parse_config *cfg, const char *line, size_t len,
+                              parsed_line *out)
+{
+    uint32_t pairs = 0;
+
+    /* Tracked locally rather than through out->msg, so that this does not
+     * depend on what a parser that ran earlier left behind. */
+    const char *msg     = NULL;
+    size_t      msg_len = 0;
+
+    for (size_t i = 0; i < len;) {
+        if (!key_char(line[i])) {
+            i++;
+            continue;
+        }
+        size_t key_start = i;
+        while (i < len && key_char(line[i]))
+            i++;
+        if (i >= len || line[i] != '=' || i == key_start) {
+            while (i < len && line[i] != ' ' && line[i] != '\t')
+                i++;
+            continue;
+        }
+
+        const char *key     = line + key_start;
+        size_t      key_len = i - key_start;
+        i++;
+
+        size_t val_start, val_len;
+        if (i < len && line[i] == '"') {
+            i++;
+            val_start = i;
+            while (i < len && line[i] != '"')
+                i++;
+            val_len = i - val_start;
+            if (i < len)
+                i++;
+        } else {
+            val_start = i;
+            while (i < len && line[i] != ' ' && line[i] != '\t')
+                i++;
+            val_len = i - val_start;
+        }
+
+        const char *val = line + val_start;
+        pairs++;
+
+        if (!out->has_ts && key_in(cfg->time_keys, cfg->time_key_count, key, key_len)) {
+            if (rfc3339_parse(val, val_len, &out->ts_ns)) {
+                out->has_ts = true;
+                continue;
+            }
+        }
+        if (out->severity == LOG_SEV_UNKNOWN &&
+            key_in(cfg->severity_keys, cfg->severity_key_count, key, key_len)) {
+            log_severity sev;
+            if (log_severity_parse(val, val_len, &sev)) {
+                out->severity = sev;
+                continue;
+            }
+        }
+        if (!msg && key_in(cfg->message_keys, cfg->message_key_count, key, key_len)) {
+            msg     = val;
+            msg_len = val_len;
+            continue;
+        }
+
+        if (cfg->lift_fields)
+            add_field(out, cfg, key, key_len, val, val_len);
+    }
+
+    if (pairs == 0)
+        return false;
+
+    /* No message key: the line itself is the message. Better than an empty
+     * record, and it is what the line means. */
+    out->msg     = msg ? msg : line;
+    out->msg_len = msg ? msg_len : len;
+    out->matched = true;
+    return true;
+}
+
+/* --------------------------------------------------------------- istio -- */
+
+/* The sidecar's own lines:
+ *
+ *   2026-08-22T13:10:33.737257Z\terror\tcontrollers\tmessage\tkey=value
+ *
+ * The scope is optional -- some components leave it out -- so the message is
+ * "everything after the level, minus a leading scope if there is more than one
+ * field left".
+ */
+/* Whether a chunk is a run of key=value pairs rather than prose: every
+ * whitespace-separated token in it carries an '='. Istio puts its structured
+ * context in a tab-separated chunk of its own at the end of the line, and
+ * telling that chunk from the message is the difference between
+ *
+ *   msg="connected to ... svc:15012\tid=2"  with id=2 also in the metadata
+ *
+ * and the message actually being the message. */
+static bool looks_like_pairs(const char *s, size_t len)
+{
+    if (len == 0)
+        return false;
+
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && s[i] == ' ')
+            i++;
+        if (i >= len)
+            break;
+        size_t start = i;
+        while (i < len && s[i] != ' ')
+            i++;
+        if (!memchr(s + start, '=', i - start))
+            return false;
+    }
+    return true;
+}
+
+/* The sidecar's own lines:
+ *
+ *   2026-08-22T13:10:33.737257Z\terror\tcontrollers\tmessage\tkey=value
+ *
+ * Both the scope and the trailing pairs are optional, and the message may
+ * contain anything including tabs-worth of punctuation -- so the body is split
+ * on tabs and the pieces identified by shape rather than by position alone.
+ */
+static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                             size_t len, parsed_line *out)
+{
+    const char *t1 = memchr(line, '\t', len);
+    if (!t1)
+        return false;
+
+    size_t ts_len = (size_t)(t1 - line);
+    if (!rfc3339_parse(line, ts_len, &out->ts_ns))
+        return false;
+    out->has_ts = true;
+
+    const char *rest     = t1 + 1;
+    size_t      rest_len = len - ts_len - 1;
+
+    const char *t2 = memchr(rest, '\t', rest_len);
+    if (!t2)
+        return false;
+
+    size_t       lvl_len = (size_t)(t2 - rest);
+    log_severity sev;
+    if (log_severity_parse(rest, lvl_len, &sev))
+        out->severity = sev;
+
+    /* What is left, split on tabs. */
+    const char *body     = t2 + 1;
+    size_t      body_len = rest_len - lvl_len - 1;
+
+    token chunk[4];
+    uint32_t n = 0;
+    for (size_t i = 0; i <= body_len && n < LA_ARRAY_LEN(chunk);) {
+        const char *tab = memchr(body + i, '\t', body_len - i);
+        size_t      end = tab ? (size_t)(tab - body) : body_len;
+        chunk[n].s      = body + i;
+        chunk[n].len    = end - i;
+        n++;
+        if (!tab)
+            break;
+        i = end + 1;
+    }
+    if (n == 0)
+        return false;
+
+    /* A trailing chunk of pairs is context, not part of the message. */
+    if (n > 1 && looks_like_pairs(chunk[n - 1].s, chunk[n - 1].len)) {
+        lift_logfmt(out, cfg, chunk[n - 1].s, chunk[n - 1].len);
+        n--;
+    }
+
+    /* With two or more chunks left, the first is the scope: it is a short
+     * identifier and the message is everything after it. With one, there is no
+     * scope -- keeping the content as the message beats guessing. */
+    uint32_t first = 0;
+    if (n >= 2) {
+        add_field(out, cfg, "scope", 5, chunk[0].s, chunk[0].len);
+        first = 1;
+    }
+
+    out->msg     = chunk[first].s;
+    out->msg_len = (size_t)((chunk[n - 1].s + chunk[n - 1].len) - chunk[first].s);
+    out->matched = true;
+    (void)scratch;
+    return true;
+}
+
+/* Some of what runs inside the sidecar predates Istio's own format and uses
+ * Go's standard logger: "2026/08/22 13:20:12 INFO message key=value". Worth
+ * recognising because otherwise those lines arrive with no level at all. */
+static bool parse_go_std_line(const json_parse_config *cfg, const char *line, size_t len,
+                              parsed_line *out)
+{
+    /* date, time, LEVEL -- three space-separated tokens, then the message. */
+    size_t at = 0, tokens = 0, starts[3] = { 0 }, lens[3] = { 0 };
+    while (at < len && tokens < 3) {
+        while (at < len && line[at] == ' ')
+            at++;
+        starts[tokens] = at;
+        while (at < len && line[at] != ' ')
+            at++;
+        lens[tokens] = at - starts[tokens];
+        tokens++;
+    }
+    if (tokens < 3 || lens[0] != 10 || line[starts[0] + 4] != '/')
+        return false;
+
+    log_severity sev;
+    if (!log_severity_parse(line + starts[2], lens[2], &sev))
+        return false;
+    out->severity = sev;
+
+    while (at < len && line[at] == ' ')
+        at++;
+    lift_logfmt(out, cfg, line + at, len - at);
+
+    out->msg     = line + at;
+    out->msg_len = len - at;
+    out->matched = true;
+    return true;
+}
+
+/* --------------------------------------------------------------- envoy -- */
+
+/* Envoy's default access log line is positional, with three kinds of token:
+ * [bracketed], "quoted", and bare. Splitting on that alone gets every field
+ * without knowing what any of them mean. */
+
+#define ENVOY_MAX_TOKENS 32
+
+static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap)
+{
+    uint32_t n = 0;
+    for (size_t i = 0; i < len && n < cap;) {
+        while (i < len && line[i] == ' ')
+            i++;
+        if (i >= len)
+            break;
+
+        char close = 0;
+        if (line[i] == '[')
+            close = ']';
+        else if (line[i] == '"')
+            close = '"';
+
+        if (close) {
+            i++;
+            size_t start = i;
+            while (i < len && line[i] != close)
+                i++;
+            out[n].s   = line + start;
+            out[n].len = i - start;
+            n++;
+            if (i < len)
+                i++;
+            continue;
+        }
+
+        size_t start = i;
+        while (i < len && line[i] != ' ')
+            i++;
+        out[n].s   = line + start;
+        out[n].len = i - start;
+        n++;
+    }
+    return n;
+}
+
+/* The field at each position, in Istio's default access log format. NULL means
+ * "present but not worth lifting" -- the addresses and the request id are
+ * mostly noise, and every lifted field costs bytes on every line. */
+static const char *const ENVOY_FIELDS[] = {
+    NULL,             /* [start_time], handled as the timestamp */
+    NULL,             /* "METHOD PATH PROTOCOL", split below */
+    "response_code",  "response_flags", "response_code_details", NULL, /* termination details */
+    NULL,                                                             /* transport failure */
+    "bytes_received", "bytes_sent",     "duration",
+    NULL, /* upstream service time */
+    NULL, /* x-forwarded-for */
+    "user_agent",
+    NULL, /* request id */
+    "authority",      "upstream_host",  "upstream_cluster",
+};
+
+static bool parse_envoy_line(const json_parse_config *cfg, const char *line, size_t len,
+                             parsed_line *out)
+{
+    if (len == 0 || line[0] != '[')
+        return false;
+
+    token tok[ENVOY_MAX_TOKENS];
+    uint32_t n = tokenize(line, len, tok, ENVOY_MAX_TOKENS);
+    if (n < 3)
+        return false;
+
+    /* [start_time] */
+    if (rfc3339_parse(tok[0].s, tok[0].len, &out->ts_ns))
+        out->has_ts = true;
+
+    /* "GET /ok HTTP/1.1" */
+    const char *req      = tok[1].s;
+    size_t      req_len  = tok[1].len;
+    const char *sp1      = memchr(req, ' ', req_len);
+    if (sp1) {
+        size_t      method_len = (size_t)(sp1 - req);
+        const char *after      = sp1 + 1;
+        size_t      after_len  = req_len - method_len - 1;
+        const char *sp2        = memchr(after, ' ', after_len);
+        add_field(out, cfg, "method", 6, req, method_len);
+        if (sp2) {
+            add_field(out, cfg, "path", 4, after, (size_t)(sp2 - after));
+            add_field(out, cfg, "protocol", 8, sp2 + 1, after_len - (size_t)(sp2 - after) - 1);
+        } else {
+            add_field(out, cfg, "path", 4, after, after_len);
+        }
+    }
+
+    for (uint32_t i = 2; i < n && i < LA_ARRAY_LEN(ENVOY_FIELDS); i++) {
+        const char *name = ENVOY_FIELDS[i];
+        if (!name || tok[i].len == 0)
+            continue;
+        /* Envoy writes "-" for a field it has no value for. */
+        if (tok[i].len == 1 && tok[i].s[0] == '-')
+            continue;
+        add_field(out, cfg, name, strlen(name), tok[i].s, tok[i].len);
+    }
+
+    /* The status code is the one thing here that everybody wants to filter on,
+     * and an access log with no severity of its own is hard to look at. This
+     * is derived rather than reported -- 5xx is an error, 4xx is a warning --
+     * and it is the only place in the agent where a severity is inferred from
+     * something other than the application saying so. */
+    if (tok[2].len >= 1) {
+        char c = tok[2].s[0];
+        if (c == '5')
+            out->severity = LOG_SEV_ERROR;
+        else if (c == '4')
+            out->severity = LOG_SEV_WARN;
+        else if (c == '2' || c == '3')
+            out->severity = LOG_SEV_INFO;
+    }
+
+    out->msg     = line;
+    out->msg_len = len;
+    out->matched = true;
+    return true;
+}
+
+/* ----------------------------------------------------------------- api -- */
+
+bool text_mode_from_name(const char *name, text_mode *out)
+{
+    static const struct {
+        const char *name;
+        text_mode   mode;
+    } NAMES[] = {
+        { "none", TEXT_NONE },
+        { "logfmt", TEXT_LOGFMT },
+        { "istio", TEXT_ISTIO },
+        { "envoy", TEXT_ENVOY },
+    };
+    for (size_t i = 0; i < LA_ARRAY_LEN(NAMES); i++) {
+        if (strcmp(name, NAMES[i].name) == 0) {
+            *out = NAMES[i].mode;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *text_mode_name(text_mode mode)
+{
+    switch (mode) {
+    case TEXT_LOGFMT: return "logfmt";
+    case TEXT_ISTIO:  return "istio";
+    case TEXT_ENVOY:  return "envoy";
+    case TEXT_NONE:   break;
+    }
+    return "none";
+}
+
+bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, const char *line,
+                size_t len, parsed_line *out)
+{
+    if (mode == TEXT_NONE || len == 0)
+        return false;
+
+    switch (mode) {
+    case TEXT_ENVOY:
+        return parse_envoy_line(cfg, line, len, out);
+
+    case TEXT_ISTIO:
+        /* One container, two formats: the sidecar writes its own operational
+         * lines and Envoy's access log to the same stream, and which one a
+         * line is can be told from its first character. */
+        if (line[0] == '[')
+            return parse_envoy_line(cfg, line, len, out);
+        if (parse_istio_line(scratch, cfg, line, len, out))
+            return true;
+        if (parse_go_std_line(cfg, line, len, out))
+            return true;
+        /* Anything else in that stream is treated as logfmt, which is what
+         * the rest of the Go ecosystem writes. */
+        return parse_logfmt_line(cfg, line, len, out);
+
+    case TEXT_LOGFMT:
+        return parse_logfmt_line(cfg, line, len, out);
+
+    case TEXT_NONE:
+        break;
+    }
+    return false;
+}

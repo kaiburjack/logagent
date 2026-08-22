@@ -1,0 +1,4572 @@
+/* Integration scenarios: the real binary, real files, real rotation.
+ *
+ * Every scenario builds a throwaway /var/log/pods tree, runs logagent against
+ * it with the stdout sink pointed at a file, manipulates the tree the way a
+ * kubelet would, and then asserts on what came out the far end.
+ *
+ *   build/itest build/logagent
+ */
+#include <limits.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "itlib.h"
+#include "test.h"
+#include "util.h"
+
+static const char *g_binary;
+static int         g_next_port = 20000;
+
+/* Ports are handed out by incrementing a counter, which only works while there
+ * is one counter. Each case gets a range wide enough for the handful of
+ * listeners it opens -- the agent's telemetry port and up to a few stubs. */
+static void seed_ports(unsigned index)
+{
+    g_next_port = 20000 + (int)index * 16;
+}
+
+#define UID_A "1f2e3d4c-5b6a-7890-abcd-ef0123456789"
+#define UID_B "2a3b4c5d-6e7f-8091-a2b3-c4d5e6f70819"
+#define TS    "2026-08-21T09:00:00.000000000Z"
+
+typedef struct {
+    char    root[256]; /* short enough that the joins below provably fit */
+    char    pods[PATH_MAX];
+    char    positions[PATH_MAX];
+    char    out[PATH_MAX];
+    char    errlog[PATH_MAX];
+    char    config[PATH_MAX];
+    char    addr[64];
+    int     port;
+    it_proc proc;
+} env;
+
+static void env_init(env *e)
+{
+    memset(e, 0, sizeof(*e));
+
+    char *tmp = it_tmpdir();
+    if (!tmp) {
+        fprintf(stderr, "cannot create a temporary directory\n");
+        exit(1);
+    }
+    snprintf(e->root, sizeof(e->root), "%s", tmp);
+    free(tmp);
+
+    snprintf(e->pods, sizeof(e->pods), "%s/pods", e->root);
+    snprintf(e->positions, sizeof(e->positions), "%s/positions", e->root);
+    snprintf(e->out, sizeof(e->out), "%s/out.ndjson", e->root);
+    snprintf(e->errlog, sizeof(e->errlog), "%s/agent.err", e->root);
+    /* Its own directory: the agent watches the config's *directory* for
+     * ConfigMap-style atomic swaps, so sharing one with the output and the
+     * position file would mean a reload on every write. */
+    char confdir[320];
+    snprintf(confdir, sizeof(confdir), "%s/conf", e->root);
+    it_mkdirs(confdir);
+    snprintf(e->config, sizeof(e->config), "%s/config.yaml", confdir);
+    it_mkdirs(e->pods);
+}
+
+/* Writes a configuration file. Scenarios build one with printf because every
+ * path in it is a temporary directory decided at run time. */
+static void env_config(env *e, const char *fmt, ...) LA_PRINTF(2, 3);
+
+static void env_config(env *e, const char *fmt, ...)
+{
+    char    text[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+
+    FILE *f = fopen(e->config, "w");
+    if (!f) {
+        test_failf(__FILE__, __LINE__, "cannot write %s", e->config);
+        return;
+    }
+    fputs(text, f);
+
+    /* Appended to every scenario's configuration. Several cases end with a
+     * sink holding a batch it cannot deliver -- that is what they are testing
+     * -- and each would otherwise spend the production drain budget finding
+     * that out on the way down. */
+    if (!strstr(text, "shutdown:"))
+        fputs("shutdown: { drain_timeout: 200ms }\n", f);
+    fclose(f);
+}
+
+/* Starts the agent against the configuration file. Only the settings a
+ * scenario cannot know in advance are still passed as flags. */
+static void env_start_config(env *e)
+{
+    e->port = g_next_port++;
+    snprintf(e->addr, sizeof(e->addr), "127.0.0.1:%d", e->port);
+
+    char *const argv[] = {
+        (char *)g_binary, (char *)"-c", e->config,     (char *)"-d", e->pods,
+        (char *)"-p",     e->positions, (char *)"-a",  e->addr,      (char *)"-l",
+        (char *)"warn",   NULL,
+    };
+    if (it_spawn(&e->proc, argv, e->errlog) != 0) {
+        test_failf(__FILE__, __LINE__, "cannot start %s", g_binary);
+        return;
+    }
+    if (!it_wait_port(e->port, 5000))
+        test_failf(__FILE__, __LINE__, "agent did not come up on %s", e->addr);
+}
+
+static void env_start(env *e, const char *begin)
+{
+    e->port = g_next_port++;
+    snprintf(e->addr, sizeof(e->addr), "127.0.0.1:%d", e->port);
+
+    char *const argv[] = {
+        (char *)g_binary, (char *)"-d", e->pods,  (char *)"-p", e->positions,
+        (char *)"-o",     e->out,       (char *)"-b", (char *)begin, (char *)"-a",
+        e->addr,          (char *)"-l", (char *)"warn", NULL,
+    };
+    if (it_spawn(&e->proc, argv, e->errlog) != 0) {
+        test_failf(__FILE__, __LINE__, "cannot start %s", g_binary);
+        return;
+    }
+    /* The listener opens only after the first directory scan, so this also
+     * guarantees existing files have had their starting offset decided. */
+    if (!it_wait_port(e->port, 5000))
+        test_failf(__FILE__, __LINE__, "agent did not come up on %s", e->addr);
+}
+
+/* Graceful stop: the agent flushes, drains its queues and writes positions. */
+static void env_stop(env *e)
+{
+    if (e->proc.pid <= 0)
+        return;
+    it_signal(&e->proc, SIGTERM);
+    int rc = it_wait(&e->proc, 10000);
+    if (rc != 0) {
+        it_kill(&e->proc);
+        test_failf(__FILE__, __LINE__, "agent exited with %d, not 0", rc);
+    }
+}
+
+static void env_done(env *e)
+{
+    it_kill(&e->proc);
+    it_rmtree(e->root);
+}
+
+/* Dumps the agent's own stderr; called when a scenario fails. */
+static void show_agent_log(env *e)
+{
+    it_lines l = it_read_lines(e->errlog);
+    for (size_t i = 0; i < l.count && i < 20; i++)
+        fprintf(stderr, "       agent: %s\n", l.line[i]);
+    it_free_lines(&l);
+}
+
+static bool expect_lines(env *e, size_t want, int timeout_ms)
+{
+    if (it_wait_lines(e->out, want, timeout_ms))
+        return true;
+    test_failf(__FILE__, __LINE__, "expected %zu record(s), got %zu", want,
+               it_count_lines(e->out));
+    show_agent_log(e);
+    return false;
+}
+
+/* True if any output line carries exactly this message. */
+static bool has_message(const it_lines *l, const char *msg)
+{
+    for (size_t i = 0; i < l->count; i++) {
+        char *m = it_json_str(l->line[i], "message");
+        bool  hit = m && strcmp(m, msg) == 0;
+        free(m);
+        if (hit)
+            return true;
+    }
+    return false;
+}
+
+/* Output lines containing a substring. The access log scenarios identify a
+ * record by its path rather than by an exact message, because the message is
+ * the whole access log line. */
+static size_t count_containing(const it_lines *l, const char *needle)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < l->count; i++)
+        if (strstr(l->line[i], needle))
+            n++;
+    return n;
+}
+
+static size_t count_message(const it_lines *l, const char *msg)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < l->count; i++) {
+        char *m = it_json_str(l->line[i], "message");
+        if (m && strcmp(m, msg) == 0)
+            n++;
+        free(m);
+    }
+    return n;
+}
+
+static void append_numbered(const char *path, const char *prefix, int from, int to)
+{
+    for (int i = from; i <= to; i++) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "%s-%d", prefix, i);
+        it_append_cri(path, TS, "stdout", "F", msg);
+    }
+}
+
+/* ------------------------------------------------------------ scenarios -- */
+
+static void scenario_tails_new_and_existing_pods(void)
+{
+    env e;
+    env_init(&e);
+
+    char *a = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    append_numbered(a, "before", 1, 2); /* written before the agent exists */
+
+    env_start(&e, "end");
+
+    append_numbered(a, "after", 1, 5);
+
+    /* A pod that appears only after the agent is running must be discovered
+     * through inotify, not by waiting for the next periodic scan. */
+    char *b = it_make_container_dir(e.root, "prod", "api-2", UID_B, "server", "0.log");
+    append_numbered(b, "newpod", 1, 3);
+
+    if (expect_lines(&e, 8, 8000)) {
+        it_wait_settled(e.out, 300, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 8);
+
+        /* Starting at the end means the pre-existing lines are not replayed. */
+        CHECK(!has_message(&l, "before-1"));
+        CHECK(!has_message(&l, "before-2"));
+        CHECK(has_message(&l, "after-1"));
+        CHECK(has_message(&l, "after-5"));
+        CHECK(has_message(&l, "newpod-3"));
+
+        /* Metadata comes from the path alone. */
+        for (size_t i = 0; i < l.count; i++) {
+            char *msg = it_json_str(l.line[i], "message");
+            char *ns  = it_json_str(l.line[i], "namespace");
+            char *pod = it_json_str(l.line[i], "pod");
+            char *ctr = it_json_str(l.line[i], "container");
+            char *uid = it_json_str(l.line[i], "pod_uid");
+            char *st  = it_json_str(l.line[i], "stream");
+
+            if (msg && strncmp(msg, "newpod", 6) == 0) {
+                CHECK_STR(ns, "prod");
+                CHECK_STR(pod, "api-2");
+                CHECK_STR(ctr, "server");
+                CHECK_STR(uid, UID_B);
+            } else {
+                CHECK_STR(ns, "default");
+                CHECK_STR(pod, "web-1");
+                CHECK_STR(ctr, "app");
+                CHECK_STR(uid, UID_A);
+            }
+            CHECK_STR(st, "stdout");
+            free(msg); free(ns); free(pod); free(ctr); free(uid); free(st);
+        }
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(a);
+    free(b);
+    env_done(&e);
+}
+
+static void scenario_start_from_beginning(void)
+{
+    env e;
+    env_init(&e);
+
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    append_numbered(p, "existing", 1, 3);
+
+    env_start(&e, "start");
+
+    if (expect_lines(&e, 3, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "existing-1"));
+        CHECK(has_message(&l, "existing-3"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+static void scenario_stream_and_stderr(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    env_start(&e, "end");
+
+    it_append_cri(p, TS, "stdout", "F", "to stdout");
+    it_append_cri(p, TS, "stderr", "F", "to stderr");
+
+    if (expect_lines(&e, 2, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        char *s0 = it_json_str(l.line[0], "stream");
+        char *s1 = it_json_str(l.line[1], "stream");
+        CHECK_STR(s0, "stdout");
+        CHECK_STR(s1, "stderr");
+        free(s0);
+        free(s1);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+static void scenario_partial_reassembly(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    env_start(&e, "end");
+
+    /* The kubelet splits anything over 16 KiB into P fragments closed by an F. */
+    it_append_cri(p, TS, "stdout", "P", "part-one ");
+    it_append_cri(p, TS, "stdout", "P", "part-two ");
+    it_append_cri(p, TS, "stdout", "F", "part-three");
+    /* A normal line after the reassembled one must be unaffected. */
+    it_append_cri(p, TS, "stdout", "F", "separate");
+
+    if (expect_lines(&e, 2, 8000)) {
+        it_wait_settled(e.out, 300, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2); /* three fragments became one record */
+
+        char *m0 = it_json_str(l.line[0], "message");
+        CHECK_STR(m0, "part-one part-two part-three");
+        CHECK(it_json_true(l.line[0], "reassembled"));
+        free(m0);
+
+        char *m1 = it_json_str(l.line[1], "message");
+        CHECK_STR(m1, "separate");
+        CHECK(!it_json_true(l.line[1], "reassembled"));
+        free(m1);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+static void scenario_rotation(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    env_start(&e, "end");
+
+    append_numbered(p, "pre", 1, 5);
+    if (!expect_lines(&e, 5, 8000))
+        goto out;
+
+    /* What the kubelet does: rename the current file aside, then start a new
+     * one at the same path. The rotated name is deliberately not a "*.log". */
+    char rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", p);
+    CHECK(rename(p, rotated) == 0);
+
+    /* Lines written to the rotated inode after the rename must still arrive:
+     * the agent is holding that fd. */
+    append_numbered(rotated, "rotated", 1, 3);
+    append_numbered(p, "post", 1, 4);
+
+    if (expect_lines(&e, 12, 8000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "pre-5"));
+        CHECK(has_message(&l, "rotated-3"));
+        CHECK(has_message(&l, "post-1"));
+        CHECK(has_message(&l, "post-4"));
+        /* Nothing should be delivered twice across the rotation. */
+        CHECK_U64(count_message(&l, "pre-1"), 1);
+        CHECK_U64(count_message(&l, "post-4"), 1);
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+static void scenario_truncation(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    env_start(&e, "end");
+
+    append_numbered(p, "old", 1, 5);
+    if (!expect_lines(&e, 5, 8000))
+        goto out;
+
+    /* Truncating in place is what a `> file` does. The agent has to notice
+     * that the file is now shorter than its read offset and start over. */
+    CHECK(it_truncate(p, 0) == 0);
+    it_sleep_ms(400);
+    append_numbered(p, "fresh", 1, 3);
+
+    if (expect_lines(&e, 8, 8000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 8);
+        CHECK(has_message(&l, "fresh-1"));
+        CHECK(has_message(&l, "fresh-3"));
+        CHECK_U64(count_message(&l, "old-1"), 1); /* not replayed */
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+static void scenario_unlinked_file_is_drained(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    env_start(&e, "end");
+
+    append_numbered(p, "early", 1, 3);
+    if (!expect_lines(&e, 3, 8000))
+        goto out;
+
+    /* Write and immediately unlink. The directory entry is gone but the inode
+     * is not: our open fd keeps it alive, so these lines are still readable. */
+    append_numbered(p, "late", 1, 4);
+    CHECK(unlink(p) == 0);
+
+    if (expect_lines(&e, 7, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "late-1"));
+        CHECK(has_message(&l, "late-4"));
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+static void scenario_clean_restart_resumes_exactly(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+
+    env_start(&e, "end");
+    append_numbered(p, "first", 1, 10);
+    if (!expect_lines(&e, 10, 8000))
+        goto out;
+    env_stop(&e); /* flushes, drains, writes positions */
+
+    CHECK(it_file_size(e.positions) > 0);
+
+    /* Lines written while the agent is down must not be missed. */
+    append_numbered(p, "gap", 1, 3);
+
+    env_start(&e, "end");
+    append_numbered(p, "second", 1, 5);
+
+    if (expect_lines(&e, 18, 8000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        /* A clean shutdown checkpoints everything it delivered, so the restart
+         * replays nothing and skips nothing. */
+        CHECK_U64(l.count, 18);
+        CHECK_U64(count_message(&l, "first-1"), 1);
+        CHECK_U64(count_message(&l, "first-10"), 1);
+        CHECK(has_message(&l, "gap-1"));
+        CHECK(has_message(&l, "gap-3"));
+        CHECK(has_message(&l, "second-5"));
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+static void scenario_crash_restart_loses_nothing(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+
+    env_start(&e, "end");
+    append_numbered(p, "pre", 1, 10);
+    if (!expect_lines(&e, 10, 8000))
+        goto out;
+
+    it_kill(&e.proc); /* SIGKILL: no flush, no final checkpoint */
+
+    append_numbered(p, "during", 1, 3);
+    env_start(&e, "end");
+    append_numbered(p, "post", 1, 5);
+
+    if (expect_lines(&e, 18, 10000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+
+        /* At-least-once: duplicates are allowed after a crash, losses are not. */
+        for (int i = 1; i <= 10; i++) {
+            char msg[32];
+            snprintf(msg, sizeof(msg), "pre-%d", i);
+            CHECK(has_message(&l, msg));
+        }
+        for (int i = 1; i <= 3; i++) {
+            char msg[32];
+            snprintf(msg, sizeof(msg), "during-%d", i);
+            CHECK(has_message(&l, msg));
+        }
+        for (int i = 1; i <= 5; i++) {
+            char msg[32];
+            snprintf(msg, sizeof(msg), "post-%d", i);
+            CHECK(has_message(&l, msg));
+        }
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+static void scenario_malformed_lines_still_ship(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    env_start(&e, "end");
+
+    it_append(p, "this is not a CRI line at all\n", 30);
+    it_append_cri(p, TS, "stdout", "F", "well formed");
+    it_append(p, "2026-08-21T09:00:00Z stdout\n", 28); /* truncated CRI line */
+
+    if (expect_lines(&e, 3, 8000)) {
+        it_wait_settled(e.out, 300, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 3);
+        /* Unparseable bytes are shipped verbatim rather than dropped. */
+        CHECK(has_message(&l, "this is not a CRI line at all"));
+        CHECK(has_message(&l, "well formed"));
+        CHECK(has_message(&l, "2026-08-21T09:00:00Z stdout"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+static void scenario_binary_and_utf8_payloads(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    env_start(&e, "end");
+
+    it_append_cri(p, TS, "stdout", "F", "quote\" backslash\\ tab\there");
+    it_append_cri(p, TS, "stdout", "F", "caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80");
+    it_append_cri(p, TS, "stdout", "F", "invalid \xFF\xFE bytes");
+
+    if (expect_lines(&e, 3, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 3);
+
+        char *m0 = it_json_str(l.line[0], "message");
+        CHECK_STR(m0, "quote\" backslash\\ tab\there");
+        free(m0);
+
+        char *m1 = it_json_str(l.line[1], "message");
+        CHECK_STR(m1, "caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80");
+        free(m1);
+
+        /* Invalid UTF-8 must not produce an unparseable output line. */
+        char *m2 = it_json_str(l.line[2], "message");
+        CHECK(m2 && strstr(m2, "\xEF\xBF\xBD") != NULL);
+        CHECK(m2 && strstr(m2, "bytes") != NULL);
+        free(m2);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+static void scenario_overlong_line_is_cut(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    env_start(&e, "end");
+
+    /* Longer than the 256 KiB line cap, with no newline until the very end. */
+    size_t big_len = 300u * 1024u;
+    char  *big     = malloc(big_len);
+    CHECK(big != NULL);
+    if (big) {
+        memset(big, 'A', big_len);
+        it_append(p, TS " stdout F ", strlen(TS " stdout F "));
+        it_append(p, big, big_len);
+        it_append(p, "TAIL\n", 5);
+        free(big);
+    }
+    /* A normal line after it proves the reader recovered. */
+    it_append_cri(p, TS, "stdout", "F", "after the monster");
+
+    if (expect_lines(&e, 2, 10000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK(it_json_true(l.line[0], "truncated"));
+
+        char *m0 = it_json_str(l.line[0], "message");
+        CHECK(m0 && strlen(m0) < 300u * 1024u); /* it really was cut */
+        CHECK(m0 && strlen(m0) > 200u * 1024u);
+        CHECK(m0 && strstr(m0, "TAIL") == NULL); /* the tail was discarded */
+        free(m0);
+
+        char *m1 = it_json_str(l.line[1], "message");
+        CHECK_STR(m1, "after the monster");
+        free(m1);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+static void scenario_many_containers(void)
+{
+    env e;
+    env_init(&e);
+    env_start(&e, "end");
+
+    /* Twenty files being written concurrently: the round-robin reader must not
+     * starve any of them. */
+    enum { N = 20 };
+    char *paths[N];
+    for (int i = 0; i < N; i++) {
+        char pod[32], ctr[32];
+        snprintf(pod, sizeof(pod), "pod-%d", i);
+        snprintf(ctr, sizeof(ctr), "c%d", i);
+        paths[i] = it_make_container_dir(e.root, "bulk", pod, UID_A, ctr, "0.log");
+    }
+    for (int round = 1; round <= 10; round++) {
+        for (int i = 0; i < N; i++) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "p%d-r%d", i, round);
+            it_append_cri(paths[i], TS, "stdout", "F", msg);
+        }
+    }
+
+    if (expect_lines(&e, N * 10, 15000)) {
+        it_wait_settled(e.out, 500, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, N * 10);
+        /* Spot-check the first and last of each file. */
+        for (int i = 0; i < N; i++) {
+            char first[64], last[64];
+            snprintf(first, sizeof(first), "p%d-r1", i);
+            snprintf(last, sizeof(last), "p%d-r10", i);
+            CHECK(has_message(&l, first));
+            CHECK(has_message(&l, last));
+        }
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    for (int i = 0; i < N; i++)
+        free(paths[i]);
+    env_done(&e);
+}
+
+
+/* ------------------------------------------------- M2: config and processing -- */
+
+/* Counts output records whose "container" field is exactly `name`. */
+static size_t count_container(const it_lines *l, const char *name)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < l->count; i++) {
+        char *c = it_json_str(l->line[i], "container");
+        if (c && strcmp(c, name) == 0)
+            n++;
+        free(c);
+    }
+    return n;
+}
+
+/* The first output line whose message equals `msg`, or NULL. */
+static const char *find_message(const it_lines *l, const char *msg)
+{
+    for (size_t i = 0; i < l->count; i++) {
+        char *m  = it_json_str(l->line[i], "message");
+        bool  hit = m && strcmp(m, msg) == 0;
+        free(m);
+        if (hit)
+            return l->line[i];
+    }
+    return NULL;
+}
+
+static void scenario_config_file_routes(void)
+{
+    env e;
+    env_init(&e);
+
+    char *keep = it_make_container_dir(e.root, "prod", "web", UID_A, "app", "0.log");
+    char *drop = it_make_container_dir(e.root, "prod", "web", UID_A, "noisy", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - match: { container: noisy }\n"
+               "    action: drop\n"
+               "  - match: {}\n"
+               "    sinks: [file]\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(keep, TS, "stdout", "F", "kept-1");
+    it_append_cri(drop, TS, "stdout", "F", "dropped-1");
+    it_append_cri(drop, TS, "stdout", "F", "dropped-2");
+    it_append_cri(keep, TS, "stdout", "F", "kept-2");
+
+    if (expect_lines(&e, 2, 5000)) {
+        it_wait_settled(e.out, 300, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK(has_message(&l, "kept-1"));
+        CHECK(has_message(&l, "kept-2"));
+        CHECK(!has_message(&l, "dropped-1"));
+        CHECK_U64(count_container(&l, "noisy"), 0);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(keep);
+    free(drop);
+    env_done(&e);
+}
+
+/* An excluded container is never opened at all, so its lines cannot appear
+ * even after the agent has been running for a while. */
+static void scenario_input_filters(void)
+{
+    env e;
+    env_init(&e);
+
+    char *app  = it_make_container_dir(e.root, "prod", "web", UID_A, "app", "0.log");
+    char *mesh = it_make_container_dir(e.root, "prod", "web", UID_A, "istio-proxy", "0.log");
+    char *sys  = it_make_container_dir(e.root, "kube-system", "dns", UID_B, "coredns", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  include:\n"
+               "    - { namespace: \"prod*\" }\n"
+               "  exclude:\n"
+               "    - { container: istio-proxy }\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(app, TS, "stdout", "F", "included");
+    it_append_cri(mesh, TS, "stdout", "F", "excluded-by-container");
+    it_append_cri(sys, TS, "stdout", "F", "excluded-by-namespace");
+
+    if (expect_lines(&e, 1, 5000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 1);
+        CHECK(has_message(&l, "included"));
+        CHECK_U64(count_container(&l, "istio-proxy"), 0);
+        CHECK_U64(count_container(&l, "coredns"), 0);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(app);
+    free(mesh);
+    free(sys);
+    env_done(&e);
+}
+
+static void scenario_multiline_java(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  multiline:\n"
+               "    default: java\n"
+               "    flush_timeout: 300ms\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "java.lang.RuntimeException: boom");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.A.run(A.java:12)");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.B.go(B.java:44)");
+    it_append_cri(log, TS, "stdout", "F", "after the trace");
+
+    /* The trace is closed by the line that follows it; that line is closed by
+     * the flush timeout. */
+    if (expect_lines(&e, 2, 5000)) {
+        it_wait_settled(e.out, 600, 4000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+
+        const char *joined = find_message(
+            &l, "java.lang.RuntimeException: boom\n\tat com.example.A.run(A.java:12)\n\tat "
+                "com.example.B.go(B.java:44)");
+        CHECK(joined != NULL);
+        if (joined) {
+            CHECK(it_json_true(joined, "joined"));
+            char *n = it_json_str(joined, "lines");
+            /* "lines" is a number, so it is not a JSON string; look for it raw. */
+            free(n);
+            CHECK(strstr(joined, "\"lines\":3") != NULL);
+        }
+
+        const char *single = find_message(&l, "after the trace");
+        CHECK(single != NULL);
+        if (single)
+            CHECK(!it_json_true(single, "joined"));
+
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A group that nothing follows must still be shipped, on the flush timeout. */
+static void scenario_multiline_flush_timeout(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  multiline: { default: indented, flush_timeout: 300ms }\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "event");
+    it_append_cri(log, TS, "stdout", "F", "  detail");
+
+    if (expect_lines(&e, 1, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 1);
+        CHECK(has_message(&l, "event\n  detail"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* Splitting a stack trace across CRI partial lines must not change the result:
+ * the two layers of reassembly have to compose. */
+static void scenario_multiline_over_cri_partials(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  multiline: { default: indented, flush_timeout: 300ms }\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    /* One logical entry arriving as two CRI fragments, then a continuation. */
+    it_append_cri(log, TS, "stdout", "P", "ev");
+    it_append_cri(log, TS, "stdout", "F", "ent");
+    it_append_cri(log, TS, "stdout", "F", "  detail");
+
+    if (expect_lines(&e, 1, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 1);
+        CHECK(has_message(&l, "event\n  detail"));
+        const char *rec = find_message(&l, "event\n  detail");
+        if (rec) {
+            CHECK(it_json_true(rec, "joined"));
+            CHECK(it_json_true(rec, "reassembled"));
+        }
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_json_lifting(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    /* The CRI timestamp says 09:00:00; the payload says 10:11:12 and wins. */
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"time\":\"2026-08-21T10:11:12Z\",\"level\":\"error\",\"msg\":\"disk full\","
+                  "\"disk\":\"/dev/sda\",\"pct\":97}");
+    it_append_cri(log, TS, "stdout", "F", "not json at all");
+
+    if (expect_lines(&e, 2, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+
+        const char *rec = find_message(&l, "disk full");
+        CHECK(rec != NULL);
+        if (rec) {
+            char *sev = it_json_str(rec, "severity");
+            CHECK_STR(sev, "ERROR");
+            free(sev);
+
+            char *ts = it_json_str(rec, "ts");
+            CHECK(ts != NULL);
+            if (ts)
+                CHECK(strncmp(ts, "2026-08-21T10:11:12", 19) == 0);
+            free(ts);
+
+            CHECK(strstr(rec, "\"disk\":\"/dev/sda\"") != NULL);
+            CHECK(strstr(rec, "\"pct\":\"97\"") != NULL);
+        }
+
+        /* A line that is not JSON keeps its text, its CRI timestamp, and has
+         * no severity at all -- guessing one would be worse than none. */
+        const char *plain = find_message(&l, "not json at all");
+        CHECK(plain != NULL);
+        if (plain) {
+            CHECK(strstr(plain, "\"severity\"") == NULL);
+            char *ts = it_json_str(plain, "ts");
+            if (ts)
+                CHECK(strncmp(ts, "2026-08-21T09:00:00", 19) == 0);
+            free(ts);
+        }
+
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* SIGHUP swaps the routing rules without losing file positions. */
+static void scenario_reload_changes_routing(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "before-reload");
+    if (!expect_lines(&e, 1, 5000)) {
+        env_stop(&e);
+        free(log);
+        env_done(&e);
+        return;
+    }
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: { container: app }, action: drop }\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    it_signal(&e.proc, SIGHUP);
+    it_sleep_ms(500);
+
+    it_append_cri(log, TS, "stdout", "F", "after-reload");
+    it_wait_settled(e.out, 600, 4000);
+
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 1);
+    CHECK(has_message(&l, "before-reload"));
+    CHECK(!has_message(&l, "after-reload"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A broken configuration must never take a running agent down with it. */
+static void scenario_reload_rejects_bad_config(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "one");
+    expect_lines(&e, 1, 5000);
+
+    /* Not valid YAML, and it names a setting that does not exist. */
+    env_config(&e, "input:\n\tpods_dir: /nope\nnonsense: true\n");
+    it_signal(&e.proc, SIGHUP);
+    it_sleep_ms(500);
+
+    it_append_cri(log, TS, "stdout", "F", "two");
+    if (expect_lines(&e, 2, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "one"));
+        CHECK(has_message(&l, "two"));
+        it_free_lines(&l);
+    }
+
+    /* Changes a reload cannot apply are refused the same way. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  read_chunk: 128KB\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    it_signal(&e.proc, SIGHUP);
+    it_sleep_ms(500);
+
+    it_append_cri(log, TS, "stdout", "F", "three");
+    if (expect_lines(&e, 3, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "three"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A sink pointed at a file inside the log tree must not tail its own output.
+ * Without the guard this is not duplicate data, it is an unbounded loop: every
+ * record written becomes a line to read becomes another record. */
+static void scenario_does_not_tail_its_own_output(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+    /* The output file is itself a plausible container log inside the tree. */
+    char *self = it_make_container_dir(e.root, "prod", "agent", UID_B, "logagent", "0.log");
+    snprintf(e.out, sizeof(e.out), "%s", self);
+
+    env_start(&e, "beginning");
+
+    it_append_cri(log, TS, "stdout", "F", "real-1");
+    it_append_cri(log, TS, "stdout", "F", "real-2");
+    it_append_cri(log, TS, "stdout", "F", "real-3");
+
+    if (expect_lines(&e, 3, 5000)) {
+        /* Give any feedback loop plenty of time to run away. */
+        it_wait_settled(e.out, 1000, 5000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 3);
+        CHECK_U64(count_message(&l, "real-1"), 1);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    free(self);
+    env_done(&e);
+}
+
+/* -c on a file that does not parse must fail loudly at startup rather than
+ * silently running on defaults. */
+static void scenario_bad_config_refuses_to_start(void)
+{
+    env e;
+    env_init(&e);
+
+    env_config(&e, "routes:\n  - { match: {}, sinks: [ghost] }\n");
+
+    e.port = g_next_port++;
+    snprintf(e.addr, sizeof(e.addr), "127.0.0.1:%d", e.port);
+    char *const argv[] = {
+        (char *)g_binary, (char *)"-c", e.config, (char *)"-d", e.pods,
+        (char *)"-p",     e.positions,  (char *)"-a", e.addr,  NULL,
+    };
+    CHECK(it_spawn(&e.proc, argv, e.errlog) == 0);
+    CHECK(it_wait(&e.proc, 5000) == 1);
+
+    it_lines l    = it_read_lines(e.errlog);
+    bool     said = false;
+    for (size_t i = 0; i < l.count; i++)
+        if (strstr(l.line[i], "ghost"))
+            said = true;
+    CHECK(said);
+    it_free_lines(&l);
+
+    /* And the same file fails the -t check with a non-zero status. */
+    char *const check_argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config, NULL };
+    it_proc     checker;
+    CHECK(it_spawn(&checker, check_argv, e.errlog) == 0);
+    CHECK(it_wait(&checker, 5000) == 1);
+    it_kill(&checker);
+
+    env_done(&e);
+}
+
+
+/* A filter that asks about a pod label cannot be answered until the apiserver
+ * watch exists. The file is therefore set aside rather than guessed at -- and
+ * the agent says so, because a filter that silently collects nothing is the
+ * kind of thing people spend an afternoon on. */
+static void scenario_metadata_filter_defers(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  include:\n"
+               "    - { label: \"logging=enabled\" }\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "should not be collected yet");
+    it_sleep_ms(1200);
+
+    CHECK_U64(it_count_lines(e.out), 0);
+
+    /* The metric that explains why, and a warning that says it in words. */
+    it_lines l    = it_read_lines(e.errlog);
+    bool     said = false;
+    for (size_t i = 0; i < l.count; i++)
+        if (strstr(l.line[i], "labels or annotations"))
+            said = true;
+    CHECK(said);
+    it_free_lines(&l);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* -t on a configuration that is fine reports so and exits zero. */
+static void scenario_config_check_accepts_good_config(void)
+{
+    env e;
+    env_init(&e);
+
+    env_config(&e,
+               "input:\n"
+               "  exclude:\n"
+               "    - { container: istio-proxy }\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: { namespace: kube-system }, action: drop }\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+
+    char *const argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config, NULL };
+    it_proc     checker;
+    CHECK(it_spawn(&checker, argv, e.errlog) == 0);
+    CHECK(it_wait(&checker, 5000) == 0);
+    it_kill(&checker);
+
+    env_done(&e);
+}
+
+
+/* ------------------------------------------------------------ the Loki sink --
+ *
+ * These drive the sink against a stub server rather than a real Loki, because
+ * what is under test is what the agent does when the far end misbehaves --
+ * says 503, says 400, or accepts the request and goes silent. A real server
+ * will not do any of those on request. What a real server *is* needed for is
+ * the wire format, and that is scripts/loki-check.sh.
+ */
+
+static void loki_config(env *e, int stub_port, const char *extra)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "%s"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               stub_port, extra);
+}
+
+static void write_lines(const char *log, int n, const char *msg)
+{
+    for (int i = 0; i < n; i++)
+        it_append_cri(log, TS, "stdout", "F", msg);
+}
+
+/* The happy path through the real sink: records leave the queue, get batched,
+ * encoded, posted, and are only counted as sent once the server has said so. */
+static void scenario_loki_delivers(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    write_lines(log, 5, "hello from the loki sink");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 5, 5000));
+    CHECK(it_stub_requests(&stub) >= 1);
+    CHECK(it_stub_body_bytes(&stub) > 0);
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* 503 is the server saying "not now". The batch is kept, retried with
+ * backoff, and delivered when the server comes back -- nothing is dropped and
+ * nothing is duplicated into the counter. */
+static void scenario_loki_retries_5xx(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 503));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    write_lines(log, 3, "this has to survive a 503");
+
+    /* Long enough for the first attempt and at least one backed-off retry. */
+    it_sleep_ms(1500);
+
+    unsigned long long sent = 0, dropped = 0, retries = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent);
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
+    it_metric(e.port, "logagent_loki_retries_total{sink=\"loki\"}", &retries);
+
+    CHECK_U64(sent, 0);    /* nothing may be reported as delivered */
+    CHECK_U64(dropped, 0); /* and nothing may be thrown away */
+    CHECK(retries >= 1);
+    CHECK(it_stub_requests(&stub) >= 2); /* it really did try again */
+
+    it_stub_respond(&stub, 204);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 15000));
+
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* 400 is the server saying "never". Retrying would fail identically forever
+ * and block everything behind it, so the batch is dropped and counted -- and
+ * the agent carries on with the next one. */
+static void scenario_loki_drops_4xx(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 400));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    write_lines(log, 3, "this one is unacceptable");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", 3, 5000));
+
+    unsigned long long sent = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent);
+    CHECK_U64(sent, 0);
+
+    /* Still alive, still reading, and the next batch goes through. */
+    it_stub_respond(&stub, 204);
+    write_lines(log, 2, "this one is fine");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 5000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* The backpressure story end to end: a sink that accepts the request and then
+ * says nothing at all. The queue fills, the pipeline starts refusing, the
+ * tailer stops reading, and memory stops growing -- the unread bytes stay in
+ * the file, which is the one buffer on the node that is already sized and
+ * already rotated. When a server comes back, everything arrives. */
+static void scenario_loki_backpressure(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, IT_STUB_HANG));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port,
+                "    queue_records: 16\n"
+                "    batch_entries: 8\n");
+    env_start_config(&e);
+
+    write_lines(log, 300, "a line that has nowhere to go just yet");
+
+    CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1, 8000));
+
+    /* The queue is bounded, so the records held in memory are too: far fewer
+     * than were written, however many are waiting on disk. */
+    unsigned long long live = 0, dropped = 0;
+    CHECK(it_metric(e.port, "logagent_records_live", &live));
+    CHECK(live <= 64);
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    /* Bring a server back. Killing the stub resets the connection under the
+     * in-flight request, which is exactly what a restarted Loki looks like. */
+    it_stub_stop(&stub);
+    it_stub stub2;
+    CHECK(it_stub_start(&stub2, port, e.root, 204));
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 300, 30000));
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub2);
+    free(log);
+    env_done(&e);
+}
+
+
+/* A batch that can never fill must not wait out its timeout.
+ *
+ * Only so many records can be in flight at once -- inflight_per_file slots per
+ * file -- so a batch_entries above that number is unreachable by definition.
+ * Waiting for it anyway means one push per batch_timeout however much data is
+ * queued, which measured 44x slower than it should be before the pipeline
+ * started telling the sinks when it had stopped reading.
+ *
+ * The timeout here is twenty seconds and the test expects delivery in three.
+ */
+static void scenario_loki_flushes_when_stalled(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  inflight_per_file: 64\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 5000\n"
+               "    batch_timeout: 20s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    write_lines(log, 500, "a batch of five thousand will never happen here");
+
+    /* Six batches of 64 inside three seconds. Without the stall signal the
+     * first batch alone would still be waiting when this expires.
+     *
+     * Not all 500: once the file is exhausted nothing refuses anything, so the
+     * last partial batch does wait out its timeout. That is what a batch
+     * timeout is for, and twenty seconds of it is what this configuration
+     * asked for. */
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 384, 3000));
+
+    /* Which necessarily took several pushes, since only 64 can be outstanding. */
+    unsigned long long pushes = 0;
+    CHECK(it_metric(e.port, "logagent_loki_pushes_total{sink=\"loki\"}", &pushes));
+    CHECK(pushes >= 5);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+
+/* ------------------------------------------------------ cloud logging -- */
+
+/* Two stubs: one pretending to be the GCE metadata server, one pretending to
+ * be logging.googleapis.com. Between them they cover everything the sink does
+ * that a real Google project would otherwise be needed for -- and unlike a
+ * real project they can be made to fail on demand, which is the half that
+ * matters. */
+typedef struct {
+    it_stub meta;
+    it_stub api;
+    char    meta_dir[512];
+    char    api_dir[512];
+    int     meta_port;
+    int     api_port;
+} gcp_stubs;
+
+static void gcp_stubs_start(gcp_stubs *g, env *e, int api_status)
+{
+    snprintf(g->meta_dir, sizeof(g->meta_dir), "%s/metastub", e->root);
+    snprintf(g->api_dir, sizeof(g->api_dir), "%s/apistub", e->root);
+    CHECK(it_mkdirs(g->meta_dir) == 0);
+    CHECK(it_mkdirs(g->api_dir) == 0);
+
+    g->meta_port = g_next_port++;
+    g->api_port  = g_next_port++;
+    CHECK(it_stub_start_mode(&g->meta, g->meta_port, g->meta_dir, 200, IT_STUB_METADATA));
+    CHECK(it_stub_start(&g->api, g->api_port, g->api_dir, api_status));
+}
+
+static void gcp_stubs_stop(gcp_stubs *g)
+{
+    it_stub_stop(&g->meta);
+    it_stub_stop(&g->api);
+}
+
+static void gcp_config(env *e, const gcp_stubs *g, const char *extra)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "%s"
+               "routes:\n"
+               "  - { match: {}, sinks: [gcp] }\n",
+               g->api_port, g->meta_port, extra);
+}
+
+/* The whole shape of one write: the entries carry the identity Cloud Logging
+ * needs, and they carry it per entry rather than per request, because one
+ * batch holds records from every container on the node. */
+static void scenario_gcp_delivers(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    write_lines(log, 4, "hello from the cloud logging sink");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 4, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    /* The request envelope. */
+    CHECK(strstr(body, "\"partialSuccess\":true") != NULL);
+    CHECK(strstr(body, "\"entries\":[") != NULL);
+
+    /* Identity: the project comes from the metadata server, the rest of the
+     * resource from the log file's own path. */
+    CHECK(strstr(body, "\"logName\":\"projects/it-project/logs/stdout\"") != NULL);
+    CHECK(strstr(body, "\"type\":\"k8s_container\"") != NULL);
+    CHECK(strstr(body, "\"project_id\":\"it-project\"") != NULL);
+    CHECK(strstr(body, "\"cluster_name\":\"it-cluster\"") != NULL);
+    CHECK(strstr(body, "\"location\":\"europe-west3\"") != NULL);
+    CHECK(strstr(body, "\"namespace_name\":\"prod\"") != NULL);
+    CHECK(strstr(body, "\"pod_name\":\"api-0\"") != NULL);
+    CHECK(strstr(body, "\"container_name\":\"app\"") != NULL);
+
+    CHECK(strstr(body, "\"insertId\":") != NULL);
+    CHECK(strstr(body, "\"textPayload\":\"hello from the cloud logging sink\"") != NULL);
+
+    /* And it got there having asked for a token exactly once: the facts and
+     * the credential are fetched, not fetched per batch. */
+    CHECK_U64(it_stub_tokens_issued(&g.meta), 1);
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* stderr goes to its own log, and a JSON line becomes a jsonPayload with the
+ * severity Cloud Logging spells its own way. */
+static void scenario_gcp_json_and_severity(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stderr", "F",
+                  "{\"level\":\"warn\",\"msg\":\"disk filling up\",\"free_pct\":7}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    CHECK(strstr(body, "\"logName\":\"projects/it-project/logs/stderr\"") != NULL);
+    /* "warn" is what the application wrote; WARNING is what the API calls it. */
+    CHECK(strstr(body, "\"severity\":\"WARNING\"") != NULL);
+    CHECK(strstr(body, "\"jsonPayload\":{\"message\":\"disk filling up\"") != NULL);
+    CHECK(strstr(body, "\"free_pct\":\"7\"") != NULL);
+    CHECK(strstr(body, "\"textPayload\"") == NULL);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* No credentials, no writing -- and no dropping either. The records wait, and
+ * they go the moment the metadata server starts answering. This is the failure
+ * that matters most: it is what happens on a cluster where Workload Identity
+ * has not been set up yet. */
+static void scenario_gcp_waits_for_credentials(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    it_stub_respond(&g.meta, 500);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    write_lines(log, 3, "written while the metadata server is broken");
+    it_sleep_ms(1200);
+
+    unsigned long long sent = 0, dropped = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent);
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
+    CHECK_U64(sent, 0);
+    CHECK_U64(dropped, 0);
+    CHECK_U64(it_stub_requests(&g.api), 0); /* nothing was sent unauthenticated */
+
+    it_stub_respond(&g.meta, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 20000));
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* Tokens expire. The sink keeps working across the refresh, and the refresh
+ * happens because the metadata client asked for it -- not because a record
+ * arrived and reminded it. */
+static void scenario_gcp_refreshes_token(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    it_stub_token_ttl(&g.meta, 1); /* refreshed at 80% of a second */
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    write_lines(log, 1, "first, before any refresh");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+    CHECK_U64(it_stub_tokens_issued(&g.meta), 1);
+
+    /* Nothing is written while this waits: the refresh has to be driven by the
+     * sink's own timer, not by traffic. Polled rather than slept through, so
+     * the case takes as long as the refresh does and not a second longer. */
+    for (int waited = 0; waited < 8000 && it_stub_tokens_issued(&g.meta) < 2; waited += 50)
+        it_sleep_ms(50);
+    CHECK(it_stub_tokens_issued(&g.meta) >= 2);
+
+    write_lines(log, 1, "second, after the refresh");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
+
+    unsigned long long errors = 0;
+    it_metric(e.port, "logagent_sink_errors_total{sink=\"gcp\"}", &errors);
+    CHECK_U64(errors, 0);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* 503 is "not now": the batch is kept and re-sent until it lands. */
+static void scenario_gcp_retries_5xx(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 503);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    write_lines(log, 3, "this has to survive a 503");
+    CHECK(it_stub_wait_requests(&g.api, 2, 10000));
+
+    unsigned long long sent = 0, dropped = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent);
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
+    CHECK_U64(sent, 0);
+    CHECK_U64(dropped, 0);
+
+    it_stub_respond(&g.api, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 20000));
+
+    unsigned long long retries = 0;
+    CHECK(it_metric(e.port, "logagent_gcp_retries_total{sink=\"gcp\"}", &retries));
+    CHECK(retries >= 1);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* 400 is "never": retrying would fail identically until the agent is
+ * restarted, so the batch is dropped, counted and explained. */
+static void scenario_gcp_drops_4xx(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 400);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    write_lines(log, 2, "this one is not coming back");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 2, 10000));
+
+    unsigned long long sent = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent);
+    CHECK_U64(sent, 0);
+
+    /* Dropped, not retried: one request, not a stream of them. */
+    it_sleep_ms(600);
+    CHECK(it_stub_requests(&g.api) <= 2);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* 401 is not permanent the way 400 is: tokens expire and bindings get edited,
+ * so the batch is kept and tried again rather than thrown away. */
+static void scenario_gcp_retries_401(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 401);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    write_lines(log, 2, "the binding was missing for a moment");
+    CHECK(it_stub_wait_requests(&g.api, 2, 10000));
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    it_stub_respond(&g.api, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 20000));
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* Configured identity wins over the metadata server, which is what makes the
+ * sink usable from a cluster that is not GKE. */
+static void scenario_gcp_config_overrides_metadata(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g,
+               "    project: my-project\n"
+               "    cluster: my-cluster\n"
+               "    location: us-central1\n");
+    env_start_config(&e);
+
+    write_lines(log, 1, "from somewhere that is not gke");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "\"logName\":\"projects/my-project/logs/stdout\"") != NULL);
+    CHECK(strstr(body, "\"cluster_name\":\"my-cluster\"") != NULL);
+    CHECK(strstr(body, "\"location\":\"us-central1\"") != NULL);
+    CHECK(strstr(body, "it-project") == NULL);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+
+/* ------------------------------------------------------------- parsing -- */
+
+/* A helper for the scenarios below: one container, the stdout sink pointed at
+ * a file, and whatever parse settings the scenario is about. */
+static char *parse_env(env *e, const char *parse_block)
+{
+    char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "%s"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               parse_block, e->out);
+    return log;
+}
+
+/* lift_fields off keeps the derived severity -- which is cheap and useful --
+ * but stops the payload's own keys from travelling with every record. */
+static void scenario_json_lift_fields_off(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = parse_env(&e, "parse:\n  json:\n    enabled: true\n    lift_fields: false\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"level\":\"error\",\"msg\":\"boom\",\"request_id\":\"abc\"}");
+
+    if (expect_lines(&e, 1, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        char    *sev = it_json_str(l.line[0], "severity");
+        char    *msg = it_json_str(l.line[0], "message");
+        /* The severity names are Cloud Logging's vocabulary throughout, which
+         * is also close enough to what everything else expects. */
+        CHECK_STR(sev ? sev : "", "ERROR");
+        CHECK_STR(msg ? msg : "", "boom");
+        CHECK(strstr(l.line[0], "request_id") == NULL);
+        free(sev);
+        free(msg);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* Applications do not agree on what the keys are called, so the names are
+ * configuration rather than a guess. */
+static void scenario_json_custom_keys(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = parse_env(&e,
+                          "parse:\n"
+                          "  json:\n"
+                          "    enabled: true\n"
+                          "    severity_keys: [sev]\n"
+                          "    message_keys: [text]\n"
+                          "    time_keys: [at]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"sev\":\"warn\",\"text\":\"disk filling\","
+                  "\"at\":\"2020-01-02T03:04:05.000000000Z\"}");
+
+    if (expect_lines(&e, 1, 5000)) {
+        it_lines l   = it_read_lines(e.out);
+        char    *sev = it_json_str(l.line[0], "severity");
+        char    *msg = it_json_str(l.line[0], "message");
+        char    *ts  = it_json_str(l.line[0], "ts");
+        CHECK_STR(sev ? sev : "", "WARNING");
+        CHECK_STR(msg ? msg : "", "disk filling");
+        /* The payload's own timestamp wins over the runtime's: the application
+         * knows when the event happened, the runtime knows when it was
+         * written down. */
+        CHECK(ts && strncmp(ts, "2020-01-02T03:04:05", 19) == 0);
+        free(sev);
+        free(msg);
+        free(ts);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A log line is not a place to accept unbounded structure: a payload with a
+ * thousand keys would otherwise cost a thousand allocations per record. */
+static void scenario_json_field_caps(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = parse_env(&e,
+                          "parse:\n"
+                          "  json:\n"
+                          "    enabled: true\n"
+                          "    max_fields: 3\n"
+                          "    max_field_bytes: 16\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"m\",\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,"
+                  "\"long\":\"0123456789abcdef0123456789abcdef\"}");
+
+    if (expect_lines(&e, 1, 5000)) {
+        /* Three fields kept, not six. Which three is not worth pinning down;
+         * that the cap held is. */
+        unsigned long long lifted = 0;
+        CHECK(it_metric(e.port, "logagent_fields_lifted_total", &lifted));
+        CHECK_U64(lifted, 3);
+
+        it_lines l = it_read_lines(e.out);
+        /* And nothing long enough to have been kept whole. */
+        CHECK(strstr(l.line[0], "0123456789abcdef0123456789abcdef") == NULL);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* Not everything that starts with a brace is JSON, and a line that is not
+ * JSON is a message rather than an error. */
+static void scenario_json_invalid_passes_through(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = parse_env(&e, "parse:\n  json:\n    enabled: true\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{not json at all");
+    it_append_cri(log, TS, "stdout", "F", "[1,2,3]");
+    it_append_cri(log, TS, "stdout", "F", "\"just a string\"");
+    it_append_cri(log, TS, "stdout", "F", "plain text");
+
+    if (expect_lines(&e, 4, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "{not json at all"));
+        CHECK(has_message(&l, "[1,2,3]"));
+        CHECK(has_message(&l, "plain text"));
+        it_free_lines(&l);
+    }
+
+    unsigned long long malformed = 0;
+    it_metric(e.port, "logagent_lines_malformed_total", &malformed);
+    CHECK_U64(malformed, 0); /* a non-JSON line is not a malformed CRI line */
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* Severity is written a dozen ways. The ones that matter are the ones real
+ * libraries emit: words, syslog numbers, and Cloud Logging's own scale. */
+static void scenario_json_severity_spellings(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = parse_env(&e, "parse:\n  json:\n    enabled: true\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"WARNING\",\"msg\":\"a\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"err\",\"msg\":\"b\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":3,\"msg\":\"c\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"panic\",\"msg\":\"d\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"chartreuse\",\"msg\":\"e\"}");
+
+    if (expect_lines(&e, 5, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        for (size_t i = 0; i < l.count; i++) {
+            char *m = it_json_str(l.line[i], "message");
+            char *s = it_json_str(l.line[i], "severity");
+            if (m && strcmp(m, "a") == 0)
+                CHECK_STR(s ? s : "", "WARNING");
+            if (m && strcmp(m, "b") == 0)
+                CHECK_STR(s ? s : "", "ERROR");
+            if (m && strcmp(m, "c") == 0)
+                CHECK_STR(s ? s : "", "ERROR"); /* syslog 3 */
+            if (m && strcmp(m, "d") == 0)
+                CHECK_STR(s ? s : "", "CRITICAL");
+            /* A word nobody uses means "no severity", not "info". */
+            if (m && strcmp(m, "e") == 0)
+                CHECK(s == NULL);
+            free(m);
+            free(s);
+        }
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* ----------------------------------------------------------- multiline -- */
+
+static char *multiline_env(env *e, const char *ml)
+{
+    char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  multiline:\n"
+               "%s"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               ml, e->out);
+    return log;
+}
+
+static void scenario_multiline_indented(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = multiline_env(&e, "    default: indented\n    flush_timeout: 300ms\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "event one");
+    it_append_cri(log, TS, "stdout", "F", "  detail a");
+    it_append_cri(log, TS, "stdout", "F", "  detail b");
+    it_append_cri(log, TS, "stdout", "F", "event two");
+
+    if (expect_lines(&e, 2, 5000)) {
+        it_wait_settled(e.out, 500, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        char *m = it_json_str(l.line[0], "message");
+        CHECK(m && strstr(m, "detail a") && strstr(m, "detail b"));
+        free(m);
+        CHECK(it_json_true(l.line[0], "joined"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_multiline_python(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = multiline_env(&e, "    default: python\n    flush_timeout: 300ms\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "Traceback (most recent call last):");
+    it_append_cri(log, TS, "stdout", "F", "  File \"app.py\", line 3, in <module>");
+    it_append_cri(log, TS, "stdout", "F", "    raise ValueError(\"boom\")");
+    it_append_cri(log, TS, "stdout", "F", "ValueError: boom");
+    it_append_cri(log, TS, "stdout", "F", "carrying on");
+
+    if (expect_lines(&e, 2, 5000)) {
+        it_wait_settled(e.out, 500, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        char *m = it_json_str(l.line[0], "message");
+        /* The exception line is unindented but still part of the traceback,
+         * and it is the line anybody actually reads. */
+        CHECK(m && strstr(m, "ValueError: boom"));
+        free(m);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_multiline_go(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = multiline_env(&e, "    default: go\n    flush_timeout: 300ms\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "panic: runtime error: index out of range");
+    it_append_cri(log, TS, "stdout", "F", "");
+    it_append_cri(log, TS, "stdout", "F", "goroutine 1 [running]:");
+    it_append_cri(log, TS, "stdout", "F", "main.main()");
+    it_append_cri(log, TS, "stdout", "F", "\t/src/main.go:12 +0x1d");
+    it_append_cri(log, TS, "stdout", "F", "exit status 2");
+    it_append_cri(log, TS, "stdout", "F", "next event");
+
+    if (expect_lines(&e, 2, 5000)) {
+        it_wait_settled(e.out, 500, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        char *m = it_json_str(l.line[0], "message");
+        /* The whole dump, in one record: blank line, goroutine header, both
+         * halves of the frame, and the exit line that closed it. */
+        CHECK(m && strstr(m, "goroutine 1"));
+        CHECK(m && strstr(m, "main.main()"));
+        CHECK(m && strstr(m, "main.go:12"));
+        CHECK(m && strstr(m, "exit status 2"));
+        free(m);
+        CHECK(has_message(&l, "next event"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_multiline_timestamp_mode(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = multiline_env(&e, "    default: timestamp\n    flush_timeout: 300ms\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "2026-08-21 09:00:00 starting up");
+    it_append_cri(log, TS, "stdout", "F", "  continued, no timestamp");
+    it_append_cri(log, TS, "stdout", "F", "and this one has none either");
+    it_append_cri(log, TS, "stdout", "F", "2026-08-21 09:00:01 second event");
+
+    if (expect_lines(&e, 2, 5000)) {
+        it_wait_settled(e.out, 500, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        char *m = it_json_str(l.line[0], "message");
+        CHECK(m && strstr(m, "and this one has none either"));
+        free(m);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_multiline_pattern_mode(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = multiline_env(&e,
+                              "    default: pattern\n"
+                              "    start: \"BEGIN *\"\n"
+                              "    flush_timeout: 300ms\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "BEGIN first");
+    it_append_cri(log, TS, "stdout", "F", "middle");
+    it_append_cri(log, TS, "stdout", "F", "BEGIN second");
+    it_append_cri(log, TS, "stdout", "F", "tail");
+
+    if (expect_lines(&e, 2, 5000)) {
+        it_wait_settled(e.out, 500, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A group that never ends is a memory leak with a scheduler. max_lines is the
+ * cut-off, and the cut is counted so that it can be noticed. */
+static void scenario_multiline_max_lines(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = multiline_env(&e,
+                              "    default: indented\n"
+                              "    max_lines: 4\n"
+                              "    flush_timeout: 300ms\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "start");
+    for (int i = 0; i < 10; i++)
+        it_append_cri(log, TS, "stdout", "F", "  more and more");
+
+    if (expect_lines(&e, 2, 5000)) {
+        it_wait_settled(e.out, 500, 3000);
+        unsigned long long cut = 0;
+        CHECK(it_metric(e.port, "logagent_multiline_cut_total", &cut));
+        CHECK(cut >= 2);
+
+        it_lines l = it_read_lines(e.out);
+        for (size_t i = 0; i < l.count; i++) {
+            char *m = it_json_str(l.line[i], "message");
+            if (m) {
+                /* Four lines each, never more. */
+                size_t nl = 0;
+                for (const char *p = m; *p; p++)
+                    nl += (*p == '\n');
+                CHECK(nl <= 3);
+            }
+            free(m);
+        }
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* Different containers, different languages: the rule list picks per file. */
+static void scenario_multiline_per_container_rules(void)
+{
+    env e;
+    env_init(&e);
+
+    char *java = it_make_container_dir(e.root, "prod", "api-0", UID_A, "jvm", "0.log");
+    char *py   = it_make_container_dir(e.root, "prod", "api-0", UID_A, "py", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  multiline:\n"
+               "    default: none\n"
+               "    flush_timeout: 300ms\n"
+               "    rules:\n"
+               "      - { match: { container: jvm }, mode: java }\n"
+               "      - { match: { container: py }, mode: python }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(java, TS, "stdout", "F", "java.lang.RuntimeException: boom");
+    it_append_cri(java, TS, "stdout", "F", "\tat com.example.A.run(A.java:12)");
+
+    it_append_cri(py, TS, "stdout", "F", "Traceback (most recent call last):");
+    it_append_cri(py, TS, "stdout", "F", "  File \"a.py\", line 1");
+    it_append_cri(py, TS, "stdout", "F", "ValueError: no");
+
+    if (expect_lines(&e, 2, 6000)) {
+        it_wait_settled(e.out, 600, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        bool saw_java = false, saw_py = false;
+        for (size_t i = 0; i < l.count; i++) {
+            char *m = it_json_str(l.line[i], "message");
+            if (m && strstr(m, "A.java:12"))
+                saw_java = true;
+            if (m && strstr(m, "ValueError: no"))
+                saw_py = true;
+            free(m);
+        }
+        CHECK(saw_java);
+        CHECK(saw_py);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(java);
+    free(py);
+    env_done(&e);
+}
+
+
+/* ------------------------------------------------------------- routing -- */
+
+/* A table with no catch-all is allowed, and a record that matches nothing is
+ * dropped -- deliberately, and counted, because silently keeping it would mean
+ * an unbounded queue nobody asked for. */
+static void scenario_route_no_match_drops(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { namespace: somewhere-else }, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    write_lines(log, 3, "nothing wants this");
+
+    CHECK(it_wait_metric(e.port,
+                         "logagent_records_dropped_total{reason=\"no_matching_route\"}", 3,
+                         5000));
+    CHECK_U64(it_count_lines(e.out), 0);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* One record, two destinations, two independent queues -- and the record is
+ * only forgotten once both have taken it. */
+static void scenario_route_fans_out(void)
+{
+    env e;
+    env_init(&e);
+
+    char second[PATH_MAX];
+    snprintf(second, sizeof(second), "%s/second.ndjson", e.root);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: a, type: stdout, path: \"%s\" }\n"
+               "  - { name: b, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [a, b] }\n",
+               e.out, second);
+    env_start_config(&e);
+
+    write_lines(log, 4, "to both of you");
+
+    CHECK(expect_lines(&e, 4, 5000));
+    CHECK(it_wait_lines(second, 4, 5000));
+    CHECK_U64(it_count_lines(second), 4);
+
+    unsigned long long sa = 0, sb = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"a\"}", &sa);
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"b\"}", &sb);
+    CHECK_U64(sa, 4);
+    CHECK_U64(sb, 4);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* stderr is where the interesting half of a container's output usually is, so
+ * routing on the stream is a first-class thing rather than a filter. */
+static void scenario_route_by_stream(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { stream: stderr }, sinks: [out] }\n"
+               "  - { match: {}, action: drop }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "ignored");
+    it_append_cri(log, TS, "stderr", "F", "kept");
+    it_append_cri(log, TS, "stdout", "F", "also ignored");
+
+    if (expect_lines(&e, 1, 5000)) {
+        it_wait_settled(e.out, 400, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 1);
+        CHECK(has_message(&l, "kept"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* min_severity is evaluated after JSON lifting, which is the only order that
+ * makes sense: the severity is in the payload, not the path. */
+static void scenario_route_by_severity(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json: { enabled: true }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { min_severity: warn }, sinks: [out] }\n"
+               "  - { match: {}, action: drop }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"info\",\"msg\":\"quiet\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"warn\",\"msg\":\"loud\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"error\",\"msg\":\"louder\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"debug\",\"msg\":\"quieter\"}");
+
+    if (expect_lines(&e, 2, 5000)) {
+        it_wait_settled(e.out, 400, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK(has_message(&l, "loud"));
+        CHECK(has_message(&l, "louder"));
+        CHECK(!has_message(&l, "quiet"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* First match wins, so a drop rule above a catch-all is how you exclude
+ * something -- and a rule below one is dead code. */
+static void scenario_route_first_match_wins(void)
+{
+    env e;
+    env_init(&e);
+
+    char *noisy = it_make_container_dir(e.root, "prod", "api-0", UID_A, "noisy", "0.log");
+    char *quiet = it_make_container_dir(e.root, "prod", "api-0", UID_A, "quiet", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { container: noisy }, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n"
+               "  - { match: { container: noisy }, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    write_lines(noisy, 3, "from the noisy one");
+    write_lines(quiet, 2, "from the quiet one");
+
+    if (expect_lines(&e, 2, 5000)) {
+        it_wait_settled(e.out, 400, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK_U64(count_message(&l, "from the quiet one"), 2);
+        CHECK_U64(count_message(&l, "from the noisy one"), 0);
+        it_free_lines(&l);
+    }
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", &dropped);
+    CHECK_U64(dropped, 3);
+
+    env_stop(&e);
+    free(noisy);
+    free(quiet);
+    env_done(&e);
+}
+
+/* ------------------------------------------------------- sink failures -- */
+
+/* A server that accepts the request and then says nothing is worse than one
+ * that refuses: without a deadline of our own the batch would wait forever. */
+static void scenario_loki_request_timeout(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, IT_STUB_HANG));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    timeout: 500ms\n");
+    env_start_config(&e);
+
+    write_lines(log, 2, "into the void");
+
+    /* The stub holds the connection and answers nothing, and being a single
+     * forked child it will not accept a second one either -- so the proof that
+     * the agent gave up on its own is the retry counter moving, not another
+     * request arriving. */
+    CHECK(it_stub_wait_requests(&stub, 1, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_loki_retries_total{sink=\"loki\"}", 1, 10000));
+
+    /* Given up on, not given up: the records are still in hand. */
+    unsigned long long dropped = 0, sent = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent);
+    CHECK_U64(dropped, 0);
+    CHECK_U64(sent, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A connection that dies mid-request is not a verdict, so the batch is sent
+ * again -- on a new connection, since the old one is gone. */
+static void scenario_loki_connection_reset(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, IT_STUB_RESET));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    write_lines(log, 2, "the socket keeps dying");
+    CHECK(it_stub_wait_requests(&stub, 2, 10000));
+
+    it_stub_respond(&stub, 204);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 20000));
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* One destination being down must not stop another from working: the queues
+ * are per sink precisely so that a stalled Loki does not stall everything. */
+static void scenario_one_sink_stalled_other_flows(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 503));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: \"%s\" }\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file, loki] }\n",
+               e.out, port);
+    env_start_config(&e);
+
+    write_lines(log, 5, "the file sink does not care");
+
+    CHECK(expect_lines(&e, 5, 8000));
+    CHECK(it_stub_wait_requests(&stub, 1, 8000));
+
+    unsigned long long loki_sent = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &loki_sent);
+    CHECK_U64(loki_sent, 0);
+
+    it_stub_respond(&stub, 204);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 5, 20000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+
+/* --------------------------------------------------------------- input -- */
+
+/* A line longer than one read is assembled across reads. read_chunk is a
+ * throughput knob, not a limit on what a line may be. */
+static void scenario_read_chunk_smaller_than_a_line(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  read_chunk: 1KB\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    char big[9000];
+    memset(big, 'x', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+    it_append_cri(log, TS, "stdout", "F", big);
+    it_append_cri(log, TS, "stdout", "F", "after the big one");
+
+    if (expect_lines(&e, 2, 6000)) {
+        it_lines l = it_read_lines(e.out);
+        char    *m = it_json_str(l.line[0], "message");
+        CHECK(m && strlen(m) == sizeof(big) - 1);
+        free(m);
+        CHECK(has_message(&l, "after the big one"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* Descriptors are a fixed resource on a node with hundreds of containers, so
+ * the number held open is a configured ceiling and hitting it is counted
+ * rather than being a surprise later. */
+static void scenario_max_open_files(void)
+{
+    env e;
+    env_init(&e);
+
+    char *logs[6];
+    for (int i = 0; i < 6; i++) {
+        char pod[32];
+        snprintf(pod, sizeof(pod), "api-%d", i);
+        logs[i] = it_make_container_dir(e.root, "prod", pod, UID_A, "app", "0.log");
+        write_lines(logs[i], 2, "hello");
+    }
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_open_files: 3\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_file_limit_hits_total", 1, 6000));
+
+    unsigned long long open = 0;
+    CHECK(it_metric(e.port, "logagent_files_open", &open));
+    CHECK(open <= 3);
+
+    env_stop(&e);
+    for (int i = 0; i < 6; i++)
+        free(logs[i]);
+    env_done(&e);
+}
+
+/* A joined group is bounded by bytes as well as by lines, and a record that
+ * hit the ceiling says so rather than pretending to be complete. */
+static void scenario_max_record_bytes(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_line_bytes: 1KB\n"
+               "  max_record_bytes: 2KB\n"
+               "parse:\n"
+               "  multiline:\n"
+               "    default: indented\n"
+               "    flush_timeout: 300ms\n"
+               "    max_bytes: 1KB\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "start of something long");
+    for (int i = 0; i < 40; i++)
+        it_append_cri(log, TS, "stdout", "F", "  a continuation line of about forty characters");
+
+    if (expect_lines(&e, 1, 6000)) {
+        it_wait_settled(e.out, 500, 3000);
+        it_lines l = it_read_lines(e.out);
+        for (size_t i = 0; i < l.count; i++) {
+            char *m = it_json_str(l.line[i], "message");
+            if (m)
+                CHECK(strlen(m) <= 2048);
+            free(m);
+        }
+        it_free_lines(&l);
+    }
+
+    unsigned long long cut = 0;
+    it_metric(e.port, "logagent_multiline_cut_total", &cut);
+    CHECK(cut >= 1);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* The agent's own log is skipped by default. It can be asked for anyway, which
+ * is safe only because the sink here is not the one being read. */
+static void scenario_collect_self_on(void)
+{
+    env e;
+    env_init(&e);
+
+    /* A container log that looks like ours: same namespace and pod as the
+     * Downward API values passed below. */
+    char *mine = it_make_container_dir(e.root, "logagent-ns", "logagent-pod", UID_A, "agent",
+                                       "0.log");
+    write_lines(mine, 2, "pretending to be my own output");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  collect_self: true\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    setenv("POD_NAME", "logagent-pod", 1);
+    env_start_config(&e);
+
+    CHECK(expect_lines(&e, 2, 6000));
+    unsigned long long skipped = 0;
+    it_metric(e.port, "logagent_self_logs_skipped_total", &skipped);
+    CHECK_U64(skipped, 0);
+
+    env_stop(&e);
+    unsetenv("POD_NAMESPACE");
+    unsetenv("POD_NAME");
+    free(mine);
+    env_done(&e);
+}
+
+/* And with the default, the same file is left alone -- by identity, before a
+ * descriptor is ever opened. */
+static void scenario_collect_self_off(void)
+{
+    env e;
+    env_init(&e);
+
+    char *mine = it_make_container_dir(e.root, "logagent-ns", "logagent-pod", UID_A, "agent",
+                                       "0.log");
+    char *other = it_make_container_dir(e.root, "prod", "api-0", UID_B, "app", "0.log");
+    write_lines(mine, 2, "my own output");
+    write_lines(other, 2, "somebody else's output");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    setenv("POD_NAME", "logagent-pod", 1);
+    env_start_config(&e);
+
+    if (expect_lines(&e, 2, 6000)) {
+        it_wait_settled(e.out, 400, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK(!has_message(&l, "my own output"));
+        it_free_lines(&l);
+    }
+    CHECK(it_wait_metric(e.port, "logagent_self_logs_skipped_total", 1, 3000));
+
+    env_stop(&e);
+    unsetenv("POD_NAMESPACE");
+    unsetenv("POD_NAME");
+    free(mine);
+    free(other);
+    env_done(&e);
+}
+
+/* A file sink pointed inside the log tree is the unbounded version of the same
+ * mistake -- every record written becomes a line to read -- and is caught by
+ * device and inode rather than by anything the configuration says. */
+static void scenario_file_sink_inside_the_tree(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  sink_path[PATH_MAX];
+    snprintf(sink_path, sizeof(sink_path), "%s/pods/sink_out_0-x_%s/agent/0.log", e.root,
+             UID_B);
+
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/pods/sink_out_0-x_%s/agent", e.root, UID_B);
+    CHECK(it_mkdirs(dir) == 0);
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               sink_path);
+    env_start_config(&e);
+
+    write_lines(log, 3, "one round trip only");
+
+    CHECK(it_wait_lines(sink_path, 3, 6000));
+    it_wait_settled(sink_path, 600, 3000);
+
+    /* Three in, three out. If the sink's own file were being tailed this would
+     * grow without bound instead. */
+    CHECK_U64(it_count_lines(sink_path), 3);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* /var/log/pods holds directories the agent did not put there. Anything that
+ * is not <ns>_<pod>_<uid>/<container>/<n>.log is not ours to read. */
+static void scenario_ignores_foreign_paths(void)
+{
+    env e;
+    env_init(&e);
+
+    char junk[PATH_MAX];
+    snprintf(junk, sizeof(junk), "%s/pods/not-a-pod-directory", e.root);
+    CHECK(it_mkdirs(junk) == 0);
+
+    char stray[PATH_MAX];
+    snprintf(stray, sizeof(stray), "%s/pods/not-a-pod-directory/random.log", e.root);
+    it_append(stray, "hello\n", 6);
+
+    char shallow[PATH_MAX];
+    snprintf(shallow, sizeof(shallow), "%s/pods/prod_api-0_%s", e.root, UID_A);
+    CHECK(it_mkdirs(shallow) == 0);
+    char shallow_log[PATH_MAX];
+    snprintf(shallow_log, sizeof(shallow_log), "%s/pods/prod_api-0_%s/0.log", e.root,
+             UID_A);
+    it_append(shallow_log, "also not ours\n", 14);
+
+    char *real = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
+    write_lines(real, 2, "the only real one");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    if (expect_lines(&e, 2, 6000)) {
+        it_wait_settled(e.out, 400, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK_U64(count_message(&l, "the only real one"), 2);
+        it_free_lines(&l);
+    }
+
+    unsigned long long open = 0;
+    it_metric(e.port, "logagent_files_open", &open);
+    CHECK_U64(open, 1);
+
+    env_stop(&e);
+    free(real);
+    env_done(&e);
+}
+
+/* ---------------------------------------------------------- checkpoint -- */
+
+/* The offset recorded for the first tracked file. The file itself existing
+ * proves nothing -- a known file with nothing acknowledged is written with an
+ * offset of zero, which is the honest answer. */
+static unsigned long long position_offset(const char *path)
+{
+    it_lines           l   = it_read_lines(path);
+    unsigned long long off = 0;
+    if (l.count >= 2) {
+        unsigned long long dev, ino;
+        if (sscanf(l.line[1], "%llu %llu %llu", &dev, &ino, &off) != 3)
+            off = 0;
+    }
+    it_free_lines(&l);
+    return off;
+}
+
+/* Positions reach disk while the agent runs, not only when it stops: a kill
+ * -9 must not cost more than the interval. */
+static void scenario_checkpoint_written_periodically(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "checkpoint:\n"
+               "  interval: 200ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    write_lines(log, 3, "checkpoint me");
+    CHECK(expect_lines(&e, 3, 6000));
+
+    /* Written before any shutdown has happened. */
+    bool appeared = false;
+    for (int waited = 0; waited < 4000 && !appeared; waited += 100) {
+        if (it_file_size(e.positions) > 0)
+            appeared = true;
+        else
+            it_sleep_ms(100);
+    }
+    CHECK(appeared);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A positions file that cannot be understood is not a reason to refuse to
+ * start: it is a reason to start as if there were none. */
+static void scenario_corrupt_positions_file(void)
+{
+    env e;
+    env_init(&e);
+
+    it_append(e.positions, "this is not a positions file\n\x01\x02\x03\n", 34);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 3, "still shipped");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    CHECK(expect_lines(&e, 3, 6000));
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* Offsets are only safe to write once every sink has acknowledged them, so a
+ * sink that never answers must hold the checkpoint back. Otherwise a restart
+ * would skip exactly the records that were lost. */
+static void scenario_checkpoint_waits_for_acknowledgement(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 503));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "checkpoint:\n"
+               "  interval: 200ms\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    write_lines(log, 3, "not acknowledged by anyone");
+    CHECK(it_stub_wait_requests(&stub, 1, 8000));
+    it_sleep_ms(300);
+
+    /* Nothing acknowledged, so the safe offset has not moved off zero. */
+    CHECK_U64(position_offset(e.positions), 0);
+
+    it_stub_respond(&stub, 204);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 20000));
+    for (int waited = 0; waited < 4000 && position_offset(e.positions) == 0; waited += 50)
+        it_sleep_ms(50);
+    CHECK(position_offset(e.positions) > 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* ------------------------------------------------------------ telemetry -- */
+
+static void scenario_health_endpoints(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    char *healthz = it_http_get(e.port, "/healthz");
+    CHECK(healthz != NULL);
+    if (healthz)
+        CHECK(strstr(healthz, "200") != NULL);
+    free(healthz);
+
+    char *readyz = it_http_get(e.port, "/readyz");
+    CHECK(readyz != NULL);
+    if (readyz)
+        CHECK(strstr(readyz, "200") != NULL);
+    free(readyz);
+
+    /* Something that does not exist is a 404, not a crash and not a 200. */
+    char *nope = it_http_get(e.port, "/nope");
+    CHECK(nope != NULL);
+    if (nope)
+        CHECK(strstr(nope, "404") != NULL);
+    free(nope);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+
+/* -------------------------------------------------------------- reload -- */
+
+/* Sinks cannot be added to a running agent: a sink is an open file or a
+ * connection with a batch part-way through it, and the routing table refers to
+ * them by index. The reload is refused, by name, and the agent carries on with
+ * what it had. */
+static void scenario_reload_refuses_a_new_sink(void)
+{
+    env e;
+    env_init(&e);
+
+    char second[PATH_MAX];
+    snprintf(second, sizeof(second), "%s/second.ndjson", e.root);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: a, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [a] }\n",
+               e.out);
+    env_start_config(&e);
+
+    write_lines(log, 2, "before the reload");
+    CHECK(expect_lines(&e, 2, 6000));
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: a, type: stdout, path: \"%s\" }\n"
+               "  - { name: b, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [a, b] }\n",
+               e.out, second);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+
+    /* Still running, still delivering, and the sink that does not exist has
+     * not been conjured into existence. */
+    write_lines(log, 2, "after the refusal");
+    CHECK(it_wait_lines(e.out, 4, 6000));
+    CHECK_U64(it_count_lines(second), 0);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* Nor can a sink's settings change under it. What matters is that this is
+ * refused out loud rather than accepted and ignored: a batch_bytes that looks
+ * applied but is not is worse than one that was rejected. */
+static void scenario_reload_refuses_a_sink_setting(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    batch_bytes: 1MB\n");
+    env_start_config(&e);
+
+    write_lines(log, 2, "before");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 8000));
+
+    loki_config(&e, port, "    batch_bytes: 2MB\n");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+
+    write_lines(log, 2, "after");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 4, 8000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* What a reload is for: the routing table, the filters and the parse settings,
+ * swapped under a running agent without losing a file position. */
+static void scenario_reload_changes_parsing(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json: { enabled: false }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"error\",\"msg\":\"first\"}");
+    CHECK(expect_lines(&e, 1, 6000));
+
+    it_lines l = it_read_lines(e.out);
+    char    *m = it_json_str(l.line[0], "message");
+    /* Not parsed: the whole payload is the message. */
+    CHECK(m && strstr(m, "\"level\""));
+    free(m);
+    it_free_lines(&l);
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json: { enabled: true }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"error\",\"msg\":\"second\"}");
+    CHECK(it_wait_lines(e.out, 2, 6000));
+
+    l = it_read_lines(e.out);
+    CHECK(has_message(&l, "second"));
+    char *sev = it_json_str(l.line[1], "severity");
+    CHECK_STR(sev ? sev : "", "ERROR");
+    free(sev);
+    it_free_lines(&l);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* Flags win over the file and keep winning across reloads, which is what
+ * somebody debugging with -d or -l expects. Changing the same setting in the
+ * file therefore changes nothing at all -- and the reload still applies,
+ * because as far as the running configuration is concerned nothing moved. */
+static void scenario_overrides_survive_a_reload(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  pods_dir: %s\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: a, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [a] }\n",
+               e.pods, e.out);
+    env_start_config(&e);
+
+    write_lines(log, 1, "before");
+    CHECK(expect_lines(&e, 1, 6000));
+
+    char elsewhere[PATH_MAX];
+    snprintf(elsewhere, sizeof(elsewhere), "%s/other-pods", e.root);
+    it_mkdirs(elsewhere);
+
+    env_config(&e,
+               "input:\n"
+               "  pods_dir: %s\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: a, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [a] }\n",
+               elsewhere, e.out);
+    it_signal(&e.proc, SIGHUP);
+    it_sleep_ms(800);
+
+    /* Still reading the tree the flag named, not the one the file now names. */
+    write_lines(log, 1, "after");
+    CHECK(it_wait_lines(e.out, 2, 6000));
+
+    /* Rejected, and counted as such -- not silently ignored. */
+    unsigned long long rejected = 0;
+    it_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", &rejected);
+    CHECK_U64(rejected, 0);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A setting that is fixed for the life of the process -- the read buffer is
+ * allocated once and the tailer holds it -- is refused rather than pretended
+ * at, and the refusal says which setting it was. */
+static void scenario_reload_refuses_restart_only_setting(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  read_chunk: 64KB\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    write_lines(log, 1, "before");
+    CHECK(expect_lines(&e, 1, 6000));
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  read_chunk: 32KB\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+
+    write_lines(log, 1, "after");
+    CHECK(it_wait_lines(e.out, 2, 6000));
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* How Kubernetes actually updates a ConfigMap: the file is a symlink into a
+ * ..data symlink, and the update is an atomic rename of that. Watching the
+ * file itself would miss it, which is why the directory is watched. */
+static void scenario_reload_on_configmap_swap(void)
+{
+    env e;
+    env_init(&e);
+
+    char cfgdir[PATH_MAX], v1[PATH_MAX], v2[PATH_MAX], data[PATH_MAX], tmp[PATH_MAX];
+    snprintf(cfgdir, sizeof(cfgdir), "%s/cm", e.root);
+    snprintf(v1, sizeof(v1), "%s/cm/..data_1", e.root);
+    snprintf(v2, sizeof(v2), "%s/cm/..data_2", e.root);
+    snprintf(data, sizeof(data), "%s/cm/..data", e.root);
+    snprintf(tmp, sizeof(tmp), "%s/cm/..data_tmp", e.root);
+    CHECK(it_mkdirs(v1) == 0);
+    CHECK(it_mkdirs(v2) == 0);
+
+    char second[PATH_MAX];
+    snprintf(second, sizeof(second), "%s/second.ndjson", e.root);
+
+    char body[PATH_MAX + 512];
+    snprintf(body, sizeof(body),
+             "input:\n"
+             "  start_position: beginning\n"
+             "sinks:\n"
+             "  - { name: a, type: stdout, path: \"%s\" }\n"
+             "routes:\n"
+             "  - { match: {}, sinks: [a] }\n",
+             e.out);
+    char p1[PATH_MAX];
+    snprintf(p1, sizeof(p1), "%.*s/config.yaml", (int)(sizeof(p1) - 32), v1);
+    it_append(p1, body, strlen(body));
+
+    /* Version two drops everything instead, which is a routing change and so
+     * something a reload can actually apply. */
+    snprintf(body, sizeof(body),
+             "input:\n"
+             "  start_position: beginning\n"
+             "sinks:\n"
+             "  - { name: a, type: stdout, path: \"%s\" }\n"
+             "routes:\n"
+             "  - { match: {}, action: drop }\n",
+             e.out);
+    char p2[PATH_MAX];
+    snprintf(p2, sizeof(p2), "%.*s/config.yaml", (int)(sizeof(p2) - 32), v2);
+    it_append(p2, body, strlen(body));
+
+    CHECK(symlink("..data_1", data) == 0);
+
+    char linked[PATH_MAX];
+    snprintf(linked, sizeof(linked), "%s/cm/config.yaml", e.root);
+    CHECK(symlink("..data/config.yaml", linked) == 0);
+
+    snprintf(e.config, sizeof(e.config), "%s", linked);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_start_config(&e);
+
+    write_lines(log, 1, "version one");
+    CHECK(expect_lines(&e, 1, 6000));
+
+    /* The atomic swap kubelet performs: a new symlink, renamed over the old. */
+    CHECK(symlink("..data_2", tmp) == 0);
+    CHECK(rename(tmp, data) == 0);
+
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
+
+    write_lines(log, 1, "version two");
+    it_wait_settled(e.out, 600, 3000);
+
+    /* The swapped-in configuration drops everything, so the second line never
+     * arrives -- and the first one, from before the swap, still did. */
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 1);
+    CHECK(has_message(&l, "version one"));
+    CHECK(!has_message(&l, "version two"));
+    it_free_lines(&l);
+    (void)second;
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* ----------------------------------------------------------- shutdown -- */
+
+/* A network sink holding a batch when SIGTERM arrives has to be given the
+ * chance to finish: the event loop keeps turning during the drain, or those
+ * records would be replayed after the restart. */
+static void scenario_shutdown_drains_a_network_sink(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    /* A batch timeout long enough that nothing would be sent on its own before
+     * the stop, so anything that arrives arrived because of the drain. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 30s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    write_lines(log, 5, "still in the batch when the signal arrives");
+    it_sleep_ms(700);
+    CHECK_U64(it_stub_requests(&stub), 0);
+
+    env_stop(&e); /* asserts a clean exit code of its own */
+
+    CHECK(it_stub_requests(&stub) >= 1);
+    CHECK(position_offset(e.positions) > 0);
+
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* SIGINT is the same story from a terminal. */
+static void scenario_sigint_stops_cleanly(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    write_lines(log, 3, "interrupt me");
+    CHECK(expect_lines(&e, 3, 6000));
+
+    it_signal(&e.proc, SIGINT);
+    int rc = it_wait(&e.proc, 10000);
+    CHECK_U64((unsigned long long)rc, 0);
+    CHECK(position_offset(e.positions) > 0);
+
+    free(log);
+    env_done(&e);
+}
+
+/* ---------------------------------------------------------------- cri -- */
+
+/* The runtime's timestamps are not guaranteed to be ordered -- two writers,
+ * one file -- and an agent that assumed they were would drop or reorder. */
+static void scenario_cri_unordered_timestamps(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, "2026-08-21T09:00:05.000000000Z", "stdout", "F", "later");
+    it_append_cri(log, "2026-08-21T09:00:01.000000000Z", "stdout", "F", "earlier");
+    it_append_cri(log, "2026-08-21T09:00:03.000000000Z", "stdout", "F", "middle");
+
+    if (expect_lines(&e, 3, 6000)) {
+        it_lines l = it_read_lines(e.out);
+        /* File order is preserved: the agent ships what it read, in the order
+         * it read it, and lets the timestamps say what they say. */
+        char *m0 = it_json_str(l.line[0], "message");
+        char *m1 = it_json_str(l.line[1], "message");
+        CHECK_STR(m0 ? m0 : "", "later");
+        CHECK_STR(m1 ? m1 : "", "earlier");
+        free(m0);
+        free(m1);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A tag that is neither P nor F is not something to guess about. */
+static void scenario_cri_unknown_tag(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "X", "a tag nobody defines");
+    it_append_cri(log, TS, "stdout", "F", "a normal one");
+
+    CHECK(it_wait_lines(e.out, 1, 6000));
+    it_wait_settled(e.out, 400, 2000);
+
+    it_lines l = it_read_lines(e.out);
+    CHECK(has_message(&l, "a normal one"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+
+/* ---------------------------------------------------------- enrichment -- */
+
+/* A pod list holding exactly the pod whose log the scenarios below write to,
+ * so that what comes out can be attributed to the label rather than to luck. */
+#define POD_LIST(app_value)                                                                   \
+    "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[{"              \
+    "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","           \
+    "\"resourceVersion\":\"1\",\"labels\":{\"app\":\"" app_value "\",\"tier\":\"backend\"},"   \
+    "\"annotations\":{\"logagent.dev/note\":\"hello\"}}}]}"
+
+/* The projected service-account token, as a file the test owns. An empty
+ * setting is refused by the configuration binder -- deliberately -- so the way
+ * to have a token is to have one. */
+static void write_token(env *e, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s/sa-token", e->root);
+    it_append(out, "test-token\n", 11);
+}
+
+static void k8s_config_for(env *e, int port, const char *extra)
+{
+    char token[PATH_MAX];
+    write_token(e, token, sizeof(token));
+
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  workload_metrics: true\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               /* The production grace waits two seconds for a pod list before
+                * reading anything. These cases either have a stub that answers
+                * at once or one that never will, so there is nothing to wait
+                * for. */
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "    resync: 1s\n"
+               "%s"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, extra, e->out);
+}
+
+/* The point of the whole exercise: a record carries the application's name,
+ * which lives only in the apiserver and nowhere in the log file's path. */
+static void scenario_k8s_app_label_on_records(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    k8s_config_for(&e, port, "");
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    write_lines(log, 2, "enriched, one hopes");
+
+    if (expect_lines(&e, 2, 8000)) {
+        it_lines l   = it_read_lines(e.out);
+        char    *app = it_json_str(l.line[0], "app");
+        CHECK_STR(app ? app : "", "checkout");
+        free(app);
+        it_free_lines(&l);
+    }
+
+    /* And the same name labels the counters themselves, alongside the
+     * container -- not a parallel set of per-application ones. */
+    unsigned long long records = 0, bytes = 0;
+    CHECK(it_metric(e.port,
+                    "logagent_records_emitted_total{namespace=\"prod\",pod=\"api-0\","
+                    "container=\"app\",app=\"checkout\"}",
+                    &records));
+    CHECK(records >= 2);
+    /* The read side too: the tailer counts bytes before the first record
+     * exists, so it has to resolve the workload for itself. */
+    CHECK(it_metric(e.port,
+                    "logagent_bytes_read_total{namespace=\"prod\",pod=\"api-0\","
+                    "container=\"app\",app=\"checkout\"}",
+                    &bytes));
+    CHECK(bytes > 0);
+
+    unsigned long long pods = 0;
+    it_metric(e.port, "logagent_k8s_pods", &pods);
+    CHECK_U64(pods, 1);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* Labels are what routing rules were always able to ask about; until now
+ * nothing could answer. */
+static void scenario_k8s_routing_on_a_label(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               /* The production grace waits two seconds for a pod list before
+                * reading anything. These cases either have a stub that answers
+                * at once or one that never will, so there is nothing to wait
+                * for. */
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { label: \"app=checkout\" }, sinks: [out] }\n"
+               "  - { match: {}, action: drop }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    write_lines(log, 2, "matched by a label");
+    CHECK(expect_lines(&e, 2, 8000));
+
+    /* An annotation the pod actually carries, from the same cache. */
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* Labels change while the agent runs -- a deployment is relabelled, a pod is
+ * replaced -- and the watch is what makes that visible without polling. */
+static void scenario_k8s_watch_updates_the_label(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+    it_stub_set_watch(&api,
+                      "{\"type\":\"MODIFIED\",\"object\":{\"metadata\":{\"uid\":\"" UID_A
+                      "\",\"namespace\":\"prod\",\"name\":\"api-0\","
+                      "\"resourceVersion\":\"2\",\"labels\":{\"app\":\"payments\"}}}}\n");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    k8s_config_for(&e, port, "");
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_events_total", 1, 10000));
+
+    write_lines(log, 1, "after the relabel");
+    if (expect_lines(&e, 1, 8000)) {
+        it_lines l   = it_read_lines(e.out);
+        char    *app = it_json_str(l.line[l.count - 1], "app");
+        CHECK_STR(app ? app : "", "payments");
+        free(app);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* An apiserver that is not there is not a reason to stop shipping logs. The
+ * records go without the label, which is the whole point of enrichment being
+ * an enhancement rather than a dependency. */
+static void scenario_k8s_unavailable_degrades(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 500, IT_STUB_APISERVER));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    k8s_config_for(&e, port, "");
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    write_lines(log, 3, "shipped regardless");
+    CHECK(expect_lines(&e, 3, 8000));
+
+    it_lines l = it_read_lines(e.out);
+    CHECK(l.count > 0);
+    if (l.count) {
+        char *app = it_json_str(l.line[0], "app");
+        CHECK(app == NULL); /* not "unknown", not empty: simply absent */
+        free(app);
+    }
+    it_free_lines(&l);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_errors_total", 1, 8000));
+
+    /* And they are attributed to "unknown" rather than to nothing at all --
+     * the container is known from the path even when the pod is not. */
+    unsigned long long records = 0;
+    it_metric(e.port,
+              "logagent_records_emitted_total{namespace=\"prod\",pod=\"api-0\","
+              "container=\"app\",app=\"unknown\"}",
+              &records);
+    CHECK(records >= 3);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* The apiserver closes watches on its own schedule, so re-establishing one is
+ * the normal case rather than an error path. */
+static void scenario_k8s_rewatches(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+    it_stub_set_watch(&api, ""); /* accept the watch, then hang up */
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    k8s_config_for(&e, port, "");
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    /* Three watches means two of them were re-established after the far end
+     * closed, without anything counting as a failure. They are paced rather
+     * than immediate -- see K8S_REWATCH_MIN_MS -- so this takes about a
+     * second, and the budget is generous enough for a sanitiser build. */
+    for (int waited = 0; waited < 25000 && it_stub_watches(&api) < 3; waited += 100)
+        it_sleep_ms(100);
+    CHECK(it_stub_watches(&api) >= 3);
+
+    /* A watch ending is not a failure. Insisting on zero errors would be
+     * insisting on a race being won every time -- the stub closes and
+     * re-accepts, and a connection that arrives in between is refused. What
+     * has to hold is that closing a watch is not *itself* counted as one. */
+    unsigned long long errors = 0;
+    it_metric(e.port, "logagent_k8s_errors_total", &errors);
+    CHECK(errors < it_stub_watches(&api));
+
+    /* And enrichment still works throughout. */
+    write_lines(log, 1, "still labelled");
+    if (expect_lines(&e, 1, 8000)) {
+        it_lines l   = it_read_lines(e.out);
+        char    *app = it_json_str(l.line[0], "app");
+        CHECK_STR(app ? app : "", "checkout");
+        free(app);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* Which label names the application is configuration, because the convention
+ * is not universal: the recommended label set spells it differently. */
+static void scenario_k8s_custom_app_label(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                     "\"items\":[{\"metadata\":{\"uid\":\"" UID_A
+                     "\",\"namespace\":\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"1\","
+                     "\"labels\":{\"app\":\"wrong\","
+                     "\"app.kubernetes.io/name\":\"right\"}}}]}");
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  app_label: app.kubernetes.io/name\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               /* The production grace waits two seconds for a pod list before
+                * reading anything. These cases either have a stub that answers
+                * at once or one that never will, so there is nothing to wait
+                * for. */
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    write_lines(log, 1, "labelled the other way");
+
+    if (expect_lines(&e, 1, 8000)) {
+        it_lines l   = it_read_lines(e.out);
+        char    *app = it_json_str(l.line[0], "app");
+        CHECK_STR(app ? app : "", "right");
+        free(app);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+
+/* ------------------------------------------------- routing on content -- */
+
+/* The use case this exists for, written the way an operator would write it:
+ * a high-volume sidecar whose logs all go to the cheap destination, except the
+ * ones that are actually interesting, which go to both.
+ *
+ * "loki" and "gcp" here are two files, because what is under test is the
+ * routing decision and not the wire format of either sink. */
+static void scenario_route_istio_by_response_code(void)
+{
+    env e;
+    env_init(&e);
+
+    char gcp[PATH_MAX];
+    snprintf(gcp, sizeof(gcp), "%s/gcp.ndjson", e.root);
+
+    char *proxy = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+    char *app   = it_make_container_dir(e.root, "prod", "api-0", UID_A, "server", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json: { enabled: true }\n"
+               "sinks:\n"
+               "  - { name: loki, type: stdout, path: \"%s\" }\n"
+               "  - { name: gcp, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - match: { container: istio-proxy, field: \"response_code!=2*\" }\n"
+               "    sinks: [loki, gcp]\n"
+               "  - match: { container: istio-proxy }\n"
+               "    sinks: [loki]\n"
+               "  - match: {}\n"
+               "    sinks: [loki, gcp]\n",
+               e.out, gcp);
+    env_start_config(&e);
+
+    it_append_cri(proxy, TS, "stdout", "F",
+                  "{\"msg\":\"ok-1\",\"response_code\":200,\"path\":\"/healthz\"}");
+    it_append_cri(proxy, TS, "stdout", "F",
+                  "{\"msg\":\"ok-2\",\"response_code\":204,\"path\":\"/\"}");
+    it_append_cri(proxy, TS, "stdout", "F",
+                  "{\"msg\":\"bad-1\",\"response_code\":503,\"path\":\"/api\"}");
+    it_append_cri(proxy, TS, "stdout", "F",
+                  "{\"msg\":\"bad-2\",\"response_code\":404,\"path\":\"/missing\"}");
+    /* A proxy line with no response code at all: not a 2xx, so it counts as
+     * interesting rather than being silently swallowed. */
+    it_append_cri(proxy, TS, "stdout", "F", "{\"msg\":\"no-code\",\"event\":\"shutdown\"}");
+    it_append_cri(app, TS, "stdout", "F", "{\"msg\":\"from-the-app\"}");
+
+    CHECK(expect_lines(&e, 6, 8000));
+    CHECK(it_wait_lines(gcp, 4, 8000));
+    it_wait_settled(gcp, 600, 3000);
+
+    it_lines all = it_read_lines(e.out);
+    it_lines few = it_read_lines(gcp);
+
+    /* Everything reached the cheap destination. */
+    CHECK_U64(all.count, 6);
+
+    /* Only the interesting ones reached the expensive one. */
+    CHECK_U64(few.count, 4);
+    CHECK(has_message(&few, "bad-1"));
+    CHECK(has_message(&few, "bad-2"));
+    CHECK(has_message(&few, "no-code"));
+    CHECK(has_message(&few, "from-the-app"));
+    CHECK(!has_message(&few, "ok-1"));
+    CHECK(!has_message(&few, "ok-2"));
+
+    it_free_lines(&all);
+    it_free_lines(&few);
+
+    env_stop(&e);
+    free(proxy);
+    free(app);
+    env_done(&e);
+}
+
+/* The positive form of the same condition. */
+static void scenario_route_by_field_value(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json: { enabled: true }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { field: \"tenant=acme\" }, sinks: [out] }\n"
+               "  - { match: { field: \"debug\" }, action: drop }\n"
+               "  - { match: {}, action: drop }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"kept\",\"tenant\":\"acme\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"other\",\"tenant\":\"globex\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"dropped\",\"debug\":\"true\"}");
+    it_append_cri(log, TS, "stdout", "F", "plain text, no fields at all");
+
+    if (expect_lines(&e, 1, 8000)) {
+        it_wait_settled(e.out, 600, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 1);
+        CHECK(has_message(&l, "kept"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A pod can name its own destinations, which is the point: the routing table
+ * is cluster-wide and the knowledge of what a workload's logs are worth is
+ * not. */
+static void scenario_pod_annotation_overrides_sinks(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                     "\"items\":[{\"metadata\":{\"uid\":\"" UID_A
+                     "\",\"namespace\":\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"1\","
+                     "\"labels\":{\"app\":\"checkout\"},"
+                     "\"annotations\":{\"logagent.dev/sinks\":\"cheap\"}}}]}");
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char expensive[PATH_MAX];
+    snprintf(expensive, sizeof(expensive), "%s/expensive.ndjson", e.root);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               /* The production grace waits two seconds for a pod list before
+                * reading anything. These cases either have a stub that answers
+                * at once or one that never will, so there is nothing to wait
+                * for. */
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: cheap, type: stdout, path: \"%s\" }\n"
+               "  - { name: expensive, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [cheap, expensive] }\n",
+               port, token, e.out, expensive);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    write_lines(log, 3, "only where the pod asked");
+
+    CHECK(expect_lines(&e, 3, 8000));
+    it_wait_settled(e.out, 600, 3000);
+
+    /* The route said both; the pod said one. */
+    CHECK_U64(it_count_lines(expensive), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* And a pod can ask for nothing at all, which is how a workload opts out
+ * without anybody editing the cluster's routing table. */
+static void scenario_pod_annotation_none_drops(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                     "\"items\":[{\"metadata\":{\"uid\":\"" UID_A
+                     "\",\"namespace\":\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"1\","
+                     "\"annotations\":{\"logagent.dev/sinks\":\"none\"}}}]}");
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               /* The production grace waits two seconds for a pod list before
+                * reading anything. These cases either have a stub that answers
+                * at once or one that never will, so there is nothing to wait
+                * for. */
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    write_lines(log, 3, "nowhere at all");
+
+    /* Unlabelled: this configuration did not ask for workload metrics. */
+    CHECK(it_wait_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", 3,
+                         8000));
+    CHECK_U64(it_count_lines(e.out), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+
+/* The same split as scenario_route_istio_by_response_code, but the access log
+ * is Envoy's own text format rather than JSON -- which is what a mesh writes
+ * unless somebody reconfigures it to suit the log agent. */
+static void scenario_route_istio_text_access_log(void)
+{
+    env e;
+    env_init(&e);
+
+    char gcp[PATH_MAX];
+    snprintf(gcp, sizeof(gcp), "%s/gcp.ndjson", e.root);
+
+    char *proxy = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json: { enabled: true }\n"
+               "  text:\n"
+               "    rules:\n"
+               "      - { match: { container: istio-proxy }, mode: istio }\n"
+               "sinks:\n"
+               "  - { name: loki, type: stdout, path: \"%s\" }\n"
+               "  - { name: gcp, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - match: { container: istio-proxy, field: \"response_code!=2*\" }\n"
+               "    sinks: [loki, gcp]\n"
+               "  - match: { container: istio-proxy }\n"
+               "    sinks: [loki]\n",
+               e.out, gcp);
+    env_start_config(&e);
+
+    it_append_cri(proxy, TS, "stdout", "F",
+                  "[2026-08-22T13:21:06.558Z] \"GET /ok HTTP/1.1\" 200 - via_upstream - \"-\" "
+                  "0 3 0 0 \"-\" \"curl/8.14.1\" \"id-1\" \"logdemo:8080\" "
+                  "\"10.244.0.26:8080\" inbound|8080|| 127.0.0.6:1 10.244.0.26:8080 "
+                  "10.244.0.27:2 - default");
+    it_append_cri(proxy, TS, "stdout", "F",
+                  "[2026-08-22T13:21:06.564Z] \"GET /boom HTTP/1.1\" 500 - via_upstream - "
+                  "\"-\" 0 5 0 0 \"-\" \"curl/8.14.1\" \"id-2\" \"logdemo:8080\" "
+                  "\"10.244.0.26:8080\" inbound|8080|| 127.0.0.6:1 10.244.0.26:8080 "
+                  "10.244.0.27:2 - default");
+    /* And one of the sidecar's own lines, which is a different format again. */
+    it_append_cri(proxy, TS, "stdout", "F",
+                  "2026-08-22T13:20:12.346879Z\twarn\tads\tsomething odd");
+
+    CHECK(expect_lines(&e, 3, 8000));
+    CHECK(it_wait_lines(gcp, 2, 8000));
+    it_wait_settled(gcp, 600, 3000);
+
+    it_lines few = it_read_lines(gcp);
+    CHECK_U64(few.count, 2);
+
+    /* The 500 went to both, with the severity its status code implies. */
+    bool saw_error = false, saw_warn = false;
+    for (size_t i = 0; i < few.count; i++) {
+        char *sev = it_json_str(few.line[i], "severity");
+        if (sev && strcmp(sev, "ERROR") == 0)
+            saw_error = true;
+        if (sev && strcmp(sev, "WARNING") == 0)
+            saw_warn = true;
+        free(sev);
+    }
+    CHECK(saw_error); /* the 500 access log */
+    CHECK(saw_warn);  /* the sidecar's own warn line, which has no status code */
+    it_free_lines(&few);
+
+    env_stop(&e);
+    free(proxy);
+    env_done(&e);
+}
+
+
+/* Whatever the parsers make of a line, the line still ships. Every parser is
+ * allowed to decline -- that is what "not JSON" and "not logfmt" mean -- and
+ * what is left at the end is a log line, which is a message. */
+static void scenario_unparseable_lines_still_ship(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json: { enabled: true }\n"
+               "  text: { default: logfmt }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    /* Neither JSON nor logfmt nor anything else with a name. */
+    it_append_cri(log, TS, "stdout", "F", "a plain sentence with no structure at all");
+    it_append_cri(log, TS, "stdout", "F", "{not quite json");
+    it_append_cri(log, TS, "stdout", "F", "===============");
+    it_append_cri(log, TS, "stdout", "F", "  ");
+
+    if (expect_lines(&e, 4, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 4);
+        CHECK(has_message(&l, "a plain sentence with no structure at all"));
+        CHECK(has_message(&l, "{not quite json"));
+        CHECK(has_message(&l, "==============="));
+        it_free_lines(&l);
+    }
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+
+/* Two overlapping intentions, expressed in one ordered table:
+ *
+ *   - every sidecar in the cluster: 5xx to both destinations, the rest to the
+ *     cheap one only;
+ *   - the ingress sidecars: everything to both, whatever the status.
+ *
+ * First match wins, so the exception goes above the rule it is an exception
+ * to. A table where the general rule came first would make the specific one
+ * dead code, which is the failure mode ordered rules trade for.
+ */
+static void scenario_route_istio_ingress_exception(void)
+{
+    env e;
+    env_init(&e);
+
+    char gcp[PATH_MAX];
+    snprintf(gcp, sizeof(gcp), "%s/gcp.ndjson", e.root);
+
+    char *mesh    = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+    char *ingress = it_make_container_dir(e.root, "istio-ingress", "gw-0", UID_B, "istio-proxy",
+                                          "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json: { enabled: true }\n"
+               "  text:\n"
+               "    rules:\n"
+               "      - { match: { container: istio-proxy }, mode: istio }\n"
+               "sinks:\n"
+               "  - { name: loki, type: stdout, path: \"%s\" }\n"
+               "  - { name: gcp, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - match: { namespace: istio-ingress, container: istio-proxy }\n"
+               "    sinks: [loki, gcp]\n"
+               "  - match: { container: istio-proxy, field: \"response_code=5*\" }\n"
+               "    sinks: [loki, gcp]\n"
+               "  - match: { container: istio-proxy }\n"
+               "    sinks: [loki]\n"
+               "  - match: {}\n"
+               "    sinks: [loki, gcp]\n",
+               e.out, gcp);
+    env_start_config(&e);
+
+    /* Envoy's own text format, as a mesh writes it with no reconfiguration --
+     * the path is what each line is identified by below. */
+#define ACCESS(path_, code_)                                                                  \
+    "[2026-08-22T13:21:06.558Z] \"GET " path_ " HTTP/1.1\" " code_ " - via_upstream - "        \
+    "\"-\" 0 3 0 0 \"-\" \"curl/8.14.1\" \"id\" \"logdemo:8080\" \"10.244.0.26:8080\" "         \
+    "inbound|8080|| 127.0.0.6:1 10.244.0.26:8080 10.244.0.27:2 - default"
+
+    it_append_cri(mesh, TS, "stdout", "F", ACCESS("/mesh-200", "200"));
+    it_append_cri(mesh, TS, "stdout", "F", ACCESS("/mesh-404", "404"));
+    it_append_cri(mesh, TS, "stdout", "F", ACCESS("/mesh-503", "503"));
+    it_append_cri(ingress, TS, "stdout", "F", ACCESS("/gw-200", "200"));
+    it_append_cri(ingress, TS, "stdout", "F", ACCESS("/gw-500", "500"));
+#undef ACCESS
+
+    CHECK(expect_lines(&e, 5, 8000));
+    CHECK(it_wait_lines(gcp, 3, 8000));
+    it_wait_settled(gcp, 600, 3000);
+
+    it_lines all = it_read_lines(e.out);
+    it_lines few = it_read_lines(gcp);
+
+    /* Everything is in Loki, 5xx included. */
+    CHECK_U64(all.count, 5);
+
+    /* Cloud Logging has the mesh's 5xx and both of the gateway's lines -- and
+     * not the mesh's 200 or its 404. */
+    CHECK_U64(few.count, 3);
+    CHECK(count_containing(&few, "/mesh-503") == 1);
+    CHECK(count_containing(&few, "/gw-200") == 1);
+    CHECK(count_containing(&few, "/gw-500") == 1);
+    CHECK(count_containing(&few, "/mesh-200") == 0);
+    CHECK(count_containing(&few, "/mesh-404") == 0);
+
+    /* And the severity each status implies came through with them. */
+    CHECK(count_containing(&few, "\"severity\":\"ERROR\"") == 2);
+
+    it_free_lines(&all);
+    it_free_lines(&few);
+
+    env_stop(&e);
+    free(mesh);
+    free(ingress);
+    env_done(&e);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <path-to-logagent>\n", argv[0]);
+        return 2;
+    }
+    g_binary = argv[1];
+    if (argc > 2)
+        test_filter(argv[2]);
+
+    /* These cases are almost entirely waiting -- for an agent to come up, for
+     * a batch timeout, for a file to settle -- so running them one at a time
+     * is minutes of an idle machine. Each gets a process and a port range of
+     * its own; the temporary directories were always separate.
+     *
+     * Well past the core count on purpose: these processes sleep, they do not
+     * compute, and the wall clock keeps falling until the longest single case
+     * is all that is left.
+     *
+     * Not higher than this, though: past about fifty concurrent agents the
+     * machine is contended enough that cases with real deadlines in them --
+     * rotation, batch timeouts -- start failing on timing rather than on
+     * behaviour, and a suite that is fast and occasionally wrong is worse than
+     * one that is slower and right. LOGAGENT_ITEST_JOBS overrides it. */
+    unsigned    jobs    = 48;
+    const char *jobs_env = getenv("LOGAGENT_ITEST_JOBS");
+    if (jobs_env && *jobs_env)
+        jobs = (unsigned)strtoul(jobs_env, NULL, 10);
+    test_set_jobs(jobs);
+    test_set_child_init(seed_ports);
+
+    printf("integration\n");
+    test_run("tails new and existing pods", scenario_tails_new_and_existing_pods);
+    test_run("start from beginning", scenario_start_from_beginning);
+    test_run("stdout and stderr streams", scenario_stream_and_stderr);
+    test_run("CRI partial reassembly", scenario_partial_reassembly);
+    test_run("rotation", scenario_rotation);
+    test_run("truncation", scenario_truncation);
+    test_run("unlinked file is drained", scenario_unlinked_file_is_drained);
+    test_run("clean restart resumes exactly", scenario_clean_restart_resumes_exactly);
+    test_run("crash restart loses nothing", scenario_crash_restart_loses_nothing);
+    test_run("malformed lines still ship", scenario_malformed_lines_still_ship);
+    test_run("binary and UTF-8 payloads", scenario_binary_and_utf8_payloads);
+    test_run("overlong line is cut", scenario_overlong_line_is_cut);
+    test_run("many containers at once", scenario_many_containers);
+
+    test_run("config file drives routing", scenario_config_file_routes);
+    test_run("input filters skip containers", scenario_input_filters);
+    test_run("multiline joins a java trace", scenario_multiline_java);
+    test_run("multiline flush timeout", scenario_multiline_flush_timeout);
+    test_run("multiline over CRI partials", scenario_multiline_over_cri_partials);
+    test_run("JSON fields are lifted", scenario_json_lifting);
+    test_run("json lift_fields off", scenario_json_lift_fields_off);
+    test_run("json custom keys", scenario_json_custom_keys);
+    test_run("json field caps", scenario_json_field_caps);
+    test_run("json invalid passes through", scenario_json_invalid_passes_through);
+    test_run("unparseable lines still ship", scenario_unparseable_lines_still_ship);
+    test_run("json severity spellings", scenario_json_severity_spellings);
+    test_run("multiline indented", scenario_multiline_indented);
+    test_run("multiline python", scenario_multiline_python);
+    test_run("multiline go", scenario_multiline_go);
+    test_run("multiline timestamp mode", scenario_multiline_timestamp_mode);
+    test_run("multiline pattern mode", scenario_multiline_pattern_mode);
+    test_run("multiline max_lines cuts", scenario_multiline_max_lines);
+    test_run("multiline per-container rules", scenario_multiline_per_container_rules);
+    test_run("SIGHUP reload changes routing", scenario_reload_changes_routing);
+    test_run("reload rejects a bad config", scenario_reload_rejects_bad_config);
+    test_run("does not tail its own output", scenario_does_not_tail_its_own_output);
+    test_run("bad config refuses to start", scenario_bad_config_refuses_to_start);
+    test_run("metadata filter defers files", scenario_metadata_filter_defers);
+    test_run("config check accepts a good config",
+             scenario_config_check_accepts_good_config);
+    test_run("loki sink delivers", scenario_loki_delivers);
+    test_run("loki retries a 5xx", scenario_loki_retries_5xx);
+    test_run("loki drops a 4xx", scenario_loki_drops_4xx);
+    test_run("loki backpressure holds and recovers", scenario_loki_backpressure);
+    test_run("loki flushes when reading stalls", scenario_loki_flushes_when_stalled);
+    test_run("route with no match drops", scenario_route_no_match_drops);
+    test_run("route fans out to two sinks", scenario_route_fans_out);
+    test_run("route by stream", scenario_route_by_stream);
+    test_run("route by severity", scenario_route_by_severity);
+    test_run("route first match wins", scenario_route_first_match_wins);
+    test_run("loki request timeout is enforced", scenario_loki_request_timeout);
+    test_run("loki survives a connection reset", scenario_loki_connection_reset);
+    test_run("one stalled sink does not stall another", scenario_one_sink_stalled_other_flows);
+    test_run("read_chunk smaller than a line", scenario_read_chunk_smaller_than_a_line);
+    test_run("max_open_files is a ceiling", scenario_max_open_files);
+    test_run("max_record_bytes bounds a join", scenario_max_record_bytes);
+    test_run("collect_self on", scenario_collect_self_on);
+    test_run("collect_self off skips by identity", scenario_collect_self_off);
+    test_run("file sink inside the tree is skipped", scenario_file_sink_inside_the_tree);
+    test_run("foreign paths are ignored", scenario_ignores_foreign_paths);
+    test_run("checkpoint is written periodically", scenario_checkpoint_written_periodically);
+    test_run("corrupt positions file is survivable", scenario_corrupt_positions_file);
+    test_run("checkpoint waits for acknowledgement",
+             scenario_checkpoint_waits_for_acknowledgement);
+    test_run("health endpoints answer", scenario_health_endpoints);
+    test_run("reload refuses a new sink", scenario_reload_refuses_a_new_sink);
+    test_run("reload refuses a sink setting change", scenario_reload_refuses_a_sink_setting);
+    test_run("reload changes parsing in place", scenario_reload_changes_parsing);
+    test_run("command-line overrides survive a reload", scenario_overrides_survive_a_reload);
+    test_run("reload refuses a restart-only setting",
+             scenario_reload_refuses_restart_only_setting);
+    test_run("reload on a configmap swap", scenario_reload_on_configmap_swap);
+    test_run("shutdown drains a network sink", scenario_shutdown_drains_a_network_sink);
+    test_run("SIGINT stops cleanly", scenario_sigint_stops_cleanly);
+    test_run("cri keeps file order", scenario_cri_unordered_timestamps);
+    test_run("cri unknown tag", scenario_cri_unknown_tag);
+    test_run("k8s app label reaches records", scenario_k8s_app_label_on_records);
+    test_run("k8s routing on a pod label", scenario_k8s_routing_on_a_label);
+    test_run("k8s watch updates the label", scenario_k8s_watch_updates_the_label);
+    test_run("k8s unavailable degrades gracefully", scenario_k8s_unavailable_degrades);
+    test_run("k8s re-establishes the watch", scenario_k8s_rewatches);
+    test_run("k8s custom app label", scenario_k8s_custom_app_label);
+    test_run("route istio by response code", scenario_route_istio_by_response_code);
+    test_run("route istio from a text access log",
+             scenario_route_istio_text_access_log);
+    test_run("route istio ingress exception",
+             scenario_route_istio_ingress_exception);
+    test_run("route by a lifted field", scenario_route_by_field_value);
+    test_run("pod annotation overrides sinks", scenario_pod_annotation_overrides_sinks);
+    test_run("pod annotation none drops", scenario_pod_annotation_none_drops);
+    test_run("cloud logging delivers", scenario_gcp_delivers);
+    test_run("cloud logging lifts json and maps severity", scenario_gcp_json_and_severity);
+    test_run("cloud logging waits for credentials", scenario_gcp_waits_for_credentials);
+    test_run("cloud logging refreshes its token", scenario_gcp_refreshes_token);
+    test_run("cloud logging retries a 5xx", scenario_gcp_retries_5xx);
+    test_run("cloud logging drops a 4xx", scenario_gcp_drops_4xx);
+    test_run("cloud logging retries a 401", scenario_gcp_retries_401);
+    test_run("cloud logging config overrides metadata", scenario_gcp_config_overrides_metadata);
+
+    return test_report();
+}

@@ -1,0 +1,132 @@
+/* tailer.h -- turning bytes in a log file into records.
+ *
+ * The tailer never decides *when* to run; the watcher hands it a byte budget
+ * and it reads at most that much. That is what keeps one very chatty container
+ * from monopolising the event loop.
+ *
+ * Two layers of reassembly happen here, and they nest:
+ *
+ *   physical lines  --CRI P/F tags-->  one entry per application write
+ *                   --multiline rule-> one entry per logical event
+ *
+ * Emission can be refused. When the pipeline says no -- a sink queue is full,
+ * or the source has too many records in flight -- the tailer stops mid-file
+ * and leaves everything exactly as it was: the unconsumed line stays in the
+ * pending buffer, both reassembly buffers are rolled back, and the read offset
+ * does not move, so the next attempt starts over from the same byte. That
+ * refusal *is* the backpressure mechanism: when sinks are behind, the
+ * kubelet's own log files become the buffer.
+ *
+ * Lines held in a multiline group are a deliberate exception to "nothing is
+ * consumed until it is emitted", and it is safe for a specific reason: a
+ * group's bytes always sit *after* the end offset of every record that has
+ * been tracked, so the safe offset can never advance past them. A crash
+ * re-reads the group from its first line.
+ */
+#ifndef LOGAGENT_TAILER_H
+#define LOGAGENT_TAILER_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cri.h"
+#include "metrics.h"
+#include "multiline.h"
+#include "route.h"
+#include "source.h"
+
+/* One assembled entry on its way into the pipeline. */
+typedef struct {
+    source     *src;
+    uint64_t    ts_ns;
+    uint64_t    end_offset; /* file offset just past the last byte of the entry */
+    log_stream  stream;
+    const char *msg;
+    size_t      msg_len;
+    bool        truncated;   /* hit a size cap and was cut */
+    bool        reassembled; /* rebuilt from CRI partial lines */
+    bool        joined;      /* several physical lines joined by a multiline rule */
+    uint32_t    line_count;
+} entry;
+
+/* Returns false to refuse the entry, which stops this source for now. */
+typedef bool (*tailer_emit_fn)(void *ud, const entry *e);
+
+/* Supplies the multiline rule for a file. Called once per line, so the
+ * implementation is expected to cache; returning NULL means "no joining". */
+typedef const multiline_rule *(*tailer_rule_fn)(void *ud, source *src);
+
+/* Everything the tailer counts is about one container's log, so every family
+ * can carry the workload labels. Which series to use is resolved once per file
+ * rather than once per line; see tm() in tailer.c. */
+enum {
+    TM_LINES,
+    TM_BYTES,
+    TM_MALFORMED,
+    TM_TRUNCATED,
+    TM_FILE_TRUNCATIONS,
+    TM_READ_ERRORS,
+    TM_JOINED,
+    TM_JOIN_LIMIT,
+    TM_COUNT,
+};
+
+typedef struct {
+    size_t         read_chunk;       /* bytes per read(2) */
+    size_t         max_line_bytes;   /* a physical line longer than this is cut */
+    size_t         max_record_bytes; /* a reassembled record longer than this is cut */
+    char          *chunk;            /* read_chunk-sized scratch buffer */
+    tailer_emit_fn emit;
+    void          *emit_ud;
+    tailer_rule_fn rule;
+    void          *rule_ud;
+
+    pod_meta    meta;
+    const char *app_label;
+
+    metric_family *fam[TM_COUNT];
+
+    bool workload_labels;
+
+    /* The memo. Records arrive in runs from the same file, so this is a hit
+     * essentially always; the generation catches a pod being relabelled and
+     * the inode catches a source being replaced at the same address. */
+    const source *memo_src;
+    ino_t         memo_ino;
+    uint32_t      memo_gen;
+    metric       *memo[TM_COUNT];
+} tailer;
+
+bool tailer_init(tailer *t, size_t read_chunk, size_t max_line_bytes, size_t max_record_bytes,
+                 tailer_emit_fn emit, void *emit_ud);
+void tailer_set_multiline(tailer *t, tailer_rule_fn fn, void *ud);
+
+/* Whether to label this tailer's counters with the application and container
+ * they belong to. See enrich.workload_metrics. */
+void tailer_set_workload_labels(tailer *t, bool on);
+
+/* The pod cache the tailer resolves each file's application from, and which
+ * label carries it. Without this the counters are labelled "unknown". */
+void tailer_set_pod_meta(tailer *t, const pod_meta *meta, const char *app_label);
+void tailer_free(tailer *t);
+
+/* Reads and emits from one source, consuming at most `budget` bytes of file.
+ * Returns the number of file bytes read. *blocked is set when it stopped
+ * because emission was refused rather than because the file was drained. */
+size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked);
+
+/* Emits a multiline group whose flush timeout has passed. Returns true when a
+ * group is still open afterwards -- either because nothing was due or because
+ * the emission was refused -- so the caller knows to come back. */
+bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms);
+
+/* Flushes every kind of half-assembled state as records. Used when a file is
+ * retired so a container's last, unterminated entry is not silently lost.
+ * Returns true once nothing is left buffered. */
+bool tailer_flush(tailer *t, source *src);
+
+/* Whether anything is still held in one of the reassembly buffers. */
+bool tailer_has_buffered(const source *src);
+
+#endif /* LOGAGENT_TAILER_H */

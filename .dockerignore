@@ -1,0 +1,7 @@
+# The build directory is the host's, and object files from another libc or
+# another architecture would be silently linked into the image.
+build/
+.git/
+compile_commands.json
+*.o
+*.d

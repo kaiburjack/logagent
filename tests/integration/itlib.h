@@ -1,0 +1,169 @@
+/* itlib.h -- support code for the integration scenarios.
+ *
+ * The integration tests drive the real logagent binary against a synthetic
+ * /var/log/pods tree on a real filesystem, because the bugs worth catching
+ * here -- rotation, truncation, unlinked-but-open files, resuming from a
+ * position file -- only exist at the boundary with the kernel. Nothing is
+ * mocked.
+ */
+#ifndef LOGAGENT_ITLIB_H
+#define LOGAGENT_ITLIB_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <sys/types.h>
+
+/* ------------------------------------------------------------ scratch -- */
+
+/* Creates a private directory under TMPDIR. Caller frees the returned path. */
+char *it_tmpdir(void);
+void  it_rmtree(const char *path);
+int   it_mkdirs(const char *path);
+
+/* Builds "<root>/pods/<ns>_<pod>_<uid>/<container>" and returns the path of
+ * the log file inside it. Caller frees. */
+char *it_make_container_dir(const char *root, const char *ns, const char *pod, const char *uid,
+                            const char *container, const char *filename);
+
+/* --------------------------------------------------------------- files -- */
+
+int    it_append(const char *path, const void *data, size_t len);
+int    it_truncate(const char *path, off_t len);
+size_t it_file_size(const char *path);
+
+/* Appends one CRI-formatted line. ts may be NULL for a generated timestamp. */
+int it_append_cri(const char *path, const char *ts, const char *stream, const char *tag,
+                  const char *msg);
+
+/* ------------------------------------------------------------- process -- */
+
+typedef struct {
+    pid_t pid;
+    char *stderr_path;
+} it_proc;
+
+/* argv must be NULL-terminated. stderr goes to stderr_path for diagnosis. */
+int  it_spawn(it_proc *p, char *const argv[], const char *stderr_path);
+int  it_signal(const it_proc *p, int sig);
+/* Waits for exit; returns the exit code, or -1 on timeout. */
+int  it_wait(it_proc *p, int timeout_ms);
+void it_kill(it_proc *p);
+
+/* --------------------------------------------------------------- output -- */
+
+typedef struct {
+    char **line;
+    size_t count;
+} it_lines;
+
+it_lines it_read_lines(const char *path);
+void     it_free_lines(it_lines *l);
+size_t   it_count_lines(const char *path);
+/* Polls until the file has at least `want` lines. Returns true if it got there. */
+bool it_wait_lines(const char *path, size_t want, int timeout_ms);
+/* Polls until the file stops growing for `quiet_ms`. */
+void it_wait_settled(const char *path, int quiet_ms, int timeout_ms);
+
+/* Extracts a JSON string field from one output line. Caller frees. */
+char *it_json_str(const char *line, const char *key);
+/* True if the line has "key":true. */
+bool it_json_true(const char *line, const char *key);
+
+/* Waits until something is listening on 127.0.0.1:port. The agent starts its
+ * telemetry listener only after the initial directory scan, so this doubles as
+ * "the agent is up and has decided where each existing file starts". */
+bool it_wait_port(int port, int timeout_ms);
+
+void it_sleep_ms(int ms);
+
+/* -------------------------------------------------------------- metrics -- */
+
+/* Reads one counter or gauge from the agent's /metrics endpoint. `name` is
+ * the full series name including labels, e.g.
+ * logagent_sink_sent_total{sink="loki"}. Returns false if it is not there. */
+bool it_metric(int port, const char *name, unsigned long long *out);
+
+/* Polls until a metric reaches `want` (or more). */
+bool it_wait_metric(int port, const char *name, unsigned long long want, int timeout_ms);
+
+/* One GET against the telemetry server. Returns the whole response including
+ * its status line, or NULL if the connection failed; caller frees. */
+char *it_http_get(int port, const char *path);
+
+/* ------------------------------------------------------------ stub sink --
+ *
+ * A minimal HTTP server in a forked child, for the failure paths a real Loki
+ * will not produce on demand: a server that says 503 for a while, one that
+ * says 400 forever, one that accepts the request and then never answers.
+ *
+ * It does not decode the payload -- that is what scripts/loki-check.sh does
+ * against a real Loki. What it proves is how the agent behaves when the far
+ * end misbehaves, which is the part no real server will reliably reproduce.
+ */
+
+/* What the stub pretends to be. IT_STUB_HTTP answers everything the same way;
+ * IT_STUB_METADATA answers the GCE metadata server's paths, which is the only
+ * way to exercise the Cloud Logging sink without a Google project. */
+typedef enum {
+    IT_STUB_HTTP = 0,
+    IT_STUB_METADATA,
+    /* Answers /api/v1/pods with whatever it_stub_set_pods() was given, and the
+     * watch form of the same path with whatever it_stub_set_watch() was given
+     * before closing the connection -- which is what a real apiserver does on
+     * its own schedule anyway. */
+    IT_STUB_APISERVER,
+} it_stub_mode;
+
+typedef struct {
+    pid_t pid;
+    int   port;
+    char  dir[256];
+    char  ctl[512];
+    char  log[512];
+    char  body[512];
+    it_stub_mode mode;
+    int          status; /* what it_stub_respond was last told */
+    int          ttl;    /* metadata mode: token lifetime, seconds */
+} it_stub;
+
+/* Status codes with a meaning of their own when handed to it_stub_respond. */
+#define IT_STUB_HANG  0  /* read the request, then never answer */
+#define IT_STUB_RESET (-1) /* close the connection without answering */
+
+bool it_stub_start(it_stub *s, int port, const char *dir, int status);
+
+/* As above, in a particular mode. `dir` must differ between concurrent stubs:
+ * they keep their control and log files in it. */
+bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_stub_mode mode);
+
+/* The body of the most recent request the stub finished reading, truncated to
+ * cap and NUL-terminated. Returns the number of bytes written. */
+size_t it_stub_last_body(const it_stub *s, char *out, size_t cap);
+
+/* Metadata mode: how long the access tokens it hands out claim to be good for.
+ * Small values are how a refresh is tested without waiting an hour. */
+void it_stub_token_ttl(it_stub *s, int seconds);
+
+/* Metadata mode: how many access tokens have been handed out. */
+unsigned it_stub_tokens_issued(const it_stub *s);
+
+/* Apiserver mode: the body of the next LIST, and the newline-delimited watch
+ * events served after it. Both may be changed while the stub is running. */
+void it_stub_set_pods(const it_stub *s, const char *json);
+void it_stub_set_watch(const it_stub *s, const char *ndjson);
+
+/* Apiserver mode: how many watch requests have been served. */
+unsigned it_stub_watches(const it_stub *s);
+
+/* Changes what the stub says to *subsequent* requests. A request already
+ * being held by IT_STUB_HANG stays held. */
+void it_stub_respond(it_stub *s, int status);
+
+/* Requests fully received so far, and the total body bytes in them. */
+unsigned it_stub_requests(const it_stub *s);
+unsigned long long it_stub_body_bytes(const it_stub *s);
+bool     it_stub_wait_requests(const it_stub *s, unsigned want, int timeout_ms);
+
+void it_stub_stop(it_stub *s);
+
+#endif /* LOGAGENT_ITLIB_H */

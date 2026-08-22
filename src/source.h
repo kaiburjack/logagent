@@ -1,0 +1,211 @@
+/* source.h -- one tracked container log file.
+ *
+ * A source is identified by (device, inode), not by path. That is what makes
+ * rotation safe: when the kubelet renames 0.log out of the way and creates a
+ * new one, the old inode keeps being drained through the fd we already hold
+ * while the new inode becomes a separate source. A file that is unlinked while
+ * we still have it open remains readable to the end, so nothing is lost as
+ * long as we keep up.
+ *
+ * Each source also owns the accounting that makes at-least-once delivery work.
+ * Records leave a source in increasing offset order but are acknowledged out
+ * of order, because a record can be routed to two sinks that drain at
+ * different speeds. So every record takes a slot in a small in-flight ring:
+ *
+ *      head                              tail
+ *       |                                 |
+ *      [done][done][    ][done][    ][    ]
+ *                    ^                 ^
+ *                    |                 +-- next slot to hand out
+ *                    +-- blocks the checkpoint from advancing
+ *
+ * The safe offset -- the only thing ever written to the position file -- is
+ * the end offset of the longest fully-acknowledged prefix. It advances by
+ * popping done slots off the head. A restart therefore replays from the last
+ * byte that every sink confirmed, which can duplicate but never lose.
+ */
+#ifndef LOGAGENT_SOURCE_H
+#define LOGAGENT_SOURCE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#include "cri.h"
+#include "multiline.h"
+#include "util.h"
+
+/* Kubernetes identity, parsed from the log file's path. */
+typedef struct {
+    char *namespace_;
+    char *pod;
+    char *pod_uid;
+    char *container;
+} pod_identity;
+
+/* Enough for "namespace/pod/container" at the Kubernetes name limits, and for
+ * the path we fall back to when the layout did not parse. */
+#define SOURCE_DESCRIBE_MAX 320
+
+/* The labels that identify the workload a log file belongs to, for the metrics
+ * that are about one container's log. Three come from the path and one from
+ * the pod's labels; they are declared together so that the keys and the values
+ * cannot drift apart.
+ *
+ * `pod` is the expensive one: a pod name changes on every rollout and metric
+ * series are never retired, so a cluster that deploys hourly accumulates them.
+ * That is a large part of why the whole set is off by default. */
+#define SOURCE_LABEL_COUNT 4
+
+extern const char *const SOURCE_LABEL_KEYS[SOURCE_LABEL_COUNT];
+
+
+typedef struct {
+    uint64_t end_offset;
+    bool     done;
+    bool     used;
+} inflight_slot;
+
+typedef struct source source;
+
+/* Fills `out` with this source's label values, in SOURCE_LABEL_KEYS order.
+ * Values are borrowed from the source and stay valid until it is released or
+ * its application is re-resolved. */
+void source_label_values(const source *src, const char *out[SOURCE_LABEL_COUNT]);
+
+/* Defined in route.h, which cannot be included here: it needs pod_identity
+ * from this header. */
+struct pod_meta;
+
+/* Writes "namespace/pod/container" into buf and returns it, for log messages
+ * that should name a workload rather than a path under /var/log/pods. Falls
+ * back to the path itself when the file is not in that layout at all. */
+const char *source_describe(const source *src, char *out, size_t cap);
+
+struct source {
+    source *next; /* intrusive list, owned by the watcher */
+
+    /* Freed once the watcher has retired it and every outstanding record has
+     * been released, so records can safely hold a raw pointer. */
+    uint32_t refs;
+
+    /* identity */
+    char        *path;
+    dev_t        dev;
+    ino_t        ino;
+    pod_identity pod;
+
+    /* The application this file belongs to: the pod's "app" label, or whatever
+     * enrich.app_label names. Resolved from the pod cache rather than from the
+     * path, so it is NULL until the apiserver has been heard from -- and stays
+     * NULL for a pod that carries no such label. Kept here rather than on each
+     * record because it is one string per file, not per line. */
+    char    *app;
+    uint32_t app_gen; /* the metadata generation `app` was resolved at */
+
+    /* A per-pod override of which sinks this file's records go to, from the
+     * annotation named by enrich.sink_annotation. Resolved by the pipeline,
+     * which is the only place that knows what the sink names mean. */
+    uint32_t sink_override;
+    bool     has_sink_override;
+    uint32_t sink_gen;
+
+    /* io state */
+    int      fd;
+    uint64_t read_offset;
+    bool     maybe_more; /* inotify or a short read says there may be more */
+    bool     retired;    /* path no longer resolves here: drain, then close */
+    bool     eof;        /* drained to end of file */
+    bool     seen;       /* found by the most recent scan */
+
+    /* line assembly: bytes read but not yet terminated by a newline */
+    buf  pending;
+    bool skipping; /* discarding the tail of an over-long line */
+
+    /* CRI partial-line (P tag) reassembly */
+    buf        partial;
+    uint64_t   partial_ts_ns;
+    log_stream partial_stream;
+    bool       partial_active;
+    bool       partial_truncated;
+
+    /* Multiline assembly: several physical entries making up one logical one.
+     * The group's opening line sits at the front of `joined` and is what the
+     * rule classifies subsequent lines against. */
+    buf        joined;
+    size_t     join_first_len;
+    uint64_t   join_ts_ns;
+    uint64_t   join_end_offset;
+    uint64_t   join_deadline_ms;
+    log_stream join_stream;
+    uint32_t   join_lines;
+    bool       join_active;
+    bool       join_truncated;
+    bool       join_reassembled;
+
+    /* The multiline rule for this file. Owned by the configuration, not by the
+     * source; `ml_gen` is the configuration generation it was resolved from,
+     * so a reload re-resolves it rather than leaving a dangling pointer. */
+    const multiline_rule *ml_rule;
+    uint32_t              ml_gen;
+
+    /* checkpoint accounting */
+    inflight_slot *ring;
+    uint32_t       ring_cap; /* power of two */
+    uint64_t       ring_head;
+    uint64_t       ring_tail;
+    uint64_t       safe_offset;
+    bool           dirty; /* safe_offset moved since the last checkpoint write */
+
+    int wd; /* inotify watch of the containing directory */
+};
+
+/* Splits "/var/log/pods/<ns>_<pod>_<uid>/<container>/<restart>.log" into its
+ * parts. Returns false if the path does not have that shape. The strings are
+ * newly allocated and owned by the caller. */
+bool source_parse_path(const char *path, pod_identity *out);
+void pod_identity_free(pod_identity *id);
+
+/* ring_cap is rounded up to a power of two and bounds how many records may be
+ * in flight from this file before it must stop being read. */
+source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap);
+void    source_ref(source *src);
+void    source_release(source *src);
+
+/* Reserves the next in-flight slot. Returns false when the ring is full, which
+ * is the signal to stop reading this file until acknowledgements catch up. */
+bool source_track(source *src, uint64_t end_offset, uint64_t *out_seq);
+
+/* The end offset the record in slot `seq` reached, or 0 for a slot that has
+ * already been reaped. The Cloud Logging sink builds its deduplication
+ * identifier from this: it has to be a byte position rather than a counter,
+ * because a counter starts again after a restart and a file position does
+ * not -- which is what lets the server discard a replayed record. */
+uint64_t source_slot_offset(const source *src, uint64_t seq);
+
+/* Replaces the resolved application name. Copies; NULL clears it. */
+bool source_set_app(source *src, const char *app);
+
+/* Resolves the application name from the pod cache, if it has moved on since
+ * the last time. Cheap enough to call per read: it compares a generation
+ * counter and does nothing in the common case.
+ *
+ * Called from the tailer rather than only from the pipeline because the tailer
+ * counts bytes before the first record exists, and a byte counted under the
+ * wrong application is a byte counted wrongly. */
+void source_resolve_app(source *src, const struct pod_meta *meta,
+                        const char *app_label);
+
+/* Marks a slot acknowledged and advances the safe offset over any completed
+ * prefix. Safe to call in any order. */
+void source_ack(source *src, uint64_t seq);
+
+/* Records currently in flight from this source. */
+uint32_t source_inflight(const source *src);
+bool     source_ring_full(const source *src);
+
+/* Resets read position and line-assembly state, for truncation or for
+ * resuming at a checkpointed offset. */
+void source_seek(source *src, uint64_t offset);
+
+#endif /* LOGAGENT_SOURCE_H */

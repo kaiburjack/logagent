@@ -1,0 +1,173 @@
+#include "route.h"
+
+#include <string.h>
+
+#include <stddef.h>
+
+#include "util.h"
+
+/* A NULL subject cannot match a pattern: a path we failed to parse must not
+ * quietly satisfy "namespace: prod-*". */
+static bool field_matches(const char *pattern, const char *value)
+{
+    if (!pattern)
+        return true;
+    return value != NULL && glob_match(pattern, value);
+}
+
+bool match_rule_needs_meta(const match_rule *m)
+{
+    return m->label.key != NULL || m->annotation.key != NULL;
+}
+
+bool match_rule_is_file_scoped(const match_rule *m)
+{
+    /* A field condition reads the log line, and a filter runs before any line
+     * has been read -- so a rule carrying one cannot decide about a file. */
+    return !m->has_stream && m->min_severity == LOG_SEV_UNKNOWN && m->field.key == NULL;
+}
+
+bool match_rule_matches_path(const match_rule *m, const pod_identity *id)
+{
+    return field_matches(m->namespace_, id->namespace_) && field_matches(m->pod, id->pod) &&
+           field_matches(m->container, id->container);
+}
+
+/* One label or annotation condition. `get` is NULL when that kind of metadata
+ * is not available at all. */
+/* Whether a value satisfies one condition, once the value is in hand. A
+ * negated condition is satisfied by a value that does not match -- and, when
+ * the key is absent entirely, by that absence: "not a 2xx" is true of a line
+ * that has no response code at all, which is the reading people expect and the
+ * one that does not silently swallow records. */
+static bool condition_holds(const kv_condition *c, const char *have)
+{
+    if (!have)
+        return c->negated;
+    if (!c->value)
+        return !c->negated; /* presence test */
+    return glob_match(c->value, have) != c->negated;
+}
+
+static match_result meta_condition(const char *(*get)(void *, const pod_identity *, const char *),
+                                   void *ud, const pod_identity *id, const kv_condition *c)
+{
+    if (!c->key)
+        return MATCH_YES;
+    if (!get)
+        return MATCH_UNKNOWN;
+    return condition_holds(c, get(ud, id, c->key)) ? MATCH_YES : MATCH_NO;
+}
+
+/* The lifted fields are a short array -- a log line does not carry hundreds of
+ * them -- so a scan is cheaper than anything with an index in it. */
+static bool field_condition(const kv_condition *c, const log_field *fields, uint32_t count)
+{
+    if (!c->key)
+        return true;
+
+    size_t klen = strlen(c->key);
+    for (uint32_t i = 0; i < count; i++) {
+        if (fields[i].key_len != klen || memcmp(fields[i].key, c->key, klen) != 0)
+            continue;
+        /* Values are not NUL-terminated, and glob_match wants a string. */
+        char   tmp[256];
+        size_t n = fields[i].val_len < sizeof(tmp) - 1 ? fields[i].val_len : sizeof(tmp) - 1;
+        memcpy(tmp, fields[i].val, n);
+        tmp[n] = '\0';
+        return condition_holds(c, tmp);
+    }
+    return condition_holds(c, NULL);
+}
+
+match_result match_rule_check(const match_rule *m, const pod_identity *id, const pod_meta *meta)
+{
+    if (!match_rule_matches_path(m, id))
+        return MATCH_NO;
+    if (!match_rule_needs_meta(m))
+        return MATCH_YES;
+
+    /* The pod cache decides, and it has to say it knows this pod first --
+     * otherwise "no such label" and "no such pod" would be indistinguishable
+     * and an opt-in filter would silently collect nothing forever. */
+    if (!meta || !meta->known || !meta->known(meta->ud, id))
+        return MATCH_UNKNOWN;
+
+    match_result r = meta_condition(meta->label, meta->ud, id, &m->label);
+    if (r != MATCH_YES)
+        return r;
+    return meta_condition(meta->annotation, meta->ud, id, &m->annotation);
+}
+
+bool match_rule_matches(const match_rule *m, const route_input *in, const pod_meta *meta)
+{
+    if (m->has_stream && m->stream != in->stream)
+        return false;
+    if (m->min_severity != LOG_SEV_UNKNOWN && in->severity < m->min_severity)
+        return false;
+    if (!field_condition(&m->field, in->fields, in->field_count))
+        return false;
+    /* Routing cannot wait for enrichment, so undecidable is treated as no. */
+    return match_rule_check(m, in->id, meta) == MATCH_YES;
+}
+
+/* ---------------------------------------------------------------- filter -- */
+
+bool filter_needs_meta(const filter_set *f)
+{
+    for (uint32_t i = 0; i < f->include_count; i++)
+        if (match_rule_needs_meta(&f->include[i]))
+            return true;
+    for (uint32_t i = 0; i < f->exclude_count; i++)
+        if (match_rule_needs_meta(&f->exclude[i]))
+            return true;
+    return false;
+}
+
+filter_result filter_check(const filter_set *f, const pod_identity *id, const pod_meta *meta)
+{
+    /* Exclusion wins, but only a *definite* exclusion. An exclude rule we
+     * cannot evaluate yet leaves the whole answer open, so the file is
+     * deferred rather than collected and then retracted. */
+    bool exclude_pending = false;
+    for (uint32_t i = 0; i < f->exclude_count; i++) {
+        switch (match_rule_check(&f->exclude[i], id, meta)) {
+        case MATCH_YES:
+            return FILTER_REJECT;
+        case MATCH_UNKNOWN:
+            exclude_pending = true;
+            break;
+        case MATCH_NO:
+            break;
+        }
+    }
+
+    if (f->include_count == 0)
+        return exclude_pending ? FILTER_UNKNOWN : FILTER_ACCEPT;
+
+    bool include_pending = false;
+    for (uint32_t i = 0; i < f->include_count; i++) {
+        switch (match_rule_check(&f->include[i], id, meta)) {
+        case MATCH_YES:
+            return exclude_pending ? FILTER_UNKNOWN : FILTER_ACCEPT;
+        case MATCH_UNKNOWN:
+            include_pending = true;
+            break;
+        case MATCH_NO:
+            break;
+        }
+    }
+    return include_pending ? FILTER_UNKNOWN : FILTER_REJECT;
+}
+
+/* ----------------------------------------------------------------- route -- */
+
+const route_rule *route_lookup(const route_table *t, const route_input *in,
+                               const pod_meta *meta)
+{
+    for (uint32_t i = 0; i < t->count; i++) {
+        if (match_rule_matches(&t->rules[i].match, in, meta))
+            return &t->rules[i];
+    }
+    return NULL;
+}

@@ -1,0 +1,109 @@
+/* conn.h -- one non-blocking outbound connection, with or without TLS.
+ *
+ * Everything that talks to the network goes through this. Sinks never touch a
+ * socket directly, because the awkward parts -- a connect that completes
+ * later, a TLS handshake that needs to read in the middle of a write, a
+ * resolver that would block the one thread we have -- are the same awkward
+ * parts every time, and they are solved here once.
+ *
+ * The shape is: ask, get told "not now", wait for an event, ask again.
+ *
+ *      conn_open()                        -> resolving, connecting
+ *      ... epoll says the socket is ready ...
+ *      conn_write(p, n)   -> CONN_AGAIN   -- not now
+ *      conn_want_write(true)              -- wake me when it is writable
+ *      ... epoll says writable ...
+ *      conn_write(p, n)   -> 4096         -- progress
+ *
+ * Two rules a caller must follow, both of them consequences of TLS:
+ *
+ * 1. After conn_write() returns CONN_AGAIN, call it again with the *same
+ *    pointer and length*. mbedtls_ssl_write() may already have encrypted that
+ *    exact plaintext into its own buffer, and handing it something different
+ *    next time corrupts the stream silently. conn checks this and fails loudly
+ *    instead. Writing from a buffer with a moving offset satisfies it without
+ *    having to think about it.
+ *
+ * 2. Read until CONN_AGAIN, not until the buffer is full. A TLS record may
+ *    decrypt to more application bytes than one read asked for; the socket is
+ *    then empty, epoll has nothing to report, and a caller that stops early
+ *    waits forever for data it has already been given.
+ */
+#ifndef LOGAGENT_CONN_H
+#define LOGAGENT_CONN_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#include "loop.h"
+
+typedef struct conn conn;
+
+typedef enum {
+    CONN_CLOSED = 0,  /* no socket */
+    CONN_CONNECTING,  /* TCP connect in flight */
+    CONN_HANDSHAKING, /* TLS handshake in flight */
+    CONN_READY,       /* usable for read and write */
+    CONN_FAILED,      /* broken; conn_close() then conn_open() to try again */
+} conn_state;
+
+/* Returns from conn_read() and conn_write(). Positive is a byte count. */
+#define CONN_AGAIN (-1) /* nothing moved; wait for the next event */
+#define CONN_EOF   (-2) /* peer closed cleanly (read only) */
+#define CONN_ERROR (-3) /* connection is dead; state is CONN_FAILED */
+
+typedef struct {
+    const char *host;
+    uint16_t    port;
+
+    bool tls;
+    /* Where to get trust anchors. There is no system trust store in a scratch
+     * image, so one of these is required unless insecure is set. */
+    const char *ca_file;
+    const char *ca_pem; /* in-memory PEM, NUL-terminated */
+    bool        insecure;
+
+    uint32_t connect_timeout_ms;
+} conn_config;
+
+/* Called when the connection's readiness may have changed: the handshake
+ * finished, data arrived, the socket became writable, or it failed. Retry
+ * whatever you were doing and consult conn_state_of().
+ *
+ * The callback may call conn_close(). It must not call conn_free(). */
+typedef void (*conn_event_fn)(void *ud);
+
+conn *conn_new(evloop *l, const conn_config *cfg, conn_event_fn cb, void *ud);
+void  conn_free(conn *c);
+
+/* Resolves and starts connecting. Returns 0 if that got under way -- not that
+ * it succeeded -- and -1 if it could not start at all. */
+int  conn_open(conn *c);
+void conn_close(conn *c);
+
+conn_state  conn_state_of(const conn *c);
+const char *conn_error(const conn *c);
+bool        conn_is_tls(const conn *c);
+
+ssize_t conn_read(conn *c, void *p, size_t n);
+ssize_t conn_write(conn *c, const void *p, size_t n);
+
+/* Whether the caller has something to write. Readability is always watched:
+ * a response or a hangup can arrive at any moment, and a level-triggered
+ * epoll on a hung-up socket that nobody reads spins forever. */
+void conn_want_write(conn *c, bool yes);
+
+/* Enforces the connect and handshake deadline. Call from the owner's tick. */
+void conn_tick(conn *c, uint64_t now_ms);
+
+/* Drops cached DNS answers. Tests only. */
+void conn_dns_flush(void);
+
+/* Whether this build has TLS compiled in. Without it, conn_open() on a TLS
+ * config fails with an explanatory error rather than connecting in the
+ * clear. */
+bool conn_tls_available(void);
+
+#endif /* LOGAGENT_CONN_H */

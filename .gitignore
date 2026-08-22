@@ -1,0 +1,7 @@
+build/
+*.o
+*.d
+*.gz
+core
+vgcore.*
+compile_commands.json

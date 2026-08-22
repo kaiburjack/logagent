@@ -1,0 +1,316 @@
+#include "loop.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <unistd.h>
+
+#include "log.h"
+#include "util.h"
+
+#define LOOP_MAX_EVENTS 64
+#define LOOP_MAX_TIMERS 64
+
+typedef struct {
+    loop_io_fn cb;
+    void      *ud;
+    uint32_t   events;
+    bool       active;
+} io_slot;
+
+struct loop_timer {
+    loop_timer_fn cb;
+    void         *ud;
+    uint64_t      deadline_ms;
+    uint64_t      repeat_ms;
+    bool          used;   /* the slot belongs to somebody */
+    bool          active; /* ... and is currently armed */
+    bool          manual; /* from loop_timer_new: firing does not release it */
+};
+
+struct evloop {
+    int          epfd;
+    io_slot     *slots;
+    size_t       slot_count;
+    loop_timer   timers[LOOP_MAX_TIMERS];
+    loop_work_fn work;
+    void        *work_ud;
+    uint64_t     now_ms;
+    bool         stop;
+};
+
+evloop *loop_new(void)
+{
+    evloop *l = calloc(1, sizeof(*l));
+    if (!l)
+        return NULL;
+    l->epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (l->epfd < 0) {
+        log_error("epoll_create1 failed: %s", strerror(errno));
+        free(l);
+        return NULL;
+    }
+    l->now_ms = now_mono_ms();
+    return l;
+}
+
+void loop_free(evloop *l)
+{
+    if (!l)
+        return;
+    if (l->epfd >= 0)
+        close(l->epfd);
+    free(l->slots);
+    free(l);
+}
+
+/* File descriptors are small, densely packed integers, so a flat table indexed
+ * by fd beats any map: registration and dispatch are both O(1). */
+static io_slot *slot_for(evloop *l, int fd, bool grow)
+{
+    if (fd < 0)
+        return NULL;
+    size_t idx = (size_t)fd;
+    if (idx >= l->slot_count) {
+        if (!grow)
+            return NULL;
+        size_t want = l->slot_count ? l->slot_count : 64;
+        while (want <= idx)
+            want *= 2;
+        io_slot *s = realloc(l->slots, want * sizeof(*s));
+        if (!s)
+            return NULL;
+        memset(s + l->slot_count, 0, (want - l->slot_count) * sizeof(*s));
+        l->slots      = s;
+        l->slot_count = want;
+    }
+    return &l->slots[idx];
+}
+
+int loop_add_fd(evloop *l, int fd, uint32_t events, loop_io_fn cb, void *ud)
+{
+    io_slot *s = slot_for(l, fd, true);
+    if (!s)
+        return -1;
+
+    struct epoll_event ev = { .events = events, .data = { .fd = fd } };
+    if (epoll_ctl(l->epfd, EPOLL_CTL_ADD, fd, &ev) != 0) {
+        log_error("epoll_ctl(ADD, %d) failed: %s", fd, strerror(errno));
+        return -1;
+    }
+    s->cb     = cb;
+    s->ud     = ud;
+    s->events = events;
+    s->active = true;
+    return 0;
+}
+
+int loop_mod_fd(evloop *l, int fd, uint32_t events)
+{
+    io_slot *s = slot_for(l, fd, false);
+    if (!s || !s->active)
+        return -1;
+    if (s->events == events)
+        return 0;
+
+    struct epoll_event ev = { .events = events, .data = { .fd = fd } };
+    if (epoll_ctl(l->epfd, EPOLL_CTL_MOD, fd, &ev) != 0) {
+        log_error("epoll_ctl(MOD, %d) failed: %s", fd, strerror(errno));
+        return -1;
+    }
+    s->events = events;
+    return 0;
+}
+
+int loop_del_fd(evloop *l, int fd)
+{
+    io_slot *s = slot_for(l, fd, false);
+    if (!s || !s->active)
+        return -1;
+    /* Clearing the slot before the epoll_ctl matters: a pending event for this
+     * fd may already be sitting in the batch being dispatched, and dispatch
+     * re-checks the slot precisely so a stale callback is never invoked. */
+    s->active = false;
+    s->cb     = NULL;
+    s->ud     = NULL;
+    s->events = 0;
+    if (epoll_ctl(l->epfd, EPOLL_CTL_DEL, fd, NULL) != 0 && errno != EBADF && errno != ENOENT) {
+        log_error("epoll_ctl(DEL, %d) failed: %s", fd, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static loop_timer *timer_claim(evloop *l)
+{
+    for (size_t i = 0; i < LOOP_MAX_TIMERS; i++) {
+        loop_timer *t = &l->timers[i];
+        if (t->used)
+            continue;
+        memset(t, 0, sizeof(*t));
+        t->used = true;
+        return t;
+    }
+    log_error("loop: timer table full (%d), timer not registered", LOOP_MAX_TIMERS);
+    return NULL;
+}
+
+loop_timer *loop_timer_add(evloop *l, uint64_t delay_ms, uint64_t repeat_ms, loop_timer_fn cb,
+                           void *ud)
+{
+    loop_timer *t = timer_claim(l);
+    if (!t)
+        return NULL;
+    t->cb          = cb;
+    t->ud          = ud;
+    t->deadline_ms = l->now_ms + delay_ms;
+    t->repeat_ms   = repeat_ms;
+    t->active      = true;
+    return t;
+}
+
+loop_timer *loop_timer_new(evloop *l, loop_timer_fn cb, void *ud)
+{
+    loop_timer *t = timer_claim(l);
+    if (!t)
+        return NULL;
+    t->cb     = cb;
+    t->ud     = ud;
+    t->manual = true;
+    return t;
+}
+
+void loop_timer_set(evloop *l, loop_timer *t, uint64_t delay_ms)
+{
+    if (!t)
+        return;
+    t->deadline_ms = l->now_ms + delay_ms;
+    t->active      = true;
+}
+
+void loop_timer_cancel(evloop *l, loop_timer *t)
+{
+    (void)l;
+    if (!t)
+        return;
+    t->active = false;
+    t->used   = false;
+}
+
+void loop_set_work(evloop *l, loop_work_fn fn, void *ud)
+{
+    l->work    = fn;
+    l->work_ud = ud;
+}
+
+void loop_stop(evloop *l)
+{
+    l->stop = true;
+}
+
+uint64_t loop_now_ms(const evloop *l)
+{
+    return l->now_ms;
+}
+
+static int next_timeout_ms(const evloop *l, bool work_pending)
+{
+    if (work_pending || l->stop)
+        return 0;
+
+    uint64_t best  = 0;
+    bool     found = false;
+    for (size_t i = 0; i < LOOP_MAX_TIMERS; i++) {
+        const loop_timer *t = &l->timers[i];
+        if (!t->active)
+            continue;
+        if (!found || t->deadline_ms < best) {
+            best  = t->deadline_ms;
+            found = true;
+        }
+    }
+    if (!found)
+        return -1;
+    if (best <= l->now_ms)
+        return 0;
+
+    uint64_t delta = best - l->now_ms;
+    return delta > INT32_MAX ? INT32_MAX : (int)delta;
+}
+
+static void fire_timers(evloop *l)
+{
+    /* Iterating the fixed table by index keeps this safe against callbacks
+     * that add or cancel timers while we are walking it. */
+    for (size_t i = 0; i < LOOP_MAX_TIMERS; i++) {
+        loop_timer *t = &l->timers[i];
+        if (!t->active || t->deadline_ms > l->now_ms)
+            continue;
+
+        loop_timer_fn cb = t->cb;
+        void         *ud = t->ud;
+        if (t->repeat_ms > 0) {
+            /* Skip missed firings rather than trying to catch up on them. */
+            t->deadline_ms += t->repeat_ms;
+            if (t->deadline_ms <= l->now_ms)
+                t->deadline_ms = l->now_ms + t->repeat_ms;
+        } else {
+            t->active = false;
+            if (!t->manual)
+                t->used = false;
+        }
+        /* A timer with no callback exists purely to bound how long the loop
+         * may sleep. */
+        if (cb)
+            cb(ud);
+    }
+}
+
+int loop_run_once(evloop *l, int max_wait_ms)
+{
+    struct epoll_event events[LOOP_MAX_EVENTS];
+
+    l->now_ms = now_mono_ms();
+
+    bool work_pending = false;
+    if (l->work)
+        work_pending = l->work(l->work_ud);
+
+    int timeout = next_timeout_ms(l, work_pending);
+    if (timeout < 0 || timeout > max_wait_ms)
+        timeout = max_wait_ms;
+
+    int n = epoll_wait(l->epfd, events, LOOP_MAX_EVENTS, timeout);
+    if (n < 0) {
+        if (errno == EINTR)
+            return 0;
+        log_error("epoll_wait failed: %s", strerror(errno));
+        return -1;
+    }
+
+    l->now_ms = now_mono_ms();
+
+    for (int i = 0; i < n; i++) {
+        int      fd = events[i].data.fd;
+        io_slot *s  = slot_for(l, fd, false);
+        if (!s || !s->active || !s->cb)
+            continue; /* deregistered by an earlier callback in this batch */
+        s->cb(s->ud, events[i].events);
+    }
+
+    fire_timers(l);
+    return 0;
+}
+
+int loop_run(evloop *l)
+{
+    while (!l->stop) {
+        /* INT32_MAX rather than -1: next_timeout_ms() already returns -1 for
+         * "sleep until an event", and loop_run_once() clamps to this only when
+         * there is no timer at all. */
+        if (loop_run_once(l, INT32_MAX) != 0)
+            return -1;
+    }
+    return 0;
+}

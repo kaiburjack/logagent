@@ -1,0 +1,100 @@
+# The stock Spring Boot application, as a workload for logagent to read.
+#
+#   podman build -t localhost/logdemo:dev deploy/dev/springapp
+#   podman save --format docker-archive localhost/logdemo:dev |
+#       podman exec -i logagent-control-plane ctr -n k8s.io images import -
+#   kubectl apply -f deploy/dev/springapp/logdemo.yaml
+#
+# (`kind load docker-image` would normally do the middle step, but it cannot
+# see podman 6.x images -- see scripts/devpod.sh for the same incompatibility.)
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logdemo
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: logdemo
+  template:
+    metadata:
+      labels:
+        app: logdemo
+        # An annotation logagent's routing can key on, so the enrichment work
+        # in M5 has something real to match against.
+      annotations:
+        logagent.dev/note: "stock spring boot, default logging"
+    spec:
+      containers:
+        - name: logdemo
+          image: localhost/logdemo:dev
+          imagePullPolicy: Never
+          ports:
+            - {name: http, containerPort: 8080}
+          resources:
+            requests: {cpu: "100m", memory: "384Mi"}
+            limits: {cpu: "2", memory: "1Gi"}
+---
+# A Service so requests reach the pod through its sidecar, which is what makes
+# the access log exist at all.
+apiVersion: v1
+kind: Service
+metadata:
+  name: logdemo
+  namespace: demo
+spec:
+  selector:
+    app: logdemo
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# Traffic, so the sidecar has an access log to produce. It runs its requests
+# and exits -- there is no reason for a load generator to outlive the load.
+#
+#   kubectl -n demo delete job curler --ignore-not-found
+#   kubectl apply -f deploy/dev/springapp/logdemo.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: curler
+  namespace: demo
+spec:
+  ttlSecondsAfterFinished: 30
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: curler
+      annotations:
+        # No sidecar on the load generator. It has nothing to gain from one --
+        # the access log under test is the *inbound* one, written by the
+        # sidecar in front of logdemo -- and with one the pod outlives its own
+        # work by however long Envoy takes to drain.
+        sidecar.istio.io/inject: "false"
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: curl
+          # Alpine rather than a curl image: busybox has wget, the image is
+          # already on the node, and a development cluster should not need to
+          # reach a registry to generate three HTTP requests.
+          image: docker.io/library/alpine:3.21
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              for i in 1 2 3 4 5; do
+                for path in ok missing boom; do
+                  # wget exits non-zero on 4xx and 5xx, which is the point.
+                  wget -q -O /dev/null -T 3 "http://logdemo:8080/$path" || true
+                done
+              done

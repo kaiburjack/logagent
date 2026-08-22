@@ -1,0 +1,786 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <libgen.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/inotify.h>
+#include <sys/signalfd.h>
+#include <unistd.h>
+
+#include "checkpoint.h"
+#include "config.h"
+#include "k8s.h"
+#include "log.h"
+#include "loop.h"
+#include "metrics.h"
+#include "pipeline.h"
+#include "record.h"
+#include "server.h"
+#include "sink.h"
+#include "util.h"
+#include "watcher.h"
+
+#ifndef LOGAGENT_VERSION
+#define LOGAGENT_VERSION "0.0.0-unknown"
+#endif
+
+#define DEFAULT_CONFIG_PATH "/etc/logagent/config.yaml"
+
+/* How long shutdown waits for queued records to reach their sinks. */
+#define DRAIN_TIMEOUT_MS 5000u
+/* A ConfigMap update arrives as a burst of inotify events; wait for it to
+ * settle before reading the file, or we would read it mid-swap. */
+#define RELOAD_DEBOUNCE_MS 500u
+
+/* Settings the command line can override. They are re-applied after every
+ * reload, so a flag always wins over the file -- which is what someone
+ * debugging with "-l debug" expects. */
+typedef struct {
+    const char *pods_dir;
+    const char *positions;
+    const char *output;
+    const char *listen;
+    log_level   level;
+    bool        have_level;
+    bool        have_start;
+    bool        start_at_end;
+} overrides;
+
+typedef struct {
+    evloop      *loop;
+    http_server *server;
+    checkpoint  *cp;
+    watcher     *watcher;
+    pipeline    *pipe;
+    config      *cfg;
+    k8s         *k8s;
+    pod_meta     meta;
+
+    const char *config_path;
+    char        config_name[64]; /* basename, to filter directory events */
+    bool        config_from_file;
+    overrides   ov;
+
+    sink    *sinks[CONFIG_MAX_SINKS];
+    unsigned sink_count;
+
+    int         sigfd;
+    int         cfg_ifd;
+    loop_timer *reload_timer;
+
+    bool     ready;
+    uint64_t start_real_ns;
+
+    struct {
+        metric *uptime;
+        metric *rss;
+        metric *log_suppressed;
+        metric *reloads;
+        metric *reload_errors;
+        metric *live_bytes;
+        metric *live_records;
+        metric *files;
+    } m;
+} agent;
+
+static void usage(FILE *out, const char *argv0)
+{
+    fprintf(out,
+            "logagent %s -- lightweight Kubernetes log agent\n"
+            "\n"
+            "usage: %s [options]\n"
+            "  -c PATH   configuration file (default: %s)\n"
+            "  -t        check the configuration and exit\n"
+            "\n"
+            "Overrides, which win over the configuration file and survive reloads:\n"
+            "  -d PATH   pod log directory        (input.pods_dir)\n"
+            "  -p PATH   position file            (checkpoint.path)\n"
+            "  -o PATH   output file for the first stdout sink, or - for stdout\n"
+            "  -b WHERE  end or beginning         (input.start_position)\n"
+            "  -a ADDR   telemetry listen address (telemetry.listen)\n"
+            "  -l LEVEL  error, warn, info, debug (telemetry.log_level)\n"
+            "\n"
+            "  -V        print version and exit\n"
+            "  -h        print this help and exit\n",
+            LOGAGENT_VERSION, argv0, DEFAULT_CONFIG_PATH);
+}
+
+/* --------------------------------------------------------------- config -- */
+
+static void apply_overrides(config *c, const overrides *ov)
+{
+    if (ov->pods_dir)
+        c->input.pods_dir = ov->pods_dir;
+    if (ov->positions)
+        c->checkpoint.path = ov->positions;
+    if (ov->listen)
+        c->telemetry.listen = ov->listen;
+    if (ov->have_start)
+        c->input.start_at_end = ov->start_at_end;
+    if (ov->have_level)
+        c->telemetry.level = ov->level;
+
+    if (ov->output) {
+        for (uint32_t i = 0; i < c->sink_count; i++) {
+            if (strcmp(c->sinks[i].type, "stdout") == 0) {
+                c->sinks[i].path = ov->output;
+                break;
+            }
+        }
+    }
+}
+
+/* Loads the configuration file if there is one. A missing file at the default
+ * path is not an error -- the built-in defaults are a working configuration --
+ * but a missing file that was asked for by name is. */
+static config *load_config(const char *path, bool explicit_path, bool *out_from_file, char *err,
+                           size_t errcap)
+{
+    *out_from_file = true;
+    if (!explicit_path && access(path, R_OK) != 0) {
+        *out_from_file = false;
+        log_info("no configuration file at %s, using built-in defaults", path);
+        config *c = config_defaults();
+        if (!c && errcap)
+            snprintf(err, errcap, "out of memory");
+        return c;
+    }
+    return config_load(path, err, errcap);
+}
+
+static void reload_config(agent *a)
+{
+    char err[CONFIG_ERROR_MAX] = { 0 };
+
+    /* An agent running on built-in defaults has nothing to reload -- unless a
+     * file has appeared since it started, which is worth picking up. */
+    if (!a->config_from_file && access(a->config_path, R_OK) != 0) {
+        log_info("no configuration file at %s; nothing to reload", a->config_path);
+        return;
+    }
+
+    config *next = config_load(a->config_path, err, sizeof(err));
+    if (!next) {
+        log_error("reload: %s (keeping the running configuration)", err);
+        metric_inc(a->m.reload_errors);
+        return;
+    }
+    apply_overrides(next, &a->ov);
+
+    if (!config_reload_ok(a->cfg, next, err, sizeof(err))) {
+        log_error("reload refused: %s", err);
+        metric_inc(a->m.reload_errors);
+        config_free(next);
+        return;
+    }
+
+    /* Point everything at the new configuration before releasing the old one.
+     * Sources cache their multiline rule, which lives in the old arena; the
+     * generation change is what makes them re-resolve instead of following a
+     * pointer into freed memory. */
+    config *old         = a->cfg;
+    a->cfg              = next;
+    a->config_from_file = true;
+    pipeline_configure(a->pipe, next, a->sinks, a->sink_count);
+    log_set_level(next->telemetry.level);
+    config_free(old);
+
+    metric_inc(a->m.reloads);
+    log_info("configuration reloaded from %s", a->config_path);
+}
+
+static void on_reload_timer(void *ud)
+{
+    agent *a        = ud;
+    a->reload_timer = NULL; /* one-shot: the loop has already cancelled it */
+    reload_config(a);
+}
+
+static void schedule_reload(agent *a)
+{
+    if (a->reload_timer)
+        loop_timer_cancel(a->loop, a->reload_timer);
+    a->reload_timer = loop_timer_add(a->loop, RELOAD_DEBOUNCE_MS, 0, on_reload_timer, a);
+    if (!a->reload_timer)
+        reload_config(a); /* no timer available: just do it now */
+}
+
+static void on_config_event(void *ud, uint32_t events)
+{
+    agent *a = ud;
+    (void)events;
+
+    _Alignas(struct inotify_event) char buffer[4096];
+    bool                                touched = false;
+
+    for (;;) {
+        ssize_t n = read(a->cfg_ifd, buffer, sizeof(buffer));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR)
+                continue;
+            break; /* EAGAIN: drained */
+        }
+
+        for (char *p = buffer; p < buffer + n;) {
+            const struct inotify_event *e = (const struct inotify_event *)(void *)p;
+            /* The watch is on a directory, which may hold other files -- a
+             * sink writing there must not look like a configuration change.
+             * "..data" is the symlink Kubernetes swaps to publish a new
+             * ConfigMap, and is the event that actually matters in a pod. */
+            if (e->len == 0 || strcmp(e->name, a->config_name) == 0 ||
+                strcmp(e->name, "..data") == 0)
+                touched = true;
+            p += sizeof(*e) + e->len;
+        }
+    }
+    if (touched)
+        schedule_reload(a);
+}
+
+/* Watches the *directory* holding the configuration file, not the file itself.
+ * Kubernetes updates a mounted ConfigMap by writing a new directory and moving
+ * the "..data" symlink over, so the file we opened is never modified in place
+ * and a watch on it would never fire. */
+static void setup_config_watch(agent *a)
+{
+    a->cfg_ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (a->cfg_ifd < 0) {
+        log_warn("config: inotify unavailable, reload only on SIGHUP: %s", strerror(errno));
+        return;
+    }
+
+    char dir_copy[PATH_MAX];
+    char name_copy[PATH_MAX];
+    str_copy(dir_copy, sizeof(dir_copy), a->config_path);
+    str_copy(name_copy, sizeof(name_copy), a->config_path);
+    const char *dir = dirname(dir_copy);
+    str_copy(a->config_name, sizeof(a->config_name), basename(name_copy));
+
+    int wd = inotify_add_watch(a->cfg_ifd, dir,
+                               IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM | IN_MODIFY);
+    if (wd < 0) {
+        log_warn("config: cannot watch %s, reload only on SIGHUP: %s", dir, strerror(errno));
+        close(a->cfg_ifd);
+        a->cfg_ifd = -1;
+        return;
+    }
+    if (loop_add_fd(a->loop, a->cfg_ifd, EPOLLIN, on_config_event, a) != 0) {
+        close(a->cfg_ifd);
+        a->cfg_ifd = -1;
+        return;
+    }
+    log_debug("config: watching %s for changes", dir);
+}
+
+/* ----------------------------------------------------------------- sinks -- */
+
+static sink *make_sink(agent *a, const sink_config *sc)
+{
+    if (strcmp(sc->type, "stdout") == 0)
+        return sink_stdout_new(sc->name, sc->path, sc->queue_records, sc->queue_bytes);
+    if (strcmp(sc->type, "loki") == 0)
+        return sink_loki_new(sc, a->loop, getenv("NODE_NAME"));
+    if (strcmp(sc->type, "cloud_logging") == 0)
+        return sink_gcp_new(sc, a->loop, getenv("NODE_NAME"));
+
+    log_error("sink %s: type \"%s\" is not implemented", sc->name, sc->type);
+    return NULL;
+}
+
+static bool build_sinks(agent *a)
+{
+    for (uint32_t i = 0; i < a->cfg->sink_count; i++) {
+        sink *s = make_sink(a, &a->cfg->sinks[i]);
+        if (!s)
+            return false;
+        a->sinks[a->sink_count++] = s;
+    }
+    return true;
+}
+
+/* ---------------------------------------------------------------- driver -- */
+
+static bool agent_work(void *ud)
+{
+    agent *a    = ud;
+    bool   more = watcher_work(a->watcher);
+
+    uint64_t now = loop_now_ms(a->loop);
+    /* The apiserver client is driven from here rather than from a timer of its
+     * own: it has to make progress even when no logs are moving, and the work
+     * function is the one thing that always runs. */
+    if (a->k8s)
+        k8s_tick(a->k8s, now);
+    for (unsigned i = 0; i < a->sink_count; i++) {
+        if (sink_tick(a->sinks[i], now))
+            more = true;
+    }
+    return more;
+}
+
+/* --------------------------------------------------------------- gauges -- */
+
+static uint64_t read_rss_bytes(void)
+{
+    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+
+    char    tmp[128];
+    ssize_t n = read(fd, tmp, sizeof(tmp) - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    tmp[n] = '\0';
+
+    /* fields: size resident shared text lib data dt */
+    const char *p = strchr(tmp, ' ');
+    if (!p)
+        return 0;
+    unsigned long long pages = strtoull(p + 1, NULL, 10);
+    long               page  = sysconf(_SC_PAGESIZE);
+    if (page <= 0)
+        return 0;
+    return (uint64_t)pages * (uint64_t)page;
+}
+
+static void sample_gauges(void *ud)
+{
+    agent *a = ud;
+    metric_set(a->m.uptime, (now_real_ns() - a->start_real_ns) / 1000000000u);
+    metric_set(a->m.rss, read_rss_bytes());
+    metric_set(a->m.log_suppressed, log_suppressed_count());
+    metric_set(a->m.live_bytes, record_live_bytes());
+    metric_set(a->m.live_records, record_live_count());
+    metric_set(a->m.files, watcher_source_count(a->watcher));
+    for (unsigned i = 0; i < a->sink_count; i++)
+        sink_sample_gauges(a->sinks[i]);
+}
+
+static void on_checkpoint_timer(void *ud)
+{
+    agent *a = ud;
+    watcher_checkpoint(a->watcher);
+}
+
+static bool is_ready(void *ud)
+{
+    const agent *a = ud;
+    return a->ready;
+}
+
+/* -------------------------------------------------------------- signals -- */
+
+static void on_signal(void *ud, uint32_t events)
+{
+    agent *a = ud;
+    (void)events;
+
+    for (;;) {
+        struct signalfd_siginfo si;
+        ssize_t                 n = read(a->sigfd, &si, sizeof(si));
+        if (n != (ssize_t)sizeof(si)) {
+            if (n < 0 && errno == EINTR)
+                continue;
+            return; /* EAGAIN: drained */
+        }
+
+        switch (si.ssi_signo) {
+        case SIGTERM:
+        case SIGINT:
+            log_info("received %s, shutting down", si.ssi_signo == SIGTERM ? "SIGTERM" : "SIGINT");
+            a->ready = false;
+            loop_stop(a->loop);
+            return;
+        case SIGHUP:
+            log_info("received SIGHUP, reloading the configuration");
+            reload_config(a);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static int setup_signals(agent *a)
+{
+    signal(SIGPIPE, SIG_IGN); /* a dead sink must surface as EPIPE, not death */
+
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGHUP);
+    if (sigprocmask(SIG_BLOCK, &mask, NULL) != 0) {
+        log_error("sigprocmask failed: %s", strerror(errno));
+        return -1;
+    }
+
+    a->sigfd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (a->sigfd < 0) {
+        log_error("signalfd failed: %s", strerror(errno));
+        return -1;
+    }
+    return loop_add_fd(a->loop, a->sigfd, EPOLLIN, on_signal, a);
+}
+
+static void register_metrics(agent *a)
+{
+    metric_family *build =
+        metrics_define("logagent_build_info", METRIC_GAUGE, "Build information, always 1.",
+                       "version");
+    metric_set(metrics_series(build, LOGAGENT_VERSION), 1);
+
+    a->m.uptime = metrics_series(
+        metrics_define("logagent_uptime_seconds", METRIC_GAUGE, "Seconds since start.", NULL),
+        NULL);
+    a->m.rss = metrics_series(metrics_define("logagent_resident_memory_bytes", METRIC_GAUGE,
+                                             "Resident set size in bytes.", NULL),
+                              NULL);
+    a->m.log_suppressed = metrics_series(
+        metrics_define("logagent_log_suppressed_total", METRIC_COUNTER,
+                       "Agent log messages dropped by the internal rate limiter.", NULL),
+        NULL);
+
+    metric_family *reloads =
+        metrics_define("logagent_config_reloads_total", METRIC_COUNTER,
+                       "Configuration reloads, by outcome.", "outcome");
+    a->m.reloads       = metrics_series(reloads, "applied");
+    a->m.reload_errors = metrics_series(reloads, "rejected");
+
+    a->m.live_bytes = metrics_series(
+        metrics_define("logagent_records_live_bytes", METRIC_GAUGE,
+                       "Bytes held by records that have not been released.", NULL),
+        NULL);
+    a->m.live_records = metrics_series(
+        metrics_define("logagent_records_live", METRIC_GAUGE,
+                       "Records that have not been released.", NULL),
+        NULL);
+    a->m.files = metrics_series(
+        metrics_define("logagent_files_tracked", METRIC_GAUGE, "Files the watcher is tracking.",
+                       NULL),
+        NULL);
+
+    metric *start = metrics_series(metrics_define("logagent_start_time_seconds", METRIC_GAUGE,
+                                                  "Unix start time of the process.", NULL),
+                                   NULL);
+    metric_set(start, a->start_real_ns / 1000000000u);
+}
+
+/* Runs the sinks until their queues empty or the deadline passes, so a normal
+ * SIGTERM does not throw away records that were already read. */
+static void drain(agent *a)
+{
+    uint64_t budget   = a->cfg->shutdown.drain_timeout_ms;
+    uint64_t deadline = now_mono_ms() + budget;
+
+    /* The tailer is not run here -- whatever has not been read stays on disk
+     * and is picked up from the checkpoint next time. What is drained is what
+     * has already left the files, because those records are the ones whose
+     * offsets would otherwise be replayed. */
+    loop_set_work(a->loop, NULL, NULL);
+
+    /* A batching sink is waiting for its batch to fill or its timeout to
+     * expire, and neither is going to happen: nothing more will be read. Left
+     * alone, a sink with a batch_timeout longer than the drain would sit out
+     * the whole shutdown and replay its batch on the next start. */
+    for (unsigned i = 0; i < a->sink_count; i++)
+        sink_request_flush(a->sinks[i]);
+
+    for (;;) {
+        bool     busy = false;
+        uint64_t now  = now_mono_ms();
+        for (unsigned i = 0; i < a->sink_count; i++) {
+            sink_tick(a->sinks[i], now);
+            if (!sink_quiet(a->sinks[i]))
+                busy = true;
+        }
+        if (!busy)
+            return;
+        if (now_mono_ms() >= deadline) {
+            log_warn("shutdown: giving up on the queues after %llums",
+                     (unsigned long long)budget);
+            return;
+        }
+        /* A network sink completes through epoll, so the loop has to keep
+         * turning even though it has been told to stop. */
+        if (loop_run_once(a->loop, 50) != 0)
+            return;
+    }
+}
+
+/* Emits whatever the tailers still hold, letting the sinks drain in between:
+ * a queue that is full right now would otherwise refuse the last entry of
+ * every file at once. */
+static void flush_and_drain(agent *a)
+{
+    for (int round = 0; round < 4; round++) {
+        if (watcher_flush(a->watcher) == 0)
+            break;
+        drain(a);
+    }
+    drain(a);
+}
+
+int main(int argc, char **argv)
+{
+    agent a         = { 0 };
+    a.start_real_ns = now_real_ns();
+    a.sigfd         = -1;
+    a.cfg_ifd       = -1;
+    a.config_path   = DEFAULT_CONFIG_PATH;
+
+    bool explicit_config = false;
+    bool check_only      = false;
+
+    int opt;
+    while ((opt = getopt(argc, argv, "c:td:p:o:b:a:l:Vh")) != -1) {
+        switch (opt) {
+        case 'c':
+            a.config_path   = optarg;
+            explicit_config = true;
+            break;
+        case 't':
+            check_only = true;
+            break;
+        case 'd':
+            a.ov.pods_dir = optarg;
+            break;
+        case 'p':
+            a.ov.positions = optarg;
+            break;
+        case 'o':
+            a.ov.output = optarg;
+            break;
+        case 'b':
+            if (strcmp(optarg, "end") == 0) {
+                a.ov.start_at_end = true;
+            } else if (strcmp(optarg, "start") == 0 || strcmp(optarg, "beginning") == 0) {
+                a.ov.start_at_end = false;
+            } else {
+                fprintf(stderr, "-b takes 'end' or 'beginning', not '%s'\n", optarg);
+                return 2;
+            }
+            a.ov.have_start = true;
+            break;
+        case 'a':
+            a.ov.listen = optarg;
+            break;
+        case 'l':
+            if (!log_level_from_name(optarg, &a.ov.level)) {
+                fprintf(stderr, "unknown log level: %s\n", optarg);
+                return 2;
+            }
+            a.ov.have_level = true;
+            log_set_level(a.ov.level);
+            break;
+        case 'V':
+            printf("%s\n", LOGAGENT_VERSION);
+            return 0;
+        case 'h':
+            usage(stdout, argv[0]);
+            return 0;
+        default:
+            usage(stderr, argv[0]);
+            return 2;
+        }
+    }
+
+    char err[CONFIG_ERROR_MAX] = { 0 };
+
+    if (check_only) {
+        config *c = config_load(a.config_path, err, sizeof(err));
+        if (!c) {
+            fprintf(stderr, "%s: %s\n", a.config_path, err);
+            return 1;
+        }
+        apply_overrides(c, &a.ov);
+        printf("%s: ok -- %u sink(s), %u route(s), reading %s\n", a.config_path, c->sink_count,
+               c->routes.count, c->input.pods_dir);
+        config_free(c);
+        return 0;
+    }
+
+    a.loop = loop_new();
+    if (!a.loop)
+        return 1;
+
+    register_metrics(&a);
+
+    int rc = 1;
+    if (setup_signals(&a) != 0)
+        goto out;
+
+    a.cfg = load_config(a.config_path, explicit_config, &a.config_from_file, err, sizeof(err));
+    if (!a.cfg) {
+        log_error("%s: %s", a.config_path, err);
+        goto out;
+    }
+    apply_overrides(a.cfg, &a.ov);
+    log_set_level(a.cfg->telemetry.level);
+
+    log_info("logagent %s starting (config: %s, pods: %s)", LOGAGENT_VERSION, a.config_path,
+             a.cfg->input.pods_dir);
+
+    a.cp = checkpoint_open(a.cfg->checkpoint.path);
+    if (!a.cp)
+        goto out;
+    checkpoint_gc(a.cp);
+
+    if (!build_sinks(&a))
+        goto out;
+
+    a.pipe = pipeline_new();
+    if (!a.pipe)
+        goto out;
+    pipeline_configure(a.pipe, a.cfg, a.sinks, a.sink_count);
+    pipeline_set_self(a.pipe, getenv("POD_NAMESPACE"), getenv("POD_NAME"));
+
+    /* A filter that asks about a pod label or annotation needs the apiserver
+     * watch, which does not exist yet. The files it applies to are set aside
+     * rather than guessed at, so they are not collected -- and are also not
+     * lost, since the offset they would have started from is remembered. Say
+     * this out loud: a filter that silently collects nothing is a support
+     * ticket waiting to happen. */
+    if (a.cfg->enrich.kubernetes && !getenv("NODE_NAME")) {
+        /* Not an error: an agent running outside a cluster, or in a test, has
+         * no node to select on and no apiserver to ask. It ships what the
+         * paths say, which is most of what there is. */
+        log_info("pod metadata is off: $NODE_NAME is not set, so there is no node whose pods "
+                 "to watch");
+    } else if (a.cfg->enrich.kubernetes) {
+        k8s_config kcfg = {
+            .node               = getenv("NODE_NAME"),
+            .endpoint           = a.cfg->enrich.endpoint,
+            .ca_file            = a.cfg->enrich.ca_file,
+            .token_file         = a.cfg->enrich.token_file,
+            .insecure           = a.cfg->enrich.insecure,
+            .plaintext          = a.cfg->enrich.plaintext,
+            .resync_ms          = a.cfg->enrich.resync_ms,
+            .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
+            .max_pods           = a.cfg->enrich.max_pods,
+        };
+        a.k8s = k8s_new(a.loop, &kcfg);
+        if (a.k8s) {
+            k8s_pod_meta(a.k8s, &a.meta);
+            pipeline_set_pod_meta(a.pipe, &a.meta);
+
+            /* Wait briefly for the first pod list before anything is read.
+             * The cost of not waiting is that a container's first records are
+             * attributed to "unknown" -- in the metrics and, worse, in the
+             * Loki stream labels, where they become a stream of their own that
+             * never merges with the right one. The cost of waiting is a couple
+             * of hundred milliseconds of logs staying on disk, where they were
+             * anyway. It is bounded, and it is never fatal. */
+            uint64_t deadline = now_mono_ms() + a.cfg->enrich.startup_grace_ms;
+            while (!k8s_ready(a.k8s) && now_mono_ms() < deadline) {
+                k8s_tick(a.k8s, now_mono_ms());
+                if (loop_run_once(a.loop, 20) != 0)
+                    break;
+            }
+            if (!k8s_ready(a.k8s))
+                log_info("kubernetes: no pod list after %llums; starting without it",
+                         (unsigned long long)a.cfg->enrich.startup_grace_ms);
+        }
+    }
+
+    /* A filter that asks about a pod label or annotation cannot be answered
+     * without the apiserver. The files it applies to are set aside rather than
+     * guessed at, so they are not collected -- and are also not lost, since the
+     * offset they would have started from is remembered. Say this out loud: a
+     * filter that silently collects nothing is a support ticket waiting to
+     * happen. */
+    if (pipeline_needs_pod_metadata(a.pipe) && !pipeline_has_pod_metadata(a.pipe))
+        log_warn("the configuration matches on pod labels or annotations, but pod metadata is "
+                 "not available (enrich.kubernetes is off, or $NODE_NAME is unset): affected "
+                 "files are held unread (see logagent_files_deferred) and routing rules that "
+                 "need metadata will not match");
+
+    watcher_config wcfg = {
+        .pods_dir          = a.cfg->input.pods_dir,
+        .start_at_end      = a.cfg->input.start_at_end,
+        .max_open_files    = a.cfg->input.max_open_files,
+        .inflight_per_file = a.cfg->input.inflight_per_file,
+        .scan_interval_ms  = a.cfg->input.scan_interval_ms,
+        .read_chunk        = a.cfg->input.read_chunk,
+        .max_line_bytes    = a.cfg->input.max_line_bytes,
+        .max_record_bytes  = a.cfg->input.max_record_bytes,
+        .iteration_budget  = a.cfg->input.iteration_budget,
+        .workload_metrics  = a.cfg->enrich.workload_metrics,
+        .accept            = pipeline_accept_file,
+        .accept_ud         = a.pipe,
+        .self_fds          = { STDOUT_FILENO, STDERR_FILENO },
+        .self_fd_count     = 2,
+    };
+    /* Any sink writing to a local file goes on the same list. Pointing one at
+     * a path inside the log tree is a configuration mistake, but it is one
+     * that would otherwise amplify without bound rather than merely duplicate. */
+    for (unsigned i = 0; i < a.sink_count && wcfg.self_fd_count < LA_ARRAY_LEN(wcfg.self_fds);
+         i++) {
+        int fd = sink_local_fd(a.sinks[i]);
+        if (fd >= 0)
+            wcfg.self_fds[wcfg.self_fd_count++] = fd;
+    }
+
+    a.watcher = watcher_new(a.loop, &wcfg, a.cp, pipeline_emit, a.pipe);
+    if (!a.watcher)
+        goto out;
+    watcher_set_multiline(a.watcher, pipeline_multiline, a.pipe);
+    watcher_set_pod_meta(a.watcher, &a.meta, a.cfg->enrich.app_label);
+
+    /* Record the starting positions before serving anything, so that a crash
+     * seconds after start still resumes instead of skipping ahead. */
+    watcher_checkpoint(a.watcher);
+
+    a.server = http_server_start(a.loop, a.cfg->telemetry.listen, is_ready, &a);
+    if (!a.server)
+        goto out;
+
+    if (a.config_from_file)
+        setup_config_watch(&a);
+
+    if (!loop_timer_add(a.loop, 1000, 1000, sample_gauges, &a))
+        goto out;
+    if (!loop_timer_add(a.loop, a.cfg->checkpoint.interval_ms, a.cfg->checkpoint.interval_ms,
+                        on_checkpoint_timer, &a))
+        goto out;
+
+    loop_set_work(a.loop, agent_work, &a);
+    sample_gauges(&a);
+
+    a.ready = true;
+    log_info("tracking %u file(s)", watcher_source_count(a.watcher));
+    rc = loop_run(a.loop) == 0 ? 0 : 1;
+
+    /* Ordered shutdown: finish any half-assembled entries, let the sinks drain
+     * what is already queued, then write the final positions. */
+    flush_and_drain(&a);
+    watcher_checkpoint(a.watcher);
+    log_info("logagent stopped");
+
+out:
+    k8s_free(a.k8s);
+    watcher_free(a.watcher);
+    pipeline_free(a.pipe);
+    for (unsigned i = 0; i < a.sink_count; i++)
+        sink_destroy(a.sinks[i]);
+    http_server_stop(a.server);
+    checkpoint_close(a.cp);
+    if (a.cfg_ifd >= 0) {
+        loop_del_fd(a.loop, a.cfg_ifd);
+        close(a.cfg_ifd);
+    }
+    if (a.sigfd >= 0) {
+        loop_del_fd(a.loop, a.sigfd);
+        close(a.sigfd);
+    }
+    loop_free(a.loop);
+    config_free(a.cfg);
+    metrics_reset();
+    log_shutdown();
+    return rc;
+}

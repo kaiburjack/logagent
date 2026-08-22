@@ -1,0 +1,784 @@
+# Configuration
+
+logagent reads one YAML file, by default `/etc/logagent/config.yaml`. Every setting has a
+working default, so the file only has to mention what you want to change — and an empty file
+is a valid one.
+
+```sh
+logagent -c /etc/logagent/config.yaml
+logagent -t -c /etc/logagent/config.yaml   # check it and exit
+```
+
+**Unknown keys are a startup error.** A misspelled setting that is silently ignored is the
+configuration bug that takes longest to find, so `pods_dirr` fails the same way a missing file
+does — with the line number.
+
+## The whole file
+
+```yaml
+input:
+  pods_dir: /var/log/pods
+  start_position: end          # 'end' or 'beginning', for files already on disk
+  collect_self: false          # tail our own container log? see "Feeding itself"
+  read_chunk: 64KB
+  max_line_bytes: 256KB
+  max_record_bytes: 256KB
+  iteration_budget: 1MB        # bytes read per event-loop pass, across all files
+  max_open_files: 512
+  inflight_per_file: 256
+  scan_interval: 10s
+  include: []                  # empty means everything
+  exclude:
+    - { namespace: kube-system, container: istio-proxy }
+
+checkpoint:
+  path: /var/lib/logagent/positions
+  interval: 5s
+
+buffer:
+  max_records: 8192            # per sink
+  max_bytes: 16MB              # per sink
+
+enrich:
+  app_label: app                        # which pod label names the application
+  sink_annotation: logagent.dev/sinks   # a pod may name its own destinations
+  workload_metrics: false               # label counters by workload
+  kubernetes:
+    enabled: true
+    resync: 10m
+    startup_grace: 2s
+    max_labels_per_pod: 32
+
+parse:
+  json:
+    enabled: true
+    lift_fields: true
+    severity_keys: [level, severity, lvl]
+    time_keys: [time, ts, timestamp, "@timestamp"]
+    message_keys: [msg, message, log]
+    max_fields: 32
+    max_field_bytes: 1KB
+  text:
+    default: none              # none|logfmt|istio|envoy
+    rules:
+      - { match: { container: istio-proxy }, mode: istio }
+  multiline:
+    default: none              # none|indented|java|python|go|timestamp|pattern
+    flush_timeout: 1s
+    max_lines: 500
+    max_bytes: 64KB
+    rules:
+      - { match: { container: api }, mode: java }
+
+sinks:
+  - { name: dev, type: stdout, path: "-" }
+  - name: loki
+    type: loki
+    url: http://loki.monitoring:3100/loki/api/v1/push
+  # tenant: team-a           # X-Scope-OrgID; omit it for a single-tenant Loki
+    labels: [namespace, pod, container, node, stream]
+    structured_metadata: true
+    batch_bytes: 1MB
+    batch_entries: 1000
+    batch_timeout: 1s
+    timeout: 30s
+    queue_records: 8192
+    queue_bytes: 16MB
+  - name: gcp
+    type: cloud_logging
+  # project: my-project      # only off GKE, where the metadata server cannot say
+    batch_entries: 1000
+    batch_bytes: 4MB
+    batch_timeout: 2s
+
+routes:
+  - { match: { namespace: kube-system }, action: drop }
+  - { match: {}, sinks: [loki, gcp] }
+
+telemetry:
+  listen: 0.0.0.0:9550
+  log_level: info
+```
+
+## The YAML subset
+
+Supported: `key: value` maps and `- item` sequences by indentation, single-line flow
+collections (`{a: 1}`, `[x, y]`), single- and double-quoted scalars, `#` comments, sizes
+(`64KB`, `4MB`, `1GiB` — binary multipliers), durations (`250ms`, `5s`, `10m`, `2h`), booleans
+(`true`/`yes`/`on` and their opposites) and integers with `_` separators.
+
+Not supported: anchors and aliases, tags, block scalars (`|`, `>`), multiple documents, and
+multi-line flow collections. **Tabs used for indentation are rejected** rather than guessed at,
+because a file that parses successfully but differently from what its author is looking at is
+worse than an error.
+
+## Parsing lines that are not JSON
+
+JSON logging is a choice somebody has to make, and plenty of workloads have not
+made it. `parse.text` says what format a container's lines are in, so that a
+message, a timestamp, a severity and some fields can be lifted out of them the
+same way they are lifted out of JSON:
+
+```yaml
+parse:
+  text:
+    default: logfmt
+    rules:
+      - { match: { container: istio-proxy }, mode: istio }
+```
+
+Rules are consulted in order and the first match wins; `default` applies to
+everything else. A rule may only match on the path -- namespace, pod, container
+-- because it chooses a parser for a whole file, before any line has been read.
+
+| mode | for | lifts |
+|---|---|---|
+| `logfmt` | Grafana, Loki, Prometheus, most of Go | every `key=value` pair, with the timestamp, severity and message keys becoming the record itself |
+| `envoy` | Envoy's default access log | method, path, protocol, response code, byte counts, duration, user agent, authority, upstream |
+| `istio` | the Istio sidecar | all of the above, plus Istio's own tab-separated lines and Go's standard logger -- told apart per line |
+| `none` | the default | nothing; a non-JSON line is a message |
+
+**logfmt is a format, not a bag of pairs.** `t=`, `level=` and `msg=` are the
+record's timestamp, severity and message -- resolved through the same
+`parse.json.time_keys`, `severity_keys` and `message_keys` lists -- and
+everything else becomes a field. Without that, a Grafana line arrives with the
+whole `logger=... t=... level=... msg=...` string as its message and no level
+at all, which is exactly how such logs look in a viewer that does not know the
+format.
+
+**An access log gets the severity its status code implies.** Envoy does not
+write one: `5xx` becomes `ERROR`, `4xx` becomes `WARNING`, `2xx` and `3xx`
+become `INFO`. This is the only place in the agent where a severity is inferred
+from something other than the application saying so, and it is here because the
+alternative is every access log line showing as "unknown" forever.
+
+**Nothing is ever dropped for failing to parse.** JSON is tried first, then the
+container's text mode, and if neither recognises the line then the line is the
+message. A parser that declines leaves the record untouched for the next one.
+
+## Match blocks
+
+One match language does three jobs, so there is only one to learn.
+
+| key | matches against |
+|---|---|
+| `namespace`, `pod`, `container` | the log file's path |
+| `label`, `annotation` | pod metadata from the apiserver, as `key` (presence) or `key=value` |
+| `field` | a field lifted out of the log line, same three forms |
+| `stream` | `stdout` or `stderr` |
+| `min_severity` | the entry's severity, after parsing |
+
+Each of `label`, `annotation` and `field` takes three forms:
+
+| form | true when |
+|---|---|
+| `key` | the key is present |
+| `key=glob` | the key is present and its value matches |
+| `key!=glob` | the value does not match **or the key is absent** |
+
+That last row is the one worth reading twice. `response_code!=2*` is true of a
+line with no response code at all, which is the reading that does not silently
+swallow records -- a rule meaning "everything except the successful requests"
+should not quietly exclude the lines that never were requests.
+
+Values are **globs**, not regular expressions: `*`, `?`, bracket expressions (`[a-z]`,
+`[!0-9]`) and `\` escapes. An empty match block matches everything, which is how you write a
+catch-all.
+
+Where a block is evaluated decides what it may test:
+
+- **`routes`** run per record and can use everything.
+- **`input.include` / `input.exclude`** decide whether to open a file at all, so `stream` and
+  `min_severity` are rejected at load time — a whole file has neither.
+- **`parse.multiline.rules`** are consulted per line from the tailer, which cannot wait for
+  anything, so they are restricted to the path components.
+
+## Pod metadata
+
+The log file's path gives a namespace, a pod, a pod UID and a container name.
+Labels and annotations live only in the apiserver, and everything that wants
+them -- routing on `label`, filtering on `annotation`, and the application name
+on every record -- needs it to be reachable:
+
+```yaml
+enrich:
+  app_label: app
+  kubernetes:
+    enabled: true
+    resync: 10m
+```
+
+The agent LISTs the pods on its own node and then WATCHes them, which is one
+connection per agent rather than a poll per pod. `$NODE_NAME` is what it
+selects on, so the DaemonSet has to set it from the Downward API; without it
+enrichment stays off and says so once at startup. The service account needs
+`get`, `list` and `watch` on pods.
+
+**Enrichment never blocks and never buffers.** If the apiserver is unreachable,
+records ship with what the path said and nothing waits. That is why the filters
+distinguish "no" from "not yet": a rule that asks about a label the agent
+cannot see yet holds the *file* aside -- unread, its offset remembered -- while
+routing never waits for anything.
+
+A relisting every `resync` reconciles the cache even if the watch silently
+misses an event; the watch itself is re-established whenever the apiserver
+closes it, which it does routinely.
+
+### The application name
+
+`enrich.app_label` names the pod label that identifies the application. The
+default is `app`, which is what Istio, `kubectl create deployment` and most
+charts set; teams following the recommended label set want
+`app.kubernetes.io/name` instead.
+
+Whatever it resolves to travels with every record from that pod:
+
+| sink | where it appears |
+|---|---|
+| stdout | an `"app"` field |
+| Loki | the `app` stream label, in the default label set |
+| Cloud Logging | `labels.app` on the entry |
+
+A pod without that label contributes nothing -- the field, the label and the
+entry label are all left out rather than sent empty, because an empty label
+value is a real one to Loki and a real one to Prometheus.
+
+### Per-workload metrics
+
+`enrich.workload_metrics: true` labels every counter that belongs to one
+container's log with the workload it came from:
+
+```
+logagent_bytes_read_total{namespace="prod",pod="api-0",container="server",app="checkout"}
+logagent_records_emitted_total{namespace="prod",pod="api-0",container="server",app="checkout"}
+logagent_records_dropped_total{reason="routing_rule",namespace="prod",...}
+```
+
+Everything on the read and route path carries them: lines and bytes read,
+malformed lines, truncated records, multiline joins and cuts, records emitted
+and dropped, and backpressure. A pod with no application label is counted under
+`app="unknown"` rather than under an absent label, because a series that
+sometimes has a label and sometimes does not is worse than one that always says
+so.
+
+**What is not labelled, and why.** Sink counters -- batches, retries, bytes
+accepted -- are per sink, and a batch spans workloads; attributing one to a
+single container would be a lie. Process-level gauges -- resident memory,
+uptime, DNS timings -- have no workload at all.
+
+**It is off by default because it is not free.** It multiplies about a dozen
+families by the number of containers on the node, and `pod` is the expensive
+half: a pod name changes on every rollout and metric series are never retired,
+so a cluster that deploys hourly accumulates them. On a node running a dozen
+services this is nothing. On one running two hundred, think first. The series
+table holds 4096; past that the affected counters stop moving and the agent
+says so once.
+
+### Routing by content: a worked example
+
+The rule that motivates `field`. A mesh sidecar produces more log volume than
+the application it fronts, almost all of it successful requests nobody will
+ever read -- and the few that failed are worth keeping expensively:
+
+```yaml
+parse:
+  text:
+    rules:
+      - { match: { container: istio-proxy }, mode: istio }
+
+routes:
+  # Anything from the sidecar that is not a 2xx is worth the expensive
+  # destination as well. So is a line with no status code at all -- a crash,
+  # a config error, a connection that never became a request.
+  - match: { container: istio-proxy, field: "response_code!=2*" }
+    sinks: [loki, gcp]
+
+  # The rest of the sidecar's output: cheap destination only.
+  - match: { container: istio-proxy }
+    sinks: [loki]
+
+  # Everything else, both places.
+  - match: {}
+    sinks: [loki, gcp]
+```
+
+First match wins, so order is the whole design: the specific rule is above the
+general one, and a rule below a catch-all is dead code.
+
+Exceptions work the same way -- they go above the rule they are an exception
+to. "Every sidecar's 5xx goes to both, everything else from a sidecar goes to
+Loki only, *except* the ingress gateways, which always go to both":
+
+```yaml
+routes:
+  # The exception, first: it would be unreachable below the general rules.
+  - match: { namespace: istio-ingress, container: istio-proxy }
+    sinks: [loki, gcp]
+
+  - match: { container: istio-proxy, field: "response_code=5*" }
+    sinks: [loki, gcp]
+
+  - match: { container: istio-proxy }
+    sinks: [loki]
+
+  - match: {}
+    sinks: [loki, gcp]
+```
+
+A record goes to every sink the matching rule lists, so "5xx to Cloud Logging
+*and* Loki" is one rule naming both rather than two rules -- only the first
+would ever run.
+
+### A pod may name its own destinations
+
+The routing table is cluster-wide; the knowledge of what a workload's logs are
+worth usually is not. `enrich.sink_annotation` -- `logagent.dev/sinks` by
+default -- lets a pod override whatever the table decided:
+
+```yaml
+metadata:
+  annotations:
+    logagent.dev/sinks: "loki"     # this workload, cheap destination only
+    # logagent.dev/sinks: "none"   # or nowhere at all
+```
+
+The value is a comma-separated list of sink names. `none`, an empty value, or a
+list naming nothing that exists means the records are dropped -- deliberately,
+and counted as a routing drop. A name that is not a configured sink is ignored
+with a warning that says which pod asked for it.
+
+Set `enrich.sink_annotation` to something else to change the key, and to the
+empty string to turn the mechanism off entirely on a cluster where that
+delegation is not wanted.
+
+## Sinks
+
+A sink is a destination with its own queue, its own retry schedule and its own
+idea of what "delivered" means. Records are refused rather than buffered when a
+queue is full, which is what turns a slow destination into backpressure instead
+of into memory -- see [Backpressure](#backpressure).
+
+| setting | applies to | meaning |
+|---|---|---|
+| `name` | all | how routes refer to it |
+| `type` | all | `stdout`, `loki` or `cloud_logging` |
+| `queue_records`, `queue_bytes` | all | the bound on what may wait |
+| `batch_bytes`, `batch_entries`, `batch_timeout` | loki, cloud_logging | when a batch goes |
+| `timeout` | loki, cloud_logging | how long to wait for a verdict |
+| `ca_file`, `insecure` | loki, cloud_logging | TLS trust |
+| `path` | stdout | `-` for standard output, or a file |
+| `url` | loki | `http://host:port/loki/api/v1/push` |
+| `tenant` | loki | sent as `X-Scope-OrgID` |
+| `labels` | loki | which facts become stream labels |
+| `label_fields` | loki | lifted fields to index as stream labels too |
+| `structured_metadata` | loki | attach lifted fields and severity |
+| `project`, `cluster`, `location` | cloud_logging | override what the metadata server says |
+| `sink_annotation` | (enrich) | the pod annotation that overrides sink selection |
+| `metadata_endpoint` | cloud_logging | where the metadata server is, for testing |
+
+### Loki
+
+```yaml
+sinks:
+  - name: loki
+    type: loki
+    url: http://loki.monitoring:3100/loki/api/v1/push
+```
+
+Records are grouped into streams, encoded as protobuf, compressed with snappy
+and posted. A batch goes when it reaches `batch_entries` or `batch_bytes`, or
+when `batch_timeout` has passed since its first record -- whichever comes
+first, so a busy node batches for throughput and an idle one still ships
+promptly.
+
+**Stream labels are the expensive part.** Every distinct combination is a
+separate stream in Loki, with its own index and its own chunks. The default is
+therefore the smallest set worth indexing:
+
+```yaml
+labels: [app, container]
+```
+
+Everything else the agent knows -- namespace, pod, node, stream, pod UID --
+travels as **structured metadata** instead, so narrowing `labels` narrows the
+index rather than losing information. "Which pod was that" is still answerable;
+it just does not open a stream of its own.
+
+`pod` is deliberately not in the default: a pod name changes on every rollout,
+and indexing it means a new stream per deploy, forever.
+
+`labels` accepts a closed set rather than anything you like:
+
+| | from |
+|---|---|
+| `namespace`, `pod`, `container`, `pod_uid` | the log file's path |
+| `app` | the pod's `app` label, via the apiserver |
+| `node` | `$NODE_NAME`, via the Downward API |
+| `stream` | `stdout` or `stderr` |
+
+### Indexing a field
+
+`labels` covers the facts the agent knows about a container. A value out of the
+log line itself can be indexed too:
+
+```yaml
+labels: [app, container]
+label_fields: [response_code]
+```
+
+Now `{app="checkout", response_code="503"}` is an index lookup rather than a
+scan of every line the sidecar produced.
+
+**This is the setting to be careful with.** A stream label's cost is its
+cardinality, and these values come from the log line rather than from the
+cluster. A status code has twenty or so distinct values and is worth indexing;
+a request id, a duration or a URL with an id in it has one value per request,
+and indexing it would give Loki one stream per request. At most four are
+allowed, names are validated the way Loki validates label names -- it rejects
+the whole push for a malformed one -- and a record that does not carry the
+field is left without the label rather than given an empty one.
+
+A label whose value is unknown is left out rather than sent empty, because an
+empty label in Loki is a real value and would become its own stream. That is
+what `enrich.kubernetes.startup_grace` is for: the agent waits briefly for the
+first pod list before reading anything, so a container's first records are not
+labelled `app="unknown"` and stranded in a stream that never merges with the
+right one. The wait is bounded and never fatal -- if the apiserver is slow or
+absent the agent starts anyway.
+
+Everything else goes to **structured metadata**, which is indexed but not part
+of the stream identity: the identity facts `labels` left out, the fields lifted
+out of the log line, the derived `severity`, and -- only when they are true --
+`truncated`, `reassembled` and `joined_lines`. Keys are folded into Loki's label alphabet (anything outside
+`[a-zA-Z0-9_]` becomes `_`), because a key Loki considers malformed fails the
+whole push rather than just itself.
+
+Structured metadata needs schema `v13` with `allow_structured_metadata: true`.
+Against an older Loki, set `structured_metadata: false`; a 400 whose body
+mentions it will say so.
+
+### What happens when a push fails
+
+| response | what the agent does |
+|---|---|
+| `2xx` | the records are acknowledged, and their offsets can be checkpointed |
+| `4xx` (not 408/429) | the batch is dropped and counted, loudly, with the server's reason |
+| `429`, `5xx`, no response | the same batch is retried, with backoff and jitter |
+
+Retries do not give up. A batch is held until it is delivered, its queue fills,
+the pipeline starts refusing, and the tailer stops reading -- at which point
+the unread bytes stay in the kubelet's files, which is a buffer that is already
+sized and already rotated. Dropping after some number of attempts would trade a
+bounded delay for unbounded loss, which is the trade this design exists to
+avoid. `Retry-After` is honoured when the server sends one.
+
+A `4xx` is different because it is the server saying *never*: retrying would
+fail identically for as long as the agent runs and would block everything
+behind it.
+
+### TLS
+
+An `https://` url brings in the vendored mbedTLS. There is no system trust
+store in a `FROM scratch` image, so a trust anchor has to be named:
+
+```yaml
+sinks:
+  - name: loki
+    type: loki
+    url: https://loki.example.com/loki/api/v1/push
+    ca_file: /etc/ssl/certs/ca.pem
+```
+
+`insecure: true` skips verification. It exists for a self-signed test server
+and says what it is in the log every time the agent starts.
+
+A binary built with `make TLS=0` refuses an `https://` url at configuration
+time rather than sending logs to it in the clear.
+
+### Cloud Logging
+
+```yaml
+sinks:
+  - name: gcp
+    type: cloud_logging
+```
+
+That is the whole configuration on GKE. There is only one Cloud Logging, so the
+endpoint has a correct default, and everything the entries have to say about
+*where* they came from is either in the log file's path or available from the
+GCE metadata server.
+
+Each entry is written with:
+
+| field | from |
+|---|---|
+| `logName` | `projects/<project>/logs/stdout` or `.../stderr` |
+| `resource` | type `k8s_container`, labelled with project, location, cluster, namespace, pod and container |
+| `timestamp` | the container runtime's timestamp for the line |
+| `severity` | the derived severity, in Cloud Logging's spelling; absent when unknown |
+| `insertId` | `<node>-<inode>-<offset>` |
+| `textPayload` or `jsonPayload` | the message, or the message plus the fields lifted from it |
+
+**`insertId` is what makes at-least-once delivery survivable.** Delivery
+guarantees mean a record can be sent twice -- after a restart, or after a retry
+whose response was lost. The identifier is built from the node, the file's
+inode and the record's end offset, so the second copy carries the same one and
+Cloud Logging discards it. That is also why it is a byte offset rather than a
+counter: a counter starts again, a file position does not.
+
+**Credentials come from the metadata server.** On GKE with Workload Identity,
+the pod's Kubernetes service account maps to a Google service account and
+`http://metadata.google.internal` hands out an access token already scoped to
+it -- no key file, no JWT signing. The token is refreshed at 80% of its
+lifetime. The service account needs `roles/logging.logWriter`.
+
+While there is no token the sink **holds its records rather than dropping
+them**: nothing is sent unauthenticated, and a cluster where Workload Identity
+has not been set up yet backs up rather than loses data. It says so once, at
+warning level, and again when a token arrives.
+
+`project`, `cluster` and `location` override what the metadata server reports,
+which is what makes the sink usable from a cluster that is not GKE -- there is
+no `cluster-name` attribute to read on a plain Compute Engine instance, and
+none at all off Google's infrastructure.
+
+Failures are handled as in the table above, with one difference: **`401` and
+`403` are retried, not dropped.** A rejected token is not a malformed request:
+tokens expire and IAM bindings are edited while the agent is running.
+
+Requests are capped at 1000 entries and just under 10 MB, which are the API's
+own limits; `batch_entries` is clamped to the first. A single entry above
+256 KB is dropped with a line saying which container it came from, because the
+server would reject it and there is nothing to be done about it on the next
+attempt either.
+
+The response is requested with `partialSuccess`, so an entry the server
+dislikes does not fail the batch it happens to share a request with. Entries
+refused that way are reported and are not retried.
+
+#### Trust anchors
+
+`logging.googleapis.com` is HTTPS and nothing else, so the sink needs a trust
+anchor and there is no system trust store in a `FROM scratch` image. Google's
+own roots -- Google Trust Services R1 to R4 and the GlobalSign roots that
+cross-sign them -- are therefore **compiled into the binary**, generated from
+the build host's Mozilla bundle by `scripts/mkcacerts.sh`.
+
+`ca_file` replaces them, which is the escape hatch for a proxy that re-signs
+TLS. `insecure: true` skips verification entirely and exists for pointing the
+sink at a local stub.
+
+**A note on cost.** If this sink is enabled on GKE, turn off the managed
+logging agent for workloads (`--logging=SYSTEM`), or every line is ingested and
+billed twice.
+
+## Routing
+
+Rules are ordered and **the first match wins** — the rule firewalls and ingress controllers
+use, and unlike "most specific wins" it can be read top to bottom. Each rule either names
+`sinks` or sets `action: drop`.
+
+```yaml
+routes:
+  - { match: { annotation: "logagent.dev/exclude=true" }, action: drop }
+  - { match: { namespace: "prod-*", min_severity: warn }, sinks: [loki, gcp] }
+  - { match: { namespace: "prod-*" }, sinks: [loki] }
+  - { match: {}, sinks: [loki] }
+```
+
+A record that matches nothing is dropped and counted under
+`logagent_records_dropped_total{reason="no_matching_route"}`. Dropping by default is a
+defensible choice; doing it by accident is not, so watch that counter if you leave out the
+catch-all.
+
+## Filtering which files are read
+
+`input.exclude` wins over `input.include`, and an empty include list means "everything".
+
+```yaml
+input:
+  include:
+    - { namespace: "prod-*" }
+    - { label: "logging=enabled" }
+  exclude:
+    - { container: istio-proxy }
+    - { annotation: "logagent.dev/exclude" }
+```
+
+An excluded container costs nothing at all: no descriptor, no inotify watch, no reads. Filters
+are re-evaluated on every directory scan, so editing a pod's labels takes effect without a
+restart — a file that starts failing the filter is drained and closed rather than cut off
+mid-entry.
+
+### Metadata that is not known yet
+
+> **Label and annotation filters do not work yet.** They need the apiserver watch, which needs
+> the TLS client, which is milestone M3. Until then the agent says so at startup and the files
+> they apply to are held unread.
+
+This is the interesting case, and the design is deliberate. "Does this pod carry that label?"
+has three answers, not two: yes, no, and *not yet* — the pod cache is empty at startup and can
+go stale if the watch drops. Conflating the third with "no" would make an opt-in filter
+silently collect nothing forever; conflating it with "yes" would collect logs you explicitly
+asked not to.
+
+So an undecidable filter **defers** the file. The offset it would have started from is recorded
+at that moment and used when the file is finally adopted, which is what makes waiting free: a
+file already on disk at startup still begins at its end, and one that appeared while we were
+running still begins at byte zero, however late the decision arrives. Watch
+`logagent_files_deferred` to see how many are waiting.
+
+Routing does the opposite and never waits: an undecidable route rule simply does not match, so
+a record falls through to the next rule instead of being held up by enrichment.
+
+## Parsing
+
+### JSON lifting
+
+A line that parses as a JSON object has three things taken out of it: a timestamp (which
+overrides the CRI one — the application knows better than the runtime), a severity, and a
+message. Everything else becomes a field on the record.
+
+```
+{"time":"2026-08-21T10:11:12Z","level":"error","msg":"disk full","disk":"/dev/sda","pct":97}
+                ↓
+ts=2026-08-21T10:11:12Z  severity=ERROR  message="disk full"  fields={disk, pct}
+```
+
+Candidate keys are tried in the order you configure them, regardless of the order the
+application serialised its object in. A key that is a candidate for one of the three roles is
+consumed even when its value is unusable, so a malformed `time` does not quietly reappear as a
+field. Severity understands the spellings that occur in the wild: names (`warn`, `WARNING`,
+`err`, `critical`, `panic`), syslog's `0`–`7`, bunyan and pino's `10`–`60`, and Cloud Logging's
+hundreds. Anything else leaves the severity unset rather than guessing `INFO`.
+
+A line that is not JSON passes through untouched, and that path stays cheap — one character
+decides it before the parser is entered.
+
+### Multiline
+
+A stack trace is one event that the runtime happened to write as forty lines. Shipping it as
+forty records makes it forty rows in Loki and unreadable in both backends.
+
+| mode | joins |
+|---|---|
+| `none` | nothing (default) |
+| `indented` | lines starting with whitespace |
+| `java` | `\tat …`, `Caused by:`, `Suppressed:`, `… 3 more` |
+| `python` | `Traceback (most recent call last):` through the exception line |
+| `go` | `panic:` and the goroutine dump under it |
+| `timestamp` | a new record wherever a line starts with a date or a time |
+| `pattern` | your own globs, via `start` and/or `continuation` |
+
+There is no regex engine, on purpose: it is a large amount of code with pathological
+backtracking cases, running once per log line on every node. Bracket expressions cover the case
+that actually matters:
+
+```yaml
+parse:
+  multiline:
+    default: pattern
+    start: "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*"
+```
+
+A group is normally closed by the next line that starts one. `flush_timeout` closes it when a
+container falls silent instead, and `max_lines` / `max_bytes` close it when something runs
+away. Groups never span the boundary between `stdout` and `stderr`.
+
+Lines held in an open group are safe across a crash: a group's bytes always sit after the end
+offset of every record that has been acknowledged, so the checkpoint cannot advance past them.
+
+## Feeding itself
+
+As a DaemonSet, the agent's own container log sits in `/var/log/pods` like any other. Reading
+it is a feedback loop — with a file sink an unbounded one, since every record written becomes a
+line to read — so it is left alone by default. Two independent guards:
+
+- **By identity.** `POD_NAMESPACE` and `POD_NAME` from the Downward API name our own pod, whose
+  logs are skipped unless `input.collect_self: true`.
+- **By inode.** Our own stdout, stderr and any sink writing to a local file are compared by
+  device and inode against every candidate. This one needs no configuration and catches a sink
+  pointed into the log tree however the redirection was set up.
+
+## Backpressure
+
+Nothing in the agent grows without a bound, and the way that is enforced is
+refusal rather than buffering.
+
+Each sink's queue is capped by both `queue_records` and `queue_bytes` -- both,
+because log records vary in size by three orders of magnitude and only a byte
+bound actually caps memory. When a record cannot be accepted by every sink its
+route names, it is not accepted by any of them: the tailer stops mid-file and
+leaves its read offset alone. Nothing is dropped, and nothing is duplicated
+into a sink that already had it.
+
+What that looks like from outside:
+
+- `logagent_backpressure_total{reason="sink_queue_full"}` climbs
+- `logagent_records_live` and `logagent_records_live_bytes` stop growing
+- `logagent_bytes_read_total` stops growing
+- `logagent_records_dropped_total` stays where it was
+
+The last one is the point. Reading stops so that nothing has to be thrown away.
+
+## Reload
+
+`SIGHUP` reloads the file. So does changing it: the agent watches the *directory* holding it,
+because Kubernetes publishes a new ConfigMap by swapping a `..data` symlink rather than
+modifying the file in place, and a watch on the file itself would never fire. Events are
+debounced by 500 ms so the file is never read mid-swap.
+
+A reload is all-or-nothing. The new file is parsed and validated into a completely separate
+object first; if anything is wrong the running configuration is untouched and the error names
+the line. File positions and open descriptors are never disturbed.
+
+These need a restart, and saying so is better than pretending to apply them:
+
+`input.pods_dir` · `input.read_chunk` · `input.max_line_bytes` · `input.max_record_bytes` ·
+`input.inflight_per_file` · `checkpoint.path` · `telemetry.listen` · the set of sinks,
+including a sink's `type` and `url`
+
+Everything else — routes, filters, parsing, multiline, log level — applies in place.
+
+## Log levels
+
+`telemetry.log_level` is one of `error`, `warn`, `info` or `debug`; `-l` overrides it and keeps
+overriding it across reloads. The agent's own output is one JSON object per line on stderr,
+rate-limited so that a failing sink cannot turn one bad batch into a flood.
+
+`info` is the level to run in production: startup, configuration, sink endpoints, reloads, files
+retired by a filter, and anything that went wrong.
+
+`debug` adds a running account of what the agent is doing to which workload, which is what you
+want when the question is "is it reading this container at all, and where is it sending it":
+
+| message | says |
+|---|---|
+| `watcher: tailing <ns>/<pod>/<container> from offset N (<path>)` | a file entered the set, and where reading began -- a non-zero offset is a checkpoint being honoured |
+| `watcher: <ns>/<pod>/<container> excluded by a filter` | why a container you expected is missing |
+| `watcher: ... rotated away at offset N, draining what is left` | the kubelet renamed the file; the fd is still ours until it is drained |
+| `watcher: stopped tailing <ns>/<pod>/<container> after N byte(s)` | the file is finished and closed |
+| `tailer: <ns>/<pod>/<container>: read N byte(s), now at offset M` | one read(2), for when throughput is the question |
+| `route: <ns>/<pod>/<container>: dropped by the rule on config line N` | which rule discarded a record, by where it is written |
+| `sink <name>: pushing N record(s) in M stream(s), X byte(s) -> Y compressed` | a batch left, how big it was and what compression achieved |
+| `sink <name>: Loki took N record(s) with HTTP 204 after Zms` | it was acknowledged, and how long the server took |
+| `checkpoint: wrote N position(s) to <path>` | offsets reached disk; a restart resumes from here |
+
+The read and route lines are per record or per read, so `debug` on a busy node produces more
+output than the node's own logs. It is a diagnostic level, not a running one.
+
+## Command-line overrides
+
+Flags win over the file and survive reloads, which is what someone debugging with `-l debug`
+expects.
+
+| flag | overrides |
+|---|---|
+| `-c PATH` | which file to read |
+| `-t` | check the configuration and exit |
+| `-d PATH` | `input.pods_dir` |
+| `-p PATH` | `checkpoint.path` |
+| `-o PATH` | the first stdout sink's `path` |
+| `-b end\|beginning` | `input.start_position` |
+| `-a ADDR` | `telemetry.listen` |
+| `-l LEVEL` | `telemetry.log_level` |

@@ -1,0 +1,97 @@
+/* json.h -- a JSON parser and writer sized for a log agent.
+ *
+ * Two jobs, both on the hot path:
+ *
+ *   - lifting fields out of application log lines that happen to be JSON, at
+ *     whatever rate the node produces them;
+ *   - later, parsing apiserver watch frames and building Cloud Logging request
+ *     bodies.
+ *
+ * So: a DOM, but allocated entirely from a caller-supplied arena that is reset
+ * between lines rather than freed piecewise, and strings that point into that
+ * arena. Numbers keep their original text alongside the parsed value, because
+ * a nanosecond timestamp does not survive a round trip through a double and a
+ * lifted field should reach the sink looking the way the application wrote it.
+ *
+ * The parser is strict RFC 8259 with one deliberate exception: it accepts any
+ * byte in a string, valid UTF-8 or not, and leaves validation to whoever
+ * escapes the value on the way out.
+ */
+#ifndef LOGAGENT_JSON_H
+#define LOGAGENT_JSON_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "util.h"
+
+typedef enum {
+    JSON_NULL,
+    JSON_BOOL,
+    JSON_NUMBER,
+    JSON_STRING,
+    JSON_ARRAY,
+    JSON_OBJECT,
+} json_kind;
+
+typedef struct json_value  json_value;
+typedef struct json_member json_member;
+
+struct json_member {
+    const char  *key;
+    size_t       key_len;
+    json_value  *value;
+    json_member *next;
+};
+
+struct json_value {
+    json_kind kind;
+    union {
+        bool b;
+        struct {
+            const char *raw; /* exactly as it appeared in the input */
+            size_t      raw_len;
+            double      d;
+            int64_t     i;
+            bool        is_int; /* no '.', 'e' or 'E', and it fit in int64_t */
+        } num;
+        struct {
+            const char *s; /* unescaped; may contain NUL, hence the length */
+            size_t      len;
+        } str;
+        struct {
+            json_value **items;
+            uint32_t     count;
+            uint32_t     cap;
+        } arr;
+        struct {
+            json_member *first;
+            json_member *last;
+            uint32_t     count;
+        } obj;
+    } u;
+};
+
+/* Nesting deeper than this is refused rather than parsed: log lines are not a
+ * place where 64 levels of nesting is anything but an attack or a bug. */
+#define JSON_MAX_DEPTH 64
+
+/* Parses one complete value. Returns NULL on any malformed input, including
+ * trailing bytes after the value. Nothing is allocated outside `a`. */
+json_value *json_parse(arena *a, const char *text, size_t len);
+
+/* Convenience for the overwhelmingly common case: a log line is only
+ * interesting when it is a JSON *object*. Returns NULL otherwise. */
+json_value *json_parse_object(arena *a, const char *text, size_t len);
+
+const json_value *json_object_get(const json_value *v, const char *key);
+
+/* Writes a value back out in compact form. Used to render a nested object or
+ * array that was lifted out of a log line as a single field value. */
+int json_write(buf *b, const json_value *v);
+
+/* Appends "key":value pairs helpers used when building request bodies. */
+int json_write_string(buf *b, const char *s, size_t len);
+
+#endif /* LOGAGENT_JSON_H */

@@ -1,0 +1,115 @@
+/* http.h -- a one-request-at-a-time HTTP/1.1 client over a conn.
+ *
+ * Deliberately small. A log sink sends one batch, waits for the verdict, and
+ * sends the next; pipelining would buy throughput we do not need and cost us
+ * the ability to say which batch a failure belongs to. So there is exactly one
+ * request in flight, and http_busy() says whether the client is free.
+ *
+ * Connection management is inside: the first request opens the connection, and
+ * subsequent ones reuse it while the server allows keep-alive. A connection
+ * that dies mid-request fails that request rather than retrying it, because
+ * only the caller knows whether the body may be sent twice.
+ */
+#ifndef LOGAGENT_HTTP_H
+#define LOGAGENT_HTTP_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "conn.h"
+#include "loop.h"
+
+typedef struct http_client http_client;
+
+typedef struct {
+    const char *name;
+    const char *value;
+} http_header;
+
+typedef struct {
+    /* True when the server answered at all. A false here means the request
+     * never got a verdict -- connect failed, the socket died, it timed out --
+     * and the caller may safely send it again. */
+    bool ok;
+
+    int         status;
+    const char *body;
+    size_t      body_len;
+    const char *error; /* why ok is false */
+
+    /* From a Retry-After header, in milliseconds; 0 when absent. A server that
+     * tells us when to come back knows better than our backoff curve. */
+    uint64_t retry_after_ms;
+} http_response;
+
+typedef void (*http_done_fn)(void *ud, const http_response *r);
+
+/* Called with each piece of a streaming response body as it arrives, before
+ * the response is complete -- and possibly many times. Return false to abandon
+ * the request, which fails it like any other error.
+ *
+ * This exists for the apiserver watch, whose response body never ends: it is a
+ * sequence of JSON objects that arrives over minutes or hours. Buffering it
+ * whole is not an option, and neither is waiting for it. */
+typedef bool (*http_chunk_fn)(void *ud, const char *data, size_t len);
+
+typedef struct {
+    const char *host;
+    uint16_t    port;
+    bool        tls;
+    const char *ca_file;
+    const char *ca_pem;
+    bool        insecure;
+
+    uint32_t connect_timeout_ms;
+    uint32_t request_timeout_ms;
+    size_t   max_response_bytes; /* a defence against a hostile or broken peer */
+} http_config;
+
+http_client *http_new(evloop *l, const http_config *cfg);
+void         http_free(http_client *hc);
+
+bool http_busy(const http_client *hc);
+
+/* Sends one request. The body is *borrowed*: it must stay put and unchanged
+ * until done() is called, which is what lets a sink hand over an encoded batch
+ * without copying it. Header values are copied.
+ *
+ * Returns false if a request is already in flight or the request could not be
+ * built at all -- done() is not called in that case. Otherwise done() is
+ * called exactly once, possibly before this returns.
+ */
+bool http_request(http_client *hc, const char *method, const char *path,
+                  const http_header *headers, size_t header_count, const void *body,
+                  size_t body_len, http_done_fn done, void *ud);
+
+/* Like http_request(), but hands the body to on_chunk() as it arrives instead
+ * of accumulating it, and completes only when the response ends. The response
+ * passed to done() carries the status and no body.
+ *
+ * The request deadline is treated as an *idle* deadline here rather than a
+ * total one: a watch that is working is silent for minutes at a time between
+ * events, so what has to be detected is a connection that has stopped saying
+ * anything at all. Every byte received pushes it out again.
+ */
+bool http_request_stream(http_client *hc, const char *method, const char *path,
+                         const http_header *headers, size_t header_count, const void *body,
+                         size_t body_len, http_chunk_fn on_chunk, http_done_fn done, void *ud);
+
+/* Enforces the request deadline and the connection's own timeouts. */
+void http_tick(http_client *hc, uint64_t now_ms);
+
+/* Drops the connection. The next request opens a fresh one. */
+void http_disconnect(http_client *hc);
+
+/* Splits scheme://host[:port][/path] into the parts http_config and
+ * http_request want. Enough of a URL parser for a configuration value and no
+ * more: no userinfo, no query string, no percent-decoding. An IPv6 literal in
+ * brackets is understood, because a service address can legitimately be one.
+ * Returns false -- without writing anything useful -- on anything it does not
+ * recognise, which the caller reports against the setting it came from. */
+bool http_parse_url(const char *url, bool *tls, char *host, size_t hostcap, uint16_t *port,
+                    char *path, size_t pathcap);
+
+#endif /* LOGAGENT_HTTP_H */

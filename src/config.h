@@ -1,0 +1,265 @@
+/* config.h -- the agent's settings, bound from a YAML subset.
+ *
+ * Everything logagent reads at startup and re-reads on SIGHUP lives in one
+ * `config` object, and every string in it is allocated from that object's own
+ * arena. Loading a new configuration therefore builds a completely separate
+ * object; nothing is patched in place and nothing is shared with the running
+ * one. Applying a reload is a pointer swap, and rolling one back is a free.
+ *
+ * The parsed YAML tree is allocated from the same arena, which is why the
+ * bound strings can simply point into it instead of being copied again.
+ *
+ * Unknown keys are an error, not a warning. A misspelled setting that is
+ * silently ignored is the worst kind of configuration bug: everything looks
+ * fine and nothing does what it says.
+ */
+#ifndef LOGAGENT_CONFIG_H
+#define LOGAGENT_CONFIG_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "log.h"
+#include "multiline.h"
+#include "parse.h"
+#include "route.h"
+#include "text.h"
+#include "util.h"
+
+#define CONFIG_ERROR_MAX 256
+#define CONFIG_MAX_SINKS ROUTE_MAX_SINKS
+#define CONFIG_NAME_MAX  32
+
+/* Which path-derived facts become Loki stream labels.
+ *
+ * A closed set on purpose. Every distinct combination of stream labels is a
+ * separate stream in Loki, with its own index and its own chunks, so this is
+ * the one place in the configuration where a careless value costs real money
+ * on the server. Anything genuinely high-cardinality belongs in structured
+ * metadata, which is where the lifted JSON fields already go. */
+#define SINK_LABEL_NAMESPACE (1u << 0)
+#define SINK_LABEL_POD       (1u << 1)
+#define SINK_LABEL_CONTAINER (1u << 2)
+#define SINK_LABEL_NODE      (1u << 3)
+#define SINK_LABEL_STREAM    (1u << 4)
+#define SINK_LABEL_POD_UID   (1u << 5)
+#define SINK_LABEL_APP       (1u << 6)
+
+/* Enough to index a status code and a route, which is what people ask for.
+ * More than that and the answer is a query, not an index. */
+#define SINK_MAX_LABEL_FIELDS 4
+
+typedef struct {
+    const char *name;
+    const char *type; /* "stdout" and "loki"; "cloud_logging" follows */
+    const char *path; /* stdout sink: "-" for standard output, or a file */
+    const char *url;
+
+    uint32_t queue_records;
+    uint64_t queue_bytes;
+    uint64_t batch_bytes;
+    uint32_t batch_entries;
+    uint64_t batch_timeout_ms;
+
+    /* Loki. */
+    const char *tenant;  /* X-Scope-OrgID, for a multi-tenant Loki */
+    const char *ca_file; /* trust anchors for an https:// url */
+    bool        insecure;
+    bool        structured_metadata;
+    uint64_t    timeout_ms;
+    uint32_t    labels; /* SINK_LABEL_* */
+
+    /* Fields lifted out of the log line that become stream labels too, so
+     * that "show me the 5xx" is an index lookup rather than a scan. Kept
+     * small and separate from `labels` on purpose: these values come from the
+     * log line, and a field with many distinct values -- a request id, a
+     * duration -- would multiply Loki's streams by its cardinality. */
+    const char *label_fields[SINK_MAX_LABEL_FIELDS];
+    uint32_t    label_field_count;
+
+    /* Cloud Logging. All optional: on GKE the metadata server supplies them,
+     * and these override it -- for a cluster that is not GKE, or for a test
+     * that has no metadata server at all. */
+    const char *project;
+    const char *cluster;
+    const char *location;
+    /* host:port of the metadata server. Exists so the sink can be pointed at a
+     * stub; there is no other reason to move it. */
+    const char *metadata_endpoint;
+} sink_config;
+
+typedef struct {
+    match_rule     match;
+    multiline_rule rule;
+} multiline_override;
+
+typedef struct {
+    multiline_rule      dflt;
+    multiline_override *rules;
+    uint32_t            rule_count;
+} multiline_config;
+
+typedef struct {
+    match_rule match;
+    text_mode  mode;
+} text_override;
+
+/* How to parse lines that are not JSON. Per container, because a cluster runs
+ * more than one kind of workload and the sidecar's format is not the
+ * application's. */
+typedef struct {
+    text_mode      dflt;
+    text_override *rules;
+    uint32_t       rule_count;
+} text_config;
+
+typedef struct {
+    const char *pods_dir;
+    bool        start_at_end;
+
+    /* Whether to collect the agent's own container log. Off by default: with a
+     * sink that writes to stdout it is a feedback loop, and even with a network
+     * sink one log line per delivered record would amplify without bound. See
+     * the self-exclusion notes in watcher.c and pipeline.c. */
+    bool collect_self;
+    size_t      read_chunk;
+    size_t      max_line_bytes;
+    size_t      max_record_bytes;
+    uint32_t    max_open_files;
+    uint32_t    inflight_per_file;
+    uint64_t    scan_interval_ms;
+    size_t      iteration_budget;
+    filter_set  filter;
+} input_config;
+
+typedef struct {
+    const char *path;
+    uint64_t    interval_ms;
+} checkpoint_config;
+
+typedef struct {
+    uint32_t queue_records; /* per-sink defaults, overridable per sink */
+    uint64_t queue_bytes;
+} buffer_config;
+
+typedef struct {
+    const char *listen;
+    log_level   level;
+} telemetry_config;
+
+typedef struct {
+    /* How long SIGTERM waits for the sinks to finish what they are holding.
+     * Records already taken out of a queue are not yet checkpointed, so giving
+     * up early replays them on the next start -- and waiting forever means a
+     * node drain blocks on an unreachable Loki. Keep it comfortably below the
+     * pod's terminationGracePeriodSeconds, or the kubelet will decide for
+     * you. */
+    uint64_t drain_timeout_ms;
+} shutdown_config;
+
+typedef struct {
+    /* Watch the apiserver for the pods on this node, so that labels and
+     * annotations are available to filters, routing and the sinks. */
+    bool     kubernetes;
+    uint64_t resync_ms;
+    uint32_t max_labels_per_pod;
+    uint32_t max_pods;
+
+    /* A pod annotation that overrides which sinks its records go to, whatever
+     * the routing table decided. The value is a comma-separated list of sink
+     * names, or "none" to drop.
+     *
+     * This exists because the routing table is central and the knowledge often
+     * is not: the team that owns a workload knows their debug traffic does not
+     * belong in Cloud Logging, and should not have to send a pull request
+     * against a cluster-wide ConfigMap to say so. Setting it to the empty
+     * string turns the mechanism off entirely, for a cluster where that
+     * delegation is not wanted. */
+    const char *sink_annotation;
+
+    /* Which label carries the application's name. "app" is the convention
+     * Istio, kubectl's own generators and most charts follow; teams on the
+     * recommended labels want "app.kubernetes.io/name" instead, and both are
+     * one setting apart. */
+    const char *app_label;
+
+    /* Label every counter that belongs to one container's log with the
+     * application and the container it came from, so "which workload is
+     * producing all this" and "which workload is dropping records" are
+     * queries rather than inferences.
+     *
+     * Off by default: it multiplies about a dozen families by the number of
+     * containers on the node, which is worth it on a node running a dozen
+     * services and a poor trade on one running two hundred. Counters that
+     * cannot be attributed to a single container -- a sink's batches, the
+     * process's own memory -- are never labelled either way. */
+    bool workload_metrics;
+
+    /* How long to wait at startup for the first pod list before reading any
+     * logs. Without it a container's first records are attributed to
+     * "unknown" and its first Loki entries land in a stream of their own,
+     * because the cache is not warm yet. Bounded and never fatal: if the
+     * apiserver is slow or absent the agent starts anyway. */
+    uint64_t startup_grace_ms;
+
+    /* Testing only: where the apiserver is, and whether to speak plain HTTP
+     * to it. A real deployment reads these from the pod's own environment and
+     * projected service-account files. */
+    const char *endpoint;
+    const char *ca_file;
+    const char *token_file;
+    bool        insecure;
+    bool        plaintext;
+} enrich_config;
+
+typedef struct config {
+    arena    arena;
+    uint32_t generation; /* bumped on every successful load */
+
+    input_config      input;
+    checkpoint_config checkpoint;
+    buffer_config     buffer;
+    telemetry_config  telemetry;
+    shutdown_config   shutdown;
+    enrich_config     enrich;
+    json_parse_config json;
+    multiline_config  multiline;
+    text_config       text;
+
+    sink_config sinks[CONFIG_MAX_SINKS];
+    uint32_t    sink_count;
+    route_table routes;
+} config;
+
+/* The built-in configuration: one stdout sink, a catch-all route, no filters,
+ * no multiline. This is what runs when no config file is present, and it is
+ * also the base every loaded file is applied on top of. */
+config *config_defaults(void);
+
+/* Reads and validates `path`. On failure returns NULL and writes a one-line
+ * message -- including the line number where possible -- into err. */
+config *config_load(const char *path, char *err, size_t errcap);
+
+/* Parses from memory. Used by the tests and by config_load itself. */
+config *config_parse(const char *text, size_t len, char *err, size_t errcap);
+
+void config_free(config *c);
+
+/* Whether `next` may replace `cur` in a running agent. Settings that are wired
+ * into open file descriptors -- the log directory, the position file, the
+ * telemetry socket, the set of sinks -- cannot be changed without a restart,
+ * and saying so is better than pretending to apply them. */
+bool config_reload_ok(const config *cur, const config *next, char *err, size_t errcap);
+
+/* Index of a sink by name, or -1. */
+int config_sink_index(const config *c, const char *name);
+
+/* The multiline rule that applies to a file, by its path-derived identity. */
+const multiline_rule *config_multiline_for(const config *c, const pod_identity *id);
+
+/* The text parsing mode for a container, from parse.text.rules and its
+ * default. TEXT_NONE means a line that is not JSON stays a plain message. */
+text_mode config_text_for(const config *c, const pod_identity *id);
+
+#endif /* LOGAGENT_CONFIG_H */

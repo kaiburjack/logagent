@@ -1,0 +1,116 @@
+/* record.h -- one log entry on its way to the sinks.
+ *
+ * A record is immutable once built and reference counted, because routing may
+ * send the same entry to more than one sink and each sink retries on its own
+ * schedule. Everything variable-length lives inline after the header -- the
+ * message bytes, then the fields lifted out of a JSON payload -- so a record
+ * is exactly one allocation no matter how many fields it carries.
+ *
+ *      +--------+------------------+----------------------------------+
+ *      | header | message bytes    | key_len val_len key val  ...      |
+ *      +--------+------------------+----------------------------------+
+ *                                   \___ one entry per lifted field __/
+ *
+ * Dropping the last reference is also what acknowledges the record to its
+ * source, which is what lets the checkpoint advance. That covers every way a
+ * record can end: delivered, dropped by a routing rule, or discarded on
+ * shutdown.
+ */
+#ifndef LOGAGENT_RECORD_H
+#define LOGAGENT_RECORD_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cri.h"
+#include "source.h"
+
+/* Ordered least to most severe, so a minimum-severity filter is a comparison.
+ * The names are the ones Cloud Logging uses, which is also close enough to
+ * what Loki and everyone else expect. */
+typedef enum {
+    LOG_SEV_UNKNOWN = 0,
+    LOG_SEV_TRACE,
+    LOG_SEV_DEBUG,
+    LOG_SEV_INFO,
+    LOG_SEV_NOTICE,
+    LOG_SEV_WARN,
+    LOG_SEV_ERROR,
+    LOG_SEV_FATAL,
+} log_severity;
+
+const char *log_severity_name(log_severity s);
+
+/* Maps the spellings applications actually use -- "warn", "WARNING", "err",
+ * "critical", "panic", syslog's 0-7, and Cloud Logging's 0/100/200/... -- onto
+ * the enum. Returns false when the text means nothing recognisable, which is
+ * treated as "no severity" rather than as INFO. */
+bool log_severity_parse(const char *s, size_t len, log_severity *out);
+
+/* A key/value pair lifted out of a structured log line. Both sides carry an
+ * explicit length: a JSON string can legitimately contain a NUL. */
+typedef struct {
+    const char *key;
+    uint32_t    key_len;
+    const char *val;
+    uint32_t    val_len;
+} log_field;
+
+typedef struct {
+    uint32_t   refs;
+    uint32_t   msg_len;
+    uint32_t   blob_len; /* bytes of field storage following the message */
+    uint32_t   line_count;
+    uint64_t   ts_ns;
+    uint64_t   seq; /* in-flight slot in src's ring */
+    source    *src;
+    log_stream   stream;
+    log_severity severity;
+    uint16_t   field_count;
+    bool       truncated;   /* the entry hit the size cap and was cut */
+    bool       reassembled; /* rebuilt from CRI partial lines */
+    bool       joined;      /* several physical lines joined into one entry */
+    char       msg[];
+} record;
+
+typedef struct {
+    source      *src;
+    uint64_t     seq; /* must come from a successful source_track() */
+    uint64_t     ts_ns;
+    log_stream   stream;
+    log_severity severity;
+    const char  *msg;
+    size_t       msg_len;
+    bool         truncated;
+    bool         reassembled;
+    bool         joined;
+    uint32_t     line_count;
+
+    const log_field *fields;
+    uint32_t         field_count;
+} record_spec;
+
+/* Takes a reference on spec->src. Returns NULL if allocation fails. */
+record *record_new(const record_spec *spec);
+
+void record_ref(record *r);
+void record_release(record *r);
+
+/* Field iteration. Fields keep the order they had in the source document. */
+typedef struct {
+    const char *p;
+    const char *end;
+} record_field_iter;
+
+void record_fields_begin(const record *r, record_field_iter *it);
+bool record_field_next(record_field_iter *it, log_field *out);
+
+/* Bytes and count held by live records, for the memory budget and metrics. */
+uint64_t record_live_bytes(void);
+uint64_t record_live_count(void);
+
+/* Accounted footprint of one record. */
+size_t record_footprint(const record *r);
+
+#endif /* LOGAGENT_RECORD_H */

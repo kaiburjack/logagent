@@ -1,0 +1,112 @@
+/* sink.h -- the destination interface.
+ *
+ * Every sink owns a bounded queue and is driven from the event loop by tick().
+ * Sinks never block: a tick does as much as it can without waiting and says
+ * whether it wants to run again immediately. That is what keeps one stalled
+ * destination from holding up the other, and the tailer from being held up by
+ * either.
+ */
+#ifndef LOGAGENT_SINK_H
+#define LOGAGENT_SINK_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "config.h"
+#include "loop.h"
+#include "metrics.h"
+#include "queue.h"
+#include "record.h"
+
+#define SINK_NAME_MAX 32
+
+typedef struct sink sink;
+
+typedef struct {
+    const char *type;
+    /* Returns true if there is more to do right now. */
+    bool (*tick)(sink *s, uint64_t now_ms);
+    void (*destroy)(sink *s);
+    /* The descriptor of a local file this sink writes to, if any. Optional. */
+    int (*local_fd)(sink *s);
+    /* Whether everything this sink was given has been delivered. Optional;
+     * without it an empty queue counts as delivered, which is true only for a
+     * sink that hands each record on before returning. Optional. */
+    bool (*quiet)(sink *s);
+    /* "Send what you have, now." Optional; ignored by a sink that does not
+     * batch. See sink_request_flush(). */
+    void (*flush)(sink *s);
+} sink_vtable;
+
+struct sink {
+    const sink_vtable *vt;
+    char               name[SINK_NAME_MAX];
+    rqueue             q;
+
+    struct {
+        metric *submitted;
+        metric *sent;
+        metric *dropped;
+        metric *errors;
+        metric *queue_bytes;
+        metric *queue_len;
+    } m;
+};
+
+bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, uint64_t max_bytes);
+
+/* Transfers the caller's reference into the sink's queue. Returns false when
+ * the queue is full, leaving the caller's reference untouched. */
+bool sink_submit(sink *s, record *r);
+
+/* Whether a submit would succeed. The pipeline asks every sink this *before*
+ * building a record, so a record is never accepted by one sink and refused by
+ * another -- a partial submission would be re-emitted on retry and duplicate
+ * into whichever sink already had it. */
+static inline bool sink_accepts(const sink *s)
+{
+    return !rqueue_full(&s->q);
+}
+
+bool sink_tick(sink *s, uint64_t now_ms);
+
+/* Tells a batching sink to stop waiting for its batch to fill.
+ *
+ * The pipeline calls this the moment it has to refuse a record, because a
+ * refusal means the thing the sink is waiting for cannot arrive: no more
+ * records will be produced until this sink drains, so a batch timeout that
+ * still has half a second to run is half a second of doing nothing. Without
+ * it, a batch_entries larger than the number of records that can be in flight
+ * at once turns every push into a timeout, and throughput collapses to one
+ * batch per batch_timeout.
+ */
+void sink_request_flush(sink *s);
+
+/* Whether the sink has nothing left in hand. The shutdown drain waits on this
+ * rather than on the queue alone: a batch that has been taken out of the queue
+ * and posted is still unacknowledged, and giving up on it would replay those
+ * offsets on the next start. */
+bool sink_quiet(const sink *s);
+
+/* The file this sink writes to, when it writes to a local file at all, or -1.
+ * The watcher needs it so that pointing a sink at a file inside the log tree
+ * cannot make the agent tail its own output -- which with any file sink is an
+ * unbounded feedback loop, not merely duplicate data. */
+int sink_local_fd(const sink *s);
+void sink_destroy(sink *s);
+void sink_sample_gauges(sink *s);
+
+/* Concrete sinks. */
+sink *sink_stdout_new(const char *name, const char *path, uint32_t cap, uint64_t max_bytes);
+
+/* node is the value of the "node" stream label, normally $NODE_NAME from the
+ * Downward API; an empty or missing one simply leaves the label out. */
+sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node);
+
+/* node names the Kubernetes node, which becomes part of every entry's
+ * insertId. Without one the metadata server's instance name is used, and
+ * without that either the identifier is still unique per file -- just not
+ * across nodes writing the same inode number, which cannot happen anyway. */
+sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node);
+
+#endif /* LOGAGENT_SINK_H */

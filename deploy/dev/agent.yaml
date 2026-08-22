@@ -1,0 +1,171 @@
+# logagent itself, as a DaemonSet, reading the node's real container logs.
+#
+#   scripts/devpod.sh run make          # build the binary first
+#   kubectl apply -f deploy/dev/agent.yaml
+#
+# This is the development deployment, not the shipping one (that is M6, with a
+# scratch image). It runs the binary straight out of the bind-mounted working
+# tree, using the builder image for its libc, so a rebuild plus a pod delete is
+# the whole edit-test cycle -- no image to build, push or load.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: logagent-dev
+---
+# Reading pod labels means reading pods. Nothing else, and only pods.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: logagent
+  namespace: logagent-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: logagent
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: logagent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: logagent
+subjects:
+  - kind: ServiceAccount
+    name: logagent
+    namespace: logagent-dev
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logagent
+  namespace: logagent-dev
+data:
+  config.yaml: |
+    input:
+      pods_dir: /var/log/pods
+      # Everything already on disk, so a fresh agent sees the workload's whole
+      # history rather than only what it writes from now on.
+      start_position: beginning
+
+    checkpoint:
+      path: /var/lib/logagent/positions
+      interval: 5s
+
+    enrich:
+      # The pod label that names the application. "app" is what Istio, kubectl's
+      # generators and most charts set; teams on the recommended label set want
+      # app.kubernetes.io/name instead.
+      app_label: app
+      workload_metrics: true
+      kubernetes:
+        enabled: true
+        resync: 10m
+
+    parse:
+      json:
+        enabled: true
+      text:
+        # Most of what runs in this cluster -- Grafana, Loki, Prometheus, the
+        # CNI -- writes logfmt, where the timestamp, the level and the message
+        # are named pairs and everything else is context.
+        default: logfmt
+        # Istio's sidecar writes three formats on one stream: Envoy's access
+        # log, Istio's own tab-separated lines, and Go's default logger. The
+        # "istio" parser tells them apart per line, and gives an access log the
+        # severity its status code implies -- which is the only way a 500 shows
+        # up as an error rather than as an unknown.
+        rules:
+          - { match: { container: istio-proxy }, mode: istio }
+      multiline:
+        # Spring Boot's default console format: a stack trace is one event that
+        # happens to span forty lines, and it should arrive in Loki that way.
+        default: java
+        flush_timeout: 1s
+
+    sinks:
+      - name: loki
+        type: loki
+        url: http://loki.loki-dev:3100/loki/api/v1/push
+        batch_timeout: 1s
+        # Indexed. The default is the two facts worth indexing; the status code
+        # is added because "show me the 5xx" is the query this cluster gets
+        # asked, and a status code has twenty distinct values rather than one
+        # per pod. Everything else the agent knows still travels as structured
+        # metadata.
+        labels: [app, container]
+        label_fields: [response_code]
+
+    routes:
+      - { match: {}, sinks: [loki] }
+
+    telemetry:
+      listen: 0.0.0.0:9550
+      # This is the deployment you watch while developing: debug names every
+      # container it starts tailing, every read, every push and its round trip.
+      log_level: debug
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: logagent
+  namespace: logagent-dev
+spec:
+  selector:
+    matchLabels:
+      app: logagent
+  template:
+    metadata:
+      labels:
+        app: logagent
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9550"
+        prometheus.io/path: /metrics
+    spec:
+      # The kind control-plane node is tainted; a log agent belongs on every
+      # node including that one.
+      serviceAccountName: logagent
+      tolerations:
+        - {operator: Exists}
+      containers:
+        - name: logagent
+          image: gcc:16-trixie
+          command: ["/work/build/logagent", "-c", "/etc/logagent/config.yaml"]
+          env:
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          ports:
+            - {name: telemetry, containerPort: 9550}
+          readinessProbe:
+            httpGet: {path: /readyz, port: telemetry}
+          livenessProbe:
+            httpGet: {path: /healthz, port: telemetry}
+          resources:
+            requests: {cpu: "25m", memory: "48Mi"}
+            limits: {cpu: "1", memory: "128Mi"}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: varlog, mountPath: /var/log, readOnly: true}
+            - {name: positions, mountPath: /var/lib/logagent}
+            - {name: config, mountPath: /etc/logagent}
+      volumes:
+        - name: work
+          hostPath: {path: /work, type: Directory}
+        - name: varlog
+          hostPath: {path: /var/log, type: Directory}
+        - name: positions
+          hostPath: {path: /var/lib/logagent, type: DirectoryOrCreate}
+        - name: config
+          configMap: {name: logagent}

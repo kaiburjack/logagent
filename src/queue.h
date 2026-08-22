@@ -1,0 +1,40 @@
+/* queue.h -- a bounded FIFO of records, one per sink.
+ *
+ * Bounded by both slot count and total bytes, because log records vary in size
+ * by three orders of magnitude and only a byte bound actually caps memory.
+ *
+ * Reference ownership is transfer-based: rqueue_push() takes over a reference
+ * the caller already holds, and rqueue_pop() hands it back. A push that fails
+ * leaves the caller's reference alone, which is what makes the backpressure
+ * path in the pipeline a plain if-statement.
+ */
+#ifndef LOGAGENT_QUEUE_H
+#define LOGAGENT_QUEUE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "record.h"
+
+typedef struct {
+    record **items;
+    uint32_t cap; /* power of two */
+    uint32_t head;
+    uint32_t tail;
+    uint64_t bytes;
+    uint64_t max_bytes;
+} rqueue;
+
+bool rqueue_init(rqueue *q, uint32_t cap, uint64_t max_bytes);
+void rqueue_free(rqueue *q); /* releases every record still held */
+
+bool    rqueue_push(rqueue *q, record *r); /* false when full: no ref taken */
+record *rqueue_pop(rqueue *q);             /* NULL when empty */
+record *rqueue_peek(const rqueue *q);
+
+uint32_t rqueue_len(const rqueue *q);
+bool     rqueue_empty(const rqueue *q);
+bool     rqueue_full(const rqueue *q);
+uint64_t rqueue_bytes(const rqueue *q);
+
+#endif /* LOGAGENT_QUEUE_H */

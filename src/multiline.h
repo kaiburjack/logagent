@@ -1,0 +1,77 @@
+/* multiline.h -- joining the lines of one logical entry back together.
+ *
+ * A stack trace is one event that the runtime happened to write as forty
+ * lines. Shipping it as forty records makes it forty rows in Loki, forty
+ * entries in Cloud Logging, and unreadable in both.
+ *
+ * There is no regex engine here, on purpose: a regex engine is a large amount
+ * of code with pathological backtracking cases, running once per log line on
+ * every node in the cluster. Instead there are built-in rules for the runtimes
+ * that produce stack traces, and shell-style glob patterns (which support
+ * bracket expressions, so "[0-9][0-9][0-9][0-9]-*" recognises an ISO date
+ * prefix) for everything else.
+ *
+ * The rules are pure functions over one line. All the buffering, the size and
+ * line caps and the flush timeout live in the tailer, next to the rest of the
+ * per-file assembly state, because the tailer is the one place that already
+ * knows how to put a refused record back.
+ */
+#ifndef LOGAGENT_MULTILINE_H
+#define LOGAGENT_MULTILINE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum {
+    ML_NONE = 0,  /* every line is its own record */
+    ML_INDENTED,  /* a line starting with whitespace continues the previous one */
+    ML_JAVA,      /* "\tat ...", "Caused by:", "... 3 more" */
+    ML_PYTHON,    /* "Traceback (most recent call last):" through the exception line */
+    ML_GO,        /* "panic:" / "fatal error:" and the goroutine dump below it */
+    ML_TIMESTAMP, /* a new record starts wherever a line starts with a date or time */
+    ML_PATTERN,   /* caller-supplied globs */
+} multiline_mode;
+
+typedef struct {
+    multiline_mode mode;
+
+    /* ML_PATTERN. If `start` is set, a line matching it begins a record and
+     * everything else continues one. If only `cont` is set, a line matching it
+     * continues and everything else begins. Setting both makes `start` win,
+     * which is how you express "records start with a timestamp, except that
+     * blank-ish lines never do". */
+    const char *start;
+    const char *cont;
+
+    /* Guard rails, enforced by the tailer. A group is flushed when any of them
+     * is reached, so a runaway process cannot turn a memory budget into a
+     * single record. */
+    uint64_t flush_timeout_ms;
+    uint32_t max_lines;
+    size_t   max_bytes;
+} multiline_rule;
+
+typedef enum {
+    ML_START,    /* this line begins a new record */
+    ML_CONTINUE, /* append it to the open record */
+    ML_END,      /* append it, then close the record */
+} multiline_action;
+
+/* Classifies one line against the group currently being assembled. `first` is
+ * that group's opening line, or NULL when nothing is open -- in which case the
+ * answer is always ML_START. */
+multiline_action multiline_classify(const multiline_rule *r, const char *first, size_t first_len,
+                                    const char *line, size_t len);
+
+bool        multiline_mode_from_name(const char *name, multiline_mode *out);
+const char *multiline_mode_name(multiline_mode m);
+
+/* True when the rule can ever join anything, i.e. when the tailer needs to
+ * carry per-file assembly state at all. */
+static inline bool multiline_active(const multiline_rule *r)
+{
+    return r && r->mode != ML_NONE;
+}
+
+#endif /* LOGAGENT_MULTILINE_H */

@@ -1,0 +1,1455 @@
+#include "config.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "yaml.h"
+
+/* A configuration file that does not fit in this is not a configuration file. */
+#define CONFIG_MAX_FILE (1u << 20)
+
+/* --------------------------------------------------------------- binder -- */
+
+typedef struct {
+    config *c;
+    char   *err;
+    size_t  errcap;
+    bool    failed;
+} binder;
+
+static void berr(binder *b, int line, const char *fmt, ...) LA_PRINTF(3, 4);
+
+static void berr(binder *b, int line, const char *fmt, ...)
+{
+    if (b->failed)
+        return;
+    b->failed = true;
+    if (!b->errcap)
+        return;
+
+    char msg[CONFIG_ERROR_MAX];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    if (line > 0)
+        snprintf(b->err, b->errcap, "line %d: %s", line, msg);
+    else
+        snprintf(b->err, b->errcap, "%s", msg);
+}
+
+static bool want_kind(binder *b, const yaml_node *n, yaml_kind kind, const char *path)
+{
+    if (n->kind == kind)
+        return true;
+    berr(b, n->line, "%s must be %s, not %s", path, yaml_kind_name(kind), yaml_kind_name(n->kind));
+    return false;
+}
+
+/* Every binder below leaves the existing (default) value alone when the key is
+ * absent, so a config file only has to mention what it changes. */
+
+static bool bind_string(binder *b, yaml_node *map, const char *key, const char *path,
+                        const char **out)
+{
+    yaml_node *n = yaml_map_get(map, key);
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SCALAR, path))
+        return false;
+    if (n->u.scalar.len == 0) {
+        berr(b, n->line, "%s must not be empty", path);
+        return false;
+    }
+    *out = n->u.scalar.s;
+    return true;
+}
+
+static bool bind_bool(binder *b, yaml_node *map, const char *key, const char *path, bool *out)
+{
+    yaml_node *n = yaml_map_get(map, key);
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SCALAR, path))
+        return false;
+    if (!yaml_as_bool(n, out)) {
+        berr(b, n->line, "%s must be true or false, not \"%s\"", path, n->u.scalar.s);
+        return false;
+    }
+    return true;
+}
+
+static bool bind_u64(binder *b, yaml_node *map, const char *key, const char *path, uint64_t min,
+                     uint64_t max, uint64_t *out)
+{
+    yaml_node *n = yaml_map_get(map, key);
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SCALAR, path))
+        return false;
+
+    uint64_t v;
+    if (!yaml_as_u64(n, &v)) {
+        berr(b, n->line, "%s must be a whole number, not \"%s\"", path, n->u.scalar.s);
+        return false;
+    }
+    if (v < min || v > max) {
+        berr(b, n->line, "%s must be between %llu and %llu, not %llu", path,
+             (unsigned long long)min, (unsigned long long)max, (unsigned long long)v);
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static bool bind_u32(binder *b, yaml_node *map, const char *key, const char *path, uint64_t min,
+                     uint64_t max, uint32_t *out)
+{
+    uint64_t v = *out;
+    if (!bind_u64(b, map, key, path, min, max, &v))
+        return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
+static bool bind_size(binder *b, yaml_node *map, const char *key, const char *path, uint64_t min,
+                      uint64_t max, size_t *out)
+{
+    yaml_node *n = yaml_map_get(map, key);
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SCALAR, path))
+        return false;
+
+    uint64_t v;
+    if (!yaml_as_size(n, &v)) {
+        berr(b, n->line, "%s must be a size such as \"64KB\", not \"%s\"", path, n->u.scalar.s);
+        return false;
+    }
+    if (v < min || v > max) {
+        berr(b, n->line, "%s must be between %llu and %llu bytes, not %llu", path,
+             (unsigned long long)min, (unsigned long long)max, (unsigned long long)v);
+        return false;
+    }
+    *out = (size_t)v;
+    return true;
+}
+
+static bool bind_duration(binder *b, yaml_node *map, const char *key, const char *path,
+                          uint64_t min, uint64_t max, uint64_t *out)
+{
+    yaml_node *n = yaml_map_get(map, key);
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SCALAR, path))
+        return false;
+
+    uint64_t v;
+    if (!yaml_as_duration(n, &v)) {
+        berr(b, n->line, "%s must be a duration such as \"5s\", not \"%s\"", path,
+             n->u.scalar.s);
+        return false;
+    }
+    if (v < min || v > max) {
+        berr(b, n->line, "%s must be between %llums and %llums, not %llums", path,
+             (unsigned long long)min, (unsigned long long)max, (unsigned long long)v);
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+/* A list of plain strings, as used by the JSON key lists. */
+static bool bind_string_list(binder *b, yaml_node *map, const char *key, const char *path,
+                             const char **out, uint32_t *out_count, uint32_t cap)
+{
+    yaml_node *n = yaml_map_get(map, key);
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SEQ, path))
+        return false;
+    if (n->u.seq.count > cap) {
+        berr(b, n->line, "%s takes at most %u entries", path, cap);
+        return false;
+    }
+
+    *out_count = 0;
+    for (uint32_t i = 0; i < n->u.seq.count; i++) {
+        yaml_node *item = n->u.seq.items[i];
+        if (item->kind != YAML_SCALAR || item->u.scalar.len == 0) {
+            berr(b, item->line, "%s entries must be non-empty values", path);
+            return false;
+        }
+        out[(*out_count)++] = item->u.scalar.s;
+    }
+    return true;
+}
+
+/* Stream labels, by name. Rejecting an unknown name matters more here than
+ * elsewhere: "containers" instead of "container" would otherwise silently
+ * merge every container in a pod into one stream. */
+static bool bind_labels(binder *b, yaml_node *map, const char *path, uint32_t *out)
+{
+    static const struct {
+        const char *name;
+        uint32_t    bit;
+    } known[] = {
+        { "namespace", SINK_LABEL_NAMESPACE }, { "pod", SINK_LABEL_POD },
+        { "container", SINK_LABEL_CONTAINER }, { "node", SINK_LABEL_NODE },
+        { "stream", SINK_LABEL_STREAM },       { "pod_uid", SINK_LABEL_POD_UID },
+        { "app", SINK_LABEL_APP },
+    };
+
+    yaml_node *n = yaml_map_get(map, "labels");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SEQ, path))
+        return false;
+
+    uint32_t bits = 0;
+    for (uint32_t i = 0; i < n->u.seq.count; i++) {
+        yaml_node  *item = n->u.seq.items[i];
+        const char *name;
+        if (!yaml_as_string(item, &name)) {
+            berr(b, item->line, "%s entries must be label names", path);
+            return false;
+        }
+        uint32_t bit = 0;
+        for (size_t k = 0; k < LA_ARRAY_LEN(known); k++)
+            if (strcmp(name, known[k].name) == 0)
+                bit = known[k].bit;
+        if (!bit) {
+            berr(b, item->line,
+                 "%s: \"%s\" is not a label; use namespace, pod, container, node, stream, "
+                 "pod_uid or app",
+                 path, name);
+            return false;
+        }
+        bits |= bit;
+    }
+    *out = bits;
+    return true;
+}
+
+/* Lifted fields that become stream labels. Names are validated as Prometheus
+ * and Loki validate label names, because Loki rejects the whole push if one is
+ * malformed -- and a batch that fails permanently is worse than a rejected
+ * configuration. */
+static bool bind_label_fields(binder *b, yaml_node *map, const char *path, sink_config *s)
+{
+    yaml_node *n = yaml_map_get(map, "label_fields");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SEQ, path))
+        return false;
+    if (n->u.seq.count > SINK_MAX_LABEL_FIELDS) {
+        berr(b, n->line, "%s takes at most %d field(s)", path, SINK_MAX_LABEL_FIELDS);
+        return false;
+    }
+
+    for (uint32_t i = 0; i < n->u.seq.count; i++) {
+        yaml_node  *item = n->u.seq.items[i];
+        const char *name;
+        if (!yaml_as_string(item, &name) || !*name) {
+            berr(b, item->line, "%s entries must be field names", path);
+            return false;
+        }
+        for (const char *c = name; *c; c++) {
+            bool ok = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || *c == '_' ||
+                      (c != name && *c >= '0' && *c <= '9');
+            if (!ok) {
+                berr(b, item->line,
+                     "%s: \"%s\" is not a usable label name; use letters, digits and "
+                     "underscores, starting with a letter",
+                     path, name);
+                return false;
+            }
+        }
+        s->label_fields[s->label_field_count++] = name;
+    }
+    return true;
+}
+
+/* Reports the first key the binder never asked about, anywhere in the tree.
+ * Depth-first so the message points at the innermost mistake. */
+static bool find_unused(const yaml_node *n, const char **key, int *line)
+{
+    if (!n)
+        return false;
+    if (n->kind == YAML_SEQ) {
+        for (uint32_t i = 0; i < n->u.seq.count; i++)
+            if (find_unused(n->u.seq.items[i], key, line))
+                return true;
+        return false;
+    }
+    if (n->kind != YAML_MAP)
+        return false;
+
+    for (const yaml_pair *e = n->u.map.first; e; e = e->next) {
+        if (!e->used) {
+            *key  = e->key;
+            *line = e->line;
+            return true;
+        }
+        if (find_unused(e->value, key, line))
+            return true;
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------ match rule -- */
+
+/* "app" tests presence; "app=nginx" tests the value, itself a glob. */
+/* "key", "key=glob" or "key!=glob". The last is what makes "everything except
+ * the successful ones" expressible without a second rule to shadow it. */
+static bool bind_condition(binder *b, yaml_node *map, const char *key, const char *path,
+                           kv_condition *out)
+{
+    yaml_node *n = yaml_map_get(map, key);
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SCALAR, path))
+        return false;
+
+    const char *s   = n->u.scalar.s;
+    const char *eq  = strchr(s, '=');
+    const char *end = eq;
+    out->negated    = false;
+
+    if (eq && eq > s && eq[-1] == '!') {
+        out->negated = true;
+        end          = eq - 1;
+    }
+
+    if (!eq) {
+        if (!*s) {
+            berr(b, n->line, "%s must not be empty", path);
+            return false;
+        }
+        out->key   = s;
+        out->value = NULL;
+        return true;
+    }
+    if (end == s) {
+        berr(b, n->line, "%s has an empty name before '%s'", path, out->negated ? "!=" : "=");
+        return false;
+    }
+    char *k = arena_strndup(&b->c->arena, s, (size_t)(end - s));
+    if (!k) {
+        berr(b, n->line, "out of memory");
+        return false;
+    }
+    out->key   = k;
+    out->value = eq + 1;
+    return true;
+}
+
+/* The shared body of a match block. Used both under a "match:" key and, for
+ * the filter lists, at the top level of each entry -- a list of filters reads
+ * better without the extra nesting. */
+static bool bind_match_fields(binder *b, yaml_node *n, const char *path, match_rule *out)
+{
+    char sub[192];
+    snprintf(sub, sizeof(sub), "%s.namespace", path);
+    if (!bind_string(b, n, "namespace", sub, &out->namespace_))
+        return false;
+    snprintf(sub, sizeof(sub), "%s.pod", path);
+    if (!bind_string(b, n, "pod", sub, &out->pod))
+        return false;
+    snprintf(sub, sizeof(sub), "%s.container", path);
+    if (!bind_string(b, n, "container", sub, &out->container))
+        return false;
+    snprintf(sub, sizeof(sub), "%s.label", path);
+    if (!bind_condition(b, n, "label", sub, &out->label))
+        return false;
+    snprintf(sub, sizeof(sub), "%s.annotation", path);
+    if (!bind_condition(b, n, "annotation", sub, &out->annotation))
+        return false;
+    snprintf(sub, sizeof(sub), "%s.field", path);
+    if (!bind_condition(b, n, "field", sub, &out->field))
+        return false;
+
+    yaml_node *stream = yaml_map_get(n, "stream");
+    if (stream) {
+        const char *s;
+        if (!yaml_as_string(stream, &s)) {
+            berr(b, stream->line, "%s.stream must be a value", path);
+            return false;
+        }
+        if (strcmp(s, "stdout") == 0) {
+            out->stream = LOG_STREAM_STDOUT;
+        } else if (strcmp(s, "stderr") == 0) {
+            out->stream = LOG_STREAM_STDERR;
+        } else {
+            berr(b, stream->line, "%s.stream must be stdout or stderr, not \"%s\"", path, s);
+            return false;
+        }
+        out->has_stream = true;
+    }
+
+    yaml_node *sev = yaml_map_get(n, "min_severity");
+    if (sev) {
+        const char *s;
+        if (!yaml_as_string(sev, &s) || !log_severity_parse(s, strlen(s), &out->min_severity)) {
+            berr(b, sev->line, "%s.min_severity is not a severity: \"%s\"", path,
+                 sev->kind == YAML_SCALAR ? sev->u.scalar.s : "");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool bind_match(binder *b, yaml_node *map, const char *key, const char *path,
+                       match_rule *out)
+{
+    memset(out, 0, sizeof(*out));
+
+    yaml_node *n = yaml_map_get(map, key);
+    if (!n)
+        return true; /* no match block at all: matches everything */
+    if (n->kind == YAML_SCALAR && n->u.scalar.len == 0)
+        return true; /* "match:" with nothing under it */
+    if (!want_kind(b, n, YAML_MAP, path))
+        return false;
+
+    return bind_match_fields(b, n, path, out);
+}
+
+/* A match block that decides about a whole file cannot test the things that
+ * vary from record to record. Saying so at load time beats a rule that
+ * silently never fires. */
+static bool require_file_scoped(binder *b, const match_rule *m, yaml_node *n, const char *path)
+{
+    if (match_rule_is_file_scoped(m))
+        return true;
+    berr(b, n ? n->line : 0,
+         "%s cannot use stream or min_severity: it decides whether to read a whole file, "
+         "before any record exists",
+         path);
+    return false;
+}
+
+/* A multiline rule is stricter still. It is consulted for every line, from the
+ * tailer, which has no way to wait for the pod cache -- so it stays on the
+ * path components, which are known the moment the file is found. */
+static bool require_path_only(binder *b, const match_rule *m, yaml_node *n, const char *path)
+{
+    if (!require_file_scoped(b, m, n, path))
+        return false;
+    if (!match_rule_needs_meta(m))
+        return true;
+    berr(b, n ? n->line : 0,
+         "%s cannot match on a label or annotation: a multiline rule is chosen per line and "
+         "cannot wait for pod metadata",
+         path);
+    return false;
+}
+
+/* -------------------------------------------------------------- sections -- */
+
+static bool bind_filter_list(binder *b, yaml_node *map, const char *key, const char *path,
+                             match_rule **out, uint32_t *out_count)
+{
+    yaml_node *n = yaml_map_get(map, key);
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SEQ, path))
+        return false;
+    if (n->u.seq.count == 0)
+        return true;
+
+    match_rule *rules = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*rules));
+    if (!rules) {
+        berr(b, n->line, "out of memory");
+        return false;
+    }
+
+    for (uint32_t i = 0; i < n->u.seq.count; i++) {
+        yaml_node *item = n->u.seq.items[i];
+        if (!want_kind(b, item, YAML_MAP, path))
+            return false;
+
+        char sub[128];
+        snprintf(sub, sizeof(sub), "%s[%u]", path, i);
+
+        memset(&rules[i], 0, sizeof(rules[i]));
+        if (!bind_match_fields(b, item, sub, &rules[i]) ||
+            !require_file_scoped(b, &rules[i], item, sub))
+            return false;
+
+        if (!rules[i].namespace_ && !rules[i].pod && !rules[i].container &&
+            !rules[i].label.key && !rules[i].annotation.key && !rules[i].field.key) {
+            berr(b, item->line,
+                 "%s must name at least one of namespace, pod, container, label or annotation",
+                 sub);
+            return false;
+        }
+    }
+
+    *out       = rules;
+    *out_count = n->u.seq.count;
+    return true;
+}
+
+static bool bind_input(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "input");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "input"))
+        return false;
+
+    input_config *in = &b->c->input;
+
+    if (!bind_string(b, n, "pods_dir", "input.pods_dir", &in->pods_dir) ||
+        !bind_bool(b, n, "collect_self", "input.collect_self", &in->collect_self))
+        return false;
+
+    yaml_node *sp = yaml_map_get(n, "start_position");
+    if (sp) {
+        const char *s;
+        if (!yaml_as_string(sp, &s)) {
+            berr(b, sp->line, "input.start_position must be a value");
+            return false;
+        }
+        if (strcmp(s, "end") == 0) {
+            in->start_at_end = true;
+        } else if (strcmp(s, "beginning") == 0 || strcmp(s, "start") == 0) {
+            in->start_at_end = false;
+        } else {
+            berr(b, sp->line, "input.start_position must be \"end\" or \"beginning\", not \"%s\"",
+                 s);
+            return false;
+        }
+    }
+
+    if (!bind_size(b, n, "read_chunk", "input.read_chunk", 1024, 4u << 20, &in->read_chunk) ||
+        !bind_size(b, n, "max_line_bytes", "input.max_line_bytes", 1024, 64u << 20,
+                   &in->max_line_bytes) ||
+        !bind_size(b, n, "max_record_bytes", "input.max_record_bytes", 1024, 64u << 20,
+                   &in->max_record_bytes) ||
+        !bind_size(b, n, "iteration_budget", "input.iteration_budget", 4096, 256u << 20,
+                   &in->iteration_budget) ||
+        !bind_u32(b, n, "max_open_files", "input.max_open_files", 1, 65536,
+                  &in->max_open_files) ||
+        !bind_u32(b, n, "inflight_per_file", "input.inflight_per_file", 8, 65536,
+                  &in->inflight_per_file) ||
+        !bind_duration(b, n, "scan_interval", "input.scan_interval", 100, 3600000,
+                       &in->scan_interval_ms))
+        return false;
+
+    if (!bind_filter_list(b, n, "include", "input.include", &in->filter.include,
+                          &in->filter.include_count) ||
+        !bind_filter_list(b, n, "exclude", "input.exclude", &in->filter.exclude,
+                          &in->filter.exclude_count))
+        return false;
+
+    if (in->max_record_bytes < in->max_line_bytes) {
+        berr(b, n->line,
+             "input.max_record_bytes (%zu) must be at least input.max_line_bytes (%zu)",
+             in->max_record_bytes, in->max_line_bytes);
+        return false;
+    }
+    return true;
+}
+
+static bool bind_checkpoint(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "checkpoint");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "checkpoint"))
+        return false;
+
+    return bind_string(b, n, "path", "checkpoint.path", &b->c->checkpoint.path) &&
+           bind_duration(b, n, "interval", "checkpoint.interval", 100, 600000,
+                         &b->c->checkpoint.interval_ms);
+}
+
+static bool bind_buffer(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "buffer");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "buffer"))
+        return false;
+
+    if (!bind_u32(b, n, "max_records", "buffer.max_records", 16, 1u << 22,
+                  &b->c->buffer.queue_records))
+        return false;
+
+    size_t bytes = (size_t)b->c->buffer.queue_bytes;
+    if (!bind_size(b, n, "max_bytes", "buffer.max_bytes", 64u << 10, 1024u << 20, &bytes))
+        return false;
+    b->c->buffer.queue_bytes = bytes;
+    return true;
+}
+
+static bool bind_shutdown(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "shutdown");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "shutdown"))
+        return false;
+
+    return bind_duration(b, n, "drain_timeout", "shutdown.drain_timeout", 0, 300000,
+                         &b->c->shutdown.drain_timeout_ms);
+}
+
+static bool bind_enrich(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "enrich");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "enrich"))
+        return false;
+
+    enrich_config *en = &b->c->enrich;
+
+    if (!bind_string(b, n, "sink_annotation", "enrich.sink_annotation", &en->sink_annotation) ||
+        !bind_string(b, n, "app_label", "enrich.app_label", &en->app_label) ||
+        !bind_bool(b, n, "workload_metrics", "enrich.workload_metrics", &en->workload_metrics))
+        return false;
+
+    yaml_node *k = yaml_map_get(n, "kubernetes");
+    if (!k)
+        return true;
+    if (!want_kind(b, k, YAML_MAP, "enrich.kubernetes"))
+        return false;
+
+    return bind_bool(b, k, "enabled", "enrich.kubernetes.enabled", &en->kubernetes) &&
+           bind_duration(b, k, "resync", "enrich.kubernetes.resync", 1000, 24 * 3600 * 1000,
+                         &en->resync_ms) &&
+           bind_u32(b, k, "max_labels_per_pod", "enrich.kubernetes.max_labels_per_pod", 1, 256,
+                    &en->max_labels_per_pod) &&
+           bind_u32(b, k, "max_pods", "enrich.kubernetes.max_pods", 8, 8192, &en->max_pods) &&
+           bind_duration(b, k, "startup_grace", "enrich.kubernetes.startup_grace", 0, 60000,
+                         &en->startup_grace_ms) &&
+           bind_string(b, k, "endpoint", "enrich.kubernetes.endpoint", &en->endpoint) &&
+           bind_string(b, k, "ca_file", "enrich.kubernetes.ca_file", &en->ca_file) &&
+           bind_string(b, k, "token_file", "enrich.kubernetes.token_file", &en->token_file) &&
+           bind_bool(b, k, "insecure", "enrich.kubernetes.insecure", &en->insecure) &&
+           bind_bool(b, k, "plaintext", "enrich.kubernetes.plaintext", &en->plaintext);
+}
+
+static bool bind_telemetry(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "telemetry");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "telemetry"))
+        return false;
+
+    if (!bind_string(b, n, "listen", "telemetry.listen", &b->c->telemetry.listen))
+        return false;
+
+    yaml_node *lvl = yaml_map_get(n, "log_level");
+    if (lvl) {
+        const char *s;
+        if (!yaml_as_string(lvl, &s) || !log_level_from_name(s, &b->c->telemetry.level)) {
+            berr(b, lvl->line, "telemetry.log_level must be error, warn, info or debug");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, multiline_rule *out)
+{
+    /* Whether *this* rule spells the patterns out, as opposed to inheriting
+     * them from the default. Only an explicit one is worth complaining about
+     * when the mode does not use them. */
+    bool explicit_pattern = yaml_map_get(n, "start") || yaml_map_get(n, "continuation");
+
+    yaml_node *mode = yaml_map_get(n, "mode");
+    if (mode) {
+        const char *s;
+        if (!yaml_as_string(mode, &s) || !multiline_mode_from_name(s, &out->mode)) {
+            berr(b, mode->line,
+                 "%s.mode must be none, indented, java, python, go, timestamp or pattern", path);
+            return false;
+        }
+    }
+
+    char sub[160];
+    snprintf(sub, sizeof(sub), "%s.start", path);
+    if (!bind_string(b, n, "start", sub, &out->start))
+        return false;
+    snprintf(sub, sizeof(sub), "%s.continuation", path);
+    if (!bind_string(b, n, "continuation", sub, &out->cont))
+        return false;
+    snprintf(sub, sizeof(sub), "%s.flush_timeout", path);
+    if (!bind_duration(b, n, "flush_timeout", sub, 10, 600000, &out->flush_timeout_ms))
+        return false;
+    snprintf(sub, sizeof(sub), "%s.max_lines", path);
+    if (!bind_u32(b, n, "max_lines", sub, 2, 100000, &out->max_lines))
+        return false;
+    snprintf(sub, sizeof(sub), "%s.max_bytes", path);
+    if (!bind_size(b, n, "max_bytes", sub, 1024, 64u << 20, &out->max_bytes))
+        return false;
+
+    if (out->mode == ML_PATTERN && !out->start && !out->cont) {
+        berr(b, n->line, "%s uses mode \"pattern\" but sets neither start nor continuation",
+             path);
+        return false;
+    }
+    if (out->mode != ML_PATTERN && explicit_pattern) {
+        berr(b, n->line, "%s sets start/continuation, which only apply to mode \"pattern\"",
+             path);
+        return false;
+    }
+    return true;
+}
+
+/* parse.text: which non-JSON format a container's lines are in. */
+static bool bind_text(binder *b, yaml_node *parse)
+{
+    yaml_node *n = yaml_map_get(parse, "text");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "parse.text"))
+        return false;
+
+    yaml_node *d = yaml_map_get(n, "default");
+    if (d) {
+        const char *s;
+        if (!yaml_as_string(d, &s) || !text_mode_from_name(s, &b->c->text.dflt)) {
+            berr(b, d->line,
+                 "parse.text.default must be none, logfmt, istio or envoy");
+            return false;
+        }
+    }
+
+    yaml_node *rules = yaml_map_get(n, "rules");
+    if (!rules)
+        return true;
+    if (!want_kind(b, rules, YAML_SEQ, "parse.text.rules"))
+        return false;
+
+    b->c->text.rules = arena_calloc(&b->c->arena, rules->u.seq.count * sizeof(text_override));
+    if (!b->c->text.rules) {
+        berr(b, rules->line, "out of memory");
+        return false;
+    }
+
+    for (uint32_t i = 0; i < rules->u.seq.count; i++) {
+        yaml_node *item = rules->u.seq.items[i];
+        char       path[64];
+        snprintf(path, sizeof(path), "parse.text.rules[%u]", i);
+        if (!want_kind(b, item, YAML_MAP, path))
+            return false;
+
+        text_override *o = &b->c->text.rules[i];
+        char           sub[96];
+        snprintf(sub, sizeof(sub), "%s.match", path);
+        /* A text rule chooses a parser for a whole file, so it can only ask
+         * about the file -- the same restriction the multiline rules have, and
+         * for the same reason. */
+        if (!bind_match(b, item, "match", sub, &o->match) ||
+            !require_file_scoped(b, &o->match, yaml_map_get(item, "match"), sub))
+            return false;
+
+        yaml_node *m = yaml_map_get(item, "mode");
+        if (!m) {
+            berr(b, item->line, "%s needs a mode", path);
+            return false;
+        }
+        const char *s;
+        if (!yaml_as_string(m, &s) || !text_mode_from_name(s, &o->mode)) {
+            berr(b, m->line, "%s.mode must be none, logfmt, istio or envoy", path);
+            return false;
+        }
+        b->c->text.rule_count++;
+    }
+    return true;
+}
+
+static bool bind_parse(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "parse");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "parse"))
+        return false;
+
+    /* Before the sections that return early on their own: a setting that is
+     * only looked at on some paths is a setting that is "unknown" on the
+     * others, which is a confusing way to reject a valid file. */
+    if (!bind_text(b, n))
+        return false;
+
+    yaml_node *j = yaml_map_get(n, "json");
+    if (j) {
+        if (!want_kind(b, j, YAML_MAP, "parse.json"))
+            return false;
+        json_parse_config *jc = &b->c->json;
+        if (!bind_bool(b, j, "enabled", "parse.json.enabled", &jc->enabled) ||
+            !bind_bool(b, j, "lift_fields", "parse.json.lift_fields", &jc->lift_fields) ||
+            !bind_u32(b, j, "max_fields", "parse.json.max_fields", 0, PARSE_MAX_FIELDS,
+                      &jc->max_fields) ||
+            !bind_size(b, j, "max_field_bytes", "parse.json.max_field_bytes", 16, 1u << 20,
+                       &jc->max_field_bytes) ||
+            !bind_string_list(b, j, "severity_keys", "parse.json.severity_keys",
+                              jc->severity_keys, &jc->severity_key_count, PARSE_MAX_KEYS) ||
+            !bind_string_list(b, j, "time_keys", "parse.json.time_keys", jc->time_keys,
+                              &jc->time_key_count, PARSE_MAX_KEYS) ||
+            !bind_string_list(b, j, "message_keys", "parse.json.message_keys", jc->message_keys,
+                              &jc->message_key_count, PARSE_MAX_KEYS))
+            return false;
+    }
+
+    yaml_node *m = yaml_map_get(n, "multiline");
+    if (!m)
+        return true;
+    if (!want_kind(b, m, YAML_MAP, "parse.multiline"))
+        return false;
+
+    /* The top level of parse.multiline is the default rule; "rules:" holds
+     * per-container overrides that inherit its guard rails. */
+    yaml_node *dflt = yaml_map_get(m, "default");
+    if (dflt) {
+        const char *s;
+        if (!yaml_as_string(dflt, &s) || !multiline_mode_from_name(s, &b->c->multiline.dflt.mode)) {
+            berr(b, dflt->line, "parse.multiline.default is not a mode");
+            return false;
+        }
+    }
+    if (!bind_duration(b, m, "flush_timeout", "parse.multiline.flush_timeout", 10, 600000,
+                       &b->c->multiline.dflt.flush_timeout_ms) ||
+        !bind_u32(b, m, "max_lines", "parse.multiline.max_lines", 2, 100000,
+                  &b->c->multiline.dflt.max_lines) ||
+        !bind_size(b, m, "max_bytes", "parse.multiline.max_bytes", 1024, 64u << 20,
+                   &b->c->multiline.dflt.max_bytes) ||
+        !bind_string(b, m, "start", "parse.multiline.start", &b->c->multiline.dflt.start) ||
+        !bind_string(b, m, "continuation", "parse.multiline.continuation",
+                     &b->c->multiline.dflt.cont))
+        return false;
+
+    if (b->c->multiline.dflt.mode == ML_PATTERN && !b->c->multiline.dflt.start &&
+        !b->c->multiline.dflt.cont) {
+        berr(b, m->line,
+             "parse.multiline uses mode \"pattern\" but sets neither start nor continuation");
+        return false;
+    }
+    if (b->c->multiline.dflt.mode != ML_PATTERN &&
+        (b->c->multiline.dflt.start || b->c->multiline.dflt.cont)) {
+        berr(b, m->line,
+             "parse.multiline sets start/continuation, which only apply to mode \"pattern\"");
+        return false;
+    }
+
+    yaml_node *rules = yaml_map_get(m, "rules");
+    if (!rules)
+        return true;
+    if (!want_kind(b, rules, YAML_SEQ, "parse.multiline.rules"))
+        return false;
+    if (rules->u.seq.count == 0)
+        return true;
+
+    multiline_override *ov = arena_calloc(&b->c->arena, rules->u.seq.count * sizeof(*ov));
+    if (!ov) {
+        berr(b, rules->line, "out of memory");
+        return false;
+    }
+
+    for (uint32_t i = 0; i < rules->u.seq.count; i++) {
+        yaml_node *item = rules->u.seq.items[i];
+        char       path[64];
+        snprintf(path, sizeof(path), "parse.multiline.rules[%u]", i);
+        if (!want_kind(b, item, YAML_MAP, path))
+            return false;
+
+        ov[i].rule = b->c->multiline.dflt; /* inherit mode, patterns, guard rails */
+
+        char sub[96];
+        snprintf(sub, sizeof(sub), "%s.match", path);
+        if (!bind_match(b, item, "match", sub, &ov[i].match) ||
+            !require_path_only(b, &ov[i].match, yaml_map_get(item, "match"), sub) ||
+            !bind_multiline_rule(b, item, path, &ov[i].rule))
+            return false;
+    }
+
+    b->c->multiline.rules      = ov;
+    b->c->multiline.rule_count = rules->u.seq.count;
+    return true;
+}
+
+static bool bind_sinks(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "sinks");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SEQ, "sinks"))
+        return false;
+    if (n->u.seq.count == 0) {
+        berr(b, n->line, "sinks must not be empty: there would be nowhere to send anything");
+        return false;
+    }
+    if (n->u.seq.count > CONFIG_MAX_SINKS) {
+        berr(b, n->line, "at most %u sinks are supported", CONFIG_MAX_SINKS);
+        return false;
+    }
+
+    b->c->sink_count = 0;
+    for (uint32_t i = 0; i < n->u.seq.count; i++) {
+        yaml_node *item = n->u.seq.items[i];
+        char       path[32];
+        snprintf(path, sizeof(path), "sinks[%u]", i);
+        if (!want_kind(b, item, YAML_MAP, path))
+            return false;
+
+        sink_config *s = &b->c->sinks[i];
+        memset(s, 0, sizeof(*s));
+        s->queue_records = b->c->buffer.queue_records;
+        s->queue_bytes   = b->c->buffer.queue_bytes;
+        s->batch_bytes   = 1u << 20;
+        s->batch_entries = 1000;
+        s->batch_timeout_ms = 1000;
+        s->path          = "-";
+        s->timeout_ms    = 30000;
+        s->structured_metadata = true;
+        /* Stream labels are the expensive part of Loki: every distinct
+         * combination is a separate stream with its own index and its own
+         * chunks. The default is therefore the smallest set that people
+         * actually select by -- the application and the container -- and
+         * everything else the agent knows travels as structured metadata,
+         * which is queryable without being part of the stream's identity.
+         *
+         * `pod` in particular is deliberately not here: a pod name changes on
+         * every rollout, and putting it in the index means a new stream per
+         * deploy, forever. */
+        s->labels = SINK_LABEL_APP | SINK_LABEL_CONTAINER;
+
+        char sub[64];
+        snprintf(sub, sizeof(sub), "%s.name", path);
+        if (!bind_string(b, item, "name", sub, &s->name))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.type", path);
+        if (!bind_string(b, item, "type", sub, &s->type))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.path", path);
+        if (!bind_string(b, item, "path", sub, &s->path))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.url", path);
+        if (!bind_string(b, item, "url", sub, &s->url))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.queue_records", path);
+        if (!bind_u32(b, item, "queue_records", sub, 16, 1u << 22, &s->queue_records))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.queue_bytes", path);
+        {
+            size_t qb = (size_t)s->queue_bytes;
+            if (!bind_size(b, item, "queue_bytes", sub, 64u << 10, 1024u << 20, &qb))
+                return false;
+            s->queue_bytes = qb;
+        }
+        snprintf(sub, sizeof(sub), "%s.batch_bytes", path);
+        {
+            size_t bb = (size_t)s->batch_bytes;
+            if (!bind_size(b, item, "batch_bytes", sub, 1024, 64u << 20, &bb))
+                return false;
+            s->batch_bytes = bb;
+        }
+        snprintf(sub, sizeof(sub), "%s.batch_entries", path);
+        if (!bind_u32(b, item, "batch_entries", sub, 1, 100000, &s->batch_entries))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.batch_timeout", path);
+        if (!bind_duration(b, item, "batch_timeout", sub, 10, 600000, &s->batch_timeout_ms))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.tenant", path);
+        if (!bind_string(b, item, "tenant", sub, &s->tenant))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.ca_file", path);
+        if (!bind_string(b, item, "ca_file", sub, &s->ca_file))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.insecure", path);
+        if (!bind_bool(b, item, "insecure", sub, &s->insecure))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.structured_metadata", path);
+        if (!bind_bool(b, item, "structured_metadata", sub, &s->structured_metadata))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.timeout", path);
+        if (!bind_duration(b, item, "timeout", sub, 100, 600000, &s->timeout_ms))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.labels", path);
+        if (!bind_labels(b, item, sub, &s->labels))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.label_fields", path);
+        if (!bind_label_fields(b, item, sub, s))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.project", path);
+        if (!bind_string(b, item, "project", sub, &s->project))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.cluster", path);
+        if (!bind_string(b, item, "cluster", sub, &s->cluster))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.location", path);
+        if (!bind_string(b, item, "location", sub, &s->location))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.metadata_endpoint", path);
+        if (!bind_string(b, item, "metadata_endpoint", sub, &s->metadata_endpoint))
+            return false;
+
+        if (!s->name || !s->type) {
+            berr(b, item->line, "%s needs both a name and a type", path);
+            return false;
+        }
+        if (strlen(s->name) >= CONFIG_NAME_MAX) {
+            berr(b, item->line, "%s.name must be shorter than %d characters", path,
+                 CONFIG_NAME_MAX);
+            return false;
+        }
+        bool is_stdout = strcmp(s->type, "stdout") == 0;
+        bool is_loki   = strcmp(s->type, "loki") == 0;
+        bool is_gcp    = strcmp(s->type, "cloud_logging") == 0;
+        if (!is_stdout && !is_loki && !is_gcp) {
+            berr(b, item->line,
+                 "%s.type \"%s\" is not implemented yet; \"stdout\", \"loki\" and "
+                 "\"cloud_logging\" are available",
+                 path, s->type);
+            return false;
+        }
+        if (is_loki && !s->url) {
+            berr(b, item->line, "%s is a loki sink and needs a url", path);
+            return false;
+        }
+#if !LOGAGENT_HAVE_TLS
+        /* Caught here rather than at startup so that -t says it too: a build
+         * without TLS must refuse an https endpoint, never quietly send logs
+         * to it in the clear. */
+        if (s->url && strncmp(s->url, "https://", 8) == 0) {
+            berr(b, item->line,
+                 "%s uses https, but this build has no TLS support (build with TLS=1)", path);
+            return false;
+        }
+        /* Cloud Logging is https and nothing else, so without TLS the sink
+         * cannot exist at all rather than merely being misconfigured. */
+        if (is_gcp && !s->url) {
+            berr(b, item->line,
+                 "%s is a cloud_logging sink, which needs TLS; this build has none "
+                 "(build with TLS=1)",
+                 path);
+            return false;
+        }
+#endif
+        if (is_loki && s->labels == 0) {
+            berr(b, item->line,
+                 "%s.labels is empty; Loki needs at least one stream label", path);
+            return false;
+        }
+        for (uint32_t k = 0; k < i; k++) {
+            if (strcmp(b->c->sinks[k].name, s->name) == 0) {
+                berr(b, item->line, "two sinks are named \"%s\"", s->name);
+                return false;
+            }
+        }
+        b->c->sink_count++;
+    }
+    return true;
+}
+
+static bool bind_routes(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "routes");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SEQ, "routes"))
+        return false;
+    if (n->u.seq.count == 0) {
+        berr(b, n->line, "routes must not be empty; write \"- match: {}\" for a catch-all");
+        return false;
+    }
+
+    route_rule *rules = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*rules));
+    if (!rules) {
+        berr(b, n->line, "out of memory");
+        return false;
+    }
+
+    for (uint32_t i = 0; i < n->u.seq.count; i++) {
+        yaml_node *item = n->u.seq.items[i];
+        char       path[32];
+        snprintf(path, sizeof(path), "routes[%u]", i);
+        if (!want_kind(b, item, YAML_MAP, path))
+            return false;
+
+        rules[i].line = item->line;
+
+        char sub[64];
+        snprintf(sub, sizeof(sub), "%s.match", path);
+        if (!bind_match(b, item, "match", sub, &rules[i].match))
+            return false;
+
+        yaml_node *action = yaml_map_get(item, "action");
+        yaml_node *sinks  = yaml_map_get(item, "sinks");
+
+        if (action) {
+            const char *s;
+            if (!yaml_as_string(action, &s) || strcmp(s, "drop") != 0) {
+                berr(b, action->line, "%s.action may only be \"drop\"", path);
+                return false;
+            }
+            if (sinks) {
+                berr(b, action->line, "%s sets both action and sinks", path);
+                return false;
+            }
+            rules[i].drop = true;
+            continue;
+        }
+
+        if (!sinks) {
+            berr(b, item->line, "%s must name sinks, or set action: drop", path);
+            return false;
+        }
+        snprintf(sub, sizeof(sub), "%s.sinks", path);
+        if (!want_kind(b, sinks, YAML_SEQ, sub))
+            return false;
+        if (sinks->u.seq.count == 0) {
+            berr(b, sinks->line, "%s.sinks is empty; use action: drop to say so plainly", path);
+            return false;
+        }
+
+        for (uint32_t k = 0; k < sinks->u.seq.count; k++) {
+            yaml_node *item_sink = sinks->u.seq.items[k];
+            const char *name;
+            if (!yaml_as_string(item_sink, &name)) {
+                berr(b, item_sink->line, "%s.sinks entries must be sink names", path);
+                return false;
+            }
+            int idx = config_sink_index(b->c, name);
+            if (idx < 0) {
+                berr(b, item_sink->line, "%s names sink \"%s\", which is not configured", path,
+                     name);
+                return false;
+            }
+            rules[i].sinks |= 1u << (unsigned)idx;
+        }
+    }
+
+    b->c->routes.rules = rules;
+    b->c->routes.count = n->u.seq.count;
+    return true;
+}
+
+/* -------------------------------------------------------------- defaults -- */
+
+config *config_defaults(void)
+{
+    /* Every configuration ever built gets a distinct, non-zero number. Sources
+     * cache decisions taken from a configuration and compare generations to
+     * find out whether that cache still refers to memory that exists. Zero is
+     * reserved for "never resolved", which is what a fresh source holds. */
+    static uint32_t generation;
+
+    config *c = calloc(1, sizeof(*c));
+    if (!c)
+        return NULL;
+    arena_init(&c->arena, 16u * 1024u);
+    c->generation = ++generation;
+
+    c->input.pods_dir          = "/var/log/pods";
+    c->input.start_at_end      = true;
+    c->input.collect_self      = false;
+    c->input.read_chunk        = 64u * 1024u;
+    c->input.max_line_bytes    = 256u * 1024u;
+    c->input.max_record_bytes  = 256u * 1024u;
+    c->input.max_open_files    = 512;
+    c->input.inflight_per_file = 256;
+    c->input.scan_interval_ms  = 10000;
+    c->input.iteration_budget  = 1024u * 1024u;
+
+    c->checkpoint.path        = "/var/lib/logagent/positions";
+    c->checkpoint.interval_ms = 5000;
+
+    c->buffer.queue_records = 8192;
+    c->buffer.queue_bytes   = 16u * 1024u * 1024u;
+
+    c->shutdown.drain_timeout_ms = 5000;
+
+    c->enrich.kubernetes         = true;
+    c->enrich.resync_ms          = 10 * 60 * 1000;
+    c->enrich.max_labels_per_pod = 32;
+    c->enrich.max_pods           = 512;
+    c->enrich.startup_grace_ms   = 2000;
+    c->enrich.app_label          = "app";
+    c->enrich.sink_annotation    = "logagent.dev/sinks";
+    c->enrich.workload_metrics   = false;
+
+    c->telemetry.listen = "0.0.0.0:9550";
+    c->telemetry.level  = LOG_INFO;
+
+    parse_config_defaults(&c->json);
+
+    c->multiline.dflt.mode             = ML_NONE;
+    c->multiline.dflt.flush_timeout_ms = 1000;
+    c->multiline.dflt.max_lines        = 500;
+    c->multiline.dflt.max_bytes        = 64u * 1024u;
+
+    c->sinks[0].name             = "stdout";
+    c->sinks[0].type             = "stdout";
+    c->sinks[0].path             = "-";
+    c->sinks[0].queue_records    = c->buffer.queue_records;
+    c->sinks[0].queue_bytes      = c->buffer.queue_bytes;
+    c->sinks[0].batch_bytes      = 1u << 20;
+    c->sinks[0].batch_entries    = 1000;
+    c->sinks[0].batch_timeout_ms = 1000;
+    c->sinks[0].timeout_ms       = 30000;
+    c->sinks[0].structured_metadata = true;
+    c->sinks[0].labels = SINK_LABEL_APP | SINK_LABEL_CONTAINER;
+    c->sink_count                = 1;
+
+    /* A catch-all to the one sink. Allocated from the arena like everything
+     * else so config_free stays a single arena_free. */
+    route_rule *r = arena_calloc(&c->arena, sizeof(*r));
+    if (!r) {
+        config_free(c);
+        return NULL;
+    }
+    r->sinks         = 1u;
+    c->routes.rules  = r;
+    c->routes.count  = 1;
+    return c;
+}
+
+/* ----------------------------------------------------------------- load -- */
+
+config *config_parse(const char *text, size_t len, char *err, size_t errcap)
+{
+    config *c = config_defaults();
+    if (!c) {
+        if (errcap)
+            snprintf(err, errcap, "out of memory");
+        return NULL;
+    }
+
+    yaml_error yerr;
+    yaml_node *root = yaml_parse(&c->arena, text, len, &yerr);
+    if (!root) {
+        if (errcap) {
+            if (yerr.line > 0)
+                snprintf(err, errcap, "line %d: %s", yerr.line, yerr.msg);
+            else
+                snprintf(err, errcap, "%s", yerr.msg);
+        }
+        config_free(c);
+        return NULL;
+    }
+    if (root->kind != YAML_MAP) {
+        if (errcap)
+            snprintf(err, errcap, "the document must be a map of settings");
+        config_free(c);
+        return NULL;
+    }
+
+    binder b = { .c = c, .err = err, .errcap = errcap };
+
+    /* Order matters: buffer defaults feed the sinks, and the sinks have to
+     * exist before routes can name them. */
+    bool ok = bind_input(&b, root) && bind_checkpoint(&b, root) && bind_buffer(&b, root) &&
+              bind_telemetry(&b, root) && bind_shutdown(&b, root) && bind_enrich(&b, root) &&
+              bind_parse(&b, root) &&
+              bind_sinks(&b, root) && bind_routes(&b, root);
+
+    const char *unknown_key = NULL;
+    int         unknown_line = 0;
+    if (ok && find_unused(root, &unknown_key, &unknown_line)) {
+        berr(&b, unknown_line, "unknown setting \"%s\"", unknown_key);
+        ok = false;
+    }
+
+    if (!ok || b.failed) {
+        config_free(c);
+        return NULL;
+    }
+    return c;
+}
+
+static int read_file(const char *path, buf *out, char *err, size_t errcap)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errcap)
+            snprintf(err, errcap, "cannot open %s: %s", path, strerror(errno));
+        return -1;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (uint64_t)st.st_size > CONFIG_MAX_FILE) {
+        if (errcap)
+            snprintf(err, errcap, "%s is not a readable configuration file", path);
+        close(fd);
+        return -1;
+    }
+
+    if (buf_reserve(out, (size_t)st.st_size + 1) != 0) {
+        if (errcap)
+            snprintf(err, errcap, "out of memory reading %s", path);
+        close(fd);
+        return -1;
+    }
+
+    for (;;) {
+        ssize_t n = read(fd, out->p + out->len, out->cap - out->len);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errcap)
+                snprintf(err, errcap, "cannot read %s: %s", path, strerror(errno));
+            close(fd);
+            return -1;
+        }
+        if (n == 0)
+            break;
+        out->len += (size_t)n;
+        if (out->len == out->cap && buf_reserve(out, 4096) != 0) {
+            if (errcap)
+                snprintf(err, errcap, "out of memory reading %s", path);
+            close(fd);
+            return -1;
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+config *config_load(const char *path, char *err, size_t errcap)
+{
+    buf text = BUF_INIT;
+    if (read_file(path, &text, err, errcap) != 0) {
+        buf_free(&text);
+        return NULL;
+    }
+    config *c = config_parse(text.p ? text.p : "", text.len, err, errcap);
+    buf_free(&text);
+    return c;
+}
+
+void config_free(config *c)
+{
+    if (!c)
+        return;
+    arena_free(&c->arena);
+    free(c);
+}
+
+int config_sink_index(const config *c, const char *name)
+{
+    for (uint32_t i = 0; i < c->sink_count; i++) {
+        if (strcmp(c->sinks[i].name, name) == 0)
+            return (int)i;
+    }
+    return -1;
+}
+
+text_mode config_text_for(const config *c, const pod_identity *id)
+{
+    for (uint32_t i = 0; i < c->text.rule_count; i++) {
+        if (match_rule_matches_path(&c->text.rules[i].match, id))
+            return c->text.rules[i].mode;
+    }
+    return c->text.dflt;
+}
+
+const multiline_rule *config_multiline_for(const config *c, const pod_identity *id)
+{
+    for (uint32_t i = 0; i < c->multiline.rule_count; i++) {
+        if (match_rule_matches_path(&c->multiline.rules[i].match, id))
+            return &c->multiline.rules[i].rule;
+    }
+    return &c->multiline.dflt;
+}
+
+/* --------------------------------------------------------------- reload -- */
+
+static bool differs(const char *a, const char *b)
+{
+    if (a == b)
+        return false;
+    if (!a || !b)
+        return true;
+    return strcmp(a, b) != 0;
+}
+
+bool config_reload_ok(const config *cur, const config *next, char *err, size_t errcap)
+{
+    struct {
+        bool        changed;
+        const char *what;
+    } fixed[] = {
+        { differs(cur->input.pods_dir, next->input.pods_dir), "input.pods_dir" },
+        { differs(cur->checkpoint.path, next->checkpoint.path), "checkpoint.path" },
+        { differs(cur->telemetry.listen, next->telemetry.listen), "telemetry.listen" },
+        { cur->input.read_chunk != next->input.read_chunk, "input.read_chunk" },
+        { cur->input.max_line_bytes != next->input.max_line_bytes, "input.max_line_bytes" },
+        { cur->input.max_record_bytes != next->input.max_record_bytes,
+          "input.max_record_bytes" },
+        { cur->input.inflight_per_file != next->input.inflight_per_file,
+          "input.inflight_per_file" },
+    };
+
+    for (size_t i = 0; i < LA_ARRAY_LEN(fixed); i++) {
+        if (fixed[i].changed) {
+            if (errcap)
+                snprintf(err, errcap, "%s cannot be changed without a restart", fixed[i].what);
+            return false;
+        }
+    }
+
+    if (cur->sink_count != next->sink_count) {
+        if (errcap)
+            snprintf(err, errcap, "sinks cannot be added or removed without a restart");
+        return false;
+    }
+
+    /* A reload swaps the routing table, the filters and the parse settings.
+     * The sinks themselves are long-lived objects -- an open file, a
+     * connection, a batch part-way through being assembled, arrays sized from
+     * batch_entries -- and none of that can be rebuilt underneath a batch that
+     * is already in flight. So a sink setting that changed is refused with the
+     * name of the setting, rather than accepted and quietly ignored, which is
+     * the failure mode that costs an afternoon. */
+    for (uint32_t i = 0; i < cur->sink_count; i++) {
+        const sink_config *a = &cur->sinks[i], *b = &next->sinks[i];
+        struct {
+            bool        changed;
+            const char *what;
+        } settings[] = {
+            { differs(a->name, b->name), "name" },
+            { differs(a->type, b->type), "type" },
+            { differs(a->url, b->url), "url" },
+            { differs(a->path, b->path), "path" },
+            { differs(a->tenant, b->tenant), "tenant" },
+            { differs(a->ca_file, b->ca_file), "ca_file" },
+            { differs(a->project, b->project), "project" },
+            { differs(a->cluster, b->cluster), "cluster" },
+            { differs(a->location, b->location), "location" },
+            { differs(a->metadata_endpoint, b->metadata_endpoint), "metadata_endpoint" },
+            { a->insecure != b->insecure, "insecure" },
+            { a->structured_metadata != b->structured_metadata, "structured_metadata" },
+            { a->labels != b->labels, "labels" },
+            { a->queue_records != b->queue_records, "queue_records" },
+            { a->queue_bytes != b->queue_bytes, "queue_bytes" },
+            { a->batch_bytes != b->batch_bytes, "batch_bytes" },
+            { a->batch_entries != b->batch_entries, "batch_entries" },
+            { a->batch_timeout_ms != b->batch_timeout_ms, "batch_timeout" },
+            { a->timeout_ms != b->timeout_ms, "timeout" },
+        };
+        for (size_t k = 0; k < LA_ARRAY_LEN(settings); k++) {
+            if (settings[k].changed) {
+                if (errcap)
+                    snprintf(err, errcap,
+                             "sink %s: %s cannot be changed without a restart",
+                             a->name ? a->name : "?", settings[k].what);
+                return false;
+            }
+        }
+    }
+    return true;
+}

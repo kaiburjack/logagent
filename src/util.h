@@ -1,0 +1,112 @@
+/* util.h -- arena allocator, growable buffers, time and string helpers.
+ *
+ * Everything here is single-threaded by design: logagent runs one event loop
+ * on one thread, so none of these types carry locks.
+ */
+#ifndef LOGAGENT_UTIL_H
+#define LOGAGENT_UTIL_H
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(__GNUC__)
+#  define LA_PRINTF(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
+#  define LA_UNUSED                   __attribute__((unused))
+#else
+#  define LA_PRINTF(fmt_idx, arg_idx)
+#  define LA_UNUSED
+#endif
+
+#define LA_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+#define LA_MIN(a, b)    ((a) < (b) ? (a) : (b))
+#define LA_MAX(a, b)    ((a) > (b) ? (a) : (b))
+
+/* ---------------------------------------------------------------- arena --
+ *
+ * Bump allocator. Individual allocations are never freed; the whole arena is
+ * reset or destroyed at once. Used for per-batch and per-config allocations
+ * where the lifetime is obvious and malloc churn is not worth paying for.
+ */
+typedef struct arena_block arena_block;
+
+typedef struct {
+    arena_block *head;
+    size_t       block_size; /* size of a fresh block, in bytes */
+    size_t       total;      /* bytes obtained from malloc */
+} arena;
+
+#define ARENA_DEFAULT_BLOCK (64u * 1024u)
+
+void  arena_init(arena *a, size_t block_size);
+void *arena_alloc(arena *a, size_t n);  /* 16-byte aligned; NULL on OOM */
+void *arena_calloc(arena *a, size_t n);
+char *arena_strdup(arena *a, const char *s);
+char *arena_strndup(arena *a, const char *s, size_t n);
+void  arena_reset(arena *a); /* recycle: keeps one block, frees the rest */
+void  arena_free(arena *a);
+size_t arena_bytes(const arena *a);
+
+/* ------------------------------------------------------------------ buf --
+ *
+ * Growable byte buffer. Every mutator returns 0 on success and -1 if the
+ * allocation failed; a daemon with a memory budget must be able to see that.
+ */
+typedef struct {
+    char  *p;
+    size_t len;
+    size_t cap;
+} buf;
+
+#define BUF_INIT ((buf){ NULL, 0, 0 })
+
+int  buf_reserve(buf *b, size_t extra);
+int  buf_append(buf *b, const void *data, size_t n);
+int  buf_puts(buf *b, const char *s);
+int  buf_putc(buf *b, char c);
+int  buf_printf(buf *b, const char *fmt, ...) LA_PRINTF(2, 3);
+int  buf_vprintf(buf *b, const char *fmt, va_list ap);
+/* Appends s as the *contents* of a JSON string (no surrounding quotes),
+ * escaping per RFC 8259. Invalid UTF-8 bytes become U+FFFD. */
+int  buf_append_json_escaped(buf *b, const char *s, size_t n);
+void buf_reset(buf *b); /* keeps capacity */
+void buf_free(buf *b);
+/* Drops the first n bytes, shifting the remainder down. */
+void buf_consume(buf *b, size_t n);
+
+/* ----------------------------------------------------------------- time -- */
+
+uint64_t now_mono_ms(void);  /* CLOCK_MONOTONIC milliseconds */
+uint64_t now_real_ns(void);  /* CLOCK_REALTIME nanoseconds since the epoch */
+
+/* Parses RFC 3339 with 0..9 fractional digits and a 'Z' or +/-HH:MM offset,
+ * which covers what the CRI writes and what applications tend to log.
+ * Returns false (leaving *out_ns untouched) if the input is malformed. */
+bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns);
+
+/* Formats as YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ. Needs a 31-byte buffer;
+ * returns the number of bytes written, or 0 if cap is too small. */
+size_t rfc3339_format(uint64_t ns, char *out, size_t cap);
+
+/* --------------------------------------------------------------- string -- */
+
+/* Shell-style glob supporting '*', '?', bracket expressions ("[a-z]", "[!0-9]")
+ * and '\' escapes. Iterative: no recursion, so a hostile pattern cannot blow
+ * the stack. Bracket expressions are what let multiline rules recognise a
+ * "[0-9][0-9][0-9][0-9]-" line prefix without dragging in a regex engine.
+ *
+ * The _n form matches a subject that is not NUL-terminated, which is every log
+ * line the tailer produces. */
+bool glob_match(const char *pattern, const char *s);
+bool glob_match_n(const char *pattern, const char *s, size_t n);
+
+/* "512", "64KB", "4MB", "1GiB" -> bytes. Binary multipliers. */
+bool parse_size(const char *s, uint64_t *out_bytes);
+/* "250ms", "5s", "10m", "2h" -> milliseconds. A unit is required. */
+bool parse_duration(const char *s, uint64_t *out_ms);
+
+/* strlcpy semantics: always NUL-terminates, returns strlen(src). */
+size_t str_copy(char *dst, size_t dst_size, const char *src);
+
+#endif /* LOGAGENT_UTIL_H */

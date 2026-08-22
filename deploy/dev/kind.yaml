@@ -1,0 +1,17 @@
+# A local single-node Kubernetes cluster for developing logagent.
+#
+#   scripts/devpod.sh up
+#
+# The working tree is bind-mounted into the node at /work, and the builder pod
+# mounts that same path, so an edit on the workstation is visible to the next
+# compile with no copying step. __REPO__ is substituted by devpod.sh with the
+# absolute path of the checkout; kind resolves it inside the podman VM, which
+# shares the host filesystem.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: logagent
+nodes:
+  - role: control-plane
+    extraMounts:
+      - hostPath: __REPO__
+        containerPath: /work

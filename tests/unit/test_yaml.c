@@ -1,0 +1,317 @@
+#include <string.h>
+
+#include "suites.h"
+#include "test.h"
+#include "yaml.h"
+
+static arena      g_arena;
+static yaml_error g_err;
+
+static yaml_node *parse(const char *text)
+{
+    arena_reset(&g_arena);
+    return yaml_parse(&g_arena, text, strlen(text), &g_err);
+}
+
+/* Asserts that a document is rejected, and that the message points at a line. */
+static void reject(const char *text, int want_line)
+{
+    yaml_node *n = parse(text);
+    CHECK(n == NULL);
+    if (n)
+        return;
+    CHECK(g_err.msg[0] != '\0');
+    if (want_line >= 0)
+        CHECK_U64((uint64_t)g_err.line, (uint64_t)want_line);
+}
+
+static const char *scalar_of(yaml_node *map, const char *key)
+{
+    yaml_node  *n = yaml_map_get(map, key);
+    const char *s = NULL;
+    if (n)
+        yaml_as_string(n, &s);
+    return s;
+}
+
+static void test_flat_map(void)
+{
+    yaml_node *n = parse("a: 1\nb: two\nc: three words here\n");
+    CHECK(n != NULL);
+    if (!n)
+        return;
+    CHECK(n->kind == YAML_MAP);
+    CHECK_U64(n->u.map.count, 3);
+    CHECK_STR(scalar_of(n, "a"), "1");
+    CHECK_STR(scalar_of(n, "b"), "two");
+    /* A plain scalar owns the rest of its line, spaces and all. */
+    CHECK_STR(scalar_of(n, "c"), "three words here");
+    CHECK(yaml_map_get(n, "missing") == NULL);
+}
+
+static void test_nested_map(void)
+{
+    yaml_node *n = parse("input:\n"
+                         "  pods_dir: /var/log/pods\n"
+                         "  nested:\n"
+                         "    deep: yes\n"
+                         "other: 1\n");
+    CHECK(n != NULL);
+    if (!n)
+        return;
+
+    yaml_node *in = yaml_map_get(n, "input");
+    CHECK(in && in->kind == YAML_MAP);
+    CHECK_STR(scalar_of(in, "pods_dir"), "/var/log/pods");
+
+    yaml_node *deep = yaml_map_get(in, "nested");
+    CHECK(deep && deep->kind == YAML_MAP);
+    CHECK_STR(scalar_of(deep, "deep"), "yes");
+
+    /* Dedenting back to column zero resumes the outer map. */
+    CHECK_STR(scalar_of(n, "other"), "1");
+}
+
+static void test_block_sequence(void)
+{
+    yaml_node *n = parse("keys:\n  - one\n  - two\n  - three\n");
+    CHECK(n != NULL);
+    if (!n)
+        return;
+
+    yaml_node *s = yaml_map_get(n, "keys");
+    CHECK(s && s->kind == YAML_SEQ);
+    if (!s || s->kind != YAML_SEQ)
+        return;
+    CHECK_U64(s->u.seq.count, 3);
+    CHECK_STR(s->u.seq.items[0]->u.scalar.s, "one");
+    CHECK_STR(s->u.seq.items[2]->u.scalar.s, "three");
+}
+
+/* "- key: value" with more keys aligned under it: the shape every list of
+ * sinks or routes is written in. */
+static void test_sequence_of_maps(void)
+{
+    yaml_node *n = parse("sinks:\n"
+                         "  - name: loki\n"
+                         "    type: loki\n"
+                         "  - name: gcp\n"
+                         "    type: cloud_logging\n");
+    CHECK(n != NULL);
+    if (!n)
+        return;
+
+    yaml_node *s = yaml_map_get(n, "sinks");
+    CHECK(s && s->kind == YAML_SEQ);
+    if (!s || s->kind != YAML_SEQ)
+        return;
+    CHECK_U64(s->u.seq.count, 2);
+    CHECK(s->u.seq.items[0]->kind == YAML_MAP);
+    CHECK_STR(scalar_of(s->u.seq.items[0], "name"), "loki");
+    CHECK_STR(scalar_of(s->u.seq.items[0], "type"), "loki");
+    CHECK_STR(scalar_of(s->u.seq.items[1], "name"), "gcp");
+    CHECK_STR(scalar_of(s->u.seq.items[1], "type"), "cloud_logging");
+}
+
+static void test_nested_block_in_sequence(void)
+{
+    yaml_node *n = parse("routes:\n"
+                         "  - match:\n"
+                         "      namespace: kube-system\n"
+                         "    sinks:\n"
+                         "      - loki\n");
+    CHECK(n != NULL);
+    if (!n)
+        return;
+
+    yaml_node *r = yaml_map_get(n, "routes");
+    CHECK(r && r->kind == YAML_SEQ && r->u.seq.count == 1);
+    if (!r || r->kind != YAML_SEQ || r->u.seq.count != 1)
+        return;
+
+    yaml_node *m = yaml_map_get(r->u.seq.items[0], "match");
+    CHECK(m && m->kind == YAML_MAP);
+    CHECK_STR(scalar_of(m, "namespace"), "kube-system");
+
+    yaml_node *sinks = yaml_map_get(r->u.seq.items[0], "sinks");
+    CHECK(sinks && sinks->kind == YAML_SEQ && sinks->u.seq.count == 1);
+    if (sinks && sinks->kind == YAML_SEQ && sinks->u.seq.count == 1)
+        CHECK_STR(sinks->u.seq.items[0]->u.scalar.s, "loki");
+}
+
+static void test_flow_collections(void)
+{
+    yaml_node *n = parse("checkpoint: { path: /var/lib/x, interval: 5s }\n"
+                         "keys: [level, severity, lvl]\n"
+                         "empty_map: {}\n"
+                         "empty_seq: []\n"
+                         "nested: { a: [1, 2], b: { c: d } }\n");
+    CHECK(n != NULL);
+    if (!n)
+        return;
+
+    yaml_node *cp = yaml_map_get(n, "checkpoint");
+    CHECK(cp && cp->kind == YAML_MAP);
+    CHECK_STR(scalar_of(cp, "path"), "/var/lib/x");
+    CHECK_STR(scalar_of(cp, "interval"), "5s");
+
+    yaml_node *keys = yaml_map_get(n, "keys");
+    CHECK(keys && keys->kind == YAML_SEQ);
+    if (keys && keys->kind == YAML_SEQ) {
+        CHECK_U64(keys->u.seq.count, 3);
+        CHECK_STR(keys->u.seq.items[1]->u.scalar.s, "severity");
+    }
+
+    CHECK(yaml_map_get(n, "empty_map")->u.map.count == 0);
+    CHECK(yaml_map_get(n, "empty_seq")->u.seq.count == 0);
+
+    yaml_node *nested = yaml_map_get(n, "nested");
+    yaml_node *b      = yaml_map_get(nested, "b");
+    CHECK(b && b->kind == YAML_MAP);
+    CHECK_STR(scalar_of(b, "c"), "d");
+}
+
+static void test_quoting_and_comments(void)
+{
+    yaml_node *n = parse("# leading comment\n"
+                         "plain: hello # trailing comment\n"
+                         "hashed: \"a # b\"\n"
+                         "escaped: \"line\\nbreak\\ttab\"\n"
+                         "single: 'it''s here'\n"
+                         "url: http://loki.loki-dev:3100/loki/api/v1/push\n"
+                         "\n"
+                         "   # indented comment on its own line\n"
+                         "after: 1\n");
+    CHECK(n != NULL);
+    if (!n)
+        return;
+
+    CHECK_STR(scalar_of(n, "plain"), "hello");
+    CHECK_STR(scalar_of(n, "hashed"), "a # b");
+    CHECK_STR(scalar_of(n, "escaped"), "line\nbreak\ttab");
+    CHECK_STR(scalar_of(n, "single"), "it's here");
+    /* The first ':' followed by a space is the separator, so a URL survives. */
+    CHECK_STR(scalar_of(n, "url"), "http://loki.loki-dev:3100/loki/api/v1/push");
+    CHECK_STR(scalar_of(n, "after"), "1");
+}
+
+static void test_conversions(void)
+{
+    yaml_node *n = parse("t: true\nf: no\nnum: 1_000\nsize: 64KB\ndur: 250ms\nbad: hello\n");
+    CHECK(n != NULL);
+    if (!n)
+        return;
+
+    bool     b = false;
+    uint64_t v = 0;
+
+    CHECK(yaml_as_bool(yaml_map_get(n, "t"), &b) && b);
+    CHECK(yaml_as_bool(yaml_map_get(n, "f"), &b) && !b);
+    CHECK(yaml_as_u64(yaml_map_get(n, "num"), &v));
+    CHECK_U64(v, 1000);
+    CHECK(yaml_as_size(yaml_map_get(n, "size"), &v));
+    CHECK_U64(v, 65536);
+    CHECK(yaml_as_duration(yaml_map_get(n, "dur"), &v));
+    CHECK_U64(v, 250);
+
+    CHECK(!yaml_as_bool(yaml_map_get(n, "bad"), &b));
+    CHECK(!yaml_as_u64(yaml_map_get(n, "bad"), &v));
+    CHECK(!yaml_as_size(yaml_map_get(n, "bad"), &v));
+}
+
+static void test_unused_keys(void)
+{
+    yaml_node *n = parse("known: 1\ntypo: 2\n");
+    CHECK(n != NULL);
+    if (!n)
+        return;
+
+    const char *key  = NULL;
+    int         line = 0;
+
+    /* Before anything is read, the first key is unused. */
+    CHECK(yaml_unused_key(n, &key, &line));
+    CHECK_STR(key, "known");
+
+    yaml_map_get(n, "known");
+    CHECK(yaml_unused_key(n, &key, &line));
+    CHECK_STR(key, "typo");
+    CHECK_U64((uint64_t)line, 2);
+
+    yaml_map_get(n, "typo");
+    CHECK(!yaml_unused_key(n, &key, &line));
+}
+
+static void test_empty_documents(void)
+{
+    yaml_node *n = parse("");
+    CHECK(n != NULL && n->kind == YAML_MAP && n->u.map.count == 0);
+
+    n = parse("# only a comment\n\n   \n");
+    CHECK(n != NULL && n->kind == YAML_MAP && n->u.map.count == 0);
+
+    /* A leading document marker is tolerated even though multiple documents
+     * are not. */
+    n = parse("---\na: 1\n");
+    CHECK(n != NULL);
+    if (n)
+        CHECK_STR(scalar_of(n, "a"), "1");
+}
+
+static void test_rejections(void)
+{
+    reject("a: 1\n\tb: 2\n", 2);                 /* tab indentation */
+    reject("a: 1\na: 2\n", 2);                   /* duplicate key */
+    reject("a: 1\n  b: 2\n", 2);                 /* unexpected indentation */
+    reject("just a bare scalar\n", 1);           /* not a "key: value" */
+    reject("a: \"unterminated\n", 1);            /* open quote */
+    reject("a: { b: 1\n", 1);                    /* open flow map */
+    reject("a: [1, 2\n", 1);                     /* open flow sequence */
+    reject("a: \"bad \\q escape\"\n", 1);        /* unknown escape */
+    reject("a: 1\n---\nb: 2\n", 2);              /* second document */
+    reject("a: [1, 2] trailing\n", 1);           /* text after a flow value */
+    reject("a:\n  - x\n  y: 1\n", 3);            /* map entry inside a sequence */
+}
+
+/* A pattern that reaches deep enough to hit the nesting cap must be refused
+ * rather than parsed with a stack that keeps growing. */
+static void test_depth_limit(void)
+{
+    buf b = BUF_INIT;
+    for (int i = 0; i < 60; i++)
+        buf_puts(&b, "[");
+    buf_puts(&b, "x");
+    for (int i = 0; i < 60; i++)
+        buf_puts(&b, "]");
+
+    buf doc = BUF_INIT;
+    buf_puts(&doc, "a: ");
+    buf_append(&doc, b.p, b.len);
+    buf_putc(&doc, '\n');
+
+    arena_reset(&g_arena);
+    CHECK(yaml_parse(&g_arena, doc.p, doc.len, &g_err) == NULL);
+
+    buf_free(&b);
+    buf_free(&doc);
+}
+
+void suite_yaml(void)
+{
+    arena_init(&g_arena, 16 * 1024);
+
+    test_run("yaml/flat-map", test_flat_map);
+    test_run("yaml/nested-map", test_nested_map);
+    test_run("yaml/block-sequence", test_block_sequence);
+    test_run("yaml/sequence-of-maps", test_sequence_of_maps);
+    test_run("yaml/nested-block-in-sequence", test_nested_block_in_sequence);
+    test_run("yaml/flow-collections", test_flow_collections);
+    test_run("yaml/quoting-and-comments", test_quoting_and_comments);
+    test_run("yaml/conversions", test_conversions);
+    test_run("yaml/unused-keys", test_unused_keys);
+    test_run("yaml/empty-documents", test_empty_documents);
+    test_run("yaml/rejections", test_rejections);
+    test_run("yaml/depth-limit", test_depth_limit);
+
+    arena_free(&g_arena);
+}

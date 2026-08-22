@@ -1,0 +1,89 @@
+/* watcher.h -- discovering and retiring container log files.
+ *
+ * Walks /var/log/pods/<ns>_<pod>_<uid>/<container>/<n>.log, keeps an inotify
+ * watch on every directory in that tree (so new pods and new files show up
+ * immediately) and on every tracked file (so writes wake the loop without
+ * polling). A periodic full rescan is kept as a safety net, because a missed
+ * inotify event would otherwise mean a container whose logs are never read.
+ *
+ * Rotated files (0.log.20260821-120000, or the .gz the kubelet leaves behind)
+ * are deliberately ignored: the fd for the original inode stays open until we
+ * have drained it, which covers rotation without ever reading a compressed
+ * file.
+ */
+#ifndef LOGAGENT_WATCHER_H
+#define LOGAGENT_WATCHER_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "checkpoint.h"
+#include "loop.h"
+#include "route.h"
+#include "tailer.h"
+
+typedef struct {
+    const char *pods_dir;
+    bool        start_at_end;      /* pre-existing files with no checkpoint */
+    uint32_t    max_open_files;
+    uint32_t    inflight_per_file; /* in-flight ring size per source */
+    uint64_t    scan_interval_ms;
+    size_t      read_chunk;
+    size_t      max_line_bytes;
+    size_t      max_record_bytes;
+    size_t      iteration_budget; /* bytes read per event-loop iteration */
+    /* Label the tailer's counters with the application and container they
+     * belong to. See enrich.workload_metrics. */
+    bool        workload_metrics;
+
+    /* Whether a discovered file should be tracked at all. Applied before the
+     * file is opened, so an excluded container costs nothing: no descriptor,
+     * no inotify watch, no reads. NULL accepts everything.
+     *
+     * FILTER_UNKNOWN means the answer depends on pod metadata that has not
+     * arrived: the file is set aside, along with the offset it would have
+     * started from, and offered again on the next scan. */
+    filter_result (*accept)(void *ud, const pod_identity *id);
+    void *accept_ud;
+
+    /* Descriptors of files the agent itself writes to -- its own stdout and
+     * stderr, and any sink writing to a local file. A log file that is also
+     * one of these feeds itself: every record written lands back in the file
+     * being read. They are compared by device and inode, so it does not matter
+     * how the redirection was set up. */
+    int      self_fds[8];
+    unsigned self_fd_count;
+} watcher_config;
+
+typedef struct watcher watcher;
+
+watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, tailer_emit_fn emit,
+                     void *emit_ud);
+void     watcher_free(watcher *w);
+
+/* The event loop work function; returns true if more reading is pending. */
+bool watcher_work(void *ud);
+
+/* Full rescan of the tree. Called on a timer and after inotify reports a
+ * structural change. */
+void watcher_scan(watcher *w);
+
+/* Copies every source's safe offset into the checkpoint and writes it. */
+void watcher_checkpoint(watcher *w);
+
+/* Emits any half-assembled entries -- CRI partials and open multiline groups.
+ * Returns the number of sources that still hold something, which is non-zero
+ * when a sink queue was full; used on shutdown, where the caller drains the
+ * sinks and calls again. */
+uint32_t watcher_flush(watcher *w);
+
+/* Installs the multiline rule resolver the tailer consults per line. */
+void watcher_set_multiline(watcher *w, tailer_rule_fn fn, void *ud);
+
+/* The pod cache, for resolving each file's application. Forwarded to the
+ * tailer, which needs it before the first byte is counted. */
+void watcher_set_pod_meta(watcher *w, const pod_meta *meta, const char *app_label);
+
+uint32_t watcher_source_count(const watcher *w);
+
+#endif /* LOGAGENT_WATCHER_H */

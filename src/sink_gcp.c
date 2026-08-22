@@ -1,0 +1,755 @@
+/* sink_gcp.c -- batches records and writes them to Google Cloud Logging.
+ *
+ * The API is a plain JSON POST to logging.googleapis.com/v2/entries:write, so
+ * unlike the Loki sink there is no wire format to get right. What there is
+ * instead is identity: every entry has to say which log it belongs to and
+ * which Kubernetes object produced it, and Cloud Logging will not infer either.
+ *
+ *      queue ──> batch ──> {"entries":[ {logName, resource, timestamp,
+ *                                        severity, insertId, payload}, ... ]}
+ *                             │                    ↓
+ *                             │            Bearer <token>  ──> POST (TLS)
+ *                             └── resource labels from the metadata server
+ *
+ * Three things follow from that:
+ *
+ *   - A token is needed before anything can be sent, and it expires. gcemeta
+ *     fetches and refreshes it; this sink asks for one each time it wants to
+ *     send and simply waits if there is not one yet. Waiting is safe -- the
+ *     queue fills, the pipeline refuses, the tailer stops -- and it is the only
+ *     honest answer while credentials are missing.
+ *
+ *   - insertId is what makes at-least-once delivery survivable. It is derived
+ *     from the node, the file's inode and the record's end offset, so a record
+ *     replayed after a restart carries the same identifier and Cloud Logging
+ *     discards the duplicate. That is why it is a byte offset and not a
+ *     counter: a counter restarts, a file position does not.
+ *
+ *   - partialSuccess is on. One entry the server dislikes -- too large, a bad
+ *     timestamp -- would otherwise fail the whole request, forever, since we
+ *     retry retryable failures indefinitely. With it, the rest of the batch
+ *     lands and the rejection is reported.
+ */
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cacerts.h"
+#include "gcemeta.h"
+#include "http.h"
+#include "json.h"
+#include "log.h"
+#include "sink.h"
+#include "util.h"
+
+#define GCP_HOST     "logging.googleapis.com"
+#define GCP_PATH     "/v2/entries:write"
+#define GCP_URL      "https://" GCP_HOST GCP_PATH
+
+#define GCP_BACKOFF_BASE 500u
+#define GCP_BACKOFF_MAX  60000u
+
+/* The API's own ceilings, from the Cloud Logging quota documentation: 10 MB
+ * per request and 1000 entries. The configured batch limits are clamped to
+ * something below both, because a request that exceeds them is rejected whole
+ * and there is nothing useful to do about it at that point. */
+#define GCP_MAX_ENTRIES     1000
+#define GCP_MAX_REQUEST     (9u * 1024 * 1024)
+
+/* Entries above 256 KB are rejected by the server. Ours cannot normally get
+ * there -- input.max_record_bytes defaults to the same figure -- but JSON
+ * escaping can double a line of control characters, so it is checked. */
+#define GCP_MAX_ENTRY       (256u * 1024)
+
+#define GCP_TOKEN_WAIT_MS   250
+
+typedef enum {
+    GCP_IDLE = 0,
+    GCP_INFLIGHT,
+    GCP_BACKOFF,
+} gcp_state;
+
+typedef struct {
+    sink         base;
+    evloop      *loop;
+    http_client *http;
+    gcemeta     *meta;
+    bool         own_meta;
+
+    char path[256];
+    char node[256];
+
+    /* Overrides for what the metadata server would otherwise supply. They
+     * exist so this sink can run outside GKE -- and so it can be tested at
+     * all -- rather than as tuning. */
+    char *cfg_project;
+    char *cfg_cluster;
+    char *cfg_location;
+
+    uint32_t batch_entries;
+    uint64_t batch_bytes;
+    uint64_t batch_timeout_ms;
+
+    gcp_state state;
+
+    record **recs;
+    uint32_t rec_count;
+    uint64_t rec_bytes;
+    uint64_t first_added_ms;
+    bool     flush_now;
+
+    buf  body; /* the JSON request; borrowed by http while in flight */
+    char auth[2304];
+
+    uint32_t    attempt;
+    uint64_t    sent_at;
+    uint64_t    next_try_ms;
+    loop_timer *timer;
+
+    bool waiting_for_token; /* so the wait is logged once, not every tick */
+
+    metric *m_writes;
+    metric *m_retries;
+    metric *m_bytes;
+} gcp_sink;
+
+/* ------------------------------------------------------------ identity -- */
+
+static const char *or_empty(const char *s)
+{
+    return s ? s : "";
+}
+
+/* Config wins over the metadata server: an operator who says which cluster
+ * this is knows something we cannot ask about, and on a plain Compute Engine
+ * instance there is nothing to ask. */
+static const char *project_of(const gcp_sink *gs)
+{
+    const gce_facts *f = gcemeta_facts(gs->meta);
+    if (gs->cfg_project)
+        return gs->cfg_project;
+    return f ? f->project_id : NULL;
+}
+
+static const char *cluster_of(const gcp_sink *gs)
+{
+    const gce_facts *f = gcemeta_facts(gs->meta);
+    if (gs->cfg_cluster)
+        return gs->cfg_cluster;
+    return f ? f->cluster_name : NULL;
+}
+
+/* Cloud Logging's k8s_container resource calls this "location", and it is the
+ * cluster's location -- a region for a regional cluster, a zone for a zonal
+ * one. The instance's zone is the fallback, which is right for a zonal cluster
+ * and wrong-but-closest for a regional one. */
+static const char *location_of(const gcp_sink *gs)
+{
+    const gce_facts *f = gcemeta_facts(gs->meta);
+    if (gs->cfg_location)
+        return gs->cfg_location;
+    if (f && f->cluster_location)
+        return f->cluster_location;
+    return f ? f->zone : NULL;
+}
+
+static const char *node_of(const gcp_sink *gs)
+{
+    const gce_facts *f = gcemeta_facts(gs->meta);
+    if (gs->node[0])
+        return gs->node;
+    return f && f->instance_name ? f->instance_name : "";
+}
+
+/* The severity enum was named after Cloud Logging's own vocabulary, so
+ * log_severity_name() is already the right answer -- with two exceptions.
+ * TRACE is not one of its levels, and DEBUG is the honest rounding. An unknown
+ * severity is left out of the entry rather than sent as DEFAULT: that is what
+ * the server assumes for an absent one, and a line that never said how
+ * important it was should not be made to. */
+static const char *gcp_severity(log_severity s)
+{
+    if (s == LOG_SEV_UNKNOWN)
+        return NULL;
+    if (s == LOG_SEV_TRACE)
+        return "DEBUG";
+    return log_severity_name(s);
+}
+
+/* ------------------------------------------------------------- encoding -- */
+
+static int put_str(buf *b, const char *s)
+{
+    return buf_puts(b, s);
+}
+
+static int put_json_str(buf *b, const char *s, size_t len)
+{
+    if (buf_putc(b, '"') != 0 || buf_append_json_escaped(b, s, len) != 0)
+        return -1;
+    return buf_putc(b, '"');
+}
+
+static int put_kv(buf *b, const char *key, const char *val)
+{
+    if (put_str(b, "\"") != 0 || put_str(b, key) != 0 || put_str(b, "\":") != 0)
+        return -1;
+    return put_json_str(b, val, strlen(val));
+}
+
+static int encode_resource(gcp_sink *gs, buf *b, const record *r)
+{
+    const pod_identity *id = &r->src->pod;
+
+    if (put_str(b, "\"resource\":{\"type\":\"k8s_container\",\"labels\":{") != 0)
+        return -1;
+    if (put_kv(b, "project_id", or_empty(project_of(gs))) != 0)
+        return -1;
+    if (put_str(b, ",") != 0 || put_kv(b, "location", or_empty(location_of(gs))) != 0)
+        return -1;
+    if (put_str(b, ",") != 0 || put_kv(b, "cluster_name", or_empty(cluster_of(gs))) != 0)
+        return -1;
+    if (put_str(b, ",") != 0 || put_kv(b, "namespace_name", or_empty(id->namespace_)) != 0)
+        return -1;
+    if (put_str(b, ",") != 0 || put_kv(b, "pod_name", or_empty(id->pod)) != 0)
+        return -1;
+    if (put_str(b, ",") != 0 || put_kv(b, "container_name", or_empty(id->container)) != 0)
+        return -1;
+    return put_str(b, "}}");
+}
+
+/* A record with fields lifted out of a JSON payload becomes a jsonPayload, so
+ * that Cloud Logging indexes them and the log viewer shows them as fields
+ * rather than as one long string. Everything else is a textPayload. */
+static int encode_payload(buf *b, const record *r)
+{
+    record_field_iter it;
+    log_field         f;
+
+    record_fields_begin(r, &it);
+    if (!record_field_next(&it, &f)) {
+        if (put_str(b, "\"textPayload\":") != 0)
+            return -1;
+        return put_json_str(b, r->msg, r->msg_len);
+    }
+
+    if (put_str(b, "\"jsonPayload\":{\"message\":") != 0)
+        return -1;
+    if (put_json_str(b, r->msg, r->msg_len) != 0)
+        return -1;
+
+    for (record_fields_begin(r, &it); record_field_next(&it, &f);) {
+        /* The message was lifted into r->msg already; a field of the same name
+         * would silently replace it, since a later key wins in JSON. */
+        if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
+            continue;
+        if (put_str(b, ",") != 0 || put_json_str(b, f.key, f.key_len) != 0)
+            return -1;
+        if (put_str(b, ":") != 0 || put_json_str(b, f.val, f.val_len) != 0)
+            return -1;
+    }
+    return put_str(b, "}");
+}
+
+/* Stable across restarts, unique within a node: the same record replayed from
+ * the same checkpoint produces the same identifier, which is exactly what
+ * Cloud Logging deduplicates on. */
+static int encode_insert_id(gcp_sink *gs, buf *b, const record *r)
+{
+    /* The API caps insertId at 128 characters. The two numbers need at most 40
+     * between them, so the node name is what gets trimmed -- and it only has
+     * to separate nodes, which the first 80 characters of a Kubernetes node
+     * name do. */
+    char id[128];
+    snprintf(id, sizeof(id), "%.80s-%llu-%llu", node_of(gs),
+             (unsigned long long)r->src->ino,
+             (unsigned long long)source_slot_offset(r->src, r->seq));
+    if (put_str(b, "\"insertId\":") != 0)
+        return -1;
+    return put_json_str(b, id, strlen(id));
+}
+
+static int encode_entry(gcp_sink *gs, buf *b, const record *r)
+{
+    char ts[40];
+    char log_name[512];
+
+    size_t ts_len = rfc3339_format(r->ts_ns, ts, sizeof(ts));
+
+    /* One log per stream, which is what makes "show me stderr" a query rather
+     * than a filter. The id is a bare word, so nothing here needs escaping. */
+    snprintf(log_name, sizeof(log_name), "projects/%s/logs/%s", or_empty(project_of(gs)),
+             r->stream == LOG_STREAM_STDERR ? "stderr" : "stdout");
+
+    if (put_str(b, "{") != 0 || put_kv(b, "logName", log_name) != 0)
+        return -1;
+    if (put_str(b, ",") != 0 || encode_resource(gs, b, r) != 0)
+        return -1;
+    if (put_str(b, ",\"timestamp\":") != 0 || put_json_str(b, ts, ts_len) != 0)
+        return -1;
+    if (put_str(b, ",") != 0 || encode_insert_id(gs, b, r) != 0)
+        return -1;
+
+    const char *sev = gcp_severity(r->severity);
+    if (sev && (put_str(b, ",") != 0 || put_kv(b, "severity", sev) != 0))
+        return -1;
+
+    /* The application, as an entry label. Not part of the monitored resource:
+     * k8s_container has a fixed label set and this is not in it, so it goes
+     * where user-defined facts go and stays queryable as labels.app. */
+    if (r->src->app) {
+        if (put_str(b, ",\"labels\":{") != 0 || put_kv(b, "app", r->src->app) != 0 ||
+            put_str(b, "}") != 0)
+            return -1;
+    }
+
+    if (put_str(b, ",") != 0 || encode_payload(b, r) != 0)
+        return -1;
+    return put_str(b, "}");
+}
+
+static bool encode_batch(gcp_sink *gs)
+{
+    buf_reset(&gs->body);
+    if (put_str(&gs->body, "{\"partialSuccess\":true,\"entries\":[") != 0)
+        return false;
+
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < gs->rec_count; i++) {
+        size_t before = gs->body.len;
+
+        if (written && put_str(&gs->body, ",") != 0)
+            return false;
+        if (encode_entry(gs, &gs->body, gs->recs[i]) != 0)
+            return false;
+
+        /* An entry the server would reject on size is dropped here instead,
+         * where we can say which one it was. Sending it would cost the whole
+         * batch a round trip to learn the same thing. */
+        if (gs->body.len - before > GCP_MAX_ENTRY) {
+            log_warn("sink %s: dropping a %zu-byte entry from %s/%s/%s; the limit is %u",
+                     gs->base.name, gs->body.len - before,
+                     or_empty(gs->recs[i]->src->pod.namespace_),
+                     or_empty(gs->recs[i]->src->pod.pod),
+                     or_empty(gs->recs[i]->src->pod.container), GCP_MAX_ENTRY);
+            metric_inc(gs->base.m.dropped);
+            gs->body.len = before;
+            continue;
+        }
+        written++;
+    }
+
+    return put_str(&gs->body, "]}") == 0;
+}
+
+/* ------------------------------------------------------------- sending -- */
+
+static void arm_timer(gcp_sink *gs, uint64_t delay_ms)
+{
+    loop_timer_set(gs->loop, gs->timer, delay_ms);
+}
+
+static void batch_release(gcp_sink *gs)
+{
+    for (uint32_t i = 0; i < gs->rec_count; i++)
+        record_release(gs->recs[i]);
+    gs->rec_count = 0;
+    gs->rec_bytes = 0;
+    gs->flush_now = false;
+    buf_reset(&gs->body);
+}
+
+static void gcp_done(void *ud, const http_response *r);
+
+static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
+{
+    snprintf(gs->auth, sizeof(gs->auth), "Bearer %s", token);
+
+    http_header hdrs[2] = {
+        { "Content-Type", "application/json; charset=utf-8" },
+        { "Authorization", gs->auth },
+    };
+
+    gs->state   = GCP_INFLIGHT;
+    gs->sent_at = now_ms;
+    log_debug("sink %s: writing %u entr(ies), %zu byte(s)", gs->base.name, gs->rec_count,
+              gs->body.len);
+
+    /* While the request is out, keep waking up: http_tick enforces the
+     * deadline even against a server that says nothing at all. */
+    arm_timer(gs, 1000);
+
+    if (!http_request(gs->http, "POST", gs->path, hdrs, 2, gs->body.p, gs->body.len, gcp_done,
+                      gs)) {
+        log_warn("sink %s: could not start the write", gs->base.name);
+        http_response failed = { .ok = false, .error = "the request could not be started" };
+        gcp_done(gs, &failed);
+    }
+}
+
+static void schedule_retry(gcp_sink *gs, uint64_t now_ms, uint64_t retry_after_ms)
+{
+    gs->attempt++;
+    metric_inc(gs->m_retries);
+
+    uint64_t delay = retry_after_ms;
+    if (delay == 0) {
+        unsigned shift = gs->attempt - 1 > 6 ? 6 : gs->attempt - 1;
+        delay          = (uint64_t)GCP_BACKOFF_BASE << shift;
+        if (delay > GCP_BACKOFF_MAX)
+            delay = GCP_BACKOFF_MAX;
+    }
+
+    gs->state       = GCP_BACKOFF;
+    gs->next_try_ms = now_ms + delay;
+    arm_timer(gs, delay);
+}
+
+/* Cloud Logging's errors are JSON and its message says what it objected to.
+ * Turning that into a sentence about what to change is worth the lines: the
+ * difference between "this service account cannot write logs" and "this
+ * project does not exist" is otherwise a careful read of a 400. */
+static bool body_mentions(const http_response *r, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    if (!r->body || r->body_len < nlen)
+        return false;
+    for (size_t i = 0; i + nlen <= r->body_len; i++)
+        if (memcmp(r->body + i, needle, nlen) == 0)
+            return true;
+    return false;
+}
+
+static const char *rejection_hint(const gcp_sink *gs, const http_response *r)
+{
+    if (r->status == 401)
+        return " (the access token was refused; check Workload Identity on this pod's "
+               "service account)";
+    if (r->status == 403)
+        return " (this service account is missing roles/logging.logWriter)";
+    if (r->status == 404)
+        return " (no such project; check the sink's project setting)";
+    if (r->status == 413)
+        return " (lower this sink's batch_bytes)";
+    if (r->status != 400)
+        return "";
+
+    if (body_mentions(r, "logName"))
+        return gs->cfg_project || gcemeta_facts(gs->meta)
+                   ? " (the log name was rejected; check the project)"
+                   : " (the project is not known yet -- is the metadata server reachable?)";
+    if (body_mentions(r, "resource"))
+        return " (the k8s_container resource was rejected; cluster or location may be empty)";
+    if (body_mentions(r, "timestamp"))
+        return " (a timestamp was rejected; Cloud Logging refuses entries far in the future)";
+    return "";
+}
+
+static void gcp_done(void *ud, const http_response *r)
+{
+    gcp_sink *gs  = ud;
+    uint64_t  now = now_mono_ms();
+
+    if (r->ok && r->status >= 200 && r->status < 300) {
+        metric_add(gs->base.m.sent, gs->rec_count);
+        metric_inc(gs->m_writes);
+        metric_add(gs->m_bytes, gs->body.len);
+        log_debug("sink %s: Cloud Logging took %u entr(ies) with HTTP %d after %llums",
+                  gs->base.name, gs->rec_count, r->status,
+                  (unsigned long long)(now - gs->sent_at));
+
+        /* With partialSuccess the server answers 200 and describes what it
+         * refused. Those entries are gone -- they would be refused again -- so
+         * the only useful thing is to say so. */
+        if (r->body_len > 2 && body_mentions(r, "error"))
+            log_warn("sink %s: Cloud Logging accepted the write but refused some entries: %.*s",
+                     gs->base.name, (int)(r->body_len > 400 ? 400 : r->body_len), r->body);
+
+        if (gs->attempt)
+            log_info("sink %s: recovered after %u attempt(s), %u entr(ies) written",
+                     gs->base.name, gs->attempt, gs->rec_count);
+
+        batch_release(gs);
+        gs->state   = GCP_IDLE;
+        gs->attempt = 0;
+        return;
+    }
+
+    metric_inc(gs->base.m.errors);
+
+    /* 401 and 403 are not permanent the way a malformed request is: a token
+     * expires, and Workload Identity bindings are edited while the agent runs.
+     * They go back in the queue behind a fresh token. */
+    bool permanent = r->ok && r->status >= 400 && r->status < 500 && r->status != 429 &&
+                     r->status != 408 && r->status != 401 && r->status != 403;
+
+    if (permanent) {
+        int n = (int)(r->body_len > 400 ? 400 : r->body_len);
+        log_error("sink %s: Cloud Logging rejected %u entr(ies) with HTTP %d%s: %.*s",
+                  gs->base.name, gs->rec_count, r->status, rejection_hint(gs, r), n, r->body);
+        metric_add(gs->base.m.dropped, gs->rec_count);
+        batch_release(gs);
+        gs->state   = GCP_IDLE;
+        gs->attempt = 0;
+        return;
+    }
+
+    if (!r->ok)
+        log_debug("sink %s: write failed: %s", gs->base.name, r->error);
+    else
+        log_debug("sink %s: write got HTTP %d%s", gs->base.name, r->status,
+                  rejection_hint(gs, r));
+
+    schedule_retry(gs, now, r->retry_after_ms);
+}
+
+/* ----------------------------------------------------------------- tick -- */
+
+/* The next wake-up is the earliest of everything that wants one. Collecting it
+ * in one place matters because the token has to be refreshed even when this
+ * sink is completely idle: a node whose containers go quiet for an hour would
+ * otherwise wake up with expired credentials and no reason to have noticed. */
+static void want_wake(uint64_t *wake, uint64_t delay_ms)
+{
+    if (delay_ms < *wake)
+        *wake = delay_ms;
+}
+
+static bool gcp_tick(sink *s, uint64_t now_ms)
+{
+    gcp_sink *gs   = (gcp_sink *)s;
+    uint64_t  wake = 60000;
+
+    if (gs->own_meta)
+        want_wake(&wake, gcemeta_tick(gs->meta, now_ms));
+    http_tick(gs->http, now_ms);
+
+    if (gs->state == GCP_INFLIGHT) {
+        /* Keep waking while the request is out: http_tick enforces the
+         * deadline even against a server that says nothing at all. */
+        arm_timer(gs, 1000);
+        return false;
+    }
+
+    const char *token = gcemeta_token(gs->meta);
+
+    if (gs->state == GCP_BACKOFF) {
+        if (now_ms < gs->next_try_ms) {
+            want_wake(&wake, gs->next_try_ms - now_ms);
+        } else if (!token) {
+            want_wake(&wake, GCP_TOKEN_WAIT_MS);
+        } else {
+            send_batch(gs, now_ms, token);
+            return false;
+        }
+        arm_timer(gs, wake);
+        return false;
+    }
+
+    while (gs->rec_count < gs->batch_entries && gs->rec_bytes < gs->batch_bytes) {
+        record *r = rqueue_peek(&s->q);
+        if (!r)
+            break;
+        if (gs->rec_count == 0)
+            gs->first_added_ms = now_ms;
+        gs->recs[gs->rec_count++] = rqueue_pop(&s->q);
+        gs->rec_bytes += record_footprint(r);
+    }
+
+    if (gs->rec_count == 0) {
+        arm_timer(gs, wake);
+        return false;
+    }
+
+    bool full = gs->rec_count >= gs->batch_entries || gs->rec_bytes >= gs->batch_bytes ||
+                gs->flush_now;
+    if (!full && now_ms - gs->first_added_ms < gs->batch_timeout_ms) {
+        want_wake(&wake, gs->batch_timeout_ms - (now_ms - gs->first_added_ms));
+        arm_timer(gs, wake);
+        return false;
+    }
+
+    /* Everything below needs credentials. Holding the batch rather than
+     * dropping it is what turns "the metadata server is down" into
+     * backpressure instead of data loss. */
+    if (!token || !project_of(gs)) {
+        if (!gs->waiting_for_token) {
+            const char *why = gcemeta_error(gs->meta);
+            log_warn("sink %s: holding %u record(s) until there is an access token%s%s", s->name,
+                     gs->rec_count, why ? ": " : "", why ? why : "");
+            gs->waiting_for_token = true;
+        }
+        want_wake(&wake, GCP_TOKEN_WAIT_MS);
+        arm_timer(gs, wake);
+        return false;
+    }
+    if (gs->waiting_for_token) {
+        log_info("sink %s: an access token arrived; resuming", s->name);
+        gs->waiting_for_token = false;
+    }
+
+    if (!encode_batch(gs)) {
+        log_error("sink %s: could not encode %u record(s); dropping them", s->name, gs->rec_count);
+        metric_inc(s->m.errors);
+        metric_add(s->m.dropped, gs->rec_count);
+        batch_release(gs);
+        arm_timer(gs, wake);
+        return false;
+    }
+    if (gs->body.len > GCP_MAX_REQUEST) {
+        log_error("sink %s: a batch encoded to %zu bytes, past the API's ceiling; "
+                  "lower batch_bytes or batch_entries",
+                  s->name, gs->body.len);
+        metric_inc(s->m.errors);
+        metric_add(s->m.dropped, gs->rec_count);
+        batch_release(gs);
+        arm_timer(gs, wake);
+        return false;
+    }
+
+    gs->attempt = 0;
+    send_batch(gs, now_ms, token);
+    return false;
+}
+
+/* ------------------------------------------------------------ lifecycle -- */
+
+static void gcp_destroy(sink *s)
+{
+    gcp_sink *gs = (gcp_sink *)s;
+
+    if (gs->rec_count)
+        log_warn("sink %s: abandoning %u record(s) that were in flight", s->name, gs->rec_count);
+    batch_release(gs);
+
+    if (gs->timer)
+        loop_timer_cancel(gs->loop, gs->timer);
+    http_free(gs->http);
+    if (gs->own_meta)
+        gcemeta_free(gs->meta);
+    free(gs->recs);
+    free(gs->cfg_project);
+    free(gs->cfg_cluster);
+    free(gs->cfg_location);
+    buf_free(&gs->body);
+    free(gs);
+}
+
+static void gcp_flush(sink *s)
+{
+    ((gcp_sink *)s)->flush_now = true;
+}
+
+static bool gcp_quiet(sink *s)
+{
+    gcp_sink *gs = (gcp_sink *)s;
+    return gs->rec_count == 0 && rqueue_empty(&s->q);
+}
+
+static const sink_vtable GCP_VTABLE = {
+    .type    = "cloud_logging",
+    .tick    = gcp_tick,
+    .destroy = gcp_destroy,
+    .quiet   = gcp_quiet,
+    .flush   = gcp_flush,
+};
+
+sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
+{
+    char     host[256], path[512];
+    bool     tls  = true;
+    uint16_t port = 443;
+
+    /* The endpoint is fixed in practice; `url` exists so the sink can be
+     * pointed at a stub, which is the only way to test any of this without a
+     * Google project. */
+    const char *url = sc->url && *sc->url ? sc->url : GCP_URL;
+    if (!http_parse_url(url, &tls, host, sizeof(host), &port, path, sizeof(path))) {
+        log_error("sink %s: \"%s\" is not a usable url", sc->name, url);
+        return NULL;
+    }
+    if (tls && !conn_tls_available()) {
+        log_error("sink %s: %s needs TLS, which this build does not have", sc->name, url);
+        return NULL;
+    }
+
+    gcp_sink *gs = calloc(1, sizeof(*gs));
+    if (!gs)
+        return NULL;
+
+    gs->loop             = l;
+    gs->batch_entries    = sc->batch_entries < GCP_MAX_ENTRIES ? sc->batch_entries
+                                                               : GCP_MAX_ENTRIES;
+    gs->batch_bytes      = sc->batch_bytes;
+    gs->batch_timeout_ms = sc->batch_timeout_ms;
+    str_copy(gs->path, sizeof(gs->path), path);
+    str_copy(gs->node, sizeof(gs->node), node ? node : "");
+
+    if ((sc->project && !(gs->cfg_project = strdup(sc->project))) ||
+        (sc->cluster && !(gs->cfg_cluster = strdup(sc->cluster))) ||
+        (sc->location && !(gs->cfg_location = strdup(sc->location))))
+        goto fail;
+
+    gs->recs = calloc(gs->batch_entries, sizeof(*gs->recs));
+    if (!gs->recs)
+        goto fail;
+
+    http_config hcfg = {
+        .host               = host,
+        .port               = port,
+        .tls                = tls,
+        .ca_file            = sc->ca_file,
+        /* No ca_file means the anchors compiled into the binary: there is no
+         * /etc/ssl in a FROM scratch image to fall back on. */
+        .ca_pem             = sc->ca_file ? NULL : LOGAGENT_GOOGLE_CA_PEM,
+        .insecure           = sc->insecure,
+        .connect_timeout_ms = 10000,
+        .request_timeout_ms = (uint32_t)sc->timeout_ms,
+        .max_response_bytes = 256 * 1024,
+    };
+    gs->http = http_new(l, &hcfg);
+    if (!gs->http)
+        goto fail;
+
+    gs->meta = gcemeta_new(l, sc->metadata_endpoint);
+    if (!gs->meta)
+        goto fail;
+    gs->own_meta = true;
+
+    gs->timer = loop_timer_new(l, NULL, NULL);
+    if (!gs->timer)
+        goto fail;
+
+    if (!sink_init(&gs->base, sc->name, &GCP_VTABLE, sc->queue_records, sc->queue_bytes))
+        goto fail;
+
+    gs->m_writes = metrics_series(
+        metrics_define("logagent_gcp_writes_total", METRIC_COUNTER,
+                       "entries:write requests Cloud Logging accepted.", "sink"),
+        gs->base.name);
+    gs->m_retries = metrics_series(
+        metrics_define("logagent_gcp_retries_total", METRIC_COUNTER,
+                       "Write attempts that will be tried again.", "sink"),
+        gs->base.name);
+    gs->m_bytes = metrics_series(
+        metrics_define("logagent_gcp_sent_bytes_total", METRIC_COUNTER,
+                       "Request bytes accepted by Cloud Logging.", "sink"),
+        gs->base.name);
+
+    log_info("sink %s: writing to %s%s", sc->name, url, tls ? "" : " (plain HTTP)");
+    return &gs->base;
+
+fail:
+    if (gs->timer)
+        loop_timer_cancel(l, gs->timer);
+    if (gs->own_meta)
+        gcemeta_free(gs->meta);
+    http_free(gs->http);
+    free(gs->recs);
+    free(gs->cfg_project);
+    free(gs->cfg_cluster);
+    free(gs->cfg_location);
+    free(gs);
+    return NULL;
+}

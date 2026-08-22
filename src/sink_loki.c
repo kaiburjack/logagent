@@ -1,0 +1,827 @@
+/* sink_loki.c -- batches records and pushes them to Grafana Loki.
+ *
+ * The push API takes a protobuf PushRequest, snappy-compressed, over HTTP. The
+ * shape of the request is what drives the design here: entries are grouped
+ * into *streams*, and a stream is identified by its label set. Records arrive
+ * interleaved from every container on the node, so a batch has to re-group
+ * them before it can be encoded.
+ *
+ *      queue ──> batch ──> streams{namespace,pod,container,node,stream}
+ *                            └─ entries: timestamp, line, structured metadata
+ *                                            ↓
+ *                                    protobuf ──> snappy ──> POST
+ *
+ * Delivery is at-least-once, which here means the batch keeps a reference to
+ * every record until Loki says 204. Releasing those references is what
+ * acknowledges them to their source files and lets the checkpoint advance, so
+ * "sent" and "safe to forget" are the same event by construction.
+ *
+ * A batch that fails retryably is kept, encoded, and re-sent -- forever, with
+ * backoff. That is deliberate: the sink's queue fills, the pipeline starts
+ * refusing records, the tailer stops reading, and the kubelet's log files
+ * become the buffer. Dropping after N attempts would trade a bounded delay for
+ * unbounded data loss, and the whole point of the backpressure design is that
+ * we do not have to make that trade.
+ */
+#include <ctype.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "http.h"
+#include "log.h"
+#include "proto.h"
+#include "sink.h"
+#include "snappy.h"
+#include "util.h"
+
+/* Distinct label sets held in one batch. Beyond this the batch is flushed
+ * early rather than grown: more streams per push is not free on the server,
+ * and a node rarely has more than a few dozen live containers. */
+#define LOKI_MAX_STREAMS  64
+#define LOKI_LABELS_MAX   512
+#define LOKI_BACKOFF_BASE 500u
+#define LOKI_BACKOFF_MAX  30000u
+#define LOKI_COMPLAIN_EVERY 10
+
+/* Loki's protobuf, from grafana/loki pkg/push/push.proto. The unit test in
+ * tests/unit/test_proto.c pins these numbers to a byte-for-byte golden. */
+#define PB_PUSH_STREAMS      1
+#define PB_STREAM_LABELS     1
+#define PB_STREAM_ENTRIES    2
+#define PB_ENTRY_TIMESTAMP   1
+#define PB_ENTRY_LINE        2
+#define PB_ENTRY_METADATA    3
+#define PB_LABELPAIR_NAME    1
+#define PB_LABELPAIR_VALUE   2
+#define PB_TIMESTAMP_SECONDS 1
+#define PB_TIMESTAMP_NANOS   2
+
+typedef enum {
+    LOKI_IDLE = 0, /* accumulating */
+    LOKI_INFLIGHT, /* a push is waiting for its verdict */
+    LOKI_BACKOFF,  /* a push failed; the same payload goes again later */
+} loki_state;
+
+typedef struct {
+    char   labels[LOKI_LABELS_MAX];
+    size_t labels_len;
+    int    head, tail; /* indices into recs[], singly linked through next[] */
+} loki_stream;
+
+typedef struct {
+    sink         base;
+    evloop      *loop;
+    http_client *http;
+
+    char  path[512]; /* the URL path, e.g. /loki/api/v1/push */
+    char *tenant;
+    char  node[256];
+
+    uint32_t    label_mask;
+    const char *label_fields[SINK_MAX_LABEL_FIELDS];
+    uint32_t    label_field_count;
+    bool     structured_metadata;
+    uint32_t batch_entries;
+    uint64_t batch_bytes;
+    uint64_t batch_timeout_ms;
+
+    loki_state state;
+
+    /* The batch. recs[] holds one reference per record; next[] threads each
+     * stream's entries together in arrival order. */
+    record     **recs;
+    int         *next;
+    uint32_t     rec_count;
+    uint64_t     rec_bytes;
+    uint64_t     first_added_ms;
+    loki_stream  streams[LOKI_MAX_STREAMS];
+    uint32_t     stream_count;
+    bool         streams_full;
+    bool         flush_now; /* upstream is blocked on us; stop waiting */
+
+    /* Records arrive in runs from the same file, so remembering the last
+     * answer turns almost every stream lookup into two comparisons. */
+    const source *memo_src;
+    log_stream    memo_stream;
+    int           memo_idx;
+
+    buf raw;    /* the protobuf */
+    buf packed; /* snappy of the above; borrowed by http while in flight */
+
+    uint32_t    attempt;
+    uint64_t    sent_at;     /* when the in-flight push left, for its round trip */
+    uint64_t    next_try_ms;
+    uint64_t    batch_started_ms;
+    loop_timer *timer;
+
+    metric *m_batches;
+    metric *m_retries;
+    metric *m_bytes;
+} loki_sink;
+
+/* ---------------------------------------------------------------- labels -- */
+
+static int append_escaped(char *out, size_t cap, size_t at, const char *v, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        const char *esc = NULL;
+        switch (v[i]) {
+        case '"':  esc = "\\\""; break;
+        case '\\': esc = "\\\\"; break;
+        case '\n': esc = "\\n"; break;
+        case '\r': esc = "\\r"; break;
+        case '\t': esc = "\\t"; break;
+        default:   break;
+        }
+        if (esc) {
+            if (at + 2 >= cap)
+                return -1;
+            out[at++] = esc[0];
+            out[at++] = esc[1];
+        } else {
+            if (at + 1 >= cap)
+                return -1;
+            out[at++] = v[i];
+        }
+    }
+    return (int)at;
+}
+
+static int append_label(char *out, size_t cap, size_t at, bool *first, const char *name,
+                        const char *value)
+{
+    /* A label whose value we do not know is left out rather than sent empty:
+     * an empty label in Loki is a real, queryable value and would quietly
+     * become a distinct stream. */
+    if (!value || !*value)
+        return (int)at;
+
+    size_t nlen = strlen(name);
+    if (at + nlen + 4 >= cap)
+        return -1;
+    if (!*first)
+        out[at++] = ',';
+    *first = false;
+
+    memcpy(out + at, name, nlen);
+    at += nlen;
+    out[at++] = '=';
+    out[at++] = '"';
+
+    int r = append_escaped(out, cap, at, value, strlen(value));
+    if (r < 0)
+        return -1;
+    at = (size_t)r;
+
+    if (at + 1 >= cap)
+        return -1;
+    out[at++] = '"';
+    return (int)at;
+}
+
+static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t cap, size_t *len)
+{
+    size_t at    = 0;
+    bool   first = true;
+    int    v;
+
+    if (cap < 3)
+        return false;
+    out[at++] = '{';
+
+    if (ls->label_mask & SINK_LABEL_NAMESPACE) {
+        if ((v = append_label(out, cap, at, &first, "namespace", r->src->pod.namespace_)) < 0)
+            return false;
+        at = (size_t)v;
+    }
+    if (ls->label_mask & SINK_LABEL_POD) {
+        if ((v = append_label(out, cap, at, &first, "pod", r->src->pod.pod)) < 0)
+            return false;
+        at = (size_t)v;
+    }
+    if (ls->label_mask & SINK_LABEL_CONTAINER) {
+        if ((v = append_label(out, cap, at, &first, "container", r->src->pod.container)) < 0)
+            return false;
+        at = (size_t)v;
+    }
+    if (ls->label_mask & SINK_LABEL_POD_UID) {
+        if ((v = append_label(out, cap, at, &first, "pod_uid", r->src->pod.pod_uid)) < 0)
+            return false;
+        at = (size_t)v;
+    }
+    /* The application, from the pod's label rather than from the path. It is
+     * left out entirely when the pod cache has not said what it is: an empty
+     * label value is a real value in Loki and would open a stream of its own
+     * that later merges with nothing. */
+    if (ls->label_mask & SINK_LABEL_APP) {
+        if ((v = append_label(out, cap, at, &first, "app", r->src->app)) < 0)
+            return false;
+        at = (size_t)v;
+    }
+    if (ls->label_mask & SINK_LABEL_NODE) {
+        if ((v = append_label(out, cap, at, &first, "node", ls->node)) < 0)
+            return false;
+        at = (size_t)v;
+    }
+    if (ls->label_mask & SINK_LABEL_STREAM) {
+        if ((v = append_label(out, cap, at, &first, "stream", log_stream_name(r->stream))) < 0)
+            return false;
+        at = (size_t)v;
+    }
+
+    /* Fields from the line itself. A record that does not carry the field is
+     * left without the label rather than given an empty one, which keeps
+     * "no status code" and "status code empty" from being the same stream. */
+    for (uint32_t f = 0; f < ls->label_field_count; f++) {
+        record_field_iter it;
+        log_field         lf;
+        for (record_fields_begin(r, &it); record_field_next(&it, &lf);) {
+            if (lf.key_len != strlen(ls->label_fields[f]) ||
+                memcmp(lf.key, ls->label_fields[f], lf.key_len) != 0)
+                continue;
+
+            char value[128];
+            size_t n = lf.val_len < sizeof(value) - 1 ? lf.val_len : sizeof(value) - 1;
+            memcpy(value, lf.val, n);
+            value[n] = '\0';
+            if ((v = append_label(out, cap, at, &first, ls->label_fields[f], value)) < 0)
+                return false;
+            at = (size_t)v;
+            break;
+        }
+    }
+
+    if (at + 2 > cap)
+        return false;
+    out[at++] = '}';
+    out[at]   = '\0';
+    *len      = at;
+    return true;
+}
+
+/* ----------------------------------------------------------------- batch -- */
+
+static int stream_index_for(loki_sink *ls, const record *r)
+{
+    /* The memo holds only while a file's records all share a label set. With
+     * a field as a label they do not: two consecutive lines from the same
+     * container differ by their status code, and reusing the previous stream
+     * would file one under the other. */
+    if (ls->label_field_count == 0 && ls->memo_src == r->src && ls->memo_stream == r->stream &&
+        ls->memo_idx >= 0 && (uint32_t)ls->memo_idx < ls->stream_count)
+        return ls->memo_idx;
+
+    char   labels[LOKI_LABELS_MAX];
+    size_t len;
+    if (!build_labels(ls, r, labels, sizeof(labels), &len))
+        return -1;
+
+    for (uint32_t i = 0; i < ls->stream_count; i++) {
+        if (ls->streams[i].labels_len == len && memcmp(ls->streams[i].labels, labels, len) == 0) {
+            ls->memo_src    = r->src;
+            ls->memo_stream = r->stream;
+            ls->memo_idx    = (int)i;
+            return (int)i;
+        }
+    }
+
+    if (ls->stream_count >= LOKI_MAX_STREAMS) {
+        ls->streams_full = true;
+        return -1;
+    }
+
+    loki_stream *st = &ls->streams[ls->stream_count];
+    memcpy(st->labels, labels, len + 1);
+    st->labels_len = len;
+    st->head = st->tail = -1;
+
+    ls->memo_src    = r->src;
+    ls->memo_stream = r->stream;
+    ls->memo_idx    = (int)ls->stream_count;
+    return (int)ls->stream_count++;
+}
+
+static void batch_append(loki_sink *ls, record *r, int si)
+{
+    uint32_t     i  = ls->rec_count++;
+    loki_stream *st = &ls->streams[si];
+
+    ls->recs[i] = r;
+    ls->next[i] = -1;
+    if (st->tail < 0)
+        st->head = (int)i;
+    else
+        ls->next[st->tail] = (int)i;
+    st->tail = (int)i;
+
+    ls->rec_bytes += record_footprint(r);
+}
+
+static void batch_release(loki_sink *ls)
+{
+    for (uint32_t i = 0; i < ls->rec_count; i++)
+        record_release(ls->recs[i]);
+
+    ls->rec_count    = 0;
+    ls->rec_bytes    = 0;
+    ls->stream_count = 0;
+    ls->streams_full = false;
+    ls->flush_now    = false;
+    ls->memo_src     = NULL;
+    ls->memo_idx     = -1;
+    buf_reset(&ls->raw);
+    buf_reset(&ls->packed);
+}
+
+/* ---------------------------------------------------------------- encode -- */
+
+/* Loki validates structured-metadata keys as label names and rejects the whole
+ * push if one is malformed. A JSON payload can contain any key at all, so they
+ * are folded into the permitted alphabet here rather than being allowed to
+ * poison a batch that would then fail permanently, over and over. */
+static size_t sanitize_key(const char *k, size_t len, char *out, size_t cap)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < len && n + 1 < cap; i++) {
+        char ch = k[i];
+        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' ||
+                  (n > 0 && ch >= '0' && ch <= '9');
+        out[n++] = ok ? ch : '_';
+    }
+    return n;
+}
+
+static bool put_metadata(loki_sink *ls, const char *key, size_t key_len, const char *val,
+                         size_t val_len)
+{
+    char   safe[128];
+    size_t safe_len = sanitize_key(key, key_len, safe, sizeof(safe));
+    if (safe_len == 0)
+        return true;
+
+    size_t m;
+    if (pb_begin(&ls->raw, PB_ENTRY_METADATA, &m) != 0)
+        return false;
+    if (pb_bytes(&ls->raw, PB_LABELPAIR_NAME, safe, safe_len) != 0)
+        return false;
+    if (pb_bytes(&ls->raw, PB_LABELPAIR_VALUE, val, val_len) != 0)
+        return false;
+    return pb_end(&ls->raw, m) == 0;
+}
+
+static bool put_metadata_str(loki_sink *ls, const char *key, const char *val)
+{
+    return put_metadata(ls, key, strlen(key), val, strlen(val));
+}
+
+/* The identity facts the label set left out. Sending them as metadata costs a
+ * few dozen bytes per entry and keeps "which pod was that" answerable without
+ * multiplying the number of streams by the number of pods. */
+static bool identity_metadata(loki_sink *ls, const record *r)
+{
+    const struct {
+        uint32_t    bit;
+        const char *name;
+        const char *value;
+    } FACTS[] = {
+        { SINK_LABEL_NAMESPACE, "namespace", r->src->pod.namespace_ },
+        { SINK_LABEL_POD, "pod", r->src->pod.pod },
+        { SINK_LABEL_CONTAINER, "container", r->src->pod.container },
+        { SINK_LABEL_POD_UID, "pod_uid", r->src->pod.pod_uid },
+        { SINK_LABEL_APP, "app", r->src->app },
+        { SINK_LABEL_NODE, "node", ls->node[0] ? ls->node : NULL },
+        { SINK_LABEL_STREAM, "stream", log_stream_name(r->stream) },
+    };
+
+    for (size_t i = 0; i < LA_ARRAY_LEN(FACTS); i++) {
+        if (ls->label_mask & FACTS[i].bit)
+            continue; /* already a stream label */
+        if (!FACTS[i].value || !*FACTS[i].value)
+            continue;
+        if (!put_metadata_str(ls, FACTS[i].name, FACTS[i].value))
+            return false;
+    }
+    return true;
+}
+
+static bool encode_entry(loki_sink *ls, const record *r)
+{
+    size_t e, t;
+
+    if (pb_begin(&ls->raw, PB_STREAM_ENTRIES, &e) != 0)
+        return false;
+
+    if (pb_begin(&ls->raw, PB_ENTRY_TIMESTAMP, &t) != 0)
+        return false;
+    if (pb_int64(&ls->raw, PB_TIMESTAMP_SECONDS, (int64_t)(r->ts_ns / 1000000000u)) != 0)
+        return false;
+    if (pb_int32(&ls->raw, PB_TIMESTAMP_NANOS, (int32_t)(r->ts_ns % 1000000000u)) != 0)
+        return false;
+    if (pb_end(&ls->raw, t) != 0)
+        return false;
+
+    if (pb_bytes(&ls->raw, PB_ENTRY_LINE, r->msg, r->msg_len) != 0)
+        return false;
+
+    if (ls->structured_metadata) {
+        /* Every fact that is *not* a stream label goes here instead, so that
+         * narrowing `labels` narrows the index rather than losing information.
+         * That is what makes a small default label set safe: the pod name is
+         * still on every entry, it just does not open a stream of its own. */
+        if (!identity_metadata(ls, r))
+            return false;
+
+        if (r->severity != LOG_SEV_UNKNOWN &&
+            !put_metadata_str(ls, "severity", log_severity_name(r->severity)))
+            return false;
+        /* Only when true, and only because they explain a surprising line:
+         * a truncated message, one rebuilt from CRI partials, or a stack trace
+         * joined out of forty. */
+        if (r->truncated && !put_metadata_str(ls, "truncated", "true"))
+            return false;
+        if (r->reassembled && !put_metadata_str(ls, "reassembled", "true"))
+            return false;
+        if (r->joined) {
+            char lines[16];
+            snprintf(lines, sizeof(lines), "%u", r->line_count);
+            if (!put_metadata_str(ls, "joined_lines", lines))
+                return false;
+        }
+
+        record_field_iter it;
+        log_field         f;
+        for (record_fields_begin(r, &it); record_field_next(&it, &f);)
+            if (!put_metadata(ls, f.key, f.key_len, f.val, f.val_len))
+                return false;
+    }
+
+    return pb_end(&ls->raw, e) == 0;
+}
+
+static bool encode_batch(loki_sink *ls)
+{
+    buf_reset(&ls->raw);
+
+    for (uint32_t si = 0; si < ls->stream_count; si++) {
+        loki_stream *st = &ls->streams[si];
+        size_t       m;
+
+        if (pb_begin(&ls->raw, PB_PUSH_STREAMS, &m) != 0)
+            return false;
+        if (pb_bytes(&ls->raw, PB_STREAM_LABELS, st->labels, st->labels_len) != 0)
+            return false;
+        for (int i = st->head; i >= 0; i = ls->next[i])
+            if (!encode_entry(ls, ls->recs[i]))
+                return false;
+        if (pb_end(&ls->raw, m) != 0)
+            return false;
+    }
+
+    buf_reset(&ls->packed);
+    return snappy_compress(&ls->packed, ls->raw.p, ls->raw.len) == 0;
+}
+
+/* ------------------------------------------------------------------ send -- */
+
+/* The timer has no callback. Its only job is to give the event loop a
+ * deadline, so that a batch waiting on its timeout or a retry waiting on its
+ * backoff is not slept through. The work itself happens in tick(). */
+static void arm_timer(loki_sink *ls, uint64_t delay_ms)
+{
+    loop_timer_set(ls->loop, ls->timer, delay_ms);
+}
+
+static void loki_done(void *ud, const http_response *r);
+
+static void send_batch(loki_sink *ls, uint64_t now_ms)
+{
+    http_header hdrs[3];
+    size_t      nh = 0;
+
+    hdrs[nh++] = (http_header){ "Content-Type", "application/x-protobuf" };
+    hdrs[nh++] = (http_header){ "Content-Encoding", "snappy" };
+    if (ls->tenant)
+        hdrs[nh++] = (http_header){ "X-Scope-OrgID", ls->tenant };
+
+    ls->state    = LOKI_INFLIGHT;
+    ls->sent_at  = now_ms;
+    log_debug("sink %s: pushing %u record(s) in %u stream(s), %zu byte(s) -> %zu compressed",
+              ls->base.name, ls->rec_count, ls->stream_count, (size_t)ls->rec_bytes,
+              ls->packed.len);
+    /* Wake up while the request is outstanding so http_tick() can enforce its
+     * own deadline even if the server never says anything at all. */
+    arm_timer(ls, 1000);
+
+    if (!http_request(ls->http, "POST", ls->path, hdrs, nh, ls->packed.p, ls->packed.len,
+                      loki_done, ls)) {
+        log_warn("sink %s: could not start the push", ls->base.name);
+        http_response failed = { .ok = false, .error = "the request could not be started" };
+        loki_done(ls, &failed);
+    }
+}
+
+static void schedule_retry(loki_sink *ls, uint64_t now_ms, uint64_t retry_after_ms)
+{
+    ls->attempt++;
+    metric_inc(ls->m_retries);
+
+    uint64_t delay = retry_after_ms;
+    if (delay == 0) {
+        unsigned shift = ls->attempt - 1 > 6 ? 6 : ls->attempt - 1;
+        delay          = (uint64_t)LOKI_BACKOFF_BASE << shift;
+        if (delay > LOKI_BACKOFF_MAX)
+            delay = LOKI_BACKOFF_MAX;
+        /* Jitter, so that every agent on every node in the cluster does not
+         * come back at the same instant and knock over a Loki that is only
+         * just recovering. */
+        uint64_t spread = delay / 2;
+        delay           = delay - spread / 2 + (now_ms % (spread + 1));
+    }
+
+    ls->state       = LOKI_BACKOFF;
+    ls->next_try_ms = now_ms + delay;
+    arm_timer(ls, delay);
+
+    if (ls->attempt == 1 || ls->attempt % LOKI_COMPLAIN_EVERY == 0)
+        log_warn("sink %s: attempt %u for %u record(s) failed, retrying in %" PRIu64
+                 "ms (stuck for %" PRIu64 "s)",
+                 ls->base.name, ls->attempt, ls->rec_count, delay,
+                 (now_ms - ls->batch_started_ms) / 1000);
+}
+
+/* Case-insensitive substring search over a body that is not NUL-terminated. */
+static bool body_mentions(const http_response *r, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    if (!r->body || r->body_len < nlen)
+        return false;
+    for (size_t i = 0; i + nlen <= r->body_len; i++) {
+        size_t k = 0;
+        while (k < nlen && tolower((unsigned char)r->body[i + k]) == tolower((unsigned char)needle[k]))
+            k++;
+        if (k == nlen)
+            return true;
+    }
+    return false;
+}
+
+/* Loki's 400s are specific and its message says which one it is. Turning that
+ * into a sentence about what to change is worth the twenty lines: the raw
+ * body is truncated in the log, and the difference between "your clock is
+ * wrong" and "your Loki is too old" is an afternoon. */
+static const char *rejection_hint(const loki_sink *ls, const http_response *r)
+{
+    if (r->status == 413)
+        return " (lower this sink's batch_bytes)";
+    if (r->status == 401 || r->status == 403)
+        return " (check the tenant setting and whatever sits in front of Loki)";
+    if (r->status != 400)
+        return "";
+
+    if (body_mentions(r, "too new"))
+        return " (this node's clock is ahead of Loki's, or the logs carry future timestamps)";
+    if (body_mentions(r, "too old"))
+        return " (older than Loki's reject_old_samples_max_age)";
+    if (body_mentions(r, "structured metadata") && ls->structured_metadata)
+        return " (this Loki will not take structured metadata; set structured_metadata: false)";
+    if (body_mentions(r, "label"))
+        return " (check this sink's labels)";
+    return "";
+}
+
+static void loki_done(void *ud, const http_response *r)
+{
+    loki_sink *ls  = ud;
+    uint64_t   now = now_mono_ms();
+
+    if (r->ok && r->status >= 200 && r->status < 300) {
+        metric_add(ls->base.m.sent, ls->rec_count);
+        metric_inc(ls->m_batches);
+        metric_add(ls->m_bytes, ls->packed.len);
+        log_debug("sink %s: Loki took %u record(s) with HTTP %d after %llums", ls->base.name,
+                  ls->rec_count, r->status, (unsigned long long)(now - ls->sent_at));
+        if (ls->attempt)
+            log_info("sink %s: recovered after %u attempt(s), %u record(s) delivered",
+                     ls->base.name, ls->attempt, ls->rec_count);
+
+        /* Dropping the last reference is what acknowledges each record to its
+         * source file, which is what lets the checkpoint move. */
+        batch_release(ls);
+        ls->state   = LOKI_IDLE;
+        ls->attempt = 0;
+        return;
+    }
+
+    metric_inc(ls->base.m.errors);
+
+    /* 4xx means Loki understood us and said no. Sending it again would fail
+     * the same way for as long as the agent runs, so the batch is dropped and
+     * counted -- loudly, with whatever the server said about why. */
+    bool permanent = r->ok && r->status >= 400 && r->status < 500 && r->status != 429 &&
+                     r->status != 408;
+    if (permanent) {
+        int n = (int)(r->body_len > 400 ? 400 : r->body_len);
+        log_error("sink %s: Loki rejected %u record(s) with HTTP %d%s: %.*s", ls->base.name,
+                  ls->rec_count, r->status, rejection_hint(ls, r), n, r->body);
+        metric_add(ls->base.m.dropped, ls->rec_count);
+        batch_release(ls);
+        ls->state   = LOKI_IDLE;
+        ls->attempt = 0;
+        return;
+    }
+
+    if (!r->ok)
+        log_debug("sink %s: push failed: %s", ls->base.name, r->error);
+    else
+        log_debug("sink %s: push got HTTP %d", ls->base.name, r->status);
+
+    schedule_retry(ls, now, r->retry_after_ms);
+}
+
+/* ------------------------------------------------------------------ tick -- */
+
+static bool loki_tick(sink *s, uint64_t now_ms)
+{
+    loki_sink *ls = (loki_sink *)s;
+
+    http_tick(ls->http, now_ms);
+
+    if (ls->state == LOKI_INFLIGHT)
+        return false;
+    if (ls->state == LOKI_BACKOFF) {
+        if (now_ms < ls->next_try_ms)
+            return false;
+        send_batch(ls, now_ms);
+        return false;
+    }
+
+    while (ls->rec_count < ls->batch_entries && ls->rec_bytes < ls->batch_bytes) {
+        record *r = rqueue_peek(&s->q);
+        if (!r)
+            break;
+
+        /* Resolve the stream before taking ownership: if the stream table is
+         * full the record stays in the queue and goes into the next batch. */
+        int si = stream_index_for(ls, r);
+        if (si < 0)
+            break;
+
+        if (ls->rec_count == 0)
+            ls->first_added_ms = now_ms;
+        batch_append(ls, rqueue_pop(&s->q), si);
+    }
+
+    if (ls->rec_count == 0)
+        return false;
+
+    bool full = ls->rec_count >= ls->batch_entries || ls->rec_bytes >= ls->batch_bytes ||
+                ls->streams_full || ls->flush_now;
+    if (!full && now_ms - ls->first_added_ms < ls->batch_timeout_ms) {
+        /* Wait for the rest of the batch, but not indefinitely. */
+        arm_timer(ls, ls->batch_timeout_ms - (now_ms - ls->first_added_ms));
+        return false;
+    }
+
+    if (!encode_batch(ls)) {
+        log_error("sink %s: could not encode %u record(s); dropping them", s->name,
+                  ls->rec_count);
+        metric_inc(s->m.errors);
+        metric_add(s->m.dropped, ls->rec_count);
+        batch_release(ls);
+        return false;
+    }
+
+    ls->attempt          = 0;
+    ls->batch_started_ms = now_ms;
+    send_batch(ls, now_ms);
+    return false;
+}
+
+/* ------------------------------------------------------------- lifecycle -- */
+
+static void loki_destroy(sink *s)
+{
+    loki_sink *ls = (loki_sink *)s;
+
+    if (ls->rec_count)
+        log_warn("sink %s: abandoning %u record(s) that were in flight", s->name, ls->rec_count);
+    batch_release(ls);
+
+    if (ls->timer)
+        loop_timer_cancel(ls->loop, ls->timer);
+    http_free(ls->http);
+    free(ls->recs);
+    free(ls->next);
+    free(ls->tenant);
+    buf_free(&ls->raw);
+    buf_free(&ls->packed);
+    free(ls);
+}
+
+static void loki_flush(sink *s)
+{
+    ((loki_sink *)s)->flush_now = true;
+}
+
+/* Not quiet until the batch in hand has been acknowledged: those records have
+ * left the queue but their offsets have not been checkpointed. */
+static bool loki_quiet(sink *s)
+{
+    return ((loki_sink *)s)->rec_count == 0;
+}
+
+static const sink_vtable LOKI_VTABLE = {
+    .type    = "loki",
+    .tick    = loki_tick,
+    .destroy = loki_destroy,
+    .quiet   = loki_quiet,
+    .flush   = loki_flush,
+};
+
+sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
+{
+    char     host[256], path[512];
+    bool     tls  = false;
+    uint16_t port = 0;
+
+    if (!http_parse_url(sc->url, &tls, host, sizeof(host), &port, path, sizeof(path))) {
+        log_error("sink %s: \"%s\" is not a usable url; expected http://host:port/path",
+                  sc->name, sc->url ? sc->url : "");
+        return NULL;
+    }
+    if (tls && !conn_tls_available()) {
+        log_error("sink %s: %s needs TLS, which this build does not have", sc->name, sc->url);
+        return NULL;
+    }
+
+    loki_sink *ls = calloc(1, sizeof(*ls));
+    if (!ls)
+        return NULL;
+
+    ls->loop                = l;
+    ls->label_mask         = sc->labels;
+    ls->label_field_count  = sc->label_field_count;
+    for (uint32_t i = 0; i < sc->label_field_count; i++)
+        ls->label_fields[i] = sc->label_fields[i];
+    ls->structured_metadata = sc->structured_metadata;
+    ls->batch_entries       = sc->batch_entries;
+    ls->batch_bytes         = sc->batch_bytes;
+    ls->batch_timeout_ms    = sc->batch_timeout_ms;
+    ls->memo_idx            = -1;
+    str_copy(ls->path, sizeof(ls->path), path);
+    str_copy(ls->node, sizeof(ls->node), node ? node : "");
+
+    if (sc->tenant && !(ls->tenant = strdup(sc->tenant)))
+        goto fail;
+
+    ls->recs = calloc(sc->batch_entries, sizeof(*ls->recs));
+    ls->next = calloc(sc->batch_entries, sizeof(*ls->next));
+    if (!ls->recs || !ls->next)
+        goto fail;
+
+    http_config hcfg = {
+        .host               = host,
+        .port               = port,
+        .tls                = tls,
+        .ca_file            = sc->ca_file,
+        .insecure           = sc->insecure,
+        .connect_timeout_ms = 10000,
+        .request_timeout_ms = (uint32_t)sc->timeout_ms,
+        .max_response_bytes = 64 * 1024,
+    };
+    ls->http = http_new(l, &hcfg);
+    if (!ls->http)
+        goto fail;
+
+    ls->timer = loop_timer_new(l, NULL, NULL);
+    if (!ls->timer)
+        goto fail;
+
+    if (!sink_init(&ls->base, sc->name, &LOKI_VTABLE, sc->queue_records, sc->queue_bytes))
+        goto fail;
+
+    ls->m_batches = metrics_series(
+        metrics_define("logagent_loki_pushes_total", METRIC_COUNTER,
+                       "Push requests Loki accepted.", "sink"), ls->base.name);
+    ls->m_retries = metrics_series(
+        metrics_define("logagent_loki_retries_total", METRIC_COUNTER,
+                       "Push attempts that will be tried again.", "sink"), ls->base.name);
+    ls->m_bytes = metrics_series(
+        metrics_define("logagent_loki_sent_bytes_total", METRIC_COUNTER,
+                       "Compressed bytes accepted by Loki.", "sink"), ls->base.name);
+
+    log_info("sink %s: pushing to %s%s", sc->name, sc->url, tls ? "" : " (plain HTTP)");
+    return &ls->base;
+
+fail:
+    if (ls->timer)
+        loop_timer_cancel(l, ls->timer);
+    http_free(ls->http);
+    free(ls->recs);
+    free(ls->next);
+    free(ls->tenant);
+    free(ls);
+    return NULL;
+}

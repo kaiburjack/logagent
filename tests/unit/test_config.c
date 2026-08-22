@@ -1,0 +1,572 @@
+#include <string.h>
+
+#include "config.h"
+#include "suites.h"
+#include "test.h"
+
+static char g_err[CONFIG_ERROR_MAX];
+
+static config *load(const char *text)
+{
+    g_err[0] = '\0';
+    return config_parse(text, strlen(text), g_err, sizeof(g_err));
+}
+
+/* Asserts that a document is rejected and that the message mentions `hint`,
+ * because an error nobody can act on is barely better than no error. */
+static void reject(const char *text, const char *hint)
+{
+    config *c = load(text);
+    CHECK(c == NULL);
+    if (c) {
+        config_free(c);
+        return;
+    }
+    CHECK(g_err[0] != '\0');
+    if (hint && !strstr(g_err, hint))
+        test_failf(__FILE__, __LINE__, "error \"%s\" does not mention \"%s\"", g_err, hint);
+}
+
+static void test_defaults(void)
+{
+    config *c = config_defaults();
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    CHECK_STR(c->input.pods_dir, "/var/log/pods");
+    CHECK(c->input.start_at_end);
+    CHECK(!c->input.collect_self);
+    CHECK_U64(c->input.read_chunk, 64 * 1024);
+    CHECK_STR(c->checkpoint.path, "/var/lib/logagent/positions");
+    CHECK_STR(c->telemetry.listen, "0.0.0.0:9550");
+    CHECK(c->telemetry.level == LOG_INFO);
+    CHECK(c->json.enabled);
+    CHECK(c->multiline.dflt.mode == ML_NONE);
+
+    /* One stdout sink and a catch-all route: a working agent with no file. */
+    CHECK_U64(c->sink_count, 1);
+    CHECK_STR(c->sinks[0].name, "stdout");
+    CHECK_U64(c->routes.count, 1);
+    CHECK_U64(c->routes.rules[0].sinks, 1);
+    CHECK(!c->routes.rules[0].drop);
+    CHECK(c->generation != 0);
+
+    config_free(c);
+}
+
+/* An empty document is a valid one: it means "the defaults". */
+static void test_empty_document(void)
+{
+    config *c = load("# nothing here\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK_STR(c->input.pods_dir, "/var/log/pods");
+        config_free(c);
+    }
+}
+
+static void test_partial_override(void)
+{
+    config *c = load("input:\n"
+                     "  pods_dir: /tmp/pods\n"
+                     "  start_position: beginning\n"
+                     "  read_chunk: 8KB\n"
+                     "checkpoint: { path: /tmp/pos, interval: 1s }\n"
+                     "telemetry: { listen: \"127.0.0.1:0\", log_level: debug }\n");
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    CHECK_STR(c->input.pods_dir, "/tmp/pods");
+    CHECK(!c->input.start_at_end);
+    CHECK_U64(c->input.read_chunk, 8192);
+    CHECK_STR(c->checkpoint.path, "/tmp/pos");
+    CHECK_U64(c->checkpoint.interval_ms, 1000);
+    CHECK_STR(c->telemetry.listen, "127.0.0.1:0");
+    CHECK(c->telemetry.level == LOG_DEBUG);
+
+    /* Everything not mentioned keeps its default. */
+    CHECK_U64(c->input.max_open_files, 512);
+    CHECK_U64(c->sink_count, 1);
+
+    config_free(c);
+}
+
+static void test_sinks_and_routes(void)
+{
+    config *c = load("sinks:\n"
+                     "  - name: primary\n"
+                     "    type: stdout\n"
+                     "    path: /tmp/a.ndjson\n"
+                     "  - { name: secondary, type: stdout, path: /tmp/b.ndjson }\n"
+                     "routes:\n"
+                     "  - match: { container: noisy }\n"
+                     "    action: drop\n"
+                     "  - match: { namespace: \"prod-*\", stream: stderr }\n"
+                     "    sinks: [primary, secondary]\n"
+                     "  - match: {}\n"
+                     "    sinks: [primary]\n");
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    CHECK_U64(c->sink_count, 2);
+    CHECK_STR(c->sinks[0].name, "primary");
+    CHECK_STR(c->sinks[1].path, "/tmp/b.ndjson");
+    CHECK_U64((uint64_t)config_sink_index(c, "secondary"), 1);
+    CHECK(config_sink_index(c, "nope") == -1);
+
+    CHECK_U64(c->routes.count, 3);
+    CHECK(c->routes.rules[0].drop);
+    CHECK_STR(c->routes.rules[0].match.container, "noisy");
+    CHECK_U64(c->routes.rules[1].sinks, 0x3);
+    CHECK(c->routes.rules[1].match.has_stream);
+    CHECK(c->routes.rules[1].match.stream == LOG_STREAM_STDERR);
+    CHECK_U64(c->routes.rules[2].sinks, 0x1);
+    /* An empty match block matches everything. */
+    CHECK(c->routes.rules[2].match.namespace_ == NULL);
+
+    config_free(c);
+}
+
+static void test_filters(void)
+{
+    config *c = load("input:\n"
+                     "  include:\n"
+                     "    - { namespace: \"prod-*\" }\n"
+                     "    - { label: \"logging=enabled\" }\n"
+                     "  exclude:\n"
+                     "    - { container: istio-proxy }\n"
+                     "    - { annotation: \"logagent.dev/exclude\" }\n");
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    const filter_set *f = &c->input.filter;
+    CHECK_U64(f->include_count, 2);
+    CHECK_U64(f->exclude_count, 2);
+    CHECK_STR(f->include[0].namespace_, "prod-*");
+
+    /* "key=value" splits; a bare key tests presence. */
+    CHECK_STR(f->include[1].label.key, "logging");
+    CHECK_STR(f->include[1].label.value, "enabled");
+    CHECK_STR(f->exclude[1].annotation.key, "logagent.dev/exclude");
+    CHECK(f->exclude[1].annotation.value == NULL);
+
+    CHECK(filter_needs_meta(f));
+    config_free(c);
+}
+
+static void test_multiline(void)
+{
+    config *c = load("parse:\n"
+                     "  multiline:\n"
+                     "    default: java\n"
+                     "    flush_timeout: 2s\n"
+                     "    max_lines: 200\n"
+                     "    max_bytes: 32KB\n"
+                     "    rules:\n"
+                     "      - match: { container: py }\n"
+                     "        mode: python\n"
+                     "      - match: { namespace: \"ts-*\" }\n"
+                     "        mode: pattern\n"
+                     "        start: \"[0-9][0-9][0-9][0-9]-*\"\n"
+                     "        max_lines: 10\n");
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    CHECK(c->multiline.dflt.mode == ML_JAVA);
+    CHECK_U64(c->multiline.dflt.flush_timeout_ms, 2000);
+    CHECK_U64(c->multiline.rule_count, 2);
+
+    pod_identity py = { .namespace_ = (char *)"any", .pod = (char *)"p",
+                        .container = (char *)"py" };
+    const multiline_rule *r = config_multiline_for(c, &py);
+    CHECK(r->mode == ML_PYTHON);
+    /* Overrides inherit the guard rails they do not restate. */
+    CHECK_U64(r->flush_timeout_ms, 2000);
+    CHECK_U64(r->max_lines, 200);
+
+    pod_identity ts = { .namespace_ = (char *)"ts-1", .pod = (char *)"p",
+                        .container = (char *)"c" };
+    r = config_multiline_for(c, &ts);
+    CHECK(r->mode == ML_PATTERN);
+    CHECK_STR(r->start, "[0-9][0-9][0-9][0-9]-*");
+    CHECK_U64(r->max_lines, 10);
+
+    pod_identity other = { .namespace_ = (char *)"x", .pod = (char *)"p",
+                           .container = (char *)"c" };
+    CHECK(config_multiline_for(c, &other)->mode == ML_JAVA);
+
+    config_free(c);
+}
+
+static void test_json_parse_section(void)
+{
+    config *c = load("parse:\n"
+                     "  json:\n"
+                     "    enabled: true\n"
+                     "    severity_keys: [lvl, level]\n"
+                     "    time_keys: [at]\n"
+                     "    message_keys: [text]\n"
+                     "    max_fields: 8\n"
+                     "    max_field_bytes: 256\n"
+                     "    lift_fields: false\n");
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    CHECK(c->json.enabled);
+    CHECK(!c->json.lift_fields);
+    CHECK_U64(c->json.severity_key_count, 2);
+    CHECK_STR(c->json.severity_keys[0], "lvl");
+    CHECK_U64(c->json.time_key_count, 1);
+    CHECK_STR(c->json.message_keys[0], "text");
+    CHECK_U64(c->json.max_fields, 8);
+    CHECK_U64(c->json.max_field_bytes, 256);
+
+    config_free(c);
+}
+
+/* A misspelled setting has to be an error. Silently ignoring it is the
+ * configuration bug that takes longest to find. */
+static void test_unknown_keys(void)
+{
+    reject("inputt:\n  pods_dir: /x\n", "inputt");
+    reject("input:\n  pods_dirr: /x\n", "pods_dirr");
+    reject("parse:\n  json:\n    enable: true\n", "enable");
+    reject("routes:\n  - match: { namesapce: x }\n    action: drop\n", "namesapce");
+}
+
+static void test_type_errors(void)
+{
+    reject("input: 5\n", "must be a map");
+    reject("input:\n  pods_dir: []\n", "must be a value");
+    reject("input:\n  max_open_files: lots\n", "whole number");
+    reject("input:\n  read_chunk: 5 apples\n", "size");
+    reject("checkpoint:\n  interval: soon\n", "duration");
+    reject("input:\n  start_position: middle\n", "start_position");
+    reject("telemetry:\n  log_level: shout\n", "log_level");
+    reject("input:\n  include: {}\n", "must be a list");
+}
+
+static void test_range_checks(void)
+{
+    reject("input:\n  read_chunk: 16\n", "between");
+    reject("input:\n  max_open_files: 0\n", "between");
+    reject("input:\n  max_line_bytes: 1MB\n  max_record_bytes: 2KB\n", "at least");
+}
+
+static void test_sink_and_route_errors(void)
+{
+    reject("sinks: []\n", "must not be empty");
+    reject("sinks:\n  - { type: stdout }\n", "name and a type");
+    reject("sinks:\n  - { name: a, type: stdout }\n  - { name: a, type: stdout }\n",
+           "two sinks are named");
+    reject("sinks:\n  - { name: a, type: kafka }\n", "not implemented");
+    reject("routes: []\n", "must not be empty");
+    reject("routes:\n  - match: {}\n", "must name sinks");
+    reject("routes:\n  - { match: {}, sinks: [ghost] }\n", "not configured");
+    reject("routes:\n  - { match: {}, action: keep }\n", "only be \"drop\"");
+    reject("routes:\n  - { match: {}, action: drop, sinks: [stdout] }\n",
+           "both action and sinks");
+    reject("routes:\n  - { match: {}, sinks: [] }\n", "empty");
+}
+
+/* The Loki sink has settings the stdout sink does not, and getting one of
+ * them wrong should be a startup error rather than a stream that quietly
+ * lands somewhere unexpected. */
+static void test_loki_sink(void)
+{
+    reject("sinks:\n  - { name: a, type: loki }\n", "needs a url");
+    reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", labels: [nope] }\n",
+           "is not a label");
+    reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", labels: [] }\n",
+           "at least one stream label");
+
+    config *c = load("sinks:\n"
+                   "  - name: loki\n"
+                   "    type: loki\n"
+                   "    url: \"http://loki.monitoring:3100/loki/api/v1/push\"\n"
+                   "    tenant: team-a\n"
+                   "    batch_bytes: 2MB\n"
+                   "    batch_timeout: 250ms\n"
+                   "    structured_metadata: false\n"
+                   "    labels: [namespace, container]\n"
+                   "routes:\n  - { match: {}, sinks: [loki] }\n");
+    CHECK_U64(c->sink_count, 1);
+    CHECK_STR(c->sinks[0].type, "loki");
+    CHECK_STR(c->sinks[0].tenant, "team-a");
+    CHECK_U64(c->sinks[0].batch_bytes, 2u << 20);
+    CHECK_U64(c->sinks[0].batch_timeout_ms, 250);
+    CHECK(!c->sinks[0].structured_metadata);
+    CHECK_U64(c->sinks[0].labels, SINK_LABEL_NAMESPACE | SINK_LABEL_CONTAINER);
+    config_free(c);
+
+    /* The default label set is the one documented in docs/config.md: the two
+     * facts worth indexing, with everything else travelling as structured
+     * metadata rather than as a stream identity. */
+    c = load("sinks:\n  - { name: l, type: loki, url: \"http://x:3100/p\" }\n"
+           "routes:\n  - { match: {}, sinks: [l] }\n");
+    CHECK_U64(c->sinks[0].labels, SINK_LABEL_APP | SINK_LABEL_CONTAINER);
+    CHECK(c->sinks[0].structured_metadata);
+    config_free(c);
+}
+
+/* parse.text has to be accepted whatever else the parse block does or does not
+ * contain. It once was not: the binder looked at it only on the path taken by
+ * a config that also had multiline *rules*, so every other config was told
+ * "unknown setting text" -- which is the worst kind of error, because the
+ * setting is right there in the documentation. */
+static void test_text_parsing_section(void)
+{
+    config *c = load("parse:\n"
+                     "  text:\n"
+                     "    default: logfmt\n"
+                     "routes:\n  - { match: {}, sinks: [stdout] }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK(c->text.dflt == TEXT_LOGFMT);
+        config_free(c);
+    }
+
+    /* Alongside a multiline block that has no rules of its own -- the exact
+     * shape that used to be rejected. */
+    c = load("parse:\n"
+             "  json: { enabled: true }\n"
+             "  multiline:\n"
+             "    default: java\n"
+             "  text:\n"
+             "    rules:\n"
+             "      - { match: { container: istio-proxy }, mode: istio }\n"
+             "routes:\n  - { match: {}, sinks: [stdout] }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK_U64(c->text.rule_count, 1);
+        pod_identity proxy = { .namespace_ = (char *)"prod", .pod = (char *)"p",
+                               .container = (char *)"istio-proxy" };
+        pod_identity other = { .namespace_ = (char *)"prod", .pod = (char *)"p",
+                               .container = (char *)"app" };
+        CHECK(config_text_for(c, &proxy) == TEXT_ISTIO);
+        CHECK(config_text_for(c, &other) == TEXT_NONE);
+        config_free(c);
+    }
+
+    reject("parse:\n  text:\n    default: yaml\n", "none, logfmt, istio or envoy");
+    reject("parse:\n"
+           "  text:\n"
+           "    rules:\n"
+           "      - { match: { stream: stderr }, mode: logfmt }\n",
+           "cannot use stream or min_severity");
+}
+
+static void test_cloud_logging_sink(void)
+{
+    /* Unlike Loki, the endpoint has a correct default -- there is exactly one
+     * Cloud Logging -- so a sink with nothing but a type is valid. */
+    config *c = load("sinks:\n  - { name: gcp, type: cloud_logging }\n"
+                     "routes:\n  - { match: {}, sinks: [gcp] }\n");
+    CHECK_U64(c->sink_count, 1);
+    CHECK_STR(c->sinks[0].type, "cloud_logging");
+    CHECK(c->sinks[0].url == NULL);
+    CHECK(c->sinks[0].project == NULL);
+    config_free(c);
+
+    c = load("sinks:\n"
+             "  - name: gcp\n"
+             "    type: cloud_logging\n"
+             "    project: my-project\n"
+             "    cluster: my-cluster\n"
+             "    location: europe-west3\n"
+             "    metadata_endpoint: \"127.0.0.1:8080\"\n"
+             "    batch_entries: 500\n"
+             "    batch_timeout: 2s\n"
+             "routes:\n  - { match: {}, sinks: [gcp] }\n");
+    CHECK_STR(c->sinks[0].project, "my-project");
+    CHECK_STR(c->sinks[0].cluster, "my-cluster");
+    CHECK_STR(c->sinks[0].location, "europe-west3");
+    CHECK_STR(c->sinks[0].metadata_endpoint, "127.0.0.1:8080");
+    CHECK_U64(c->sinks[0].batch_entries, 500);
+    CHECK_U64(c->sinks[0].batch_timeout_ms, 2000);
+    config_free(c);
+
+    reject("sinks:\n  - { name: a, type: kafka }\n", "is not implemented yet");
+}
+
+/* Indexing a value that came out of the log line rather than out of the path.
+ * Useful for a status code, dangerous for a request id, so the names are
+ * validated and the list is short. */
+static void test_loki_label_fields(void)
+{
+    config *c = load("sinks:\n"
+                     "  - name: loki\n"
+                     "    type: loki\n"
+                     "    url: \"http://loki:3100/loki/api/v1/push\"\n"
+                     "    labels: [app, container]\n"
+                     "    label_fields: [response_code]\n"
+                     "routes:\n  - { match: {}, sinks: [loki] }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK_U64(c->sinks[0].label_field_count, 1);
+        CHECK_STR(c->sinks[0].label_fields[0], "response_code");
+        config_free(c);
+    }
+
+    /* Loki validates label names and rejects the whole push if one is
+     * malformed, so a name it would refuse is refused here instead. */
+    reject("sinks:\n"
+           "  - { name: l, type: loki, url: \"http://x:3100/p\", label_fields: [\"has-dash\"] }\n",
+           "not a usable label name");
+    reject("sinks:\n"
+           "  - { name: l, type: loki, url: \"http://x:3100/p\", "
+           "label_fields: [a, b, c, d, e] }\n",
+           "at most 4");
+}
+
+/* Filters decide about a whole file, so they cannot test things that vary per
+ * record; multiline rules are consulted per line, so they cannot wait for pod
+ * metadata either. Both are worth saying out loud at load time. */
+static void test_scope_errors(void)
+{
+    reject("input:\n  exclude:\n    - { container: c, stream: stderr }\n", "stream");
+    reject("input:\n  include:\n    - { namespace: n, min_severity: warn }\n", "min_severity");
+    reject("input:\n  include:\n    - {}\n", "at least one of");
+    reject("parse:\n  multiline:\n    rules:\n"
+           "      - match: { label: \"a=b\" }\n        mode: java\n",
+           "label or annotation");
+}
+
+static void test_multiline_pattern_errors(void)
+{
+    reject("parse:\n  multiline:\n    default: pattern\n", "neither start nor continuation");
+    reject("parse:\n  multiline:\n    default: java\n    start: \"x*\"\n", "only apply to mode");
+    reject("parse:\n  multiline:\n    default: none\n"
+           "    rules:\n      - { match: { container: c }, mode: pattern }\n",
+           "neither start nor continuation");
+    reject("parse:\n  multiline:\n    default: nope\n", "not a mode");
+}
+
+/* What can and cannot change under a running agent. */
+static void test_reload_rules(void)
+{
+    config *base = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n");
+    CHECK(base != NULL);
+    if (!base)
+        return;
+
+    char    err[CONFIG_ERROR_MAX];
+    config *same = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
+                        "routes:\n  - { match: {}, action: drop }\n");
+    CHECK(same != NULL);
+    if (same) {
+        /* Routes are exactly the kind of thing a reload is for. */
+        CHECK(config_reload_ok(base, same, err, sizeof(err)));
+        /* And each load gets its own generation, which is what invalidates the
+         * per-source caches that point into the old arena. */
+        CHECK(base->generation != same->generation);
+        config_free(same);
+    }
+
+    config *moved = load("input: { pods_dir: /b }\ncheckpoint: { path: /p }\n");
+    CHECK(moved != NULL);
+    if (moved) {
+        err[0] = '\0';
+        CHECK(!config_reload_ok(base, moved, err, sizeof(err)));
+        CHECK(strstr(err, "pods_dir") != NULL);
+        config_free(moved);
+    }
+
+    config *repositioned = load("input: { pods_dir: /a }\ncheckpoint: { path: /q }\n");
+    CHECK(repositioned != NULL);
+    if (repositioned) {
+        CHECK(!config_reload_ok(base, repositioned, err, sizeof(err)));
+        config_free(repositioned);
+    }
+
+    config *resized = load("input: { pods_dir: /a, read_chunk: 128KB }\n"
+                           "checkpoint: { path: /p }\n");
+    CHECK(resized != NULL);
+    if (resized) {
+        CHECK(!config_reload_ok(base, resized, err, sizeof(err)));
+        config_free(resized);
+    }
+
+    config *extra_sink = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
+                              "sinks:\n  - { name: a, type: stdout }\n"
+                              "  - { name: b, type: stdout }\n"
+                              "routes:\n  - { match: {}, sinks: [a, b] }\n");
+    CHECK(extra_sink != NULL);
+    if (extra_sink) {
+        err[0] = '\0';
+        CHECK(!config_reload_ok(base, extra_sink, err, sizeof(err)));
+        CHECK(strstr(err, "sinks") != NULL);
+        config_free(extra_sink);
+    }
+
+    config_free(base);
+}
+
+/* The example from the documentation has to parse; it is the first thing
+ * anyone copies. */
+static void test_documented_example(void)
+{
+    config *c = load(
+        "input:\n"
+        "  pods_dir: /var/log/pods\n"
+        "  start_position: end\n"
+        "  read_chunk: 64KB\n"
+        "  max_line_bytes: 256KB\n"
+        "  exclude:\n"
+        "    - { namespace: kube-system, container: istio-proxy }\n"
+        "checkpoint: { path: /var/lib/logagent/positions, interval: 5s }\n"
+        "buffer:     { max_bytes: 16MB, max_records: 8192 }\n"
+        "parse:\n"
+        "  json:\n"
+        "    enabled: true\n"
+        "    severity_keys: [level, severity, lvl]\n"
+        "    time_keys: [time, ts, timestamp]\n"
+        "    message_keys: [msg, message]\n"
+        "  multiline: { default: none, flush_timeout: 1s, max_lines: 500, max_bytes: 64KB }\n"
+        "sinks:\n"
+        "  - { name: dev, type: stdout, path: \"-\" }\n"
+        "routes:\n"
+        "  - { match: { namespace: kube-system }, action: drop }\n"
+        "  - { match: {}, sinks: [dev] }\n"
+        "telemetry: { listen: \"0.0.0.0:9550\", log_level: info }\n");
+
+    CHECK(c != NULL);
+    if (!c) {
+        test_failf(__FILE__, __LINE__, "documented example failed: %s", g_err);
+        return;
+    }
+    CHECK_U64(c->sink_count, 1);
+    CHECK_U64(c->routes.count, 2);
+    CHECK_U64(c->input.filter.exclude_count, 1);
+    CHECK_U64(c->buffer.queue_bytes, 16u * 1024 * 1024);
+    config_free(c);
+}
+
+void suite_config(void)
+{
+    test_run("config/defaults", test_defaults);
+    test_run("config/empty-document", test_empty_document);
+    test_run("config/partial-override", test_partial_override);
+    test_run("config/sinks-and-routes", test_sinks_and_routes);
+    test_run("config/filters", test_filters);
+    test_run("config/multiline", test_multiline);
+    test_run("config/parse-json", test_json_parse_section);
+    test_run("config/unknown-keys", test_unknown_keys);
+    test_run("config/type-errors", test_type_errors);
+    test_run("config/range-checks", test_range_checks);
+    test_run("config/sink-and-route-errors", test_sink_and_route_errors);
+    test_run("config/loki-sink", test_loki_sink);
+    test_run("config/text-parsing", test_text_parsing_section);
+    test_run("config/loki-label-fields", test_loki_label_fields);
+    test_run("config/cloud-logging-sink", test_cloud_logging_sink);
+    test_run("config/scope-errors", test_scope_errors);
+    test_run("config/multiline-pattern-errors", test_multiline_pattern_errors);
+    test_run("config/reload-rules", test_reload_rules);
+    test_run("config/documented-example", test_documented_example);
+}

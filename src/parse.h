@@ -1,0 +1,87 @@
+/* parse.h -- reading structure out of an application's log line.
+ *
+ * Most modern services log JSON objects. Shipping those as opaque strings
+ * wastes the structure: the entry already carries its own timestamp (more
+ * accurate than the kubelet's, which is when the write reached the runtime),
+ * its own severity, and a human message buried among machine fields.
+ *
+ * So a line that parses as a JSON object gets three things taken out of it:
+ *
+ *   time     -- overrides the CRI timestamp
+ *   severity -- otherwise unknown, since a CRI stream is not a level
+ *   message  -- becomes the record's text; the rest becomes fields
+ *
+ * A line that is not JSON, or is JSON but not an object, passes through
+ * untouched. That is the common case and it must stay cheap: a single
+ * character check rejects it before the parser is entered.
+ */
+#ifndef LOGAGENT_PARSE_H
+#define LOGAGENT_PARSE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "record.h"
+#include "util.h"
+
+/* Plenty for the key lists a configuration realistically names. */
+#define PARSE_MAX_KEYS 16
+/* Hard ceiling on fields lifted from one line, independent of configuration:
+ * label cardinality is what kills a log backend, and one badly-behaved service
+ * should not be able to do it. */
+#define PARSE_MAX_FIELDS 64
+
+typedef struct {
+    bool enabled;
+
+    /* Candidate key names, tried in order; the first one present wins. */
+    const char *severity_keys[PARSE_MAX_KEYS];
+    uint32_t    severity_key_count;
+    const char *time_keys[PARSE_MAX_KEYS];
+    uint32_t    time_key_count;
+    const char *message_keys[PARSE_MAX_KEYS];
+    uint32_t    message_key_count;
+
+    /* Whether the remaining top-level members become record fields. Keys
+     * consumed as message, time or severity are never lifted again. */
+    bool     lift_fields;
+    uint32_t max_fields;
+    size_t   max_field_bytes; /* longer values are cut, with a "..." marker */
+    size_t   max_line_bytes;  /* longer lines are not even offered to the parser */
+} json_parse_config;
+
+typedef struct {
+    bool         matched;  /* the line was a JSON object */
+    bool         has_ts;   /* a time key resolved */
+    uint64_t     ts_ns;
+    log_severity severity;
+
+    /* The message. Points into `scratch` or into the caller's input, and stays
+     * valid until either is reused. */
+    const char *msg;
+    size_t      msg_len;
+
+    log_field fields[PARSE_MAX_FIELDS];
+    uint32_t  field_count;
+} parsed_line;
+
+void parse_config_defaults(json_parse_config *cfg);
+
+/* Attempts to lift structure out of one line. Returns false -- leaving *out
+ * entirely empty, message included -- when the line is not a JSON object, when
+ * parsing fails, or when parsing is disabled.
+ *
+ * Empty, and not "the line as the message": a parser that did not recognise
+ * its input must not leave anything behind for the next one to trip over.
+ * Filling in the message here once meant the text parsers saw a message
+ * already present, decided theirs was a duplicate, and filed it under metadata
+ * while the raw line travelled as the record. The caller supplies the fallback
+ * when every parser has declined; see pipeline.c.
+ *
+ * `scratch` and `rendered` are working memory owned by the caller; both are
+ * reset on entry, and everything *out points at lives in one of them. */
+bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, const char *line,
+                size_t len, parsed_line *out);
+
+#endif /* LOGAGENT_PARSE_H */

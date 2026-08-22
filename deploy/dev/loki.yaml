@@ -1,0 +1,139 @@
+# Single-binary Loki for development and integration testing.
+#
+# Monolithic mode, filesystem storage on an emptyDir: disposable on purpose.
+# This is NOT a production Loki deployment -- it exists so the agent's Loki
+# sink can be tested against a real server rather than a stub.
+#
+#   kubectl apply -f deploy/dev/loki.yaml
+#
+# Push endpoint: http://loki.loki-dev:3100/loki/api/v1/push
+#
+# Note the short form. Scripts address this service as "loki.loki-dev" and let
+# the pod's search domains finish the name, because the DNS domain is not the
+# same everywhere: kind uses the usual "cluster.local" but the GKE cluster this
+# was first developed against was created with "kb-test". Anything hardcoding
+# ".svc.cluster.local" is portable to exactly one of them.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: loki-dev
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loki
+  namespace: loki-dev
+data:
+  loki.yaml: |
+    auth_enabled: false
+
+    server:
+      http_listen_port: 3100
+      grpc_listen_port: 9096
+      log_level: info
+
+    common:
+      instance_addr: 127.0.0.1
+      path_prefix: /loki
+      storage:
+        filesystem:
+          chunks_directory: /loki/chunks
+          rules_directory: /loki/rules
+      replication_factor: 1
+      ring:
+        kvstore:
+          store: inmemory
+
+    schema_config:
+      configs:
+        # v13 + tsdb is what structured metadata requires, and the agent's
+        # Loki sink puts pod labels and lifted JSON fields there.
+        - from: 2024-01-01
+          store: tsdb
+          object_store: filesystem
+          schema: v13
+          index:
+            prefix: index_
+            period: 24h
+
+    limits_config:
+      allow_structured_metadata: true
+      volume_enabled: true
+      reject_old_samples: false
+      # Generous for a test rig: we deliberately push bursts at this thing.
+      ingestion_rate_mb: 32
+      ingestion_burst_size_mb: 64
+      per_stream_rate_limit: 32MB
+      per_stream_rate_limit_burst: 64MB
+
+    ruler:
+      storage:
+        type: local
+        local:
+          directory: /loki/rules
+
+    analytics:
+      reporting_enabled: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: loki
+  namespace: loki-dev
+spec:
+  selector:
+    app: loki
+  ports:
+    - name: http
+      port: 3100
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loki
+  namespace: loki-dev
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: loki
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: loki
+    spec:
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: loki
+          image: grafana/loki:latest
+          args: ["-config.file=/etc/loki/loki.yaml"]
+          ports:
+            - name: http
+              containerPort: 3100
+            - name: grpc
+              containerPort: 9096
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 5
+          resources:
+            requests: {cpu: "100m", memory: "256Mi"}
+            limits: {cpu: "2", memory: "2Gi"}
+          volumeMounts:
+            - {name: config, mountPath: /etc/loki}
+            - {name: data, mountPath: /loki}
+      volumes:
+        - name: config
+          configMap:
+            name: loki
+        - name: data
+          emptyDir: {}

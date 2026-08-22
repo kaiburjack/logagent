@@ -1,0 +1,770 @@
+#include "conn.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "log.h"
+#include "metrics.h"
+#include "util.h"
+
+#if LOGAGENT_HAVE_TLS
+#  include <mbedtls/ctr_drbg.h>
+#  include <mbedtls/entropy.h>
+#  include <mbedtls/error.h>
+/* Only for the MBEDTLS_ERR_NET_* constants: MBEDTLS_NET_C is switched off in
+ * our configuration precisely so that nobody can reach for mbedTLS's own
+ * blocking socket layer by accident. The callbacks below are the transport. */
+#  include <mbedtls/net_sockets.h>
+#  include <mbedtls/ssl.h>
+#  include <mbedtls/x509_crt.h>
+#endif
+
+#define CONN_HOST_MAX       256
+#define CONN_ERR_MAX        192
+#define CONN_DEFAULT_TIMEOUT 10000u
+
+/* ------------------------------------------------------------------ DNS --
+ *
+ * getaddrinfo() is the one call in the whole agent that blocks the event
+ * loop, so it is worth going out of the way to make it rare: resolve only
+ * when a connection is actually being established, and remember the answer
+ * for a minute. A kube-dns outage then costs at most one stall per host per
+ * minute rather than one per reconnect.
+ *
+ * logagent_dns_block_ms_total measures exactly how much the loop lost to it,
+ * which is the number to look at before deciding whether the asynchronous
+ * resolver in the design notes is worth writing.
+ */
+
+#define DNS_CACHE_SIZE 8
+#define DNS_TTL_MS     60000u
+#define DNS_SLOW_MS    250u
+
+typedef struct {
+    char                    host[CONN_HOST_MAX];
+    uint16_t                port;
+    struct sockaddr_storage addr;
+    socklen_t               addr_len;
+    uint64_t                expires_ms;
+} dns_entry;
+
+static dns_entry g_dns[DNS_CACHE_SIZE];
+static unsigned  g_dns_next; /* round-robin eviction */
+
+static struct {
+    metric *hit;
+    metric *miss;
+    metric *error;
+    metric *block_ms;
+} g_dns_metrics;
+
+static void dns_metrics_init(void)
+{
+    if (g_dns_metrics.hit)
+        return;
+    metric_family *f = metrics_define("logagent_dns_lookups_total", METRIC_COUNTER,
+                                      "Host lookups, by whether the cache answered them.",
+                                      "result");
+    g_dns_metrics.hit   = metrics_series(f, "hit");
+    g_dns_metrics.miss  = metrics_series(f, "miss");
+    g_dns_metrics.error = metrics_series(f, "error");
+    g_dns_metrics.block_ms =
+        metrics_series(metrics_define("logagent_dns_block_ms_total", METRIC_COUNTER,
+                                      "Milliseconds the event loop spent inside getaddrinfo.",
+                                      NULL),
+                       NULL);
+}
+
+void conn_dns_flush(void)
+{
+    memset(g_dns, 0, sizeof(g_dns));
+    g_dns_next = 0;
+}
+
+static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage *out,
+                       socklen_t *out_len, char *err, size_t errcap)
+{
+    dns_metrics_init();
+
+    uint64_t now = now_mono_ms();
+    for (unsigned i = 0; i < DNS_CACHE_SIZE; i++) {
+        dns_entry *e = &g_dns[i];
+        if (e->addr_len && e->port == port && e->expires_ms > now &&
+            strcmp(e->host, host) == 0) {
+            *out     = e->addr;
+            *out_len = e->addr_len;
+            metric_inc(g_dns_metrics.hit);
+            return true;
+        }
+    }
+
+    char portstr[8];
+    snprintf(portstr, sizeof(portstr), "%u", (unsigned)port);
+
+    struct addrinfo hints = {
+        .ai_family   = AF_UNSPEC,
+        .ai_socktype = SOCK_STREAM,
+        .ai_protocol = IPPROTO_TCP,
+        .ai_flags    = AI_ADDRCONFIG,
+    };
+    struct addrinfo *res = NULL;
+
+    uint64_t started = now_mono_ms();
+    int      rc      = getaddrinfo(host, portstr, &hints, &res);
+    uint64_t spent   = now_mono_ms() - started;
+
+    metric_add(g_dns_metrics.block_ms, spent);
+    if (spent >= DNS_SLOW_MS)
+        log_warn("dns: resolving %s took %" PRIu64 "ms, blocking the event loop", host, spent);
+
+    if (rc != 0 || !res) {
+        metric_inc(g_dns_metrics.error);
+        snprintf(err, errcap, "cannot resolve %.128s: %s", host, gai_strerror(rc));
+        if (res)
+            freeaddrinfo(res);
+        return false;
+    }
+    metric_inc(g_dns_metrics.miss);
+
+    memcpy(out, res->ai_addr, res->ai_addrlen);
+    *out_len = res->ai_addrlen;
+    freeaddrinfo(res);
+
+    dns_entry *e = &g_dns[g_dns_next++ % DNS_CACHE_SIZE];
+    str_copy(e->host, sizeof(e->host), host);
+    e->port       = port;
+    e->addr       = *out;
+    e->addr_len   = *out_len;
+    e->expires_ms = now_mono_ms() + DNS_TTL_MS;
+    return true;
+}
+
+/* ----------------------------------------------------------------- conn -- */
+
+struct conn {
+    evloop       *loop;
+    conn_event_fn cb;
+    void         *ud;
+
+    char     host[CONN_HOST_MAX];
+    uint16_t port;
+    bool     tls;
+    bool     insecure;
+    char    *ca_file;
+    char    *ca_pem;
+    uint32_t connect_timeout_ms;
+
+    int        fd;
+    conn_state state;
+    char       err[CONN_ERR_MAX];
+    uint64_t   deadline_ms;
+
+    bool     want_write;    /* the owner has something to send */
+    bool     io_want_read;  /* the transport needs the other direction */
+    bool     io_want_write;
+    uint32_t registered;    /* current epoll interest */
+    bool     in_loop;
+
+    /* Pins the arguments of a write that returned CONN_AGAIN. */
+    const void *pending_ptr;
+    size_t      pending_len;
+
+#if LOGAGENT_HAVE_TLS
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config  ssl_conf;
+    mbedtls_x509_crt    ca;
+    bool                tls_started;
+#endif
+};
+
+static void fail(conn *c, const char *fmt, ...) LA_PRINTF(2, 3);
+
+static void fail(conn *c, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(c->err, sizeof(c->err), fmt, ap);
+    va_end(ap);
+
+    c->state = CONN_FAILED;
+    /* Stop watching a dead socket. EPOLLERR and EPOLLHUP are reported whatever
+     * the interest mask says, so leaving it registered would spin the loop. */
+    if (c->in_loop && c->fd >= 0) {
+        loop_del_fd(c->loop, c->fd);
+        c->in_loop    = false;
+        c->registered = 0;
+    }
+}
+
+static void update_interest(conn *c)
+{
+    if (!c->in_loop || c->fd < 0)
+        return;
+
+    uint32_t ev;
+    switch (c->state) {
+    case CONN_CONNECTING:
+        ev = EPOLLOUT;
+        break;
+    case CONN_HANDSHAKING:
+        /* During a handshake TLS decides the direction, not the caller. */
+        ev = c->io_want_write ? EPOLLOUT : EPOLLIN;
+        break;
+    case CONN_READY:
+        ev = EPOLLIN;
+        if (c->want_write || c->io_want_write)
+            ev |= EPOLLOUT;
+        break;
+    default:
+        return;
+    }
+
+    if (ev != c->registered && loop_mod_fd(c->loop, c->fd, ev) == 0)
+        c->registered = ev;
+}
+
+/* ------------------------------------------------------------------ TLS -- */
+
+#if LOGAGENT_HAVE_TLS
+
+static mbedtls_entropy_context  g_entropy;
+static mbedtls_ctr_drbg_context g_drbg;
+static bool                     g_rng_ready;
+
+static const char *tls_strerror(int ret)
+{
+    static char msg[128];
+    mbedtls_strerror(ret, msg, sizeof(msg));
+    return msg;
+}
+
+static bool rng_init(char *err, size_t errcap)
+{
+    if (g_rng_ready)
+        return true;
+
+    mbedtls_entropy_init(&g_entropy);
+    mbedtls_ctr_drbg_init(&g_drbg);
+
+    static const char pers[] = "logagent";
+    int ret = mbedtls_ctr_drbg_seed(&g_drbg, mbedtls_entropy_func, &g_entropy,
+                                    (const unsigned char *)pers, sizeof(pers) - 1);
+    if (ret != 0) {
+        snprintf(err, errcap, "cannot seed the RNG: %s", tls_strerror(ret));
+        return false;
+    }
+    g_rng_ready = true;
+    return true;
+}
+
+/* mbedTLS calls these instead of touching the socket, which is the whole
+ * trick: a would-block from the kernel becomes WANT_READ/WANT_WRITE, and the
+ * TLS state machine suspends itself instead of spinning. */
+static int bio_send(void *ctx, const unsigned char *b, size_t len)
+{
+    conn   *c = ctx;
+    ssize_t n = send(c->fd, b, len, MSG_NOSIGNAL);
+    if (n >= 0)
+        return (int)n;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        return MBEDTLS_ERR_SSL_WANT_WRITE;
+    if (errno == EPIPE || errno == ECONNRESET)
+        return MBEDTLS_ERR_NET_CONN_RESET;
+    return MBEDTLS_ERR_NET_SEND_FAILED;
+}
+
+static int bio_recv(void *ctx, unsigned char *b, size_t len)
+{
+    conn   *c = ctx;
+    ssize_t n = recv(c->fd, b, len, 0);
+    if (n > 0)
+        return (int)n;
+    if (n == 0) {
+        /* A FIN. mbedTLS turns a zero here into MBEDTLS_ERR_SSL_CONN_EOF,
+         * which it keeps distinct from a proper close_notify -- so the two
+         * can be told apart in conn_read() rather than guessed at. */
+        return 0;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        return MBEDTLS_ERR_SSL_WANT_READ;
+    if (errno == ECONNRESET)
+        return MBEDTLS_ERR_NET_CONN_RESET;
+    return MBEDTLS_ERR_NET_RECV_FAILED;
+}
+
+static bool tls_start(conn *c)
+{
+    if (!rng_init(c->err, sizeof(c->err))) {
+        c->state = CONN_FAILED;
+        return false;
+    }
+
+    mbedtls_ssl_init(&c->ssl);
+    mbedtls_ssl_config_init(&c->ssl_conf);
+    mbedtls_x509_crt_init(&c->ca);
+    c->tls_started = true;
+
+    int ret = mbedtls_ssl_config_defaults(&c->ssl_conf, MBEDTLS_SSL_IS_CLIENT,
+                                          MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+    if (ret != 0) {
+        fail(c, "TLS defaults: %s", tls_strerror(ret));
+        return false;
+    }
+
+    if (c->insecure) {
+        mbedtls_ssl_conf_authmode(&c->ssl_conf, MBEDTLS_SSL_VERIFY_NONE);
+    } else {
+        if (c->ca_pem) {
+            /* The length must include the terminator for PEM input. */
+            ret = mbedtls_x509_crt_parse(&c->ca, (const unsigned char *)c->ca_pem,
+                                         strlen(c->ca_pem) + 1);
+        } else if (c->ca_file) {
+            ret = mbedtls_x509_crt_parse_file(&c->ca, c->ca_file);
+        } else {
+            fail(c, "TLS to %s needs a CA: set ca_file, or insecure to skip verification",
+                 c->host);
+            return false;
+        }
+        if (ret != 0) {
+            fail(c, "cannot load CA certificates: %s", tls_strerror(ret));
+            return false;
+        }
+        mbedtls_ssl_conf_authmode(&c->ssl_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+        mbedtls_ssl_conf_ca_chain(&c->ssl_conf, &c->ca, NULL);
+    }
+
+    mbedtls_ssl_conf_rng(&c->ssl_conf, mbedtls_ctr_drbg_random, &g_drbg);
+
+    if ((ret = mbedtls_ssl_setup(&c->ssl, &c->ssl_conf)) != 0) {
+        fail(c, "TLS setup: %s", tls_strerror(ret));
+        return false;
+    }
+    /* SNI, and the name the certificate is checked against. */
+    if ((ret = mbedtls_ssl_set_hostname(&c->ssl, c->host)) != 0) {
+        fail(c, "TLS hostname: %s", tls_strerror(ret));
+        return false;
+    }
+    mbedtls_ssl_set_bio(&c->ssl, c, bio_send, bio_recv, NULL);
+    return true;
+}
+
+static void tls_stop(conn *c)
+{
+    if (!c->tls_started)
+        return;
+    mbedtls_ssl_free(&c->ssl);
+    mbedtls_ssl_config_free(&c->ssl_conf);
+    mbedtls_x509_crt_free(&c->ca);
+    c->tls_started = false;
+}
+
+static void tls_pump_handshake(conn *c)
+{
+    int ret = mbedtls_ssl_handshake(&c->ssl);
+    if (ret == 0) {
+        c->io_want_read  = false;
+        c->io_want_write = false;
+        c->state         = CONN_READY;
+        log_debug("conn: TLS established with %s (%s, %s)", c->host,
+                  mbedtls_ssl_get_version(&c->ssl), mbedtls_ssl_get_ciphersuite(&c->ssl));
+        return;
+    }
+    if (ret == MBEDTLS_ERR_SSL_WANT_READ) {
+        c->io_want_read  = true;
+        c->io_want_write = false;
+        return;
+    }
+    if (ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+        c->io_want_read  = false;
+        c->io_want_write = true;
+        return;
+    }
+
+    if (ret == MBEDTLS_ERR_SSL_CONN_EOF) {
+        fail(c, "%s closed the connection during the TLS handshake (is it speaking TLS?)",
+             c->host);
+        return;
+    }
+    if (ret == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
+        char        why[256];
+        uint32_t    flags = mbedtls_ssl_get_verify_result(&c->ssl);
+        if (mbedtls_x509_crt_verify_info(why, sizeof(why), "", flags) > 0) {
+            char *nl = strchr(why, '\n');
+            if (nl)
+                *nl = '\0';
+            fail(c, "certificate for %s rejected: %s", c->host, why);
+            return;
+        }
+    }
+    fail(c, "TLS handshake with %s: %s", c->host, tls_strerror(ret));
+}
+
+bool conn_tls_available(void)
+{
+    return true;
+}
+
+#else /* !LOGAGENT_HAVE_TLS */
+
+static bool tls_start(conn *c)
+{
+    fail(c, "this build has no TLS support; cannot connect to %s over TLS", c->host);
+    return false;
+}
+static void tls_stop(conn *c)
+{
+    (void)c;
+}
+static void tls_pump_handshake(conn *c)
+{
+    fail(c, "this build has no TLS support");
+}
+
+bool conn_tls_available(void)
+{
+    return false;
+}
+
+#endif /* LOGAGENT_HAVE_TLS */
+
+/* -------------------------------------------------------------- lifecycle -- */
+
+static void on_io(void *ud, uint32_t events);
+
+conn *conn_new(evloop *l, const conn_config *cfg, conn_event_fn cb, void *ud)
+{
+    conn *c = calloc(1, sizeof(*c));
+    if (!c)
+        return NULL;
+
+    c->loop  = l;
+    c->cb    = cb;
+    c->ud    = ud;
+    c->fd    = -1;
+    c->state = CONN_CLOSED;
+
+    str_copy(c->host, sizeof(c->host), cfg->host ? cfg->host : "");
+    c->port               = cfg->port;
+    c->tls                = cfg->tls;
+    c->insecure           = cfg->insecure;
+    c->connect_timeout_ms = cfg->connect_timeout_ms ? cfg->connect_timeout_ms
+                                                    : CONN_DEFAULT_TIMEOUT;
+
+    if (cfg->ca_file && !(c->ca_file = strdup(cfg->ca_file)))
+        goto oom;
+    if (cfg->ca_pem && !(c->ca_pem = strdup(cfg->ca_pem)))
+        goto oom;
+    return c;
+
+oom:
+    free(c->ca_file);
+    free(c);
+    return NULL;
+}
+
+void conn_free(conn *c)
+{
+    if (!c)
+        return;
+    conn_close(c);
+    free(c->ca_file);
+    free(c->ca_pem);
+    free(c);
+}
+
+void conn_close(conn *c)
+{
+    if (!c)
+        return;
+    tls_stop(c);
+    if (c->in_loop && c->fd >= 0)
+        loop_del_fd(c->loop, c->fd);
+    if (c->fd >= 0)
+        close(c->fd);
+
+    c->fd            = -1;
+    c->in_loop       = false;
+    c->registered    = 0;
+    c->state         = CONN_CLOSED;
+    c->want_write    = false;
+    c->io_want_read  = false;
+    c->io_want_write = false;
+    c->pending_ptr   = NULL;
+    c->pending_len   = 0;
+}
+
+static bool set_socket_options(conn *c)
+{
+    int flags = fcntl(c->fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(c->fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        fail(c, "cannot set O_NONBLOCK: %s", strerror(errno));
+        return false;
+    }
+
+    int on = 1;
+    /* Requests are written whole, so waiting to coalesce only adds latency. */
+    setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    /* An idle connection through a NAT or a load balancer can be dropped
+     * without either end being told; keepalives turn that into a detectable
+     * error instead of a send that disappears. */
+    setsockopt(c->fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+    return true;
+}
+
+int conn_open(conn *c)
+{
+    if (c->state != CONN_CLOSED)
+        conn_close(c);
+
+    c->err[0] = '\0';
+
+    if (c->tls && !conn_tls_available()) {
+        fail(c, "this build has no TLS support; cannot connect to %s over TLS", c->host);
+        return -1;
+    }
+
+    struct sockaddr_storage addr;
+    socklen_t               addr_len = 0;
+    if (!dns_lookup(c->host, c->port, &addr, &addr_len, c->err, sizeof(c->err))) {
+        c->state = CONN_FAILED;
+        return -1;
+    }
+
+    c->fd = socket(addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    if (c->fd < 0) {
+        fail(c, "socket: %s", strerror(errno));
+        return -1;
+    }
+    if (!set_socket_options(c)) {
+        close(c->fd);
+        c->fd = -1;
+        return -1;
+    }
+
+    c->state       = CONN_CONNECTING;
+    c->deadline_ms = now_mono_ms() + c->connect_timeout_ms;
+
+    int rc = connect(c->fd, (struct sockaddr *)&addr, addr_len);
+    if (rc != 0 && errno != EINPROGRESS) {
+        fail(c, "connect to %s:%u: %s", c->host, (unsigned)c->port, strerror(errno));
+        close(c->fd);
+        c->fd = -1;
+        return -1;
+    }
+
+    if (loop_add_fd(c->loop, c->fd, EPOLLOUT, on_io, c) != 0) {
+        fail(c, "cannot watch the socket");
+        close(c->fd);
+        c->fd = -1;
+        return -1;
+    }
+    c->in_loop    = true;
+    c->registered = EPOLLOUT;
+
+    /* A loopback connect finishes immediately. Do not report readiness from
+     * inside conn_open() -- the caller has not returned from it yet -- so let
+     * the EPOLLOUT that is already pending drive the transition. */
+    return 0;
+}
+
+/* --------------------------------------------------------------- driving -- */
+
+static void finish_connect(conn *c)
+{
+    int       soerr = 0;
+    socklen_t len   = sizeof(soerr);
+    if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &soerr, &len) != 0) {
+        fail(c, "getsockopt(SO_ERROR): %s", strerror(errno));
+        return;
+    }
+    if (soerr != 0) {
+        fail(c, "connect to %s:%u: %s", c->host, (unsigned)c->port, strerror(soerr));
+        return;
+    }
+
+    if (!c->tls) {
+        c->state = CONN_READY;
+        log_debug("conn: connected to %s:%u", c->host, (unsigned)c->port);
+        return;
+    }
+
+    c->state = CONN_HANDSHAKING;
+    if (!tls_start(c))
+        return;
+    tls_pump_handshake(c);
+}
+
+static void on_io(void *ud, uint32_t events)
+{
+    conn *c = ud;
+    (void)events;
+
+    switch (c->state) {
+    case CONN_CONNECTING:
+        finish_connect(c);
+        break;
+    case CONN_HANDSHAKING:
+        tls_pump_handshake(c);
+        break;
+    default:
+        break;
+    }
+
+    update_interest(c);
+
+    /* Last, and nothing after it: the callback is allowed to close us. */
+    if (c->cb)
+        c->cb(c->ud);
+}
+
+void conn_tick(conn *c, uint64_t now_ms)
+{
+    if (c->state != CONN_CONNECTING && c->state != CONN_HANDSHAKING)
+        return;
+    if (now_ms < c->deadline_ms)
+        return;
+
+    fail(c, "%s to %s:%u timed out after %ums",
+         c->state == CONN_CONNECTING ? "connect" : "TLS handshake", c->host, (unsigned)c->port,
+         c->connect_timeout_ms);
+    if (c->cb)
+        c->cb(c->ud);
+}
+
+void conn_want_write(conn *c, bool yes)
+{
+    if (c->want_write == yes)
+        return;
+    c->want_write = yes;
+    update_interest(c);
+}
+
+conn_state conn_state_of(const conn *c)
+{
+    return c->state;
+}
+
+const char *conn_error(const conn *c)
+{
+    return c->err[0] ? c->err : "no error";
+}
+
+bool conn_is_tls(const conn *c)
+{
+    return c->tls;
+}
+
+/* ------------------------------------------------------------------- io -- */
+
+ssize_t conn_write(conn *c, const void *p, size_t n)
+{
+    if (c->state == CONN_FAILED)
+        return CONN_ERROR;
+    if (c->state != CONN_READY)
+        return CONN_AGAIN;
+    if (n == 0)
+        return 0;
+
+    /* See the note in conn.h: after CONN_AGAIN the arguments are pinned. This
+     * only actually matters for TLS, but it is checked in both modes so that a
+     * caller cannot pass the plaintext tests and then corrupt a TLS stream. */
+    if (c->pending_ptr && (c->pending_ptr != p || c->pending_len != n)) {
+        fail(c, "internal error: a write that returned CONN_AGAIN was retried with "
+                "different arguments");
+        return CONN_ERROR;
+    }
+
+#if LOGAGENT_HAVE_TLS
+    if (c->tls) {
+        int ret = mbedtls_ssl_write(&c->ssl, p, n);
+        if (ret > 0) {
+            c->pending_ptr   = NULL;
+            c->io_want_read  = false;
+            c->io_want_write = false;
+            return ret;
+        }
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            c->pending_ptr   = p;
+            c->pending_len   = n;
+            c->io_want_read  = (ret == MBEDTLS_ERR_SSL_WANT_READ);
+            c->io_want_write = (ret == MBEDTLS_ERR_SSL_WANT_WRITE);
+            update_interest(c);
+            return CONN_AGAIN;
+        }
+        fail(c, "TLS write to %s: %s", c->host, tls_strerror(ret));
+        return CONN_ERROR;
+    }
+#endif
+
+    ssize_t r = send(c->fd, p, n, MSG_NOSIGNAL);
+    if (r > 0) {
+        c->pending_ptr = NULL;
+        return r;
+    }
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        c->pending_ptr = p;
+        c->pending_len = n;
+        return CONN_AGAIN;
+    }
+    fail(c, "write to %s:%u: %s", c->host, (unsigned)c->port,
+         r == 0 ? "connection closed" : strerror(errno));
+    return CONN_ERROR;
+}
+
+ssize_t conn_read(conn *c, void *p, size_t n)
+{
+    if (c->state == CONN_FAILED)
+        return CONN_ERROR;
+    if (c->state != CONN_READY)
+        return CONN_AGAIN;
+    if (n == 0)
+        return 0;
+
+#if LOGAGENT_HAVE_TLS
+    if (c->tls) {
+        int ret = mbedtls_ssl_read(&c->ssl, p, n);
+        if (ret > 0) {
+            c->io_want_read  = false;
+            c->io_want_write = false;
+            return ret;
+        }
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            c->io_want_read  = (ret == MBEDTLS_ERR_SSL_WANT_READ);
+            c->io_want_write = (ret == MBEDTLS_ERR_SSL_WANT_WRITE);
+            update_interest(c);
+            return CONN_AGAIN;
+        }
+        if (ret == 0 || ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
+            return CONN_EOF;
+        if (ret == MBEDTLS_ERR_SSL_CONN_EOF) {
+            /* The peer went away without a close_notify. Every response we
+             * wait for is length-delimited, so whoever is reading knows
+             * whether this arrived too early; it is not conn's call. */
+            log_debug("conn: %s closed the connection without a close_notify", c->host);
+            return CONN_EOF;
+        }
+        fail(c, "TLS read from %s: %s", c->host, tls_strerror(ret));
+        return CONN_ERROR;
+    }
+#endif
+
+    ssize_t r = recv(c->fd, p, n, 0);
+    if (r > 0)
+        return r;
+    if (r == 0)
+        return CONN_EOF;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        return CONN_AGAIN;
+    fail(c, "read from %s:%u: %s", c->host, (unsigned)c->port, strerror(errno));
+    return CONN_ERROR;
+}

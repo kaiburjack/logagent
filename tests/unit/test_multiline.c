@@ -1,0 +1,272 @@
+#include <string.h>
+
+#include "multiline.h"
+#include "suites.h"
+#include "test.h"
+#include "util.h"
+
+/* Feeds a whole log through a rule and renders the grouping as a compact
+ * string: one character per line, '[' where a record starts, '+' where a line
+ * continues one, and ']' where a line both continues and closes one. Reading
+ * "[++]" is a great deal easier than reading four separate assertions. */
+static void classify_all(const multiline_rule *r, const char *const *lines, size_t count,
+                         char *out)
+{
+    const char *first     = NULL;
+    size_t      first_len = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        size_t           len = strlen(lines[i]);
+        multiline_action a   = multiline_classify(r, first, first_len, lines[i], len);
+        switch (a) {
+        case ML_START:
+            out[i]    = '[';
+            first     = lines[i];
+            first_len = len;
+            break;
+        case ML_CONTINUE:
+            out[i] = '+';
+            break;
+        case ML_END:
+            out[i]    = ']';
+            first     = NULL; /* the group closed; the next line starts one */
+            first_len = 0;
+            break;
+        }
+    }
+    out[count] = '\0';
+}
+
+#define CHECK_SHAPE(rule, lines, want)                            \
+    do {                                                          \
+        char shape_[64];                                          \
+        classify_all((rule), (lines), LA_ARRAY_LEN(lines), shape_); \
+        CHECK_STR(shape_, (want));                                \
+    } while (0)
+
+static void test_none_never_joins(void)
+{
+    static const char *const LINES[] = { "a", "  indented", "b" };
+    multiline_rule           r       = { .mode = ML_NONE };
+    CHECK_SHAPE(&r, LINES, "[[[");
+}
+
+static void test_indented(void)
+{
+    static const char *const LINES[] = {
+        "first event", "  detail", "\ttab detail", "second event", "  detail",
+    };
+    multiline_rule r = { .mode = ML_INDENTED };
+    CHECK_SHAPE(&r, LINES, "[++[+");
+}
+
+static void test_java_stack_trace(void)
+{
+    static const char *const LINES[] = {
+        "ERROR something failed",
+        "java.lang.RuntimeException: boom",
+        "\tat com.example.A.run(A.java:12)",
+        "\tat com.example.B.go(B.java:44)",
+        "Caused by: java.io.IOException: disk",
+        "\tat com.example.C.read(C.java:9)",
+        "... 23 more",
+        "INFO recovered",
+    };
+    multiline_rule r = { .mode = ML_JAVA };
+    /* Nothing here carries a timestamp, so there is no way to tell the
+     * exception class line from a fresh log line and indentation decides:
+     * "java.lang..." opens its own record. */
+    CHECK_SHAPE(&r, LINES, "[[+++++[");
+}
+
+/* The same trace as a real framework prints it. Logback's default pattern --
+ * Spring Boot's, and this is copied from its output -- leads with a timestamp,
+ * which is enough to tell "this is a new event" from "this is the exception
+ * that event is about". */
+static void test_java_stack_trace_with_timestamps(void)
+{
+    static const char *const LINES[] = {
+        "2026-08-22T10:24:14.660Z ERROR 1 --- [log-noise] LogNoise : order 110 failed",
+        "java.lang.IllegalStateException: reservation failed for order 110",
+        "\tat dev.logagent.logdemo.LogNoise.reserve(LogNoise.java:56)",
+        "Caused by: java.lang.IllegalStateException: stock went negative",
+        "\tat dev.logagent.logdemo.LogNoise.debitStock(LogNoise.java:61)",
+        "... 2 common frames omitted",
+        "2026-08-22T10:24:15.661Z  INFO 1 --- [log-noise] LogNoise : order 111 accepted",
+    };
+    multiline_rule r = { .mode = ML_JAVA };
+    CHECK_SHAPE(&r, LINES, "[+++++[");
+}
+
+/* A line with no timestamp still starts a record when the event it would join
+ * has none either -- the rule keys on the event being timestamped, not on the
+ * mode being java. */
+static void test_java_untimestamped_event_uses_indentation(void)
+{
+    static const char *const LINES[] = {
+        "Exception in thread \"main\" java.lang.IllegalStateException: boom",
+        "\tat com.example.A.run(A.java:12)",
+        "some unrelated line",
+    };
+    multiline_rule r = { .mode = ML_JAVA };
+    CHECK_SHAPE(&r, LINES, "[+[");
+}
+
+/* The permissive rule above applies inside a dump and nowhere else, so
+ * ordinary Go logging is still one record per line. */
+static void test_go_without_a_panic(void)
+{
+    static const char *const LINES[] = {
+        "just a log line",
+        "  an indented continuation",
+        "another line",
+        "main.something()",
+    };
+    multiline_rule r = { .mode = ML_GO };
+    CHECK_SHAPE(&r, LINES, "[+[[");
+}
+
+/* A dump that ends because the runtime kept going rather than because
+ * "exit status" appeared: the next dump header starts a new record. */
+static void test_go_two_panics(void)
+{
+    static const char *const LINES[] = {
+        "panic: first",
+        "",
+        "goroutine 1 [running]:",
+        "fatal error: second",
+        "\t/app/main.go:9 +0x1d",
+    };
+    multiline_rule r = { .mode = ML_GO };
+    CHECK_SHAPE(&r, LINES, "[++[+");
+}
+
+static void test_python_traceback(void)
+{
+    static const char *const LINES[] = {
+        "Traceback (most recent call last):",
+        "  File \"app.py\", line 3, in <module>",
+        "    raise ValueError(\"boom\")",
+        "ValueError: boom",
+        "next line",
+    };
+    multiline_rule r = { .mode = ML_PYTHON };
+    /* The exception line is not indented but is still part of the traceback,
+     * and it closes it -- that is what ML_END exists for. */
+    CHECK_SHAPE(&r, LINES, "[++][");
+}
+
+static void test_python_without_traceback(void)
+{
+    static const char *const LINES[] = { "plain line", "  continued", "another" };
+    multiline_rule           r       = { .mode = ML_PYTHON };
+    CHECK_SHAPE(&r, LINES, "[+[");
+}
+
+static void test_go_panic(void)
+{
+    static const char *const LINES[] = {
+        "panic: runtime error: index out of range",
+        "",
+        "goroutine 1 [running]:",
+        "main.main()",
+        "\t/app/main.go:12 +0x1d",
+        "exit status 2",
+        "server listening",
+    };
+    multiline_rule r = { .mode = ML_GO };
+    /* One panic, one record: the blank line and the unindented frame lines all
+     * belong to it, and "exit status" is what closes it. */
+    CHECK_SHAPE(&r, LINES, "[++++][");
+}
+
+static void test_timestamp_mode(void)
+{
+    static const char *const LINES[] = {
+        "2026-08-21T09:00:00Z starting",
+        "  continuation without a timestamp",
+        "still no timestamp",
+        "2026/08/21 09:00:01 next",
+        "09:00:02 also next",
+        "[2026-08-21 09:00:03] bracketed",
+        "Aug 21 09:00:04 syslog style",
+        "no timestamp here",
+    };
+    multiline_rule r = { .mode = ML_TIMESTAMP };
+    CHECK_SHAPE(&r, LINES, "[++[[[[+");
+}
+
+/* Bracket expressions are what make "starts with an ISO date" expressible
+ * without a regex engine. */
+static void test_pattern_start(void)
+{
+    static const char *const LINES[] = {
+        "2026-08-21 first", "  more", "trailing text", "2026-08-22 second",
+    };
+    multiline_rule r = {
+        .mode  = ML_PATTERN,
+        .start = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] *",
+    };
+    CHECK_SHAPE(&r, LINES, "[++[");
+}
+
+static void test_pattern_continuation(void)
+{
+    static const char *const LINES[] = { "event one", "> detail", "> more", "event two" };
+    multiline_rule           r       = { .mode = ML_PATTERN, .cont = "> *" };
+    CHECK_SHAPE(&r, LINES, "[++[");
+}
+
+static void test_start_wins_over_continuation(void)
+{
+    static const char *const LINES[] = { "BEGIN a", "> x", "BEGIN b" };
+    multiline_rule           r       = { .mode = ML_PATTERN, .start = "BEGIN *", .cont = "> *" };
+    CHECK_SHAPE(&r, LINES, "[+[");
+}
+
+static void test_no_open_group_always_starts(void)
+{
+    multiline_rule r = { .mode = ML_JAVA };
+    /* Even a line that looks like a continuation opens a record when nothing
+     * is being assembled: a file cannot begin in the middle of a stack trace. */
+    CHECK(multiline_classify(&r, NULL, 0, "\tat com.example.A", 17) == ML_START);
+}
+
+static void test_mode_names(void)
+{
+    multiline_mode m;
+    CHECK(multiline_mode_from_name("java", &m) && m == ML_JAVA);
+    CHECK(multiline_mode_from_name("none", &m) && m == ML_NONE);
+    CHECK(multiline_mode_from_name("timestamp", &m) && m == ML_TIMESTAMP);
+    CHECK(!multiline_mode_from_name("Java", &m));
+    CHECK(!multiline_mode_from_name("regex", &m));
+
+    CHECK_STR(multiline_mode_name(ML_PYTHON), "python");
+    CHECK_STR(multiline_mode_name(ML_PATTERN), "pattern");
+
+    multiline_rule off = { .mode = ML_NONE };
+    multiline_rule on  = { .mode = ML_INDENTED };
+    CHECK(!multiline_active(NULL));
+    CHECK(!multiline_active(&off));
+    CHECK(multiline_active(&on));
+}
+
+void suite_multiline(void)
+{
+    test_run("multiline/none", test_none_never_joins);
+    test_run("multiline/indented", test_indented);
+    test_run("multiline/java", test_java_stack_trace);
+    test_run("multiline/java-timestamped", test_java_stack_trace_with_timestamps);
+    test_run("multiline/java-untimestamped", test_java_untimestamped_event_uses_indentation);
+    test_run("multiline/python", test_python_traceback);
+    test_run("multiline/python-plain", test_python_without_traceback);
+    test_run("multiline/go", test_go_panic);
+    test_run("multiline/go-plain", test_go_without_a_panic);
+    test_run("multiline/go-two-panics", test_go_two_panics);
+    test_run("multiline/timestamp", test_timestamp_mode);
+    test_run("multiline/pattern-start", test_pattern_start);
+    test_run("multiline/pattern-continuation", test_pattern_continuation);
+    test_run("multiline/start-wins", test_start_wins_over_continuation);
+    test_run("multiline/no-group-starts", test_no_open_group_always_starts);
+    test_run("multiline/mode-names", test_mode_names);
+}

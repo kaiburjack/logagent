@@ -1,0 +1,74 @@
+/* loop.h -- the single-threaded epoll event loop.
+ *
+ * Everything the agent does hangs off one loop on one thread: inotify, timers,
+ * signals, the metrics listener, and every sink socket.
+ *
+ * Regular files are the exception. A file with unread bytes is *always*
+ * readable, so tailing cannot be driven by readiness without spinning. Instead
+ * the tailer registers a work function that the loop calls once per iteration;
+ * it does a bounded amount of reading and returns whether more is pending. If
+ * it is, the next epoll_wait uses a zero timeout, so socket and timer work
+ * still interleaves with a node that is producing logs flat out.
+ */
+#ifndef LOGAGENT_LOOP_H
+#define LOGAGENT_LOOP_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct evloop     evloop;
+typedef struct loop_timer loop_timer;
+
+typedef void (*loop_io_fn)(void *ud, uint32_t events);
+typedef void (*loop_timer_fn)(void *ud);
+/* Returns true when more work is pending and the loop should not sleep. */
+typedef bool (*loop_work_fn)(void *ud);
+
+evloop *loop_new(void);
+void    loop_free(evloop *l);
+
+/* events are EPOLLIN / EPOLLOUT (EPOLLERR and EPOLLHUP are always reported). */
+int loop_add_fd(evloop *l, int fd, uint32_t events, loop_io_fn cb, void *ud);
+int loop_mod_fd(evloop *l, int fd, uint32_t events);
+int loop_del_fd(evloop *l, int fd);
+
+/* delay_ms is the time until the first firing; repeat_ms of 0 means one-shot.
+ * The returned handle stays valid until it is cancelled or the loop is freed;
+ * a one-shot timer releases itself after it fires, so the handle must not be
+ * cancelled afterwards. */
+loop_timer *loop_timer_add(evloop *l, uint64_t delay_ms, uint64_t repeat_ms, loop_timer_fn cb,
+                           void *ud);
+void        loop_timer_cancel(evloop *l, loop_timer *t);
+
+/* A timer that is owned until it is explicitly cancelled, armed and re-armed
+ * as often as the owner likes. This is the right shape for a deadline that
+ * keeps moving -- a batch timeout, a retry -- where the alternative is
+ * cancelling a one-shot handle that may already have fired and had its slot
+ * handed to somebody else.
+ *
+ * The callback may be NULL, which is useful on its own: an armed timer with
+ * nothing to run still stops the loop from sleeping past the deadline, which
+ * is all a component needs when its work happens in a tick function. */
+loop_timer *loop_timer_new(evloop *l, loop_timer_fn cb, void *ud);
+void        loop_timer_set(evloop *l, loop_timer *t, uint64_t delay_ms);
+
+void loop_set_work(evloop *l, loop_work_fn fn, void *ud);
+
+/* Runs until loop_stop(). Returns 0 on a clean stop, -1 on a fatal error. */
+int  loop_run(evloop *l);
+void loop_stop(evloop *l);
+
+/* One iteration: work function, epoll_wait, dispatch, timers. Sleeps at most
+ * max_wait_ms, and less if the work function or a timer says so.
+ *
+ * loop_run() is this in a while loop. It is exposed separately because the
+ * shutdown drain has to keep pumping sockets after the loop has been told to
+ * stop -- a network sink finishes delivering through epoll events like any
+ * other time, and spinning on tick() alone would never see them. */
+int loop_run_once(evloop *l, int max_wait_ms);
+
+/* Monotonic milliseconds, sampled once per iteration. Callbacks should use
+ * this instead of calling the clock again. */
+uint64_t loop_now_ms(const evloop *l);
+
+#endif /* LOGAGENT_LOOP_H */

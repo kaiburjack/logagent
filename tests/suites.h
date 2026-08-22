@@ -1,0 +1,21 @@
+/* suites.h -- every unit suite, declared in one place so that both the runner
+ * and each suite's definition see the same prototype. */
+#ifndef LOGAGENT_TEST_SUITES_H
+#define LOGAGENT_TEST_SUITES_H
+
+void suite_util(void);
+void suite_metrics(void);
+void suite_cri(void);
+void suite_source(void);
+void suite_queue(void);
+void suite_yaml(void);
+void suite_json(void);
+void suite_multiline(void);
+void suite_parse(void);
+void suite_route(void);
+void suite_config(void);
+void suite_proto(void);
+void suite_snappy(void);
+void suite_text(void);
+
+#endif /* LOGAGENT_TEST_SUITES_H */

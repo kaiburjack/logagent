@@ -1,0 +1,276 @@
+#include "parse.h"
+
+#include <string.h>
+
+#include "json.h"
+
+/* Applied to keys as well as values: a key long enough to matter is not a key,
+ * it is a payload someone put in the wrong place. */
+#define MAX_KEY_BYTES 128
+/* Appended to a value that had to be cut, so a reader can tell. */
+#define CUT_MARKER    "..."
+#define CUT_MARKER_LEN 3
+
+void parse_config_defaults(json_parse_config *cfg)
+{
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->enabled = true;
+
+    static const char *const SEV[]  = { "level", "severity", "lvl" };
+        /* "t" is Grafana's and go-kit's spelling, which is worth knowing about
+     * because those logs are logfmt and carry nothing else to date them by. */
+static const char *const TIME[] = { "time", "ts", "timestamp", "@timestamp", "t" };
+    static const char *const MSG[]  = { "msg", "message", "log" };
+
+    for (size_t i = 0; i < LA_ARRAY_LEN(SEV); i++)
+        cfg->severity_keys[cfg->severity_key_count++] = SEV[i];
+    for (size_t i = 0; i < LA_ARRAY_LEN(TIME); i++)
+        cfg->time_keys[cfg->time_key_count++] = TIME[i];
+    for (size_t i = 0; i < LA_ARRAY_LEN(MSG); i++)
+        cfg->message_keys[cfg->message_key_count++] = MSG[i];
+
+    cfg->lift_fields     = true;
+    cfg->max_fields      = 32;
+    cfg->max_field_bytes = 1024;
+    cfg->max_line_bytes  = 64u * 1024u;
+}
+
+/* ------------------------------------------------------------ conversion -- */
+
+/* Epoch numbers arrive in whatever unit the library felt like. The magnitudes
+ * do not overlap for any date this side of the year 5138, so the unit can be
+ * recovered from the value. */
+static bool ts_from_number(const json_value *v, uint64_t *out_ns)
+{
+    if (v->u.num.is_int) {
+        if (v->u.num.i <= 0)
+            return false;
+        uint64_t u = (uint64_t)v->u.num.i;
+        if (u < 100000000000ULL)
+            *out_ns = u * 1000000000ULL; /* seconds */
+        else if (u < 100000000000000ULL)
+            *out_ns = u * 1000000ULL; /* milliseconds */
+        else if (u < 100000000000000000ULL)
+            *out_ns = u * 1000ULL; /* microseconds */
+        else
+            *out_ns = u; /* nanoseconds */
+        return true;
+    }
+
+    double d = v->u.num.d;
+    if (!(d > 0))
+        return false;
+    if (d < 1e11)
+        *out_ns = (uint64_t)(d * 1e9);
+    else if (d < 1e14)
+        *out_ns = (uint64_t)(d * 1e6);
+    else if (d < 1e17)
+        *out_ns = (uint64_t)(d * 1e3);
+    else
+        *out_ns = (uint64_t)d;
+    return true;
+}
+
+static bool ts_from_value(const json_value *v, uint64_t *out_ns)
+{
+    switch (v->kind) {
+    case JSON_STRING:
+        return rfc3339_parse(v->u.str.s, v->u.str.len, out_ns);
+    case JSON_NUMBER:
+        return ts_from_number(v, out_ns);
+    default:
+        return false;
+    }
+}
+
+static bool sev_from_value(const json_value *v, log_severity *out)
+{
+    switch (v->kind) {
+    case JSON_STRING:
+        return log_severity_parse(v->u.str.s, v->u.str.len, out);
+    case JSON_NUMBER:
+        return log_severity_parse(v->u.num.raw, v->u.num.raw_len, out);
+    default:
+        return false;
+    }
+}
+
+/* Position of a key in a candidate list, or UINT32_MAX. The position is the
+ * priority: "the first configured key that is present wins", regardless of the
+ * order the application happened to serialise its object in. */
+static uint32_t key_rank(const char *const *keys, uint32_t count, const char *key, size_t key_len)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        if (strlen(keys[i]) == key_len && memcmp(keys[i], key, key_len) == 0)
+            return i;
+    }
+    return UINT32_MAX;
+}
+
+/* ------------------------------------------------------------------ lift -- */
+
+/* Where a copied value ended up in the shared buffer. That buffer may
+ * reallocate while later fields are rendered, so offsets are recorded during
+ * the walk and turned into pointers once it is over. */
+typedef struct {
+    uint32_t field;
+    size_t   off;
+} copied_ref;
+
+static const char *scalar_text(const json_value *v, size_t *out_len)
+{
+    switch (v->kind) {
+    case JSON_STRING:
+        *out_len = v->u.str.len;
+        return v->u.str.s;
+    case JSON_NUMBER:
+        *out_len = v->u.num.raw_len;
+        return v->u.num.raw;
+    case JSON_BOOL:
+        *out_len = v->u.b ? 4u : 5u;
+        return v->u.b ? "true" : "false";
+    case JSON_NULL:
+        *out_len = 4;
+        return "null";
+    default:
+        return NULL; /* objects and arrays have to be rendered */
+    }
+}
+
+/* Cuts on a UTF-8 boundary so a sink never has to deal with half a code
+ * point. */
+static size_t utf8_cut(const char *s, size_t len, size_t cap)
+{
+    if (len <= cap)
+        return len;
+    size_t n = cap;
+    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
+        n--;
+    return n;
+}
+
+bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, const char *line,
+                size_t len, parsed_line *out)
+{
+    memset(out, 0, sizeof(*out));
+
+    if (!cfg->enabled || len == 0 || len > cfg->max_line_bytes)
+        return false;
+
+    arena_reset(scratch);
+    buf_reset(rendered);
+
+    json_value *obj = json_parse_object(scratch, line, len);
+    if (!obj)
+        return false;
+    out->matched = true;
+
+    /* From here on the line *is* a JSON object, so a message key that turns up
+     * later replaces this. Set now so that an object with no message key at
+     * all still has one. */
+    out->msg     = line;
+    out->msg_len = len;
+
+    const json_member *msg_member = NULL;
+    uint32_t           msg_rank = UINT32_MAX, ts_rank = UINT32_MAX, sev_rank = UINT32_MAX;
+
+    for (const json_member *m = obj->u.obj.first; m; m = m->next) {
+        uint32_t r;
+
+        r = key_rank(cfg->message_keys, cfg->message_key_count, m->key, m->key_len);
+        if (r < msg_rank && m->value->kind == JSON_STRING) {
+            msg_member = m;
+            msg_rank   = r;
+        }
+
+        r = key_rank(cfg->time_keys, cfg->time_key_count, m->key, m->key_len);
+        if (r < ts_rank) {
+            uint64_t ns;
+            if (ts_from_value(m->value, &ns)) {
+                ts_rank     = r;
+                out->ts_ns  = ns;
+                out->has_ts = true;
+            }
+        }
+
+        r = key_rank(cfg->severity_keys, cfg->severity_key_count, m->key, m->key_len);
+        if (r < sev_rank) {
+            log_severity sev;
+            if (sev_from_value(m->value, &sev)) {
+                sev_rank      = r;
+                out->severity = sev;
+            }
+        }
+    }
+
+    if (msg_member) {
+        out->msg     = msg_member->value->u.str.s;
+        out->msg_len = msg_member->value->u.str.len;
+    }
+
+    if (!cfg->lift_fields || cfg->max_fields == 0)
+        return true;
+
+    uint32_t   max = cfg->max_fields < PARSE_MAX_FIELDS ? cfg->max_fields : PARSE_MAX_FIELDS;
+    copied_ref refs[PARSE_MAX_FIELDS];
+    uint32_t   ref_count = 0;
+    size_t     cap       = cfg->max_field_bytes ? cfg->max_field_bytes : 1024;
+
+    for (const json_member *m = obj->u.obj.first; m && out->field_count < max; m = m->next) {
+        if (m->key_len == 0 || m->key_len > MAX_KEY_BYTES)
+            continue;
+        /* Any key that is a candidate for one of the three roles is consumed,
+         * even when it was not usable (wrong type, unparseable value), so a
+         * malformed "time" does not quietly reappear as a field. */
+        if (key_rank(cfg->message_keys, cfg->message_key_count, m->key, m->key_len) !=
+                UINT32_MAX ||
+            key_rank(cfg->time_keys, cfg->time_key_count, m->key, m->key_len) != UINT32_MAX ||
+            key_rank(cfg->severity_keys, cfg->severity_key_count, m->key, m->key_len) !=
+                UINT32_MAX)
+            continue;
+
+        log_field *f = &out->fields[out->field_count];
+        f->key       = m->key;
+        f->key_len   = (uint32_t)m->key_len;
+
+        size_t      vlen = 0;
+        const char *v    = scalar_text(m->value, &vlen);
+
+        if (v && vlen <= cap) {
+            /* The common case: the value is already a contiguous run of bytes
+             * in the scratch arena, so the record can copy straight from it. */
+            f->val     = v;
+            f->val_len = (uint32_t)vlen;
+        } else {
+            size_t off = rendered->len;
+            if (v) {
+                if (buf_append(rendered, v, vlen) != 0)
+                    break;
+            } else if (json_write(rendered, m->value) != 0) {
+                break; /* out of memory: keep the fields already collected */
+            }
+
+            size_t n = rendered->len - off;
+            if (n > cap) {
+                size_t keep = cap > CUT_MARKER_LEN ? cap - CUT_MARKER_LEN : 0;
+                n             = utf8_cut(rendered->p + off, n, keep);
+                rendered->len = off + n;
+                if (buf_append(rendered, CUT_MARKER, CUT_MARKER_LEN) != 0)
+                    break;
+                n += CUT_MARKER_LEN;
+            }
+
+            refs[ref_count].field = out->field_count;
+            refs[ref_count].off   = off;
+            ref_count++;
+            f->val     = NULL; /* patched below, once the buffer stops moving */
+            f->val_len = (uint32_t)n;
+        }
+        out->field_count++;
+    }
+
+    for (uint32_t i = 0; i < ref_count; i++)
+        out->fields[refs[i].field].val = rendered->p + refs[i].off;
+
+    return true;
+}

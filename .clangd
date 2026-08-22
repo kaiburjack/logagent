@@ -1,0 +1,7 @@
+# This project targets Linux only (epoll, inotify, signalfd). When the editor
+# runs on a host without Linux headers, clangd reports every system include as
+# missing and buries real problems in noise. The compilers are the authority
+# here: `make` on Linux and `make static` (zig, cross-musl) both build with
+# -Wall -Wextra and no warnings.
+Diagnostics:
+  Suppress: '*'

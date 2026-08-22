@@ -1,0 +1,85 @@
+#include "queue.h"
+
+#include <stdlib.h>
+
+static uint32_t round_up_pow2(uint32_t v)
+{
+    if (v < 2)
+        return 2;
+    v--;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    return v + 1;
+}
+
+bool rqueue_init(rqueue *q, uint32_t cap, uint64_t max_bytes)
+{
+    q->cap = round_up_pow2(cap);
+    /* One slot is always left empty so head == tail means empty, never full. */
+    q->items = calloc(q->cap, sizeof(*q->items));
+    if (!q->items)
+        return false;
+    q->head      = 0;
+    q->tail      = 0;
+    q->bytes     = 0;
+    q->max_bytes = max_bytes;
+    return true;
+}
+
+void rqueue_free(rqueue *q)
+{
+    for (record *r = rqueue_pop(q); r; r = rqueue_pop(q))
+        record_release(r);
+    free(q->items);
+    q->items = NULL;
+    q->cap   = 0;
+}
+
+uint32_t rqueue_len(const rqueue *q)
+{
+    return (q->tail - q->head) & (q->cap - 1);
+}
+
+bool rqueue_empty(const rqueue *q)
+{
+    return q->head == q->tail;
+}
+
+bool rqueue_full(const rqueue *q)
+{
+    return rqueue_len(q) + 1 >= q->cap || q->bytes >= q->max_bytes;
+}
+
+uint64_t rqueue_bytes(const rqueue *q)
+{
+    return q->bytes;
+}
+
+bool rqueue_push(rqueue *q, record *r)
+{
+    if (rqueue_full(q))
+        return false;
+    q->items[q->tail] = r;
+    q->tail           = (q->tail + 1) & (q->cap - 1);
+    q->bytes += record_footprint(r);
+    return true;
+}
+
+record *rqueue_pop(rqueue *q)
+{
+    if (rqueue_empty(q))
+        return NULL;
+    record *r = q->items[q->head];
+    q->items[q->head] = NULL;
+    q->head           = (q->head + 1) & (q->cap - 1);
+    q->bytes -= record_footprint(r);
+    return r;
+}
+
+record *rqueue_peek(const rqueue *q)
+{
+    return rqueue_empty(q) ? NULL : q->items[q->head];
+}

@@ -1,0 +1,217 @@
+#include "multiline.h"
+
+#include <string.h>
+
+#include "util.h"
+
+static bool starts_with(const char *s, size_t len, const char *prefix)
+{
+    size_t n = strlen(prefix);
+    return len >= n && memcmp(s, prefix, n) == 0;
+}
+
+static bool is_indented(const char *s, size_t len)
+{
+    return len > 0 && (s[0] == ' ' || s[0] == '\t');
+}
+
+static bool is_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static bool digits(const char *s, size_t len, size_t off, size_t n)
+{
+    if (off + n > len)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (!is_digit(s[off + i]))
+            return false;
+    return true;
+}
+
+/* Recognises the shapes a log line's leading timestamp actually takes:
+ *
+ *   2026-08-21T09:00:00   2026/08/21 09:00:00   09:00:00.123   Aug 21 09:00:00
+ *
+ * plus any of them wrapped in '[' or '<', which is how a good half of logging
+ * libraries print them. */
+static bool looks_like_timestamp(const char *s, size_t len)
+{
+    static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+
+    size_t off = 0;
+    if (len > 0 && (s[0] == '[' || s[0] == '<'))
+        off = 1;
+
+    /* YYYY-MM-DD or YYYY/MM/DD */
+    if (digits(s, len, off, 4) && off + 10 <= len && (s[off + 4] == '-' || s[off + 4] == '/') &&
+        digits(s, len, off + 5, 2) && (s[off + 7] == '-' || s[off + 7] == '/') &&
+        digits(s, len, off + 8, 2))
+        return true;
+
+    /* HH:MM:SS */
+    if (digits(s, len, off, 2) && off + 8 <= len && s[off + 2] == ':' &&
+        digits(s, len, off + 3, 2) && s[off + 5] == ':' && digits(s, len, off + 6, 2))
+        return true;
+
+    /* Syslog's "Aug 21 ..." -- month name, space, day. */
+    if (off + 6 <= len && s[off + 3] == ' ') {
+        for (const char *m = months; *m; m += 3) {
+            if (memcmp(s + off, m, 3) != 0)
+                continue;
+            size_t d = off + 4;
+            while (d < len && s[d] == ' ')
+                d++;
+            return digits(s, len, d, 1);
+        }
+    }
+    return false;
+}
+
+/* --------------------------------------------------------- built-in rules -- */
+
+static multiline_action classify_java(const char *first, size_t first_len, const char *line,
+                                      size_t len)
+{
+    if (is_indented(line, len))
+        return ML_CONTINUE;
+    /* These three appear at column zero in real stack traces. */
+    if (starts_with(line, len, "Caused by:") || starts_with(line, len, "Suppressed:") ||
+        starts_with(line, len, "..."))
+        return ML_CONTINUE;
+    /* So does the line a trace opens with -- "java.lang.IllegalStateException:
+     * boom", or "Exception in thread ..." -- which indentation alone therefore
+     * splits from the log line that reported it. Real output, from a stock
+     * Spring Boot application:
+     *
+     *   2026-08-22T10:24:14.660Z ERROR 1 --- [log-noise] LogNoise : order 110 failed
+     *   java.lang.IllegalStateException: reservation failed for order 110
+     *   	at dev.logagent.logdemo.LogNoise.reserve(LogNoise.java:56)
+     *
+     * When the event we are assembling opened with a timestamp we can do
+     * better than indentation: Logback, Log4j and JUL all lead with one, and no
+     * line of a stack trace ever does, so a line without one continues what
+     * came before. When it did not -- a format with no leading timestamp, or a
+     * banner before logging is configured -- there is nothing to key on and the
+     * indentation rule stands. */
+    if (looks_like_timestamp(first, first_len) && !looks_like_timestamp(line, len))
+        return ML_CONTINUE;
+    return ML_START;
+}
+
+static multiline_action classify_python(const char *first, size_t first_len, const char *line,
+                                        size_t len)
+{
+    bool in_traceback = starts_with(first, first_len, "Traceback (most recent call last)");
+
+    if (is_indented(line, len))
+        return ML_CONTINUE;
+    /* The exception line closes a traceback and is not indented, so without
+     * this a Python trace would always lose its most useful line. */
+    if (in_traceback)
+        return ML_END;
+    return ML_START;
+}
+
+/* The lines a Go runtime dump opens with. */
+static bool go_dump_header(const char *s, size_t len)
+{
+    return starts_with(s, len, "panic:") || starts_with(s, len, "fatal error:") ||
+           starts_with(s, len, "runtime:") || starts_with(s, len, "[signal ");
+}
+
+static multiline_action classify_go(const char *first, size_t first_len, const char *line,
+                                    size_t len)
+{
+    if (is_indented(line, len))
+        return ML_CONTINUE;
+    /* `go run` prints this after the dump, and nothing that follows belongs to
+     * it -- so it closes the group rather than merely joining it. */
+    if (starts_with(line, len, "exit status "))
+        return ML_END;
+    if (starts_with(line, len, "goroutine ") || starts_with(line, len, "created by ") ||
+        starts_with(line, len, "[signal "))
+        return ML_CONTINUE;
+
+    /* Indentation alone is not enough to hold a dump together. Real output is
+     *
+     *   panic: runtime error: index out of range [5] with length 3
+     *                                  <- an empty line
+     *   goroutine 1 [running]:
+     *   main.main()                    <- column zero
+     *   \t/app/main.go:12 +0x1d        <- indented
+     *
+     * so a blank line and every second frame line would each open a record of
+     * their own, and one panic would arrive as four. Once a dump has been
+     * opened, keep going until another one starts. What ends it otherwise is
+     * "exit status", or max_lines, max_bytes and flush_timeout -- which in a
+     * container is what actually happens, because the process is now dead. */
+    if (go_dump_header(first, first_len) && !go_dump_header(line, len))
+        return ML_CONTINUE;
+    return ML_START;
+}
+
+static multiline_action classify_pattern(const multiline_rule *r, const char *line, size_t len)
+{
+    if (r->start && *r->start)
+        return glob_match_n(r->start, line, len) ? ML_START : ML_CONTINUE;
+    if (r->cont && *r->cont)
+        return glob_match_n(r->cont, line, len) ? ML_CONTINUE : ML_START;
+    return ML_START;
+}
+
+/* ------------------------------------------------------------------ api -- */
+
+multiline_action multiline_classify(const multiline_rule *r, const char *first, size_t first_len,
+                                    const char *line, size_t len)
+{
+    if (!r || r->mode == ML_NONE || !first)
+        return ML_START;
+
+    switch (r->mode) {
+    case ML_INDENTED:
+        return is_indented(line, len) ? ML_CONTINUE : ML_START;
+    case ML_JAVA:
+        return classify_java(first, first_len, line, len);
+    case ML_PYTHON:
+        return classify_python(first, first_len, line, len);
+    case ML_GO:
+        return classify_go(first, first_len, line, len);
+    case ML_TIMESTAMP:
+        return looks_like_timestamp(line, len) ? ML_START : ML_CONTINUE;
+    case ML_PATTERN:
+        return classify_pattern(r, line, len);
+    case ML_NONE:
+        break;
+    }
+    return ML_START;
+}
+
+static const struct {
+    const char    *name;
+    multiline_mode mode;
+} MODES[] = {
+    { "none", ML_NONE },   { "indented", ML_INDENTED },   { "java", ML_JAVA },
+    { "python", ML_PYTHON }, { "go", ML_GO },             { "timestamp", ML_TIMESTAMP },
+    { "pattern", ML_PATTERN },
+};
+
+bool multiline_mode_from_name(const char *name, multiline_mode *out)
+{
+    for (size_t i = 0; i < LA_ARRAY_LEN(MODES); i++) {
+        if (strcmp(MODES[i].name, name) == 0) {
+            *out = MODES[i].mode;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *multiline_mode_name(multiline_mode m)
+{
+    for (size_t i = 0; i < LA_ARRAY_LEN(MODES); i++)
+        if (MODES[i].mode == m)
+            return MODES[i].name;
+    return "none";
+}

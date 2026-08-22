@@ -1,0 +1,1018 @@
+#include "itlib.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+void it_sleep_ms(int ms)
+{
+    struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+bool it_wait_port(int port, int timeout_ms)
+{
+    struct sockaddr_in addr = { 0 };
+    addr.sin_family         = AF_INET;
+    addr.sin_port           = htons((uint16_t)port);
+    addr.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
+
+    for (int waited = 0; waited <= timeout_ms; waited += 20) {
+        int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd >= 0) {
+            bool up = connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0;
+            close(fd);
+            if (up)
+                return true;
+        }
+        it_sleep_ms(20);
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------ scratch -- */
+
+char *it_tmpdir(void)
+{
+    const char *base = getenv("TMPDIR");
+    if (!base || !*base)
+        base = "/tmp";
+
+    char *tmpl = malloc(strlen(base) + 32);
+    if (!tmpl)
+        return NULL;
+    sprintf(tmpl, "%s/logagent-it-XXXXXX", base);
+    if (!mkdtemp(tmpl)) {
+        free(tmpl);
+        return NULL;
+    }
+    return tmpl;
+}
+
+int it_mkdirs(const char *path)
+{
+    char tmp[PATH_MAX];
+    if (snprintf(tmp, sizeof(tmp), "%s", path) >= (int)sizeof(tmp))
+        return -1;
+
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/')
+            continue;
+        *p = '\0';
+        if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+            return -1;
+        *p = '/';
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+        return -1;
+    return 0;
+}
+
+void it_rmtree(const char *path)
+{
+    DIR *d = opendir(path);
+    if (!d) {
+        unlink(path);
+        return;
+    }
+
+    const struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        char child[PATH_MAX];
+        if (snprintf(child, sizeof(child), "%s/%s", path, de->d_name) >= (int)sizeof(child))
+            continue;
+
+        struct stat st;
+        if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode))
+            it_rmtree(child);
+        else
+            unlink(child);
+    }
+    closedir(d);
+    rmdir(path);
+}
+
+char *it_make_container_dir(const char *root, const char *ns, const char *pod, const char *uid,
+                            const char *container, const char *filename)
+{
+    char dir[PATH_MAX];
+    if (snprintf(dir, sizeof(dir), "%s/pods/%s_%s_%s/%s", root, ns, pod, uid, container) >=
+        (int)sizeof(dir))
+        return NULL;
+    if (it_mkdirs(dir) != 0)
+        return NULL;
+
+    char *path = malloc(PATH_MAX);
+    if (!path)
+        return NULL;
+    if (snprintf(path, PATH_MAX, "%s/%s", dir, filename) >= PATH_MAX) {
+        free(path);
+        return NULL;
+    }
+    return path;
+}
+
+/* --------------------------------------------------------------- files -- */
+
+int it_append(const char *path, const void *data, size_t len)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0)
+        return -1;
+
+    const char *p    = data;
+    size_t      left = len;
+    while (left) {
+        ssize_t n = write(fd, p, left);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR)
+                continue;
+            close(fd);
+            return -1;
+        }
+        p += n;
+        left -= (size_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
+int it_truncate(const char *path, off_t len)
+{
+    return truncate(path, len);
+}
+
+size_t it_file_size(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 ? (size_t)st.st_size : 0;
+}
+
+int it_append_cri(const char *path, const char *ts, const char *stream, const char *tag,
+                  const char *msg)
+{
+    char   line[65536];
+    size_t n = (size_t)snprintf(line, sizeof(line), "%s %s %s %s\n",
+                                ts ? ts : "2026-08-21T09:00:00.000000000Z", stream, tag, msg);
+    if (n >= sizeof(line))
+        n = sizeof(line) - 1;
+    return it_append(path, line, n);
+}
+
+/* ------------------------------------------------------------- process -- */
+
+int it_spawn(it_proc *p, char *const argv[], const char *stderr_path)
+{
+    p->stderr_path = stderr_path ? strdup(stderr_path) : NULL;
+
+    pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+
+    if (pid == 0) {
+        if (stderr_path) {
+            int fd = open(stderr_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) {
+                dup2(fd, STDERR_FILENO);
+                close(fd);
+            }
+        }
+        execv(argv[0], argv);
+        _exit(127);
+    }
+
+    p->pid = pid;
+    return 0;
+}
+
+int it_signal(const it_proc *p, int sig)
+{
+    return p->pid > 0 ? kill(p->pid, sig) : -1;
+}
+
+int it_wait(it_proc *p, int timeout_ms)
+{
+    if (p->pid <= 0)
+        return -1;
+
+    for (int waited = 0; waited <= timeout_ms; waited += 10) {
+        int   status = 0;
+        pid_t rc     = waitpid(p->pid, &status, WNOHANG);
+        if (rc == p->pid) {
+            p->pid = 0;
+            free(p->stderr_path);
+            p->stderr_path = NULL;
+            if (WIFEXITED(status))
+                return WEXITSTATUS(status);
+            return 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+        }
+        if (rc < 0) {
+            p->pid = 0;
+            return -1;
+        }
+        it_sleep_ms(10);
+    }
+    return -1;
+}
+
+void it_kill(it_proc *p)
+{
+    if (p->pid <= 0)
+        return;
+    kill(p->pid, SIGKILL);
+    int status = 0;
+    waitpid(p->pid, &status, 0);
+    p->pid = 0;
+    free(p->stderr_path);
+    p->stderr_path = NULL;
+}
+
+/* --------------------------------------------------------------- output -- */
+
+size_t it_count_lines(const char *path)
+{
+    FILE *f = fopen(path, "re");
+    if (!f)
+        return 0;
+
+    size_t n = 0;
+    int    c;
+    while ((c = fgetc(f)) != EOF) {
+        if (c == '\n')
+            n++;
+    }
+    fclose(f);
+    return n;
+}
+
+it_lines it_read_lines(const char *path)
+{
+    it_lines out = { NULL, 0 };
+    FILE    *f   = fopen(path, "re");
+    if (!f)
+        return out;
+
+    size_t cap = 64;
+    out.line   = malloc(cap * sizeof(*out.line));
+    if (!out.line) {
+        fclose(f);
+        return out;
+    }
+
+    char  *line = NULL;
+    size_t n    = 0;
+    while (getline(&line, &n, f) > 0) {
+        size_t len = strlen(line);
+        while (len && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = '\0';
+        if (len == 0)
+            continue;
+        if (out.count == cap) {
+            cap *= 2;
+            char **grown = realloc(out.line, cap * sizeof(*out.line));
+            if (!grown)
+                break;
+            out.line = grown;
+        }
+        out.line[out.count++] = strdup(line);
+    }
+    free(line);
+    fclose(f);
+    return out;
+}
+
+void it_free_lines(it_lines *l)
+{
+    for (size_t i = 0; i < l->count; i++)
+        free(l->line[i]);
+    free(l->line);
+    l->line  = NULL;
+    l->count = 0;
+}
+
+bool it_wait_lines(const char *path, size_t want, int timeout_ms)
+{
+    for (int waited = 0; waited <= timeout_ms; waited += 20) {
+        if (it_count_lines(path) >= want)
+            return true;
+        it_sleep_ms(20);
+    }
+    return false;
+}
+
+void it_wait_settled(const char *path, int quiet_ms, int timeout_ms)
+{
+    size_t last  = it_count_lines(path);
+    int    quiet = 0;
+    for (int waited = 0; waited <= timeout_ms; waited += 20) {
+        it_sleep_ms(20);
+        size_t now = it_count_lines(path);
+        if (now == last) {
+            quiet += 20;
+            if (quiet >= quiet_ms)
+                return;
+        } else {
+            quiet = 0;
+            last  = now;
+        }
+    }
+}
+
+/* A deliberately small JSON reader: the agent's own writer produced these
+ * lines, so it only has to handle what that writer emits. */
+char *it_json_str(const char *line, const char *key)
+{
+    char pattern[64];
+    if (snprintf(pattern, sizeof(pattern), "\"%s\":\"", key) >= (int)sizeof(pattern))
+        return NULL;
+
+    const char *start = strstr(line, pattern);
+    if (!start)
+        return NULL;
+    start += strlen(pattern);
+
+    size_t cap = strlen(start) + 1;
+    char  *out = malloc(cap);
+    if (!out)
+        return NULL;
+
+    size_t o = 0;
+    for (const char *p = start; *p; p++) {
+        if (*p == '"')
+            break;
+        if (*p != '\\') {
+            out[o++] = *p;
+            continue;
+        }
+        p++;
+        switch (*p) {
+        case 'n':  out[o++] = '\n'; break;
+        case 't':  out[o++] = '\t'; break;
+        case 'r':  out[o++] = '\r'; break;
+        case 'b':  out[o++] = '\b'; break;
+        case 'f':  out[o++] = '\f'; break;
+        case '"':  out[o++] = '"';  break;
+        case '\\': out[o++] = '\\'; break;
+        case 'u': {
+            unsigned v = 0;
+            if (sscanf(p + 1, "%4x", &v) == 1) {
+                out[o++] = (char)v; /* only control characters appear here */
+                p += 4;
+            }
+            break;
+        }
+        case '\0': p--; break;
+        default:   out[o++] = *p; break;
+        }
+    }
+    out[o] = '\0';
+    return out;
+}
+
+bool it_json_true(const char *line, const char *key)
+{
+    char pattern[64];
+    if (snprintf(pattern, sizeof(pattern), "\"%s\":true", key) >= (int)sizeof(pattern))
+        return false;
+    return strstr(line, pattern) != NULL;
+}
+
+
+/* -------------------------------------------------------------- metrics -- */
+
+/* A blocking one-shot GET. The agent's telemetry server closes after each
+ * HTTP/1.0 request, so reading to EOF is the whole response. */
+static char *http_get(int port, const char *path)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return NULL;
+
+    struct sockaddr_in addr = { 0 };
+    addr.sin_family         = AF_INET;
+    addr.sin_port           = htons((uint16_t)port);
+    addr.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return NULL;
+    }
+
+    char req[256];
+    int  n = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\n\r\n", path);
+    if (write(fd, req, (size_t)n) != n) {
+        close(fd);
+        return NULL;
+    }
+
+    size_t cap = 65536, len = 0;
+    char  *buf = malloc(cap);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+    for (;;) {
+        if (len + 4096 > cap) {
+            cap *= 2;
+            char *bigger = realloc(buf, cap);
+            if (!bigger) {
+                free(buf);
+                close(fd);
+                return NULL;
+            }
+            buf = bigger;
+        }
+        ssize_t r = read(fd, buf + len, 4096);
+        if (r <= 0)
+            break;
+        len += (size_t)r;
+    }
+    buf[len] = '\0';
+    close(fd);
+    return buf;
+}
+
+char *it_http_get(int port, const char *path)
+{
+    return http_get(port, path);
+}
+
+bool it_metric(int port, const char *name, unsigned long long *out)
+{
+    char *body = http_get(port, "/metrics");
+    if (!body)
+        return false;
+
+    bool   found = false;
+    size_t nlen  = strlen(name);
+    for (char *line = body; line && *line;) {
+        char *nl = strchr(line, '\n');
+        if (nl)
+            *nl = '\0';
+        /* The value follows the series name and a single space, so an exact
+         * prefix match avoids confusing a family with a longer one. */
+        if (strncmp(line, name, nlen) == 0 && line[nlen] == ' ') {
+            *out  = strtoull(line + nlen + 1, NULL, 10);
+            found = true;
+            break;
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    free(body);
+    return found;
+}
+
+bool it_wait_metric(int port, const char *name, unsigned long long want, int timeout_ms)
+{
+    for (int waited = 0; waited <= timeout_ms; waited += 20) {
+        unsigned long long v;
+        if (it_metric(port, name, &v) && v >= want)
+            return true;
+        it_sleep_ms(20);
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------ stub sink -- */
+
+static int stub_read_status(const it_stub *s)
+{
+    FILE *f = fopen(s->ctl, "r");
+    if (!f)
+        return 204;
+    int status = 204;
+    if (fscanf(f, "%d", &status) != 1)
+        status = 204;
+    fclose(f);
+    return status;
+}
+
+/* The control file holds "<status> <token-ttl-seconds>". */
+static int stub_read_ttl(const it_stub *s)
+{
+    FILE *f = fopen(s->ctl, "r");
+    if (!f)
+        return 3600;
+    int status = 0, ttl = 3600;
+    if (fscanf(f, "%d %d", &status, &ttl) != 2)
+        ttl = 3600;
+    fclose(f);
+    return ttl > 0 ? ttl : 3600;
+}
+
+static void stub_save_body(const it_stub *s, const char *body, size_t len)
+{
+    FILE *f = fopen(s->body, "w");
+    if (!f)
+        return;
+    fwrite(body, 1, len, f);
+    fclose(f);
+}
+
+static void stub_file(const it_stub *s, const char *what, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s/stub.%s", s->dir, what);
+}
+
+/* Reads one of the apiserver bodies the test set. Returns 0 when there is
+ * none, which for a LIST means "no pods" rather than an error. */
+static size_t stub_read_file(const it_stub *s, const char *what, char *out, size_t cap)
+{
+    char path[600];
+    stub_file(s, what, path, sizeof(path));
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    size_t n = fread(out, 1, cap - 1, f);
+    fclose(f);
+    out[n] = '\0';
+    return n;
+}
+
+static void stub_note_watch(const it_stub *s, unsigned count)
+{
+    char path[600];
+    stub_file(s, "watches", path, sizeof(path));
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return;
+    fprintf(f, "%u\n", count);
+    fclose(f);
+}
+
+static void stub_note_token(const it_stub *s, unsigned count)
+{
+    char path[600];
+    snprintf(path, sizeof(path), "%s/stub.tokens", s->dir);
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return;
+    fprintf(f, "%u\n", count);
+    fclose(f);
+}
+
+static void stub_note(const it_stub *s, unsigned long long body_bytes, int status)
+{
+    FILE *f = fopen(s->log, "a");
+    if (!f)
+        return;
+    fprintf(f, "%llu %d\n", body_bytes, status);
+    fclose(f);
+}
+
+/* Reads one request and returns its body length, or -1 on a closed
+ * connection. Keep-alive means several of these per accepted socket. */
+/* What the child needs out of one request: enough to route a metadata reply,
+ * and the body so the parent can assert on what was sent. */
+typedef struct {
+    char   path[512];
+    bool   metadata_flavor;
+    long   body_len;
+    size_t body_have; /* what fitted in the capture buffer */
+} stub_req;
+
+static bool stub_read_request(int fd, stub_req *req, char *bodybuf, size_t bodycap)
+{
+    char   head[8192];
+    size_t len = 0;
+    size_t end = 0;
+
+    memset(req, 0, sizeof(*req));
+
+    while (end == 0) {
+        if (len + 1 >= sizeof(head))
+            return false;
+        ssize_t r = read(fd, head + len, sizeof(head) - len - 1);
+        if (r <= 0)
+            return false;
+        size_t from = len >= 3 ? len - 3 : 0;
+        len += (size_t)r;
+        head[len] = '\0';
+        for (size_t i = from; i + 3 < len; i++)
+            if (memcmp(head + i, "\r\n\r\n", 4) == 0) {
+                end = i + 4;
+                break;
+            }
+    }
+
+    /* "METHOD /path HTTP/1.1" */
+    const char *sp = strchr(head, ' ');
+    if (sp) {
+        const char *sp2 = strchr(sp + 1, ' ');
+        size_t      n   = sp2 ? (size_t)(sp2 - sp - 1) : 0;
+        if (n && n < sizeof(req->path)) {
+            memcpy(req->path, sp + 1, n);
+            req->path[n] = '\0';
+        }
+    }
+
+    /* The metadata server refuses to answer without this header, and so does
+     * the stub: forgetting it is exactly the bug worth catching. */
+    req->metadata_flavor = strcasestr(head, "metadata-flavor: google") != NULL;
+
+    const char *cl = strcasestr(head, "content-length:");
+    if (cl)
+        req->body_len = strtol(cl + 15, NULL, 10);
+
+    size_t have = len - end;
+    if (have > (size_t)req->body_len)
+        have = (size_t)req->body_len;
+    if (bodycap) {
+        size_t take = have < bodycap - 1 ? have : bodycap - 1;
+        memcpy(bodybuf, head + end, take);
+        req->body_have = take;
+    }
+
+    while (have < (size_t)req->body_len) {
+        char   chunkbuf[8192];
+        size_t chunk = (size_t)req->body_len - have;
+        if (chunk > sizeof(chunkbuf))
+            chunk = sizeof(chunkbuf);
+        ssize_t r = read(fd, chunkbuf, chunk);
+        if (r <= 0)
+            return false;
+        if (bodycap && req->body_have + 1 < bodycap) {
+            size_t room = bodycap - 1 - req->body_have;
+            size_t take = (size_t)r < room ? (size_t)r : room;
+            memcpy(bodybuf + req->body_have, chunkbuf, take);
+            req->body_have += take;
+        }
+        have += (size_t)r;
+    }
+    if (bodycap)
+        bodybuf[req->body_have] = '\0';
+    return true;
+}
+
+static const char *stub_reason(int status)
+{
+    switch (status) {
+    case 200: return "OK";
+    case 204: return "No Content";
+    case 400: return "Bad Request";
+    case 413: return "Payload Too Large";
+    case 429: return "Too Many Requests";
+    case 500: return "Internal Server Error";
+    case 503: return "Service Unavailable";
+    default:  return "Something";
+    }
+}
+
+/* The metadata server's answers. Values are fixed because the tests assert on
+ * them; the token changes each time so a refresh is visible. */
+static int stub_metadata_body(const it_stub *s, const char *path, unsigned token_no, char *out,
+                              size_t cap)
+{
+    static const struct {
+        const char *path;
+        const char *body;
+    } FACTS[] = {
+        { "/computeMetadata/v1/project/project-id", "it-project" },
+        { "/computeMetadata/v1/instance/attributes/cluster-name", "it-cluster" },
+        { "/computeMetadata/v1/instance/attributes/cluster-location", "europe-west3" },
+        { "/computeMetadata/v1/instance/name", "it-node" },
+        { "/computeMetadata/v1/instance/zone", "projects/424242/zones/europe-west3-a" },
+    };
+
+    for (size_t i = 0; i < sizeof(FACTS) / sizeof(FACTS[0]); i++)
+        if (strcmp(path, FACTS[i].path) == 0)
+            return snprintf(out, cap, "%s", FACTS[i].body);
+
+    if (strcmp(path, "/computeMetadata/v1/instance/service-accounts/default/token") == 0)
+        return snprintf(out, cap,
+                        "{\"access_token\":\"it-token-%u\",\"expires_in\":%d,"
+                        "\"token_type\":\"Bearer\"}",
+                        token_no, stub_read_ttl(s));
+
+    return -1; /* 404 */
+}
+
+static void stub_serve(it_stub *s, int lfd)
+{
+    static char body[256 * 1024];
+    unsigned    tokens  = 0;
+    unsigned    watches = 0;
+
+    for (;;) {
+        int fd = accept(lfd, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR)
+                continue;
+            _exit(1);
+        }
+
+        for (;;) {
+            stub_req req;
+            if (!stub_read_request(fd, &req, body, sizeof(body)))
+                break;
+
+            int status = stub_read_status(s);
+            stub_note(s, (unsigned long long)req.body_len, status);
+            stub_save_body(s, body, req.body_have);
+
+            if (status == IT_STUB_RESET)
+                break;
+            if (status == IT_STUB_HANG) {
+                /* Hold the connection open and answer nothing, which is what
+                 * makes the agent's own request timeout the thing under
+                 * test. The parent kills us when the scenario is done. */
+                for (;;)
+                    pause();
+            }
+
+            char resp[1024];
+            int  n;
+
+            if (s->mode == IT_STUB_APISERVER) {
+                static char payload[256 * 1024];
+                bool        is_watch = strstr(req.path, "watch=1") != NULL;
+
+                if (status != 200) {
+                    int plen = snprintf(payload, sizeof(payload), "stub says %d", status);
+                    n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\n"
+                                 "Content-Length: %d\r\n\r\n%s",
+                                 status, stub_reason(status), plen, payload);
+                    if (write(fd, resp, (size_t)n) != n)
+                        break;
+                    continue;
+                }
+
+                size_t plen =
+                    stub_read_file(s, is_watch ? "watch" : "pods", payload, sizeof(payload));
+                if (!is_watch && plen == 0)
+                    plen = (size_t)snprintf(
+                        payload, sizeof(payload),
+                        "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                        "\"items\":[]}");
+
+                if (is_watch) {
+                    watches++;
+                    stub_note_watch(s, watches);
+                    /* No Content-Length: a watch is a stream that ends when the
+                     * connection does, which is exactly what the agent has to
+                     * cope with. */
+                    n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n");
+                    if (write(fd, resp, (size_t)n) != n)
+                        break;
+                    if (plen && write(fd, payload, plen) != (ssize_t)plen)
+                        break;
+                    break; /* close, as a real apiserver eventually does */
+                }
+
+                n = snprintf(resp, sizeof(resp),
+                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                             "Content-Length: %zu\r\n\r\n",
+                             plen);
+                if (write(fd, resp, (size_t)n) != n)
+                    break;
+                if (write(fd, payload, plen) != (ssize_t)plen)
+                    break;
+                continue;
+            }
+
+            if (s->mode == IT_STUB_METADATA) {
+                char        payload[512];
+                int         plen = -1;
+                const char *ctype = "text/plain";
+
+                if (!req.metadata_flavor) {
+                    /* What the real server does, and the reason the header
+                     * exists: a request that did not mean to reach it gets
+                     * nothing. */
+                    status = 403;
+                } else if (status == 200) {
+                    bool is_token =
+                        strcmp(req.path,
+                               "/computeMetadata/v1/instance/service-accounts/default/token") == 0;
+                    if (is_token) {
+                        tokens++;
+                        stub_note_token(s, tokens);
+                        ctype = "application/json";
+                    }
+                    plen = stub_metadata_body(s, req.path, tokens, payload, sizeof(payload));
+                    if (plen < 0)
+                        status = 404;
+                }
+
+                if (plen < 0)
+                    plen = snprintf(payload, sizeof(payload), "stub says %d", status);
+                n = snprintf(resp, sizeof(resp),
+                             "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n"
+                             "Content-Length: %d\r\n\r\n%s",
+                             status, stub_reason(status), ctype, plen, payload);
+            } else if (status == 204 || status == 304) {
+                n = snprintf(resp, sizeof(resp), "HTTP/1.1 %d %s\r\nContent-Length: 0\r\n\r\n",
+                             status, stub_reason(status));
+            } else {
+                char msg[96];
+                int  mlen = snprintf(msg, sizeof(msg), "stub says %d", status);
+                n = snprintf(resp, sizeof(resp),
+                             "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\n"
+                             "Content-Length: %d\r\n\r\n%s",
+                             status, stub_reason(status), mlen, msg);
+            }
+            if (write(fd, resp, (size_t)n) != n)
+                break;
+        }
+        close(fd);
+    }
+}
+
+bool it_stub_start(it_stub *s, int port, const char *dir, int status)
+{
+    return it_stub_start_mode(s, port, dir, status, IT_STUB_HTTP);
+}
+
+bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_stub_mode mode)
+{
+    memset(s, 0, sizeof(*s));
+    s->port = port;
+    s->mode = mode;
+    snprintf(s->dir, sizeof(s->dir), "%s", dir);
+    snprintf(s->ctl, sizeof(s->ctl), "%s/stub.ctl", dir);
+    snprintf(s->log, sizeof(s->log), "%s/stub.log", dir);
+    snprintf(s->body, sizeof(s->body), "%s/stub.body", dir);
+
+    s->ttl = 3600;
+    it_stub_respond(s, status);
+    unlink(s->log);
+    unlink(s->body);
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0)
+        return false;
+    int on = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+
+    struct sockaddr_in addr = { 0 };
+    addr.sin_family         = AF_INET;
+    addr.sin_port           = htons((uint16_t)port);
+    addr.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 8) != 0) {
+        close(lfd);
+        return false;
+    }
+
+    s->pid = fork();
+    if (s->pid < 0) {
+        close(lfd);
+        return false;
+    }
+    if (s->pid == 0) {
+        /* _exit, never exit: the child must not flush the test runner's
+         * buffered output a second time. */
+        stub_serve(s, lfd);
+        _exit(0);
+    }
+    close(lfd);
+    return true;
+}
+
+void it_stub_respond(it_stub *s, int status)
+{
+    FILE *f = fopen(s->ctl, "w");
+    if (!f)
+        return;
+    fprintf(f, "%d %d\n", status, s->ttl > 0 ? s->ttl : 3600);
+    fclose(f);
+    s->status = status;
+}
+
+void it_stub_token_ttl(it_stub *s, int seconds)
+{
+    s->ttl = seconds;
+    it_stub_respond(s, s->status);
+}
+
+size_t it_stub_last_body(const it_stub *s, char *out, size_t cap)
+{
+    if (!cap)
+        return 0;
+    out[0] = '\0';
+
+    FILE *f = fopen(s->body, "r");
+    if (!f)
+        return 0;
+    size_t n = fread(out, 1, cap - 1, f);
+    fclose(f);
+    out[n] = '\0';
+    return n;
+}
+
+static void stub_write_file(const it_stub *s, const char *what, const char *text)
+{
+    char path[600];
+    stub_file(s, what, path, sizeof(path));
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return;
+    if (text)
+        fputs(text, f);
+    fclose(f);
+}
+
+void it_stub_set_pods(const it_stub *s, const char *json)
+{
+    stub_write_file(s, "pods", json);
+}
+
+void it_stub_set_watch(const it_stub *s, const char *ndjson)
+{
+    stub_write_file(s, "watch", ndjson);
+}
+
+unsigned it_stub_watches(const it_stub *s)
+{
+    char path[600];
+    stub_file(s, "watches", path, sizeof(path));
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    unsigned n = 0;
+    if (fscanf(f, "%u", &n) != 1)
+        n = 0;
+    fclose(f);
+    return n;
+}
+
+unsigned it_stub_tokens_issued(const it_stub *s)
+{
+    char path[600];
+    snprintf(path, sizeof(path), "%s/stub.tokens", s->dir);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    unsigned n = 0;
+    if (fscanf(f, "%u", &n) != 1)
+        n = 0;
+    fclose(f);
+    return n;
+}
+
+static void stub_totals(const it_stub *s, unsigned *count, unsigned long long *bytes)
+{
+    *count = 0;
+    *bytes = 0;
+
+    FILE *f = fopen(s->log, "r");
+    if (!f)
+        return;
+    unsigned long long b;
+    int                st;
+    while (fscanf(f, "%llu %d", &b, &st) == 2) {
+        (*count)++;
+        *bytes += b;
+    }
+    fclose(f);
+}
+
+unsigned it_stub_requests(const it_stub *s)
+{
+    unsigned           count;
+    unsigned long long bytes;
+    stub_totals(s, &count, &bytes);
+    return count;
+}
+
+unsigned long long it_stub_body_bytes(const it_stub *s)
+{
+    unsigned           count;
+    unsigned long long bytes;
+    stub_totals(s, &count, &bytes);
+    return bytes;
+}
+
+bool it_stub_wait_requests(const it_stub *s, unsigned want, int timeout_ms)
+{
+    for (int waited = 0; waited <= timeout_ms; waited += 20) {
+        if (it_stub_requests(s) >= want)
+            return true;
+        it_sleep_ms(20);
+    }
+    return false;
+}
+
+void it_stub_stop(it_stub *s)
+{
+    if (s->pid <= 0)
+        return;
+    kill(s->pid, SIGKILL);
+    waitpid(s->pid, NULL, 0);
+    s->pid = 0;
+}
