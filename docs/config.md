@@ -40,7 +40,10 @@ buffer:
   max_bytes: 16MB              # per sink
 
 enrich:
-  app_label: [app, app.kubernetes.io/name, k8s-app]   # first one the pod has wins
+  workload:                                 # first label the pod has wins
+    app:       [app, app.kubernetes.io/name, k8s-app, component]
+    instance:  [app.kubernetes.io/instance]
+    component: [app.kubernetes.io/component, component]
   sink_annotation: logagent.dev/sinks   # a pod may name its own destinations
   workload_metrics: false               # label counters by workload
   kubernetes:
@@ -202,7 +205,8 @@ on every record -- needs it to be reachable:
 
 ```yaml
 enrich:
-  app_label: [app, app.kubernetes.io/name, k8s-app]
+  workload:
+    app: [app, app.kubernetes.io/name, k8s-app, component]
   kubernetes:
     enabled: true
     resync: 10m
@@ -226,43 +230,82 @@ closes it, which it does routinely.
 
 ### The application name
 
-`enrich.app_label` names the pod label that identifies the application. It
-takes one name or an ordered list of them, and the **first label a pod actually
-carries wins**:
+A workload has three parts, and one label cannot name them. `enrich.workload`
+says which pod labels carry each, as an ordered list; the **first label a pod
+actually carries wins**.
 
 ```yaml
 enrich:
-  app_label: app                 # one name
-  app_label: [app, tier, owner]  # or several, tried in order
+  workload:
+    app:       [app, app.kubernetes.io/name, k8s-app, app.kubernetes.io/component, component]
+    instance:  [app.kubernetes.io/instance, release]
+    component: [app.kubernetes.io/component, component]
 ```
 
-The default is a list, because no single name is right for a whole cluster:
+| dimension | answers | example |
+|---|---|---|
+| `app` | what the software is | `prometheus` |
+| `instance` | which deployment of it — the release | `prometheus-prod` |
+| `component` | which piece of that | `alertmanager` |
+
+Those are the defaults, and they were chosen by surveying what pods in a real
+cluster carry rather than what they ought to. Of the pods with no `app` label,
+`k8s-app` named the add-ons (`kube-dns`, `kube-proxy`, `metrics-server`) and
+`component` named the entire static control plane (`etcd`, `kube-apiserver`,
+`kube-controller-manager`, `kube-scheduler`) with exactly the right values.
+Before the fallbacks, every one of those shipped as `app="unknown"`.
+
+**`tier` is deliberately not in any list.** Five pods in that cluster carry it
+and it looks useful until you read the values: four distinct control-plane
+workloads all say `tier=control-plane`. Admitting it would file etcd and the
+apiserver under one name, which is worse than leaving them unnamed — it merges
+their metric series and their log streams. A fallback label has to *identify*,
+not *categorise*.
+
+`app` stays first in the app list even though `app.kubernetes.io/name` is the
+recommended spelling. Reordering renames every workload in every cluster that
+already resolved, and where a pod carries both the two nearly always agree. Put
+the recommended one first yourself if your cluster is consistent about it:
 
 ```yaml
-app_label:
-  - app                          # Istio, kubectl's generators, most charts
-  - app.kubernetes.io/name       # the recommended label set
-  - k8s-app                      # kube-system, since before either existed
-  - app.kubernetes.io/instance
+enrich:
+  workload:
+    app: [app.kubernetes.io/name, app]
 ```
 
-A real cluster runs all of these at once, and a pod that spells it differently
-from the one name you asked for previously had no application name at all --
-not on its records, not on its metrics, and nothing said so. `app` stays first
-so that every cluster that already resolved keeps resolving the same way; the
-rest are only consulted for pods that would otherwise go unnamed.
+A dimension takes a single name as well as a list, and `enrich.app_label` is
+still accepted as the older spelling of `workload.app`:
 
-A label that is present but empty counts as carried, and stops the search. A
-workload that set `app: ""` said something, and reporting the next label
-instead would name it something its own manifest does not.
+```yaml
+enrich:
+  app_label: app          # the same as workload.app: app
+```
+
+A label that is present but empty counts as carried and stops the search. A
+workload that set `app: ""` said something, and naming it from the next label
+would report an application its own manifest does not mention.
+
+### Static pods
+
+A static pod's log directory is named after the hash of the manifest the
+kubelet created it from, not after the UID the apiserver gives the mirror pod.
+The two never match, and every pod in a node's control plane is a static pod —
+so the pod cache is asked by namespace and name when the UID misses. Without
+that, none of the above resolves for the control plane, and neither do label
+filters or metadata routing.
 
 Whatever it resolves to travels with every record from that pod:
 
 | sink | where it appears |
 |---|---|
-| stdout | an `"app"` field |
-| Loki | the `app` stream label, in the default label set |
-| Cloud Logging | `labels.app` on the entry |
+| stdout | `"app"`, `"instance"` and `"component"` fields |
+| Loki | `app` as a stream label by default; `instance` and `component` as structured metadata, and as stream labels if named in `labels` |
+| Cloud Logging | `labels.app`, `labels.instance`, `labels.component` on the entry |
+
+Only `app` becomes a metric label. Metric series are never retired, so every
+dimension multiplies a family by its cardinality for the life of the process --
+and instance and component are exactly what a rollout churns. On records they
+cost nothing, which is where they stay.
 
 A pod without that label contributes nothing -- the field, the label and the
 entry label are all left out rather than sent empty, because an empty label

@@ -22,6 +22,7 @@
 
 #include "log.h"
 #include "multiline.h"
+#include "workload.h"
 #include "parse.h"
 #include "route.h"
 #include "text.h"
@@ -45,6 +46,8 @@
 #define SINK_LABEL_STREAM    (1u << 4)
 #define SINK_LABEL_POD_UID   (1u << 5)
 #define SINK_LABEL_APP       (1u << 6)
+#define SINK_LABEL_INSTANCE  (1u << 7)
+#define SINK_LABEL_COMPONENT (1u << 8)
 
 /* Enough to index a status code and a route, which is what people ask for.
  * More than that and the answer is a query, not an index. */
@@ -158,9 +161,7 @@ typedef struct {
     uint64_t drain_timeout_ms;
 } shutdown_config;
 
-/* Enough for the three conventions plus whatever a cluster invented for
- * itself. Past that, the pods are not going to agree anyway. */
-#define ENRICH_MAX_APP_LABELS 8
+
 
 typedef struct {
     /* Watch the apiserver for the pods on this node, so that labels and
@@ -182,20 +183,22 @@ typedef struct {
      * delegation is not wanted. */
     const char *sink_annotation;
 
-    /* Which label carries the application's name, in the order to try them.
+    /* Which pod labels name each part of a workload's identity, in the order
+     * to try them. Indexed by workload_dim: app, instance, component.
      *
-     * One setting cannot be right for a whole cluster: "app" is what Istio,
-     * kubectl's own generators and most charts set, "app.kubernetes.io/name"
-     * is what the recommended label set says, "k8s-app" is what the things in
-     * kube-system have used since before either existed -- and a real cluster
-     * runs all three at once. Asking for one and getting nothing when a pod
-     * spells it differently means those pods lose their identity entirely,
-     * which is worse than any of the three being the wrong first guess.
+     * One label cannot be right for a whole cluster. "app" is what Istio,
+     * kubectl's own generators and most charts set; "app.kubernetes.io/name"
+     * is what the recommended label set says; "k8s-app" is what the things in
+     * kube-system have used since before either existed; and the control plane
+     * itself uses "component". A real cluster runs all of them at once, and a
+     * pod spelling it differently from the one name that was asked for used to
+     * lose its identity entirely -- not on its records, not on its metrics,
+     * and nothing said so.
      *
-     * First label the pod actually carries wins. A pod carrying none of them
-     * has no application name, as before. */
-    const char *app_labels[ENRICH_MAX_APP_LABELS];
-    uint32_t    app_label_count;
+     * Each dimension resolves independently and the first label the pod
+     * carries wins. A pod carrying none of them for a dimension simply has
+     * nothing for it, which is what a pod with no "app" label got before. */
+    label_fallbacks workload[WL_COUNT];
 
     /* Label every counter that belongs to one container's log with the
      * application and the container it came from, so "which workload is

@@ -203,7 +203,8 @@ static bool bind_labels(binder *b, yaml_node *map, const char *path, uint32_t *o
         { "namespace", SINK_LABEL_NAMESPACE }, { "pod", SINK_LABEL_POD },
         { "container", SINK_LABEL_CONTAINER }, { "node", SINK_LABEL_NODE },
         { "stream", SINK_LABEL_STREAM },       { "pod_uid", SINK_LABEL_POD_UID },
-        { "app", SINK_LABEL_APP },
+        { "app", SINK_LABEL_APP },             { "instance", SINK_LABEL_INSTANCE },
+        { "component", SINK_LABEL_COMPONENT },
     };
 
     yaml_node *n = yaml_map_get(map, "labels");
@@ -591,33 +592,63 @@ static bool bind_buffer(binder *b, yaml_node *root)
     return true;
 }
 
-/* app_label takes either one name or a list of them to try in order. A
- * scalar is accepted because that is what it was, and because "app_label: app"
- * reads better than a one-element list for the many clusters where one name is
- * the whole answer. */
-static bool bind_app_labels(binder *b, yaml_node *map, enrich_config *en)
+/* One dimension's label list. Takes either one name or a list of them to try
+ * in order; a scalar is accepted because "app: app" reads better than a
+ * one-element list for the many pods where one name is the whole answer. */
+static bool bind_fallbacks(binder *b, yaml_node *map, const char *key, const char *path,
+                           label_fallbacks *out)
 {
-    yaml_node *n = yaml_map_get(map, "app_label");
+    yaml_node *n = yaml_map_get(map, key);
     if (!n)
         return true;
 
     if (n->kind == YAML_SCALAR) {
         if (n->u.scalar.len == 0) {
-            berr(b, n->line, "enrich.app_label must not be empty");
+            berr(b, n->line, "%s must not be empty", path);
             return false;
         }
-        en->app_labels[0]  = n->u.scalar.s;
-        en->app_label_count = 1;
+        out->labels[0] = n->u.scalar.s;
+        out->count     = 1;
         return true;
     }
     if (n->kind != YAML_SEQ) {
-        berr(b, n->line, "enrich.app_label must be a label name or a list of them");
+        berr(b, n->line, "%s must be a label name or a list of them", path);
         return false;
     }
 
-    en->app_label_count = 0;
-    return bind_string_list(b, map, "app_label", "enrich.app_label", en->app_labels,
-                            &en->app_label_count, ENRICH_MAX_APP_LABELS);
+    out->count = 0;
+    return bind_string_list(b, map, key, path, out->labels, &out->count,
+                            WORKLOAD_MAX_LABELS);
+}
+
+/* enrich.workload names the pod labels behind each part of a workload's
+ * identity. enrich.app_label is the older spelling of workload.app and still
+ * works: it was the only dimension there was, and a configuration that names
+ * it should not stop working because two more were added beside it. */
+static bool bind_workload(binder *b, yaml_node *map, enrich_config *en)
+{
+    if (!bind_fallbacks(b, map, "app_label", "enrich.app_label", &en->workload[WL_APP]))
+        return false;
+
+    yaml_node *n = yaml_map_get(map, "workload");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "enrich.workload"))
+        return false;
+
+    static const struct {
+        workload_dim dim;
+        const char  *key;
+        const char  *path;
+    } DIMS[] = {
+        { WL_APP, "app", "enrich.workload.app" },
+        { WL_INSTANCE, "instance", "enrich.workload.instance" },
+        { WL_COMPONENT, "component", "enrich.workload.component" },
+    };
+    for (size_t i = 0; i < LA_ARRAY_LEN(DIMS); i++)
+        if (!bind_fallbacks(b, n, DIMS[i].key, DIMS[i].path, &en->workload[DIMS[i].dim]))
+            return false;
+    return true;
 }
 
 static bool bind_shutdown(binder *b, yaml_node *root)
@@ -643,7 +674,7 @@ static bool bind_enrich(binder *b, yaml_node *root)
     enrich_config *en = &b->c->enrich;
 
     if (!bind_string(b, n, "sink_annotation", "enrich.sink_annotation", &en->sink_annotation) ||
-        !bind_app_labels(b, n, en) ||
+        !bind_workload(b, n, en) ||
         !bind_bool(b, n, "workload_metrics", "enrich.workload_metrics", &en->workload_metrics))
         return false;
 
@@ -1207,18 +1238,42 @@ config *config_defaults(void)
     c->enrich.max_labels_per_pod = 32;
     c->enrich.max_pods           = 512;
     c->enrich.startup_grace_ms   = 2000;
-    /* Ordered by how likely a pod is to carry it, not by which is the most
-     * correct: "app" first keeps every cluster that already worked working,
-     * and the rest are only consulted for pods that would otherwise have no
-     * application name at all. */
-    static const char *const APP_LABELS[] = {
-        "app",
-        "app.kubernetes.io/name",
-        "k8s-app",
-        "app.kubernetes.io/instance",
+    /* The label lists behind each dimension.
+     *
+     * Chosen by looking at what pods in a real cluster actually carry, not at
+     * what they ought to: of the pods with no "app" label, "k8s-app" named the
+     * add-ons (kube-dns, kube-proxy, metrics-server) and "component" named the
+     * whole static control plane (etcd, kube-apiserver, kube-controller-
+     * manager, kube-scheduler) with exactly the right values.
+     *
+     * "tier" was considered and rejected. Five pods carry it and it looks
+     * useful until you read the values: four distinct control-plane workloads
+     * all say tier=control-plane, so admitting it would file etcd and the
+     * apiserver under one name -- which is worse than leaving them unnamed,
+     * because it merges their metric series and their log streams.
+     *
+     * "app" stays first in the app list. Reordering it renames every workload
+     * in every cluster that already resolved, and where a pod carries both it
+     * and app.kubernetes.io/name the two nearly always agree anyway. */
+    static const char *const APP[]       = { "app", "app.kubernetes.io/name", "k8s-app",
+                                             "app.kubernetes.io/component", "component" };
+    static const char *const INSTANCE[]  = { "app.kubernetes.io/instance", "release" };
+    static const char *const COMPONENT[] = { "app.kubernetes.io/component", "component" };
+
+    static const struct {
+        workload_dim        dim;
+        const char *const  *labels;
+        size_t              count;
+    } DEFAULTS[] = {
+        { WL_APP, APP, LA_ARRAY_LEN(APP) },
+        { WL_INSTANCE, INSTANCE, LA_ARRAY_LEN(INSTANCE) },
+        { WL_COMPONENT, COMPONENT, LA_ARRAY_LEN(COMPONENT) },
     };
-    for (size_t i = 0; i < LA_ARRAY_LEN(APP_LABELS); i++)
-        c->enrich.app_labels[c->enrich.app_label_count++] = APP_LABELS[i];
+    for (size_t d = 0; d < LA_ARRAY_LEN(DEFAULTS); d++) {
+        label_fallbacks *f = &c->enrich.workload[DEFAULTS[d].dim];
+        for (size_t i = 0; i < DEFAULTS[d].count; i++)
+            f->labels[f->count++] = DEFAULTS[d].labels[i];
+    }
     c->enrich.sink_annotation    = "logagent.dev/sinks";
     c->enrich.workload_metrics   = false;
 

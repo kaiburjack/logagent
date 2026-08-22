@@ -52,7 +52,9 @@ static int format_record(buf *b, const record *r)
         append_field(b, "pod", r->src->pod.pod) != 0 ||
         append_field(b, "container", r->src->pod.container) != 0 ||
         append_field(b, "pod_uid", r->src->pod.pod_uid) != 0 ||
-        append_field(b, "app", r->src->app) != 0)
+        append_field(b, WORKLOAD_KEYS[WL_APP], r->src->workload[WL_APP]) != 0 ||
+        append_field(b, WORKLOAD_KEYS[WL_INSTANCE], r->src->workload[WL_INSTANCE]) != 0 ||
+        append_field(b, WORKLOAD_KEYS[WL_COMPONENT], r->src->workload[WL_COMPONENT]) != 0)
         return -1;
 
     if (r->severity != LOG_SEV_UNKNOWN &&

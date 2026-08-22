@@ -55,12 +55,11 @@ bool tailer_init(tailer *t, size_t read_chunk, size_t max_line_bytes, size_t max
     return true;
 }
 
-void tailer_set_pod_meta(tailer *t, const pod_meta *meta, const char *const *app_labels,
-                         uint32_t app_label_count)
+void tailer_set_pod_meta(tailer *t, const pod_meta *meta,
+                         const struct label_fallbacks *workload)
 {
     t->meta      = *meta;
-    t->app_labels      = app_labels;
-    t->app_label_count = app_label_count;
+    t->workload = workload;
     t->memo_src  = NULL;
 }
 
@@ -84,16 +83,16 @@ static metric *tm(tailer *t, source *src, unsigned which)
     if (!t->workload_labels)
         return t->memo[which];
 
-    source_resolve_app(src, &t->meta, t->app_labels, t->app_label_count);
+    source_resolve_workload(src, &t->meta, t->workload);
 
-    if (t->memo_src != src || t->memo_ino != src->ino || t->memo_gen != src->app_gen) {
+    if (t->memo_src != src || t->memo_ino != src->ino || t->memo_gen != src->workload_gen) {
         const char *values[SOURCE_LABEL_COUNT];
         source_label_values(src, values);
         for (unsigned i = 0; i < TM_COUNT; i++)
             t->memo[i] = metrics_seriesv(t->fam[i], values, SOURCE_LABEL_COUNT);
         t->memo_src = src;
         t->memo_ino = src->ino;
-        t->memo_gen = src->app_gen;
+        t->memo_gen = src->workload_gen;
     }
     return t->memo[which];
 }

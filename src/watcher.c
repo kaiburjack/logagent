@@ -800,10 +800,10 @@ void watcher_set_multiline(watcher *w, tailer_rule_fn fn, void *ud)
     tailer_set_multiline(&w->t, fn, ud);
 }
 
-void watcher_set_pod_meta(watcher *w, const pod_meta *meta, const char *const *app_labels,
-                          uint32_t app_label_count)
+void watcher_set_pod_meta(watcher *w, const pod_meta *meta,
+                          const struct label_fallbacks *workload)
 {
-    tailer_set_pod_meta(&w->t, meta, app_labels, app_label_count);
+    tailer_set_pod_meta(&w->t, meta, workload);
 }
 
 void watcher_free(watcher *w)

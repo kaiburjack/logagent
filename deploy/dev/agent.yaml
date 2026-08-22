@@ -60,10 +60,11 @@ data:
       interval: 5s
 
     enrich:
-      # The pod label that names the application. "app" is what Istio, kubectl's
-      # generators and most charts set; teams on the recommended label set want
-      # app.kubernetes.io/name instead.
-      app_label: app
+      # Left at the defaults, which are a list per dimension rather than one
+      # label: this cluster alone spells the application name three ways --
+      # "app" on most things, "k8s-app" on the add-ons, "component" on the
+      # static control plane -- and every pod using the second or third spelling
+      # went unnamed when a single label was asked for.
       workload_metrics: true
       kubernetes:
         enabled: true

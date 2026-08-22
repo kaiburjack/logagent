@@ -197,6 +197,7 @@ analyze: analyze-gcc analyze-clang analyze-cppcheck analyze-tidy
 # -Werror on purpose: a finding that does not fail the target is a finding
 # somebody scrolls past.
 analyze-gcc: $(ANALYZE_GCC)
+	@echo "analyze-gcc: clean"
 
 $(ANALYZE_DIR)/%.gcc: src/%.c
 	@mkdir -p $(@D)
@@ -333,7 +334,7 @@ fuzz: fuzz-build
 	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz: no $(FUZZ_CC); skipping"; exit 0; }
 	@rc=0; for b in $(if $(FUZZ_TARGET),$(FUZZ_DIR)/fuzz_$(FUZZ_TARGET),$(FUZZ_BIN)); do \
 	    name=$${b##*/fuzz_}; \
-	    mkdir -p $(FUZZ_CORPUS)/$$name; \
+	    mkdir -p $(FUZZ_CORPUS)/$$name $(FUZZ_REGRESS)/$$name; \
 	    printf 'fuzz: %-10s ' "$$name"; \
 	    if out=$$(ASAN_SYMBOLIZER_PATH=$(LLVM_SYMBOLIZER) \
 	              UBSAN_SYMBOLIZER_PATH=$(LLVM_SYMBOLIZER) \

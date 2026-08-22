@@ -510,55 +510,89 @@ static void test_reload_rules(void)
 
 /* The example from the documentation has to parse; it is the first thing
  * anyone copies. */
-/* app_label takes one name or an ordered list of them, and the default is a
- * list: a cluster runs "app", "app.kubernetes.io/name" and "k8s-app" at once,
- * and asking for one of the three leaves the pods using the other two with no
- * application name at all. */
-static void test_app_labels(void)
+/* A workload has three parts, each resolved from its own ordered list of pod
+ * labels. One name was never enough: a cluster runs two Prometheuses, each
+ * with a server and an alert manager, and "app: prometheus" says none of that.
+ */
+static void test_workload_labels(void)
 {
     config *c = config_defaults();
     CHECK(c != NULL);
     if (c) {
-        CHECK(c->enrich.app_label_count >= 3);
+        const label_fallbacks *app = &c->enrich.workload[WL_APP];
+
         /* "app" stays first: reordering renames every workload in every
          * cluster that already resolved. */
-        CHECK_STR(c->enrich.app_labels[0], "app");
-        bool has_recommended = false;
-        for (uint32_t i = 0; i < c->enrich.app_label_count; i++)
-            if (strcmp(c->enrich.app_labels[i], "app.kubernetes.io/name") == 0)
+        CHECK(app->count >= 4);
+        CHECK_STR(app->labels[0], "app");
+
+        /* The two that a survey of a real cluster showed actually carry the
+         * name when "app" is absent: k8s-app on the add-ons, component on the
+         * static control plane. */
+        bool has_k8s_app = false, has_component = false, has_recommended = false;
+        for (uint32_t i = 0; i < app->count; i++) {
+            if (strcmp(app->labels[i], "k8s-app") == 0)
+                has_k8s_app = true;
+            if (strcmp(app->labels[i], "component") == 0)
+                has_component = true;
+            if (strcmp(app->labels[i], "app.kubernetes.io/name") == 0)
                 has_recommended = true;
+        }
+        CHECK(has_k8s_app);
+        CHECK(has_component);
         CHECK(has_recommended);
+
+        /* "tier" must not be in any list. Four distinct control-plane
+         * workloads all say tier=control-plane, so admitting it would file
+         * etcd and the apiserver under one name -- worse than leaving them
+         * unnamed, because it merges their series and their streams. */
+        for (unsigned d = 0; d < WL_COUNT; d++)
+            for (uint32_t i = 0; i < c->enrich.workload[d].count; i++)
+                CHECK(strcmp(c->enrich.workload[d].labels[i], "tier") != 0);
+
+        CHECK(c->enrich.workload[WL_INSTANCE].count >= 1);
+        CHECK_STR(c->enrich.workload[WL_INSTANCE].labels[0], "app.kubernetes.io/instance");
+        CHECK(c->enrich.workload[WL_COMPONENT].count >= 1);
+        CHECK_STR(c->enrich.workload[WL_COMPONENT].labels[0], "app.kubernetes.io/component");
         config_free(c);
     }
 
-    /* One name, the spelling that was the only one accepted before. */
+    /* app_label is the older spelling of workload.app and still works: it was
+     * the only dimension there was. */
     c = load("enrich:\n  app_label: service\n");
     CHECK(c != NULL);
     if (c) {
-        CHECK_U64(c->enrich.app_label_count, 1);
-        CHECK_STR(c->enrich.app_labels[0], "service");
+        CHECK_U64(c->enrich.workload[WL_APP].count, 1);
+        CHECK_STR(c->enrich.workload[WL_APP].labels[0], "service");
         config_free(c);
     }
 
-    /* A list, in the order given: the whole point is that the order is the
-     * caller's to choose. */
+    /* One name or a list, per dimension, in the order given. */
     c = load("enrich:\n"
-             "  app_label: [mine, app.kubernetes.io/name, app]\n");
+             "  workload:\n"
+             "    app: [mine, app.kubernetes.io/name, app]\n"
+             "    instance: release\n"
+             "    component: [part, app.kubernetes.io/component]\n");
     CHECK(c != NULL);
     if (c) {
-        CHECK_U64(c->enrich.app_label_count, 3);
-        CHECK_STR(c->enrich.app_labels[0], "mine");
-        CHECK_STR(c->enrich.app_labels[1], "app.kubernetes.io/name");
-        CHECK_STR(c->enrich.app_labels[2], "app");
+        CHECK_U64(c->enrich.workload[WL_APP].count, 3);
+        CHECK_STR(c->enrich.workload[WL_APP].labels[0], "mine");
+        CHECK_STR(c->enrich.workload[WL_APP].labels[2], "app");
+        CHECK_U64(c->enrich.workload[WL_INSTANCE].count, 1);
+        CHECK_STR(c->enrich.workload[WL_INSTANCE].labels[0], "release");
+        CHECK_U64(c->enrich.workload[WL_COMPONENT].count, 2);
+        CHECK_STR(c->enrich.workload[WL_COMPONENT].labels[0], "part");
         config_free(c);
     }
 
     reject("enrich:\n  app_label: \"\"\n", "app_label");
-    reject("enrich:\n  app_label: [ok, \"\"]\n", "app_label");
-    reject("enrich:\n  app_label: { a: b }\n", "app_label");
+    reject("enrich:\n  workload:\n    app: [ok, \"\"]\n", "workload.app");
+    reject("enrich:\n  workload:\n    instance: { a: b }\n", "workload.instance");
+    reject("enrich:\n  workload:\n    nope: x\n", "nope");
     reject("enrich:\n"
-           "  app_label: [a, b, c, d, e, f, g, h, i]\n",
-           "app_label");
+           "  workload:\n"
+           "    app: [a, b, c, d, e, f, g, h, i]\n",
+           "workload.app");
 }
 
 static void test_documented_example(void)
@@ -618,7 +652,7 @@ void suite_config(void)
     test_run("config/cloud-logging-sink", test_cloud_logging_sink);
     test_run("config/scope-errors", test_scope_errors);
     test_run("config/multiline-pattern-errors", test_multiline_pattern_errors);
-    test_run("config/app-labels", test_app_labels);
+    test_run("config/workload-labels", test_workload_labels);
     test_run("config/reload-rules", test_reload_rules);
     test_run("config/documented-example", test_documented_example);
 }

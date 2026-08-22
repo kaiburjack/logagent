@@ -177,7 +177,7 @@ void source_label_values(const source *src, const char *out[SOURCE_LABEL_COUNT])
      * and a pod the cache has not seen are the same thing to a dashboard, and
      * a series that sometimes has the label and sometimes does not is worse
      * than one that always says so. */
-    out[3] = src->app ? src->app : "unknown";
+    out[3] = src->workload[WL_APP] ? src->workload[WL_APP] : "unknown";
 }
 
 const char *source_describe(const source *src, char *out, size_t cap)
@@ -201,7 +201,8 @@ void source_release(source *src)
     buf_free(&src->joined);
     pod_identity_free(&src->pod);
     free(src->ring);
-    free(src->app);
+    for (unsigned d = 0; d < WL_COUNT; d++)
+        free(src->workload[d]);
     free(src->path);
     free(src);
 }
@@ -230,47 +231,53 @@ bool source_track(source *src, uint64_t end_offset, uint64_t *out_seq)
     return true;
 }
 
-bool source_set_app(source *src, const char *app)
+bool source_set_workload(source *src, workload_dim dim, const char *value)
 {
-    if (!app) {
-        free(src->app);
-        src->app = NULL;
+    char **slot = &src->workload[dim];
+
+    if (!value) {
+        free(*slot);
+        *slot = NULL;
         return true;
     }
-    if (src->app && strcmp(src->app, app) == 0)
+    if (*slot && strcmp(*slot, value) == 0)
         return true;
 
-    char *copy = strdup(app);
+    char *copy = strdup(value);
     if (!copy)
         return false;
-    free(src->app);
-    src->app = copy;
+    free(*slot);
+    *slot = copy;
     return true;
 }
 
-void source_resolve_app(source *src, const struct pod_meta *meta,
-                        const char *const *app_labels, uint32_t app_label_count)
+void source_resolve_workload(source *src, const struct pod_meta *meta,
+                             const label_fallbacks *fallbacks)
 {
-    if (!meta || !meta->label || !app_labels || app_label_count == 0)
+    if (!meta || !meta->label || !fallbacks)
         return;
 
+    /* All three dimensions share one generation: they come from the same pod's
+     * labels in the same cache, so there is no state in which one of them is
+     * stale and the others are not. */
     uint32_t gen = meta->generation ? meta->generation(meta->ud) : 1;
-    if (src->app_gen == gen)
+    if (src->workload_gen == gen)
         return;
-    src->app_gen = gen;
+    src->workload_gen = gen;
 
-    /* First label this pod actually carries. A label present but empty counts
-     * as carried: a workload that set app="" said something, even if what it
-     * said is not useful, and falling through to the next name would report a
-     * different application than the pod's own manifest names. */
-    for (uint32_t i = 0; i < app_label_count; i++) {
-        const char *v = meta->label(meta->ud, &src->pod, app_labels[i]);
-        if (v) {
-            source_set_app(src, v);
-            return;
-        }
+    for (unsigned d = 0; d < WL_COUNT; d++) {
+        const label_fallbacks *f = &fallbacks[d];
+        const char            *v = NULL;
+
+        /* First label this pod actually carries. A label present but empty
+         * counts as carried: a workload that set app="" said something, even
+         * if what it said is not useful, and falling through to the next name
+         * would report a different application than its own manifest names. */
+        for (uint32_t i = 0; i < f->count && !v; i++)
+            v = meta->label(meta->ud, &src->pod, f->labels[i]);
+
+        source_set_workload(src, (workload_dim)d, v);
     }
-    source_set_app(src, NULL);
 }
 
 uint64_t source_slot_offset(const source *src, uint64_t seq)

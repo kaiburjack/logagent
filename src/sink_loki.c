@@ -216,7 +216,24 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
      * label value is a real value in Loki and would open a stream of its own
      * that later merges with nothing. */
     if (ls->label_mask & SINK_LABEL_APP) {
-        if ((v = append_label(out, cap, at, &first, "app", r->src->app)) < 0)
+        if ((v = append_label(out, cap, at, &first, WORKLOAD_KEYS[WL_APP],
+                              r->src->workload[WL_APP])) < 0)
+            return false;
+        at = (size_t)v;
+    }
+    /* The release and the piece of it, on the same terms as the application:
+     * indexed only if asked for, because these are the dimensions a rollout
+     * churns and a Loki stream label is an index entry forever. Off by
+     * default, they still reach Loki as structured metadata below. */
+    if (ls->label_mask & SINK_LABEL_INSTANCE) {
+        if ((v = append_label(out, cap, at, &first, WORKLOAD_KEYS[WL_INSTANCE],
+                              r->src->workload[WL_INSTANCE])) < 0)
+            return false;
+        at = (size_t)v;
+    }
+    if (ls->label_mask & SINK_LABEL_COMPONENT) {
+        if ((v = append_label(out, cap, at, &first, WORKLOAD_KEYS[WL_COMPONENT],
+                              r->src->workload[WL_COMPONENT])) < 0)
             return false;
         at = (size_t)v;
     }
@@ -390,7 +407,9 @@ static bool identity_metadata(loki_sink *ls, const record *r)
         { SINK_LABEL_POD, "pod", r->src->pod.pod },
         { SINK_LABEL_CONTAINER, "container", r->src->pod.container },
         { SINK_LABEL_POD_UID, "pod_uid", r->src->pod.pod_uid },
-        { SINK_LABEL_APP, "app", r->src->app },
+        { SINK_LABEL_APP, WORKLOAD_KEYS[WL_APP], r->src->workload[WL_APP] },
+        { SINK_LABEL_INSTANCE, WORKLOAD_KEYS[WL_INSTANCE], r->src->workload[WL_INSTANCE] },
+        { SINK_LABEL_COMPONENT, WORKLOAD_KEYS[WL_COMPONENT], r->src->workload[WL_COMPONENT] },
         { SINK_LABEL_NODE, "node", ls->node[0] ? ls->node : NULL },
         { SINK_LABEL_STREAM, "stream", log_stream_name(r->stream) },
     };

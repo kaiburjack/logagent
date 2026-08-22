@@ -4131,6 +4131,160 @@ static void scenario_k8s_app_label_first_wins(void)
 }
 
 
+/* A static pod: the kubelet names its log directory after the hash of the
+ * manifest it was created from, and the apiserver gives the mirror pod a UID
+ * of its own. The two never match.
+ *
+ * That is every pod in a node's control plane -- etcd, the apiserver, the
+ * scheduler, the controller manager -- so a cache that can only be asked by
+ * UID silently knows nothing about any of them: no labels, no annotations, no
+ * application name, and nothing for a filter or a route to match on. Found by
+ * looking at what a real cluster resolved to, where four control-plane pods
+ * were shipping as app="unknown".
+ */
+static void scenario_k8s_static_pod(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+
+    /* The apiserver reports the mirror pod's UID. The log directory below is
+     * named with the manifest hash instead -- 32 hex characters and no dashes,
+     * which is what a kubelet writes for a static pod. */
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                     "\"items\":[{\"metadata\":{\"uid\":\"" UID_A
+                     "\",\"namespace\":\"kube-system\",\"name\":\"etcd-node-1\","
+                     "\"resourceVersion\":\"1\","
+                     "\"labels\":{\"component\":\"etcd\",\"tier\":\"control-plane\"},"
+                     "\"annotations\":{\"logagent.dev/sinks\":\"out\"}}}]}");
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char *log = it_make_container_dir(e.root, "kube-system", "etcd-node-1",
+                                      "5f9c0824dcf81b0c9646a94e83c1ec64", "etcd", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    write_lines(log, 1, "static pods have identities too");
+
+    if (expect_lines(&e, 1, 8000)) {
+        it_lines l   = it_read_lines(e.out);
+        /* "component" is the last resort in the app list, and for a control
+         * plane pod it is the only name there is. */
+        char *app = it_json_str(l.line[0], "app");
+        CHECK_STR(app ? app : "", "etcd");
+        free(app);
+        /* And the same lookup carries the component dimension. */
+        char *comp = it_json_str(l.line[0], "component");
+        CHECK_STR(comp ? comp : "", "etcd");
+        free(comp);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* The release and the piece of it, beside the application, from the labels
+ * Kubernetes recommends for exactly this. One name cannot say that a cluster
+ * runs two Prometheuses and that this line came from the alert manager of the
+ * second one. */
+static void scenario_k8s_workload_dimensions(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                     "\"items\":[{\"metadata\":{\"uid\":\"" UID_A
+                     "\",\"namespace\":\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"1\","
+                     "\"labels\":{\"app.kubernetes.io/name\":\"prometheus\","
+                     "\"app.kubernetes.io/instance\":\"prometheus-prod\","
+                     "\"app.kubernetes.io/component\":\"alertmanager\"}}}]}");
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    write_lines(log, 1, "which prometheus, and which half of it");
+
+    if (expect_lines(&e, 1, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        struct {
+            const char *key, *want;
+        } EXPECT[] = {
+            { "app", "prometheus" },
+            { "instance", "prometheus-prod" },
+            { "component", "alertmanager" },
+        };
+        for (size_t i = 0; i < sizeof(EXPECT) / sizeof(EXPECT[0]); i++) {
+            char *got = it_json_str(l.line[0], EXPECT[i].key);
+            CHECK_STR(got ? got : "", EXPECT[i].want);
+            free(got);
+        }
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+
 /* ------------------------------------------------- routing on content -- */
 
 /* The use case this exists for, written the way an operator would write it:
@@ -4702,6 +4856,8 @@ int main(int argc, char **argv)
     test_run("k8s custom app label", scenario_k8s_custom_app_label);
     test_run("k8s app label fallbacks", scenario_k8s_app_label_fallback);
     test_run("k8s app label first wins", scenario_k8s_app_label_first_wins);
+    test_run("k8s static pod identity", scenario_k8s_static_pod);
+    test_run("k8s workload dimensions", scenario_k8s_workload_dimensions);
     test_run("route istio by response code", scenario_route_istio_by_response_code);
     test_run("route istio from a text access log",
              scenario_route_istio_text_access_log);

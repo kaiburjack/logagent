@@ -46,7 +46,8 @@
 #define K8S_MAX_META_BYTES 4096
 
 typedef struct pod_entry {
-    struct pod_entry *next;
+    struct pod_entry *next;         /* chain in the by-uid table */
+    struct pod_entry *next_by_name; /* chain in the by-namespace/name table */
 
     char  uid[K8S_UID_MAX];
     char *namespace_;
@@ -100,6 +101,10 @@ struct k8s {
     arena events;
 
     pod_entry *buckets[K8S_HASH_BUCKETS];
+    /* The same entries again, chained by namespace/name. A static pod's log
+     * directory is named with the kubelet's manifest hash rather than the
+     * mirror pod's UID, so the by-uid table alone cannot find one. */
+    pod_entry *name_buckets[K8S_HASH_BUCKETS];
     uint32_t   pod_count;
     uint32_t   generation;
     bool       listed; /* the first LIST has completed */
@@ -165,6 +170,52 @@ static pod_entry *cache_find(const k8s *k, const char *uid)
     return NULL;
 }
 
+static uint32_t hash_name(const char *ns, const char *name)
+{
+    uint32_t h = 2166136261u;
+    for (const char *p = ns; p && *p; p++) {
+        h ^= (unsigned char)*p;
+        h *= 16777619u;
+    }
+    h ^= (unsigned char)'/';
+    h *= 16777619u;
+    for (const char *p = name; p && *p; p++) {
+        h ^= (unsigned char)*p;
+        h *= 16777619u;
+    }
+    return h & (K8S_HASH_BUCKETS - 1);
+}
+
+static pod_entry *cache_find_by_name(const k8s *k, const char *ns, const char *name)
+{
+    for (pod_entry *e = k->name_buckets[hash_name(ns, name)]; e; e = e->next_by_name)
+        if (e->namespace_ && e->name && strcmp(e->namespace_, ns) == 0 &&
+            strcmp(e->name, name) == 0)
+            return e;
+    return NULL;
+}
+
+/* The pod behind a log directory.
+ *
+ * By UID first, because the directory is usually named with one. A static pod
+ * is the exception and it is not a rare one: the kubelet names its directory
+ * after the hash of the manifest it was created from, while the apiserver
+ * gives the mirror pod a UID of its own, and the two never match. Every pod in
+ * a node's control plane -- etcd, the apiserver, the scheduler, the controller
+ * manager -- is a static pod, so a UID-only lookup silently returns nothing
+ * for all of them: no labels, no annotations, no application name, and no
+ * metadata a filter or a route could match on.
+ *
+ * Namespace and name come out of the same directory, do match, and are unique
+ * within a namespace at any one moment, which is all this needs. */
+static const pod_entry *pod_lookup(const k8s *k, const pod_identity *id)
+{
+    const pod_entry *e = id->pod_uid ? cache_find(k, id->pod_uid) : NULL;
+    if (!e && id->namespace_ && id->pod)
+        e = cache_find_by_name(k, id->namespace_, id->pod);
+    return e;
+}
+
 static void entry_free(pod_entry *e)
 {
     free(e->namespace_);
@@ -174,12 +225,29 @@ static void entry_free(pod_entry *e)
     free(e);
 }
 
+/* Unlinks from the by-name chain. Called before the entry leaves the by-uid
+ * chain, and before its namespace and name are freed or replaced. */
+static void unlink_by_name(k8s *k, pod_entry *e)
+{
+    if (!e->namespace_ || !e->name)
+        return;
+    pod_entry **pp = &k->name_buckets[hash_name(e->namespace_, e->name)];
+    for (pod_entry *cur = *pp; cur; pp = &cur->next_by_name, cur = *pp) {
+        if (cur == e) {
+            *pp = e->next_by_name;
+            e->next_by_name = NULL;
+            return;
+        }
+    }
+}
+
 static void cache_remove(k8s *k, const char *uid)
 {
     pod_entry **pp = &k->buckets[hash_uid(uid)];
     for (pod_entry *e = *pp; e; pp = &e->next, e = *pp) {
         if (strcmp(e->uid, uid) == 0) {
             *pp = e->next;
+            unlink_by_name(k, e);
             entry_free(e);
             k->pod_count--;
             k->generation++;
@@ -199,6 +267,7 @@ static void cache_clear(k8s *k)
             e = next;
         }
         k->buckets[i] = NULL;
+        k->name_buckets[i] = NULL;
     }
     k->pod_count = 0;
     k->generation++;
@@ -297,6 +366,10 @@ static bool cache_put(k8s *k, const json_value *pod)
         k->buckets[b] = e;
         k->pod_count++;
     } else {
+        /* Out of the by-name chain before the strings it was hashed on go
+         * away: a pod that was renamed -- or whose name failed to allocate
+         * last time -- would otherwise stay linked under the old key. */
+        unlink_by_name(k, e);
         free(e->namespace_);
         free(e->name);
         free(e->labels);
@@ -310,6 +383,12 @@ static bool cache_put(k8s *k, const json_value *pod)
     e->annotations = anns;
     e->ann_count   = ann_count;
     e->seen        = true;
+
+    if (e->namespace_ && e->name) {
+        uint32_t nb        = hash_name(e->namespace_, e->name);
+        e->next_by_name    = k->name_buckets[nb];
+        k->name_buckets[nb] = e;
+    }
 
     k->generation++;
     metric_set(k->m_pods, k->pod_count);
@@ -407,6 +486,7 @@ static void list_done(void *ud, const http_response *r)
             pod_entry *next = e->next;
             if (!e->seen) {
                 *pp = next;
+                unlink_by_name(k, e);
                 entry_free(e);
                 k->pod_count--;
                 k->generation++;
@@ -590,24 +670,20 @@ static bool meta_known(void *ud, const pod_identity *id)
     k8s *k = ud;
     if (!k->listed)
         return false;
-    return id->pod_uid && cache_find(k, id->pod_uid) != NULL;
+    return pod_lookup(k, id) != NULL;
 }
 
 static const char *meta_label(void *ud, const pod_identity *id, const char *key)
 {
-    k8s *k = ud;
-    if (!id->pod_uid)
-        return NULL;
-    const pod_entry *e = cache_find(k, id->pod_uid);
+    k8s            *k = ud;
+    const pod_entry *e = pod_lookup(k, id);
     return e ? blob_get(e->labels, e->label_count, key) : NULL;
 }
 
 static const char *meta_annotation(void *ud, const pod_identity *id, const char *key)
 {
-    k8s *k = ud;
-    if (!id->pod_uid)
-        return NULL;
-    const pod_entry *e = cache_find(k, id->pod_uid);
+    k8s            *k = ud;
+    const pod_entry *e = pod_lookup(k, id);
     return e ? blob_get(e->annotations, e->ann_count, key) : NULL;
 }
 

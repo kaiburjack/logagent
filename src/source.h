@@ -32,6 +32,7 @@
 #include <sys/types.h>
 
 #include "cri.h"
+#include "workload.h"
 #include "multiline.h"
 #include "util.h"
 
@@ -55,6 +56,13 @@ typedef struct {
  * `pod` is the expensive one: a pod name changes on every rollout and metric
  * series are never retired, so a cluster that deploys hourly accumulates them.
  * That is a large part of why the whole set is off by default. */
+/* namespace, pod, container, app.
+ *
+ * The other two workload dimensions are deliberately not here. Metric series
+ * are never retired, so every dimension multiplies the family by its
+ * cardinality for the life of the process -- and instance and component are
+ * exactly the dimensions that a rollout churns. They travel on records, where
+ * they cost nothing, and stay off the metrics unless somebody asks. */
 #define SOURCE_LABEL_COUNT 4
 
 extern const char *const SOURCE_LABEL_KEYS[SOURCE_LABEL_COUNT];
@@ -95,13 +103,17 @@ struct source {
     ino_t        ino;
     pod_identity pod;
 
-    /* The application this file belongs to: the pod's "app" label, or whatever
-     * enrich.app_label names. Resolved from the pod cache rather than from the
-     * path, so it is NULL until the apiserver has been heard from -- and stays
-     * NULL for a pod that carries no such label. Kept here rather than on each
-     * record because it is one string per file, not per line. */
-    char    *app;
-    uint32_t app_gen; /* the metadata generation `app` was resolved at */
+    /* The workload this file belongs to, in three parts: what the software is,
+     * which deployment of it, and which piece of that. Each comes from the
+     * first pod label that enrich.workload lists and the pod carries.
+     *
+     * Resolved from the pod cache rather than from the path, so every entry is
+     * NULL until the apiserver has been heard from -- and stays NULL for a pod
+     * that carries none of the labels for that dimension. Kept here rather
+     * than on each record because it is three strings per file, not per
+     * line. */
+    char    *workload[WL_COUNT];
+    uint32_t workload_gen; /* the metadata generation they were resolved at */
 
     /* A per-pod override of which sinks this file's records go to, from the
      * annotation named by enrich.sink_annotation. Resolved by the pipeline,
@@ -184,7 +196,7 @@ bool source_track(source *src, uint64_t end_offset, uint64_t *out_seq);
 uint64_t source_slot_offset(const source *src, uint64_t seq);
 
 /* Replaces the resolved application name. Copies; NULL clears it. */
-bool source_set_app(source *src, const char *app);
+bool source_set_workload(source *src, workload_dim dim, const char *value);
 
 /* Resolves the application name from the pod cache, if it has moved on since
  * the last time. Cheap enough to call per read: it compares a generation
@@ -193,8 +205,12 @@ bool source_set_app(source *src, const char *app);
  * Called from the tailer rather than only from the pipeline because the tailer
  * counts bytes before the first record exists, and a byte counted under the
  * wrong application is a byte counted wrongly. */
-void source_resolve_app(source *src, const struct pod_meta *meta,
-                        const char *const *app_labels, uint32_t app_label_count);
+/* Resolves every dimension from the pod cache, at most once per metadata
+ * generation. `fallbacks` is indexed by workload_dim; it is the config's
+ * enrich.workload, passed as an opaque array so that source.c need not include
+ * config.h. */
+void source_resolve_workload(source *src, const struct pod_meta *meta,
+                             const label_fallbacks *fallbacks);
 
 /* Marks a slot acknowledged and advances the safe offset over any completed
  * prefix. Safe to call in any order. */

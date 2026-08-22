@@ -1,5 +1,10 @@
 #include "record.h"
 
+#include "workload.h"
+
+const char *const WORKLOAD_KEYS[WL_COUNT] = { "app", "instance",
+                                              "component" };
+
 #include <stdlib.h>
 #include <string.h>
 

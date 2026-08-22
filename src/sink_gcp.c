@@ -295,14 +295,21 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
     if (sev && (put_str(b, ",") != 0 || put_kv(b, "severity", sev) != 0))
         return -1;
 
-    /* The application, as an entry label. Not part of the monitored resource:
-     * k8s_container has a fixed label set and this is not in it, so it goes
-     * where user-defined facts go and stays queryable as labels.app. */
-    if (r->src->app) {
-        if (put_str(b, ",\"labels\":{") != 0 || put_kv(b, "app", r->src->app) != 0 ||
-            put_str(b, "}") != 0)
+    /* The workload, as entry labels. Not part of the monitored resource:
+     * k8s_container has a fixed label set and none of these are in it, so they
+     * go where user-defined facts go and stay queryable as labels.app,
+     * labels.instance and labels.component. */
+    bool any = false;
+    for (unsigned d = 0; d < WL_COUNT; d++) {
+        if (!r->src->workload[d])
+            continue;
+        if (put_str(b, any ? "," : ",\"labels\":{") != 0 ||
+            put_kv(b, WORKLOAD_KEYS[d], r->src->workload[d]) != 0)
             return -1;
+        any = true;
     }
+    if (any && put_str(b, "}") != 0)
+        return -1;
 
     if (put_str(b, ",") != 0 || encode_payload(b, r) != 0)
         return -1;

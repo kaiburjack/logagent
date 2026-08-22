@@ -185,11 +185,11 @@ static metric *pm(pipeline *p, const source *src, unsigned which)
     if (!p->workload_labels)
         return p->memo[which];
 
-    if (p->memo_src != src || p->memo_ino != src->ino || p->memo_gen != src->app_gen) {
+    if (p->memo_src != src || p->memo_ino != src->ino || p->memo_gen != src->workload_gen) {
         resolve(p, src);
         p->memo_src = src;
         p->memo_ino = src->ino;
-        p->memo_gen = src->app_gen;
+        p->memo_gen = src->workload_gen;
     }
     return p->memo[which];
 }
@@ -390,8 +390,7 @@ bool pipeline_emit(void *ud, const entry *e)
         metric_add(pm(p, e->src, PM_FIELDS), pl.field_count);
     }
 
-    source_resolve_app(e->src, &p->meta, p->cfg->enrich.app_labels,
-                       p->cfg->enrich.app_label_count);
+    source_resolve_workload(e->src, &p->meta, p->cfg->enrich.workload);
     resolve_sink_override(p, e->src);
 
     route_input in = {
