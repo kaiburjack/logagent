@@ -633,6 +633,183 @@ static void test_documented_example(void)
     config_free(c);
 }
 
+/* An empty sink_annotation is the documented way to switch the mechanism off,
+ * and an empty scalar is refused everywhere else in the file -- rightly, since
+ * `pods_dir: ""` is never what anyone meant. This is the one setting where
+ * "nothing" is itself a value. */
+static void test_empty_sink_annotation(void)
+{
+    config *c = load("enrich: { sink_annotation: \"\" }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK_STR(c->enrich.sink_annotation, "");
+        config_free(c);
+    }
+
+    /* The default is a real annotation name, so an empty one is a change and
+     * not merely the same thing spelled differently. */
+    c = config_defaults();
+    CHECK(c != NULL);
+    if (c) {
+        CHECK(c->enrich.sink_annotation != NULL && c->enrich.sink_annotation[0] != '\0');
+        config_free(c);
+    }
+
+    /* Everywhere else an empty scalar is still a mistake. */
+    reject("input: { pods_dir: \"\" }\n", "pods_dir");
+}
+
+/* A stream label can only be named once.
+ *
+ * Loki rejects a push whose label set repeats a name, and a 4xx is permanent:
+ * the sink would drop every batch it ever built and report that the far end
+ * did not like it. Caught at load time, by name. */
+static void test_duplicate_label_names(void)
+{
+    reject("sinks:\n"
+           "  - { name: l, type: loki, url: \"http://x:3100/p\", label_fields: [a, b, a] }\n",
+           "listed twice");
+
+    /* And against the built-in labels, which are configured in a different
+     * list and end up in the same label set. A flow map has to fit on one
+     * line, so these are written as blocks. */
+    reject("sinks:\n"
+           "  - name: l\n"
+           "    type: loki\n"
+           "    url: \"http://x:3100/p\"\n"
+           "    labels: [app, container]\n"
+           "    label_fields: [app]\n",
+           "already a stream label");
+
+    /* A field named after a label this sink does not carry is fine: there is
+     * no collision, only a name that happens to be spelled like one. */
+    config *c = load("sinks:\n"
+                     "  - name: l\n"
+                     "    type: loki\n"
+                     "    url: \"http://x:3100/p\"\n"
+                     "    labels: [container]\n"
+                     "    label_fields: [app, instance]\n"
+                     "routes:\n  - { match: {}, sinks: [l] }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK_U64(c->sinks[0].label_field_count, 2);
+        config_free(c);
+    }
+}
+
+/* The whole enrich.kubernetes block, one setting per field, so that a document
+ * differing in exactly one of them can be built without writing the key twice
+ * -- a duplicate key would silently be ignored and the test would prove
+ * nothing. */
+typedef struct {
+    const char *annotation, *workload_metrics, *app_label;
+    const char *enabled, *resync, *max_pods, *max_labels, *grace;
+    const char *endpoint, *ca_file, *token_file, *insecure, *plaintext;
+} k8s_vars;
+
+static const k8s_vars K8S_DEFAULTS = {
+    "logagent.io/sinks", "false", "app",
+    "true", "5m", "512", "32", "2s",
+    "127.0.0.1:6443", "/etc/ca.crt", "/var/run/token", "false", "false",
+};
+
+static config *load_k8s(const k8s_vars *v)
+{
+    char text[1024];
+    snprintf(text, sizeof(text),
+             "input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
+             "enrich:\n"
+             "  sink_annotation: %s\n"
+             "  workload_metrics: %s\n"
+             "  workload: { app: [%s] }\n"
+             "  kubernetes:\n"
+             "    enabled: %s\n"
+             "    resync: %s\n"
+             "    max_pods: %s\n"
+             "    max_labels_per_pod: %s\n"
+             "    startup_grace: %s\n"
+             "    endpoint: \"%s\"\n"
+             "    ca_file: %s\n"
+             "    token_file: %s\n"
+             "    insecure: %s\n"
+             "    plaintext: %s\n",
+             v->annotation, v->workload_metrics, v->app_label, v->enabled, v->resync,
+             v->max_pods, v->max_labels, v->grace, v->endpoint, v->ca_file, v->token_file,
+             v->insecure, v->plaintext);
+    return load(text);
+}
+
+/* Whether `v` may replace the defaults in a running agent, and what the
+ * refusal named. */
+static void reload_of(const config *base, const k8s_vars *v, bool want_ok, const char *names)
+{
+    config *next = load_k8s(v);
+    CHECK(next != NULL);
+    if (!next)
+        return;
+
+    char err[CONFIG_ERROR_MAX];
+    err[0] = '\0';
+    bool ok = config_reload_ok(base, next, err, sizeof(err));
+    if (ok != want_ok)
+        test_failf(__FILE__, __LINE__, "reload %s (%s), wanted %s",
+                   ok ? "allowed" : "refused", ok ? "no message" : err,
+                   want_ok ? "allowed" : "refused");
+    else if (!want_ok && names && !strstr(err, names))
+        test_failf(__FILE__, __LINE__, "error \"%s\" does not name %s", err, names);
+    config_free(next);
+}
+
+/* The apiserver watch is built once, at startup. There is no k8s_reconfigure,
+ * so a reload that changed any of enrich.kubernetes would be accepted and then
+ * quietly ignored -- a setting the agent takes and does not apply, which is
+ * the exact failure the whole reload check exists to prevent. */
+static void test_reload_refuses_kubernetes(void)
+{
+    config *base = load_k8s(&K8S_DEFAULTS);
+    CHECK(base != NULL);
+    if (!base)
+        return;
+
+    /* An identical document reloads, or the refusals below prove nothing. */
+    reload_of(base, &K8S_DEFAULTS, true, NULL);
+
+    k8s_vars v;
+
+    v = K8S_DEFAULTS; v.enabled = "false";
+    reload_of(base, &v, false, "enrich.kubernetes.enabled");
+    v = K8S_DEFAULTS; v.resync = "10m";
+    reload_of(base, &v, false, "enrich.kubernetes.resync");
+    v = K8S_DEFAULTS; v.max_pods = "1024";
+    reload_of(base, &v, false, "enrich.kubernetes.max_pods");
+    v = K8S_DEFAULTS; v.max_labels = "64";
+    reload_of(base, &v, false, "enrich.kubernetes.max_labels_per_pod");
+    v = K8S_DEFAULTS; v.grace = "5s";
+    reload_of(base, &v, false, "enrich.kubernetes.startup_grace");
+    v = K8S_DEFAULTS; v.endpoint = "127.0.0.1:6444";
+    reload_of(base, &v, false, "enrich.kubernetes.endpoint");
+    v = K8S_DEFAULTS; v.ca_file = "/etc/other.crt";
+    reload_of(base, &v, false, "enrich.kubernetes.ca_file");
+    v = K8S_DEFAULTS; v.token_file = "/var/run/other";
+    reload_of(base, &v, false, "enrich.kubernetes.token_file");
+    v = K8S_DEFAULTS; v.insecure = "true";
+    reload_of(base, &v, false, "enrich.kubernetes.insecure");
+    v = K8S_DEFAULTS; v.plaintext = "true";
+    reload_of(base, &v, false, "enrich.kubernetes.plaintext");
+
+    /* And the three enrich settings that genuinely do reach a running agent
+     * are still allowed through. Refusing everything would be a correct-looking
+     * test of a useless behaviour. */
+    v = K8S_DEFAULTS; v.annotation = "other.io/sinks";
+    reload_of(base, &v, true, NULL);
+    v = K8S_DEFAULTS; v.workload_metrics = "true";
+    reload_of(base, &v, true, NULL);
+    v = K8S_DEFAULTS; v.app_label = "k8s-app";
+    reload_of(base, &v, true, NULL);
+
+    config_free(base);
+}
+
 void suite_config(void)
 {
     test_run("config/defaults", test_defaults);
@@ -655,4 +832,7 @@ void suite_config(void)
     test_run("config/workload-labels", test_workload_labels);
     test_run("config/reload-rules", test_reload_rules);
     test_run("config/documented-example", test_documented_example);
+    test_run("config/empty-sink-annotation", test_empty_sink_annotation);
+    test_run("config/duplicate-label-names", test_duplicate_label_names);
+    test_run("config/reload-refuses-kubernetes", test_reload_refuses_kubernetes);
 }

@@ -113,14 +113,16 @@ struct source {
      * than on each record because it is three strings per file, not per
      * line. */
     char    *workload[WL_COUNT];
-    uint32_t workload_gen; /* the metadata generation they were resolved at */
+    uint32_t workload_gen;     /* the pod-cache generation they were resolved at */
+    uint32_t workload_cfg_gen; /* ... and the configuration generation */
 
     /* A per-pod override of which sinks this file's records go to, from the
      * annotation named by enrich.sink_annotation. Resolved by the pipeline,
      * which is the only place that knows what the sink names mean. */
     uint32_t sink_override;
     bool     has_sink_override;
-    uint32_t sink_gen;
+    uint32_t sink_gen;     /* pod-cache generation */
+    uint32_t sink_cfg_gen; /* ... and configuration generation */
 
     /* io state */
     int      fd;
@@ -177,6 +179,10 @@ struct source {
     uint64_t       ring_tail;
     uint64_t       safe_offset;
     bool           dirty; /* safe_offset moved since the last checkpoint write */
+    /* Bumped by every source_seek(). Part of a record's identity, so that an
+     * offset from before an in-place truncation cannot collide with the same
+     * offset after it. */
+    uint32_t       seek_gen;
 
     int wd; /* inotify watch of the containing directory */
 };
@@ -197,13 +203,6 @@ void    source_release(source *src);
  * is the signal to stop reading this file until acknowledgements catch up. */
 bool source_track(source *src, uint64_t end_offset, uint64_t *out_seq);
 
-/* The end offset the record in slot `seq` reached, or 0 for a slot that has
- * already been reaped. The Cloud Logging sink builds its deduplication
- * identifier from this: it has to be a byte position rather than a counter,
- * because a counter starts again after a restart and a file position does
- * not -- which is what lets the server discard a replayed record. */
-uint64_t source_slot_offset(const source *src, uint64_t seq);
-
 /* Replaces the resolved application name. Copies; NULL clears it. */
 bool source_set_workload(source *src, workload_dim dim, const char *value);
 
@@ -219,7 +218,7 @@ bool source_set_workload(source *src, workload_dim dim, const char *value);
  * enrich.workload, passed as an opaque array so that source.c need not include
  * config.h. */
 void source_resolve_workload(source *src, const struct pod_meta *meta,
-                             const label_fallbacks *fallbacks);
+                             const label_fallbacks *fallbacks, uint32_t cfg_gen);
 
 /* Marks a slot acknowledged and advances the safe offset over any completed
  * prefix. Safe to call in any order. */

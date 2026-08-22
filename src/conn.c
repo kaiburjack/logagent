@@ -316,6 +316,13 @@ static bool tls_start(conn *c)
     }
 
     if (c->insecure) {
+        /* Said out loud, every time. Turning verification off makes the
+         * connection unauthenticated -- anything on the path can read and
+         * rewrite what is on it, including the service-account token -- and
+         * that is not a thing to discover by reading the configuration. */
+        log_warn("conn: certificate verification is DISABLED for %s:%u; the connection is "
+                 "encrypted but not authenticated",
+                 c->host, (unsigned)c->port);
         mbedtls_ssl_conf_authmode(&c->ssl_conf, MBEDTLS_SSL_VERIFY_NONE);
     } else {
         if (c->ca_pem) {

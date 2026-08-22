@@ -125,8 +125,19 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
         record_release(r);
     }
 
-    if (written)
-        fflush(ss->out);
+    /* fwrite only reached stdio's buffer; this is the write. Its failure was
+     * being discarded, so a full disk or a closed pipe was reported as records
+     * sent. They are already released by now -- holding them to re-flush would
+     * stall the checkpoint behind an output that is not coming back -- so the
+     * honest thing is to correct the count and say so. */
+    if (written && fflush(ss->out) != 0) {
+        log_warn("sink %s: flush failed after %u record(s): %s", s->name, written,
+                 strerror(errno));
+        metric_inc(s->m.errors);
+        metric_add(s->m.dropped, written);
+        metric_sub(s->m.sent, written);
+        clearerr(ss->out);
+    }
 
     return !rqueue_empty(&s->q);
 }
@@ -135,7 +146,8 @@ static void stdout_destroy(sink *s)
 {
     stdout_sink *ss = (stdout_sink *)s;
     if (ss->out) {
-        fflush(ss->out);
+        if (fflush(ss->out) != 0)
+            log_warn("sink %s: final flush failed: %s", s->name, strerror(errno));
         if (ss->own_file)
             fclose(ss->out);
     }

@@ -177,7 +177,13 @@ void source_label_values(const source *src, const char *out[SOURCE_LABEL_COUNT])
      * and a pod the cache has not seen are the same thing to a dashboard, and
      * a series that sometimes has the label and sometimes does not is worse
      * than one that always says so. */
-    out[3] = src->workload[WL_APP] ? src->workload[WL_APP] : "unknown";
+    /* Content, not just the pointer. A label that is present but empty is
+     * deliberately treated as carried when it is resolved -- a workload that
+     * set app="" said something -- but app="" is not a value Prometheus keeps:
+     * it drops the label, and the series silently changes shape. The Loki sink
+     * guards the same hazard the same way. */
+    out[3] = (src->workload[WL_APP] && src->workload[WL_APP][0]) ? src->workload[WL_APP]
+                                                                 : "unknown";
 }
 
 const char *source_describe(const source *src, char *out, size_t cap)
@@ -252,18 +258,33 @@ bool source_set_workload(source *src, workload_dim dim, const char *value)
 }
 
 void source_resolve_workload(source *src, const struct pod_meta *meta,
-                             const label_fallbacks *fallbacks)
+                             const label_fallbacks *fallbacks, uint32_t cfg_gen)
 {
     if (!meta || !meta->label || !fallbacks)
         return;
 
     /* All three dimensions share one generation: they come from the same pod's
      * labels in the same cache, so there is no state in which one of them is
-     * stale and the others are not. */
+     * stale and the others are not. The configuration generation is part of
+     * the key as well, because which labels to look at is a setting -- and a
+     * reload that changes enrich.workload has to reach files already open. */
     uint32_t gen = meta->generation ? meta->generation(meta->ud) : 1;
-    if (src->workload_gen == gen)
+    if (src->workload_gen == gen && src->workload_cfg_gen == cfg_gen)
         return;
-    src->workload_gen = gen;
+
+    /* "The cache cannot answer" is not "the pod carries no such label". A pod
+     * that has been deleted -- a rollout, an eviction, a cache that has been
+     * trimmed -- returns NULL for every name, and overwriting a resolved
+     * identity with that would strip the labels from records this file has
+     * already produced and that are still queued: a record holds a pointer to
+     * its source, not a copy of what it was called. A log file belongs to one
+     * pod for its whole life, so the last identity the cache gave is still the
+     * right one after the pod object is gone. */
+    if (meta->known && !meta->known(meta->ud, &src->pod))
+        return;
+
+    src->workload_gen     = gen;
+    src->workload_cfg_gen = cfg_gen;
 
     for (unsigned d = 0; d < WL_COUNT; d++) {
         const label_fallbacks *f = &fallbacks[d];
@@ -278,13 +299,6 @@ void source_resolve_workload(source *src, const struct pod_meta *meta,
 
         source_set_workload(src, (workload_dim)d, v);
     }
-}
-
-uint64_t source_slot_offset(const source *src, uint64_t seq)
-{
-    if (seq < src->ring_head || seq >= src->ring_tail)
-        return 0;
-    return src->ring[seq & (src->ring_cap - 1)].end_offset;
 }
 
 void source_ack(source *src, uint64_t seq)
@@ -326,6 +340,10 @@ void source_seek(source *src, uint64_t offset)
     src->maybe_more  = true;
 
     buf_reset(&src->pending);
+    /* And the memory of an over-long line whose tail was being thrown away:
+     * after a truncation there is no such line any more, and leaving this set
+     * discards the first real line of the new content instead. */
+    src->skipping = false;
     buf_reset(&src->partial);
     src->partial_active    = false;
     src->partial_truncated = false;
@@ -339,4 +357,5 @@ void source_seek(source *src, uint64_t offset)
     /* Everything still in flight refers to offsets in the pre-seek file, so
      * retire the whole window; those acknowledgements become no-ops. */
     src->ring_head = src->ring_tail;
+    src->seek_gen++;
 }

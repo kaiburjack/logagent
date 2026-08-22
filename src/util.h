@@ -83,8 +83,18 @@ int  buf_vprintf(buf *b, const char *fmt, va_list ap) LA_VPRINTF(2);
 /* Appends s as the *contents* of a JSON string (no surrounding quotes),
  * escaping per RFC 8259. Invalid UTF-8 bytes become U+FFFD. */
 int  buf_append_json_escaped(buf *b, const char *s, size_t n);
+/* Cuts `len` bytes down to at most `cap`, on a UTF-8 boundary, so a sink never
+ * has to deal with half a code point. Returns the length to use. */
+size_t utf8_cut(const char *s, size_t len, size_t cap);
+
 void buf_reset(buf *b); /* keeps capacity */
 void buf_free(buf *b);
+
+/* Releases an empty buffer's capacity when it has grown past `keep`. Keeping
+ * capacity is the right default -- it is what stops a hot loop reallocating --
+ * but a buffer that had to hold one pathological line should not hold that
+ * much for the rest of the process. A no-op unless the buffer is empty. */
+void buf_shrink(buf *b, size_t keep);
 /* Drops the first n bytes, shifting the remainder down. */
 void buf_consume(buf *b, size_t n);
 

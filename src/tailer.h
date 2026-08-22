@@ -90,6 +90,11 @@ typedef struct {
      * `workload` points into `workload_names`, which is what owns them. */
     label_fallbacks workload[WL_COUNT];
     char           *workload_names[WL_COUNT][WORKLOAD_MAX_LABELS];
+    /* The configuration generation those names came from, so that a source's
+     * cached workload is re-resolved when a reload changes them. Both callers
+     * of source_resolve_workload must key on the same counter or they would
+     * invalidate each other's cache on every line. */
+    uint32_t        workload_cfg_gen;
 
     metric_family *fam[TM_COUNT];
 
@@ -115,7 +120,7 @@ void tailer_set_workload_labels(tailer *t, bool on);
 /* The pod cache the tailer resolves each file's application from, and which
  * label carries it. Without this the counters are labelled "unknown". */
 void tailer_set_pod_meta(tailer *t, const pod_meta *meta,
-                         const struct label_fallbacks *workload);
+                         const struct label_fallbacks *workload, uint32_t cfg_gen);
 void tailer_free(tailer *t);
 
 /* Reads and emits from one source, consuming at most `budget` bytes of file.

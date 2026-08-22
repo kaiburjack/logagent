@@ -300,6 +300,17 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, const char *pa
 static void adopt_file(watcher *w, const char *path, const struct stat *st)
 {
     source *existing = find_source(w, st->st_dev, st->st_ino);
+
+    /* A device and inode pair identifies a file only while that file exists.
+     * The kubelet deletes rotated logs, and the filesystem is free to hand the
+     * number straight back to the next container's 0.log -- at which point a
+     * numeric match is a different file with a different pod, and adopting it
+     * as the old one would resume at an offset that means nothing here and
+     * attribute the lines to the wrong workload. The path is the other half of
+     * the identity. */
+    if (existing && existing->path && strcmp(existing->path, path) != 0)
+        existing = NULL;
+
     if (existing) {
         existing->seen = true;
         /* A retired source whose inode reappeared at a live path is simply
@@ -876,9 +887,9 @@ void watcher_set_multiline(watcher *w, tailer_rule_fn fn, void *ud)
 }
 
 void watcher_set_pod_meta(watcher *w, const pod_meta *meta,
-                          const struct label_fallbacks *workload)
+                          const struct label_fallbacks *workload, uint32_t cfg_gen)
 {
-    tailer_set_pod_meta(&w->t, meta, workload);
+    tailer_set_pod_meta(&w->t, meta, workload, cfg_gen);
 }
 
 void watcher_free(watcher *w)

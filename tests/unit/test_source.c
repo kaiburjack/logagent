@@ -1,6 +1,7 @@
 #include <string.h>
 
 #include "record.h"
+#include "route.h"
 #include "source.h"
 #include "suites.h"
 #include "test.h"
@@ -253,6 +254,280 @@ static void test_record_accounting(void)
     source_release(s);
 }
 
+/* --- workload resolution, which is cached and therefore has to be keyed --- */
+
+/* A pod cache the test drives directly: what it knows, what it says, and which
+ * generation it is on. */
+typedef struct {
+    uint32_t    generation;
+    bool        known;
+    const char *keys[4];
+    const char *vals[4];
+    unsigned    count;
+} fake_cache;
+
+static bool fake_known(void *ud, const pod_identity *id)
+{
+    (void)id;
+    return ((fake_cache *)ud)->known;
+}
+
+static const char *fake_label(void *ud, const pod_identity *id, const char *key)
+{
+    fake_cache *f = ud;
+    (void)id;
+    for (unsigned i = 0; i < f->count; i++) {
+        if (strcmp(f->keys[i], key) == 0)
+            return f->vals[i];
+    }
+    return NULL;
+}
+
+static uint32_t fake_generation(void *ud)
+{
+    return ((fake_cache *)ud)->generation;
+}
+
+/* Two enrich.workload settings that disagree about which label names the
+ * application, so that a configuration change is visible in the result. */
+static const label_fallbacks FB_APP[WL_COUNT] = {
+    { { "app" }, 1 },
+    { { NULL }, 0 },
+    { { NULL }, 0 },
+};
+static const label_fallbacks FB_K8S_APP[WL_COUNT] = {
+    { { "k8s-app" }, 1 },
+    { { NULL }, 0 },
+    { { NULL }, 0 },
+};
+
+/* A pod the cache cannot answer for must not overwrite an identity it has
+ * already given.
+ *
+ * A rollout, an eviction or a trimmed cache all end with every label lookup
+ * returning NULL for a pod that still has an open log file. Reading that as
+ * "the pod carries no such label" strips the labels off records this file has
+ * already produced and that are still queued -- a record holds a pointer to
+ * its source, not a copy of what it was called. A log file belongs to one pod
+ * for its whole life. */
+static void test_workload_survives_a_deleted_pod(void)
+{
+    source    *s = make_source(8);
+    fake_cache f = { .generation = 1,
+                     .known      = true,
+                     .keys       = { "app" },
+                     .vals       = { "checkout" },
+                     .count      = 1 };
+    pod_meta   m = { .known      = fake_known,
+                     .label      = fake_label,
+                     .generation = fake_generation,
+                     .ud         = &f };
+
+    source_resolve_workload(s, &m, FB_APP, 1);
+    CHECK_STR(s->workload[WL_APP], "checkout");
+
+    /* The pod object is gone: the cache answers NULL for everything, and its
+     * generation has moved because something changed. */
+    f.known      = false;
+    f.vals[0]    = NULL;
+    f.generation = 2;
+    source_resolve_workload(s, &m, FB_APP, 1);
+    CHECK_STR(s->workload[WL_APP], "checkout");
+
+    /* Which is not the same as never resolving again. Once the cache can
+     * answer for this pod, what it says wins -- including a pod that really
+     * has lost the label. */
+    f.known      = true;
+    f.generation = 3;
+    source_resolve_workload(s, &m, FB_APP, 1);
+    CHECK(s->workload[WL_APP] == NULL);
+
+    source_release(s);
+}
+
+/* The resolved workload is cached against the pod cache's generation, and a
+ * reload does not touch that counter -- but enrich.workload, which decides
+ * which labels to even look at, is a setting. Keyed on the cache alone, a file
+ * open at the time of the reload kept the old answer for the rest of its life
+ * while a file opened after it got the new one: two containers of one pod
+ * reporting different applications, indefinitely. */
+static void test_workload_reresolves_on_reload(void)
+{
+    source    *s = make_source(8);
+    fake_cache f = { .generation = 7,
+                     .known      = true,
+                     .keys       = { "app", "k8s-app" },
+                     .vals       = { "from-app", "from-k8s-app" },
+                     .count      = 2 };
+    pod_meta   m = { .known      = fake_known,
+                     .label      = fake_label,
+                     .generation = fake_generation,
+                     .ud         = &f };
+
+    source_resolve_workload(s, &m, FB_APP, 1);
+    CHECK_STR(s->workload[WL_APP], "from-app");
+
+    /* Same pod, same cache generation, a configuration that now names a
+     * different label first. */
+    source_resolve_workload(s, &m, FB_K8S_APP, 2);
+    CHECK_STR(s->workload[WL_APP], "from-k8s-app");
+
+    /* And the cache generation still short-circuits on its own: nothing has
+     * moved, so this must not walk the label list again. */
+    f.vals[1] = "changed-underneath";
+    source_resolve_workload(s, &m, FB_K8S_APP, 2);
+    CHECK_STR(s->workload[WL_APP], "from-k8s-app");
+
+    source_release(s);
+}
+
+/* A pod with no application label and a pod the cache has never seen are the
+ * same thing to a dashboard, so both say "unknown" rather than nothing.
+ *
+ * The subtler half is a label that is present but empty. It is deliberately
+ * treated as carried when it resolves -- a workload that set app="" said
+ * something -- but Prometheus drops an empty label rather than storing it, so
+ * emitting one silently changes the shape of the series. */
+static void test_label_values_never_empty(void)
+{
+    source     *s = make_source(8);
+    const char *v[SOURCE_LABEL_COUNT];
+
+    source_label_values(s, v);
+    CHECK_STR(v[0], "default");
+    CHECK_STR(v[2], "app");
+    CHECK_STR(v[3], "unknown"); /* never resolved */
+
+    CHECK(source_set_workload(s, WL_APP, ""));
+    CHECK_STR(s->workload[WL_APP], ""); /* the record path keeps what was said */
+    source_label_values(s, v);
+    CHECK_STR(v[3], "unknown"); /* the metric path cannot */
+
+    CHECK(source_set_workload(s, WL_APP, "checkout"));
+    source_label_values(s, v);
+    CHECK_STR(v[3], "checkout");
+
+    source_release(s);
+}
+
+/* --- seeking, which is what a truncation looks like from in here --- */
+
+/* A seek ends one generation of a file's content and starts another, and
+ * everything describing a position in the old one goes with it.
+ *
+ * `skipping` is the easy one to miss: it means "discarding the tail of a line
+ * longer than max_line_bytes, until the next newline". After a truncation
+ * there is no such line any more, so leaving it set discards the first real
+ * line of the new content instead -- and silently, because a skipped tail is
+ * not counted as anything at all. */
+static void test_seek_resets_line_assembly(void)
+{
+    source *s = make_source(8);
+
+    s->skipping = true;
+    CHECK_U64(buf_puts(&s->pending, "half a line"), 0);
+    CHECK_U64(buf_puts(&s->partial, "half a CRI record"), 0);
+    s->partial_active = true;
+    CHECK_U64(buf_puts(&s->joined, "half a stack trace"), 0);
+    s->join_active = true;
+    s->join_lines  = 3;
+
+    source_seek(s, 0);
+
+    CHECK(!s->skipping);
+    CHECK_U64(s->pending.len, 0);
+    CHECK_U64(s->partial.len, 0);
+    CHECK(!s->partial_active);
+    CHECK_U64(s->joined.len, 0);
+    CHECK(!s->join_active);
+    CHECK_U64(s->join_lines, 0);
+    CHECK_U64(s->read_offset, 0);
+
+    source_release(s);
+}
+
+/* Two records at the same offset in the same file, either side of a
+ * truncation, must not look like the same record.
+ *
+ * Cloud Logging deduplicates on insertId, and the agent builds one out of the
+ * file's inode and the record's end offset. A container that truncates its own
+ * log in place -- logrotate copytruncate, a test fixture, an application that
+ * reopens with O_TRUNC -- produces offset 42 twice with entirely different
+ * content, and the second one is then discarded as a duplicate of the first.
+ * The generation is what makes them different records. */
+static void test_seek_makes_offsets_distinguishable(void)
+{
+    source  *s = make_source(8);
+    uint64_t seq;
+
+    CHECK(source_track(s, 42, &seq));
+    record_spec spec = { .src        = s,
+                         .seq        = seq,
+                         .end_offset = 42,
+                         .ts_ns      = 1,
+                         .msg        = "before",
+                         .msg_len    = 6 };
+    record     *before = record_new(&spec);
+    CHECK(before != NULL);
+    if (!before) {
+        source_release(s);
+        return;
+    }
+    CHECK_U64(before->end_offset, 42);
+
+    source_seek(s, 0);
+
+    CHECK(source_track(s, 42, &seq));
+    record_spec spec2 = { .src        = s,
+                          .seq        = seq,
+                          .end_offset = 42,
+                          .ts_ns      = 2,
+                          .msg        = "after",
+                          .msg_len    = 5 };
+    record     *after = record_new(&spec2);
+    CHECK(after != NULL);
+    if (after) {
+        CHECK_U64(after->end_offset, before->end_offset);
+        CHECK(after->seek_gen != before->seek_gen);
+        record_release(after);
+    }
+    record_release(before);
+    source_release(s);
+}
+
+/* And the offset a record carries is the one it was created with, not one
+ * looked up afterwards out of a ring slot that a seek recycles. */
+static void test_record_keeps_its_own_offset(void)
+{
+    source  *s = make_source(8);
+    uint64_t a, b;
+
+    CHECK(source_track(s, 10, &a));
+    CHECK(source_track(s, 20, &b));
+
+    record_spec sa = { .src = s, .seq = a, .end_offset = 10, .ts_ns = 1, .msg = "a",
+                       .msg_len = 1 };
+    record_spec sb = { .src = s, .seq = b, .end_offset = 20, .ts_ns = 2, .msg = "b",
+                       .msg_len = 1 };
+    record     *ra = record_new(&sa);
+    record     *rb = record_new(&sb);
+    CHECK(ra != NULL);
+    CHECK(rb != NULL);
+
+    if (ra && rb) {
+        /* The truncation both records are now on the wrong side of. */
+        source_seek(s, 0);
+        CHECK_U64(ra->end_offset, 10);
+        CHECK_U64(rb->end_offset, 20);
+        CHECK_U64(ra->seek_gen, rb->seek_gen);
+    }
+    if (ra)
+        record_release(ra);
+    if (rb)
+        record_release(rb);
+    source_release(s);
+}
+
 void suite_source(void)
 {
     test_run("source/parse-path", test_parse_path);
@@ -266,4 +541,10 @@ void suite_source(void)
     test_run("record/release-acks", test_record_release_acks);
     test_run("record/keeps-source-alive", test_record_keeps_source_alive);
     test_run("record/accounting", test_record_accounting);
+    test_run("source/workload-survives-deleted-pod", test_workload_survives_a_deleted_pod);
+    test_run("source/workload-reresolves-on-reload", test_workload_reresolves_on_reload);
+    test_run("source/label-values-never-empty", test_label_values_never_empty);
+    test_run("source/seek-resets-line-assembly", test_seek_resets_line_assembly);
+    test_run("source/seek-distinguishes-offsets", test_seek_makes_offsets_distinguishable);
+    test_run("record/keeps-its-own-offset", test_record_keeps_its_own_offset);
 }

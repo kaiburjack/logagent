@@ -42,6 +42,7 @@ struct http_server {
     http_ready_fn ready;
     void         *ready_ud;
     loop_timer   *reaper;
+    bool          listen_paused; /* descriptors ran out; see on_accept */
     http_conn     conns[HTTP_MAX_CONNS];
 };
 
@@ -309,6 +310,21 @@ static void on_accept(void *ud, uint32_t events)
         if (fd < 0) {
             if (errno == EINTR)
                 continue;
+            /* Out of descriptors. The listener is level-triggered and the
+             * connection is still queued, so returning here means epoll_wait
+             * reports it again immediately, for ever: the loop stops sleeping
+             * and burns a core without accepting anything. Stop watching the
+             * listener and let the reaper put it back -- by then a connection
+             * will have timed out, or the agent will have closed a log file. */
+            if (errno == EMFILE || errno == ENFILE) {
+                if (!srv->listen_paused) {
+                    srv->listen_paused = true;
+                    loop_mod_fd(srv->loop, srv->listen_fd, 0);
+                    log_warn("server: out of file descriptors; not accepting for now (%s)",
+                             strerror(errno));
+                }
+                return;
+            }
             if (!errno_would_block(errno))
                 log_warn("server: accept failed: %s", strerror(errno));
             return;
@@ -352,6 +368,15 @@ static void reap_idle(void *ud)
         http_conn *c = &srv->conns[i];
         if (c->in_use && (now >= c->deadline_ms || now >= c->hard_deadline_ms))
             conn_close(c);
+    }
+
+    /* Whatever exhausted the descriptor table has had a few seconds and a
+     * round of reaping to resolve itself. Try again; if it has not, the next
+     * accept pauses the listener once more. */
+    if (srv->listen_paused) {
+        srv->listen_paused = false;
+        loop_mod_fd(srv->loop, srv->listen_fd, EPOLLIN);
+        log_info("server: accepting connections again");
     }
 }
 

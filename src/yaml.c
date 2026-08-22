@@ -739,6 +739,16 @@ yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
      *
      * Found by fuzzing, which is the only way anybody was ever going to type
      * this. */
+    /* A byte-order mark, which Windows editors add and which is invisible
+     * afterwards. Left in place it becomes part of the first key, so the whole
+     * first section is reported as an unrecognised setting whose name renders
+     * perfectly in the error message. The same concession the CRLF handling
+     * below makes, for the same journey. */
+    if (len >= 3 && memcmp(text, "\xEF\xBB\xBF", 3) == 0) {
+        text += 3;
+        len -= 3;
+    }
+
     const char *nul = memchr(text, '\0', len);
     if (nul) {
         int line = 1;

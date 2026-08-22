@@ -68,9 +68,10 @@ static void workload_clear(tailer *t)
 }
 
 void tailer_set_pod_meta(tailer *t, const pod_meta *meta,
-                         const struct label_fallbacks *workload)
+                         const struct label_fallbacks *workload, uint32_t cfg_gen)
 {
-    t->meta = *meta;
+    t->meta             = *meta;
+    t->workload_cfg_gen = cfg_gen;
 
     workload_clear(t);
     for (unsigned d = 0; workload && d < WL_COUNT; d++) {
@@ -107,7 +108,7 @@ static metric *tm(tailer *t, source *src, unsigned which)
     if (!t->workload_labels)
         return t->memo[which];
 
-    source_resolve_workload(src, &t->meta, t->workload);
+    source_resolve_workload(src, &t->meta, t->workload, t->workload_cfg_gen);
 
     if (t->memo_src != src || t->memo_ino != src->ino || t->memo_gen != src->workload_gen) {
         const char *values[SOURCE_LABEL_COUNT];
@@ -147,13 +148,21 @@ static bool emit_entry(tailer *t, entry *e)
         e->msg_len   = t->max_record_bytes;
         e->truncated = true;
     }
+    if (e->line_count == 0)
+        e->line_count = 1;
+
+    /* Counted after the pipeline has taken it, not before. A refused entry is
+     * presented again byte for byte, so counting on the way in turned a moment
+     * of backpressure into a counter that climbed for as long as it lasted --
+     * at whatever rate the loop retries. The pipeline learned this one layer
+     * down; this is the same bug on the layer above. */
+    if (!t->emit(t->emit_ud, e))
+        return false;
     if (e->truncated)
         metric_inc(tm(t, e->src, TM_TRUNCATED));
     if (e->joined)
         metric_inc(tm(t, e->src, TM_JOINED));
-    if (e->line_count == 0)
-        e->line_count = 1;
-    return t->emit(t->emit_ud, e);
+    return true;
 }
 
 /* ---------------------------------------------------------- multiline -- */
@@ -245,8 +254,17 @@ static bool group_append(tailer *t, source *src, const entry *e)
 static bool deliver(tailer *t, source *src, entry *e)
 {
     const multiline_rule *r = rule_for(t, src);
-    if (!multiline_active(r))
+    if (!multiline_active(r)) {
+        /* A reload can turn joining off for a file that has a group open. Every
+         * other exit from this function closes the group first; falling through
+         * without doing so strands those bytes in src->joined while this later
+         * line is tracked at a higher offset -- and the checkpoint, which only
+         * refuses to move backwards, then advances past content that never
+         * shipped. */
+        if (src->join_active && !flush_group(t, src))
+            return false;
         return emit_entry(t, e);
+    }
     src->ml_rule = r;
 
     /* stdout and stderr are separate conversations and must never be spliced
@@ -284,8 +302,6 @@ static bool deliver(tailer *t, source *src, entry *e)
                     (r->max_bytes && src->joined.len >= r->max_bytes);
 
     if (act == ML_END || at_limit) {
-        if (at_limit && act != ML_END)
-            metric_inc(tm(t, src, TM_JOIN_LIMIT));
         if (!flush_group(t, src)) {
             /* Undo the append so the refused line is presented again exactly
              * once. */
@@ -296,6 +312,10 @@ static bool deliver(tailer *t, source *src, entry *e)
             src->join_reassembled = saved_reasm;
             return false;
         }
+        /* After the flush, for the same reason as everything else here: the
+         * block above restores every other piece of state on refusal. */
+        if (at_limit && act != ML_END)
+            metric_inc(tm(t, src, TM_JOIN_LIMIT));
     }
     return true;
 }
@@ -333,23 +353,32 @@ static bool partial_append(tailer *t, source *src, const char *msg, size_t len)
 
 /* `cut` marks a line that the caller had to sever at the size limit, so the
  * record it produces is reported as truncated even though its message fits. */
+/* One physical line has gone somewhere it will not come back from. Counted
+ * here rather than on entry, because a refused line is presented again. */
+static void count_line(tailer *t, source *src, bool malformed)
+{
+    metric_inc(tm(t, src, TM_LINES));
+    if (malformed)
+        metric_inc(tm(t, src, TM_MALFORMED));
+}
+
 static bool handle_line(tailer *t, source *src, const char *line, size_t len, uint64_t end_offset,
                         bool cut)
 {
-    metric_inc(tm(t, src, TM_LINES));
-
     entry e = { .src = src, .end_offset = end_offset, .truncated = cut };
 
     cri_line cl;
     if (!cri_parse(line, len, &cl)) {
-        metric_inc(tm(t, src, TM_MALFORMED));
         /* Unparseable bytes are still somebody's log output. Ship them with
          * the current wall clock rather than dropping them on the floor. */
         e.ts_ns   = now_real_ns();
         e.stream  = LOG_STREAM_STDOUT;
         e.msg     = line;
         e.msg_len = len;
-        return deliver(t, src, &e);
+        if (!deliver(t, src, &e))
+            return false;
+        count_line(t, src, true);
+        return true;
     }
 
     if (cl.partial) {
@@ -362,6 +391,7 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
         }
         if (!partial_append(t, src, cl.msg, cl.msg_len))
             return false;
+        count_line(t, src, false);
         return true; /* not an entry until the closing F line */
     }
 
@@ -389,6 +419,7 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
         src->partial_active    = false;
         src->partial_truncated = false;
         buf_reset(&src->partial);
+        count_line(t, src, false);
         return true;
     }
 
@@ -396,49 +427,80 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
     e.stream  = cl.stream;
     e.msg     = cl.msg;
     e.msg_len = cl.msg_len;
-    return deliver(t, src, &e);
+    if (!deliver(t, src, &e))
+        return false;
+    count_line(t, src, false);
+    return true;
 }
 
 /* Converts buffered bytes into records. Returns false when emission was
  * refused, in which case nothing was consumed and the caller must stop. */
 static bool process_pending(tailer *t, source *src)
 {
-    for (;;) {
-        if (src->pending.len == 0)
-            return true;
+    /* A read cursor, rather than consuming each line off the front of the
+     * buffer. buf_consume memmoves everything behind what it removes, so
+     * consuming per line made one 64 KiB read of ordinary 100-byte lines do
+     * ~650 memmoves averaging 32 KiB each: quadratic in the chunk size, on the
+     * hottest loop in the agent. Compaction happens once, on the way out.
+     *
+     * Nothing holds a pointer into `pending` across an iteration -- the emit
+     * path is synchronous and record_new copies the bytes -- so the cursor is
+     * safe to leave dangling until then. */
+    size_t off = 0;
+    bool   ok  = true;
 
-        const char *nl = memchr(src->pending.p, '\n', src->pending.len);
+    for (;;) {
+        size_t remaining = src->pending.len - off;
+        if (remaining == 0)
+            break;
+
+        const char *base = src->pending.p + off;
+        const char *nl   = memchr(base, '\n', remaining);
         if (!nl) {
             /* No newline yet. A line longer than the cap would otherwise grow
              * the buffer without bound, so cut it here and discard the rest of
              * the line when the newline eventually shows up. */
-            if (!src->skipping && src->pending.len > t->max_line_bytes) {
-                uint64_t end_offset =
-                    src->read_offset - src->pending.len + t->max_line_bytes;
-                if (!handle_line(t, src, src->pending.p, t->max_line_bytes, end_offset, true))
-                    return false;
+            if (!src->skipping && remaining > t->max_line_bytes) {
+                uint64_t end_offset = src->read_offset - remaining + t->max_line_bytes;
+                if (!handle_line(t, src, base, t->max_line_bytes, end_offset, true)) {
+                    ok = false;
+                    break;
+                }
                 src->skipping = true;
-                buf_reset(&src->pending);
+                off           = src->pending.len;
             } else if (src->skipping) {
-                buf_reset(&src->pending);
+                off = src->pending.len;
             }
-            return true;
+            break;
         }
 
-        size_t   line_len   = (size_t)(nl - src->pending.p);
+        size_t   line_len   = (size_t)(nl - base);
         size_t   consumed   = line_len + 1;
-        uint64_t end_offset = src->read_offset - src->pending.len + consumed;
+        uint64_t end_offset = src->read_offset - remaining + consumed;
 
         if (src->skipping) {
             src->skipping = false;
-            buf_consume(&src->pending, consumed);
+            off += consumed;
             continue;
         }
 
-        if (!handle_line(t, src, src->pending.p, line_len, end_offset, false))
-            return false;
-        buf_consume(&src->pending, consumed);
+        if (!handle_line(t, src, base, line_len, end_offset, false)) {
+            ok = false;
+            break;
+        }
+        off += consumed;
     }
+
+    if (off > 0)
+        buf_consume(&src->pending, off);
+
+    /* One pathological line -- a 4 MiB JSON blob on one line -- doubles this
+     * buffer until it fits and it is never given back, on every source it
+     * happened to. The working set is one read chunk plus a residue; anything
+     * far above that was a one-off and can be returned. */
+    buf_shrink(&src->pending, 2 * t->read_chunk);
+
+    return ok;
 }
 
 /* Called when read(2) reports end of file: the only place where a shrinking
@@ -517,8 +579,14 @@ bool tailer_flush(tailer *t, source *src)
      * holding them -- and holding them is worse than it sounds: the watcher
      * cannot close a source with anything left in `pending`, so the descriptor,
      * the inotify watch and the source itself would be kept for the life of the
-     * process. */
-    if (src->pending.len > 0) {
+     * process.
+     *
+     * Only for a file that is going away, though. watcher_flush() calls this on
+     * every source at shutdown, including live ones, where the newline is
+     * merely late: emitting there would cut a line in half across the restart,
+     * shipping the first part now and the rest as its own record afterwards.
+     * Left alone, the bytes are simply re-read from the checkpoint. */
+    if ((src->fd < 0 || src->retired || src->excluded) && src->pending.len > 0) {
         if (src->skipping) {
             /* The tail of a line already emitted at max_line_bytes. */
             src->skipping = false;

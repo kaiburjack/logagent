@@ -1,4 +1,6 @@
 build/
+# ... and the per-mode trees: ASAN=1 builds into build-asan, and so on.
+build-*/
 *.o
 *.d
 *.gz

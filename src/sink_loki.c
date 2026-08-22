@@ -260,8 +260,13 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
                 memcmp(lf.key, ls->label_fields[f], lf.key_len) != 0)
                 continue;
 
-            char value[128];
+            /* Cut on a code-point boundary, not a byte one. A plain memcpy
+             * at 127 bytes can sever a multi-byte character, and half a code
+             * point in a stream label is a label Loki may reject -- taking the
+             * whole batch with it. */
+            char   value[128];
             size_t n = lf.val_len < sizeof(value) - 1 ? lf.val_len : sizeof(value) - 1;
+            n        = utf8_cut(lf.val, lf.val_len, n);
             memcpy(value, lf.val, n);
             value[n] = '\0';
             if ((v = append_label(out, cap, at, &first, ls->label_fields[f], value)) < 0)
@@ -270,6 +275,14 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
             break;
         }
     }
+
+    /* Every configured label resolved to nothing. "{}" is not a stream Loki
+     * accepts: it rejects the push, and a 4xx is treated as permanent, so the
+     * whole batch dies for one unlabelled record. Refusing here routes that
+     * record through the unlabellable path instead, where it is dropped on its
+     * own, counted, and explained once. */
+    if (first)
+        return false;
 
     if (at + 2 > cap)
         return false;
@@ -745,6 +758,12 @@ static bool loki_tick(sink *s, uint64_t now_ms)
 
     ls->attempt          = 0;
     ls->batch_started_ms = now_ms;
+    /* Cleared where the flush it asked for actually happens. Clearing it only
+     * on the queue-empty path left it set for ever on a sink whose queue is
+     * never empty at a tick boundary -- a busy one -- and a permanently-set
+     * flush_now sends every batch the instant it holds a single record,
+     * disabling timeout batching altogether. */
+    ls->flush_now        = false;
     send_batch(ls, now_ms);
     return false;
 }

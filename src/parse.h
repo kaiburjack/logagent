@@ -52,7 +52,12 @@ typedef struct {
 } json_parse_config;
 
 typedef struct {
-    bool         matched;  /* the line was a JSON object */
+    /* A structured parser recognised the line: parse_line() when it was a JSON
+     * object, text_parse() when it was logfmt, an Istio line or an Envoy
+     * access log. One flag for both, because everything downstream wants the
+     * same answer -- with the single exception of the counters, which have to
+     * know which, and therefore ask before the second parser runs. */
+    bool         matched;
     bool         has_ts;   /* a time key resolved */
     uint64_t     ts_ns;
     log_severity severity;

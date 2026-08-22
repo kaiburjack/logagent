@@ -295,6 +295,22 @@ void buf_reset(buf *b)
     b->len = 0;
 }
 
+size_t utf8_cut(const char *s, size_t len, size_t cap)
+{
+    if (len <= cap)
+        return len;
+    size_t n = cap;
+    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
+        n--;
+    return n;
+}
+
+void buf_shrink(buf *b, size_t keep)
+{
+    if (b->len == 0 && b->cap > keep)
+        buf_free(b);
+}
+
 void buf_free(buf *b)
 {
     free(b->p);

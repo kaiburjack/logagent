@@ -36,6 +36,8 @@ record *record_new(const record_spec *spec)
     r->line_count  = spec->line_count ? spec->line_count : 1;
     r->ts_ns       = spec->ts_ns;
     r->seq         = spec->seq;
+    r->end_offset  = spec->end_offset;
+    r->seek_gen    = spec->src->seek_gen;
     r->src         = spec->src;
     r->stream      = spec->stream;
     r->severity    = spec->severity;

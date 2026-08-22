@@ -71,6 +71,7 @@ typedef struct {
     loop_timer *reload_timer;
     loop_timer *checkpoint_timer;
     uint64_t    checkpoint_ticks;
+    uint64_t    start_mono_ms;
 
     bool     ready;
     uint64_t start_real_ns;
@@ -230,7 +231,8 @@ static void reload_config(agent *a)
         watcher_config wcfg;
         watcher_config_from(a, next, &wcfg);
         watcher_reconfigure(a->watcher, &wcfg);
-        watcher_set_pod_meta(a->watcher, &a->meta, next->enrich.workload);
+        watcher_set_pod_meta(a->watcher, &a->meta, next->enrich.workload,
+                             next->generation);
     }
     if (next->checkpoint.interval_ms != old_cp_ms && a->checkpoint_timer) {
         loop_timer_cancel(a->loop, a->checkpoint_timer);
@@ -402,7 +404,11 @@ static uint64_t read_rss_bytes(void)
 static void sample_gauges(void *ud)
 {
     agent *a = ud;
-    metric_set(a->m.uptime, (now_real_ns() - a->start_real_ns) / 1000000000u);
+    /* Monotonic, like every other elapsed time in the tree. Subtracting two
+     * CLOCK_REALTIME stamps means an NTP correction or a VM resuming from a
+     * snapshot can make `now` earlier than the start, and the unsigned
+     * difference then wraps to about 584 years of uptime. */
+    metric_set(a->m.uptime, (now_mono_ms() - a->start_mono_ms) / 1000u);
     metric_set(a->m.rss, read_rss_bytes());
     metric_set(a->m.log_suppressed, log_suppressed_count());
     metric_set(a->m.live_bytes, record_live_bytes());
@@ -595,6 +601,7 @@ int main(int argc, char **argv)
 {
     agent a         = { 0 };
     a.start_real_ns = now_real_ns();
+    a.start_mono_ms = now_mono_ms();
     a.sigfd         = -1;
     a.cfg_ifd       = -1;
     a.config_path   = DEFAULT_CONFIG_PATH;
@@ -772,7 +779,7 @@ int main(int argc, char **argv)
     if (!a.watcher)
         goto out;
     watcher_set_multiline(a.watcher, pipeline_multiline, a.pipe);
-    watcher_set_pod_meta(a.watcher, &a.meta, a.cfg->enrich.workload);
+    watcher_set_pod_meta(a.watcher, &a.meta, a.cfg->enrich.workload, a.cfg->generation);
 
     /* Record the starting positions before serving anything, so that a crash
      * seconds after start still resumes instead of skipping ahead. */

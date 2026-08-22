@@ -23,9 +23,9 @@ input:
   read_chunk: 64KB
   max_line_bytes: 256KB
   max_record_bytes: 256KB
-  iteration_budget: 1MB
+  iteration_budget: 1MB      # bytes read per event-loop pass, across all files
   rotated_linger: 2s         # hold a rotated-away file open this long after
-                             # it last produced anything        # bytes read per event-loop pass, across all files
+                             # it last produced anything
   max_open_files: 512
   inflight_per_file: 256
   scan_interval: 10s
@@ -43,8 +43,8 @@ buffer:
 
 enrich:
   workload:                                 # first label the pod has wins
-    app:       [app, app.kubernetes.io/name, k8s-app, component]
-    instance:  [app.kubernetes.io/instance]
+    app:       [app, app.kubernetes.io/name, k8s-app, app.kubernetes.io/component, component]
+    instance:  [app.kubernetes.io/instance, release]
     component: [app.kubernetes.io/component, component]
   sink_annotation: logagent.dev/sinks   # a pod may name its own destinations
   workload_metrics: false               # label counters by workload
@@ -208,7 +208,7 @@ on every record -- needs it to be reachable:
 ```yaml
 enrich:
   workload:
-    app: [app, app.kubernetes.io/name, k8s-app, component]
+    app: [app, app.kubernetes.io/name, k8s-app, app.kubernetes.io/component, component]
   kubernetes:
     enabled: true
     resync: 10m

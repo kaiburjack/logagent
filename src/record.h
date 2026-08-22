@@ -64,6 +64,13 @@ typedef struct {
     uint32_t   line_count;
     uint64_t   ts_ns;
     uint64_t   seq; /* in-flight slot in src's ring */
+    /* Where this record ended in its file, and which generation of that file.
+     * Copied rather than looked up: the ring slot the offset used to be read
+     * back from is reset by a truncation, which turned every record still
+     * queued at that moment into the same offset -- and a sink that
+     * deduplicates on identity then keeps one of them. */
+    uint64_t   end_offset;
+    uint32_t   seek_gen;
     source    *src;
     log_stream   stream;
     log_severity severity;
@@ -76,7 +83,8 @@ typedef struct {
 
 typedef struct {
     source      *src;
-    uint64_t     seq; /* must come from a successful source_track() */
+    uint64_t     seq;        /* must come from a successful source_track() */
+    uint64_t     end_offset; /* file offset just past this record's last byte */
     uint64_t     ts_ns;
     log_stream   stream;
     log_severity severity;

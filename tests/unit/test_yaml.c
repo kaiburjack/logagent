@@ -318,6 +318,49 @@ static void test_depth_limit(void)
     buf_free(&doc);
 }
 
+/* A byte-order mark at the start of the document.
+ *
+ * Windows editors add one and then never show it again. Left in place it
+ * becomes part of the first key, so the entire first section is reported as an
+ * unrecognised setting whose name renders perfectly in the error message:
+ * "input" is not a known key, says the agent, about a document whose first
+ * word is input. */
+static void test_byte_order_mark(void)
+{
+    yaml_node *n = parse("\xEF\xBB\xBF" "input:\n  pods_dir: /a\n");
+    CHECK(n != NULL);
+    if (n) {
+        yaml_node *in = yaml_map_get(n, "input");
+        CHECK(in != NULL);
+        if (in)
+            CHECK_STR(scalar_of(in, "pods_dir"), "/a");
+    }
+
+    /* Only at the very start, and only one of them: a BOM anywhere else is
+     * content, and stripping a second would corrupt a value that legitimately
+     * begins with U+FEFF. */
+    n = parse("a: \xEF\xBB\xBF" "b\n");
+    CHECK(n != NULL);
+    if (n)
+        CHECK_STR(scalar_of(n, "a"), "\xEF\xBB\xBF" "b");
+
+    n = parse("\xEF\xBB\xBF" "\xEF\xBB\xBF" "a: 1\n");
+    CHECK(n != NULL);
+    if (n)
+        CHECK_STR(scalar_of(n, "\xEF\xBB\xBF" "a"), "1");
+
+    /* A document that is nothing but a BOM is an empty document, not a parse
+     * error and not a one-key map named "". */
+    n = parse("\xEF\xBB\xBF");
+    CHECK(n != NULL);
+
+    /* And a truncated one is left alone rather than half-eaten. */
+    n = parse("\xEF\xBB" "a: 1\n");
+    CHECK(n != NULL);
+    if (n)
+        CHECK_STR(scalar_of(n, "\xEF\xBB" "a"), "1");
+}
+
 void suite_yaml(void)
 {
     arena_init(&g_arena, 16 * 1024);
@@ -335,6 +378,7 @@ void suite_yaml(void)
     test_run("yaml/rejections", test_rejections);
     test_run("yaml/nul-byte", test_nul_byte);
     test_run("yaml/depth-limit", test_depth_limit);
+    test_run("yaml/byte-order-mark", test_byte_order_mark);
 
     arena_free(&g_arena);
 }

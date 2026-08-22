@@ -97,7 +97,7 @@ void watcher_set_multiline(watcher *w, tailer_rule_fn fn, void *ud);
 /* The pod cache, for resolving each file's application. Forwarded to the
  * tailer, which needs it before the first byte is counted. */
 void watcher_set_pod_meta(watcher *w, const pod_meta *meta,
-                          const struct label_fallbacks *workload);
+                          const struct label_fallbacks *workload, uint32_t cfg_gen);
 
 /* Applies a reloaded configuration to a running watcher.
  *

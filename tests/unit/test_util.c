@@ -399,6 +399,82 @@ static void test_str_copy(void)
     CHECK_STR(dst, "0123456");
 }
 
+/* A buffer that had to hold one pathological line must not hold that much for
+ * the rest of the process.
+ *
+ * Keeping capacity is the right default -- it is what stops the read loop
+ * reallocating on every pass -- but a 4 MiB JSON blob on a single line doubles
+ * the pending buffer of whatever source it lands on until it fits, and nothing
+ * ever gave it back. On a node where that happens to fifty containers it is
+ * 200 MiB against a 32 MB budget. */
+static void test_buf_shrink(void)
+{
+    buf b = BUF_INIT;
+
+    char big[64 * 1024];
+    memset(big, 'x', sizeof(big));
+    CHECK_U64(buf_append(&b, big, sizeof(big)), 0);
+    size_t grown = b.cap;
+    CHECK(grown >= sizeof(big));
+
+    /* Not while there is anything in it: those bytes belong to the caller. */
+    buf_shrink(&b, 1024);
+    CHECK_U64(b.cap, grown);
+    CHECK_U64(b.len, sizeof(big));
+
+    buf_reset(&b);
+    CHECK_U64(b.cap, grown); /* reset keeps capacity, deliberately */
+
+    /* Empty, and far above the working set. */
+    buf_shrink(&b, 1024);
+    CHECK_U64(b.cap, 0);
+    CHECK(b.p == NULL);
+
+    /* A buffer already inside the keep is left alone. Shrinking one on every
+     * pass would reintroduce exactly the reallocation buf_reset avoids. */
+    CHECK_U64(buf_puts(&b, "abc"), 0);
+    size_t small = b.cap;
+    buf_reset(&b);
+    buf_shrink(&b, small);
+    CHECK_U64(b.cap, small);
+
+    buf_free(&b);
+}
+
+/* Cutting a string to a byte budget without severing a code point.
+ *
+ * The Loki sink lifts record fields into stream labels and caps each value at
+ * 127 bytes. A plain memcpy at that boundary can leave half a character in a
+ * label, and Loki may refuse the push -- taking the whole batch with it, not
+ * just the one record, because a 4xx is permanent. */
+static void test_utf8_cut(void)
+{
+    /* At or under the cap is returned untouched. */
+    CHECK_U64(utf8_cut("abc", 3, 10), 3);
+    CHECK_U64(utf8_cut("abc", 3, 3), 3);
+
+    /* ASCII cuts anywhere. */
+    CHECK_U64(utf8_cut("abcdef", 6, 4), 4);
+
+    /* U+00E9 is two bytes: cutting at 1 would sever it, so it goes entirely. */
+    CHECK_U64(utf8_cut("\xC3\xA9" "x", 3, 1), 0);
+    CHECK_U64(utf8_cut("\xC3\xA9" "x", 3, 2), 2);
+
+    /* A four-byte code point, cut at every offset inside it. */
+    const char *emoji = "ab" "\xF0\x9F\x94\xA5" "cd"; /* ab, U+1F525, cd */
+    CHECK_U64(utf8_cut(emoji, 8, 3), 2);
+    CHECK_U64(utf8_cut(emoji, 8, 4), 2);
+    CHECK_U64(utf8_cut(emoji, 8, 5), 2);
+    CHECK_U64(utf8_cut(emoji, 8, 6), 6); /* the whole thing fits */
+    CHECK_U64(utf8_cut(emoji, 8, 7), 7);
+
+    /* A cap of zero, and a string of nothing but continuation bytes: there is
+     * no boundary to find, so nothing is kept rather than something arbitrary
+     * being invented. */
+    CHECK_U64(utf8_cut("\xC3\xA9", 2, 0), 0);
+    CHECK_U64(utf8_cut("\x80\x80\x80", 3, 2), 0);
+}
+
 void suite_util(void)
 {
     test_run("arena/basic", test_arena_basic);
@@ -417,4 +493,6 @@ void suite_util(void)
     test_run("parse_size", test_parse_size);
     test_run("parse_duration", test_parse_duration);
     test_run("str_copy", test_str_copy);
+    test_run("buf/shrink", test_buf_shrink);
+    test_run("utf8_cut", test_utf8_cut);
 }

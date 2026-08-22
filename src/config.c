@@ -71,6 +71,21 @@ static bool bind_string(binder *b, yaml_node *map, const char *key, const char *
     return true;
 }
 
+/* As bind_string, but an empty scalar is a value rather than a mistake. Only
+ * for settings where "" means something -- enrich.sink_annotation uses it to
+ * turn the mechanism off. */
+static bool bind_string_allow_empty(binder *b, yaml_node *map, const char *key, const char *path,
+                                    const char **out)
+{
+    yaml_node *n = yaml_map_get(map, key);
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_SCALAR, path))
+        return false;
+    *out = n->u.scalar.s;
+    return true;
+}
+
 static bool bind_bool(binder *b, yaml_node *map, const char *key, const char *path, bool *out)
 {
     yaml_node *n = yaml_map_get(map, key);
@@ -194,18 +209,29 @@ static bool bind_string_list(binder *b, yaml_node *map, const char *key, const c
 /* Stream labels, by name. Rejecting an unknown name matters more here than
  * elsewhere: "containers" instead of "container" would otherwise silently
  * merge every container in a pod into one stream. */
+static const struct {
+    const char *name;
+    uint32_t    bit;
+} known[] = {
+    { "namespace", SINK_LABEL_NAMESPACE }, { "pod", SINK_LABEL_POD },
+    { "container", SINK_LABEL_CONTAINER }, { "node", SINK_LABEL_NODE },
+    { "stream", SINK_LABEL_STREAM },       { "pod_uid", SINK_LABEL_POD_UID },
+    { "app", SINK_LABEL_APP },             { "instance", SINK_LABEL_INSTANCE },
+    { "component", SINK_LABEL_COMPONENT },
+};
+
+/* The bit a built-in stream label goes by, or 0 for a name that is not one. */
+static uint32_t label_bit_named(const char *name)
+{
+    for (size_t i = 0; i < LA_ARRAY_LEN(known); i++) {
+        if (strcmp(known[i].name, name) == 0)
+            return known[i].bit;
+    }
+    return 0;
+}
+
 static bool bind_labels(binder *b, yaml_node *map, const char *path, uint32_t *out)
 {
-    static const struct {
-        const char *name;
-        uint32_t    bit;
-    } known[] = {
-        { "namespace", SINK_LABEL_NAMESPACE }, { "pod", SINK_LABEL_POD },
-        { "container", SINK_LABEL_CONTAINER }, { "node", SINK_LABEL_NODE },
-        { "stream", SINK_LABEL_STREAM },       { "pod_uid", SINK_LABEL_POD_UID },
-        { "app", SINK_LABEL_APP },             { "instance", SINK_LABEL_INSTANCE },
-        { "component", SINK_LABEL_COMPONENT },
-    };
 
     yaml_node *n = yaml_map_get(map, "labels");
     if (!n)
@@ -272,6 +298,25 @@ static bool bind_label_fields(binder *b, yaml_node *map, const char *path, sink_
                 return false;
             }
         }
+        /* A stream label can only be named once. Loki rejects a push whose
+         * label set repeats a name, so a lifted field colliding with one of
+         * the built-ins -- or with an earlier entry of this same list -- is a
+         * sink that never delivers anything. Caught here, by name, rather than
+         * as a 400 in production. */
+        for (uint32_t k = 0; k < s->label_field_count; k++) {
+            if (strcmp(s->label_fields[k], name) == 0) {
+                berr(b, item->line, "%s: \"%s\" is listed twice", path, name);
+                return false;
+            }
+        }
+        if (label_bit_named(name) & s->labels) {
+            berr(b, item->line,
+                 "%s: \"%s\" is already a stream label of this sink; a label cannot be "
+                 "named twice",
+                 path, name);
+            return false;
+        }
+
         s->label_fields[s->label_field_count++] = name;
     }
     return true;
@@ -675,7 +720,11 @@ static bool bind_enrich(binder *b, yaml_node *root)
 
     enrich_config *en = &b->c->enrich;
 
-    if (!bind_string(b, n, "sink_annotation", "enrich.sink_annotation", &en->sink_annotation) ||
+    /* Empty is allowed, and is the documented way to switch the mechanism
+     * off: the pipeline already tests for it. bind_string refuses an empty
+     * scalar everywhere else, which is right everywhere else. */
+    if (!bind_string_allow_empty(b, n, "sink_annotation", "enrich.sink_annotation",
+                                 &en->sink_annotation) ||
         !bind_workload(b, n, en) ||
         !bind_bool(b, n, "workload_metrics", "enrich.workload_metrics", &en->workload_metrics))
         return false;
@@ -1504,6 +1553,25 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
           "input.max_record_bytes" },
         { cur->input.inflight_per_file != next->input.inflight_per_file,
           "input.inflight_per_file" },
+
+        /* The apiserver watch is built once, at startup, from all of these --
+         * there is no k8s_reconfigure -- so a reload that changed one would be
+         * accepted and then ignored, which is the failure this whole list
+         * exists to prevent. enrich.sink_annotation, enrich.workload and
+         * enrich.workload_metrics are deliberately absent: those do apply. */
+        { cur->enrich.kubernetes != next->enrich.kubernetes, "enrich.kubernetes.enabled" },
+        { differs(cur->enrich.endpoint, next->enrich.endpoint), "enrich.kubernetes.endpoint" },
+        { differs(cur->enrich.ca_file, next->enrich.ca_file), "enrich.kubernetes.ca_file" },
+        { differs(cur->enrich.token_file, next->enrich.token_file),
+          "enrich.kubernetes.token_file" },
+        { cur->enrich.insecure != next->enrich.insecure, "enrich.kubernetes.insecure" },
+        { cur->enrich.plaintext != next->enrich.plaintext, "enrich.kubernetes.plaintext" },
+        { cur->enrich.resync_ms != next->enrich.resync_ms, "enrich.kubernetes.resync" },
+        { cur->enrich.startup_grace_ms != next->enrich.startup_grace_ms,
+          "enrich.kubernetes.startup_grace" },
+        { cur->enrich.max_labels_per_pod != next->enrich.max_labels_per_pod,
+          "enrich.kubernetes.max_labels_per_pod" },
+        { cur->enrich.max_pods != next->enrich.max_pods, "enrich.kubernetes.max_pods" },
     };
 
     for (size_t i = 0; i < LA_ARRAY_LEN(fixed); i++) {

@@ -13,6 +13,7 @@
 enum {
     PM_EMITTED,
     PM_JSON,
+    PM_TEXT,
     PM_FIELDS,
     PM_DROPPED_RULE,
     PM_DROPPED_UNROUTED,
@@ -132,13 +133,25 @@ static void resolve_sink_override(pipeline *p, source *src)
         return;
 
     uint32_t gen = p->meta.generation ? p->meta.generation(p->meta.ud) : 1;
-    if (src->sink_gen == gen)
+    if (src->sink_gen == gen && src->sink_cfg_gen == p->cfg->generation)
         return;
-    src->sink_gen          = gen;
-    src->has_sink_override = false;
-    src->sink_override     = 0;
+
+    /* As with the workload labels: a pod the cache can no longer answer for is
+     * not a pod that has withdrawn its annotation. Clearing the override on a
+     * miss would ship the dying breath of a pod annotated "none" -- the one
+     * record set its author explicitly asked never to leave the node. */
+    if (p->meta.known && !p->meta.known(p->meta.ud, &src->pod))
+        return;
+
+    src->sink_gen     = gen;
+    src->sink_cfg_gen = p->cfg->generation;
 
     const char *value = p->meta.annotation(p->meta.ud, &src->pod, key);
+
+    /* Reset only once the cache has actually answered, so that "no annotation"
+     * is a fact about the pod rather than about our knowledge of it. */
+    src->has_sink_override = false;
+    src->sink_override     = 0;
     if (!value)
         return;
 
@@ -224,8 +237,18 @@ pipeline *pipeline_new(void)
     p->fam[PM_JSON] =
         metrics_definev("logagent_json_parsed_total", METRIC_COUNTER,
                         "Log lines that parsed as a JSON object and were lifted.", W, SOURCE_LABEL_COUNT);
+    /* A family of its own rather than a label on the one above, because the
+     * two answer different questions: whether a workload logs JSON is a
+     * property of the workload, and whether a text rule still matches is a
+     * property of the configuration written for it. A rule that has quietly
+     * stopped matching shows up here as a number falling to zero, which is the
+     * whole reason to count it separately. */
+    p->fam[PM_TEXT] =
+        metrics_definev("logagent_text_parsed_total", METRIC_COUNTER,
+                        "Log lines a text parser recognised (logfmt, istio, envoy) and lifted.",
+                        W, SOURCE_LABEL_COUNT);
     p->fam[PM_FIELDS] = metrics_definev("logagent_fields_lifted_total", METRIC_COUNTER,
-                                        "Key/value pairs lifted out of JSON log lines.", W, SOURCE_LABEL_COUNT);
+                                        "Key/value pairs lifted out of log lines by either parser.", W, SOURCE_LABEL_COUNT);
 
     /* This one is about the agent rather than about a workload. */
     p->self_skipped = metrics_series(
@@ -376,13 +399,24 @@ bool pipeline_emit(void *ud, const entry *e)
     parsed_line pl;
     parse_line(&p->scratch, &p->rendered, &p->cfg->json, e->msg, e->msg_len, &pl);
 
+    /* Which of the two parsers recognised the line, settled here because in a
+     * moment it stops being answerable: `matched` is one flag and both of them
+     * set it. The JSON counter read that merged flag, so every logfmt line,
+     * every Istio line and every Envoy access log was reported as a lifted
+     * JSON object -- an istio-proxy sidecar that emits no JSON at all showed a
+     * steady rate on the JSON panel, which is how this was found. */
+    bool json_matched = pl.matched;
+    bool text_matched = false;
+
     /* Not JSON: try whatever format this container's lines are in. Second
      * rather than first because JSON is unambiguous and cheap to reject, and
      * because a workload that logs JSON should not be second-guessed. */
     if (!pl.matched) {
         text_mode mode = text_mode_for(p, e->src);
-        if (mode != TEXT_NONE)
+        if (mode != TEXT_NONE) {
             text_parse(mode, &p->scratch, &p->cfg->json, e->msg, e->msg_len, &pl);
+            text_matched = pl.matched;
+        }
     }
 
     /* Nothing recognised it: the line is the message, which is what a log line
@@ -392,7 +426,8 @@ bool pipeline_emit(void *ud, const entry *e)
         pl.msg_len = e->msg_len;
     }
 
-    source_resolve_workload(e->src, &p->meta, p->cfg->enrich.workload);
+    source_resolve_workload(e->src, &p->meta, p->cfg->enrich.workload,
+                            p->cfg->generation);
     resolve_sink_override(p, e->src);
 
     route_input in = {
@@ -448,14 +483,19 @@ bool pipeline_emit(void *ud, const entry *e)
      * not be offered again. Counting it any earlier counted it once per
      * backpressure retry, so a sink that was briefly full inflated the parse
      * counters of every source behind it. */
-    if (pl.matched) {
+    if (json_matched)
         metric_inc(pm(p, e->src, PM_JSON));
+    else if (text_matched)
+        metric_inc(pm(p, e->src, PM_TEXT));
+    /* Fields are fields whoever lifted them, so this one stays merged. Only
+     * its help text was claiming otherwise. */
+    if (pl.matched)
         metric_add(pm(p, e->src, PM_FIELDS), pl.field_count);
-    }
 
     record_spec spec = {
         .src         = e->src,
         .seq         = seq,
+        .end_offset  = e->end_offset,
         .ts_ns       = pl.has_ts ? pl.ts_ns : e->ts_ns,
         .stream      = e->stream,
         .severity    = pl.severity,

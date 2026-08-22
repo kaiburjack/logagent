@@ -263,9 +263,9 @@ static int encode_insert_id(gcp_sink *gs, buf *b, const record *r)
      * to separate nodes, which the first 80 characters of a Kubernetes node
      * name do. */
     char id[128];
-    snprintf(id, sizeof(id), "%.80s-%llu-%llu", node_of(gs),
-             (unsigned long long)r->src->ino,
-             (unsigned long long)source_slot_offset(r->src, r->seq));
+    snprintf(id, sizeof(id), "%.72s-%llu-%lu-%llu", node_of(gs),
+             (unsigned long long)r->src->ino, (unsigned long)r->seek_gen,
+             (unsigned long long)r->end_offset);
     if (put_str(b, "\"insertId\":") != 0)
         return -1;
     return put_json_str(b, id, strlen(id));
@@ -343,10 +343,18 @@ static bool encode_batch(gcp_sink *gs)
                      or_empty(gs->recs[i]->src->pod.container), GCP_MAX_ENTRY);
             metric_inc(gs->base.m.dropped);
             gs->body.len = before;
+            /* Released here rather than left in the batch. Leaving it counted
+             * it a second time -- as sent -- when the response came back 2xx,
+             * and held its in-flight slot for ever, so the checkpoint could
+             * never pass bytes we had deliberately decided to discard. */
+            record_release(gs->recs[i]);
             continue;
         }
-        written++;
+        /* Compact in place: the survivors are what the batch is, and rec_count
+         * is what gets counted as delivered. */
+        gs->recs[written++] = gs->recs[i];
     }
+    gs->rec_count = written;
 
     return put_str(&gs->body, "]}") == 0;
 }
@@ -364,7 +372,6 @@ static void batch_release(gcp_sink *gs)
         record_release(gs->recs[i]);
     gs->rec_count = 0;
     gs->rec_bytes = 0;
-    gs->flush_now = false;
     buf_reset(&gs->body);
 }
 
@@ -380,8 +387,9 @@ static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
         { "Authorization", gs->auth },
     };
 
-    gs->state   = GCP_INFLIGHT;
-    gs->sent_at = now_ms;
+    gs->state     = GCP_INFLIGHT;
+    gs->sent_at   = now_ms;
+    gs->flush_now = false; /* a batch is going out, which is what it asked for */
     log_debug("sink %s: writing %u entr(ies), %zu byte(s)", gs->base.name, gs->rec_count,
               gs->body.len);
 
@@ -573,6 +581,12 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
     }
 
     if (gs->rec_count == 0) {
+        /* Nothing left to take: the flush that was asked for has happened.
+         * Clearing this in batch_release meant a shutdown needing more than one
+         * batch sat out a full batch_timeout waiting for the second, having
+         * already been told not to wait. The Loki sink carries the same rule --
+         * the two sinks must not disagree about what this flag means. */
+        gs->flush_now = false;
         arm_timer(gs, wake);
         return false;
     }
@@ -694,9 +708,26 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
         return NULL;
 
     gs->loop             = l;
-    gs->batch_entries    = sc->batch_entries < GCP_MAX_ENTRIES ? sc->batch_entries
-                                                               : GCP_MAX_ENTRIES;
+    /* Both limits are clamped the same shape, testing the input rather than
+     * comparing the result back against it: the ternary form told cppcheck
+     * that the comparison below it was always true, and an analyzer that has
+     * to be argued with is one nobody reads. */
+    gs->batch_entries    = sc->batch_entries;
+    if (gs->batch_entries > GCP_MAX_ENTRIES) {
+        gs->batch_entries = GCP_MAX_ENTRIES;
+        log_info("sink %s: batch_entries lowered to the Cloud Logging limit of %u",
+                 sc->name, (unsigned)GCP_MAX_ENTRIES);
+    }
+    /* Clamped, as this file's header has always said both limits were. The
+     * API refuses a request over GCP_MAX_REQUEST, so a batch_bytes above it
+     * describes a batch that can only ever fail; half leaves room for the JSON
+     * framing around the entries. */
     gs->batch_bytes      = sc->batch_bytes;
+    if (gs->batch_bytes > GCP_MAX_REQUEST / 2) {
+        gs->batch_bytes = GCP_MAX_REQUEST / 2;
+        log_info("sink %s: batch_bytes lowered to %u, half the Cloud Logging request limit",
+                 sc->name, (unsigned)(GCP_MAX_REQUEST / 2));
+    }
     gs->batch_timeout_ms = sc->batch_timeout_ms;
     str_copy(gs->path, sizeof(gs->path), path);
     str_copy(gs->node, sizeof(gs->node), node ? node : "");

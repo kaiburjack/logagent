@@ -5106,6 +5106,458 @@ out:
     env_done(&e);
 }
 
+
+/* ------------------------------------------------- round-2 regressions -- */
+
+/* A line the *text* parser recognised is not a line that parsed as JSON.
+ *
+ * parsed_line.matched is a single flag and both parsers set it, and the JSON
+ * counter read it after the text parser had already run. So every logfmt line,
+ * every Istio line and every Envoy access log was reported as a lifted JSON
+ * object: an istio-proxy sidecar that emits no JSON at all showed a steady
+ * rate on the "lines lifted as JSON" panel, which is how this was found. */
+static void scenario_text_parsed_is_not_json_parsed(void)
+{
+    env e;
+    env_init(&e);
+
+    char *json_log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *text_log =
+        it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 200ms\n"
+               "enrich:\n"
+               "  workload_metrics: true\n"
+               "parse:\n"
+               "  json: { enabled: true }\n"
+               "  text: { default: logfmt }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(json_log, TS, "stdout", "F", "{\"msg\":\"a real json object\"}");
+    /* request_id on the end because time, level and msg are consumed as the
+     * timestamp, the severity and the message: without a fourth pair there is
+     * nothing left for the field counter to see. */
+    it_append_cri(text_log, TS, "stdout", "F",
+                  "time=2026-08-21T09:00:00Z level=info msg=\"not json at all\" "
+                  "request_id=abc123");
+
+    if (!expect_lines(&e, 2, 10000))
+        goto out;
+
+#define JSON_OF(ctr)                                                                  \
+    "logagent_json_parsed_total{namespace=\"prod\",pod=\"api-0\",container=\"" ctr     \
+    "\",app=\"unknown\"}"
+#define TEXT_OF(ctr)                                                                  \
+    "logagent_text_parsed_total{namespace=\"prod\",pod=\"api-0\",container=\"" ctr     \
+    "\",app=\"unknown\"}"
+
+    /* Each container counted once, under the parser that actually read it. */
+    CHECK(it_wait_metric(e.port, JSON_OF("app"), 1, 8000));
+    CHECK(it_wait_metric(e.port, TEXT_OF("istio-proxy"), 1, 8000));
+
+    /* And not under the other one, which is the half that was wrong. A series
+     * that does not exist at all is the best possible answer here. */
+    unsigned long long v = 0;
+    if (it_metric(e.port, JSON_OF("istio-proxy"), &v))
+        CHECK_U64(v, 0);
+    v = 0;
+    if (it_metric(e.port, TEXT_OF("app"), &v))
+        CHECK_U64(v, 0);
+
+    /* Fields are fields whoever lifted them, so that counter sees both. */
+    CHECK(it_wait_metric(e.port,
+                         "logagent_fields_lifted_total{namespace=\"prod\",pod=\"api-0\","
+                         "container=\"istio-proxy\",app=\"unknown\"}",
+                         1, 8000));
+#undef JSON_OF
+#undef TEXT_OF
+
+out:
+    env_stop(&e);
+    free(json_log);
+    free(text_log);
+    env_done(&e);
+}
+
+/* A line whose newline has not arrived yet is not a record.
+ *
+ * tailer_flush() emits whatever is left in `pending` as a truncated record,
+ * which is right for a file that has been rotated away: the newline is never
+ * coming, and holding the bytes keeps the descriptor, the inotify watch and
+ * the source itself for the life of the process. But watcher_flush() calls it
+ * for every source at shutdown, live ones included, where the newline is
+ * merely late -- so a container writing at the moment SIGTERM arrived had one
+ * log line arrive as two, the first half now and the rest after the restart.
+ * Left alone the bytes are simply re-read from the checkpoint. */
+static void scenario_shutdown_keeps_a_half_written_line(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+
+    env_start(&e, "beginning");
+    it_append_cri(p, TS, "stdout", "F", "complete-line");
+    if (!expect_lines(&e, 1, 8000))
+        goto out;
+
+    /* Half a CRI record, and the file is still very much alive. */
+    char partial[256];
+    int  n = snprintf(partial, sizeof(partial), "%s stdout F second-line-first", TS);
+    CHECK(it_append(p, partial, (size_t)n) == 0);
+    it_wait_settled(e.out, 500, 4000);
+
+    env_stop(&e); /* graceful: flush, drain, write positions */
+
+    /* Still one record. The half line stayed a half line. */
+    CHECK_U64(it_count_lines(e.out), 1);
+
+    /* The writer finishes its line while the agent is down. */
+    CHECK(it_append(p, "-and-second-half\n", 17) == 0);
+
+    env_start(&e, "beginning");
+    if (expect_lines(&e, 2, 10000)) {
+        it_wait_settled(e.out, 400, 4000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        /* Whole, once, and not as two halves. */
+        CHECK_U64(count_message(&l, "second-line-first-and-second-half"), 1);
+        CHECK(!has_message(&l, "second-line-first"));
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+/* Backpressure must not inflate the counters.
+ *
+ * A refused entry is presented again, byte for byte, until it is taken. The
+ * per-line counters were incremented on the way in, so a sink that was briefly
+ * full turned one log line into as many "lines read" as the loop managed
+ * retries -- and how many that was depended on how fast the machine was, which
+ * is the worst kind of wrong number.
+ *
+ * The assertion is an identity rather than a threshold, so it does not depend
+ * on timing at all: with one physical line per record, every line the tailer
+ * counts as read is a record the pipeline emitted. Every retry that counted
+ * itself breaks that equality and nothing else does. */
+static void scenario_backpressure_does_not_recount(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    /* Reads the request and never answers, so the queue fills and stays full
+     * while the tailer is told no, over and over. */
+    CHECK(it_stub_start(&stub, port, e.root, IT_STUB_HANG));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 200ms\n"
+               "buffer: { max_records: 16 }\n"
+               "enrich:\n"
+               "  workload_metrics: true\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+#define WL "namespace=\"prod\",pod=\"api-0\",container=\"app\",app=\"unknown\""
+
+    append_numbered(log, "bp", 1, 40);
+
+    /* Each append wakes the watcher, which offers the same stuck line again.
+     * Before the fix every one of those was another "line read".
+     *
+     * The writing comes first and the waiting after, because a source the
+     * pipeline has refused is retried when something happens to its file, not
+     * on a timer: waiting for a count of refusals before giving the agent a
+     * reason to retry is waiting for the writes that produce them. */
+    for (int i = 0; i < 60; i++) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "more-%d", i);
+        it_append_cri(log, TS, "stdout", "F", msg);
+        it_sleep_ms(20);
+    }
+
+    /* Now it is measurably stuck, and has been told no many more times than
+     * there are records it could have accepted. */
+    CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"," WL "}",
+                         5, 15000));
+    it_sleep_ms(1000);
+
+    unsigned long long lines = 0, emitted = 0;
+    CHECK(it_metric(e.port, "logagent_lines_read_total{" WL "}", &lines));
+    CHECK(it_metric(e.port, "logagent_records_emitted_total{" WL "}", &emitted));
+    CHECK(lines > 0);
+    CHECK_U64(lines, emitted);
+
+    /* And never more lines than were written, which is the number the panel
+     * was showing wrong. */
+    CHECK(lines <= 100);
+#undef WL
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* Many lines in one read, which is the loop the agent spends its life in.
+ *
+ * process_pending() used to consume each line off the front of the buffer, and
+ * buf_consume memmoves everything behind what it removes -- so one 64 KiB read
+ * of ordinary short lines did hundreds of memmoves averaging half the chunk.
+ * It reads with a cursor and compacts once now, and the offsets it hands the
+ * checkpoint are arrived at differently as a result. This is the case that
+ * says the arithmetic still lands on the right byte: every line, once, in
+ * order, and a checkpoint that resumes exactly. */
+static void scenario_one_read_many_lines(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+
+    /* Written before the agent starts, so the first reads are as full as the
+     * chunk size allows rather than one line per inotify wakeup. */
+    const int FIRST = 4000;
+    append_numbered(p, "bulk", 1, FIRST);
+
+    env_start(&e, "beginning");
+    if (!expect_lines(&e, (size_t)FIRST, 25000))
+        goto out;
+
+    it_wait_settled(e.out, 500, 5000);
+    {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, (uint64_t)FIRST);
+        CHECK_U64(count_message(&l, "bulk-1"), 1);
+        CHECK_U64(count_message(&l, "bulk-2000"), 1);
+        CHECK_U64(count_message(&l, "bulk-4000"), 1);
+
+        /* Order is the file's order, which is what the cursor arithmetic has
+         * to preserve for the checkpoint to stay monotonic. */
+        char *a = it_json_str(l.line[0], "message");
+        char *z = it_json_str(l.line[l.count - 1], "message");
+        CHECK_STR(a ? a : "", "bulk-1");
+        CHECK_STR(z ? z : "", "bulk-4000");
+        free(a);
+        free(z);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+
+    /* And the offset written down is the end of the last line rather than
+     * somewhere inside it: the restart replays nothing and skips nothing. */
+    append_numbered(p, "after", 1, 5);
+    env_start(&e, "beginning");
+    if (expect_lines(&e, (size_t)FIRST + 5, 15000)) {
+        it_wait_settled(e.out, 400, 5000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, (uint64_t)(FIRST + 5));
+        CHECK_U64(count_message(&l, "bulk-4000"), 1);
+        CHECK_U64(count_message(&l, "after-1"), 1);
+        CHECK_U64(count_message(&l, "after-5"), 1);
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+/* A record whose every configured label resolved to nothing is dropped, not
+ * pushed as the stream "{}".
+ *
+ * Loki refuses an empty label set, and it refuses it with a 4xx -- which the
+ * sink correctly treats as permanent and therefore drops the whole batch for,
+ * taking every well-labelled record beside it. One record that cannot be
+ * labelled should cost one record. Here the sink indexes only `app`, and
+ * nothing has told the agent what the application is. */
+static void scenario_loki_unlabellable_record(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "    labels: [app]\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    write_lines(log, 3, "nobody knows what app this is");
+
+    /* Counted and dropped, one at a time. */
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", 3, 10000));
+
+    unsigned long long sent = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent);
+    CHECK_U64(sent, 0);
+
+    /* And the sink is not wedged: none of these sat at the head of the queue
+     * waiting for a stream slot that was never going to clear. */
+    unsigned long long depth = 1;
+    CHECK(it_metric(e.port, "logagent_sink_queue_records{sink=\"loki\"}", &depth));
+    CHECK_U64(depth, 0);
+
+    /* Nothing was posted at all, which is the point: an empty label set never
+     * reached the server to be refused there. */
+    CHECK_U64(it_stub_requests(&stub), 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* An output that cannot be written must not be reported as delivered.
+ *
+ * fwrite only reaches stdio's buffer; fflush is the write, and its result was
+ * being discarded -- so a full disk or a closed pipe counted every record as
+ * sent. /dev/full is the one device that reproduces this on demand: it accepts
+ * the open, takes the bytes, and fails the flush with ENOSPC every time. */
+static void scenario_stdout_sink_flush_failure(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"/dev/full\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n");
+    env_start_config(&e);
+
+    write_lines(log, 5, "this is never going to land");
+
+    /* Counted as dropped, and the "sent" taken back rather than left standing
+     * beside it claiming the opposite. */
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"out\"}", 5, 10000));
+
+    unsigned long long sent = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", &sent);
+    CHECK_U64(sent, 0);
+
+    unsigned long long errors = 0;
+    CHECK(it_metric(e.port, "logagent_sink_errors_total{sink=\"out\"}", &errors));
+    CHECK(errors > 0);
+
+    /* The records are still released, so the file does not wedge behind an
+     * output that is not coming back: reading carries on to the end. */
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 5, 8000));
+    unsigned long long depth = 1;
+    CHECK(it_metric(e.port, "logagent_sink_queue_records{sink=\"out\"}", &depth));
+    CHECK_U64(depth, 0);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* Turning multiline off must close whatever group is open.
+ *
+ * Every other exit from the join path flushes the group first. The one that
+ * did not was the reload: a rule that stops applying fell straight through to
+ * emitting the current line on its own, stranding the lines already in
+ * `joined` -- and because that later line is tracked at a higher offset, the
+ * checkpoint, which only ever refuses to move backwards, then advanced past
+ * content that never shipped. Those lines were gone, silently, and only for a
+ * file that happened to be mid-stack-trace when the reload arrived. */
+static void scenario_reload_off_flushes_an_open_group(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+#define ML_CFG                                        \
+    "input:\n"                                        \
+    "  start_position: beginning\n"                   \
+    "  scan_interval: 200ms\n"                        \
+    "parse:\n"                                        \
+    "  multiline:\n"                                  \
+    "    default: %s\n"                               \
+    "    flush_timeout: 30s\n"                        \
+    "sinks:\n"                                        \
+    "  - { name: out, type: stdout, path: \"%s\" }\n" \
+    "routes:\n"                                       \
+    "  - { match: {}, sinks: [out] }\n"
+
+    env_config(&e, ML_CFG, "indented", e.out);
+    env_start_config(&e);
+
+    /* An open group: the first line starts it, the indented ones join it, and
+     * with a 30s flush timeout nothing closes it on its own. */
+    it_append_cri(log, TS, "stdout", "F", "event one");
+    it_append_cri(log, TS, "stdout", "F", "  detail a");
+    it_append_cri(log, TS, "stdout", "F", "  detail b");
+    it_wait_settled(e.out, 600, 4000);
+    CHECK_U64(it_count_lines(e.out), 0); /* still being assembled */
+
+    /* The reload turns joining off while that group is open. */
+    env_config(&e, ML_CFG, "none", e.out);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
+
+    /* The next line is what reaches the now-inactive rule. */
+    it_append_cri(log, TS, "stdout", "F", "event two");
+
+    if (expect_lines(&e, 2, 10000)) {
+        it_wait_settled(e.out, 500, 4000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        /* The group came out whole rather than being abandoned. */
+        char *first = it_json_str(l.line[0], "message");
+        CHECK(first && strstr(first, "event one") != NULL);
+        CHECK(first && strstr(first, "detail a") != NULL);
+        CHECK(first && strstr(first, "detail b") != NULL);
+        free(first);
+        CHECK(has_message(&l, "event two"));
+        it_free_lines(&l);
+    }
+#undef ML_CFG
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -5148,6 +5600,14 @@ int main(int argc, char **argv)
     test_run("loki label set too long", scenario_loki_label_set_too_long);
     test_run("filter stops a live file", scenario_filter_stops_a_live_file);
     test_run("reload keeps borrowed config alive", scenario_reload_keeps_borrowed_config_alive);
+    test_run("text parsed is not json parsed", scenario_text_parsed_is_not_json_parsed);
+    test_run("shutdown keeps a half-written line",
+             scenario_shutdown_keeps_a_half_written_line);
+    test_run("backpressure does not recount", scenario_backpressure_does_not_recount);
+    test_run("one read, many lines", scenario_one_read_many_lines);
+    test_run("loki drops an unlabellable record", scenario_loki_unlabellable_record);
+    test_run("stdout sink flush failure", scenario_stdout_sink_flush_failure);
+    test_run("reload off flushes an open group", scenario_reload_off_flushes_an_open_group);
     test_run("truncation", scenario_truncation);
     test_run("unlinked file is drained", scenario_unlinked_file_is_drained);
     test_run("clean restart resumes exactly", scenario_clean_restart_resumes_exactly);

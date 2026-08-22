@@ -15,7 +15,23 @@
 
 VERSION  := 0.1.0-dev
 CC       ?= cc
-BUILD    ?= build
+
+# The build directory carries the mode, because the objects in it do. Nothing
+# else in a build rule mentions ASAN, UBSAN or TLS -- they only change flags --
+# so a shared directory let `make ASAN=1 test` find yesterday's uninstrumented
+# objects up to date and run them, reporting a clean sanitizer pass on code no
+# sanitizer had ever seen. The cross-builds already worked this way.
+BUILD_MODE :=
+ifeq ($(ASAN),1)
+  BUILD_MODE := $(BUILD_MODE)-asan
+endif
+ifeq ($(UBSAN),1)
+  BUILD_MODE := $(BUILD_MODE)-ubsan
+endif
+ifeq ($(TLS),0)
+  BUILD_MODE := $(BUILD_MODE)-notls
+endif
+BUILD    ?= build$(BUILD_MODE)
 ZIG      ?= zig
 
 BIN      := $(BUILD)/logagent
@@ -353,10 +369,16 @@ fuzz: fuzz-build
 	[ $$rc -eq 0 ] && echo "fuzz: nothing found"; \
 	exit $$rc
 
-fuzz-build: $(FUZZ_BIN)
+# Gated on the prerequisite list, not inside the recipe. make builds
+# prerequisites before it enters a recipe, so a guard in the body could never
+# run on a fresh checkout: the objects would be built first, and the compiler
+# that is missing is the one that builds them.
+HAVE_FUZZ_CC := $(shell command -v $(FUZZ_CC) 2>/dev/null)
+
+fuzz-build: $(if $(HAVE_FUZZ_CC),$(FUZZ_BIN))
+	@$(if $(HAVE_FUZZ_CC),:,echo "fuzz: no $(FUZZ_CC); skipping")
 
 $(FUZZ_DIR)/obj/%.o: src/%.c
-	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz: no $(FUZZ_CC)"; exit 1; }
 	@mkdir -p $(@D)
 	$(FUZZ_CC) $(FUZZ_CPPFLAGS) $(FUZZ_CFLAGS) $(FUZZ_SAN_LIB) -MMD -MP -c -o $@ $<
 
@@ -370,8 +392,7 @@ $(FUZZ_DIR)/%: tests/fuzz/%.c tests/fuzz/fuzz_sink.c $(FUZZ_LIB_OBJ)
 # a crash somebody found in June should not need a fuzzing run to catch again
 # in July.
 fuzz-regress: fuzz-build
-	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz: no $(FUZZ_CC); skipping"; exit 0; }
-	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz-regress: no $(FUZZ_CC); skipping"; exit 0; }
+	@test -n "$(HAVE_FUZZ_CC)" || { echo "fuzz-regress: no $(FUZZ_CC); skipping"; exit 0; }
 	@set -e; for b in $(FUZZ_BIN); do \
 	    name=$${b##*/fuzz_}; \
 	    dirs=""; \

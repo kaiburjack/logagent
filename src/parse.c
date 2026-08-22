@@ -168,18 +168,6 @@ static const char *scalar_text(const json_value *v, size_t *out_len)
     }
 }
 
-/* Cuts on a UTF-8 boundary so a sink never has to deal with half a code
- * point. */
-static size_t utf8_cut(const char *s, size_t len, size_t cap)
-{
-    if (len <= cap)
-        return len;
-    size_t n = cap;
-    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
-        n--;
-    return n;
-}
-
 bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out)
 {
