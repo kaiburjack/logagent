@@ -109,7 +109,10 @@ spec:
         failureThreshold: 300
       resources:
         requests: {cpu: "1", memory: "1Gi"}
-        limits: {cpu: "6", memory: "8Gi"}
+        # No memory limit: a parallel build plus four analyzers is exactly
+        # the workload that spikes, and being OOM-killed part-way through
+        # reads as a mystifying compiler failure.
+        limits: {cpu: "6"}
   volumes:
     - name: work
       hostPath:

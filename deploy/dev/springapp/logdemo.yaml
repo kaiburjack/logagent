@@ -40,7 +40,9 @@ spec:
             - {name: http, containerPort: 8080}
           resources:
             requests: {cpu: "100m", memory: "384Mi"}
-            limits: {cpu: "2", memory: "1Gi"}
+            # No memory limit: a JVM sizes its heap from what it can see,
+            # and a container limit turns a GC pause into a kill.
+            limits: {cpu: "2"}
 ---
 # A Service so requests reach the pod through its sidecar, which is what makes
 # the access log exist at all.

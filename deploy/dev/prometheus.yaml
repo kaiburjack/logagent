@@ -189,7 +189,13 @@ spec:
             initialDelaySeconds: 5
           resources:
             requests: {cpu: "100m", memory: "256Mi"}
-            limits: {cpu: "2", memory: "2Gi"}
+            # No memory limit on purpose. A limit is a kill switch, not a
+            # budget: the kernel OOM-kills the container the moment it is
+            # crossed, with no warning and no chance to shed load. This
+            # machine has headroom, the request is what the scheduler
+            # needs, and a process that grows unexpectedly is better
+            # observed than executed.
+            limits: {cpu: "2"}
           volumeMounts:
             - {name: config, mountPath: /etc/prometheus}
             - {name: data, mountPath: /prometheus}

@@ -155,7 +155,12 @@ spec:
             httpGet: {path: /healthz, port: telemetry}
           resources:
             requests: {cpu: "25m", memory: "48Mi"}
-            limits: {cpu: "1", memory: "128Mi"}
+            # No memory limit. The agent is budgeted at 32 MB and the
+            # dashboard alerts on it, which catches a regression by
+            # showing it rather than by killing the node's log collection
+            # mid-batch -- the one thing you would still want working
+            # while diagnosing why memory grew.
+            limits: {cpu: "1"}
           volumeMounts:
             - {name: work, mountPath: /work}
             - {name: varlog, mountPath: /var/log, readOnly: true}
