@@ -1,0 +1,138 @@
+# clang-tidy, curated.
+#
+# The default answer to "which checks" is all of them, and the result on this
+# tree is two thousand findings, of which about six are defects. The rest are a
+# different project's house style: braces around every single-statement if,
+# identifiers no shorter than three characters, every integer literal a named
+# constant. Adopting those means rewriting the code to suit the tool, which is
+# the wrong way round.
+#
+# So the list below is the checks that find defects, plus the readability ones
+# whose opinion this code already holds. Anything switched off has a reason
+# next to it -- a linter configuration nobody can explain is one nobody can
+# change.
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  misc-*,
+  performance-*,
+  portability-*,
+  readability-const-return-type,
+  readability-duplicate-include,
+  readability-inconsistent-declaration-parameter-name,
+  readability-misleading-indentation,
+  readability-non-const-parameter,
+  readability-redundant-control-flow,
+  readability-redundant-declaration,
+  readability-simplify-boolean-expr,
+
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-casting-through-void,
+  -bugprone-not-null-terminated-result,
+  -bugprone-unchecked-string-to-number-conversion,
+  -cert-err34-c,
+  -performance-no-int-to-ptr,
+  -clang-analyzer-optin.performance.Padding,
+  -clang-analyzer-security.VAList,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-assignment-in-if-condition,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  -bugprone-narrowing-conversions,
+  -cert-err33-c,
+  -misc-include-cleaner,
+  -misc-no-recursion,
+  -readability-identifier-length,
+  -readability-magic-numbers
+
+# Why each of the disabled ones is disabled:
+#
+#   clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
+#       Wants C11 Annex K -- memcpy_s, snprintf_s, memset_s. glibc does not
+#       implement Annex K, musl does not implement Annex K, and the committee
+#       has proposed removing it. Every memcpy in the tree fires this, so it is
+#       not a finding, it is a hundred and forty lines of noise standing in
+#       front of the twenty checks that do find things.
+#
+#   bugprone-implicit-widening-of-multiplication-result
+#       A real class of bug -- an int multiply assigned to something wider --
+#       and not one this tree has: all twenty-nine findings are constants like
+#       `16u * 1024u` or products already bounded by a range check two lines
+#       above. Following them up was still worth it: one led to an RFC 3339
+#       date past 2554 wrapping uint64 nanoseconds, which is now refused.
+#
+#   bugprone-casting-through-void
+#       Advice for C++ ("use reinterpret_cast"). The two sites are the standard
+#       inotify read loop, and both buffers are declared _Alignas(struct
+#       inotify_event), which is the thing the check is really worried about.
+#
+#   bugprone-not-null-terminated-result
+#       One site, and it is terminated -- on the next line, which the check
+#       does not look at.
+#
+#   bugprone-unchecked-string-to-number-conversion, cert-err34-c
+#       The one sscanf is reading the checkpoint file we wrote ourselves, it
+#       checks the conversion count, and a line that does not parse is skipped.
+#       What is left is that %llu clamps instead of reporting overflow, on a
+#       value that is then validated against a real (device, inode) anyway.
+#
+#   performance-no-int-to-ptr
+#       Was a const laundered through uintptr_t in tailer.c. Not suppressed --
+#       fixed, by giving the function the mutable parameter it always wanted.
+#       Kept off because the check's other advice is about optimisation, and
+#       this project does not have an integer-to-pointer performance problem.
+#
+#   clang-analyzer-optin.performance.Padding
+#       Field-reordering advice for four structs. Opt-in, and this agent's
+#       memory budget is dominated by log buffers rather than by forty bytes of
+#       padding in a struct there is one of.
+#
+#   clang-analyzer-security.VAList
+#       Reports va_end(ap2) on "an uninitialized va_list" two lines after
+#       va_copy(ap2, ap) initialised it. The check does not model va_copy where
+#       va_list is a struct rather than a pointer, which is every 64-bit target
+#       this ships on. buf_vprintf is the only va_list function in the tree, so
+#       the check has nothing left to protect.
+#
+#   bugprone-easily-swappable-parameters
+#       Fires on any function taking two arguments of the same type -- which
+#       is (buf *, size_t), (const char *, size_t), and most of this codebase.
+#       The suggested fix is a wrapper struct per call site.
+#
+#   bugprone-assignment-in-if-condition
+#       `if (!(p = arena_alloc(...)))` is the allocation idiom used
+#       everywhere here, and the alternative spelling is a longer way to say
+#       the same thing without the compiler checking it any harder.
+#
+#   bugprone-multi-level-implicit-pointer-conversion
+#       void** conversions in the callback tables. Real C, deliberate, and
+#       the alternative is a cast that hides the same thing.
+#
+#   bugprone-narrowing-conversions
+#       -Wconversion covers this, is on in the build, and is silent.
+#
+#   cert-err33-c
+#       "check the return value of snprintf" times ninety. The ones that
+#       matter are the ones writing into a fixed buffer, and those are
+#       checked; the rest are formatting into a log line.
+#
+#   misc-include-cleaner
+#       Wants every transitively-used symbol's header included directly. That
+#       is a policy this project does not hold -- util.h is the umbrella
+#       header on purpose.
+#
+#   misc-no-recursion
+#       The JSON and YAML parsers are recursive descent with an explicit depth
+#       cap. That is the design.
+#
+#   readability-identifier-length, readability-magic-numbers
+#       Style, and not this project's.
+
+# Warnings from headers are reported once per translation unit that includes
+# them, which turns one finding in util.h into thirty. This keeps them to the
+# file being compiled and its own headers.
+HeaderFilterRegex: 'src/[a-z_]+\.h$'
+
+FormatStyle: none

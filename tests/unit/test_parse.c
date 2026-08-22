@@ -113,6 +113,24 @@ static void test_numeric_timestamps(void)
 
     CHECK(run("{\"ts\":-1}", &pl));
     CHECK(!pl.has_ts);
+
+    /* A number too large to be a date. Converting a double that does not fit
+     * into a uint64_t is undefined behaviour rather than a wrong answer, and
+     * any container can log one of these. Found by fuzzing. */
+    CHECK(run("{\"ts\":6.6e86}", &pl));
+    CHECK(!pl.has_ts);
+
+    CHECK(run("{\"ts\":1e300}", &pl));
+    CHECK(!pl.has_ts);
+
+    /* The largest value that still is a date: a shade under 2^64 nanoseconds,
+     * which runs out in the year 2554. Either side of that boundary has to
+     * behave, or the check is just moving the crash. */
+    CHECK(run("{\"ts\":18446744073}", &pl)); /* seconds -> just inside */
+    CHECK(pl.has_ts);
+
+    CHECK(run("{\"ts\":1.9e19}", &pl)); /* nanoseconds -> just outside */
+    CHECK(!pl.has_ts);
 }
 
 static void test_severity_spellings(void)

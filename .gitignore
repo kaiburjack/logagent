@@ -5,3 +5,4 @@ build/
 core
 vgcore.*
 compile_commands.json
+tests/fuzz/corpus/

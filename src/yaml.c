@@ -250,12 +250,21 @@ static yaml_node *flow_dquote(flow *f)
                 case 'n': out[w++] = '\n'; break;
                 case 't': out[w++] = '\t'; break;
                 case 'r': out[w++] = '\r'; break;
-                case '0': out[w++] = '\0'; break;
                 case 'b': out[w++] = '\b'; break;
                 case 'f': out[w++] = '\f'; break;
                 case '"': out[w++] = '"'; break;
                 case '\\': out[w++] = '\\'; break;
                 case '/': out[w++] = '/'; break;
+                case '0':
+                    /* A valid YAML escape that this parser cannot represent:
+                     * scalars are handed out as C strings, so a NUL in the
+                     * middle of one makes its recorded length and its
+                     * terminator describe different strings -- the same split
+                     * that makes a literal NUL in the document a refusal.
+                     * Found by fuzzing, which reached it through the escape
+                     * after the literal byte was closed off. */
+                    fail(p, f->line, "\"\\0\" is not usable here: a scalar cannot contain a NUL");
+                    return NULL;
                 default:
                     fail(p, f->line, "unknown escape \"\\%c\" in a quoted scalar", e);
                     return NULL;
@@ -719,6 +728,27 @@ yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
         err = &local;
     err->msg[0] = '\0';
     err->line   = 0;
+
+    /* A NUL anywhere in the document is a corrupt file, and one that is let
+     * through stops being harmless immediately: every scalar records both a
+     * length and a terminator, and from the NUL onwards those two disagree.
+     * map_put compares keys with strcmp while the binder reports unknown ones
+     * by length, so two keys differing only after a NUL are one key to the
+     * duplicate check and two to everything else -- which is a way to put a
+     * setting into a config that nothing will report as unrecognised.
+     *
+     * Found by fuzzing, which is the only way anybody was ever going to type
+     * this. */
+    const char *nul = memchr(text, '\0', len);
+    if (nul) {
+        int line = 1;
+        for (const char *c = text; c < nul; c++)
+            if (*c == '\n')
+                line++;
+        snprintf(err->msg, sizeof(err->msg), "the document contains a NUL byte");
+        err->line = line;
+        return NULL;
+    }
 
     yparser p = { .a = a, .err = err };
     if (!split_lines(&p, text, len))

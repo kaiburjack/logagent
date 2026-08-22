@@ -268,9 +268,31 @@ static void test_rejections(void)
     reject("a: { b: 1\n", 1);                    /* open flow map */
     reject("a: [1, 2\n", 1);                     /* open flow sequence */
     reject("a: \"bad \\q escape\"\n", 1);        /* unknown escape */
+    reject("a: \"embedded \\0 nul\"\n", 1);      /* a NUL by way of an escape */
     reject("a: 1\n---\nb: 2\n", 2);              /* second document */
     reject("a: [1, 2] trailing\n", 1);           /* text after a flow value */
     reject("a:\n  - x\n  y: 1\n", 3);            /* map entry inside a sequence */
+}
+
+/* A NUL in the document. Found by fuzzing, and refused rather than parsed,
+ * because a scalar carries both a length and a terminator and a NUL makes
+ * those two describe different strings from that byte onwards -- which is a
+ * way to hide a key from the unknown-setting check that reads it one way while
+ * the duplicate check reads it the other. */
+static void test_nul_byte(void)
+{
+    static const char doc[] = "a: 1\nb\0hidden: 2\n";
+
+    arena_reset(&g_arena);
+    CHECK(yaml_parse(&g_arena, doc, sizeof(doc) - 1, &g_err) == NULL);
+    CHECK(strstr(g_err.msg, "NUL") != NULL);
+    CHECK_U64((uint64_t)g_err.line, 2);
+
+    /* A NUL as the very last byte counts too: a document is its length, not
+     * the string a reader might mistake it for. */
+    static const char tail[] = "a: 1\n\0";
+    arena_reset(&g_arena);
+    CHECK(yaml_parse(&g_arena, tail, sizeof(tail) - 1, &g_err) == NULL);
 }
 
 /* A pattern that reaches deep enough to hit the nesting cap must be refused
@@ -311,6 +333,7 @@ void suite_yaml(void)
     test_run("yaml/unused-keys", test_unused_keys);
     test_run("yaml/empty-documents", test_empty_documents);
     test_run("yaml/rejections", test_rejections);
+    test_run("yaml/nul-byte", test_nul_byte);
     test_run("yaml/depth-limit", test_depth_limit);
 
     arena_free(&g_arena);

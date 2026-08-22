@@ -179,7 +179,14 @@ static bool parse_string(jparser *p, const char **out, size_t *out_len)
         case 't': dst[w++] = '\t'; break;
         case 'u': {
             uint32_t cp;
-            hex4(p->s + j + 1, &cp);
+            /* The measuring pass above rejected any \u not followed by four
+             * hex digits, so this cannot fail. Checking anyway, because "cannot
+             * fail" here means "two passes over the same bytes agree", and the
+             * cost of not relying on that is one branch on a path that has
+             * already read them. Unchecked, a disagreement is a read of an
+             * uninitialised cp rather than a rejected line. */
+            if (hex4(p->s + j + 1, &cp) != 0)
+                return false;
             j += 4;
             if (cp >= 0xD800 && cp < 0xDC00 && j + 6 < p->len && p->s[j + 1] == '\\' &&
                 p->s[j + 2] == 'u') {

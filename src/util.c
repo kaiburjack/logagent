@@ -452,6 +452,12 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
                    offset_sec;
     if (secs < 0) /* pre-epoch timestamps are not something we ship */
         return false;
+    /* Nanoseconds in a uint64 run out on 2554-07-21, and the year here comes
+     * from four digits of somebody's log line, so 9999 is reachable and wraps
+     * silently. The same boundary the JSON number path enforces: a date we
+     * cannot represent is refused, not folded into a plausible-looking one. */
+    if (secs > 18446744073LL)
+        return false;
 
     *out_ns = (uint64_t)secs * 1000000000u + frac;
     return true;
@@ -625,9 +631,7 @@ bool parse_size(const char *s, uint64_t *out_bytes)
         unit[i] = (char)tolower((unsigned char)s[i]);
 
     uint64_t mult;
-    if (unit[0] == '\0')
-        mult = 1u;
-    else if (strcmp(unit, "b") == 0)
+    if (unit[0] == '\0' || strcmp(unit, "b") == 0)
         mult = 1u;
     else if (strcmp(unit, "k") == 0 || strcmp(unit, "kb") == 0 || strcmp(unit, "kib") == 0)
         mult = 1024u;
@@ -665,7 +669,7 @@ bool parse_duration(const char *s, uint64_t *out_ms)
         s++;
 
     uint64_t mult;
-    if (strcmp(s, "ms") == 0)
+    if (strcmp(s, "ms") == 0 || (*s == '\0' && v == 0)) /* a bare 0 needs no unit */
         mult = 1u;
     else if (strcmp(s, "s") == 0)
         mult = 1000u;
@@ -673,8 +677,6 @@ bool parse_duration(const char *s, uint64_t *out_ms)
         mult = 60u * 1000u;
     else if (strcmp(s, "h") == 0)
         mult = 60u * 60u * 1000u;
-    else if (*s == '\0' && v == 0) /* a bare 0 needs no unit */
-        mult = 1u;
     else
         return false;
 

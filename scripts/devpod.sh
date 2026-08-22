@@ -135,9 +135,15 @@ check)
         sh scripts/loki-check.sh      > /tmp/c-loki.log  2>&1 & p4=$!
         sh scripts/tls-check.sh       > /tmp/c-tls.log   2>&1 & p5=$!
 
+        # The fuzz regressions: every input that ever found something, replayed
+        # once. Seconds, not minutes -- `make fuzz` is the search, this is only
+        # the memory of what the search already turned up.
+        make fuzz-regress             > /tmp/c-fuzz.log  2>&1 & p6=$!
+
         rc=0
-        for p in $p1 $p2 $p3 $p4 $p5; do wait $p || rc=1; done
-        cat /tmp/c-unit.log /tmp/c-itest.log /tmp/c-smoke.log /tmp/c-loki.log /tmp/c-tls.log
+        for p in $p1 $p2 $p3 $p4 $p5 $p6; do wait $p || rc=1; done
+        cat /tmp/c-unit.log /tmp/c-itest.log /tmp/c-smoke.log /tmp/c-loki.log \
+            /tmp/c-tls.log /tmp/c-fuzz.log
         exit $rc'
     ;;
 sh)

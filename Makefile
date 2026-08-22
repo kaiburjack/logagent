@@ -3,7 +3,9 @@
 #   make                 build $(BUILD)/logagent
 #   make test            build + run unit tests
 #   make itest           build + run integration tests
-#   make analyze         static analysis: GCC's analyzer, clang, cppcheck
+#   make analyze         static analysis: GCC's analyzer, clang, cppcheck, tidy
+#   make fuzz            build + run the fuzz targets (needs clang)
+#   make valgrind        run the unit tests under memcheck
 #   make ASAN=1 test     build + run under AddressSanitizer + UBSan
 #   make UBSAN=1 test    build + run under UBSan only
 #   make static          cross-build static musl binaries for amd64 + arm64 (needs zig)
@@ -81,6 +83,21 @@ WARNINGS_GCC   := -Wformat-signedness -Wcast-align=strict -Wduplicated-cond \
                   -Wstringop-overflow=4 -Wimplicit-fallthrough=5 -Wshift-overflow=2
 WARNINGS_CLANG := -Wcast-align -Wcomma -Wloop-analysis -Wshadow-all -Wshift-overflow
 
+# apt.llvm.org installs versioned binaries -- clang-22, clang-tidy-22 -- and
+# leaves the unversioned names pointing at whatever the distribution shipped,
+# which is usually several releases behind. The analyzers are the reason to
+# care: every LLVM release moves checks out of "experimental", and running the
+# distribution's clang means finding this year's bugs with last year's tools.
+#
+# Highest version wins, sort -V so that 9 does not beat 22, and the
+# unversioned binary as the fallback for a machine with a normal install.
+la-newest = $(firstword $(shell ls -1 /usr/lib/llvm-*/bin/$(1) 2>/dev/null | sort -rV) \
+                        $(shell command -v $(1) 2>/dev/null) $(1))
+
+CLANG           ?= $(call la-newest,clang)
+CLANG_TIDY      ?= $(call la-newest,clang-tidy)
+LLVM_SYMBOLIZER ?= $(call la-newest,llvm-symbolizer)
+
 IS_CLANG := $(shell $(CC) -E -dM -x c /dev/null 2>/dev/null | grep -c __clang__)
 ifeq ($(IS_CLANG),0)
   WARNINGS += $(WARNINGS_GCC)
@@ -115,7 +132,8 @@ ifeq ($(ASAN),1)
   MBEDTLS_CFLAGS := -O1 -std=c11 -Wall -fno-common -fno-omit-frame-pointer -fsanitize=address
 endif
 
-.PHONY: all test itest analyze analyze-gcc analyze-clang analyze-cppcheck \
+.PHONY: all test itest analyze analyze-gcc analyze-clang analyze-cppcheck analyze-tidy \
+        fuzz fuzz-build fuzz-regress valgrind \
         static static-amd64 static-arm64 native-static clean
 
 all: $(BIN)
@@ -169,7 +187,7 @@ itest: $(BIN) $(ITEST_BIN)
 ANALYZE_DIR := $(BUILD)/analyze
 ANALYZE_GCC := $(patsubst src/%.c,$(ANALYZE_DIR)/%.gcc,$(SRC))
 
-analyze: analyze-gcc analyze-clang analyze-cppcheck
+analyze: analyze-gcc analyze-clang analyze-cppcheck analyze-tidy
 
 # GCC's own analyzer: path-sensitive and interprocedural, so it reasons about
 # what a caller did rather than one function at a time. That is also why it is
@@ -193,7 +211,6 @@ $(ANALYZE_DIR)/%.gcc: src/%.c
 # -analyzer-werror, because --analyze reports its findings and exits zero
 # regardless: without it the target prints a division-by-zero report and then
 # says it is clean.
-CLANG ?= clang
 analyze-clang:
 	@command -v $(CLANG) >/dev/null || { echo "analyze: no $(CLANG); skipping"; exit 0; }
 	@set -e; for f in $(SRC); do \
@@ -227,6 +244,163 @@ analyze-cppcheck:
 	    -D_GNU_SOURCE -DLOGAGENT_HAVE_TLS=1 -DLOGAGENT_VERSION='"$(VERSION)"' \
 	    -Isrc -Itests -j$(shell nproc 2>/dev/null || echo 4) src/ tests/
 	@echo "analyze-cppcheck: clean"
+
+# clang-tidy, whose check list lives in .clang-tidy with a reason beside every
+# exclusion. It needs a compile database; ours is generated rather than
+# recorded, because every file in src/ is built with the same flags and a
+# thirty-line JSON file that says so beats a dependency on bear.
+#
+# The clang-analyzer-* checks overlap analyze-clang above and are kept anyway:
+# clang-tidy runs them with this project's configuration rather than the
+# defaults, and the duplicate costs seconds.
+analyze-tidy: $(ANALYZE_DIR)/compile_commands.json
+	@command -v $(CLANG_TIDY) >/dev/null || { echo "analyze: no $(CLANG_TIDY); skipping"; exit 0; }
+	$(CLANG_TIDY) -p $(ANALYZE_DIR) --warnings-as-errors='*' --quiet $(SRC)
+	@echo "analyze-tidy: clean"
+
+# The "arguments" form, one JSON string per flag, rather than "command" with
+# the whole line in one string. Two of our flags carry embedded quotes --
+# -DLOGAGENT_VERSION='"0.1.0-dev"' -- and squeezing those through a single
+# string means escaping quotes inside quotes inside make, which produced a
+# database clang-tidy rejected as malformed YAML on every file. Per-argument,
+# the shell strips the outer quoting and one sed escapes what is left.
+$(ANALYZE_DIR)/compile_commands.json: Makefile
+	@mkdir -p $(@D)
+	@{ printf '[\n'; sep=''; \
+	   for f in $(SRC); do \
+	     printf '%s {"directory": "%s", "file": "%s", "arguments": [' "$$sep" "$(CURDIR)" "$$f"; \
+	     asep=''; \
+	     for a in cc $(CPPFLAGS) $(CFLAGS) -c "$$f"; do \
+	       esc=$$(printf '%s' "$$a" | sed 's/\\/\\\\/g; s/"/\\"/g'); \
+	       printf '%s"%s"' "$$asep" "$$esc"; \
+	       asep=', '; \
+	     done; \
+	     printf ']}\n'; sep=','; \
+	   done; printf ']\n'; } > $@
+
+# --------------------------------------------------------------------- fuzz --
+#
+# Every parser in this agent is fed bytes that a container on the node chose.
+# The unit tests cover the shapes somebody thought of; these cover the rest.
+#
+#   make fuzz                       ten seconds per target, which is a smoke test
+#   make fuzz FUZZ_SECONDS=600      ten minutes per target, which is a real run
+#   make fuzz FUZZ_TARGET=text      one target
+#
+# A find is written into tests/fuzz/corpus/<target>/ as a file named for its
+# hash, so a crash arrives as a corpus entry that reproduces it on the next
+# run and forever after. Run one by hand with:
+#
+#   build/fuzz/fuzz_text tests/fuzz/corpus/text/crash-...
+#
+# TLS is off in this build. mbedTLS is not what is under test, it fuzzes itself
+# upstream, and leaving it out takes a hundred and thirty files out of a build
+# that is otherwise seconds.
+FUZZ_CC      ?= $(CLANG)
+FUZZ_SECONDS ?= 10
+FUZZ_TARGET  ?=
+FUZZ_DIR     := $(BUILD)/fuzz
+FUZZ_CORPUS  := tests/fuzz/corpus
+# Inputs that once found something, committed and replayed on every check. The
+# working corpus beside it is twenty-odd megabytes of libFuzzer's own workings
+# and is not: it regenerates, and a repository is not a cache.
+FUZZ_REGRESS := tests/fuzz/regressions
+
+# fuzz_sink.c holds the one definition the harnesses share; it is not a target.
+FUZZ_SRC := $(filter-out tests/fuzz/fuzz_sink.c,$(sort $(wildcard tests/fuzz/fuzz_*.c)))
+FUZZ_BIN := $(patsubst tests/fuzz/%.c,$(FUZZ_DIR)/%,$(FUZZ_SRC))
+
+FUZZ_LIB_SRC := $(filter-out src/main.c,$(SRC))
+FUZZ_LIB_OBJ := $(patsubst src/%.c,$(FUZZ_DIR)/obj/%.o,$(FUZZ_LIB_SRC))
+
+# The library is instrumented for coverage but does not get libFuzzer's main;
+# only the target does. -O1, because -O2 folds the length checks that are the
+# point, and -fno-sanitize-recover so that an overflow stops rather than being
+# counted.
+FUZZ_CPPFLAGS := -D_GNU_SOURCE -DLOGAGENT_VERSION='"$(VERSION)-fuzz"' -DLOGAGENT_HAVE_TLS=0 \
+                 -Isrc -Itests/fuzz
+FUZZ_CFLAGS   := -std=c11 -O1 -g -fno-omit-frame-pointer -fno-sanitize-recover=all
+FUZZ_SAN_LIB  := -fsanitize=fuzzer-no-link,address,undefined
+FUZZ_SAN_BIN  := -fsanitize=fuzzer,address,undefined
+
+# -print_funcs=0 is not cosmetic. At its default of 2, libFuzzer symbolizes
+# every newly covered function so it can print a "NEW_FUNC" line, and each one
+# is a round trip to an external symbolizer process. On this tree that turned a
+# 19 millisecond run of two thousand inputs into ninety-eight seconds, all of
+# it spent printing lines nobody reads. Coverage is still tracked; only the
+# announcement is gone.
+fuzz: fuzz-build
+	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz: no $(FUZZ_CC); skipping"; exit 0; }
+	@rc=0; for b in $(if $(FUZZ_TARGET),$(FUZZ_DIR)/fuzz_$(FUZZ_TARGET),$(FUZZ_BIN)); do \
+	    name=$${b##*/fuzz_}; \
+	    mkdir -p $(FUZZ_CORPUS)/$$name; \
+	    printf 'fuzz: %-10s ' "$$name"; \
+	    if out=$$(ASAN_SYMBOLIZER_PATH=$(LLVM_SYMBOLIZER) \
+	              UBSAN_SYMBOLIZER_PATH=$(LLVM_SYMBOLIZER) \
+	              $$b $(FUZZ_CORPUS)/$$name $(FUZZ_REGRESS)/$$name \
+	              -max_total_time=$(FUZZ_SECONDS) \
+	              -max_len=65536 -print_funcs=0 -print_final_stats=1 \
+	              -artifact_prefix=$(FUZZ_CORPUS)/$$name/ 2>&1); then \
+	        echo "$$out" | sed -nE 's/^#([0-9]+).*DONE.*cov: ([0-9]+).*corp: ([0-9]+).*/\1 execs, \2 edges, \3 inputs/p' \
+	            | tail -1; \
+	    else \
+	        echo "FOUND SOMETHING"; \
+	        echo "$$out" | tail -40; \
+	        rc=1; \
+	    fi; \
+	done; \
+	[ $$rc -eq 0 ] && echo "fuzz: nothing found"; \
+	exit $$rc
+
+fuzz-build: $(FUZZ_BIN)
+
+$(FUZZ_DIR)/obj/%.o: src/%.c
+	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz: no $(FUZZ_CC)"; exit 1; }
+	@mkdir -p $(@D)
+	$(FUZZ_CC) $(FUZZ_CPPFLAGS) $(FUZZ_CFLAGS) $(FUZZ_SAN_LIB) -MMD -MP -c -o $@ $<
+
+$(FUZZ_DIR)/%: tests/fuzz/%.c tests/fuzz/fuzz_sink.c $(FUZZ_LIB_OBJ)
+	@mkdir -p $(@D)
+	$(FUZZ_CC) $(FUZZ_CPPFLAGS) $(FUZZ_CFLAGS) $(FUZZ_SAN_BIN) -o $@ \
+	    $< tests/fuzz/fuzz_sink.c $(FUZZ_LIB_OBJ)
+
+# Replays the corpus and exits: no mutation, no time limit, just every input
+# ever kept run once. Cheap enough for `devpod.sh check`, which is the point --
+# a crash somebody found in June should not need a fuzzing run to catch again
+# in July.
+fuzz-regress: fuzz-build
+	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz: no $(FUZZ_CC); skipping"; exit 0; }
+	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz-regress: no $(FUZZ_CC); skipping"; exit 0; }
+	@set -e; for b in $(FUZZ_BIN); do \
+	    name=$${b##*/fuzz_}; \
+	    dirs=""; \
+	    [ -d $(FUZZ_REGRESS)/$$name ] && dirs="$$dirs $(FUZZ_REGRESS)/$$name"; \
+	    [ -d $(FUZZ_CORPUS)/$$name ] && dirs="$$dirs $(FUZZ_CORPUS)/$$name"; \
+	    [ -n "$$dirs" ] || continue; \
+	    out=$$(ASAN_SYMBOLIZER_PATH=$(LLVM_SYMBOLIZER) $$b -runs=0 -print_funcs=0 \
+	           $$dirs 2>&1) || { echo "$$out" | tail -40; exit 1; }; \
+	    echo "fuzz-regress: $$name -- $$(find $$dirs -type f | wc -l) input(s) replayed"; \
+	done
+	@echo "fuzz-regress: clean"
+
+DEP += $(FUZZ_LIB_OBJ:.o=.d)
+
+# ----------------------------------------------------------------- runtime --
+
+# Valgrind finds what the sanitisers do not: uninitialised reads that ASan is
+# blind to, and leaks with a full allocation trace rather than a summary.
+# Slow -- twenty times slower -- so it runs the unit tests and not the
+# integration suite, which is mostly waiting anyway.
+VALGRIND ?= valgrind
+valgrind: $(UNIT_BIN)
+	@command -v $(VALGRIND) >/dev/null || { echo "valgrind: not installed; skipping"; exit 0; }
+	@# The descriptor limit inside a container is often a billion, and valgrind
+	@# preallocates against it and dies with "Private file creation failed".
+	@# Lowering it for this one process costs nothing: the unit tests open a
+	@# handful of files.
+	ulimit -n 1024 2>/dev/null || true; \
+	$(VALGRIND) --error-exitcode=1 --leak-check=full --show-leak-kinds=definite,indirect \
+	    --track-origins=yes --errors-for-leak-kinds=definite $(UNIT_BIN)
 
 # Release: fully static musl binaries, cross-built with zig (works from any host).
 static: static-amd64 static-arm64

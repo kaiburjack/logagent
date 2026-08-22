@@ -22,11 +22,18 @@ spec:
   containers:
     - name: builder
       image: gcc:16-trixie
-      # `make analyze` wants a second compiler and cppcheck. They are installed
-      # here rather than baked into an image because a development-only pod is
-      # not worth an artifact to build, tag and push -- but they do have to be
-      # installed, because every analyze target skips itself when its tool is
+      # `make analyze` wants a second compiler and cppcheck; `make fuzz` wants
+      # libFuzzer and the sanitiser runtimes. They are installed here rather
+      # than baked into an image because a development-only pod is not worth an
+      # artifact to build, tag and push -- but they do have to be installed,
+      # because every analyze and fuzz target skips itself when its tool is
       # missing, and a check that quietly does nothing is worse than no check.
+      #
+      # clang comes from apt.llvm.org, not from Debian. The analyzers are the
+      # whole reason this pod exists, every LLVM release promotes checks out of
+      # "experimental", and Debian trixie ships clang 19 against upstream's 22.
+      # gcc needs no such treatment: the image is gcc:16-trixie, which is
+      # already the current release.
       command: ["sh", "-c"]
       args:
         - |
@@ -35,17 +42,43 @@ spec:
           # and two hundred lines of "Selecting previously unselected package"
           # answers a question nobody asked.
           export DEBIAN_FRONTEND=noninteractive
+          log=/tmp/tools-install.log
           echo "builder: installing analysis tools"
-          if apt-get update -qq > /tmp/tools-install.log 2>&1 &&
-             apt-get install -y -qq --no-install-recommends \
-                 clang cppcheck shellcheck valgrind >> /tmp/tools-install.log 2>&1; then
-            echo "builder: ready -- $(clang --version | head -1), $(cppcheck --version)"
+
+          # LLVM_VERSION is the branch to install. apt.llvm.org keeps every
+          # release, so this is a version to move forward deliberately rather
+          # than a floating "latest" that changes what a build did between one
+          # run and the next.
+          LLVM_VERSION=22
+
+          ok=1
+          apt-get update -qq > $log 2>&1 || ok=0
+          apt-get install -y -qq --no-install-recommends \
+              wget gnupg ca-certificates cppcheck shellcheck valgrind gdb \
+              >> $log 2>&1 || ok=0
+
+          if [ $ok = 1 ]; then
+            wget -qO /usr/share/keyrings/llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key \
+                >> $log 2>&1 &&
+            echo "deb [signed-by=/usr/share/keyrings/llvm.asc]" \
+                 "http://apt.llvm.org/trixie/ llvm-toolchain-trixie-$LLVM_VERSION main" \
+                 > /etc/apt/sources.list.d/llvm.list &&
+            apt-get update -qq >> $log 2>&1 &&
+            apt-get install -y -qq --no-install-recommends \
+                clang-$LLVM_VERSION llvm-$LLVM_VERSION clang-tidy-$LLVM_VERSION \
+                clang-tools-$LLVM_VERSION libclang-rt-$LLVM_VERSION-dev \
+                >> $log 2>&1 || ok=0
+          fi
+
+          if [ $ok = 1 ]; then
+            echo "builder: gcc $(gcc -dumpfullversion), $(clang-$LLVM_VERSION --version | head -1)"
+            echo "builder: $(cppcheck --version), $(shellcheck --version | grep version:)"
           else
             # No network, most likely. Say so and carry on: the build and the
-            # tests need none of this, and every analyze target reports the
-            # tool it is missing rather than pretending to have run.
-            echo "builder: analysis tools unavailable, make analyze will skip"
-            echo "builder: see /tmp/tools-install.log"
+            # tests need none of this, and every analyze and fuzz target
+            # reports the tool it is missing rather than pretending to run.
+            echo "builder: analysis tools unavailable, make analyze and make fuzz will skip"
+            echo "builder: see $log"
           fi
           echo "builder: source is bind-mounted at /work; run things with devpod.sh"
           touch /tmp/tools-ready
@@ -59,7 +92,7 @@ spec:
       readinessProbe:
         exec: {command: ["test", "-f", "/tmp/tools-ready"]}
         periodSeconds: 2
-        failureThreshold: 150
+        failureThreshold: 300
       resources:
         requests: {cpu: "1", memory: "1Gi"}
         limits: {cpu: "6", memory: "8Gi"}

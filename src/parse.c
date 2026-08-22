@@ -60,14 +60,30 @@ static bool ts_from_number(const json_value *v, uint64_t *out_ns)
     double d = v->u.num.d;
     if (!(d > 0))
         return false;
+
+    double ns;
     if (d < 1e11)
-        *out_ns = (uint64_t)(d * 1e9);
+        ns = d * 1e9;
     else if (d < 1e14)
-        *out_ns = (uint64_t)(d * 1e6);
+        ns = d * 1e6;
     else if (d < 1e17)
-        *out_ns = (uint64_t)(d * 1e3);
+        ns = d * 1e3;
     else
-        *out_ns = (uint64_t)d;
+        ns = d;
+
+    /* Converting a double that does not fit into the integer type is
+     * undefined, not merely lossy, and a container is free to log any number
+     * it likes: "@timestamp": 6.6e86 is a legal JSON line and somebody's
+     * logging library will eventually emit one. Anything beyond what a
+     * uint64 of nanoseconds can hold -- some time in the year 2554 -- is not
+     * a date, so it is refused rather than converted into an arbitrary one.
+     *
+     * Written as !(ns < limit) so that a NaN, which loses every comparison,
+     * is refused too. Found by fuzzing. */
+    if (!(ns < 18446744073709551616.0))
+        return false;
+
+    *out_ns = (uint64_t)ns;
     return true;
 }
 

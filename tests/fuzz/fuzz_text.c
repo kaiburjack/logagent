@@ -1,0 +1,46 @@
+/* The non-JSON parsers: logfmt, Envoy's access log, and Istio's sidecar, which
+ * is really three formats told apart per line.
+ *
+ * These are the youngest code in the tree and the most positional -- the Envoy
+ * parser reads fields by their index among space-separated tokens, and the
+ * Istio one splits on tabs and then guesses whether the tail is a bag of
+ * key=value pairs. Both are exactly the shape that goes wrong on input nobody
+ * pictured.
+ *
+ * The first byte picks the mode, so one corpus covers all of them and the
+ * mutator can move a line between parsers.
+ */
+#include "fuzz.h"
+#include "text.h"
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (size < 1)
+        return 0;
+
+    static const text_mode MODES[] = { TEXT_LOGFMT, TEXT_ISTIO, TEXT_ENVOY, TEXT_NONE };
+    text_mode              mode    = MODES[data[0] % (sizeof(MODES) / sizeof(MODES[0]))];
+
+    const char *line = (const char *)data + 1;
+    size_t      len  = size - 1;
+
+    json_parse_config cfg;
+    parse_config_defaults(&cfg);
+
+    parsed_line pl;
+    memset(&pl, 0, sizeof(pl));
+    text_parse(mode, fuzz_scratch(), &cfg, line, len, &pl);
+
+    sink_bool(pl.matched);
+    sink_u64(pl.ts_ns);
+    sink_bytes(&pl.severity, sizeof(pl.severity));
+    if (pl.msg)
+        sink_bytes(pl.msg, pl.msg_len);
+    FUZZ_ASSERT(pl.field_count <= PARSE_MAX_FIELDS,
+                "more fields than the array they live in");
+    for (uint32_t i = 0; i < pl.field_count; i++) {
+        sink_bytes(pl.fields[i].key, pl.fields[i].key_len);
+        sink_bytes(pl.fields[i].val, pl.fields[i].val_len);
+    }
+    return 0;
+}

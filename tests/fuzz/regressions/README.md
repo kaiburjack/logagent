@@ -1,0 +1,21 @@
+# Fuzz regressions
+
+One file per input that once found something. They are committed, they are
+small, and `make fuzz-regress` replays every one of them in about a second --
+so a bug found in June does not need a fuzzing run to catch again in July.
+
+The working corpus lives in `../corpus/`, is twenty-odd megabytes of whatever
+libFuzzer decided was interesting, and is not committed: it regenerates, and a
+repository is not a cache.
+
+| input | what it found |
+|---|---|
+| `yaml/nul-byte` | a NUL in the document left every scalar's length and its terminator describing different strings, and `map_put` compares keys with `strcmp` while the binder reports unknown ones by length |
+| `yaml/nul-escape` | the same split, reached through the `\0` escape after the literal byte was refused |
+| `parse/huge-exponent` | `(uint64_t)6.6e86` -- converting a double that does not fit is undefined, not merely lossy |
+| `parse/huge-exponent-2` | the same, through a different magnitude |
+| `json/bad-unicode-escape` | `hex4`'s result went unchecked in the unescape pass, so a `\u` the measuring pass had rejected would have been a read of an uninitialised codepoint |
+| `json/lone-surrogate` | the surrogate-pair path, which the above sits in the middle of |
+
+To add one: drop the reproducer libFuzzer wrote (`corpus/<target>/crash-...`)
+in here under a name that says what it is, and fix the bug.

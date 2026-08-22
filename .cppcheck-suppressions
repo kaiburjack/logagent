@@ -56,3 +56,10 @@ nullPointerArithmeticRedundantCheck:tests/*
 # into another translation unit and reports the writes as never read.
 unreadVariable:tests/*
 redundantAssignment:tests/*
+
+# ------------------------------------------------------------ tests/fuzz/ --
+
+# LLVMFuzzerTestOneInput is called by libFuzzer, which cppcheck cannot see. The
+# check stays on for the rest of tests/ -- it is what found rin() with no
+# callers in test_route.c.
+unusedFunction:tests/fuzz/*
