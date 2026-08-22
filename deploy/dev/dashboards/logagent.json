@@ -466,13 +466,13 @@
     {
       "type": "timeseries",
       "title": "Lines read per second",
-      "description": "Log lines pulled off disk, before any parsing. Who is at the top here is who is costing the node its log budget.  \n\n_Top 10 containers. Anything past that is not drawn -- widen the App filter to see a quiet one._",
+      "description": "Log lines pulled off disk, before any parsing. Who is at the top here is who is costing the node its log budget.  \n\n_Top 8 containers, and only those that produced anything in the window. A container that has been silent is not drawn._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 12,
         "x": 0,
         "y": 6
@@ -480,7 +480,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, sum by (app, container) (rate(logagent_lines_read_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval])))",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_lines_read_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -515,7 +515,7 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -531,13 +531,10 @@
       },
       "options": {
         "legend": {
-          "displayMode": "table",
-          "placement": "right",
           "showLegend": true,
-          "calcs": [
-            "mean",
-            "max"
-          ]
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -548,13 +545,13 @@
     {
       "type": "timeseries",
       "title": "Bytes read per second",
-      "description": "The same containers by volume rather than by line count -- one can be top of this and nowhere near the other.  \n\n_Top 10 containers. Anything past that is not drawn -- widen the App filter to see a quiet one._",
+      "description": "The same containers by volume rather than by line count -- one can be top of this and nowhere near the other.  \n\n_Top 8 containers, and only those that produced anything in the window. A container that has been silent is not drawn._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 12,
         "x": 12,
         "y": 6
@@ -562,7 +559,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, sum by (app, container) (rate(logagent_bytes_read_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval])))",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_bytes_read_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -597,7 +594,7 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -613,13 +610,10 @@
       },
       "options": {
         "legend": {
-          "displayMode": "table",
-          "placement": "right",
           "showLegend": true,
-          "calcs": [
-            "mean",
-            "max"
-          ]
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -630,21 +624,21 @@
     {
       "type": "timeseries",
       "title": "Records emitted per second",
-      "description": "Records handed to the sinks. Below the line rate wherever multiline joining is folding several lines into one event.  \n\n_Top 10 containers. Anything past that is not drawn -- widen the App filter to see a quiet one._",
+      "description": "Records handed to the sinks. Below the line rate wherever multiline joining is folding several lines into one event.  \n\n_Top 8 containers, and only those that produced anything in the window. A container that has been silent is not drawn._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 12,
         "x": 0,
-        "y": 14
+        "y": 15
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, sum by (app, container) (rate(logagent_records_emitted_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval])))",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_records_emitted_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -679,7 +673,7 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -695,13 +689,10 @@
       },
       "options": {
         "legend": {
-          "displayMode": "table",
-          "placement": "right",
           "showLegend": true,
-          "calcs": [
-            "mean",
-            "max"
-          ]
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -718,10 +709,10 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 12,
         "x": 12,
-        "y": 14
+        "y": 15
       },
       "targets": [
         {
@@ -860,28 +851,28 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 22
+        "y": 24
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Records dropped",
-      "description": "Which container lost records and why. no_matching_route means the routing table has nothing for it, routing_rule means a rule dropped it deliberately, out_of_memory means the agent could not allocate. Empty is the healthy state.  \n\n_Top 10 containers. Anything past that is not drawn -- widen the App filter to see a quiet one._",
+      "description": "Which container lost records and why. no_matching_route means the routing table has nothing for it, routing_rule means a rule dropped it deliberately, out_of_memory means the agent could not allocate. Empty is the healthy state.  \n\n_Only containers with a non-zero rate are drawn, so an empty panel is the healthy answer rather than a missing one._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 12,
         "x": 0,
-        "y": 23
+        "y": 25
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, sum by (app, container, reason) (rate(logagent_records_dropped_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval])))",
+          "expr": "topk(8, sum by (app, container, reason) (rate(logagent_records_dropped_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}} \u00b7 {{reason}}",
           "datasource": {
             "type": "prometheus",
@@ -916,7 +907,7 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -932,13 +923,10 @@
       },
       "options": {
         "legend": {
-          "displayMode": "table",
-          "placement": "right",
           "showLegend": true,
-          "calcs": [
-            "mean",
-            "max"
-          ]
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -949,21 +937,21 @@
     {
       "type": "timeseries",
       "title": "Reading paused",
-      "description": "Backpressure is the pipeline working as designed: reading stops until the sinks catch up and nothing is lost. sink_queue_full is the far end being slow; inflight_full is one file running ahead of its own checkpoint window.  \n\n_Top 10 containers. Anything past that is not drawn -- widen the App filter to see a quiet one._",
+      "description": "Backpressure is the pipeline working as designed: reading stops until the sinks catch up and nothing is lost. sink_queue_full is the far end being slow; inflight_full is one file running ahead of its own checkpoint window.  \n\n_Only containers with a non-zero rate are drawn, so an empty panel is the healthy answer rather than a missing one._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 12,
         "x": 12,
-        "y": 23
+        "y": 25
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, sum by (app, container, reason) (rate(logagent_backpressure_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval])))",
+          "expr": "topk(8, sum by (app, container, reason) (rate(logagent_backpressure_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}} \u00b7 {{reason}}",
           "datasource": {
             "type": "prometheus",
@@ -998,7 +986,7 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -1014,13 +1002,10 @@
       },
       "options": {
         "legend": {
-          "displayMode": "table",
-          "placement": "right",
           "showLegend": true,
-          "calcs": [
-            "mean",
-            "max"
-          ]
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -1036,7 +1021,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 31
+        "y": 34
       },
       "panels": []
     },
@@ -1049,10 +1034,10 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 8,
         "x": 0,
-        "y": 32
+        "y": 35
       },
       "targets": [
         {
@@ -1093,7 +1078,7 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -1129,10 +1114,10 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 8,
         "x": 8,
-        "y": 32
+        "y": 35
       },
       "targets": [
         {
@@ -1172,7 +1157,7 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -1208,10 +1193,10 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 8,
         "x": 16,
-        "y": 32
+        "y": 35
       },
       "targets": [
         {
@@ -1350,28 +1335,28 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 40
+        "y": 44
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Lines lifted as JSON",
-      "description": "Lines that parsed as a JSON object, so their fields became structured metadata rather than text. A container that emits no JSON belongs at zero here; if it is not at zero, the number is not about JSON.  \n\n_Top 10 containers. Anything past that is not drawn -- widen the App filter to see a quiet one._",
+      "description": "Lines that parsed as a JSON object, so their fields became structured metadata rather than text. A container that emits no JSON does not appear here at all -- if one you did not expect does, the lines really did parse as JSON objects.  \n\n_Top 8 containers, and only those that produced anything in the window. A container that has been silent is not drawn._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
-        "w": 8,
+        "h": 9,
+        "w": 12,
         "x": 0,
-        "y": 41
+        "y": 45
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, sum by (app, container) (rate(logagent_json_parsed_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval])))",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_json_parsed_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -1406,7 +1391,7 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -1422,13 +1407,10 @@
       },
       "options": {
         "legend": {
-          "displayMode": "table",
-          "placement": "right",
           "showLegend": true,
-          "calcs": [
-            "mean",
-            "max"
-          ]
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -1439,21 +1421,21 @@
     {
       "type": "timeseries",
       "title": "Lines parsed as text",
-      "description": "Lines a text rule recognised -- logfmt, Istio's own tab-separated format, or an Envoy access log -- and lifted into fields. This is where an istio-proxy sidecar's output belongs, and where a rule that has quietly stopped matching shows up as a line falling to zero.  \n\n_Top 10 containers. Anything past that is not drawn -- widen the App filter to see a quiet one._",
+      "description": "Lines a text rule recognised -- logfmt, Istio's own tab-separated format, or an Envoy access log -- and lifted into fields. This is where an istio-proxy sidecar's output belongs, and where a rule that has quietly stopped matching shows up as a line falling to zero.  \n\n_Top 8 containers, and only those that produced anything in the window. A container that has been silent is not drawn._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 8,
-        "y": 41
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 45
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, sum by (app, container) (rate(logagent_text_parsed_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval])))",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_text_parsed_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -1488,7 +1470,7 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -1504,13 +1486,10 @@
       },
       "options": {
         "legend": {
-          "displayMode": "table",
-          "placement": "right",
           "showLegend": true,
-          "calcs": [
-            "mean",
-            "max"
-          ]
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -1521,21 +1500,21 @@
     {
       "type": "timeseries",
       "title": "Fields lifted per second",
-      "description": "Key/value pairs pulled out of those bodies and attached to records.  \n\n_Top 10 containers. Anything past that is not drawn -- widen the App filter to see a quiet one._",
+      "description": "Key/value pairs pulled out of those bodies and attached to records.  \n\n_Top 8 containers, and only those that produced anything in the window. A container that has been silent is not drawn._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 41
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 54
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, sum by (app, container) (rate(logagent_fields_lifted_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval])))",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_fields_lifted_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -1570,7 +1549,7 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -1586,13 +1565,10 @@
       },
       "options": {
         "legend": {
-          "displayMode": "table",
-          "placement": "right",
           "showLegend": true,
-          "calcs": [
-            "mean",
-            "max"
-          ]
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -1603,21 +1579,21 @@
     {
       "type": "timeseries",
       "title": "Malformed lines",
-      "description": "Lines that were not even the CRI wrapper the kubelet is supposed to write. Should be flat at zero.  \n\n_Top 10 containers. Anything past that is not drawn -- widen the App filter to see a quiet one._",
+      "description": "Lines that were not even the CRI wrapper the kubelet is supposed to write. Should be flat at zero.  \n\n_Only containers with a non-zero rate are drawn, so an empty panel is the healthy answer rather than a missing one._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 0,
-        "y": 49
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 54
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, sum by (app, container) (rate(logagent_lines_malformed_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval])))",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_lines_malformed_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -1652,7 +1628,7 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -1668,13 +1644,10 @@
       },
       "options": {
         "legend": {
-          "displayMode": "table",
-          "placement": "right",
           "showLegend": true,
-          "calcs": [
-            "mean",
-            "max"
-          ]
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -1685,21 +1658,21 @@
     {
       "type": "timeseries",
       "title": "Multiline joins",
-      "description": "Stack traces and the like arriving as one event instead of forty.  \n\n_Top 10 containers. Anything past that is not drawn -- widen the App filter to see a quiet one._",
+      "description": "Stack traces and the like arriving as one event instead of forty.  \n\n_Top 8 containers, and only those that produced anything in the window. A container that has been silent is not drawn._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 8,
-        "y": 49
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 63
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, sum by (app, container) (rate(logagent_multiline_joined_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval])))",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_multiline_joined_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -1734,7 +1707,7 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -1750,13 +1723,10 @@
       },
       "options": {
         "legend": {
-          "displayMode": "table",
-          "placement": "right",
           "showLegend": true,
-          "calcs": [
-            "mean",
-            "max"
-          ]
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -1767,21 +1737,21 @@
     {
       "type": "timeseries",
       "title": "Records truncated",
-      "description": "Records cut short by the size limit -- some of the log did not survive.  \n\n_Top 10 containers. Anything past that is not drawn -- widen the App filter to see a quiet one._",
+      "description": "Records cut short by the size limit -- some of the log did not survive.  \n\n_Only containers with a non-zero rate are drawn, so an empty panel is the healthy answer rather than a missing one._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 49
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 63
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, sum by (app, container) (rate(logagent_records_truncated_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval])))",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_records_truncated_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -1816,7 +1786,7 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
+            "mode": "palette-classic-by-name"
           },
           "thresholds": {
             "mode": "absolute",
@@ -1832,13 +1802,10 @@
       },
       "options": {
         "legend": {
-          "displayMode": "table",
-          "placement": "right",
           "showLegend": true,
-          "calcs": [
-            "mean",
-            "max"
-          ]
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -1854,7 +1821,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 57
+        "y": 72
       },
       "panels": []
     },
@@ -1867,10 +1834,10 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 12,
         "x": 0,
-        "y": 58
+        "y": 73
       },
       "targets": [
         {
@@ -2011,10 +1978,10 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 12,
         "x": 12,
-        "y": 58
+        "y": 73
       },
       "targets": [
         {
@@ -2177,7 +2144,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 66
+        "y": 82
       },
       "panels": []
     },
@@ -2190,10 +2157,10 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 8,
         "x": 0,
-        "y": 67
+        "y": 83
       },
       "targets": [
         {
@@ -2286,10 +2253,10 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 8,
         "x": 8,
-        "y": 67
+        "y": 83
       },
       "targets": [
         {
@@ -2405,10 +2372,10 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 8,
         "x": 16,
-        "y": 67
+        "y": 83
       },
       "targets": [
         {
@@ -2499,7 +2466,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 75
+        "y": 92
       },
       "panels": []
     },
@@ -2512,10 +2479,10 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 12,
         "x": 0,
-        "y": 76
+        "y": 93
       },
       "targets": [
         {
@@ -2631,10 +2598,10 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 12,
         "x": 12,
-        "y": 76
+        "y": 93
       },
       "targets": [
         {
