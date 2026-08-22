@@ -163,7 +163,11 @@ spec:
           args:
             - --config.file=/etc/prometheus/prometheus.yml
             - --storage.tsdb.path=/prometheus
-            - --storage.tsdb.retention.time=2h
+            # Two hours was all an emptyDir could usefully hold. With a
+            # volume behind it the useful question is how far back you want to
+            # look, bounded by size so it cannot fill the node.
+            - --storage.tsdb.retention.time=15d
+            - --storage.tsdb.retention.size=4GB
             - --web.enable-lifecycle
           ports:
             - {name: http, containerPort: 9090}
@@ -180,4 +184,23 @@ spec:
         - name: config
           configMap: {name: prometheus}
         - name: data
-          emptyDir: {}
+          persistentVolumeClaim: {claimName: prometheus-data}
+---
+# Survives the pod, and survives the node restarting under it. An emptyDir does
+# neither: it belongs to the pod, so anything that replaces the pod -- a node
+# reboot, an image pull, an edit to this file -- starts again from nothing, and
+# every dashboard goes blank back to that moment.
+#
+# local-path puts this under /opt/local-path-provisioner on the node, which in
+# kind is the node container's own filesystem. That outlives a restart of the
+# cluster but not `devpod.sh down`, which deletes the node and is meant to.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prometheus-data
+  namespace: monitoring
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 6Gi

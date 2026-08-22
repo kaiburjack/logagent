@@ -1,8 +1,9 @@
 # Single-binary Loki for development and integration testing.
 #
-# Monolithic mode, filesystem storage on an emptyDir: disposable on purpose.
-# This is NOT a production Loki deployment -- it exists so the agent's Loki
-# sink can be tested against a real server rather than a stub.
+# Monolithic mode, filesystem storage on a PersistentVolumeClaim, so what the
+# agent shipped is still there after the pod or the node restarts. This is NOT
+# a production Loki deployment -- it exists so the agent's Loki sink can be
+# tested against a real server rather than a stub.
 #
 #   kubectl apply -f deploy/dev/loki.yaml
 #
@@ -59,6 +60,10 @@ data:
 
     limits_config:
       allow_structured_metadata: true
+      # Loki keeps everything for ever unless told otherwise. That cost nothing
+      # while the data died with the pod; on a real volume it is how a
+      # development cluster runs a node out of disk in a fortnight.
+      retention_period: 168h
       volume_enabled: true
       reject_old_samples: false
       # Generous for a test rig: we deliberately push bursts at this thing.
@@ -66,6 +71,12 @@ data:
       ingestion_burst_size_mb: 64
       per_stream_rate_limit: 32MB
       per_stream_rate_limit_burst: 64MB
+
+    # Retention is the compactor's job, and it only does it when asked.
+    compactor:
+      working_directory: /loki/compactor
+      retention_enabled: true
+      delete_request_store: filesystem
 
     ruler:
       storage:
@@ -136,4 +147,23 @@ spec:
           configMap:
             name: loki
         - name: data
-          emptyDir: {}
+          persistentVolumeClaim: {claimName: loki-data}
+---
+# Survives the pod, and survives the node restarting under it. An emptyDir does
+# neither: it belongs to the pod, so anything that replaces the pod -- a node
+# reboot, an image pull, an edit to this file -- starts again from nothing, and
+# every dashboard goes blank back to that moment.
+#
+# local-path puts this under /opt/local-path-provisioner on the node, which in
+# kind is the node container's own filesystem. That outlives a restart of the
+# cluster but not `devpod.sh down`, which deletes the node and is meant to.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: loki-data
+  namespace: loki-dev
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi

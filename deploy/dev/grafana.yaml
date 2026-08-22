@@ -1,6 +1,18 @@
 # Grafana for the development cluster, with both datasources already wired:
 # Prometheus for what the agent says about itself, Loki for what it shipped.
 #
+# Dashboards are provisioned from deploy/dev/dashboards/, which is the source of
+# truth for them -- they are in git, they come back with the cluster, and they do
+# not depend on anyone having clicked Save. Apply both:
+#
+#   kubectl create configmap grafana-dashboards -n monitoring \
+#       --from-file=deploy/dev/dashboards/ --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl apply -f deploy/dev/grafana.yaml
+#
+# allowUiUpdates is on, so a dashboard can still be edited in the browser; that
+# edit lands in Grafana's database, which is now a volume. To keep it, export
+# the JSON back into deploy/dev/dashboards/.
+#
 #   kubectl apply -f deploy/dev/grafana.yaml
 #   kubectl -n monitoring port-forward svc/grafana 3000:3000
 #   open http://localhost:3000
@@ -43,6 +55,26 @@ spec:
   ports:
     - {name: http, port: 3000, targetPort: http}
 ---
+# Tells Grafana to read dashboards out of a directory rather than expecting
+# somebody to import them by hand.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-provider
+  namespace: monitoring
+data:
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: files
+        orgId: 1
+        type: file
+        disableDeletion: false
+        allowUiUpdates: true
+        updateIntervalSeconds: 30
+        options:
+          path: /etc/grafana/dashboards
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -84,9 +116,36 @@ spec:
             limits: {cpu: "2", memory: "1Gi"}
           volumeMounts:
             - {name: datasources, mountPath: /etc/grafana/provisioning/datasources}
+            - {name: dashboard-provider, mountPath: /etc/grafana/provisioning/dashboards}
+            - {name: dashboards, mountPath: /etc/grafana/dashboards}
             - {name: data, mountPath: /var/lib/grafana}
       volumes:
         - name: datasources
           configMap: {name: grafana-datasources}
+        - name: dashboard-provider
+          configMap: {name: grafana-dashboard-provider}
+        # Generated from deploy/dev/dashboards/; see the header. Optional so
+        # that Grafana still starts on a cluster where it has not been created.
+        - name: dashboards
+          configMap: {name: grafana-dashboards, optional: true}
         - name: data
-          emptyDir: {}
+          persistentVolumeClaim: {claimName: grafana-data}
+---
+# Survives the pod, and survives the node restarting under it. An emptyDir does
+# neither: it belongs to the pod, so anything that replaces the pod -- a node
+# reboot, an image pull, an edit to this file -- starts again from nothing, and
+# every dashboard goes blank back to that moment.
+#
+# local-path puts this under /opt/local-path-provisioner on the node, which in
+# kind is the node container's own filesystem. That outlives a restart of the
+# cluster but not `devpod.sh down`, which deletes the node and is meant to.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: grafana-data
+  namespace: monitoring
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
