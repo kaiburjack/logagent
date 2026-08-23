@@ -150,7 +150,7 @@
     {
       "type": "stat",
       "title": "Dropped",
-      "description": "Records discarded without ever being delivered. Anything but zero is data loss and wants explaining.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
+      "description": "Records discarded without ever being delivered, over the time range shown. Anything but zero is data loss and wants explaining.\n\nCounted with increase() rather than read off the counters, so a restart in the middle of the window -- or a counter reaching its fold -- is a reset it steps over rather than a number it gets wrong.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -164,7 +164,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(logagent_sink_dropped_total{node=~\"$node\"}) + sum(logagent_records_dropped_total{node=~\"$node\"})",
+          "expr": "sum(increase(logagent_sink_dropped_total{node=~\"$node\"}[$__range])) + sum(increase(logagent_records_dropped_total{node=~\"$node\"}[$__range]))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -3226,7 +3226,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (pod) (rate(logagent_overlay_matched_total[5m]))",
+          "expr": "sum by (pod) (rate(logagent_overlay_matched_total[$__rate_interval]))",
           "legendFormat": "{{pod}}"
         }
       ],
@@ -3287,7 +3287,7 @@
     {
       "type": "timeseries",
       "title": "Agents that refused a document",
-      "description": "Override documents an agent could not apply -- unparseable, or naming a sink that node does not have. The control plane cannot check sink names: it does not read the DaemonSet's ConfigMap.\n\nA refusing agent keeps the rules it was already running, so this is the only place a fleet split between two sets of rules is visible.\n\n_Per node, hourly._",
+      "description": "Override documents an agent could not apply, per hour -- unparseable, or naming a sink that node does not have. The control plane cannot check sink names: it does not read the DaemonSet's ConfigMap.\n\nA refusing agent keeps the rules it was already running, so this is the only place a fleet split between two sets of rules is visible.\n\n_Per node, hourly._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -3305,7 +3305,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "increase(logagent_overlay_errors_total[1h])",
+          "expr": "sum by (pod) (rate(logagent_overlay_errors_total[$__rate_interval])) * 3600",
           "legendFormat": "{{pod}}"
         }
       ],
@@ -3463,7 +3463,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(logagent_cp_override_reads_total[5m]))",
+          "expr": "sum(rate(logagent_cp_override_reads_total[$__rate_interval]))",
           "legendFormat": "reads"
         },
         {
@@ -3472,7 +3472,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(logagent_cp_override_writes_total[5m]))",
+          "expr": "sum(rate(logagent_cp_override_writes_total[$__rate_interval]))",
           "legendFormat": "writes"
         },
         {
@@ -3481,7 +3481,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(logagent_cp_override_conflicts_total[5m]))",
+          "expr": "sum(rate(logagent_cp_override_conflicts_total[$__rate_interval]))",
           "legendFormat": "conflicts"
         },
         {
@@ -3490,7 +3490,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(logagent_cp_override_errors_total[5m]))",
+          "expr": "sum(rate(logagent_cp_override_errors_total[$__rate_interval]))",
           "legendFormat": "errors"
         }
       ],
@@ -3569,7 +3569,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(logagent_cp_ui_views_total[5m]))",
+          "expr": "sum(rate(logagent_cp_ui_views_total[$__rate_interval]))",
           "legendFormat": "views"
         },
         {
@@ -3578,7 +3578,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(logagent_cp_ui_saves_total[5m]))",
+          "expr": "sum(rate(logagent_cp_ui_saves_total[$__rate_interval]))",
           "legendFormat": "saves"
         },
         {
@@ -3587,7 +3587,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(logagent_cp_ui_rejects_total[5m]))",
+          "expr": "sum(rate(logagent_cp_ui_rejects_total[$__rate_interval]))",
           "legendFormat": "refused"
         }
       ],
@@ -3874,7 +3874,7 @@
     {
       "type": "timeseries",
       "title": "Heap, by state",
-      "description": "The allocator's own accounting, which is where the difference between what the agent holds and what the process costs actually shows.\n\n*in_use* is what has been handed out and not freed -- the agent's real appetite. *free* is inside the heap and unavailable to anything else: fragmentation, the price of churn. *mmapped* is taken straight from the kernel and returned the moment it is freed, which is why the large batch buffers are deliberately pushed above the mmap threshold. *releasable* is what the next malloc_trim could hand back.\n\nResident size is roughly in_use + free + mmapped. A gap that grows while in_use stays flat is fragmentation, not a leak.\n\n_Per node._",
+      "description": "The allocator's own accounting, which is where the difference between what the agent holds and what the process costs actually shows.\n\n*in use* is what has been handed out and not freed -- the real appetite. *free in heap* is inside the heap and unavailable to anything else: fragmentation, the price of churn. *mmapped* is taken straight from the kernel and returned the moment it is freed, which is why the large batch buffers are deliberately pushed above the mmap threshold.\n\nResident size is roughly the sum of the three. A gap that grows while *in use* stays flat is fragmentation, not a leak.\n\n_Summed over every logagent process on the selected nodes, so a node also running the control plane counts both._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -3892,7 +3892,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "logagent_heap_bytes{state=\"in_use\"}",
+          "expr": "sum(logagent_heap_bytes{state=\"in_use\", node=~\"$node\"})",
           "legendFormat": "in use"
         },
         {
@@ -3901,7 +3901,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "logagent_heap_bytes{state=\"free\"}",
+          "expr": "sum(logagent_heap_bytes{state=\"free\", node=~\"$node\"})",
           "legendFormat": "free in heap"
         },
         {
@@ -3910,7 +3910,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "logagent_heap_bytes{state=\"mmapped\"}",
+          "expr": "sum(logagent_heap_bytes{state=\"mmapped\", node=~\"$node\"})",
           "legendFormat": "mmapped"
         }
       ],
@@ -3971,7 +3971,7 @@
     {
       "type": "timeseries",
       "title": "Allocation rate",
-      "description": "Allocator calls a second, which resident size only ever shows the consequence of.\n\nThis agent's memory problems are churn rather than leaks: a few hundred thousand small short-lived blocks a second fragment a heap and leave it holding far more than anything live. A step change here without a matching change in throughput is a regression in how something allocates.\n\nCounts calls made by the agent's own code -- libc's internal allocations are not redirected, which is why strdup is counted where it is called.\n\n_Per node._",
+      "description": "Allocator calls a second, which resident size only ever shows the consequence of.\n\nThis agent's memory problems are churn rather than leaks: a few hundred thousand small short-lived blocks a second fragment a heap and leave it holding far more than anything live. A step change here without a matching change in throughput is a regression in how something allocates.\n\n*resize* is realloc on a block that already exists -- a buffer growing rather than a new one being taken. It creates nothing, which is why it is counted apart from *allocate* and why it is absent from the outstanding-blocks panel.\n\nCounts calls made by the agent's own code -- libc's internal allocations are not redirected, which is why strdup is counted where it is called.\n\n_Per node._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -3989,8 +3989,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (pod) (rate(logagent_alloc_calls_total{kind=\"allocate\"}[5m]))",
-          "legendFormat": "{{pod}} allocate"
+          "expr": "sum(rate(logagent_alloc_calls_total{kind=\"allocate\", node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "allocate"
         },
         {
           "refId": "B",
@@ -3998,8 +3998,17 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (pod) (rate(logagent_alloc_calls_total{kind=\"free\"}[5m]))",
-          "legendFormat": "{{pod}} free"
+          "expr": "sum(rate(logagent_alloc_calls_total{kind=\"free\", node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "free"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_alloc_calls_total{kind=\"resize\", node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "resize"
         }
       ],
       "fieldConfig": {
@@ -4059,7 +4068,7 @@
     {
       "type": "timeseries",
       "title": "Allocations outstanding",
-      "description": "Allocations made minus frees done: everything the agent is currently holding, as a count of blocks.\n\nIt should climb while the file set grows and then sit still. A line that rises steadily on a node whose container count is flat is the cheapest leak alarm there is -- and unlike resident size it does not move for fragmentation, so it says *leak* rather than *churn*.\n\nA restart resets both counters together, which shows here as a return to the startup level rather than a spike.\n\n_Per node._",
+      "description": "Allocations made and not yet freed, as a count of blocks rather than bytes.\n\nIt should climb while the file set grows and then sit still. A line that rises steadily on a node whose container count is flat is the cheapest leak alarm there is -- and unlike resident size it does not move for fragmentation, so it says *leak* rather than *churn*.\n\nResizes are deliberately not in this number: a realloc of an existing block creates nothing, so counting it would make every buffer that grows look like a block never freed.\n\nA gauge, computed inside the agent. Subtracting the two counters in a query would look equivalent and is not: they are folded independently at 2^52, so such a query goes wrong for as long as it takes the second one to reach the same fold.\n\n_Summed over every logagent process on the selected nodes._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -4077,8 +4086,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "logagent_alloc_calls_total{kind=\"allocate\"} - on(pod) logagent_alloc_calls_total{kind=\"free\"}",
-          "legendFormat": "{{pod}}"
+          "expr": "sum(logagent_alloc_blocks_live{node=~\"$node\"})",
+          "legendFormat": "held"
         }
       ],
       "fieldConfig": {
