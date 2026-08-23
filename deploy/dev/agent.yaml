@@ -54,20 +54,21 @@ data:
       # Everything already on disk, so a fresh agent sees the workload's whole
       # history rather than only what it writes from now on.
       start_position: beginning
-      # The default 256 is sized for a container that logs at human speed. The
-      # sidecar in front of logdemo writes one access-log line per request and
-      # the load generator asks for five hundred a second, which fills a
-      # 256-slot in-flight ring about twice a second -- so reading stopped and
-      # started twice a second, all day, and logagent_backpressure_total
-      # climbed at 2/s with nothing wrong: no drops, no errors, an empty sink
-      # queue and every record delivered.
+      # This is a ceiling on unacknowledged records *per file*, so what sizes
+      # it is the busiest single file, not what the node produces in total.
+      # That distinction is why the number here is larger than the one
+      # docs/config.md recommends for a production node: fifty thousand lines a
+      # second spread over two hundred containers is 250 a second each, where
+      # this cluster puts its entire load through one sidecar's access log.
       #
-      # Two seconds of that file fits in 1024, which turns the pauses into a
-      # rarity rather than a rhythm. It is a ceiling on unacknowledged records
-      # per file, so the cost is memory: a thousand access-log lines is under a
-      # megabyte, against a 32 MB budget and a 16 MB buffer.max_bytes that
-      # bounds the whole thing anyway.
-      inflight_per_file: 1024
+      # At 2000 lines/s a 1024-slot ring fills twice a second and reading stops
+      # each time -- nothing lost, the loop resumes at once, an empty sink queue
+      # and every record delivered, but logagent_backpressure_total climbs
+      # steadily for no useful reason. Four thousand is about two seconds of
+      # that file, which turns the pauses into a rarity rather than a rhythm.
+      # The cost is memory, bounded anyway by the 16 MB buffer.max_bytes below:
+      # four thousand access-log lines is under three megabytes.
+      inflight_per_file: 4096
 
     checkpoint:
       path: /var/lib/logagent/positions
