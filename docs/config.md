@@ -813,6 +813,94 @@ What that looks like from outside:
 
 The last one is the point. Reading stops so that nothing has to be thrown away.
 
+## Throughput
+
+The defaults are sized for a node whose containers log at something like human
+speed. A node producing tens of thousands of lines a second needs three
+settings changed, and the one that matters most is not the one people reach for
+first.
+
+### The sink is the ceiling, and it is arithmetic
+
+A Loki sink has one batch in flight at a time. It fills a batch, sends it, and
+waits for the acknowledgement before starting the next -- which is what makes
+"delivered" and "safe to forget" the same event, and what lets the checkpoint
+mean anything. The consequence is that the sustained rate is
+
+    batch_entries / round-trip time
+
+and nothing else. Measured against a server that answers after a fixed delay,
+forty containers of lifted JSON:
+
+| `batch_entries` | Loki 30 ms away | Loki 200 ms away |
+| --------------: | --------------: | ---------------: |
+| 1000 (default)  |    31,800 rec/s |       5,000 rec/s |
+| 5000            |               - |      25,000 rec/s |
+| 10000           |    77,300 rec/s |      47,800 rec/s |
+| 20000           |               - |      93,300 rec/s |
+
+Every figure is `batch_entries` divided by the round trip, to within the
+measurement. That is the useful part: if the rate you need is not on this
+table, divide.
+
+Note what the default does at 200 ms -- five thousand a second, with the queue
+permanently full and the tailer permanently refused. Nothing is lost, because
+that is what backpressure is for, but the node falls behind its own logs and
+stays behind. The setting that fixes it is not `queue_records`.
+
+### Fifty thousand lines a second
+
+```yaml
+input:
+  # One container writing 50k lines/s fills a 256-slot ring 200 times a
+  # second, and reading stops each time. Nothing is lost and the loop resumes
+  # immediately, but logagent_backpressure_total{reason="inflight_full"}
+  # climbs steadily for no useful reason. A thousand slots is about two
+  # seconds of a busy file.
+  inflight_per_file: 1024
+
+buffer:
+  # A batch, plus what arrives while that batch is in flight.
+  max_records: 32768
+  # The bound that actually caps memory, and the one that binds first: log
+  # records vary in size by three orders of magnitude.
+  max_bytes: 16MB
+
+sinks:
+  - name: loki
+    type: loki
+    url: "http://loki:3100/loki/api/v1/push"
+    batch_entries: 10000
+    # Ten thousand lifted JSON lines is around 2.5 MB. The 1MB default would
+    # cap the batch long before the entry count did, and the table above would
+    # then be describing a batch_entries you are not actually getting.
+    batch_bytes: 8MB
+    # So a node that goes quiet still ships within half a second.
+    batch_timeout: 500ms
+```
+
+Measured at 50,000 records a second with those settings: 17 MB resident, sink
+queue empty, nothing dropped. The budget is 32 MB.
+
+If your Loki is further away than 200 ms, or you want margin, `batch_entries:
+20000` doubles the ceiling for about 3 MB more. Check it against Loki's own
+`ingestion_burst_size_mb` before raising it much past that -- the agent's
+`batch_bytes` counts records as they sit in memory, and Loki counts them
+decompressed on arrival.
+
+### Per-workload metrics do not scale to a busy node
+
+`enrich.workload_metrics` costs **17 metric series per container**, measured,
+against a table that holds 4096. That is a ceiling of about **240
+containers** -- and series are never retired, so it is 240 containers *ever
+seen*, not 240 at once. A node running sixty pods that redeploy four times a
+day reaches it inside a day.
+
+When the table fills, the agent says so once and the affected counters stop
+moving. Logs keep shipping; the metrics about them do not. On a node dense
+enough to produce 50,000 lines a second, leave `workload_metrics` off -- which
+is the default, and this is what the default is for.
+
 ## Reload
 
 `SIGHUP` reloads the file. So does changing it: the agent watches the *directory* holding it,

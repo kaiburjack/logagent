@@ -33,6 +33,12 @@ data:
       http_listen_port: 3100
       grpc_listen_port: 9096
       log_level: info
+      # The agent batches ten thousand entries, which is a few megabytes of
+      # protobuf before snappy and well inside these, but the 4MB gRPC default
+      # is close enough to be worth moving: a push that bounces on a size limit
+      # is retried for ever and looks like an outage rather than a setting.
+      grpc_server_max_recv_msg_size: 33554432
+      grpc_server_max_send_msg_size: 33554432
 
     common:
       instance_addr: 127.0.0.1
@@ -63,7 +69,24 @@ data:
       # Loki keeps everything for ever unless told otherwise. That cost nothing
       # while the data died with the pod; on a real volume it is how a
       # development cluster runs a node out of disk in a fortnight.
-      retention_period: 168h
+      #
+      # Measured on this cluster: chunks grow about 1.5 MB per minute per 500
+      # lines a second, so
+      #
+      #     500 lines/s   ->  ~2 GB/day
+      #   50,000 lines/s   -> ~220 GB/day
+      #
+      # against a node with 52 GB free. A week of retention was already more
+      # than the 10Gi volume could hold at the rate this cluster actually runs
+      # at, and at fifty thousand a second nothing this node can offer is a
+      # week.
+      #
+      # An hour is what makes the volume the right size rather than a hope:
+      # ~90 MB at the load this cluster really runs, ~9 GB at the fifty
+      # thousand it is now tuned for, against 10Gi. There is no size-based
+      # retention in OSS Loki, so time is the only lever there is, and it has
+      # to be set against the rate rather than against what feels generous.
+      retention_period: 1h
       volume_enabled: true
       reject_old_samples: false
       # Generous for a test rig: we deliberately push bursts at this thing.
@@ -71,6 +94,17 @@ data:
       ingestion_burst_size_mb: 64
       per_stream_rate_limit: 32MB
       per_stream_rate_limit_burst: 64MB
+
+    # Fifty thousand lines a second is around 12 MB/s arriving on a handful of
+    # streams, so chunks fill in seconds rather than hours. Cutting them at a
+    # size rather than waiting out the idle timer keeps the in-memory set small
+    # and the WAL replay short; the WAL is what the ingester rebuilds from, and
+    # at this rate it grows by about 45 MB a minute between checkpoints.
+    ingester:
+      chunk_target_size: 8388608
+      chunk_encoding: snappy
+      chunk_idle_period: 2m
+      max_chunk_age: 30m
 
     # Retention is the compactor's job, and it only does it when asked.
     compactor:

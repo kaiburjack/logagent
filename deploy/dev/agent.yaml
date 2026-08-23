@@ -54,10 +54,33 @@ data:
       # Everything already on disk, so a fresh agent sees the workload's whole
       # history rather than only what it writes from now on.
       start_position: beginning
+      # The default 256 is sized for a container that logs at human speed. The
+      # sidecar in front of logdemo writes one access-log line per request and
+      # the load generator asks for five hundred a second, which fills a
+      # 256-slot in-flight ring about twice a second -- so reading stopped and
+      # started twice a second, all day, and logagent_backpressure_total
+      # climbed at 2/s with nothing wrong: no drops, no errors, an empty sink
+      # queue and every record delivered.
+      #
+      # Two seconds of that file fits in 1024, which turns the pauses into a
+      # rarity rather than a rhythm. It is a ceiling on unacknowledged records
+      # per file, so the cost is memory: a thousand access-log lines is under a
+      # megabyte, against a 32 MB budget and a 16 MB buffer.max_bytes that
+      # bounds the whole thing anyway.
+      inflight_per_file: 1024
 
     checkpoint:
       path: /var/lib/logagent/positions
       interval: 5s
+
+    buffer:
+      # Sized against the batch below: a full batch, plus what arrives while
+      # that batch is waiting for its acknowledgement. The default 8192 is
+      # smaller than one batch, so the sink could never fill one.
+      max_records: 32768
+      # And the bound that actually caps memory, since records vary in size by
+      # three orders of magnitude. This is what binds first in practice.
+      max_bytes: 16MB
 
     enrich:
       # Left at the defaults, which are a list per dimension rather than one
@@ -95,7 +118,18 @@ data:
       - name: loki
         type: loki
         url: http://loki.loki-dev:3100/loki/api/v1/push
-        batch_timeout: 1s
+        # A Loki sink has one batch in flight at a time, so the sustained rate
+        # is batch_entries divided by the round trip and nothing else. Measured
+        # against a server answering after a fixed delay: the 1000 default gives
+        # 32k/s at 30ms and 5k/s at 200ms, and ten thousand gives 77k/s and 48k/s.
+        # See "Throughput" in docs/config.md for the table.
+        batch_entries: 10000
+        # Ten thousand lifted JSON lines is around 2.5 MB. The 1MB default would
+        # cap the batch long before the entry count did, which would quietly
+        # make batch_entries a number that does not apply.
+        batch_bytes: 8MB
+        # Half a second, so a node that goes quiet still ships promptly.
+        batch_timeout: 500ms
         # Indexed. The default is the two facts worth indexing; the status code
         # is added because "show me the 5xx" is the query this cluster gets
         # asked, and a status code has twenty distinct values rather than one
@@ -109,9 +143,13 @@ data:
 
     telemetry:
       listen: 0.0.0.0:9550
-      # This is the deployment you watch while developing: debug names every
-      # container it starts tailing, every read, every push and its round trip.
-      log_level: debug
+      # info, not debug. debug names every read and every push, which is fine
+      # at the handful of lines a second this cluster used to produce and is a
+      # second workload at fifty thousand -- the agent would spend real CPU
+      # describing its own work, and then read that description back out of its
+      # own container log. Turn it up deliberately, for as long as you are
+      # watching.
+      log_level: info
 ---
 apiVersion: apps/v1
 kind: DaemonSet
