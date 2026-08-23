@@ -83,6 +83,16 @@ typedef struct pod_entry {
     char    *annotations;
     uint32_t ann_count;
 
+    /* The pod's container names, in the same pair layout with an empty value
+     * -- so blob_same, podcache_blob_next and the free path are the ones that
+     * already existed rather than three more of the same shape.
+     *
+     * Only populated with `track_node`, which is the control plane. It is
+     * there so the web interface can offer the containers that exist rather
+     * than a text box, and an agent already knows its own from the log paths. */
+    char    *containers;
+    uint32_t container_count;
+
     /* metadata.resourceVersion, parsed. Zero when it was absent or not a
      * number, which disables the ordering check for that pod rather than
      * guessing at it. */

@@ -43,6 +43,15 @@ typedef struct {
     name_set namespaces;
     name_set label_keys;
     name_set nodes;
+    /* Container names, which are worth offering because they repeat: a
+     * cluster with twenty thousand pods has a few dozen distinct container
+     * names, and they are the thing hardest to remember exactly.
+     *
+     * Pod names are deliberately not collected. They are one per pod and
+     * repeat only across a replica set, so a list cut at the first two hundred
+     * of twenty thousand is not a picker -- it is a random sample presented as
+     * a choice. The pod field takes a glob for that reason. */
+    name_set containers;
 } survey;
 
 struct cpui {
@@ -128,6 +137,13 @@ static bool survey_pod(void *ud, const pod_entry *e)
     const char *k, *v;
     while (podcache_blob_next(&p, &left, &k, &v))
         name_set_add(&s->label_keys, k);
+
+    /* Container names are held in the same pair layout with an empty value,
+     * so the same walk reads them. */
+    p    = e->containers;
+    left = e->container_count;
+    while (podcache_blob_next(&p, &left, &k, &v))
+        name_set_add(&s->containers, k);
     return true;
 }
 
@@ -136,6 +152,7 @@ static void survey_free(survey *s)
     name_set_free(&s->namespaces);
     name_set_free(&s->label_keys);
     name_set_free(&s->nodes);
+    name_set_free(&s->containers);
 }
 
 /* ------------------------------------------------------- configured rules -- */
@@ -416,7 +433,10 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
 
     TRY(buf_printf(b, ",\"cluster\":{\"pods\":%u,\"nodes\":%u,\"listsTruncated\":%s",
                    podcache_count(k8s_podcache(ui->watch)), sv->nodes.count,
-                   (sv->namespaces.truncated || sv->label_keys.truncated) ? "true" : "false"));
+                   (sv->namespaces.truncated || sv->label_keys.truncated ||
+                    sv->containers.truncated)
+                       ? "true"
+                       : "false"));
     TRY(buf_puts(b, ",\"resourceVersion\":"));
     {
         const char *rv = k8s_resource_version(ui->watch);
@@ -426,6 +446,8 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
     ok = ok && put_name_array(b, &sv->namespaces);
     TRY(buf_puts(b, ",\"labelKeys\":"));
     ok = ok && put_name_array(b, &sv->label_keys);
+    TRY(buf_puts(b, ",\"containers\":"));
+    ok = ok && put_name_array(b, &sv->containers);
     TRY(buf_puts(b, "}"));
 
     /* The configured rules, with the priority each one occupies -- which is
