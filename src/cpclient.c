@@ -221,10 +221,20 @@ static void on_done(void *ud, const http_response *r)
         return;
     }
 
-    /* A clean end is not an error -- the control plane closes on shutdown --
-     * but it still goes through the backoff so a replica that closes as fast
-     * as it accepts cannot become a connect storm. */
-    fail(cc, now, "the subscription ended");
+    /* A clean end is not an error, and must not be counted as one. The
+     * control plane closes every subscription on shutdown, so a rolling
+     * restart of two replicas ends every subscription in the cluster -- and
+     * counting those would light up the failure counter and the warning log on
+     * every agent, at exactly the moment an operator is looking at both.
+     *
+     * It still goes through the backoff, with the floor and the jitter, so a
+     * replica that closes as fast as it accepts cannot become a connect
+     * storm. */
+    log_debug("control plane: the subscription ended; resubscribing");
+    cc->state    = CP_BACKOFF;
+    cc->next_ms  = now + jitter_ms(cc->min_ms);
+    cc->attempt  = 0;
+    cc->have_err = false;
 }
 
 static void start_subscribe(cpclient *cc, uint64_t now_ms)
@@ -258,7 +268,7 @@ uint64_t cpclient_tick(cpclient *cc, uint64_t now_ms)
 {
     http_tick(cc->http, now_ms);
 
-    metric_set(cc->m_stale, cc->last_good_ms ? (now_mono_ms() - cc->last_good_ms) / 1000u : 0);
+    metric_set(cc->m_stale, (now_mono_ms() - cc->last_good_ms) / 1000u);
 
     switch (cc->state) {
     case CP_STREAMING:
@@ -303,8 +313,13 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
     if (!cc)
         return NULL;
 
-    cc->loop   = l;
-    cc->min_ms = cfg->reconnect_min_ms ? cfg->reconnect_min_ms : 250;
+    cc->loop = l;
+    /* From birth, not from the first frame. Left at zero, an agent that has
+     * never reached a control plane reports nought seconds since it last heard
+     * anything -- which is the reading of a perfectly healthy one, on the gauge
+     * this arrangement is meant to be alerted on. */
+    cc->last_good_ms = now_mono_ms();
+    cc->min_ms       = cfg->reconnect_min_ms ? cfg->reconnect_min_ms : 250;
     cc->max_ms = cfg->reconnect_max_ms ? cfg->reconnect_max_ms : 30000;
     str_copy(cc->node, sizeof(cc->node), cfg->node);
     arena_init(&cc->events, 16 * 1024);

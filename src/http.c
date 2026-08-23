@@ -698,13 +698,6 @@ static bool request(http_client *hc, const char *method, const char *path,
     buf_reset(&hc->head);
     buf_reset(&hc->in);
     buf_reset(&hc->out_body);
-    /* Here rather than when the exchange finished: the response handed to the
-     * callback borrows out_body, so it can only be released once the caller
-     * has certainly done with it, and the next request is the first moment
-     * that is guaranteed. */
-    buf_shrink(&hc->head, HTTP_KEEP_BYTES);
-    buf_shrink(&hc->in, HTTP_KEEP_BYTES);
-    buf_shrink(&hc->out_body, HTTP_KEEP_BYTES);
     hc->head_end       = 0;
     hc->status         = 0;
     hc->framing        = BODY_NONE;
@@ -822,8 +815,24 @@ void http_tick(http_client *hc, uint64_t now_ms)
         return;
 
     conn_tick(hc->c, now_ms);
-    if (hc->phase == HP_IDLE)
+    if (hc->phase == HP_IDLE) {
+        /* Give back what the last response needed.
+         *
+         * Not at the start of the next request, which is where it belongs
+         * until you notice that a callback is allowed to start one from inside
+         * itself -- see http_chunk_fn, and drain_to_caller, which trims before
+         * calling for exactly that reason. The bytes such a callback is still
+         * reading live in these buffers, so freeing them there would pull the
+         * response out from under the code reading it. Here, between requests,
+         * nothing that could be pointing into them is on the stack. */
+        buf_reset(&hc->head);
+        buf_reset(&hc->in);
+        buf_reset(&hc->out_body);
+        buf_shrink(&hc->head, HTTP_KEEP_BYTES);
+        buf_shrink(&hc->in, HTTP_KEEP_BYTES);
+        buf_shrink(&hc->out_body, HTTP_KEEP_BYTES);
         return;
+    }
 
     if (now_ms >= hc->deadline_ms) {
         char msg[96];

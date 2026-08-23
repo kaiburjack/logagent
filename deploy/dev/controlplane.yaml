@@ -106,6 +106,14 @@ data:
       # Per subscriber. Past this the subscriber is dropped rather than queued
       # for: it reconnects and gets a fresh snapshot, which is bounded, whereas
       # buffering for a peer that has stopped reading is not.
+      #
+      # These two multiply, and that is the number to size the pod against:
+      # max_subscribers x subscriber_buffer is 512 MB here, against a request of
+      # 256Mi. It takes every subscriber stopping reading at once to reach it,
+      # which is not a thing that happens on its own -- but it is the ceiling,
+      # and there is no memory limit to turn it into a kill rather than a
+      # slowdown. Lower either number, or raise the request, before running this
+      # somewhere the arithmetic matters.
       subscriber_buffer: 1MB
       token_file: /etc/logagent-cp/token
 

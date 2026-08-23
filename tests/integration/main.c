@@ -4569,6 +4569,62 @@ static void scenario_deferred_file_that_shrank_starts_over(void)
     env_done(&e);
 }
 
+/* An agent that has never reached a control plane must not report itself
+ * freshly in touch with one.
+ *
+ * logagent_cp_client_stale_seconds is the gauge this arrangement is meant to be
+ * alerted on, because serving stale pod metadata for ever while looking
+ * perfectly healthy is the failure it introduces: records keep shipping, no
+ * error is counted, and the labels are quietly wrong. Counting from the first
+ * frame received means the worst case of all -- never having received one --
+ * reads as nought seconds, which is the reading of a healthy agent. It counts
+ * from startup instead. */
+static void scenario_cp_client_staleness_counts_from_startup(void)
+{
+    env e;
+    env_init(&e);
+
+    /* A port with nothing behind it: the subscription can never be made. */
+    int dead = g_next_port++;
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 200ms\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "      reconnect_min: 100ms\n"
+               "      reconnect_max: 1s\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               dead, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    /* Records still ship, because enrichment is an enhancement. */
+    write_lines(log, 2, "shipped without a control plane");
+    CHECK(expect_lines(&e, 2, 8000));
+
+    /* And the agent says how long it has been out of touch. */
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_stale_seconds", 2, 8000));
+
+    unsigned long long synced = 1;
+    CHECK(it_metric(e.port, "logagent_cp_client_synced", &synced));
+    CHECK_U64(synced, 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_k8s_static_pod(void)
 {
     env e;
@@ -6138,6 +6194,8 @@ int main(int argc, char **argv)
     test_run("k8s app label first wins", scenario_k8s_app_label_first_wins);
     test_run("k8s static pod identity", scenario_k8s_static_pod);
     test_run("control plane end to end", scenario_control_plane_end_to_end);
+    test_run("control plane client staleness counts from startup",
+             scenario_cp_client_staleness_counts_from_startup);
     test_run("metadata arrival wakes deferred files",
              scenario_metadata_arrival_wakes_deferred_files);
     test_run("deferred file that shrank starts over",

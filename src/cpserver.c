@@ -265,6 +265,15 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
 {
     cpserver *cp = ud;
 
+    /* A subscription is a body that never ends, which is not a thing HEAD can
+     * ask for. Answering one by starting a stream would spend a subscriber
+     * slot on a client waiting for headers alone. */
+    if (r->head_only) {
+        (void)http_respond(c, 405, "Method Not Allowed", "text/plain",
+                           "subscribe with GET\n", 19, true);
+        return HTTP_ROUTE_DONE;
+    }
+
     if (!token_ok(cp, r)) {
         metric_inc(cp->m_connects_denied);
         log_warn("control plane: refusing a subscription from %s: bad or missing bearer token",
