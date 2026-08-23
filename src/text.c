@@ -422,6 +422,11 @@ static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap)
 /* The field at each position, in Istio's default access log format. NULL means
  * "present but not worth lifting" -- the addresses and the request id are
  * mostly noise, and every lifted field costs bytes on every line. */
+/* The three lifted out of the request line, which is one token rather than
+ * three and so cannot be described by position above. Named here so that the
+ * parser and the list it can be asked for are the same strings. */
+static const char *const ENVOY_REQUEST_FIELDS[] = { "method", "path", "protocol" };
+
 static const char *const ENVOY_FIELDS[] = {
     NULL,             /* [start_time], handled as the timestamp */
     NULL,             /* "METHOD PATH PROTOCOL", split below */
@@ -434,6 +439,18 @@ static const char *const ENVOY_FIELDS[] = {
     NULL, /* request id */
     "authority",      "upstream_host",  "upstream_cluster",
 };
+
+uint32_t text_access_log_fields(const char **out, uint32_t cap)
+{
+    uint32_t n = 0;
+    for (size_t i = 0; i < LA_ARRAY_LEN(ENVOY_REQUEST_FIELDS) && n < cap; i++)
+        out[n++] = ENVOY_REQUEST_FIELDS[i];
+    for (size_t i = 0; i < LA_ARRAY_LEN(ENVOY_FIELDS) && n < cap; i++) {
+        if (ENVOY_FIELDS[i])
+            out[n++] = ENVOY_FIELDS[i];
+    }
+    return n;
+}
 
 static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const char *line,
                              size_t len, parsed_line *out)
@@ -459,12 +476,14 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
         const char *after      = sp1 + 1;
         size_t      after_len  = req_len - method_len - 1;
         const char *sp2        = memchr(after, ' ', after_len);
-        add_field(scratch, out, cfg, "method", 6, req, method_len);
+        const char *const *rf = ENVOY_REQUEST_FIELDS;
+        add_field(scratch, out, cfg, rf[0], strlen(rf[0]), req, method_len);
         if (sp2) {
-            add_field(scratch, out, cfg, "path", 4, after, (size_t)(sp2 - after));
-            add_field(scratch, out, cfg, "protocol", 8, sp2 + 1, after_len - (size_t)(sp2 - after) - 1);
+            add_field(scratch, out, cfg, rf[1], strlen(rf[1]), after, (size_t)(sp2 - after));
+            add_field(scratch, out, cfg, rf[2], strlen(rf[2]), sp2 + 1,
+                      after_len - (size_t)(sp2 - after) - 1);
         } else {
-            add_field(scratch, out, cfg, "path", 4, after, after_len);
+            add_field(scratch, out, cfg, rf[1], strlen(rf[1]), after, after_len);
         }
     }
 

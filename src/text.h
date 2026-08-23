@@ -50,4 +50,14 @@ const char *text_mode_name(text_mode mode);
 bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out);
 
+/* Every field name the access log parser can produce, written into `out` and
+ * returned as a count. Fixed, unlike the keys lifted out of JSON or logfmt,
+ * which are whatever the application chose to log -- so this is the one part
+ * of "which fields exist" that can be answered without reading any records,
+ * and it is what the web interface offers for the field condition.
+ *
+ * Sourced from the parser's own tables rather than written out again, because
+ * a list of field names that drifts from the parser is worse than no list. */
+uint32_t text_access_log_fields(const char **out, uint32_t cap);
+
 #endif /* LOGAGENT_TEXT_H */

@@ -12,6 +12,7 @@
 #include "metrics.h"
 #include "podcache.h"
 #include "server.h"
+#include "text.h"
 #include "util.h"
 
 /* An override document plus the slack a form adds. The store's own ceiling is
@@ -39,10 +40,44 @@ typedef struct {
     bool     truncated;
 } name_set;
 
+/* How many label keys get their values collected, and how many values each
+ * may have.
+ *
+ * A key past the value cap offers nothing rather than the first sixteen it
+ * happened to meet: pod-template-hash has one value per replica set, and a
+ * picker showing sixteen of four thousand hashes is not a choice, it is a
+ * random sample presented as one. Hitting the cap also stops the scanning for
+ * that key, so the high-cardinality labels are the cheap ones. */
+#define CPUI_MAX_VALUE_KEYS 64
+#define CPUI_MAX_VALUES     24
+
+typedef struct {
+    char    *key;
+    char    *values[CPUI_MAX_VALUES];
+    uint32_t count;
+    bool     too_many;
+} value_set;
+
 typedef struct {
     name_set namespaces;
     name_set label_keys;
+    name_set annotation_keys;
     name_set nodes;
+
+    /* The values each label key is seen with, so choosing a key can narrow the
+     * value box to what exists. */
+    value_set label_values[CPUI_MAX_VALUE_KEYS];
+    uint32_t  value_key_count;
+
+    /* Workload name plus a star: `logdemo-*` rather than
+     * `logdemo-7d9f8b6c4-x2k9p`.
+     *
+     * Offering the exact pod name would be offering a rule that stops matching
+     * the next time the pod is replaced, which is a silent failure and the
+     * worst kind this form can produce. The generated part is cut using
+     * pod-template-hash where a Deployment put one in the name, and by shape
+     * otherwise. */
+    name_set pod_prefixes;
     /* Container names, which are worth offering because they repeat: a
      * cluster with twenty thousand pods has a few dozen distinct container
      * names, and they are the thing hardest to remember exactly.
@@ -126,17 +161,177 @@ static void name_set_free(name_set *s)
     s->count = 0;
 }
 
+/* The values seen for one label key, or NULL if that key is not being
+ * collected -- either it arrived after the key table filled, or it has more
+ * values than are worth offering. */
+static value_set *value_slot(survey *s, const char *key)
+{
+    for (uint32_t i = 0; i < s->value_key_count; i++) {
+        if (strcmp(s->label_values[i].key, key) == 0)
+            return &s->label_values[i];
+    }
+    if (s->value_key_count >= CPUI_MAX_VALUE_KEYS)
+        return NULL;
+    char *copy = strdup(key);
+    if (!copy)
+        return NULL;
+    value_set *v = &s->label_values[s->value_key_count++];
+    v->key       = copy;
+    v->count     = 0;
+    v->too_many  = false;
+    return v;
+}
+
+static void value_add(value_set *v, const char *value)
+{
+    if (!v || v->too_many || !value || !*value)
+        return;
+    for (uint32_t i = 0; i < v->count; i++) {
+        if (strcmp(v->values[i], value) == 0)
+            return;
+    }
+    if (v->count >= CPUI_MAX_VALUES) {
+        /* Released rather than kept: a list nobody will be shown is memory
+         * held for nothing, and dropping it here is what makes the
+         * high-cardinality keys cost one comparison each from now on. */
+        for (uint32_t i = 0; i < v->count; i++)
+            free(v->values[i]);
+        v->count    = 0;
+        v->too_many = true;
+        return;
+    }
+    char *copy = strdup(value);
+    if (!copy) {
+        v->too_many = true;
+        return;
+    }
+    v->values[v->count++] = copy;
+}
+
+/* `logdemo-7d9f8b6c4-x2k9p` -> `logdemo-*`.
+ *
+ * Every controller that generates a pod name also labels the pod with what it
+ * generated, so the cut is read rather than guessed. That matters: the first
+ * attempt at this cut a five-character tail as "random" and turned
+ * kube-apiserver-logagent-control-plane into kube-apiserver-logagent-control-*,
+ * because `plane` is five characters.
+ *
+ *   Deployment    pod-template-hash is in the name, between two dashes.
+ *   DaemonSet     pod-template-generation says so; the name ends in five
+ *                 random characters that appear in no label.
+ *   StatefulSet   the pod's own name is a label; the tail is its ordinal.
+ *   static pod    no controller, and the name is <component>-<node>, so the
+ *                 node -- which this cache holds -- locates the cut exactly.
+ *
+ * Anything else is a pod somebody created by hand. Its name is not generated,
+ * so it is offered whole and without a star: that is the thing to match.
+ */
+static const char *label_of(const pod_entry *e, const char *want)
+{
+    const char *p    = e->labels;
+    uint32_t    left = e->label_count;
+    const char *k, *v;
+    while (podcache_blob_next(&p, &left, &k, &v)) {
+        if (strcmp(k, want) == 0)
+            return v;
+    }
+    return NULL;
+}
+
+/* Where `-<tail>` starts at the end of `name`, or 0 for no match. */
+static size_t ends_with_dashed(const char *name, const char *tail)
+{
+    if (!tail || !*tail)
+        return 0;
+    size_t nlen = strlen(name), tlen = strlen(tail);
+    if (nlen < tlen + 2 || name[nlen - tlen - 1] != '-')
+        return 0;
+    if (strcmp(name + nlen - tlen, tail) != 0)
+        return 0;
+    return nlen - tlen - 1;
+}
+
+static void add_pod_prefix(name_set *s, const pod_entry *e)
+{
+    const char *name = e->name;
+    if (!name || !*name)
+        return;
+
+    size_t cut  = 0;
+    bool   glob = true;
+
+    const char *hash = label_of(e, "pod-template-hash");
+    if (hash && *hash) {
+        size_t hlen = strlen(hash);
+        for (const char *at = strstr(name, hash); at; at = strstr(at + 1, hash)) {
+            if (at > name && at[-1] == '-' && at[hlen] == '-') {
+                cut = (size_t)(at - name - 1);
+                break;
+            }
+        }
+    }
+
+    if (!cut && label_of(e, "pod-template-generation")) {
+        const char *dash = strrchr(name, '-');
+        if (dash && dash != name)
+            cut = (size_t)(dash - name);
+    }
+
+    if (!cut) {
+        const char *own = label_of(e, "statefulset.kubernetes.io/pod-name");
+        if (own && strcmp(own, name) == 0) {
+            const char *dash = strrchr(name, '-');
+            bool        num  = dash && dash[1];
+            for (const char *q = dash ? dash + 1 : ""; *q; q++)
+                num = num && *q >= '0' && *q <= '9';
+            if (num)
+                cut = (size_t)(dash - name);
+        }
+    }
+
+    if (!cut)
+        cut = ends_with_dashed(name, e->node);
+
+    if (!cut) {
+        /* Not generated by anything: the name itself is the answer. */
+        cut  = strlen(name);
+        glob = false;
+    }
+
+    char out[256];
+    if (cut == 0 || cut + 3 > sizeof(out))
+        return;
+    memcpy(out, name, cut);
+    if (glob) {
+        out[cut]     = '-';
+        out[cut + 1] = '*';
+        out[cut + 2] = '\0';
+    } else {
+        out[cut] = '\0';
+    }
+    name_set_add(s, out);
+}
+
 static bool survey_pod(void *ud, const pod_entry *e)
 {
     survey *s = ud;
     name_set_add(&s->namespaces, e->namespace_);
     name_set_add(&s->nodes, e->node);
 
+    add_pod_prefix(&s->pod_prefixes, e);
+
     const char *p    = e->labels;
     uint32_t    left = e->label_count;
     const char *k, *v;
-    while (podcache_blob_next(&p, &left, &k, &v))
+    while (podcache_blob_next(&p, &left, &k, &v)) {
         name_set_add(&s->label_keys, k);
+        value_add(value_slot(s, k), v);
+    }
+
+    p    = e->annotations;
+    left = e->ann_count;
+    while (podcache_blob_next(&p, &left, &k, &v))
+        name_set_add(&s->annotation_keys, k);
 
     /* Container names are held in the same pair layout with an empty value,
      * so the same walk reads them. */
@@ -151,8 +346,16 @@ static void survey_free(survey *s)
 {
     name_set_free(&s->namespaces);
     name_set_free(&s->label_keys);
+    name_set_free(&s->annotation_keys);
     name_set_free(&s->nodes);
     name_set_free(&s->containers);
+    name_set_free(&s->pod_prefixes);
+    for (uint32_t i = 0; i < s->value_key_count; i++) {
+        free(s->label_values[i].key);
+        for (uint32_t k = 0; k < s->label_values[i].count; k++)
+            free(s->label_values[i].values[k]);
+    }
+    s->value_key_count = 0;
 }
 
 /* ------------------------------------------------------- configured rules -- */
@@ -448,6 +651,35 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
     ok = ok && put_name_array(b, &sv->label_keys);
     TRY(buf_puts(b, ",\"containers\":"));
     ok = ok && put_name_array(b, &sv->containers);
+    TRY(buf_puts(b, ",\"annotationKeys\":"));
+    ok = ok && put_name_array(b, &sv->annotation_keys);
+    TRY(buf_puts(b, ",\"podPrefixes\":"));
+    ok = ok && put_name_array(b, &sv->pod_prefixes);
+
+    /* Keyed by label key, and a key with too many values to be worth choosing
+     * from is absent rather than present and empty -- the page offers a list
+     * for the keys that have one and leaves the box alone for the rest. */
+    TRY(buf_puts(b, ",\"labelValues\":{"));
+    {
+        bool first = true;
+        for (uint32_t i = 0; i < sv->value_key_count; i++) {
+            const value_set *vs = &sv->label_values[i];
+            if (vs->too_many || vs->count == 0)
+                continue;
+            if (!first)
+                TRY(buf_putc(b, ','));
+            first = false;
+            ok    = ok && put_json_string(b, vs->key, strlen(vs->key));
+            TRY(buf_puts(b, ":["));
+            for (uint32_t k = 0; k < vs->count; k++) {
+                if (k)
+                    TRY(buf_putc(b, ','));
+                ok = ok && put_json_string(b, vs->values[k], strlen(vs->values[k]));
+            }
+            TRY(buf_putc(b, ']'));
+        }
+    }
+    TRY(buf_puts(b, "}"));
     TRY(buf_puts(b, "}"));
 
     /* The configured rules, with the priority each one occupies -- which is
@@ -496,6 +728,25 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
         ok = ok && put_json_string(b, sinkcfg->sinks[i].name, strlen(sinkcfg->sinks[i].name));
     }
     TRY(buf_puts(b, "]"));
+
+    /* The field names the built-in access log parser produces. Not cluster
+     * state and not configuration: a property of this binary, which is why it
+     * is asked of the parser rather than written out here. The keys lifted out
+     * of JSON and logfmt are whatever an application chose to log and cannot
+     * be listed by anything that has not read its records -- the control plane
+     * reads none. */
+    TRY(buf_puts(b, ",\"fields\":["));
+    {
+        const char *names[64];
+        uint32_t    n = text_access_log_fields(names, LA_ARRAY_LEN(names));
+        for (uint32_t i = 0; i < n; i++) {
+            if (i)
+                TRY(buf_putc(b, ','));
+            ok = ok && put_json_string(b, names[i], strlen(names[i]));
+        }
+    }
+    TRY(buf_puts(b, "]"));
+
     /* How many are connected, against how many are listed. A page that shows
      * 512 of 800 without saying so is a page somebody reads as "these are all
      * of them". */
