@@ -120,6 +120,12 @@ static bool emit_pod(buf *b, const pod_entry *e, const char *type)
 
 /* ------------------------------------------------------------ delivering -- */
 
+/* A node name for a log line. A pod that has not been scheduled has none. */
+static const char *or_none(const char *s)
+{
+    return s && *s ? s : "(unscheduled)";
+}
+
 static void drop(subscriber *s, const char *why)
 {
     if (!s->in_use)
@@ -160,19 +166,30 @@ static void on_change(void *ud, podcache_op op, const pod_entry *e, const char *
     /* A pod is scheduled once and never migrates, but it does go from
      * unscheduled to scheduled -- so on the one occasion the node changes,
      * withdraw it from the old one before announcing it to the new. */
+    /* A change that cannot be serialised is a change the subscribers on that
+     * node never hear about, and nothing resends it: their view stays wrong
+     * until one of them reconnects. The buffer has been grown by every event
+     * before this one, so reaching here at all means memory is gone -- say so,
+     * rather than diverging in silence. */
     if (prev_node && (!e->node || strcmp(prev_node, e->node) != 0)) {
         if (emit_pod(&cp->scratch, e, "DELETED"))
             broadcast(cp, prev_node, cp->scratch.p, cp->scratch.len);
+        else
+            log_warn("control plane: could not tell node %s that a pod left it", prev_node);
     }
 
     if (op == PODCACHE_DELETE) {
         if (emit_pod(&cp->scratch, e, "DELETED"))
             broadcast(cp, e->node, cp->scratch.p, cp->scratch.len);
+        else
+            log_warn("control plane: could not announce a deletion on node %s", or_none(e->node));
         return;
     }
 
     if (emit_pod(&cp->scratch, e, "MODIFIED"))
         broadcast(cp, e->node, cp->scratch.p, cp->scratch.len);
+    else
+        log_warn("control plane: could not announce a change on node %s", or_none(e->node));
 }
 
 static void keepalive_tick(void *ud)
@@ -347,8 +364,18 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
     for (const pod_entry *e = podcache_node_first(cp->cache, node); e; e = e->next_by_node) {
         if (!e->node || strcmp(e->node, node) != 0)
             continue;
-        if (!emit_pod(&cp->scratch, e, "ADDED"))
-            break;
+        if (!emit_pod(&cp->scratch, e, "ADDED")) {
+            /* An incomplete snapshot must never be followed by SYNCED. The
+             * agent treats that marker as "this is the node, entire", and
+             * sweeps away everything it holds that the snapshot did not
+             * mention -- so finishing here would tell it to forget pods that
+             * exist. Drop it instead and let it try again. */
+            log_warn("control plane: could not serialise node %s's snapshot past %u pod(s); "
+                     "dropping the subscriber rather than claiming it is complete",
+                     node, n);
+            drop(s, "the snapshot could not be built");
+            return HTTP_ROUTE_STREAM;
+        }
         if (!send_to(s, cp->scratch.p, cp->scratch.len)) {
             /* Not a slow reader: a snapshot is written in one go, so failing
              * here means this node's slice does not fit in one subscriber's

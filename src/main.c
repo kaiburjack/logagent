@@ -208,6 +208,20 @@ static void reload_config(agent *a)
 {
     char err[CONFIG_ERROR_MAX] = { 0 };
 
+    /* A control plane has nothing to reload. Its listener, its subscriber
+     * table and its apiserver client are all built once, and every setting
+     * behind them is on config_reload_ok's refusal list -- so a reload here
+     * could only ever be refused or do nothing.
+     *
+     * Saying so and stopping is also the only safe thing: everything below
+     * reconfigures parts this mode never built, starting with a pipeline that
+     * is NULL. SIGHUP is delivered in both modes, so this is reachable with
+     * one signal. */
+    if (a->control_plane) {
+        log_info("control plane: nothing here is reloadable; ignoring");
+        return;
+    }
+
     /* An agent running on built-in defaults has nothing to reload -- unless a
      * file has appeared since it started, which is worth picking up. */
     if (!a->config_from_file && access(a->config_path, R_OK) != 0) {
@@ -428,18 +442,35 @@ static bool cp_work(void *ud)
 static bool is_ready(void *ud);
 static void sample_gauges(void *ud);
 
+/* The two rules that are about which role the binary was started in rather
+ * than about the file, so config_load cannot know them. Shared between the
+ * check that -t runs and the one startup runs, because a check that does not
+ * cover what startup refuses is a check that says yes to a deployment that
+ * will not come up. */
+static bool control_plane_config_ok(const config *c, char *err, size_t cap)
+{
+    if (!c->enrich.kubernetes) {
+        snprintf(err, cap,
+                 "--control-plane has nothing to do with enrich.kubernetes.enabled false");
+        return false;
+    }
+    if (c->enrich.source == POD_SOURCE_CONTROL_PLANE) {
+        snprintf(err, cap,
+                 "--control-plane with enrich.kubernetes.source: control_plane -- a control "
+                 "plane watches the apiserver; it does not subscribe to another one");
+        return false;
+    }
+    return true;
+}
+
 /* The control plane: one cluster-wide apiserver watch, and a listener that
  * hands each agent the slice for its own node. No files, no sinks, no queue,
  * no checkpoint -- it never reads a log. */
 static int run_control_plane(agent *a)
 {
-    if (!a->cfg->enrich.kubernetes) {
-        log_error("--control-plane has nothing to do with enrich.kubernetes.enabled false");
-        return 1;
-    }
-    if (a->cfg->enrich.source == POD_SOURCE_CONTROL_PLANE) {
-        log_error("--control-plane with enrich.kubernetes.source: control_plane -- a control "
-                  "plane watches the apiserver; it does not subscribe to another one");
+    char cperr[CONFIG_ERROR_MAX] = { 0 };
+    if (!control_plane_config_ok(a->cfg, cperr, sizeof(cperr))) {
+        log_error("%s", cperr);
         return 1;
     }
 
@@ -888,8 +919,17 @@ int main(int argc, char **argv)
             return 1;
         }
         apply_overrides(c, &a.ov);
-        printf("%s: ok -- %u sink(s), %u route(s), reading %s\n", a.config_path, c->sink_count,
-               c->routes.count, c->input.pods_dir);
+        if (a.control_plane && !control_plane_config_ok(c, err, sizeof(err))) {
+            fprintf(stderr, "%s: %s\n", a.config_path, err);
+            config_free(c);
+            return 1;
+        }
+        if (a.control_plane)
+            printf("%s: ok -- control plane, serving %s\n", a.config_path,
+                   c->control_plane.listen);
+        else
+            printf("%s: ok -- %u sink(s), %u route(s), reading %s\n", a.config_path,
+                   c->sink_count, c->routes.count, c->input.pods_dir);
         config_free(c);
         return 0;
     }

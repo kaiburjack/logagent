@@ -4717,6 +4717,54 @@ static void scenario_cp_snapshot_larger_than_the_buffer(void)
     env_done(&e);
 }
 
+/* SIGHUP must not be fatal to a control plane.
+ *
+ * The signal is handled in both roles, but a reload reconfigures parts a
+ * control plane never builds -- the first of them a pipeline that is NULL. One
+ * signal, and the process is gone; and a container that dies on a signal
+ * somebody sends by hand, or a config-reloader sidecar sends on a schedule,
+ * takes every subscription in the cluster with it. */
+static void scenario_cp_survives_sighup(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, CP_POD_LIST("checkout"));
+
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel, "");
+    if (fan < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+    CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 1, 8000));
+
+    it_signal(&cp, SIGHUP);
+    it_sleep_ms(400);
+
+    /* Still there, and still holding the cluster. */
+    unsigned long long pods = 0;
+    CHECK(it_metric(tel, "logagent_cp_pods", &pods));
+    CHECK_U64(pods, 1);
+
+    /* And it goes down on a signal that does mean go down. */
+    it_signal(&cp, SIGTERM);
+    int rc = it_wait(&cp, 10000);
+    CHECK_U64(rc, 0);
+    cp.pid = -1;
+
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
 static void scenario_k8s_static_pod(void)
 {
     env e;
@@ -6286,6 +6334,7 @@ int main(int argc, char **argv)
     test_run("k8s app label first wins", scenario_k8s_app_label_first_wins);
     test_run("k8s static pod identity", scenario_k8s_static_pod);
     test_run("control plane end to end", scenario_control_plane_end_to_end);
+    test_run("control plane survives SIGHUP", scenario_cp_survives_sighup);
     test_run("control plane client staleness counts from startup",
              scenario_cp_client_staleness_counts_from_startup);
     test_run("control plane snapshot larger than the buffer",
