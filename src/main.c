@@ -421,6 +421,7 @@ static bool cp_work(void *ud)
 }
 
 static bool is_ready(void *ud);
+static void sample_gauges(void *ud);
 
 /* The control plane: one cluster-wide apiserver watch, and a listener that
  * hands each agent the slice for its own node. No files, no sinks, no queue,
@@ -470,6 +471,13 @@ static int run_control_plane(agent *a)
     a->server = http_server_start(a->loop, a->cfg->telemetry.listen, is_ready, a);
     if (!a->server)
         return 1;
+
+    /* The same once-a-second sampler the agent runs. Without it the control
+     * plane reports zero resident bytes and zero uptime, which reads as a
+     * broken exporter rather than a role that has no files to count. */
+    if (!loop_timer_add(a->loop, 1000, 1000, sample_gauges, a))
+        return 1;
+    sample_gauges(a);
 
     loop_set_work(a->loop, cp_work, a);
     log_info("logagent %s control plane started", LOGAGENT_VERSION);
@@ -551,7 +559,9 @@ static void sample_gauges(void *ud)
     metric_set(a->m.log_suppressed, log_suppressed_count());
     metric_set(a->m.live_bytes, record_live_bytes());
     metric_set(a->m.live_records, record_live_count());
-    metric_set(a->m.files, watcher_source_count(a->watcher));
+    /* There is no watcher in control-plane mode: it reads no logs. Everything
+     * above still applies -- it has memory, an uptime and a log of its own. */
+    metric_set(a->m.files, a->watcher ? watcher_source_count(a->watcher) : 0);
     for (unsigned i = 0; i < a->sink_count; i++)
         sink_sample_gauges(a->sinks[i]);
 }

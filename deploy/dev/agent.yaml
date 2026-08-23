@@ -14,6 +14,14 @@ metadata:
   name: logagent-dev
 ---
 # Reading pod labels means reading pods. Nothing else, and only pods.
+#
+# With `enrich.kubernetes.source: control_plane` below, the agent no longer
+# reads them at all -- the ClusterRole and its binding are kept only so that
+# switching `source` back to `apiserver` still works. Deleting them, and
+# setting `automountServiceAccountToken: false` on the DaemonSet, is what turns
+# "two hundred nodes may list every pod in the cluster" into "two pods may",
+# and it is the whole security argument for this change. Do it once you are
+# confident you will not be switching back.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -113,6 +121,23 @@ data:
       kubernetes:
         enabled: true
         resync: 10m
+        # Where pod metadata comes from. `apiserver` is the default and means
+        # this agent opens its own LIST and WATCH -- one watcher per node,
+        # which is what every kubelet already does and is fine until the node
+        # count makes it not.
+        #
+        # `control_plane` means one deployment watches for the whole cluster
+        # and streams this node its slice. On this one-node cluster it saves
+        # nothing; it is here because it is the only shape that lets the agents
+        # give up pod RBAC entirely, and the only one that can grow to watching
+        # resources an agent cannot see for itself.
+        #
+        # Switching back is deleting these four lines. The agent does not need
+        # the control plane to start.
+        source: control_plane
+        control_plane:
+          endpoint: logagent-control-plane.logagent-dev:9551
+          token_file: /etc/logagent-cp/token
 
     parse:
       json:
@@ -225,6 +250,7 @@ spec:
             - {name: varlog, mountPath: /var/log, readOnly: true}
             - {name: positions, mountPath: /var/lib/logagent}
             - {name: config, mountPath: /etc/logagent}
+            - {name: cp-token, mountPath: /etc/logagent-cp, readOnly: true}
       volumes:
         - name: work
           hostPath: {path: /work, type: Directory}
@@ -234,3 +260,5 @@ spec:
           hostPath: {path: /var/lib/logagent, type: DirectoryOrCreate}
         - name: config
           configMap: {name: logagent}
+        - name: cp-token
+          secret: {secretName: logagent-control-plane}

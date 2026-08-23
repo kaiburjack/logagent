@@ -1,0 +1,262 @@
+# The control plane: one apiserver watch for the whole cluster, and a stream of
+# each node's slice to the agent on it.
+#
+#   scripts/devpod.sh run make          # build the binary first
+#   kubectl apply -f deploy/dev/controlplane.yaml
+#
+# Then switch the agents over by setting, in the ConfigMap in agent.yaml:
+#
+#   enrich:
+#     kubernetes:
+#       source: control_plane
+#       control_plane:
+#         endpoint: logagent-control-plane.logagent-dev:9551
+#         token_file: /etc/logagent-cp/token
+#
+# and mounting the same Secret. Roll the binary to every node *before* changing
+# the ConfigMap: an unknown key is a fatal startup error, not a warning, so a
+# ConfigMap carrying `source:` in front of an old binary stops log collection
+# rather than degrading it.
+#
+# Same image, same binary, same config file -- `--control-plane` is the only
+# difference. That is deliberate: one thing to build, one thing to version, and
+# a configuration mistake fails on both roles rather than only the one nobody
+# was watching.
+---
+# Its own identity, so that the agents can lose theirs. The whole security
+# argument for this component is that two pods get to read every pod in the
+# cluster instead of two hundred; that only counts once the DaemonSet's
+# ClusterRoleBinding is actually deleted.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: logagent-control-plane
+  namespace: logagent-dev
+---
+# Reusing the agent's ClusterRole: it already grants exactly get/list/watch on
+# pods and nothing else, which is precisely what a cluster-wide watch needs.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: logagent-control-plane
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: logagent
+subjects:
+  - kind: ServiceAccount
+    name: logagent-control-plane
+    namespace: logagent-dev
+---
+# The shared secret both ends present and check.
+#
+# This is a development value in a file in git, which is fine for a kind
+# cluster and is not how a real one should get it -- generate it, put it in a
+# Secret manager, and let it arrive here by whatever the cluster already uses.
+#
+# On what this protects: the stream is read-only, so an attacker who reaches it
+# learns one node's pod labels and can change nothing. The bar rises the moment
+# the control plane starts pushing rules that decide whether logs ship at all,
+# and at that point this wants to be a TokenReview against the apiserver so
+# that each agent proves its own identity rather than sharing one.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: logagent-control-plane
+  namespace: logagent-dev
+type: Opaque
+stringData:
+  token: dev-only-not-a-real-secret-b6f1c2
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logagent-control-plane
+  namespace: logagent-dev
+data:
+  config.yaml: |
+    # Only the two blocks below are read in this mode. The sink and route are
+    # ignored -- it never opens a log file -- but they are still parsed and
+    # validated, which is the point: one configuration shape for both roles
+    # means a typo fails here too, rather than only on the node nobody checked.
+    enrich:
+      kubernetes:
+        enabled: true
+        # No `source:` here. A control plane watches the apiserver; it does not
+        # subscribe to another control plane, and saying so is an error rather
+        # than a loop.
+        #
+        # Cluster-wide, so this is the list that has to paginate. It walks 500
+        # pods at a time and follows the continue token.
+        resync: 10m
+        # Cluster-wide, not per node. The per-node default of 512 is about a
+        # fortieth of what two hundred nodes hold, and over the cap the cache
+        # thrashes rather than plateaus.
+        max_pods: 100000
+
+    control_plane:
+      listen: 0.0.0.0:9551
+      # One slot per agent, plus room to answer the ones being refused.
+      max_subscribers: 512
+      # Sent to every subscriber on this interval. It re-arms the agent's idle
+      # deadline -- a node whose pods are not changing produces no other
+      # traffic at all -- and a failed write is how a peer that vanished
+      # without a FIN gets noticed.
+      keepalive: 20s
+      # Per subscriber. Past this the subscriber is dropped rather than queued
+      # for: it reconnects and gets a fresh snapshot, which is bounded, whereas
+      # buffering for a peer that has stopped reading is not.
+      subscriber_buffer: 1MB
+      token_file: /etc/logagent-cp/token
+
+    telemetry:
+      listen: 0.0.0.0:9550
+      log_level: info
+---
+# ClusterIP, deliberately not headless.
+#
+# conn.c's resolver caches one address for a minute and takes only the first
+# result -- it never walks ai_next. A headless Service would therefore pin each
+# agent to whichever pod DNS happened to return first and leave it there, with
+# no failover and no spreading. A ClusterIP lets kube-proxy pick per connection.
+apiVersion: v1
+kind: Service
+metadata:
+  name: logagent-control-plane
+  namespace: logagent-dev
+spec:
+  type: ClusterIP
+  selector:
+    app: logagent-control-plane
+  ports:
+    - {name: fanout, port: 9551, targetPort: fanout}
+    - {name: telemetry, port: 9550, targetPort: telemetry}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logagent-control-plane
+  namespace: logagent-dev
+spec:
+  # Two, so a rolling restart never leaves the fleet without a source. They do
+  # not coordinate and do not need to: this is read-only fan-out, so there is
+  # nothing to elect a leader for. They will be at slightly different points in
+  # the apiserver's stream, which is why every entry carries the
+  # resourceVersion it was built from and an agent refuses an update older than
+  # the one it holds -- otherwise a reconnect onto the further-behind replica
+  # could walk a label backwards, and a label that trips an exclude rule
+  # retires a source permanently.
+  replicas: 2
+  strategy:
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels:
+      app: logagent-control-plane
+  template:
+    metadata:
+      labels:
+        app: logagent-control-plane
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9550"
+        prometheus.io/path: /metrics
+        # No sidecar. It would add an Envoy in front of a long-lived streaming
+        # connection for no benefit, and one more container writing logs that
+        # are not the point.
+        sidecar.istio.io/inject: "false"
+    spec:
+      serviceAccountName: logagent-control-plane
+      # Nothing forces them apart in a one-node kind cluster, but on a real one
+      # two replicas on the same node is one replica with extra steps.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {app: logagent-control-plane}
+      containers:
+        - name: logagent
+          image: gcc:16-trixie
+          command:
+            - /work/build/logagent
+            - --control-plane
+            - -c
+            - /etc/logagent/config.yaml
+          env:
+            - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+            - {name: POD_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+          ports:
+            - {name: fanout, containerPort: 9551}
+            - {name: telemetry, containerPort: 9550}
+          # readyz means "my first list of the cluster has completed" in this
+          # mode. A replica that answered before then would be telling every
+          # agent that its node has no pods, and an agent cannot tell that from
+          # the truth -- so staying out of the Service endpoints until then is
+          # the cheapest place to prevent it.
+          readinessProbe:
+            httpGet: {path: /readyz, port: telemetry}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: telemetry}
+            periodSeconds: 10
+          resources:
+            # A cluster's worth of pods, not a node's: about 120 bytes of entry
+            # plus its labels and annotations each, and annotations are capped
+            # at 4 KB apiece. Twenty thousand pods is 8-12 MB typical and rather
+            # more if every pod carries a full last-applied-configuration.
+            requests: {cpu: 100m, memory: 256Mi}
+            # CPU only, for the reason every other container here gives: a
+            # memory limit turns a spike into a kill.
+            limits: {cpu: "2"}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: config, mountPath: /etc/logagent}
+            - {name: token, mountPath: /etc/logagent-cp, readOnly: true}
+      volumes:
+        - name: work
+          hostPath: {path: /work, type: Directory}
+        - name: config
+          configMap: {name: logagent-control-plane}
+        - name: token
+          secret: {secretName: logagent-control-plane}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: logagent-control-plane
+  namespace: logagent-dev
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: logagent-control-plane}
+---
+# The only access control there is, since there is no TLS here.
+#
+# Worth knowing before relying on it: this kind cluster runs kindnet, which
+# does not implement NetworkPolicy at all. Applied here the policy is
+# documentation and nothing else -- it takes effect only on a cluster whose CNI
+# enforces it (Calico, Cilium, GKE Dataplane V2). The decision to run the
+# fan-out without TLS rests on that enforcement being real in production.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: logagent-control-plane
+  namespace: logagent-dev
+spec:
+  podSelector:
+    matchLabels: {app: logagent-control-plane}
+  policyTypes: [Ingress]
+  ingress:
+    # The fan-out: agents only.
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels: {app: logagent}
+      ports:
+        - {protocol: TCP, port: 9551}
+    # Metrics: anything that scrapes. Narrow this to the Prometheus pod on a
+    # cluster where that is known.
+    - ports:
+        - {protocol: TCP, port: 9550}
