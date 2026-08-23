@@ -117,4 +117,9 @@ bool watcher_blocked(const watcher *w);
 
 uint32_t watcher_source_count(const watcher *w);
 
+/* How many files are held unread because a filter asked about a label the pod
+ * cache could not answer. Zero almost always; when it is not, the answer they
+ * are waiting for is worth acting on the moment it arrives. */
+uint32_t watcher_deferred_count(const watcher *w);
+
 #endif /* LOGAGENT_WATCHER_H */

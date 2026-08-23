@@ -4372,6 +4372,78 @@ static void scenario_control_plane_end_to_end(void)
     env_done(&e);
 }
 
+/* A file deferred on a label the cache could not answer is adopted as soon as
+ * the answer arrives -- not on the next tree scan.
+ *
+ * The scan interval here is thirty seconds, far longer than the test waits, so
+ * a pass means the watcher was told rather than that it looked. Before, the
+ * only thing that reconsidered a deferred file was the periodic scan, so a
+ * filter on a pod label could hold a container's logs for a full interval
+ * after everything needed to decide had been in memory. */
+static void scenario_metadata_arrival_wakes_deferred_files(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    /* Nothing known at first: the cache lists, and the pod is not in it. */
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                           "\"items\":[]}");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    /* Not k8s_config_for: this case needs an include rule and a scan interval
+     * long enough for the result to mean something, so the config is written
+     * out in full here. */
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 30s\n"
+               "  include:\n"
+               "    - { label: \"app=checkout\" }\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "    resync: 1s\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "held until the label is known");
+
+    /* Deferred: the pod is not in the cache, so the include rule cannot be
+     * evaluated and guessing either way would be wrong. */
+    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
+    CHECK_U64(it_count_lines(e.out), 0);
+
+    /* Now the apiserver knows about it. The next relist fills the cache, and
+     * the file must be picked up long before the thirty-second scan. */
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    CHECK(expect_lines(&e, 1, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 0, 5000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_k8s_static_pod(void)
 {
     env e;
@@ -5855,6 +5927,8 @@ int main(int argc, char **argv)
     test_run("k8s app label first wins", scenario_k8s_app_label_first_wins);
     test_run("k8s static pod identity", scenario_k8s_static_pod);
     test_run("control plane end to end", scenario_control_plane_end_to_end);
+    test_run("metadata arrival wakes deferred files",
+             scenario_metadata_arrival_wakes_deferred_files);
     test_run("k8s workload dimensions", scenario_k8s_workload_dimensions);
     test_run("route istio by response code", scenario_route_istio_by_response_code);
     test_run("route istio from a text access log",

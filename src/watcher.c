@@ -969,3 +969,8 @@ uint32_t watcher_source_count(const watcher *w)
 {
     return w->count;
 }
+
+uint32_t watcher_deferred_count(const watcher *w)
+{
+    return w->deferred_count;
+}

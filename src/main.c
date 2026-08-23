@@ -44,6 +44,9 @@
  * settle before reading the file, or we would read it mid-swap. */
 #define RELOAD_DEBOUNCE_MS 500u
 
+/* A floor under how often pod metadata arriving may trigger a rescan. */
+#define META_POKE_MIN_MS 1000u
+
 /* Settings the command line can override. They are re-applied after every
  * reload, so a flag always wins over the file -- which is what someone
  * debugging with "-l debug" expects. */
@@ -65,6 +68,8 @@ typedef struct {
     watcher     *watcher;
     pipeline    *pipe;
     config      *cfg;
+    uint32_t     meta_gen_seen;
+    uint64_t     meta_poke_ms;
     k8s         *k8s;
     cpclient    *cpc; /* the other way to fill the same cache */
     cpserver    *cps; /* control-plane mode only */
@@ -496,6 +501,25 @@ static bool agent_work(void *ud)
      * from a timer of its own: it has to make progress even when no logs are
      * moving, and the work function is the one thing that always runs. */
     podsrc_tick(a, now);
+
+    /* A file held back by a label filter is reconsidered only on a full tree
+     * scan, so the answer it was waiting for could sit in the cache for a
+     * whole input.scan_interval before anything looked. Nothing told the
+     * watcher that metadata had arrived. Now something does.
+     *
+     * Both guards matter. Deferred files are the rare case -- almost every
+     * cluster has none -- and watcher_scan() stats every file and is quadratic
+     * in the number of open ones, so poking on every cache change would be a
+     * scan storm paid for by everybody to help nobody. And the interval floor
+     * keeps a busy cluster's churn from turning into a rescan per iteration. */
+    if (a->watcher && watcher_deferred_count(a->watcher) > 0) {
+        uint32_t gen = a->meta.generation ? a->meta.generation(a->meta.ud) : 0;
+        if (gen != a->meta_gen_seen && now - a->meta_poke_ms >= META_POKE_MIN_MS) {
+            a->meta_gen_seen = gen;
+            a->meta_poke_ms  = now;
+            watcher_scan(a->watcher);
+        }
+    }
 
     uint64_t live_before = record_live_count();
     for (unsigned i = 0; i < a->sink_count; i++) {
