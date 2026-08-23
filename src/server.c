@@ -446,7 +446,11 @@ static void on_accept(void *ud, uint32_t events)
         return;
 
     for (;;) {
-        struct sockaddr_storage sa;
+        /* Zeroed rather than merely passed in: accept4 fills this on success
+         * for the socket types we use, but nothing in the API promises it, and
+         * ss_family is read below. AF_UNSPEC then simply leaves the peer
+         * unknown, which the caller already has to handle. */
+        struct sockaddr_storage sa   = { 0 };
         socklen_t               slen = sizeof(sa);
         int fd = accept4(srv->listen_fd, (struct sockaddr *)&sa, &slen,
                          SOCK_NONBLOCK | SOCK_CLOEXEC);

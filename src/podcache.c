@@ -546,11 +546,6 @@ uint32_t podcache_count(const podcache *pc)
     return pc->pod_count;
 }
 
-uint32_t podcache_generation(const podcache *pc)
-{
-    return pc->generation;
-}
-
 const pod_entry *podcache_node_first(const podcache *pc, const char *node)
 {
     if (!pc->node_buckets || !node || !*node)

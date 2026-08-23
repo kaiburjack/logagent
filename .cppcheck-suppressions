@@ -28,6 +28,12 @@ truncLongCastAssignment:src/util.c
 # exists to prevent.
 variableScope:src/http.c
 
+# load64() is inside `#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__`, and
+# cppcheck analyses one configuration -- it picks the other one, where the
+# eight-bytes-at-a-time matcher is compiled out and nothing calls it. On every
+# machine this actually builds for, it is called once per match.
+unusedFunction:src/snappy.c
+
 # tm() is called ten times in tailer.c and cppcheck sees none of them. Worth
 # keeping the check for the rest of the tree: it is what found nine exported
 # functions that had no callers left anywhere.

@@ -142,7 +142,6 @@ void podcache_set_synced(podcache *pc, bool synced);
 bool podcache_synced(const podcache *pc);
 
 uint32_t podcache_count(const podcache *pc);
-uint32_t podcache_generation(const podcache *pc);
 
 /* Fills in the pod_meta view that route.c and the filters already speak. */
 void podcache_pod_meta(podcache *pc, pod_meta *out);
