@@ -121,10 +121,39 @@ else
   WARNINGS += $(WARNINGS_CLANG)
 endif
 
-CFLAGS   ?= -O2 -g
+# Link-time optimisation, spelled the way each compiler wants it. `auto` lets
+# GCC pick the parallelism; thin is the only LTO worth having from clang, which
+# is what `zig cc` is.
+ifeq ($(IS_CLANG),0)
+  LTO := -flto=auto
+else
+  LTO := -flto=thin
+endif
+
+# -O3 and LTO together, measured on scripts/allocdrill.sh over a fixed corpus:
+# 0.735s -> 0.690s of CPU for 1.6M lines, about 5%, with RSS unchanged and two
+# seconds more build time. Almost all of it is the LTO -- this agent is
+# thirty-odd translation units that call each other constantly, and nothing
+# could be inlined across them before.
+#
+# What is deliberately absent is -march. The obvious next step is not one: on
+# this workload -mcpu=native measured as no change at all, because the hot
+# paths are libc's string functions -- already dispatched at runtime to the
+# best version for the actual CPU -- and byte-serial parsing the vectoriser
+# does not touch. It would also be wrong in an image: the binary is built once
+# and runs on whatever nodes exist, and one older than the builder gets SIGILL
+# rather than a slowdown.
+CFLAGS   ?= -O3 -g $(LTO)
+
+# -ffunction-sections and -fdata-sections give every function and object its
+# own section, which is what lets --gc-sections below drop the ones nothing
+# reaches. Worth 79 KB of .text on the static binary -- mostly inside mbedTLS,
+# whose unused algorithms are already off in logagent_mbedtls_config.h but
+# which still carries functions no client path calls.
+#
 # override, so that the warning set survives a CFLAGS given on the command line
 # -- including the one the cross-builds below pass to pick a different -O.
-override CFLAGS += -std=c11 $(WARNINGS) -fno-common
+override CFLAGS += -std=c11 $(WARNINGS) -fno-common -ffunction-sections -fdata-sections
 
 # `override` again, and not optional: CFLAGS carries an override origin from the
 # line above, and GNU make ignores an ordinary assignment to such a variable.
@@ -138,7 +167,7 @@ ifeq ($(ASAN),1)
   # -fsanitize-address-use-after-scope catches a pointer to a block-scoped
   # local outliving its block, which is exactly the shape of half the
   # borrowed-pointer rules in this tree.
-  override CFLAGS := $(filter-out -O2,$(CFLAGS)) -O1 -fno-omit-frame-pointer \
+  override CFLAGS := $(filter-out -O2 -O3 -flto=%,$(CFLAGS)) -O1 -fno-omit-frame-pointer \
                      -fsanitize=address,undefined -fno-sanitize-recover=all \
                      -fsanitize-address-use-after-scope
   LDFLAGS += -fsanitize=address,undefined
@@ -193,13 +222,22 @@ override CFLAGS += -DLOGAGENT_WRAP_MALLOC
 # wrap flags cannot resolve __real_malloc, so the two must never come apart.
 override LDFLAGS += $(WRAP_LDFLAGS)
 
+# Drops every section nothing references, which is only possible because the
+# objects were compiled one section per function. See the CFLAGS above.
+override LDFLAGS += -Wl,--gc-sections
+
 MBEDTLS_CFLAGS ?= -O2 -std=c11 -Wall -fno-common
+# Appended after the sanitiser block below rewrites the variable, and with
+# override so that a command-line MBEDTLS_CFLAGS still gets them: the dead code
+# --gc-sections removes is mostly in here, and it can only remove what was
+# compiled into its own section.
 ifeq ($(ASAN),1)
   # AddressSanitizer, yes: a buffer bug inside a TLS library is exactly the
   # kind we want to hear about. UBSan, no: the bignum code wraps unsigned
   # arithmetic on purpose and -fno-sanitize-recover would abort on it.
   MBEDTLS_CFLAGS := -O1 -std=c11 -Wall -fno-common -fno-omit-frame-pointer -fsanitize=address
 endif
+override MBEDTLS_CFLAGS += -ffunction-sections -fdata-sections
 
 .PHONY: all test itest analyze analyze-gcc analyze-clang analyze-cppcheck analyze-tidy \
         fuzz fuzz-build fuzz-regress valgrind leakdrill \
@@ -500,13 +538,23 @@ static: static-amd64 static-arm64
 
 # -s strips the release binaries: debug information is an order of magnitude
 # larger than the code and never reaches the FROM scratch image anyway.
+# RELEASE_OPT rather than a literal, so that the cross-builds, native-static
+# and therefore the image are all compiled the same way. Two release binaries
+# built at different optimisation levels is the setup where a bug reproduces on
+# one architecture and not the other. No -g: these link with -s.
+#
+# The LTO here is clang's, through zig, and is not exercised by any local
+# target -- there is no zig in the dev builder. It fails at the link if it
+# fails at all.
+RELEASE_OPT ?= -O3 $(LTO)
+
 static-amd64:
 	$(MAKE) BUILD=$(BUILD)/amd64 CC="$(ZIG) cc -target x86_64-linux-musl" \
-	        CFLAGS="-O2" LDFLAGS="-static -s" all
+	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="-static -s" all
 
 static-arm64:
 	$(MAKE) BUILD=$(BUILD)/arm64 CC="$(ZIG) cc -target aarch64-linux-musl" \
-	        CFLAGS="-O2" LDFLAGS="-static -s" all
+	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="-static -s" all
 
 # The image is built from this: one statically linked binary for whatever
 # architecture the build is running on. `docker buildx` runs it once per
@@ -514,7 +562,7 @@ static-arm64:
 # Dockerfile -- and why this differs from `static`, which cross-builds both
 # from a workstation with zig.
 native-static:
-	$(MAKE) BUILD=$(BUILD)/static LDFLAGS="-static -s" all
+	$(MAKE) BUILD=$(BUILD)/static CFLAGS="$(RELEASE_OPT)" LDFLAGS="-static -s" all
 
 clean:
 	rm -rf $(BUILD)
