@@ -1,0 +1,118 @@
+#!/bin/sh
+# Allocations per log line, over a fixed corpus.
+#
+#   scripts/devpod.sh run "sh scripts/allocdrill.sh"
+#   scripts/devpod.sh run "PROF='valgrind --tool=dhat --dhat-out-file=/tmp/dhat.json' sh scripts/allocdrill.sh"
+#   scripts/devpod.sh run "PROF='valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out' sh scripts/allocdrill.sh"
+#
+# The corpus is written before the agent starts and the agent runs until it has
+# read all of it, so two runs process exactly the same bytes. That is what
+# makes a few percent readable: memdrill.sh writes for a fixed *time*, and two
+# runs of that differ by more than the thing being measured. Repeatability here
+# is about 1% on CPU and 0.5% on RSS.
+#
+# What the numbers say about this agent:
+#
+#   Allocations per line is 1.0, and 99.6% of every allocation it makes is
+#   record_new -- one block per log line, 133 bytes on average, carrying the
+#   header, the message and the lifted fields together. There is no second
+#   thing to find; everything else is startup and per-file.
+#
+#   The allocator is about 6% of the agent's instructions, and about 405
+#   instructions go into each allocation-and-free pair. That is the whole
+#   budget available to anything that sets out to allocate less.
+#
+# Which is why there is no record pool. Recycling records is easy and it works
+# -- 60% of allocations can be removed by keeping freed blocks in size classes
+# -- but at 405 instructions each that is under 3% of instructions, and it
+# moves neither CPU seconds nor RSS out of the noise. The memory does not come
+# back either: blocks the pool holds are blocks glibc would have held anyway.
+# Anything proposed here should have to show one of the two on this drill: less
+# RSS at the same CPU, or less CPU at the same RSS.
+#
+# Where the time actually goes, from callgrind self costs: JSON parsing ~17%,
+# building the Loki payload ~10%, memcpy 4%, snappy 4%.
+set -e
+ulimit -n 4096 2>/dev/null || true
+R=/tmp/allocdrill
+N=${N:-16}          # containers
+LINES=${LINES:-4000} # lines per container
+
+rm -rf $R; mkdir -p $R/pods
+i=0
+while [ $i -lt $N ]; do
+  i=$((i+1))
+  d=$R/pods/ns${i}_pod${i}_$(printf '%08d-0000-0000-0000-000000000000' $i)/app
+  mkdir -p "$d"
+  awk -v n="$LINES" -v c="$i" 'BEGIN{
+    for (j = 1; j <= n; j++)
+      printf "2026-08-23T10:00:00.000000000Z stdout F {\"level\":\"info\",\"msg\":\"line %d container %d\",\"response_code\":200,\"duration\":12}\n", j, c
+  }' > "$d/0.log"
+done
+TOTAL=$((N * LINES))
+
+cat > $R/config.yaml <<YAML
+input:
+  pods_dir: $R/pods
+  start_position: beginning
+  read_chunk: 16KB
+  inflight_per_file: 8192
+enrich:
+  workload_metrics: true
+buffer:
+  max_bytes: 16MB
+sinks:
+  - name: loki
+    type: loki
+    url: http://loki.loki-dev:3100/loki/api/v1/push
+    queue_records: 200000
+    queue_bytes: 16MB
+    batch_bytes: 8MB
+    batch_entries: 100000
+    batch_timeout: 500ms
+routes:
+  - { match: {}, sinks: [loki] }
+YAML
+
+$PROF ./build/logagent -c $R/config.yaml -p $R/positions -a 127.0.0.1:19621 -l warn \
+    >/dev/null 2>$R/err &
+PID=$!
+
+# Until every line has been read, or a ceiling that is generous even under
+# valgrind. Polling the agent's own counter rather than sleeping is what keeps
+# the two runs comparable.
+waited=0
+while [ $waited -lt 600 ]; do
+  read_so_far=$(wget -qO- http://127.0.0.1:19621/metrics 2>/dev/null |
+      awk '/^logagent_lines_read_total/{s+=$2} END{printf "%d", s+0}')
+  [ "$read_so_far" -ge "$TOTAL" ] && break
+  sleep 1
+  waited=$((waited + 1))
+done
+sleep 2
+
+CPU=$(awk '{print ($14+$15)/'"$(getconf CLK_TCK)"'}' /proc/$PID/stat)
+RSS=$(awk '/^VmRSS/{print $2}' /proc/$PID/status)
+wget -qO- http://127.0.0.1:19621/metrics 2>/dev/null > $R/m.txt
+python3 - "$CPU" "$RSS" "$TOTAL" <<'PY'
+import sys
+m = {}
+for line in open('/tmp/allocdrill/m.txt'):
+    if line.startswith('#'):
+        continue
+    k, _, v = line.rpartition(' ')
+    try:
+        m[k.strip()] = float(v)
+    except ValueError:
+        pass
+lines = sum(v for k, v in m.items() if k.startswith('logagent_lines_read_total'))
+alloc = m.get('logagent_alloc_calls_total{kind="allocate"}', 0)
+want  = float(sys.argv[3])
+print('lines read        %12.0f  of %.0f%s' % (lines, want, '' if lines >= want else '   INCOMPLETE'))
+print('allocations       %12.0f' % alloc)
+print('allocations/line  %12.3f' % (alloc / lines if lines else 0))
+print('cpu seconds       %12s' % sys.argv[1])
+print('rss kB            %12s' % sys.argv[2])
+PY
+kill -TERM $PID 2>/dev/null || true
+wait $PID 2>/dev/null || true
