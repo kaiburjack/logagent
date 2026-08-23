@@ -114,6 +114,14 @@ void buf_consume(buf *b, size_t n);
 
 /* ----------------------------------------------------------------- time -- */
 
+/* Percent-encodes a query-string value. Returns false if it does not fit.
+ *
+ * Needed for the apiserver's `continue` token, which is base64 and therefore
+ * contains '+', '/' and '=' -- and in a query string a literal '+' means a
+ * space, so passing one through unencoded silently corrupts the token and the
+ * next page is refused. */
+bool url_escape_query(char *dst, size_t cap, const char *src);
+
 /* Spreads a repeating delay over [0.75x, 1.25x).
  *
  * Every agent in a DaemonSet starts within a second of its neighbours and then

@@ -740,7 +740,7 @@ static bool bind_enrich(binder *b, yaml_node *root)
                          &en->resync_ms) &&
            bind_u32(b, k, "max_labels_per_pod", "enrich.kubernetes.max_labels_per_pod", 1, 256,
                     &en->max_labels_per_pod) &&
-           bind_u32(b, k, "max_pods", "enrich.kubernetes.max_pods", 8, 8192, &en->max_pods) &&
+           bind_u32(b, k, "max_pods", "enrich.kubernetes.max_pods", 8, 262144, &en->max_pods) &&
            bind_duration(b, k, "startup_grace", "enrich.kubernetes.startup_grace", 0, 60000,
                          &en->startup_grace_ms) &&
            bind_string(b, k, "endpoint", "enrich.kubernetes.endpoint", &en->endpoint) &&

@@ -24,9 +24,15 @@
 #define K8S_BACKOFF_BASE 1000u
 #define K8S_BACKOFF_MAX  60000u
 
-/* A node's worth of pods, listed in one response. 110 pods is the kubelet's
- * default ceiling; at a few kilobytes each this is generous. */
-#define K8S_MAX_LIST_BYTES (16u * 1024 * 1024)
+/* One page of a list. A node's worth of pods arrives in a single page and the
+ * pagination never engages; a cluster's does not, and 16 MB of response is
+ * about 25 nodes' worth before the cap below refuses it outright. */
+#define K8S_LIST_PAGE 500u
+
+/* The ceiling on one page, not on a cluster. Kept generous because a list
+ * served from the apiserver's watch cache -- which is what resourceVersion=0
+ * asks for -- may ignore `limit` and hand back everything in one response. */
+#define K8S_MAX_LIST_BYTES (64u * 1024 * 1024)
 
 /* A watch is silent between events. What has to be noticed is a connection
  * that has stopped saying anything at all, and the apiserver's bookmarks make
@@ -54,6 +60,7 @@ struct k8s {
     char     host[256];
     uint16_t port;
     char     node[256];
+    bool     all_nodes;
     char    *ca_file;
     char    *token_file;
     bool     insecure;
@@ -67,6 +74,11 @@ struct k8s {
     uint64_t  resync_at_ms;
 
     char resource_version[32];
+    /* Pagination across a cluster-wide list. The token is opaque base64 and
+     * carries its own resourceVersion, which is why a continue request must
+     * not also send one. */
+    char     continue_token[2048];
+    uint32_t list_kept;
     char token[8192];
     char auth[8256];
 
@@ -100,6 +112,12 @@ static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...)
     va_end(ap);
 
     metric_inc(k->m_errors);
+
+    /* Start the next attempt from the beginning. A continue token belongs to
+     * one snapshot; resuming a half-walked list after an error would sweep
+     * away every pod the pages we never reached would have confirmed. */
+    k->continue_token[0] = '\0';
+    k->list_kept         = 0;
 
     /* The shift is what bounds this, not the clamp: six doublings from one
      * second reach 32s, so K8S_BACKOFF_MAX was never the ceiling it looked
@@ -197,16 +215,35 @@ static void list_done(void *ud, const http_response *r)
     }
 
     /* Mark and sweep: a LIST is the truth, so anything it does not mention is
-     * gone, however the cache came to believe otherwise. */
-    podcache_mark_unseen(k->cache);
+     * gone, however the cache came to believe otherwise. Marking happens once,
+     * on the first page; the sweep waits until the last, or a list spanning
+     * pages would delete everything the earlier pages had just confirmed. */
+    if (!k->continue_token[0])
+        podcache_mark_unseen(k->cache);
 
-    uint32_t          kept  = 0;
     const json_value *items = json_object_get(doc, "items");
     if (items && items->kind == JSON_ARRAY)
         for (uint32_t i = 0; i < items->u.arr.count; i++)
             if (podcache_put(k->cache, items->u.arr.items[i]))
-                kept++;
+                k->list_kept++;
 
+    /* More pages? A list served from the watch cache ignores `limit` and
+     * returns no token, so an absent one means this was the whole thing. */
+    jstr cont = jstr_of(json_object_get(meta, "continue"));
+    if (cont.s && cont.len > 0) {
+        if (!jstr_copy(k->continue_token, sizeof(k->continue_token), cont)) {
+            arena_free(&a);
+            fail(k, now, "the pod list's continue token was too long");
+            return;
+        }
+        arena_free(&a);
+        start_list(k, now);
+        return;
+    }
+
+    k->continue_token[0] = '\0';
+    uint32_t kept        = k->list_kept;
+    k->list_kept         = 0;
     podcache_sweep(k->cache);
 
     arena_free(&a);
@@ -215,7 +252,7 @@ static void list_done(void *ud, const http_response *r)
     k->attempt  = 0;
     k->have_err = false;
     if (!podcache_synced(k->cache))
-        log_info("kubernetes: %u pod(s) on this node", kept);
+        log_info("kubernetes: %u pod(s) %s", kept, k->all_nodes ? "in the cluster" : "on this node");
     else
         log_debug("kubernetes: relisted, %u pod(s)", kept);
     podcache_set_synced(k->cache, true);
@@ -231,7 +268,7 @@ static void start_list(k8s *k, uint64_t now_ms)
         return;
     }
 
-    char path[512];
+    char path[4096];
     /* resourceVersion=0 matters more than it looks. Without it the apiserver
      * treats the LIST as a consistent read: it goes to etcd and range-scans
      * every pod in the cluster, then applies the field selector server-side --
@@ -242,9 +279,25 @@ static void start_list(k8s *k, uint64_t now_ms)
      *
      * The cache may be slightly behind, which is the whole trade. It is safe
      * here because the watch that follows resumes from the resourceVersion
-     * this list returned, so nothing between the two is missed. */
-    snprintf(path, sizeof(path), "/api/v1/pods?fieldSelector=spec.nodeName=%s&resourceVersion=0",
-             k->node);
+     * this list returned, so nothing between the two is missed.
+     *
+     * A continue request carries neither: the token encodes the position *and*
+     * the resourceVersion of the snapshot being walked, and sending our own
+     * alongside it is an error. */
+    int n = snprintf(path, sizeof(path), "/api/v1/pods?limit=%u", K8S_LIST_PAGE);
+    if (!k->all_nodes)
+        n += snprintf(path + n, sizeof(path) - (size_t)n, "&fieldSelector=spec.nodeName=%s",
+                      k->node);
+    if (k->continue_token[0]) {
+        char esc[sizeof(k->continue_token) * 3];
+        if (!url_escape_query(esc, sizeof(esc), k->continue_token)) {
+            fail(k, now_ms, "the pod list's continue token did not fit");
+            return;
+        }
+        snprintf(path + n, sizeof(path) - (size_t)n, "&continue=%s", esc);
+    } else {
+        snprintf(path + n, sizeof(path) - (size_t)n, "&resourceVersion=0");
+    }
 
     http_header hdrs[2];
     size_t      nh = auth_headers(k, hdrs, LA_ARRAY_LEN(hdrs));
@@ -375,10 +428,15 @@ static void start_watch(k8s *k, uint64_t now_ms)
      * 2x minRequestTimeout) for each watch precisely so that N clients do not
      * all come back at the same instant. Pinning it to half an hour recreated
      * the herd that parameter exists to prevent. */
-    snprintf(path, sizeof(path),
-             "/api/v1/pods?fieldSelector=spec.nodeName=%s&watch=1&resourceVersion=%s"
-             "&allowWatchBookmarks=true",
-             k->node, k->resource_version);
+    if (k->all_nodes)
+        snprintf(path, sizeof(path),
+                 "/api/v1/pods?watch=1&resourceVersion=%s&allowWatchBookmarks=true",
+                 k->resource_version);
+    else
+        snprintf(path, sizeof(path),
+                 "/api/v1/pods?fieldSelector=spec.nodeName=%s&watch=1&resourceVersion=%s"
+                 "&allowWatchBookmarks=true",
+                 k->node, k->resource_version);
 
     http_header hdrs[2];
     size_t      nh = auth_headers(k, hdrs, LA_ARRAY_LEN(hdrs));
@@ -443,7 +501,7 @@ uint64_t k8s_tick(k8s *k, uint64_t now_ms)
 
 k8s *k8s_new(evloop *l, const k8s_config *cfg)
 {
-    if (!cfg->node || !*cfg->node) {
+    if (!cfg->all_nodes && (!cfg->node || !*cfg->node)) {
         log_error("kubernetes enrichment needs $NODE_NAME to know whose pods to watch; "
                   "set it from the Downward API or turn enrich.kubernetes off");
         return NULL;
@@ -457,7 +515,9 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
     k->resync_ms = cfg->resync_ms;
     k->insecure  = cfg->insecure;
     k->plaintext = cfg->plaintext;
-    str_copy(k->node, sizeof(k->node), cfg->node);
+    k->all_nodes = cfg->all_nodes;
+    if (cfg->node)
+        str_copy(k->node, sizeof(k->node), cfg->node);
     arena_init(&k->events, 16 * 1024);
 
     const char *host = K8S_DEFAULT_HOST;
@@ -535,8 +595,12 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
     if (!(k->cache = podcache_new(&pcfg)))
         goto fail;
 
-    log_info("kubernetes: watching pods on %s via %s://%s:%u", k->node,
-             k->plaintext ? "http" : "https", k->host, (unsigned)k->port);
+    if (k->all_nodes)
+        log_info("kubernetes: watching every pod in the cluster via %s://%s:%u",
+                 k->plaintext ? "http" : "https", k->host, (unsigned)k->port);
+    else
+        log_info("kubernetes: watching pods on %s via %s://%s:%u", k->node,
+                 k->plaintext ? "http" : "https", k->host, (unsigned)k->port);
     return k;
 
 fail:

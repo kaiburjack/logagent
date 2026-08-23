@@ -7,6 +7,36 @@
 #include <time.h>
 #include <unistd.h>
 
+/* ------------------------------------------------------------------ url -- */
+
+bool url_escape_query(char *dst, size_t cap, const char *src)
+{
+    static const char HEX[] = "0123456789ABCDEF";
+    size_t            n     = 0;
+    for (const char *p = src; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        /* RFC 3986 unreserved. Everything else is escaped, which is more than
+         * strictly required and costs nothing here. */
+        bool plain = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                     (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+        if (plain) {
+            if (n + 1 >= cap)
+                return false;
+            dst[n++] = (char)c;
+        } else {
+            if (n + 3 >= cap)
+                return false;
+            dst[n++] = '%';
+            dst[n++] = HEX[c >> 4];
+            dst[n++] = HEX[c & 0x0F];
+        }
+    }
+    if (n >= cap)
+        return false;
+    dst[n] = '\0';
+    return true;
+}
+
 /* --------------------------------------------------------------- jitter -- */
 
 /* xorshift32. Seeded from the pid and the clock, which is enough to make two

@@ -39,8 +39,17 @@ typedef struct k8s k8s;
 typedef struct {
     /* Which node's pods to watch. Normally $NODE_NAME from the Downward API;
      * without it there is nothing to select on and the client refuses to
-     * start rather than watching the whole cluster. */
+     * start rather than watching the whole cluster. Ignored when `all_nodes`
+     * is set. */
     const char *node;
+
+    /* Watch every pod in the cluster instead of one node's. This is the
+     * control plane's mode and nothing else's: it is the shape that made one
+     * watcher per node worth avoiding, and an agent that used it would be
+     * holding a cluster's worth of pods to answer questions about a hundred.
+     * Because it drops the field selector, the list is also the one that has
+     * to paginate. */
+    bool all_nodes;
 
     /* "host:port". NULL means $KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT,
      * and failing that kubernetes.default.svc:443. */
