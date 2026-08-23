@@ -194,7 +194,7 @@ static int put_json_str(buf *b, const char *s, size_t len)
 
 static int put_kv(buf *b, const char *key, const char *val)
 {
-    if (put_str(b, "\"") != 0 || put_str(b, key) != 0 || put_str(b, "\":") != 0)
+    if (buf_puts_lit(b, "\"") != 0 || put_str(b, key) != 0 || buf_puts_lit(b, "\":") != 0)
         return -1;
     return put_json_str(b, val, strlen(val));
 }
@@ -203,21 +203,21 @@ static int encode_resource(gcp_sink *gs, buf *b, const record *r)
 {
     const pod_identity *id = &r->src->pod;
 
-    if (put_str(b, "\"resource\":{\"type\":\"k8s_container\",\"labels\":{") != 0)
+    if (buf_puts_lit(b, "\"resource\":{\"type\":\"k8s_container\",\"labels\":{") != 0)
         return -1;
     if (put_kv(b, "project_id", or_empty(project_of(gs))) != 0)
         return -1;
-    if (put_str(b, ",") != 0 || put_kv(b, "location", or_empty(location_of(gs))) != 0)
+    if (buf_puts_lit(b, ",") != 0 || put_kv(b, "location", or_empty(location_of(gs))) != 0)
         return -1;
-    if (put_str(b, ",") != 0 || put_kv(b, "cluster_name", or_empty(cluster_of(gs))) != 0)
+    if (buf_puts_lit(b, ",") != 0 || put_kv(b, "cluster_name", or_empty(cluster_of(gs))) != 0)
         return -1;
-    if (put_str(b, ",") != 0 || put_kv(b, "namespace_name", or_empty(id->namespace_)) != 0)
+    if (buf_puts_lit(b, ",") != 0 || put_kv(b, "namespace_name", or_empty(id->namespace_)) != 0)
         return -1;
-    if (put_str(b, ",") != 0 || put_kv(b, "pod_name", or_empty(id->pod)) != 0)
+    if (buf_puts_lit(b, ",") != 0 || put_kv(b, "pod_name", or_empty(id->pod)) != 0)
         return -1;
-    if (put_str(b, ",") != 0 || put_kv(b, "container_name", or_empty(id->container)) != 0)
+    if (buf_puts_lit(b, ",") != 0 || put_kv(b, "container_name", or_empty(id->container)) != 0)
         return -1;
-    return put_str(b, "}}");
+    return buf_puts_lit(b, "}}");
 }
 
 /* A record with fields lifted out of a JSON payload becomes a jsonPayload, so
@@ -230,12 +230,12 @@ static int encode_payload(buf *b, const record *r)
 
     record_fields_begin(r, &it);
     if (!record_field_next(&it, &f)) {
-        if (put_str(b, "\"textPayload\":") != 0)
+        if (buf_puts_lit(b, "\"textPayload\":") != 0)
             return -1;
         return put_json_str(b, r->msg, r->msg_len);
     }
 
-    if (put_str(b, "\"jsonPayload\":{\"message\":") != 0)
+    if (buf_puts_lit(b, "\"jsonPayload\":{\"message\":") != 0)
         return -1;
     if (put_json_str(b, r->msg, r->msg_len) != 0)
         return -1;
@@ -245,12 +245,12 @@ static int encode_payload(buf *b, const record *r)
          * would silently replace it, since a later key wins in JSON. */
         if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
             continue;
-        if (put_str(b, ",") != 0 || put_json_str(b, f.key, f.key_len) != 0)
+        if (buf_puts_lit(b, ",") != 0 || put_json_str(b, f.key, f.key_len) != 0)
             return -1;
-        if (put_str(b, ":") != 0 || put_json_str(b, f.val, f.val_len) != 0)
+        if (buf_puts_lit(b, ":") != 0 || put_json_str(b, f.val, f.val_len) != 0)
             return -1;
     }
-    return put_str(b, "}");
+    return buf_puts_lit(b, "}");
 }
 
 /* Stable across restarts, unique within a node: the same record replayed from
@@ -266,7 +266,7 @@ static int encode_insert_id(gcp_sink *gs, buf *b, const record *r)
     snprintf(id, sizeof(id), "%.72s-%llu-%lu-%llu", node_of(gs),
              (unsigned long long)r->src->ino, (unsigned long)r->seek_gen,
              (unsigned long long)r->end_offset);
-    if (put_str(b, "\"insertId\":") != 0)
+    if (buf_puts_lit(b, "\"insertId\":") != 0)
         return -1;
     return put_json_str(b, id, strlen(id));
 }
@@ -283,17 +283,17 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
     snprintf(log_name, sizeof(log_name), "projects/%s/logs/%s", or_empty(project_of(gs)),
              r->stream == LOG_STREAM_STDERR ? "stderr" : "stdout");
 
-    if (put_str(b, "{") != 0 || put_kv(b, "logName", log_name) != 0)
+    if (buf_puts_lit(b, "{") != 0 || put_kv(b, "logName", log_name) != 0)
         return -1;
-    if (put_str(b, ",") != 0 || encode_resource(gs, b, r) != 0)
+    if (buf_puts_lit(b, ",") != 0 || encode_resource(gs, b, r) != 0)
         return -1;
-    if (put_str(b, ",\"timestamp\":") != 0 || put_json_str(b, ts, ts_len) != 0)
+    if (buf_puts_lit(b, ",\"timestamp\":") != 0 || put_json_str(b, ts, ts_len) != 0)
         return -1;
-    if (put_str(b, ",") != 0 || encode_insert_id(gs, b, r) != 0)
+    if (buf_puts_lit(b, ",") != 0 || encode_insert_id(gs, b, r) != 0)
         return -1;
 
     const char *sev = gcp_severity(r->severity);
-    if (sev && (put_str(b, ",") != 0 || put_kv(b, "severity", sev) != 0))
+    if (sev && (buf_puts_lit(b, ",") != 0 || put_kv(b, "severity", sev) != 0))
         return -1;
 
     /* The workload, as entry labels. Not part of the monitored resource:
@@ -309,25 +309,25 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
             return -1;
         any = true;
     }
-    if (any && put_str(b, "}") != 0)
+    if (any && buf_puts_lit(b, "}") != 0)
         return -1;
 
-    if (put_str(b, ",") != 0 || encode_payload(b, r) != 0)
+    if (buf_puts_lit(b, ",") != 0 || encode_payload(b, r) != 0)
         return -1;
-    return put_str(b, "}");
+    return buf_puts_lit(b, "}");
 }
 
 static bool encode_batch(gcp_sink *gs)
 {
     buf_reset(&gs->body);
-    if (put_str(&gs->body, "{\"partialSuccess\":true,\"entries\":[") != 0)
+    if (buf_puts_lit(&gs->body, "{\"partialSuccess\":true,\"entries\":[") != 0)
         return false;
 
     uint32_t written = 0;
     for (uint32_t i = 0; i < gs->rec_count; i++) {
         size_t before = gs->body.len;
 
-        if (written && put_str(&gs->body, ",") != 0)
+        if (written && buf_puts_lit(&gs->body, ",") != 0)
             return false;
         if (encode_entry(gs, &gs->body, gs->recs[i]) != 0)
             return false;
@@ -356,7 +356,7 @@ static bool encode_batch(gcp_sink *gs)
     }
     gs->rec_count = written;
 
-    return put_str(&gs->body, "]}") == 0;
+    return buf_puts_lit(&gs->body, "]}") == 0;
 }
 
 /* ------------------------------------------------------------- sending -- */

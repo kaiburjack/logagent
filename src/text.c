@@ -96,7 +96,9 @@ static bool key_in(const char *const *keys, uint32_t count, const char *key, siz
      * expensive way to answer this question. */
     for (uint32_t i = 0; i < count; i++) {
         const char *k = keys[i];
-        size_t      j = 0;
+        if (k[0] != key[0])
+            continue; /* see key_rank() in parse.c */
+        size_t j = 1;
         while (j < key_len && k[j] != '\0' && k[j] == key[j])
             j++;
         if (j == key_len && k[j] == '\0')

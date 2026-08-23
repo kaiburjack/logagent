@@ -37,7 +37,7 @@ static void test_scalars(void)
 
     n = parse("1.5e3");
     CHECK(n->kind == JSON_NUMBER && !n->u.num.is_int);
-    CHECK_U64((uint64_t)n->u.num.d, 1500);
+    CHECK_U64((uint64_t)json_number_double(n), 1500);
 }
 
 /* A nanosecond timestamp needs 61 bits and does not survive a double, which is

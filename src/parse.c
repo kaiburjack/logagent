@@ -72,7 +72,7 @@ static bool ts_from_number(const json_value *v, uint64_t *out_ns)
         return true;
     }
 
-    double d = v->u.num.d;
+    double d = json_number_double(v);
     if (!(d > 0))
         return false;
 
@@ -144,7 +144,14 @@ static uint32_t key_rank(const char *const *keys, uint32_t count, const char *ke
          * j == key_len exit the candidate has at least key_len non-NUL bytes
          * and k[key_len] is its terminator at worst. */
         const char *k = keys[i];
-        size_t      j = 0;
+        /* Hoisted out of the loop below: for a key that is not one of these --
+         * which is nearly every key of nearly every line -- the first byte
+         * settles it, and paying the loop's setup to learn that was most of
+         * what this function cost. A zero-length key matches nothing, and
+         * reads the terminator of a string the arena always terminates. */
+        if (k[0] != key[0])
+            continue;
+        size_t j = 1;
         while (j < key_len && k[j] != '\0' && k[j] == key[j])
             j++;
         if (j == key_len && k[j] == '\0')

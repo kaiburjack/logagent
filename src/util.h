@@ -86,6 +86,11 @@ static inline int buf_reserve(buf *b, size_t extra)
 }
 int  buf_append(buf *b, const void *data, size_t n);
 int  buf_puts(buf *b, const char *s);
+/* buf_puts for a string literal, whose length the compiler already knows. The
+ * JSON and Cloud Logging writers are made of these, and measuring a constant
+ * per call was showing up as strlen in the profile. The `"" s` is what makes
+ * anything other than a literal a compile error. */
+#define buf_puts_lit(b, s) buf_append((b), "" s, sizeof(s) - 1)
 int  buf_putc(buf *b, char c);
 int  buf_printf(buf *b, const char *fmt, ...) LA_PRINTF(2, 3);
 int  buf_vprintf(buf *b, const char *fmt, va_list ap) LA_VPRINTF(2);

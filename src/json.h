@@ -52,7 +52,6 @@ struct json_value {
         struct {
             const char *raw; /* exactly as it appeared in the input */
             size_t      raw_len;
-            double      d;
             int64_t     i;
             bool        is_int; /* no '.', 'e' or 'E', and it fit in int64_t */
         } num;
@@ -75,6 +74,15 @@ struct json_value {
 
 /* Nesting deeper than this is refused rather than parsed: log lines are not a
  * place where 64 levels of nesting is anything but an attack or a bug. */
+/* The value as a double. Converted on demand rather than when the number was
+ * parsed: a log line's numbers are status codes and durations, `is_int` and
+ * `i` answer nearly every question asked of them, and the only caller that
+ * needs a double is a timestamp that was written with a fractional part. The
+ * conversion is not cheap and was being paid for every number on every line.
+ *
+ * Only meaningful for a JSON_NUMBER; returns 0 for anything else. */
+double json_number_double(const json_value *v);
+
 #define JSON_MAX_DEPTH 64
 
 /* Parses one complete value. Returns NULL on any malformed input, including

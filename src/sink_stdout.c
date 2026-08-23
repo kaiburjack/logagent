@@ -29,7 +29,7 @@ static int append_field(buf *b, const char *key, const char *value)
 {
     if (!value)
         return 0;
-    if (buf_puts(b, ",\"") != 0 || buf_puts(b, key) != 0 || buf_puts(b, "\":\"") != 0)
+    if (buf_puts_lit(b, ",\"") != 0 || buf_puts(b, key) != 0 || buf_puts_lit(b, "\":\"") != 0)
         return -1;
     if (buf_append_json_escaped(b, value, strlen(value)) != 0)
         return -1;
@@ -42,9 +42,9 @@ static int format_record(buf *b, const record *r)
     size_t ts_len = rfc3339_format(r->ts_ns, ts, sizeof(ts));
 
     buf_reset(b);
-    if (buf_puts(b, "{\"ts\":\"") != 0 || buf_append(b, ts, ts_len) != 0)
+    if (buf_puts_lit(b, "{\"ts\":\"") != 0 || buf_append(b, ts, ts_len) != 0)
         return -1;
-    if (buf_puts(b, "\",\"stream\":\"") != 0 || buf_puts(b, log_stream_name(r->stream)) != 0 ||
+    if (buf_puts_lit(b, "\",\"stream\":\"") != 0 || buf_puts(b, log_stream_name(r->stream)) != 0 ||
         buf_putc(b, '"') != 0)
         return -1;
 
@@ -62,15 +62,15 @@ static int format_record(buf *b, const record *r)
         return -1;
 
     /* Only emitted when true: these are rare and the common line stays small. */
-    if (r->truncated && buf_puts(b, ",\"truncated\":true") != 0)
+    if (r->truncated && buf_puts_lit(b, ",\"truncated\":true") != 0)
         return -1;
-    if (r->reassembled && buf_puts(b, ",\"reassembled\":true") != 0)
+    if (r->reassembled && buf_puts_lit(b, ",\"reassembled\":true") != 0)
         return -1;
     if (r->joined && buf_printf(b, ",\"joined\":true,\"lines\":%u", r->line_count) != 0)
         return -1;
 
     if (r->field_count) {
-        if (buf_puts(b, ",\"fields\":{") != 0)
+        if (buf_puts_lit(b, ",\"fields\":{") != 0)
             return -1;
 
         record_field_iter it;
@@ -81,7 +81,7 @@ static int format_record(buf *b, const record *r)
                 return -1;
             first = false;
             if (buf_putc(b, '"') != 0 || buf_append_json_escaped(b, f.key, f.key_len) != 0 ||
-                buf_puts(b, "\":\"") != 0 ||
+                buf_puts_lit(b, "\":\"") != 0 ||
                 buf_append_json_escaped(b, f.val, f.val_len) != 0 || buf_putc(b, '"') != 0)
                 return -1;
         }
@@ -89,11 +89,11 @@ static int format_record(buf *b, const record *r)
             return -1;
     }
 
-    if (buf_puts(b, ",\"message\":\"") != 0)
+    if (buf_puts_lit(b, ",\"message\":\"") != 0)
         return -1;
     if (buf_append_json_escaped(b, r->msg, r->msg_len) != 0)
         return -1;
-    return buf_puts(b, "\"}\n");
+    return buf_puts_lit(b, "\"}\n");
 }
 
 static bool stdout_tick(sink *s, uint64_t now_ms)

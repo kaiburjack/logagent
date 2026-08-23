@@ -275,7 +275,6 @@ static json_value *parse_number(jparser *p)
         return NULL;
     v->u.num.raw     = raw;
     v->u.num.raw_len = n;
-    v->u.num.d       = strtod(raw, NULL);
     if (is_int) {
         errno         = 0;
         char *endp    = NULL;
@@ -284,6 +283,13 @@ static json_value *parse_number(jparser *p)
         v->u.num.i      = (int64_t)ll;
     }
     return v;
+}
+
+double json_number_double(const json_value *v)
+{
+    /* raw is the arena's own NUL-terminated copy of the number's text, so
+     * strtod stops where the number does. */
+    return v && v->kind == JSON_NUMBER ? strtod(v->u.num.raw, NULL) : 0.0;
 }
 
 /* --------------------------------------------------------------- values -- */
