@@ -92,9 +92,12 @@ The one call that can still block the loop is `getaddrinfo`, so answers are cach
 and `logagent_dns_block_ms_total` measures exactly what it costs.
 
 **Enrichment is an enhancement, never a dependency.** Pod labels come from a LIST and then a
-WATCH against the apiserver — one connection per node, not a poll per pod. When that is
-unavailable the records still ship, carrying what the file's path said; nothing waits and nothing
-is buffered on its behalf. The one place that does wait is a *filter* that asks about a label,
+WATCH against the apiserver — one connection per node, not a poll per pod — or, on a cluster
+where one watcher per node is one too many, from a control plane that watches the whole cluster
+once and streams each node its own slice. It is the same binary in both roles, and the agent
+cannot tell the two apart: they fill the same cache and answer the same four questions. When
+either is unavailable the records still ship, carrying what the file's path said; nothing waits
+and nothing is buffered on its behalf. The one place that does wait is a *filter* that asks about a label,
 because "do not collect this pod" and "we cannot tell yet" are different answers and only one of
 them is safe to guess.
 
