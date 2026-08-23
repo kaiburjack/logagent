@@ -368,10 +368,28 @@ static bool agent_work(void *ud)
      * function is the one thing that always runs. */
     if (a->k8s)
         k8s_tick(a->k8s, now);
+
+    uint64_t live_before = record_live_count();
     for (unsigned i = 0; i < a->sink_count; i++) {
         if (sink_tick(a->sinks[i], now))
             more = true;
     }
+
+    /* A source that stopped because its in-flight ring was full is unblocked
+     * by records being released, and the loop above has just released some --
+     * in this same turn, after the watcher ran. Without this the loop sleeps
+     * until the next timer with the ring already empty again, so throughput
+     * becomes (ring size) x (timer wake-ups per second) rather than anything
+     * to do with how fast the machine is. With the defaults that is 256
+     * records every 25ms, about 1% of what the same build does once it is
+     * allowed to keep going.
+     *
+     * Conditioned on records actually being released, so a sink that is
+     * genuinely stuck -- a Loki that is down, a batch waiting on an ack --
+     * still lets the loop sleep instead of spinning a core on it. */
+    if (!more && record_live_count() < live_before && watcher_blocked(a->watcher))
+        more = true;
+
     return more;
 }
 

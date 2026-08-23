@@ -162,6 +162,21 @@ static bool parse_string(jparser *p, const char **out, size_t *out_len)
     }
 
     size_t w = 0;
+
+    /* No escapes at all, which is every key and most values: the second pass
+     * is then a straight copy rather than a branch per byte. The test is
+     * exact -- every escape consumes at least two input bytes and produces at
+     * most one code point, so `need` equals the raw span if and only if
+     * nothing was escaped. */
+    if (need == k - start) {
+        memcpy(dst, p->s + start, need);
+        dst[need] = '\0';
+        p->i      = k + 1;
+        *out      = dst;
+        *out_len  = need;
+        return true;
+    }
+
     for (size_t j = start; j < k; j++) {
         if (p->s[j] != '\\') {
             dst[w++] = p->s[j];

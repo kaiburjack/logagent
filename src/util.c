@@ -138,10 +138,8 @@ size_t arena_bytes(const arena *a)
 
 /* ------------------------------------------------------------------ buf -- */
 
-int buf_reserve(buf *b, size_t extra)
+int buf_grow(buf *b, size_t extra)
 {
-    if (b->cap - b->len >= extra)
-        return 0;
     size_t need = b->len + extra;
     if (need < b->len)
         return -1;
@@ -252,6 +250,24 @@ int buf_append_json_escaped(buf *b, const char *s, size_t n)
         return -1;
 
     while (i < n) {
+        /* Almost none of a log line needs escaping, so find the run that does
+         * not and take it in one append. This used to walk a byte at a time
+         * through buf_putc -- a call and a capacity check per character -- and
+         * was the second-largest entry in the profile. */
+        size_t run = i;
+        while (run < n) {
+            unsigned char c = p[run];
+            if (c < 0x20 || c == '"' || c == '\\' || c >= 0x80)
+                break;
+            run++;
+        }
+        if (run > i) {
+            if (buf_append(b, p + i, run - i) != 0)
+                return -1;
+            i = run;
+            continue;
+        }
+
         unsigned char c = p[i];
         if (c >= 0x80) {
             size_t seq = utf8_seq_len(p + i, n - i);
@@ -276,15 +292,14 @@ int buf_append_json_escaped(buf *b, const char *s, size_t n)
         case '\t': if (buf_append(b, "\\t", 2) != 0) return -1; break;
         case '\b': if (buf_append(b, "\\b", 2) != 0) return -1; break;
         case '\f': if (buf_append(b, "\\f", 2) != 0) return -1; break;
-        default:
-            if (c < 0x20) {
-                char esc[6] = { '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xF] };
-                if (buf_append(b, esc, 6) != 0)
-                    return -1;
-            } else {
-                if (buf_putc(b, (char)c) != 0)
-                    return -1;
-            }
+        default: {
+            /* Only a control character can reach here: the run above consumed
+             * every other printable ASCII byte. */
+            char esc[6] = { '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xF] };
+            if (buf_append(b, esc, 6) != 0)
+                return -1;
+            break;
+        }
         }
     }
     return 0;

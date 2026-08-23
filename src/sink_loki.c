@@ -389,6 +389,21 @@ static size_t sanitize_key(const char *k, size_t len, char *out, size_t cap)
     return n;
 }
 
+/* Writes one pair with the key exactly as given. Only for keys the agent
+ * chose itself, which are already label names. */
+static bool put_metadata_raw(loki_sink *ls, const char *key, size_t key_len, const char *val,
+                             size_t val_len)
+{
+    size_t m;
+    if (pb_begin(&ls->raw, PB_ENTRY_METADATA, &m) != 0)
+        return false;
+    if (pb_bytes(&ls->raw, PB_LABELPAIR_NAME, key, key_len) != 0)
+        return false;
+    if (pb_bytes(&ls->raw, PB_LABELPAIR_VALUE, val, val_len) != 0)
+        return false;
+    return pb_end(&ls->raw, m) == 0;
+}
+
 static bool put_metadata(loki_sink *ls, const char *key, size_t key_len, const char *val,
                          size_t val_len)
 {
@@ -396,20 +411,18 @@ static bool put_metadata(loki_sink *ls, const char *key, size_t key_len, const c
     size_t safe_len = sanitize_key(key, key_len, safe, sizeof(safe));
     if (safe_len == 0)
         return true;
-
-    size_t m;
-    if (pb_begin(&ls->raw, PB_ENTRY_METADATA, &m) != 0)
-        return false;
-    if (pb_bytes(&ls->raw, PB_LABELPAIR_NAME, safe, safe_len) != 0)
-        return false;
-    if (pb_bytes(&ls->raw, PB_LABELPAIR_VALUE, val, val_len) != 0)
-        return false;
-    return pb_end(&ls->raw, m) == 0;
+    return put_metadata_raw(ls, safe, safe_len, val, val_len);
 }
 
-static bool put_metadata_str(loki_sink *ls, const char *key, const char *val)
+/* The identity facts, whose keys are string literals in this file: "namespace",
+ * "pod", "container" and the rest are valid label names by construction, and
+ * folding them through sanitize_key() on every single entry -- a scan and a
+ * copy into a 128-byte buffer, seven times per record -- was 9% of this sink's
+ * profile for an answer that never changes. Lifted field keys still go through
+ * put_metadata(), because those come out of a log line. */
+static bool put_identity_str(loki_sink *ls, const char *key, const char *val)
 {
-    return put_metadata(ls, key, strlen(key), val, strlen(val));
+    return put_metadata_raw(ls, key, strlen(key), val, strlen(val));
 }
 
 /* The identity facts the label set left out. Sending them as metadata costs a
@@ -438,7 +451,7 @@ static bool identity_metadata(loki_sink *ls, const record *r)
             continue; /* already a stream label */
         if (!FACTS[i].value || !*FACTS[i].value)
             continue;
-        if (!put_metadata_str(ls, FACTS[i].name, FACTS[i].value))
+        if (!put_identity_str(ls, FACTS[i].name, FACTS[i].value))
             return false;
     }
     return true;
@@ -472,19 +485,19 @@ static bool encode_entry(loki_sink *ls, const record *r)
             return false;
 
         if (r->severity != LOG_SEV_UNKNOWN &&
-            !put_metadata_str(ls, "severity", log_severity_name(r->severity)))
+            !put_identity_str(ls, "severity", log_severity_name(r->severity)))
             return false;
         /* Only when true, and only because they explain a surprising line:
          * a truncated message, one rebuilt from CRI partials, or a stack trace
          * joined out of forty. */
-        if (r->truncated && !put_metadata_str(ls, "truncated", "true"))
+        if (r->truncated && !put_identity_str(ls, "truncated", "true"))
             return false;
-        if (r->reassembled && !put_metadata_str(ls, "reassembled", "true"))
+        if (r->reassembled && !put_identity_str(ls, "reassembled", "true"))
             return false;
         if (r->joined) {
             char lines[16];
             snprintf(lines, sizeof(lines), "%u", r->line_count);
-            if (!put_metadata_str(ls, "joined_lines", lines))
+            if (!put_identity_str(ls, "joined_lines", lines))
                 return false;
         }
 

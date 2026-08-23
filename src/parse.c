@@ -132,7 +132,22 @@ static bool sev_from_value(const json_value *v, log_severity *out)
 static uint32_t key_rank(const char *const *keys, uint32_t count, const char *key, size_t key_len)
 {
     for (uint32_t i = 0; i < count; i++) {
-        if (strlen(keys[i]) == key_len && memcmp(keys[i], key, key_len) == 0)
+        /* Compared in place rather than measured first. strlen on a candidate
+         * walks the whole constant even when the very first byte rules it out,
+         * and this runs six times per member -- three here, three again in the
+         * lift loop -- against eleven candidates by default. For an
+         * eight-field line that was 176 strlen calls on eleven strings whose
+         * lengths never change, and it was the single largest entry in the
+         * profile at 16% of all instructions retired.
+         *
+         * The bounds hold: the loop stops at the candidate's NUL, so on the
+         * j == key_len exit the candidate has at least key_len non-NUL bytes
+         * and k[key_len] is its terminator at worst. */
+        const char *k = keys[i];
+        size_t      j = 0;
+        while (j < key_len && k[j] != '\0' && k[j] == key[j])
+            j++;
+        if (j == key_len && k[j] == '\0')
             return i;
     }
     return UINT32_MAX;
@@ -193,59 +208,53 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
     const json_member *msg_member = NULL;
     uint32_t           msg_rank = UINT32_MAX, ts_rank = UINT32_MAX, sev_rank = UINT32_MAX;
 
-    for (const json_member *m = obj->u.obj.first; m; m = m->next) {
-        uint32_t r;
+    /* One walk, not two. The roles and the lifted fields were resolved in
+     * separate loops over the same members, so every key was measured against
+     * every candidate twice -- six list walks per member, and with the default
+     * lists that made this the largest single entry in the profile after the
+     * event loop was fixed. The answers are the same either way: a member's
+     * role does not depend on what any later member turned out to be. */
+    const bool lift  = cfg->lift_fields && cfg->max_fields != 0;
+    uint32_t   max   = cfg->max_fields < PARSE_MAX_FIELDS ? cfg->max_fields : PARSE_MAX_FIELDS;
+    size_t     cap   = cfg->max_field_bytes ? cfg->max_field_bytes : 1024;
+    copied_ref refs[PARSE_MAX_FIELDS];
+    uint32_t   ref_count = 0;
 
-        r = key_rank(cfg->message_keys, cfg->message_key_count, m->key, m->key_len);
-        if (r < msg_rank && m->value->kind == JSON_STRING) {
+    for (const json_member *m = obj->u.obj.first; m; m = m->next) {
+        uint32_t mr = key_rank(cfg->message_keys, cfg->message_key_count, m->key, m->key_len);
+        uint32_t tr = key_rank(cfg->time_keys, cfg->time_key_count, m->key, m->key_len);
+        uint32_t sr = key_rank(cfg->severity_keys, cfg->severity_key_count, m->key, m->key_len);
+
+        if (mr < msg_rank && m->value->kind == JSON_STRING) {
             msg_member = m;
-            msg_rank   = r;
+            msg_rank   = mr;
         }
 
-        r = key_rank(cfg->time_keys, cfg->time_key_count, m->key, m->key_len);
-        if (r < ts_rank) {
+        if (tr < ts_rank) {
             uint64_t ns;
             if (ts_from_value(m->value, &ns)) {
-                ts_rank     = r;
+                ts_rank     = tr;
                 out->ts_ns  = ns;
                 out->has_ts = true;
             }
         }
 
-        r = key_rank(cfg->severity_keys, cfg->severity_key_count, m->key, m->key_len);
-        if (r < sev_rank) {
+        if (sr < sev_rank) {
             log_severity sev;
             if (sev_from_value(m->value, &sev)) {
-                sev_rank      = r;
+                sev_rank      = sr;
                 out->severity = sev;
             }
         }
-    }
 
-    if (msg_member) {
-        out->msg     = msg_member->value->u.str.s;
-        out->msg_len = msg_member->value->u.str.len;
-    }
-
-    if (!cfg->lift_fields || cfg->max_fields == 0)
-        return true;
-
-    uint32_t   max = cfg->max_fields < PARSE_MAX_FIELDS ? cfg->max_fields : PARSE_MAX_FIELDS;
-    copied_ref refs[PARSE_MAX_FIELDS];
-    uint32_t   ref_count = 0;
-    size_t     cap       = cfg->max_field_bytes ? cfg->max_field_bytes : 1024;
-
-    for (const json_member *m = obj->u.obj.first; m && out->field_count < max; m = m->next) {
+        if (!lift || out->field_count >= max)
+            continue;
         if (m->key_len == 0 || m->key_len > MAX_KEY_BYTES)
             continue;
         /* Any key that is a candidate for one of the three roles is consumed,
          * even when it was not usable (wrong type, unparseable value), so a
          * malformed "time" does not quietly reappear as a field. */
-        if (key_rank(cfg->message_keys, cfg->message_key_count, m->key, m->key_len) !=
-                UINT32_MAX ||
-            key_rank(cfg->time_keys, cfg->time_key_count, m->key, m->key_len) != UINT32_MAX ||
-            key_rank(cfg->severity_keys, cfg->severity_key_count, m->key, m->key_len) !=
-                UINT32_MAX)
+        if (mr != UINT32_MAX || tr != UINT32_MAX || sr != UINT32_MAX)
             continue;
 
         log_field *f = &out->fields[out->field_count];
@@ -286,6 +295,11 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
             f->val_len = (uint32_t)n;
         }
         out->field_count++;
+    }
+
+    if (msg_member) {
+        out->msg     = msg_member->value->u.str.s;
+        out->msg_len = msg_member->value->u.str.len;
     }
 
     for (uint32_t i = 0; i < ref_count; i++)

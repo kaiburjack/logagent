@@ -91,9 +91,17 @@ static uint32_t lift_logfmt(parsed_line *out, const json_parse_config *cfg, cons
 /* Whether `key` is one of a configured list. */
 static bool key_in(const char *const *keys, uint32_t count, const char *key, size_t key_len)
 {
-    for (uint32_t i = 0; i < count; i++)
-        if (strlen(keys[i]) == key_len && memcmp(keys[i], key, key_len) == 0)
+    /* In place, for the reason key_rank() in parse.c gives: measuring a
+     * constant with strlen before rejecting it on its first byte is the most
+     * expensive way to answer this question. */
+    for (uint32_t i = 0; i < count; i++) {
+        const char *k = keys[i];
+        size_t      j = 0;
+        while (j < key_len && k[j] != '\0' && k[j] == key[j])
+            j++;
+        if (j == key_len && k[j] == '\0')
             return true;
+    }
     return false;
 }
 

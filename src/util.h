@@ -74,7 +74,16 @@ typedef struct {
 
 #define BUF_INIT ((buf){ NULL, 0, 0 })
 
-int  buf_reserve(buf *b, size_t extra);
+/* Grows the buffer so that `extra` more bytes fit. The check is inline and
+ * the growth is not: every append in the agent goes through here, and on the
+ * hot path the answer is almost always "there is already room", which is a
+ * subtraction and a branch rather than a call. */
+int buf_grow(buf *b, size_t extra);
+
+static inline int buf_reserve(buf *b, size_t extra)
+{
+    return b->cap - b->len >= extra ? 0 : buf_grow(b, extra);
+}
 int  buf_append(buf *b, const void *data, size_t n);
 int  buf_puts(buf *b, const char *s);
 int  buf_putc(buf *b, char c);

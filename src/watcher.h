@@ -109,6 +109,12 @@ void watcher_set_pod_meta(watcher *w, const pod_meta *meta,
  * scanned -- and config_reload_ok() refuses a change to it by name. */
 void watcher_reconfigure(watcher *w, const watcher_config *cfg);
 
+/* Whether the last watcher_work() left a source with more to read, stopped
+ * only by a full in-flight ring or a full sink queue. The caller drives the
+ * sinks after the watcher, so it is the one that can tell whether the thing
+ * that was in the way has since moved. */
+bool watcher_blocked(const watcher *w);
+
 uint32_t watcher_source_count(const watcher *w);
 
 #endif /* LOGAGENT_WATCHER_H */

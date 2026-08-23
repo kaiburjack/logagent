@@ -78,6 +78,9 @@ struct watcher {
     uint32_t cursor; /* round-robin start, so no file can starve another */
 
     bool        rescan_pending;
+    /* A source stopped mid-read because its in-flight ring or a sink queue was
+     * full. It has more to give the moment those records are released. */
+    bool        blocked;
     bool        initial_scan_done;
     bool        open_limit_warned;
     bool        self_warned;
@@ -736,6 +739,8 @@ bool watcher_work(void *ud)
     size_t budget = w->cfg.iteration_budget;
     bool   more   = false;
 
+    w->blocked = false;
+
     for (uint32_t i = 0; i < w->count; i++) {
         source *src = w->sources[(w->cursor + i) % w->count];
         if (src->fd < 0 || src->excluded || (src->eof && !src->maybe_more))
@@ -756,8 +761,11 @@ bool watcher_work(void *ud)
 
         if (blocked) {
             /* Backpressure: a sink queue or the in-flight ring is full. Do not
-             * ask the loop to spin -- the sinks are what will unblock us. */
+             * ask the loop to spin here -- the sinks are what will unblock us,
+             * and they have not run yet this turn. agent_work() asks again
+             * afterwards, once it knows whether they released anything. */
             src->maybe_more = true;
+            w->blocked      = true;
             continue;
         }
         if (n == slice)
@@ -950,6 +958,11 @@ uint32_t watcher_flush(watcher *w)
             stuck++;
     }
     return stuck;
+}
+
+bool watcher_blocked(const watcher *w)
+{
+    return w->blocked;
 }
 
 uint32_t watcher_source_count(const watcher *w)
