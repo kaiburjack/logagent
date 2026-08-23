@@ -912,15 +912,26 @@ What scales is the number of **tracked files**, and the knob behind it is
 `input.read_chunk`. Each source keeps a line-assembly buffer bounded at twice
 that, so with 100 files:
 
-| `read_chunk` | peak RSS |
-| ---: | ---: |
-| 16KB | 6.0 MB |
-| 64KB (default) | 13.0 MB |
-| 256KB | 29.2 MB |
+| `read_chunk` | peak RSS | throughput |
+| ---: | ---: | ---: |
+| 4KB | 4.4 MB | 2,083,000 lines/CPU-s |
+| 8KB | 4.9 MB | 2,105,000 |
+| 16KB | 5.9 MB | 2,105,000 |
+| 64KB (default) | 13.1 MB | 2,083,000 |
+| 256KB | 29.2 MB | 2,041,000 |
 
-Which is the number to do arithmetic with before a dense node: two hundred
-containers at the default is about 22 MB of line buffers, and the budget is 32.
-A Loki sink adds around 3 MB of its own for the protobuf and its snappy output.
+Read the right-hand column before the middle one. Throughput is flat across a
+sixty-four-fold range -- the `read()` calls were never the cost, and on a
+single hot file the small chunks come out marginally *ahead*, which is cache
+locality rather than anything clever. So the memory is bought with nothing.
+
+`read_chunk: 16KB` is therefore close to free: same throughput, less than half
+the footprint. Two hundred containers at the default is about 22 MB of line
+buffers against a 32 MB budget; at 16KB it is 6 MB. A Loki sink adds around
+3 MB of its own for the protobuf and its snappy output.
+
+It cannot be changed by a reload -- the buffers are already sized -- so it
+takes a restart.
 
 ### Per-workload metrics do not scale to a busy node
 
