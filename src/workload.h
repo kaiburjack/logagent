@@ -7,6 +7,7 @@
 #ifndef LOGAGENT_WORKLOAD_H
 #define LOGAGENT_WORKLOAD_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* One name is not enough to say what a log line came from. "prometheus" is the
@@ -28,6 +29,10 @@ typedef enum {
 /* "app", "instance", "component" -- the names these travel under, in every
  * sink and in the metrics. */
 extern const char *const WORKLOAD_KEYS[WL_COUNT];
+
+/* Their lengths, so a sink writing one per record does not measure a constant
+ * a hundred thousand times a second. Defined beside the keys themselves. */
+extern const size_t WORKLOAD_KEY_LENS[WL_COUNT];
 
 /* Enough for the conventions plus whatever a cluster invented for itself.
  * Past that, the pods are not going to agree anyway. */

@@ -36,25 +36,60 @@ static uint32_t hash4(uint32_t bytes, uint32_t shift)
     return (bytes * 0x1e35a7bdu) >> shift;
 }
 
-static int put_varint(buf *b, size_t v)
+/* Everything below writes through a raw cursor rather than through buf_putc.
+ * snappy_compress() reserves the worst case for the whole output up front --
+ * the bound is exactly what snappy_max_compressed_len() is for -- so the inner
+ * loop needs no capacity check and no call per byte. A three-byte copy tag was
+ * three function calls before, and copies are what log data is made of. */
+
+static uint64_t load64(const char *p)
+{
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+/* How many bytes match from a and b onward, without reading a past `limit`.
+ * b is always earlier in the same buffer, so it needs no limit of its own. */
+static size_t match_len(const char *a, const char *b, const char *limit)
+{
+    size_t m = 0;
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    /* Eight bytes a step. Log lines repeat long runs -- a timestamp, a level,
+     * a path prefix -- so matches are long and this was the matcher's whole
+     * cost. The XOR's lowest set bit is in the first byte that differs, which
+     * is only true little-endian; elsewhere the plain loop below runs. */
+    while (a + m + 8 <= limit) {
+        uint64_t x = load64(a + m) ^ load64(b + m);
+        if (x != 0)
+            return m + (size_t)(__builtin_ctzll(x) >> 3);
+        m += 8;
+    }
+#endif
+    while (a + m < limit && a[m] == b[m])
+        m++;
+    return m;
+}
+
+static char *put_varint(char *op, size_t v)
 {
     while (v >= 0x80) {
-        if (buf_putc(b, (char)((v & 0x7f) | 0x80)) != 0)
-            return -1;
+        *op++ = (char)((v & 0x7f) | 0x80);
         v >>= 7;
     }
-    return buf_putc(b, (char)v);
+    *op++ = (char)v;
+    return op;
 }
 
 /* Tag byte 0b......00. Lengths up to 60 ride in the tag; longer ones put
  * len-1 in one to four little-endian bytes after it. */
-static int emit_literal(buf *b, const char *lit, size_t len)
+static char *emit_literal(char *op, const char *lit, size_t len)
 {
     size_t n = len - 1;
 
     if (n < 60) {
-        if (buf_putc(b, (char)(n << 2)) != 0)
-            return -1;
+        *op++ = (char)(n << 2);
     } else {
         char   ext[4];
         size_t cnt = 0;
@@ -63,48 +98,47 @@ static int emit_literal(buf *b, const char *lit, size_t len)
             ext[cnt++] = (char)(v & 0xff);
             v >>= 8;
         }
-        if (buf_putc(b, (char)((59 + cnt) << 2)) != 0 || buf_append(b, ext, cnt) != 0)
-            return -1;
+        *op++ = (char)((59 + cnt) << 2);
+        memcpy(op, ext, cnt);
+        op += cnt;
     }
-    return buf_append(b, lit, len);
+    memcpy(op, lit, len);
+    return op + len;
 }
 
 /* Tag byte 0b......10 plus a two-byte little-endian offset. Length 1..64. */
-static int emit_copy64(buf *b, size_t offset, size_t len)
+static char *emit_copy64(char *op, size_t offset, size_t len)
 {
-    if (buf_putc(b, (char)(0x02 | ((len - 1) << 2))) != 0)
-        return -1;
-    if (buf_putc(b, (char)(offset & 0xff)) != 0)
-        return -1;
-    return buf_putc(b, (char)((offset >> 8) & 0xff));
+    *op++ = (char)(0x02 | ((len - 1) << 2));
+    *op++ = (char)(offset & 0xff);
+    *op++ = (char)((offset >> 8) & 0xff);
+    return op;
 }
 
-static int emit_copy(buf *b, size_t offset, size_t len)
+static char *emit_copy(char *op, size_t offset, size_t len)
 {
     /* Split so that what is left is never 1..3 bytes, which the short form
      * cannot express. */
     while (len >= 68) {
-        if (emit_copy64(b, offset, 64) != 0)
-            return -1;
+        op = emit_copy64(op, offset, 64);
         len -= 64;
     }
     if (len > 64) {
-        if (emit_copy64(b, offset, 60) != 0)
-            return -1;
+        op = emit_copy64(op, offset, 60);
         len -= 60;
     }
 
     /* Tag byte 0b......01: three bits of length and three high bits of the
      * offset packed into the tag, one byte of offset after it. */
     if (len < 12 && offset < 2048) {
-        if (buf_putc(b, (char)(0x01 | ((len - 4) << 2) | ((offset >> 8) << 5))) != 0)
-            return -1;
-        return buf_putc(b, (char)(offset & 0xff));
+        *op++ = (char)(0x01 | ((len - 4) << 2) | ((offset >> 8) << 5));
+        *op++ = (char)(offset & 0xff);
+        return op;
     }
-    return emit_copy64(b, offset, len);
+    return emit_copy64(op, offset, len);
 }
 
-static int compress_block(buf *out, const char *base, size_t n, uint16_t *table, uint32_t shift)
+static char *compress_block(char *op, const char *base, size_t n, uint16_t *table, uint32_t shift)
 {
     const char *ip        = base;
     const char *next_emit = base;
@@ -138,21 +172,17 @@ static int compress_block(buf *out, const char *base, size_t n, uint16_t *table,
                 table[h]  = (uint16_t)(ip - base);
             } while (load32(ip) != load32(candidate));
 
-            if (emit_literal(out, next_emit, (size_t)(ip - next_emit)) != 0)
-                return -1;
+            op = emit_literal(op, next_emit, (size_t)(ip - next_emit));
 
             /* A match. Extend it, emit it, and keep going as long as the very
              * next position also matches -- runs of repeated structure are the
              * common case in log lines. */
             do {
                 const char *match_start = ip;
-                size_t      matched     = 4;
-                while (ip + matched < ip_end && candidate[matched] == ip[matched])
-                    matched++;
+                size_t      matched     = 4 + match_len(ip + 4, candidate + 4, ip_end);
                 ip += matched;
 
-                if (emit_copy(out, (size_t)(match_start - candidate), matched) != 0)
-                    return -1;
+                op        = emit_copy(op, (size_t)(match_start - candidate), matched);
                 next_emit = ip;
                 if (ip >= ip_limit)
                     goto remainder;
@@ -169,16 +199,24 @@ static int compress_block(buf *out, const char *base, size_t n, uint16_t *table,
 
 remainder:
     if (next_emit < ip_end)
-        return emit_literal(out, next_emit, (size_t)(ip_end - next_emit));
-    return 0;
+        op = emit_literal(op, next_emit, (size_t)(ip_end - next_emit));
+    return op;
 }
 
 int snappy_compress(buf *out, const char *in, size_t n)
 {
     uint16_t table[1u << SN_MAX_HASH_BITS];
 
-    if (put_varint(out, n) != 0)
+    /* The whole output, once. Everything below writes through `op` with no
+     * bounds check, which is only sound because this bound holds: a copy is
+     * at most three bytes for four or more input bytes, so literals are the
+     * worst case, and 32 + n + n/6 covers every block's framing on top of the
+     * input itself. */
+    if (buf_reserve(out, snappy_max_compressed_len(n)) != 0)
         return -1;
+
+    char *op = out->p + out->len;
+    op       = put_varint(op, n);
 
     for (size_t off = 0; off < n; off += SN_BLOCK) {
         size_t len = n - off < SN_BLOCK ? n - off : SN_BLOCK;
@@ -190,8 +228,9 @@ int snappy_compress(buf *out, const char *in, size_t n)
             bits++;
         memset(table, 0, ((size_t)1 << bits) * sizeof(table[0]));
 
-        if (compress_block(out, in + off, len, table, 32 - bits) != 0)
-            return -1;
+        op = compress_block(op, in + off, len, table, 32 - bits);
     }
+
+    out->len = (size_t)(op - out->p);
     return 0;
 }

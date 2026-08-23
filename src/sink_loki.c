@@ -430,20 +430,27 @@ static bool put_identity_str(loki_sink *ls, const char *key, const char *val)
  * multiplying the number of streams by the number of pods. */
 static bool identity_metadata(loki_sink *ls, const record *r)
 {
+    /* The key lengths are compile-time constants -- these are literals in this
+     * file, and WORKLOAD_KEY_LENS holds the other three -- so they are carried
+     * here rather than measured with strlen on every entry of every batch. */
     const struct {
         uint32_t    bit;
         const char *name;
+        size_t      name_len;
         const char *value;
     } FACTS[] = {
-        { SINK_LABEL_NAMESPACE, "namespace", r->src->pod.namespace_ },
-        { SINK_LABEL_POD, "pod", r->src->pod.pod },
-        { SINK_LABEL_CONTAINER, "container", r->src->pod.container },
-        { SINK_LABEL_POD_UID, "pod_uid", r->src->pod.pod_uid },
-        { SINK_LABEL_APP, WORKLOAD_KEYS[WL_APP], r->src->workload[WL_APP] },
-        { SINK_LABEL_INSTANCE, WORKLOAD_KEYS[WL_INSTANCE], r->src->workload[WL_INSTANCE] },
-        { SINK_LABEL_COMPONENT, WORKLOAD_KEYS[WL_COMPONENT], r->src->workload[WL_COMPONENT] },
-        { SINK_LABEL_NODE, "node", ls->node[0] ? ls->node : NULL },
-        { SINK_LABEL_STREAM, "stream", log_stream_name(r->stream) },
+        { SINK_LABEL_NAMESPACE, "namespace", sizeof("namespace") - 1, r->src->pod.namespace_ },
+        { SINK_LABEL_POD, "pod", sizeof("pod") - 1, r->src->pod.pod },
+        { SINK_LABEL_CONTAINER, "container", sizeof("container") - 1, r->src->pod.container },
+        { SINK_LABEL_POD_UID, "pod_uid", sizeof("pod_uid") - 1, r->src->pod.pod_uid },
+        { SINK_LABEL_APP, WORKLOAD_KEYS[WL_APP], WORKLOAD_KEY_LENS[WL_APP],
+          r->src->workload[WL_APP] },
+        { SINK_LABEL_INSTANCE, WORKLOAD_KEYS[WL_INSTANCE], WORKLOAD_KEY_LENS[WL_INSTANCE],
+          r->src->workload[WL_INSTANCE] },
+        { SINK_LABEL_COMPONENT, WORKLOAD_KEYS[WL_COMPONENT], WORKLOAD_KEY_LENS[WL_COMPONENT],
+          r->src->workload[WL_COMPONENT] },
+        { SINK_LABEL_NODE, "node", sizeof("node") - 1, ls->node[0] ? ls->node : NULL },
+        { SINK_LABEL_STREAM, "stream", sizeof("stream") - 1, log_stream_name(r->stream) },
     };
 
     for (size_t i = 0; i < LA_ARRAY_LEN(FACTS); i++) {
@@ -451,7 +458,8 @@ static bool identity_metadata(loki_sink *ls, const record *r)
             continue; /* already a stream label */
         if (!FACTS[i].value || !*FACTS[i].value)
             continue;
-        if (!put_identity_str(ls, FACTS[i].name, FACTS[i].value))
+        if (!put_metadata_raw(ls, FACTS[i].name, FACTS[i].name_len, FACTS[i].value,
+                              strlen(FACTS[i].value)))
             return false;
     }
     return true;

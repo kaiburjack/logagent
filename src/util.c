@@ -372,6 +372,25 @@ static int64_t days_from_civil(int y, int m, int d)
     return (int64_t)era * 146097 + doe - 719468;
 }
 
+/* Consecutive log lines carry the same date essentially always, and this runs
+ * once per line on the CRI timestamp. A pure function of three small integers,
+ * so the last answer is worth remembering: it turns six divisions into three
+ * comparisons. A real date never has month zero, so the zeroed initial state
+ * cannot be hit. */
+static int     civil_y, civil_m, civil_d;
+static int64_t civil_days;
+
+static int64_t days_from_civil_cached(int y, int m, int d)
+{
+    if (y == civil_y && m == civil_m && d == civil_d)
+        return civil_days;
+    civil_days = days_from_civil(y, m, d);
+    civil_y    = y;
+    civil_m    = m;
+    civil_d    = d;
+    return civil_days;
+}
+
 static void civil_from_days(int64_t z, int *y, int *m, int *d)
 {
     z += 719468;
@@ -441,12 +460,16 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
     if (i < len && s[i] == '.') {
         i++;
         size_t start = i;
-        int    scale = 100000000; /* the first digit is worth 1e8 ns */
+        /* The first digit is worth 1e8 ns, the ninth 1. Looked up rather than
+         * divided down: a nanosecond timestamp has nine of them and this runs
+         * on every line, so it was nine integer divisions per log line. */
+        static const uint32_t SCALE[9] = { 100000000u, 10000000u, 1000000u, 100000u, 10000u,
+                                           1000u,      100u,      10u,      1u };
+        size_t digit = 0;
         while (i < len && is_digit(s[i])) {
-            if (scale > 0) {
-                frac += (uint32_t)((s[i] - '0') * scale);
-                scale /= 10;
-            }
+            if (digit < 9)
+                frac += (uint32_t)(s[i] - '0') * SCALE[digit];
+            digit++;
             i++;
         }
         if (i == start) /* '.' with no digits after it */
@@ -479,8 +502,8 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
     if (i != len)
         return false;
 
-    int64_t secs = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + sec -
-                   offset_sec;
+    int64_t secs = days_from_civil_cached(year, month, day) * 86400 + hour * 3600 +
+                   minute * 60 + sec - offset_sec;
     if (secs < 0) /* pre-epoch timestamps are not something we ship */
         return false;
     /* Nanoseconds in a uint64 run out on 2554-07-21, and the year here comes

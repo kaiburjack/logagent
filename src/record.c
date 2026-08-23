@@ -4,6 +4,8 @@
 
 const char *const WORKLOAD_KEYS[WL_COUNT] = { "app", "instance",
                                               "component" };
+const size_t WORKLOAD_KEY_LENS[WL_COUNT] = { sizeof("app") - 1, sizeof("instance") - 1,
+                                             sizeof("component") - 1 };
 
 #include <stdlib.h>
 #include <string.h>

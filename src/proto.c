@@ -22,19 +22,8 @@ static void varint_put(char *p, uint64_t v)
     *p = (char)v;
 }
 
-int pb_varint(buf *b, uint64_t v)
+int pb_varint_slow(buf *b, uint64_t v)
 {
-    /* One byte covers every field tag in the push request and most lengths,
-     * and the general path below measures with one loop and then writes with
-     * another. Between them the two were an eighth of the Loki sink's whole
-     * profile, nearly all of it for values under 128. */
-    if (v < 0x80) {
-        if (buf_reserve(b, 1) != 0)
-            return -1;
-        b->p[b->len++] = (char)v;
-        return 0;
-    }
-
     size_t n = pb_varint_size(v);
     if (buf_reserve(b, n) != 0)
         return -1;
@@ -84,23 +73,35 @@ int pb_begin(buf *b, uint32_t field, size_t *marker)
 {
     if (pb_tag(b, field, PB_WIRE_LEN) != 0)
         return -1;
+    /* One byte held back for the length. It covers any body under 128 bytes,
+     * which is every structured-metadata pair and most entries, and pb_end()
+     * can then fill it in place instead of shifting the child along. */
+    if (buf_reserve(b, 1) != 0)
+        return -1;
     *marker = b->len;
+    b->len += 1;
     return 0;
 }
 
 int pb_end(buf *b, size_t marker)
 {
-    size_t body = b->len - marker;
+    size_t body = b->len - marker - 1;
     size_t n    = pb_varint_size(body);
 
-    if (buf_reserve(b, n) != 0)
-        return -1;
+    if (n == 1) {
+        b->p[marker] = (char)body;
+        return 0;
+    }
 
-    /* The child is the tail of the buffer, so this shifts only its own bytes:
-     * the cost over a whole message is proportional to its size times the
-     * nesting depth, which for a push request is three. */
-    memmove(b->p + marker + n, b->p + marker, body);
+    /* The body outgrew the byte reserved for its length. The child is the tail
+     * of the buffer, so this shifts only its own bytes, and the cost over a
+     * whole message is its size times the nesting depth -- three, for a push
+     * request -- which is what the reservation above avoids paying at all in
+     * the common case. */
+    if (buf_reserve(b, n - 1) != 0)
+        return -1;
+    memmove(b->p + marker + n, b->p + marker + 1, body);
     varint_put(b->p + marker, body);
-    b->len += n;
+    b->len += n - 1;
     return 0;
 }
