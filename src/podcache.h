@@ -1,0 +1,165 @@
+/* podcache.h -- pod metadata, independent of where it came from.
+ *
+ * This was the second half of k8s.c. It is separate now because there are two
+ * ways the same cache gets filled: an apiserver LIST and WATCH on every node,
+ * or -- on a cluster large enough for that to be one watcher per node -- a
+ * single control plane that watches once and pushes each node its own slice.
+ * The transports have nothing in common; the cache and the answers it gives
+ * have to be identical, because the rest of the agent cannot tell them apart
+ * and must not be able to.
+ *
+ * What it stores is only what the apiserver knows and a log path does not:
+ * namespace, name, UID, labels and annotations. Container identity comes from
+ * the path and is never asked for here. A control plane additionally tracks
+ * each pod's node and IP, which is how it decides who to send what -- see
+ * `track_node`.
+ *
+ * Four properties are load-bearing, and each fails silently if broken:
+ *
+ *   - **`generation` changes only when the cache does.** Callers memoize on it
+ *     per file rather than per record, so a counter that moved on every
+ *     refresh would make every open file re-resolve its labels every time. The
+ *     apiserver sends MODIFIED for every status change -- a restart, a
+ *     readiness flip, an IP assignment -- and none of that is stored here.
+ *
+ *   - **"not yet" is not "no".** Until a complete snapshot has been seen,
+ *     `known` answers false for every pod, and a filter that asks about a
+ *     label defers the file rather than guessing. Answering "no such pod" for
+ *     a cache that simply has not been filled yet would let an opt-in filter
+ *     collect nothing for ever, and an opt-out one collect what it was told
+ *     not to. The flag latches: losing a connection does not unknow what is
+ *     already known.
+ *
+ *   - **Lookup is by UID, then by namespace/name.** The fallback exists for
+ *     static pods, whose log directory carries the kubelet's manifest hash
+ *     instead of the mirror pod's UID -- which is every pod in a node's own
+ *     control plane. It is deliberately *not* used when the directory holds a
+ *     real UID, because a pod that is missing under its UID has been deleted,
+ *     and a StatefulSet reuses names on every rollout.
+ *
+ *   - **An older version never overwrites a newer one.** Each entry remembers
+ *     the `metadata.resourceVersion` it was built from. Two control-plane
+ *     replicas watch independently and are not at the same point in the
+ *     stream, so an agent that reconnects can be handed a snapshot older than
+ *     what it already holds. Applying it would flip labels backwards -- and a
+ *     label that trips an `exclude` rule retires the source permanently, since
+ *     watcher.c will not revive an excluded file. So a lower version is
+ *     ignored rather than applied.
+ *
+ * Returned label and annotation pointers are borrowed and are invalidated by
+ * the next change to that pod. Copy them before doing anything that can.
+ */
+#ifndef LOGAGENT_PODCACHE_H
+#define LOGAGENT_PODCACHE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "json.h"
+#include "metrics.h"
+#include "route.h"
+#include "source.h"
+
+#define PODCACHE_UID_MAX 40
+
+typedef struct pod_entry {
+    struct pod_entry *next;         /* chain in the by-uid table */
+    struct pod_entry *next_by_name; /* chain in the by-namespace/name table */
+    struct pod_entry *next_by_node; /* chain in the by-node table, if tracked */
+    struct pod_entry *next_by_ip;   /* chain in the by-podIP table, if tracked */
+
+    char  uid[PODCACHE_UID_MAX];
+    char *namespace_;
+    char *name;
+
+    /* Only populated when the cache was built with `track_node`, which is the
+     * control plane. An agent has one node and does not need to be told. */
+    char *node;
+    char *pod_ip;
+
+    /* "key\0value\0key\0value\0...", one allocation each. Lookup is a linear
+     * scan, which for a few dozen entries beats anything with a hash in it. */
+    char    *labels;
+    uint32_t label_count;
+    char    *annotations;
+    uint32_t ann_count;
+
+    /* metadata.resourceVersion, parsed. Zero when it was absent or not a
+     * number, which disables the ordering check for that pod rather than
+     * guessing at it. */
+    uint64_t rv;
+
+    bool seen; /* set by a snapshot sweep; anything unseen afterwards is gone */
+} pod_entry;
+
+typedef struct podcache podcache;
+
+typedef struct {
+    /* Beyond this the rest are dropped. Applies to labels and annotations
+     * alike, since both are user input and some controllers write large ones. */
+    uint32_t max_labels_per_pod;
+    uint32_t max_pods;
+    /* Rounded up to a power of two. An agent holds a node's worth and wants a
+     * few hundred; a control plane holds a cluster's and wants thousands, or
+     * every lookup walks an eighty-deep chain. */
+    uint32_t buckets;
+    /* Track spec.nodeName and status.podIP, and index by both. Control plane
+     * only: it is how the fan-out finds a node's pods, and how it works out
+     * which node a connection belongs to without being told. */
+    bool track_node;
+    /* Optional gauge, set to the entry count whenever it changes. */
+    metric *pods;
+} podcache_config;
+
+podcache *podcache_new(const podcache_config *cfg);
+void      podcache_free(podcache *pc);
+
+/* Adds or replaces one pod, from a parsed Pod object -- the apiserver's shape,
+ * which is also what the control plane forwards, so both transports hand this
+ * the same thing. Reads metadata.{uid,namespace,name,labels,annotations,
+ * resourceVersion}, and with `track_node` also spec.nodeName and
+ * status.podIP.
+ *
+ * False only on an object with no usable UID, or when the cache is full. An
+ * update that is older than what is held, or that changes nothing, is *not* a
+ * failure: it returns true having done nothing but mark the entry seen. */
+bool podcache_put(podcache *pc, const json_value *pod);
+
+/* Removes one pod by UID. Silent if it is not there. */
+void podcache_remove(podcache *pc, const char *uid);
+
+/* Mark and sweep, for a source of truth that arrives whole: mark everything
+ * unseen, put everything the snapshot carries, then sweep away what it did not
+ * mention. This is how a relist -- or a reconnect to a control plane --
+ * reconciles rather than rebuilds, so pods that did not change keep their
+ * identity and do not disturb `generation`. Returns how many were dropped. */
+void     podcache_mark_unseen(podcache *pc);
+uint32_t podcache_sweep(podcache *pc);
+
+/* See the header comment: this is what separates "no" from "not yet". A
+ * transport sets it once its first snapshot is complete and leaves it set. */
+void podcache_set_synced(podcache *pc, bool synced);
+bool podcache_synced(const podcache *pc);
+
+uint32_t podcache_count(const podcache *pc);
+uint32_t podcache_generation(const podcache *pc);
+
+/* Fills in the pod_meta view that route.c and the filters already speak. */
+void podcache_pod_meta(podcache *pc, pod_meta *out);
+
+/* ----------------------------------------------------- control plane -- */
+
+/* The pods scheduled to one node, as a chain walked through next_by_node.
+ * NULL when the node has none, or when this cache does not track nodes. */
+const pod_entry *podcache_node_first(const podcache *pc, const char *node);
+
+/* Which node a pod IP belongs to, or NULL if no pod holds that address. This
+ * is how a subscriber's node is established from its connection rather than
+ * from anything it claims. */
+const char *podcache_node_of_ip(const podcache *pc, const char *ip);
+
+/* Walks a "key\0value\0" blob. Call with *left set to the pair count; returns
+ * false when there are none remaining. */
+bool podcache_blob_next(const char **p, uint32_t *left, const char **key, const char **val);
+
+#endif /* LOGAGENT_PODCACHE_H */

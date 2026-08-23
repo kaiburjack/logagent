@@ -572,3 +572,17 @@ int json_write(buf *b, const json_value *v)
     }
     return -1;
 }
+
+/* ------------------------------------------------------------- borrowed -- */
+
+char *jstr_dup(jstr s)
+{
+    if (!s.s)
+        return NULL;
+    char *p = malloc(s.len + 1);
+    if (!p)
+        return NULL;
+    memcpy(p, s.s, s.len);
+    p[s.len] = '\0';
+    return p;
+}

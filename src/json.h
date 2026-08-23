@@ -35,6 +35,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h> /* memcpy/memcmp, for the jstr helpers at the foot of this file */
 
 #include "util.h"
 
@@ -118,5 +119,60 @@ int json_write(buf *b, const json_value *v);
 
 /* Appends "key":value pairs helpers used when building request bodies. */
 int json_write_string(buf *b, const char *s, size_t len);
+
+/* ------------------------------------------------------------- borrowed -- */
+
+/* A string as the parser hands it over: borrowed from the parsed bytes and
+ * *not* terminated, so the length is the only thing that says where it ends.
+ * That is the contract at the top of this file, and these are the helpers that
+ * let it survive contact with code that wants C strings -- so that a label or
+ * a name carrying a NUL, which JSON permits and an apiserver will hand over
+ * verbatim, cannot be silently cut at it either.
+ *
+ * They lived in k8s.c until the pod cache moved out of it and two files needed
+ * them. */
+typedef struct {
+    const char *s;
+    size_t      len;
+} jstr;
+
+static inline jstr jstr_of(const json_value *v)
+{
+    if (v && v->kind == JSON_STRING)
+        return (jstr){ v->u.str.s, v->u.str.len };
+    return (jstr){ NULL, 0 };
+}
+
+/* Copies into a fixed buffer and terminates it. False when there is nothing
+ * there or it does not fit -- which for a UID or a resourceVersion means the
+ * object is not one we can use. */
+static inline bool jstr_copy(char *dst, size_t cap, jstr s)
+{
+    if (!s.s || s.len == 0 || s.len >= cap)
+        return false;
+    memcpy(dst, s.s, s.len);
+    dst[s.len] = '\0';
+    return true;
+}
+
+static inline bool jstr_eq(jstr s, const char *lit, size_t lit_len)
+{
+    return s.s && s.len == lit_len && memcmp(s.s, lit, lit_len) == 0;
+}
+
+#define JSTR_IS(s, lit) jstr_eq((s), "" lit, sizeof(lit) - 1)
+
+/* Whether a borrowed string equals a C string. NULL matches only NULL. */
+static inline bool jstr_same(jstr s, const char *c)
+{
+    if (!c)
+        return s.s == NULL;
+    if (!s.s)
+        return false;
+    return strlen(c) == s.len && memcmp(c, s.s, s.len) == 0;
+}
+
+/* A heap copy, terminated, or NULL for an absent string. */
+char *jstr_dup(jstr s);
 
 #endif /* LOGAGENT_JSON_H */
