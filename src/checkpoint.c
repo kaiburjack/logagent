@@ -169,6 +169,19 @@ void checkpoint_update(checkpoint *cp, const source *src)
     }
 }
 
+void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino)
+{
+    for (uint32_t i = 0; i < cp->count; i++) {
+        if (cp->entries[i].dev != dev || cp->entries[i].ino != ino)
+            continue;
+        free(cp->entries[i].path);
+        cp->entries[i] = cp->entries[cp->count - 1];
+        cp->count--;
+        cp->dirty = true;
+        return;
+    }
+}
+
 void checkpoint_gc(checkpoint *cp)
 {
     uint32_t removed = 0;

@@ -60,6 +60,18 @@ typedef struct {
     filter_result (*accept)(void *ud, const pod_identity *id);
     void *accept_ud;
 
+    /* Whether the rules discard every record this file could produce, in which
+     * case reading it is work with no possible output. Separate from `accept`
+     * on purpose: they are the same decision to the tailer and completely
+     * different answers to whoever is asking why a file is not being read, so
+     * they get their own counter and their own log line. NULL disables it,
+     * which is what input.skip_unrouted false does.
+     *
+     * Consulted with `accept`, and re-asked on every scan -- a rule can start
+     * or stop discarding everything while the agent is running. */
+    bool (*routes_nowhere)(void *ud, const pod_identity *id);
+    void *routes_nowhere_ud;
+
     /* Descriptors of files the agent itself writes to -- its own stdout and
      * stderr, and any sink writing to a local file. A log file that is also
      * one of these feeds itself: every record written lands back in the file

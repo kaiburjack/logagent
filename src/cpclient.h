@@ -17,6 +17,12 @@
  * agent already gives when the apiserver is unavailable, and lossless, because
  * the watcher remembers the offset it would have started from.
  *
+ * The same stream carries the override document -- routing rules an operator
+ * edited in the control plane's web interface. It is not pod metadata and does
+ * not go into the cache; it is handed straight to the caller, which is what
+ * keeps this file about one job. See config_overlay_parse for what is done
+ * with it.
+ *
  * A reconnect reconciles rather than rebuilds: everything is marked unseen, the
  * fresh snapshot marks back what still exists, and SYNCED sweeps the rest. Pods
  * that did not change keep their identity and do not disturb the generation
@@ -50,11 +56,33 @@ typedef struct {
     /* Shared secret, presented as `Authorization: Bearer ...`. */
     const char *token;
 
+    /* The names of this agent's sinks, comma-separated, sent with the
+     * subscription. The control plane cannot know them -- they come from the
+     * DaemonSet's ConfigMap, which it does not read -- and its web interface
+     * needs them to offer a choice of where to route rather than a text box
+     * where a typo is refused silently on every node.
+     *
+     * The subscription request is the only thing an agent ever sends, so it is
+     * where anything an agent has to say has to go. */
+    const char *sinks;
+
     uint32_t max_labels_per_pod;
     uint32_t max_pods;
 
     uint64_t reconnect_min_ms;
     uint64_t reconnect_max_ms;
+
+    /* Called with the whole override document each time the control plane
+     * sends one -- once per subscription and again on every change. `text` is
+     * borrowed from the frame being parsed and is invalid the moment this
+     * returns, so a caller that keeps it copies it.
+     *
+     * An empty document is a real value and arrives the same way: it is how
+     * "nothing is overridden any more" is said. A client with no callback
+     * simply ignores the frames, which is what makes this optional rather than
+     * a second mode. */
+    void (*on_override)(void *ud, const char *text, size_t len);
+    void *on_override_ud;
 } cpclient_config;
 
 cpclient *cpclient_new(evloop *l, const cpclient_config *cfg);

@@ -126,6 +126,21 @@ typedef struct {
      * sink one log line per delivered record would amplify without bound. See
      * the self-exclusion notes in watcher.c and pipeline.c. */
     bool collect_self;
+
+    /* Stop reading a container's log when the rules discard every record it
+     * could produce.
+     *
+     * A `drop` rule already costs the read, the parse and the copy before the
+     * record is thrown away, which for a chatty sidecar nobody collects is the
+     * largest thing the agent does for no result. Proving from the rules that
+     * nothing can escape lets the file simply not be opened.
+     *
+     * The one visible consequence, and the reason this can be turned off: a
+     * file that is not read has no position recorded, so a rule change that
+     * makes it interesting again resumes from wherever it was last read rather
+     * than from the moment the rule changed -- a bounded replay of records
+     * that were, until then, being discarded anyway. */
+    bool skip_unrouted;
     size_t      read_chunk;
     size_t      max_line_bytes;
     size_t      max_record_bytes;
@@ -269,6 +284,42 @@ typedef struct {
      * queueing for a peer that has stopped reading is not. */
     uint64_t    subscriber_buffer;
     const char *token_file;
+
+    /* The web interface: viewing what the fleet is doing, and editing the
+     * override document. Empty disables it entirely, which is the setting to
+     * reach for on a cluster where nobody should be changing logging without
+     * a ConfigMap review. */
+    struct {
+        const char *listen;
+        /* Nothing in front of it. Reaching the port is authorisation to change
+         * what the whole fleet collects, so what actually stands between an
+         * operator and that is the NetworkPolicy and, in practice, kubectl
+         * port-forward. Deployments that need more put an authenticating proxy
+         * in front and keep this bound where only that proxy can reach it. */
+    } ui;
+
+    /* Where the override document lives. A ConfigMap rather than memory,
+     * because it has to survive a rolling restart, be the same for both
+     * replicas, and be readable by somebody holding kubectl and no access to
+     * this process at all. */
+    struct {
+        const char *configmap;
+        const char *key;
+        uint64_t    poll_ms;
+    } overrides;
+
+    /* The DaemonSet's own ConfigMap, read to show the routing an override is
+     * placed into. Read-only, and not what any agent is told -- each agent
+     * reads this file itself. The control plane holds it purely so the web
+     * interface can show the rules an operator is inserting between, rather
+     * than asking them to remember what is in it.
+     *
+     * Empty, or absent, means the page shows overrides alone. */
+    struct {
+        const char *configmap;
+        const char *key;
+        uint64_t    poll_ms;
+    } agent_config;
 } control_plane_config;
 
 typedef struct config {
@@ -313,6 +364,81 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
 
 /* Index of a sink by name, or -1. */
 int config_sink_index(const config *c, const char *name);
+
+/* ---------------------------------------------------------------- overlay --
+ *
+ * Routing rules pushed from the control plane, consulted before the ones the
+ * configuration file carries. This is how the web interface changes where a
+ * workload's logs go, and what is filtered out of them, without a ConfigMap
+ * edit and a reload on every node.
+ *
+ * The document is a map with one key:
+ *
+ *     overrides:
+ *       - match: {namespace: payments, container: istio-proxy}
+ *         action: drop
+ *       - match: {label: "tier=debug", min_severity: error}
+ *         sinks: [loki]
+ *
+ * which is the `routes:` syntax exactly, because it is the same binder. Two
+ * rules follow from where an overlay sits rather than from what it contains:
+ *
+ *   Precedence is position. The overlay is looked up first and first match
+ *   wins, so an override beats the file; falling off the end of the overlay
+ *   falls through to the file rather than dropping the record. An overlay can
+ *   therefore only redirect what it names, which is what makes it safe to
+ *   hand to a web page.
+ *
+ *   No rule may match everything, because such a rule would shadow the whole
+ *   configured table from in front of it.
+ *
+ * An empty or whitespace-only document is valid and means "no overrides" --
+ * the state the fleet must be able to get back to without editing anything
+ * else.
+ *
+ * Sink names are resolved against `base`, so an override can only ever name a
+ * sink the agent actually has; one that does not is refused whole, and the
+ * previously applied overlay stays in force. An overlay does not borrow
+ * anything from `base` and may outlive it.
+ *
+ * A NULL `base` checks the document's shape and leaves sink names unresolved.
+ * That is for the control plane, which validates what an operator typed
+ * without itself having the agents' sinks -- the resulting route table is for
+ * inspection only and must never be routed with.
+ */
+/* Two ceilings, both load-bearing rather than tidy.
+ *
+ * Every record walks the overlay before the configured table, so the rule
+ * count is a per-record cost paid by every container on every node at the full
+ * line rate. A file's route table is written and reviewed by an operator; a
+ * web form's is not, and "add one more override" has no natural stopping
+ * point.
+ *
+ * The byte ceiling is what has to reach every agent inside one subscriber's
+ * stream buffer, alongside that node's pod snapshot. Both are far above any
+ * plausible set of overrides -- 256 rules is more than a cluster has
+ * workloads -- so hitting either means something is generating them. */
+#define CONFIG_OVERLAY_MAX_RULES 256u
+#define CONFIG_OVERLAY_MAX_BYTES (256u * 1024u)
+
+typedef struct config_overlay config_overlay;
+
+/* A configuration carrying nothing but sink names, to be used as an overlay's
+ * `base` somewhere that knows what the agents' sinks are called without having
+ * their configuration file -- which is the control plane's position exactly.
+ * Only sinks[].name and sink_count are meaningful and nothing may route with
+ * it. Released with config_free. */
+config *config_for_sink_names(const char *const *names, uint32_t count);
+
+config_overlay *config_overlay_parse(const config *base, const char *text, size_t len, char *err,
+                                     size_t errcap);
+void            config_overlay_free(config_overlay *o);
+
+const route_table *config_overlay_routes(const config_overlay *o);
+const char        *config_overlay_text(const config_overlay *o);
+size_t             config_overlay_text_len(const config_overlay *o);
+uint32_t           config_overlay_generation(const config_overlay *o);
+uint32_t           config_overlay_rule_count(const config_overlay *o);
 
 /* The multiline rule that applies to a file, by its path-derived identity. */
 const multiline_rule *config_multiline_for(const config *c, const pod_identity *id);

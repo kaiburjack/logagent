@@ -37,6 +37,67 @@ bool url_escape_query(char *dst, size_t cap, const char *src)
     return true;
 }
 
+static int hex_digit(unsigned char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+bool url_unescape(char *dst, size_t cap, const char *src, size_t src_len)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < src_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '%') {
+            if (i + 2 >= src_len)
+                return false;
+            int hi = hex_digit((unsigned char)src[i + 1]);
+            int lo = hex_digit((unsigned char)src[i + 2]);
+            if (hi < 0 || lo < 0)
+                return false;
+            c = (unsigned char)((hi << 4) | lo);
+            i += 2;
+        } else if (c == '+') {
+            /* Form encoding, which is what a browser sends. */
+            c = ' ';
+        }
+        if (n + 1 >= cap)
+            return false;
+        dst[n++] = (char)c;
+    }
+    if (n >= cap)
+        return false;
+    dst[n] = '\0';
+    return true;
+}
+
+bool url_query_get(const char *query, size_t query_len, const char *name, char *dst, size_t cap)
+{
+    size_t nlen = strlen(name);
+    const char *p = query;
+    size_t left   = query_len;
+
+    while (p && left) {
+        const char *amp = memchr(p, '&', left);
+        size_t      one = amp ? (size_t)(amp - p) : left;
+
+        const char *eq = memchr(p, '=', one);
+        if (eq && (size_t)(eq - p) == nlen && memcmp(p, name, nlen) == 0)
+            return url_unescape(dst, cap, eq + 1, one - nlen - 1);
+
+        if (!amp)
+            break;
+        left -= one + 1;
+        p = amp + 1;
+    }
+    return false;
+}
+
 /* --------------------------------------------------------------- jitter -- */
 
 /* xorshift32. Seeded from the pid and the clock, which is enough to make two

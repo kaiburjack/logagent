@@ -90,6 +90,17 @@ bool it_wait_metric(int port, const char *name, unsigned long long want, int tim
  * its status line, or NULL if the connection failed; caller frees. */
 char *it_http_get(int port, const char *path);
 
+/* A request that carries a body, which is what the web interface's save path
+ * needs. Returns the whole response -- headers included -- and writes the
+ * status line's code into *out_status. Caller frees. */
+char *it_http_send(int port, const char *method, const char *path, const char *body,
+                   int *out_status);
+
+/* Sends exactly these bytes and returns the whole response. For the requests a
+ * well-behaved client cannot produce -- a repeated header, a length that does
+ * not match the body -- which is where a server's assumptions live. */
+char *it_http_raw(int port, const char *request, size_t len, int *out_status);
+
 /* ------------------------------------------------------------ stub sink --
  *
  * A minimal HTTP server in a forked child, for the failure paths a real Loki
@@ -158,6 +169,20 @@ unsigned it_stub_tokens_issued(const it_stub *s);
 void it_stub_set_reply(const it_stub *s, const char *json);
 
 void it_stub_set_pods(const it_stub *s, const char *json);
+
+/* Seeds the one ConfigMap the stub apiserver serves, as the `data` entry
+ * `overrides.yaml`. NULL means the object does not exist, which is what the
+ * control plane has to treat as "nothing is overridden" rather than as an
+ * error.
+ *
+ * The stub answers GET, PUT and POST on it and keeps a resourceVersion that
+ * increments on every write -- which is what makes the compare-and-set path,
+ * and the 409 an operator sees when somebody else saved first, reachable from
+ * a test at all. */
+void it_stub_set_configmap(it_stub *s, const char *overrides_yaml);
+
+/* What the stub currently holds for that key, or an empty string. */
+size_t it_stub_configmap(const it_stub *s, char *out, size_t cap);
 void it_stub_set_watch(const it_stub *s, const char *ndjson);
 
 /* Apiserver mode: how many watch requests have been served. */

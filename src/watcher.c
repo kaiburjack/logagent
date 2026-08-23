@@ -59,6 +59,18 @@ typedef struct {
     char    *path;
     uint64_t offset;
     bool     seen;
+    /* Why it is being held back, which decides where it starts when it is
+     * finally adopted.
+     *
+     * Waiting for metadata is a decision nobody has made yet, so it must be
+     * lossless: the file starts where it would have started when it was first
+     * seen, and `offset` is that point.
+     *
+     * Being discarded by a rule is a decision that *was* made. Its lines were
+     * explicitly not wanted, so there is no position worth resuming to --
+     * `offset` means nothing for one of these, the recorded checkpoint is
+     * deleted, and adoption starts at the end of the file as it is then. */
+    bool     unroutable;
 } deferred;
 
 struct watcher {
@@ -93,6 +105,7 @@ struct watcher {
     bool        open_limit_warned;
     bool        self_warned;
     uint32_t    scan_filtered;
+    uint32_t    scan_unrouted;
     uint32_t    scan_deferred;
     loop_timer *scan_timer;
     loop_timer *tick_timer;
@@ -117,6 +130,8 @@ struct watcher {
         metric *filtered;
         metric *deferred;
         metric *retired_by_filter;
+    metric *retired_unrouted;
+    metric *unrouted;
     } m;
 };
 
@@ -188,7 +203,8 @@ static deferred *deferred_find(watcher *w, dev_t dev, ino_t ino, const char *pat
     return NULL;
 }
 
-static bool deferred_add(watcher *w, dev_t dev, ino_t ino, const char *path, uint64_t offset)
+static bool deferred_add(watcher *w, dev_t dev, ino_t ino, const char *path, uint64_t offset,
+                         bool unroutable)
 {
     /* Bounded by the same limit as open files: a cluster where every pod is
      * excluded must not be able to grow this without end. */
@@ -211,8 +227,9 @@ static bool deferred_add(watcher *w, dev_t dev, ino_t ino, const char *path, uin
     d->dev      = dev;
     d->ino      = ino;
     d->path     = copy;
-    d->offset   = offset;
-    d->seen     = true;
+    d->offset     = offset;
+    d->seen       = true;
+    d->unroutable = unroutable;
     return true;
 }
 
@@ -370,12 +387,41 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
      * parse is offered with empty identity fields, which no glob matches, so
      * an include list excludes it -- deliberately: you cannot ask for
      * "namespace: prod-*" and be handed files nobody can identify. */
-    filter_result verdict = FILTER_ACCEPT;
-    if (w->cfg.accept) {
+    filter_result verdict   = FILTER_ACCEPT;
+    bool          unroutable = false;
+
+    if (w->cfg.accept || w->cfg.routes_nowhere) {
         pod_identity id = { 0 };
         source_parse_path(path, &id);
-        verdict = w->cfg.accept(w->cfg.accept_ud, &id);
+        /* Asked first, because a file whose every record the rules throw away
+         * is uninteresting whatever the filter thinks of it -- and because the
+         * two answers are different things to say in a log line. */
+        if (w->cfg.routes_nowhere)
+            unroutable = w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &id);
+        if (!unroutable && w->cfg.accept)
+            verdict = w->cfg.accept(w->cfg.accept_ud, &id);
         pod_identity_free(&id);
+    }
+
+    if (unroutable) {
+        w->scan_unrouted++;
+        /* Remembered rather than forgotten, and remembered as "skipped by a
+         * rule" -- so that if the rules change, this file is picked up at the
+         * end rather than replaying what the rule was discarding. */
+        deferred *held = deferred_find(w, st->st_dev, st->st_ino, path);
+        if (held) {
+            held->seen       = true;
+            held->unroutable = true;
+        } else if (deferred_add(w, st->st_dev, st->st_ino, path, 0, true)) {
+            log_info("watcher: not reading %s: every record it could produce is discarded by "
+                     "the rules",
+                     path);
+        }
+        /* And the position goes with it. Keeping one would mean that lifting
+         * the rule replayed the lines it had been discarding, which is the
+         * opposite of what asking for them to be discarded meant. */
+        checkpoint_forget(w->cp, st->st_dev, st->st_ino);
+        return;
     }
 
     if (verdict == FILTER_REJECT) {
@@ -389,13 +435,24 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
      * first sight and then remembered, so a deferred decision does not turn a
      * pre-existing file into a replay of its whole backlog. */
     deferred *pending = deferred_find(w, st->st_dev, st->st_ino, path);
-    uint64_t  offset  = pending ? pending->offset : initial_offset(w, st, path);
+    uint64_t  offset;
+    if (pending && pending->unroutable) {
+        /* Nothing from before this moment was wanted, so nothing from before
+         * this moment is read. */
+        offset = (uint64_t)st->st_size;
+        log_info("watcher: reading %s again: the rules can deliver from it now, starting at its "
+                 "end (%llu)",
+                 path, (unsigned long long)offset);
+    } else {
+        offset = pending ? pending->offset : initial_offset(w, st, path);
+    }
 
     if (verdict == FILTER_UNKNOWN) {
         w->scan_deferred++;
         if (pending) {
-            pending->seen = true;
-        } else if (deferred_add(w, st->st_dev, st->st_ino, path, offset)) {
+            pending->seen       = true;
+            pending->unroutable = false;
+        } else if (deferred_add(w, st->st_dev, st->st_ino, path, offset, false)) {
             log_debug("watcher: %s waiting on pod metadata before being tailed", path);
         } else if (!w->open_limit_warned) {
             w->open_limit_warned = true;
@@ -521,6 +578,7 @@ void watcher_scan(watcher *w)
     for (uint32_t i = 0; i < w->deferred_count; i++)
         w->deferred_files[i].seen = false;
     w->scan_filtered = 0;
+    w->scan_unrouted = 0;
     w->scan_deferred = 0;
 
     DIR *d = opendir(w->cfg.pods_dir);
@@ -559,12 +617,29 @@ void watcher_scan(watcher *w)
      * annotation is edited, or the pod cache finally learns about it. Retire
      * it rather than pretend the rule only applies to new files -- it drains
      * what it already has and then closes. */
-    if (w->cfg.accept) {
+    if (w->cfg.accept || w->cfg.routes_nowhere) {
         for (uint32_t i = 0; i < w->count; i++) {
             source *src = w->sources[i];
             if (!src->seen || src->retired)
                 continue;
-            if (w->cfg.accept(w->cfg.accept_ud, &src->pod) != FILTER_REJECT)
+
+            /* The same two questions as at discovery, and for the same reason
+             * they are asked again: a rule can start discarding everything
+             * from a container while it is being read -- somebody pushes an
+             * override -- and pretending the rule only applies to files
+             * discovered later would leave the busiest ones running. */
+            if (w->cfg.routes_nowhere &&
+                w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &src->pod)) {
+                log_info("watcher: every record from %s is discarded by the rules, stopping it",
+                         src->path);
+                src->retired       = true;
+                src->excluded      = true;
+                src->idle_since_ms = now_mono_ms();
+                metric_inc(w->m.retired_unrouted);
+                continue;
+            }
+
+            if (!w->cfg.accept || w->cfg.accept(w->cfg.accept_ud, &src->pod) != FILTER_REJECT)
                 continue;
             log_info("watcher: %s no longer passes the input filter, stopping it", src->path);
             src->retired       = true;
@@ -579,6 +654,7 @@ void watcher_scan(watcher *w)
     w->initial_scan_done = true;
     metric_set(w->m.files_open, w->count);
     metric_set(w->m.filtered, w->scan_filtered);
+    metric_set(w->m.unrouted, w->scan_unrouted);
     metric_set(w->m.deferred, w->deferred_count);
 }
 
@@ -890,6 +966,16 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     w->m.deferred = metrics_series(
         metrics_define("logagent_files_deferred", METRIC_GAUGE,
                        "Files waiting on pod metadata before a filter can decide about them.",
+                       NULL),
+        NULL);
+    w->m.unrouted = metrics_series(
+        metrics_define("logagent_files_unrouted", METRIC_GAUGE,
+                       "Files not read because the rules discard every record they could "
+                       "produce.", NULL),
+        NULL);
+    w->m.retired_unrouted = metrics_series(
+        metrics_define("logagent_files_retired_unrouted_total", METRIC_COUNTER,
+                       "Files stopped after a rule change left nothing they produce routable.",
                        NULL),
         NULL);
     w->m.retired_by_filter = metrics_series(

@@ -19,6 +19,7 @@ designed to hold ~32 MB RSS while moving ~10 MB/s per node.
 | M3 | non-blocking TLS, HTTP client, Loki sink (protobuf + snappy) | ✅ done |
 | M4 | Cloud Logging sink, Workload Identity | ✅ done |
 | M5 | pod labels/annotations from the apiserver, or from a control plane | ✅ done |
+| M5.1 | control-plane web interface: routing overrides pushed to the fleet | ✅ done |
 | M6 | image, manifests, soak and perf against the budget | |
 
 What works end to end today: the agent discovers every container log file under
@@ -100,6 +101,19 @@ either is unavailable the records still ship, carrying what the file's path said
 and nothing is buffered on its behalf. The one place that does wait is a *filter* that asks about a label,
 because "do not collect this pod" and "we cannot tell yet" are different answers and only one of
 them is safe to guess.
+
+**A change can be made without a rollout, and cannot be made quietly.** The control plane serves
+a page that pushes routing *overrides* — rules every agent evaluates before its own table — so
+that stopping a flood or diverting one workload's logs is a click rather than a pull request and
+a rollout across every node. Three properties keep that from being a foot-gun: an override is
+looked up first and falls *through* to the ConfigMap when nothing matches, so it can only
+redirect what it names; no rule may match everything, because such a rule would shadow the
+configured table entirely; and a document an agent cannot apply leaves the rules it is already
+running alone rather than dropping them. It is stored in a ConfigMap, which is what makes it
+survive a rolling restart, keep both control-plane replicas agreeing without either talking to
+the other, and remain readable with kubectl by somebody who cannot reach the page at all. The
+page itself does not authenticate: reaching the port is authority to change what the cluster
+collects, and the NetworkPolicy in front of it is the whole of the access control.
 
 **Credentials are asked for, never assumed.** The Cloud Logging sink gets its access token from
 the GCE metadata server and refreshes it at 80% of its lifetime — driven by its own timer, so an

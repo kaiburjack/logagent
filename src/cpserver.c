@@ -15,6 +15,9 @@ typedef struct {
     cpserver  *cp;
     http_conn *conn;
     char       node[256];
+    char       peer[64];
+    char       sinks[256];
+    uint64_t   since_ms;
     bool       in_use;
 } subscriber;
 
@@ -29,6 +32,8 @@ struct cpserver {
     bool     check_token;
     uint64_t keepalive_ms;
     size_t   max_stream_bytes;
+
+    cpstore *overrides;
 
     subscriber *subs;
     uint32_t    sub_cap;
@@ -116,6 +121,19 @@ static bool emit_pod(buf *b, const pod_entry *e, const char *type)
     return true;
 }
 
+/* The whole override document in one frame. Whole rather than incremental on
+ * purpose: there is exactly one of these, it is bounded well under a
+ * subscriber's buffer, and a complete document means an agent's rules cannot
+ * drift from the ConfigMap's by having missed a message. */
+static bool emit_override(buf *b, const char *text, size_t len)
+{
+    buf_reset(b);
+    TRY(buf_puts(b, "{\"type\":\"ADDED\",\"kind\":\"Override\",\"object\":{\"text\":\""));
+    TRY(buf_append_json_escaped(b, text, len));
+    TRY(buf_puts(b, "\"}}\n"));
+    return true;
+}
+
 #undef TRY
 
 /* ------------------------------------------------------------ delivering -- */
@@ -190,6 +208,39 @@ static void on_change(void *ud, podcache_op op, const pod_entry *e, const char *
         broadcast(cp, e->node, cp->scratch.p, cp->scratch.len);
     else
         log_warn("control plane: could not announce a change on node %s", or_none(e->node));
+}
+
+static void broadcast_all(cpserver *cp, const char *p, size_t n)
+{
+    for (uint32_t i = 0; i < cp->sub_cap; i++) {
+        subscriber *s = &cp->subs[i];
+        if (s->in_use)
+            (void)send_to(s, p, n);
+    }
+}
+
+/* Sent to every subscriber rather than routed by node. The document is
+ * cluster-wide and each rule inside it says what it applies to, so narrowing
+ * the fan-out would mean the control plane deciding which nodes a match
+ * expression can reach -- a second, silent evaluation of the same rules, in a
+ * different place, that has to agree with the agent's. */
+static void on_override_change(void *ud)
+{
+    cpserver *cp = ud;
+    size_t    n  = 0;
+    const char *text = cpstore_text(cp->overrides, &n);
+
+    if (!emit_override(&cp->scratch, text, n)) {
+        /* Nothing resends this. A subscriber that never hears about a change
+         * keeps applying the previous rules until it reconnects, which is a
+         * fleet split in two by whichever agents happened to be connected. */
+        log_warn("control plane: could not serialise the override document (%zu bytes); "
+                 "subscribers keep the rules they have until they reconnect", n);
+        return;
+    }
+    log_info("control plane: pushing %zu byte(s) of overrides to %u subscriber(s)", n,
+             cp->sub_count);
+    broadcast_all(cp, cp->scratch.p, cp->scratch.len);
 }
 
 static void keepalive_tick(void *ud)
@@ -346,14 +397,43 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
         return HTTP_ROUTE_DONE;
     }
 
-    s->cp     = cp;
-    s->conn   = c;
-    s->in_use = true;
+    s->cp       = cp;
+    s->conn     = c;
+    s->in_use   = true;
+    s->since_ms = now_mono_ms();
     str_copy(s->node, sizeof(s->node), node);
+    str_copy(s->peer, sizeof(s->peer), r->peer ? r->peer : "");
+
+    /* What sinks this agent has. Reported rather than known: they come from
+     * the DaemonSet's ConfigMap, which the control plane does not read. An
+     * agent that sends nothing usable simply contributes nothing to the
+     * choice the page offers, which is the same as an agent that is not
+     * connected. */
+    s->sinks[0] = '\0';
+    if (r->query)
+        (void)url_query_get(r->query, r->query_len, "sinks", s->sinks, sizeof(s->sinks));
     cp->sub_count++;
     metric_set(cp->m_subscribers, cp->sub_count);
     metric_inc(cp->m_connects_ok);
     http_conn_on_close(c, on_subscriber_closed, s);
+
+    /* The overrides go first, so the window in which this agent routes by the
+     * previous rules is as short as the connection allows. Sent even when
+     * there are none: an agent restarting with a document persisted from
+     * before needs to be told it no longer applies, and silence cannot say
+     * that. */
+    {
+        size_t      olen = 0;
+        const char *otext = cp->overrides ? cpstore_text(cp->overrides, &olen) : "";
+        if (!emit_override(&cp->scratch, otext, olen) ||
+            !send_to(s, cp->scratch.p, cp->scratch.len)) {
+            log_warn("control plane: could not send %s the override document; dropping the "
+                     "subscriber rather than letting it run on stale rules",
+                     r->peer);
+            drop(s, "the override document could not be sent");
+            return HTTP_ROUTE_STREAM;
+        }
+    }
 
     /* The snapshot, then the marker that ends it. Both go into the same
      * ordered buffer as anything that happens while we are writing, so an
@@ -406,6 +486,30 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
     return HTTP_ROUTE_STREAM;
 }
 
+/* ---------------------------------------------------------- for the page -- */
+
+uint32_t cpserver_subscribers(const cpserver *cp, cpserver_subscriber *out, uint32_t cap)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < cp->sub_cap && n < cap; i++) {
+        const subscriber *s = &cp->subs[i];
+        if (!s->in_use)
+            continue;
+        out[n++] = (cpserver_subscriber){
+            .node     = s->node,
+            .peer     = s->peer,
+            .sinks    = s->sinks,
+            .since_ms = s->since_ms,
+        };
+    }
+    return n;
+}
+
+uint32_t cpserver_subscriber_count(const cpserver *cp)
+{
+    return cp->sub_count;
+}
+
 /* -------------------------------------------------------------- lifetime -- */
 
 cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
@@ -416,6 +520,7 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
 
     cp->loop         = loop;
     cp->watch        = cfg->watch;
+    cp->overrides    = cfg->overrides;
     cp->cache        = k8s_podcache(cfg->watch);
     cp->keepalive_ms = cfg->keepalive_ms ? cfg->keepalive_ms : 20000;
     /* Kept so the snapshot path can say what it did not fit in. Zero means the
@@ -476,6 +581,8 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     }
 
     podcache_set_observer(cp->cache, on_change, cp);
+    if (cp->overrides)
+        cpstore_set_observer(cp->overrides, on_override_change, cp);
     cp->keepalive = loop_timer_add(loop, cp->keepalive_ms, cp->keepalive_ms, keepalive_tick, cp);
     return cp;
 }
@@ -485,6 +592,8 @@ void cpserver_free(cpserver *cp)
     if (!cp)
         return;
     podcache_set_observer(cp->cache, NULL, NULL);
+    if (cp->overrides)
+        cpstore_set_observer(cp->overrides, NULL, NULL);
     if (cp->keepalive)
         loop_timer_cancel(cp->loop, cp->keepalive);
     http_server_stop(cp->http);

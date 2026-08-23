@@ -42,6 +42,11 @@ struct http_conn {
     uint64_t     stall_since_ms;   /* when `out` last stopped draining, or 0 */
     bool         in_use;
     bool         streaming;
+    /* The handler took the connection over and will answer later, from a
+     * callback. Neither framed-and-closed nor streaming: there is nothing to
+     * send yet, and the flush that follows every request must not read that as
+     * "drained, so close". Cleared by http_respond_late. */
+    bool         deferred;
     char         peer[INET6_ADDRSTRLEN];
 
     void (*on_close)(void *ud);
@@ -159,6 +164,7 @@ static void conn_close(http_conn *c)
     c->sent      = 0;
     c->in_use    = false;
     c->streaming = false;
+    c->deferred  = false;
 
     if (on_close)
         on_close(ud);
@@ -213,6 +219,28 @@ int http_stream_begin(http_conn *c, const char *content_type)
 
 static void conn_flush(http_conn *c);
 
+void http_conn_defer(http_conn *c)
+{
+    if (c->in_use && !c->streaming)
+        c->deferred = true;
+}
+
+int http_respond_late(http_conn *c, int status, const char *reason, const char *content_type,
+                      const char *body, size_t body_len)
+{
+    if (!c->in_use || c->streaming)
+        return -1;
+    if (respond_buf(&c->out, status, reason, content_type, body, body_len, false) != 0)
+        return -1;
+    /* From here it is an ordinary framed response again, so the flush below
+     * closes on drain -- which is the framing this response just declared. */
+    c->deferred = false;
+    /* Not streaming, so the flush closes on drain -- which is the framing this
+     * response declared. */
+    conn_flush(c);
+    return 0;
+}
+
 bool http_stream_write(http_conn *c, const void *p, size_t n)
 {
     if (!c->in_use || !c->streaming)
@@ -230,8 +258,71 @@ bool http_stream_write(http_conn *c, const void *p, size_t n)
 
 /* ------------------------------------------------------------- requests -- */
 
-/* Builds the response for a complete request already sitting in c->in. */
-static void handle_request(http_conn *c, bool *streaming)
+typedef enum {
+    CL_ABSENT, /* no body, which is what a GET looks like */
+    CL_OK,
+    CL_BAD, /* malformed, or given twice with any values at all */
+} content_length_result;
+
+/* Reads Content-Length out of a header block.
+ *
+ * Malformed and repeated are refused rather than guessed at, and refusing has
+ * to be distinguishable from absent: read as "no body" instead, a save of a
+ * document would arrive as a save of nothing -- and nothing is a valid
+ * override document that means "clear every rule". Answering 400 is the only
+ * reading that cannot quietly do something drastic. */
+static content_length_result content_length(const char *p, size_t len, size_t *out)
+{
+    static const char NAME[] = "content-length:";
+    size_t            found  = 0;
+    bool              have   = false;
+
+    const char *line = memchr(p, '\n', len);
+    if (!line)
+        return CL_ABSENT;
+    line++;
+
+    while ((size_t)(line - p) < len) {
+        const char *eol = memchr(line, '\n', len - (size_t)(line - p));
+        size_t      l   = eol ? (size_t)(eol - line) : len - (size_t)(line - p);
+        while (l && (line[l - 1] == '\r'))
+            l--;
+        if (l == 0)
+            break; /* the blank line: end of the headers */
+
+        if (l > sizeof(NAME) - 1 && strncasecmp(line, NAME, sizeof(NAME) - 1) == 0) {
+            const char *v  = line + sizeof(NAME) - 1;
+            size_t      vl = l - (sizeof(NAME) - 1);
+            while (vl && (*v == ' ' || *v == '\t')) {
+                v++;
+                vl--;
+            }
+            if (vl == 0 || vl > 19 || have)
+                return CL_BAD;
+            size_t n = 0;
+            for (size_t i = 0; i < vl; i++) {
+                if (v[i] < '0' || v[i] > '9')
+                    return CL_BAD;
+                n = n * 10 + (size_t)(v[i] - '0');
+            }
+            found = n;
+            have  = true;
+        }
+
+        if (!eol)
+            break;
+        line = eol + 1;
+    }
+
+    if (!have)
+        return CL_ABSENT;
+    *out = found;
+    return CL_OK;
+}
+
+/* Builds the response for a complete request already sitting in c->in.
+ * `body_at` is where the headers ended; anything past it is the body. */
+static void handle_request(http_conn *c, size_t body_at, size_t body_len, bool *streaming)
 {
     const http_server_config *cfg = &c->srv->cfg;
     const char               *req = c->in.p;
@@ -249,6 +340,15 @@ static void handle_request(http_conn *c, bool *streaming)
     size_t method_len = (size_t)(sp1 - req);
     bool   is_get     = method_len == 3 && memcmp(req, "GET", 3) == 0;
     bool   is_head    = method_len == 4 && memcmp(req, "HEAD", 4) == 0;
+    bool   is_write   = cfg->max_body_bytes &&
+                      ((method_len == 3 && memcmp(req, "PUT", 3) == 0) ||
+                       (method_len == 4 && memcmp(req, "POST", 4) == 0) ||
+                       (method_len == 6 && memcmp(req, "DELETE", 6) == 0));
+
+    char method[8];
+    size_t mlen = method_len < sizeof(method) ? method_len : sizeof(method) - 1;
+    memcpy(method, req, mlen);
+    method[mlen] = '\0';
 
     const char *path_start = sp1 + 1;
     const char *sp2        = memchr(path_start, ' ', (size_t)(line_end - path_start));
@@ -272,7 +372,17 @@ static void handle_request(http_conn *c, bool *streaming)
     memcpy(path, path_start, path_len);
     path[path_len] = '\0';
 
-    if (!is_get && !is_head) {
+    if (!is_get && !is_head && !is_write) {
+        (void)respond_buf(&c->out, 405, "Method Not Allowed", "text/plain", "method not allowed\n",
+                          19, false);
+        return;
+    }
+
+    /* The built-ins below answer GET and HEAD and nothing else. A PUT to
+     * /metrics reaching the route table would be a 404, which reads as "no
+     * such page" when the truth is "not that way". */
+    if (is_write && (strcmp(path, "/metrics") == 0 || strcmp(path, "/healthz") == 0 ||
+                     strcmp(path, "/readyz") == 0)) {
         (void)respond_buf(&c->out, 405, "Method Not Allowed", "text/plain", "method not allowed\n",
                           19, false);
         return;
@@ -328,6 +438,9 @@ static void handle_request(http_conn *c, bool *streaming)
             .headers     = hdrs,
             .headers_len = hdrs_len,
             .head_only   = is_head,
+            .method      = method,
+            .body        = body_len ? c->in.p + body_at : "",
+            .body_len    = body_len,
             .peer        = c->peer,
         };
         if (cfg->routes[i].fn(cfg->routes[i].ud, &r, c) == HTTP_ROUTE_STREAM)
@@ -360,6 +473,9 @@ static void conn_flush(http_conn *c)
     }
 
     c->stall_since_ms = 0;
+
+    if (c->deferred)
+        return; /* the answer has not been decided yet */
 
     if (!c->streaming) {
         conn_close(c); /* Connection: close */
@@ -401,10 +517,11 @@ static void conn_event(void *ud, uint32_t events)
         return;
     }
 
-    /* A subscriber says nothing after its request. Anything it does say is
-     * ignored rather than parsed as a second request -- there is no keep-alive
-     * here and never was. */
-    if (c->streaming)
+    /* A subscriber says nothing after its request, and neither does a client
+     * waiting for a deferred answer. Anything either does say is ignored
+     * rather than parsed as a second request -- there is no keep-alive here
+     * and never was, and both have had their request buffer released. */
+    if (c->streaming || c->deferred)
         return;
 
     if (buf_append(&c->in, tmp, (size_t)n) != 0) {
@@ -415,22 +532,54 @@ static void conn_event(void *ud, uint32_t events)
      * merely being readable. Only that pushes the idle deadline out. */
     c->deadline_ms = loop_now_ms(c->srv->loop) + c->srv->cfg.idle_ms;
 
-    if (c->in.len > HTTP_MAX_REQUEST) {
+    if (c->in.len > HTTP_MAX_REQUEST + c->srv->cfg.max_body_bytes) {
         (void)respond_buf(&c->out, 431, "Request Header Fields Too Large", "text/plain",
                           "request too large\n", 18, false);
         conn_flush(c);
         return;
     }
 
-    /* Wait for the end of the headers; we never read a body. */
-    if (c->in.len < 4 || !memmem(c->in.p, c->in.len, "\r\n\r\n", 4)) {
-        /* Tolerate bare-LF request lines from things like `printf | nc`. */
-        if (!memmem(c->in.p, c->in.len, "\n\n", 2))
+    /* Where the headers end, and therefore where a body would start. The
+     * bare-LF form is tolerated because things like `printf | nc` produce it
+     * and a diagnostic that only works from a real client is half a
+     * diagnostic. */
+    size_t      body_at = 0;
+    const char *end     = memmem(c->in.p, c->in.len, "\r\n\r\n", 4);
+    if (end) {
+        body_at = (size_t)(end - c->in.p) + 4;
+    } else if ((end = memmem(c->in.p, c->in.len, "\n\n", 2)) != NULL) {
+        body_at = (size_t)(end - c->in.p) + 2;
+    } else {
+        return; /* headers are not complete yet */
+    }
+
+    /* A declared body has to be here in full before the handler runs: a
+     * handler that saw half a document would parse half a document. */
+    size_t body_len = 0;
+    if (c->srv->cfg.max_body_bytes) {
+        size_t                want = 0;
+        content_length_result cl   = content_length(c->in.p, body_at, &want);
+        if (cl == CL_BAD) {
+            (void)respond_buf(&c->out, 400, "Bad Request", "text/plain",
+                              "bad Content-Length\n", 19, false);
+            conn_flush(c);
             return;
+        }
+        if (cl == CL_OK) {
+            if (want > c->srv->cfg.max_body_bytes) {
+                (void)respond_buf(&c->out, 413, "Content Too Large", "text/plain",
+                                  "request body too large\n", 23, false);
+                conn_flush(c);
+                return;
+            }
+            if (c->in.len - body_at < want)
+                return; /* more to come */
+            body_len = want;
+        }
     }
 
     bool streaming = false;
-    handle_request(c, &streaming);
+    handle_request(c, body_at, body_len, &streaming);
     if (streaming) {
         /* The request buffer is dead weight for the life of a subscription,
          * and the handler borrowed from it only for the length of the call. */

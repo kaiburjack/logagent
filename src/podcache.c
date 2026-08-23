@@ -548,6 +548,16 @@ bool podcache_synced(const podcache *pc)
     return pc->synced;
 }
 
+void podcache_walk(const podcache *pc, podcache_visit_fn fn, void *ud)
+{
+    for (uint32_t i = 0; i <= pc->mask; i++) {
+        for (const pod_entry *e = pc->buckets[i]; e; e = e->next) {
+            if (!fn(ud, e))
+                return;
+        }
+    }
+}
+
 uint32_t podcache_count(const podcache *pc)
 {
     return pc->pod_count;

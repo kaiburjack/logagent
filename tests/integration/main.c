@@ -2626,6 +2626,9 @@ static void scenario_route_first_match_wins(void)
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
+               "  # Off, so that this case observes the drop counters rather than the\n"
+               "  # optimisation that stops a fully discarded file being read at all.\n"
+               "  skip_unrouted: false\n"
                "sinks:\n"
                "  - { name: out, type: stdout, path: \"%s\" }\n"
                "routes:\n"
@@ -4330,6 +4333,938 @@ static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
 /* An agent that never speaks to the apiserver at all, fed by a control plane
  * that does. The label has to arrive by the same route and mean the same
  * thing, or the whole point of the split is lost. */
+
+/* ------------------------------------------------- overrides and the page -- */
+
+/* Two pods on the node, so a rule that names one has something to not match. */
+#define CP_TWO_PODS                                                                                \
+    "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},\"items\":["                     \
+    "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","                \
+    "\"resourceVersion\":\"9\",\"labels\":{\"app\":\"checkout\"}},"                                 \
+    "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}},"                   \
+    "{\"metadata\":{\"uid\":\"" UID_B "\",\"namespace\":\"prod\",\"name\":\"noisy-0\","              \
+    "\"resourceVersion\":\"9\",\"labels\":{\"app\":\"noisy\"}},"                                    \
+    "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.2\"}}]}"
+
+/* Brings up a stub apiserver and a control plane with an override store and a
+ * web interface, then an agent subscribed to it. Returns the UI's port, or -1.
+ */
+typedef struct {
+    it_stub api;
+    it_proc cp;
+    int     api_port;
+    int     tel;
+    int     fan;
+    int     ui;
+} cp_env;
+
+static bool cp_env_start(env *e, cp_env *ce, const char *seed_overrides, const char *poll)
+{
+    char dir[PATH_MAX];
+
+    ce->api_port = g_next_port++;
+    snprintf(dir, sizeof(dir), "%s/apistub", e->root);
+    CHECK(it_mkdirs(dir) == 0);
+    if (!it_stub_start_mode(&ce->api, ce->api_port, dir, 200, IT_STUB_APISERVER))
+        return false;
+    it_stub_set_pods(&ce->api, CP_TWO_PODS);
+    it_stub_set_configmap(&ce->api, seed_overrides);
+
+    ce->ui = g_next_port++;
+    char extra[512];
+    snprintf(extra, sizeof(extra),
+             "  ui:\n"
+             "    listen: \"127.0.0.1:%d\"\n"
+             "  overrides:\n"
+             "    configmap: logagent-overrides\n"
+             "    key: overrides.yaml\n"
+             "    poll: %s\n",
+             ce->ui, poll);
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    ce->fan = cp_start(e, &ce->cp, ce->api_port, &ce->tel, extra);
+    if (ce->fan < 0) {
+        it_stub_stop(&ce->api);
+        return false;
+    }
+    /* Readiness now means the pod list *and* the override document, so waiting
+     * for the page to answer is waiting for both. */
+    if (!it_wait_port(ce->ui, 5000)) {
+        test_failf(__FILE__, __LINE__, "the web interface did not come up");
+        return false;
+    }
+    return it_wait_metric(ce->tel, "logagent_k8s_lists_total", 1, 8000);
+}
+
+static void cp_env_stop(cp_env *ce)
+{
+    it_kill(&ce->cp);
+    it_stub_stop(&ce->api);
+    unsetenv("POD_NAMESPACE");
+}
+
+/* The agent for these: subscribed, two containers, everything to one sink. */
+static void cp_agent_config(env *e, int fan)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  # Off: these cases are about an override reaching the agent and\n"
+               "  # deciding routing, which is only observable while the file is read.\n"
+               "  skip_unrouted: false\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 2s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               fan, e->out);
+}
+
+/* A rule in the ConfigMap before anything started reaches the agent with its
+ * first snapshot, and decides where records go from the first line. */
+static void scenario_override_from_the_configmap(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: noisy-0}\n"
+                      "    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    char *keep = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *drop = it_make_container_dir(e.root, "prod", "noisy-0", UID_B, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+    /* The rule arrived with the subscription, before any file was read. */
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+
+    write_lines(keep, 2, "kept by the configured route");
+    write_lines(drop, 2, "dropped by the override");
+
+    if (expect_lines(&e, 2, 8000)) {
+        it_wait_settled(e.out, 400, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK(has_message(&l, "kept by the configured route"));
+        CHECK(!has_message(&l, "dropped by the override"));
+        it_free_lines(&l);
+    }
+
+    /* And it is visible as an override having done something, rather than as a
+     * rule that is merely present. */
+    unsigned long long matched = 0;
+    CHECK(it_metric(e.port, "logagent_overlay_matched_total", &matched));
+    CHECK(matched >= 2);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    free(keep);
+    free(drop);
+    env_done(&e);
+}
+
+/* Saving through the page writes the ConfigMap and pushes it to the agents
+ * already connected -- which is the whole feature in one scenario. */
+static void scenario_override_saved_through_the_page(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, NULL, "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    char *keep = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *drop = it_make_container_dir(e.root, "prod", "noisy-0", UID_B, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+
+    /* Nothing overridden yet: both containers ship. */
+    write_lines(keep, 1, "before the change");
+    write_lines(drop, 1, "before the change too");
+    CHECK(expect_lines(&e, 2, 8000));
+
+    /* The ConfigMap does not exist yet, so this is the create path as well. */
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
+                                "overrides:\n"
+                                "  - match: {pod: noisy-0}\n"
+                                "    action: drop\n",
+                                &status);
+    CHECK_U64(status, 200);
+    free(resp);
+
+    /* Stored. The page's view and the cluster's state are the same object. */
+    char held[4096] = { 0 };
+    it_stub_configmap(&ce.api, held, sizeof(held));
+    CHECK(strstr(held, "noisy-0") != NULL);
+
+    /* And pushed, without the agent reconnecting. */
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+
+    write_lines(keep, 1, "after the change");
+    write_lines(drop, 1, "after the change too");
+    CHECK(expect_lines(&e, 3, 8000));
+    it_wait_settled(e.out, 400, 2000);
+    it_lines l = it_read_lines(e.out);
+    CHECK(has_message(&l, "after the change"));
+    CHECK(!has_message(&l, "after the change too"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    free(keep);
+    free(drop);
+    env_done(&e);
+}
+
+/* A document that would shadow every configured route is refused before it is
+ * stored, so the ConfigMap only ever holds something the fleet can run. */
+static void scenario_override_refuses_a_catchall(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: noisy-0}\n"
+                      "    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
+                                "overrides:\n"
+                                "  - match: {}\n"
+                                "    action: drop\n",
+                                &status);
+    CHECK_U64(status, 400);
+    CHECK(resp && strstr(resp, "shadow") != NULL);
+    free(resp);
+
+    /* Refused means unchanged, not partly applied. */
+    char held[4096] = { 0 };
+    it_stub_configmap(&ce.api, held, sizeof(held));
+    CHECK(strstr(held, "noisy-0") != NULL);
+
+    /* Nonsense is refused the same way, and says where. */
+    resp = it_http_send(ce.ui, "PUT", "/api/overrides", "overrides: [oops\n", &status);
+    CHECK_U64(status, 400);
+    free(resp);
+
+    /* Checking is the same verdict without the write. */
+    resp = it_http_send(ce.ui, "POST", "/api/validate",
+                        "overrides:\n"
+                        "  - match: {namespace: prod}\n"
+                        "    action: drop\n",
+                        &status);
+    CHECK_U64(status, 200);
+    free(resp);
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* Somebody else saved first. The second writer is told, rather than winning
+ * silently -- two operators with the page open is the ordinary case. */
+static void scenario_override_conflict_is_reported(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    /* A long poll, so the control plane keeps holding the version it read at
+     * startup while the object moves underneath it. */
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: noisy-0}\n"
+                      "    action: drop\n",
+                      "290s")) {
+        env_done(&e);
+        return;
+    }
+
+    /* The other writer. */
+    it_stub_set_configmap(&ce.api,
+                          "overrides:\n"
+                          "  - match: {pod: other-0}\n"
+                          "    action: drop\n");
+
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
+                                "overrides:\n"
+                                "  - match: {pod: mine-0}\n"
+                                "    action: drop\n",
+                                &status);
+    CHECK_U64(status, 409);
+    CHECK(resp && strstr(resp, "somebody else") != NULL);
+    free(resp);
+
+    /* The other writer's document is still the one that stands. */
+    char held[4096] = { 0 };
+    it_stub_configmap(&ce.api, held, sizeof(held));
+    CHECK(strstr(held, "other-0") != NULL);
+    CHECK(strstr(held, "mine-0") == NULL);
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* A node that restarts while the control plane is unreachable comes back doing
+ * what it was told to do. Reverting to the ConfigMap would turn a workload's
+ * logs back on with nobody having asked for it, and nothing would report it. */
+static void scenario_agent_remembers_overrides_across_a_restart(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: noisy-0}\n"
+                      "    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    char *keep = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *drop = it_make_container_dir(e.root, "prod", "noisy-0", UID_B, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+    env_stop(&e);
+
+    /* The control plane is gone before the agent comes back, so nothing can
+     * tell it anything -- what it does now is what it remembered. */
+    cp_env_stop(&ce);
+
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+
+    write_lines(keep, 2, "still kept");
+    write_lines(drop, 2, "still dropped");
+    if (expect_lines(&e, 2, 8000)) {
+        it_wait_settled(e.out, 400, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "still kept"));
+        CHECK(!has_message(&l, "still dropped"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(keep);
+    free(drop);
+    env_done(&e);
+}
+
+/* A document this agent cannot apply must leave the rules it is running alone.
+ * Dropping them would start shipping what an operator said not to, on the
+ * strength of a message the agent could not read. */
+static void scenario_agent_keeps_rules_it_can_still_run(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: noisy-0}\n"
+                      "    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    char *keep = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *drop = it_make_container_dir(e.root, "prod", "noisy-0", UID_B, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+
+    /* The page refuses a sink no agent has -- it knows what they reported. */
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
+                                "overrides:\n"
+                                "  - match: {pod: api-0}\n"
+                                "    sinks: [nowhere]\n",
+                                &status);
+    CHECK_U64(status, 400);
+    CHECK(resp && strstr(resp, "not configured") != NULL);
+    free(resp);
+
+    /* So the document that reaches a node and cannot be run there arrives the
+     * other way: somebody edits the ConfigMap directly. Nothing validates that
+     * against the fleet, which is exactly why the agent has to have an answer
+     * for it. */
+    it_stub_set_configmap(&ce.api,
+                          "overrides:\n"
+                          "  - match: {pod: api-0}\n"
+                          "    sinks: [nowhere]\n");
+
+    CHECK(it_wait_metric(e.port, "logagent_overlay_errors_total", 1, 8000));
+
+    /* The previous rule is still the one in force. */
+    unsigned long long rules = 0;
+    CHECK(it_metric(e.port, "logagent_overlay_rules", &rules));
+    CHECK_U64(rules, 1);
+
+    write_lines(keep, 2, "kept as before");
+    write_lines(drop, 2, "dropped as before");
+    if (expect_lines(&e, 2, 8000)) {
+        it_wait_settled(e.out, 400, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "kept as before"));
+        CHECK(!has_message(&l, "dropped as before"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    free(keep);
+    free(drop);
+    env_done(&e);
+}
+
+/* Clearing the overrides has to reach the fleet as surely as setting them, and
+ * an empty document is how it is said. */
+static void scenario_override_can_be_cleared(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: noisy-0}\n"
+                      "    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    char *drop = it_make_container_dir(e.root, "prod", "noisy-0", UID_B, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+
+    write_lines(drop, 1, "dropped while the rule stands");
+
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides", "", &status);
+    CHECK_U64(status, 200);
+    free(resp);
+
+    /* Back to zero rules, pushed to the agent that is already connected. */
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+    unsigned long long rules = 1;
+    for (int i = 0; i < 80; i++) {
+        if (it_metric(e.port, "logagent_overlay_rules", &rules) && rules == 0)
+            break;
+        it_sleep_ms(100);
+    }
+    CHECK_U64(rules, 0);
+
+    write_lines(drop, 1, "shipped once the rule is gone");
+    if (expect_lines(&e, 1, 8000)) {
+        it_wait_settled(e.out, 400, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "shipped once the rule is gone"));
+        CHECK(!has_message(&l, "dropped while the rule stands"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    free(drop);
+    env_done(&e);
+}
+
+/* A Content-Length that cannot be trusted must not be read as "there is no
+ * body". An empty override document is a legitimate one that means "clear
+ * every rule", so treating a malformed request as an empty one is how a header
+ * nobody parsed correctly turns into the fleet's logging changing. */
+static void scenario_override_refuses_a_bad_length(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: noisy-0}\n"
+                      "    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    static const char DOUBLED[] =
+        "PUT /api/overrides HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Content-Length: 0\r\n"
+        "Content-Length: 34\r\n"
+        "\r\n"
+        "overrides:\n  - match: {}\n    x: 1\n";
+
+    int   status = 0;
+    char *resp   = it_http_raw(ce.ui, DOUBLED, sizeof(DOUBLED) - 1, &status);
+    CHECK_U64(status, 400);
+    free(resp);
+
+    /* A non-numeric one is the same answer. */
+    static const char JUNK[] =
+        "PUT /api/overrides HTTP/1.1\r\nHost: h\r\nContent-Length: 12x\r\n\r\n";
+    resp = it_http_raw(ce.ui, JUNK, sizeof(JUNK) - 1, &status);
+    CHECK_U64(status, 400);
+    free(resp);
+
+    /* Refused means the rule that was there is still there. */
+    char held[4096] = { 0 };
+    it_stub_configmap(&ce.api, held, sizeof(held));
+    CHECK(strstr(held, "noisy-0") != NULL);
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+
+/* The same override rule at two priorities, against a configured table with
+ * something in front of it. Nothing else about the run changes, so the only
+ * thing that can explain the difference is where the rule was placed.
+ *
+ *   configured 100:  pod api-0        -> out
+ *   configured 200:  everything       -> out
+ *
+ * An override that drops namespace `prod` sits either in front of both (0) or
+ * between them (150). At 150 the first configured rule still claims api-0 and
+ * only the other pod is dropped, which is the whole point of being able to say
+ * where a rule goes.
+ */
+static void scenario_override_priority_places_the_rule(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, NULL, "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    char *keep = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *drop = it_make_container_dir(e.root, "prod", "noisy-0", UID_B, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 2s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {pod: api-0}, sinks: [out] }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               ce.fan, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+
+    /* Between the two configured rules. */
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
+                                "overrides:\n"
+                                "  - match: {namespace: prod}\n"
+                                "    priority: 150\n"
+                                "    action: drop\n",
+                                &status);
+    CHECK_U64(status, 200);
+    free(resp);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+
+    write_lines(keep, 2, "claimed by the first configured rule");
+    write_lines(drop, 2, "reaches the override");
+    if (expect_lines(&e, 2, 8000)) {
+        it_wait_settled(e.out, 400, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK(has_message(&l, "claimed by the first configured rule"));
+        CHECK(!has_message(&l, "reaches the override"));
+        it_free_lines(&l);
+    }
+
+    /* The same rule in front of everything takes both. */
+    resp = it_http_send(ce.ui, "PUT", "/api/overrides",
+                        "overrides:\n"
+                        "  - match: {namespace: prod}\n"
+                        "    action: drop\n",
+                        &status);
+    CHECK_U64(status, 200);
+    free(resp);
+
+    unsigned long long matched = 0;
+    for (int i = 0; i < 80; i++) {
+        if (it_metric(e.port, "logagent_overlay_matched_total", &matched) && matched >= 3)
+            break;
+        it_sleep_ms(100);
+    }
+
+    unsigned long long before = 0;
+    it_metric(e.port, "logagent_records_emitted_total", &before);
+    write_lines(keep, 2, "now taken by the override too");
+    write_lines(drop, 2, "still dropped");
+    it_wait_settled(e.out, 600, 3000);
+    it_lines l = it_read_lines(e.out);
+    CHECK(!has_message(&l, "now taken by the override too"));
+    CHECK(!has_message(&l, "still dropped"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    free(keep);
+    free(drop);
+    env_done(&e);
+}
+
+
+/* An expression pushed as an override, deciding per record. The point is that
+ * one rule can say something a match block cannot: either of two things. */
+static void scenario_override_expression(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, NULL, "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+
+    /* Drop anything that is either a server error or explicitly marked noisy.
+     * Neither half can be written as a match block on its own. */
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
+                                "overrides:\n"
+                                "  - match:\n"
+                                "      namespace: prod\n"
+                                "      where: \"response_code >= 500 || noise = yes\"\n"
+                                "    action: drop\n",
+                                &status);
+    CHECK_U64(status, 200);
+    free(resp);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"a\",\"response_code\":503}");
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"b\",\"noise\":\"yes\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"c\",\"response_code\":200}");
+
+    if (expect_lines(&e, 1, 8000)) {
+        it_wait_settled(e.out, 500, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 1);
+        CHECK(has_message(&l, "c"));
+        CHECK(!has_message(&l, "a"));
+        CHECK(!has_message(&l, "b"));
+        it_free_lines(&l);
+    }
+
+    /* A malformed expression is refused where it is written, not on the node. */
+    resp = it_http_send(ce.ui, "PUT", "/api/overrides",
+                        "overrides:\n"
+                        "  - match: {namespace: prod, where: \"severity >= notasev\"}\n"
+                        "    action: drop\n",
+                        &status);
+    CHECK_U64(status, 400);
+    CHECK(resp && strstr(resp, "not a severity") != NULL);
+    free(resp);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    free(log);
+    env_done(&e);
+}
+
+/* The page itself: served whole, and reporting what this replica knows. */
+static void scenario_page_reports_the_fleet(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, NULL, "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+
+    char *page = it_http_get(ce.ui, "/");
+    CHECK(page && strstr(page, "logagent control plane") != NULL);
+    /* Self-contained: a control plane may have no route off the cluster. */
+    CHECK(page && strstr(page, "http://") == NULL);
+    CHECK(page && strstr(page, "https://") == NULL);
+    free(page);
+
+    char *state = it_http_get(ce.ui, "/api/state");
+    CHECK(state != NULL);
+    if (state) {
+        /* The node it learned from the connection, and the sink names the
+         * agent reported -- neither of which this process is configured with. */
+        CHECK(strstr(state, "test-node") != NULL);
+        CHECK(strstr(state, "\"out\"") != NULL);
+        CHECK(strstr(state, "\"prod\"") != NULL);
+        CHECK(strstr(state, "\"app\"") != NULL); /* a label key, for the picker */
+        free(state);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    free(log);
+    env_done(&e);
+}
+
+
+/* A container every rule discards is not read at all -- no descriptor, no
+ * parse, no copy. The saving is the whole cost of a chatty sidecar nobody
+ * collects, and it comes from proving the rules cannot deliver anything rather
+ * than from being told twice.
+ */
+static void scenario_unrouted_container_is_not_read(void)
+{
+    env e;
+    env_init(&e);
+
+    char *kept    = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *ignored = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+    write_lines(kept, 2, "collected");
+    write_lines(ignored, 2, "nobody wants this");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {container: istio-proxy}, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    CHECK(expect_lines(&e, 2, 6000));
+    it_wait_settled(e.out, 400, 2000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 2);
+    CHECK(!has_message(&l, "nobody wants this"));
+    it_free_lines(&l);
+
+    /* Counted, and separately from the input filter: "not read" has two very
+     * different explanations and an operator needs to know which. */
+    CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 6000));
+    unsigned long long open = 0, filtered = 0;
+    CHECK(it_metric(e.port, "logagent_files_open", &open));
+    CHECK_U64(open, 1); /* the sidecar's descriptor was never taken */
+    it_metric(e.port, "logagent_files_filtered", &filtered);
+    CHECK_U64(filtered, 0);
+
+    env_stop(&e);
+    free(kept);
+    free(ignored);
+    env_done(&e);
+}
+
+/* And it is a proof, not a guess: a rule that only discards *some* records
+ * leaves the file being read, because the rest of them still ship. */
+static void scenario_partial_drop_still_reads(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {container: istio-proxy, min_severity: error}, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    write_lines(log, 2, "an ordinary line");
+    CHECK(expect_lines(&e, 2, 6000));
+
+    unsigned long long unrouted = 99;
+    CHECK(it_metric(e.port, "logagent_files_unrouted", &unrouted));
+    CHECK_U64(unrouted, 0);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A rule change that makes a container interesting again brings its file back.
+ * Without that the optimisation would be a one-way door. */
+static void scenario_unrouted_container_comes_back(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+    write_lines(log, 2, "before the change");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {container: istio-proxy}, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 6000));
+
+    /* Drop the rule and reload. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    it_signal(&e.proc, SIGHUP);
+
+    /* Wait for the file to be picked up before writing, so that what this
+     * asserts is the resume point rather than a race with the scan. */
+    CHECK(it_wait_metric(e.port, "logagent_files_open", 1, 8000));
+
+    /* Read again, and from the end of the file as it is now -- not from where
+     * it stood when the rule took effect. The lines produced while the rule
+     * discarded them were explicitly not wanted, so lifting it must not
+     * deliver a backlog of exactly those. */
+    write_lines(log, 2, "after the change");
+    CHECK(expect_lines(&e, 2, 8000));
+    it_wait_settled(e.out, 500, 3000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 2);
+    CHECK(has_message(&l, "after the change"));
+    CHECK(!has_message(&l, "before the change"));
+    it_free_lines(&l);
+
+    unsigned long long unrouted = 99;
+    CHECK(it_metric(e.port, "logagent_files_unrouted", &unrouted));
+    CHECK_U64(unrouted, 0);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A pod that asked to ship nowhere is the same proof by another route, and the
+ * one that saves the most: today such a pod is read in full and discarded. */
+static void scenario_sinks_none_is_not_read(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"7\"},\"items\":["
+                     "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
+                     "\"name\":\"api-0\",\"resourceVersion\":\"7\","
+                     "\"annotations\":{\"logagent.dev/sinks\":\"none\"}},"
+                     "\"spec\":{\"nodeName\":\"test-node\"}}]}");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 2, "asked to go nowhere");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    startup_grace: 3s\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               api_port, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 8000));
+    unsigned long long open = 99;
+    CHECK(it_metric(e.port, "logagent_files_open", &open));
+    CHECK_U64(open, 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_control_plane_end_to_end(void)
 {
     env e;
@@ -5204,6 +6139,9 @@ static void scenario_pod_annotation_none_drops(void)
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
+               "  # Off: this case is about the annotation reaching the routing\n"
+               "  # decision, which is only observable while the file is read.\n"
+               "  skip_unrouted: false\n"
                "enrich:\n"
                "  kubernetes:\n"
                "    enabled: true\n"
@@ -6333,7 +7271,23 @@ int main(int argc, char **argv)
     test_run("k8s app label fallbacks", scenario_k8s_app_label_fallback);
     test_run("k8s app label first wins", scenario_k8s_app_label_first_wins);
     test_run("k8s static pod identity", scenario_k8s_static_pod);
+    test_run("unrouted container is not read", scenario_unrouted_container_is_not_read);
+    test_run("partial drop still reads", scenario_partial_drop_still_reads);
+    test_run("unrouted container comes back", scenario_unrouted_container_comes_back);
+    test_run("sinks none is not read", scenario_sinks_none_is_not_read);
     test_run("control plane end to end", scenario_control_plane_end_to_end);
+    test_run("override from the configmap", scenario_override_from_the_configmap);
+    test_run("override saved through the page", scenario_override_saved_through_the_page);
+    test_run("override refuses a catch-all", scenario_override_refuses_a_catchall);
+    test_run("override conflict is reported", scenario_override_conflict_is_reported);
+    test_run("agent remembers overrides across a restart",
+             scenario_agent_remembers_overrides_across_a_restart);
+    test_run("agent keeps rules it can still run", scenario_agent_keeps_rules_it_can_still_run);
+    test_run("override can be cleared", scenario_override_can_be_cleared);
+    test_run("override refuses a bad content-length", scenario_override_refuses_a_bad_length);
+    test_run("override priority places the rule", scenario_override_priority_places_the_rule);
+    test_run("override expression", scenario_override_expression);
+    test_run("page reports the fleet", scenario_page_reports_the_fleet);
     test_run("control plane survives SIGHUP", scenario_cp_survives_sighup);
     test_run("control plane client staleness counts from startup",
              scenario_cp_client_staleness_counts_from_startup);

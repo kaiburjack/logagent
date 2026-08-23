@@ -17,14 +17,21 @@ static bool field_matches(const char *pattern, const char *value)
 
 bool match_rule_needs_meta(const match_rule *m)
 {
-    return m->label.key != NULL || m->annotation.key != NULL;
+    return m->label.key != NULL || m->annotation.key != NULL || expr_needs_meta(m->where);
 }
 
 bool match_rule_is_file_scoped(const match_rule *m)
 {
     /* A field condition reads the log line, and a filter runs before any line
      * has been read -- so a rule carrying one cannot decide about a file. */
-    return !m->has_stream && m->min_severity == LOG_SEV_UNKNOWN && m->field.key == NULL;
+    return !m->has_stream && m->min_severity == LOG_SEV_UNKNOWN && m->field.key == NULL &&
+           expr_is_file_scoped(m->where);
+}
+
+bool match_rule_is_specific(const match_rule *m)
+{
+    return m->namespace_ || m->pod || m->container || m->has_stream || m->label.key ||
+           m->annotation.key || m->field.key || m->min_severity != LOG_SEV_UNKNOWN || m->where;
 }
 
 bool match_rule_matches_path(const match_rule *m, const pod_identity *id)
@@ -85,11 +92,15 @@ static bool field_condition(const kv_condition *c, const log_field *fields, uint
     return condition_holds(c, NULL);
 }
 
-match_result match_rule_check(const match_rule *m, const pod_identity *id, const pod_meta *meta)
+/* Everything a match block says about a pod, leaving the expression to the
+ * caller. The two callers evaluate it against different inputs -- a filter has
+ * only the pod, routing has the whole record -- and handing one the other's
+ * would silently test the wrong thing. */
+static match_result check_pod(const match_rule *m, const pod_identity *id, const pod_meta *meta)
 {
     if (!match_rule_matches_path(m, id))
         return MATCH_NO;
-    if (!match_rule_needs_meta(m))
+    if (!m->label.key && !m->annotation.key)
         return MATCH_YES;
 
     /* The pod cache decides, and it has to say it knows this pod first --
@@ -104,6 +115,27 @@ match_result match_rule_check(const match_rule *m, const pod_identity *id, const
     return meta_condition(meta->annotation, meta->ud, id, &m->annotation);
 }
 
+static match_result both(match_result a, match_result b)
+{
+    if (a == MATCH_NO || b == MATCH_NO)
+        return MATCH_NO;
+    if (a == MATCH_UNKNOWN || b == MATCH_UNKNOWN)
+        return MATCH_UNKNOWN;
+    return MATCH_YES;
+}
+
+match_result match_rule_check(const match_rule *m, const pod_identity *id, const pod_meta *meta)
+{
+    match_result r = check_pod(m, id, meta);
+    if (r == MATCH_NO || !m->where)
+        return r;
+    /* File-scoped by construction -- require_file_scoped refuses anything else
+     * on a rule that reaches here -- so an input carrying only the pod is all
+     * the expression can ask about. */
+    route_input in = { .id = id };
+    return both(r, expr_eval(m->where, &in, meta));
+}
+
 bool match_rule_matches(const match_rule *m, const route_input *in, const pod_meta *meta)
 {
     if (m->has_stream && m->stream != in->stream)
@@ -113,7 +145,9 @@ bool match_rule_matches(const match_rule *m, const route_input *in, const pod_me
     if (!field_condition(&m->field, in->fields, in->field_count))
         return false;
     /* Routing cannot wait for enrichment, so undecidable is treated as no. */
-    return match_rule_check(m, in->id, meta) == MATCH_YES;
+    if (check_pod(m, in->id, meta) != MATCH_YES)
+        return false;
+    return !m->where || expr_eval(m->where, in, meta) == MATCH_YES;
 }
 
 /* ---------------------------------------------------------------- filter -- */
@@ -175,4 +209,46 @@ const route_rule *route_lookup(const route_table *t, const route_input *in,
             return &t->rules[i];
     }
     return NULL;
+}
+
+/* Whether `a` must be evaluated after `b`. The tie-break is the whole reason
+ * this is a function and not a comparison: two rules at the same priority are
+ * ordered override-first, and everything else keeps the order it arrived in. */
+static bool sorts_after(const route_rule *a, const route_rule *b)
+{
+    if (a->priority != b->priority)
+        return a->priority > b->priority;
+    return !a->from_override && b->from_override;
+}
+
+bool route_merge(const route_table *base, const route_table *overlay, route_rule *out, uint32_t cap,
+                 uint32_t *out_count)
+{
+    uint32_t n_base = base ? base->count : 0;
+    uint32_t n_ov   = overlay ? overlay->count : 0;
+    if (n_base + n_ov > cap)
+        return false;
+
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < n_ov; i++)
+        out[n++] = overlay->rules[i];
+    for (uint32_t i = 0; i < n_base; i++)
+        out[n++] = base->rules[i];
+
+    /* Insertion sort, and deliberately: it is stable without a tie-break
+     * index, it runs once per configuration change rather than per record, and
+     * at these sizes -- a few dozen rules, a few hundred at the ceiling -- it
+     * beats anything with a call through a function pointer per comparison. */
+    for (uint32_t i = 1; i < n; i++) {
+        route_rule tmp = out[i];
+        uint32_t   j   = i;
+        while (j > 0 && sorts_after(&out[j - 1], &tmp)) {
+            out[j] = out[j - 1];
+            j--;
+        }
+        out[j] = tmp;
+    }
+
+    *out_count = n;
+    return true;
 }

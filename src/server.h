@@ -34,8 +34,8 @@ typedef struct http_conn   http_conn;
  * usable). May be NULL, in which case /readyz always answers 200. */
 typedef bool (*http_ready_fn)(void *ud);
 
-/* One request, as far as this server ever parses one: a line and its headers.
- * A body is still never read.
+/* One request: a line, its headers, and -- only on a listener that asked for
+ * them -- a bounded body.
  *
  * `path` is NUL-terminated and truncated to fit. `query` and `headers` are
  * borrowed from the connection's buffer and are *not* terminated -- the
@@ -48,6 +48,15 @@ typedef struct {
     const char *headers;
     size_t      headers_len;
     bool        head_only;
+    /* "GET", "PUT", "POST" -- NUL-terminated and truncated to fit. A handler
+     * on a listener that accepts bodies has to tell them apart; one that does
+     * not can ignore this, since nothing but GET and HEAD reaches it. */
+    const char *method;
+    /* Borrowed from the connection's buffer, like everything else here, and
+     * NOT NUL-terminated. Empty unless the listener set max_body_bytes and the
+     * request carried a Content-Length. */
+    const char *body;
+    size_t      body_len;
     /* Numeric address of the peer, no DNS. The control plane uses this to
      * work out which node a subscriber is on rather than believing what it
      * claims to be. */
@@ -86,6 +95,16 @@ typedef struct {
     uint32_t stall_ms;
     /* Per-connection ceiling on undrained stream output. 0 -> 1 MiB. */
     size_t max_stream_bytes;
+
+    /* Largest request body this listener will accept, and whether it accepts
+     * one at all: 0 -- the default -- means PUT and POST are refused with 405
+     * before anything is buffered.
+     *
+     * Off by default because the telemetry listener is unauthenticated and
+     * probed by the kubelet, and a body it never reads is a body an
+     * unauthenticated peer cannot make it hold. A listener that needs one opts
+     * in and names its ceiling. */
+    size_t max_body_bytes;
 
     /* Checked after the built-in /metrics, /healthz and /readyz, so nothing
      * can shadow them. */
@@ -128,6 +147,29 @@ int http_stream_begin(http_conn *c, const char *content_type);
  * should drop its subscriber; the agent will reconnect and resynchronise,
  * which is cheaper and safer than queueing without bound. */
 bool http_stream_write(http_conn *c, const void *p, size_t n);
+
+/* Says that this connection's answer is not known yet: the handler is
+ * returning HTTP_ROUTE_STREAM but will not stream, and will call
+ * http_respond_late later.
+ *
+ * Without this the flush that runs after every handler sees a non-streaming
+ * connection with nothing left to send, reads that as "the response has
+ * drained", and closes -- so the answer, when it arrives, has nowhere to go.
+ * The request deadline still applies, which is what bounds how long a client
+ * can be left waiting on something that never completes. */
+void http_conn_defer(http_conn *c);
+
+/* Writes a complete response on a connection a handler took over with
+ * HTTP_ROUTE_STREAM but never began a stream on, and closes it.
+ *
+ * For a handler whose answer is not known when it returns -- the web
+ * interface waiting for the apiserver to accept a write. Taking the connection
+ * over is what stops the server framing an empty response and closing it; this
+ * is how the answer gets out afterwards. A no-op on a connection that has
+ * already gone, which is the case whenever the operator closed the tab while
+ * waiting. */
+int http_respond_late(http_conn *c, int status, const char *reason, const char *content_type,
+                      const char *body, size_t body_len);
 
 /* Told when the connection goes away, for whatever reason. Must not close the
  * connection itself. */

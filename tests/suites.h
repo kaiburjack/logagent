@@ -18,5 +18,7 @@ void suite_proto(void);
 void suite_snappy(void);
 void suite_text(void);
 void suite_podcache(void);
+void suite_overlay(void);
+void suite_expr(void);
 
 #endif /* LOGAGENT_TEST_SUITES_H */

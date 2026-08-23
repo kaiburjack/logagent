@@ -198,6 +198,48 @@ Where a block is evaluated decides what it may test:
 - **`parse.multiline.rules`** are consulted per line from the tailer, which cannot wait for
   anything, so they are restricted to the path components.
 
+### Expressions
+
+A match block is an AND of fixed conditions. That covers most rules and cannot say "either of
+these", so a rule that needs an OR, a range or a grouping carries a `where:` alongside them:
+
+    - match:
+        namespace: payments
+        where: "severity >= info && severity <= warn || response_code = 2*"
+      action: drop
+
+Both have to hold: `where` narrows a match block, it does not replace one. `namespace: payments`
+stays the way to say `namespace: payments`.
+
+**What it can name.** `namespace`, `pod`, `container`, `stream`, `severity` (spelled `level` if
+you prefer), `label.<key>`, `annotation.<key>`, `field.<key>` — and a bare name that is none of
+those is a lifted field, which is what makes `response_code = 2*` read the way it looks. Use the
+bracket form (`label["app.kubernetes.io/name"]`) for a key the bare form cannot hold.
+
+**Operators.** `||`, `&&`, `!` and parentheses, in that precedence order (`!` binds tightest,
+`||` loosest) — so `a && b || c` is `(a && b) || c`. Comparisons are `=` (or `==`), `!=`, `<`,
+`<=`, `>`, `>=`. A name with no operator is a presence test, as a bare key is everywhere else.
+
+**Comparison follows the rest of the file rather than inventing rules.** `=` is a glob, because
+every other pattern here is. Ordering is numeric when both sides are numbers and lexicographic
+otherwise, so `response_code >= 500` means what it looks like. `severity` compares on the
+severity ordering rather than on the spelling, and a literal that is not a severity name is a
+load-time error rather than a rule that can never fire.
+
+**Absence satisfies a negated test.** `response_code != 2*` is true of a line carrying no
+response code at all — the same reading the fixed conditions take, and the one that does not
+silently swallow records.
+
+**Undecidable propagates.** A term about a pod label cannot be answered until the cache knows
+that pod, so evaluation is three-valued and `unknown` travels through the operators the way it
+must: `unknown && no` is `no`, `unknown && yes` is `unknown`, `unknown || yes` is `yes`. Filters
+then wait on `unknown` and routing treats it as "does not match", exactly as they already do for
+a plain match block.
+
+**Scope is checked at load time.** `severity`, `stream` and any field are properties of one
+record, and a filter decides about a whole file before any record exists — so an expression using
+them is refused in `input.include`/`exclude` and in a multiline or text rule, naming the setting.
+
 ## Pod metadata
 
 The log file's path gives a namespace, a pod, a pod UID and a container name.
@@ -679,6 +721,47 @@ A record that matches nothing is dropped and counted under
 defensible choice; doing it by accident is not, so watch that counter if you leave out the
 catch-all.
 
+### A container nothing can deliver is not read
+
+`action: drop` still costs the read, the parse and the copy before the record is thrown away,
+which for a chatty sidecar nobody collects is the largest thing the agent does for no result. So
+when the rules can be *proved* to discard every record a container could produce, its log file is
+not opened at all — no descriptor, no inotify watch, no reads.
+
+It is a proof, not a guess. The merged rule table is walked in evaluation order: a rule that
+cannot apply to the file is skipped; a rule that could apply and does not drop settles it, because
+some record might be delivered; only a rule that *certainly* applies and drops proves the case.
+Anything undecidable counts as "could apply" — a label the pod cache cannot answer for, and every
+rule testing something that varies per record, since `min_severity: error` discards only some of
+what a container writes.
+
+    routes:
+      - { match: { container: istio-proxy }, action: drop }   # not read at all
+      - { match: { container: envoy, min_severity: error }, action: drop }   # still read
+      - { match: {}, sinks: [loki] }
+
+A pod annotated `logagent.dev/sinks: none` is the same proof by another route, and the one that
+saves the most: it asks for nothing to be shipped, and until now was read in full and discarded.
+
+**Two things it deliberately does not do.** Falling off the end of the table is *not* treated as
+proof, even though such records are dropped as unrouted: "I told you to discard this" and "you
+forgot to write a rule" look identical to the engine and mean opposite things to an operator, and
+`logagent_records_dropped_total{reason="no_matching_route"}` is what makes the second visible. And
+`logagent_files_unrouted` is a gauge of its own rather than a reason on the filter counter,
+because "not read" has two very different explanations and the answer to "why isn't my file being
+read" has to say which.
+
+**The position is forgotten, and re-matching starts at the end.** Lines produced while the rules
+discarded them were explicitly not wanted, so no resume point is kept: the recorded position is
+deleted when tailing stops, and when the rules match the container again reading begins at the end
+of the file as it is then. Lifting a rule therefore gives you what the container writes from that
+moment on, never a backlog of what you had asked to throw away. The one gap that follows is the
+window between the rule changing and the next scan (`input.scan_interval`), whose lines are not
+collected.
+
+Set `input.skip_unrouted: false` to turn the whole thing off and go back to reading and
+discarding, which is what the drop counters measure.
+
 ## Filtering which files are read
 
 `input.exclude` wins over `input.include`, and an empty include list means "everything".
@@ -750,6 +833,121 @@ carrying `source:` in front of an older binary stops log collection rather than 
 
 The control plane's own settings live under a top-level `control_plane:` block, which is ignored
 in agent mode — one configuration shape serves both roles, so a typo fails on both.
+
+## Overrides, and the web interface
+
+Routes and filters come from the ConfigMap, which means changing where one workload's logs go is
+a pull request, a merge and a rollout. That is the right shape for a policy and the wrong shape
+for three in the morning. The control plane therefore serves a page that can push **overrides**:
+routing rules that every agent evaluates *before* its own table.
+
+    control_plane:
+      ui:
+        listen: 0.0.0.0:9552      # empty, or absent, turns the page off entirely
+      overrides:
+        configmap: logagent-overrides
+        key: overrides.yaml
+        poll: 5s
+
+An override document is the `routes:` syntax under a different key, because it is the same
+binder:
+
+    overrides:
+      - match: {namespace: payments, container: istio-proxy}
+        action: drop
+      - match: {label: "tier=debug", min_severity: error}
+        sinks: [loki]
+      - match: {namespace: demo, field: "response_code=5*"}
+        sinks: [loki, gcp]
+
+Four things about it are load-bearing:
+
+**Everything is one order.** Configured rules and overrides are merged into a single list and
+evaluated first-match-wins. A configured rule is numbered by position — the first is 100, the
+second 200 — and an override takes the `priority:` it asks for, defaulting to 0: ahead of
+everything, which is what "override" means unless it says otherwise. So `priority: 150` puts a
+rule between the first two configured ones, and an override sharing a number with a configured
+rule is evaluated immediately before it.
+
+    overrides:
+      - match: {pod: noisy-*}
+        priority: 150          # after configured rule 1, before configured rule 2
+        action: drop
+
+An override that matches nothing falls *through* to the rules after it rather than dropping the
+record, so one can only ever redirect what it names. That is what makes it safe to hand to a web
+page — and it is why the page shows the merged order rather than the overrides alone: a priority
+number means nothing without the list it is a position in.
+
+Positions are positional, with what that implies: inserting a rule at the top of the ConfigMap
+shifts every number after it, and an override's place relative to its neighbours moves with them.
+The merged view on the page is where that is visible.
+
+**No rule may match everything.** A rule with an empty match block would sit in front of the
+configured table and shadow all of it, and it is exactly what an unfilled form produces. Reaching
+every record is still possible, by saying so with a pattern (`namespace: "*"`), which is a
+deliberate act and legible as one in the stored document.
+
+**A document that does not apply changes nothing.** An agent that cannot parse what it was sent —
+or that is sent a sink it does not have, which the control plane cannot check because it does not
+read the DaemonSet's ConfigMap — keeps the rules it is already running and counts
+`logagent_overlay_errors_total`. Dropping them instead would start shipping what somebody
+explicitly asked not to ship, on the strength of a message the agent could not read.
+
+**An agent remembers.** The document is written beside the checkpoint, so a node that reboots
+while the control plane is down comes back doing what it was last told to do. It is read only in
+`source: control_plane` mode: overrides exist exactly when the thing that pushes them does, and
+switching back to `apiserver` leaves the file on disk and ignores it.
+
+The ceilings are 256 rules and 256 KB. Every record is tested against every override before the
+configured table, so the rule count is a per-record cost paid by every container on every node at
+the full line rate — and unlike a reviewed ConfigMap, "add one more override" has no natural
+stopping point.
+
+### Where a change is kept
+
+In a ConfigMap, which answers three questions at once: it outlives a rolling restart, both
+control-plane replicas read the same object so they converge without talking to each other, and
+`kubectl get cm logagent-overrides -o yaml` is a record of what the fleet is doing that exists
+whether or not the control plane is running.
+
+Writes are a PUT carrying the resourceVersion, so two operators with the page open produce a 409
+and a message rather than a silent overwrite. Reads are a poll rather than a watch: one object
+that changes when a human clicks a button does not earn a streaming watch, and `poll` is also the
+window in which the replica that did *not* take the edit is still serving the previous rules.
+
+The control plane needs `create` on configmaps in its own namespace, and `get`/`update` on that
+one name. It needs `$POD_NAMESPACE`; without it there is nowhere to write, and it says so at
+startup and serves the page read-only rather than refusing to start.
+
+### Seeing what is being overridden
+
+The control plane reads the DaemonSet's own ConfigMap so the page can show the rules an override
+is being placed among, each with the priority it occupies:
+
+    control_plane:
+      agent_config:
+        configmap: logagent
+        key: config.yaml
+        poll: 60s
+
+Read-only, and it is not what any agent is told — every agent reads that file itself. It also
+gives the page enough to check a sink name before storing a document, which it cannot otherwise
+do: it knows what the agents' sinks are called from this file and from what the connected agents
+report, and refuses a name that appears in neither. Leave the block out and the page still works;
+it just cannot show the configured order or check a sink name, and says so.
+
+### What the page does not do
+
+**It does not authenticate.** Reaching the port is authority to change what the whole cluster
+collects. What stands in front of it is the NetworkPolicy and, in practice, `kubectl
+port-forward` — and on a cluster whose CNI does not enforce NetworkPolicy, nothing at all. Leave
+`ui.listen` unset on a cluster where changes should only ever arrive by a reviewed ConfigMap.
+
+Watch `logagent_overlay_rules` (what each agent is running), `logagent_overlay_matched_total`
+(whether those rules are matching anything, as opposed to merely being present) and
+`logagent_overlay_errors_total` (nodes that refused what they were sent). An override that every
+agent holds and none of them matches is the failure that is otherwise invisible.
 
 ### Metadata that is not known yet
 
@@ -1050,12 +1248,17 @@ including a sink's `type`, `url`, `labels` and `label_fields`
 
 And all of `enrich.kubernetes.*` — `enabled`, `source`, `resync`, `startup_grace`,
 `max_labels_per_pod`, `max_pods`, `endpoint`, `ca_file`, `token_file`, `insecure`, `plaintext`
-and the whole `control_plane` block — together with every `control_plane.*` setting. Whichever
+and the whole `control_plane` block — together with every `control_plane.*` setting, including
+`control_plane.ui.listen`, all of `control_plane.overrides` and all of
+`control_plane.agent_config`. Whichever
 pod-metadata client exists is built once, at startup, and copies what it needs; there is no
 reconfigure for it. A reload that changed one would be accepted and then quietly ignored, which
 is the failure this list exists to prevent.
 
-Everything else applies in place: routes, filters, parsing, multiline and the log level, and
+Overrides are not on either list, because they are not a file setting: they arrive over the
+subscription and are applied the moment they do. A reload re-parses the one in force against the
+new configuration, and says so if it no longer applies. Everything else in the file applies in
+place: routes, filters, parsing, multiline and the log level, and
 also `input.scan_interval`, `input.rotated_linger`, `input.max_open_files`,
 `input.iteration_budget`, `input.start_position`, `checkpoint.interval`, and the three parts of
 `enrich` that are not about the watch — `sink_annotation`, `workload` and `workload_metrics`.

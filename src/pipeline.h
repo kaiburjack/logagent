@@ -37,11 +37,50 @@ void      pipeline_free(pipeline *p);
  * indexed the same way route bitmasks are, i.e. by configured order. */
 void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned sink_count);
 
+/* Points the pipeline at routing rules pushed from the control plane, and
+ * rebuilds the order the two tables are evaluated in. Borrowed, and NULL
+ * clears it.
+ *
+ * False means the merged table could not be built, in which case routing
+ * continues on the configured rules alone -- the caller reports that, because
+ * an agent quietly running a different rule set from the rest of the fleet is
+ * the failure worth seeing.
+ *
+ * The change takes effect on the next record: routing is looked up per record
+ * and nothing memoises the answer, so an override reaches a file that is
+ * already open rather than only the next one. */
+bool pipeline_set_overlay(pipeline *p, const route_table *overlay);
+
 /* tailer_emit_fn: the entry point for everything the tailer assembles. */
 bool pipeline_emit(void *ud, const entry *e);
 
 /* tailer_rule_fn: which multiline rule a file gets, cached per source. */
 const multiline_rule *pipeline_multiline(void *ud, source *src);
+
+/* watcher predicate: whether the rules discard *every* record this file can
+ * produce, so that reading it is work with no possible output.
+ *
+ * A proof, not a guess. It walks the merged rule table in evaluation order and
+ * answers true only when nothing the file could contain can reach a sink:
+ *
+ *   - a rule that cannot apply to this file at all is skipped;
+ *   - a rule that could apply and does *not* drop settles it -- false, because
+ *     some record might be delivered by it;
+ *   - a rule that certainly applies and drops settles it the other way, since
+ *     nothing gets past it;
+ *   - falling off the end is also true, because a record no rule matches is
+ *     dropped as unrouted.
+ *
+ * Everything undecidable counts as "could apply": a rule whose labels the pod
+ * cache cannot answer for, and any rule testing something that varies per
+ * record -- severity, stream, a lifted field -- which can never be *certain*
+ * to match. So the answer is only ever true when it is provable from what the
+ * file's path and the pod's metadata already say.
+ *
+ * Being wrong here in the false direction costs a file being read for nothing.
+ * Being wrong in the true direction loses logs, so every case that cannot be
+ * decided is decided against. */
+bool pipeline_routes_nowhere(void *ud, const pod_identity *id);
 
 /* watcher accept predicate: whether a file passes input.include/exclude and
  * is not the agent's own container log. Returns FILTER_UNKNOWN when a filter

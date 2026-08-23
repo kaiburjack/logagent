@@ -28,6 +28,24 @@ struct pipeline {
     sink        **sinks;
     unsigned      sink_count;
 
+    /* Rules pushed from the control plane. Borrowed, and NULL is the ordinary
+     * state -- nothing has been overridden. */
+    const route_table *overlay;
+    metric            *overlay_matched;
+
+    /* The two tables merged into one evaluation order, rebuilt whenever either
+     * changes and walked once per record. Merging here rather than at lookup
+     * time is what keeps routing a single linear scan now that an override can
+     * sit anywhere in the order rather than only in front.
+     *
+     * `merged` points either at `merge_buf` or -- when the buffer could not be
+     * grown -- straight at the configured table, which needs no allocation and
+     * is always valid. Routing then runs without overrides, which is a state
+     * the fleet can be in anyway and one the metrics already report. */
+    route_table merged;
+    route_rule *merge_buf;
+    uint32_t    merge_cap;
+
     /* Our own pod, from the Downward API. */
     const char *self_namespace;
     const char *self_pod;
@@ -124,6 +142,60 @@ static text_mode text_mode_for(pipeline *p, const source *src)
     return p->tmemo_mode;
 }
 
+/* The sinks a pod's annotation names, as a bitmask.
+ *
+ * "none" and an empty value both mean "send this nowhere", which is a
+ * legitimate thing for a workload to ask for and is why the annotation being
+ * present is tracked separately from what it resolved to.
+ *
+ * `src` is only for the diagnostic and may be NULL: the same value has to be
+ * read by the analysis that decides whether a file is worth opening, which
+ * runs before any source exists. Reading it twice in two places is how the two
+ * would eventually disagree -- and disagreeing here means declining to read a
+ * file whose records would have shipped. */
+static uint32_t sink_mask_of(const pipeline *p, const char *value, const source *src,
+                             const char *key)
+{
+    uint32_t mask = 0;
+    for (const char *at = value; *at;) {
+        while (*at == ' ' || *at == ',')
+            at++;
+        if (!*at)
+            break;
+        const char *end = at;
+        while (*end && *end != ',' && *end != ' ')
+            end++;
+
+        size_t len = (size_t)(end - at);
+        if (len == 4 && memcmp(at, "none", 4) == 0) {
+            at = end;
+            continue;
+        }
+
+        char name[CONFIG_NAME_MAX];
+        if (len >= sizeof(name)) {
+            at = end;
+            continue;
+        }
+        memcpy(name, at, len);
+        name[len] = '\0';
+
+        int idx = config_sink_index(p->cfg, name);
+        if (idx < 0) {
+            if (src) {
+                char who[SOURCE_DESCRIBE_MAX];
+                log_warn("%s: annotation %s names sink \"%s\", which is not configured; "
+                         "ignoring it",
+                         source_describe(src, who, sizeof who), key, name);
+            }
+        } else {
+            mask |= 1u << (unsigned)idx;
+        }
+        at = end;
+    }
+    return mask;
+}
+
 /* A pod may name the sinks its own records go to. Resolved once per file like
  * the application name, because the annotation changes about as often. */
 static void resolve_sink_override(pipeline *p, source *src)
@@ -171,43 +243,7 @@ static void resolve_sink_override(pipeline *p, source *src)
         return;
 
     src->has_sink_override = true;
-
-    /* "none" and an empty value both mean "send this nowhere", which is a
-     * legitimate thing for a workload to ask for and is why the annotation
-     * being present is tracked separately from what it resolved to. */
-    for (const char *at = value; *at;) {
-        while (*at == ' ' || *at == ',')
-            at++;
-        if (!*at)
-            break;
-        const char *end = at;
-        while (*end && *end != ',' && *end != ' ')
-            end++;
-
-        size_t len = (size_t)(end - at);
-        if (len == 4 && memcmp(at, "none", 4) == 0) {
-            at = end;
-            continue;
-        }
-
-        char name[CONFIG_NAME_MAX];
-        if (len >= sizeof(name)) {
-            at = end;
-            continue;
-        }
-        memcpy(name, at, len);
-        name[len] = '\0';
-
-        int idx = config_sink_index(p->cfg, name);
-        if (idx < 0) {
-            char who[SOURCE_DESCRIBE_MAX];
-            log_warn("%s: annotation %s names sink \"%s\", which is not configured; ignoring it",
-                     source_describe(src, who, sizeof who), key, name);
-        } else {
-            src->sink_override |= 1u << (unsigned)idx;
-        }
-        at = end;
-    }
+    src->sink_override     = sink_mask_of(p, value, src, key);
 
     char who[SOURCE_DESCRIBE_MAX];
     log_debug("route: %s: sinks overridden by %s to 0x%x",
@@ -271,6 +307,18 @@ pipeline *pipeline_new(void)
                        "Times the agent declined to collect its own container log.", NULL),
         NULL);
 
+    /* What separates a control plane that reports what the fleet is doing
+     * from one that hopes. An overlay can be accepted, held and displayed by
+     * every agent and still match nothing -- a label that is spelled
+     * differently, a namespace that was renamed -- and without this the
+     * difference between "the override is working" and "the override is
+     * inert" is invisible from anywhere. */
+    p->overlay_matched = metrics_series(
+        metrics_define("logagent_overlay_matched_total", METRIC_COUNTER,
+                       "Records routed by a rule pushed from the control plane rather than by "
+                       "the configured table.", NULL),
+        NULL);
+
     metric_family *dropped = metrics_definev("logagent_records_dropped_total", METRIC_COUNTER,
                                              "Records discarded before delivery.", RW, 1 + SOURCE_LABEL_COUNT);
     p->fam[PM_DROPPED_RULE]     = dropped;
@@ -296,8 +344,11 @@ void pipeline_free(pipeline *p)
         return;
     arena_free(&p->scratch);
     buf_free(&p->rendered);
+    free(p->merge_buf);
     free(p);
 }
+
+static bool rebuild_merged(pipeline *p);
 
 void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned sink_count)
 {
@@ -305,7 +356,59 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
     p->sinks      = sinks;
     p->sink_count = sink_count;
 
+    /* Before anything can route by it. A failure here is reported by
+     * rebuild_merged and leaves routing on the configured table, which is what
+     * this call just installed. */
+    (void)rebuild_merged(p);
+
     set_workload_labels(p, cfg->enrich.workload_metrics);
+}
+
+/* Rebuilds the evaluation order. Called on every configuration change and
+ * every override change, and on nothing else: between those two events the
+ * table is constant, which is what makes it safe for it to hold rules copied
+ * out of two arenas. */
+static bool rebuild_merged(pipeline *p)
+{
+    uint32_t n_cfg = p->cfg ? p->cfg->routes.count : 0;
+    uint32_t n_ov  = p->overlay ? p->overlay->count : 0;
+    uint32_t want  = n_cfg + n_ov;
+
+    if (!n_ov) {
+        /* Nothing to merge. Borrowing the configured table costs no allocation
+         * and cannot fail, which matters because this is also the fallback
+         * below. */
+        p->merged = p->cfg ? p->cfg->routes : (route_table){ NULL, 0 };
+        return true;
+    }
+
+    if (want > p->merge_cap) {
+        route_rule *grown = realloc(p->merge_buf, (size_t)want * sizeof(*grown));
+        if (!grown) {
+            log_error("route: cannot build the merged rule table (%u rules); routing by the "
+                      "configured table alone until this changes",
+                      want);
+            p->merged = p->cfg ? p->cfg->routes : (route_table){ NULL, 0 };
+            return false;
+        }
+        p->merge_buf = grown;
+        p->merge_cap = want;
+    }
+
+    uint32_t n = 0;
+    if (!route_merge(p->cfg ? &p->cfg->routes : NULL, p->overlay, p->merge_buf, p->merge_cap, &n)) {
+        p->merged = p->cfg ? p->cfg->routes : (route_table){ NULL, 0 };
+        return false;
+    }
+    p->merged.rules = p->merge_buf;
+    p->merged.count = n;
+    return true;
+}
+
+bool pipeline_set_overlay(pipeline *p, const route_table *overlay)
+{
+    p->overlay = overlay;
+    return rebuild_merged(p);
 }
 
 void pipeline_set_self(pipeline *p, const char *namespace_, const char *pod)
@@ -329,6 +432,69 @@ static bool is_self(const pipeline *p, const pod_identity *id)
     if (!p->self_namespace || !p->self_pod || !id->namespace_ || !id->pod)
         return false;
     return strcmp(p->self_namespace, id->namespace_) == 0 && strcmp(p->self_pod, id->pod) == 0;
+}
+
+/* Whether a rule can apply to this file, decided from the file alone. */
+typedef enum {
+    APPLIES_NEVER,   /* nothing this file produces can match */
+    APPLIES_MAYBE,   /* some records might */
+    APPLIES_ALWAYS,  /* every record will */
+} applies;
+
+static applies rule_applies(const pipeline *p, const route_rule *r, const pod_identity *id)
+{
+    /* The part of the rule that is fixed for the whole file. A rule ruled out
+     * here is ruled out for every record in it, whatever else it tests. */
+    match_result m = match_rule_check(&r->match, id, &p->meta);
+    if (m == MATCH_NO)
+        return APPLIES_NEVER;
+
+    /* Stream, severity and lifted fields vary from record to record, so a rule
+     * carrying one is never certain -- some line may fail it. */
+    if (!match_rule_is_file_scoped(&r->match))
+        return APPLIES_MAYBE;
+
+    return m == MATCH_YES ? APPLIES_ALWAYS : APPLIES_MAYBE;
+}
+
+bool pipeline_routes_nowhere(void *ud, const pod_identity *id)
+{
+    pipeline *p = ud;
+    if (!p->cfg)
+        return false;
+
+    /* A pod that named its own destinations bypasses the table entirely, so
+     * the table cannot answer for it. "none" is the one case that settles it
+     * -- and settles it in the direction that saves the most, because a pod
+     * annotated to ship nowhere is currently read in full and thrown away. */
+    const char *key = p->cfg->enrich.sink_annotation;
+    if (key && *key && p->meta.annotation && p->meta.known && p->meta.known(p->meta.ud, id)) {
+        const char *value = p->meta.annotation(p->meta.ud, id, key);
+        if (value)
+            return sink_mask_of(p, value, NULL, key) == 0;
+    }
+
+    for (uint32_t i = 0; i < p->merged.count; i++) {
+        const route_rule *r = &p->merged.rules[i];
+        applies           a = rule_applies(p, r, id);
+        if (a == APPLIES_NEVER)
+            continue;
+        if (!r->drop && r->sinks != 0)
+            return false; /* this one could deliver something */
+        if (a == APPLIES_ALWAYS)
+            return true; /* nothing reaches past a certain drop */
+    }
+    /* Nothing matched, so everything this file produces falls off the end of
+     * the table and is dropped as unrouted -- and it is still read.
+     *
+     * That is not an oversight. Discarding by an explicit rule and discarding
+     * because nobody wrote a rule look identical here and mean opposite things
+     * to an operator: one was asked for, the other is a forgotten catch-all.
+     * logagent_records_dropped_total{reason="no_matching_route"} is what makes
+     * the second visible, and it only moves while the records are being read.
+     * Saving the read would buy a little work and cost the signal that says
+     * the configuration is wrong. */
+    return false;
 }
 
 filter_result pipeline_accept_file(void *ud, const pod_identity *id)
@@ -452,7 +618,14 @@ bool pipeline_emit(void *ud, const entry *e)
         .fields      = pl.fields,
         .field_count = pl.field_count,
     };
-    const route_rule *r = route_lookup(&p->cfg->routes, &in, &p->meta);
+    /* One table, already in priority order, first match wins. An override is
+     * not "before the configured rules" any more -- it is at whatever position
+     * it asked for -- so which document a rule came from is a property of the
+     * rule rather than of which table was consulted. */
+    const route_rule *r          = route_lookup(&p->merged, &in, &p->meta);
+    bool              overridden = r && r->from_override;
+    if (overridden)
+        metric_inc(p->overlay_matched);
 
     if (!r) {
         metric_inc(pm(p, e->src, PM_DROPPED_UNROUTED));
@@ -471,8 +644,9 @@ bool pipeline_emit(void *ud, const entry *e)
     if (r->drop || sinks == 0) {
         metric_inc(pm(p, e->src, PM_DROPPED_RULE));
         char who[SOURCE_DESCRIBE_MAX];
-        log_debug("route: %s: dropped by the rule on config line %d",
-                  source_describe(e->src, who, sizeof who), r->line);
+        log_debug("route: %s: dropped by the rule on %s line %d",
+                  source_describe(e->src, who, sizeof who),
+                  overridden ? "override" : "config", r->line);
         settle_dropped(e);
         return true;
     }

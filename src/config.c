@@ -1,5 +1,6 @@
 #include "config.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -20,6 +21,12 @@ typedef struct {
     char   *err;
     size_t  errcap;
     bool    failed;
+    /* Set only when checking an override document somewhere that does not
+     * know what sinks the agents have -- the control plane validating what a
+     * web form produced. A named sink is then taken on trust rather than
+     * resolved, and the resulting bitmasks mean nothing, which is safe
+     * precisely because that caller never routes with them. */
+    bool    sinks_unknown;
 } binder;
 
 static void berr(binder *b, int line, const char *fmt, ...) LA_PRINTF(3, 4);
@@ -439,6 +446,21 @@ static bool bind_match_fields(binder *b, yaml_node *n, const char *path, match_r
         out->has_stream = true;
     }
 
+    yaml_node *w = yaml_map_get(n, "where");
+    if (w) {
+        const char *s;
+        if (!yaml_as_string(w, &s)) {
+            berr(b, w->line, "%s.where must be an expression in a string", path);
+            return false;
+        }
+        char experr[192] = { 0 };
+        out->where = expr_parse(&b->c->arena, s, strlen(s), experr, sizeof(experr));
+        if (!out->where) {
+            berr(b, w->line, "%s.where: %s", path, experr);
+            return false;
+        }
+    }
+
     yaml_node *sev = yaml_map_get(n, "min_severity");
     if (sev) {
         const char *s;
@@ -475,8 +497,8 @@ static bool require_file_scoped(binder *b, const match_rule *m, yaml_node *n, co
     if (match_rule_is_file_scoped(m))
         return true;
     berr(b, n ? n->line : 0,
-         "%s cannot use stream or min_severity: it decides whether to read a whole file, "
-         "before any record exists",
+         "%s cannot use stream, min_severity, a field or an expression over any of them: it "
+         "decides whether to read a whole file, before any record exists",
          path);
     return false;
 }
@@ -554,7 +576,8 @@ static bool bind_input(binder *b, yaml_node *root)
     input_config *in = &b->c->input;
 
     if (!bind_string(b, n, "pods_dir", "input.pods_dir", &in->pods_dir) ||
-        !bind_bool(b, n, "collect_self", "input.collect_self", &in->collect_self))
+        !bind_bool(b, n, "collect_self", "input.collect_self", &in->collect_self) ||
+        !bind_bool(b, n, "skip_unrouted", "input.skip_unrouted", &in->skip_unrouted))
         return false;
 
     yaml_node *sp = yaml_map_get(n, "start_position");
@@ -804,14 +827,54 @@ static bool bind_control_plane(binder *b, yaml_node *root)
         return false;
 
     control_plane_config *cp = &b->c->control_plane;
-    return bind_string(b, n, "listen", "control_plane.listen", &cp->listen) &&
-           bind_u32(b, n, "max_subscribers", "control_plane.max_subscribers", 1, 8192,
-                    &cp->max_subscribers) &&
-           bind_duration(b, n, "keepalive", "control_plane.keepalive", 1000, 600000,
-                         &cp->keepalive_ms) &&
-           bind_size(b, n, "subscriber_buffer", "control_plane.subscriber_buffer", 64u << 10,
-                     64u << 20, &cp->subscriber_buffer) &&
-           bind_string(b, n, "token_file", "control_plane.token_file", &cp->token_file);
+    if (!bind_string(b, n, "listen", "control_plane.listen", &cp->listen) ||
+        !bind_u32(b, n, "max_subscribers", "control_plane.max_subscribers", 1, 8192,
+                  &cp->max_subscribers) ||
+        !bind_duration(b, n, "keepalive", "control_plane.keepalive", 1000, 600000,
+                       &cp->keepalive_ms) ||
+        !bind_size(b, n, "subscriber_buffer", "control_plane.subscriber_buffer", 64u << 10,
+                   64u << 20, &cp->subscriber_buffer) ||
+        !bind_string(b, n, "token_file", "control_plane.token_file", &cp->token_file))
+        return false;
+
+    yaml_node *ui = yaml_map_get(n, "ui");
+    if (ui) {
+        if (!want_kind(b, ui, YAML_MAP, "control_plane.ui"))
+            return false;
+        if (!bind_string(b, ui, "listen", "control_plane.ui.listen", &cp->ui.listen))
+            return false;
+    }
+
+    yaml_node *ov = yaml_map_get(n, "overrides");
+    if (ov) {
+        if (!want_kind(b, ov, YAML_MAP, "control_plane.overrides"))
+            return false;
+        if (!bind_string(b, ov, "configmap", "control_plane.overrides.configmap",
+                         &cp->overrides.configmap) ||
+            !bind_string(b, ov, "key", "control_plane.overrides.key", &cp->overrides.key) ||
+            /* The floor is what stops a misconfiguration from turning one
+             * ConfigMap into an apiserver load generator; the ceiling is how
+             * long the other replica may serve rules this one has replaced. */
+            !bind_duration(b, ov, "poll", "control_plane.overrides.poll", 1000, 300000,
+                           &cp->overrides.poll_ms))
+            return false;
+    }
+
+    yaml_node *ac = yaml_map_get(n, "agent_config");
+    if (ac) {
+        if (!want_kind(b, ac, YAML_MAP, "control_plane.agent_config"))
+            return false;
+        if (!bind_string(b, ac, "configmap", "control_plane.agent_config.configmap",
+                         &cp->agent_config.configmap) ||
+            !bind_string(b, ac, "key", "control_plane.agent_config.key", &cp->agent_config.key) ||
+            /* Read far less often than the overrides: this changes when
+             * somebody edits the DaemonSet's ConfigMap, which is the thing the
+             * whole override mechanism exists to avoid doing. */
+            !bind_duration(b, ac, "poll", "control_plane.agent_config.poll", 5000, 3600000,
+                           &cp->agent_config.poll_ms))
+            return false;
+    }
+    return true;
 }
 
 static bool bind_telemetry(binder *b, yaml_node *root)
@@ -1230,17 +1293,34 @@ static bool bind_sinks(binder *b, yaml_node *root)
     return true;
 }
 
-static bool bind_routes(binder *b, yaml_node *root)
+/* One `routes:`-shaped sequence: an ordered list of match-plus-action rules,
+ * first match wins.
+ *
+ * Shared by the configuration file's table and by an overlay pushed from the
+ * control plane, so both speak exactly the same match language and fail with
+ * exactly the same diagnostics. Anyone who has read docs/config.md can already
+ * read what the web interface writes, and a rule can be moved between the two
+ * by cutting and pasting it.
+ *
+ * `allow_catchall` is the only difference between the two callers. A rule with
+ * an empty match block matches every record: at the bottom of the configured
+ * table that is the catch-all the whole file is built around, but an overlay
+ * is consulted *before* that table, so there the same rule shadows all of it.
+ * That is never what overriding one workload means, and it is exactly what an
+ * unfilled form field produces. An overlay that really does want to reach
+ * every record says so with a pattern -- which is a deliberate act, and is
+ * legible as one to the next person reading the ConfigMap.
+ */
+static bool bind_route_list(binder *b, yaml_node *n, const char *what, bool allow_catchall,
+                            route_table *out)
 {
-    yaml_node *n = yaml_map_get(root, "routes");
-    if (!n)
-        return true;
-    if (!want_kind(b, n, YAML_SEQ, "routes"))
+    if (!want_kind(b, n, YAML_SEQ, what))
         return false;
-    if (n->u.seq.count == 0) {
-        berr(b, n->line, "routes must not be empty; write \"- match: {}\" for a catch-all");
-        return false;
-    }
+
+    out->rules = NULL;
+    out->count = 0;
+    if (n->u.seq.count == 0)
+        return true; /* legal or not is the caller's question, not this one's */
 
     route_rule *rules = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*rules));
     if (!rules) {
@@ -1250,17 +1330,40 @@ static bool bind_routes(binder *b, yaml_node *root)
 
     for (uint32_t i = 0; i < n->u.seq.count; i++) {
         yaml_node *item = n->u.seq.items[i];
-        char       path[32];
-        snprintf(path, sizeof(path), "routes[%u]", i);
+        char       path[48];
+        snprintf(path, sizeof(path), "%s[%u]", what, i);
         if (!want_kind(b, item, YAML_MAP, path))
             return false;
 
-        rules[i].line = item->line;
+        char sub[80];
+        rules[i].line          = item->line;
+        rules[i].from_override = !allow_catchall;
 
-        char sub[64];
+        /* A configured rule is numbered by where it is written: the file's
+         * order is the evaluation order, and nobody has to maintain numbers by
+         * hand. An override says where it goes, and defaults to ahead of
+         * everything -- which is what an override means unless it says
+         * otherwise, and is the behaviour of one that names no priority at
+         * all. */
+        if (allow_catchall) {
+            rules[i].priority = (i + 1) * ROUTE_PRIORITY_STEP;
+        } else {
+            snprintf(sub, sizeof(sub), "%s.priority", path);
+            if (!bind_u32(b, item, "priority", sub, 0, UINT32_MAX, &rules[i].priority))
+                return false;
+        }
+
         snprintf(sub, sizeof(sub), "%s.match", path);
         if (!bind_match(b, item, "match", sub, &rules[i].match))
             return false;
+
+        if (!allow_catchall && !match_rule_is_specific(&rules[i].match)) {
+            berr(b, item->line,
+                 "%s matches everything: an override is evaluated before the configured routes, "
+                 "so this one would shadow all of them. Say what it applies to.",
+                 path);
+            return false;
+        }
 
         yaml_node *action = yaml_map_get(item, "action");
         yaml_node *sinks  = yaml_map_get(item, "sinks");
@@ -1292,7 +1395,7 @@ static bool bind_routes(binder *b, yaml_node *root)
         }
 
         for (uint32_t k = 0; k < sinks->u.seq.count; k++) {
-            yaml_node *item_sink = sinks->u.seq.items[k];
+            yaml_node  *item_sink = sinks->u.seq.items[k];
             const char *name;
             if (!yaml_as_string(item_sink, &name)) {
                 berr(b, item_sink->line, "%s.sinks entries must be sink names", path);
@@ -1300,6 +1403,8 @@ static bool bind_routes(binder *b, yaml_node *root)
             }
             int idx = config_sink_index(b->c, name);
             if (idx < 0) {
+                if (b->sinks_unknown)
+                    continue;
                 berr(b, item_sink->line, "%s names sink \"%s\", which is not configured", path,
                      name);
                 return false;
@@ -1308,30 +1413,51 @@ static bool bind_routes(binder *b, yaml_node *root)
         }
     }
 
-    b->c->routes.rules = rules;
-    b->c->routes.count = n->u.seq.count;
+    out->rules = rules;
+    out->count = n->u.seq.count;
     return true;
+}
+
+static bool bind_routes(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "routes");
+    if (!n)
+        return true;
+    if (n->kind == YAML_SEQ && n->u.seq.count == 0) {
+        berr(b, n->line, "routes must not be empty; write \"- match: {}\" for a catch-all");
+        return false;
+    }
+    return bind_route_list(b, n, "routes", true, &b->c->routes);
 }
 
 /* -------------------------------------------------------------- defaults -- */
 
+/* Every configuration object ever built -- a loaded file or a pushed overlay
+ * -- gets a distinct, non-zero number from here. Consumers cache decisions
+ * taken from one and compare generations to find out whether that cache still
+ * refers to memory that exists. Zero is reserved for "never resolved", which
+ * is what a fresh source holds. One sequence for both kinds, so a generation
+ * identifies the object it came from and not merely its slot.
+ */
+static uint32_t next_generation(void)
+{
+    static uint32_t g = 0;
+    g += 1;
+    return g;
+}
+
 config *config_defaults(void)
 {
-    /* Every configuration ever built gets a distinct, non-zero number. Sources
-     * cache decisions taken from a configuration and compare generations to
-     * find out whether that cache still refers to memory that exists. Zero is
-     * reserved for "never resolved", which is what a fresh source holds. */
-    static uint32_t generation;
-
     config *c = calloc(1, sizeof(*c));
     if (!c)
         return NULL;
     arena_init(&c->arena, 16u * 1024u);
-    c->generation = ++generation;
+    c->generation = next_generation();
 
     c->input.pods_dir          = "/var/log/pods";
     c->input.start_at_end      = true;
     c->input.collect_self      = false;
+    c->input.skip_unrouted     = true;
     c->input.read_chunk        = 64u * 1024u;
     c->input.max_line_bytes    = 256u * 1024u;
     c->input.max_record_bytes  = 256u * 1024u;
@@ -1417,6 +1543,12 @@ config *config_defaults(void)
 
     c->sinks[0].name             = "stdout";
     c->sinks[0].type             = "stdout";
+    c->control_plane.overrides.configmap = "logagent-overrides";
+    c->control_plane.overrides.key       = "overrides.yaml";
+    c->control_plane.overrides.poll_ms   = 5000;
+    c->control_plane.agent_config.key     = "config.yaml";
+    c->control_plane.agent_config.poll_ms = 60000;
+
     c->sinks[0].path             = "-";
     c->sinks[0].queue_records    = c->buffer.queue_records;
     c->sinks[0].queue_bytes      = c->buffer.queue_bytes;
@@ -1572,6 +1704,204 @@ int config_sink_index(const config *c, const char *name)
     return -1;
 }
 
+/* ---------------------------------------------------------------- overlay --
+ *
+ * Rules that arrive over a socket rather than out of the ConfigMap, and are
+ * consulted before it. The document is parsed into a `config` of its own whose
+ * only meaningful fields are its arena, its sink names and its route table --
+ * which is what lets bind_route_list run over it unchanged, and is why an
+ * override is validated by exactly the code that validates the file.
+ */
+struct config_overlay {
+    config  *shim;
+    char    *text;
+    size_t   len;
+    uint32_t rule_count;
+};
+
+static bool all_space(const char *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (!isspace((unsigned char)s[i]))
+            return false;
+    }
+    return true;
+}
+
+config *config_for_sink_names(const char *const *names, uint32_t count)
+{
+    config *c = calloc(1, sizeof(*c));
+    if (!c)
+        return NULL;
+    arena_init(&c->arena, 4u * 1024u);
+    c->generation = next_generation();
+    for (uint32_t i = 0; i < count && i < CONFIG_MAX_SINKS; i++) {
+        c->sinks[i].name = arena_strdup(&c->arena, names[i]);
+        if (!c->sinks[i].name) {
+            config_free(c);
+            return NULL;
+        }
+        c->sink_count++;
+    }
+    return c;
+}
+
+config_overlay *config_overlay_parse(const config *base, const char *text, size_t len, char *err,
+                                     size_t errcap)
+{
+    /* A NULL base means "check the shape, not the sink names". The control
+     * plane validating what somebody typed is in exactly that position: it
+     * knows the rules language but not what sinks the agents were configured
+     * with, and the alternative -- refusing every named sink -- would make the
+     * page unable to save anything at all. */
+    const bool sinks_unknown = (base == NULL);
+
+    if (len > CONFIG_OVERLAY_MAX_BYTES) {
+        if (errcap)
+            snprintf(err, errcap, "the override document is %zu bytes; the limit is %u", len,
+                     CONFIG_OVERLAY_MAX_BYTES);
+        return NULL;
+    }
+
+    config_overlay *o = calloc(1, sizeof(*o));
+    if (!o) {
+        if (errcap)
+            snprintf(err, errcap, "out of memory");
+        return NULL;
+    }
+
+    o->shim = calloc(1, sizeof(*o->shim));
+    o->text = malloc(len + 1);
+    if (!o->shim || !o->text) {
+        config_overlay_free(o);
+        if (errcap)
+            snprintf(err, errcap, "out of memory");
+        return NULL;
+    }
+    arena_init(&o->shim->arena, 8u * 1024u);
+    o->shim->generation = next_generation();
+    memcpy(o->text, text, len);
+    o->text[len] = '\0';
+    o->len       = len;
+
+    /* The sink names are copied, not borrowed. An overlay is meant to outlive
+     * the configuration it was parsed against -- a reload builds a new one and
+     * frees the old -- and a name still pointing into that freed arena would
+     * keep reading correctly right up until the allocator handed those bytes
+     * to somebody else. */
+    for (uint32_t i = 0; base && i < base->sink_count && i < CONFIG_MAX_SINKS; i++) {
+        o->shim->sinks[i].name = arena_strdup(&o->shim->arena, base->sinks[i].name);
+        if (!o->shim->sinks[i].name) {
+            config_overlay_free(o);
+            if (errcap)
+                snprintf(err, errcap, "out of memory");
+            return NULL;
+        }
+        o->shim->sink_count++;
+    }
+
+    /* An empty document is the cleared overlay, and it has to be spellable:
+     * it is what "remove every override" writes, and refusing it would mean
+     * the only way back to the ConfigMap alone was to edit the ConfigMap. */
+    if (all_space(text, len))
+        return o;
+
+    yaml_error yerr;
+    yaml_node *root = yaml_parse(&o->shim->arena, text, len, &yerr);
+    if (!root) {
+        if (errcap) {
+            if (yerr.line > 0)
+                snprintf(err, errcap, "line %d: %s", yerr.line, yerr.msg);
+            else
+                snprintf(err, errcap, "%s", yerr.msg);
+        }
+        config_overlay_free(o);
+        return NULL;
+    }
+    if (root->kind != YAML_MAP) {
+        if (errcap)
+            snprintf(err, errcap, "an override document must be a map with an \"overrides\" key");
+        config_overlay_free(o);
+        return NULL;
+    }
+
+    /* The rules are spelled exactly like the file's, so this is the mistake
+     * people will actually make -- pasting a block from the ConfigMap. Say
+     * which key this document wants rather than "unknown setting". */
+    if (yaml_map_get(root, "routes")) {
+        if (errcap)
+            snprintf(err, errcap,
+                     "an override document names its rules \"overrides\", not \"routes\": they "
+                     "are consulted before the configured routes rather than replacing them");
+        config_overlay_free(o);
+        return NULL;
+    }
+
+    binder     b  = { .c = o->shim, .err = err, .errcap = errcap,
+                      .sinks_unknown = sinks_unknown };
+    yaml_node *n  = yaml_map_get(root, "overrides");
+    bool       ok = true;
+    if (n) {
+        if (n->kind == YAML_SEQ && n->u.seq.count > CONFIG_OVERLAY_MAX_RULES) {
+            berr(&b, n->line, "%u overrides; the limit is %u, because every record is tested "
+                              "against all of them before the configured routes",
+                 n->u.seq.count, CONFIG_OVERLAY_MAX_RULES);
+            ok = false;
+        } else {
+            ok = bind_route_list(&b, n, "overrides", false, &o->shim->routes);
+        }
+    }
+
+    const char *unknown_key  = NULL;
+    int         unknown_line = 0;
+    if (ok && find_unused(root, &unknown_key, &unknown_line)) {
+        berr(&b, unknown_line, "unknown setting \"%s\"", unknown_key);
+        ok = false;
+    }
+
+    if (!ok || b.failed) {
+        config_overlay_free(o);
+        return NULL;
+    }
+
+    o->rule_count = o->shim->routes.count;
+    return o;
+}
+
+void config_overlay_free(config_overlay *o)
+{
+    if (!o)
+        return;
+    config_free(o->shim);
+    free(o->text);
+    free(o);
+}
+
+const route_table *config_overlay_routes(const config_overlay *o)
+{
+    return o ? &o->shim->routes : NULL;
+}
+
+const char *config_overlay_text(const config_overlay *o)
+{
+    return o ? o->text : "";
+}
+
+size_t config_overlay_text_len(const config_overlay *o)
+{
+    return o ? o->len : 0;
+}
+
+uint32_t config_overlay_generation(const config_overlay *o)
+{
+    return o ? o->shim->generation : 0;
+}
+
+uint32_t config_overlay_rule_count(const config_overlay *o)
+{
+    return o ? o->rule_count : 0;
+}
+
 text_mode config_text_for(const config *c, const pod_identity *id)
 {
     for (uint32_t i = 0; i < c->text.rule_count; i++) {
@@ -1675,6 +2005,21 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
           "control_plane.subscriber_buffer" },
         { differs(cur->control_plane.token_file, next->control_plane.token_file),
           "control_plane.token_file" },
+        { differs(cur->control_plane.ui.listen, next->control_plane.ui.listen),
+          "control_plane.ui.listen" },
+        { differs(cur->control_plane.overrides.configmap, next->control_plane.overrides.configmap),
+          "control_plane.overrides.configmap" },
+        { differs(cur->control_plane.overrides.key, next->control_plane.overrides.key),
+          "control_plane.overrides.key" },
+        { cur->control_plane.overrides.poll_ms != next->control_plane.overrides.poll_ms,
+          "control_plane.overrides.poll" },
+        { differs(cur->control_plane.agent_config.configmap,
+                  next->control_plane.agent_config.configmap),
+          "control_plane.agent_config.configmap" },
+        { differs(cur->control_plane.agent_config.key, next->control_plane.agent_config.key),
+          "control_plane.agent_config.key" },
+        { cur->control_plane.agent_config.poll_ms != next->control_plane.agent_config.poll_ms,
+          "control_plane.agent_config.poll" },
     };
 
     for (size_t i = 0; i < LA_ARRAY_LEN(fixed); i++) {

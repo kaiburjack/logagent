@@ -537,6 +537,58 @@ static void test_utf8_cut(void)
     CHECK_U64(utf8_cut("\x80\x80\x80", 3, 2), 0);
 }
 
+/* The query string is what an agent uses to tell the control plane which sinks
+ * it has, and a sink name is whatever the ConfigMap called it -- so this has to
+ * survive the characters nobody thought about. */
+static void test_url_roundtrip(void)
+{
+    static const char *CASES[] = {
+        "loki", "loki,gcp", "a b", "a+b", "a%b", "a=b&c", "\xc3\xa9", "",
+    };
+    for (size_t i = 0; i < LA_ARRAY_LEN(CASES); i++) {
+        char enc[256], dec[256];
+        CHECK(url_escape_query(enc, sizeof(enc), CASES[i]));
+        CHECK(url_unescape(dec, sizeof(dec), enc, strlen(enc)));
+        CHECK_STR(dec, CASES[i]);
+    }
+}
+
+static void test_url_unescape_rejects(void)
+{
+    char dst[64];
+    /* A malformed escape is refused rather than passed through. Passing it
+     * through is how a value rejected at one end arrives intact at the other. */
+    CHECK(!url_unescape(dst, sizeof(dst), "%zz", 3));
+    CHECK(!url_unescape(dst, sizeof(dst), "%4", 2));
+    CHECK(!url_unescape(dst, sizeof(dst), "%", 1));
+    /* And one that does not fit is a refusal, not a truncation. */
+    char small[4];
+    CHECK(!url_unescape(small, sizeof(small), "abcdef", 6));
+
+    /* '+' is a space: that is what a browser form sends. */
+    CHECK(url_unescape(dst, sizeof(dst), "a+b", 3));
+    CHECK_STR(dst, "a b");
+}
+
+static void test_url_query_get(void)
+{
+    static const char Q[] = "node=kind-worker&sinks=loki%2Cgcp&empty=";
+    char               v[128];
+
+    CHECK(url_query_get(Q, sizeof(Q) - 1, "node", v, sizeof(v)));
+    CHECK_STR(v, "kind-worker");
+    CHECK(url_query_get(Q, sizeof(Q) - 1, "sinks", v, sizeof(v)));
+    CHECK_STR(v, "loki,gcp");
+    CHECK(url_query_get(Q, sizeof(Q) - 1, "empty", v, sizeof(v)));
+    CHECK_STR(v, "");
+
+    CHECK(!url_query_get(Q, sizeof(Q) - 1, "absent", v, sizeof(v)));
+    /* A name that is a prefix of a present one must not match it. */
+    CHECK(!url_query_get(Q, sizeof(Q) - 1, "nod", v, sizeof(v)));
+    CHECK(!url_query_get(Q, sizeof(Q) - 1, "sink", v, sizeof(v)));
+    CHECK(!url_query_get("", 0, "node", v, sizeof(v)));
+}
+
 void suite_util(void)
 {
     test_run("arena/basic", test_arena_basic);
@@ -558,4 +610,7 @@ void suite_util(void)
     test_run("buf/shrink", test_buf_shrink);
     test_run("buf/shrink-decays-after-spike", test_buf_shrink_decays_after_spike);
     test_run("utf8_cut", test_utf8_cut);
+    test_run("url/roundtrip", test_url_roundtrip);
+    test_run("url/unescape-rejects", test_url_unescape_rejects);
+    test_run("url/query-get", test_url_query_get);
 }

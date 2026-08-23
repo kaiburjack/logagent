@@ -517,6 +517,118 @@ char *it_http_get(int port, const char *path)
     return http_get(port, path);
 }
 
+char *it_http_raw(int port, const char *request, size_t len, int *out_status)
+{
+    if (out_status)
+        *out_status = 0;
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return NULL;
+
+    struct sockaddr_in addr = { 0 };
+    addr.sin_family         = AF_INET;
+    addr.sin_port           = htons((uint16_t)port);
+    addr.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return NULL;
+    }
+    if (write(fd, request, len) != (ssize_t)len) {
+        close(fd);
+        return NULL;
+    }
+
+    size_t cap = 65536, have = 0;
+    char  *buf = malloc(cap);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+    for (;;) {
+        if (have + 4096 > cap) {
+            cap *= 2;
+            char *bigger = realloc(buf, cap);
+            if (!bigger) {
+                free(buf);
+                close(fd);
+                return NULL;
+            }
+            buf = bigger;
+        }
+        ssize_t r = read(fd, buf + have, 4096);
+        if (r <= 0)
+            break;
+        have += (size_t)r;
+    }
+    buf[have] = '\0';
+    close(fd);
+
+    if (out_status && have > 12 && strncmp(buf, "HTTP/1.", 7) == 0)
+        *out_status = atoi(buf + 9);
+    return buf;
+}
+
+char *it_http_send(int port, const char *method, const char *path, const char *body,
+                   int *out_status)
+{
+    if (out_status)
+        *out_status = 0;
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return NULL;
+
+    struct sockaddr_in addr = { 0 };
+    addr.sin_family         = AF_INET;
+    addr.sin_port           = htons((uint16_t)port);
+    addr.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return NULL;
+    }
+
+    size_t blen = body ? strlen(body) : 0;
+    char   head[512];
+    int    n = snprintf(head, sizeof(head),
+                        "%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/yaml\r\n"
+                        "Content-Length: %zu\r\n\r\n",
+                        method, path, blen);
+    if (write(fd, head, (size_t)n) != n || (blen && write(fd, body, blen) != (ssize_t)blen)) {
+        close(fd);
+        return NULL;
+    }
+
+    size_t cap = 65536, len = 0;
+    char  *buf = malloc(cap);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+    for (;;) {
+        if (len + 4096 > cap) {
+            cap *= 2;
+            char *bigger = realloc(buf, cap);
+            if (!bigger) {
+                free(buf);
+                close(fd);
+                return NULL;
+            }
+            buf = bigger;
+        }
+        ssize_t r = read(fd, buf + len, 4096);
+        if (r <= 0)
+            break;
+        len += (size_t)r;
+    }
+    buf[len] = '\0';
+    close(fd);
+
+    if (out_status && len > 12 && strncmp(buf, "HTTP/1.", 7) == 0)
+        *out_status = atoi(buf + 9);
+    return buf;
+}
+
 bool it_metric(int port, const char *name, unsigned long long *out)
 {
     char *body = http_get(port, "/metrics");
@@ -603,6 +715,11 @@ static void stub_file(const it_stub *s, const char *what, char *out, size_t cap)
 
 /* Reads one of the apiserver bodies the test set. Returns 0 when there is
  * none, which for a LIST means "no pods" rather than an error. */
+/* The stored `data` block, wrapped in the object a client expects back. */
+#define CM_SHAPE                                                                                   \
+    "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"logagent-overrides\","      \
+    "\"namespace\":\"logagent-ns\",\"resourceVersion\":\"%lu\"},%s}"
+
 static size_t stub_read_file(const it_stub *s, const char *what, char *out, size_t cap)
 {
     char path[600];
@@ -614,6 +731,24 @@ static size_t stub_read_file(const it_stub *s, const char *what, char *out, size
     fclose(f);
     out[n] = '\0';
     return n;
+}
+
+/* Defined below, beside the rest of the parent-side helpers. */
+static void stub_write_file(const it_stub *s, const char *what, const char *text);
+
+static unsigned long stub_read_u64(const it_stub *s, const char *what)
+{
+    char buf[64];
+    if (!stub_read_file(s, what, buf, sizeof(buf)))
+        return 1;
+    return strtoul(buf, NULL, 10);
+}
+
+static void stub_write_u64(const it_stub *s, const char *what, unsigned long v)
+{
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%lu", v);
+    stub_write_file(s, what, buf);
 }
 
 static void stub_note_watch(const it_stub *s, unsigned count)
@@ -652,6 +787,7 @@ static void stub_note(const it_stub *s, unsigned long long body_bytes, int statu
 /* What the child needs out of one request: enough to route a metadata reply,
  * and the body so the parent can assert on what was sent. */
 typedef struct {
+    char   method[12];
     char   path[512];
     bool   metadata_flavor;
     long   body_len;
@@ -684,6 +820,10 @@ static bool stub_read_request(int fd, stub_req *req, char *bodybuf, size_t bodyc
 
     /* "METHOD /path HTTP/1.1" */
     const char *sp = strchr(head, ' ');
+    if (sp && (size_t)(sp - head) < sizeof(req->method)) {
+        memcpy(req->method, head, (size_t)(sp - head));
+        req->method[sp - head] = '\0';
+    }
     if (sp) {
         const char *sp2 = strchr(sp + 1, ' ');
         size_t      n   = sp2 ? (size_t)(sp2 - sp - 1) : 0;
@@ -809,6 +949,83 @@ static void stub_serve(it_stub *s, int lfd)
 
             char resp[1024];
             int  n;
+
+            if (s->mode == IT_STUB_APISERVER && strstr(req.path, "/configmaps")) {
+                static char payload[256 * 1024];
+                static char stored[256 * 1024];
+                size_t      have = stub_read_file(s, "configmap", stored, sizeof(stored));
+                /* `body` is a static buffer reused across requests, so what is
+                 * past this request's own bytes belongs to an earlier one. */
+                body[req.body_have < sizeof(body) ? req.body_have : sizeof(body) - 1] = '\0';
+                unsigned long rv = stub_read_u64(s, "cmrv");
+
+                if (strcmp(req.method, "GET") == 0) {
+                    if (!have) {
+                        n = snprintf(resp, sizeof(resp),
+                                     "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n"
+                                     "Content-Length: 9\r\n\r\nnot found");
+                        if (write(fd, resp, (size_t)n) != n)
+                            break;
+                        continue;
+                    }
+                    int plen = snprintf(payload, sizeof(payload), CM_SHAPE, rv, stored);
+                    n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                 "Content-Length: %d\r\n\r\n",
+                                 plen);
+                    if (write(fd, resp, (size_t)n) != n)
+                        break;
+                    if (write(fd, payload, (size_t)plen) != plen)
+                        break;
+                    continue;
+                }
+
+                /* A write. The version the client sent has to be the one we
+                 * hold, or this is the second of two edits and the first one
+                 * is about to be lost -- which is exactly the case an operator
+                 * has to be told about rather than have decided for them. */
+                if (have) {
+                    char want[64];
+                    snprintf(want, sizeof(want), "\"resourceVersion\":\"%lu\"", rv);
+                    if (!strstr(body, want)) {
+                        n = snprintf(resp, sizeof(resp),
+                                     "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain\r\n"
+                                     "Content-Length: 8\r\n\r\nconflict");
+                        if (write(fd, resp, (size_t)n) != n)
+                            break;
+                        continue;
+                    }
+                }
+
+                /* Everything from "data": onward, minus the object's closing
+                 * brace: the stub keeps the data block and owns the version,
+                 * which is what a real apiserver does. */
+                const char *data = strstr(body, "\"data\":");
+                if (data) {
+                    size_t dlen = strlen(data);
+                    while (dlen && data[dlen - 1] != '}')
+                        dlen--;
+                    if (dlen)
+                        dlen--; /* drop the object's own closing brace */
+                    if (dlen >= sizeof(stored))
+                        dlen = sizeof(stored) - 1;
+                    memcpy(stored, data, dlen);
+                    stored[dlen] = '\0';
+                    stub_write_file(s, "configmap", stored);
+                    stub_write_u64(s, "cmrv", ++rv);
+                }
+
+                int plen = snprintf(payload, sizeof(payload), CM_SHAPE, rv, stored);
+                n = snprintf(resp, sizeof(resp),
+                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                             "Content-Length: %d\r\n\r\n",
+                             plen);
+                if (write(fd, resp, (size_t)n) != n)
+                    break;
+                if (write(fd, payload, (size_t)plen) != plen)
+                    break;
+                continue;
+            }
 
             if (s->mode == IT_STUB_APISERVER) {
                 static char payload[256 * 1024];
@@ -1007,6 +1224,42 @@ static void stub_write_file(const it_stub *s, const char *what, const char *text
     if (text)
         fputs(text, f);
     fclose(f);
+}
+
+/* Seeds or clears the ConfigMap. Stored in the same shape a write leaves
+ * behind -- the `data` block -- so that seeding and saving converge on one
+ * representation and a test cannot pass against a shape the code never
+ * produces. */
+void it_stub_set_configmap(it_stub *s, const char *overrides_yaml)
+{
+    if (!overrides_yaml) {
+        char path[600];
+        stub_file(s, "configmap", path, sizeof(path));
+        (void)unlink(path);
+        stub_write_u64(s, "cmrv", stub_read_u64(s, "cmrv") + 1);
+        return;
+    }
+
+    char   block[128 * 1024];
+    size_t n = (size_t)snprintf(block, sizeof(block), "\"data\":{\"overrides.yaml\":\"");
+    for (const char *p = overrides_yaml; *p && n + 8 < sizeof(block); p++) {
+        switch (*p) {
+        case '"':  n += (size_t)snprintf(block + n, sizeof(block) - n, "\\\""); break;
+        case '\\': n += (size_t)snprintf(block + n, sizeof(block) - n, "\\\\"); break;
+        case '\n': n += (size_t)snprintf(block + n, sizeof(block) - n, "\\n"); break;
+        case '\r': n += (size_t)snprintf(block + n, sizeof(block) - n, "\\r"); break;
+        case '\t': n += (size_t)snprintf(block + n, sizeof(block) - n, "\\t"); break;
+        default:   block[n++] = *p; break;
+        }
+    }
+    snprintf(block + n, sizeof(block) - n, "\"}");
+    stub_write_file(s, "configmap", block);
+    stub_write_u64(s, "cmrv", stub_read_u64(s, "cmrv") + 1);
+}
+
+size_t it_stub_configmap(const it_stub *s, char *out, size_t cap)
+{
+    return stub_read_file(s, "configmap", out, cap);
 }
 
 void it_stub_set_reply(const it_stub *s, const char *json)

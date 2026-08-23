@@ -122,6 +122,19 @@ void buf_consume(buf *b, size_t n);
  * next page is refused. */
 bool url_escape_query(char *dst, size_t cap, const char *src);
 
+/* The inverse, over a borrowed and unterminated span -- which is what a query
+ * string is once it has been split on '&' and '='. Writes a NUL-terminated
+ * result and returns false if it does not fit, or if an escape is malformed.
+ *
+ * A bad escape is a refusal rather than a pass-through: the callers here use
+ * the result to decide something, and "%zz" quietly becoming "%zz" is how a
+ * value that was rejected on one side arrives intact on the other. */
+bool url_unescape(char *dst, size_t cap, const char *src, size_t src_len);
+
+/* Finds one parameter in a borrowed query string ("a=1&b=2"), unescaped.
+ * False when it is absent, malformed, or does not fit. */
+bool url_query_get(const char *query, size_t query_len, const char *name, char *dst, size_t cap);
+
 /* Spreads a repeating delay over [0.75x, 1.25x).
  *
  * Every agent in a DaemonSet starts within a second of its neighbours and then

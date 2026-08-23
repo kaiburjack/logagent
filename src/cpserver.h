@@ -13,11 +13,17 @@
  * had.
  *
  * Every object-bearing frame carries a `kind`, and both ends ignore a `kind`
- * or a `type` they do not recognise. Today the only kind is "Pod". That is not
- * over-engineering for its own sake: the intended direction is for the control
- * plane to push routing and filter rules too -- from a CRD, or from an
- * operator changing something in a UI -- and adding a second kind to a stream
- * that cannot carry one means a flag day across every node.
+ * or a `type` they do not recognise, so a new one reaches the agents that
+ * understand it without a flag day across every node.
+ *
+ * Two kinds travel today. "Pod" is the node's slice of metadata, described
+ * above. "Override" is the routing document an operator has edited in the web
+ * interface: one frame carrying the whole thing, sent first on every
+ * subscription and again whenever it changes. It is deliberately not
+ * incremental -- there is one document, it is small, and a whole-document
+ * frame means an agent's rules cannot drift from the ConfigMap's by missing an
+ * update. It is also sent when there is nothing to override, because "no
+ * overrides" is a state an agent has to be able to be told about.
  *
  * A subscriber's node is worked out from its connection, not from anything it
  * asks for. The control plane holds every pod, so it holds every pod IP, so it
@@ -26,13 +32,13 @@
  * answer from "your node has no pods" -- which matters, because the second one
  * silently teaches an agent that every pod it will ever see is unknown.
  *
- * Authentication is a shared secret, and the reason it is only that is worth
- * writing down: this stream is read-only. Nothing an attacker can send changes
- * what an agent does; the exposure is the pod labels of one node, to something
- * that already had to be on the pod network at a known pod's address. When the
- * stream starts carrying rules that decide whether logs ship at all, that
- * reasoning expires and this needs real per-agent identity -- a TokenReview
- * against the apiserver, which is the natural next step.
+ * Authentication is a shared secret. Nothing an agent sends over this stream
+ * changes anything -- it is a subscription and the traffic is one-way -- but
+ * what travels down it now decides whether a workload's logs ship at all, so
+ * the secret is what stands between reaching the port and silencing a
+ * cluster's logging. That is a heavier load than a shared token should carry
+ * for long: the natural next step is a TokenReview against the apiserver, so
+ * each agent proves its own identity rather than every agent sharing one.
  */
 #ifndef LOGAGENT_CPSERVER_H
 #define LOGAGENT_CPSERVER_H
@@ -41,6 +47,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cpstore.h"
 #include "k8s.h"
 #include "loop.h"
 #include "podcache.h"
@@ -56,6 +63,13 @@ typedef struct {
      * replica is. */
     k8s *watch;
 
+    /* The override document, fanned out alongside the pods. May be NULL,
+     * which means this control plane pushes no overrides -- and says so, on
+     * every subscription, rather than staying silent: an agent that kept
+     * applying what it had persisted from a control plane that has since
+     * stopped serving overrides would be the one state nobody can see. */
+    cpstore *overrides;
+
     uint32_t max_subscribers;
     uint64_t keepalive_ms;
     size_t   max_stream_bytes;
@@ -67,5 +81,28 @@ typedef struct {
 
 cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg);
 void      cpserver_free(cpserver *cp);
+
+/* ---------------------------------------------------------- for the page -- */
+
+/* One connected agent, as the web interface shows it. All the strings are
+ * borrowed from the subscriber table and are invalid as soon as anything else
+ * runs. */
+typedef struct {
+    const char *node;
+    const char *peer;
+    /* The sink names that agent reported, comma-separated, exactly as it sent
+     * them. Empty from an agent that reported none. This is the only thing the
+     * control plane knows about a DaemonSet ConfigMap it never reads, and it
+     * is what lets the page offer a choice of sinks instead of a text box. */
+    const char *sinks;
+    uint64_t    since_ms; /* monotonic, when it subscribed */
+} cpserver_subscriber;
+
+/* Copies up to `cap` of them out, newest slot order, and returns how many were
+ * written. */
+uint32_t cpserver_subscribers(const cpserver *cp, cpserver_subscriber *out, uint32_t cap);
+
+/* How many are connected, whether or not they fit in a caller's array. */
+uint32_t cpserver_subscriber_count(const cpserver *cp);
 
 #endif /* LOGAGENT_CPSERVER_H */

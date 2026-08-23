@@ -191,4 +191,13 @@ const char *podcache_node_of_ip(const podcache *pc, const char *ip);
  * false when there are none remaining. */
 bool podcache_blob_next(const char **p, uint32_t *left, const char **key, const char **val);
 
+/* Visits every pod, in no particular order. Return false to stop early.
+ *
+ * For the control plane's web interface, which builds the lists an operator
+ * picks from -- the namespaces that exist, the label keys in use -- rather
+ * than making them type a namespace and find out afterwards that nothing
+ * matched. The callback must not mutate the cache. */
+typedef bool (*podcache_visit_fn)(void *ud, const pod_entry *e);
+void podcache_walk(const podcache *pc, podcache_visit_fn fn, void *ud);
+
 #endif /* LOGAGENT_PODCACHE_H */

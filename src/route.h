@@ -39,6 +39,7 @@
 #include <stdint.h>
 
 #include "cri.h"
+#include "util.h"
 #include "record.h"
 #include "source.h"
 
@@ -93,6 +94,15 @@ typedef struct {
     kv_condition field;
 
     log_severity min_severity; /* LOG_SEV_UNKNOWN disables the test */
+
+    /* An expression that must hold as well, or NULL.
+     *
+     * The fixed conditions above are an AND of tests, which is what almost
+     * every rule wants and is why they are staying. What they cannot say is
+     * "either of these" -- so a rule that needs an OR, a range, or a grouping
+     * carries one of these alongside them. Both have to hold: `where` narrows
+     * a match block, it does not replace it. */
+    const struct expr *where;
 } match_rule;
 
 /* Everything a routing rule may test about one record. Grouped rather than
@@ -113,10 +123,45 @@ typedef enum {
     MATCH_UNKNOWN, /* needs pod metadata that is not available */
 } match_result;
 
+/* ------------------------------------------------------------ expressions --
+ *
+ * The match language's escape hatch: a boolean expression over the same things
+ * a match block tests, with ||, && and parentheses. See expr.c for the grammar
+ * and for why evaluation is three-valued rather than boolean.
+ *
+ * Allocated entirely from the arena it is parsed into and holds no other
+ * resource, so it is released with that arena and never on its own. */
+typedef struct expr expr;
+
+/* NULL on a malformed expression, with a message naming the offset. */
+expr *expr_parse(arena *a, const char *text, size_t len, char *err, size_t errcap);
+
+/* Three-valued, like match_rule_check: unknown propagates rather than being
+ * flattened, and the caller decides what to do with it. */
+match_result expr_eval(const expr *e, const route_input *in, const pod_meta *meta);
+
+/* Whether it only looks at things that are fixed for a whole file, and whether
+ * it needs the pod cache. Same two questions the fixed conditions answer, and
+ * asked for the same reasons. */
+bool expr_is_file_scoped(const expr *e);
+bool expr_needs_meta(const expr *e);
+
+/* Exactly what was written, for a diagnostic or the web interface. */
+const char *expr_text(const expr *e);
+
 /* True when the rule only looks at things that are fixed for a whole file --
  * path components and pod metadata -- and so can decide whether to open it.
  * Stream and severity vary from record to record and are rejected there. */
 bool match_rule_is_file_scoped(const match_rule *m);
+
+/* True when the rule tests anything at all.
+ *
+ * A match block with nothing in it matches every record. At the bottom of the
+ * configured table that is the catch-all everything relies on; in front of
+ * that table -- which is where an overlay sits -- the same rule shadows all of
+ * it. The two cases are told apart here rather than by whoever is reading the
+ * rule at the time. */
+bool match_rule_is_specific(const match_rule *m);
 
 /* True when the rule needs the pod cache. Used to warn at startup about a
  * filter that cannot do anything yet. */
@@ -157,11 +202,36 @@ bool filter_needs_meta(const filter_set *f);
 
 /* ----------------------------------------------------------------- route -- */
 
+/* The gap between two configured rules' priorities. Rules written in a
+ * configuration file are numbered by position -- the first is 100, the second
+ * 200 -- and the space between them is what an override is inserted into. A
+ * hundred is arbitrary and generous: it is room for ninety-nine overrides
+ * between any two configured rules, which is more than anyone will use and
+ * costs nothing to leave. */
+#define ROUTE_PRIORITY_STEP 100u
+
 typedef struct {
     match_rule match;
     bool       drop;
     uint32_t   sinks; /* bitmask over the configured sinks */
     int        line;  /* where the rule was written, for diagnostics */
+
+    /* Where this rule sits in the single order the two tables are merged into.
+     * Lower is earlier, and first match still wins -- priority decides *which*
+     * rule is first, not what happens once one matches.
+     *
+     * A configured rule takes (position + 1) * ROUTE_PRIORITY_STEP, so the
+     * order a file is written in is the order it runs in and nothing has to be
+     * numbered by hand. An override takes the number it asks for, defaulting
+     * to zero: ahead of everything, which is what "override" means when
+     * nothing more specific is said. */
+    uint32_t priority;
+
+    /* Whether this rule was pushed rather than configured. Carried on the rule
+     * because the merged table interleaves the two, so "which document did the
+     * rule that decided this record come from" cannot be answered by asking
+     * which table was consulted. */
+    bool from_override;
 } route_rule;
 
 typedef struct {
@@ -170,8 +240,25 @@ typedef struct {
 } route_table;
 
 /* The first matching rule, or NULL when nothing matches. A table with no
- * catch-all can therefore refuse an entry, which is counted as a drop. */
+ * catch-all can therefore refuse an entry, which is counted as a drop.
+ *
+ * The table is expected to be in evaluation order already: this walks it from
+ * the front and does not look at `priority`. Ordering happens once, when the
+ * table is built, rather than per record. */
 const route_rule *route_lookup(const route_table *t, const route_input *in,
                                const pod_meta *meta);
+
+/* Merges `overlay` into `base` in priority order, writing at most `cap` rules
+ * into `out` and returning how many were written -- or false if they do not
+ * fit.
+ *
+ * Stable, and overrides win a tie: an override at the same priority as a
+ * configured rule is evaluated immediately before it, which is what makes
+ * "priority 200" mean "in front of configured rule 2" rather than something an
+ * operator has to work out. Rules are copied by value and borrow their strings
+ * from whichever document they came from, so the result must be rebuilt
+ * whenever either is replaced and must not outlive them. */
+bool route_merge(const route_table *base, const route_table *overlay, route_rule *out, uint32_t cap,
+                 uint32_t *out_count);
 
 #endif /* LOGAGENT_ROUTE_H */

@@ -17,6 +17,8 @@ int main(void)
         { "config", suite_config },   { "proto", suite_proto },
         { "snappy", suite_snappy }, { "text", suite_text },
         { "podcache", suite_podcache },
+        { "overlay", suite_overlay },
+        { "expr", suite_expr },
     };
 
     for (size_t i = 0; i < sizeof(suites) / sizeof(suites[0]); i++) {

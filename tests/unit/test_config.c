@@ -359,7 +359,7 @@ static void test_text_parsing_section(void)
            "  text:\n"
            "    rules:\n"
            "      - { match: { stream: stderr }, mode: logfmt }\n",
-           "cannot use stream or min_severity");
+           "cannot use stream, min_severity, a field");
 }
 
 static void test_cloud_logging_sink(void)

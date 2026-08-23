@@ -33,6 +33,15 @@ void checkpoint_update(checkpoint *cp, const source *src);
 /* Writes the table out if anything changed. Returns 0 on success. */
 int checkpoint_flush(checkpoint *cp);
 
+/* Forgets one inode's position.
+ *
+ * For a file the rules have stopped delivering anything from: the bytes it
+ * produces while that is true are discarded on purpose, so a position pointing
+ * into them is not a resume point, it is a replay waiting to happen. Dropping
+ * it is what makes re-matching the container start at the end rather than in
+ * the middle of what nobody wanted. */
+void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino);
+
 /* Drops entries whose file no longer exists at the recorded path or no longer
  * has the recorded inode, so the file cannot grow without bound. */
 void checkpoint_gc(checkpoint *cp);

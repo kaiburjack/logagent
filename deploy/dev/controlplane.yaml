@@ -48,6 +48,61 @@ subjects:
     name: logagent-control-plane
     namespace: logagent-dev
 ---
+# Overrides live in a ConfigMap, which is what makes them survive a rolling
+# restart, be the same for both replicas without either talking to the other,
+# and be readable by somebody holding kubectl and nothing else.
+#
+# Namespaced, and as narrow as the API allows: `create` cannot be restricted by
+# name -- resourceNames does not apply to it, because the name is in the body --
+# so it is granted for the namespace, and everything that touches an existing
+# object is pinned to the one this reads.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: logagent-control-plane-overrides
+  namespace: logagent-dev
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [logagent-overrides]
+    verbs: [get, update]
+  # And read-only on the DaemonSet's own ConfigMap, so the web interface can
+  # show the rules an override is being placed among. The agents read this
+  # themselves; this grant exists so an operator does not have to hold the
+  # configured order in their head while choosing a priority.
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [logagent]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: logagent-control-plane-overrides
+  namespace: logagent-dev
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: logagent-control-plane-overrides
+subjects:
+  - kind: ServiceAccount
+    name: logagent-control-plane
+    namespace: logagent-dev
+---
+# Created empty rather than left to appear on the first save, so that `kubectl
+# get cm logagent-overrides -o yaml` answers "nothing is overridden" from the
+# moment the cluster is up instead of "not found" -- which reads as a mistake.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logagent-overrides
+  namespace: logagent-dev
+data:
+  overrides.yaml: ""
+---
 # The shared secret both ends present and check.
 #
 # This is a development value in a file in git, which is fine for a kind
@@ -121,6 +176,46 @@ data:
       subscriber_buffer: 1MB
       token_file: /etc/logagent-cp/token
 
+      # The web interface: seeing what the fleet is doing, and changing where a
+      # workload's logs go without editing a ConfigMap on every node.
+      #
+      # Nothing authenticates it. Reaching this port is authority to change
+      # what the whole cluster collects, and what stands in front of it is the
+      # NetworkPolicy at the bottom of this file and, in practice, kubectl
+      # port-forward:
+      #
+      #   kubectl -n logagent-dev port-forward svc/logagent-control-plane 9552
+      #
+      # In this kind cluster the NetworkPolicy is documentation -- kindnet does
+      # not implement it -- so here that is the only thing between the pod
+      # network and the fleet's logging. Removing this block turns the listener
+      # off entirely, which is the setting for a cluster where changes should
+      # only ever arrive by a reviewed ConfigMap.
+      ui:
+        listen: 0.0.0.0:9552
+
+      # Where a change made in that interface is written. Both replicas read
+      # this object and neither talks to the other, so it is also how they
+      # agree -- and `kubectl get cm logagent-overrides -o yaml` is a record of
+      # what the fleet is doing that exists whether or not this is running.
+      # The DaemonSet's configuration, read only to display it. Every rule in
+      # it occupies a priority -- the first is 100, the second 200 -- and an
+      # override takes the number it asks for, so this is what makes a number
+      # like 150 mean "between the first two" to whoever is typing it.
+      agent_config:
+        configmap: logagent
+        key: config.yaml
+        poll: 60s
+
+      overrides:
+        configmap: logagent-overrides
+        key: overrides.yaml
+        # Read on a timer rather than watched. One object that changes when a
+        # human clicks a button does not earn a streaming watch, and this is
+        # also the window in which the replica that did *not* take the edit is
+        # still serving the previous rules.
+        poll: 5s
+
     telemetry:
       listen: 0.0.0.0:9550
       log_level: info
@@ -143,6 +238,7 @@ spec:
   ports:
     - {name: fanout, port: 9551, targetPort: fanout}
     - {name: telemetry, port: 9550, targetPort: telemetry}
+    - {name: web, port: 9552, targetPort: web}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -202,11 +298,13 @@ spec:
           ports:
             - {name: fanout, containerPort: 9551}
             - {name: telemetry, containerPort: 9550}
-          # readyz means "my first list of the cluster has completed" in this
-          # mode. A replica that answered before then would be telling every
-          # agent that its node has no pods, and an agent cannot tell that from
-          # the truth -- so staying out of the Service endpoints until then is
-          # the cheapest place to prevent it.
+            - {name: web, containerPort: 9552}
+          # readyz means "my first list of the cluster has completed, and I
+          # have read the overrides" in this mode. A replica that answered
+          # before either would be telling every agent that its node has no
+          # pods and that nothing is overridden -- and an agent cannot tell
+          # either from the truth. Staying out of the Service endpoints until
+          # then is the cheapest place to prevent it.
           readinessProbe:
             httpGet: {path: /readyz, port: telemetry}
             periodSeconds: 5
@@ -272,3 +370,11 @@ spec:
     # cluster where that is known.
     - ports:
         - {protocol: TCP, port: 9550}
+    # The web interface: nothing in the cluster. Reaching it is authority to
+    # change what every node collects, and no workload here has any business
+    # doing that -- an operator gets to it with `kubectl port-forward`, which
+    # goes through the apiserver and the kubelet rather than over the pod
+    # network, and is therefore not ingress at all.
+    #
+    # An empty `from` would mean *everything*; the way to allow nothing is to
+    # name the port with no peers at all, which is what this is.

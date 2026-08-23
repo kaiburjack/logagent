@@ -34,6 +34,7 @@ struct cpclient {
 
     char host[256];
     char node[256];
+    char sinks[256];
     char auth[640];
     bool have_auth;
 
@@ -50,6 +51,9 @@ struct cpclient {
 
     char err[192];
     bool have_err;
+
+    void (*on_override)(void *ud, const char *text, size_t len);
+    void *on_override_ud;
 
     metric *m_connects;
     metric *m_failures;
@@ -125,6 +129,19 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
      * from a CRD, say -- to the agents that understand it without a flag day
      * across every node in the cluster. */
     jstr kind = jstr_of(json_object_get(ev, "kind"));
+
+    if (JSTR_IS(kind, "Override")) {
+        /* Whole document, every time, so there is no incremental state to get
+         * out of step. An absent or empty text is the cleared overlay and is
+         * delivered like any other -- silence is what a *missing* frame looks
+         * like, and the two must not mean the same thing. */
+        const json_value *obj = json_object_get(ev, "object");
+        jstr              t   = jstr_of(json_object_get(obj, "text"));
+        if (cc->on_override)
+            cc->on_override(cc->on_override_ud, t.s ? t.s : "", t.len);
+        return;
+    }
+
     if (!JSTR_IS(kind, "Pod"))
         return;
 
@@ -239,8 +256,18 @@ static void on_done(void *ud, const http_response *r)
 
 static void start_subscribe(cpclient *cc, uint64_t now_ms)
 {
-    char path[512];
-    snprintf(path, sizeof(path), "/v1/subscribe?node=%s", cc->node);
+    /* Both escaped. A node name is a DNS subdomain and would survive as it
+     * is, but a sink name is whatever the ConfigMap called it -- nothing
+     * checks it against a character set -- and one containing a space would
+     * not corrupt the query string, it would corrupt the request line. */
+    char node_q[sizeof(cc->node) * 3], sinks_q[sizeof(cc->sinks) * 3];
+    if (!url_escape_query(node_q, sizeof(node_q), cc->node))
+        str_copy(node_q, sizeof(node_q), "");
+    if (!url_escape_query(sinks_q, sizeof(sinks_q), cc->sinks))
+        str_copy(sinks_q, sizeof(sinks_q), "");
+
+    char path[2048];
+    snprintf(path, sizeof(path), "/v1/subscribe?node=%s&sinks=%s", node_q, sinks_q);
 
     http_header hdrs[2];
     size_t      nh  = 0;
@@ -321,7 +348,11 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
     cc->last_good_ms = now_mono_ms();
     cc->min_ms       = cfg->reconnect_min_ms ? cfg->reconnect_min_ms : 250;
     cc->max_ms = cfg->reconnect_max_ms ? cfg->reconnect_max_ms : 30000;
+    cc->on_override    = cfg->on_override;
+    cc->on_override_ud = cfg->on_override_ud;
     str_copy(cc->node, sizeof(cc->node), cfg->node);
+    if (cfg->sinks)
+        str_copy(cc->sinks, sizeof(cc->sinks), cfg->sinks);
     arena_init(&cc->events, 16 * 1024);
 
     if (cfg->token && *cfg->token) {

@@ -22,6 +22,7 @@
 #include "checkpoint.h"
 #include "cpclient.h"
 #include "cpserver.h"
+#include "cpui.h"
 #include "config.h"
 #include "k8s.h"
 #include "log.h"
@@ -73,8 +74,17 @@ typedef struct {
     k8s         *k8s;
     cpclient    *cpc; /* the other way to fill the same cache */
     cpserver    *cps; /* control-plane mode only */
+    cpstore     *store; /* control-plane mode only: the override document */
+    cpstore     *agent_cfg; /* control-plane mode only: the DaemonSet's ConfigMap, read-only */
+    cpui        *ui;    /* control-plane mode only: the web interface */
     bool         control_plane;
     pod_meta     meta;
+
+    /* Routing rules pushed from the control plane, and the file they are
+     * remembered in between runs. Both are empty in apiserver mode: overrides
+     * exist exactly when the thing that pushes them does. */
+    config_overlay *overlay;
+    char            overlay_path[512];
 
     const char *config_path;
     char        config_name[64]; /* basename, to filter directory events */
@@ -103,6 +113,8 @@ typedef struct {
         metric *live_bytes;
         metric *live_records;
         metric *files;
+        metric *overlay_rules;
+        metric *overlay_errors;
     } m;
 } agent;
 
@@ -190,6 +202,10 @@ static void watcher_config_from(const agent *a, const config *cfg, watcher_confi
         .workload_metrics  = cfg->enrich.workload_metrics,
         .accept            = pipeline_accept_file,
         .accept_ud         = a->pipe,
+        /* Off is a real setting, and a NULL callback is the whole of it: the
+         * watcher needs no flag to go with it. */
+        .routes_nowhere    = cfg->input.skip_unrouted ? pipeline_routes_nowhere : NULL,
+        .routes_nowhere_ud = a->pipe,
         .self_fds          = { STDOUT_FILENO, STDERR_FILENO },
         .self_fd_count     = 2,
     };
@@ -259,6 +275,30 @@ static void reload_config(agent *a)
     a->config_from_file = true;
     pipeline_configure(a->pipe, next, a->sinks, a->sink_count);
     log_set_level(next->telemetry.level);
+
+    /* The overlay names sinks, and it resolved those names against the
+     * configuration it was parsed with. Re-parsing here makes "the overlay is
+     * what this text means under the running configuration" an invariant
+     * rather than something that happens to hold because config_reload_ok
+     * refuses sink changes. A document that no longer parses leaves the
+     * previous one running and says so, exactly as a pushed one would. */
+    if (a->overlay) {
+        char            oerr[CONFIG_ERROR_MAX] = { 0 };
+        size_t          len                    = config_overlay_text_len(a->overlay);
+        const char     *text                   = config_overlay_text(a->overlay);
+        config_overlay *rebound = config_overlay_parse(next, text, len, oerr, sizeof(oerr));
+        if (rebound) {
+            if (!pipeline_set_overlay(a->pipe, config_overlay_routes(rebound))) {
+                metric_inc(a->m.overlay_errors);
+                metric_set(a->m.overlay_rules, 0);
+            }
+            config_overlay_free(a->overlay);
+            a->overlay = rebound;
+        } else {
+            log_error("overrides no longer apply under the reloaded configuration: %s", oerr);
+            metric_inc(a->m.overlay_errors);
+        }
+    }
 
     if (a->watcher) {
         watcher_config wcfg;
@@ -392,6 +432,182 @@ static bool build_sinks(agent *a)
 
 /* Whichever of the two pod-metadata clients was built. They have the same
  * three entry points on purpose, so nothing above here has to care. */
+
+/* ---------------------------------------------------------------- overlay --
+ *
+ * Routing rules that arrive over the subscription rather than out of the
+ * ConfigMap. Everything here exists because they arrive over a socket:
+ * something has to decide what a document this agent cannot read means, and
+ * what it should be running after a restart the control plane did not witness.
+ */
+
+/* Beside the checkpoint, because that is already the answer to "where does
+ * this agent keep state across restarts": the volume is mounted, it is
+ * writable, and it survives exactly the events an override has to survive.
+ * Deriving it rather than configuring it keeps the two from being pointed at
+ * different volumes, where the overrides would outlive the positions or the
+ * other way round. */
+static void overlay_path_from(agent *a)
+{
+    a->overlay_path[0] = '\0';
+    if (!a->cfg->checkpoint.path || !*a->cfg->checkpoint.path)
+        return;
+    int n = snprintf(a->overlay_path, sizeof(a->overlay_path), "%s.overrides",
+                     a->cfg->checkpoint.path);
+    if (n < 0 || (size_t)n >= sizeof(a->overlay_path))
+        a->overlay_path[0] = '\0';
+}
+
+/* Written the way the checkpoint is: a temporary file, fsync'd, renamed over
+ * the target. A crash halfway leaves the previous document intact rather than
+ * a truncated one -- and a truncated override document is not a smaller set of
+ * rules, it is a parse error, which on the next start means the agent runs on
+ * the ConfigMap alone without anybody asking it to. */
+static void overlay_remember(agent *a, const char *text, size_t len)
+{
+    if (!a->overlay_path[0])
+        return;
+
+    char tmp[sizeof(a->overlay_path) + 8];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", a->overlay_path);
+
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        log_warn("overrides: cannot write %s: %s", tmp, strerror(errno));
+        return;
+    }
+    bool ok = true;
+    for (size_t off = 0; ok && off < len;) {
+        ssize_t w = write(fd, text + off, len - off);
+        if (w <= 0) {
+            if (errno == EINTR)
+                continue;
+            ok = false;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (ok)
+        ok = fsync(fd) == 0;
+    if (close(fd) != 0)
+        ok = false;
+    if (!ok || rename(tmp, a->overlay_path) != 0) {
+        log_warn("overrides: cannot save to %s: %s", a->overlay_path, strerror(errno));
+        (void)unlink(tmp);
+        return;
+    }
+    log_debug("overrides: %zu byte(s) saved to %s", len, a->overlay_path);
+}
+
+/* Installs a document, or keeps the one already running.
+ *
+ * Refusing loudly and changing nothing is the only safe answer to a document
+ * this build cannot parse: an agent that responded by dropping its overrides
+ * would start shipping what an operator had told it not to, and would do it on
+ * the strength of a message it could not read. */
+static void overlay_apply(agent *a, const char *text, size_t len, bool remember)
+{
+    /* The whole document arrives on every subscription, so a flapping
+     * connection would otherwise re-parse and re-log on every retry. */
+    if (a->overlay && config_overlay_text_len(a->overlay) == len &&
+        memcmp(config_overlay_text(a->overlay), text, len) == 0)
+        return;
+
+    char            err[CONFIG_ERROR_MAX] = { 0 };
+    config_overlay *next = config_overlay_parse(a->cfg, text, len, err, sizeof(err));
+    if (!next) {
+        log_error("overrides refused: %s (still running %u rule(s))", err,
+                  config_overlay_rule_count(a->overlay));
+        metric_inc(a->m.overlay_errors);
+        return;
+    }
+
+    /* Point the pipeline at the new table before releasing the old one. They
+     * are separate allocations and nothing runs between these two statements,
+     * but the order is the invariant and not the timing. */
+    bool merged = pipeline_set_overlay(a->pipe, config_overlay_routes(next));
+    config_overlay_free(a->overlay);
+    a->overlay = next;
+
+    if (!merged) {
+        /* The rules were understood and could not be put in force. Reported as
+         * a refusal, because from anywhere else -- the control plane, the
+         * dashboard -- that is exactly what it is. */
+        metric_inc(a->m.overlay_errors);
+        metric_set(a->m.overlay_rules, 0);
+        return;
+    }
+
+    uint32_t rules = config_overlay_rule_count(next);
+    metric_set(a->m.overlay_rules, rules);
+    if (rules)
+        log_info("overrides: %u rule(s) now applied ahead of the configured routes", rules);
+    else
+        log_info("overrides: none; routing is the configured table alone");
+
+    if (remember)
+        overlay_remember(a, text, len);
+}
+
+/* What this agent was running when it last stopped.
+ *
+ * Applied before the first subscription, so a node that reboots while the
+ * control plane is down comes back doing what it was told to do rather than
+ * what the ConfigMap alone says -- which for a rule that stops a noisy
+ * workload shipping would mean the outage silently turns the flood back on.
+ * The control plane's first frame replaces this, whatever it says. */
+static void overlay_recall(agent *a)
+{
+    if (!a->overlay_path[0])
+        return;
+
+    int fd = open(a->overlay_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno != ENOENT)
+            log_warn("overrides: cannot read %s: %s", a->overlay_path, strerror(errno));
+        return;
+    }
+
+    buf   text = BUF_INIT;
+    char  chunk[4096];
+    bool  ok = true;
+    for (;;) {
+        ssize_t r = read(fd, chunk, sizeof(chunk));
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            ok = false;
+            break;
+        }
+        if (r == 0)
+            break;
+        if (text.len + (size_t)r > CONFIG_OVERLAY_MAX_BYTES ||
+            buf_append(&text, chunk, (size_t)r) != 0) {
+            ok = false;
+            break;
+        }
+    }
+    close(fd);
+
+    if (!ok) {
+        log_warn("overrides: %s could not be read; starting on the configured routes alone",
+                 a->overlay_path);
+        buf_free(&text);
+        return;
+    }
+
+    log_info("overrides: recalling %zu byte(s) from %s", text.len, a->overlay_path);
+    overlay_apply(a, text.p ? text.p : "", text.len, false);
+    buf_free(&text);
+}
+
+/* cpclient's callback. The document is borrowed from the frame being parsed,
+ * which is why overlay_apply copies before it keeps anything. */
+static void on_override_pushed(void *ud, const char *text, size_t len)
+{
+    overlay_apply(ud, text, len, true);
+}
+
 static void podsrc_tick(agent *a, uint64_t now)
 {
     if (a->k8s)
@@ -436,6 +652,10 @@ static bool cp_work(void *ud)
 {
     agent *a = ud;
     k8s_tick(a->k8s, loop_now_ms(a->loop));
+    if (a->store)
+        cpstore_tick(a->store, loop_now_ms(a->loop));
+    if (a->agent_cfg)
+        cpstore_tick(a->agent_cfg, loop_now_ms(a->loop));
     return false;
 }
 
@@ -493,9 +713,65 @@ static int run_control_plane(agent *a)
         !read_secret(a->cfg->control_plane.token_file, token, sizeof(token)))
         return 1;
 
+    /* The override store, if this deployment has one. Its namespace is our
+     * own: a control plane that could write a ConfigMap anywhere in the
+     * cluster would be a far larger grant than reading pods, and the whole
+     * point of the component is that it holds fewer permissions in more
+     * places, not more. */
+    const char *ns = getenv("POD_NAMESPACE");
+    if (!a->cfg->control_plane.overrides.configmap ||
+        !*a->cfg->control_plane.overrides.configmap) {
+        log_info("control plane: no override ConfigMap configured; the fleet routes by each "
+                 "agent's own configuration alone");
+    } else if (!ns || !*ns) {
+        /* Not fatal. The fan-out is the job; overrides are a capability on top
+         * of it, and a control plane that refused to start without the
+         * Downward API would take pod metadata away from every node to protect
+         * a feature nobody had asked for yet. Loud, though: from the outside
+         * this looks exactly like a web interface that saves nothing. */
+        log_warn("control plane: $POD_NAMESPACE is not set, so there is nowhere to keep "
+                 "overrides; the web interface will show the fleet but refuse to change it. "
+                 "Set it from the Downward API.");
+    } else {
+        cpstore_config ocfg = {
+            .namespace_ = ns,
+            .name       = a->cfg->control_plane.overrides.configmap,
+            .key        = a->cfg->control_plane.overrides.key,
+            .endpoint   = a->cfg->enrich.endpoint,
+            .ca_file    = a->cfg->enrich.ca_file,
+            .token_file = a->cfg->enrich.token_file,
+            .insecure   = a->cfg->enrich.insecure,
+            .plaintext  = a->cfg->enrich.plaintext,
+            .poll_ms    = a->cfg->control_plane.overrides.poll_ms,
+        };
+        if (!(a->store = cpstore_new(a->loop, &ocfg)))
+            return 1;
+    }
+
+    /* Read-only, and not on the readiness path: the page showing an empty
+     * configured-rule list is a worse page, not a wrong fleet, so a control
+     * plane that cannot read this still does its job. */
+    if (ns && *ns && a->cfg->control_plane.agent_config.configmap &&
+        *a->cfg->control_plane.agent_config.configmap) {
+        cpstore_config acfg = {
+            .namespace_ = ns,
+            .name       = a->cfg->control_plane.agent_config.configmap,
+            .key        = a->cfg->control_plane.agent_config.key,
+            .endpoint   = a->cfg->enrich.endpoint,
+            .ca_file    = a->cfg->enrich.ca_file,
+            .token_file = a->cfg->enrich.token_file,
+            .insecure   = a->cfg->enrich.insecure,
+            .plaintext  = a->cfg->enrich.plaintext,
+            .poll_ms    = a->cfg->control_plane.agent_config.poll_ms,
+        };
+        if (!(a->agent_cfg = cpstore_new(a->loop, &acfg)))
+            return 1;
+    }
+
     cpserver_config scfg = {
         .listen           = a->cfg->control_plane.listen,
         .watch            = a->k8s,
+        .overrides        = a->store,
         .max_subscribers  = a->cfg->control_plane.max_subscribers,
         .keepalive_ms     = a->cfg->control_plane.keepalive_ms,
         .max_stream_bytes = (size_t)a->cfg->control_plane.subscriber_buffer,
@@ -507,6 +783,24 @@ static int run_control_plane(agent *a)
     a->server = http_server_start(a->loop, a->cfg->telemetry.listen, is_ready, a);
     if (!a->server)
         return 1;
+
+    /* Last, so that everything it reports on exists. An empty listen address
+     * is how a deployment says it does not want one, and that is not a
+     * failure: a cluster where logging changes only ever come from a reviewed
+     * ConfigMap is a legitimate way to run this. */
+    if (a->cfg->control_plane.ui.listen && *a->cfg->control_plane.ui.listen) {
+        cpui_config ucfg = {
+            .listen   = a->cfg->control_plane.ui.listen,
+            .watch    = a->k8s,
+            .fanout   = a->cps,
+            .store     = a->store,
+            .agent_cfg = a->agent_cfg,
+            .pod_name = getenv("POD_NAME"),
+            .start_ms = a->start_mono_ms,
+        };
+        if (!(a->ui = cpui_new(a->loop, &ucfg)))
+            return 1;
+    }
 
     /* The same once-a-second sampler the agent runs. Without it the control
      * plane reports zero resident bytes and zero uptime, which reads as a
@@ -674,8 +968,18 @@ static bool is_ready(void *ud)
      * be telling every agent that its node has no pods -- and an agent cannot
      * tell that from the truth. Staying out of the Service endpoints until
      * then is the cheapest place to prevent it. */
-    if (a->control_plane)
+    if (a->control_plane) {
+        /* The override document counts as much as the pod list, and for the
+         * same reason. A replica that answered before it had read the
+         * ConfigMap would send every agent that subscribes to it an empty
+         * override frame -- which is not "I do not know yet", it is "nothing
+         * is overridden" -- and then correct itself a moment later. In
+         * between, a rule holding back a noisy workload is not in force
+         * anywhere. */
+        if (a->store && !cpstore_ready(a->store))
+            return false;
         return a->k8s && k8s_ready(a->k8s);
+    }
     return a->ready;
 }
 
@@ -769,6 +1073,19 @@ static void register_metrics(agent *a)
     a->m.files = metrics_series(
         metrics_define("logagent_files_tracked", METRIC_GAUGE, "Files the watcher is tracking.",
                        NULL),
+        NULL);
+
+    a->m.overlay_rules = metrics_series(
+        metrics_define("logagent_overlay_rules", METRIC_GAUGE,
+                       "Routing rules pushed from the control plane and currently applied.",
+                       NULL),
+        NULL);
+    /* An agent running rules older than the fleet's is invisible from the
+     * control plane, which only knows what it sent. This is where that shows
+     * up: a document refused here is a node that kept the previous one. */
+    a->m.overlay_errors = metrics_series(
+        metrics_define("logagent_overlay_errors_total", METRIC_COUNTER,
+                       "Override documents this agent could not apply.", NULL),
         NULL);
 
     metric *start = metrics_series(metrics_define("logagent_start_time_seconds", METRIC_GAUGE,
@@ -1004,15 +1321,37 @@ int main(int argc, char **argv)
                 !read_secret(a.cfg->enrich.control_plane.token_file, token, sizeof(token)))
                 goto out;
 
+            /* What this agent can be told to route to. The control plane has
+             * no other way to learn it -- it does not read the DaemonSet's
+             * ConfigMap -- and without it the web interface can only offer a
+             * text box whose typos are refused silently on every node. */
+            char sinks[256] = { 0 };
+            for (unsigned i = 0; i < a.cfg->sink_count; i++) {
+                size_t at = strlen(sinks);
+                snprintf(sinks + at, sizeof(sinks) - at, "%s%s", at ? "," : "",
+                         a.cfg->sinks[i].name);
+            }
+
             cpclient_config ccfg = {
                 .endpoint           = a.cfg->enrich.control_plane.endpoint,
                 .node               = getenv("NODE_NAME"),
                 .token              = token[0] ? token : NULL,
+                .sinks              = sinks,
                 .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
                 .max_pods           = a.cfg->enrich.max_pods,
                 .reconnect_min_ms   = a.cfg->enrich.control_plane.reconnect_min_ms,
                 .reconnect_max_ms   = a.cfg->enrich.control_plane.reconnect_max_ms,
+                .on_override        = on_override_pushed,
+                .on_override_ud     = &a,
             };
+
+            /* What this agent was last told, before it is told anything. A
+             * node that restarts during a control-plane outage comes back
+             * running the rules it had rather than reverting to the ConfigMap
+             * with nobody asking it to. */
+            overlay_path_from(&a);
+            overlay_recall(&a);
+
             a.cpc = cpclient_new(a.loop, &ccfg);
             if (a.cpc)
                 cpclient_pod_meta(a.cpc, &a.meta);
@@ -1097,11 +1436,17 @@ int main(int argc, char **argv)
     log_info("logagent stopped");
 
 out:
+    /* Before the things it borrows. */
+    cpui_free(a.ui);
     cpserver_free(a.cps);
+    cpstore_free(a.store);
+    cpstore_free(a.agent_cfg);
     cpclient_free(a.cpc);
     k8s_free(a.k8s);
     watcher_free(a.watcher);
     pipeline_free(a.pipe);
+    /* After the pipeline, which borrows its table. */
+    config_overlay_free(a.overlay);
     for (unsigned i = 0; i < a.sink_count; i++)
         sink_destroy(a.sinks[i]);
     http_server_stop(a.server);
