@@ -353,9 +353,53 @@ static char *flatten(const json_value *obj, uint32_t max_count, uint32_t *out_co
     return b.p; /* ownership moves to the caller */
 }
 
-static const char *str_of(const json_value *v)
+/* A JSON string, which the parser borrows from the response and does not
+ * terminate: the length is the only thing that says where it ends. Everything
+ * this file does with one goes through the three helpers below, so that a
+ * label or a name carrying a NUL -- which JSON permits and an apiserver will
+ * hand over verbatim -- cannot be silently cut at it either. */
+typedef struct {
+    const char *s;
+    size_t      len;
+} jstr;
+
+static jstr str_of(const json_value *v)
 {
-    return v && v->kind == JSON_STRING ? v->u.str.s : NULL;
+    if (v && v->kind == JSON_STRING)
+        return (jstr){ v->u.str.s, v->u.str.len };
+    return (jstr){ NULL, 0 };
+}
+
+/* Copies into a fixed buffer and terminates it. False when there is nothing
+ * there or it does not fit, which for a UID or a resourceVersion means the
+ * object is not one we can use. */
+static bool jstr_copy(char *dst, size_t cap, jstr s)
+{
+    if (!s.s || s.len == 0 || s.len >= cap)
+        return false;
+    memcpy(dst, s.s, s.len);
+    dst[s.len] = '\0';
+    return true;
+}
+
+static bool jstr_is(jstr s, const char *lit, size_t lit_len)
+{
+    return s.s && s.len == lit_len && memcmp(s.s, lit, lit_len) == 0;
+}
+
+#define JSTR_IS(s, lit) jstr_is((s), "" lit, sizeof(lit) - 1)
+
+/* A heap copy, terminated, or NULL for an absent string. */
+static char *jstr_dup(jstr s)
+{
+    if (!s.s)
+        return NULL;
+    char *p = malloc(s.len + 1);
+    if (!p)
+        return NULL;
+    memcpy(p, s.s, s.len);
+    p[s.len] = '\0';
+    return p;
 }
 
 /* Adds or replaces one pod. Returns false only on a malformed object. */
@@ -365,10 +409,13 @@ static bool cache_put(k8s *k, const json_value *pod)
     if (!meta)
         return false;
 
-    const char *uid = str_of(json_object_get(meta, "uid"));
-    const char *ns  = str_of(json_object_get(meta, "namespace"));
-    const char *nm  = str_of(json_object_get(meta, "name"));
-    if (!uid || !*uid || strlen(uid) >= K8S_UID_MAX)
+    jstr ns = str_of(json_object_get(meta, "namespace"));
+    jstr nm = str_of(json_object_get(meta, "name"));
+
+    /* Terminated here and used as a C string from now on: it is the key of
+     * both hash tables and it is bounded, so one copy answers for all of it. */
+    char uid[K8S_UID_MAX];
+    if (!jstr_copy(uid, sizeof(uid), str_of(json_object_get(meta, "uid"))))
         return false;
 
     if (!cache_find(k, uid) && k->pod_count >= k->max_pods) {
@@ -405,8 +452,8 @@ static bool cache_put(k8s *k, const json_value *pod)
         free(e->annotations);
     }
 
-    e->namespace_  = ns ? strdup(ns) : NULL;
-    e->name        = nm ? strdup(nm) : NULL;
+    e->namespace_  = jstr_dup(ns);
+    e->name        = jstr_dup(nm);
     e->labels      = labels;
     e->label_count = label_count;
     e->annotations = anns;
@@ -488,13 +535,12 @@ static void list_done(void *ud, const http_response *r)
     }
 
     const json_value *meta = json_object_get(doc, "metadata");
-    const char       *rv   = str_of(json_object_get(meta, "resourceVersion"));
-    if (!rv) {
+    if (!jstr_copy(k->resource_version, sizeof(k->resource_version),
+                   str_of(json_object_get(meta, "resourceVersion")))) {
         arena_free(&a);
-        fail(k, now, "the pod list carried no resourceVersion");
+        fail(k, now, "the pod list carried no usable resourceVersion");
         return;
     }
-    str_copy(k->resource_version, sizeof(k->resource_version), rv);
 
     /* Mark and sweep: a LIST is the truth, so anything it does not mention is
      * gone, however the cache came to believe otherwise. */
@@ -571,9 +617,9 @@ static void handle_event(k8s *k, const char *line, size_t len)
     if (!ev)
         return;
 
-    const char       *type = str_of(json_object_get(ev, "type"));
+    jstr              type = str_of(json_object_get(ev, "type"));
     const json_value *obj  = json_object_get(ev, "object");
-    if (!type || !obj)
+    if (!type.s || !obj)
         return;
 
     metric_inc(k->m_events);
@@ -581,14 +627,13 @@ static void handle_event(k8s *k, const char *line, size_t len)
     /* Every object carries the resourceVersion to resume from, bookmarks
      * included -- that is the entire point of asking for bookmarks. */
     const json_value *meta = json_object_get(obj, "metadata");
-    const char       *rv   = str_of(json_object_get(meta, "resourceVersion"));
-    if (rv)
-        str_copy(k->resource_version, sizeof(k->resource_version), rv);
+    (void)jstr_copy(k->resource_version, sizeof(k->resource_version),
+                    str_of(json_object_get(meta, "resourceVersion")));
 
-    if (strcmp(type, "BOOKMARK") == 0)
+    if (JSTR_IS(type, "BOOKMARK"))
         return;
 
-    if (strcmp(type, "ERROR") == 0) {
+    if (JSTR_IS(type, "ERROR")) {
         /* Usually 410 Gone: the resourceVersion is too old to resume from.
          * Relisting is the documented recovery. */
         log_debug("kubernetes: the watch was expired by the apiserver; relisting");
@@ -599,9 +644,9 @@ static void handle_event(k8s *k, const char *line, size_t len)
         return;
     }
 
-    if (strcmp(type, "DELETED") == 0) {
-        const char *uid = str_of(json_object_get(meta, "uid"));
-        if (uid)
+    if (JSTR_IS(type, "DELETED")) {
+        char uid[K8S_UID_MAX];
+        if (jstr_copy(uid, sizeof(uid), str_of(json_object_get(meta, "uid"))))
             cache_remove(k, uid);
         return;
     }

@@ -155,6 +155,19 @@ static bool parse_string(jparser *p, const char **out, size_t *out_len)
     if (k >= p->len)
         return false; /* unterminated */
 
+    /* No escapes at all, which is every key and most values: the bytes the
+     * caller wants are already in the input, exactly as they are. Borrow them
+     * and copy nothing. The test is exact -- every escape consumes at least
+     * two input bytes and produces at most one code point, so `need` equals
+     * the raw span if and only if nothing was escaped. */
+    if (need == k - start) {
+        p->i     = k + 1;
+        *out     = p->s + start;
+        *out_len = need;
+        return true;
+    }
+
+    /* Escapes, whose decoded bytes exist nowhere but here. */
     char *dst = arena_alloc(p->a, need + 1);
     if (!dst) {
         p->failed = true;
@@ -162,20 +175,6 @@ static bool parse_string(jparser *p, const char **out, size_t *out_len)
     }
 
     size_t w = 0;
-
-    /* No escapes at all, which is every key and most values: the second pass
-     * is then a straight copy rather than a branch per byte. The test is
-     * exact -- every escape consumes at least two input bytes and produces at
-     * most one code point, so `need` equals the raw span if and only if
-     * nothing was escaped. */
-    if (need == k - start) {
-        memcpy(dst, p->s + start, need);
-        dst[need] = '\0';
-        p->i      = k + 1;
-        *out      = dst;
-        *out_len  = need;
-        return true;
-    }
 
     for (size_t j = start; j < k; j++) {
         if (p->s[j] != '\\') {
@@ -229,6 +228,45 @@ static bool parse_string(jparser *p, const char **out, size_t *out_len)
 
 /* ---------------------------------------------------------------- number -- */
 
+/* The integer an all-digit span denotes, or false if it does not fit in an
+ * int64_t. Read from the span rather than handed to strtoll on a copy: the
+ * text is borrowed from the input and has no terminator, and a bounded digit
+ * loop says exactly what "did not fit" means without going through errno. */
+static bool int_from_span(const char *s, size_t n, int64_t *out)
+{
+    size_t i   = 0;
+    bool   neg = false;
+
+    if (i < n && s[i] == '-') {
+        neg = true;
+        i++;
+    }
+    if (i >= n)
+        return false;
+
+    uint64_t v = 0;
+    for (; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+        uint64_t d = (uint64_t)(s[i] - '0');
+        if (v > (UINT64_MAX - d) / 10)
+            return false;
+        v = v * 10 + d;
+    }
+
+    /* INT64_MIN is one past the magnitude the positive range holds. */
+    if (neg) {
+        if (v > (uint64_t)INT64_MAX + 1u)
+            return false;
+        *out = v == (uint64_t)INT64_MAX + 1u ? INT64_MIN : -(int64_t)v;
+    } else {
+        if (v > (uint64_t)INT64_MAX)
+            return false;
+        *out = (int64_t)v;
+    }
+    return true;
+}
+
 static json_value *parse_number(jparser *p)
 {
     size_t start = p->i;
@@ -263,33 +301,33 @@ static json_value *parse_number(jparser *p)
             p->i++;
     }
 
-    size_t n   = p->i - start;
-    char  *raw = arena_strndup(p->a, p->s + start, n);
-    if (!raw) {
-        p->failed = true;
-        return NULL;
-    }
+    size_t      n   = p->i - start;
+    const char *raw = p->s + start;
 
     json_value *v = value_new(p, JSON_NUMBER);
     if (!v)
         return NULL;
     v->u.num.raw     = raw;
     v->u.num.raw_len = n;
-    if (is_int) {
-        errno         = 0;
-        char *endp    = NULL;
-        long long ll  = strtoll(raw, &endp, 10);
-        v->u.num.is_int = (errno == 0 && endp && *endp == '\0');
-        v->u.num.i      = (int64_t)ll;
-    }
+    if (is_int)
+        v->u.num.is_int = int_from_span(raw, n, &v->u.num.i);
     return v;
 }
 
 double json_number_double(const json_value *v)
 {
-    /* raw is the arena's own NUL-terminated copy of the number's text, so
-     * strtod stops where the number does. */
-    return v && v->kind == JSON_NUMBER ? strtod(v->u.num.raw, NULL) : 0.0;
+    if (!v || v->kind != JSON_NUMBER)
+        return 0.0;
+
+    /* strtod needs a terminator and the number's text is borrowed from the
+     * input, which has none. A double's text is short; anything longer than
+     * this is not a number a log line meant, and strtod stops reading long
+     * before the end of it anyway. */
+    char   text[64];
+    size_t n = v->u.num.raw_len < sizeof(text) - 1 ? v->u.num.raw_len : sizeof(text) - 1;
+    memcpy(text, v->u.num.raw, n);
+    text[n] = '\0';
+    return strtod(text, NULL);
 }
 
 /* --------------------------------------------------------------- values -- */

@@ -8,10 +8,22 @@
  *     bodies.
  *
  * So: a DOM, but allocated entirely from a caller-supplied arena that is reset
- * between lines rather than freed piecewise, and strings that point into that
- * arena. Numbers keep their original text alongside the parsed value, because
- * a nanosecond timestamp does not survive a round trip through a double and a
- * lifted field should reach the sink looking the way the application wrote it.
+ * between lines rather than freed piecewise. Numbers keep their original text
+ * alongside the parsed value, because a nanosecond timestamp does not survive
+ * a round trip through a double and a lifted field should reach the sink
+ * looking the way the application wrote it.
+ *
+ * Strings and number text are *borrowed*: they point into the bytes that were
+ * parsed, which must outlive the value. Nothing is copied for them, which on
+ * the log-line path is an allocation and a memcpy per key and per value that
+ * the caller was about to copy again anyway. The one exception is a string
+ * that carried escapes, whose decoded bytes exist nowhere else and go into the
+ * arena; a consumer cannot tell which it is holding and must not care.
+ *
+ * The consequence, and it is the whole contract: **a string is not
+ * NUL-terminated**. `len` is the only thing that says where one ends. That was
+ * already the rule -- a JSON string may contain a NUL, which is why the length
+ * has always been there -- and it is now the rule with teeth.
  *
  * The parser is strict RFC 8259 with one deliberate exception: it accepts any
  * byte in a string, valid UTF-8 or not, and leaves validation to whoever
@@ -50,13 +62,18 @@ struct json_value {
     union {
         bool b;
         struct {
-            const char *raw; /* exactly as it appeared in the input */
+            /* Exactly as it appeared in the input, and borrowed from it:
+             * not NUL-terminated either. */
+            const char *raw;
             size_t      raw_len;
             int64_t     i;
             bool        is_int; /* no '.', 'e' or 'E', and it fit in int64_t */
         } num;
         struct {
-            const char *s; /* unescaped; may contain NUL, hence the length */
+            /* Unescaped, and NOT NUL-terminated: borrowed from the parsed
+             * text, or in the arena if it had to be decoded. Either way `len`
+             * is what says where it ends. */
+            const char *s;
             size_t      len;
         } str;
         struct {

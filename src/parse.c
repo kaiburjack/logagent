@@ -273,7 +273,11 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
 
         if (v && vlen <= cap) {
             /* The common case: the value is already a contiguous run of bytes
-             * in the scratch arena, so the record can copy straight from it. */
+             * -- borrowed from the line itself, or in the scratch arena if it
+             * had escapes to decode -- so the record can copy straight from
+             * it. Either way it lives until the record is built, which is the
+             * same rule the text parsers beside this one have always relied
+             * on: they have never copied a field value either. */
             f->val     = v;
             f->val_len = (uint32_t)vlen;
         } else {
