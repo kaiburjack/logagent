@@ -93,10 +93,11 @@ static bool field_condition(const kv_condition *c, const log_field *fields, uint
 }
 
 /* Everything a match block says about a pod, leaving the expression to the
- * caller. The two callers evaluate it against different inputs -- a filter has
+ * caller. The callers evaluate it against different inputs -- a filter has
  * only the pod, routing has the whole record -- and handing one the other's
  * would silently test the wrong thing. */
-static match_result check_pod(const match_rule *m, const pod_identity *id, const pod_meta *meta)
+match_result match_rule_check_pod(const match_rule *m, const pod_identity *id,
+                                  const pod_meta *meta)
 {
     if (!match_rule_matches_path(m, id))
         return MATCH_NO;
@@ -126,7 +127,7 @@ static match_result both(match_result a, match_result b)
 
 match_result match_rule_check(const match_rule *m, const pod_identity *id, const pod_meta *meta)
 {
-    match_result r = check_pod(m, id, meta);
+    match_result r = match_rule_check_pod(m, id, meta);
     if (r == MATCH_NO || !m->where)
         return r;
     /* File-scoped by construction -- require_file_scoped refuses anything else
@@ -145,7 +146,7 @@ bool match_rule_matches(const match_rule *m, const route_input *in, const pod_me
     if (!field_condition(&m->field, in->fields, in->field_count))
         return false;
     /* Routing cannot wait for enrichment, so undecidable is treated as no. */
-    if (check_pod(m, in->id, meta) != MATCH_YES)
+    if (match_rule_check_pod(m, in->id, meta) != MATCH_YES)
         return false;
     return !m->where || expr_eval(m->where, in, meta) == MATCH_YES;
 }

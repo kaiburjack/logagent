@@ -5265,6 +5265,798 @@ static void scenario_sinks_none_is_not_read(void)
     env_done(&e);
 }
 
+
+/* A rule that delivers only *some* records must never be read as "never
+ * applies", however it says so. An expression is the case that gets this
+ * wrong: severity, stream and fields are properties of a record, and asking a
+ * rule about them with no record in hand answers about an empty one.
+ *
+ *   1. container x, where severity >= error  -> out
+ *   2. container x                           -> drop
+ *
+ * Rule 1 can deliver, so the file has to be read. Deciding rule 1 against a
+ * record that does not exist makes it look inapplicable, and rule 2 then
+ * "proves" the file is worthless -- silently, and only for the errors somebody
+ * most wanted. */
+static void scenario_unrouted_respects_record_scope(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { container: app, where: \"severity >= error\" }, sinks: [out] }\n"
+               "  - { match: { container: app }, action: drop }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"info\",\"msg\":\"routine\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"error\",\"msg\":\"it broke\"}");
+
+    if (expect_lines(&e, 1, 8000)) {
+        it_wait_settled(e.out, 400, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 1);
+        CHECK(has_message(&l, "it broke"));
+        CHECK(!has_message(&l, "routine"));
+        it_free_lines(&l);
+    }
+
+    unsigned long long unrouted = 99;
+    CHECK(it_metric(e.port, "logagent_files_unrouted", &unrouted));
+    CHECK_U64(unrouted, 0);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+
+/* ------------------------------------------------ matching, end to end -- */
+
+/* An expression deciding routing per record, with an "either" that no match
+ * block can express. */
+static void scenario_route_by_expression(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "  - { name: other, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - match:\n"
+               "      where: \"severity >= error || response_code >= 500\"\n"
+               "    sinks: [other]\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out, other);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"info\",\"msg\":\"routine\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"error\",\"msg\":\"broke\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"info\",\"response_code\":503,\"msg\":\"bad gateway\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"info\",\"response_code\":200,\"msg\":\"fine\"}");
+
+    CHECK(expect_lines(&e, 2, 8000));
+    it_wait_settled(e.out, 500, 3000);
+    it_wait_settled(other, 500, 3000);
+
+    it_lines ord = it_read_lines(e.out);
+    CHECK_U64(ord.count, 2);
+    CHECK(has_message(&ord, "routine"));
+    CHECK(has_message(&ord, "fine"));
+    it_free_lines(&ord);
+
+    it_lines sev = it_read_lines(other);
+    CHECK_U64(sev.count, 2);
+    CHECK(has_message(&sev, "broke"));
+    CHECK(has_message(&sev, "bad gateway"));
+    it_free_lines(&sev);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* An expression in an input filter, which is the case that has to *wait*:
+ * routing never blocks on enrichment, a filter always does, and the expression
+ * has to carry that difference through. */
+static void scenario_filter_by_expression_defers(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    /* A stub that never answers, so the pod cache stays empty and every
+     * question about a label is undecidable. */
+    CHECK(it_stub_start_mode(&api, port, dir, IT_STUB_HANG, IT_STUB_APISERVER));
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 3, "held back");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "  include:\n"
+               "    - { where: \"label.collect = true || namespace = infra\" }\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    /* Deferred, not collected and not discarded: the offset it would have
+     * started from is remembered, which is what makes waiting free. */
+    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
+    it_wait_settled(e.out, 400, 2000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 0);
+    it_free_lines(&l);
+
+    unsigned long long open = 99;
+    CHECK(it_metric(e.port, "logagent_files_open", &open));
+    CHECK_U64(open, 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* The same filter, once the cache can answer: the other half of the "either"
+ * carries it, and the file is read from where it would have been read all
+ * along rather than from wherever it had grown to. */
+static void scenario_filter_by_expression_admits(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":["
+                     "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
+                     "\"name\":\"api-0\",\"resourceVersion\":\"1\","
+                     "\"labels\":{\"collect\":\"true\"}}}]}");
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 3, "collected after all");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "  include:\n"
+               "    - { where: \"label.collect = true || namespace = infra\" }\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 2s\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(expect_lines(&e, 3, 8000));
+    it_wait_settled(e.out, 400, 2000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 3);
+    CHECK(has_message(&l, "collected after all"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* An expression a filter may not use is refused at load time rather than
+ * silently never matching. */
+static void scenario_filter_refuses_record_scope(void)
+{
+    env e;
+    env_init(&e);
+
+    env_config(&e,
+               "input:\n"
+               "  include:\n"
+               "    - { where: \"severity >= error\" }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+
+    char *const argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config, NULL };
+    it_proc     proc   = { 0 };
+    CHECK(it_spawn(&proc, argv, e.errlog) == 0);
+    CHECK_U64((unsigned long long)it_wait(&proc, 5000), 1);
+
+    it_lines l = it_read_lines(e.errlog);
+    bool     said = false;
+    for (size_t i = 0; i < l.count; i++) {
+        if (strstr(l.line[i], "before any record exists"))
+            said = true;
+    }
+    CHECK(said);
+    it_free_lines(&l);
+
+    env_done(&e);
+}
+
+/* Negated conditions and absence, through the real parser and the real sink.
+ * "everything except the successful requests" must not quietly exclude the
+ * lines that never were requests. */
+static void scenario_negated_field_includes_absent(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { field: \"response_code!=2*\" }, sinks: [out] }\n"
+               "  - { match: {}, action: drop }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"response_code\":200,\"msg\":\"ok\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"response_code\":503,\"msg\":\"broke\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"not a request at all\"}");
+
+    CHECK(expect_lines(&e, 2, 8000));
+    it_wait_settled(e.out, 500, 3000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 2);
+    CHECK(has_message(&l, "broke"));
+    CHECK(has_message(&l, "not a request at all"));
+    CHECK(!has_message(&l, "ok"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* Routing on an annotation, and the three-valued rule that routing never
+ * waits: while the cache is empty the metadata rule simply does not match and
+ * the record falls through rather than being held. */
+static void scenario_route_on_annotation_never_waits(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, IT_STUB_HANG, IT_STUB_APISERVER));
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 2, "shipped anyway");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { annotation: \"never/arrives=yes\" }, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(expect_lines(&e, 2, 8000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* Priority placing a rule between two configured ones, in the file rather than
+ * over the wire -- the same order, reached a different way. */
+static void scenario_priority_in_a_reload(void)
+{
+    env e;
+    env_init(&e);
+
+    char *api   = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *noisy = it_make_container_dir(e.root, "prod", "noisy-0", UID_B, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  skip_unrouted: false\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {pod: api-0}, sinks: [out] }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    write_lines(api, 1, "from api");
+    write_lines(noisy, 1, "from noisy");
+    CHECK(expect_lines(&e, 2, 8000));
+
+    /* A rule inserted between them: api-0 is still claimed first, noisy-0 now
+     * reaches the drop. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  skip_unrouted: false\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {pod: api-0}, sinks: [out] }\n"
+               "  - { match: {namespace: prod}, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
+
+    write_lines(api, 1, "from api again");
+    write_lines(noisy, 1, "from noisy again");
+    CHECK(expect_lines(&e, 3, 8000));
+    it_wait_settled(e.out, 500, 3000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 3);
+    CHECK(has_message(&l, "from api again"));
+    CHECK(!has_message(&l, "from noisy again"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    free(api);
+    free(noisy);
+    env_done(&e);
+}
+
+
+/* A file can be held back for two quite different reasons, and it can move
+ * between them while the agent runs. Waiting for metadata must stay lossless;
+ * being discarded by a rule must not. Getting the transition wrong replays a
+ * backlog or loses a window, and neither says anything at the time.
+ *
+ * Here the pod cache never answers, so a label filter defers -- and a drop
+ * rule covering the same container says the file is worthless anyway. The
+ * stronger answer wins, and the file is not read. */
+static void scenario_deferred_then_unroutable(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, IT_STUB_HANG, IT_STUB_APISERVER));
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 2, "neither collected nor waited for");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "  include:\n"
+               "    - { label: \"collect=true\" }\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {container: app}, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    /* Counted as unroutable rather than deferred: there is nothing to wait
+     * for when the answer cannot change what happens to the records. */
+    CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 8000));
+    unsigned long long deferred = 99, open = 99;
+    CHECK(it_metric(e.port, "logagent_files_deferred", &deferred));
+    CHECK_U64(deferred, 0);
+    CHECK(it_metric(e.port, "logagent_files_open", &open));
+    CHECK_U64(open, 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* The other order: a file being read normally, then a reload makes the rules
+ * discard everything from it. It has to stop, and the counter has to say which
+ * of the two reasons stopped it. */
+static void scenario_live_file_becomes_unroutable(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    write_lines(log, 2, "while it is still wanted");
+    CHECK(expect_lines(&e, 2, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_files_open", 1, 6000));
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {container: app}, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    it_signal(&e.proc, SIGHUP);
+
+    CHECK(it_wait_metric(e.port, "logagent_files_retired_unrouted_total", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 8000));
+
+    /* And the filter counter stayed still: the two reasons are not the same
+     * answer to "why is this file not being read". */
+    unsigned long long by_filter = 99;
+    CHECK(it_metric(e.port, "logagent_files_retired_by_filter_total", &by_filter));
+    CHECK_U64(by_filter, 0);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* An input filter and the rules both saying no. The file is not read either
+ * way; what matters is that the two are counted apart, because they are two
+ * different mistakes to have made. */
+static void scenario_filtered_and_unroutable_are_counted_apart(void)
+{
+    env e;
+    env_init(&e);
+
+    char *excluded = it_make_container_dir(e.root, "prod", "api-0", UID_A, "excluded", "0.log");
+    char *dropped  = it_make_container_dir(e.root, "prod", "api-0", UID_A, "dropped", "0.log");
+    char *kept     = it_make_container_dir(e.root, "prod", "api-0", UID_A, "kept", "0.log");
+    write_lines(excluded, 1, "never opened, by filter");
+    write_lines(dropped, 1, "never opened, by rule");
+    write_lines(kept, 1, "collected");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  exclude:\n"
+               "    - { container: excluded }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {container: dropped}, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    CHECK(expect_lines(&e, 1, 8000));
+    it_wait_settled(e.out, 500, 3000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 1);
+    CHECK(has_message(&l, "collected"));
+    it_free_lines(&l);
+
+    unsigned long long filtered = 0, unrouted = 0, open = 0;
+    CHECK(it_metric(e.port, "logagent_files_filtered", &filtered));
+    CHECK_U64(filtered, 1);
+    CHECK(it_metric(e.port, "logagent_files_unrouted", &unrouted));
+    CHECK_U64(unrouted, 1);
+    CHECK(it_metric(e.port, "logagent_files_open", &open));
+    CHECK_U64(open, 1);
+
+    env_stop(&e);
+    free(excluded);
+    free(dropped);
+    free(kept);
+    env_done(&e);
+}
+
+/* The same match language chooses a text parser, and it is restricted to the
+ * path because the tailer consults it per line and cannot wait for anything. */
+static void scenario_text_rule_selected_by_match(void)
+{
+    env e;
+    env_init(&e);
+
+    char *proxy = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+    char *app   = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  text:\n"
+               "    default: none\n"
+               "    rules:\n"
+               "      - { match: { container: istio-proxy }, mode: logfmt }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(proxy, TS, "stdout", "F", "level=warn msg=\"lifted here\" code=503");
+    it_append_cri(app, TS, "stdout", "F", "level=warn msg=\"not lifted\" code=503");
+    CHECK(expect_lines(&e, 2, 8000));
+    it_wait_settled(e.out, 500, 3000);
+
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 2);
+    /* Only the container the rule names had its fields lifted, so only that
+     * one carries a severity taken from the line. */
+    bool proxy_has_sev = false, app_has_sev = false;
+    for (size_t i = 0; i < l.count; i++) {
+        char *ctr = it_json_str(l.line[i], "container");
+        char *sev = it_json_str(l.line[i], "severity");
+        if (ctr && strcmp(ctr, "istio-proxy") == 0 && sev)
+            proxy_has_sev = true;
+        if (ctr && strcmp(ctr, "app") == 0 && sev)
+            app_has_sev = true;
+        free(ctr);
+        free(sev);
+    }
+    CHECK(proxy_has_sev);
+    CHECK(!app_has_sev);
+    it_free_lines(&l);
+
+    env_stop(&e);
+    free(proxy);
+    free(app);
+    env_done(&e);
+}
+
+/* A multiline rule is stricter still: it may only look at path components,
+ * because it is chosen per line from the tailer. Anything else is refused at
+ * load time rather than silently never matching. */
+static void scenario_multiline_rule_refuses_metadata(void)
+{
+    env e;
+    env_init(&e);
+
+    env_config(&e,
+               "parse:\n"
+               "  multiline:\n"
+               "    rules:\n"
+               "      - { match: { label: \"app=x\" }, mode: java }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+
+    char *const argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config, NULL };
+    it_proc     proc   = { 0 };
+    CHECK(it_spawn(&proc, argv, e.errlog) == 0);
+    CHECK_U64((unsigned long long)it_wait(&proc, 5000), 1);
+
+    it_lines l    = it_read_lines(e.errlog);
+    bool     said = false;
+    for (size_t i = 0; i < l.count; i++)
+        if (strstr(l.line[i], "cannot match on a label"))
+            said = true;
+    CHECK(said);
+    it_free_lines(&l);
+
+    env_done(&e);
+}
+
+/* Routing on a label, once the cache can answer -- the path that only works
+ * because enrichment landed before the record was routed. */
+static void scenario_route_by_label(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":["
+                     "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
+                     "\"name\":\"api-0\",\"resourceVersion\":\"1\","
+                     "\"labels\":{\"tier\":\"debug\"}}},"
+                     "{\"metadata\":{\"uid\":\"" UID_B "\",\"namespace\":\"prod\","
+                     "\"name\":\"web-0\",\"resourceVersion\":\"1\","
+                     "\"labels\":{\"tier\":\"prod\"}}}]}");
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char *debug = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *prod  = it_make_container_dir(e.root, "prod", "web-0", UID_B, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 2s\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { label: \"tier=debug\" }, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    write_lines(debug, 2, "debug tier");
+    write_lines(prod, 2, "prod tier");
+
+    CHECK(expect_lines(&e, 2, 8000));
+    it_wait_settled(e.out, 500, 3000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 2);
+    CHECK(has_message(&l, "prod tier"));
+    CHECK(!has_message(&l, "debug tier"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(debug);
+    free(prod);
+    env_done(&e);
+}
+
+/* Two sinks, three rules, and every branch of the table exercised at once --
+ * the shape a real configuration has, where an ordering mistake shows up as
+ * one workload's records in the wrong place rather than as an error. */
+static void scenario_full_table_fans_correctly(void)
+{
+    env e;
+    env_init(&e);
+
+    char cheap[PATH_MAX], dear[PATH_MAX];
+    snprintf(cheap, sizeof(cheap), "%s/cheap.ndjson", e.root);
+    snprintf(dear, sizeof(dear), "%s/dear.ndjson", e.root);
+
+    char *app   = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *proxy = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  skip_unrouted: false\n"
+               "sinks:\n"
+               "  - { name: cheap, type: stdout, path: \"%s\" }\n"
+               "  - { name: dear, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { container: istio-proxy, field: \"response_code!=5*\" }, action: drop }\n"
+               "  - { match: { min_severity: error }, sinks: [cheap, dear] }\n"
+               "  - { match: {}, sinks: [cheap] }\n",
+               cheap, dear);
+    (void)e.out;
+    env_start_config(&e);
+
+    /* Sidecar: only the 5xx survives the first rule, and it is not an error
+     * severity, so it lands in cheap alone. */
+    it_append_cri(proxy, TS, "stdout", "F", "{\"response_code\":200,\"msg\":\"proxy ok\"}");
+    it_append_cri(proxy, TS, "stdout", "F", "{\"response_code\":503,\"msg\":\"proxy bad\"}");
+    /* Application: an error goes to both, anything else to cheap. */
+    it_append_cri(app, TS, "stdout", "F", "{\"level\":\"error\",\"msg\":\"app broke\"}");
+    it_append_cri(app, TS, "stdout", "F", "{\"level\":\"info\",\"msg\":\"app fine\"}");
+
+    it_wait_settled(cheap, 600, 6000);
+    it_wait_settled(dear, 600, 6000);
+
+    it_lines c = it_read_lines(cheap);
+    CHECK_U64(c.count, 3);
+    CHECK(has_message(&c, "proxy bad"));
+    CHECK(has_message(&c, "app broke"));
+    CHECK(has_message(&c, "app fine"));
+    CHECK(!has_message(&c, "proxy ok"));
+    it_free_lines(&c);
+
+    it_lines d = it_read_lines(dear);
+    CHECK_U64(d.count, 1);
+    CHECK(has_message(&d, "app broke"));
+    it_free_lines(&d);
+
+    env_stop(&e);
+    free(app);
+    free(proxy);
+    env_done(&e);
+}
+
 static void scenario_control_plane_end_to_end(void)
 {
     env e;
@@ -7273,6 +8065,7 @@ int main(int argc, char **argv)
     test_run("k8s static pod identity", scenario_k8s_static_pod);
     test_run("unrouted container is not read", scenario_unrouted_container_is_not_read);
     test_run("partial drop still reads", scenario_partial_drop_still_reads);
+    test_run("unrouted respects record scope", scenario_unrouted_respects_record_scope);
     test_run("unrouted container comes back", scenario_unrouted_container_comes_back);
     test_run("sinks none is not read", scenario_sinks_none_is_not_read);
     test_run("control plane end to end", scenario_control_plane_end_to_end);
@@ -7304,6 +8097,21 @@ int main(int argc, char **argv)
     test_run("route istio ingress exception",
              scenario_route_istio_ingress_exception);
     test_run("route by a lifted field", scenario_route_by_field_value);
+    test_run("route by expression", scenario_route_by_expression);
+    test_run("filter by expression defers", scenario_filter_by_expression_defers);
+    test_run("filter by expression admits", scenario_filter_by_expression_admits);
+    test_run("filter refuses record scope", scenario_filter_refuses_record_scope);
+    test_run("negated field includes absent", scenario_negated_field_includes_absent);
+    test_run("route on annotation never waits", scenario_route_on_annotation_never_waits);
+    test_run("priority in a reload", scenario_priority_in_a_reload);
+    test_run("deferred then unroutable", scenario_deferred_then_unroutable);
+    test_run("live file becomes unroutable", scenario_live_file_becomes_unroutable);
+    test_run("filtered and unrouted counted apart",
+             scenario_filtered_and_unroutable_are_counted_apart);
+    test_run("text rule selected by match", scenario_text_rule_selected_by_match);
+    test_run("multiline rule refuses metadata", scenario_multiline_rule_refuses_metadata);
+    test_run("route by label", scenario_route_by_label);
+    test_run("full table fans correctly", scenario_full_table_fans_correctly);
     test_run("pod annotation overrides sinks", scenario_pod_annotation_overrides_sinks);
     test_run("pod annotation none drops", scenario_pod_annotation_none_drops);
     test_run("reload disables pod annotation", scenario_reload_disables_pod_annotation);

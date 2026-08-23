@@ -551,10 +551,19 @@ static bool bind_filter_list(binder *b, yaml_node *map, const char *key, const c
             !require_file_scoped(b, &rules[i], item, sub))
             return false;
 
-        if (!rules[i].namespace_ && !rules[i].pod && !rules[i].container &&
-            !rules[i].label.key && !rules[i].annotation.key && !rules[i].field.key) {
+        /* A filter that tests nothing is a filter that matches every file,
+         * which as an include list is a very long way to write nothing and as
+         * an exclude list is a way to collect nothing at all.
+         *
+         * Asked through match_rule_is_specific rather than by listing the
+         * fields here, because a hand-written list is one that stops being
+         * true: this one did not know about `where`, and refused a filter
+         * written entirely as an expression with a message naming everything
+         * except the thing it had. */
+        if (!match_rule_is_specific(&rules[i])) {
             berr(b, item->line,
-                 "%s must name at least one of namespace, pod, container, label or annotation",
+                 "%s tests nothing, so it matches every file; name a namespace, pod, container, "
+                 "label, annotation or an expression",
                  sub);
             return false;
         }

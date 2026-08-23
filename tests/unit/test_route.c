@@ -326,6 +326,336 @@ static void test_severity_routing(void)
     CHECK(route_lookup(&t, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, NULL) == &rules[1]);
 }
 
+/* ------------------------------------------------------ conditions in full -- */
+
+static route_input rec(log_stream stream, log_severity sev, const log_field *f, uint32_t n)
+{
+    return (route_input){ .id = &ID, .stream = stream, .severity = sev, .fields = f,
+                          .field_count = n };
+}
+
+/* The three forms a label, annotation or field condition takes, against a key
+ * that is present and matching, present and not, and absent. Nine answers, and
+ * the interesting one is the bottom right: absence satisfies a negation. */
+static void test_condition_forms(void)
+{
+    fake_cache cache = { .label_key = "tier", .label_value = "debug", .known = true };
+    pod_meta   meta  = meta_for(&cache);
+
+    /* presence */
+    match_rule m = { .label = { .key = "tier" } };
+    CHECK(match_rule_check(&m, &ID, &meta) == MATCH_YES);
+    m = (match_rule){ .label = { .key = "absent" } };
+    CHECK(match_rule_check(&m, &ID, &meta) == MATCH_NO);
+
+    /* equality */
+    m = (match_rule){ .label = { .key = "tier", .value = "debug" } };
+    CHECK(match_rule_check(&m, &ID, &meta) == MATCH_YES);
+    m = (match_rule){ .label = { .key = "tier", .value = "prod" } };
+    CHECK(match_rule_check(&m, &ID, &meta) == MATCH_NO);
+    m = (match_rule){ .label = { .key = "absent", .value = "anything" } };
+    CHECK(match_rule_check(&m, &ID, &meta) == MATCH_NO);
+
+    /* negation -- and absence satisfying it, which is the row that stops
+     * "everything except X" from quietly excluding what never was an X. */
+    m = (match_rule){ .label = { .key = "tier", .value = "debug", .negated = true } };
+    CHECK(match_rule_check(&m, &ID, &meta) == MATCH_NO);
+    m = (match_rule){ .label = { .key = "tier", .value = "prod", .negated = true } };
+    CHECK(match_rule_check(&m, &ID, &meta) == MATCH_YES);
+    m = (match_rule){ .label = { .key = "absent", .value = "anything", .negated = true } };
+    CHECK(match_rule_check(&m, &ID, &meta) == MATCH_YES);
+
+    /* A bare negated key is "does not have this key". */
+    m = (match_rule){ .label = { .key = "tier", .negated = true } };
+    CHECK(match_rule_check(&m, &ID, &meta) == MATCH_NO);
+    m = (match_rule){ .label = { .key = "absent", .negated = true } };
+    CHECK(match_rule_check(&m, &ID, &meta) == MATCH_YES);
+}
+
+/* The same three forms over a lifted field, which reads the record rather than
+ * the cache and therefore never answers "not yet". */
+static void test_field_condition_forms(void)
+{
+    log_field f[] = {
+        { .key = "response_code", .key_len = 13, .val = "503", .val_len = 3 },
+        { .key = "msg", .key_len = 3, .val = "connection refused", .val_len = 18 },
+    };
+    route_input in = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, f, 2);
+
+    match_rule m = { .field = { .key = "response_code" } };
+    CHECK(match_rule_matches(&m, &in, NULL));
+    m = (match_rule){ .field = { .key = "absent" } };
+    CHECK(!match_rule_matches(&m, &in, NULL));
+
+    m = (match_rule){ .field = { .key = "response_code", .value = "5*" } };
+    CHECK(match_rule_matches(&m, &in, NULL));
+    m = (match_rule){ .field = { .key = "response_code", .value = "2*" } };
+    CHECK(!match_rule_matches(&m, &in, NULL));
+
+    m = (match_rule){ .field = { .key = "response_code", .value = "2*", .negated = true } };
+    CHECK(match_rule_matches(&m, &in, NULL));
+    m = (match_rule){ .field = { .key = "absent", .value = "2*", .negated = true } };
+    CHECK(match_rule_matches(&m, &in, NULL));
+
+    /* A record with no fields at all is the ordinary case for plain text. */
+    route_input bare = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, NULL, 0);
+    m = (match_rule){ .field = { .key = "response_code", .value = "5*" } };
+    CHECK(!match_rule_matches(&m, &bare, NULL));
+    m = (match_rule){ .field = { .key = "response_code", .value = "5*", .negated = true } };
+    CHECK(match_rule_matches(&m, &bare, NULL));
+}
+
+/* A field value is matched against its own length. Copying it into a fixed
+ * buffer first meant a long value was compared truncated -- so a pattern
+ * looking for something past the cut quietly stopped matching -- and a value
+ * containing a NUL was cut at it. */
+static void test_field_values_are_not_truncated(void)
+{
+    static char big[4096];
+    memset(big, 'x', sizeof(big));
+    memcpy(big + sizeof(big) - 6, "needle", 6);
+
+    log_field   f[] = { { .key = "msg", .key_len = 3, .val = big, .val_len = sizeof(big) } };
+    route_input in  = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, f, 1);
+
+    match_rule m = { .field = { .key = "msg", .value = "*needle" } };
+    CHECK(match_rule_matches(&m, &in, NULL));
+
+    /* And a NUL inside the value does not end it. */
+    static const char withnul[] = "before\0after";
+    log_field   g[] = { { .key = "msg", .key_len = 3, .val = withnul,
+                          .val_len = sizeof(withnul) - 1 } };
+    route_input jn  = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, g, 1);
+    m = (match_rule){ .field = { .key = "msg", .value = "*after" } };
+    CHECK(match_rule_matches(&m, &jn, NULL));
+
+    /* A key is compared by length too, so one key is not a prefix of another. */
+    log_field   h[] = { { .key = "code", .key_len = 4, .val = "1", .val_len = 1 } };
+    route_input kn  = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, h, 1);
+    m = (match_rule){ .field = { .key = "cod" } };
+    CHECK(!match_rule_matches(&m, &kn, NULL));
+    m = (match_rule){ .field = { .key = "codes" } };
+    CHECK(!match_rule_matches(&m, &kn, NULL));
+    m = (match_rule){ .field = { .key = "code" } };
+    CHECK(match_rule_matches(&m, &kn, NULL));
+}
+
+/* A pattern is anchored at both ends: it describes the whole value, not a
+ * substring of it. Anything else would make `container: app` also select
+ * `app-sidecar`. */
+static void test_globs_are_anchored(void)
+{
+    match_rule m = { .container = "ap" };
+    CHECK(!match_rule_matches_path(&m, &ID));
+    m = (match_rule){ .container = "app-extra" };
+    CHECK(!match_rule_matches_path(&m, &ID));
+    m = (match_rule){ .container = "app" };
+    CHECK(match_rule_matches_path(&m, &ID));
+    m = (match_rule){ .container = "ap*" };
+    CHECK(match_rule_matches_path(&m, &ID));
+    m = (match_rule){ .container = "*pp" };
+    CHECK(match_rule_matches_path(&m, &ID));
+
+    /* Bracket expressions and negation inside them. */
+    m = (match_rule){ .pod = "api-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]" };
+    CHECK(match_rule_matches_path(&m, &ID));
+    /* The pod is api-7d9f, so the character after the dash is a digit: the
+       negated class must not match it, and the plain one must. */
+    m = (match_rule){ .pod = "api-[!0-9]*" };
+    CHECK(!match_rule_matches_path(&m, &ID));
+    m = (match_rule){ .pod = "api-[0-9]*" };
+    CHECK(match_rule_matches_path(&m, &ID));
+
+    /* Matching is case-sensitive, as a Kubernetes name is. */
+    m = (match_rule){ .container = "APP" };
+    CHECK(!match_rule_matches_path(&m, &ID));
+}
+
+/* Everything in a match block has to hold at once. Each condition is knocked
+ * out in turn against a record that otherwise passes. */
+static void test_conjunction_is_a_conjunction(void)
+{
+    fake_cache cache = { .label_key = "tier", .label_value = "debug",
+                         .annotation_key = "team", .annotation_value = "payments",
+                         .known = true };
+    pod_meta   meta  = meta_for(&cache);
+
+    log_field   f[] = { { .key = "code", .key_len = 4, .val = "503", .val_len = 3 } };
+    route_input in  = rec(LOG_STREAM_STDERR, LOG_SEV_ERROR, f, 1);
+
+    const match_rule full = {
+        .namespace_   = "prod-*",
+        .pod          = "api-*",
+        .container    = "app",
+        .has_stream   = true,
+        .stream       = LOG_STREAM_STDERR,
+        .label        = { .key = "tier", .value = "debug" },
+        .annotation   = { .key = "team", .value = "payments" },
+        .field        = { .key = "code", .value = "5*" },
+        .min_severity = LOG_SEV_WARN,
+    };
+    CHECK(match_rule_matches(&full, &in, &meta));
+
+    match_rule m;
+    m = full; m.namespace_ = "dev-*";                 CHECK(!match_rule_matches(&m, &in, &meta));
+    m = full; m.pod = "web-*";                        CHECK(!match_rule_matches(&m, &in, &meta));
+    m = full; m.container = "sidecar";                CHECK(!match_rule_matches(&m, &in, &meta));
+    m = full; m.stream = LOG_STREAM_STDOUT;           CHECK(!match_rule_matches(&m, &in, &meta));
+    m = full; m.label.value = "prod";                 CHECK(!match_rule_matches(&m, &in, &meta));
+    m = full; m.annotation.value = "search";          CHECK(!match_rule_matches(&m, &in, &meta));
+    m = full; m.field.value = "2*";                   CHECK(!match_rule_matches(&m, &in, &meta));
+    m = full; m.min_severity = LOG_SEV_FATAL;         CHECK(!match_rule_matches(&m, &in, &meta));
+}
+
+/* min_severity at every step of the scale, because an off-by-one here silences
+ * or floods a sink and looks like neither. */
+static void test_severity_thresholds(void)
+{
+    static const log_severity SCALE[] = { LOG_SEV_TRACE, LOG_SEV_DEBUG, LOG_SEV_INFO,
+                                          LOG_SEV_NOTICE, LOG_SEV_WARN, LOG_SEV_ERROR,
+                                          LOG_SEV_FATAL };
+    for (size_t t = 0; t < LA_ARRAY_LEN(SCALE); t++) {
+        match_rule m = { .min_severity = SCALE[t] };
+        for (size_t v = 0; v < LA_ARRAY_LEN(SCALE); v++) {
+            route_input in = rec(LOG_STREAM_STDOUT, SCALE[v], NULL, 0);
+            bool        want = v >= t;
+            if (match_rule_matches(&m, &in, NULL) != want)
+                test_failf(__FILE__, __LINE__, "min_severity %s against %s: want %d",
+                           log_severity_name(SCALE[t]), log_severity_name(SCALE[v]), want);
+        }
+        /* And an unparsed severity is below every threshold. */
+        route_input none = rec(LOG_STREAM_STDOUT, LOG_SEV_UNKNOWN, NULL, 0);
+        CHECK(!match_rule_matches(&m, &none, NULL));
+    }
+}
+
+/* ------------------------------------------------------- filters in full -- */
+
+/* The four shapes of a filter set, before any metadata is involved. */
+static void test_filter_set_shapes(void)
+{
+    match_rule app     = { .container = "app" };
+    match_rule sidecar = { .container = "sidecar" };
+
+    /* Neither list: everything. */
+    filter_set none = { 0 };
+    CHECK(filter_check(&none, &ID, NULL) == FILTER_ACCEPT);
+
+    /* Include only: an opt-in list. */
+    filter_set inc = { .include = &app, .include_count = 1 };
+    CHECK(filter_check(&inc, &ID, NULL) == FILTER_ACCEPT);
+    filter_set inc2 = { .include = &sidecar, .include_count = 1 };
+    CHECK(filter_check(&inc2, &ID, NULL) == FILTER_REJECT);
+
+    /* Exclude only: an opt-out list. */
+    filter_set exc = { .exclude = &app, .exclude_count = 1 };
+    CHECK(filter_check(&exc, &ID, NULL) == FILTER_REJECT);
+    filter_set exc2 = { .exclude = &sidecar, .exclude_count = 1 };
+    CHECK(filter_check(&exc2, &ID, NULL) == FILTER_ACCEPT);
+
+    /* Both, with exclusion winning over a matching include. */
+    filter_set both = { .include = &app, .include_count = 1, .exclude = &app,
+                        .exclude_count = 1 };
+    CHECK(filter_check(&both, &ID, NULL) == FILTER_REJECT);
+}
+
+/* Several rules in a list: any include accepting is enough, any exclude
+ * rejecting is enough. */
+static void test_filter_lists_are_disjunctions(void)
+{
+    match_rule includes[] = { { .container = "sidecar" }, { .container = "app" },
+                             { .container = "other" } };
+    filter_set inc        = { .include = includes, .include_count = 3 };
+    CHECK(filter_check(&inc, &ID, NULL) == FILTER_ACCEPT);
+
+    includes[1].container = "nothing";
+    CHECK(filter_check(&inc, &ID, NULL) == FILTER_REJECT);
+
+    match_rule excludes[] = { { .container = "sidecar" }, { .container = "app" } };
+    filter_set exc        = { .exclude = excludes, .exclude_count = 2 };
+    CHECK(filter_check(&exc, &ID, NULL) == FILTER_REJECT);
+    excludes[1].container = "nothing";
+    CHECK(filter_check(&exc, &ID, NULL) == FILTER_ACCEPT);
+}
+
+/* Undecidable rules mixed with decided ones, which is the arithmetic that
+ * decides whether a file waits, is read, or is left alone. */
+static void test_filter_three_valued_arithmetic(void)
+{
+    fake_cache cache = { .label_key = "tier", .label_value = "debug", .known = false };
+    pod_meta   meta  = meta_for(&cache);
+
+    match_rule by_label = { .label = { .key = "tier", .value = "debug" } };
+    match_rule by_path  = { .container = "app" };
+    match_rule no_match = { .container = "sidecar" };
+
+    /* An include that already matches settles it, whatever else is pending. */
+    match_rule inc_mixed[] = { by_label, by_path };
+    filter_set a = { .include = inc_mixed, .include_count = 2 };
+    CHECK(filter_check(&a, &ID, &meta) == FILTER_ACCEPT);
+
+    /* An include that cannot be decided, beside one that definitely does not
+     * match, leaves the answer open. */
+    match_rule inc_pending[] = { by_label, no_match };
+    filter_set b = { .include = inc_pending, .include_count = 2 };
+    CHECK(filter_check(&b, &ID, &meta) == FILTER_UNKNOWN);
+
+    /* A pending exclude blocks an otherwise definite accept: collecting and
+     * then retracting is not something a log shipper can do. */
+    filter_set d = { .include = &by_path, .include_count = 1, .exclude = &by_label,
+                     .exclude_count = 1 };
+    CHECK(filter_check(&d, &ID, &meta) == FILTER_UNKNOWN);
+
+    /* A definite exclude wins even over a pending one -- there is nothing left
+     * to wait for. */
+    match_rule exc_mixed[] = { by_label, by_path };
+    filter_set e = { .exclude = exc_mixed, .exclude_count = 2 };
+    CHECK(filter_check(&e, &ID, &meta) == FILTER_REJECT);
+
+    /* Once the cache answers, every one of these becomes definite. */
+    cache.known = true;
+    CHECK(filter_check(&b, &ID, &meta) == FILTER_ACCEPT);
+    CHECK(filter_check(&d, &ID, &meta) == FILTER_REJECT);
+}
+
+/* --------------------------------------------------------- route tables -- */
+
+static void test_route_table_edges(void)
+{
+    route_input in = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, NULL, 0);
+
+    /* An empty table refuses everything, which the caller counts as a drop. */
+    route_table empty = { NULL, 0 };
+    CHECK(route_lookup(&empty, &in, NULL) == NULL);
+
+    /* A table of nothing but drops still answers -- with the drop. */
+    route_rule  drops[] = { { .match = { .container = "app" }, .drop = true } };
+    route_table dt      = { drops, 1 };
+    const route_rule *r = route_lookup(&dt, &in, NULL);
+    CHECK(r != NULL);
+    if (r)
+        CHECK(r->drop);
+
+    /* A rule naming several sinks hands back the whole mask. */
+    route_rule  fan[] = { { .match = { 0 }, .sinks = 0x5u } };
+    route_table ft    = { fan, 1 };
+    r = route_lookup(&ft, &in, NULL);
+    CHECK(r != NULL);
+    if (r)
+        CHECK_U64(r->sinks, 0x5u);
+
+    /* Order decides, not specificity: a broad rule written first wins over a
+     * narrow one written after it. */
+    route_rule  order[] = { { .match = { 0 }, .sinks = 1u },
+                            { .match = { .container = "app" }, .sinks = 2u } };
+    route_table ot      = { order, 2 };
+    r = route_lookup(&ot, &in, NULL);
+    CHECK(r != NULL);
+    if (r)
+        CHECK_U64(r->sinks, 1u);
+}
+
+
 void suite_route(void)
 {
     test_run("route/empty-matches-all", test_empty_rule_matches_everything);
@@ -343,4 +673,14 @@ void suite_route(void)
     test_run("route/first-match-wins", test_first_match_wins);
     test_run("route/drop-and-no-match", test_drop_and_no_match);
     test_run("route/severity", test_severity_routing);
+    test_run("route/condition-forms", test_condition_forms);
+    test_run("route/field-condition-forms", test_field_condition_forms);
+    test_run("route/field-values-not-truncated", test_field_values_are_not_truncated);
+    test_run("route/globs-are-anchored", test_globs_are_anchored);
+    test_run("route/conjunction", test_conjunction_is_a_conjunction);
+    test_run("route/severity-thresholds", test_severity_thresholds);
+    test_run("filter/set-shapes", test_filter_set_shapes);
+    test_run("filter/lists-are-disjunctions", test_filter_lists_are_disjunctions);
+    test_run("filter/three-valued-arithmetic", test_filter_three_valued_arithmetic);
+    test_run("route/table-edges", test_route_table_edges);
 }

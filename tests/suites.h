@@ -20,5 +20,6 @@ void suite_text(void);
 void suite_podcache(void);
 void suite_overlay(void);
 void suite_expr(void);
+void suite_matching(void);
 
 #endif /* LOGAGENT_TEST_SUITES_H */

@@ -1,0 +1,557 @@
+/* test_matching.c -- the matching machinery as a whole.
+ *
+ * test_route.c covers the fixed conditions and test_expr.c covers the
+ * expression language. What is left, and what this is for, is everything that
+ * only goes wrong where they meet:
+ *
+ *   - a match block carrying both, which must require both;
+ *   - the two ways to ask a rule about a pod, one of which evaluates the
+ *     expression and one of which must not;
+ *   - undecidable metadata travelling through a filter that has an expression
+ *     in it;
+ *   - priorities merging two rule tables into one order;
+ *   - and the proof that a container's every record is discarded, which is the
+ *     only part of this machinery whose being wrong loses logs silently.
+ */
+#include <string.h>
+
+#include "config.h"
+#include "pipeline.h"
+#include "route.h"
+#include "suites.h"
+#include "test.h"
+
+/* ------------------------------------------------------- a fake pod cache -- */
+
+typedef struct {
+    const char *label_key;
+    const char *label_value;
+    const char *ann_key;
+    const char *ann_value;
+    bool        known;
+} fake_cache;
+
+static bool fake_known(void *ud, const pod_identity *id)
+{
+    (void)id;
+    return ((fake_cache *)ud)->known;
+}
+
+static const char *fake_label(void *ud, const pod_identity *id, const char *key)
+{
+    fake_cache *c = ud;
+    (void)id;
+    return (c->label_key && strcmp(c->label_key, key) == 0) ? c->label_value : NULL;
+}
+
+static const char *fake_annotation(void *ud, const pod_identity *id, const char *key)
+{
+    fake_cache *c = ud;
+    (void)id;
+    return (c->ann_key && strcmp(c->ann_key, key) == 0) ? c->ann_value : NULL;
+}
+
+static pod_meta meta_for(fake_cache *c)
+{
+    return (pod_meta){
+        .known = fake_known, .label = fake_label, .annotation = fake_annotation, .ud = c
+    };
+}
+
+static pod_identity ID = {
+    .namespace_ = (char *)"prod",
+    .pod        = (char *)"api-7d9f",
+    .pod_uid    = (char *)"uid-1",
+    .container  = (char *)"app",
+};
+
+static arena g_arena;
+
+static const expr *ex(const char *text)
+{
+    char        err[192] = { 0 };
+    const expr *e        = expr_parse(&g_arena, text, strlen(text), err, sizeof(err));
+    if (!e)
+        test_failf(__FILE__, __LINE__, "\"%s\" did not parse: %s", text, err);
+    return e;
+}
+
+/* --------------------------------------------- the fixed part and the expression -- */
+
+/* A match block carrying both has to require both. Getting this wrong in
+ * either direction is a rule that fires when it should not or never fires at
+ * all, and both look like the rule simply not working. */
+static void test_fixed_and_expression_both_hold(void)
+{
+    fake_cache cache = { .known = true };
+    pod_meta   meta  = meta_for(&cache);
+
+    log_field fields[] = { { .key = "response_code", .key_len = 13, .val = "503",
+                             .val_len = 3 } };
+    route_input in = { .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_ERROR,
+                       .fields = fields, .field_count = 1 };
+
+    match_rule m = { 0 };
+    m.container  = "app";
+    m.where      = ex("response_code >= 500");
+    CHECK(match_rule_matches(&m, &in, &meta));
+
+    /* The fixed half failing is enough on its own... */
+    m.container = "sidecar";
+    CHECK(!match_rule_matches(&m, &in, &meta));
+
+    /* ...and so is the expression half. */
+    m.container = "app";
+    m.where     = ex("response_code >= 600");
+    CHECK(!match_rule_matches(&m, &in, &meta));
+
+    /* No expression at all leaves the fixed conditions deciding alone. */
+    m.where = NULL;
+    CHECK(match_rule_matches(&m, &in, &meta));
+}
+
+/* An expression is a condition, so a rule carrying one is not a catch-all --
+ * which is what stops an override that only says `where:` from being refused
+ * as matching everything. */
+static void test_an_expression_makes_a_rule_specific(void)
+{
+    match_rule m = { 0 };
+    CHECK(!match_rule_is_specific(&m));
+    m.where = ex("severity >= warn");
+    CHECK(match_rule_is_specific(&m));
+}
+
+/* Whether a rule needs the pod cache, and whether it can decide about a file,
+ * both have to see through the expression. A filter whose expression asks
+ * about a label but whose fixed conditions do not would otherwise never wait
+ * for the cache. */
+static void test_scope_and_meta_see_through_the_expression(void)
+{
+    match_rule m = { 0 };
+    m.container  = "app";
+    CHECK(!match_rule_needs_meta(&m));
+    CHECK(match_rule_is_file_scoped(&m));
+
+    m.where = ex("label.tier = debug");
+    CHECK(match_rule_needs_meta(&m));
+    CHECK(match_rule_is_file_scoped(&m));
+
+    m.where = ex("severity >= warn");
+    CHECK(!match_rule_needs_meta(&m));
+    CHECK(!match_rule_is_file_scoped(&m));
+
+    m.where = ex("response_code = 5*");
+    CHECK(!match_rule_is_file_scoped(&m));
+
+    m.where = ex("stream = stderr");
+    CHECK(!match_rule_is_file_scoped(&m));
+}
+
+/* The two ways to ask a rule about a pod, and the difference between them.
+ *
+ * match_rule_check evaluates the expression against an input carrying the pod
+ * and nothing else, which is sound only for a file-scoped expression -- and a
+ * filter's is, because the binder refuses anything else. Anything holding a
+ * rule that may not be file-scoped has to use the other one, because asking
+ * about severity with no record in hand does not answer "cannot tell", it
+ * answers confidently about a record that does not exist. */
+static void test_pod_check_leaves_the_expression_alone(void)
+{
+    fake_cache cache = { .known = true };
+    pod_meta   meta  = meta_for(&cache);
+
+    match_rule m = { 0 };
+    m.container  = "app";
+    m.where      = ex("severity >= error");
+
+    /* The pod-only question: the container matches, so yes. */
+    CHECK(match_rule_check_pod(&m, &ID, &meta) == MATCH_YES);
+
+    /* The whole question, against an absent record: severity zero is below
+     * everything, so no. Both answers are right for what was asked -- which is
+     * exactly why the caller has to ask the right one. */
+    CHECK(match_rule_check(&m, &ID, &meta) == MATCH_NO);
+}
+
+/* Undecidable metadata inside an expression has to reach the filter as
+ * undecidable, so the file is deferred rather than collected or skipped. */
+static void test_filter_defers_on_an_expression(void)
+{
+    fake_cache cache = { .label_key = "collect", .label_value = "true", .known = false };
+    pod_meta   meta  = meta_for(&cache);
+
+    match_rule include = { 0 };
+    include.where      = ex("label.collect = true");
+    filter_set f       = { .include = &include, .include_count = 1 };
+
+    CHECK(filter_check(&f, &ID, &meta) == FILTER_UNKNOWN);
+
+    cache.known = true;
+    CHECK(filter_check(&f, &ID, &meta) == FILTER_ACCEPT);
+
+    cache.label_value = "false";
+    CHECK(filter_check(&f, &ID, &meta) == FILTER_REJECT);
+
+    /* And an exclude that cannot be decided must block acceptance rather than
+     * being read as "does not exclude". */
+    match_rule exclude = { 0 };
+    exclude.where      = ex("label.collect = false");
+    filter_set g       = { .exclude = &exclude, .exclude_count = 1 };
+    cache.known        = false;
+    CHECK(filter_check(&g, &ID, &meta) == FILTER_UNKNOWN);
+}
+
+/* An "either" in a filter, which is the reason the expression exists: two
+ * ways for a file to qualify, only one of which need hold. */
+static void test_filter_with_an_or(void)
+{
+    fake_cache cache = { .label_key = "team", .label_value = "payments", .known = true };
+    pod_meta   meta  = meta_for(&cache);
+
+    match_rule include = { 0 };
+    include.where      = ex("label.team = payments || namespace = infra");
+    filter_set f       = { .include = &include, .include_count = 1 };
+    CHECK(filter_check(&f, &ID, &meta) == FILTER_ACCEPT);
+
+    cache.label_value = "search";
+    CHECK(filter_check(&f, &ID, &meta) == FILTER_REJECT);
+
+    /* The other half carries it on its own. */
+    pod_identity infra = { .namespace_ = (char *)"infra", .pod = (char *)"x",
+                           .container = (char *)"y" };
+    CHECK(filter_check(&f, &infra, &meta) == FILTER_ACCEPT);
+}
+
+/* ------------------------------------------------------------- route order -- */
+
+static route_rule cfg_rule(uint32_t pos, const char *ns, bool drop)
+{
+    route_rule r       = { 0 };
+    r.match.namespace_ = ns;
+    r.priority         = (pos + 1) * ROUTE_PRIORITY_STEP;
+    r.drop             = drop;
+    r.sinks            = drop ? 0u : 1u;
+    return r;
+}
+
+/* Merging does not change what a rule means, only when it is asked. A rule
+ * that lands after a catch-all is unreachable, and that has to be visible in
+ * the merged order rather than surprising somebody later. */
+static void test_merge_can_place_a_rule_out_of_reach(void)
+{
+    route_rule  base[] = { cfg_rule(0, "prod", false), cfg_rule(1, NULL, false) };
+    route_table cfg    = { base, 2 };
+
+    route_rule  after[] = { { .match = { .namespace_ = "prod" }, .drop = true,
+                              .priority = 999, .from_override = true } };
+    route_table o       = { after, 1 };
+
+    route_rule out[8];
+    uint32_t   n = 0;
+    CHECK(route_merge(&cfg, &o, out, LA_ARRAY_LEN(out), &n));
+    CHECK_U64(n, 3);
+
+    /* The catch-all at 200 is reached first, so the override at 999 never is.
+     * Legal, and the reason the interface shows the merged order. */
+    route_input in = { .id = &ID };
+    const route_rule *hit = route_lookup(&(route_table){ out, n }, &in, NULL);
+    CHECK(hit != NULL);
+    if (hit)
+        CHECK(!hit->drop);
+}
+
+/* -------------------------------------------- the proof that nothing escapes -- */
+
+typedef struct {
+    config   *cfg;
+    pipeline *pipe;
+} rig;
+
+static bool rig_up(rig *r, const char *yaml, fake_cache *cache)
+{
+    char err[CONFIG_ERROR_MAX] = { 0 };
+    r->cfg                     = config_parse(yaml, strlen(yaml), err, sizeof(err));
+    if (!r->cfg) {
+        test_failf(__FILE__, __LINE__, "configuration did not load: %s", err);
+        return false;
+    }
+    r->pipe = pipeline_new();
+    if (!r->pipe) {
+        config_free(r->cfg);
+        return false;
+    }
+    pipeline_configure(r->pipe, r->cfg, NULL, 0);
+    if (cache) {
+        pod_meta m = meta_for(cache);
+        pipeline_set_pod_meta(r->pipe, &m);
+    }
+    return true;
+}
+
+static void rig_down(rig *r)
+{
+    pipeline_free(r->pipe);
+    config_free(r->cfg);
+}
+
+static const char *SINKS = "sinks:\n"
+                           "  - { name: out, type: stdout }\n"
+                           "  - { name: other, type: stdout, path: /dev/null }\n";
+
+static bool nowhere(const char *routes, fake_cache *cache, const pod_identity *id)
+{
+    char yaml[2048];
+    snprintf(yaml, sizeof(yaml), "%s%s", SINKS, routes);
+    rig r;
+    if (!rig_up(&r, yaml, cache))
+        return false;
+    bool v = pipeline_routes_nowhere(r.pipe, id ? id : &ID);
+    rig_down(&r);
+    return v;
+}
+
+static void test_proof_needs_a_certain_drop(void)
+{
+    /* A rule that certainly applies and drops: nothing can get past it. */
+    CHECK(nowhere("routes:\n"
+                  "  - { match: {container: app}, action: drop }\n"
+                  "  - { match: {}, sinks: [out] }\n",
+                  NULL, NULL));
+
+    /* The same rule about a different container decides nothing here. */
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {container: sidecar}, action: drop }\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   NULL, NULL));
+
+    /* A rule that only discards *some* records is not a proof: the rest ship. */
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {container: app, min_severity: error}, action: drop }\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   NULL, NULL));
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {container: app, stream: stderr}, action: drop }\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   NULL, NULL));
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {container: app, field: \"code=5*\"}, action: drop }\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   NULL, NULL));
+
+    /* A deliverable rule *before* the drop settles it the other way, whatever
+     * follows. */
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {container: app}, sinks: [out] }\n"
+                   "  - { match: {container: app}, action: drop }\n",
+                   NULL, NULL));
+
+    /* Globs count as certainty when they match. */
+    CHECK(nowhere("routes:\n"
+                  "  - { match: {pod: \"api-*\"}, action: drop }\n"
+                  "  - { match: {}, sinks: [out] }\n",
+                  NULL, NULL));
+}
+
+/* The bug this file exists for. A rule whose expression is about a record must
+ * never be decided against a record that does not exist: doing so makes it
+ * look inapplicable, and the drop rule behind it then "proves" a file
+ * worthless whose error records would have shipped. */
+static void test_proof_never_judges_a_record_scoped_expression(void)
+{
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {container: app, where: \"severity >= error\"}, sinks: [out] }\n"
+                   "  - { match: {container: app}, action: drop }\n",
+                   NULL, NULL));
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {container: app, where: \"response_code >= 500\"}, sinks: [out] }\n"
+                   "  - { match: {container: app}, action: drop }\n",
+                   NULL, NULL));
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {container: app, where: \"stream = stderr\"}, sinks: [out] }\n"
+                   "  - { match: {container: app}, action: drop }\n",
+                   NULL, NULL));
+
+    /* Nor may a record-scoped expression make a *drop* rule look certain. */
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {container: app, where: \"severity >= trace\"}, action: drop }\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   NULL, NULL));
+
+    /* A file-scoped expression, on the other hand, is decidable from the pod
+     * alone and is allowed to prove the case. */
+    CHECK(nowhere("routes:\n"
+                  "  - { match: {where: \"container = app\"}, action: drop }\n"
+                  "  - { match: {}, sinks: [out] }\n",
+                  NULL, NULL));
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {where: \"container = sidecar\"}, action: drop }\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   NULL, NULL));
+}
+
+/* Anything the pod cache cannot answer counts as "could apply", in both
+ * directions: it cannot rule a deliverable rule out, and it cannot make a drop
+ * rule certain. */
+static void test_proof_is_conservative_about_unknown_metadata(void)
+{
+    fake_cache unknown = { .label_key = "tier", .label_value = "debug", .known = false };
+
+    /* The drop rule might apply and might not, so nothing is proved. */
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {label: \"tier=debug\"}, action: drop }\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   &unknown, NULL));
+
+    /* And a deliverable rule that might apply keeps the file being read even
+     * behind a certain drop. */
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {label: \"tier=debug\"}, sinks: [out] }\n"
+                   "  - { match: {container: app}, action: drop }\n",
+                   &unknown, NULL));
+
+    /* Once the cache answers, the same configurations decide. */
+    fake_cache known = { .label_key = "tier", .label_value = "debug", .known = true };
+    CHECK(nowhere("routes:\n"
+                  "  - { match: {label: \"tier=debug\"}, action: drop }\n"
+                  "  - { match: {}, sinks: [out] }\n",
+                  &known, NULL));
+
+    fake_cache other = { .label_key = "tier", .label_value = "prod", .known = true };
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {label: \"tier=debug\"}, action: drop }\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   &other, NULL));
+}
+
+/* Falling off the end of the table is deliberately not a proof. Those records
+ * are dropped as unrouted, and the counter that says so only moves while they
+ * are being read -- which is the signal that somebody forgot a catch-all. */
+static void test_no_matching_route_is_not_a_proof(void)
+{
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {container: sidecar}, sinks: [out] }\n",
+                   NULL, NULL));
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {namespace: other}, action: drop }\n",
+                   NULL, NULL));
+}
+
+/* A pod that asked to ship nowhere settles it without the table being
+ * consulted, and one that named a sink settles it the other way -- because the
+ * annotation beats the table either way. */
+static void test_proof_follows_the_sink_annotation(void)
+{
+    fake_cache none = { .ann_key = "logagent.dev/sinks", .ann_value = "none", .known = true };
+    CHECK(nowhere("routes:\n"
+                  "  - { match: {}, sinks: [out] }\n",
+                  &none, NULL));
+
+    fake_cache named = { .ann_key = "logagent.dev/sinks", .ann_value = "out", .known = true };
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {container: app}, action: drop }\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   &named, NULL));
+
+    /* A name that is not a configured sink resolves to nothing, which is what
+     * the routing path does with it too. */
+    fake_cache bogus = { .ann_key = "logagent.dev/sinks", .ann_value = "nowhere", .known = true };
+    CHECK(nowhere("routes:\n"
+                  "  - { match: {}, sinks: [out] }\n",
+                  &bogus, NULL));
+
+    /* An unknown pod cannot be asked, so the table decides as usual. */
+    fake_cache unknown = { .ann_key = "logagent.dev/sinks", .ann_value = "none", .known = false };
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   &unknown, NULL));
+}
+
+/* An override changes the answer, which is the point: pushing a drop rule from
+ * the control plane has to be able to stop a file being read. */
+static void test_proof_sees_overrides(void)
+{
+    char yaml[2048];
+    snprintf(yaml, sizeof(yaml), "%sroutes:\n  - { match: {}, sinks: [out] }\n", SINKS);
+
+    rig r;
+    if (!rig_up(&r, yaml, NULL))
+        return;
+    CHECK(!pipeline_routes_nowhere(r.pipe, &ID));
+
+    char            err[CONFIG_ERROR_MAX] = { 0 };
+    static const char DOC[] = "overrides:\n  - match: {container: app}\n    action: drop\n";
+    config_overlay *o = config_overlay_parse(r.cfg, DOC, sizeof(DOC) - 1, err, sizeof(err));
+    CHECK(o != NULL);
+    if (o) {
+        CHECK(pipeline_set_overlay(r.pipe, config_overlay_routes(o)));
+        CHECK(pipeline_routes_nowhere(r.pipe, &ID));
+
+        /* And clearing it puts the file back. */
+        CHECK(pipeline_set_overlay(r.pipe, NULL));
+        CHECK(!pipeline_routes_nowhere(r.pipe, &ID));
+        config_overlay_free(o);
+    }
+    rig_down(&r);
+}
+
+/* An override at a priority *behind* a delivering rule proves nothing, because
+ * the delivering rule is reached first. Priority is not a shortcut past the
+ * order it defines. */
+static void test_proof_respects_priority(void)
+{
+    char yaml[2048];
+    snprintf(yaml, sizeof(yaml),
+             "%sroutes:\n"
+             "  - { match: {container: app}, sinks: [out] }\n"
+             "  - { match: {}, sinks: [out] }\n",
+             SINKS);
+
+    rig r;
+    if (!rig_up(&r, yaml, NULL))
+        return;
+
+    char err[CONFIG_ERROR_MAX] = { 0 };
+    /* Behind the delivering rule at 100. */
+    static const char BEHIND[] =
+        "overrides:\n  - match: {container: app}\n    priority: 150\n    action: drop\n";
+    config_overlay *late = config_overlay_parse(r.cfg, BEHIND, sizeof(BEHIND) - 1, err,
+                                                sizeof(err));
+    CHECK(late != NULL);
+    if (late) {
+        CHECK(pipeline_set_overlay(r.pipe, config_overlay_routes(late)));
+        CHECK(!pipeline_routes_nowhere(r.pipe, &ID));
+        config_overlay_free(late);
+    }
+
+    /* In front of it, the default, and the answer changes. */
+    static const char FRONT[] = "overrides:\n  - match: {container: app}\n    action: drop\n";
+    config_overlay *early = config_overlay_parse(r.cfg, FRONT, sizeof(FRONT) - 1, err,
+                                                 sizeof(err));
+    CHECK(early != NULL);
+    if (early) {
+        CHECK(pipeline_set_overlay(r.pipe, config_overlay_routes(early)));
+        CHECK(pipeline_routes_nowhere(r.pipe, &ID));
+        config_overlay_free(early);
+    }
+    rig_down(&r);
+}
+
+void suite_matching(void)
+{
+    arena_init(&g_arena, 32 * 1024);
+    test_run("matching/fixed-and-expression", test_fixed_and_expression_both_hold);
+    test_run("matching/expression-is-specific", test_an_expression_makes_a_rule_specific);
+    test_run("matching/scope-sees-the-expression", test_scope_and_meta_see_through_the_expression);
+    test_run("matching/pod-check-leaves-it-alone", test_pod_check_leaves_the_expression_alone);
+    test_run("matching/filter-defers-on-expression", test_filter_defers_on_an_expression);
+    test_run("matching/filter-with-an-or", test_filter_with_an_or);
+    test_run("matching/merge-can-orphan-a-rule", test_merge_can_place_a_rule_out_of_reach);
+    test_run("unrouted/needs-a-certain-drop", test_proof_needs_a_certain_drop);
+    test_run("unrouted/never-judges-a-record", test_proof_never_judges_a_record_scoped_expression);
+    test_run("unrouted/conservative-about-unknown", test_proof_is_conservative_about_unknown_metadata);
+    test_run("unrouted/unrouted-is-not-a-proof", test_no_matching_route_is_not_a_proof);
+    test_run("unrouted/follows-the-annotation", test_proof_follows_the_sink_annotation);
+    test_run("unrouted/sees-overrides", test_proof_sees_overrides);
+    test_run("unrouted/respects-priority", test_proof_respects_priority);
+    arena_free(&g_arena);
+}

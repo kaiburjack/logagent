@@ -655,7 +655,13 @@ void watcher_scan(watcher *w)
     metric_set(w->m.files_open, w->count);
     metric_set(w->m.filtered, w->scan_filtered);
     metric_set(w->m.unrouted, w->scan_unrouted);
-    metric_set(w->m.deferred, w->deferred_count);
+    /* Only the files actually waiting on pod metadata. The same table also
+     * holds the ones the rules discard, which are not waiting for anything --
+     * and this gauge is the one an operator watches to see whether a filter is
+     * stuck, so counting both in it makes it say something that is not true.
+     * scan_deferred is what the latest scan set aside for metadata; the
+     * unrouted ones have a gauge of their own. */
+    metric_set(w->m.deferred, w->scan_deferred);
 }
 
 /* ------------------------------------------------------------- inotify -- */

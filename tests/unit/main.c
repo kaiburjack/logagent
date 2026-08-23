@@ -19,6 +19,7 @@ int main(void)
         { "podcache", suite_podcache },
         { "overlay", suite_overlay },
         { "expr", suite_expr },
+        { "matching", suite_matching },
     };
 
     for (size_t i = 0; i < sizeof(suites) / sizeof(suites[0]); i++) {

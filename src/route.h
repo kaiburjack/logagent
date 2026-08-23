@@ -170,8 +170,24 @@ bool match_rule_needs_meta(const match_rule *m);
 /* Path-derived conditions only; ignores everything else. */
 bool match_rule_matches_path(const match_rule *m, const pod_identity *id);
 
-/* File-scoped, three-valued: path plus labels and annotations. */
+/* File-scoped, three-valued: path, labels, annotations and the expression.
+ *
+ * The expression is evaluated against an input carrying the pod and nothing
+ * else, which is only meaningful when it is file-scoped -- so this is for
+ * callers that have already established that, which in practice means filters,
+ * where require_file_scoped enforces it at load time. Anything holding a rule
+ * that may not be file-scoped wants match_rule_check_pod instead. */
 match_result match_rule_check(const match_rule *m, const pod_identity *id, const pod_meta *meta);
+
+/* The same, minus the expression: everything a match block says about the pod,
+ * and nothing it says about a record.
+ *
+ * For a caller reasoning about a rule whose expression it must not evaluate,
+ * because it has no record to evaluate it against. Answering that question
+ * with an empty record does not return "cannot tell" -- it returns a confident
+ * answer about a record that does not exist. */
+match_result match_rule_check_pod(const match_rule *m, const pod_identity *id,
+                                  const pod_meta *meta);
 
 /* The full per-record test. Undecidable conditions count as "does not match",
  * because routing must never block on enrichment. */

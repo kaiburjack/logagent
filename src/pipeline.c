@@ -443,18 +443,26 @@ typedef enum {
 
 static applies rule_applies(const pipeline *p, const route_rule *r, const pod_identity *id)
 {
-    /* The part of the rule that is fixed for the whole file. A rule ruled out
-     * here is ruled out for every record in it, whatever else it tests. */
-    match_result m = match_rule_check(&r->match, id, &p->meta);
+    /* What the rule says about the pod, and only that. A rule ruled out here
+     * is ruled out for every record the file can hold, whatever else it
+     * tests. */
+    match_result m = match_rule_check_pod(&r->match, id, &p->meta);
     if (m == MATCH_NO)
         return APPLIES_NEVER;
 
     /* Stream, severity and lifted fields vary from record to record, so a rule
-     * carrying one is never certain -- some line may fail it. */
+     * carrying one is never certain -- some line may fail it, and, more to the
+     * point, some line may pass it. Its expression is deliberately not
+     * consulted: there is no record here to consult it about, and asking
+     * anyway answers about an empty one. */
     if (!match_rule_is_file_scoped(&r->match))
         return APPLIES_MAYBE;
 
-    return m == MATCH_YES ? APPLIES_ALWAYS : APPLIES_MAYBE;
+    /* File-scoped, so the expression may be evaluated with the pod alone. */
+    match_result full = match_rule_check(&r->match, id, &p->meta);
+    if (full == MATCH_NO)
+        return APPLIES_NEVER;
+    return full == MATCH_YES ? APPLIES_ALWAYS : APPLIES_MAYBE;
 }
 
 bool pipeline_routes_nowhere(void *ud, const pod_identity *id)

@@ -350,7 +350,8 @@ static bool put_agents(buf *b, const cpui *ui, const cpserver_subscriber *subs, 
 }
 
 static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscriber *subs,
-                       uint32_t nsubs, uint64_t now)
+                       uint32_t nsubs, uint64_t now, const config *sinkcfg,
+                       const config_overlay *ov)
 {
     size_t      olen  = 0;
     const char *otext = ui->store ? cpstore_text(ui->store, &olen) : "";
@@ -360,15 +361,7 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
      * looks like. Sink names are left unresolved -- the control plane does not
      * have the agents' configuration -- which is exactly what the NULL base
      * means. */
-    config         *sinkcfg = known_sinks(ui, subs, nsubs);
-    uint32_t        rules   = 0;
-    config_overlay *ov      = NULL;
-    if (olen) {
-        char err[CONFIG_ERROR_MAX];
-        ov = config_overlay_parse(sinkcfg, otext, olen, err, sizeof(err));
-        if (ov)
-            rules = config_overlay_rule_count(ov);
-    }
+    uint32_t rules = ov ? config_overlay_rule_count(ov) : 0;
 
     bool ok = true;
     buf_reset(b);
@@ -489,8 +482,6 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
     TRY(buf_puts(b, ",\"agents\":"));
     ok = ok && put_agents(b, ui, subs, nsubs, now);
     TRY(buf_puts(b, "}\n"));
-    config_overlay_free(ov);
-    config_free(sinkcfg);
     return ok;
 }
 
@@ -523,8 +514,24 @@ static bool build_state(cpui *ui, buf *b)
     cpserver_subscriber subs[512];
     uint32_t nsubs = ui->fanout ? cpserver_subscribers(ui->fanout, subs, LA_ARRAY_LEN(subs)) : 0;
 
+    /* Owned here, because emit_state has a way out on every buffer append and
+     * cannot free anything on all of them. */
+    config *sinkcfg = known_sinks(ui, subs, nsubs);
+
+    size_t          olen  = 0;
+    const char     *otext = ui->store ? cpstore_text(ui->store, &olen) : "";
+    config_overlay *ov    = NULL;
+    if (olen) {
+        char err[CONFIG_ERROR_MAX];
+        ov = config_overlay_parse(sinkcfg, otext, olen, err, sizeof(err));
+    }
+
     uint64_t now = now_mono_ms();
-    return emit_state(ui, b, pickers(ui, now), subs, nsubs, now);
+    bool     ok  = emit_state(ui, b, pickers(ui, now), subs, nsubs, now, sinkcfg, ov);
+
+    config_overlay_free(ov);
+    config_free(sinkcfg);
+    return ok;
 }
 
 /* --------------------------------------------------------------- routes -- */

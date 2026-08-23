@@ -231,6 +231,189 @@ static void test_text_is_kept(void)
         CHECK_STR(expr_text(e), T);
 }
 
+/* Operators and their edges. Each of these has a plausible wrong reading that
+ * would make a rule quietly never fire. */
+static void test_operator_edges(void)
+{
+    /* == is = , and both are globs rather than string equality. */
+    yes("response_code == 503", LOG_SEV_INFO);
+    yes("response_code = 50?", LOG_SEV_INFO);
+    yes("msg = connection*", LOG_SEV_INFO);
+    no("msg = onnection*", LOG_SEV_INFO);
+
+    /* Ordering falls back to lexicographic when a side is not a number, and
+     * the comparison is over the value's own length -- a lifted field is not
+     * terminated, so a prefix must not compare equal to the whole. */
+    yes("msg > conn", LOG_SEV_INFO);
+    no("msg < conn", LOG_SEV_INFO);
+    yes("msg >= \"connection refused\"", LOG_SEV_INFO);
+    no("msg > \"connection refused\"", LOG_SEV_INFO);
+
+    /* Severity ordering, over the whole scale rather than the spelling. */
+    yes("severity > info", LOG_SEV_WARN);
+    yes("severity = warn", LOG_SEV_WARN);
+    /* A literal is parsed as a severity, not compared as a word, so every
+       spelling the parser knows for a level means that level. */
+    yes("severity = warning", LOG_SEV_WARN);
+    yes("severity = WARN", LOG_SEV_WARN);
+    no("severity = warn", LOG_SEV_ERROR);
+    yes("level >= error", LOG_SEV_FATAL);
+    no("level >= error", LOG_SEV_WARN);
+    /* A record whose severity nothing could parse sorts below everything,
+     * which is what stops "errors only" quietly collecting plain text. */
+    no("severity >= trace", LOG_SEV_UNKNOWN);
+    yes("severity < trace", LOG_SEV_UNKNOWN);
+
+    /* Streams. */
+    yes("stream = stdout", LOG_SEV_INFO);
+    no("stream = stderr", LOG_SEV_INFO);
+}
+
+/* Precedence again, in the combinations a person actually writes. */
+static void test_precedence_combinations(void)
+{
+    /* !a && b is (!a) && b. */
+    yes("!severity = debug && response_code = 503", LOG_SEV_ERROR);
+    no("!severity = error && response_code = 503", LOG_SEV_ERROR);
+
+    /* a || b && c is a || (b && c): the disjunction is the loosest. */
+    yes("severity = error || severity = debug && response_code = 999", LOG_SEV_ERROR);
+    no("severity = trace || severity = debug && response_code = 999", LOG_SEV_ERROR);
+
+    /* Parentheses override it. */
+    no("(severity = error || severity = debug) && response_code = 999", LOG_SEV_ERROR);
+
+    /* Nesting, and a double negation. */
+    yes("!!(severity >= warn)", LOG_SEV_ERROR);
+    yes("((((severity >= warn))))", LOG_SEV_ERROR);
+    yes("!(severity < warn || response_code = 200)", LOG_SEV_ERROR);
+}
+
+/* Accessors that name a key, including the forms a Kubernetes label needs. */
+static void test_accessor_forms(void)
+{
+    fake_cache cache = { .label_key = "app.kubernetes.io/name", .label_value = "checkout",
+                         .known = true };
+    pod_meta   meta  = meta_for(&cache);
+    route_input in   = input_at(LOG_SEV_INFO);
+
+    CHECK(expr_eval(ex("label.app.kubernetes.io/name = checkout"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("label[app.kubernetes.io/name] = checkout"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("label.app.kubernetes.io/name = search"), &in, &meta) == MATCH_NO);
+
+    /* A bare name is a lifted field, and field.<key> reaches the same thing --
+     * which is the only way to get at one called "level", since that spelling
+     * is taken by the severity. */
+    CHECK(expr_eval(ex("field.response_code = 503"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("response_code = 503"), &in, &meta) == MATCH_YES);
+
+    /* Presence, for a key whose value nobody cares about. */
+    CHECK(expr_eval(ex("field.msg"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("label.app.kubernetes.io/name"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("label.absent"), &in, &meta) == MATCH_NO);
+}
+
+/* Whitespace and quoting, because an expression comes out of a YAML scalar and
+ * people lay them out however they like. */
+static void test_lexing_tolerance(void)
+{
+    yes("severity>=info&&response_code=503", LOG_SEV_INFO);
+    yes("  severity   >=   info   ", LOG_SEV_INFO);
+    yes("severity >= info\n\t&& response_code = 503", LOG_SEV_INFO);
+    yes("msg = 'connection refused'", LOG_SEV_INFO);
+    yes("'msg' = \"connection refused\"", LOG_SEV_INFO);
+    /* A glob with characters an operator could be mistaken for. */
+    yes("msg = *refused", LOG_SEV_INFO);
+    yes("msg = conn[a-z]ction*", LOG_SEV_INFO);
+}
+
+/* Three-valued logic over the whole truth table, because every one of these
+ * has a wrong answer that looks reasonable. */
+static void test_three_valued_table(void)
+{
+    fake_cache cache = { .label_key = "tier", .label_value = "debug", .known = false };
+    pod_meta   meta  = meta_for(&cache);
+    route_input in   = input_at(LOG_SEV_ERROR);
+
+    const expr *U = ex("label.tier = debug");            /* unknown */
+    const expr *T = ex("severity >= warn");              /* true */
+    const expr *F = ex("severity >= fatal");             /* false */
+    route_input *i = &in;
+
+    CHECK(expr_eval(U, i, &meta) == MATCH_UNKNOWN);
+    CHECK(expr_eval(T, i, &meta) == MATCH_YES);
+    CHECK(expr_eval(F, i, &meta) == MATCH_NO);
+
+    CHECK(expr_eval(ex("label.tier = debug && severity >= warn"), i, &meta) == MATCH_UNKNOWN);
+    CHECK(expr_eval(ex("severity >= warn && label.tier = debug"), i, &meta) == MATCH_UNKNOWN);
+    CHECK(expr_eval(ex("label.tier = debug && severity >= fatal"), i, &meta) == MATCH_NO);
+    CHECK(expr_eval(ex("severity >= fatal && label.tier = debug"), i, &meta) == MATCH_NO);
+
+    CHECK(expr_eval(ex("label.tier = debug || severity >= warn"), i, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("severity >= warn || label.tier = debug"), i, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("label.tier = debug || severity >= fatal"), i, &meta) == MATCH_UNKNOWN);
+    CHECK(expr_eval(ex("severity >= fatal || label.tier = debug"), i, &meta) == MATCH_UNKNOWN);
+
+    CHECK(expr_eval(ex("!label.tier = debug"), i, &meta) == MATCH_UNKNOWN);
+    CHECK(expr_eval(ex("label.tier = debug && label.other = x"), i, &meta) == MATCH_UNKNOWN);
+
+    /* With no cache at all -- the state before the first pod list -- every
+     * metadata term is undecidable rather than false. */
+    CHECK(expr_eval(U, i, NULL) == MATCH_UNKNOWN);
+    CHECK(expr_eval(T, i, NULL) == MATCH_YES);
+}
+
+/* Absence, which the fixed conditions already treat carefully and which the
+ * expression has to treat the same way. */
+static void test_absence(void)
+{
+    fake_cache cache = { .label_key = "tier", .label_value = "debug", .known = true };
+    pod_meta   meta  = meta_for(&cache);
+    route_input in   = input_at(LOG_SEV_INFO);
+
+    /* A field that is not there fails an equality and satisfies an
+     * inequality: "not a 2xx" is true of a line that never was a request. */
+    CHECK(expr_eval(ex("absent = anything"), &in, &meta) == MATCH_NO);
+    CHECK(expr_eval(ex("absent != anything"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("absent"), &in, &meta) == MATCH_NO);
+    /* Ordering against nothing is false either way, rather than sorting as an
+     * empty string would. */
+    CHECK(expr_eval(ex("absent > 0"), &in, &meta) == MATCH_NO);
+    CHECK(expr_eval(ex("absent < 999999"), &in, &meta) == MATCH_NO);
+
+    /* A label the pod does not carry, once the cache can say so. */
+    CHECK(expr_eval(ex("label.missing = x"), &in, &meta) == MATCH_NO);
+    CHECK(expr_eval(ex("label.missing != x"), &in, &meta) == MATCH_YES);
+}
+
+/* More ways to write something that cannot mean anything. */
+static void test_more_rejects(void)
+{
+    bad("(", "expected a name");
+    bad(")", "expected a name");
+    bad("()", "expected a name");
+    bad("a &&", "expected a name");
+    bad("a ||", "expected a name");
+    bad("a && && b", "expected a name");
+    bad("!", "expected a name");
+    bad("= b", "expected a name");
+    bad("a = = b", "expected a value");
+    bad("((a = b)", "\")\"");
+    bad("a = b))", "unexpected");
+    bad("   ", "empty");
+    bad("severity < notaseverity", "not a severity");
+    bad("level != nope", "not a severity");
+
+    /* Deep enough to matter: the parser must refuse rather than recurse into
+     * the stack. */
+    char deep[512];
+    size_t at = 0;
+    for (int i = 0; i < 200 && at + 2 < sizeof(deep); i++)
+        deep[at++] = '(';
+    at += (size_t)snprintf(deep + at, sizeof(deep) - at, "a = b");
+    bad(deep, "nested");
+}
+
 void suite_expr(void)
 {
     arena_init(&g_arena, 16 * 1024);
@@ -241,5 +424,12 @@ void suite_expr(void)
     test_run("expr/scope", test_scope);
     test_run("expr/rejects", test_rejects);
     test_run("expr/text-is-kept", test_text_is_kept);
+    test_run("expr/operator-edges", test_operator_edges);
+    test_run("expr/precedence-combinations", test_precedence_combinations);
+    test_run("expr/accessor-forms", test_accessor_forms);
+    test_run("expr/lexing-tolerance", test_lexing_tolerance);
+    test_run("expr/three-valued-table", test_three_valued_table);
+    test_run("expr/absence", test_absence);
+    test_run("expr/more-rejects", test_more_rejects);
     arena_free(&g_arena);
 }

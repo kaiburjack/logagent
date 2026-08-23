@@ -432,7 +432,7 @@ static void test_scope_errors(void)
 {
     reject("input:\n  exclude:\n    - { container: c, stream: stderr }\n", "stream");
     reject("input:\n  include:\n    - { namespace: n, min_severity: warn }\n", "min_severity");
-    reject("input:\n  include:\n    - {}\n", "at least one of");
+    reject("input:\n  include:\n    - {}\n", "tests nothing");
     reject("parse:\n  multiline:\n    rules:\n"
            "      - match: { label: \"a=b\" }\n        mode: java\n",
            "label or annotation");
