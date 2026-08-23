@@ -171,10 +171,24 @@ typedef struct {
 
 
 
+/* Where pod metadata comes from. */
+typedef enum {
+    /* This agent watches the apiserver for its own node's pods. One watcher
+     * per node, which is what every kubelet already does and is fine until
+     * the node count makes it not. */
+    POD_SOURCE_APISERVER = 0,
+    /* A control plane watches once for the whole cluster and pushes this node
+     * its slice. Costs a component and a dependency; buys the apiserver two
+     * watchers instead of two hundred, takes pod RBAC off every node, and puts
+     * something in the cluster that can watch resources an agent cannot. */
+    POD_SOURCE_CONTROL_PLANE,
+} pod_source;
+
 typedef struct {
     /* Watch the apiserver for the pods on this node, so that labels and
      * annotations are available to filters, routing and the sinks. */
     bool     kubernetes;
+    pod_source source;
     uint64_t resync_ms;
     uint32_t max_labels_per_pod;
     uint32_t max_pods;
@@ -235,9 +249,31 @@ typedef struct {
     const char *token_file;
     bool        insecure;
     bool        plaintext;
+
+    /* Only read when source is control_plane. */
+    struct {
+        const char *endpoint;   /* host:port of the control plane's Service */
+        const char *token_file; /* the shared secret, from a mounted Secret */
+        uint64_t    reconnect_min_ms;
+        uint64_t    reconnect_max_ms;
+    } control_plane;
 } enrich_config;
 
+/* Only read in control-plane mode, and ignored otherwise, so one ConfigMap can
+ * serve both the DaemonSet and the Deployment. */
+typedef struct {
+    const char *listen;
+    uint32_t    max_subscribers;
+    uint64_t    keepalive_ms;
+    /* Per subscriber. Past this the subscriber is dropped rather than queued
+     * for: it reconnects and gets a fresh snapshot, which is bounded, whereas
+     * queueing for a peer that has stopped reading is not. */
+    uint64_t    subscriber_buffer;
+    const char *token_file;
+} control_plane_config;
+
 typedef struct config {
+    control_plane_config control_plane;
     arena    arena;
     uint32_t generation; /* bumped on every successful load */
 

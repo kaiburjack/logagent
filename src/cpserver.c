@@ -1,0 +1,434 @@
+/* cpserver.c -- see cpserver.h. */
+#include "cpserver.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "log.h"
+#include "metrics.h"
+#include "server.h"
+#include "util.h"
+
+#define CP_ROUTE "/v1/subscribe"
+
+typedef struct {
+    cpserver  *cp;
+    http_conn *conn;
+    char       node[256];
+    bool       in_use;
+} subscriber;
+
+struct cpserver {
+    evloop      *loop;
+    http_server *http;
+    podcache    *cache;
+    loop_timer  *keepalive;
+
+    char     token[512];
+    bool     check_token;
+    uint64_t keepalive_ms;
+
+    subscriber *subs;
+    uint32_t    sub_cap;
+    uint32_t    sub_count;
+
+    /* Serialising once per event and writing the same bytes to every
+     * subscriber on that node. A rollout is a thousand events in a few
+     * seconds and most nodes are not involved in any given one. */
+    buf scratch;
+
+    http_route route;
+
+    metric *m_subscribers;
+    metric *m_connects_ok;
+    metric *m_connects_denied;
+    metric *m_drops;
+    metric *m_events;
+    metric *m_bytes;
+};
+
+/* ---------------------------------------------------------- serialising -- */
+
+#define TRY(x)                                                                                     \
+    do {                                                                                           \
+        if ((x) != 0)                                                                              \
+            return false;                                                                          \
+    } while (0)
+
+static bool put_field(buf *b, const char *key, const char *val)
+{
+    TRY(buf_printf(b, ",\"%s\":\"", key));
+    TRY(buf_append_json_escaped(b, val, strlen(val)));
+    TRY(buf_puts(b, "\""));
+    return true;
+}
+
+static bool put_blob(buf *b, const char *key, const char *blob, uint32_t count)
+{
+    if (!blob || count == 0)
+        return true;
+    TRY(buf_printf(b, ",\"%s\":{", key));
+    const char *p    = blob;
+    uint32_t    left = count;
+    const char *k, *v;
+    bool        first = true;
+    while (podcache_blob_next(&p, &left, &k, &v)) {
+        if (!first)
+            TRY(buf_puts(b, ","));
+        first = false;
+        TRY(buf_puts(b, "\""));
+        TRY(buf_append_json_escaped(b, k, strlen(k)));
+        TRY(buf_puts(b, "\":\""));
+        TRY(buf_append_json_escaped(b, v, strlen(v)));
+        TRY(buf_puts(b, "\""));
+    }
+    TRY(buf_puts(b, "}"));
+    return true;
+}
+
+/* One frame, shaped like an apiserver watch event so the agent's consumer is
+ * the one k8s.c already has. */
+static bool emit_pod(buf *b, const pod_entry *e, const char *type)
+{
+    buf_reset(b);
+    TRY(buf_printf(b, "{\"type\":\"%s\",\"kind\":\"Pod\",\"object\":{\"metadata\":{\"uid\":\"",
+                   type));
+    TRY(buf_append_json_escaped(b, e->uid, strlen(e->uid)));
+    TRY(buf_puts(b, "\""));
+
+    if (e->namespace_ && !put_field(b, "namespace", e->namespace_))
+        return false;
+    if (e->name && !put_field(b, "name", e->name))
+        return false;
+    if (e->rv) {
+        /* A string on the wire, as the apiserver writes it, so the agent's
+         * parser needs no special case. */
+        TRY(buf_printf(b, ",\"resourceVersion\":\"%llu\"", (unsigned long long)e->rv));
+    }
+    if (!put_blob(b, "labels", e->labels, e->label_count))
+        return false;
+    if (!put_blob(b, "annotations", e->annotations, e->ann_count))
+        return false;
+
+    TRY(buf_puts(b, "}}}\n"));
+    return true;
+}
+
+#undef TRY
+
+/* ------------------------------------------------------------ delivering -- */
+
+static void drop(subscriber *s, const char *why)
+{
+    if (!s->in_use)
+        return;
+    log_debug("control plane: dropping the subscriber for %s (%s)", s->node, why);
+    metric_inc(s->cp->m_drops);
+    /* Closing runs on_subscriber_closed, which is what clears the slot. */
+    http_conn_close(s->conn);
+}
+
+static bool send_to(subscriber *s, const char *p, size_t n)
+{
+    if (!http_stream_write(s->conn, p, n)) {
+        drop(s, "too far behind, or gone");
+        return false;
+    }
+    metric_add(s->cp->m_bytes, n);
+    return true;
+}
+
+static void broadcast(cpserver *cp, const char *node, const char *p, size_t n)
+{
+    if (!node || !*node)
+        return;
+    for (uint32_t i = 0; i < cp->sub_cap; i++) {
+        subscriber *s = &cp->subs[i];
+        if (s->in_use && strcmp(s->node, node) == 0)
+            (void)send_to(s, p, n);
+    }
+}
+
+static void on_change(void *ud, podcache_op op, const pod_entry *e, const char *prev_node)
+{
+    cpserver *cp = ud;
+
+    metric_inc(cp->m_events);
+
+    /* A pod is scheduled once and never migrates, but it does go from
+     * unscheduled to scheduled -- so on the one occasion the node changes,
+     * withdraw it from the old one before announcing it to the new. */
+    if (prev_node && (!e->node || strcmp(prev_node, e->node) != 0)) {
+        if (emit_pod(&cp->scratch, e, "DELETED"))
+            broadcast(cp, prev_node, cp->scratch.p, cp->scratch.len);
+    }
+
+    if (op == PODCACHE_DELETE) {
+        if (emit_pod(&cp->scratch, e, "DELETED"))
+            broadcast(cp, e->node, cp->scratch.p, cp->scratch.len);
+        return;
+    }
+
+    if (emit_pod(&cp->scratch, e, "MODIFIED"))
+        broadcast(cp, e->node, cp->scratch.p, cp->scratch.len);
+}
+
+static void keepalive_tick(void *ud)
+{
+    cpserver          *cp   = ud;
+    static const char  ka[] = "{\"type\":\"KEEPALIVE\"}\n";
+
+    /* Two jobs. It re-arms the agent's idle deadline, which is what tells it a
+     * silent connection is still alive; and a write that fails is how a peer
+     * that vanished without a FIN is noticed at all. */
+    for (uint32_t i = 0; i < cp->sub_cap; i++) {
+        subscriber *s = &cp->subs[i];
+        if (s->in_use)
+            (void)send_to(s, ka, sizeof(ka) - 1);
+    }
+}
+
+/* ------------------------------------------------------------ subscribing -- */
+
+static void on_subscriber_closed(void *ud)
+{
+    subscriber *s = ud;
+    if (!s->in_use)
+        return;
+    s->in_use = false;
+    s->cp->sub_count--;
+    metric_set(s->cp->m_subscribers, s->cp->sub_count);
+}
+
+/* Finds one header's value in a borrowed, unterminated header block. */
+static bool header_value(const http_request *r, const char *name, const char **out, size_t *out_len)
+{
+    size_t      nlen = strlen(name);
+    const char *p    = r->headers;
+    size_t      left = r->headers_len;
+
+    while (p && left) {
+        const char *eol = memchr(p, '\n', left);
+        size_t      len = eol ? (size_t)(eol - p) : left;
+        size_t      l   = len;
+        while (l && (p[l - 1] == '\r'))
+            l--;
+
+        if (l > nlen && p[nlen] == ':' && strncasecmp(p, name, nlen) == 0) {
+            const char *v = p + nlen + 1;
+            size_t      vl = l - nlen - 1;
+            while (vl && (*v == ' ' || *v == '\t')) {
+                v++;
+                vl--;
+            }
+            *out     = v;
+            *out_len = vl;
+            return true;
+        }
+
+        if (!eol)
+            break;
+        left -= len + 1;
+        p = eol + 1;
+    }
+    return false;
+}
+
+static bool token_ok(const cpserver *cp, const http_request *r)
+{
+    if (!cp->check_token)
+        return true;
+
+    const char *v;
+    size_t      vl;
+    if (!header_value(r, "authorization", &v, &vl))
+        return false;
+    if (vl <= 7 || strncasecmp(v, "Bearer ", 7) != 0)
+        return false;
+    v += 7;
+    vl -= 7;
+
+    size_t want = strlen(cp->token);
+    if (vl != want)
+        return false;
+    /* Constant time in the length we compare: not because a remote timing
+     * attack on a shared secret over a pod network is likely, but because the
+     * variable-time version is the same amount of code. */
+    unsigned diff = 0;
+    for (size_t i = 0; i < want; i++)
+        diff |= (unsigned char)v[i] ^ (unsigned char)cp->token[i];
+    return diff == 0;
+}
+
+static http_route_result on_subscribe(void *ud, const http_request *r, http_conn *c)
+{
+    cpserver *cp = ud;
+
+    if (!token_ok(cp, r)) {
+        metric_inc(cp->m_connects_denied);
+        log_warn("control plane: refusing a subscription from %s: bad or missing bearer token",
+                 r->peer);
+        (void)http_respond(c, 401, "Unauthorized", "text/plain", "unauthorized\n", 13, false);
+        return HTTP_ROUTE_DONE;
+    }
+
+    /* Nothing is served before the first list completes. A cold replica that
+     * answered would be telling every agent its node has no pods, and an agent
+     * cannot tell that from the truth: it would mark itself synced against an
+     * empty cache and treat every real pod as one that does not exist. */
+    if (!podcache_synced(cp->cache)) {
+        metric_inc(cp->m_connects_denied);
+        (void)http_respond(c, 503, "Service Unavailable", "text/plain",
+                           "the pod cache is not populated yet\n", 35, false);
+        return HTTP_ROUTE_DONE;
+    }
+
+    /* Which node this is, from the connection rather than from anything it
+     * asked for. See the header comment. */
+    const char *node = podcache_node_of_ip(cp->cache, r->peer);
+    if (!node || !*node) {
+        metric_inc(cp->m_connects_denied);
+        log_warn("control plane: %s asked to subscribe but no pod holds that address; "
+                 "refusing rather than answering with an empty node",
+                 r->peer);
+        (void)http_respond(c, 409, "Conflict", "text/plain",
+                           "no pod holds this address, so its node is unknown\n", 49, false);
+        return HTTP_ROUTE_DONE;
+    }
+
+    subscriber *s = NULL;
+    for (uint32_t i = 0; i < cp->sub_cap; i++) {
+        if (!cp->subs[i].in_use) {
+            s = &cp->subs[i];
+            break;
+        }
+    }
+    if (!s) {
+        metric_inc(cp->m_connects_denied);
+        log_warn("control plane: refusing %s, all %u subscriber slots are taken", r->peer,
+                 cp->sub_cap);
+        (void)http_respond(c, 503, "Service Unavailable", "text/plain", "too many subscribers\n",
+                           21, false);
+        return HTTP_ROUTE_DONE;
+    }
+
+    if (http_stream_begin(c, "application/x-ndjson") != 0) {
+        (void)http_respond(c, 500, "Internal Server Error", "text/plain", "cannot stream\n", 14,
+                           false);
+        return HTTP_ROUTE_DONE;
+    }
+
+    s->cp     = cp;
+    s->conn   = c;
+    s->in_use = true;
+    str_copy(s->node, sizeof(s->node), node);
+    cp->sub_count++;
+    metric_set(cp->m_subscribers, cp->sub_count);
+    metric_inc(cp->m_connects_ok);
+    http_conn_on_close(c, on_subscriber_closed, s);
+
+    /* The snapshot, then the marker that ends it. Both go into the same
+     * ordered buffer as anything that happens while we are writing, so an
+     * event cannot overtake the snapshot it belongs after. A pod announced
+     * twice is harmless: the agent's put is an upsert and, because the cache
+     * compares before it changes anything, the second one does nothing. */
+    uint32_t n = 0;
+    for (const pod_entry *e = podcache_node_first(cp->cache, node); e; e = e->next_by_node) {
+        if (!e->node || strcmp(e->node, node) != 0)
+            continue;
+        if (!emit_pod(&cp->scratch, e, "ADDED"))
+            break;
+        if (!send_to(s, cp->scratch.p, cp->scratch.len))
+            return HTTP_ROUTE_STREAM; /* dropped; the slot is already clear */
+        n++;
+    }
+
+    static const char synced[] = "{\"type\":\"SYNCED\",\"kind\":\"Pod\"}\n";
+    (void)send_to(s, synced, sizeof(synced) - 1);
+
+    log_info("control plane: %s subscribed for node %s (%u pod(s))", r->peer, node, n);
+    return HTTP_ROUTE_STREAM;
+}
+
+/* -------------------------------------------------------------- lifetime -- */
+
+cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
+{
+    cpserver *cp = calloc(1, sizeof(*cp));
+    if (!cp)
+        return NULL;
+
+    cp->loop         = loop;
+    cp->cache        = cfg->cache;
+    cp->keepalive_ms = cfg->keepalive_ms ? cfg->keepalive_ms : 20000;
+    cp->sub_cap      = cfg->max_subscribers ? cfg->max_subscribers : 256;
+    cp->scratch      = (buf)BUF_INIT;
+
+    if (cfg->token && *cfg->token) {
+        str_copy(cp->token, sizeof(cp->token), cfg->token);
+        cp->check_token = true;
+    } else {
+        log_warn("control plane: no shared secret configured; any pod on the network may "
+                 "subscribe");
+    }
+
+    cp->subs = calloc(cp->sub_cap, sizeof(*cp->subs));
+    if (!cp->subs) {
+        free(cp);
+        return NULL;
+    }
+
+    cp->m_subscribers = metrics_series(
+        metrics_define("logagent_cp_subscribers", METRIC_GAUGE, "Agents currently subscribed.",
+                       NULL),
+        NULL);
+    cp->m_connects_ok = metrics_series(
+        metrics_define("logagent_cp_connects_total", METRIC_COUNTER,
+                       "Subscriptions accepted.", NULL), NULL);
+    cp->m_connects_denied = metrics_series(
+        metrics_define("logagent_cp_connects_denied_total", METRIC_COUNTER,
+                       "Subscriptions refused.", NULL), NULL);
+    cp->m_drops = metrics_series(
+        metrics_define("logagent_cp_subscriber_drops_total", METRIC_COUNTER,
+                       "Subscribers dropped after being accepted.", NULL), NULL);
+    cp->m_events = metrics_series(
+        metrics_define("logagent_cp_events_total", METRIC_COUNTER,
+                       "Pod changes seen, before fan-out.", NULL), NULL);
+    cp->m_bytes = metrics_series(
+        metrics_define("logagent_cp_sent_bytes_total", METRIC_COUNTER,
+                       "Bytes written to subscribers.", NULL), NULL);
+
+    cp->route = (http_route){ .path = CP_ROUTE, .fn = on_subscribe, .ud = cp };
+
+    http_server_config scfg = {
+        .listen           = cfg->listen,
+        .max_conns        = cp->sub_cap + 8, /* room to answer a refusal */
+        .max_stream_bytes = cfg->max_stream_bytes,
+        .routes           = &cp->route,
+        .route_count      = 1,
+        .what             = CP_ROUTE,
+    };
+    cp->http = http_server_start_cfg(loop, &scfg);
+    if (!cp->http) {
+        free(cp->subs);
+        free(cp);
+        return NULL;
+    }
+
+    podcache_set_observer(cp->cache, on_change, cp);
+    cp->keepalive = loop_timer_add(loop, cp->keepalive_ms, cp->keepalive_ms, keepalive_tick, cp);
+    return cp;
+}
+
+void cpserver_free(cpserver *cp)
+{
+    if (!cp)
+        return;
+    podcache_set_observer(cp->cache, NULL, NULL);
+    if (cp->keepalive)
+        loop_timer_cancel(cp->loop, cp->keepalive);
+    http_server_stop(cp->http);
+    buf_free(&cp->scratch);
+    free(cp->subs);
+    free(cp);
+}

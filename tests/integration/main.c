@@ -4206,6 +4206,172 @@ static void scenario_k8s_app_label_first_wins(void)
  * looking at what a real cluster resolved to, where four control-plane pods
  * were shipping as app="unknown".
  */
+/* ------------------------------------------------------ control plane -- */
+
+/* The same pod as POD_LIST, plus the two fields the fan-out needs: which node
+ * it is on, and its address. Both processes here live on the loopback, so the
+ * subscribing agent's peer address is 127.0.0.1 -- and the pod that claims
+ * that address is what tells the control plane which node the subscriber is.
+ * That is the mechanism under test as much as the labels are: an agent does
+ * not get to say which node's pods it would like. */
+#define CP_POD_LIST(app_value)                                                                     \
+    "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[{"                  \
+    "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","               \
+    "\"resourceVersion\":\"7\",\"labels\":{\"app\":\"" app_value "\",\"tier\":\"backend\"},"       \
+    "\"annotations\":{\"logagent.dev/note\":\"hello\"}},"                                          \
+    "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}}]}"
+
+/* Starts a logagent in --control-plane mode against the stub apiserver.
+ * Returns the port its fan-out listens on. */
+static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port)
+{
+    char token[PATH_MAX];
+    write_token(e, token, sizeof(token));
+
+    int fan = g_next_port++;
+    int tel = g_next_port++;
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/cp.yaml", e->root);
+    FILE *f = fopen(path, "we");
+    CHECK(f != NULL);
+    if (!f)
+        return -1;
+    /* Sinks and routes are ignored in this mode -- it never reads a log -- but
+     * they are still bound and validated, which is deliberate: one ConfigMap
+     * serves both roles, so a typo should fail on the Deployment too. */
+    fprintf(f,
+            "enrich:\n"
+            "  kubernetes:\n"
+            "    enabled: true\n"
+            "    plaintext: true\n"
+            "    endpoint: \"127.0.0.1:%d\"\n"
+            "    token_file: \"%s\"\n"
+            "    resync: 1s\n"
+            "control_plane:\n"
+            "  listen: \"127.0.0.1:%d\"\n"
+            "  keepalive: 1s\n"
+            "sinks:\n"
+            "  - { name: out, type: stdout, path: \"%s/cp-out.ndjson\" }\n"
+            "routes:\n"
+            "  - { match: {}, sinks: [out] }\n"
+            "shutdown: { drain_timeout: 200ms }\n",
+            api_port, token, fan, e->root);
+    fclose(f);
+
+    char addr[64];
+    snprintf(addr, sizeof(addr), "127.0.0.1:%d", tel);
+
+    char *const argv[] = {
+        (char *)g_binary, (char *)"--control-plane", (char *)"-c", path,
+        (char *)"-a",     addr,                      (char *)"-l", (char *)"warn",
+        NULL,
+    };
+    if (it_spawn(proc, argv, e->errlog) != 0) {
+        test_failf(__FILE__, __LINE__, "cannot start the control plane");
+        return -1;
+    }
+    if (!it_wait_port(tel, 5000)) {
+        test_failf(__FILE__, __LINE__, "control plane did not come up");
+        return -1;
+    }
+    *telemetry_port = tel;
+    return fan;
+}
+
+/* An agent that never speaks to the apiserver at all, fed by a control plane
+ * that does. The label has to arrive by the same route and mean the same
+ * thing, or the whole point of the split is lost. */
+static void scenario_control_plane_end_to_end(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, CP_POD_LIST("checkout"));
+
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel);
+    if (fan < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+
+    /* Nothing is served before the control plane's own list lands. */
+    CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 1, 8000));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  workload_metrics: true\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 2s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               fan, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    /* Subscribed, and holding a complete snapshot. */
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+
+    write_lines(log, 2, "enriched from a control plane");
+    if (expect_lines(&e, 2, 8000)) {
+        it_lines l   = it_read_lines(e.out);
+        char    *app = it_json_str(l.line[0], "app");
+        CHECK_STR(app ? app : "", "checkout");
+        free(app);
+        it_free_lines(&l);
+    }
+
+    /* The counters carry it too, which means the tailer resolved it before
+     * the first record existed -- the same requirement as the direct path. */
+    unsigned long long records = 0;
+    CHECK(it_metric(e.port,
+                    "logagent_records_emitted_total{namespace=\"prod\",pod=\"api-0\","
+                    "container=\"app\",app=\"checkout\"}",
+                    &records));
+    CHECK(records >= 2);
+
+    /* One pod, delivered over the wire rather than listed locally. */
+    unsigned long long pods = 0;
+    it_metric(e.port, "logagent_k8s_pods", &pods);
+    CHECK_U64(pods, 1);
+
+    /* And the agent never went near the apiserver: the stub saw exactly the
+     * one client, the control plane. */
+    unsigned long long lists = 0;
+    it_metric(e.port, "logagent_k8s_lists_total", &lists);
+    CHECK_U64(lists, 0);
+
+    /* The control plane counted a subscriber. */
+    unsigned long long subs = 0;
+    CHECK(it_metric(tel, "logagent_cp_subscribers", &subs));
+    CHECK_U64(subs, 1);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_kill(&cp);
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_k8s_static_pod(void)
 {
     env e;
@@ -5688,6 +5854,7 @@ int main(int argc, char **argv)
     test_run("k8s app label fallbacks", scenario_k8s_app_label_fallback);
     test_run("k8s app label first wins", scenario_k8s_app_label_first_wins);
     test_run("k8s static pod identity", scenario_k8s_static_pod);
+    test_run("control plane end to end", scenario_control_plane_end_to_end);
     test_run("k8s workload dimensions", scenario_k8s_workload_dimensions);
     test_run("route istio by response code", scenario_route_istio_by_response_code);
     test_run("route istio from a text access log",

@@ -17,7 +17,11 @@
 #include <malloc.h>
 #endif
 
+#include <getopt.h>
+
 #include "checkpoint.h"
+#include "cpclient.h"
+#include "cpserver.h"
 #include "config.h"
 #include "k8s.h"
 #include "log.h"
@@ -62,6 +66,9 @@ typedef struct {
     pipeline    *pipe;
     config      *cfg;
     k8s         *k8s;
+    cpclient    *cpc; /* the other way to fill the same cache */
+    cpserver    *cps; /* control-plane mode only */
+    bool         control_plane;
     pod_meta     meta;
 
     const char *config_path;
@@ -100,6 +107,7 @@ static void usage(FILE *out, const char *argv0)
             "logagent %s -- lightweight Kubernetes log agent\n"
             "\n"
             "usage: %s [options]\n"
+            "  --control-plane  watch the whole cluster and serve pod metadata to agents\n"
             "  -c PATH   configuration file (default: %s)\n"
             "  -t        check the configuration and exit\n"
             "\n"
@@ -363,17 +371,123 @@ static bool build_sinks(agent *a)
 
 /* ---------------------------------------------------------------- driver -- */
 
+/* Whichever of the two pod-metadata clients was built. They have the same
+ * three entry points on purpose, so nothing above here has to care. */
+static void podsrc_tick(agent *a, uint64_t now)
+{
+    if (a->k8s)
+        k8s_tick(a->k8s, now);
+    else if (a->cpc)
+        cpclient_tick(a->cpc, now);
+}
+
+static bool podsrc_ready(const agent *a)
+{
+    if (a->k8s)
+        return k8s_ready(a->k8s);
+    if (a->cpc)
+        return cpclient_ready(a->cpc);
+    return false;
+}
+
+/* Reads a mounted secret. Trailing newline stripped, because every way of
+ * putting one in a file adds one and no bearer token ever ends in one. */
+static bool read_secret(const char *path, char *out, size_t cap)
+{
+    FILE *f = fopen(path, "re");
+    if (!f) {
+        log_error("cannot read %s: %s", path, strerror(errno));
+        return false;
+    }
+    size_t n = fread(out, 1, cap - 1, f);
+    fclose(f);
+    out[n] = '\0';
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r'))
+        out[--n] = '\0';
+    if (n == 0) {
+        log_error("%s is empty", path);
+        return false;
+    }
+    return true;
+}
+
+/* Control-plane mode: no files, no sinks, no queue. One apiserver watch and a
+ * fan-out, both driven from here for the same reason the agent's is. */
+static bool cp_work(void *ud)
+{
+    agent *a = ud;
+    k8s_tick(a->k8s, loop_now_ms(a->loop));
+    return false;
+}
+
+static bool is_ready(void *ud);
+
+/* The control plane: one cluster-wide apiserver watch, and a listener that
+ * hands each agent the slice for its own node. No files, no sinks, no queue,
+ * no checkpoint -- it never reads a log. */
+static int run_control_plane(agent *a)
+{
+    if (!a->cfg->enrich.kubernetes) {
+        log_error("--control-plane has nothing to do with enrich.kubernetes.enabled false");
+        return 1;
+    }
+    if (a->cfg->enrich.source == POD_SOURCE_CONTROL_PLANE) {
+        log_error("--control-plane with enrich.kubernetes.source: control_plane -- a control "
+                  "plane watches the apiserver; it does not subscribe to another one");
+        return 1;
+    }
+
+    k8s_config kcfg = {
+        .all_nodes          = true,
+        .endpoint           = a->cfg->enrich.endpoint,
+        .ca_file            = a->cfg->enrich.ca_file,
+        .token_file         = a->cfg->enrich.token_file,
+        .insecure           = a->cfg->enrich.insecure,
+        .plaintext          = a->cfg->enrich.plaintext,
+        .resync_ms          = a->cfg->enrich.resync_ms,
+        .max_labels_per_pod = a->cfg->enrich.max_labels_per_pod,
+        .max_pods           = a->cfg->enrich.max_pods,
+    };
+    if (!(a->k8s = k8s_new(a->loop, &kcfg)))
+        return 1;
+
+    char token[512] = { 0 };
+    if (a->cfg->control_plane.token_file &&
+        !read_secret(a->cfg->control_plane.token_file, token, sizeof(token)))
+        return 1;
+
+    cpserver_config scfg = {
+        .listen           = a->cfg->control_plane.listen,
+        .cache            = k8s_podcache(a->k8s),
+        .max_subscribers  = a->cfg->control_plane.max_subscribers,
+        .keepalive_ms     = a->cfg->control_plane.keepalive_ms,
+        .max_stream_bytes = (size_t)a->cfg->control_plane.subscriber_buffer,
+        .token            = token[0] ? token : NULL,
+    };
+    if (!(a->cps = cpserver_new(a->loop, &scfg)))
+        return 1;
+
+    a->server = http_server_start(a->loop, a->cfg->telemetry.listen, is_ready, a);
+    if (!a->server)
+        return 1;
+
+    loop_set_work(a->loop, cp_work, a);
+    log_info("logagent %s control plane started", LOGAGENT_VERSION);
+    int rc = loop_run(a->loop) == 0 ? 0 : 1;
+    log_info("logagent control plane stopped");
+    return rc;
+}
+
 static bool agent_work(void *ud)
 {
     agent *a    = ud;
     bool   more = watcher_work(a->watcher);
 
     uint64_t now = loop_now_ms(a->loop);
-    /* The apiserver client is driven from here rather than from a timer of its
-     * own: it has to make progress even when no logs are moving, and the work
-     * function is the one thing that always runs. */
-    if (a->k8s)
-        k8s_tick(a->k8s, now);
+    /* Whichever pod-metadata client exists is driven from here rather than
+     * from a timer of its own: it has to make progress even when no logs are
+     * moving, and the work function is the one thing that always runs. */
+    podsrc_tick(a, now);
 
     uint64_t live_before = record_live_count();
     for (unsigned i = 0; i < a->sink_count; i++) {
@@ -490,6 +604,13 @@ static void on_checkpoint_timer(void *ud)
 static bool is_ready(void *ud)
 {
     const agent *a = ud;
+    /* For a control plane, ready means "I hold a complete picture of the
+     * cluster". A replica that answered before its first list finished would
+     * be telling every agent that its node has no pods -- and an agent cannot
+     * tell that from the truth. Staying out of the Service endpoints until
+     * then is the cheapest place to prevent it. */
+    if (a->control_plane)
+        return a->k8s && k8s_ready(a->k8s);
     return a->ready;
 }
 
@@ -662,7 +783,14 @@ int main(int argc, char **argv)
     bool check_only      = false;
 
     int opt;
-    while ((opt = getopt(argc, argv, "c:td:p:o:b:a:l:Vh")) != -1) {
+    /* getopt_long only for the one long-only option: --control-plane has no
+     * short form because every sensible letter is taken and -C reads as a typo
+     * for -c, which would silently start the wrong role. */
+    static const struct option LONG_OPTS[] = {
+        { "control-plane", no_argument, NULL, 1000 },
+        { 0, 0, 0, 0 },
+    };
+    while ((opt = getopt_long(argc, argv, "c:td:p:o:b:a:l:Vh", LONG_OPTS, NULL)) != -1) {
         switch (opt) {
         case 'c':
             a.config_path   = optarg;
@@ -701,6 +829,9 @@ int main(int argc, char **argv)
             }
             a.ov.have_level = true;
             log_set_level(a.ov.level);
+            break;
+        case 1000:
+            a.control_plane = true;
             break;
         case 'V':
             printf("%s\n", LOGAGENT_VERSION);
@@ -747,6 +878,11 @@ int main(int argc, char **argv)
     apply_overrides(a.cfg, &a.ov);
     log_set_level(a.cfg->telemetry.level);
 
+    if (a.control_plane) {
+        rc = run_control_plane(&a);
+        goto out;
+    }
+
     log_info("logagent %s starting (config: %s, pods: %s)", LOGAGENT_VERSION, a.config_path,
              a.cfg->input.pods_dir);
 
@@ -788,9 +924,31 @@ int main(int argc, char **argv)
             .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
             .max_pods           = a.cfg->enrich.max_pods,
         };
-        a.k8s = k8s_new(a.loop, &kcfg);
-        if (a.k8s) {
-            k8s_pod_meta(a.k8s, &a.meta);
+        if (a.cfg->enrich.source == POD_SOURCE_CONTROL_PLANE) {
+            char token[512] = { 0 };
+            if (a.cfg->enrich.control_plane.token_file &&
+                !read_secret(a.cfg->enrich.control_plane.token_file, token, sizeof(token)))
+                goto out;
+
+            cpclient_config ccfg = {
+                .endpoint           = a.cfg->enrich.control_plane.endpoint,
+                .node               = getenv("NODE_NAME"),
+                .token              = token[0] ? token : NULL,
+                .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
+                .max_pods           = a.cfg->enrich.max_pods,
+                .reconnect_min_ms   = a.cfg->enrich.control_plane.reconnect_min_ms,
+                .reconnect_max_ms   = a.cfg->enrich.control_plane.reconnect_max_ms,
+            };
+            a.cpc = cpclient_new(a.loop, &ccfg);
+            if (a.cpc)
+                cpclient_pod_meta(a.cpc, &a.meta);
+        } else {
+            a.k8s = k8s_new(a.loop, &kcfg);
+            if (a.k8s)
+                k8s_pod_meta(a.k8s, &a.meta);
+        }
+
+        if (a.k8s || a.cpc) {
             pipeline_set_pod_meta(a.pipe, &a.meta);
 
             /* Wait briefly for the first pod list before anything is read.
@@ -801,12 +959,12 @@ int main(int argc, char **argv)
              * of hundred milliseconds of logs staying on disk, where they were
              * anyway. It is bounded, and it is never fatal. */
             uint64_t deadline = now_mono_ms() + a.cfg->enrich.startup_grace_ms;
-            while (!k8s_ready(a.k8s) && now_mono_ms() < deadline) {
-                k8s_tick(a.k8s, now_mono_ms());
+            while (!podsrc_ready(&a) && now_mono_ms() < deadline) {
+                podsrc_tick(&a, now_mono_ms());
                 if (loop_run_once(a.loop, 20) != 0)
                     break;
             }
-            if (!k8s_ready(a.k8s))
+            if (!podsrc_ready(&a))
                 log_info("kubernetes: no pod list after %llums; starting without it",
                          (unsigned long long)a.cfg->enrich.startup_grace_ms);
         }
@@ -865,6 +1023,8 @@ int main(int argc, char **argv)
     log_info("logagent stopped");
 
 out:
+    cpserver_free(a.cps);
+    cpclient_free(a.cpc);
     k8s_free(a.k8s);
     watcher_free(a.watcher);
     pipeline_free(a.pipe);

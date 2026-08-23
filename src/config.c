@@ -710,6 +710,47 @@ static bool bind_shutdown(binder *b, yaml_node *root)
                          &b->c->shutdown.drain_timeout_ms);
 }
 
+static bool bind_pod_source(binder *b, yaml_node *k, enrich_config *en)
+{
+    yaml_node *n = yaml_map_get(k, "source");
+    if (!n)
+        return true;
+    const char *s;
+    if (!yaml_as_string(n, &s)) {
+        berr(b, n->line, "enrich.kubernetes.source must be a value");
+        return false;
+    }
+    if (strcmp(s, "apiserver") == 0) {
+        en->source = POD_SOURCE_APISERVER;
+    } else if (strcmp(s, "control_plane") == 0) {
+        en->source = POD_SOURCE_CONTROL_PLANE;
+    } else {
+        berr(b, n->line,
+             "enrich.kubernetes.source must be \"apiserver\" or \"control_plane\", not \"%s\"",
+             s);
+        return false;
+    }
+    return true;
+}
+
+static bool bind_cp_client(binder *b, yaml_node *k, enrich_config *en)
+{
+    yaml_node *n = yaml_map_get(k, "control_plane");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "enrich.kubernetes.control_plane"))
+        return false;
+
+    return bind_string(b, n, "endpoint", "enrich.kubernetes.control_plane.endpoint",
+                       &en->control_plane.endpoint) &&
+           bind_string(b, n, "token_file", "enrich.kubernetes.control_plane.token_file",
+                       &en->control_plane.token_file) &&
+           bind_duration(b, n, "reconnect_min", "enrich.kubernetes.control_plane.reconnect_min",
+                         50, 60000, &en->control_plane.reconnect_min_ms) &&
+           bind_duration(b, n, "reconnect_max", "enrich.kubernetes.control_plane.reconnect_max",
+                         1000, 600000, &en->control_plane.reconnect_max_ms);
+}
+
 static bool bind_enrich(binder *b, yaml_node *root)
 {
     yaml_node *n = yaml_map_get(root, "enrich");
@@ -747,7 +788,30 @@ static bool bind_enrich(binder *b, yaml_node *root)
            bind_string(b, k, "ca_file", "enrich.kubernetes.ca_file", &en->ca_file) &&
            bind_string(b, k, "token_file", "enrich.kubernetes.token_file", &en->token_file) &&
            bind_bool(b, k, "insecure", "enrich.kubernetes.insecure", &en->insecure) &&
-           bind_bool(b, k, "plaintext", "enrich.kubernetes.plaintext", &en->plaintext);
+           bind_bool(b, k, "plaintext", "enrich.kubernetes.plaintext", &en->plaintext) &&
+           bind_pod_source(b, k, en) && bind_cp_client(b, k, en);
+}
+
+/* The control plane's own settings. Bound whatever the mode, so that a
+ * DaemonSet and a Deployment can share one ConfigMap and a typo is still an
+ * error on both. */
+static bool bind_control_plane(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "control_plane");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "control_plane"))
+        return false;
+
+    control_plane_config *cp = &b->c->control_plane;
+    return bind_string(b, n, "listen", "control_plane.listen", &cp->listen) &&
+           bind_u32(b, n, "max_subscribers", "control_plane.max_subscribers", 1, 8192,
+                    &cp->max_subscribers) &&
+           bind_duration(b, n, "keepalive", "control_plane.keepalive", 1000, 600000,
+                         &cp->keepalive_ms) &&
+           bind_size(b, n, "subscriber_buffer", "control_plane.subscriber_buffer", 64u << 10,
+                     64u << 20, &cp->subscriber_buffer) &&
+           bind_string(b, n, "token_file", "control_plane.token_file", &cp->token_file);
 }
 
 static bool bind_telemetry(binder *b, yaml_node *root)
@@ -1293,6 +1357,15 @@ config *config_defaults(void)
     c->enrich.max_labels_per_pod = 32;
     c->enrich.max_pods           = 512;
     c->enrich.startup_grace_ms   = 2000;
+    /* source defaults to apiserver, which is zero, so an existing deployment
+     * that says nothing keeps the behaviour it has. */
+    c->enrich.control_plane.reconnect_min_ms = 250;
+    c->enrich.control_plane.reconnect_max_ms = 30000;
+
+    c->control_plane.listen          = "0.0.0.0:9551";
+    c->control_plane.max_subscribers = 256;
+    c->control_plane.keepalive_ms    = 20000;
+    c->control_plane.subscriber_buffer = 1u << 20;
     /* The label lists behind each dimension.
      *
      * Chosen by looking at what pods in a real cluster actually carry, not at
@@ -1404,6 +1477,7 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
      * exist before routes can name them. */
     bool ok = bind_input(&b, root) && bind_checkpoint(&b, root) && bind_buffer(&b, root) &&
               bind_telemetry(&b, root) && bind_shutdown(&b, root) && bind_enrich(&b, root) &&
+              bind_control_plane(&b, root) &&
               bind_parse(&b, root) &&
               bind_sinks(&b, root) && bind_routes(&b, root);
 
@@ -1572,6 +1646,35 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
         { cur->enrich.max_labels_per_pod != next->enrich.max_labels_per_pod,
           "enrich.kubernetes.max_labels_per_pod" },
         { cur->enrich.max_pods != next->enrich.max_pods, "enrich.kubernetes.max_pods" },
+
+        /* Same reason as the block above, one layer out: which client exists
+         * is decided once, at startup, and the client itself copies its
+         * endpoint and its backoff when it is built. A reload that changed one
+         * would be accepted and then ignored, which is the failure this list
+         * exists to prevent. */
+        { cur->enrich.source != next->enrich.source, "enrich.kubernetes.source" },
+        { differs(cur->enrich.control_plane.endpoint, next->enrich.control_plane.endpoint),
+          "enrich.kubernetes.control_plane.endpoint" },
+        { differs(cur->enrich.control_plane.token_file, next->enrich.control_plane.token_file),
+          "enrich.kubernetes.control_plane.token_file" },
+        { cur->enrich.control_plane.reconnect_min_ms != next->enrich.control_plane.reconnect_min_ms,
+          "enrich.kubernetes.control_plane.reconnect_min" },
+        { cur->enrich.control_plane.reconnect_max_ms != next->enrich.control_plane.reconnect_max_ms,
+          "enrich.kubernetes.control_plane.reconnect_max" },
+
+        /* The listener is an open socket and the rest are sized tables and
+         * buffers, so all of it is startup-only -- telemetry.listen is refused
+         * for exactly the same reason. */
+        { differs(cur->control_plane.listen, next->control_plane.listen),
+          "control_plane.listen" },
+        { cur->control_plane.max_subscribers != next->control_plane.max_subscribers,
+          "control_plane.max_subscribers" },
+        { cur->control_plane.keepalive_ms != next->control_plane.keepalive_ms,
+          "control_plane.keepalive" },
+        { cur->control_plane.subscriber_buffer != next->control_plane.subscriber_buffer,
+          "control_plane.subscriber_buffer" },
+        { differs(cur->control_plane.token_file, next->control_plane.token_file),
+          "control_plane.token_file" },
     };
 
     for (size_t i = 0; i < LA_ARRAY_LEN(fixed); i++) {

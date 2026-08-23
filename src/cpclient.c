@@ -1,0 +1,384 @@
+/* cpclient.c -- see cpclient.h. */
+#include "cpclient.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "http.h"
+#include "json.h"
+#include "log.h"
+#include "metrics.h"
+#include "podcache.h"
+#include "util.h"
+
+/* Longer than the control plane's keepalive with room to spare. A silent
+ * connection is normal -- a node whose pods are not changing produces nothing
+ * -- so the keepalive is the only thing that distinguishes quiet from wedged,
+ * and this deadline is what acts on the difference. */
+#define CP_IDLE_MS 90000u
+
+/* One frame is a pod's metadata. Anything approaching this is not that. */
+#define CP_MAX_FRAME (1u << 20)
+
+typedef enum {
+    CP_START = 0,
+    CP_STREAMING,
+    CP_BACKOFF,
+} cp_state;
+
+struct cpclient {
+    evloop      *loop;
+    http_client *http;
+    podcache    *cache;
+
+    char host[256];
+    char node[256];
+    char auth[640];
+    bool have_auth;
+
+    cp_state state;
+    unsigned attempt;
+    uint64_t next_ms;
+    uint64_t min_ms;
+    uint64_t max_ms;
+    uint64_t last_good_ms;
+
+    /* The stream, reassembled into whole lines. */
+    buf   stream;
+    arena events;
+
+    char err[192];
+    bool have_err;
+
+    metric *m_connects;
+    metric *m_failures;
+    metric *m_events;
+    metric *m_connected;
+    metric *m_synced;
+    metric *m_stale;
+    metric *m_pods;
+};
+
+/* ------------------------------------------------------------- plumbing -- */
+
+static void start_subscribe(cpclient *cc, uint64_t now_ms);
+
+static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...) LA_PRINTF(3, 4);
+
+static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(cc->err, sizeof(cc->err), fmt, ap);
+    va_end(ap);
+
+    metric_inc(cc->m_failures);
+    metric_set(cc->m_connected, 0);
+
+    unsigned shift = cc->attempt > 7 ? 7 : cc->attempt;
+    uint64_t delay = cc->min_ms << shift;
+    if (delay > cc->max_ms)
+        delay = cc->max_ms;
+    /* Jitter is not cosmetic here. The stampede this architecture removes from
+     * the apiserver reappears against the control plane the moment a replica
+     * restarts: every agent notices within one round trip and comes back in
+     * lockstep. */
+    delay = jitter_ms(delay);
+    cc->attempt++;
+
+    cc->state   = CP_BACKOFF;
+    cc->next_ms = now_ms + delay;
+
+    /* Loud once, then quiet. Enrichment is stale, not broken: the cache is
+     * still answering and records are still shipping. */
+    if (!cc->have_err)
+        log_warn("control plane: %s (enrichment is stale; retrying in %llums)", cc->err,
+                 (unsigned long long)delay);
+    else
+        log_debug("control plane: %s (attempt %u)", cc->err, cc->attempt);
+    cc->have_err = true;
+}
+
+/* ---------------------------------------------------------------- events -- */
+
+static void handle_event(cpclient *cc, const char *line, size_t len)
+{
+    arena_reset(&cc->events);
+
+    json_value *ev = json_parse_object(&cc->events, line, len);
+    if (!ev)
+        return;
+
+    jstr type = jstr_of(json_object_get(ev, "type"));
+    if (!type.s)
+        return;
+
+    metric_inc(cc->m_events);
+    cc->last_good_ms = now_mono_ms();
+
+    if (JSTR_IS(type, "KEEPALIVE"))
+        return;
+
+    /* A kind this build does not know is skipped, not an error. That is what
+     * lets the control plane start pushing something else -- routing rules
+     * from a CRD, say -- to the agents that understand it without a flag day
+     * across every node in the cluster. */
+    jstr kind = jstr_of(json_object_get(ev, "kind"));
+    if (!JSTR_IS(kind, "Pod"))
+        return;
+
+    if (JSTR_IS(type, "SYNCED")) {
+        /* The snapshot is complete: whatever it did not mention is gone. */
+        uint32_t dropped = podcache_sweep(cc->cache);
+        bool     first   = !podcache_synced(cc->cache);
+        podcache_set_synced(cc->cache, true);
+        metric_set(cc->m_synced, 1);
+        if (first)
+            log_info("control plane: %u pod(s) on %s", podcache_count(cc->cache), cc->node);
+        else
+            log_debug("control plane: resynchronised, %u pod(s), %u gone",
+                      podcache_count(cc->cache), dropped);
+        return;
+    }
+
+    const json_value *obj = json_object_get(ev, "object");
+    if (!obj)
+        return;
+
+    if (JSTR_IS(type, "DELETED")) {
+        const json_value *meta = json_object_get(obj, "metadata");
+        char              uid[PODCACHE_UID_MAX];
+        if (jstr_copy(uid, sizeof(uid), jstr_of(json_object_get(meta, "uid"))))
+            podcache_remove(cc->cache, uid);
+        return;
+    }
+
+    /* ADDED and MODIFIED are both "this is the pod now". */
+    podcache_put(cc->cache, obj);
+}
+
+static bool on_chunk(void *ud, const char *data, size_t len)
+{
+    cpclient *cc = ud;
+
+    if (buf_append(&cc->stream, data, len) != 0)
+        return false;
+
+    /* One JSON object per line. A partial line stays in the buffer until the
+     * rest of it turns up. */
+    size_t start = 0;
+    for (size_t i = 0; i < cc->stream.len; i++) {
+        if (cc->stream.p[i] != '\n')
+            continue;
+        if (i > start)
+            handle_event(cc, cc->stream.p + start, i - start);
+        start = i + 1;
+    }
+    if (start > 0) {
+        memmove(cc->stream.p, cc->stream.p + start, cc->stream.len - start);
+        cc->stream.len -= start;
+    }
+    return cc->stream.len <= CP_MAX_FRAME;
+}
+
+static void on_done(void *ud, const http_response *r)
+{
+    cpclient *cc  = ud;
+    uint64_t  now = now_mono_ms();
+
+    buf_reset(&cc->stream);
+    metric_set(cc->m_connected, 0);
+
+    if (!r->ok) {
+        fail(cc, now, "subscribing: %s", r->error);
+        return;
+    }
+    if (r->status == 401 || r->status == 403) {
+        fail(cc, now, "subscribing: HTTP %d -- check the shared secret", r->status);
+        return;
+    }
+    if (r->status == 409) {
+        fail(cc, now,
+             "subscribing: the control plane does not recognise this pod's address, so it "
+             "cannot tell which node to send");
+        return;
+    }
+    if (r->status != 200) {
+        fail(cc, now, "subscribing: HTTP %d", r->status);
+        return;
+    }
+
+    /* A clean end is not an error -- the control plane closes on shutdown --
+     * but it still goes through the backoff so a replica that closes as fast
+     * as it accepts cannot become a connect storm. */
+    fail(cc, now, "the subscription ended");
+}
+
+static void start_subscribe(cpclient *cc, uint64_t now_ms)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "/v1/subscribe?node=%s", cc->node);
+
+    http_header hdrs[2];
+    size_t      nh  = 0;
+    hdrs[nh++]      = (http_header){ "Accept", "application/x-ndjson" };
+    if (cc->have_auth)
+        hdrs[nh++] = (http_header){ "Authorization", cc->auth };
+
+    /* Everything currently held is provisional until the snapshot confirms it.
+     * Marking here rather than on SYNCED is what makes a reconnect reconcile:
+     * anything the fresh snapshot does not mention is swept when it ends. */
+    podcache_mark_unseen(cc->cache);
+    buf_reset(&cc->stream);
+
+    cc->state = CP_STREAMING;
+    metric_inc(cc->m_connects);
+    if (!http_request_stream(cc->http, "GET", path, hdrs, nh, NULL, 0, on_chunk, on_done, cc))
+        fail(cc, now_ms, "could not start the subscription");
+    else
+        metric_set(cc->m_connected, 1);
+}
+
+/* -------------------------------------------------------------------- api -- */
+
+uint64_t cpclient_tick(cpclient *cc, uint64_t now_ms)
+{
+    http_tick(cc->http, now_ms);
+
+    metric_set(cc->m_stale, cc->last_good_ms ? (now_mono_ms() - cc->last_good_ms) / 1000u : 0);
+
+    switch (cc->state) {
+    case CP_STREAMING:
+        return 1000;
+    case CP_BACKOFF:
+        if (now_ms < cc->next_ms)
+            return cc->next_ms - now_ms;
+        start_subscribe(cc, now_ms);
+        return 100;
+    case CP_START:
+        start_subscribe(cc, now_ms);
+        return 100;
+    }
+    return 1000;
+}
+
+void cpclient_pod_meta(cpclient *cc, pod_meta *out)
+{
+    podcache_pod_meta(cc->cache, out);
+}
+
+bool cpclient_ready(const cpclient *cc)
+{
+    return podcache_synced(cc->cache);
+}
+
+/* --------------------------------------------------------------- lifetime -- */
+
+cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
+{
+    if (!cfg->node || !*cfg->node) {
+        log_error("a control-plane subscription needs $NODE_NAME to know whose pods to ask "
+                  "for; set it from the Downward API or turn enrich.kubernetes off");
+        return NULL;
+    }
+    if (!cfg->endpoint || !*cfg->endpoint) {
+        log_error("enrich.kubernetes.control_plane.endpoint is not set");
+        return NULL;
+    }
+
+    cpclient *cc = calloc(1, sizeof(*cc));
+    if (!cc)
+        return NULL;
+
+    cc->loop   = l;
+    cc->min_ms = cfg->reconnect_min_ms ? cfg->reconnect_min_ms : 250;
+    cc->max_ms = cfg->reconnect_max_ms ? cfg->reconnect_max_ms : 30000;
+    str_copy(cc->node, sizeof(cc->node), cfg->node);
+    arena_init(&cc->events, 16 * 1024);
+
+    if (cfg->token && *cfg->token) {
+        snprintf(cc->auth, sizeof(cc->auth), "Bearer %s", cfg->token);
+        cc->have_auth = true;
+    }
+
+    uint16_t    port  = 9551;
+    const char *colon = strrchr(cfg->endpoint, ':');
+    if (colon && colon[1]) {
+        size_t n = (size_t)(colon - cfg->endpoint);
+        if (n >= sizeof(cc->host))
+            n = sizeof(cc->host) - 1;
+        memcpy(cc->host, cfg->endpoint, n);
+        cc->host[n] = '\0';
+        port        = (uint16_t)strtoul(colon + 1, NULL, 10);
+    } else {
+        str_copy(cc->host, sizeof(cc->host), cfg->endpoint);
+    }
+
+    cc->m_connects = metrics_series(
+        metrics_define("logagent_cp_client_connects_total", METRIC_COUNTER,
+                       "Subscriptions started.", NULL), NULL);
+    cc->m_failures = metrics_series(
+        metrics_define("logagent_cp_client_failures_total", METRIC_COUNTER,
+                       "Subscriptions that ended without being replaced.", NULL), NULL);
+    cc->m_events = metrics_series(
+        metrics_define("logagent_cp_client_events_total", METRIC_COUNTER,
+                       "Frames received from the control plane.", NULL), NULL);
+    cc->m_connected = metrics_series(
+        metrics_define("logagent_cp_client_connected", METRIC_GAUGE,
+                       "Whether a subscription is currently open.", NULL), NULL);
+    cc->m_synced = metrics_series(
+        metrics_define("logagent_cp_client_synced", METRIC_GAUGE,
+                       "Whether a complete snapshot has ever been received.", NULL), NULL);
+    /* The one to alert on. Serving stale metadata for ever while looking
+     * perfectly healthy is the failure this architecture introduces, and it is
+     * invisible without this. */
+    cc->m_stale = metrics_series(
+        metrics_define("logagent_cp_client_stale_seconds", METRIC_GAUGE,
+                       "Seconds since anything was last heard from the control plane.", NULL),
+        NULL);
+    cc->m_pods = metrics_series(
+        metrics_define("logagent_k8s_pods", METRIC_GAUGE, "Pods on this node in the cache.", NULL),
+        NULL);
+
+    podcache_config pcfg = {
+        .max_labels_per_pod = cfg->max_labels_per_pod,
+        .max_pods           = cfg->max_pods,
+        .pods               = cc->m_pods,
+    };
+    if (!(cc->cache = podcache_new(&pcfg)))
+        goto fail;
+
+    http_config hcfg = {
+        .host               = cc->host,
+        .port               = port,
+        .tls                = false,
+        .connect_timeout_ms = 5000,
+        /* Streaming, so this is an idle deadline re-armed by every byte. */
+        .request_timeout_ms = CP_IDLE_MS,
+        .max_response_bytes = CP_MAX_FRAME,
+    };
+    if (!(cc->http = http_new(l, &hcfg)))
+        goto fail;
+
+    log_info("control plane: subscribing for node %s via http://%s:%u", cc->node, cc->host,
+             (unsigned)port);
+    return cc;
+
+fail:
+    podcache_free(cc->cache);
+    arena_free(&cc->events);
+    free(cc);
+    return NULL;
+}
+
+void cpclient_free(cpclient *cc)
+{
+    if (!cc)
+        return;
+    http_free(cc->http);
+    podcache_free(cc->cache);
+    buf_free(&cc->stream);
+    arena_free(&cc->events);
+    free(cc);
+}

@@ -455,6 +455,11 @@ void k8s_pod_meta(k8s *k, pod_meta *out)
     podcache_pod_meta(k->cache, out);
 }
 
+podcache *k8s_podcache(k8s *k)
+{
+    return k->cache;
+}
+
 bool k8s_ready(const k8s *k)
 {
     return podcache_synced(k->cache);
@@ -591,6 +596,12 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
         .max_labels_per_pod = cfg->max_labels_per_pod,
         .max_pods           = cfg->max_pods,
         .pods               = k->m_pods,
+        /* Cluster-wide means a control plane, which needs each pod's node to
+         * fan out by and each pod's address to tell one subscriber from
+         * another -- and needs more buckets, because a cluster's worth of pods
+         * in a table sized for a node's is an eighty-deep chain per lookup. */
+        .track_node = cfg->all_nodes,
+        .buckets    = cfg->all_nodes ? 4096 : 256,
     };
     if (!(k->cache = podcache_new(&pcfg)))
         goto fail;

@@ -31,6 +31,9 @@ struct podcache {
     uint32_t pod_count;
     uint32_t generation;
     bool     synced;
+
+    podcache_observer_fn observer;
+    void                *observer_ud;
 };
 
 /* ---------------------------------------------------------------- hashes -- */
@@ -379,6 +382,15 @@ bool podcache_put(podcache *pc, const json_value *pod)
         return true;
     }
 
+    /* Copied, not borrowed: the entry's own node string is freed a few lines
+     * below and the observer is told after that. */
+    char  prev_node_buf[256];
+    char *prev_node = NULL;
+    if (e && e->node) {
+        str_copy(prev_node_buf, sizeof(prev_node_buf), e->node);
+        prev_node = prev_node_buf;
+    }
+
     if (!e) {
         e = calloc(1, sizeof(*e));
         if (!e) {
@@ -419,6 +431,8 @@ bool podcache_put(podcache *pc, const json_value *pod)
 
     pc->generation++;
     metric_set(pc->m_pods, pc->pod_count);
+    if (pc->observer)
+        pc->observer(pc->observer_ud, PODCACHE_UPSERT, e, prev_node);
     return true;
 }
 
@@ -429,6 +443,8 @@ void podcache_remove(podcache *pc, const char *uid)
         if (strcmp(e->uid, uid) == 0) {
             *pp = e->next;
             unlink_all(pc, e);
+            if (pc->observer)
+                pc->observer(pc->observer_ud, PODCACHE_DELETE, e, e->node);
             entry_free(e);
             pc->pod_count--;
             pc->generation++;
@@ -455,6 +471,8 @@ uint32_t podcache_sweep(podcache *pc)
             if (!e->seen) {
                 *pp = next;
                 unlink_all(pc, e);
+                if (pc->observer)
+                    pc->observer(pc->observer_ud, PODCACHE_DELETE, e, e->node);
                 entry_free(e);
                 pc->pod_count--;
                 pc->generation++;
@@ -505,6 +523,12 @@ void podcache_pod_meta(podcache *pc, pod_meta *out)
     out->annotation = meta_annotation;
     out->generation = meta_generation;
     out->ud         = pc;
+}
+
+void podcache_set_observer(podcache *pc, podcache_observer_fn fn, void *ud)
+{
+    pc->observer    = fn;
+    pc->observer_ud = ud;
 }
 
 void podcache_set_synced(podcache *pc, bool synced)

@@ -149,6 +149,26 @@ void podcache_pod_meta(podcache *pc, pod_meta *out);
 
 /* ----------------------------------------------------- control plane -- */
 
+typedef enum {
+    PODCACHE_UPSERT,
+    PODCACHE_DELETE,
+} podcache_op;
+
+/* Told when the cache actually changed -- never for the status churn that
+ * podcache_put swallows, which is most of what an apiserver sends. `prev_node`
+ * is what the pod's node was before this change, so a fan-out can withdraw it
+ * from the old node's subscribers on the one occasion it moves: a pod is
+ * scheduled once and never migrates, but it does go from unscheduled (no node)
+ * to scheduled.
+ *
+ * `e` is valid only for the duration of the call, and the observer must not
+ * change the cache. */
+typedef void (*podcache_observer_fn)(void *ud, podcache_op op, const pod_entry *e,
+                                     const char *prev_node);
+
+void podcache_set_observer(podcache *pc, podcache_observer_fn fn, void *ud);
+
+
 /* The pods scheduled to one node, as a chain walked through next_by_node.
  * NULL when the node has none, or when this cache does not track nodes. */
 const pod_entry *podcache_node_first(const podcache *pc, const char *node);

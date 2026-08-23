@@ -31,6 +31,7 @@
 #include <stdint.h>
 
 #include "loop.h"
+#include "podcache.h"
 #include "route.h"
 #include "source.h"
 
@@ -77,6 +78,10 @@ uint64_t k8s_tick(k8s *k, uint64_t now_ms);
 
 /* Fills in the pod_meta view that route.c and the filters already speak. */
 void k8s_pod_meta(k8s *k, pod_meta *out);
+
+/* The cache this client fills. The control plane needs it to serve snapshots
+ * and to be told about changes; nothing else should reach in here. */
+podcache *k8s_podcache(k8s *k);
 
 /* Whether the first LIST has completed. Until then nothing is known about any
  * pod, which filters treat as "ask again later". */
