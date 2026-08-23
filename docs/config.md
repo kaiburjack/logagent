@@ -702,6 +702,55 @@ half-assembled is emitted so nothing is cut off mid-entry, and the descriptor an
 released. It is not drained to the end first — the container is still writing, and everything it
 writes from the moment the rule changed is exactly what the rule says not to collect.
 
+### Where pod metadata comes from
+
+```yaml
+enrich:
+  kubernetes:
+    enabled: true
+    source: apiserver        # apiserver | control_plane
+```
+
+**`apiserver`** (the default) is one LIST and WATCH per agent, selected on this node. That is
+the same shape the kubelet on the node already runs, and `spec.nodeName` is an indexed trigger,
+so the watches themselves are cheap. The list is not free and used to be much worse: without
+`resourceVersion=0` the apiserver treats it as a consistent read, goes to etcd, and range-scans
+*every pod in the cluster* before applying the field selector. The agent now sends it, so the
+list is served from the apiserver's watch cache and costs etcd nothing.
+
+**`control_plane`** points the agent at a `logagent --control-plane` deployment that watches the
+whole cluster once and streams this node its slice.
+
+```yaml
+enrich:
+  kubernetes:
+    source: control_plane
+    control_plane:
+      endpoint: logagent-control-plane.logagent-dev:9551
+      token_file: /etc/logagent-cp/token
+```
+
+Three things are worth understanding before choosing it.
+
+*It is not mainly a load fix.* Measured against the code, the apiserver cost was the un-versioned
+list, and that is now one query parameter. What the control plane buys is that agents need no
+pod RBAC at all — two pods may list every pod in the cluster instead of two hundred — and that
+there is somewhere to put a watch on a resource an agent cannot watch for itself. It costs a
+component, a dependency on the agent's startup path, and a second thing that can be down.
+
+*An outage degrades, it does not stop.* The agent keeps its cache and keeps shipping; it never
+falls back to the apiserver, because every agent doing that at once is the thing being avoided.
+A pod that appears during an outage is genuinely unknown, so a filter that asks about its labels
+defers the file — lossless, since the offset is remembered, but nothing ships from it until the
+control plane returns. Watch `logagent_cp_client_stale_seconds`: serving stale metadata for ever
+while looking healthy is the failure this arrangement introduces, and it is invisible without it.
+
+*Roll the binary before the ConfigMap.* An unknown key is a fatal startup error, so a ConfigMap
+carrying `source:` in front of an older binary stops log collection rather than degrading it.
+
+The control plane's own settings live under a top-level `control_plane:` block, which is ignored
+in agent mode — one configuration shape serves both roles, so a typo fails on both.
+
 ### Metadata that is not known yet
 
 > **Label and annotation filters do not work yet.** They need the apiserver watch, which needs
@@ -1000,9 +1049,17 @@ is refused whole, naming the setting:
 `input.inflight_per_file` · `checkpoint.path` · `telemetry.listen` · the set of sinks,
 including a sink's `type`, `url`, `labels` and `label_fields`
 
+And all of `enrich.kubernetes.*` — `enabled`, `source`, `resync`, `startup_grace`,
+`max_labels_per_pod`, `max_pods`, `endpoint`, `ca_file`, `token_file`, `insecure`, `plaintext`
+and the whole `control_plane` block — together with every `control_plane.*` setting. Whichever
+pod-metadata client exists is built once, at startup, and copies what it needs; there is no
+reconfigure for it. A reload that changed one would be accepted and then quietly ignored, which
+is the failure this list exists to prevent.
+
 Everything else applies in place: routes, filters, parsing, multiline and the log level, and
 also `input.scan_interval`, `input.rotated_linger`, `input.max_open_files`,
-`input.iteration_budget`, `input.start_position`, `enrich.*` and `checkpoint.interval`.
+`input.iteration_budget`, `input.start_position`, `checkpoint.interval`, and the three parts of
+`enrich` that are not about the watch — `sink_annotation`, `workload` and `workload_metrics`.
 
 There is no third category. A setting that is neither refused by name nor applied would be a
 setting the agent accepts and ignores, which is the failure mode that costs an afternoon.

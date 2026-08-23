@@ -18,7 +18,7 @@ designed to hold ~32 MB RSS while moving ~10 MB/s per node.
 | M2 | YAML config, routing, filters, multiline, JSON lifting, reload | ✅ done |
 | M3 | non-blocking TLS, HTTP client, Loki sink (protobuf + snappy) | ✅ done |
 | M4 | Cloud Logging sink, Workload Identity | ✅ done |
-| M5 | pod labels/annotations from the apiserver | ✅ done |
+| M5 | pod labels/annotations from the apiserver, or from a control plane | ✅ done |
 | M6 | image, manifests, soak and perf against the budget | |
 
 What works end to end today: the agent discovers every container log file under
