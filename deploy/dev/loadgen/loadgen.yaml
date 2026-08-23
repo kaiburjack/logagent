@@ -17,9 +17,16 @@
 # (`kind load docker-image` would normally do the middle step, but it cannot
 # see podman 6.x images -- see scripts/devpod.sh for the same incompatibility.)
 ---
-# The URL mix, as a file oha reads: eight successes to one 404 and one 500,
-# which is roughly the shape of a real service's access log and gives the
-# routing rules in agent.yaml all three response classes to sort.
+# The URL mix, as a file oha reads: roughly the shape of a real service's access
+# log -- mostly successes, with a 404 and a 500 so the routing rules in
+# agent.yaml have all three response classes to sort.
+#
+# Most of it goes through the gateway rather than straight at logdemo, because
+# a request that crosses two services writes four access log lines instead of
+# one and is the only way the *outbound* half of a sidecar's log gets written at
+# all. /chain makes two upstream calls for one inbound request, for when the
+# point is volume. Two entries still hit logdemo directly, so the single-hop
+# shape does not disappear from the data.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -27,15 +34,15 @@ metadata:
   namespace: demo
 data:
   urls: |
+    http://gateway:8080/gw/ok
+    http://gateway:8080/gw/ok
+    http://gateway:8080/gw/ok
+    http://gateway:8080/gw/ok
+    http://gateway:8080/gw/ok
+    http://gateway:8080/gw/missing
+    http://gateway:8080/gw/boom
+    http://gateway:8080/chain
     http://logdemo:8080/ok
-    http://logdemo:8080/ok
-    http://logdemo:8080/ok
-    http://logdemo:8080/ok
-    http://logdemo:8080/ok
-    http://logdemo:8080/ok
-    http://logdemo:8080/ok
-    http://logdemo:8080/ok
-    http://logdemo:8080/missing
     http://logdemo:8080/boom
 ---
 apiVersion: apps/v1
