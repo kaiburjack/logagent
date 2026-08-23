@@ -129,8 +129,23 @@ static text_mode text_mode_for(pipeline *p, const source *src)
 static void resolve_sink_override(pipeline *p, source *src)
 {
     const char *key = p->cfg->enrich.sink_annotation;
-    if (!key || !*key || !p->meta.annotation)
+    if (!key || !*key || !p->meta.annotation) {
+        /* Turning the mechanism off has to reach the files that are already
+         * open. An empty key is the documented way to disable it and it is not
+         * on the reload refusal list, so a source that resolved an override
+         * before the reload would otherwise keep routing by it for as long as
+         * the file lives -- a setting the agent accepts and then ignores,
+         * which is the one outcome docs/config.md says cannot exist.
+         *
+         * Gated on the configuration generation, so the common case is one
+         * comparison per record and not a write. */
+        if (src->sink_cfg_gen != p->cfg->generation) {
+            src->sink_cfg_gen      = p->cfg->generation;
+            src->has_sink_override = false;
+            src->sink_override     = 0;
+        }
         return;
+    }
 
     uint32_t gen = p->meta.generation ? p->meta.generation(p->meta.ud) : 1;
     if (src->sink_gen == gen && src->sink_cfg_gen == p->cfg->generation)

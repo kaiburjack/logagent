@@ -4773,6 +4773,92 @@ static void scenario_pod_annotation_overrides_sinks(void)
 
 /* And a pod can ask for nothing at all, which is how a workload opts out
  * without anybody editing the cluster's routing table. */
+/* Setting enrich.sink_annotation to the empty string is the documented way to
+ * turn the mechanism off, and it is not on the reload refusal list -- so it has
+ * to reach files that are already open. A source that resolved an override
+ * before the reload would otherwise keep routing by it for the life of the
+ * file, which is the "accepted and then ignored" outcome the reference says
+ * cannot exist. */
+static void scenario_reload_disables_pod_annotation(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                     "\"items\":[{\"metadata\":{\"uid\":\"" UID_A
+                     "\",\"namespace\":\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"1\","
+                     "\"labels\":{\"app\":\"checkout\"},"
+                     "\"annotations\":{\"logagent.dev/sinks\":\"cheap\"}}}]}");
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char expensive[PATH_MAX];
+    snprintf(expensive, sizeof(expensive), "%s/expensive.ndjson", e.root);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+#define ANN_CONFIG(annotation_line)                                                                \
+    "input:\n"                                                                                     \
+    "  start_position: beginning\n"                                                                \
+    "enrich:\n" annotation_line                                                                    \
+    "  kubernetes:\n"                                                                              \
+    "    enabled: true\n"                                                                          \
+    "    plaintext: true\n"                                                                        \
+    "    startup_grace: 200ms\n"                                                                   \
+    "    endpoint: \"127.0.0.1:%d\"\n"                                                             \
+    "    token_file: \"%s\"\n"                                                                     \
+    "sinks:\n"                                                                                     \
+    "  - { name: cheap, type: stdout, path: \"%s\" }\n"                                            \
+    "  - { name: expensive, type: stdout, path: \"%s\" }\n"                                        \
+    "routes:\n"                                                                                    \
+    "  - { match: {}, sinks: [cheap, expensive] }\n"
+
+    env_config(&e, ANN_CONFIG(""), port, token, e.out, expensive);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    it_append_cri(log, TS, "stdout", "F", "while the annotation is honoured");
+    CHECK(expect_lines(&e, 1, 8000));
+    it_wait_settled(e.out, 600, 3000);
+    CHECK_U64(it_count_lines(expensive), 0); /* the pod asked for cheap only */
+
+    /* Off, on a file that is already open and has already resolved. */
+    env_config(&e, ANN_CONFIG("  sink_annotation: \"\"\n"), port, token, e.out, expensive);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
+
+    it_append_cri(log, TS, "stdout", "F", "after the mechanism is off");
+    CHECK(expect_lines(&e, 2, 8000));
+    /* Wait for the sink itself: the two flush independently, so cheap having
+     * the line says nothing about expensive, and settling on a file that does
+     * not exist yet settles instantly at empty. */
+    CHECK(it_wait_lines(expensive, 1, 8000));
+    it_wait_settled(expensive, 600, 3000);
+
+    /* The routing table said both, and nothing overrides it any more. */
+    it_lines l = it_read_lines(expensive);
+    CHECK(has_message(&l, "after the mechanism is off"));
+    CHECK(!has_message(&l, "while the annotation is honoured"));
+    it_free_lines(&l);
+
+#undef ANN_CONFIG
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_pod_annotation_none_drops(void)
 {
     env e;
@@ -5938,6 +6024,7 @@ int main(int argc, char **argv)
     test_run("route by a lifted field", scenario_route_by_field_value);
     test_run("pod annotation overrides sinks", scenario_pod_annotation_overrides_sinks);
     test_run("pod annotation none drops", scenario_pod_annotation_none_drops);
+    test_run("reload disables pod annotation", scenario_reload_disables_pod_annotation);
     test_run("cloud logging delivers", scenario_gcp_delivers);
     test_run("cloud logging lifts json and maps severity", scenario_gcp_json_and_severity);
     test_run("cloud logging waits for credentials", scenario_gcp_waits_for_credentials);

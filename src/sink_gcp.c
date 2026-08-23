@@ -317,6 +317,25 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
     return buf_puts_lit(b, "}");
 }
 
+/* An encode gave up partway through the batch.
+ *
+ * By this point the array is in three states at once: `[0, written)` holds the
+ * survivors already compacted down, entries dropped for being oversized have
+ * been released and left behind, and `[from, rec_count)` has not been looked
+ * at. Compaction means the same record can sit in two slots at once, so
+ * handing the caller the original count would release some of them twice and
+ * the released ones a second time.
+ *
+ * Gather what is still live, exactly once each, and say how many there are.
+ * The caller's batch_release then lets go of precisely those. */
+static bool encode_gave_up(gcp_sink *gs, uint32_t written, uint32_t from)
+{
+    for (uint32_t j = from; j < gs->rec_count; j++)
+        gs->recs[written++] = gs->recs[j];
+    gs->rec_count = written;
+    return false;
+}
+
 static bool encode_batch(gcp_sink *gs)
 {
     buf_reset(&gs->body);
@@ -328,9 +347,9 @@ static bool encode_batch(gcp_sink *gs)
         size_t before = gs->body.len;
 
         if (written && buf_puts_lit(&gs->body, ",") != 0)
-            return false;
+            return encode_gave_up(gs, written, i);
         if (encode_entry(gs, &gs->body, gs->recs[i]) != 0)
-            return false;
+            return encode_gave_up(gs, written, i);
 
         /* An entry the server would reject on size is dropped here instead,
          * where we can say which one it was. Sending it would cost the whole
