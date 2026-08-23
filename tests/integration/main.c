@@ -4444,6 +4444,85 @@ static void scenario_metadata_arrival_wakes_deferred_files(void)
     env_done(&e);
 }
 
+/* A file that shrinks while it waits on pod metadata is still read.
+ *
+ * The starting offset is decided the moment a file is first seen and then
+ * remembered, so that deferring costs nothing -- a file already on disk still
+ * begins at its end however late the decision arrives. The file goes on living
+ * in the meantime, and it can be truncated: the remembered offset is then past
+ * the end of it, and starting there would read nothing until the file grew
+ * back through it.
+ *
+ * What catches that is the tailer's own truncation check, which notices that
+ * the file is smaller than where it is reading and seeks back to the start.
+ * This pins the two mechanisms working together, which neither one's own tests
+ * cover. */
+static void scenario_deferred_file_that_shrank_starts_over(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    /* Nothing known yet, so the label filter cannot be decided. */
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                           "\"items\":[]}");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    /* Already substantial when the agent first sees it, and start_position:
+     * end means the remembered offset is that size. */
+    for (int i = 0; i < 40; i++)
+        it_append_cri(log, TS, "stdout", "F", "backlog nobody asked for");
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    env_config(&e,
+               "input:\n"
+               "  start_position: end\n"
+               "  include:\n"
+               "    - { label: \"app=checkout\" }\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "    resync: 1s\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
+
+    /* Replaced by something much shorter while it waits. */
+    CHECK(it_truncate(log, 0) == 0);
+    it_append_cri(log, TS, "stdout", "F", "the only line that matters");
+
+    /* Now the pod is known, the filter passes, and the file is adopted. */
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    CHECK(expect_lines(&e, 1, 10000));
+    it_lines l = it_read_lines(e.out);
+    CHECK(has_message(&l, "the only line that matters"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_k8s_static_pod(void)
 {
     env e;
@@ -6015,6 +6094,8 @@ int main(int argc, char **argv)
     test_run("control plane end to end", scenario_control_plane_end_to_end);
     test_run("metadata arrival wakes deferred files",
              scenario_metadata_arrival_wakes_deferred_files);
+    test_run("deferred file that shrank starts over",
+             scenario_deferred_file_that_shrank_starts_over);
     test_run("k8s workload dimensions", scenario_k8s_workload_dimensions);
     test_run("route istio by response code", scenario_route_istio_by_response_code);
     test_run("route istio from a text access log",

@@ -49,6 +49,14 @@ typedef struct {
 typedef struct {
     dev_t    dev;
     ino_t    ino;
+    /* Also the path, because (dev, ino) alone is not an identity for a file
+     * nobody has open. Every other table here is keyed on the pair and is safe
+     * with it: a source holds a descriptor, which pins the inode until the
+     * source is closed. A deferred file is deliberately *not* open -- that is
+     * what deferring means -- so the moment its pod goes away the inode is
+     * free to be handed to the next container's log, and a lookup on the pair
+     * alone would hand that new file the old one's starting offset. */
+    char    *path;
     uint64_t offset;
     bool     seen;
 } deferred;
@@ -170,16 +178,17 @@ static void drop_watch(watcher *w, int wd)
 
 /* ------------------------------------------------------------ deferred -- */
 
-static deferred *deferred_find(watcher *w, dev_t dev, ino_t ino)
+static deferred *deferred_find(watcher *w, dev_t dev, ino_t ino, const char *path)
 {
     for (uint32_t i = 0; i < w->deferred_count; i++) {
-        if (w->deferred_files[i].dev == dev && w->deferred_files[i].ino == ino)
+        const deferred *d = &w->deferred_files[i];
+        if (d->dev == dev && d->ino == ino && d->path && strcmp(d->path, path) == 0)
             return &w->deferred_files[i];
     }
     return NULL;
 }
 
-static bool deferred_add(watcher *w, dev_t dev, ino_t ino, uint64_t offset)
+static bool deferred_add(watcher *w, dev_t dev, ino_t ino, const char *path, uint64_t offset)
 {
     /* Bounded by the same limit as open files: a cluster where every pod is
      * excluded must not be able to grow this without end. */
@@ -194,9 +203,14 @@ static bool deferred_add(watcher *w, dev_t dev, ino_t ino, uint64_t offset)
         w->deferred_files = d;
         w->deferred_cap   = cap;
     }
+    char *copy = strdup(path);
+    if (!copy)
+        return false;
+
     deferred *d = &w->deferred_files[w->deferred_count++];
     d->dev      = dev;
     d->ino      = ino;
+    d->path     = copy;
     d->offset   = offset;
     d->seen     = true;
     return true;
@@ -207,6 +221,7 @@ static void deferred_remove(watcher *w, dev_t dev, ino_t ino)
     for (uint32_t i = 0; i < w->deferred_count; i++) {
         if (w->deferred_files[i].dev != dev || w->deferred_files[i].ino != ino)
             continue;
+        free(w->deferred_files[i].path);
         w->deferred_files[i] = w->deferred_files[w->deferred_count - 1];
         w->deferred_count--;
         return;
@@ -221,6 +236,7 @@ static void deferred_sweep(watcher *w)
             i++;
             continue;
         }
+        free(w->deferred_files[i].path);
         w->deferred_files[i] = w->deferred_files[w->deferred_count - 1];
         w->deferred_count--;
     }
@@ -372,14 +388,14 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     /* Where this file would start if it were adopted right now. Computed on
      * first sight and then remembered, so a deferred decision does not turn a
      * pre-existing file into a replay of its whole backlog. */
-    deferred *pending = deferred_find(w, st->st_dev, st->st_ino);
+    deferred *pending = deferred_find(w, st->st_dev, st->st_ino, path);
     uint64_t  offset  = pending ? pending->offset : initial_offset(w, st, path);
 
     if (verdict == FILTER_UNKNOWN) {
         w->scan_deferred++;
         if (pending) {
             pending->seen = true;
-        } else if (deferred_add(w, st->st_dev, st->st_ino, offset)) {
+        } else if (deferred_add(w, st->st_dev, st->st_ino, path, offset)) {
             log_debug("watcher: %s waiting on pod metadata before being tailed", path);
         } else if (!w->open_limit_warned) {
             w->open_limit_warned = true;
@@ -919,6 +935,8 @@ void watcher_free(watcher *w)
     tailer_free(&w->t);
     free(w->watches);
     free(w->sources);
+    for (uint32_t i = 0; i < w->deferred_count; i++)
+        free(w->deferred_files[i].path);
     free(w->deferred_files);
     free(w->pods_dir);
     free(w);
