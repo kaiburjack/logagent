@@ -137,7 +137,8 @@ source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap)
         return NULL;
     }
 
-    src->ring_cap = round_up_pow2(ring_cap);
+    src->ring_max = round_up_pow2(ring_cap);
+    src->ring_cap = src->ring_max < SOURCE_RING_MIN ? src->ring_max : SOURCE_RING_MIN;
     src->ring     = calloc(src->ring_cap, sizeof(*src->ring));
     if (!src->ring) {
         free(src->path);
@@ -220,12 +221,48 @@ uint32_t source_inflight(const source *src)
 
 bool source_ring_full(const source *src)
 {
-    return source_inflight(src) >= src->ring_cap;
+    return source_inflight(src) >= src->ring_max;
+}
+
+/* Doubles the ring, rehoming what is in flight.
+ *
+ * The index is `seq & (cap - 1)`, so changing the capacity changes where every
+ * live entry belongs: they have to be copied to their new slots rather than
+ * the block merely reallocated. There are exactly ring_cap of them when this
+ * runs, which is what makes it a straight walk from head to tail.
+ *
+ * False when the ceiling is reached or memory is not there. Both mean the same
+ * thing to the caller -- wait -- and waiting is free: the entry has not been
+ * consumed and the tailer will present the same bytes again. */
+static bool grow_ring(source *src)
+{
+    if (src->ring_cap >= src->ring_max)
+        return false;
+
+    uint32_t       cap  = src->ring_cap * 2;
+    inflight_slot *ring = calloc(cap, sizeof(*ring));
+    if (!ring)
+        return false;
+
+    for (uint64_t seq = src->ring_head; seq < src->ring_tail; seq++)
+        ring[seq & (cap - 1)] = src->ring[seq & (src->ring_cap - 1)];
+
+    free(src->ring);
+    src->ring     = ring;
+    src->ring_cap = cap;
+    return true;
 }
 
 bool source_track(source *src, uint64_t end_offset, uint64_t *out_seq)
 {
     if (source_ring_full(src))
+        return false;
+
+    /* Full, but not at the ceiling yet: take the growth rather than the
+     * pause. Reading stops when a file has ring_max records unacknowledged,
+     * which is what the setting means; it should not stop because the ring
+     * started small. */
+    if (source_inflight(src) >= src->ring_cap && !grow_ring(src))
         return false;
 
     uint64_t       seq  = src->ring_tail++;

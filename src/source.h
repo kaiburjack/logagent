@@ -174,7 +174,12 @@ struct source {
 
     /* checkpoint accounting */
     inflight_slot *ring;
-    uint32_t       ring_cap; /* power of two */
+    uint32_t       ring_cap; /* power of two, grown towards ring_max on demand */
+    /* What input.inflight_per_file asked for: the most this file may ever hold
+     * unacknowledged, and the point at which it is told to wait. The ring
+     * starts far below it, because that setting is sized for the busiest file
+     * on the node and every file would otherwise pay it. */
+    uint32_t       ring_max;
     uint64_t       ring_head;
     uint64_t       ring_tail;
     uint64_t       safe_offset;
@@ -192,6 +197,12 @@ struct source {
  * newly allocated and owned by the caller. */
 bool source_parse_path(const char *path, pod_identity *out);
 void pod_identity_free(pod_identity *id);
+
+/* The ring a file starts with. Enough that a container producing a few hundred
+ * lines a second never grows it -- a loop iteration puts a couple of dozen in
+ * flight -- and small enough that a node full of quiet containers spends
+ * kilobytes rather than megabytes on rings nothing will fill. */
+#define SOURCE_RING_MIN 64u
 
 /* ring_cap is rounded up to a power of two and bounds how many records may be
  * in flight from this file before it must stop being read. */
