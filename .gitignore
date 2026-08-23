@@ -12,3 +12,7 @@ core.*
 vgcore.*
 compile_commands.json
 tests/fuzz/corpus/
+
+# IDE project files. The checkout is edited from a workstation and compiled in
+# a container, so whatever an editor writes about the local machine is local.
+.idea/
