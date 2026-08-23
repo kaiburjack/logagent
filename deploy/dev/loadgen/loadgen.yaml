@@ -69,10 +69,10 @@ spec:
             # paces to a rate rather than going as fast as it can, so the
             # number on the dashboard is one somebody chose.
             - -q
-            - "2000"
-            # Connections, reused. Fifty is oha's own default and gives 2000/s
-            # forty requests per connection per second, which is still slack: a
-            # request here takes a millisecond or two.
+            - "4000"
+            # Connections, reused. Fifty gives 4000/s eighty requests per
+            # connection per second; a request here takes a millisecond or two,
+            # so that is still four connections' worth of slack each.
             - -c
             - "50"
             # oha runs for a duration and stops; this one is longer than any

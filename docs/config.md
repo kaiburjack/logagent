@@ -888,6 +888,40 @@ If your Loki is further away than 200 ms, or you want margin, `batch_entries:
 `batch_bytes` counts records as they sit in memory, and Loki counts them
 decompressed on arrival.
 
+### Where the memory actually goes
+
+Not where the settings suggest. Measured by moving one knob at a time against
+a fixed workload:
+
+| | peak RSS |
+| --- | ---: |
+| 1 file, everything stock | 2.0 MB |
+| 25 files | 5.7 MB |
+| 100 files | 13.1 MB |
+| 25 files, `inflight_per_file` 256 → 8192 | 5.8 → 6.7 MB |
+| 25 files, `max_records` 8192 → 32768 | +0.1 MB |
+| 25 files, `batch_entries` 1000 → 10000, `batch_bytes` 1MB → 8MB | +0.0 MB |
+
+The ring, the queue and the batch are large *allocations* and barely any
+resident memory: they are calloc'd and the pages are faulted in only as they
+are touched, so a file that never has eight thousand records in flight never
+pays for a ring that could hold them. Raising them for throughput costs
+address space, not footprint.
+
+What scales is the number of **tracked files**, and the knob behind it is
+`input.read_chunk`. Each source keeps a line-assembly buffer bounded at twice
+that, so with 100 files:
+
+| `read_chunk` | peak RSS |
+| ---: | ---: |
+| 16KB | 6.0 MB |
+| 64KB (default) | 13.0 MB |
+| 256KB | 29.2 MB |
+
+Which is the number to do arithmetic with before a dense node: two hundred
+containers at the default is about 22 MB of line buffers, and the budget is 32.
+A Loki sink adds around 3 MB of its own for the protobuf and its snappy output.
+
 ### Per-workload metrics do not scale to a busy node
 
 `enrich.workload_metrics` costs **17 metric series per container**, measured,
