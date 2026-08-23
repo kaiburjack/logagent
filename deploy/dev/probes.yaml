@@ -1,0 +1,105 @@
+# Three pods that exist only to be matched against.
+#
+# Everything in the matching machinery is decided from a pod's identity, its
+# labels and its annotations, and most of it cannot be exercised against a
+# workload that was deployed for some other reason: there is no pod in this
+# cluster carrying a label a filter is written for, or an annotation asking to
+# ship nowhere. These carry them, log steadily so a rate is visible, and are
+# otherwise the smallest thing that produces output.
+#
+#   kubectl apply -f deploy/dev/probes.yaml
+#   kubectl delete -f deploy/dev/probes.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: probes
+---
+# The control. Nothing about it asks for special treatment, so whatever happens
+# to it is what happens to an ordinary workload.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: probe-keep
+  namespace: probes
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: probe-keep}
+  template:
+    metadata:
+      labels: {app: probe-keep}
+      annotations: {sidecar.istio.io/inject: "false"}
+    spec:
+      containers:
+        - name: gen
+          image: alpine
+          command: ["sh", "-c"]
+          # A severity in each line, so severity-based rules have something to
+          # decide about, and a counter so a gap in delivery is visible rather
+          # than merely suspected.
+          args:
+            - |
+              i=0
+              while true; do
+                i=$((i+1))
+                echo "{\"level\":\"info\",\"msg\":\"keep $i\"}"
+                echo "{\"level\":\"error\",\"msg\":\"keep-err $i\"}"
+                sleep 1
+              done
+          resources: {requests: {cpu: 5m, memory: 8Mi}}
+---
+# Carries the label an input filter is written against.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: probe-skip
+  namespace: probes
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: probe-skip}
+  template:
+    metadata:
+      labels:
+        app: probe-skip
+        logagent.dev/skip: "true"
+      annotations: {sidecar.istio.io/inject: "false"}
+    spec:
+      containers:
+        - name: gen
+          image: alpine
+          command: ["sh", "-c"]
+          args:
+            - |
+              i=0
+              while true; do i=$((i+1)); echo "{\"level\":\"info\",\"msg\":\"skip $i\"}"; sleep 1; done
+          resources: {requests: {cpu: 5m, memory: 8Mi}}
+---
+# Asks, in its own manifest, for its logs to go nowhere. The routing table
+# never sees them and the file is never opened.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: probe-none
+  namespace: probes
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: probe-none}
+  template:
+    metadata:
+      labels: {app: probe-none}
+      annotations:
+        logagent.dev/sinks: "none"
+        sidecar.istio.io/inject: "false"
+    spec:
+      containers:
+        - name: gen
+          image: alpine
+          command: ["sh", "-c"]
+          args:
+            - |
+              i=0
+              while true; do i=$((i+1)); echo "{\"level\":\"info\",\"msg\":\"none $i\"}"; sleep 1; done
+          resources: {requests: {cpu: 5m, memory: 8Mi}}
