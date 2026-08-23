@@ -193,6 +193,27 @@ match_result match_rule_check_pod(const match_rule *m, const pod_identity *id,
  * because routing must never block on enrichment. */
 bool match_rule_matches(const match_rule *m, const route_input *in, const pod_meta *meta);
 
+/* What a rule can do to the records of one file, without seeing any of them. */
+typedef enum {
+    APPLIES_NEVER,  /* nothing this file produces can match */
+    APPLIES_MAYBE,  /* some records might */
+    APPLIES_ALWAYS, /* every record will */
+} match_applies;
+
+/* Answers it, and is the only place that answers it.
+ *
+ * Two callers need this and they must never diverge: the pipeline decides from
+ * it whether a file is worth reading at all, and the web interface explains to
+ * an operator which rule will win. An explanation that is reasoned out
+ * separately from the routing is an explanation that is right until somebody
+ * changes one of them.
+ *
+ * The expression is consulted only once the rule is known to be file-scoped.
+ * Below that it carries record conditions, and evaluating it against the pod
+ * alone answers confidently about a record that does not exist. */
+match_applies match_rule_applies(const match_rule *m, const pod_identity *id,
+                                 const pod_meta *meta);
+
 /* ---------------------------------------------------------------- filter -- */
 
 typedef struct {

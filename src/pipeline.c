@@ -435,36 +435,6 @@ static bool is_self(const pipeline *p, const pod_identity *id)
 }
 
 /* Whether a rule can apply to this file, decided from the file alone. */
-typedef enum {
-    APPLIES_NEVER,   /* nothing this file produces can match */
-    APPLIES_MAYBE,   /* some records might */
-    APPLIES_ALWAYS,  /* every record will */
-} applies;
-
-static applies rule_applies(const pipeline *p, const route_rule *r, const pod_identity *id)
-{
-    /* What the rule says about the pod, and only that. A rule ruled out here
-     * is ruled out for every record the file can hold, whatever else it
-     * tests. */
-    match_result m = match_rule_check_pod(&r->match, id, &p->meta);
-    if (m == MATCH_NO)
-        return APPLIES_NEVER;
-
-    /* Stream, severity and lifted fields vary from record to record, so a rule
-     * carrying one is never certain -- some line may fail it, and, more to the
-     * point, some line may pass it. Its expression is deliberately not
-     * consulted: there is no record here to consult it about, and asking
-     * anyway answers about an empty one. */
-    if (!match_rule_is_file_scoped(&r->match))
-        return APPLIES_MAYBE;
-
-    /* File-scoped, so the expression may be evaluated with the pod alone. */
-    match_result full = match_rule_check(&r->match, id, &p->meta);
-    if (full == MATCH_NO)
-        return APPLIES_NEVER;
-    return full == MATCH_YES ? APPLIES_ALWAYS : APPLIES_MAYBE;
-}
-
 bool pipeline_routes_nowhere(void *ud, const pod_identity *id)
 {
     pipeline *p = ud;
@@ -484,7 +454,7 @@ bool pipeline_routes_nowhere(void *ud, const pod_identity *id)
 
     for (uint32_t i = 0; i < p->merged.count; i++) {
         const route_rule *r = &p->merged.rules[i];
-        applies           a = rule_applies(p, r, id);
+        match_applies     a = match_rule_applies(&r->match, id, &p->meta);
         if (a == APPLIES_NEVER)
             continue;
         if (!r->drop && r->sinks != 0)

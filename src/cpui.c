@@ -125,7 +125,7 @@ struct cpui {
     uint64_t pickers_at_ms;
     bool     pickers_valid;
 
-    http_route routes[4];
+    http_route routes[5];
 
     metric *m_views;
     metric *m_saves;
@@ -899,6 +899,179 @@ static bool document_ok(cpui *ui, const char *text, size_t len, char *err, size_
     return true;
 }
 
+
+/* ------------------------------------------------------------- explaining -- */
+
+/* How many containers one answer names before it stops listing them. The count
+ * keeps going; only the naming stops. Twenty is enough to recognise what was
+ * matched and few enough that a rule matching a whole cluster does not produce
+ * a response nobody can read. */
+#define EXPLAIN_SAMPLE 20
+
+/* How far the walk is reported. A merged table can hold hundreds of rules and
+ * the interesting part is the end of the walk, not the middle, so the rules
+ * that were ruled out are counted rather than listed past this. */
+#define EXPLAIN_TRAIL 12
+
+typedef struct {
+    char namespace_[128];
+    char pod[256];
+    char container[128];
+} container_ref;
+
+typedef struct {
+    uint32_t      matched; /* containers this rule can apply to */
+    uint32_t      certain; /* ... of which it decides outright */
+    uint32_t      named;
+    /* There is no count of "the metadata could not say". match_rule_applies
+     * folds that into "maybe", which is right for it and right here too: this
+     * control plane holds every pod in the cluster, so a label it cannot
+     * resolve is a label no pod has. */
+    container_ref sample[EXPLAIN_SAMPLE];
+} rule_reach;
+
+typedef struct {
+    uint32_t      priority;
+    bool          from_override;
+    match_applies verdict;
+    char          match[512];
+    char          action[256];
+} trail_step;
+
+typedef struct {
+    bool          found;
+    container_ref who;
+    /* The pod named its own destinations and the table was never consulted. */
+    bool          by_annotation;
+    char          annotation[256];
+    uint32_t      steps;
+    uint32_t      considered;
+    trail_step    step[EXPLAIN_TRAIL];
+    bool          decided;      /* a rule settled it for every record */
+    bool          per_record;   /* ... or a rule may, depending on the line */
+} decision;
+
+typedef struct {
+    cpui               *ui;
+    const config       *agent;
+    /* For turning a sink mask back into names. See on_explain. */
+    const config       *names;
+    const pod_meta     *meta;
+    /* The rules being explained: the document as edited. */
+    const route_table  *overlay;
+    rule_reach         *reach;
+    /* The whole table an agent would evaluate, in its order. */
+    const route_rule   *merged;
+    uint32_t            merged_count;
+    /* The container the caller asked about, as globs. */
+    const char         *want_ns;
+    const char         *want_pod;
+    const char         *want_ctr;
+    bool                asked;
+    decision            answer;
+} explain;
+
+static void ref_of(container_ref *out, const pod_entry *e, const char *container)
+{
+    str_copy(out->namespace_, sizeof(out->namespace_), e->namespace_ ? e->namespace_ : "");
+    str_copy(out->pod, sizeof(out->pod), e->name ? e->name : "");
+    str_copy(out->container, sizeof(out->container), container);
+}
+
+/* The annotation the pod carries naming its own sinks, or NULL. Checked before
+ * the table because the pipeline checks it before the table: a pod that named
+ * its destinations never reaches a routing rule, and an explanation that walks
+ * the table anyway would be describing a decision nobody makes. */
+static const char *sink_annotation_of(const explain *x, const pod_identity *id)
+{
+    if (!x->agent || !x->meta || !x->meta->annotation || !x->meta->known)
+        return NULL;
+    const char *key = x->agent->enrich.sink_annotation;
+    if (!key || !*key || !x->meta->known(x->meta->ud, id))
+        return NULL;
+    return x->meta->annotation(x->meta->ud, id, key);
+}
+
+static void walk_table(explain *x, const pod_identity *id, decision *out)
+{
+    const char *ann = sink_annotation_of(x, id);
+    if (ann) {
+        out->by_annotation = true;
+        str_copy(out->annotation, sizeof(out->annotation), ann);
+        return;
+    }
+
+    for (uint32_t i = 0; i < x->merged_count; i++) {
+        const route_rule *r = &x->merged[i];
+        match_applies     a = match_rule_applies(&r->match, id, x->meta);
+        if (a == APPLIES_NEVER) {
+            out->considered++;
+            continue;
+        }
+        if (out->steps < EXPLAIN_TRAIL) {
+            trail_step *s   = &out->step[out->steps++];
+            s->priority     = r->priority;
+            s->from_override = r->from_override;
+            s->verdict      = a;
+            describe_match(&r->match, s->match, sizeof(s->match));
+            if (x->names)
+                describe_action(x->names, r, s->action, sizeof(s->action));
+            else
+                str_copy(s->action, sizeof(s->action), r->drop ? "drop" : "send");
+        }
+        out->considered++;
+        if (a == APPLIES_ALWAYS) {
+            out->decided = true;
+            return;
+        }
+        out->per_record = true;
+    }
+}
+
+static bool glob_or_any(const char *pattern, const char *value)
+{
+    if (!pattern || !*pattern)
+        return true;
+    return value && glob_match(pattern, value);
+}
+
+static bool explain_pod(void *ud, const pod_entry *e)
+{
+    explain *x = ud;
+
+    const char *p    = e->containers;
+    uint32_t    left = e->container_count;
+    const char *name, *unused;
+    while (podcache_blob_next(&p, &left, &name, &unused)) {
+        pod_identity id = {
+            .namespace_ = (char *)(void *)(uintptr_t)e->namespace_,
+            .pod        = (char *)(void *)(uintptr_t)e->name,
+            .pod_uid    = (char *)(void *)(uintptr_t)e->uid,
+            .container  = (char *)(void *)(uintptr_t)name,
+        };
+
+        for (uint32_t i = 0; x->overlay && i < x->overlay->count; i++) {
+            rule_reach   *g = &x->reach[i];
+            match_applies a = match_rule_applies(&x->overlay->rules[i].match, &id, x->meta);
+            if (a == APPLIES_NEVER)
+                continue;
+            g->matched++;
+            if (a == APPLIES_ALWAYS)
+                g->certain++;
+            if (g->named < EXPLAIN_SAMPLE)
+                ref_of(&g->sample[g->named++], e, name);
+        }
+
+        if (x->asked && !x->answer.found && glob_or_any(x->want_ns, e->namespace_) &&
+            glob_or_any(x->want_pod, e->name) && glob_or_any(x->want_ctr, name)) {
+            x->answer.found = true;
+            ref_of(&x->answer.who, e, name);
+            walk_table(x, &id, &x->answer);
+        }
+    }
+    return true;
+}
+
 static http_route_result on_validate(void *ud, const http_request *r, http_conn *c)
 {
     cpui *ui = ud;
@@ -982,6 +1155,202 @@ static void on_saved(void *ud, bool ok, const char *err)
                    "saved to the ConfigMap and pushed to every connected agent");
     else
         reply_late(c, 409, "Conflict", "error", err ? err : "the write was refused");
+}
+
+
+/* What the rules in a document would do, answered from the pods this control
+ * plane holds rather than from what somebody expects.
+ *
+ * Two questions, one walk of the cache, because they are the same question
+ * from opposite ends: "what does this rule match" and "which rule decides this
+ * container". The second is the one people arrive with.
+ *
+ * POST, and the body is the document being edited -- so the answer is about
+ * what would happen if it were saved, which is the only moment the answer is
+ * useful. An empty body asks about the document already in force. */
+static http_route_result on_explain(void *ud, const http_request *r, http_conn *c)
+{
+    cpui *ui = ud;
+
+    if (strcmp(r->method, "POST") != 0) {
+        reply_json(c, 405, "Method Not Allowed", "error", "ask with POST", 0);
+        return HTTP_ROUTE_DONE;
+    }
+    if (r->body_len > CONFIG_OVERLAY_MAX_BYTES) {
+        reply_json(c, 400, "Bad Request", "error", "the document is too large to explain", 0);
+        return HTTP_ROUTE_DONE;
+    }
+
+    const char *text = r->body;
+    size_t      len  = r->body_len;
+    if (!len && ui->store)
+        text = cpstore_text(ui->store, &len);
+
+    /* Parsed against the sinks the fleet is known to have, exactly as a save
+     * would be. Without them a `sinks: [loki]` rule parses to an empty mask and
+     * the explanation says the rule routes nowhere -- the one answer worse than
+     * no answer, because it is confident and wrong. */
+    cpserver_subscriber subs[512];
+    uint32_t nsubs   = ui->fanout ? cpserver_subscribers(ui->fanout, subs, LA_ARRAY_LEN(subs)) : 0;
+    config  *sinkcfg = known_sinks(ui, subs, nsubs);
+
+    char            err[CONFIG_ERROR_MAX] = { 0 };
+    config_overlay *ov = config_overlay_parse(sinkcfg, text, len, err, sizeof(err));
+    if (!ov) {
+        config_free(sinkcfg);
+        reply_json(c, 400, "Bad Request", "error", err, 0);
+        return HTTP_ROUTE_DONE;
+    }
+
+    explain x = { .ui = ui };
+    x.agent   = agent_config(ui);
+    /* Names the sinks in a mask. The overrides' masks were built against
+     * sinkcfg, so that is what can name them again. */
+    x.names   = sinkcfg ? sinkcfg : x.agent;
+    x.overlay = config_overlay_routes(ov);
+
+    pod_meta meta;
+    k8s_pod_meta(ui->watch, &meta);
+    x.meta = &meta;
+
+    char ns[128] = { 0 }, pod[256] = { 0 }, ctr[128] = { 0 };
+    (void)url_query_get(r->query, r->query_len, "ns", ns, sizeof(ns));
+    (void)url_query_get(r->query, r->query_len, "pod", pod, sizeof(pod));
+    (void)url_query_get(r->query, r->query_len, "container", ctr, sizeof(ctr));
+    x.want_ns  = ns;
+    x.want_pod = pod;
+    x.want_ctr = ctr;
+    x.asked    = ns[0] || pod[0] || ctr[0];
+
+    /* The table an agent would evaluate: its configured rules with this
+     * document merged in, in the order route_merge puts them. Built here from
+     * the same function the agents use, so the order shown is the order run. */
+    uint32_t    n_cfg  = x.agent ? x.agent->routes.count : 0;
+    uint32_t    n_ov   = x.overlay ? x.overlay->count : 0;
+    route_rule *merged = (n_cfg + n_ov) ? calloc(n_cfg + n_ov, sizeof(*merged)) : NULL;
+    uint32_t    merged_count = 0;
+    if (merged && x.agent &&
+        route_merge(&x.agent->routes, x.overlay, merged, n_cfg + n_ov, &merged_count)) {
+        x.merged       = merged;
+        x.merged_count = merged_count;
+    } else if (x.overlay) {
+        /* No configured table to merge with -- the DaemonSet's ConfigMap is
+         * not readable from here. The overrides alone are still worth walking,
+         * and the answer says what it could not see. */
+        x.merged       = x.overlay->rules;
+        x.merged_count = x.overlay->count;
+    }
+
+    rule_reach *reach = NULL;
+    uint32_t    nrules = x.overlay ? x.overlay->count : 0;
+    if (nrules) {
+        reach = calloc(nrules, sizeof(*reach));
+        if (!reach) {
+            free(merged);
+            config_overlay_free(ov);
+            config_free(sinkcfg);
+            reply_json(c, 503, "Service Unavailable", "error", "out of memory", 0);
+            return HTTP_ROUTE_DONE;
+        }
+    }
+    x.reach = reach;
+
+    podcache_walk(k8s_podcache(ui->watch), explain_pod, &x);
+
+    buf *b = &ui->out;
+    buf_reset(b);
+    bool ok = true;
+#define TRY(expr)                                                                                  \
+    do {                                                                                           \
+        if (!ok || (expr) != 0) {                                                                  \
+            ok = false;                                                                            \
+            goto done;                                                                             \
+        }                                                                                          \
+    } while (0)
+
+    TRY(buf_printf(b, "{\"pods\":%u,\"tableKnown\":%s,\"rules\":[",
+                   podcache_count(k8s_podcache(ui->watch)), x.agent ? "true" : "false"));
+    for (uint32_t i = 0; i < nrules; i++) {
+        const route_rule *rr = &x.overlay->rules[i];
+        const rule_reach *g  = &reach[i];
+        char              m[512], a[256];
+        describe_match(&rr->match, m, sizeof(m));
+        if (x.names)
+            describe_action(x.names, rr, a, sizeof(a));
+        else
+            str_copy(a, sizeof(a), rr->drop ? "drop" : "send");
+        if (i)
+            TRY(buf_putc(b, ','));
+        TRY(buf_printf(b, "{\"priority\":%u,\"containers\":%u,\"certain\":%u,\"match\":",
+                       rr->priority, g->matched, g->certain));
+        ok = ok && put_json_string(b, m, strlen(m));
+        TRY(buf_puts(b, ",\"action\":"));
+        ok = ok && put_json_string(b, a, strlen(a));
+        TRY(buf_puts(b, ",\"sample\":["));
+        for (uint32_t k = 0; k < g->named; k++) {
+            if (k)
+                TRY(buf_putc(b, ','));
+            TRY(buf_puts(b, "{\"namespace\":"));
+            ok = ok && put_json_string(b, g->sample[k].namespace_, strlen(g->sample[k].namespace_));
+            TRY(buf_puts(b, ",\"pod\":"));
+            ok = ok && put_json_string(b, g->sample[k].pod, strlen(g->sample[k].pod));
+            TRY(buf_puts(b, ",\"container\":"));
+            ok = ok && put_json_string(b, g->sample[k].container, strlen(g->sample[k].container));
+            TRY(buf_putc(b, '}'));
+        }
+        TRY(buf_printf(b, "],\"listed\":%u}", g->named));
+    }
+    TRY(buf_puts(b, "]"));
+
+    if (x.asked) {
+        const decision *dq = &x.answer;
+        TRY(buf_printf(b, ",\"decide\":{\"found\":%s", dq->found ? "true" : "false"));
+        if (dq->found) {
+            TRY(buf_puts(b, ",\"who\":{\"namespace\":"));
+            ok = ok && put_json_string(b, dq->who.namespace_, strlen(dq->who.namespace_));
+            TRY(buf_puts(b, ",\"pod\":"));
+            ok = ok && put_json_string(b, dq->who.pod, strlen(dq->who.pod));
+            TRY(buf_puts(b, ",\"container\":"));
+            ok = ok && put_json_string(b, dq->who.container, strlen(dq->who.container));
+            TRY(buf_putc(b, '}'));
+            TRY(buf_printf(b, ",\"byAnnotation\":%s", dq->by_annotation ? "true" : "false"));
+            if (dq->by_annotation) {
+                TRY(buf_puts(b, ",\"annotation\":"));
+                ok = ok && put_json_string(b, dq->annotation, strlen(dq->annotation));
+            }
+            TRY(buf_printf(b, ",\"decided\":%s,\"perRecord\":%s,\"considered\":%u,\"trail\":[",
+                           dq->decided ? "true" : "false", dq->per_record ? "true" : "false",
+                           dq->considered));
+            for (uint32_t i = 0; i < dq->steps; i++) {
+                const trail_step *s = &dq->step[i];
+                if (i)
+                    TRY(buf_putc(b, ','));
+                TRY(buf_printf(b, "{\"priority\":%u,\"override\":%s,\"verdict\":\"%s\",\"match\":",
+                               s->priority, s->from_override ? "true" : "false",
+                               s->verdict == APPLIES_ALWAYS ? "always" : "maybe"));
+                ok = ok && put_json_string(b, s->match, strlen(s->match));
+                TRY(buf_puts(b, ",\"action\":"));
+                ok = ok && put_json_string(b, s->action, strlen(s->action));
+                TRY(buf_putc(b, '}'));
+            }
+            TRY(buf_puts(b, "]"));
+        }
+        TRY(buf_puts(b, "}"));
+    }
+    TRY(buf_puts(b, "}\n"));
+
+done:
+#undef TRY
+    free(reach);
+    free(merged);
+    config_overlay_free(ov);
+    config_free(sinkcfg);
+    if (!ok) {
+        reply_json(c, 503, "Service Unavailable", "error", "the answer did not fit", 0);
+        return HTTP_ROUTE_DONE;
+    }
+    (void)http_respond(c, 200, "OK", "application/json", b->p, b->len, r->head_only);
+    return HTTP_ROUTE_DONE;
 }
 
 static http_route_result on_overrides(void *ud, const http_request *r, http_conn *c)
@@ -1075,6 +1444,7 @@ cpui *cpui_new(evloop *loop, const cpui_config *cfg)
     ui->routes[1] = (http_route){ .path = "/api/state", .fn = on_state, .ud = ui };
     ui->routes[2] = (http_route){ .path = "/api/validate", .fn = on_validate, .ud = ui };
     ui->routes[3] = (http_route){ .path = "/api/overrides", .fn = on_overrides, .ud = ui };
+    ui->routes[4] = (http_route){ .path = "/api/explain", .fn = on_explain, .ud = ui };
 
     http_server_config scfg = {
         .listen         = cfg->listen,

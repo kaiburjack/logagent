@@ -184,10 +184,17 @@ void http_conn_on_close(http_conn *c, void (*fn)(void *ud), void *ud)
 static int respond_buf(buf *out, int status, const char *reason, const char *content_type,
                        const char *body, size_t body_len, bool head_only)
 {
+    /* Nothing this server returns is ever worth reusing: metrics, readiness and
+     * the web interface's state are all "as of now", and the page itself is
+     * built into the binary, so a browser holding a copy shows the previous
+     * version's interface against this version's control plane after an
+     * upgrade -- with no reason to suspect it. The streaming path already says
+     * this; saying it once here covers the rest. */
     if (buf_printf(out,
                    "HTTP/1.1 %d %s\r\n"
                    "Content-Type: %s\r\n"
                    "Content-Length: %zu\r\n"
+                   "Cache-Control: no-store\r\n"
                    "Connection: close\r\n"
                    "\r\n",
                    status, reason, content_type, body_len) != 0)

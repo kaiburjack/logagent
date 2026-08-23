@@ -28,6 +28,31 @@ bool match_rule_is_file_scoped(const match_rule *m)
            expr_is_file_scoped(m->where);
 }
 
+match_applies match_rule_applies(const match_rule *m, const pod_identity *id,
+                                 const pod_meta *meta)
+{
+    /* What the rule says about the pod, and only that. A rule ruled out here
+     * is ruled out for every record the file can hold, whatever else it
+     * tests. */
+    match_result r = match_rule_check_pod(m, id, meta);
+    if (r == MATCH_NO)
+        return APPLIES_NEVER;
+
+    /* Stream, severity and lifted fields vary from record to record, so a rule
+     * carrying one is never certain -- some line may fail it, and, more to the
+     * point, some line may pass it. Its expression is deliberately not
+     * consulted: there is no record here to consult it about, and asking
+     * anyway answers about an empty one. */
+    if (!match_rule_is_file_scoped(m))
+        return APPLIES_MAYBE;
+
+    /* File-scoped, so the expression may be evaluated with the pod alone. */
+    match_result full = match_rule_check(m, id, meta);
+    if (full == MATCH_NO)
+        return APPLIES_NEVER;
+    return full == MATCH_YES ? APPLIES_ALWAYS : APPLIES_MAYBE;
+}
+
 bool match_rule_is_specific(const match_rule *m)
 {
     return m->namespace_ || m->pod || m->container || m->has_stream || m->label.key ||
