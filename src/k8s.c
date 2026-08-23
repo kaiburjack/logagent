@@ -594,9 +594,17 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
     k->m_errors = metrics_series(
         metrics_define("logagent_k8s_errors_total", METRIC_COUNTER,
                        "Failed apiserver requests.", NULL), NULL);
-    k->m_pods = metrics_series(
-        metrics_define("logagent_k8s_pods", METRIC_GAUGE,
-                       "Pods on this node in the cache.", NULL), NULL);
+    /* A cluster's worth of pods and a node's worth are different quantities,
+     * and a dashboard that adds them together is worse than one that shows
+     * neither. So they get different names rather than the same one meaning
+     * two things depending on who exported it. */
+    k->m_pods = k->all_nodes
+                    ? metrics_series(metrics_define("logagent_cp_pods", METRIC_GAUGE,
+                                                    "Pods in the cluster, in the cache.", NULL),
+                                     NULL)
+                    : metrics_series(metrics_define("logagent_k8s_pods", METRIC_GAUGE,
+                                                    "Pods on this node in the cache.", NULL),
+                                     NULL);
 
     podcache_config pcfg = {
         .max_labels_per_pod = cfg->max_labels_per_pod,

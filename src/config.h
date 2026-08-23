@@ -212,14 +212,13 @@ typedef struct {
      * kubectl's own generators and most charts set; "app.kubernetes.io/name"
      * is what the recommended label set says; "k8s-app" is what the things in
      * kube-system have used since before either existed; and the control plane
-     * itself uses "component". A real cluster runs all of them at once, and a
-     * pod spelling it differently from the one name that was asked for used to
-     * lose its identity entirely -- not on its records, not on its metrics,
-     * and nothing said so.
+     * itself uses "component". A real cluster runs all of them at once, so
+     * asking for a single name loses the identity of every pod that spells it
+     * differently -- on its records, on its metrics, and silently.
      *
      * Each dimension resolves independently and the first label the pod
      * carries wins. A pod carrying none of them for a dimension simply has
-     * nothing for it, which is what a pod with no "app" label got before. */
+     * nothing for it. */
     label_fallbacks workload[WL_COUNT];
 
     /* Label every counter that belongs to one container's log with the

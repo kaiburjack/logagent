@@ -1,22 +1,22 @@
 /* server.h -- the operational HTTP endpoint, and the fan-out one.
  *
- * It began as one thing: /metrics, /healthz and /readyz, HTTP/1.1 request line
- * only, no keep-alive, no chunking, a hard cap on concurrent connections and a
- * hard cap on request size. To be scraped by Prometheus and probed by the
- * kubelet, not to be a web server. Those caps are not timidity -- the listener
- * is unauthenticated, and without them sixteen slow peers take every slot and
- * the readiness probe fails with the agent perfectly healthy.
+ * Two jobs that want opposite things.
  *
- * The control plane needs a second thing that is almost the opposite: a few
- * hundred connections, each held open for as long as the agent behind it
- * lives, streaming events. Putting those into the same sixteen slots under the
- * same thirty-second deadline is exactly the failure the caps exist to
- * prevent, self-inflicted -- so a process runs *two* servers, each configured
- * for its own job, rather than one with an exception flag that will eventually
- * be set on the wrong connection.
+ * The telemetry listener serves /metrics, /healthz and /readyz: HTTP/1.1
+ * request line only, no keep-alive, no chunking, a hard cap on concurrent
+ * connections and a hard cap on request size. To be scraped by Prometheus and
+ * probed by the kubelet, not to be a web server. Those caps are not timidity
+ * -- the listener is unauthenticated, and without them sixteen slow peers take
+ * every slot and the readiness probe fails with the agent perfectly healthy.
  *
- * Hence http_server_config. `http_server_start` remains as the telemetry
- * shorthand and behaves exactly as it always did.
+ * The control plane's fan-out is almost the opposite: a few hundred
+ * connections, each held open for as long as the agent behind it lives,
+ * streaming events. Putting those into the same sixteen slots under the same
+ * thirty-second deadline is exactly the failure the caps exist to prevent, so
+ * a process that wants both runs *two* servers, each configured for its own
+ * job, rather than one with an exception flag that will eventually be set on
+ * the wrong connection. That is what http_server_config is for;
+ * http_server_start is the telemetry shorthand.
  */
 #ifndef LOGAGENT_SERVER_H
 #define LOGAGENT_SERVER_H

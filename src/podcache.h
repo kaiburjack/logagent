@@ -1,12 +1,11 @@
 /* podcache.h -- pod metadata, independent of where it came from.
  *
- * This was the second half of k8s.c. It is separate now because there are two
- * ways the same cache gets filled: an apiserver LIST and WATCH on every node,
- * or -- on a cluster large enough for that to be one watcher per node -- a
- * single control plane that watches once and pushes each node its own slice.
- * The transports have nothing in common; the cache and the answers it gives
- * have to be identical, because the rest of the agent cannot tell them apart
- * and must not be able to.
+ * Two transports fill this: an apiserver LIST and WATCH on every node, or --
+ * on a cluster large enough for that to be one watcher per node -- a single
+ * control plane that watches once and pushes each node its own slice. They
+ * have nothing in common; the cache and the answers it gives are identical,
+ * because the rest of the agent cannot tell them apart and must not be able
+ * to.
  *
  * What it stores is only what the apiserver knows and a log path does not:
  * namespace, name, UID, labels and annotations. Container identity comes from

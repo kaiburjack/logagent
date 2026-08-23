@@ -65,10 +65,10 @@ typedef struct {
     uint64_t   ts_ns;
     uint64_t   seq; /* in-flight slot in src's ring */
     /* Where this record ended in its file, and which generation of that file.
-     * Copied rather than looked up: the ring slot the offset used to be read
-     * back from is reset by a truncation, which turned every record still
-     * queued at that moment into the same offset -- and a sink that
-     * deduplicates on identity then keeps one of them. */
+     * Copied rather than looked up: a truncation resets the ring slot it would
+     * otherwise be read back from, which would collapse every record queued at
+     * that moment onto the same offset -- and a sink that deduplicates on
+     * identity would then keep one of them. */
     uint64_t   end_offset;
     uint32_t   seek_gen;
     source    *src;

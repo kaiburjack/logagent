@@ -713,9 +713,9 @@ enrich:
 
 **`apiserver`** (the default) is one LIST and WATCH per agent, selected on this node. That is
 the same shape the kubelet on the node already runs, and `spec.nodeName` is an indexed trigger,
-so the watches themselves are cheap. The list is not free and used to be much worse: without
-`resourceVersion=0` the apiserver treats it as a consistent read, goes to etcd, and range-scans
-*every pod in the cluster* before applying the field selector. The agent now sends it, so the
+so the watches themselves are cheap. The list is the part that costs, and what keeps it cheap
+is `resourceVersion=0`: without it the apiserver treats the list as a consistent read, goes to
+etcd, and range-scans *every pod in the cluster* before applying the field selector. With it the
 list is served from the apiserver's watch cache and costs etcd nothing.
 
 **`control_plane`** points the agent at a `logagent --control-plane` deployment that watches the
@@ -732,8 +732,8 @@ enrich:
 
 Three things are worth understanding before choosing it.
 
-*It is not mainly a load fix.* Measured against the code, the apiserver cost was the un-versioned
-list, and that is now one query parameter. What the control plane buys is that agents need no
+*It is not mainly a load fix.* The apiserver cost of the `apiserver` source is the list, and
+`resourceVersion=0` is what makes that cheap. What the control plane buys is that agents need no
 pod RBAC at all — two pods may list every pod in the cluster instead of two hundred — and that
 there is somewhere to put a watch on a resource an agent cannot watch for itself. It costs a
 component, a dependency on the agent's startup path, and a second thing that can be down.
@@ -983,35 +983,34 @@ takes a restart.
 
 ### What is left is the allocator, not the settings
 
-Past that point the remaining footprint is not a setting at all -- it is memory
-the agent had already freed and the C library had not given back. Two separate
-mechanisms, both measured on a node at 4000 lines/s:
+Past that point the footprint is not a setting at all -- it is memory the agent
+has freed and the C library has not handed back. Two mechanisms deal with it,
+and on a node at 4000 lines/s they are worth about 3 MB between them:
 
 | | RSS |
 | --- | ---: |
-| after `read_chunk: 16KB` | 9.98 MB |
-| + Loki batch buffers trimmed after each push | 8.51 MB |
-| + `malloc_trim()` once a minute | 6.82 MB |
+| neither | 9.98 MB |
+| batch buffers trimmed | 8.51 MB |
+| batch buffers trimmed, and `malloc_trim()` | 6.82 MB |
 
-Throughput was unchanged at every step -- 4000 lines/s, nothing dropped, no
-retries, no read pauses.
+Throughput is unaffected by either: 4000 lines/s, nothing dropped, no retries,
+no read pauses.
 
-The first is a high-water mark. The Loki sink's protobuf and its snappy output
-grow to fit the largest batch ever sent, and one unusual batch -- a backlog
-drained at startup, or the queue emptying after Loki had been away -- used to
-pin that size for the life of the process: 4 MB of address space each and
-3.1 MB resident on a node whose steady-state batch needed 600 KB. They are now
-trimmed to twice the batch actually sent, so a spike decays over the following
-pushes instead of persisting.
+**Trimming the sink's batch buffers.** The Loki sink's protobuf and its snappy
+output grow to fit the largest batch sent, so one unusual batch -- a backlog
+drained at startup, or the queue emptying after Loki has been away -- would pin
+that size for the life of the process: 4 MB of address space each and 3.1 MB
+resident on a node whose steady-state batch needs 600 KB. They are trimmed to
+twice the batch actually sent after every push, so a spike decays over the
+following few rather than persisting.
 
-The second is subtler, and the first is what exposed it. `free()` returns
-memory to malloc, not to the kernel; glibc also *raises* its dynamic mmap
-threshold when a large mmap'd block is freed, so after the trim the next batch
-buffer came from the `brk` heap instead -- where `free()` cannot return it at
-all. That is why trimming 3.1 MB out of mmap only bought 1.5 MB: 2 MB of it
-reappeared as heap. `malloc_trim()` releases the free pages inside the heap
-with `MADV_DONTNEED`, which is the only thing that actually hands them back.
-It runs once a minute alongside the checkpoint GC.
+**`malloc_trim()`.** `free()` returns memory to malloc, not to the kernel, and
+glibc raises its dynamic mmap threshold when a large mmap'd block is freed --
+so the next batch buffer is served from the `brk` heap, where `free()` cannot
+return it at all. That is why trimming alone recovers 1.5 MB of the 3.1 MB and
+the other 2 MB reappears as heap. `malloc_trim()` releases the free pages
+inside the heap with `MADV_DONTNEED`, which is the only thing that hands them
+back. It runs once a minute, alongside the checkpoint GC.
 
 Both are glibc behaviours. musl -- what `make static` links against -- returns
 memory on its own, and `malloc_trim` is compiled out there.

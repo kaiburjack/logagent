@@ -308,9 +308,9 @@ int buf_append_json_escaped(buf *b, const char *s, size_t n)
 
     while (i < n) {
         /* Almost none of a log line needs escaping, so find the run that does
-         * not and take it in one append. This used to walk a byte at a time
-         * through buf_putc -- a call and a capacity check per character -- and
-         * was the second-largest entry in the profile. */
+         * not and take it in one append. A byte at a time through buf_putc is
+         * a call and a capacity check per character, and lands near the top of
+         * the profile. */
         size_t run = i;
         while (run < n) {
             unsigned char c = p[run];

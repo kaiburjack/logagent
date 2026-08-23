@@ -100,9 +100,8 @@ void tailer_set_workload_labels(tailer *t, bool on)
  * With the workload dimension off this is a plain array lookup; with it on it
  * is one too, except on the first line of each file. */
 /* Takes a mutable source because it modifies one: resolving the application
- * name caches it. This used to say const and launder it through a uintptr_t at
- * the call below, which is a promise made in the signature and broken one line
- * later. */
+ * name caches it. A const parameter here would be a promise the body breaks
+ * one line later. */
 static metric *tm(tailer *t, source *src, unsigned which)
 {
     if (!t->workload_labels)

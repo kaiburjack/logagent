@@ -21,9 +21,8 @@
  * arena; a consumer cannot tell which it is holding and must not care.
  *
  * The consequence, and it is the whole contract: **a string is not
- * NUL-terminated**. `len` is the only thing that says where one ends. That was
- * already the rule -- a JSON string may contain a NUL, which is why the length
- * has always been there -- and it is now the rule with teeth.
+ * NUL-terminated**. `len` is the only thing that says where one ends -- a JSON
+ * string may contain a NUL, which is why the length is there at all.
  *
  * The parser is strict RFC 8259 with one deliberate exception: it accepts any
  * byte in a string, valid UTF-8 or not, and leaves validation to whoever
@@ -127,10 +126,7 @@ int json_write_string(buf *b, const char *s, size_t len);
  * That is the contract at the top of this file, and these are the helpers that
  * let it survive contact with code that wants C strings -- so that a label or
  * a name carrying a NUL, which JSON permits and an apiserver will hand over
- * verbatim, cannot be silently cut at it either.
- *
- * They lived in k8s.c until the pod cache moved out of it and two files needed
- * them. */
+ * verbatim, cannot be silently cut at it either. */
 typedef struct {
     const char *s;
     size_t      len;

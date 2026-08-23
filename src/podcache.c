@@ -364,16 +364,15 @@ bool podcache_put(podcache *pc, const json_value *pod)
          *
          * The apiserver sends MODIFIED for every change to a pod, and almost
          * all of them are status: a container restarted, a readiness probe
-         * flipped, an IP was assigned. None of that is in this cache, but the
-         * generation counter used to be bumped for it anyway -- and that
-         * counter is what four separate memos key off. So a busy cluster made
-         * every open file on the node re-resolve its labels, its sink override
-         * and its metric series, repeatedly, to arrive at the answer it
-         * already had.
+         * flipped, an IP was assigned. None of that is stored here, and four
+         * separate memos key off the generation counter -- so moving it for
+         * any of that would make every open file on the node re-resolve its
+         * labels, its sink override and its metric series to arrive at the
+         * answer it already has.
          *
-         * A snapshot is the same story multiplied: every pod re-put, every one
-         * bumping the counter. Leaving it alone here is what makes reconciling
-         * cheap enough to do on every reconnect. */
+         * A snapshot is the same case multiplied: every pod re-put. Leaving
+         * the counter alone here is what makes reconciling cheap enough to do
+         * on every reconnect. */
         free(labels);
         free(anns);
         if (rv)

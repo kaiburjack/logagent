@@ -15,9 +15,9 @@ metadata:
 ---
 # Reading pod labels means reading pods. Nothing else, and only pods.
 #
-# With `enrich.kubernetes.source: control_plane` below, the agent no longer
-# reads them at all -- the ClusterRole and its binding are kept only so that
-# switching `source` back to `apiserver` still works. Deleting them, and
+# With `enrich.kubernetes.source: control_plane` below, the agent does not read
+# them at all -- the ClusterRole and its binding exist only so that switching
+# `source` back to `apiserver` works. Deleting them, and
 # setting `automountServiceAccountToken: false` on the DaemonSet, is what turns
 # "two hundred nodes may list every pod in the cluster" into "two pods may",
 # and it is the whole security argument for this change. Do it once you are
@@ -190,8 +190,8 @@ data:
     telemetry:
       listen: 0.0.0.0:9550
       # info, not debug. debug names every read and every push, which is fine
-      # at the handful of lines a second this cluster used to produce and is a
-      # second workload at fifty thousand -- the agent would spend real CPU
+      # at a handful of lines a second and is a second workload at fifty
+      # thousand -- the agent would spend real CPU
       # describing its own work, and then read that description back out of its
       # own container log. Turn it up deliberately, for as long as you are
       # watching.
