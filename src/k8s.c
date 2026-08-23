@@ -133,10 +133,14 @@ static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...)
 
     metric_inc(k->m_errors);
 
-    unsigned shift = k->attempt > 5 ? 5 : k->attempt;
+    /* The shift is what bounds this, not the clamp: six doublings from one
+     * second reach 32s, so K8S_BACKOFF_MAX was never the ceiling it looked
+     * like. Shift to seven so the documented minute is actually reachable. */
+    unsigned shift = k->attempt > 6 ? 6 : k->attempt;
     uint64_t delay = (uint64_t)K8S_BACKOFF_BASE << shift;
     if (delay > K8S_BACKOFF_MAX)
         delay = K8S_BACKOFF_MAX;
+    delay = jitter_ms(delay);
     k->attempt++;
 
     k->state   = K8S_BACKOFF;
@@ -317,6 +321,24 @@ static const char *blob_get(const char *blob, uint32_t count, const char *key)
     return NULL;
 }
 
+/* Whether two "key\0value\0" blobs hold the same pairs in the same order.
+ * Order is stable because both were flattened from the apiserver's own member
+ * order for the same object, so this is an equality test and not a set one. */
+static bool blob_same(const char *a, uint32_t ac, const char *b, uint32_t bc)
+{
+    if (ac != bc)
+        return false;
+    if (!a || !b)
+        return a == b;
+    for (uint32_t i = 0; i < ac * 2; i++) { /* keys and values alternately */
+        if (strcmp(a, b) != 0)
+            return false;
+        a += strlen(a) + 1;
+        b += strlen(b) + 1;
+    }
+    return true;
+}
+
 /* ---------------------------------------------------------- pod parsing -- */
 
 /* Flattens a JSON object of strings into "key\0value\0...", stopping at the
@@ -402,6 +424,15 @@ static char *jstr_dup(jstr s)
     return p;
 }
 
+static bool jstr_same(jstr s, const char *c)
+{
+    if (!c)
+        return s.s == NULL;
+    if (!s.s)
+        return false;
+    return strlen(c) == s.len && memcmp(c, s.s, s.len) == 0;
+}
+
 /* Adds or replaces one pod. Returns false only on a malformed object. */
 static bool cache_put(k8s *k, const json_value *pod)
 {
@@ -441,6 +472,28 @@ static bool cache_put(k8s *k, const json_value *pod)
         e->next       = k->buckets[b];
         k->buckets[b] = e;
         k->pod_count++;
+    } else if (jstr_same(ns, e->namespace_) && jstr_same(nm, e->name) &&
+               blob_same(labels, label_count, e->labels, e->label_count) &&
+               blob_same(anns, ann_count, e->annotations, e->ann_count)) {
+        /* Nothing we store actually changed.
+         *
+         * The apiserver sends MODIFIED for every change to a pod, and almost
+         * all of them are status: a container restarted, a readiness probe
+         * flipped, an IP was assigned. None of that is in this cache, but the
+         * generation counter was bumped for it anyway -- and that counter is
+         * what four separate memos key off (source_resolve_workload, the sink
+         * override in pipeline.c, and the metric-series lookups in tailer.c).
+         * So a busy cluster made every open file on the node re-resolve its
+         * labels, its sink override and its metric series, repeatedly, to
+         * arrive at the answer it already had.
+         *
+         * A relist is the same story multiplied: every pod re-put, every one
+         * bumping the counter. Leaving it alone here is what makes reconciling
+         * cheap. */
+        free(labels);
+        free(anns);
+        e->seen = true;
+        return true;
     } else {
         /* Out of the by-name chain before the strings it was hashed on go
          * away: a pod that was renamed -- or whose name failed to allocate
@@ -583,7 +636,7 @@ static void list_done(void *ud, const http_response *r)
     else
         log_debug("kubernetes: relisted, %u pod(s)", kept);
     k->listed       = true;
-    k->resync_at_ms = now + k->resync_ms;
+    k->resync_at_ms = now + jitter_ms(k->resync_ms);
 
     start_watch(k, now);
 }
@@ -596,7 +649,19 @@ static void start_list(k8s *k, uint64_t now_ms)
     }
 
     char path[512];
-    snprintf(path, sizeof(path), "/api/v1/pods?fieldSelector=spec.nodeName=%s", k->node);
+    /* resourceVersion=0 matters more than it looks. Without it the apiserver
+     * treats the LIST as a consistent read: it goes to etcd and range-scans
+     * every pod in the cluster, then applies the field selector server-side --
+     * so each agent's "just my node" list costs a full-cluster etcd read, at
+     * startup and again on every resync. With it the list is served from the
+     * apiserver's own watch cache, which is indexed by spec.nodeName, and
+     * costs etcd nothing.
+     *
+     * The cache may be slightly behind, which is the whole trade. It is safe
+     * here because the watch that follows resumes from the resourceVersion
+     * this list returned, so nothing between the two is missed. */
+    snprintf(path, sizeof(path), "/api/v1/pods?fieldSelector=spec.nodeName=%s&resourceVersion=0",
+             k->node);
 
     http_header hdrs[2];
     size_t      nh = auth_headers(k, hdrs, LA_ARRAY_LEN(hdrs));
@@ -722,9 +787,14 @@ static void start_watch(k8s *k, uint64_t now_ms)
     }
 
     char path[640];
+    /* No timeoutSeconds. Asking for a fixed one defeats the apiserver's own
+     * randomisation: left to itself it picks a value in [minRequestTimeout,
+     * 2x minRequestTimeout) for each watch precisely so that N clients do not
+     * all come back at the same instant. Pinning it to half an hour recreated
+     * the herd that parameter exists to prevent. */
     snprintf(path, sizeof(path),
              "/api/v1/pods?fieldSelector=spec.nodeName=%s&watch=1&resourceVersion=%s"
-             "&allowWatchBookmarks=true&timeoutSeconds=1800",
+             "&allowWatchBookmarks=true",
              k->node, k->resource_version);
 
     http_header hdrs[2];

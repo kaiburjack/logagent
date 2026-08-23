@@ -5,6 +5,33 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+
+/* --------------------------------------------------------------- jitter -- */
+
+/* xorshift32. Seeded from the pid and the clock, which is enough to make two
+ * pods started in the same second disagree, and is the whole requirement. */
+static uint32_t rnd_next(void)
+{
+    static uint32_t s;
+    if (s == 0) {
+        s = (uint32_t)getpid() * 2654435761u ^ (uint32_t)now_mono_ms();
+        if (s == 0)
+            s = 2463534242u;
+    }
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return s;
+}
+
+uint64_t jitter_ms(uint64_t ms)
+{
+    uint64_t span = ms / 2; /* the full width of the window, so +/- 25% */
+    if (span == 0)
+        return ms;
+    return ms - span / 2 + rnd_next() % span;
+}
 
 /* ---------------------------------------------------------------- arena -- */
 

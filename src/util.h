@@ -114,6 +114,16 @@ void buf_consume(buf *b, size_t n);
 
 /* ----------------------------------------------------------------- time -- */
 
+/* Spreads a repeating delay over [0.75x, 1.25x).
+ *
+ * Every agent in a DaemonSet starts within a second of its neighbours and then
+ * keeps the same schedule for ever, so a bare interval turns N nodes into one
+ * synchronised wave arriving at whatever it is they all talk to. That is the
+ * difference between a load an apiserver barely notices and a spike every
+ * resync period. Not cryptographic and does not need to be -- it only has to
+ * stop everyone agreeing. */
+uint64_t jitter_ms(uint64_t ms);
+
 uint64_t now_mono_ms(void);  /* CLOCK_MONOTONIC milliseconds */
 uint64_t now_real_ns(void);  /* CLOCK_REALTIME nanoseconds since the epoch */
 
