@@ -186,7 +186,15 @@ int metrics_render(buf *out)
                 return -1;
             if (render_labels(out, f, m) != 0)
                 return -1;
-            if (buf_printf(out, " %llu\n", (unsigned long long)m->value) != 0)
+            /* Folded here rather than at every increment: the accounting is
+             * exact and only what leaves the process is bounded, so nothing
+             * inside has to reason about a counter that goes backwards. A
+             * gauge is an absolute quantity and is never folded -- resident
+             * bytes wrapping to zero would be a lie about the machine. */
+            uint64_t v = m->value;
+            if (f->kind == METRIC_COUNTER)
+                v &= METRIC_COUNTER_WRAP - 1;
+            if (buf_printf(out, " %llu\n", (unsigned long long)v) != 0)
                 return -1;
         }
     }

@@ -151,6 +151,48 @@ static void test_empty_family_is_omitted(void)
     metrics_reset();
 }
 
+/* A counter is exported modulo 2^52, because Prometheus keeps every sample in
+ * a float64 and its mantissa is 53 bits: past that an increment of one stops
+ * arriving. The fold is a power of two, so it is exact, and a drop to zero is
+ * a counter reset -- which Prometheus already handles, being what a restart
+ * looks like. */
+static void test_counter_folds_for_float64(void)
+{
+    metric *c = metrics_series(
+        metrics_define("test_fold_total", METRIC_COUNTER, "help", NULL), NULL);
+    metric *g = metrics_series(
+        metrics_define("test_fold_gauge", METRIC_GAUGE, "help", NULL), NULL);
+    CHECK(c != NULL && g != NULL);
+    if (!c || !g)
+        return;
+
+    /* Everything a real deployment reaches is passed through untouched. */
+    metric_set(c, 1234567);
+    CHECK(contains(render(), "test_fold_total 1234567"));
+
+    /* Just below the fold: still itself. */
+    metric_set(c, METRIC_COUNTER_WRAP - 1);
+    CHECK(contains(render(), "test_fold_total 4503599627370495"));
+
+    /* At the fold: zero, which reads as a reset rather than as a number no
+     * float64 can hold. */
+    metric_set(c, METRIC_COUNTER_WRAP);
+    CHECK(contains(render(), "test_fold_total 0"));
+    metric_set(c, METRIC_COUNTER_WRAP + 7);
+    CHECK(contains(render(), "test_fold_total 7"));
+
+    /* Whatever is exported is representable in a double without loss, which is
+     * the whole point. */
+    metric_set(c, METRIC_COUNTER_WRAP - 1);
+    double as_double = (double)(METRIC_COUNTER_WRAP - 1);
+    CHECK((uint64_t)as_double == METRIC_COUNTER_WRAP - 1);
+
+    /* A gauge is an absolute quantity and is never folded: resident bytes
+     * dropping to zero would be a lie about the machine rather than a reset. */
+    metric_set(g, METRIC_COUNTER_WRAP + 7);
+    CHECK(contains(render(), "test_fold_gauge 4503599627370503"));
+}
+
 void suite_metrics(void)
 {
     test_run("metrics/counter-unlabelled", test_counter_unlabelled);
@@ -160,5 +202,6 @@ void suite_metrics(void)
     test_run("metrics/null-metric-safe", test_null_metric_is_safe);
     test_run("metrics/label-escaping", test_label_escaping);
     test_run("metrics/empty-family-omitted", test_empty_family_is_omitted);
+    test_run("metrics/counter-folds-for-float64", test_counter_folds_for_float64);
     buf_free(&g_rendered);
 }

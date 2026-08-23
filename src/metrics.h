@@ -76,6 +76,24 @@ metric *metrics_series(metric_family *family, const char *label_value);
 metric *metrics_seriesv(metric_family *family, const char *const *label_values,
                         unsigned label_count);
 
+/* Counters are exported modulo this.
+ *
+ * Prometheus stores every sample as a float64, whose mantissa is 53 bits: it
+ * represents integers exactly up to 2^53 and then starts rounding, so a
+ * counter past that point stops moving by one and starts moving by two, then
+ * four. What arrives is no longer the number this process is holding.
+ *
+ * So the exported value is folded into a range a float64 can carry exactly.
+ * The fold is a power of two, which makes it exact, and the value drops to
+ * zero when it crosses -- which Prometheus already understands, because it is
+ * indistinguishable from the process restarting. rate() and increase() treat a
+ * decrease as a reset and carry on; the only cost is the one scrape interval
+ * that straddles the fold, which under-counts by the part before it.
+ *
+ * The counters themselves stay full-width uint64 internally. This is a
+ * property of the exposition, not of the accounting. */
+#define METRIC_COUNTER_WRAP (UINT64_C(1) << 52)
+
 static inline void metric_add(metric *m, uint64_t delta)
 {
     if (m)
