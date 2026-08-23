@@ -893,12 +893,21 @@ static void stub_serve(it_stub *s, int lfd)
                 n = snprintf(resp, sizeof(resp), "HTTP/1.1 %d %s\r\nContent-Length: 0\r\n\r\n",
                              status, stub_reason(status));
             } else {
-                char msg[96];
-                int  mlen = snprintf(msg, sizeof(msg), "stub says %d", status);
+                /* Whatever the case asked to be answered with, or the
+                 * placeholder. Sized to fit inside `resp` along with its
+                 * headers, so a reply that would not fit is truncated here
+                 * rather than producing a Content-Length that lies. */
+                char        msg[512];
+                const char *ctype = "application/json";
+                int         mlen  = (int)stub_read_file(s, "reply", msg, sizeof(msg));
+                if (mlen <= 0) {
+                    mlen  = snprintf(msg, sizeof(msg), "stub says %d", status);
+                    ctype = "text/plain";
+                }
                 n = snprintf(resp, sizeof(resp),
-                             "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\n"
+                             "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n"
                              "Content-Length: %d\r\n\r\n%s",
-                             status, stub_reason(status), mlen, msg);
+                             status, stub_reason(status), ctype, mlen, msg);
             }
             if (write(fd, resp, (size_t)n) != n)
                 break;
@@ -998,6 +1007,11 @@ static void stub_write_file(const it_stub *s, const char *what, const char *text
     if (text)
         fputs(text, f);
     fclose(f);
+}
+
+void it_stub_set_reply(const it_stub *s, const char *json)
+{
+    stub_write_file(s, "reply", json);
 }
 
 void it_stub_set_pods(const it_stub *s, const char *json)

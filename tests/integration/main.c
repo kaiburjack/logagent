@@ -1700,6 +1700,52 @@ static void scenario_gcp_delivers(void)
 
 /* stderr goes to its own log, and a JSON line becomes a jsonPayload with the
  * severity Cloud Logging spells its own way. */
+/* partialSuccess means a 200 can still be a partial loss.
+ *
+ * The sink asks for it, so an entry the server dislikes -- too large, a
+ * timestamp too far in the future -- is refused on its own while the rest of
+ * the write succeeds. The refusals come back inside the 200, under
+ * error.details[].logEntryErrors, keyed by each entry's index.
+ *
+ * Counting the whole batch as sent makes the sink's own metrics claim a
+ * delivery that did not happen, and "dropped" is the number anyone looks at to
+ * decide whether anything was lost. */
+static void scenario_gcp_partial_success_counts_refusals(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    /* Two of the four refused, in the shape the API uses. */
+    it_stub_set_reply(&g.api,
+                      "{\"error\":{\"code\":3,\"message\":\"some entries could not be written\","
+                      "\"details\":[{\"@type\":\"type.googleapis.com/"
+                      "google.logging.v2.WriteLogEntriesPartialErrors\","
+                      "\"logEntryErrors\":{\"1\":{\"code\":3,\"message\":\"too large\"},"
+                      "\"2\":{\"code\":3,\"message\":\"bad ts\"}}}]}}");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    write_lines(log, 4, "two of these will be refused");
+
+    /* Two delivered, two lost -- and the batch is still released, because a
+     * refused entry would only be refused again. */
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 2, 10000));
+
+    unsigned long long sent = 0;
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
+    CHECK_U64(sent, 2);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_gcp_json_and_severity(void)
 {
     env e;
@@ -6107,6 +6153,8 @@ int main(int argc, char **argv)
     test_run("pod annotation none drops", scenario_pod_annotation_none_drops);
     test_run("reload disables pod annotation", scenario_reload_disables_pod_annotation);
     test_run("cloud logging delivers", scenario_gcp_delivers);
+    test_run("cloud logging partial success counts refusals",
+             scenario_gcp_partial_success_counts_refusals);
     test_run("cloud logging lifts json and maps severity", scenario_gcp_json_and_severity);
     test_run("cloud logging waits for credentials", scenario_gcp_waits_for_credentials);
     test_run("cloud logging refreshes its token", scenario_gcp_refreshes_token);
