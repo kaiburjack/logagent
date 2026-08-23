@@ -14,15 +14,34 @@ typedef struct {
     size_t      len;
 } token;
 
-static bool add_field(parsed_line *out, const json_parse_config *cfg, const char *key,
-                      size_t key_len, const char *val, size_t val_len)
+static bool add_field(arena *scratch, parsed_line *out, const json_parse_config *cfg,
+                      const char *key, size_t key_len, const char *val, size_t val_len)
 {
     if (out->field_count >= PARSE_MAX_FIELDS || out->field_count >= cfg->max_fields)
         return false;
     if (key_len == 0)
         return false;
-    if (val_len > cfg->max_field_bytes)
-        val_len = cfg->max_field_bytes;
+
+    if (val_len > cfg->max_field_bytes) {
+        /* Cut on a code-point boundary, then say it was cut -- the same two
+         * things the JSON path does. Clamping the length alone severs a
+         * multi-byte character, and the value reaches a sink as invalid UTF-8
+         * for something downstream to replace with U+FFFD: corrupted at the
+         * end, and with nothing to show it was ever longer.
+         *
+         * The result does not fit in the line being parsed, so it goes in the
+         * scratch arena, which lives as long as the parse. */
+        size_t cap  = cfg->max_field_bytes;
+        size_t keep = cap > CUT_MARKER_LEN ? cap - CUT_MARKER_LEN : 0;
+        size_t n    = utf8_cut(val, val_len, keep);
+        char  *cut  = arena_calloc(scratch, n + CUT_MARKER_LEN);
+        if (!cut)
+            return false;
+        memcpy(cut, val, n);
+        memcpy(cut + n, CUT_MARKER, CUT_MARKER_LEN);
+        val     = cut;
+        val_len = n + CUT_MARKER_LEN;
+    }
 
     out->fields[out->field_count].key     = key;
     out->fields[out->field_count].key_len = (uint32_t)key_len;
@@ -41,7 +60,8 @@ static bool key_char(char c)
 /* key=value, key="value with spaces". Anything that is not a pair is skipped
  * rather than treated as an error: a logfmt line is usually a sentence with
  * some pairs at the end. */
-static uint32_t lift_logfmt(parsed_line *out, const json_parse_config *cfg, const char *s,
+static uint32_t lift_logfmt(arena *scratch, parsed_line *out, const json_parse_config *cfg,
+                            const char *s,
                             size_t len)
 {
     uint32_t added = 0;
@@ -82,7 +102,7 @@ static uint32_t lift_logfmt(parsed_line *out, const json_parse_config *cfg, cons
             val_len = i - val_start;
         }
 
-        if (add_field(out, cfg, s + key_start, key_len, s + val_start, val_len))
+        if (add_field(scratch, out, cfg, s + key_start, key_len, s + val_start, val_len))
             added++;
     }
     return added;
@@ -119,8 +139,8 @@ static bool key_in(const char *const *keys, uint32_t count, const char *key, siz
  * message -- which is exactly how such logs look in a viewer that does not
  * know the format. So the same key lists the JSON path uses decide which pairs
  * are the record itself and which are context. */
-static bool parse_logfmt_line(const json_parse_config *cfg, const char *line, size_t len,
-                              parsed_line *out)
+static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                              size_t len, parsed_line *out)
 {
     uint32_t pairs = 0;
 
@@ -187,7 +207,7 @@ static bool parse_logfmt_line(const json_parse_config *cfg, const char *line, si
         }
 
         if (cfg->lift_fields)
-            add_field(out, cfg, key, key_len, val, val_len);
+            add_field(scratch, out, cfg, key, key_len, val, val_len);
     }
 
     if (pairs == 0)
@@ -297,7 +317,7 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
 
     /* A trailing chunk of pairs is context, not part of the message. */
     if (n > 1 && looks_like_pairs(chunk[n - 1].s, chunk[n - 1].len)) {
-        lift_logfmt(out, cfg, chunk[n - 1].s, chunk[n - 1].len);
+        lift_logfmt(scratch, out, cfg, chunk[n - 1].s, chunk[n - 1].len);
         n--;
     }
 
@@ -306,7 +326,7 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
      * scope -- keeping the content as the message beats guessing. */
     uint32_t first = 0;
     if (n >= 2) {
-        add_field(out, cfg, "scope", 5, chunk[0].s, chunk[0].len);
+        add_field(scratch, out, cfg, "scope", 5, chunk[0].s, chunk[0].len);
         first = 1;
     }
 
@@ -320,7 +340,8 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
 /* Some of what runs inside the sidecar predates Istio's own format and uses
  * Go's standard logger: "2026/08/22 13:20:12 INFO message key=value". Worth
  * recognising because otherwise those lines arrive with no level at all. */
-static bool parse_go_std_line(const json_parse_config *cfg, const char *line, size_t len,
+static bool parse_go_std_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                              size_t len,
                               parsed_line *out)
 {
     /* date, time, LEVEL -- three space-separated tokens, then the message. */
@@ -344,7 +365,7 @@ static bool parse_go_std_line(const json_parse_config *cfg, const char *line, si
 
     while (at < len && line[at] == ' ')
         at++;
-    lift_logfmt(out, cfg, line + at, len - at);
+    lift_logfmt(scratch, out, cfg, line + at, len - at);
 
     out->msg     = line + at;
     out->msg_len = len - at;
@@ -414,8 +435,8 @@ static const char *const ENVOY_FIELDS[] = {
     "authority",      "upstream_host",  "upstream_cluster",
 };
 
-static bool parse_envoy_line(const json_parse_config *cfg, const char *line, size_t len,
-                             parsed_line *out)
+static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                             size_t len, parsed_line *out)
 {
     if (len == 0 || line[0] != '[')
         return false;
@@ -438,12 +459,12 @@ static bool parse_envoy_line(const json_parse_config *cfg, const char *line, siz
         const char *after      = sp1 + 1;
         size_t      after_len  = req_len - method_len - 1;
         const char *sp2        = memchr(after, ' ', after_len);
-        add_field(out, cfg, "method", 6, req, method_len);
+        add_field(scratch, out, cfg, "method", 6, req, method_len);
         if (sp2) {
-            add_field(out, cfg, "path", 4, after, (size_t)(sp2 - after));
-            add_field(out, cfg, "protocol", 8, sp2 + 1, after_len - (size_t)(sp2 - after) - 1);
+            add_field(scratch, out, cfg, "path", 4, after, (size_t)(sp2 - after));
+            add_field(scratch, out, cfg, "protocol", 8, sp2 + 1, after_len - (size_t)(sp2 - after) - 1);
         } else {
-            add_field(out, cfg, "path", 4, after, after_len);
+            add_field(scratch, out, cfg, "path", 4, after, after_len);
         }
     }
 
@@ -454,7 +475,7 @@ static bool parse_envoy_line(const json_parse_config *cfg, const char *line, siz
         /* Envoy writes "-" for a field it has no value for. */
         if (tok[i].len == 1 && tok[i].s[0] == '-')
             continue;
-        add_field(out, cfg, name, strlen(name), tok[i].s, tok[i].len);
+        add_field(scratch, out, cfg, name, strlen(name), tok[i].s, tok[i].len);
     }
 
     /* The status code is the one thing here that everybody wants to filter on,
@@ -519,24 +540,24 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
 
     switch (mode) {
     case TEXT_ENVOY:
-        return parse_envoy_line(cfg, line, len, out);
+        return parse_envoy_line(scratch, cfg, line, len, out);
 
     case TEXT_ISTIO:
         /* One container, two formats: the sidecar writes its own operational
          * lines and Envoy's access log to the same stream, and which one a
          * line is can be told from its first character. */
         if (line[0] == '[')
-            return parse_envoy_line(cfg, line, len, out);
+            return parse_envoy_line(scratch, cfg, line, len, out);
         if (parse_istio_line(scratch, cfg, line, len, out))
             return true;
-        if (parse_go_std_line(cfg, line, len, out))
+        if (parse_go_std_line(scratch, cfg, line, len, out))
             return true;
         /* Anything else in that stream is treated as logfmt, which is what
          * the rest of the Go ecosystem writes. */
-        return parse_logfmt_line(cfg, line, len, out);
+        return parse_logfmt_line(scratch, cfg, line, len, out);
 
     case TEXT_LOGFMT:
-        return parse_logfmt_line(cfg, line, len, out);
+        return parse_logfmt_line(scratch, cfg, line, len, out);
 
     case TEXT_NONE:
         break;

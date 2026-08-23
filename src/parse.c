@@ -8,8 +8,6 @@
  * it is a payload someone put in the wrong place. */
 #define MAX_KEY_BYTES 128
 /* Appended to a value that had to be cut, so a reader can tell. */
-#define CUT_MARKER    "..."
-#define CUT_MARKER_LEN 3
 
 void parse_config_defaults(json_parse_config *cfg)
 {

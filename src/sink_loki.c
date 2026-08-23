@@ -106,6 +106,10 @@ typedef struct {
      * answer turns almost every stream lookup into two comparisons. */
     const source *memo_src;
     log_stream    memo_stream;
+    /* The version of the source's workload strings the memo was taken at.
+     * build_labels() reads them, and they change under a running batch when
+     * the pod cache learns something. */
+    uint32_t      memo_workload_gen;
     int           memo_idx;
 
     buf raw;    /* the protobuf */
@@ -307,7 +311,8 @@ static int stream_index_for(loki_sink *ls, const record *r)
      * container differ by their status code, and reusing the previous stream
      * would file one under the other. */
     if (ls->label_field_count == 0 && ls->memo_src == r->src && ls->memo_stream == r->stream &&
-        ls->memo_idx >= 0 && (uint32_t)ls->memo_idx < ls->stream_count)
+        ls->memo_workload_gen == r->src->workload_gen && ls->memo_idx >= 0 &&
+        (uint32_t)ls->memo_idx < ls->stream_count)
         return ls->memo_idx;
 
     char   labels[LOKI_LABELS_MAX];
@@ -317,9 +322,10 @@ static int stream_index_for(loki_sink *ls, const record *r)
 
     for (uint32_t i = 0; i < ls->stream_count; i++) {
         if (ls->streams[i].labels_len == len && memcmp(ls->streams[i].labels, labels, len) == 0) {
-            ls->memo_src    = r->src;
-            ls->memo_stream = r->stream;
-            ls->memo_idx    = (int)i;
+            ls->memo_src           = r->src;
+            ls->memo_stream        = r->stream;
+            ls->memo_workload_gen  = r->src->workload_gen;
+            ls->memo_idx           = (int)i;
             return (int)i;
         }
     }
@@ -334,9 +340,10 @@ static int stream_index_for(loki_sink *ls, const record *r)
     st->labels_len = len;
     st->head = st->tail = -1;
 
-    ls->memo_src    = r->src;
-    ls->memo_stream = r->stream;
-    ls->memo_idx    = (int)ls->stream_count;
+    ls->memo_src          = r->src;
+    ls->memo_stream       = r->stream;
+    ls->memo_workload_gen = r->src->workload_gen;
+    ls->memo_idx          = (int)ls->stream_count;
     return (int)ls->stream_count++;
 }
 

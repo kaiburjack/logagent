@@ -282,9 +282,62 @@ static void test_mode_names(void)
     CHECK_STR(text_mode_name(TEXT_ENVOY), "envoy");
 }
 
+/* A value past max_field_bytes is cut on a code-point boundary and marked.
+ *
+ * A plain length clamp severs a multi-byte character, and the value then
+ * reaches a sink as invalid UTF-8 for something downstream to replace with
+ * U+FFFD: corrupted at the end, with nothing to show it was ever longer. The
+ * JSON path cuts and marks; this path has to agree, because which parser ran
+ * is not something a reader of the output can see.
+ *
+ * Ten bytes is chosen so the two behaviours cannot be confused. The value is
+ * euro signs, three bytes each: a clamp gives ten bytes, which is three
+ * characters and one severed byte. Cutting leaves room for the marker, takes
+ * the largest whole number of characters that fits in seven, and appends it --
+ * six bytes and a marker, nine in all. */
+static void test_long_field_is_cut_on_a_boundary(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+
+    json_parse_config cfg = limits();
+    cfg.max_field_bytes   = 10;
+
+    static const char LINE[] = "msg=hi detail=€€€€€€";
+
+    parsed_line pl = { 0 };
+    pl.msg         = LINE;
+    pl.msg_len     = sizeof(LINE) - 1;
+    CHECK(text_parse(TEXT_LOGFMT, &a, &cfg, LINE, sizeof(LINE) - 1, &pl));
+
+    size_t      len = 0;
+    const char *v   = field(&pl, "detail", &len);
+    CHECK(v != NULL);
+    if (v) {
+        CHECK(len <= cfg.max_field_bytes);
+        CHECK(len > CUT_MARKER_LEN);
+        /* Marked, so a reader can tell this from a value that was this long. */
+        CHECK(memcmp(v + len - CUT_MARKER_LEN, CUT_MARKER, CUT_MARKER_LEN) == 0);
+        /* And whole: every byte before the marker belongs to a complete
+         * character, which for this input means a multiple of three. */
+        CHECK_U64((len - CUT_MARKER_LEN) % 3, 0);
+    }
+
+    /* A value that fits is untouched -- no marker, no copy. */
+    parsed_line pl2 = { 0 };
+    static const char SHORT[] = "msg=hi detail=ok";
+    pl2.msg     = SHORT;
+    pl2.msg_len = sizeof(SHORT) - 1;
+    CHECK(text_parse(TEXT_LOGFMT, &a, &cfg, SHORT, sizeof(SHORT) - 1, &pl2));
+    CHECK(field_is(&pl2, "detail", "ok"));
+
+    arena_free(&a);
+}
+
 void suite_text(void)
 {
     test_run("text/logfmt", test_logfmt);
+    test_run("text/long-field-cut-on-boundary", test_long_field_is_cut_on_a_boundary);
     test_run("text/logfmt-grafana", test_logfmt_grafana);
     test_run("text/istio-operational", test_istio_operational_line);
     test_run("text/istio-trailing-pairs",

@@ -51,6 +51,12 @@ typedef struct {
     size_t   max_line_bytes;  /* longer lines are not even offered to the parser */
 } json_parse_config;
 
+/* What a value that had to be shortened ends with, so a reader can tell a
+ * truncated field from one that happened to be that length. Both parsing
+ * paths use it: a value is cut on a code-point boundary and then marked. */
+#define CUT_MARKER     "..."
+#define CUT_MARKER_LEN 3
+
 typedef struct {
     /* A structured parser recognised the line: parse_line() when it was a JSON
      * object, text_parse() when it was logfmt, an Istio line or an Envoy
