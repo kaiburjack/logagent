@@ -482,29 +482,67 @@ static const char *rejection_hint(const gcp_sink *gs, const http_response *r)
     return "";
 }
 
+/* How many entries Cloud Logging refused out of a write it otherwise
+ * accepted. With partialSuccess the API answers 200 and lists what it would
+ * not take under error.details[].logEntryErrors, keyed by each entry's index
+ * in the request -- so the number of members is the number refused. */
+static uint32_t partial_failures(const http_response *r)
+{
+    arena a;
+    arena_init(&a, 16 * 1024);
+
+    uint32_t          refused = 0;
+    const json_value *doc     = json_parse_object(&a, r->body, r->body_len);
+    const json_value *details = json_object_get(json_object_get(doc, "error"), "details");
+    if (details && details->kind == JSON_ARRAY) {
+        for (uint32_t i = 0; i < details->u.arr.count; i++) {
+            const json_value *e = json_object_get(details->u.arr.items[i], "logEntryErrors");
+            if (e && e->kind == JSON_OBJECT) {
+                refused = e->u.obj.count;
+                break;
+            }
+        }
+    }
+
+    arena_free(&a);
+    return refused;
+}
+
 static void gcp_done(void *ud, const http_response *r)
 {
     gcp_sink *gs  = ud;
     uint64_t  now = now_mono_ms();
 
     if (r->ok && r->status >= 200 && r->status < 300) {
-        metric_add(gs->base.m.sent, gs->rec_count);
+        /* With partialSuccess the server answers 200 and describes what it
+         * refused. Those entries are gone -- they would be refused again -- so
+         * the only useful thing is to say so, and to say it in the place that
+         * is watched. Counting them as sent makes the sink's own metrics claim
+         * a delivery that did not happen, and "dropped" is the number an
+         * operator looks at to decide whether anything was lost. */
+        uint32_t refused = 0;
+        if (r->body_len > 2 && body_mentions(r, "error")) {
+            refused = partial_failures(r);
+            if (refused > gs->rec_count)
+                refused = gs->rec_count;
+            log_warn("sink %s: Cloud Logging accepted the write but refused %u of %u entr(ies): "
+                     "%.*s",
+                     gs->base.name, refused, gs->rec_count,
+                     (int)(r->body_len > 400 ? 400 : r->body_len), r->body);
+        }
+
+        metric_add(gs->base.m.sent, gs->rec_count - refused);
+        if (refused)
+            metric_add(gs->base.m.dropped, refused);
         metric_inc(gs->m_writes);
         metric_add(gs->m_bytes, gs->body.len);
         log_debug("sink %s: Cloud Logging took %u entr(ies) with HTTP %d after %llums",
-                  gs->base.name, gs->rec_count, r->status,
+                  gs->base.name, gs->rec_count - refused, r->status,
                   (unsigned long long)(now - gs->sent_at));
-
-        /* With partialSuccess the server answers 200 and describes what it
-         * refused. Those entries are gone -- they would be refused again -- so
-         * the only useful thing is to say so. */
-        if (r->body_len > 2 && body_mentions(r, "error"))
-            log_warn("sink %s: Cloud Logging accepted the write but refused some entries: %.*s",
-                     gs->base.name, (int)(r->body_len > 400 ? 400 : r->body_len), r->body);
 
         if (gs->attempt)
             log_info("sink %s: recovered after %u attempt(s), %u entr(ies) written",
-                     gs->base.name, gs->attempt, gs->rec_count);
+                     gs->base.name, gs->attempt, gs->rec_count - refused);
 
         batch_release(gs);
         gs->state   = GCP_IDLE;

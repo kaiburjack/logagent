@@ -13,6 +13,19 @@
 #define HTTP_DEFAULT_TIMEOUT 30000u
 #define HTTP_READ_CHUNK      8192u
 
+/* What the per-request buffers are allowed to keep between exchanges.
+ *
+ * They grow to fit the largest response this client has ever handled and are
+ * only reset, so without this a client settles at its high-water mark for the
+ * life of the process. That is fine for a Loki push, whose response is a
+ * status line; it is not fine for a pod list, which is megabytes on a busy
+ * node and tens of them cluster-wide -- memory held for a request that happens
+ * once every resync period.
+ *
+ * Big enough that ordinary traffic never reallocates, small enough that one
+ * large response does not become a permanent cost. */
+#define HTTP_KEEP_BYTES      (64u * 1024u)
+
 typedef enum {
     HP_IDLE = 0,
     HP_CONNECTING,
@@ -685,6 +698,13 @@ static bool request(http_client *hc, const char *method, const char *path,
     buf_reset(&hc->head);
     buf_reset(&hc->in);
     buf_reset(&hc->out_body);
+    /* Here rather than when the exchange finished: the response handed to the
+     * callback borrows out_body, so it can only be released once the caller
+     * has certainly done with it, and the next request is the first moment
+     * that is guaranteed. */
+    buf_shrink(&hc->head, HTTP_KEEP_BYTES);
+    buf_shrink(&hc->in, HTTP_KEEP_BYTES);
+    buf_shrink(&hc->out_body, HTTP_KEEP_BYTES);
     hc->head_end       = 0;
     hc->status         = 0;
     hc->framing        = BODY_NONE;
