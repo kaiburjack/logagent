@@ -70,6 +70,33 @@
           ]
         },
         "sort": 1
+      },
+      {
+        "name": "container",
+        "label": "Container",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "query": {
+          "query": "label_values(logagent_lines_read_total{node=~\"$node\",app=~\"$app\"}, container)",
+          "refId": "container"
+        },
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "sort": 1
       }
     ]
   },
@@ -480,7 +507,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, sum by (app, container) (rate(logagent_lines_read_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_lines_read_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -559,7 +586,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, sum by (app, container) (rate(logagent_bytes_read_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_bytes_read_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -638,7 +665,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, sum by (app, container) (rate(logagent_records_emitted_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_records_emitted_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -872,7 +899,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, sum by (app, container, reason) (rate(logagent_records_dropped_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
+          "expr": "topk(8, sum by (app, container, reason) (rate(logagent_records_dropped_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}} \u00b7 {{reason}}",
           "datasource": {
             "type": "prometheus",
@@ -951,7 +978,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, sum by (app, container, reason) (rate(logagent_backpressure_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
+          "expr": "topk(8, sum by (app, container, reason) (rate(logagent_backpressure_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}} \u00b7 {{reason}}",
           "datasource": {
             "type": "prometheus",
@@ -1356,7 +1383,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, sum by (app, container) (rate(logagent_json_parsed_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_json_parsed_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -1435,7 +1462,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, sum by (app, container) (rate(logagent_text_parsed_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_text_parsed_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -1514,7 +1541,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, sum by (app, container) (rate(logagent_fields_lifted_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_fields_lifted_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -1593,7 +1620,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, sum by (app, container) (rate(logagent_lines_malformed_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_lines_malformed_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -1672,7 +1699,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, sum by (app, container) (rate(logagent_multiline_joined_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_multiline_joined_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -1751,7 +1778,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, sum by (app, container) (rate(logagent_records_truncated_total{node=~\"$node\",app=~\"$app\"}[$__rate_interval]))) > 0",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_records_truncated_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
