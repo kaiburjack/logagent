@@ -16,6 +16,7 @@ int main(void)
         { "parse", suite_parse },   { "route", suite_route },
         { "config", suite_config },   { "proto", suite_proto },
         { "snappy", suite_snappy }, { "text", suite_text },
+        { "podcache", suite_podcache },
     };
 
     for (size_t i = 0; i < sizeof(suites) / sizeof(suites[0]); i++) {

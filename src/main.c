@@ -464,7 +464,7 @@ static int run_control_plane(agent *a)
 
     cpserver_config scfg = {
         .listen           = a->cfg->control_plane.listen,
-        .cache            = k8s_podcache(a->k8s),
+        .watch            = a->k8s,
         .max_subscribers  = a->cfg->control_plane.max_subscribers,
         .keepalive_ms     = a->cfg->control_plane.keepalive_ms,
         .max_stream_bytes = (size_t)a->cfg->control_plane.subscriber_buffer,

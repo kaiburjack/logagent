@@ -461,13 +461,21 @@ void podcache_mark_unseen(podcache *pc)
             e->seen = false;
 }
 
-uint32_t podcache_sweep(podcache *pc)
+uint32_t podcache_sweep(podcache *pc, uint64_t below)
 {
     uint32_t dropped = 0;
     for (uint32_t i = 0; i <= pc->mask; i++) {
         pod_entry **pp = &pc->buckets[i];
         for (pod_entry *e = *pp; e;) {
             pod_entry *next = e->next;
+            if (!e->seen && e->rv && e->rv >= below) {
+                /* Newer than whoever built this snapshot. They had not caught
+                 * up to it, so their silence is not evidence of anything. */
+                e->seen = true;
+                pp      = &e->next;
+                e       = next;
+                continue;
+            }
             if (!e->seen) {
                 *pp = next;
                 unlink_all(pc, e);

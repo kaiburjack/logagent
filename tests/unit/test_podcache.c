@@ -1,0 +1,316 @@
+/* The pod cache, on its own.
+ *
+ * It used to live inside k8s.c and was only ever exercised through a stub
+ * apiserver in the integration suite, which is a slow and indirect way to ask
+ * questions about a hash table. Now that two transports fill it, the answers
+ * it gives are worth pinning here -- especially the three that fail silently:
+ * a generation counter that moves when nothing changed, a "not yet" that reads
+ * as "no", and an older update overwriting a newer one.
+ */
+#include <string.h>
+
+#include "podcache.h"
+#include "suites.h"
+#include "test.h"
+
+/* Builds a pod object the way both transports deliver one. */
+static json_value *pod(arena *a, const char *uid, const char *ns, const char *name, const char *rv,
+                       const char *labels, const char *node, const char *ip)
+{
+    buf b = BUF_INIT;
+    buf_printf(&b, "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"%s\",\"name\":\"%s\"", uid, ns,
+               name);
+    if (rv)
+        buf_printf(&b, ",\"resourceVersion\":\"%s\"", rv);
+    if (labels)
+        buf_printf(&b, ",\"labels\":%s", labels);
+    buf_puts(&b, "}");
+    if (node)
+        buf_printf(&b, ",\"spec\":{\"nodeName\":\"%s\"}", node);
+    if (ip)
+        buf_printf(&b, ",\"status\":{\"podIP\":\"%s\"}", ip);
+    buf_puts(&b, "}");
+
+    /* The parser borrows from its input, so the text has to outlive the value
+     * -- put it in the same arena. */
+    char *text = arena_calloc(a, b.len);
+    memcpy(text, b.p, b.len);
+    size_t len = b.len;
+    buf_free(&b);
+    return json_parse_object(a, text, len);
+}
+
+#define UUID_A "1f2e3d4c-5b6a-7890-abcd-ef0123456789"
+/* Thirty-two hex digits and no dashes: what the kubelet names a static pod's
+ * directory with, and never a UID the apiserver issued. */
+#define HASH_A "0123456789abcdef0123456789abcdef"
+
+static podcache *fresh(bool track_node)
+{
+    podcache_config cfg = { .max_labels_per_pod = 8, .max_pods = 16, .track_node = track_node };
+    return podcache_new(&cfg);
+}
+
+static pod_identity id_of(const char *ns, const char *name, const char *uid)
+{
+    return (pod_identity){ .namespace_ = (char *)ns, .pod = (char *)name, .pod_uid = (char *)uid };
+}
+
+/* Until a complete snapshot has been seen, every pod is "not yet" rather than
+ * "no". That is the whole reason a filter defers instead of guessing, and it
+ * is one boolean away from silently collecting nothing for ever. */
+static void test_not_yet_is_not_no(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    podcache *pc = fresh(false);
+    CHECK(pc != NULL);
+    if (!pc)
+        return;
+
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    pod_identity id = id_of("prod", "api-0", UUID_A);
+
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", "{\"app\":\"checkout\"}", NULL,
+                               NULL)));
+
+    /* In the cache, but nothing has said the picture is complete. */
+    CHECK(!m.known(m.ud, &id));
+
+    podcache_set_synced(pc, true);
+    CHECK(m.known(m.ud, &id));
+    CHECK_STR(m.label(m.ud, &id, "app"), "checkout");
+    CHECK(m.label(m.ud, &id, "absent") == NULL);
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* Four memos across the agent key off the generation counter, so it moving
+ * when nothing it holds has changed makes every open file re-resolve its
+ * labels for the same answer. The apiserver sends MODIFIED for every status
+ * change, which is most of what it sends. */
+static void test_generation_moves_only_on_change(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    podcache *pc = fresh(false);
+    CHECK(pc != NULL);
+    if (!pc)
+        return;
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", "{\"app\":\"checkout\"}", NULL,
+                               NULL)));
+    uint32_t g1 = m.generation(m.ud);
+
+    /* The same pod again, newer resourceVersion, nothing we store different. */
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "2", "{\"app\":\"checkout\"}", NULL,
+                               NULL)));
+    CHECK_U64(m.generation(m.ud), g1);
+
+    /* A label actually changes. */
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "3", "{\"app\":\"basket\"}", NULL,
+                               NULL)));
+    CHECK(m.generation(m.ud) != g1);
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* Two control-plane replicas are not at the same point in the apiserver's
+ * stream, so a reconnect can be handed something older than what is held.
+ * Applying it walks a label backwards, and a label that trips an exclude rule
+ * retires a source that watcher.c will not revive. */
+static void test_older_update_is_ignored(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    podcache *pc = fresh(false);
+    CHECK(pc != NULL);
+    if (!pc)
+        return;
+    podcache_set_synced(pc, true);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    pod_identity id = id_of("prod", "api-0", UUID_A);
+
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "100", "{\"app\":\"basket\"}", NULL,
+                               NULL)));
+    CHECK_STR(m.label(m.ud, &id, "app"), "basket");
+
+    /* From a replica that is behind. Accepted as a call -- it is evidence the
+     * pod exists -- but it must not rewrite anything. */
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "90", "{\"app\":\"checkout\"}", NULL,
+                               NULL)));
+    CHECK_STR(m.label(m.ud, &id, "app"), "basket");
+
+    /* Newer is applied. */
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "110", "{\"app\":\"checkout\"}", NULL,
+                               NULL)));
+    CHECK_STR(m.label(m.ud, &id, "app"), "checkout");
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* The other half of the same rule. A snapshot from a replica that has not
+ * caught up is silent about pods it has not seen, and silence from something
+ * behind us is not evidence of deletion. */
+static void test_sweep_keeps_what_the_snapshot_could_not_know(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    podcache *pc = fresh(false);
+    CHECK(pc != NULL);
+    if (!pc)
+        return;
+    podcache_set_synced(pc, true);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "old", "50", NULL, NULL, NULL)));
+    CHECK(podcache_put(pc, pod(&a, HASH_A, "prod", "new", "150", NULL, NULL, NULL)));
+    CHECK_U64(podcache_count(pc), 2);
+
+    /* A snapshot that mentions neither, from a source that had read as far as
+     * 100. "old" predates that and really is gone; "new" does not, and its
+     * absence says nothing. */
+    podcache_mark_unseen(pc);
+    CHECK_U64(podcache_sweep(pc, 100), 1);
+    CHECK_U64(podcache_count(pc), 1);
+
+    pod_identity gone = id_of("prod", "old", UUID_A);
+    CHECK(!m.known(m.ud, &gone));
+
+    /* An authoritative snapshot -- a LIST straight from the apiserver -- takes
+     * everything with it. */
+    podcache_mark_unseen(pc);
+    CHECK_U64(podcache_sweep(pc, UINT64_MAX), 1);
+    CHECK_U64(podcache_count(pc), 0);
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* Every pod in a node's own control plane is a static pod, whose log directory
+ * carries the kubelet's manifest hash rather than the mirror pod's UID. A
+ * UID-only lookup finds none of them. */
+static void test_static_pod_falls_back_to_name(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    podcache *pc = fresh(false);
+    CHECK(pc != NULL);
+    if (!pc)
+        return;
+    podcache_set_synced(pc, true);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+
+    /* The apiserver gave the mirror pod a UID of its own, which the directory
+     * knows nothing about. */
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "kube-system", "etcd-node1", "1",
+                               "{\"component\":\"etcd\"}", NULL, NULL)));
+
+    pod_identity by_hash = id_of("kube-system", "etcd-node1", HASH_A);
+    CHECK(m.known(m.ud, &by_hash));
+    CHECK_STR(m.label(m.ud, &by_hash, "component"), "etcd");
+
+    /* And the fallback is only for that case: a directory carrying a real UID
+     * that is not in the cache is a pod we have not been told about -- most
+     * often one just deleted, still draining. Answering with whatever holds
+     * the name now would hand one workload's lines to another, and a
+     * StatefulSet reuses names on every rollout. */
+    pod_identity other_uid = id_of("kube-system", "etcd-node1",
+                                   "99999999-9999-9999-9999-999999999999");
+    CHECK(!m.known(m.ud, &other_uid));
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* The control plane's two extra indexes: which pods a node has, and which node
+ * an address belongs to. The second is how a subscriber's node is established
+ * from its connection rather than from what it claims. */
+static void test_node_and_address_indexes(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    podcache *pc = fresh(true);
+    CHECK(pc != NULL);
+    if (!pc)
+        return;
+
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", NULL, "node-a", "10.0.0.1")));
+    CHECK(podcache_put(pc, pod(&a, HASH_A, "prod", "api-1", "2", NULL, "node-b", "10.0.0.2")));
+
+    CHECK_STR(podcache_node_of_ip(pc, "10.0.0.1"), "node-a");
+    CHECK_STR(podcache_node_of_ip(pc, "10.0.0.2"), "node-b");
+    CHECK(podcache_node_of_ip(pc, "10.0.0.9") == NULL);
+
+    unsigned on_a = 0;
+    for (const pod_entry *e = podcache_node_first(pc, "node-a"); e; e = e->next_by_node)
+        if (e->node && strcmp(e->node, "node-a") == 0)
+            on_a++;
+    CHECK_U64(on_a, 1);
+    CHECK(podcache_node_first(pc, "node-none") == NULL);
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* An agent's cache does not track nodes, and must not pretend to. */
+static void test_node_index_is_off_by_default(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    podcache *pc = fresh(false);
+    CHECK(pc != NULL);
+    if (!pc)
+        return;
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", NULL, "node-a", "10.0.0.1")));
+    CHECK(podcache_node_of_ip(pc, "10.0.0.1") == NULL);
+    CHECK(podcache_node_first(pc, "node-a") == NULL);
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* A node cannot hold this many pods; something is wrong upstream and growing
+ * without bound is not the answer. Existing pods still update. */
+static void test_full_cache_refuses_new_pods(void)
+{
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache_config cfg = { .max_labels_per_pod = 8, .max_pods = 2 };
+    podcache       *pc  = podcache_new(&cfg);
+    CHECK(pc != NULL);
+    if (!pc)
+        return;
+
+    CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "1", NULL, NULL, NULL)));
+    CHECK(podcache_put(pc, pod(&a, "uid-2", "prod", "b", "1", NULL, NULL, NULL)));
+    CHECK(!podcache_put(pc, pod(&a, "uid-3", "prod", "c", "1", NULL, NULL, NULL)));
+    CHECK_U64(podcache_count(pc), 2);
+
+    /* But one already there is not refused. */
+    CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "2", "{\"app\":\"x\"}", NULL, NULL)));
+    CHECK_U64(podcache_count(pc), 2);
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+void suite_podcache(void)
+{
+    test_run("podcache/not-yet-is-not-no", test_not_yet_is_not_no);
+    test_run("podcache/generation-only-on-change", test_generation_moves_only_on_change);
+    test_run("podcache/older-update-ignored", test_older_update_is_ignored);
+    test_run("podcache/sweep-respects-watermark", test_sweep_keeps_what_the_snapshot_could_not_know);
+    test_run("podcache/static-pod-name-fallback", test_static_pod_falls_back_to_name);
+    test_run("podcache/node-and-address-indexes", test_node_and_address_indexes);
+    test_run("podcache/node-index-off-by-default", test_node_index_is_off_by_default);
+    test_run("podcache/full-cache-refuses-new", test_full_cache_refuses_new_pods);
+}

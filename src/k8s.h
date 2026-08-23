@@ -83,6 +83,10 @@ void k8s_pod_meta(k8s *k, pod_meta *out);
  * and to be told about changes; nothing else should reach in here. */
 podcache *k8s_podcache(k8s *k);
 
+/* The resourceVersion this client has reached: the watermark a snapshot built
+ * from its cache is good to. Empty until the first list completes. */
+const char *k8s_resource_version(const k8s *k);
+
 /* Whether the first LIST has completed. Until then nothing is known about any
  * pod, which filters treat as "ask again later". */
 bool k8s_ready(const k8s *k);

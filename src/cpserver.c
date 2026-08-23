@@ -21,6 +21,7 @@ typedef struct {
 struct cpserver {
     evloop      *loop;
     http_server *http;
+    k8s         *watch;
     podcache    *cache;
     loop_timer  *keepalive;
 
@@ -343,8 +344,14 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
         n++;
     }
 
-    static const char synced[] = "{\"type\":\"SYNCED\",\"kind\":\"Pod\"}\n";
-    (void)send_to(s, synced, sizeof(synced) - 1);
+    /* Stamped with how far this replica has read. Two replicas are not at the
+     * same point in the apiserver's stream, so a subscriber that reconnects
+     * onto the further-behind one would otherwise read this snapshot's silence
+     * about a pod as "deleted" when it only means "not yet seen here". */
+    buf_reset(&cp->scratch);
+    if (buf_printf(&cp->scratch, "{\"type\":\"SYNCED\",\"kind\":\"Pod\",\"resourceVersion\":\"%s\"}\n",
+                   k8s_resource_version(cp->watch)) == 0)
+        (void)send_to(s, cp->scratch.p, cp->scratch.len);
 
     log_info("control plane: %s subscribed for node %s (%u pod(s))", r->peer, node, n);
     return HTTP_ROUTE_STREAM;
@@ -359,7 +366,8 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
         return NULL;
 
     cp->loop         = loop;
-    cp->cache        = cfg->cache;
+    cp->watch        = cfg->watch;
+    cp->cache        = k8s_podcache(cfg->watch);
     cp->keepalive_ms = cfg->keepalive_ms ? cfg->keepalive_ms : 20000;
     cp->sub_cap      = cfg->max_subscribers ? cfg->max_subscribers : 256;
     cp->scratch      = (buf)BUF_INIT;

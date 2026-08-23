@@ -133,8 +133,19 @@ void podcache_remove(podcache *pc, const char *uid);
  * mention. This is how a relist -- or a reconnect to a control plane --
  * reconciles rather than rebuilds, so pods that did not change keep their
  * identity and do not disturb `generation`. Returns how many were dropped. */
-void     podcache_mark_unseen(podcache *pc);
-uint32_t podcache_sweep(podcache *pc);
+void podcache_mark_unseen(podcache *pc);
+
+/* `below` is the snapshot's watermark: the resourceVersion its author had
+ * reached. Anything unseen and older than that really is gone, because the
+ * author would have known about it. Anything unseen and *newer* is something
+ * the author had not caught up to yet, and deleting it would be believing a
+ * source that is behind us -- pass UINT64_MAX when the snapshot is
+ * authoritative, which it is for a LIST straight from the apiserver.
+ *
+ * This is the second half of the ordering rule. The per-entry check stops a
+ * lagging source rewriting a pod; this stops it erasing one. Entries with no
+ * usable version are always swept, since there is nothing to compare. */
+uint32_t podcache_sweep(podcache *pc, uint64_t below);
 
 /* See the header comment: this is what separates "no" from "not yet". A
  * transport sets it once its first snapshot is complete and leaves it set. */

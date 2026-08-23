@@ -41,6 +41,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "k8s.h"
 #include "loop.h"
 #include "podcache.h"
 
@@ -49,9 +50,11 @@ typedef struct cpserver cpserver;
 typedef struct {
     const char *listen; /* "0.0.0.0:9551" */
 
-    /* The cluster-wide cache, owned by whoever built the apiserver client.
-     * cpserver installs its observer on it. */
-    podcache *cache;
+    /* The apiserver client, for its cache -- cpserver installs its observer
+     * on it -- and for the resourceVersion it has reached, which every
+     * snapshot is stamped with so a subscriber can tell how far behind this
+     * replica is. */
+    k8s *watch;
 
     uint32_t max_subscribers;
     uint64_t keepalive_ms;

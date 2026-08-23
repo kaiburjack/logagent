@@ -244,7 +244,8 @@ static void list_done(void *ud, const http_response *r)
     k->continue_token[0] = '\0';
     uint32_t kept        = k->list_kept;
     k->list_kept         = 0;
-    podcache_sweep(k->cache);
+    /* A LIST from the apiserver is authoritative: nothing it omits exists. */
+    podcache_sweep(k->cache, UINT64_MAX);
 
     arena_free(&a);
 
@@ -458,6 +459,11 @@ void k8s_pod_meta(k8s *k, pod_meta *out)
 podcache *k8s_podcache(k8s *k)
 {
     return k->cache;
+}
+
+const char *k8s_resource_version(const k8s *k)
+{
+    return k->resource_version;
 }
 
 bool k8s_ready(const k8s *k)

@@ -129,8 +129,20 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
         return;
 
     if (JSTR_IS(type, "SYNCED")) {
-        /* The snapshot is complete: whatever it did not mention is gone. */
-        uint32_t dropped = podcache_sweep(cc->cache);
+        /* The snapshot is complete: whatever it did not mention is gone --
+         * as far as whoever built it had read. Its watermark is what says how
+         * far that was, and a pod newer than it is one this replica has not
+         * caught up to rather than one that has been deleted. Without the
+         * stamp we can only take the snapshot at its word. */
+        uint64_t below = UINT64_MAX;
+        char     rv[24];
+        if (jstr_copy(rv, sizeof(rv), jstr_of(json_object_get(ev, "resourceVersion")))) {
+            char *end = NULL;
+            uint64_t v = strtoull(rv, &end, 10);
+            if (end && *end == '\0' && v > 0)
+                below = v;
+        }
+        uint32_t dropped = podcache_sweep(cc->cache, below);
         bool     first   = !podcache_synced(cc->cache);
         podcache_set_synced(cc->cache, true);
         metric_set(cc->m_synced, 1);
