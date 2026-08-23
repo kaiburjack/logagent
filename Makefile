@@ -131,14 +131,49 @@ override CFLAGS += -std=c11 $(WARNINGS) -fno-common
 # Written as plain `CFLAGS :=`, these two blocks parse, run, and quietly produce
 # a build with no sanitiser in it.
 ifeq ($(ASAN),1)
+  # -fno-sanitize-recover: a sanitiser that reports and carries on turns a
+  # failure into a line in a log nobody greps. Failing the run is what makes it
+  # a test.
+  #
+  # -fsanitize-address-use-after-scope catches a pointer to a block-scoped
+  # local outliving its block, which is exactly the shape of half the
+  # borrowed-pointer rules in this tree.
   override CFLAGS := $(filter-out -O2,$(CFLAGS)) -O1 -fno-omit-frame-pointer \
-                     -fsanitize=address,undefined
+                     -fsanitize=address,undefined -fno-sanitize-recover=all \
+                     -fsanitize-address-use-after-scope
   LDFLAGS += -fsanitize=address,undefined
 endif
 ifeq ($(UBSAN),1)
   override CFLAGS += -fsanitize=undefined -fno-sanitize-recover=all
   LDFLAGS += -fsanitize=undefined
 endif
+
+# What the sanitiser runtimes are told, for every target that runs an
+# instrumented binary. Each of these is off by default and each is a class of
+# bug this codebase can have:
+#
+#   detect_leaks            the whole point of running it here
+#   detect_stack_use_after_return   a returned pointer into a dead frame, which
+#                           is the failure mode the "borrowed, and invalid once
+#                           the call returns" comments in this tree describe
+#   strict_string_checks    str* functions reading past a terminator
+#   check_initialization_order / strict_init_order   a static read before its
+#                           translation unit ran, which is silent and platform
+#                           dependent
+#   detect_invalid_pointer_pairs=2  comparing or subtracting pointers into
+#                           different objects, which the ring and buffer
+#                           arithmetic could get wrong
+#   abort_on_error          a core rather than an exit code, so a failure in a
+#                           spawned agent leaves something to look at
+#
+# max_leaks is left unset: a run that leaks in fifty places should say so fifty
+# times rather than the first ten.
+ASAN_RUNTIME_OPTIONS := detect_leaks=1:detect_stack_use_after_return=1:\
+strict_string_checks=1:check_initialization_order=1:strict_init_order=1:\
+detect_invalid_pointer_pairs=2:halt_on_error=1:print_stats=0:\
+allocator_may_return_null=0
+UBSAN_RUNTIME_OPTIONS := print_stacktrace=1:halt_on_error=1
+SAN_ENV := ASAN_OPTIONS='$(ASAN_RUNTIME_OPTIONS)' UBSAN_OPTIONS='$(UBSAN_RUNTIME_OPTIONS)'
 
 MBEDTLS_CFLAGS ?= -O2 -std=c11 -Wall -fno-common
 ifeq ($(ASAN),1)
@@ -149,7 +184,7 @@ ifeq ($(ASAN),1)
 endif
 
 .PHONY: all test itest analyze analyze-gcc analyze-clang analyze-cppcheck analyze-tidy \
-        fuzz fuzz-build fuzz-regress valgrind \
+        fuzz fuzz-build fuzz-regress valgrind leakdrill \
         static static-amd64 static-arm64 native-static clean
 
 all: $(BIN)
@@ -182,14 +217,16 @@ $(UNIT_BIN): $(UNIT_OBJ) $(HARNESS_OBJ) $(OBJ_LIB) $(MBEDTLS_OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 test: $(UNIT_BIN)
-	$(UNIT_BIN)
+	$(SAN_ENV) $(UNIT_BIN)
 
 $(ITEST_BIN): $(ITEST_OBJ) $(HARNESS_OBJ) $(OBJ_LIB) $(MBEDTLS_OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 itest: $(BIN) $(ITEST_BIN)
-	$(ITEST_BIN) $(BIN)
+	@# The options reach the spawned agents through the environment, which
+	@# is the only channel there is: the harness execs the binary directly.
+	$(SAN_ENV) $(ITEST_BIN) $(BIN)
 
 # ------------------------------------------------------------------ analyze --
 #
@@ -420,9 +457,25 @@ valgrind: $(UNIT_BIN)
 	@# preallocates against it and dies with "Private file creation failed".
 	@# Lowering it for this one process costs nothing: the unit tests open a
 	@# handful of files.
+	@# Every kind, not just the definite ones. "Still reachable" is a leak in a
+	@# daemon that is meant to free what it owns at shutdown -- and this one
+	@# does, so there is no reason to accept any.
+	@#
+	@# --track-fds catches a descriptor left open, which on a log agent that
+	@# opens a file per container is the leak that actually takes a node down.
 	ulimit -n 1024 2>/dev/null || true; \
-	$(VALGRIND) --error-exitcode=1 --leak-check=full --show-leak-kinds=definite,indirect \
-	    --track-origins=yes --errors-for-leak-kinds=definite $(UNIT_BIN)
+	$(VALGRIND) --error-exitcode=1 --leak-check=full --show-leak-kinds=all \
+	    --errors-for-leak-kinds=all --track-origins=yes --track-fds=yes \
+	    --num-callers=40 --expensive-definedness-checks=yes \
+	    --partial-loads-ok=no $(UNIT_BIN)
+
+# The lifecycle drill: one agent under valgrind through a sequence of
+# configuration changes. The suites cover a single configuration each; this
+# covers the transitions between them, which is where a table gets rebuilt and
+# the old one can be left behind.
+leakdrill: $(BIN)
+	@command -v $(VALGRIND) >/dev/null || { echo "leakdrill: valgrind not installed; skipping"; exit 0; }
+	sh scripts/leakdrill.sh $(BIN)
 
 # Release: fully static musl binaries, cross-built with zig (works from any host).
 static: static-amd64 static-arm64

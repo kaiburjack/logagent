@@ -5,14 +5,19 @@
 #include "test.h"
 #include "util.h"
 
+/* Reused across calls so that a pointer a test is still holding stays valid.
+ * Released by the suite rather than left to the exit: memcheck runs here with
+ * every leak kind fatal, and "still reachable" is a leak in a program that
+ * frees what it owns. */
+static buf g_rendered;
+
 /* Renders the registry into a NUL-terminated string the tests can search. */
 static char *render(void)
 {
-    static buf out;
-    buf_reset(&out);
-    if (metrics_render(&out) != 0 || buf_putc(&out, '\0') != 0)
+    buf_reset(&g_rendered);
+    if (metrics_render(&g_rendered) != 0 || buf_putc(&g_rendered, '\0') != 0)
         return NULL;
-    return out.p;
+    return g_rendered.p;
 }
 
 static bool contains(const char *haystack, const char *needle)
@@ -155,4 +160,5 @@ void suite_metrics(void)
     test_run("metrics/null-metric-safe", test_null_metric_is_safe);
     test_run("metrics/label-escaping", test_label_escaping);
     test_run("metrics/empty-family-omitted", test_empty_family_is_omitted);
+    buf_free(&g_rendered);
 }

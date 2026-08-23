@@ -1,0 +1,79 @@
+#!/bin/sh
+# Resident memory of an agent under sustained load, in the shape the cluster
+# actually runs: the Loki sink, its 8 MB batch, forty containers, workload
+# metrics on.
+#
+#   scripts/devpod.sh run "sh scripts/memdrill.sh"
+#   scripts/devpod.sh run "POSTWAIT=75 sh scripts/memdrill.sh"   # after a trim
+#
+# Two numbers matter and they answer different questions. The default reading,
+# three seconds after the load stops, is the *peak* -- what a memory request
+# has to cover and what an OOM kill would be measured against. POSTWAIT=75 is
+# the resting value, after the minute-ly malloc_trim has run.
+#
+# The gap between them is allocator retention rather than anything the agent is
+# holding: records_live_bytes is zero at both readings.
+#
+# MALLOC_MMAP_THRESHOLD_ is honoured (main.c leaves glibc's tunable alone when
+# it is set), which is how the pinned threshold is measured against its
+# absence.
+set -e
+ulimit -n 4096 2>/dev/null || true
+R=/tmp/loaddrill
+N=${N:-40}
+rm -rf $R; mkdir -p $R/pods
+i=0
+while [ $i -lt $N ]; do
+  i=$((i+1))
+  d=$R/pods/ns${i}_pod${i}_$(printf '%08d-0000-0000-0000-000000000000' $i)/app
+  mkdir -p "$d"; : > "$d/0.log"
+done
+cat > $R/config.yaml <<YAML
+input:
+  pods_dir: $R/pods
+  start_position: beginning
+  read_chunk: 16KB
+  inflight_per_file: 8192
+enrich:
+  workload_metrics: true
+buffer:
+  max_bytes: 16MB
+sinks:
+  - name: loki
+    type: loki
+    url: http://loki.loki-dev:3100/loki/api/v1/push
+    queue_records: 200000
+    queue_bytes: 16MB
+    batch_bytes: 8MB
+    batch_entries: 100000
+    batch_timeout: 500ms
+routes:
+  - { match: {}, sinks: [loki] }
+YAML
+
+$PROF ./build/logagent -c $R/config.yaml -p $R/positions -a 127.0.0.1:19621 -l warn \
+    >/dev/null 2>$R/err &
+PID=$!
+# Sustained load: every container writing steadily for 25 seconds.
+end=$(( $(date +%s) + 25 ))
+while [ "$(date +%s)" -lt $end ]; do
+  i=0
+  while [ $i -lt $N ]; do
+    i=$((i+1))
+    d=$R/pods/ns${i}_pod${i}_$(printf '%08d-0000-0000-0000-000000000000' $i)/app
+    j=0
+    while [ $j -lt 25 ]; do
+      j=$((j+1))
+      printf '2026-08-23T10:00:00.000000000Z stdout F {"level":"info","msg":"line %d container %d","response_code":200,"duration":12}\n' "$j" "$i" >> "$d/0.log"
+    done
+  done
+done
+sleep ${POSTWAIT:-3}
+if [ -z "$PROF" ]; then
+  awk '/^[0-9a-f]+-[0-9a-f]+ /{n=$6; if(n=="")n="[anon-mmap]"} /^Rss:/{r[n]+=$2} END{for(k in r) if(r[k]>64) printf "%9d kB  %s\n", r[k], k}' /proc/$PID/smaps | sort -rn | head -8
+  awk '/^VmRSS/{printf "%9s kB  TOTAL\n", $2}' /proc/$PID/status
+  wget -qO- http://127.0.0.1:19621/metrics 2>/dev/null | awk '
+    /^logagent_records_live_bytes |^logagent_records_live |^logagent_sink_queue_bytes|^logagent_files_open /{printf "  %-40s %s\n", $1, $2}'
+fi
+kill -TERM $PID 2>/dev/null || true
+wait $PID 2>/dev/null || true

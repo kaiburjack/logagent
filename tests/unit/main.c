@@ -1,5 +1,6 @@
 #include <stdio.h>
 
+#include "metrics.h"
 #include "suites.h"
 #include "test.h"
 
@@ -26,5 +27,10 @@ int main(void)
         printf("%s\n", suites[i].name);
         suites[i].fn();
     }
+    /* The registry strdups a label value per series and holds it in a global
+     * table. Anything a suite registered is still there at exit, which
+     * memcheck reports -- rightly, since the agent itself clears it on the
+     * way out. */
+    metrics_reset();
     return test_report();
 }
