@@ -27,6 +27,7 @@
 #include "k8s.h"
 #include "log.h"
 #include "loop.h"
+#include "memstat.h"
 #include "metrics.h"
 #include "pipeline.h"
 #include "record.h"
@@ -115,6 +116,12 @@ typedef struct {
         metric *files;
         metric *overlay_rules;
         metric *overlay_errors;
+        metric *alloc_calls;
+        metric *alloc_frees;
+        metric *heap_in_use;
+        metric *heap_free;
+        metric *heap_mmapped;
+        metric *heap_releasable;
     } m;
 } agent;
 
@@ -908,6 +915,21 @@ static void sample_gauges(void *ud)
     metric_set(a->m.log_suppressed, log_suppressed_count());
     metric_set(a->m.live_bytes, record_live_bytes());
     metric_set(a->m.live_records, record_live_count());
+
+    memstat_counts mc;
+    memstat_read(&mc);
+    /* Allocations of every kind together: which function was called is not a
+     * question anybody asks of a running agent, and the answer that matters --
+     * how many are outstanding -- is the difference between these two. */
+    metric_set(a->m.alloc_calls, mc.mallocs + mc.callocs + mc.reallocs);
+    metric_set(a->m.alloc_frees, mc.frees);
+
+    memstat_heap mh;
+    memstat_heap_read(&mh);
+    metric_set(a->m.heap_in_use, mh.in_use);
+    metric_set(a->m.heap_free, mh.heap_free);
+    metric_set(a->m.heap_mmapped, mh.mmapped);
+    metric_set(a->m.heap_releasable, mh.releasable);
     /* There is no watcher in control-plane mode: it reads no logs. Everything
      * above still applies -- it has memory, an uptime and a log of its own. */
     metric_set(a->m.files, a->watcher ? watcher_source_count(a->watcher) : 0);
@@ -1088,6 +1110,32 @@ static void register_metrics(agent *a)
                        "Override documents this agent could not apply.", NULL),
         NULL);
 
+    /* What the allocator is doing, which resident size only shows the
+     * consequence of. The rate of these is the churn that fragments a heap,
+     * and the gap between them is the cheapest leak alarm there is. */
+    metric_family *allocs = metrics_define(
+        "logagent_alloc_calls_total", METRIC_COUNTER,
+        "Allocator calls made by the agent, by kind.", "kind");
+    a->m.alloc_calls = metrics_series(allocs, "allocate");
+    a->m.alloc_frees = metrics_series(allocs, "free");
+
+    if (!memstat_counting()) {
+        /* The wrappers are a link-time arrangement, so a build that dropped
+         * the flags produces an agent whose allocation counters sit at zero --
+         * which reads as an agent that allocates nothing rather than as a
+         * missing measurement. Say so once. */
+        log_warn("allocation counters are not compiled in; "
+                 "logagent_alloc_calls_total will stay at zero");
+    }
+
+    metric_family *heap = metrics_define(
+        "logagent_heap_bytes", METRIC_GAUGE,
+        "The allocator's own accounting of the heap, by state.", "state");
+    a->m.heap_in_use     = metrics_series(heap, "in_use");
+    a->m.heap_free       = metrics_series(heap, "free");
+    a->m.heap_mmapped    = metrics_series(heap, "mmapped");
+    a->m.heap_releasable = metrics_series(heap, "releasable");
+
     metric *start = metrics_series(metrics_define("logagent_start_time_seconds", METRIC_GAUGE,
                                                   "Unix start time of the process.", NULL),
                                    NULL);
@@ -1152,8 +1200,48 @@ static void flush_and_drain(agent *a)
     drain(a, deadline);
 }
 
+/* Where large allocations come from, decided once rather than by glibc's
+ * adaptive heuristic.
+ *
+ * The buffers that dominate this process's footprint are the sinks' batch and
+ * compression buffers: hundreds of kilobytes to several megabytes, held for
+ * one push and then released. Whether releasing one gives the memory back to
+ * the kernel depends entirely on where it came from. An mmap'd block is
+ * unmapped by free(); a block from the brk heap leaves a hole, and malloc_trim
+ * can only return what happens to be at the *top* of the heap -- so one live
+ * allocation above the hole pins all of it for the life of the process.
+ *
+ * glibc's default threshold is dynamic and adapts the wrong way for exactly
+ * this workload: it starts at 128 KB, and every time an mmap'd block is freed
+ * it raises itself to that block's size, on the theory that a program freeing
+ * large blocks will want them again cheaply. So the first big batch is mmap'd
+ * and returned, the threshold climbs past the batch size, and every batch
+ * after it comes from the heap and stays there. The footprint then ratchets up
+ * to the largest batch ever built and never comes down.
+ *
+ * Setting it explicitly turns the adaptation off. 256 KB is above everything
+ * that is allocated per record or per file -- a line buffer is read_chunk x 2,
+ * a record is a log line -- so the churning small allocations still come from
+ * the heap where they belong, and only the big transient ones pay for an mmap.
+ *
+ * glibc only. musl has no mallopt worth the name and returns memory on its
+ * own, which is why `make static` needs none of this. */
+static void tune_allocator(void)
+{
+#if defined(__GLIBC__)
+    /* Skipped when the operator has set glibc's own tunable, which is applied
+     * before main and would otherwise be silently overwritten here. Somebody
+     * who has gone to the trouble of setting MALLOC_MMAP_THRESHOLD_ means it,
+     * and this is also how the setting is measured against its absence. */
+    if (getenv("MALLOC_MMAP_THRESHOLD_"))
+        return;
+    mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+#endif
+}
+
 int main(int argc, char **argv)
 {
+    tune_allocator();
     agent a         = { 0 };
     a.start_real_ns = now_real_ns();
     a.start_mono_ms = now_mono_ms();

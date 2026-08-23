@@ -1,0 +1,143 @@
+/* memstat.c -- see memstat.h. */
+#include "memstat.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__GLIBC__)
+#  include <malloc.h>
+#endif
+
+/* The wrappers are only compiled when the link actually asks for them, which
+ * the Makefile signals. Without it, __real_malloc and friends are undefined
+ * symbols and the link fails -- so the flag and this file have to agree, and
+ * this is where they do. */
+#if defined(LOGAGENT_WRAP_MALLOC)
+
+/* Plain counters rather than metrics.
+ *
+ * These are incremented on every allocation the agent makes, which at fifty
+ * thousand lines a second is a few hundred thousand times a second. A relaxed
+ * increment of a static is a store; going through the metric registry would be
+ * a pointer chase per call, on the hottest path there is, to produce a number
+ * that is only read once a second. They are published by the sampler instead.
+ *
+ * Not atomic, and correct anyway: logagent runs one event loop on one thread,
+ * which is the assumption the rest of the tree is built on. */
+static uint64_t g_mallocs;
+static uint64_t g_callocs;
+static uint64_t g_reallocs;
+static uint64_t g_frees;
+
+/* NOLINTBEGIN(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,misc-use-internal-linkage)
+ *
+ * These names are not ours to choose. `--wrap=malloc` makes the linker rewrite
+ * every reference to malloc as __wrap_malloc and expose the original as
+ * __real_malloc, so the double underscore is the interface, not a style
+ * choice -- and they cannot be static either, because the linker resolves them
+ * by symbol. Both checks are right everywhere else and stay on. */
+extern void *__real_malloc(size_t n);
+extern void *__real_calloc(size_t n, size_t size);
+extern void *__real_realloc(void *p, size_t n);
+extern void  __real_free(void *p);
+
+void *__wrap_malloc(size_t n);
+void *__wrap_calloc(size_t n, size_t size);
+void *__wrap_realloc(void *p, size_t n);
+void  __wrap_free(void *p);
+
+void *__wrap_malloc(size_t n)
+{
+    g_mallocs++;
+    return __real_malloc(n);
+}
+
+void *__wrap_calloc(size_t n, size_t size)
+{
+    g_callocs++;
+    return __real_calloc(n, size);
+}
+
+void *__wrap_realloc(void *p, size_t n)
+{
+    g_reallocs++;
+    return __real_realloc(p, n);
+}
+
+void __wrap_free(void *p)
+{
+    /* free(NULL) is a no-op the standard guarantees, and counting it would
+     * make the allocation/free difference look wrong wherever the code frees
+     * unconditionally -- which is most places, deliberately. */
+    if (p)
+        g_frees++;
+    __real_free(p);
+}
+
+/* strdup is wrapped as well as malloc because glibc's own strdup calls malloc
+ * *inside* libc, where --wrap cannot reach: without this an agent whose
+ * allocations are mostly strdup would report almost none of them. Counted as a
+ * malloc, since that is what it is. */
+extern char *__real_strdup(const char *s);
+extern char *__real_strndup(const char *s, size_t n);
+
+char *__wrap_strdup(const char *s);
+char *__wrap_strndup(const char *s, size_t n);
+
+char *__wrap_strdup(const char *s)
+{
+    g_mallocs++;
+    return __real_strdup(s);
+}
+
+char *__wrap_strndup(const char *s, size_t n)
+{
+    g_mallocs++;
+    return __real_strndup(s, n);
+}
+/* NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,misc-use-internal-linkage) */
+
+void memstat_read(memstat_counts *out)
+{
+    out->mallocs  = g_mallocs;
+    out->callocs  = g_callocs;
+    out->reallocs = g_reallocs;
+    out->frees    = g_frees;
+}
+
+bool memstat_counting(void)
+{
+    return true;
+}
+
+#else /* the link did not wrap the allocator */
+
+void memstat_read(memstat_counts *out)
+{
+    memset(out, 0, sizeof(*out));
+}
+
+bool memstat_counting(void)
+{
+    return false;
+}
+
+#endif
+
+void memstat_heap_read(memstat_heap *out)
+{
+    memset(out, 0, sizeof(*out));
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#  if __GLIBC_PREREQ(2, 33)
+    /* mallinfo2, not mallinfo: the older one returns int fields and silently
+     * truncates past two gigabytes, which is a number this agent can reach on
+     * a busy node and would then report as nonsense. */
+    struct mallinfo2 mi = mallinfo2();
+    out->in_use     = mi.uordblks;
+    out->heap_free  = mi.fordblks;
+    out->mmapped    = mi.hblkhd;
+    out->releasable = mi.keepcost;
+    out->arena      = mi.arena;
+#  endif
+#endif
+}

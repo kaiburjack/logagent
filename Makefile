@@ -175,6 +175,24 @@ allocator_may_return_null=0
 UBSAN_RUNTIME_OPTIONS := print_stacktrace=1:halt_on_error=1
 SAN_ENV := ASAN_OPTIONS='$(ASAN_RUNTIME_OPTIONS)' UBSAN_OPTIONS='$(UBSAN_RUNTIME_OPTIONS)'
 
+# Counting the agent's own allocations means getting in front of them, which
+# the linker will do: every reference from our objects to malloc becomes a
+# reference to __wrap_malloc, and __real_malloc is the original. Only our
+# objects -- libc's internal calls are not redirected, which is why strdup is
+# wrapped separately from the malloc it makes inside libc.
+#
+# The define and the flags have to agree: src/memstat.c compiles the wrappers
+# only when told the link is wrapping, because __real_malloc is an undefined
+# symbol otherwise.
+comma       := ,
+WRAP_SYMS   := malloc calloc realloc free strdup strndup
+WRAP_LDFLAGS := $(addprefix -Wl$(comma)--wrap=,$(WRAP_SYMS))
+override CFLAGS += -DLOGAGENT_WRAP_MALLOC
+# `override` because the static targets pass LDFLAGS on the command line, which
+# would otherwise replace this rather than add to it -- and a link without the
+# wrap flags cannot resolve __real_malloc, so the two must never come apart.
+override LDFLAGS += $(WRAP_LDFLAGS)
+
 MBEDTLS_CFLAGS ?= -O2 -std=c11 -Wall -fno-common
 ifeq ($(ASAN),1)
   # AddressSanitizer, yes: a buffer bug inside a TLS library is exactly the
