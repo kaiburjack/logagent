@@ -118,6 +118,8 @@ typedef struct {
         metric *overlay_errors;
         metric *alloc_calls;
         metric *alloc_frees;
+        metric *alloc_resizes;
+        metric *alloc_live;
         metric *heap_in_use;
         metric *heap_free;
         metric *heap_mmapped;
@@ -918,11 +920,14 @@ static void sample_gauges(void *ud)
 
     memstat_counts mc;
     memstat_read(&mc);
-    /* Allocations of every kind together: which function was called is not a
-     * question anybody asks of a running agent, and the answer that matters --
-     * how many are outstanding -- is the difference between these two. */
-    metric_set(a->m.alloc_calls, mc.mallocs + mc.callocs + mc.reallocs);
+    /* malloc and calloc together, because which one was called is not a
+     * question anybody asks of a running agent. Resizes are kept apart,
+     * because they are what makes allocate minus free a count of the blocks
+     * held right now rather than a number that only ever grows. */
+    metric_set(a->m.alloc_calls, mc.mallocs + mc.callocs);
     metric_set(a->m.alloc_frees, mc.frees);
+    metric_set(a->m.alloc_resizes, mc.reallocs);
+    metric_set(a->m.alloc_live, memstat_live_blocks());
 
     memstat_heap mh;
     memstat_heap_read(&mh);
@@ -1115,9 +1120,19 @@ static void register_metrics(agent *a)
      * and the gap between them is the cheapest leak alarm there is. */
     metric_family *allocs = metrics_define(
         "logagent_alloc_calls_total", METRIC_COUNTER,
-        "Allocator calls made by the agent, by kind.", "kind");
-    a->m.alloc_calls = metrics_series(allocs, "allocate");
-    a->m.alloc_frees = metrics_series(allocs, "free");
+        "Allocator calls made by the agent, by kind: allocate, free, resize.", "kind");
+    a->m.alloc_calls   = metrics_series(allocs, "allocate");
+    a->m.alloc_frees   = metrics_series(allocs, "free");
+    a->m.alloc_resizes = metrics_series(allocs, "resize");
+
+    /* A gauge, because it goes both ways. The counters above cannot answer
+     * this between them: they are folded independently, so a query subtracting
+     * one from the other is wrong for as long as it takes the other to reach
+     * the same fold. */
+    a->m.alloc_live = metrics_series(
+        metrics_define("logagent_alloc_blocks_live", METRIC_GAUGE,
+                       "Allocations made and not yet freed, as a count of blocks.", NULL),
+        NULL);
 
     if (!memstat_counting()) {
         /* The wrappers are a link-time arrangement, so a build that dropped

@@ -11,7 +11,8 @@
  * anything live. That is invisible in a resident-size gauge, which shows the
  * consequence and never the cause. The difference between allocations and
  * frees is also the cheapest leak alarm there is: on this agent it should sit
- * still once the file set has settled.
+ * still once the file set has settled -- which it only does because a resize
+ * is counted apart from an allocation. See memstat_counts.
  *
  * **How much it is holding, and why.** glibc's own accounting: bytes handed
  * out, bytes free inside the heap, bytes in mmap'd blocks, and how much of the
@@ -36,11 +37,27 @@
 typedef struct {
     uint64_t mallocs;  /* malloc + strdup + strndup */
     uint64_t callocs;
+    /* Only the calls that resized a block that already existed. A realloc of
+     * NULL is a malloc and is counted as one; a realloc to zero frees and is
+     * counted as a free. That split is what makes `mallocs + callocs - frees`
+     * the number of blocks currently held: a resize creates nothing, and
+     * counting it as an allocation made a process that leaks nothing look like
+     * one that leaks steadily. */
     uint64_t reallocs;
-    uint64_t frees; /* free() of a non-NULL pointer */
+    uint64_t frees; /* free() of a non-NULL pointer, and realloc(p, 0) */
 } memstat_counts;
 
 void memstat_read(memstat_counts *out);
+
+/* Allocations made and not yet freed: a count of blocks, not of bytes.
+ *
+ * Computed here rather than left to whoever reads the counters, because it is
+ * a gauge and the two counters are not. Subtracting them in a query is wrong
+ * in two ways that only appear later: each is folded independently at
+ * METRIC_COUNTER_WRAP, so a query straddling one fold sees a difference of
+ * about 2^52, and a query spanning a restart sees whichever counter the scrape
+ * caught first. Done in uint64 at the source, neither can happen. */
+uint64_t memstat_live_blocks(void);
 
 /* Whether the wrappers are actually in front of the allocator. False when the
  * link did not use --wrap, in which case the counts above stay at zero and

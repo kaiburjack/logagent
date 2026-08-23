@@ -60,7 +60,18 @@ void *__wrap_calloc(size_t n, size_t size)
 
 void *__wrap_realloc(void *p, size_t n)
 {
-    g_reallocs++;
+    /* Three functions wearing one name, and they have to be counted as the
+     * three they are. realloc(NULL, n) allocates. realloc(p, 0) frees, on
+     * glibc, and returns NULL. Everything else resizes a block that already
+     * exists, which creates nothing and destroys nothing -- so counting it as
+     * an allocation makes the live-block count climb by one per resize and
+     * report a leak the process does not have. */
+    if (!p)
+        g_mallocs++;
+    else if (n == 0)
+        g_frees++;
+    else
+        g_reallocs++;
     return __real_realloc(p, n);
 }
 
@@ -105,6 +116,16 @@ void memstat_read(memstat_counts *out)
     out->frees    = g_frees;
 }
 
+uint64_t memstat_live_blocks(void)
+{
+    /* Resizes are absent on purpose: a realloc of an existing block creates
+     * nothing. Saturating at zero because the counters are not atomic and a
+     * torn pair would otherwise render as a very large number rather than as
+     * the small error it is. */
+    uint64_t made = g_mallocs + g_callocs;
+    return made > g_frees ? made - g_frees : 0;
+}
+
 bool memstat_counting(void)
 {
     return true;
@@ -115,6 +136,11 @@ bool memstat_counting(void)
 void memstat_read(memstat_counts *out)
 {
     memset(out, 0, sizeof(*out));
+}
+
+uint64_t memstat_live_blocks(void)
+{
+    return 0;
 }
 
 bool memstat_counting(void)
