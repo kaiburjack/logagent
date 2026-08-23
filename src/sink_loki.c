@@ -668,6 +668,31 @@ static void loki_done(void *ud, const http_response *r)
         /* Dropping the last reference is what acknowledges each record to its
          * source file, which is what lets the checkpoint move. */
         batch_release(ls);
+
+        /* These two are the largest allocations the agent makes, and until now
+         * they only ever grew. One unusually large batch -- a backlog drained
+         * at startup, or the queue emptying after Loki had been away -- doubles
+         * them to fit it, and nothing ever gave them back: measured at 4 MB of
+         * address space each and 3.1 MB resident on a node whose steady-state
+         * batch needs about 600 KB.
+         *
+         * Same reasoning as the tailer's `pending`, and the same fix. Keep room
+         * for twice the batch actually sent and return the rest: a following
+         * batch near the recent size finds its capacity already there and does
+         * not reallocate, while a one-off spike decays away over the next few
+         * pushes instead of pinning the memory for the life of the process.
+         *
+         * Only on this path. The retry path below sends `packed` again, and a
+         * buffer freed underneath a retry would be sending freed memory. Here
+         * the exchange is over -- http clears its borrow of the body before
+         * calling this back -- so both buffers are ours again. */
+        size_t raw_keep    = 2 * ls->raw.len;
+        size_t packed_keep = 2 * ls->packed.len;
+        buf_reset(&ls->raw);
+        buf_reset(&ls->packed);
+        buf_shrink(&ls->raw, raw_keep);
+        buf_shrink(&ls->packed, packed_keep);
+
         ls->state   = LOKI_IDLE;
         ls->attempt = 0;
         return;

@@ -441,6 +441,68 @@ static void test_buf_shrink(void)
     buf_free(&b);
 }
 
+/* The Loki sink's batch buffers use buf_shrink with a keep of twice the batch
+ * it just sent, which is what stops one large batch pinning memory for the life
+ * of the process. Measured before the fix: 4 MB of address space each and
+ * 3.1 MB resident on a node whose steady-state batch needed about 600 KB, held
+ * because a startup backlog had once filled them.
+ *
+ * The property that matters is that the spike *decays* -- a keep of twice the
+ * current batch does nothing on the spike's own push, since twice a large batch
+ * is larger still, and the release happens on the pushes after it. This models
+ * that sequence, because getting it wrong is silent: the agent would simply go
+ * on using the memory and no test would notice. */
+static void test_buf_shrink_decays_after_spike(void)
+{
+    enum { SPIKE = 512 * 1024, NORMAL = 32 * 1024 };
+    static char data[SPIKE];
+    memset(data, 'x', sizeof(data));
+
+    buf b = BUF_INIT;
+
+    /* One unusually large batch. */
+    CHECK_U64(buf_append(&b, data, SPIKE), 0);
+    size_t spiked = b.cap;
+    CHECK(spiked >= SPIKE);
+
+    /* Its own push keeps it: twice a large batch is larger than the buffer. */
+    size_t keep = 2 * b.len;
+    buf_reset(&b);
+    buf_shrink(&b, keep);
+    CHECK_U64(b.cap, spiked);
+
+    /* The next ordinary batch is what releases it. */
+    CHECK_U64(buf_append(&b, data, NORMAL), 0);
+    keep = 2 * b.len;
+    buf_reset(&b);
+    buf_shrink(&b, keep);
+    CHECK(b.cap < spiked);
+
+    /* And it then settles: a steady stream of similar batches must not
+     * reallocate every time, which is the whole reason buf_reset keeps
+     * capacity. Capacity is allowed to move on the first pass after the
+     * release, and must be stable from there. */
+    for (int i = 0; i < 4; i++) {
+        CHECK_U64(buf_append(&b, data, NORMAL), 0);
+        keep = 2 * b.len;
+        buf_reset(&b);
+        buf_shrink(&b, keep);
+    }
+    size_t settled = b.cap;
+    CHECK(settled >= NORMAL);
+    CHECK(settled < spiked);
+
+    for (int i = 0; i < 4; i++) {
+        CHECK_U64(buf_append(&b, data, NORMAL), 0);
+        keep = 2 * b.len;
+        buf_reset(&b);
+        buf_shrink(&b, keep);
+        CHECK_U64(b.cap, settled);
+    }
+
+    buf_free(&b);
+}
+
 /* Cutting a string to a byte budget without severing a code point.
  *
  * The Loki sink lifts record fields into stream labels and caps each value at
@@ -494,5 +556,6 @@ void suite_util(void)
     test_run("parse_duration", test_parse_duration);
     test_run("str_copy", test_str_copy);
     test_run("buf/shrink", test_buf_shrink);
+    test_run("buf/shrink-decays-after-spike", test_buf_shrink_decays_after_spike);
     test_run("utf8_cut", test_utf8_cut);
 }

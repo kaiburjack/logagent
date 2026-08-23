@@ -927,11 +927,45 @@ locality rather than anything clever. So the memory is bought with nothing.
 
 `read_chunk: 16KB` is therefore close to free: same throughput, less than half
 the footprint. Two hundred containers at the default is about 22 MB of line
-buffers against a 32 MB budget; at 16KB it is 6 MB. A Loki sink adds around
-3 MB of its own for the protobuf and its snappy output.
+buffers against a 32 MB budget; at 16KB it is 6 MB.
 
 It cannot be changed by a reload -- the buffers are already sized -- so it
 takes a restart.
+
+### What is left is the allocator, not the settings
+
+Past that point the remaining footprint is not a setting at all -- it is memory
+the agent had already freed and the C library had not given back. Two separate
+mechanisms, both measured on a node at 4000 lines/s:
+
+| | RSS |
+| --- | ---: |
+| after `read_chunk: 16KB` | 9.98 MB |
+| + Loki batch buffers trimmed after each push | 8.51 MB |
+| + `malloc_trim()` once a minute | 6.82 MB |
+
+Throughput was unchanged at every step -- 4000 lines/s, nothing dropped, no
+retries, no read pauses.
+
+The first is a high-water mark. The Loki sink's protobuf and its snappy output
+grow to fit the largest batch ever sent, and one unusual batch -- a backlog
+drained at startup, or the queue emptying after Loki had been away -- used to
+pin that size for the life of the process: 4 MB of address space each and
+3.1 MB resident on a node whose steady-state batch needed 600 KB. They are now
+trimmed to twice the batch actually sent, so a spike decays over the following
+pushes instead of persisting.
+
+The second is subtler, and the first is what exposed it. `free()` returns
+memory to malloc, not to the kernel; glibc also *raises* its dynamic mmap
+threshold when a large mmap'd block is freed, so after the trim the next batch
+buffer came from the `brk` heap instead -- where `free()` cannot return it at
+all. That is why trimming 3.1 MB out of mmap only bought 1.5 MB: 2 MB of it
+reappeared as heap. `malloc_trim()` releases the free pages inside the heap
+with `MADV_DONTNEED`, which is the only thing that actually hands them back.
+It runs once a minute alongside the checkpoint GC.
+
+Both are glibc behaviours. musl -- what `make static` links against -- returns
+memory on its own, and `malloc_trim` is compiled out there.
 
 ### Per-workload metrics do not scale to a busy node
 

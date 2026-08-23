@@ -11,6 +11,12 @@
 #include <sys/signalfd.h>
 #include <unistd.h>
 
+/* Out of the sorted block above because it is not portable: glibc only,
+ * for malloc_trim() in on_checkpoint_timer(). */
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 #include "checkpoint.h"
 #include "config.h"
 #include "k8s.h"
@@ -448,6 +454,34 @@ static void on_checkpoint_timer(void *ud)
     if (++a->checkpoint_ticks * a->cfg->checkpoint.interval_ms >= 60000) {
         a->checkpoint_ticks = 0;
         checkpoint_gc(a->cp);
+
+#if defined(__GLIBC__)
+        /* And give the allocator's free pages back while we are here.
+         *
+         * free() returns memory to malloc, not to the kernel. The agent's
+         * allocation pattern is the one that shows this up worst: a record per
+         * line, sized by the line, allocated and freed a few thousand times a
+         * second, plus sink batch buffers that are released after every push.
+         * The freed chunks are reused, so the heap stops growing -- but the
+         * pages under them stay resident, and RSS settles at the high-water
+         * mark of a busy minute rather than at the working set.
+         *
+         * It compounds with a glibc detail: freeing a large mmap'd block raises
+         * the dynamic mmap threshold to that size, so the *next* batch buffer
+         * comes from the brk heap instead, where free() cannot return it at all.
+         * Measured on a node at 4000 lines/s: trimming the batch buffers moved
+         * 3.1 MB out of mmap and 2 MB of it reappeared as heap.
+         *
+         * malloc_trim releases the free pages inside the heap with
+         * MADV_DONTNEED, which is the only thing that actually hands them back.
+         * Once a minute, next to the other housekeeping: it walks the free
+         * chunks, so it is not free, and there is nothing to gain from doing it
+         * at the rate the records themselves churn.
+         *
+         * glibc only. musl -- which is what `make static` cross-builds against
+         * -- has no malloc_trim, and returns memory to the kernel on its own. */
+        malloc_trim(0);
+#endif
     }
 
     watcher_checkpoint(a->watcher);
