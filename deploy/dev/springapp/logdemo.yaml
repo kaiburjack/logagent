@@ -57,46 +57,6 @@ spec:
   ports:
     - {name: http, port: 8080, targetPort: http}
 ---
-# Traffic, so the sidecar has an access log to produce. It runs its requests
-# and exits -- there is no reason for a load generator to outlive the load.
-#
-#   kubectl -n demo delete job curler --ignore-not-found
-#   kubectl apply -f deploy/dev/springapp/logdemo.yaml
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: curler
-  namespace: demo
-spec:
-  ttlSecondsAfterFinished: 30
-  backoffLimit: 0
-  template:
-    metadata:
-      labels:
-        app: curler
-      annotations:
-        # No sidecar on the load generator. It has nothing to gain from one --
-        # the access log under test is the *inbound* one, written by the
-        # sidecar in front of logdemo -- and with one the pod outlives its own
-        # work by however long Envoy takes to drain.
-        sidecar.istio.io/inject: "false"
-    spec:
-      restartPolicy: Never
-      terminationGracePeriodSeconds: 5
-      containers:
-        - name: curl
-          # Alpine rather than a curl image: busybox has wget, the image is
-          # already on the node, and a development cluster should not need to
-          # reach a registry to generate three HTTP requests.
-          image: docker.io/library/alpine:3.21
-          imagePullPolicy: IfNotPresent
-          command:
-            - sh
-            - -c
-            - |
-              for i in 1 2 3 4 5; do
-                for path in ok missing boom; do
-                  # wget exits non-zero on 4xx and 5xx, which is the point.
-                  wget -q -O /dev/null -T 3 "http://logdemo:8080/$path" || true
-                done
-              done
+# Traffic lives next door, in deploy/dev/loadgen: it is a separate image built
+# from source and it outlives any one run of this manifest, so putting it here
+# would mean rebuilding the demo app to change a request rate.

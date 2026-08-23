@@ -1,0 +1,25 @@
+# oha, built from source.
+#
+# A prebuilt image would be one more thing this cluster has to reach a registry
+# for, and one more thing nobody has looked at. The build stage compiles it
+# from crates.io and the runtime stage carries nothing but the binary, on the
+# same alpine layer everything else here already uses.
+#
+#   podman build -t localhost/oha:dev deploy/dev/loadgen
+#
+# See loadgen.yaml for getting it onto the node.
+
+FROM docker.io/library/rust:1-alpine AS build
+
+# build-base for make and a C compiler, which oha's allocator crate
+# (tikv-jemalloc-sys) shells out to; the rest for any crate in the tree that
+# still wants a system library.
+RUN apk add --no-cache build-base musl-dev pkgconf openssl-dev openssl-libs-static
+
+ARG OHA_VERSION
+RUN cargo install oha --locked --root /out ${OHA_VERSION:+--version ${OHA_VERSION}} \
+    && /out/bin/oha --version
+
+FROM docker.io/library/alpine:3.21
+COPY --from=build /out/bin/oha /usr/local/bin/oha
+ENTRYPOINT ["/usr/local/bin/oha"]
