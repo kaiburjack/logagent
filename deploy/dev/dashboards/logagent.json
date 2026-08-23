@@ -1062,7 +1062,7 @@
       },
       "gridPos": {
         "h": 9,
-        "w": 8,
+        "w": 12,
         "x": 0,
         "y": 35
       },
@@ -1142,8 +1142,8 @@
       },
       "gridPos": {
         "h": 9,
-        "w": 8,
-        "x": 8,
+        "w": 12,
+        "x": 12,
         "y": 35
       },
       "targets": [
@@ -1213,23 +1213,23 @@
     },
     {
       "type": "timeseries",
-      "title": "Loki pushes",
-      "description": "Accepted pushes against retries and outright failures.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
+      "title": "Sink pushes",
+      "description": "Pushes each sink accepted, retried and failed outright, per second.\n\nRetries are normal in small numbers -- a 429 or a 503 from Loki is backpressure, and the sink is meant to wait and try again. A retry line that stays level with the accepted line means nothing is getting through on the first attempt.\n\nFailures are the ones that gave up. They are also counted in *Dropped* at the top, because a batch that fails past its retries is data that was read and never delivered.\n\nA sink that is not configured draws nothing.\n\n_Per agent._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
         "h": 9,
-        "w": 8,
-        "x": 16,
-        "y": 35
+        "w": 12,
+        "x": 0,
+        "y": 44
       },
       "targets": [
         {
           "refId": "A",
           "expr": "sum(rate(logagent_loki_pushes_total{node=~\"$node\"}[$__rate_interval]))",
-          "legendFormat": "accepted",
+          "legendFormat": "accepted \u00b7 loki",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -1238,7 +1238,7 @@
         {
           "refId": "B",
           "expr": "sum(rate(logagent_loki_retries_total{node=~\"$node\"}[$__rate_interval]))",
-          "legendFormat": "retried",
+          "legendFormat": "retried \u00b7 loki",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -1252,6 +1252,24 @@
             "type": "prometheus",
             "uid": "prometheus"
           }
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_gcp_writes_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "accepted \u00b7 gcp"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_gcp_retries_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "retried \u00b7 gcp"
         }
       ],
       "fieldConfig": {
@@ -1355,6 +1373,102 @@
       }
     },
     {
+      "type": "timeseries",
+      "title": "Bytes on the wire",
+      "description": "What actually leaves the node, against what was read off disk.\n\nThe gap is compression: Loki takes snappy-compressed protobuf, so sent should sit well below read. If the two lines converge, compression has stopped helping -- which for log text means the lines have become unlike each other, and is worth knowing before the egress bill says so.\n\nRead is counted before parsing and sent after batching, so they are not the same bytes and the ratio is indicative rather than exact.\n\n_Per agent._",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 44
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_bytes_read_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "read from disk"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_loki_sent_bytes_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "sent \u00b7 loki"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_gcp_sent_bytes_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "sent \u00b7 gcp"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic-by-name"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
       "type": "row",
       "title": "Parsing, by container",
       "collapsed": false,
@@ -1362,7 +1476,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 44
+        "y": 53
       },
       "panels": []
     },
@@ -1378,7 +1492,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 45
+        "y": 54
       },
       "targets": [
         {
@@ -1457,7 +1571,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 45
+        "y": 54
       },
       "targets": [
         {
@@ -1536,7 +1650,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 54
+        "y": 63
       },
       "targets": [
         {
@@ -1615,7 +1729,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 54
+        "y": 63
       },
       "targets": [
         {
@@ -1694,7 +1808,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 63
+        "y": 72
       },
       "targets": [
         {
@@ -1705,6 +1819,15 @@
             "type": "prometheus",
             "uid": "prometheus"
           }
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "topk(8, sum by (app, container) (rate(logagent_multiline_cut_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
+          "legendFormat": "cut at the limit \u00b7 {{app}} / {{container}}"
         }
       ],
       "fieldConfig": {
@@ -1773,7 +1896,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 63
+        "y": 72
       },
       "targets": [
         {
@@ -1848,23 +1971,23 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 72
+        "y": 81
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Files by state",
-      "description": "Tracked, ruled out by a filter, and held back waiting for the pod metadata a filter needs before it can decide about them.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
+      "description": "Tracked, ruled out by a filter, held back waiting for the pod metadata a filter needs before it can decide about them, and discarded by the routing rules.\n\nThe last two look alike from outside the agent and are not the same thing. *Ruled out by a filter* is input.include/exclude: the file is not this agent's to read and it was never opened. *Discarded by the rules* is a file the agent would read, whose every record the route table then throws away -- a `sinks: none` annotation, or an explicit drop rule that nothing later in the table can rescue. Reading it would be work whose entire output is discarded, so it is not read.\n\nBoth are deliberate, so neither is an error. But a container that stopped arriving unexpectedly is one of these two, and this is the panel that says which.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
         "h": 9,
-        "w": 12,
+        "w": 8,
         "x": 0,
-        "y": 73
+        "y": 82
       },
       "targets": [
         {
@@ -1893,6 +2016,15 @@
             "type": "prometheus",
             "uid": "prometheus"
           }
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(logagent_files_unrouted{node=~\"$node\"})",
+          "legendFormat": "discarded by the rules"
         }
       ],
       "fieldConfig": {
@@ -1999,16 +2131,16 @@
     {
       "type": "timeseries",
       "title": "File problems",
-      "description": "All four should be flat at zero, and none is worse than the others -- they get four categorical colours rather than one being singled out in red. \"Could not watch\" means inotify ran out, which on a busy node is fs.inotify.max_user_watches.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
+      "description": "The first three should be flat at zero, and none is worse than the others -- they get categorical colours rather than one being singled out in red. \"Could not watch\" means inotify ran out, which on a busy node is fs.inotify.max_user_watches.\n\nThe last two are not faults. A rule change that begins excluding a container, or that leaves nothing it produces routable, stops the file being read -- which is the rule working. They are here because the moment it happens is what somebody needs to see when a container's logs stop, and a rate that is zero except for one spike names the edit that did it.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
         "h": 9,
-        "w": 12,
-        "x": 12,
-        "y": 73
+        "w": 8,
+        "x": 8,
+        "y": 82
       },
       "targets": [
         {
@@ -2046,6 +2178,33 @@
             "type": "prometheus",
             "uid": "prometheus"
           }
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_files_retired_unrouted_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "stopped, nothing routable"
+        },
+        {
+          "refId": "F",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_read_errors_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "read errors"
+        },
+        {
+          "refId": "G",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_file_truncations_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "truncated under us"
         }
       ],
       "fieldConfig": {
@@ -2164,6 +2323,111 @@
       }
     },
     {
+      "type": "timeseries",
+      "title": "File discovery",
+      "description": "How files are found and let go.\n\nThe watcher learns about a file two ways: inotify tells it, or a scan finds it. inotify is the fast path and the scan is the safety net -- events can be missed under load, and the interval scan is what makes that recoverable rather than permanent. A node where *found by a scan* is not near zero is a node where inotify is not keeping up, which is usually fs.inotify.max_user_watches.\n\n*Discovered* and *retired* should balance over time on a cluster whose pod count is steady. Discovery permanently ahead of retirement means files are being tracked and never let go.\n\n_Per agent._",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 16,
+        "y": 82
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_files_discovered_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "discovered"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_files_retired_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "retired"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_inotify_events_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "inotify events"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_scans_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "scans"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic-by-name"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
       "type": "row",
       "title": "Kubernetes",
       "collapsed": false,
@@ -2171,7 +2435,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 82
+        "y": 91
       },
       "panels": []
     },
@@ -2187,7 +2451,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 83
+        "y": 92
       },
       "targets": [
         {
@@ -2283,7 +2547,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 83
+        "y": 92
       },
       "targets": [
         {
@@ -2303,6 +2567,15 @@
             "type": "prometheus",
             "uid": "prometheus"
           }
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (pod) (rate(logagent_k8s_lists_total{node=~\"$node\"}[$__rate_interval])) * 3600",
+          "legendFormat": "listed \u00b7 {{pod}}"
         }
       ],
       "fieldConfig": {
@@ -2402,7 +2675,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 83
+        "y": 92
       },
       "targets": [
         {
@@ -2477,7 +2750,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 92
+        "y": 101
       },
       "panels": []
     },
@@ -2493,7 +2766,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 93
+        "y": 102
       },
       "targets": [
         {
@@ -2572,7 +2845,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 93
+        "y": 102
       },
       "targets": [
         {
@@ -2651,7 +2924,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 93
+        "y": 102
       },
       "targets": [
         {
@@ -2780,7 +3053,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 102
+        "y": 111
       },
       "targets": [
         {
@@ -2899,7 +3172,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 102
+        "y": 111
       },
       "targets": [
         {
@@ -3018,7 +3291,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 102
+        "y": 111
       },
       "targets": [
         {
@@ -3142,6 +3415,102 @@
       }
     },
     {
+      "type": "timeseries",
+      "title": "The subscription, from the agent's side",
+      "description": "The same connection the panels above show, counted at the other end.\n\nBoth ends are here because they disagree in the interesting cases. The control plane counts an agent as subscribed until the socket closes; the agent knows it stopped receiving. A failure rate above zero with a flat subscriber count on the replica is exactly that disagreement.\n\n*Events* is pod metadata arriving. It is bursty by nature -- a rollout is thousands of them and an idle cluster is none -- so a flat zero only means something if pods are changing.\n\n_Per agent._",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 0,
+        "y": 120
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_cp_client_connects_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "connects"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_cp_client_failures_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "failures"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_cp_client_events_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "events received"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic-by-name"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
       "type": "row",
       "title": "Overrides",
       "collapsed": false,
@@ -3149,7 +3518,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 111
+        "y": 129
       },
       "panels": []
     },
@@ -3165,7 +3534,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 112
+        "y": 130
       },
       "targets": [
         {
@@ -3244,7 +3613,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 112
+        "y": 130
       },
       "targets": [
         {
@@ -3323,7 +3692,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 112
+        "y": 130
       },
       "targets": [
         {
@@ -3402,7 +3771,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 121
+        "y": 139
       },
       "targets": [
         {
@@ -3481,7 +3850,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 121
+        "y": 139
       },
       "targets": [
         {
@@ -3587,7 +3956,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 121
+        "y": 139
       },
       "targets": [
         {
@@ -3680,7 +4049,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 130
+        "y": 148
       },
       "panels": []
     },
@@ -3696,7 +4065,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 131
+        "y": 149
       },
       "targets": [
         {
@@ -3815,7 +4184,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 131
+        "y": 149
       },
       "targets": [
         {
@@ -3826,6 +4195,15 @@
             "type": "prometheus",
             "uid": "prometheus"
           }
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_dns_lookups_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "lookups"
         }
       ],
       "fieldConfig": {
@@ -3910,7 +4288,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 140
+        "y": 158
       },
       "targets": [
         {
@@ -4007,7 +4385,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 140
+        "y": 158
       },
       "targets": [
         {
@@ -4104,7 +4482,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 140
+        "y": 158
       },
       "targets": [
         {
@@ -4115,6 +4493,15 @@
           },
           "expr": "sum(logagent_alloc_blocks_live{node=~\"$node\"})",
           "legendFormat": "held"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(logagent_records_live{node=~\"$node\"})",
+          "legendFormat": "records not yet released"
         }
       ],
       "fieldConfig": {
@@ -4170,6 +4557,175 @@
           "sort": "desc"
         }
       }
+    },
+    {
+      "type": "timeseries",
+      "title": "The agent's own logging",
+      "description": "logagent writes logs too, and it is running on a node where something is reading them.\n\n*Suppressed* is its own rate limiter working: a message repeating faster than the limit is counted rather than written, which is what stops one broken file from filling the node's disk. Anything but zero means the agent is trying to say something repeatedly.\n\n*Own logs skipped* is the loop being cut deliberately -- the agent does not ship its own container's output, or every message it wrote would arrive as a new line to read.\n\n*Config reloads* should be flat except when somebody edits the ConfigMap. A reload rate that is never zero means something is rewriting it.\n\n_Per agent._",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 0,
+        "y": 167
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_log_suppressed_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "suppressed"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_self_logs_skipped_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "own logs skipped"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_config_reloads_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "config reloads"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic-by-name"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Build",
+      "description": "What is actually running, and since when. Worth a panel because the first question about any surprising graph is whether the fleet is all on the same version -- a rollout in progress puts two here.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 8,
+        "y": 167
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "B"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "textMode": "value_and_name",
+        "graphMode": "none",
+        "colorMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count by (version) (logagent_build_info)",
+          "legendFormat": "{{version}}",
+          "instant": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "min(logagent_start_time_seconds{node=~\"$node\"}) * 1000",
+          "legendFormat": "oldest process started",
+          "instant": true
+        }
+      ]
     }
   ]
 }

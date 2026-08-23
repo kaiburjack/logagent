@@ -113,7 +113,6 @@ typedef struct {
         metric *reload_errors;
         metric *live_bytes;
         metric *live_records;
-        metric *files;
         metric *overlay_rules;
         metric *overlay_errors;
         metric *alloc_calls;
@@ -936,8 +935,9 @@ static void sample_gauges(void *ud)
     metric_set(a->m.heap_mmapped, mh.mmapped);
     metric_set(a->m.heap_releasable, mh.releasable);
     /* There is no watcher in control-plane mode: it reads no logs. Everything
-     * above still applies -- it has memory, an uptime and a log of its own. */
-    metric_set(a->m.files, a->watcher ? watcher_source_count(a->watcher) : 0);
+     * above still applies -- it has memory, an uptime and a log of its own, and
+     * the file count is the watcher's own logagent_files_open, which does not
+     * exist when there is no watcher to register it. */
     for (unsigned i = 0; i < a->sink_count; i++)
         sink_sample_gauges(a->sinks[i]);
 }
@@ -1097,11 +1097,6 @@ static void register_metrics(agent *a)
         metrics_define("logagent_records_live", METRIC_GAUGE,
                        "Records that have not been released.", NULL),
         NULL);
-    a->m.files = metrics_series(
-        metrics_define("logagent_files_tracked", METRIC_GAUGE, "Files the watcher is tracking.",
-                       NULL),
-        NULL);
-
     a->m.overlay_rules = metrics_series(
         metrics_define("logagent_overlay_rules", METRIC_GAUGE,
                        "Routing rules pushed from the control plane and currently applied.",
