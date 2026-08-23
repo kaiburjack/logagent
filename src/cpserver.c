@@ -28,6 +28,7 @@ struct cpserver {
     char     token[512];
     bool     check_token;
     uint64_t keepalive_ms;
+    size_t   max_stream_bytes;
 
     subscriber *subs;
     uint32_t    sub_cap;
@@ -348,8 +349,20 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
             continue;
         if (!emit_pod(&cp->scratch, e, "ADDED"))
             break;
-        if (!send_to(s, cp->scratch.p, cp->scratch.len))
+        if (!send_to(s, cp->scratch.p, cp->scratch.len)) {
+            /* Not a slow reader: a snapshot is written in one go, so failing
+             * here means this node's slice does not fit in one subscriber's
+             * buffer. The agent will reconnect and meet the same wall, and
+             * again, and the only trace of it is a debug line and a counter
+             * that says "dropped" without saying why. Name the node, the
+             * ceiling and how far it got, because the fix is a number in the
+             * configuration and nothing else will point at it. */
+            log_warn("control plane: could not send %s the snapshot for node %s: it does not fit "
+                     "in %zu byte(s), reached %u pod(s). Raise "
+                     "control_plane.subscriber_buffer.",
+                     r->peer, node, cp->max_stream_bytes, n);
             return HTTP_ROUTE_STREAM; /* dropped; the slot is already clear */
+        }
         n++;
     }
 
@@ -378,6 +391,9 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     cp->watch        = cfg->watch;
     cp->cache        = k8s_podcache(cfg->watch);
     cp->keepalive_ms = cfg->keepalive_ms ? cfg->keepalive_ms : 20000;
+    /* Kept so the snapshot path can say what it did not fit in. Zero means the
+     * server's own default, which is what it will actually enforce. */
+    cp->max_stream_bytes = cfg->max_stream_bytes ? cfg->max_stream_bytes : (1u << 20);
     cp->sub_cap      = cfg->max_subscribers ? cfg->max_subscribers : 256;
     cp->scratch      = (buf)BUF_INIT;
 

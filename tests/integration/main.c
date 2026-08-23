@@ -4269,7 +4269,8 @@ static void scenario_k8s_app_label_first_wins(void)
 
 /* Starts a logagent in --control-plane mode against the stub apiserver.
  * Returns the port its fan-out listens on. */
-static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port)
+static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
+                    const char *cp_extra)
 {
     char token[PATH_MAX];
     write_token(e, token, sizeof(token));
@@ -4297,12 +4298,13 @@ static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port)
             "control_plane:\n"
             "  listen: \"127.0.0.1:%d\"\n"
             "  keepalive: 1s\n"
+            "%s"
             "sinks:\n"
             "  - { name: out, type: stdout, path: \"%s/cp-out.ndjson\" }\n"
             "routes:\n"
             "  - { match: {}, sinks: [out] }\n"
             "shutdown: { drain_timeout: 200ms }\n",
-            api_port, token, fan, e->root);
+            api_port, token, fan, cp_extra, e->root);
     fclose(f);
 
     char addr[64];
@@ -4343,7 +4345,7 @@ static void scenario_control_plane_end_to_end(void)
 
     it_proc cp  = { 0 };
     int     tel = 0;
-    int     fan = cp_start(&e, &cp, api_port, &tel);
+    int     fan = cp_start(&e, &cp, api_port, &tel, "");
     if (fan < 0) {
         it_stub_stop(&api);
         env_done(&e);
@@ -4622,6 +4624,96 @@ static void scenario_cp_client_staleness_counts_from_startup(void)
     env_stop(&e);
     unsetenv("NODE_NAME");
     free(log);
+    env_done(&e);
+}
+
+/* control_plane.subscriber_buffer bounds what has not drained, not what is
+ * sent -- so a node whose whole slice is several times the buffer subscribes
+ * perfectly well.
+ *
+ * This is worth pinning because the opposite is the intuitive reading, and
+ * acting on it means sizing the buffer against the largest node in the cluster
+ * and multiplying that by max_subscribers. Each write goes to the socket
+ * immediately; only the part the kernel would not take is held, so the cap is
+ * reached when a peer stops reading and not before. */
+static void scenario_cp_snapshot_larger_than_the_buffer(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+
+    /* Sixty pods on the node, each padded so the slice is comfortably past the
+     * smallest buffer the configuration will accept. */
+    static char pods[200 * 1024];
+    static char pad[2000];
+    memset(pad, 'x', sizeof(pad) - 1);
+    pad[sizeof(pad) - 1] = '\0';
+
+    size_t at = (size_t)snprintf(pods, sizeof(pods),
+                                 "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                                 "\"items\":[");
+    for (int i = 0; i < 60; i++) {
+        at += (size_t)snprintf(pods + at, sizeof(pods) - at,
+                               "%s{\"metadata\":{\"uid\":\"%08x-0000-0000-0000-000000000000\","
+                               "\"namespace\":\"prod\",\"name\":\"pod-%d\","
+                               "\"resourceVersion\":\"1\",\"annotations\":{\"pad\":\"%s\"}},"
+                               "\"spec\":{\"nodeName\":\"test-node\"},"
+                               "\"status\":{\"podIP\":\"127.0.0.1\"}}",
+                               i ? "," : "", i + 1, i, pad);
+        CHECK(at < sizeof(pods));
+    }
+    snprintf(pods + at, sizeof(pods) - at, "]}");
+    it_stub_set_pods(&api, pods);
+
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel, "  subscriber_buffer: 64KB\n");
+    if (fan < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+    CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 1, 8000));
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 200ms\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "      reconnect_min: 100ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               fan, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    /* Sixty pods and about 130 KB of frames, through a 64 KB buffer. */
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 10000));
+
+    unsigned long long pods_seen = 0, drops = 0;
+    CHECK(it_metric(e.port, "logagent_k8s_pods", &pods_seen));
+    CHECK_U64(pods_seen, 60);
+
+    CHECK(it_metric(tel, "logagent_cp_subscriber_drops_total", &drops));
+    CHECK_U64(drops, 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_kill(&cp);
+    it_stub_stop(&api);
     env_done(&e);
 }
 
@@ -6196,6 +6288,8 @@ int main(int argc, char **argv)
     test_run("control plane end to end", scenario_control_plane_end_to_end);
     test_run("control plane client staleness counts from startup",
              scenario_cp_client_staleness_counts_from_startup);
+    test_run("control plane snapshot larger than the buffer",
+             scenario_cp_snapshot_larger_than_the_buffer);
     test_run("metadata arrival wakes deferred files",
              scenario_metadata_arrival_wakes_deferred_files);
     test_run("deferred file that shrank starts over",

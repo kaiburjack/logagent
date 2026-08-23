@@ -107,13 +107,17 @@ data:
       # for: it reconnects and gets a fresh snapshot, which is bounded, whereas
       # buffering for a peer that has stopped reading is not.
       #
-      # These two multiply, and that is the number to size the pod against:
-      # max_subscribers x subscriber_buffer is 512 MB here, against a request of
-      # 256Mi. It takes every subscriber stopping reading at once to reach it,
-      # which is not a thing that happens on its own -- but it is the ceiling,
-      # and there is no memory limit to turn it into a kill rather than a
-      # slowdown. Lower either number, or raise the request, before running this
-      # somewhere the arithmetic matters.
+      # It bounds what has *not* drained, not what is sent: each write goes to
+      # the socket immediately and only the part the kernel would not take is
+      # held. So this does not need to fit a node's whole slice -- sixty pods
+      # and 130 KB of frames go through a 64 KB buffer without touching it --
+      # and sizing it against the largest node in the cluster is the mistake it
+      # invites.
+      #
+      # The number to size the pod against is the other one:
+      # max_subscribers x subscriber_buffer is 512 MB here against a request of
+      # 256Mi, reached only if every subscriber stops reading at once, and with
+      # no memory limit to turn that into a kill rather than a slowdown.
       subscriber_buffer: 1MB
       token_file: /etc/logagent-cp/token
 
