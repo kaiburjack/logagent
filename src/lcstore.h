@@ -89,7 +89,9 @@ uint64_t lcstore_tick(lcstore *s, uint64_t now_ms);
  * agent so, and correct itself later. */
 bool lcstore_ready(const lcstore *s);
 
-/* The compiled document, empty when no resource contributes anything. */
+/* The compiled document, empty when no resource contributes anything.
+ * NUL-terminated -- the length never counts it -- so it also reads as a
+ * C string. */
 const char *lcstore_text(const lcstore *s, size_t *len);
 
 /* Bumped each time the compiled document changes; what the observer fires on. */

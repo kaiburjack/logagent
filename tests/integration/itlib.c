@@ -1144,10 +1144,23 @@ static void stub_serve(it_stub *s, int lfd)
                      * 250ms of this stream closing, and an event replayed
                      * onto the next stream would re-create what a DELETED
                      * just removed. One watch, one delivery, like the real
-                     * thing. */
-                    size_t plen = stub_read_file(s, "lcwatch", payload, sizeof(payload));
-                    if (plen)
-                        stub_write_file(s, "lcwatch", "");
+                     * thing -- and the rename is the atomic take, so a test
+                     * writing a new event in this very moment lands in a
+                     * fresh lcwatch instead of being erased by a
+                     * read-then-truncate. */
+                    char wpath[600], taken[640];
+                    stub_file(s, "lcwatch", wpath, sizeof(wpath));
+                    snprintf(taken, sizeof(taken), "%s.taken", wpath);
+                    size_t plen = 0;
+                    if (rename(wpath, taken) == 0) {
+                        FILE *tf = fopen(taken, "r");
+                        if (tf) {
+                            plen = fread(payload, 1, sizeof(payload) - 1, tf);
+                            fclose(tf);
+                        }
+                        payload[plen] = '\0';
+                        (void)unlink(taken);
+                    }
                     stub_write_u64(s, "lcwatches", stub_read_count(s, "lcwatches") + 1);
                     n = snprintf(resp, sizeof(resp),
                                  "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
@@ -1367,14 +1380,19 @@ size_t it_stub_last_body(const it_stub *s, char *out, size_t cap)
 
 static void stub_write_file(const it_stub *s, const char *what, const char *text)
 {
-    char path[600];
+    char path[600], tmp[640];
     stub_file(s, what, path, sizeof(path));
-    FILE *f = fopen(path, "w");
+    /* Written beside and renamed over: the stub process reads these while
+     * the test writes them, and fopen("w")'s truncate-then-fill window would
+     * hand it half a document. */
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+    FILE *f = fopen(tmp, "w");
     if (!f)
         return;
     if (text)
         fputs(text, f);
-    fclose(f);
+    if (fclose(f) != 0 || rename(tmp, path) != 0)
+        (void)unlink(tmp);
 }
 
 /* Seeds or clears the ConfigMap. Stored in the same shape a write leaves

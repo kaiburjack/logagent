@@ -964,8 +964,16 @@ static void compile(lcstore *s)
     metric_set(s->m_objects, n);
     metric_set(s->m_rejected, rejected);
 
-    bool changed = out.len != s->text.len ||
-                   (out.len && memcmp(out.p, s->text.p, out.len) != 0);
+    /* Terminated for readers that treat it as a C string; the length never
+     * counts the NUL. An OOM here takes the unchanged path: the previous
+     * document -- terminated when it was installed -- stays in force. */
+    bool terminated = buf_reserve(&out, 1) == 0;
+    if (terminated)
+        out.p[out.len] = '\0';
+
+    bool changed = terminated &&
+                   (out.len != s->text.len ||
+                    (out.len && memcmp(out.p, s->text.p, out.len) != 0));
     if (changed) {
         buf_free(&s->text);
         s->text = out;
