@@ -514,6 +514,12 @@ uint32_t config_logconfig_rule_count(const config_logconfig *d);
 /* The multiline rule that applies to a file, by its path-derived identity. */
 const multiline_rule *config_multiline_for(const config *c, const pod_identity *id);
 
+/* The text parser for a file, honoring label and annotation conditions
+ * against the pod cache. The path-only config_text_for remains for callers
+ * with no cache in hand. */
+text_mode config_text_for_meta(const config *c, const pod_identity *id,
+                               const struct pod_meta *meta);
+
 /* The text parsing mode for a container, from parse.text.rules and its
  * default. TEXT_NONE means a line that is not JSON stays a plain message. */
 text_mode config_text_for(const config *c, const pod_identity *id);

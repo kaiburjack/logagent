@@ -35,8 +35,14 @@ struct pipeline {
      * lives, meeting only in the merge below. */
     const route_table      *overlay;
     const config_logconfig *lc;
-    metric                 *overlay_matched;
-    metric                 *logconfig_matched;
+    /* Whether any pushed multiline/text rule names a label or annotation,
+     * precomputed at install so the per-line resolution below pays for the
+     * pod-cache generation lookup only when something could use it. */
+    bool    lc_ml_needs_meta;
+    bool    lc_text_needs_meta;
+    metric *overlay_matched;
+    metric *logconfig_matched;
+    metric *lc_unresolved;
 
     /* The two tables merged into one evaluation order, rebuilt whenever either
      * changes and walked once per record. Merging here rather than at lookup
@@ -86,6 +92,8 @@ struct pipeline {
     const source *tmemo_src;
     ino_t         tmemo_ino;
     uint32_t      tmemo_gen;
+    uint32_t      tmemo_doc_gen;
+    uint32_t      tmemo_meta_gen;
     text_mode     tmemo_mode;
 };
 
@@ -127,6 +135,37 @@ static void set_workload_labels(pipeline *p, bool on)
         resolve(p, NULL);
 }
 
+/* First decisive match over a pushed decision list, with collect_check's
+ * discipline: an undecidable rule in front of a match leaves the answer open,
+ * because it might have decided differently. -1 means nothing in the list
+ * decides this file; -2 means it cannot be decided yet. */
+static int lc_first_match(const match_rule *rules, size_t stride, uint32_t count,
+                          const pod_identity *id, const pod_meta *meta)
+{
+    bool pending = false;
+    for (uint32_t i = 0; i < count; i++) {
+        const match_rule *m =
+            (const match_rule *)(const void *)((const char *)rules + i * stride);
+        switch (match_rule_check(m, id, meta)) {
+        case MATCH_YES:
+            if (pending)
+                return -2;
+            return (int)i;
+        case MATCH_UNKNOWN:
+            pending = true;
+            break;
+        case MATCH_NO:
+            break;
+        }
+    }
+    return pending ? -2 : -1;
+}
+
+static uint32_t meta_generation(const pipeline *p)
+{
+    return p->meta.generation ? p->meta.generation(p->meta.ud) : 0;
+}
+
 /* Which text parser this file's lines get. Resolved once per file, like the
  * multiline rule and for the same reason: it is a property of the container,
  * and matching a path per record would be work repeated a million times for an
@@ -137,12 +176,29 @@ static text_mode text_mode_for(pipeline *p, const source *src)
      * tailer.c is: a retired source is freed and the next one can land on the
      * same address, and "same pointer, same config generation" would then hand
      * a new container the parser resolved for the old one. */
+    uint32_t doc_gen  = config_logconfig_generation(p->lc);
+    uint32_t meta_gen = p->lc_text_needs_meta ? meta_generation(p) : 0;
     if (p->tmemo_src != src || p->tmemo_ino != src->ino ||
-        p->tmemo_gen != p->cfg->generation) {
-        p->tmemo_src  = src;
-        p->tmemo_ino  = src->ino;
-        p->tmemo_gen  = p->cfg->generation;
-        p->tmemo_mode = config_text_for(p->cfg, &src->pod);
+        p->tmemo_gen != p->cfg->generation || p->tmemo_doc_gen != doc_gen ||
+        p->tmemo_meta_gen != meta_gen) {
+        p->tmemo_src      = src;
+        p->tmemo_ino      = src->ino;
+        p->tmemo_gen      = p->cfg->generation;
+        p->tmemo_doc_gen  = doc_gen;
+        p->tmemo_meta_gen = meta_gen;
+
+        uint32_t             n  = 0;
+        const text_override *tr = config_logconfig_text(p->lc, &n);
+        int                  at = n ? lc_first_match(&tr[0].match, sizeof(*tr), n, &src->pod,
+                                                     &p->meta)
+                                    : -1;
+        if (at >= 0) {
+            p->tmemo_mode = tr[at].mode;
+        } else {
+            if (at == -2)
+                metric_inc(p->lc_unresolved);
+            p->tmemo_mode = config_text_for_meta(p->cfg, &src->pod, &p->meta);
+        }
     }
     return p->tmemo_mode;
 }
@@ -327,6 +383,15 @@ pipeline *pipeline_new(void)
         metrics_define("logagent_logconfig_matched_total", METRIC_COUNTER,
                        "Records routed by a rule compiled from a LogConfig resource.", NULL),
         NULL);
+    /* Should sit at zero: deferral at open answers the metadata question
+     * before the first line needs it. Movement here means the window was
+     * pierced -- a pod left the cache under a live file, say -- and the
+     * configured fallback decided a join or parse mode instead. */
+    p->lc_unresolved = metrics_series(
+        metrics_define("logagent_logconfig_unresolved_total", METRIC_COUNTER,
+                       "Multiline or text resolutions that fell back because pod metadata "
+                       "was unavailable.", NULL),
+        NULL);
 
     metric_family *dropped = metrics_definev("logagent_records_dropped_total", METRIC_COUNTER,
                                              "Records discarded before delivery.", RW, 1 + SOURCE_LABEL_COUNT);
@@ -427,6 +492,24 @@ bool pipeline_set_overlay(pipeline *p, const route_table *overlay)
 bool pipeline_set_logconfig(pipeline *p, const config_logconfig *doc)
 {
     p->lc = doc;
+
+    uint32_t                  n  = 0;
+    const multiline_override *mr = config_logconfig_multiline(doc, &n);
+    p->lc_ml_needs_meta          = false;
+    for (uint32_t i = 0; i < n; i++)
+        if (match_rule_needs_meta(&mr[i].match))
+            p->lc_ml_needs_meta = true;
+
+    const text_override *tr = config_logconfig_text(doc, &n);
+    p->lc_text_needs_meta   = false;
+    for (uint32_t i = 0; i < n; i++)
+        if (match_rule_needs_meta(&tr[i].match))
+            p->lc_text_needs_meta = true;
+
+    /* Force both memos: the lists changed even if no generation the memo
+     * watches did (the needs-meta flags gate the meta generation). */
+    p->tmemo_src = NULL;
+
     return rebuild_merged(p);
 }
 
@@ -526,7 +609,23 @@ filter_result pipeline_accept_file(void *ud, const pod_identity *id)
     case COLLECT_DEFAULT:
         break;
     }
-    return filter_check(&p->cfg->input.filter, id, &p->meta);
+
+    filter_result verdict = filter_check(&p->cfg->input.filter, id, &p->meta);
+    if (verdict != FILTER_ACCEPT)
+        return verdict;
+
+    /* An accepted file whose pushed multiline or text rule cannot be decided
+     * yet is held back too: joining with the wrong rule from the first line
+     * is not recoverable the way late routing is, and in control-plane mode
+     * the metadata is pushed proactively, so the window is small. */
+    uint32_t                  n  = 0;
+    const multiline_override *mr = config_logconfig_multiline(p->lc, &n);
+    if (n && lc_first_match(&mr[0].match, sizeof(*mr), n, id, &p->meta) == -2)
+        return FILTER_UNKNOWN;
+    const text_override *tr = config_logconfig_text(p->lc, &n);
+    if (n && lc_first_match(&tr[0].match, sizeof(*tr), n, id, &p->meta) == -2)
+        return FILTER_UNKNOWN;
+    return FILTER_ACCEPT;
 }
 
 void pipeline_set_pod_meta(pipeline *p, const pod_meta *meta)
@@ -548,7 +647,7 @@ bool pipeline_needs_pod_metadata(const pipeline *p)
         if (match_rule_needs_meta(&cr[i].match))
             return true;
     }
-    return false;
+    return p->lc_ml_needs_meta || p->lc_text_needs_meta;
 }
 
 /* Whether anything is able to answer a question about pod labels. Until the
@@ -565,10 +664,33 @@ const multiline_rule *pipeline_multiline(void *ud, source *src)
 
     /* Resolved once per file and then held. Comparing generations is what
      * makes a reload safe: the cached pointer aims into the previous config's
-     * arena, and must never be followed after that arena is gone. */
-    if (src->ml_gen != p->cfg->generation) {
-        src->ml_rule = config_multiline_for(p->cfg, &src->pod);
-        src->ml_gen  = p->cfg->generation;
+     * -- or the previous document's -- arena, and must never be followed
+     * after that arena is gone. The pod-cache generation joins them because a
+     * pushed rule may name a label, which a configured rule cannot: the
+     * relaxation is safe exactly because resolution happens here, against the
+     * cache, with the file deferred at open until the cache can answer. */
+    uint32_t doc_gen  = config_logconfig_generation(p->lc);
+    uint32_t meta_gen = p->lc_ml_needs_meta ? meta_generation(p) : 0;
+    if (src->ml_gen != p->cfg->generation || src->ml_doc_gen != doc_gen ||
+        src->ml_meta_gen != meta_gen) {
+        src->ml_gen      = p->cfg->generation;
+        src->ml_doc_gen  = doc_gen;
+        src->ml_meta_gen = meta_gen;
+
+        uint32_t                  n  = 0;
+        const multiline_override *mr = config_logconfig_multiline(p->lc, &n);
+        int at = n ? lc_first_match(&mr[0].match, sizeof(*mr), n, &src->pod, &p->meta) : -1;
+        if (at >= 0) {
+            src->ml_rule = &mr[at].rule;
+        } else {
+            /* Unresolvable is counted and falls back to the configured
+             * answer rather than waiting: a join rule chosen late is a
+             * recoverable imperfection, a line held hostage is not. Deferral
+             * at open is what makes this path rare. */
+            if (at == -2)
+                metric_inc(p->lc_unresolved);
+            src->ml_rule = config_multiline_for(p->cfg, &src->pod);
+        }
     }
     return src->ml_rule;
 }

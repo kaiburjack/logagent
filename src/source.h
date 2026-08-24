@@ -177,6 +177,11 @@ struct source {
      * so a reload re-resolves it rather than leaving a dangling pointer. */
     const multiline_rule *ml_rule;
     uint32_t              ml_gen;
+    /* And the LogConfig document and pod-cache generations it was resolved
+     * under: a pushed rule may name a label, so a document swap or a
+     * relabelled pod must re-resolve just as a reload does. */
+    uint32_t ml_doc_gen;
+    uint32_t ml_meta_gen;
 
     /* checkpoint accounting */
     inflight_slot *ring;

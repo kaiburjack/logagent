@@ -707,8 +707,14 @@ static void logconfig_apply(agent *a, const char *text, size_t len, bool remembe
         return;
     }
 
-    uint32_t n_routes = config_logconfig_routes(next)->count;
-    metric_set(a->m.logconfig_rules[0], n_routes);
+    uint32_t n = 0;
+    metric_set(a->m.logconfig_rules[0], config_logconfig_routes(next)->count);
+    config_logconfig_collect(next, &n);
+    metric_set(a->m.logconfig_rules[1], n);
+    config_logconfig_multiline(next, &n);
+    metric_set(a->m.logconfig_rules[2], n);
+    config_logconfig_text(next, &n);
+    metric_set(a->m.logconfig_rules[3], n);
 
     uint32_t total = config_logconfig_rule_count(next);
     if (total)

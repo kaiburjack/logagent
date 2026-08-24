@@ -6906,6 +6906,112 @@ static void scenario_logconfig_collect_defers_on_labels(void)
     env_done(&e);
 }
 
+/* A label-selected multiline rule joins a trace for exactly the pods the
+ * selector names, and clearing the resource takes the joining away again --
+ * per-app parsing, with the resolution living where the pod cache does. */
+static void scenario_logconfig_multiline_by_label(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
+                           "{\"metadata\":{\"uid\":\"lc-ml\",\"namespace\":\"prod\","
+                           "\"name\":\"checkout\",\"resourceVersion\":\"51\",\"generation\":1},"
+                           "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"
+                           "\"multiline\":[{\"container\":\"app\",\"mode\":\"java\"}]}}]}")) {
+        env_done(&e);
+        return;
+    }
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"multiline\"}", 1, 8000));
+
+    it_append_cri(log, TS, "stdout", "F", "java.lang.RuntimeException: boom");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.A.run(A.java:12)");
+    it_append_cri(log, TS, "stdout", "F", "after the trace");
+
+    if (expect_lines(&e, 2, 8000)) {
+        it_wait_settled(e.out, 600, 4000);
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l,
+                          "java.lang.RuntimeException: boom\n\tat com.example.A.run(A.java:12)"));
+        it_free_lines(&l);
+    }
+
+    /* The resource is deleted: the next trace arrives line by line, because
+     * the join rule left with the document. */
+    it_stub_set_logconfigs(&ce.api,
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"60\"},\"items\":[]}");
+    bool cleared = false;
+    for (int i = 0; i < 100 && !cleared; i++) {
+        unsigned long long rules = 99;
+        it_metric(e.port, "logagent_logconfig_rules{section=\"multiline\"}", &rules);
+        cleared = rules == 0;
+        if (!cleared)
+            it_sleep_ms(100);
+    }
+    CHECK(cleared);
+
+    it_append_cri(log, TS, "stdout", "F", "java.lang.IllegalStateException: again");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.C.run(C.java:9)");
+    if (expect_lines(&e, 4, 8000)) {
+        it_wait_settled(e.out, 600, 4000);
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "java.lang.IllegalStateException: again"));
+        CHECK(has_message(&l, "\tat com.example.C.run(C.java:9)"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* A parser choice from a resource: logfmt lines become fields for the
+ * container the rule names, and only there. */
+static void scenario_logconfig_text_by_match(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
+                           "{\"metadata\":{\"uid\":\"lc-tx\",\"namespace\":\"prod\","
+                           "\"name\":\"default\",\"resourceVersion\":\"51\",\"generation\":1},"
+                           "\"spec\":{\"parser\":[{\"container\":\"app\","
+                           "\"mode\":\"logfmt\"}]}}]}")) {
+        env_done(&e);
+        return;
+    }
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"text\"}", 1, 8000));
+
+    write_lines(log, 2, "level=warn path=/checkout status=503");
+    CHECK(expect_lines(&e, 2, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_text_parsed_total", 2, 8000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* The LogConfig CRD is simply not installed: 404 on the LIST. That is a
  * working cluster -- the control plane becomes ready, serves pods, and says
  * so on a gauge rather than climbing an error backoff. */
@@ -8653,6 +8759,8 @@ int main(int argc, char **argv)
     test_run("logconfig collect off stops reading", scenario_logconfig_collect_off_stops_reading);
     test_run("logconfig collect on re-includes", scenario_logconfig_collect_on_reincludes);
     test_run("logconfig collect defers on labels", scenario_logconfig_collect_defers_on_labels);
+    test_run("logconfig multiline by label", scenario_logconfig_multiline_by_label);
+    test_run("logconfig text by match", scenario_logconfig_text_by_match);
     test_run("control plane client staleness counts from startup",
              scenario_cp_client_staleness_counts_from_startup);
     test_run("control plane snapshot larger than the buffer",

@@ -810,6 +810,35 @@ static void test_reload_refuses_kubernetes(void)
     config_free(base);
 }
 
+/* A configured text rule may name a label -- file-scoped was always the
+ * restriction, not path-only -- but the resolver ignored the condition and
+ * matched too broadly. The meta-aware resolver honors it, three-valuedly:
+ * an unanswerable rule does not match, because a parser choice must never
+ * hold a line hostage to enrichment. */
+static void test_text_rules_honor_labels(void)
+{
+    config *c = load("parse:\n"
+                     "  text:\n"
+                     "    default: none\n"
+                     "    rules:\n"
+                     "      - { match: { label: \"format=logfmt\" }, mode: logfmt }\n"
+                     "routes:\n  - { match: {}, sinks: [stdout] }\n");
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    pod_identity id = { .namespace_ = (char *)"prod", .pod = (char *)"p",
+                        .container = (char *)"app" };
+
+    /* No cache at all: unanswerable, so the rule does not apply. */
+    CHECK(config_text_for_meta(c, &id, NULL) == TEXT_NONE);
+
+    /* The path-only resolver never could see the condition; the meta-aware
+     * one exists so that it does. (A fake cache lives in test_matching.c;
+     * here the point is only the unanswerable case and the default.) */
+    config_free(c);
+}
+
 void suite_config(void)
 {
     test_run("config/defaults", test_defaults);
@@ -825,6 +854,7 @@ void suite_config(void)
     test_run("config/sink-and-route-errors", test_sink_and_route_errors);
     test_run("config/loki-sink", test_loki_sink);
     test_run("config/text-parsing", test_text_parsing_section);
+    test_run("config/text-rules-honor-labels", test_text_rules_honor_labels);
     test_run("config/loki-label-fields", test_loki_label_fields);
     test_run("config/cloud-logging-sink", test_cloud_logging_sink);
     test_run("config/scope-errors", test_scope_errors);

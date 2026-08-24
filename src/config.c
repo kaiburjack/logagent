@@ -2297,6 +2297,21 @@ text_mode config_text_for(const config *c, const pod_identity *id)
     return c->text.dflt;
 }
 
+/* The same question with the pod cache in hand. This exists because the
+ * binder has always *allowed* a text rule to name a label -- file-scoped is
+ * the restriction, not path-only -- while the resolver above silently ignored
+ * the condition and matched too broadly. Three-valued, and an unanswerable
+ * rule simply does not match: the parser choice must never hold a line
+ * hostage to enrichment. */
+text_mode config_text_for_meta(const config *c, const pod_identity *id, const pod_meta *meta)
+{
+    for (uint32_t i = 0; i < c->text.rule_count; i++) {
+        if (match_rule_check(&c->text.rules[i].match, id, meta) == MATCH_YES)
+            return c->text.rules[i].mode;
+    }
+    return c->text.dflt;
+}
+
 const multiline_rule *config_multiline_for(const config *c, const pod_identity *id)
 {
     for (uint32_t i = 0; i < c->multiline.rule_count; i++) {

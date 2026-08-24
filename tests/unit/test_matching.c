@@ -536,9 +536,41 @@ static void test_proof_respects_priority(void)
     rig_down(&r);
 }
 
+/* The meta-aware text resolver, against the fake cache: a label condition on
+ * a configured text rule is honored, three-valuedly. Its path-only sibling
+ * ignored the condition and matched too broadly -- the bug this exists for. */
+static void test_text_for_meta_honors_labels(void)
+{
+    static const char *YAML = "parse:\n"
+                              "  text:\n"
+                              "    default: none\n"
+                              "    rules:\n"
+                              "      - { match: { label: \"format=logfmt\" }, mode: logfmt }\n"
+                              "routes:\n  - { match: {}, sinks: [stdout] }\n";
+    char    err[CONFIG_ERROR_MAX] = { 0 };
+    config *c = config_parse(YAML, strlen(YAML), err, sizeof(err));
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    fake_cache cache = { .label_key = "format", .label_value = "logfmt", .known = true };
+    pod_meta   meta  = meta_for(&cache);
+    CHECK(config_text_for_meta(c, &ID, &meta) == TEXT_LOGFMT);
+
+    cache.label_value = "json";
+    CHECK(config_text_for_meta(c, &ID, &meta) == TEXT_NONE);
+
+    /* Not known yet: the rule cannot be answered, so it does not apply. */
+    cache.known = false;
+    CHECK(config_text_for_meta(c, &ID, &meta) == TEXT_NONE);
+
+    config_free(c);
+}
+
 void suite_matching(void)
 {
     arena_init(&g_arena, 32 * 1024);
+    test_run("matching/text-for-meta-honors-labels", test_text_for_meta_honors_labels);
     test_run("matching/fixed-and-expression", test_fixed_and_expression_both_hold);
     test_run("matching/expression-is-specific", test_an_expression_makes_a_rule_specific);
     test_run("matching/scope-sees-the-expression", test_scope_and_meta_see_through_the_expression);
