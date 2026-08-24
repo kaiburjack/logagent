@@ -228,8 +228,13 @@ static void conn_flush(http_conn *c);
 
 void http_conn_defer(http_conn *c)
 {
-    if (c->in_use && !c->streaming)
+    if (c->in_use && !c->streaming) {
         c->deferred = true;
+        /* A deferred connection exchanges nothing while it waits, so the
+         * idle deadline would reap it first; the request deadline is the one
+         * the contract promises it. */
+        c->deadline_ms = c->hard_deadline_ms;
+    }
 }
 
 int http_respond_late(http_conn *c, int status, const char *reason, const char *content_type,
@@ -368,6 +373,8 @@ static void handle_request(http_conn *c, size_t body_at, size_t body_len, bool *
     size_t                    len = c->in.len;
 
     const char *line_end = memchr(req, '\r', len);
+    if (!line_end)
+        line_end = memchr(req, '\n', len); /* the printf|nc shape has no CR */
     if (!line_end)
         line_end = req + len;
 

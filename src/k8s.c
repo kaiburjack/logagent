@@ -358,7 +358,11 @@ static void start_list(k8s *k, uint64_t now_ms)
         return;
     }
 
-    char path[4096];
+    /* Sized for the worst case this prints: the resource path, a node
+     * fieldSelector, and a continue token that url-escaping can grow to
+     * three times its 2048-byte cap -- snprintf would otherwise truncate a
+     * long token into a corrupt query. */
+    char path[8192];
     /* resourceVersion=0 matters more than it looks. Without it the apiserver
      * treats the LIST as a consistent read: it goes to etcd and range-scans
      * every pod in the cluster, then applies the field selector server-side --

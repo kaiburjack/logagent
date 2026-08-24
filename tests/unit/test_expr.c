@@ -222,6 +222,25 @@ static void test_rejects(void)
     bad("stream && namespace = prod", "always present");
 }
 
+/* A flat a&&a&&a chain builds a left-leaning tree the evaluator recurses to
+ * its full height, so the budget on terms is what keeps a 256 KB where:
+ * value in a pushed document from becoming a stack overflow. */
+static void test_operator_chains_are_bounded(void)
+{
+    char   text[8192];
+    size_t at = (size_t)snprintf(text, sizeof(text), "namespace = a");
+    for (int i = 0; i < 300 && at + 20 < sizeof(text); i++)
+        at += (size_t)snprintf(text + at, sizeof(text) - at, " && namespace = a");
+    CHECK(ex(text) == NULL);
+    CHECK(strstr(g_err, "terms") != NULL);
+
+    /* A chain a person might actually write still parses. */
+    at = (size_t)snprintf(text, sizeof(text), "namespace = a");
+    for (int i = 0; i < 40; i++)
+        at += (size_t)snprintf(text + at, sizeof(text) - at, " && namespace = a");
+    CHECK(ex(text) != NULL);
+}
+
 static void test_text_is_kept(void)
 {
     const char *T = "severity >= warn || response_code >= 500";
@@ -431,5 +450,6 @@ void suite_expr(void)
     test_run("expr/three-valued-table", test_three_valued_table);
     test_run("expr/absence", test_absence);
     test_run("expr/more-rejects", test_more_rejects);
+    test_run("expr/operator-chains-bounded", test_operator_chains_are_bounded);
     arena_free(&g_arena);
 }

@@ -52,8 +52,12 @@
 #include "util.h"
 
 /* Deep enough for any condition a person writes, shallow enough that a
- * pathological string cannot exhaust the stack through the parser. */
+ * pathological string cannot exhaust the stack through the parser. Depth
+ * only bounds nesting; the node budget is what bounds a flat a&&a&&a...
+ * chain, whose left-leaning tree the evaluator and the tree walkers recurse
+ * to its full height. */
 #define EXPR_MAX_DEPTH 32
+#define EXPR_MAX_NODES 512
 
 /* Longer than this and a value is not a number, whatever else it is. Bounds
  * the stack copy that ordering comparisons need, because a lifted field is not
@@ -285,14 +289,19 @@ static void lex_next(lexer *lx)
 /* --------------------------------------------------------------- parse -- */
 
 typedef struct {
-    lexer *lx;
-    arena *a;
+    lexer   *lx;
+    arena   *a;
+    uint32_t nodes;
 } parser;
 
 static struct expr *parse_or(parser *p, int depth);
 
 static struct expr *node(parser *p, expr_kind kind)
 {
+    if (++p->nodes > EXPR_MAX_NODES) {
+        lex_fail(p->lx, "more than %d terms", EXPR_MAX_NODES);
+        return NULL;
+    }
     struct expr *e = arena_calloc(p->a, sizeof(*e));
     if (!e)
         lex_fail(p->lx, "out of memory");

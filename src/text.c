@@ -855,11 +855,12 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
      * replacing it with a zoneless guess would move records by whatever the
      * container's TZ happened to be. */
     bool        zoned = true;
+    uint64_t    ts_ns = 0;
     const char *sp    = memchr(line, ' ', len);
     if (!sp)
         return false;
     size_t ts_len = (size_t)(sp - line);
-    if (!rfc3339_parse(line, ts_len, &out->ts_ns)) {
+    if (!rfc3339_parse(line, ts_len, &ts_ns)) {
         if (ts_len != 10)
             return false;
         const char *sp2 = memchr(sp + 1, ' ', len - ts_len - 1);
@@ -895,7 +896,7 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         i++;
     if (i == pid)
         return false;
-    add_field(scratch, out, cfg, "pid", 3, line + pid, i - pid);
+    size_t pid_end = i;
 
     while (i < len && line[i] == ' ')
         i++;
@@ -931,9 +932,6 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     }
     if (nb == 0)
         return false;
-    if (nb == 2)
-        add_field(scratch, out, cfg, "application", 11, braced[0].s, braced[0].len);
-    add_field(scratch, out, cfg, "thread", 6, braced[nb - 1].s, braced[nb - 1].len);
 
     while (i < len && line[i] == ' ')
         i++;
@@ -942,7 +940,7 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         i++;
     if (i == logger)
         return false;
-    add_field(scratch, out, cfg, "logger", 6, line + logger, i - logger);
+    size_t logger_end = i;
 
     /* The " : " between logger and message, with the logger's padding
      * already consumed above and any further padding here. */
@@ -954,6 +952,14 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     if (i < len && line[i] == ' ')
         i++;
 
+    /* Everything is decided; only now may `out` be touched, or a declined
+     * line would leave fields behind for whatever parses it next. */
+    add_field(scratch, out, cfg, "pid", 3, line + pid, pid_end - pid);
+    if (nb == 2)
+        add_field(scratch, out, cfg, "application", 11, braced[0].s, braced[0].len);
+    add_field(scratch, out, cfg, "thread", 6, braced[nb - 1].s, braced[nb - 1].len);
+    add_field(scratch, out, cfg, "logger", 6, line + logger, logger_end - logger);
+    out->ts_ns    = ts_ns;
     out->severity = sev;
     out->has_ts   = zoned;
     out->msg      = line + i;

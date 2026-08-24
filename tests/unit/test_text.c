@@ -599,6 +599,19 @@ static void test_nextjs_error_stack(void)
 /* varnishd, copied from the version-matrix pods -- the same console from
  * the 6.0 LTS through 9. The relayed child lines carry the honest level
  * inside; the bare ones carry none and ship as prose. */
+/* The very common shape "<ts> LEVEL <number> <text>" is not a Spring line --
+ * there is no " --- " -- and declining must leave nothing behind: no fields,
+ * no timestamp. The AUTO probe trusts that, and so does whatever parses the
+ * line next. */
+static void test_spring_decline_leaves_no_trace(void)
+{
+    parsed_line pl = run(TEXT_SPRING,
+                         "2026-08-24T10:00:00.000000000Z ERROR 42 database connection lost");
+    CHECK(!pl.matched);
+    CHECK(!pl.has_ts);
+    CHECK_U64(pl.field_count, 0);
+}
+
 static void test_varnish_console(void)
 {
     parsed_line pl = run(TEXT_VARNISH,
@@ -686,6 +699,7 @@ void suite_text(void)
     test_run("text/spring-boot2-layout", test_spring_boot2_layout);
     test_run("text/spring-boot35-layout", test_spring_boot35_layout);
     test_run("text/spring-rejects-other-shapes", test_spring_rejects_other_shapes);
+    test_run("text/spring-decline-leaves-no-trace", test_spring_decline_leaves_no_trace);
     test_run("text/logfmt", test_logfmt);
     test_run("text/long-field-cut-on-boundary", test_long_field_is_cut_on_a_boundary);
     test_run("text/logfmt-grafana", test_logfmt_grafana);
