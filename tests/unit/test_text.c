@@ -41,15 +41,25 @@ static bool field_is(const parsed_line *pl, const char *key, const char *want)
     return v && len == strlen(want) && memcmp(v, want, len) == 0;
 }
 
+/* One scratch arena for every test here, freed at the suite's end so the
+ * valgrind target sees an empty table -- the same reasoning the runner
+ * applies to the metric registry and the logger. */
+static arena g_scratch;
+static bool  g_scratch_ready;
+
+static arena *scratch_arena(void)
+{
+    if (!g_scratch_ready) {
+        arena_init(&g_scratch, 8192);
+        g_scratch_ready = true;
+    }
+    return &g_scratch;
+}
+
 static parsed_line run(text_mode mode, const char *line)
 {
-    static arena a;
-    static bool  ready;
-    if (!ready) {
-        arena_init(&a, 8192);
-        ready = true;
-    }
-    arena_reset(&a);
+    arena *a = scratch_arena();
+    arena_reset(a);
 
     parsed_line       pl  = { 0 };
     json_parse_config cfg = limits();
@@ -60,7 +70,7 @@ static parsed_line run(text_mode mode, const char *line)
     pl.msg     = line;
     pl.msg_len = strlen(line);
 
-    text_parse(mode, &a, &cfg, line, strlen(line), &pl);
+    text_parse(mode, a, &cfg, line, strlen(line), &pl);
     return pl;
 }
 
@@ -441,34 +451,29 @@ static void test_spring_rejects_other_shapes(void)
  * file's format; prose names nothing and is left untouched. */
 static void test_auto_detection_probe(void)
 {
-    static arena a;
-    static bool  ready;
-    if (!ready) {
-        arena_init(&a, 8192);
-        ready = true;
-    }
+    arena            *a   = scratch_arena();
     json_parse_config cfg = limits();
 
     parsed_line pl  = { 0 };
     const char *spr = "2026-08-24T10:11:33.957Z  INFO 1 --- [springnoise] [      log-noise] "
                       "d.l.LogNoise : order 1 accepted";
-    CHECK(text_detect(&a, &cfg, spr, strlen(spr), &pl) == TEXT_SPRING);
+    CHECK(text_detect(a, &cfg, spr, strlen(spr), &pl) == TEXT_SPRING);
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
 
     memset(&pl, 0, sizeof(pl));
     const char *lf = "level=warn msg=\"queue deep\" queue=ingest depth=90210";
-    CHECK(text_detect(&a, &cfg, lf, strlen(lf), &pl) == TEXT_LOGFMT);
+    CHECK(text_detect(a, &cfg, lf, strlen(lf), &pl) == TEXT_LOGFMT);
     CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
 
     /* Prose with a stray equals sign must not lock the file to logfmt. */
     memset(&pl, 0, sizeof(pl));
     const char *prose = "cache ratio hit=miss imbalance detected during warmup";
-    CHECK(text_detect(&a, &cfg, prose, strlen(prose), &pl) == TEXT_NONE);
+    CHECK(text_detect(a, &cfg, prose, strlen(prose), &pl) == TEXT_NONE);
     CHECK(!pl.matched);
 
     memset(&pl, 0, sizeof(pl));
     const char *banner = "  .   ____          _            __ _ _";
-    CHECK(text_detect(&a, &cfg, banner, strlen(banner), &pl) == TEXT_NONE);
+    CHECK(text_detect(a, &cfg, banner, strlen(banner), &pl) == TEXT_NONE);
 }
 
 /* nginx, copied from the pod in the development cluster: the docker image's
@@ -540,22 +545,17 @@ static void test_nginx_error_log(void)
 
 static void test_nginx_auto_detected(void)
 {
-    static arena a;
-    static bool  ready;
-    if (!ready) {
-        arena_init(&a, 8192);
-        ready = true;
-    }
+    arena *a = scratch_arena();
     json_parse_config cfg = limits();
     parsed_line       pl  = { 0 };
 
     const char *acc = "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000] \"GET / HTTP/1.1\" 200 896 "
                       "\"-\" \"Wget\" \"-\"";
-    CHECK(text_detect(&a, &cfg, acc, strlen(acc), &pl) == TEXT_NGINX);
+    CHECK(text_detect(a, &cfg, acc, strlen(acc), &pl) == TEXT_NGINX);
 
     memset(&pl, 0, sizeof(pl));
     const char *err = "2026/08/24 10:49:01 [error] 44#44: *8 open() failed";
-    CHECK(text_detect(&a, &cfg, err, strlen(err), &pl) == TEXT_NGINX);
+    CHECK(text_detect(a, &cfg, err, strlen(err), &pl) == TEXT_NGINX);
 }
 
 /* Next.js 15.5.23 in production, copied from the pod: the framework's own
@@ -934,46 +934,41 @@ static void test_redis_console(void)
 /* The AUTO probe recognises all three new formats on their first lines. */
 static void test_new_formats_auto_detected(void)
 {
-    static arena a;
-    static bool  ready;
-    if (!ready) {
-        arena_init(&a, 8192);
-        ready = true;
-    }
+    arena            *a   = scratch_arena();
     json_parse_config cfg = limits();
 
     parsed_line pl = { 0 };
     const char *kl = "I0203 21:49:52.049002       1 util.go:96] \"owning resource not found in "
                      "cache\" logger=\"cert-manager.controller\"";
-    CHECK(text_detect(&a, &cfg, kl, strlen(kl), &pl) == TEXT_KLOG);
+    CHECK(text_detect(a, &cfg, kl, strlen(kl), &pl) == TEXT_KLOG);
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
 
     memset(&pl, 0, sizeof(pl));
     const char *nats = "[7] 2025/02/05 23:24:52.677852 [INF] Starting nats-server";
-    CHECK(text_detect(&a, &cfg, nats, strlen(nats), &pl) == TEXT_NATS);
+    CHECK(text_detect(a, &cfg, nats, strlen(nats), &pl) == TEXT_NATS);
 
     memset(&pl, 0, sizeof(pl));
     const char *redis = "1:M 06 Jan 2021 02:19:16.201 * Ready to accept connections";
-    CHECK(text_detect(&a, &cfg, redis, strlen(redis), &pl) == TEXT_REDIS);
+    CHECK(text_detect(a, &cfg, redis, strlen(redis), &pl) == TEXT_REDIS);
 
     memset(&pl, 0, sizeof(pl));
     const char *zl = "2024-04-09T06:49:32Z INF Stats collection is enabled.";
-    CHECK(text_detect(&a, &cfg, zl, strlen(zl), &pl) == TEXT_ZEROLOG);
+    CHECK(text_detect(a, &cfg, zl, strlen(zl), &pl) == TEXT_ZEROLOG);
 
     memset(&pl, 0, sizeof(pl));
     const char *hap = "127.0.0.1:33318 [15/Oct/2003:08:31:57.130] px-http px-http/srv1 "
                       "6559/0/7/147/6723 200 243 - - ---- 5/3/3/1/0 0/0 \"HEAD / HTTP/1.0\"";
-    CHECK(text_detect(&a, &cfg, hap, strlen(hap), &pl) == TEXT_HAPROXY);
+    CHECK(text_detect(a, &cfg, hap, strlen(hap), &pl) == TEXT_HAPROXY);
 
     memset(&pl, 0, sizeof(pl));
     const char *hd = "[NOTICE]   (1) : New worker (8) forked";
-    CHECK(text_detect(&a, &cfg, hd, strlen(hd), &pl) == TEXT_HAPROXY);
+    CHECK(text_detect(a, &cfg, hd, strlen(hd), &pl) == TEXT_HAPROXY);
 
     /* An Argo CD logrus line lands on logfmt, as it always has. */
     memset(&pl, 0, sizeof(pl));
     const char *lr = "time=\"2025-10-01T11:20:26Z\" level=info msg=\"finished call\" "
                      "grpc.code=OK protocol=grpc";
-    CHECK(text_detect(&a, &cfg, lr, strlen(lr), &pl) == TEXT_LOGFMT);
+    CHECK(text_detect(a, &cfg, lr, strlen(lr), &pl) == TEXT_LOGFMT);
 }
 
 static void test_varnish_console(void)
@@ -1024,18 +1019,13 @@ static void test_varnish_console(void)
  * path -- is the nginx parser's food, and detection agrees. */
 static void test_varnishncsa_reads_as_nginx(void)
 {
-    static arena a;
-    static bool  ready;
-    if (!ready) {
-        arena_init(&a, 8192);
-        ready = true;
-    }
+    arena *a = scratch_arena();
     json_parse_config cfg = limits();
     parsed_line       pl  = { 0 };
 
     const char *acc = "127.0.0.1 - - [24/Aug/2026:11:05:30 +0000] "
                       "\"GET http://127.0.0.1/ HTTP/1.1\" 200 896 \"-\" \"Wget\"";
-    CHECK(text_detect(&a, &cfg, acc, strlen(acc), &pl) == TEXT_NGINX);
+    CHECK(text_detect(a, &cfg, acc, strlen(acc), &pl) == TEXT_NGINX);
     CHECK(pl.severity == LOG_SEV_INFO);
     CHECK(field_is(&pl, "path", "http://127.0.0.1/"));
 
@@ -1043,7 +1033,7 @@ static void test_varnishncsa_reads_as_nginx(void)
      * a Node console. */
     memset(&pl, 0, sizeof(pl));
     const char *dbg = "Debug: Version: varnish-9.0.0 revision abc";
-    CHECK(text_detect(&a, &cfg, dbg, strlen(dbg), &pl) == TEXT_VARNISH);
+    CHECK(text_detect(a, &cfg, dbg, strlen(dbg), &pl) == TEXT_VARNISH);
 }
 
 void suite_text(void)
@@ -1087,4 +1077,9 @@ void suite_text(void)
     test_run("text/istio-both-formats", test_istio_mode_handles_both);
     test_run("text/rejects-other-shapes", test_rejects_other_shapes);
     test_run("text/mode-names", test_mode_names);
+
+    if (g_scratch_ready) {
+        arena_free(&g_scratch);
+        g_scratch_ready = false;
+    }
 }

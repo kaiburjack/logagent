@@ -20,6 +20,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 #include <stdint.h>
 
 #include "record.h"
@@ -73,9 +74,20 @@ typedef struct {
     const char *msg;
     size_t      msg_len;
 
-    log_field fields[PARSE_MAX_FIELDS];
     uint32_t  field_count;
+    /* Kept last, and deliberately outside parsed_line_reset()'s memset:
+     * entries are written before field_count admits them, so the two
+     * kilobytes here never need zeroing -- which was the single largest
+     * per-line cost in the parse path. */
+    log_field fields[PARSE_MAX_FIELDS];
 } parsed_line;
+
+/* Empties a parsed_line the cheap way: everything but the fields array,
+ * which is only ever read up to field_count. */
+static inline void parsed_line_reset(parsed_line *out)
+{
+    memset(out, 0, offsetof(parsed_line, fields));
+}
 
 void parse_config_defaults(json_parse_config *cfg);
 

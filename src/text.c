@@ -2250,33 +2250,46 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
      * a spring message carrying key=value pairs, say -- is named for what
      * the whole line is rather than for what its tail resembles. Each
      * parser leaves `out` untouched when it declines, which is the same
-     * contract the per-line cascade in TEXT_ISTIO relies on. */
-    if (parse_spring_line(scratch, cfg, line, len, out))
+     * contract the per-line cascade in TEXT_ISTIO relies on.
+     *
+     * The first-byte gates repeat what each parser's own first check
+     * demands -- they change no answer, they only spare the call: this
+     * chain runs on every line of every file no parser has claimed. */
+    char c0     = line[0];
+    bool digit0 = c0 >= '0' && c0 <= '9';
+
+    if (digit0 && parse_spring_line(scratch, cfg, line, len, out))
         return TEXT_SPRING;
-    if (parse_klog_line(scratch, cfg, line, len, out))
+    if ((c0 == 'I' || c0 == 'W' || c0 == 'E' || c0 == 'F') &&
+        parse_klog_line(scratch, cfg, line, len, out))
         return TEXT_KLOG;
-    if (line[0] == '[' && parse_nats_line(scratch, cfg, line, len, out))
+    if (c0 == '[' && parse_nats_line(scratch, cfg, line, len, out))
         return TEXT_NATS;
     /* Before envoy: its probe is lenient enough to claim haproxy's bracketed
      * diagnostics, where this one takes only haproxy's exact shapes. */
-    if (parse_haproxy_line(scratch, cfg, line, len, out))
+    if ((c0 == '[' || digit0 || c0 == 'h') &&
+        parse_haproxy_line(scratch, cfg, line, len, out))
         return TEXT_HAPROXY;
-    if (line[0] == '[' && parse_envoy_line(scratch, cfg, line, len, out))
+    if (c0 == '[' && parse_envoy_line(scratch, cfg, line, len, out))
         return TEXT_ENVOY;
     if (parse_nginx_line(scratch, cfg, line, len, out))
         return TEXT_NGINX;
-    if (parse_redis_line(scratch, cfg, line, len, out))
+    if (digit0 && parse_redis_line(scratch, cfg, line, len, out))
         return TEXT_REDIS;
-    /* Claimed on its Debug/Info openers, never on a bare Error line: an
-     * Error-led line is also how a Node stack begins, and varnishd has
-     * always announced itself with a Debug: version line first. */
-    if (!line_error_led(line, len) && parse_varnish_line(scratch, cfg, line, len, out))
+    /* Claimed on its Debug/Info/Security/Cli openers, never on an Error
+     * line: a bare one is also how a Node stack begins, and "Error" is the
+     * only opener an E-led token could be -- leaving 'E' out of the gate is
+     * the old line_error_led guard with the token walk saved. varnishd
+     * announces itself with a Debug: version line first, so detection loses
+     * nothing. */
+    if ((c0 == 'D' || c0 == 'I' || c0 == 'S' || c0 == 'C') &&
+        parse_varnish_line(scratch, cfg, line, len, out))
         return TEXT_VARNISH;
     if (parse_nextjs_line(scratch, cfg, line, len, out))
         return TEXT_NEXTJS;
-    if (parse_istio_line(scratch, cfg, line, len, out))
+    if (digit0 && parse_istio_line(scratch, cfg, line, len, out))
         return TEXT_ISTIO;
-    if (parse_zerolog_line(scratch, cfg, line, len, out))
+    if ((digit0 || c0 == 0x1b) && parse_zerolog_line(scratch, cfg, line, len, out))
         return TEXT_ZEROLOG;
     /* logfmt last, and only for a line that is pairs through and through:
      * the parser itself is forgiving enough to lift a stray equals sign out

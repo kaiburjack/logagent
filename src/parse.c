@@ -191,7 +191,7 @@ static const char *scalar_text(const json_value *v, size_t *out_len)
 bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out)
 {
-    memset(out, 0, sizeof(*out));
+    parsed_line_reset(out);
 
     if (!cfg->enabled || len == 0 || len > cfg->max_line_bytes)
         return false;
