@@ -5,7 +5,7 @@
 
 #include "log.h"
 
-#define METRICS_MAX_FAMILIES 64
+#define METRICS_MAX_FAMILIES 128
 
 /* Enough for the fixed metric set several times over, which is what the
  * workload dimension needs: a node running fifty containers multiplies a dozen
