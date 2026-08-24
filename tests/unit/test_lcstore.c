@@ -1,0 +1,375 @@
+/* test_lcstore.c -- the LogConfig store, validator and compiler.
+ *
+ * Everything here runs without an event loop or an apiserver: resources are
+ * fed through the object-sink vtable exactly as the watcher would, and the
+ * assertions are about the one thing that matters -- the compiled document is
+ * deterministic, per-resource failures stay per-resource, and the output
+ * always survives the agents' own parser.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "config.h"
+#include "json.h"
+#include "lcstore.h"
+#include "suites.h"
+#include "test.h"
+
+#define CP_NS "logagent-dev"
+
+static lcstore *store_new(void)
+{
+    lcstore_config cfg = { .cp_namespace = CP_NS };
+    lcstore       *s   = lcstore_new(NULL, &cfg);
+    if (!s)
+        test_failf(__FILE__, __LINE__, "lcstore_new failed");
+    return s;
+}
+
+/* Feeds one resource, given as the JSON a watch event would carry. */
+static bool put_json(lcstore *s, const char *json)
+{
+    arena a;
+    arena_init(&a, 16 * 1024);
+    json_value *v = json_parse_object(&a, json, strlen(json));
+    if (!v) {
+        test_failf(__FILE__, __LINE__, "test JSON does not parse: %s", json);
+        arena_free(&a);
+        return false;
+    }
+    bool ok = lcstore_sink(s)->put(lcstore_sink(s)->ud, v);
+    arena_free(&a);
+    return ok;
+}
+
+/* A LIST of the given resources: mark, put each, sweep, synced, compile. */
+static void list_and_compile(lcstore *s, const char *const *docs, size_t n)
+{
+    const k8s_object_sink *k = lcstore_sink(s);
+    k->mark_unseen(k->ud);
+    for (size_t i = 0; i < n; i++)
+        put_json(s, docs[i]);
+    k->sweep(k->ud);
+    k->set_synced(k->ud);
+    lcstore_tick(s, 1000);
+    lcstore_tick(s, 5000); /* past the debounce */
+}
+
+/* The three example tiers, one resource each. */
+static const char *CR_APP =
+    "{\"metadata\":{\"uid\":\"u-app\",\"namespace\":\"payments\",\"name\":\"checkout\","
+    "\"resourceVersion\":\"101\",\"generation\":1},"
+    "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"
+    "\"routes\":[{\"match\":{\"container\":\"istio-proxy\",\"minSeverity\":\"warn\"},"
+    "\"action\":\"drop\"},{\"sinks\":[\"loki\"]}],"
+    "\"collect\":{\"default\":true,\"exclude\":[\"istio-proxy\"]},"
+    "\"multiline\":[{\"container\":\"app\",\"mode\":\"java\"}],"
+    "\"parser\":[{\"container\":\"istio-proxy\",\"mode\":\"istio\"}]}}";
+
+static const char *CR_NS =
+    "{\"metadata\":{\"uid\":\"u-ns\",\"namespace\":\"payments\",\"name\":\"default\","
+    "\"resourceVersion\":\"102\",\"generation\":1},"
+    "\"spec\":{\"routes\":[{\"match\":{\"minSeverity\":\"error\"},\"sinks\":[\"loki\"]}]}}";
+
+static const char *CR_CLUSTER =
+    "{\"metadata\":{\"uid\":\"u-cl\",\"namespace\":\"" CP_NS "\",\"name\":\"default\","
+    "\"resourceVersion\":\"103\",\"generation\":1},"
+    "\"spec\":{\"routes\":[{\"sinks\":[\"loki\"]}]}}";
+
+/* ------------------------------------------------------------------------- */
+
+static void test_three_tiers_compile_in_order(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    CHECK(!lcstore_ready(s));
+    const char *docs[] = { CR_APP, CR_NS, CR_CLUSTER };
+    list_and_compile(s, docs, 3);
+
+    CHECK(lcstore_ready(s));
+    CHECK_U64(lcstore_count(s), 3);
+    CHECK_U64(lcstore_rejected(s), 0);
+    CHECK_U64(lcstore_generation(s), 1);
+
+    /* The compiled table, through the agents' own parser: application tier
+     * first, then the namespace default, then the cluster default. */
+    const route_table *t = lcstore_routes(s);
+    CHECK_U64(t->count, 4);
+    if (t->count == 4) {
+        CHECK_U64(t->rules[0].priority, LC_BAND_APP);
+        CHECK(t->rules[0].drop);
+        CHECK_STR(t->rules[0].origin, "payments/checkout");
+        CHECK_U64(t->rules[1].priority, LC_BAND_APP);
+        CHECK_U64(t->rules[2].priority, LC_BAND_NS);
+        CHECK_STR(t->rules[2].origin, "payments/default");
+        CHECK_U64(t->rules[3].priority, LC_BAND_CLUSTER);
+        /* The cluster default is spelled namespace: "*", never an empty
+         * match -- the agents refuse those. */
+        CHECK_STR(t->rules[3].match.namespace_, "*");
+    }
+
+    /* The selector became the expression the agents evaluate. */
+    size_t      len  = 0;
+    const char *text = lcstore_text(s, &len);
+    CHECK(strstr(text, "where: 'label[app] == \"checkout\"'") != NULL);
+    CHECK(strstr(text, "collect:") != NULL);
+    CHECK(strstr(text, "multiline:") != NULL);
+    CHECK(strstr(text, "text:") != NULL);
+    CHECK(strstr(text, "mode: istio") != NULL);
+
+    /* And the whole thing satisfies the parser the agents run, with the
+     * sinks unresolved exactly as the control plane must check it. */
+    char              err[256] = { 0 };
+    config_logconfig *d        = config_logconfig_parse(NULL, text, len, err, sizeof(err));
+    CHECK(d != NULL);
+    if (!d)
+        test_failf(__FILE__, __LINE__, "round trip failed: %s", err);
+    config_logconfig_free(d);
+
+    lcstore_free(s);
+}
+
+static void test_compilation_is_deterministic(void)
+{
+    lcstore *a = store_new();
+    lcstore *b = store_new();
+    if (!a || !b)
+        return;
+
+    const char *fwd[] = { CR_APP, CR_NS, CR_CLUSTER };
+    const char *rev[] = { CR_CLUSTER, CR_NS, CR_APP };
+    list_and_compile(a, fwd, 3);
+    list_and_compile(b, rev, 3);
+
+    size_t      alen = 0, blen = 0;
+    const char *at = lcstore_text(a, &alen);
+    const char *bt = lcstore_text(b, &blen);
+    CHECK_U64(alen, blen);
+    CHECK(alen == blen && memcmp(at, bt, alen) == 0);
+    /* One compile each: insertion order must not even show in the count. */
+    CHECK_U64(lcstore_generation(a), 1);
+    CHECK_U64(lcstore_generation(b), 1);
+
+    lcstore_free(a);
+    lcstore_free(b);
+}
+
+static void test_selector_keys_are_sorted_and_bracketed(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    const char *cr =
+        "{\"metadata\":{\"uid\":\"u1\",\"namespace\":\"shop\",\"name\":\"web\","
+        "\"resourceVersion\":\"1\",\"generation\":1},"
+        "\"spec\":{\"selector\":{\"matchLabels\":{"
+        "\"app.kubernetes.io/part-of\":\"shop\",\"app\":\"web\"}},"
+        "\"routes\":[{\"sinks\":[\"loki\"]}]}}";
+    const char *docs[] = { cr };
+    list_and_compile(s, docs, 1);
+
+    /* Sorted by key, bracket form always: dots and slashes in a label key
+     * must not depend on the expression lexer's word rules. */
+    const char *text = lcstore_text(s, NULL);
+    CHECK(strstr(text,
+                 "where: 'label[app] == \"web\" && "
+                 "label[app.kubernetes.io/part-of] == \"shop\"'") != NULL);
+
+    lcstore_free(s);
+}
+
+static void test_one_broken_resource_stays_one(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    /* A selector in the control plane's namespace has no defined tier. */
+    const char *bad =
+        "{\"metadata\":{\"uid\":\"u-bad\",\"namespace\":\"" CP_NS "\",\"name\":\"sneaky\","
+        "\"resourceVersion\":\"5\",\"generation\":1},"
+        "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"x\"}},"
+        "\"routes\":[{\"sinks\":[\"loki\"]}]}}";
+    const char *docs[] = { CR_NS, bad };
+    list_and_compile(s, docs, 2);
+
+    CHECK_U64(lcstore_count(s), 2);
+    CHECK_U64(lcstore_rejected(s), 1);
+    /* The valid resource is in force regardless. */
+    CHECK_U64(lcstore_routes(s)->count, 1);
+    CHECK(strstr(lcstore_text(s, NULL), "payments/default") != NULL);
+    CHECK(strstr(lcstore_text(s, NULL), "sneaky") == NULL);
+
+    lcstore_free(s);
+}
+
+struct verdicts {
+    uint32_t seen;
+    char     reason_of_loser[64];
+};
+
+static void collect_verdicts(void *ud, const lcstore_item *it)
+{
+    struct verdicts *v = ud;
+    v->seen++;
+    if (!it->accepted && strcmp(it->name, "zz-later") == 0)
+        str_copy(v->reason_of_loser, sizeof(v->reason_of_loser), it->reason);
+}
+
+static void test_duplicate_default_loses_deterministically(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    const char *first =
+        "{\"metadata\":{\"uid\":\"u-a\",\"namespace\":\"payments\",\"name\":\"default\","
+        "\"resourceVersion\":\"1\",\"generation\":1},"
+        "\"spec\":{\"routes\":[{\"sinks\":[\"loki\"]}]}}";
+    const char *later =
+        "{\"metadata\":{\"uid\":\"u-b\",\"namespace\":\"payments\",\"name\":\"zz-later\","
+        "\"resourceVersion\":\"2\",\"generation\":1},"
+        "\"spec\":{\"routes\":[{\"action\":\"drop\"}]}}";
+
+    /* Inserted loser-first: the winner is the lexicographically-first name,
+     * not whoever arrived first. */
+    const char *docs[] = { later, first };
+    list_and_compile(s, docs, 2);
+
+    CHECK_U64(lcstore_rejected(s), 1);
+    const route_table *t = lcstore_routes(s);
+    CHECK_U64(t->count, 1);
+    if (t->count == 1)
+        CHECK(!t->rules[0].drop);
+
+    struct verdicts v = { 0 };
+    lcstore_walk(s, collect_verdicts, &v);
+    CHECK_U64(v.seen, 2);
+    CHECK_STR(v.reason_of_loser, "DuplicateDefault");
+
+    lcstore_free(s);
+}
+
+static void test_status_echo_does_not_recompile(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    const char *docs[] = { CR_NS };
+    list_and_compile(s, docs, 1);
+    CHECK_U64(lcstore_generation(s), 1);
+
+    /* The same resource comes back with a bumped resourceVersion and a
+     * status -- our own patch's echo, or the other replica's. generation is
+     * unchanged, so nothing reparses and nothing rebroadcasts. */
+    put_json(s, "{\"metadata\":{\"uid\":\"u-ns\",\"namespace\":\"payments\","
+                "\"name\":\"default\",\"resourceVersion\":\"200\",\"generation\":1},"
+                "\"status\":{\"observedGeneration\":1,\"tier\":\"namespace\","
+                "\"accepted\":\"True\",\"reason\":\"Accepted\",\"message\":\"\"},"
+                "\"spec\":{\"routes\":[{\"match\":{\"minSeverity\":\"error\"},"
+                "\"sinks\":[\"loki\"]}]}}");
+    lcstore_tick(s, 10000);
+    lcstore_tick(s, 20000);
+    CHECK_U64(lcstore_generation(s), 1);
+
+    /* A real spec change -- generation bumped -- recompiles. */
+    put_json(s, "{\"metadata\":{\"uid\":\"u-ns\",\"namespace\":\"payments\","
+                "\"name\":\"default\",\"resourceVersion\":\"201\",\"generation\":2},"
+                "\"spec\":{\"routes\":[{\"action\":\"drop\"}]}}");
+    lcstore_tick(s, 30000);
+    lcstore_tick(s, 40000);
+    CHECK_U64(lcstore_generation(s), 2);
+    CHECK(lcstore_routes(s)->count == 1 && lcstore_routes(s)->rules[0].drop);
+
+    lcstore_free(s);
+}
+
+static void test_deletion_recompiles_to_less(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    const char *docs[] = { CR_NS, CR_CLUSTER };
+    list_and_compile(s, docs, 2);
+    CHECK_U64(lcstore_routes(s)->count, 2);
+
+    lcstore_sink(s)->remove(lcstore_sink(s)->ud, "u-ns");
+    lcstore_tick(s, 10000);
+    lcstore_tick(s, 20000);
+    CHECK_U64(lcstore_count(s), 1);
+    CHECK_U64(lcstore_routes(s)->count, 1);
+    CHECK(strstr(lcstore_text(s, NULL), "payments") == NULL);
+
+    /* And deleting the last one compiles the empty document -- a state that
+     * must be pushable, because silence cannot revoke anything. */
+    lcstore_sink(s)->remove(lcstore_sink(s)->ud, "u-cl");
+    lcstore_tick(s, 30000);
+    lcstore_tick(s, 40000);
+    size_t len = 99;
+    lcstore_text(s, &len);
+    CHECK_U64(len, 0);
+    CHECK(lcstore_ready(s));
+
+    lcstore_free(s);
+}
+
+static void test_empty_cluster_is_ready_and_empty(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    /* The CRD-absent path: an adopted empty LIST. */
+    list_and_compile(s, NULL, 0);
+    CHECK(lcstore_ready(s));
+    size_t len = 99;
+    lcstore_text(s, &len);
+    CHECK_U64(len, 0);
+    CHECK_U64(lcstore_generation(s), 0); /* nothing changed: empty from birth */
+
+    lcstore_free(s);
+}
+
+static void test_injection_cannot_escape_the_quotes(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    /* A container glob carrying a quote and a newline would end its YAML
+     * scalar and start writing rules. The charset check refuses the resource
+     * -- with the verdict on it, not a half-emitted document. */
+    const char *evil =
+        "{\"metadata\":{\"uid\":\"u-evil\",\"namespace\":\"payments\",\"name\":\"evil\","
+        "\"resourceVersion\":\"9\",\"generation\":1},"
+        "\"spec\":{\"routes\":[{\"match\":{\"container\":\"x\\\"\\ncollect:\"},"
+        "\"sinks\":[\"loki\"]}]}}";
+    const char *docs[] = { evil, CR_NS };
+    list_and_compile(s, docs, 2);
+
+    CHECK_U64(lcstore_rejected(s), 1);
+    CHECK(strstr(lcstore_text(s, NULL), "evil") == NULL);
+    CHECK_U64(lcstore_routes(s)->count, 1);
+
+    lcstore_free(s);
+}
+
+void suite_lcstore(void)
+{
+    test_run("lcstore/three-tiers-compile-in-order", test_three_tiers_compile_in_order);
+    test_run("lcstore/compilation-is-deterministic", test_compilation_is_deterministic);
+    test_run("lcstore/selector-keys-sorted-and-bracketed",
+             test_selector_keys_are_sorted_and_bracketed);
+    test_run("lcstore/one-broken-resource-stays-one", test_one_broken_resource_stays_one);
+    test_run("lcstore/duplicate-default-loses-deterministically",
+             test_duplicate_default_loses_deterministically);
+    test_run("lcstore/status-echo-does-not-recompile", test_status_echo_does_not_recompile);
+    test_run("lcstore/deletion-recompiles-to-less", test_deletion_recompiles_to_less);
+    test_run("lcstore/empty-cluster-is-ready-and-empty", test_empty_cluster_is_ready_and_empty);
+    test_run("lcstore/injection-cannot-escape-the-quotes", test_injection_cannot_escape_the_quotes);
+}

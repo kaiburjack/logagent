@@ -1,0 +1,1333 @@
+/* lcstore.c -- see lcstore.h. */
+#include "lcstore.h"
+
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "config.h"
+#include "http.h"
+#include "json.h"
+#include "log.h"
+#include "metrics.h"
+#include "multiline.h"
+#include "text.h"
+#include "util.h"
+
+#define LC_SA_DIR  "/var/run/secrets/kubernetes.io/serviceaccount"
+#define LC_CA_FILE LC_SA_DIR "/ca.crt"
+#define LC_TOKEN   LC_SA_DIR "/token"
+
+#define LC_DEFAULT_HOST "kubernetes.default.svc"
+#define LC_DEFAULT_PORT 443
+
+#define LC_BUCKETS 256u
+
+/* A watch burst -- one kubectl apply of a directory -- becomes one compile
+ * and one push, not one per resource. */
+#define LC_COMPILE_DEBOUNCE_MS 100u
+
+/* The status writer's pacing: one patch in flight, a floor between writes,
+ * and a per-resource backoff for one the apiserver keeps refusing. */
+#define LC_WRITE_SPACING_MS   250u
+#define LC_WRITE_BACKOFF_MS   5000u
+#define LC_WRITE_BACKOFF_MAX  60000u
+#define LC_WRITE_TIMEOUT_MS   15000u
+
+typedef struct lc_entry {
+    struct lc_entry *next;
+
+    char  uid[64];
+    char *ns;     /* entry arena */
+    char *name;
+    char *origin; /* "ns/name" */
+
+    int64_t  gen; /* metadata.generation: bumps on spec changes only */
+    uint64_t rv;
+    bool     seen;
+
+    /* Everything the spec parse produced, in one arena per entry so a
+     * re-parse frees it wholesale. */
+    arena a;
+
+    unsigned    band; /* LC_BAND_* */
+    const char *tier; /* "application" / "namespace" / "cluster" */
+    bool        has_selector;
+
+    /* The compiled fragments: ready-to-concatenate YAML list entries. */
+    char    *frag_routes, *frag_collect, *frag_multiline, *frag_text;
+    uint32_t n_routes, n_collect, n_multiline, n_text;
+
+    char   **sinks; /* the sink names the routes use, for the evidence check */
+    uint32_t n_sinks;
+
+    /* The verdict. Parse-level problems are final; compile demotes further
+     * (duplicate default, unknown sink, overflow) with the global view. */
+    bool accepted;
+    char reason[64];
+    char message[256];
+
+    /* What the watched object's .status says, so two replicas computing the
+     * same verdict write it once between them. */
+    int64_t st_gen;
+    char    st_accepted[8];
+    char    st_reason[64];
+    char    st_message[256];
+    char    st_tier[16];
+
+    bool     st_dirty;
+    uint64_t st_retry_ms;
+    unsigned st_attempts;
+} lc_entry;
+
+struct lcstore {
+    evloop *loop; /* NULL: no status writer (the unit tests' position) */
+
+    char     cp_ns[256];
+    bool     status_updates;
+    cpstore *agent_cfg_store; /* borrowed */
+
+    /* Memoized parse of the DaemonSet's ConfigMap, keyed on its generation. */
+    config  *agent_parsed;
+    uint32_t agent_parsed_gen;
+    bool     agent_parse_failed;
+
+    lc_entry *buckets[LC_BUCKETS];
+    uint32_t  count;
+    bool      synced;
+    bool      dirty;
+    uint64_t  compile_at_ms;
+    bool      compiled_once;
+
+    buf               text;   /* the compiled document */
+    config_logconfig *parsed; /* the document through the agents' parser */
+    uint32_t          generation;
+
+    void (*observer)(void *ud);
+    void *observer_ud;
+
+    k8s_object_sink sink;
+
+    /* The status writer. Its own client: the watcher's is occupied by the
+     * watch stream for as long as the process lives. */
+    http_client *http;
+    char         host[256];
+    uint16_t     port;
+    char        *ca_file;
+    char        *token_file;
+    bool         insecure;
+    bool         plaintext;
+    char         token[8192];
+    char         auth[8208];
+    bool         writing;
+    lc_entry    *inflight;
+    uint64_t     next_write_ms;
+    buf          patch;
+    char         patch_path[1200];
+
+    metric *m_objects;
+    metric *m_rejected;
+    metric *m_generation;
+    metric *m_status_writes;
+    metric *m_status_errors;
+};
+
+/* ------------------------------------------------------------- verdicts -- */
+
+static void entry_reject(lc_entry *e, const char *reason, const char *fmt, ...) LA_PRINTF(3, 4);
+
+static void entry_reject(lc_entry *e, const char *reason, const char *fmt, ...)
+{
+    e->accepted = false;
+    str_copy(e->reason, sizeof(e->reason), reason);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(e->message, sizeof(e->message), fmt, ap);
+    va_end(ap);
+    /* A rejected resource contributes nothing, whatever was built so far. */
+    e->frag_routes = e->frag_collect = e->frag_multiline = e->frag_text = NULL;
+    e->n_routes = e->n_collect = e->n_multiline = e->n_text = 0;
+    e->n_sinks  = 0;
+}
+
+/* -------------------------------------------------------------- charset -- */
+
+static bool span_in(jstr s, const char *extra)
+{
+    for (size_t i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.s[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+            continue;
+        if (c && strchr(extra, (char)c))
+            continue;
+        return false;
+    }
+    return true;
+}
+
+static bool valid_label_key(jstr s)
+{
+    return s.len > 0 && s.len <= 320 && span_in(s, "._-/");
+}
+
+static bool valid_label_value(jstr s)
+{
+    return s.len <= 63 && span_in(s, "._-");
+}
+
+static bool valid_sink_name(jstr s)
+{
+    if (s.len == 0 || s.len > 31)
+        return false;
+    for (size_t i = 0; i < s.len; i++) {
+        char c = s.s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
+/* A glob or pattern that will be quoted into the emitted YAML. The charset is
+ * the emitter's safety, not the matcher's: nothing that could escape a quote
+ * or smuggle a line. */
+static bool safe_scalar(jstr s)
+{
+    if (s.len == 0 || s.len > 256)
+        return false;
+    for (size_t i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.s[i];
+        if (c < 0x20 || c == '"' || c == '\'' || c == '\\')
+            return false;
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------- emission -- */
+
+#define TRY(x)                                                                                     \
+    do {                                                                                           \
+        if ((x) != 0)                                                                              \
+            return -1;                                                                             \
+    } while (0)
+
+static int put_quoted(buf *b, const char *s)
+{
+    TRY(buf_putc(b, '"'));
+    TRY(buf_puts(b, s));
+    return buf_putc(b, '"');
+}
+
+/* One list entry's shared head: origin, optional priority, the match block.
+ * Everything reaching here was charset-checked, so plain concatenation cannot
+ * produce invalid YAML -- and the round-trip parse would catch it if it did. */
+static int put_head(buf *b, const lc_entry *e, bool with_priority, const char *container,
+                    const char *stream, const char *minsev, const char *where)
+{
+    TRY(buf_puts(b, "  - origin: "));
+    TRY(put_quoted(b, e->origin));
+    TRY(buf_putc(b, '\n'));
+    if (with_priority)
+        TRY(buf_printf(b, "    priority: %u\n", e->band));
+    TRY(buf_puts(b, "    match:\n      namespace: "));
+    TRY(put_quoted(b, e->band == LC_BAND_CLUSTER ? "*" : e->ns));
+    TRY(buf_putc(b, '\n'));
+    if (container) {
+        TRY(buf_puts(b, "      container: "));
+        TRY(put_quoted(b, container));
+        TRY(buf_putc(b, '\n'));
+    }
+    if (stream)
+        TRY(buf_printf(b, "      stream: %s\n", stream));
+    if (minsev)
+        TRY(buf_printf(b, "      min_severity: %s\n", minsev));
+    if (where)
+        TRY(buf_printf(b, "      where: '%s'\n", where));
+    return 0;
+}
+
+#undef TRY
+
+/* ----------------------------------------------------------- spec parse -- */
+
+static char *astrndup(lc_entry *e, jstr s)
+{
+    return arena_strndup(&e->a, s.s, s.len);
+}
+
+static char *frag_take(lc_entry *e, const buf *b)
+{
+    /* An empty fragment stays NULL, so the compiler can tell "this section
+     * has nothing" from "this section has an empty string". */
+    if (b->len == 0)
+        return NULL;
+    return arena_strndup(&e->a, b->p, b->len);
+}
+
+/* The selector, compiled to the expression the agents evaluate. Keys sorted,
+ * bracket form always: a label key is full of dots and slashes and the
+ * bracket form holds anything the charset check admits. */
+static char *selector_where(lc_entry *e, const json_value *ml)
+{
+    jstr keys[8], vals[8];
+    uint32_t n = 0;
+
+    for (const json_member *m = ml->u.obj.first; m; m = m->next) {
+        if (n >= 8)
+            return NULL; /* the CRD schema caps at 8; belt and braces */
+        if (!m->value || m->value->kind != JSON_STRING)
+            return NULL;
+        keys[n] = (jstr){ m->key, m->key_len };
+        vals[n] = jstr_of(m->value);
+        if (!valid_label_key(keys[n]) || !valid_label_value(vals[n]))
+            return NULL;
+        n++;
+    }
+    if (n == 0)
+        return NULL;
+
+    for (uint32_t i = 1; i < n; i++) { /* insertion sort, n <= 8 */
+        jstr k = keys[i], v = vals[i];
+        uint32_t j = i;
+        while (j > 0) {
+            size_t min = keys[j - 1].len < k.len ? keys[j - 1].len : k.len;
+            int    c   = memcmp(keys[j - 1].s, k.s, min);
+            if (c < 0 || (c == 0 && keys[j - 1].len <= k.len))
+                break;
+            keys[j] = keys[j - 1];
+            vals[j] = vals[j - 1];
+            j--;
+        }
+        keys[j] = k;
+        vals[j] = v;
+    }
+
+    buf b = BUF_INIT;
+    for (uint32_t i = 0; i < n; i++) {
+        if ((i && buf_puts(&b, " && ") != 0) || buf_puts(&b, "label[") != 0 ||
+            buf_append(&b, keys[i].s, keys[i].len) != 0 || buf_puts(&b, "] == \"") != 0 ||
+            buf_append(&b, vals[i].s, vals[i].len) != 0 || buf_putc(&b, '"') != 0) {
+            buf_free(&b);
+            return NULL;
+        }
+    }
+    char *out = arena_strndup(&e->a, b.p, b.len);
+    buf_free(&b);
+    return out;
+}
+
+/* Reads one spec into fragments and a verdict. The entry arena was reset by
+ * the caller; nothing from the transient watch event survives except copies. */
+static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
+{
+    e->accepted = true;
+    str_copy(e->reason, sizeof(e->reason), "Accepted");
+    e->message[0] = '\0';
+
+    const json_value *spec     = json_object_get(obj, "spec");
+    const json_value *selector = json_object_get(spec, "selector");
+    const json_value *ml       = json_object_get(selector, "matchLabels");
+    bool              cp_ns    = strcmp(e->ns, s->cp_ns) == 0;
+
+    e->has_selector = selector != NULL;
+    if (e->has_selector && cp_ns) {
+        /* Whether a platform-wide application rule should beat or lose to
+         * the team's own is a precedence nobody has decided. Refusing it is
+         * cheap to relax later; changing it once depended on is not. */
+        entry_reject(e, "SelectorInControlPlaneNamespace",
+                     "a selector in the control plane's namespace has no defined tier; "
+                     "put application rules in the application's namespace");
+        return;
+    }
+    e->band = e->has_selector ? LC_BAND_APP : (cp_ns ? LC_BAND_CLUSTER : LC_BAND_NS);
+    e->tier = e->has_selector ? "application" : (cp_ns ? "cluster" : "namespace");
+
+    char *where = NULL;
+    if (e->has_selector) {
+        if (!ml || ml->kind != JSON_OBJECT || !(where = selector_where(e, ml))) {
+            entry_reject(e, "InvalidSelector",
+                         "selector.matchLabels must be a non-empty map of valid label keys "
+                         "and values (v1alpha1 supports matchLabels only)");
+            return;
+        }
+    }
+
+    buf b = BUF_INIT;
+    int rc = 0;
+
+    /* routes */
+    const json_value *routes = json_object_get(spec, "routes");
+    if (routes && routes->kind == JSON_ARRAY) {
+        for (uint32_t i = 0; i < routes->u.arr.count && e->accepted; i++) {
+            const json_value *r     = routes->u.arr.items[i];
+            const json_value *match = json_object_get(r, "match");
+            const json_value *sinks = json_object_get(r, "sinks");
+            const json_value *act   = json_object_get(r, "action");
+
+            if ((sinks == NULL) == (act == NULL)) {
+                entry_reject(e, "InvalidRoute",
+                             "routes[%u] must name sinks or say action: drop, not both and "
+                             "not neither", i);
+                break;
+            }
+
+            const char *container = NULL, *stream = NULL, *minsev = NULL;
+            jstr        js;
+            js = jstr_of(json_object_get(match, "container"));
+            if (js.s) {
+                if (!safe_scalar(js)) {
+                    entry_reject(e, "InvalidValue", "routes[%u].match.container", i);
+                    break;
+                }
+                container = astrndup(e, js);
+            }
+            js = jstr_of(json_object_get(match, "stream"));
+            if (js.s) {
+                if (!(JSTR_IS(js, "stdout") || JSTR_IS(js, "stderr"))) {
+                    entry_reject(e, "InvalidValue", "routes[%u].match.stream", i);
+                    break;
+                }
+                stream = astrndup(e, js);
+            }
+            js = jstr_of(json_object_get(match, "minSeverity"));
+            if (js.s) {
+                log_severity sev;
+                char        *c = astrndup(e, js);
+                if (!c || !log_severity_parse(c, strlen(c), &sev)) {
+                    entry_reject(e, "InvalidValue", "routes[%u].match.minSeverity", i);
+                    break;
+                }
+                minsev = c;
+            }
+
+            rc |= put_head(&b, e, true, container, stream, minsev, where);
+            if (act) {
+                js = jstr_of(act);
+                if (!JSTR_IS(js, "drop")) {
+                    entry_reject(e, "InvalidRoute", "routes[%u].action may only be \"drop\"", i);
+                    break;
+                }
+                rc |= buf_puts(&b, "    action: drop\n");
+            } else {
+                if (sinks->kind != JSON_ARRAY || sinks->u.arr.count == 0 ||
+                    sinks->u.arr.count > ROUTE_MAX_SINKS) {
+                    entry_reject(e, "InvalidRoute", "routes[%u].sinks must name 1 to %u sinks",
+                                 i, ROUTE_MAX_SINKS);
+                    break;
+                }
+                rc |= buf_puts(&b, "    sinks: [");
+                for (uint32_t k = 0; k < sinks->u.arr.count; k++) {
+                    js = jstr_of(sinks->u.arr.items[k]);
+                    if (!valid_sink_name(js)) {
+                        entry_reject(e, "InvalidRoute", "routes[%u].sinks[%u] is not a sink "
+                                     "name", i, k);
+                        break;
+                    }
+                    char *name = astrndup(e, js);
+                    if (!name || (e->sinks == NULL &&
+                                  !(e->sinks = arena_calloc(&e->a, 256 * sizeof(char *))))) {
+                        rc = -1;
+                        break;
+                    }
+                    if (e->n_sinks < 256)
+                        e->sinks[e->n_sinks++] = name;
+                    if (k)
+                        rc |= buf_puts(&b, ", ");
+                    rc |= buf_puts(&b, name);
+                }
+                if (!e->accepted || rc != 0)
+                    break;
+                rc |= buf_puts(&b, "]\n");
+            }
+            e->n_routes++;
+        }
+    }
+    if (e->accepted && rc == 0) {
+        e->frag_routes = frag_take(e, &b);
+        buf_reset(&b);
+    }
+
+    /* collect: the exclusions first -- more specific -- then the default. */
+    const json_value *collect = json_object_get(spec, "collect");
+    if (e->accepted && rc == 0 && collect) {
+        const json_value *excl = json_object_get(collect, "exclude");
+        if (excl && excl->kind == JSON_ARRAY) {
+            for (uint32_t i = 0; i < excl->u.arr.count && e->accepted; i++) {
+                jstr js = jstr_of(excl->u.arr.items[i]);
+                if (!safe_scalar(js)) {
+                    entry_reject(e, "InvalidValue", "collect.exclude[%u]", i);
+                    break;
+                }
+                rc |= put_head(&b, e, false, astrndup(e, js), NULL, NULL, where);
+                rc |= buf_puts(&b, "    collect: false\n");
+                e->n_collect++;
+            }
+        }
+        const json_value *dflt = json_object_get(collect, "default");
+        if (e->accepted && dflt && dflt->kind == JSON_BOOL) {
+            rc |= put_head(&b, e, false, NULL, NULL, NULL, where);
+            rc |= buf_printf(&b, "    collect: %s\n", dflt->u.b ? "true" : "false");
+            e->n_collect++;
+        }
+    }
+    if (e->accepted && rc == 0) {
+        e->frag_collect = frag_take(e, &b);
+        buf_reset(&b);
+    }
+
+    /* multiline */
+    const json_value *mline = json_object_get(spec, "multiline");
+    if (e->accepted && rc == 0 && mline && mline->kind == JSON_ARRAY) {
+        for (uint32_t i = 0; i < mline->u.arr.count && e->accepted; i++) {
+            const json_value *r = mline->u.arr.items[i];
+
+            jstr           mode = jstr_of(json_object_get(r, "mode"));
+            multiline_mode mm;
+            char          *ms = mode.s ? astrndup(e, mode) : NULL;
+            if (!ms || !multiline_mode_from_name(ms, &mm)) {
+                entry_reject(e, "InvalidValue", "multiline[%u].mode", i);
+                break;
+            }
+            jstr start = jstr_of(json_object_get(r, "startPattern"));
+            jstr cont  = jstr_of(json_object_get(r, "continuationPattern"));
+            if (mm == ML_PATTERN && !start.s && !cont.s) {
+                entry_reject(e, "InvalidValue",
+                             "multiline[%u]: mode pattern needs startPattern or "
+                             "continuationPattern", i);
+                break;
+            }
+            if (mm != ML_PATTERN && (start.s || cont.s)) {
+                entry_reject(e, "InvalidValue",
+                             "multiline[%u]: startPattern/continuationPattern only apply to "
+                             "mode: pattern", i);
+                break;
+            }
+            if ((start.s && !safe_scalar(start)) || (cont.s && !safe_scalar(cont))) {
+                entry_reject(e, "InvalidValue", "multiline[%u] pattern", i);
+                break;
+            }
+
+            const char *container = NULL;
+            jstr        js        = jstr_of(json_object_get(r, "container"));
+            if (js.s) {
+                if (!safe_scalar(js)) {
+                    entry_reject(e, "InvalidValue", "multiline[%u].container", i);
+                    break;
+                }
+                container = astrndup(e, js);
+            }
+
+            rc |= put_head(&b, e, false, container, NULL, NULL, where);
+            rc |= buf_printf(&b, "    mode: %s\n", ms);
+            if (start.s) {
+                rc |= buf_puts(&b, "    start: ");
+                rc |= put_quoted(&b, astrndup(e, start));
+                rc |= buf_putc(&b, '\n');
+            }
+            if (cont.s) {
+                rc |= buf_puts(&b, "    continuation: ");
+                rc |= put_quoted(&b, astrndup(e, cont));
+                rc |= buf_putc(&b, '\n');
+            }
+            e->n_multiline++;
+        }
+    }
+    if (e->accepted && rc == 0) {
+        e->frag_multiline = frag_take(e, &b);
+        buf_reset(&b);
+    }
+
+    /* parser -> the document's text section */
+    const json_value *parser = json_object_get(spec, "parser");
+    if (e->accepted && rc == 0 && parser && parser->kind == JSON_ARRAY) {
+        for (uint32_t i = 0; i < parser->u.arr.count && e->accepted; i++) {
+            const json_value *r = parser->u.arr.items[i];
+
+            jstr      mode = jstr_of(json_object_get(r, "mode"));
+            text_mode tm;
+            char     *ms = mode.s ? astrndup(e, mode) : NULL;
+            if (!ms || !text_mode_from_name(ms, &tm)) {
+                entry_reject(e, "InvalidValue", "parser[%u].mode", i);
+                break;
+            }
+            const char *container = NULL;
+            jstr        js        = jstr_of(json_object_get(r, "container"));
+            if (js.s) {
+                if (!safe_scalar(js)) {
+                    entry_reject(e, "InvalidValue", "parser[%u].container", i);
+                    break;
+                }
+                container = astrndup(e, js);
+            }
+            rc |= put_head(&b, e, false, container, NULL, NULL, where);
+            rc |= buf_printf(&b, "    mode: %s\n", ms);
+            e->n_text++;
+        }
+    }
+    if (e->accepted && rc == 0) {
+        e->frag_text = frag_take(e, &b);
+    }
+
+    buf_free(&b);
+    if (rc != 0 && e->accepted)
+        entry_reject(e, "Internal", "out of memory compiling the resource");
+}
+
+/* --------------------------------------------------------------- entries -- */
+
+static uint32_t uid_hash(const char *uid)
+{
+    uint32_t h = 2166136261u;
+    for (const char *p = uid; *p; p++)
+        h = (h ^ (uint32_t)(unsigned char)*p) * 16777619u;
+    return h;
+}
+
+static lc_entry *entry_find(lcstore *s, const char *uid)
+{
+    for (lc_entry *e = s->buckets[uid_hash(uid) & (LC_BUCKETS - 1)]; e; e = e->next)
+        if (strcmp(e->uid, uid) == 0)
+            return e;
+    return NULL;
+}
+
+static void entry_free(lcstore *s, lc_entry *e)
+{
+    if (s->inflight == e)
+        s->inflight = NULL;
+    arena_free(&e->a);
+    free(e);
+}
+
+static void entry_unlink(lcstore *s, lc_entry *e)
+{
+    lc_entry **pp = &s->buckets[uid_hash(e->uid) & (LC_BUCKETS - 1)];
+    while (*pp && *pp != e)
+        pp = &(*pp)->next;
+    if (*pp)
+        *pp = e->next;
+    s->count--;
+}
+
+/* The watched object's .status, adopted so the writer knows whether anything
+ * needs saying. A write's echo comes back through here, which is what stops
+ * two replicas -- or one replica and its own patch -- from writing the same
+ * verdict twice. */
+static void adopt_status(lc_entry *e, const json_value *obj)
+{
+    const json_value *st = json_object_get(obj, "status");
+    const json_value *og = json_object_get(st, "observedGeneration");
+    e->st_gen            = og && og->kind == JSON_NUMBER && og->u.num.is_int ? og->u.num.i : -1;
+    if (!jstr_copy(e->st_accepted, sizeof(e->st_accepted),
+                   jstr_of(json_object_get(st, "accepted"))))
+        e->st_accepted[0] = '\0';
+    if (!jstr_copy(e->st_reason, sizeof(e->st_reason), jstr_of(json_object_get(st, "reason"))))
+        e->st_reason[0] = '\0';
+    if (!jstr_copy(e->st_message, sizeof(e->st_message),
+                   jstr_of(json_object_get(st, "message"))))
+        e->st_message[0] = '\0';
+    if (!jstr_copy(e->st_tier, sizeof(e->st_tier), jstr_of(json_object_get(st, "tier"))))
+        e->st_tier[0] = '\0';
+}
+
+static bool status_current(const lc_entry *e)
+{
+    return e->st_gen == e->gen && strcmp(e->st_tier, e->tier ? e->tier : "") == 0 &&
+           strcmp(e->st_accepted, e->accepted ? "True" : "False") == 0 &&
+           strcmp(e->st_reason, e->reason) == 0 && strcmp(e->st_message, e->message) == 0;
+}
+
+/* ----------------------------------------------------------- object sink -- */
+
+static void sink_mark_unseen(void *ud)
+{
+    lcstore *s = ud;
+    for (uint32_t i = 0; i < LC_BUCKETS; i++)
+        for (lc_entry *e = s->buckets[i]; e; e = e->next)
+            e->seen = false;
+}
+
+static bool sink_put(void *ud, const json_value *obj)
+{
+    lcstore *s = ud;
+
+    const json_value *meta = json_object_get(obj, "metadata");
+    char              uid[sizeof(((lc_entry *)0)->uid)];
+    char              ns[256], name[256];
+    if (!jstr_copy(uid, sizeof(uid), jstr_of(json_object_get(meta, "uid"))) ||
+        !jstr_copy(ns, sizeof(ns), jstr_of(json_object_get(meta, "namespace"))) ||
+        !jstr_copy(name, sizeof(name), jstr_of(json_object_get(meta, "name"))))
+        return false;
+
+    uint64_t rv = 0;
+    {
+        char rvs[32];
+        if (jstr_copy(rvs, sizeof(rvs), jstr_of(json_object_get(meta, "resourceVersion"))))
+            rv = strtoull(rvs, NULL, 10);
+    }
+    const json_value *g   = json_object_get(meta, "generation");
+    int64_t           gen = g && g->kind == JSON_NUMBER && g->u.num.is_int ? g->u.num.i : 0;
+
+    lc_entry *e = entry_find(s, uid);
+    if (!e) {
+        if (s->count >= LC_MAX_CRS) {
+            log_warn("logconfigs: more than %u resources; ignoring %s/%s", LC_MAX_CRS, ns, name);
+            return false;
+        }
+        e = calloc(1, sizeof(*e));
+        if (!e)
+            return false;
+        str_copy(e->uid, sizeof(e->uid), uid);
+        arena_init(&e->a, 4096);
+        e->gen        = -1; /* force the first parse */
+        lc_entry **pp = &s->buckets[uid_hash(uid) & (LC_BUCKETS - 1)];
+        e->next       = *pp;
+        *pp           = e;
+        s->count++;
+    }
+    e->seen = true;
+    if (rv && rv < e->rv)
+        return true; /* an older replica's echo; keep what we hold */
+    e->rv = rv;
+
+    /* The status subresource means generation bumps on spec changes only, so
+     * an unchanged generation is a status echo -- our own patch, or the other
+     * replica's. Adopt the status, reparse nothing, recompile nothing. */
+    if (gen == e->gen) {
+        adopt_status(e, obj);
+        if (e->st_dirty && status_current(e))
+            e->st_dirty = false;
+        return true;
+    }
+
+    e->gen = gen;
+    arena_reset(&e->a);
+    e->frag_routes = e->frag_collect = e->frag_multiline = e->frag_text = NULL;
+    e->n_routes = e->n_collect = e->n_multiline = e->n_text = 0;
+    e->sinks   = NULL;
+    e->n_sinks = 0;
+    e->ns      = arena_strdup(&e->a, ns);
+    e->name    = arena_strdup(&e->a, name);
+    size_t olen = strlen(ns) + 1 + strlen(name) + 1;
+    e->origin   = arena_calloc(&e->a, olen);
+    if (!e->ns || !e->name || !e->origin) {
+        entry_unlink(s, e);
+        entry_free(s, e);
+        return false;
+    }
+    snprintf(e->origin, olen, "%s/%s", ns, name);
+
+    parse_spec(s, e, obj);
+    adopt_status(e, obj);
+    s->dirty = true;
+    return true;
+}
+
+static void sink_remove(void *ud, const char *uid)
+{
+    lcstore  *s = ud;
+    lc_entry *e = entry_find(s, uid);
+    if (!e)
+        return;
+    entry_unlink(s, e);
+    entry_free(s, e);
+    s->dirty = true;
+}
+
+static void sink_sweep(void *ud)
+{
+    lcstore *s = ud;
+    for (uint32_t i = 0; i < LC_BUCKETS; i++) {
+        lc_entry **pp = &s->buckets[i];
+        while (*pp) {
+            lc_entry *e = *pp;
+            if (e->seen) {
+                pp = &e->next;
+                continue;
+            }
+            *pp = e->next;
+            s->count--;
+            entry_free(s, e);
+            s->dirty = true;
+        }
+    }
+}
+
+static bool sink_synced(void *ud)
+{
+    const lcstore *s = ud;
+    return s->synced;
+}
+
+static void sink_set_synced(void *ud)
+{
+    lcstore *s = ud;
+    s->synced  = true;
+    /* Even an empty cluster compiles once: readiness means "I know what the
+     * document is", and for no resources that is the empty document. */
+    s->dirty = true;
+}
+
+/* -------------------------------------------------------------- compile -- */
+
+static const config *agent_cfg(lcstore *s)
+{
+    if (!s->agent_cfg_store || !cpstore_ready(s->agent_cfg_store))
+        return NULL;
+    uint32_t g = cpstore_generation(s->agent_cfg_store);
+    if (s->agent_parsed_gen == g)
+        return s->agent_parse_failed ? NULL : s->agent_parsed;
+
+    config_free(s->agent_parsed);
+    s->agent_parsed       = NULL;
+    s->agent_parsed_gen   = g;
+    s->agent_parse_failed = true;
+
+    size_t      len  = 0;
+    const char *text = cpstore_text(s->agent_cfg_store, &len);
+    if (!len)
+        return NULL;
+    char err[256];
+    s->agent_parsed = config_parse(text, len, err, sizeof(err));
+    if (!s->agent_parsed) {
+        log_debug("logconfigs: the agents' ConfigMap does not parse here (%s); "
+                  "sink names go unchecked", err);
+        return NULL;
+    }
+    s->agent_parse_failed = false;
+    return s->agent_parsed;
+}
+
+static int entry_cmp(const void *pa, const void *pb)
+{
+    const lc_entry *a = *(lc_entry *const *)pa;
+    const lc_entry *b = *(lc_entry *const *)pb;
+    if (a->band != b->band)
+        return a->band < b->band ? -1 : 1;
+    int c = strcmp(a->ns, b->ns);
+    if (c)
+        return c;
+    return strcmp(a->name, b->name);
+}
+
+static void compile(lcstore *s)
+{
+    lc_entry *list[LC_MAX_CRS];
+    uint32_t  n = 0;
+    for (uint32_t i = 0; i < LC_BUCKETS; i++)
+        for (lc_entry *e = s->buckets[i]; e; e = e->next)
+            if (n < LC_MAX_CRS)
+                list[n++] = e;
+    qsort(list, n, sizeof(*list), entry_cmp);
+
+    /* Re-verdict everything the compile pass owns. A parse-level rejection
+     * stands; everything else starts accepted and may be demoted below. */
+    for (uint32_t i = 0; i < n; i++) {
+        lc_entry *e = list[i];
+        if (!e->accepted && (strcmp(e->reason, "DuplicateDefault") == 0 ||
+                             strcmp(e->reason, "UnknownSink") == 0 ||
+                             strcmp(e->reason, "Overflow") == 0)) {
+            e->accepted = true;
+            str_copy(e->reason, sizeof(e->reason), "Accepted");
+            e->message[0] = '\0';
+        }
+    }
+
+    /* One selector-less resource per namespace. The list is sorted, so the
+     * lexicographically-first name wins on every replica and every restart. */
+    const char *dflt_ns = NULL;
+    unsigned    dflt_band = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        lc_entry *e = list[i];
+        if (!e->accepted || e->has_selector)
+            continue;
+        if (dflt_ns && e->band == dflt_band && strcmp(e->ns, dflt_ns) == 0) {
+            entry_reject(e, "DuplicateDefault",
+                         "another selector-less LogConfig already covers this scope");
+            continue;
+        }
+        dflt_ns   = e->ns;
+        dflt_band = e->band;
+    }
+
+    /* Sink names, against the evidence we have. The agents refuse a document
+     * naming a sink they lack -- whole, which is the disaster this check
+     * exists to keep one team's typo from causing. */
+    const config *acfg = agent_cfg(s);
+    for (uint32_t i = 0; acfg && i < n; i++) {
+        lc_entry *e = list[i];
+        for (uint32_t k = 0; e->accepted && k < e->n_sinks; k++)
+            if (config_sink_index(acfg, e->sinks[k]) < 0)
+                entry_reject(e, "UnknownSink", "no agent has a sink named \"%s\"", e->sinks[k]);
+    }
+
+    /* Ceilings. Whole resources, in canonical order: the same ones are
+     * skipped everywhere, and each is told so. */
+    uint32_t routes = 0, collect = 0, mline = 0, text = 0;
+    size_t   bytes    = 0;
+    bool     overflow = false;
+    for (uint32_t i = 0; i < n; i++) {
+        lc_entry *e = list[i];
+        if (!e->accepted)
+            continue;
+        size_t fb = (e->frag_routes ? strlen(e->frag_routes) : 0) +
+                    (e->frag_collect ? strlen(e->frag_collect) : 0) +
+                    (e->frag_multiline ? strlen(e->frag_multiline) : 0) +
+                    (e->frag_text ? strlen(e->frag_text) : 0);
+        if (overflow || routes + e->n_routes > LC_MAX_ROUTES ||
+            collect + e->n_collect > LC_MAX_SECTION || mline + e->n_multiline > LC_MAX_SECTION ||
+            text + e->n_text > LC_MAX_SECTION || bytes + fb > LC_DOC_MAX_BYTES) {
+            overflow = true;
+            entry_reject(e, "Overflow", "the compiled document is at its ceiling; this "
+                                        "resource and later ones are not in force");
+            continue;
+        }
+        routes += e->n_routes;
+        collect += e->n_collect;
+        mline += e->n_multiline;
+        text += e->n_text;
+        bytes += fb;
+    }
+
+    /* Emit. Sections appear only when something is in them. */
+    buf out = BUF_INIT;
+    int rc  = 0;
+    if (routes + collect + mline + text > 0) {
+        rc |= buf_puts(&out, "version: 1\n");
+        const struct {
+            const char *key;
+            size_t      off; /* offsetof the fragment pointer */
+        } sections[4] = {
+            { "routes", offsetof(lc_entry, frag_routes) },
+            { "collect", offsetof(lc_entry, frag_collect) },
+            { "multiline", offsetof(lc_entry, frag_multiline) },
+            { "text", offsetof(lc_entry, frag_text) },
+        };
+        for (int sec = 0; sec < 4 && rc == 0; sec++) {
+            bool any = false;
+            for (uint32_t i = 0; i < n && rc == 0; i++) {
+                lc_entry *e = list[i];
+                if (!e->accepted)
+                    continue;
+                const char *frag =
+                    *(char *const *)(const void *)((const char *)e + sections[sec].off);
+                if (!frag)
+                    continue;
+                if (!any) {
+                    rc |= buf_printf(&out, "%s:\n", sections[sec].key);
+                    any = true;
+                }
+                rc |= buf_puts(&out, frag);
+            }
+        }
+    }
+    if (rc != 0) {
+        log_error("logconfigs: out of memory compiling the document; keeping the previous one");
+        buf_free(&out);
+        return;
+    }
+
+    /* Through the agents' own parser before anything believes it: a compiler
+     * bug is a loud error here, not a refused document on every node. */
+    char              err[256] = { 0 };
+    config_logconfig *parsed = config_logconfig_parse(NULL, out.p ? out.p : "", out.len, err,
+                                                      sizeof(err));
+    if (!parsed) {
+        log_error("logconfigs: the compiled document does not parse (%s); "
+                  "keeping the previous one",
+                  err);
+        buf_free(&out);
+        return;
+    }
+
+    /* Verdicts are settled; count them and mark what needs saying. */
+    uint32_t rejected = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        lc_entry *e = list[i];
+        if (!e->accepted)
+            rejected++;
+        e->st_dirty = !status_current(e);
+    }
+    metric_set(s->m_objects, n);
+    metric_set(s->m_rejected, rejected);
+
+    bool changed = out.len != s->text.len ||
+                   (out.len && memcmp(out.p, s->text.p, out.len) != 0);
+    if (changed) {
+        buf_free(&s->text);
+        s->text = out;
+        config_logconfig_free(s->parsed);
+        s->parsed = parsed;
+        s->generation++;
+        metric_set(s->m_generation, s->generation);
+        log_info("logconfigs: %u resource(s) compiled to %zu byte(s), %u rejected", n,
+                 s->text.len, rejected);
+    } else {
+        buf_free(&out);
+        config_logconfig_free(parsed);
+    }
+    s->compiled_once = true;
+
+    if (changed && s->observer)
+        s->observer(s->observer_ud);
+}
+
+/* -------------------------------------------------------- status writer -- */
+
+static bool read_token_file(lcstore *s)
+{
+    if (!s->token_file || !*s->token_file) {
+        s->token[0] = '\0';
+        return true;
+    }
+    FILE *f = fopen(s->token_file, "re");
+    if (!f)
+        return false;
+    size_t n    = fread(s->token, 1, sizeof(s->token) - 1, f);
+    s->token[n] = '\0';
+    fclose(f);
+    while (n > 0 && (s->token[n - 1] == '\n' || s->token[n - 1] == '\r'))
+        s->token[--n] = '\0';
+    return n > 0;
+}
+
+static void patch_done(void *ud, const http_response *r)
+{
+    lcstore *s = ud;
+    s->writing = false;
+    s->next_write_ms = now_mono_ms() + LC_WRITE_SPACING_MS;
+
+    lc_entry *e = s->inflight;
+    s->inflight = NULL;
+    if (!e)
+        return; /* deleted while the patch was in flight */
+
+    if (r->ok && (r->status == 200 || r->status == 201)) {
+        metric_inc(s->m_status_writes);
+        e->st_dirty    = false;
+        e->st_attempts = 0;
+        /* The watch echo will confirm, but adopt now so the next compile does
+         * not queue the same write again in the meantime. */
+        e->st_gen = e->gen;
+        str_copy(e->st_accepted, sizeof(e->st_accepted), e->accepted ? "True" : "False");
+        str_copy(e->st_reason, sizeof(e->st_reason), e->reason);
+        str_copy(e->st_message, sizeof(e->st_message), e->message);
+        str_copy(e->st_tier, sizeof(e->st_tier), e->tier ? e->tier : "");
+        return;
+    }
+    if (r->ok && r->status == 404) {
+        /* Deleted between the verdict and the write; nothing to tell. */
+        e->st_dirty = false;
+        return;
+    }
+
+    metric_inc(s->m_status_errors);
+    uint64_t backoff = (uint64_t)LC_WRITE_BACKOFF_MS << (e->st_attempts > 3 ? 3 : e->st_attempts);
+    if (backoff > LC_WRITE_BACKOFF_MAX)
+        backoff = LC_WRITE_BACKOFF_MAX;
+    e->st_attempts++;
+    e->st_retry_ms = now_mono_ms() + jitter_ms(backoff);
+    if (r->ok)
+        log_debug("logconfigs: status write for %s: HTTP %d", e->origin, r->status);
+    else
+        log_debug("logconfigs: status write for %s: %s", e->origin,
+                  r->error ? r->error : "no reply");
+}
+
+static void start_patch(lcstore *s, lc_entry *e)
+{
+    if (!read_token_file(s)) {
+        e->st_retry_ms = now_mono_ms() + LC_WRITE_BACKOFF_MS;
+        return;
+    }
+
+    buf_reset(&s->patch);
+    int rc = buf_printf(&s->patch,
+                        "{\"status\":{\"observedGeneration\":%lld,\"tier\":\"%s\","
+                        "\"accepted\":\"%s\",\"reason\":\"",
+                        (long long)e->gen, e->tier ? e->tier : "",
+                        e->accepted ? "True" : "False");
+    rc |= buf_append_json_escaped(&s->patch, e->reason, strlen(e->reason));
+    rc |= buf_puts(&s->patch, "\",\"message\":\"");
+    rc |= buf_append_json_escaped(&s->patch, e->message, strlen(e->message));
+    rc |= buf_printf(&s->patch,
+                     "\",\"conditions\":[{\"type\":\"Accepted\",\"status\":\"%s\",\"reason\":\"",
+                     e->accepted ? "True" : "False");
+    rc |= buf_append_json_escaped(&s->patch, e->reason, strlen(e->reason));
+    rc |= buf_puts(&s->patch, "\",\"message\":\"");
+    rc |= buf_append_json_escaped(&s->patch, e->message, strlen(e->message));
+    rc |= buf_printf(&s->patch, "\",\"observedGeneration\":%lld}]}}", (long long)e->gen);
+    if (rc != 0)
+        return;
+
+    snprintf(s->patch_path, sizeof(s->patch_path),
+             "/apis/logagent.dev/v1alpha1/namespaces/%s/logconfigs/%s/status", e->ns, e->name);
+
+    http_header hdrs[3];
+    size_t      nh = 0;
+    hdrs[nh++]     = (http_header){ "Accept", "application/json" };
+    if (s->token[0]) {
+        snprintf(s->auth, sizeof(s->auth), "Bearer %s", s->token);
+        hdrs[nh++] = (http_header){ "Authorization", s->auth };
+    }
+    hdrs[nh++] = (http_header){ "Content-Type", "application/merge-patch+json" };
+
+    s->writing  = true;
+    s->inflight = e;
+    if (!http_request(s->http, "PATCH", s->patch_path, hdrs, nh, s->patch.p, s->patch.len,
+                      patch_done, s)) {
+        s->writing     = false;
+        s->inflight    = NULL;
+        e->st_retry_ms = now_mono_ms() + LC_WRITE_BACKOFF_MS;
+    }
+}
+
+/* ----------------------------------------------------------------- tick -- */
+
+uint64_t lcstore_tick(lcstore *s, uint64_t now_ms)
+{
+    if (s->http)
+        http_tick(s->http, now_ms);
+
+    if (s->dirty && s->synced) {
+        if (!s->compile_at_ms)
+            s->compile_at_ms = now_ms + LC_COMPILE_DEBOUNCE_MS;
+        if (now_ms >= s->compile_at_ms) {
+            s->dirty         = false;
+            s->compile_at_ms = 0;
+            compile(s);
+        }
+    }
+
+    if (s->http && s->status_updates && s->compiled_once && !s->writing &&
+        now_ms >= s->next_write_ms) {
+        for (uint32_t i = 0; i < LC_BUCKETS && !s->writing; i++)
+            for (lc_entry *e = s->buckets[i]; e; e = e->next)
+                if (e->st_dirty && now_ms >= e->st_retry_ms) {
+                    start_patch(s, e);
+                    break;
+                }
+    }
+
+    if (s->writing || (s->dirty && s->synced))
+        return 100;
+    return 1000;
+}
+
+/* ------------------------------------------------------------ accessors -- */
+
+const k8s_object_sink *lcstore_sink(lcstore *s)
+{
+    return &s->sink;
+}
+
+bool lcstore_ready(const lcstore *s)
+{
+    return s->synced && s->compiled_once;
+}
+
+const char *lcstore_text(const lcstore *s, size_t *len)
+{
+    if (len)
+        *len = s->text.len;
+    return s->text.p ? s->text.p : "";
+}
+
+uint32_t lcstore_generation(const lcstore *s)
+{
+    return s->generation;
+}
+
+void lcstore_set_observer(lcstore *s, void (*fn)(void *ud), void *ud)
+{
+    s->observer    = fn;
+    s->observer_ud = ud;
+}
+
+const route_table *lcstore_routes(const lcstore *s)
+{
+    return config_logconfig_routes(s->parsed);
+}
+
+void lcstore_walk(const lcstore *s, void (*fn)(void *ud, const lcstore_item *it), void *ud)
+{
+    /* Sorted, so the interface lists resources in the order they apply. */
+    lc_entry *list[LC_MAX_CRS];
+    uint32_t  n = 0;
+    for (uint32_t i = 0; i < LC_BUCKETS; i++)
+        for (lc_entry *e = s->buckets[i]; e; e = e->next)
+            if (n < LC_MAX_CRS)
+                list[n++] = e;
+    qsort(list, n, sizeof(*list), entry_cmp);
+
+    for (uint32_t i = 0; i < n; i++) {
+        const lc_entry *e  = list[i];
+        lcstore_item    it = {
+               .ns       = e->ns,
+               .name     = e->name,
+               .tier     = e->tier ? e->tier : "",
+               .accepted = e->accepted,
+               .reason   = e->reason,
+               .message  = e->message,
+               .rules    = e->n_routes + e->n_collect + e->n_multiline + e->n_text,
+        };
+        fn(ud, &it);
+    }
+}
+
+uint32_t lcstore_count(const lcstore *s)
+{
+    return s->count;
+}
+
+uint32_t lcstore_rejected(const lcstore *s)
+{
+    uint32_t rejected = 0;
+    for (uint32_t i = 0; i < LC_BUCKETS; i++)
+        for (const lc_entry *e = s->buckets[i]; e; e = e->next)
+            if (!e->accepted)
+                rejected++;
+    return rejected;
+}
+
+/* ------------------------------------------------------------- lifetime -- */
+
+lcstore *lcstore_new(evloop *l, const lcstore_config *cfg)
+{
+    if (!cfg->cp_namespace || !*cfg->cp_namespace) {
+        log_error("the LogConfig store needs its own namespace to know which resources are "
+                  "cluster defaults; set $POD_NAMESPACE from the Downward API");
+        return NULL;
+    }
+
+    lcstore *s = calloc(1, sizeof(*s));
+    if (!s)
+        return NULL;
+
+    s->loop            = l;
+    s->status_updates  = cfg->status_updates;
+    s->agent_cfg_store = cfg->agent_config;
+    s->insecure        = cfg->insecure;
+    s->plaintext       = cfg->plaintext;
+    s->text            = (buf)BUF_INIT;
+    s->patch           = (buf)BUF_INIT;
+    str_copy(s->cp_ns, sizeof(s->cp_ns), cfg->cp_namespace);
+
+    s->sink = (k8s_object_sink){
+        .mark_unseen = sink_mark_unseen,
+        .put         = sink_put,
+        .remove      = sink_remove,
+        .sweep       = sink_sweep,
+        .synced      = sink_synced,
+        .set_synced  = sink_set_synced,
+        .ud          = s,
+    };
+
+    /* Every parse of the empty document agrees the empty document is fine;
+     * holding it from the start keeps lcstore_routes from ever being NULL
+     * while something borrows it. */
+    char err[128];
+    s->parsed = config_logconfig_parse(NULL, "", 0, err, sizeof(err));
+    if (!s->parsed)
+        goto fail;
+
+    s->m_objects = metrics_series(
+        metrics_define("logagent_cp_logconfigs", METRIC_GAUGE,
+                       "LogConfig resources in the cluster.", NULL), NULL);
+    s->m_rejected = metrics_series(
+        metrics_define("logagent_cp_logconfigs_rejected", METRIC_GAUGE,
+                       "LogConfig resources not in force, with the reason in their status.",
+                       NULL), NULL);
+    s->m_generation = metrics_series(
+        metrics_define("logagent_cp_logconfig_generation", METRIC_GAUGE,
+                       "Increments each time the compiled LogConfig document changes.", NULL),
+        NULL);
+    s->m_status_writes = metrics_series(
+        metrics_define("logagent_cp_logconfig_status_writes_total", METRIC_COUNTER,
+                       "LogConfig status writes that succeeded.", NULL), NULL);
+    s->m_status_errors = metrics_series(
+        metrics_define("logagent_cp_logconfig_status_errors_total", METRIC_COUNTER,
+                       "LogConfig status writes the apiserver refused.", NULL), NULL);
+
+    if (!l || !cfg->status_updates)
+        return s; /* store and compiler only; nothing to write with */
+
+    const char *host = LC_DEFAULT_HOST;
+    uint16_t    port = LC_DEFAULT_PORT;
+    char        hostbuf[256];
+    if (cfg->endpoint && *cfg->endpoint) {
+        const char *colon = strrchr(cfg->endpoint, ':');
+        if (colon && colon[1]) {
+            size_t hn = (size_t)(colon - cfg->endpoint);
+            if (hn >= sizeof(hostbuf))
+                hn = sizeof(hostbuf) - 1;
+            memcpy(hostbuf, cfg->endpoint, hn);
+            hostbuf[hn] = '\0';
+            host        = hostbuf;
+            port        = (uint16_t)strtoul(colon + 1, NULL, 10);
+        } else {
+            host = cfg->endpoint;
+        }
+    } else {
+        const char *env_host = getenv("KUBERNETES_SERVICE_HOST");
+        const char *env_port = getenv("KUBERNETES_SERVICE_PORT");
+        if (env_host && *env_host)
+            host = env_host;
+        if (env_port && *env_port)
+            port = (uint16_t)strtoul(env_port, NULL, 10);
+    }
+    str_copy(s->host, sizeof(s->host), host);
+    s->port = port;
+
+    if (!s->plaintext) {
+        const char *ca = cfg->ca_file ? cfg->ca_file : LC_CA_FILE;
+        if (!(s->ca_file = strdup(ca)))
+            goto fail;
+    }
+    const char *tok = cfg->token_file ? cfg->token_file : LC_TOKEN;
+    if (*tok && !(s->token_file = strdup(tok)))
+        goto fail;
+
+    http_config hcfg = {
+        .host               = s->host,
+        .port               = s->port,
+        .tls                = !s->plaintext,
+        .ca_file            = s->ca_file,
+        .insecure           = s->insecure,
+        .connect_timeout_ms = 10000,
+        .request_timeout_ms = LC_WRITE_TIMEOUT_MS,
+        .max_response_bytes = 2u * 1024u * 1024u,
+    };
+    if (!(s->http = http_new(l, &hcfg)))
+        goto fail;
+
+    return s;
+
+fail:
+    lcstore_free(s);
+    return NULL;
+}
+
+void lcstore_free(lcstore *s)
+{
+    if (!s)
+        return;
+    for (uint32_t i = 0; i < LC_BUCKETS; i++) {
+        lc_entry *e = s->buckets[i];
+        while (e) {
+            lc_entry *next = e->next;
+            arena_free(&e->a);
+            free(e);
+            e = next;
+        }
+    }
+    config_logconfig_free(s->parsed);
+    config_free(s->agent_parsed);
+    http_free(s->http);
+    free(s->ca_file);
+    free(s->token_file);
+    buf_free(&s->text);
+    buf_free(&s->patch);
+    free(s);
+}

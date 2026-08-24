@@ -20,6 +20,7 @@ int main(void)
         { "podcache", suite_podcache },
         { "overlay", suite_overlay },
         { "logconfig", suite_logconfig },
+        { "lcstore", suite_lcstore },
         { "expr", suite_expr },
         { "matching", suite_matching },
     };
