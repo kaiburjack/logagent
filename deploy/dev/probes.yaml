@@ -34,6 +34,10 @@ spec:
       containers:
         - name: gen
           image: alpine
+          startupProbe:
+            exec: {command: ["true"]}
+            periodSeconds: 1
+            failureThreshold: 60
           command: ["sh", "-c"]
           # A severity in each line, so severity-based rules have something to
           # decide about, and a counter so a gap in delivery is visible rather
@@ -69,6 +73,10 @@ spec:
       containers:
         - name: gen
           image: alpine
+          startupProbe:
+            exec: {command: ["true"]}
+            periodSeconds: 1
+            failureThreshold: 60
           command: ["sh", "-c"]
           args:
             - |
@@ -97,6 +105,10 @@ spec:
       containers:
         - name: gen
           image: alpine
+          startupProbe:
+            exec: {command: ["true"]}
+            periodSeconds: 1
+            failureThreshold: 60
           command: ["sh", "-c"]
           args:
             - |

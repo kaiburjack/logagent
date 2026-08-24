@@ -27,6 +27,10 @@ spec:
           imagePullPolicy: Never
           ports:
             - {containerPort: 3000}
+          startupProbe:
+            tcpSocket: {port: 3000}
+            periodSeconds: 1
+            failureThreshold: 60
           resources:
             requests: {cpu: 100m, memory: 256Mi}
         - name: traffic

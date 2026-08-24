@@ -53,6 +53,10 @@ spec:
             - {name: SPRING_APPLICATION_NAME, value: "gateway"}
           ports:
             - {name: http, containerPort: 8080}
+          startupProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 1
+            failureThreshold: 120
           resources:
             requests: {cpu: "100m", memory: "384Mi"}
             # No memory limit, for the reason logdemo.yaml gives: a JVM sizes

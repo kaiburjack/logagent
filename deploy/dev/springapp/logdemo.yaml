@@ -38,6 +38,10 @@ spec:
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}
+          startupProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 1
+            failureThreshold: 120
           resources:
             requests: {cpu: "100m", memory: "384Mi"}
             # No memory limit: a JVM sizes its heap from what it can see,

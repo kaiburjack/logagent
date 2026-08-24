@@ -184,9 +184,12 @@ spec:
             - --web.enable-lifecycle
           ports:
             - {name: http, containerPort: 9090}
+          startupProbe:
+            httpGet: {path: /-/ready, port: http}
+            periodSeconds: 1
+            failureThreshold: 60
           readinessProbe:
             httpGet: {path: /-/ready, port: http}
-            initialDelaySeconds: 5
           resources:
             requests: {cpu: "100m", memory: "256Mi"}
             # No memory limit on purpose. A limit is a kill switch, not a

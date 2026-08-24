@@ -71,6 +71,10 @@ spec:
         - name: oha
           image: localhost/oha:dev
           imagePullPolicy: Never
+          startupProbe:
+            exec: {command: ["true"]}
+            periodSeconds: 1
+            failureThreshold: 60
           args:
             # -q is the whole point of using a real load generator here: it
             # paces to a rate rather than going as fast as it can, so the

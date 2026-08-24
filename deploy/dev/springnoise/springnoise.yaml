@@ -29,6 +29,10 @@ spec:
         - name: springnoise
           image: localhost/springnoise:2.7.18
           imagePullPolicy: Never
+          startupProbe:
+            exec: {command: ["true"]}
+            periodSeconds: 1
+            failureThreshold: 60
           env:
             - {name: SPRING_APPLICATION_NAME, value: springnoise}
           resources:
@@ -53,6 +57,10 @@ spec:
         - name: springnoise
           image: localhost/springnoise:3.5.4
           imagePullPolicy: Never
+          startupProbe:
+            exec: {command: ["true"]}
+            periodSeconds: 1
+            failureThreshold: 60
           env:
             - {name: SPRING_APPLICATION_NAME, value: springnoise}
           resources:

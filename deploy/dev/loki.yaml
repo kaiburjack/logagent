@@ -164,11 +164,16 @@ spec:
               containerPort: 3100
             - name: grpc
               containerPort: 9096
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 1
+            failureThreshold: 120
           readinessProbe:
             httpGet:
               path: /ready
               port: http
-            initialDelaySeconds: 20
             periodSeconds: 5
           resources:
             requests: {cpu: "100m", memory: "256Mi"}

@@ -39,6 +39,10 @@ spec:
           image: docker.io/library/nginx:alpine
           ports:
             - {containerPort: 80}
+          startupProbe:
+            tcpSocket: {port: 80}
+            periodSeconds: 1
+            failureThreshold: 60
           resources:
             requests: {cpu: 50m, memory: 64Mi}
         - name: traffic

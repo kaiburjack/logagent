@@ -134,6 +134,10 @@ spec:
       # anything, so the first `make analyze` after `devpod.sh up` cannot race
       # the install loop above -- and cannot run against a pod whose tools
       # never arrived. 300 x 2s is ten minutes of retries.
+      startupProbe:
+        exec: {command: ["test", "-f", "/tmp/tools-ready"]}
+        periodSeconds: 1
+        failureThreshold: 600
       readinessProbe:
         exec: {command: ["test", "-f", "/tmp/tools-ready"]}
         periodSeconds: 2

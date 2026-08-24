@@ -335,6 +335,10 @@ spec:
           # pods and that nothing is overridden -- and an agent cannot tell
           # either from the truth. Staying out of the Service endpoints until
           # then is the cheapest place to prevent it.
+          startupProbe:
+            httpGet: {path: /readyz, port: telemetry}
+            periodSeconds: 1
+            failureThreshold: 60
           readinessProbe:
             httpGet: {path: /readyz, port: telemetry}
             periodSeconds: 5

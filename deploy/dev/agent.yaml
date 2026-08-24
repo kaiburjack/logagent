@@ -233,6 +233,13 @@ spec:
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
           ports:
             - {name: telemetry, containerPort: 9550}
+          # Probed every second until the first success, at which point the
+          # kubelet moves straight on to readiness -- Ready arrives in about
+          # a second instead of one default 10s probe period later.
+          startupProbe:
+            httpGet: {path: /readyz, port: telemetry}
+            periodSeconds: 1
+            failureThreshold: 60
           readinessProbe:
             httpGet: {path: /readyz, port: telemetry}
           livenessProbe:
