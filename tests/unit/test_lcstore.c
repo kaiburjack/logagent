@@ -337,6 +337,41 @@ static void test_empty_cluster_is_ready_and_empty(void)
 
 /* A message glob rides a CRD route through the compiler and back through
  * the agents' parser; one carrying a quote is refused whole. */
+/* Between a relist's first page and its sweep the store is a mix of
+ * re-applied and stale entries; nothing may compile from that. */
+static void test_no_compile_during_a_relist(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    const char *docs[] = { CR_NS };
+    list_and_compile(s, docs, 1);
+    size_t      len1 = 0;
+    const char *t1   = lcstore_text(s, &len1);
+    CHECK(len1 > 0);
+    (void)t1;
+    uint32_t gen = lcstore_generation(s);
+
+    /* The resync's next list begins: page one is applied, the sweep has not
+     * run. A tick past the debounce must not compile the half-applied set. */
+    const k8s_object_sink *k = lcstore_sink(s);
+    k->mark_unseen(k->ud);
+    put_json(s, CR_APP);
+    lcstore_tick(s, 10000);
+    lcstore_tick(s, 20000);
+    CHECK_U64(lcstore_generation(s), gen);
+
+    /* The sweep ends the list; only then does the compile land. */
+    k->sweep(k->ud);
+    lcstore_tick(s, 30000);
+    lcstore_tick(s, 40000);
+    CHECK(lcstore_generation(s) != gen);
+    CHECK(strstr(lcstore_text(s, NULL), "payments/checkout") != NULL);
+
+    lcstore_free(s);
+}
+
 static void test_message_glob_rides_the_route(void)
 {
     lcstore *s = store_new();
@@ -412,4 +447,5 @@ void suite_lcstore(void)
     test_run("lcstore/empty-cluster-is-ready-and-empty", test_empty_cluster_is_ready_and_empty);
     test_run("lcstore/injection-cannot-escape-the-quotes", test_injection_cannot_escape_the_quotes);
     test_run("lcstore/message-glob-rides-the-route", test_message_glob_rides_the_route);
+    test_run("lcstore/no-compile-during-a-relist", test_no_compile_during_a_relist);
 }

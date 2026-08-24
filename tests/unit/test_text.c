@@ -663,6 +663,12 @@ static void test_klog_console(void)
     CHECK(pl.msg_len == 26 && memcmp(pl.msg, "cannot list \"secrets\" here", 26) == 0);
     CHECK(field_is(&pl, "type", "*v1.PartialObjectMetadata"));
 
+    /* An escape Go never writes keeps its backslash instead of guessing. */
+    pl = run(TEXT_KLOG,
+             "E0116 00:56:43.353000       1 x.go:1] \"m\" err=\"a\\\\x41b\"");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "err", "a\\x41b"));
+
     /* Not the header's shape: prose, a 99th month, a truncated clock. */
     CHECK(!run(TEXT_KLOG, "Info: something else entirely happened here today").matched);
     CHECK(!run(TEXT_KLOG, "I9924 21:49:52.049002       1 util.go:96] \"m\"").matched);
@@ -788,6 +794,12 @@ static void test_zerolog_console(void)
              "\"-\" 6 \"whoami@docker\" \"http://172.24.0.2:80\" 1ms");
     CHECK(pl.matched);
     CHECK(field_is(&pl, "router", "whoami@docker"));
+
+    /* A line torn mid-escape still strips clean. */
+    pl = run(TEXT_ZEROLOG,
+             "\x1b[90m2024-04-09T06:49:32Z\x1b[0m \x1b[32mINF\x1b[0m truncated tail\x1b[");
+    CHECK(pl.matched);
+    CHECK(pl.msg_len == 14 && memcmp(pl.msg, "truncated tail", 14) == 0);
 
     /* A four-letter token is somebody else's level. */
     CHECK(!run(TEXT_ZEROLOG, "2024-04-09T06:49:32Z INFO not zerolog").matched);

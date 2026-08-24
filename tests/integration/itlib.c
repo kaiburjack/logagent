@@ -1019,6 +1019,28 @@ static void stub_serve(it_stub *s, int lfd)
         }
 
         for (;;) {
+            /* The early behavior answers from the headers alone and never
+             * drains the body -- the client is still sending when the
+             * verdict lands, which is the shape under test. */
+            if (stub_read_status(s) == IT_STUB_EARLY) {
+                char   hdr[4096];
+                size_t have = 0;
+                while (have < sizeof(hdr) - 1) {
+                    ssize_t r = read(fd, hdr + have, sizeof(hdr) - 1 - have);
+                    if (r <= 0)
+                        break;
+                    have += (size_t)r;
+                    hdr[have] = '\0';
+                    if (strstr(hdr, "\r\n\r\n"))
+                        break;
+                }
+                stub_note(s, 0, 413);
+                const char *r413 = "HTTP/1.1 413 Content Too Large\r\nConnection: close\r\n"
+                                   "Content-Length: 0\r\n\r\n";
+                (void)!write(fd, r413, strlen(r413));
+                break;
+            }
+
             stub_req req;
             if (!stub_read_request(fd, &req, body, sizeof(body)))
                 break;
@@ -1027,6 +1049,13 @@ static void stub_serve(it_stub *s, int lfd)
             stub_note(s, (unsigned long long)req.body_len, status);
             stub_save_body(s, body, req.body_have);
 
+            if (status == IT_STUB_INTERIM) {
+                /* RFC 9110: an interim response is not the answer. */
+                const char *cont = "HTTP/1.1 100 Continue\r\n\r\n";
+                if (write(fd, cont, strlen(cont)) != (ssize_t)strlen(cont))
+                    break;
+                status = 204;
+            }
             if (status == IT_STUB_RESET)
                 break;
             if (status == IT_STUB_HANG) {

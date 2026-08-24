@@ -140,6 +140,8 @@ typedef struct {
 /* Status codes with a meaning of their own when handed to it_stub_respond. */
 #define IT_STUB_HANG  0  /* read the request, then never answer */
 #define IT_STUB_RESET (-1) /* close the connection without answering */
+#define IT_STUB_INTERIM (-2) /* say 100 Continue first, then answer 204 */
+#define IT_STUB_EARLY (-3) /* answer 413 off the headers, never read the body */
 
 bool it_stub_start(it_stub *s, int port, const char *dir, int status);
 

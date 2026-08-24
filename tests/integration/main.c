@@ -1390,9 +1390,82 @@ static void scenario_loki_delivers(void)
     CHECK(it_stub_requests(&stub) >= 1);
     CHECK(it_stub_body_bytes(&stub) > 0);
 
+    /* The printf|nc diagnostic shape the telemetry server documents. */
+    int   status = 0;
+    char *resp   = it_http_raw(e.port, "GET /healthz\n\n", 14, &status);
+    CHECK_U64(status, 200);
+    free(resp);
+
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
     CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* An interim response is not the answer. A middlebox that says 100 Continue
+ * before the real 204 must not turn one delivery into a retry loop or a
+ * duplicate. */
+static void scenario_loki_interim_response(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, IT_STUB_INTERIM));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    write_lines(log, 5, "delivered once through the interim response");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 5, 8000));
+
+    unsigned long long dropped = 0, retries = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
+    it_metric(e.port, "logagent_loki_retries_total{sink=\"loki\"}", &retries);
+    CHECK_U64(dropped, 0);
+    CHECK_U64(retries, 0);
+    CHECK_U64(it_stub_requests(&stub), 1); /* one push, one answer, no echo */
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* The server refuses the upload from its headers alone and never reads the
+ * body. Its verdict still counts: the batch is dropped as permanent rather
+ * than retried against a peer that will never listen, and the next batch
+ * ships as soon as the server relents. */
+static void scenario_loki_early_rejection(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, IT_STUB_EARLY));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    write_lines(log, 3, "refused before the body was read");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", 3, 8000));
+    unsigned long long sent = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent);
+    CHECK_U64(sent, 0);
+
+    it_stub_respond(&stub, 204);
+    write_lines(log, 2, "and the next batch goes through");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 8000));
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -8947,6 +9020,8 @@ int main(int argc, char **argv)
              scenario_config_check_accepts_good_config);
     test_run("loki sink delivers", scenario_loki_delivers);
     test_run("loki retries a 5xx", scenario_loki_retries_5xx);
+    test_run("loki survives an interim response", scenario_loki_interim_response);
+    test_run("loki respects an early rejection", scenario_loki_early_rejection);
     test_run("loki drops a 4xx", scenario_loki_drops_4xx);
     test_run("loki backpressure holds and recovers", scenario_loki_backpressure);
     test_run("loki flushes when reading stalls", scenario_loki_flushes_when_stalled);
