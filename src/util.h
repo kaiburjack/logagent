@@ -167,6 +167,16 @@ size_t rfc3339_format(uint64_t ns, char *out, size_t cap);
  * The _n form matches a subject that is not NUL-terminated, which is every log
  * line the tailer produces. */
 bool glob_match(const char *pattern, const char *s);
+
+/* Two shapes a Node runtime prints that several layers need to agree on: a
+ * V8 stack frame ("    at f (file:1:2)"), and the line that heads one --
+ * "Error: ...", "TypeError: ...", anything whose first token ends in Error.
+ * Shared here because the joiner uses them to keep a stack one record and
+ * the text parser uses them to give that record its severity, and two
+ * hand-rolled copies of "what does a frame look like" is how the two would
+ * eventually disagree. */
+bool line_v8_frame(const char *s, size_t len);
+bool line_error_led(const char *s, size_t len);
 bool glob_match_n(const char *pattern, const char *s, size_t n);
 
 /* "512", "64KB", "4MB", "1GiB" -> bytes. Binary multipliers. */

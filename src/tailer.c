@@ -261,10 +261,14 @@ static bool deliver(tailer *t, source *src, entry *e)
      * nothing about the other. */
     multiline_mode mode = r ? r->mode : ML_NONE;
     if (mode == ML_AUTO) {
-        bool *lock = &src->ml_auto_ts[e->stream == LOG_STREAM_STDERR ? 1 : 0];
-        if (!*lock && multiline_leads_timestamp(e->msg, e->msg_len))
-            *lock = true;
-        mode = *lock ? ML_TIMESTAMP : ML_NONE;
+        uint8_t *lock = &src->ml_auto[e->stream == LOG_STREAM_STDERR ? 1 : 0];
+        if (*lock == 0) {
+            if (multiline_leads_timestamp(e->msg, e->msg_len))
+                *lock = 1;
+            else if (multiline_node_evidence(e->msg, e->msg_len))
+                *lock = 2;
+        }
+        mode = *lock == 1 ? ML_TIMESTAMP : *lock == 2 ? ML_NODE : ML_NONE;
     }
 
     if (mode == ML_NONE || !multiline_active(r)) {

@@ -7139,6 +7139,61 @@ static void scenario_auto_locks_streams_apart(void)
     env_done(&e);
 }
 
+/* A Node console under auto: nothing is timestamp-led, so the joiner's
+ * second lock -- Error lines and V8 frames -- is what keeps a stack one
+ * record, while the app's stdout prose never locks and ships line by line. */
+static void scenario_auto_joins_node_stacks(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
+                           "{\"metadata\":{\"uid\":\"lc-auto\",\"namespace\":\"logagent-ns\","
+                           "\"name\":\"default\",\"resourceVersion\":\"51\",\"generation\":1},"
+                           "\"spec\":{\"multiline\":[{\"mode\":\"auto\"}],"
+                           "\"parser\":[{\"mode\":\"auto\"}]}}]}")) {
+        env_done(&e);
+        return;
+    }
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"multiline\"}", 1, 8000));
+
+    it_append_cri(log, TS, "stdout", "F", "handled hello 1 for customer cust-1");
+    it_append_cri(log, TS, "stderr", "F", "Error: reservation failed for the current order");
+    it_append_cri(log, TS, "stderr", "F",
+                  "    at u (.next/server/app/api/boom/route.js:1:618)");
+    it_append_cri(log, TS, "stderr", "F",
+                  "    at r (.next/server/app/api/boom/route.js:1:702)");
+    it_append_cri(log, TS, "stdout", "F", "handled hello 2 for customer cust-2");
+
+    if (expect_lines(&e, 3, 8000)) {
+        it_wait_settled(e.out, 600, 4000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 3);
+        CHECK(has_message(&l, "Error: reservation failed for the current order\n"
+                              "    at u (.next/server/app/api/boom/route.js:1:618)\n"
+                              "    at r (.next/server/app/api/boom/route.js:1:702)"));
+        CHECK(has_message(&l, "handled hello 1 for customer cust-1"));
+        CHECK(has_message(&l, "handled hello 2 for customer cust-2"));
+        it_free_lines(&l);
+    }
+    /* The joined stack parsed as the error it says it is. */
+    CHECK(it_wait_metric(e.port, "logagent_records_emitted_total{level=\"error\"}", 1, 8000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* The LogConfig CRD is simply not installed: 404 on the LIST. That is a
  * working cluster -- the control plane becomes ready, serves pods, and says
  * so on a gauge rather than climbing an error backoff. */
@@ -8890,6 +8945,7 @@ int main(int argc, char **argv)
     test_run("logconfig text by match", scenario_logconfig_text_by_match);
     test_run("logconfig auto detects formats", scenario_logconfig_auto_detects_formats);
     test_run("auto locks streams apart", scenario_auto_locks_streams_apart);
+    test_run("auto joins node stacks", scenario_auto_joins_node_stacks);
     test_run("control plane client staleness counts from startup",
              scenario_cp_client_staleness_counts_from_startup);
     test_run("control plane snapshot larger than the buffer",

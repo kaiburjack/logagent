@@ -933,7 +933,7 @@ static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, multi
         const char *s;
         if (!yaml_as_string(mode, &s) || !multiline_mode_from_name(s, &out->mode)) {
             berr(b, mode->line,
-                 "%s.mode must be none, indented, java, python, go, timestamp, pattern or auto",
+                 "%s.mode must be none, indented, java, python, go, timestamp, pattern, node or auto",
                  path);
             return false;
         }
@@ -983,7 +983,7 @@ static bool bind_text(binder *b, yaml_node *parse)
         const char *s;
         if (!yaml_as_string(d, &s) || !text_mode_from_name(s, &b->c->text.dflt)) {
             berr(b, d->line,
-                 "parse.text.default must be none, logfmt, istio, envoy, spring, nginx or auto");
+                 "parse.text.default must be none, logfmt, istio, envoy, spring, nginx, nextjs or auto");
             return false;
         }
     }
@@ -1024,7 +1024,7 @@ static bool bind_text(binder *b, yaml_node *parse)
         }
         const char *s;
         if (!yaml_as_string(m, &s) || !text_mode_from_name(s, &o->mode)) {
-            berr(b, m->line, "%s.mode must be none, logfmt, istio, envoy, spring, nginx or auto", path);
+            berr(b, m->line, "%s.mode must be none, logfmt, istio, envoy, spring, nginx, nextjs or auto", path);
             return false;
         }
         b->c->text.rule_count++;
@@ -2102,7 +2102,7 @@ static bool bind_lc_text(binder *b, yaml_node *n, config_logconfig *d)
         yaml_node *m = yaml_map_get(item, "mode");
         const char *name;
         if (!m || !yaml_as_string(m, &name) || !text_mode_from_name(name, &ov[i].mode)) {
-            berr(b, m ? m->line : item->line, "%s.mode must be none, logfmt, istio, envoy, spring, nginx or auto",
+            berr(b, m ? m->line : item->line, "%s.mode must be none, logfmt, istio, envoy, spring, nginx, nextjs or auto",
                  path);
             return false;
         }

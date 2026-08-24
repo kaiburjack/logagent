@@ -181,13 +181,14 @@ struct source {
      * false means still probing. */
     uint8_t text_mode_detected;
     bool    text_detected;
-    /* ML_AUTO's lock: this stream of this file has shown a timestamp-led
-     * line, so from now on it joins like ML_TIMESTAMP. Per stream, not per
-     * file, because one container is two conversations -- nginx dates its
-     * error log and opens its access log with the client address, and a lock
-     * taken from stderr must not glue stdout's lines together. Indexed by
-     * log_stream. */
-    bool ml_auto_ts[2];
+    /* ML_AUTO's lock: what this stream of this file has shown. 0 is still
+     * looking; 1 is timestamp-led lines, joining like ML_TIMESTAMP; 2 is
+     * Node-style output -- an Error line or a V8 frame -- joining like
+     * ML_NODE so a stack stays one record. Per stream, not per file, because
+     * one container is two conversations: nginx dates its error log and
+     * opens its access log with the client address, and a lock taken from
+     * stderr must not glue stdout's lines together. Indexed by log_stream. */
+    uint8_t ml_auto[2];
 
     const multiline_rule *ml_rule;
     uint32_t              ml_gen;

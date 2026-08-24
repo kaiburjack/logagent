@@ -31,6 +31,7 @@ typedef enum {
     ML_GO,        /* "panic:" / "fatal error:" and the goroutine dump below it */
     ML_TIMESTAMP, /* a new record starts wherever a line starts with a date or time */
     ML_PATTERN,   /* caller-supplied globs */
+    ML_NODE,      /* a V8 stack frame continues the record before it */
     /* Not a policy: an instruction to find one. Lines ship singly until the
      * file shows a timestamp-led line, and from then on it is ML_TIMESTAMP:
      * traces, banners and wrapped output join the timestamped line before
@@ -86,6 +87,10 @@ multiline_rule multiline_rule_defaults(void);
  * would call a timestamp. Exported for ML_AUTO's per-file lock, which the
  * tailer owns because the rule object is shared between files. */
 bool multiline_leads_timestamp(const char *line, size_t len);
+
+/* Whether a line is the ML_AUTO evidence for Node-style joining: the head of
+ * a stack, or a frame from one. */
+bool multiline_node_evidence(const char *line, size_t len);
 
 static inline bool multiline_active(const multiline_rule *r)
 {

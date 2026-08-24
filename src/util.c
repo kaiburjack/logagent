@@ -781,6 +781,29 @@ bool glob_match_n(const char *pattern, const char *s, size_t n)
     return *pattern == '\0';
 }
 
+bool line_v8_frame(const char *s, size_t len)
+{
+    size_t i = 0;
+    while (i < len && (s[i] == ' ' || s[i] == '\t'))
+        i++;
+    return i > 0 && i + 3 < len && s[i] == 'a' && s[i + 1] == 't' && s[i + 2] == ' ';
+}
+
+bool line_error_led(const char *s, size_t len)
+{
+    size_t i = 0;
+    while (i < len && s[i] == ' ')
+        i++;
+    size_t tok = i;
+    while (i < len &&
+           ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
+            (s[i] >= '0' && s[i] <= '9') || s[i] == '_'))
+        i++;
+    if (i - tok < 5 || i >= len || s[i] != ':')
+        return false;
+    return memcmp(s + i - 5, "Error", 5) == 0;
+}
+
 bool glob_match(const char *pattern, const char *s)
 {
     return glob_match_n(pattern, s, strlen(s));

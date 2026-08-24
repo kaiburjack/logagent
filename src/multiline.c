@@ -181,6 +181,12 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
     case ML_TIMESTAMP:
         return looks_like_timestamp(line, len) ? ML_START : ML_CONTINUE;
 
+    case ML_NODE:
+        /* Frames continue whatever they follow; everything else -- the
+         * Error line that heads a stack included -- starts its own record.
+         * That is the whole grammar of a V8 stack as a console prints it. */
+        return line_v8_frame(line, len) ? ML_CONTINUE : ML_START;
+
     case ML_AUTO:
         /* The tailer resolves ML_AUTO to a concrete mode before classifying;
          * reaching here means it did not, and starting a record is the
@@ -200,6 +206,7 @@ static const struct {
 } MODES[] = {
     { "none", ML_NONE },   { "indented", ML_INDENTED },   { "java", ML_JAVA },
     { "python", ML_PYTHON }, { "go", ML_GO },             { "timestamp", ML_TIMESTAMP },
+    { "node", ML_NODE },
     { "auto", ML_AUTO },
     { "pattern", ML_PATTERN },
 };
@@ -217,6 +224,11 @@ multiline_rule multiline_rule_defaults(void)
 bool multiline_leads_timestamp(const char *line, size_t len)
 {
     return looks_like_timestamp(line, len);
+}
+
+bool multiline_node_evidence(const char *line, size_t len)
+{
+    return line_error_led(line, len) || line_v8_frame(line, len);
 }
 
 bool multiline_mode_from_name(const char *name, multiline_mode *out)

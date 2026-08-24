@@ -251,8 +251,33 @@ static void test_mode_names(void)
     CHECK(multiline_active(&on));
 }
 
+/* The node mode's whole grammar: a V8 frame continues, everything else --
+ * the Error line that heads a stack included -- starts. And the evidence
+ * predicate that locks ML_AUTO onto it. */
+static void test_node_mode(void)
+{
+    multiline_rule r = { .mode = ML_NODE };
+
+    const char *head  = "Error: reservation failed for the current order";
+    const char *frame = "    at u (.next/server/app/api/boom/route.js:1:618)";
+    const char *prose = "handled hello 1 for customer cust-1";
+
+    CHECK(multiline_classify(&r, NULL, 0, head, strlen(head)) == ML_START);
+    CHECK(multiline_classify(&r, head, strlen(head), frame, strlen(frame)) == ML_CONTINUE);
+    CHECK(multiline_classify(&r, head, strlen(head), prose, strlen(prose)) == ML_START);
+
+    CHECK(multiline_node_evidence(head, strlen(head)));
+    CHECK(multiline_node_evidence("TypeError: no", 13));
+    CHECK(multiline_node_evidence(frame, strlen(frame)));
+    CHECK(!multiline_node_evidence(prose, strlen(prose)));
+    /* "at" needs indentation: prose that begins with the word does not
+     * continue anything. */
+    CHECK(!multiline_node_evidence("at the end of the day", 21));
+}
+
 void suite_multiline(void)
 {
+    test_run("multiline/node-mode", test_node_mode);
     test_run("multiline/none", test_none_never_joins);
     test_run("multiline/indented", test_indented);
     test_run("multiline/java", test_java_stack_trace);

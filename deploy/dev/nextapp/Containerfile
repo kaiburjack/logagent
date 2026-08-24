@@ -1,0 +1,18 @@
+# A stock Next.js application, for testing logagent against what the
+# framework actually prints -- its own status lines, its error logging, and
+# the app's console output -- rather than ones a test wrote to look real.
+#
+#   podman build -t localhost/nextnoise:dev deploy/dev/nextapp
+#
+# Nothing about logging is configured anywhere in it.
+FROM docker.io/library/node:22-alpine
+ENV NEXT_TELEMETRY_DISABLED=1
+WORKDIR /app
+COPY package.json .
+RUN npm install --no-audit --no-fund
+COPY next.config.mjs .
+COPY app ./app
+RUN npx next build
+ENV NODE_ENV=production
+EXPOSE 3000
+CMD ["npx", "next", "start", "-H", "0.0.0.0"]

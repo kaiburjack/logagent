@@ -951,6 +951,74 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     return true;
 }
 
+/* ------------------------------------------------------------- next.js -- */
+
+/* What a production `next start` actually prints, from the pod in the
+ * development cluster: the framework's own lines led by a glyph --
+ *
+ *      ▲ Next.js 15.5.23
+ *    ✓ Ready in 143ms
+ *
+ * -- and route-handler failures as a bare V8 stack on stderr, no glyph:
+ *
+ *   Error: reservation failed for the current order
+ *       at u (.next/server/app/api/boom/route.js:1:618)
+ *
+ * The glyph carries the severity Next meant; an Error-led line is an error
+ * by its own admission, and by the time it reaches this parser the ML_NODE
+ * joiner has put its frames behind it in the same record. The application's
+ * own console output is plain prose and ships as such. */
+static const struct {
+    const char  *bytes;
+    size_t       len;
+    log_severity sev;
+} NEXT_GLYPHS[] = {
+    { "\xe2\x9c\x93", 3, LOG_SEV_INFO },  /* U+2713 check: Ready, Starting */
+    { "\xe2\x96\xb2", 3, LOG_SEV_INFO },  /* U+25B2 triangle: the banner  */
+    { "\xe2\x9a\xa0", 3, LOG_SEV_WARN },  /* U+26A0 warning sign          */
+    { "\xe2\xa8\xaf", 3, LOG_SEV_ERROR }, /* U+2A2F cross: next's errors  */
+    { "\xe2\x9c\x97", 3, LOG_SEV_ERROR }, /* U+2717 ballot x              */
+    { "\xe2\x97\x8b", 3, LOG_SEV_DEBUG }, /* U+25CB circle: dev compiles  */
+};
+
+static bool parse_nextjs_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                              size_t len, parsed_line *out)
+{
+    (void)scratch;
+    (void)cfg;
+
+    size_t i = 0;
+    while (i < len && line[i] == ' ')
+        i++;
+
+    for (size_t k = 0; k < LA_ARRAY_LEN(NEXT_GLYPHS); k++) {
+        size_t gl = NEXT_GLYPHS[k].len;
+        if (i + gl >= len || memcmp(line + i, NEXT_GLYPHS[k].bytes, gl) != 0)
+            continue;
+        size_t m = i + gl;
+        /* U+FE0F variation selector, when the warning sign carries one. */
+        if (m + 3 <= len && memcmp(line + m, "\xef\xb8\x8f", 3) == 0)
+            m += 3;
+        if (m >= len || line[m] != ' ')
+            return false;
+        m++;
+        out->severity = NEXT_GLYPHS[k].sev;
+        out->msg      = line + m;
+        out->msg_len  = len - m;
+        out->matched  = true;
+        return true;
+    }
+
+    if (line_error_led(line, len)) {
+        out->severity = LOG_SEV_ERROR;
+        out->msg      = line;
+        out->msg_len  = len;
+        out->matched  = true;
+        return true;
+    }
+    return false;
+}
+
 /* ----------------------------------------------------------------- api -- */
 
 bool text_mode_from_name(const char *name, text_mode *out)
@@ -965,6 +1033,7 @@ bool text_mode_from_name(const char *name, text_mode *out)
         { "envoy", TEXT_ENVOY },
         { "spring", TEXT_SPRING },
         { "nginx", TEXT_NGINX },
+        { "nextjs", TEXT_NEXTJS },
         { "auto", TEXT_AUTO },
     };
     for (size_t i = 0; i < LA_ARRAY_LEN(NAMES); i++) {
@@ -984,6 +1053,7 @@ const char *text_mode_name(text_mode mode)
     case TEXT_ENVOY:  return "envoy";
     case TEXT_SPRING: return "spring";
     case TEXT_NGINX:  return "nginx";
+    case TEXT_NEXTJS: return "nextjs";
     case TEXT_AUTO:   return "auto";
     case TEXT_NONE:   break;
     }
@@ -1022,6 +1092,9 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
 
     case TEXT_NGINX:
         return parse_nginx_line(scratch, cfg, line, len, out);
+
+    case TEXT_NEXTJS:
+        return parse_nextjs_line(scratch, cfg, line, len, out);
 
     case TEXT_AUTO: /* resolved by text_detect before parsing gets here */
     case TEXT_NONE:
@@ -1085,6 +1158,8 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
         return TEXT_ENVOY;
     if (parse_nginx_line(scratch, cfg, line, len, out))
         return TEXT_NGINX;
+    if (parse_nextjs_line(scratch, cfg, line, len, out))
+        return TEXT_NEXTJS;
     if (parse_istio_line(scratch, cfg, line, len, out))
         return TEXT_ISTIO;
     /* logfmt last, and only for a line that is pairs through and through:

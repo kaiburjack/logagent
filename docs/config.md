@@ -148,6 +148,7 @@ honored now.)
 | `istio` | the Istio sidecar | all of the above, plus Istio's own tab-separated lines and Go's standard logger -- told apart per line |
 | `spring` | Spring Boot's default console format | the timestamp, the severity, and the pid, application, thread and logger as fields, with the message freed of all of it |
 | `nginx` | nginx's access ("combined") and error logs, told apart per line | the access side lifts the address, method, path, code, bytes and agent with the severity the status implies; the error side reads its own [level] and lifts the client/server/request context nginx appends |
+| `nextjs` | Next.js's own logger, and Node consoles generally | the glyph-led framework lines (✓ ⚠ ⨯) carry the severity the glyph means, and an Error-led line -- the head of a V8 stack, joined behind it by `node` mode -- is an error by its own admission |
 | `auto` | when nobody wants to say | probes each file's early lines against the parsers above, most specific first, and locks in the first that recognises one; a file nothing recognises ships plain messages, permanently |
 | `none` | the default | nothing; a non-JSON line is a message |
 
@@ -1141,7 +1142,8 @@ forty records makes it forty rows in Loki and unreadable in both backends.
 | `go` | `panic:` and the goroutine dump under it |
 | `timestamp` | a new record wherever a line starts with a date or a time |
 | `pattern` | your own globs, via `start` and/or `continuation` |
-| `auto` | nothing, until the file shows a timestamp-led line -- then like `timestamp`: traces, banners and wrapped output join the timestamped line before them. A file that never leads with timestamps (JSON, klog) never joins, which is the safe answer. Decided per file. |
+| `node` | a V8 stack frame (`    at f (file:1:2)`) continues the record before it, so a console-printed stack stays one event |
+| `auto` | nothing, until the file shows a timestamp-led line -- then like `timestamp`: traces, banners and wrapped output join the timestamped line before them. A file whose stream instead shows an Error-led line or a V8 frame locks to `node` joining. One that shows neither never joins, which is the safe answer. Decided per file and per stream. |
 
 There is no regex engine, on purpose: it is a large amount of code with pathological
 backtracking cases, running once per log line on every node. Bracket expressions cover the case

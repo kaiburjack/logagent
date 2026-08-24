@@ -536,11 +536,51 @@ static void test_nginx_auto_detected(void)
     CHECK(text_detect(&a, &cfg, err, strlen(err), &pl) == TEXT_NGINX);
 }
 
+/* Next.js 15.5.23 in production, copied from the pod: the framework's own
+ * lines are glyph-led, and a route-handler failure is a bare V8 stack that
+ * the node joiner has already made one record by the time it parses. */
+static void test_nextjs_glyph_lines(void)
+{
+    parsed_line pl = run(TEXT_NEXTJS, " \xe2\x9c\x93 Ready in 143ms");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(pl.msg_len == strlen("Ready in 143ms"));
+    CHECK(memcmp(pl.msg, "Ready in 143ms", pl.msg_len) == 0);
+
+    pl = run(TEXT_NEXTJS, "   \xe2\x96\xb2 Next.js 15.5.23");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+
+    pl = run(TEXT_NEXTJS, " \xe2\x9a\xa0 metadata.metadataBase is not set");
+    CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
+
+    pl = run(TEXT_NEXTJS, " \xe2\xa8\xaf unhandledRejection: something");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+}
+
+static void test_nextjs_error_stack(void)
+{
+    parsed_line pl =
+        run(TEXT_NEXTJS, "Error: reservation failed for the current order\n"
+                         "    at u (.next/server/app/api/boom/route.js:1:618)");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+
+    pl = run(TEXT_NEXTJS, "TypeError: x is not a function");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+
+    /* A lone frame is not an error line; and the app's own prose is prose. */
+    CHECK(!run(TEXT_NEXTJS, "    at u (.next/server/app/api/boom/route.js:1:618)").matched);
+    CHECK(!run(TEXT_NEXTJS, "handled hello 1 for customer cust-1").matched);
+    CHECK(!run(TEXT_NEXTJS, "   - Local:        http://localhost:3000").matched);
+}
+
 void suite_text(void)
 {
     test_run("text/spring-default-layout", test_spring_default_layout);
     test_run("text/spring-single-bracket", test_spring_single_bracket);
     test_run("text/spring-joined-trace", test_spring_joined_trace);
+    test_run("text/nextjs-glyph-lines", test_nextjs_glyph_lines);
+    test_run("text/nextjs-error-stack", test_nextjs_error_stack);
     test_run("text/nginx-access-log", test_nginx_access_log);
     test_run("text/nginx-error-log", test_nginx_error_log);
     test_run("text/nginx-auto-detected", test_nginx_auto_detected);
