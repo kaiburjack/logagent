@@ -11,6 +11,23 @@ static metric *series(const char *family_name, metric_kind kind, const char *hel
     return metrics_series(metrics_define(family_name, kind, help, "sink"), sink_name);
 }
 
+/* The submitted counter's severity spellings; the pipeline's record counters
+ * use the same ones, so the two families sum against each other. */
+static const char *level_of(log_severity sev)
+{
+    switch (sev) {
+    case LOG_SEV_TRACE:  return "trace";
+    case LOG_SEV_DEBUG:  return "debug";
+    case LOG_SEV_INFO:   return "info";
+    case LOG_SEV_NOTICE: return "notice";
+    case LOG_SEV_WARN:   return "warn";
+    case LOG_SEV_ERROR:  return "error";
+    case LOG_SEV_FATAL:  return "fatal";
+    case LOG_SEV_UNKNOWN: break;
+    }
+    return "unknown";
+}
+
 bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, uint64_t max_bytes)
 {
     str_copy(s->name, sizeof(s->name), name);
@@ -18,9 +35,11 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
     if (!rqueue_init(&s->q, cap, max_bytes))
         return false;
 
-    s->m.submitted = series("logagent_sink_submitted_total", METRIC_COUNTER,
-                            "Records accepted into a sink queue.", s->name);
-    s->m.sent      = series("logagent_sink_sent_total", METRIC_COUNTER,
+    /* Defined here, resolved per severity on first use in sink_submit. */
+    (void)metrics_definev("logagent_sink_submitted_total", METRIC_COUNTER,
+                          "Records accepted into a sink queue.",
+                          (const char *[]){ "sink", "level" }, 2);
+    s->m.sent = series("logagent_sink_sent_total", METRIC_COUNTER,
                             "Records confirmed delivered by a sink.", s->name);
     s->m.dropped   = series("logagent_sink_dropped_total", METRIC_COUNTER,
                             "Records discarded without delivery.", s->name);
@@ -37,7 +56,16 @@ bool sink_submit(sink *s, record *r)
 {
     if (!rqueue_push(&s->q, r))
         return false;
-    metric_inc(s->m.submitted);
+
+    metric **slot = &s->m.submitted[r->severity <= LOG_SEV_FATAL ? r->severity : 0];
+    if (!*slot) {
+        metric_family *f = metrics_definev("logagent_sink_submitted_total", METRIC_COUNTER,
+                                           "Records accepted into a sink queue.",
+                                           (const char *[]){ "sink", "level" }, 2);
+        const char    *values[2] = { s->name, level_of(r->severity) };
+        *slot                    = metrics_seriesv(f, values, 2);
+    }
+    metric_inc(*slot);
     return true;
 }
 

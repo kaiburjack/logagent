@@ -44,7 +44,11 @@ struct sink {
     rqueue             q;
 
     struct {
-        metric *submitted;
+        /* Per (sink, level), resolved lazily: submission is the one moment a
+         * sink still holds the record, so it is the one sink counter that can
+         * carry the severity. The acknowledged and dropped counts arrive per
+         * batch, after the records are gone. */
+        metric *submitted[LOG_SEV_FATAL + 1];
         metric *sent;
         metric *dropped;
         metric *errors;
