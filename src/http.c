@@ -60,6 +60,7 @@ struct http_client {
     /* Response. */
     buf          in;
     size_t       head_end;
+    size_t       scan_pos; /* how far the head scan has looked */
     int          status;
     body_framing framing;
     size_t       content_length;
@@ -117,7 +118,8 @@ static void finish(http_client *hc, const http_response *r)
 
 static void finish_error(http_client *hc, const char *what)
 {
-    str_copy(hc->err, sizeof(hc->err), what);
+    if (what != hc->err) /* callers pass hc->err itself for parse failures */
+        str_copy(hc->err, sizeof(hc->err), what);
     log_debug("http: %s://%s request failed: %s", conn_is_tls(hc->c) ? "https" : "http", hc->host,
               hc->err);
 
@@ -167,6 +169,14 @@ static void try_send(http_client *hc)
             return;
         }
         if (w < 0) {
+            if (hc->in.len) {
+                /* The peer refused the rest of the upload but said something
+                 * first -- an early 413 is exactly this shape. Its verdict
+                 * beats our write error. */
+                hc->phase = HP_RECEIVING;
+                try_recv(hc);
+                return;
+            }
             finish_error(hc, conn_error(hc->c));
             return;
         }
@@ -287,7 +297,7 @@ static bool parse_head(http_client *hc)
             i++;
     }
 
-    if (hc->status / 100 == 1 || hc->status == 204 || hc->status == 304)
+    if (hc->status == 204 || hc->status == 304)
         hc->framing = BODY_NONE;
     else if (hc->framing != BODY_CHUNKED && have_length)
         hc->framing = BODY_LENGTH;
@@ -498,9 +508,77 @@ static void try_complete(http_client *hc, bool at_eof)
     }
 }
 
-static void try_recv(http_client *hc)
+/* Parses whatever is already buffered: locates the head, discards interim
+ * (1xx) responses, lets try_complete finish a whole response, and holds an
+ * incomplete body to the cap. Returns false when the request finished,
+ * failed, or was taken over -- the caller must stop. Buffered-first matters:
+ * bytes can arrive while the request body is still going out, and the
+ * discard of an interim response can leave the real one already sitting in
+ * the buffer, where no read event will ever announce it. */
+static bool process_buffered(http_client *hc, uint32_t seq)
 {
     for (;;) {
+        if (!hc->head_end) {
+            /* Locating the blank line. Resume a little before where the last
+             * scan stopped so a terminator split across reads is found. */
+            size_t from = hc->scan_pos > 3 ? hc->scan_pos - 3 : 0;
+            for (size_t i = from; i + 3 < hc->in.len; i++) {
+                if (memcmp(hc->in.p + i, "\r\n\r\n", 4) == 0) {
+                    hc->head_end = i + 4;
+                    break;
+                }
+            }
+            hc->scan_pos = hc->in.len;
+            if (!hc->head_end) {
+                if (hc->in.len > HTTP_MAX_HEAD_BYTES) {
+                    finish_error(hc, "response headers too large");
+                    return false;
+                }
+                return true; /* need more bytes */
+            }
+            if (!parse_head(hc)) {
+                finish_error(hc, hc->err);
+                return false;
+            }
+            if (hc->status / 100 == 1) {
+                /* Interim. RFC 9110: skip it and read the next response.
+                 * Completing here would hand the caller a verdict the server
+                 * never gave -- and re-send a request it already answered. */
+                memmove(hc->in.p, hc->in.p + hc->head_end, hc->in.len - hc->head_end);
+                hc->in.len -= hc->head_end;
+                hc->head_end       = 0;
+                hc->scan_pos       = 0;
+                hc->status         = 0;
+                hc->framing        = BODY_NONE;
+                hc->content_length = 0;
+                hc->close_after    = false;
+                hc->retry_after_ms = 0;
+                hc->chunk_pos      = 0;
+                continue;
+            }
+        }
+
+        try_complete(hc, false);
+        if (hc->seq != seq || hc->phase != HP_RECEIVING)
+            return false; /* completed, or failed, or a new request took over */
+
+        /* Only an *incomplete* body is held to the cap: a response that is
+         * already whole was delivered, however many stray bytes follow it. */
+        if (hc->in.len - hc->head_end > hc->max_response_bytes) {
+            finish_error(hc, "response body too large");
+            return false;
+        }
+        return true;
+    }
+}
+
+static void try_recv(http_client *hc)
+{
+    uint32_t seq = hc->seq;
+    for (;;) {
+        if (!process_buffered(hc, seq))
+            return;
+
         if (buf_reserve(&hc->in, HTTP_READ_CHUNK) != 0) {
             finish_error(hc, "out of memory");
             return;
@@ -527,58 +605,62 @@ static void try_recv(http_client *hc)
          * events, so what has to be detected is a peer that has stopped
          * saying anything at all, not one that is taking a long time to
          * finish. Every byte received pushes it out again. A non-streaming
-         * request keeps the absolute deadline it was given. */
+         * request keeps the absolute deadline it was given.
+         *
+         * Then loop: a TLS record can hold more application data than one
+         * read asked for, and epoll will not tell us about bytes already
+         * decrypted. Read until CONN_AGAIN. */
         if (hc->on_chunk)
             hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
-
-        if (!hc->head_end) {
-            /* Locating the blank line. Search from a little before the new
-             * bytes so a terminator split across two reads is still found. */
-            size_t from = hc->in.len - (size_t)r;
-            size_t back = from >= 3 ? 3 : from;
-            for (size_t i = from - back; i + 3 < hc->in.len; i++) {
-                if (memcmp(hc->in.p + i, "\r\n\r\n", 4) == 0) {
-                    hc->head_end = i + 4;
-                    break;
-                }
-            }
-            if (!hc->head_end) {
-                if (hc->in.len > HTTP_MAX_HEAD_BYTES) {
-                    finish_error(hc, "response headers too large");
-                    return;
-                }
-                continue;
-            }
-            if (!parse_head(hc)) {
-                finish_error(hc, hc->err);
-                return;
-            }
-        }
-
-        if (hc->in.len - hc->head_end > hc->max_response_bytes) {
-            finish_error(hc, "response body too large");
-            return;
-        }
-
-        uint32_t seq = hc->seq;
-        try_complete(hc, false);
-        if (hc->seq != seq || hc->phase != HP_RECEIVING)
-            return; /* completed, or failed, or a new request took over */
-
-        /* Loop: a TLS record can hold more application data than one read
-         * asked for, and epoll will not tell us about bytes already
-         * decrypted. Read until CONN_AGAIN. */
     }
 }
 
 /* ----------------------------------------------------------------- events -- */
 
+/* The peer is allowed to answer before the request is fully sent -- an early
+ * 413 is exactly that -- and one unread byte keeps a level-triggered epoll
+ * hot for ever while the send blocks on a peer that has stopped reading.
+ * Buffer whatever arrives; try_recv parses it the moment the send completes,
+ * and try_send's failure path parses it when the peer gives up on the upload
+ * first. */
+static void absorb_early(http_client *hc)
+{
+    for (;;) {
+        if (hc->in.len > HTTP_MAX_HEAD_BYTES + hc->max_response_bytes) {
+            finish_error(hc, "the peer flooded the connection before the request was sent");
+            return;
+        }
+        if (buf_reserve(&hc->in, HTTP_READ_CHUNK) != 0) {
+            finish_error(hc, "out of memory");
+            return;
+        }
+        ssize_t r = conn_read(hc->c, hc->in.p + hc->in.len, HTTP_READ_CHUNK);
+        if (r == CONN_AGAIN)
+            return;
+        if (r == CONN_EOF) {
+            /* The upload will never finish; whatever was said is the verdict. */
+            hc->phase = HP_RECEIVING;
+            try_recv(hc);
+            return;
+        }
+        if (r < 0) {
+            finish_error(hc, conn_error(hc->c));
+            return;
+        }
+        hc->in.len += (size_t)r;
+    }
+}
+
 static void send_then_receive(http_client *hc)
 {
     uint32_t seq = hc->seq;
     try_send(hc);
-    if (hc->seq == seq && hc->phase == HP_RECEIVING)
+    if (hc->seq != seq)
+        return;
+    if (hc->phase == HP_RECEIVING)
         try_recv(hc);
+    else if (hc->phase == HP_SENDING)
+        absorb_early(hc);
 }
 
 static void on_conn_event(void *ud)
@@ -699,6 +781,7 @@ static bool request(http_client *hc, const char *method, const char *path,
     buf_reset(&hc->in);
     buf_reset(&hc->out_body);
     hc->head_end       = 0;
+    hc->scan_pos       = 0;
     hc->status         = 0;
     hc->framing        = BODY_NONE;
     hc->content_length = 0;
@@ -712,9 +795,16 @@ static bool request(http_client *hc, const char *method, const char *path,
         buf_puts(&hc->head, "User-Agent: logagent/" LOGAGENT_VERSION "\r\n") != 0)
         return false;
 
-    for (size_t i = 0; i < header_count; i++)
+    for (size_t i = 0; i < header_count; i++) {
+        /* A CR or LF inside a name or value would end the header line early
+         * and start another -- header injection. The one header source that
+         * is not our own config is the metadata server's token; refuse
+         * rather than forward whatever it said. */
+        if (strpbrk(headers[i].name, "\r\n") || strpbrk(headers[i].value, "\r\n"))
+            return false;
         if (buf_printf(&hc->head, "%s: %s\r\n", headers[i].name, headers[i].value) != 0)
             return false;
+    }
 
     if (buf_printf(&hc->head, "Content-Length: %zu\r\n\r\n", body_len) != 0)
         return false;
