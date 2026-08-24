@@ -100,17 +100,50 @@ static multiline_action classify_java(const char *first, size_t first_len, const
     return ML_START;
 }
 
+/* The sentences that chain two tracebacks into one event. */
+static bool python_chain_line(const char *s, size_t n)
+{
+    return starts_with(s, n, "During handling of the above exception") ||
+           starts_with(s, n, "The above exception was the direct cause");
+}
+
+/* The exception line that closes a trace: a CamelCase, possibly qualified
+ * name, then a colon or the end of the line -- "ValueError: bad",
+ * "requests.exceptions.ConnectionError: refused", "KeyboardInterrupt". */
+static bool python_exception_line(const char *s, size_t n)
+{
+    if (n == 0 || s[0] < 'A' || s[0] > 'Z')
+        return false;
+    size_t i = 0, stop = n < 64 ? n : 64;
+    while (i < stop && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
+                        (s[i] >= '0' && s[i] <= '9') || s[i] == '_' || s[i] == '.'))
+        i++;
+    if (i == n)
+        return true; /* bare, like KeyboardInterrupt */
+    if (i == stop)
+        return false; /* the token outruns any exception name */
+    return s[i] == ':';
+}
+
 static multiline_action classify_python(const char *first, size_t first_len, const char *line,
                                         size_t len)
 {
-    bool in_traceback = starts_with(first, first_len, "Traceback (most recent call last)");
+    /* A script-level SyntaxError prints no Traceback header; the indented
+     * `File "..."` context line heads its group instead. */
+    bool in_traceback = starts_with(first, first_len, "Traceback (most recent call last)") ||
+                        starts_with(first, first_len, "  File \"");
 
     if (is_indented(line, len))
         return ML_CONTINUE;
-    /* The exception line closes a traceback and is not indented, so without
-     * this a Python trace would always lose its most useful line. */
-    if (in_traceback)
-        return ML_END;
+    if (in_traceback) {
+        /* One chained exception is one event: the blank spacers, the chain
+         * sentence, the next Traceback header and the exception line itself
+         * all stay -- the next real log line is what starts a record. */
+        if (len == 0 || python_chain_line(line, len) ||
+            starts_with(line, len, "Traceback (most recent call last)") ||
+            python_exception_line(line, len))
+            return ML_CONTINUE;
+    }
     return ML_START;
 }
 
@@ -118,7 +151,21 @@ static multiline_action classify_python(const char *first, size_t first_len, con
 static bool go_dump_header(const char *s, size_t len)
 {
     return starts_with(s, len, "panic:") || starts_with(s, len, "fatal error:") ||
-           starts_with(s, len, "runtime:") || starts_with(s, len, "[signal ");
+           starts_with(s, len, "runtime:") || starts_with(s, len, "[signal ") ||
+           starts_with(s, len, "SIGQUIT:");
+}
+
+/* A column-zero stack frame's function line -- "main.handler({0x1, 0x2})",
+ * "net/http.(*conn).serve.func1()" -- names a callable and closes on the
+ * parenthesis. */
+static bool go_frame_func(const char *s, size_t n)
+{
+    if (n < 4 || s[n - 1] != ')')
+        return false;
+    char c = s[0];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'))
+        return false;
+    return memchr(s, '(', n) != NULL;
 }
 
 static multiline_action classify_go(const char *first, size_t first_len, const char *line,
@@ -148,6 +195,11 @@ static multiline_action classify_go(const char *first, size_t first_len, const c
      * "exit status", or max_lines, max_bytes and flush_timeout -- which in a
      * container is what actually happens, because the process is now dead. */
     if (go_dump_header(first, first_len) && !go_dump_header(line, len))
+        return ML_CONTINUE;
+    /* net/http recovers a panic and reports it after its own log line --
+     * "http: panic serving 127.0.0.1:52134: boom" -- so the head is no dump
+     * header, but the column-zero frame functions below still belong to it. */
+    if (go_frame_func(line, len) && memmem(first, first_len, "panic", 5) != NULL)
         return ML_CONTINUE;
     return ML_START;
 }

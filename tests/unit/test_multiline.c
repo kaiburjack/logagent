@@ -151,9 +151,77 @@ static void test_python_traceback(void)
         "next line",
     };
     multiline_rule r = { .mode = ML_PYTHON };
-    /* The exception line is not indented but is still part of the traceback,
-     * and it closes it -- that is what ML_END exists for. */
-    CHECK_SHAPE(&r, LINES, "[++][");
+    /* The exception line is not indented but is still part of the traceback;
+     * the next real log line is what starts the following record. */
+    CHECK_SHAPE(&r, LINES, "[+++[");
+}
+
+/* raise ... from, and an error inside an except block: CPython prints two
+ * tracebacks joined by a sentence, and the whole thing is one event. */
+static void test_python_chained_traceback(void)
+{
+    static const char *const LINES[] = {
+        "Traceback (most recent call last):",
+        "  File \"/app/t.py\", line 2, in <module>",
+        "    1/0",
+        "    ~^~",
+        "ZeroDivisionError: division by zero",
+        "",
+        "During handling of the above exception, another exception occurred:",
+        "",
+        "Traceback (most recent call last):",
+        "  File \"/app/t.py\", line 4, in <module>",
+        "    raise ValueError(\"bad\")",
+        "ValueError: bad",
+        "serving on :8080",
+    };
+    multiline_rule r = { .mode = ML_PYTHON };
+    CHECK_SHAPE(&r, LINES, "[+++++++++++[");
+}
+
+/* A parse error in the executed file prints no Traceback header at all. */
+static void test_python_syntax_error_block(void)
+{
+    static const char *const LINES[] = {
+        "  File \"/app/t.py\", line 1",
+        "    def f(:",
+        "          ^",
+        "SyntaxError: invalid syntax",
+        "next line",
+    };
+    multiline_rule r = { .mode = ML_PYTHON };
+    CHECK_SHAPE(&r, LINES, "[+++[");
+}
+
+/* net/http recovers the panic and prints the dump after its own log line,
+ * so the head is no dump header -- the frames still belong to it. */
+static void test_go_recovered_panic(void)
+{
+    static const char *const LINES[] = {
+        "2026/08/21 09:00:00 http: panic serving 127.0.0.1:52134: boom",
+        "goroutine 7 [running]:",
+        "net/http.(*conn).serve.func1()",
+        "\t/usr/local/go/src/net/http/server.go:1854 +0xbf",
+        "panic({0x104d40, 0x11f950})",
+        "\t/usr/local/go/src/runtime/panic.go:890 +0x263",
+        "main.handler({0x11fca8?, 0xc000164000?}, 0x14?)",
+        "\t/app/main.go:10 +0x2d",
+        "2026/08/21 09:00:01 GET /ok 200",
+    };
+    multiline_rule r = { .mode = ML_GO };
+    CHECK_SHAPE(&r, LINES, "[+++++++[");
+}
+
+static void test_go_sigquit_dump(void)
+{
+    static const char *const LINES[] = {
+        "SIGQUIT: quit",
+        "goroutine 1 [running]:",
+        "main.main()",
+        "\t/app/main.go:12 +0x1d",
+    };
+    multiline_rule r = { .mode = ML_GO };
+    CHECK_SHAPE(&r, LINES, "[+++");
 }
 
 static void test_python_without_traceback(void)
@@ -303,6 +371,10 @@ static void test_node_mode(void)
     CHECK(!multiline_node_evidence("[Nest] 1  - LOG [App] started", 29));
     CHECK(!multiline_node_evidence("[20:18:42.698] info lower", 25));
 
+    const char *coded = "TypeError [ERR_INVALID_ARG_TYPE]: The \"path\" argument must be a string";
+    CHECK(multiline_node_evidence(coded, strlen(coded)));
+    CHECK(!multiline_node_evidence("TypeError [not a code]: x", 25));
+
     const char *klog = "E0824 20:11:01.123456       1 aggregator.go:1] failed";
     CHECK(multiline_klog_evidence(klog, strlen(klog)));
     CHECK(!multiline_klog_evidence("Imports were fine today", 23));
@@ -318,6 +390,10 @@ void suite_multiline(void)
     test_run("multiline/none", test_none_never_joins);
     test_run("multiline/indented", test_indented);
     test_run("multiline/java", test_java_stack_trace);
+    test_run("multiline/python-chained", test_python_chained_traceback);
+    test_run("multiline/python-syntax-error", test_python_syntax_error_block);
+    test_run("multiline/go-recovered-panic", test_go_recovered_panic);
+    test_run("multiline/go-sigquit", test_go_sigquit_dump);
     test_run("multiline/java-timestamped", test_java_stack_trace_with_timestamps);
     test_run("multiline/java-untimestamped", test_java_untimestamped_event_uses_indentation);
     test_run("multiline/python", test_python_traceback);

@@ -806,9 +806,19 @@ bool line_error_led(const char *s, size_t len)
         i++;
     if (i == stop && stop != len)
         return false; /* the token outruns any severity word */
-    if (i - tok < 5 || i >= len || s[i] != ':')
+    if (i - tok < 5 || i >= len || memcmp(s + i - 5, "Error", 5) != 0)
         return false;
-    return memcmp(s + i - 5, "Error", 5) == 0;
+    if (s[i] == ':')
+        return true;
+    /* Node brackets the code: "TypeError [ERR_INVALID_ARG_TYPE]: ..." */
+    if (s[i] == ' ' && i + 1 < len && s[i + 1] == '[') {
+        size_t j = i + 2, jstop = j + 40 < len ? j + 40 : len;
+        while (j < jstop &&
+               ((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9') || s[j] == '_'))
+            j++;
+        return j > i + 2 && j + 1 < len && s[j] == ']' && s[j + 1] == ':';
+    }
+    return false;
 }
 
 bool glob_match(const char *pattern, const char *s)

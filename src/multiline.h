@@ -35,9 +35,11 @@ typedef enum {
     /* Not a policy: an instruction to find one. Lines ship singly until the
      * file shows a timestamp-led line, and from then on it is ML_TIMESTAMP:
      * traces, banners and wrapped output join the timestamped line before
-     * them. A file that never leads with timestamps -- JSON, klog -- never
-     * locks and never joins, which is the safe answer. The lock is per file
-     * and lives with the tailer's source state. */
+     * them. An Error-led line, a V8 frame or a pino-pretty clock head locks
+     * the stream to ML_NODE, and a klog header to ML_INDENTED, the same
+     * way. A stream that shows none of these -- JSON, say -- never locks
+     * and never joins, which is the safe answer. The lock is per file and
+     * per stream, and lives with the tailer's source state. */
     ML_AUTO,
 } multiline_mode;
 
