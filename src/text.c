@@ -539,12 +539,35 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
 {
     size_t i = 0;
 
-    const char *sp = memchr(line, ' ', len);
+    /* Boot 3.0 onward writes ISO-8601 with a zone; Boot 2 writes local
+     * wall-clock, date and time split by a space and no zone anywhere. Both
+     * shapes are accepted, but only the zoned one is believed as the
+     * record's timestamp: the CRI timestamp beside every line is exact, and
+     * replacing it with a zoneless guess would move records by whatever the
+     * container's TZ happened to be. */
+    bool        zoned = true;
+    const char *sp    = memchr(line, ' ', len);
     if (!sp)
         return false;
     size_t ts_len = (size_t)(sp - line);
-    if (!rfc3339_parse(line, ts_len, &out->ts_ns))
-        return false;
+    if (!rfc3339_parse(line, ts_len, &out->ts_ns)) {
+        if (ts_len != 10)
+            return false;
+        const char *sp2 = memchr(sp + 1, ' ', len - ts_len - 1);
+        if (!sp2)
+            return false;
+        size_t full = (size_t)(sp2 - line);
+        char   stamp[48];
+        if (full + 1 >= sizeof(stamp))
+            return false;
+        memcpy(stamp, line, full);
+        stamp[full] = 'Z'; /* to satisfy the shape check only */
+        uint64_t ignored;
+        if (!rfc3339_parse(stamp, full + 1, &ignored))
+            return false;
+        zoned  = false;
+        ts_len = full;
+    }
     i = ts_len;
 
     while (i < len && line[i] == ' ')
@@ -623,7 +646,7 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         i++;
 
     out->severity = sev;
-    out->has_ts   = true;
+    out->has_ts   = zoned;
     out->msg      = line + i;
     out->msg_len  = len - i;
     out->matched  = true;

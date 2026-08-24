@@ -49,10 +49,51 @@ spec:
     matchLabels:
       app: logdemo
   multiline:
+    # timestamp rather than java: every Boot line opens with one, so anything
+    # that does not -- a stack trace, and the startup banner's art -- joins
+    # the record before it. The banner arrives as one record instead of eight.
     - container: logdemo
-      mode: java
+      mode: timestamp
   parser:
     - container: logdemo
+      mode: spring
+  routes:
+    - sinks: [loki]
+---
+# The Boot 2.7 half of the version matrix: same parser, its own resource.
+apiVersion: logagent.dev/v1alpha1
+kind: LogConfig
+metadata:
+  name: logdemo2
+  namespace: demo
+spec:
+  selector:
+    matchLabels:
+      app: logdemo2
+  multiline:
+    - container: springnoise
+      mode: timestamp
+  parser:
+    - container: springnoise
+      mode: spring
+  routes:
+    - sinks: [loki]
+---
+# And the Boot 3.5 half.
+apiVersion: logagent.dev/v1alpha1
+kind: LogConfig
+metadata:
+  name: logdemo3
+  namespace: demo
+spec:
+  selector:
+    matchLabels:
+      app: logdemo3
+  multiline:
+    - container: springnoise
+      mode: timestamp
+  parser:
+    - container: springnoise
       mode: spring
   routes:
     - sinks: [loki]

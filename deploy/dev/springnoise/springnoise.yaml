@@ -1,0 +1,59 @@
+# The version matrix: the same noise generator on every major Spring Boot,
+# beside the Boot 4 logdemo. What each one prints is the fixture the spring
+# text parser is tested against -- copied out of these pods, not written from
+# memory of the formats.
+#
+#   podman build --build-arg BOOT_VERSION=2.7.18 -t localhost/springnoise:2.7.18 deploy/dev/springnoise
+#   podman build --build-arg BOOT_VERSION=3.5.4  -t localhost/springnoise:3.5.4  deploy/dev/springnoise
+#   podman save --format docker-archive localhost/springnoise:2.7.18 | \
+#       podman exec -i logagent-control-plane ctr -n k8s.io images import -
+#   podman save --format docker-archive localhost/springnoise:3.5.4 | \
+#       podman exec -i logagent-control-plane ctr -n k8s.io images import -
+#   kubectl apply -f deploy/dev/springnoise/springnoise.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logdemo2
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: logdemo2}
+  template:
+    metadata:
+      labels: {app: logdemo2}
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      containers:
+        - name: springnoise
+          image: localhost/springnoise:2.7.18
+          imagePullPolicy: Never
+          env:
+            - {name: SPRING_APPLICATION_NAME, value: springnoise}
+          resources:
+            requests: {cpu: 50m, memory: 192Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logdemo3
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: logdemo3}
+  template:
+    metadata:
+      labels: {app: logdemo3}
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      containers:
+        - name: springnoise
+          image: localhost/springnoise:3.5.4
+          imagePullPolicy: Never
+          env:
+            - {name: SPRING_APPLICATION_NAME, value: springnoise}
+          resources:
+            requests: {cpu: 50m, memory: 192Mi}

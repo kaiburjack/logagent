@@ -383,6 +383,40 @@ static void test_spring_joined_trace(void)
     CHECK(memcmp(pl.msg, "boom\njava.lang.RuntimeException", 31) == 0);
 }
 
+/* Boot 2.7.18, copied from the springnoise pod: local wall-clock with a
+ * space where 3.0 onward puts the T, no zone anywhere, one bracket. The
+ * shape parses -- the severity is the point -- but the timestamp is not
+ * believed: the CRI timestamp is exact and a zoneless guess is not. */
+static void test_spring_boot2_layout(void)
+{
+    parsed_line pl =
+        run(TEXT_SPRING,
+            "2026-08-24 10:11:33.918  INFO 1 --- [      log-noise] "
+            "dev.logagent.springnoise.LogNoise        : order 1 accepted for customer cust-1");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(!pl.has_ts);
+    CHECK(field_is(&pl, "thread", "log-noise"));
+    CHECK(field_is(&pl, "logger", "dev.logagent.springnoise.LogNoise"));
+    CHECK(pl.msg_len == strlen("order 1 accepted for customer cust-1"));
+}
+
+/* Boot 3.5.4, copied from the springnoise pod: the zoned timestamp arrived
+ * in 3.0 and the application-name bracket in 3.4 -- the same shape Boot 4
+ * still writes, which the cases above cover. */
+static void test_spring_boot35_layout(void)
+{
+    parsed_line pl =
+        run(TEXT_SPRING,
+            "2026-08-24T10:11:33.957Z  INFO 1 --- [springnoise] [      log-noise] "
+            "dev.logagent.springnoise.LogNoise        : order 1 accepted for customer cust-1");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(pl.has_ts);
+    CHECK(field_is(&pl, "application", "springnoise"));
+    CHECK(field_is(&pl, "thread", "log-noise"));
+}
+
 /* Everything that is not the layout ships as a message, untouched. */
 static void test_spring_rejects_other_shapes(void)
 {
@@ -398,6 +432,8 @@ void suite_text(void)
     test_run("text/spring-default-layout", test_spring_default_layout);
     test_run("text/spring-single-bracket", test_spring_single_bracket);
     test_run("text/spring-joined-trace", test_spring_joined_trace);
+    test_run("text/spring-boot2-layout", test_spring_boot2_layout);
+    test_run("text/spring-boot35-layout", test_spring_boot35_layout);
     test_run("text/spring-rejects-other-shapes", test_spring_rejects_other_shapes);
     test_run("text/logfmt", test_logfmt);
     test_run("text/long-field-cut-on-boundary", test_long_field_is_cut_on_a_boundary);

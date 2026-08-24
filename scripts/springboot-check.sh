@@ -36,8 +36,12 @@ check() {
 echo "springboot-check: namespace $NS -> $LOKI"
 
 start=$(($(date -u +%s) - WINDOW * 60))000000000
+# The namespace is structured metadata, not a stream label -- the agent's
+# label set is [app, container], deliberately small -- so it is matched with a
+# metadata filter behind an any-app selector rather than in the selector
+# itself, where it would silently select nothing.
 body=$(curl -sG "$LOKI/loki/api/v1/query_range" \
-    --data-urlencode "query={namespace=\"$NS\"}" \
+    --data-urlencode "query={app=~\".+\"} | namespace=\"$NS\"" \
     --data-urlencode "limit=5000" \
     --data-urlencode "start=$start")
 
@@ -62,11 +66,19 @@ required = {"namespace", "pod", "container", "node", "stream"}
 out("labelled", int(all(required <= set(s["stream"]) for s in res)))
 
 # The application name comes from the "app" label on the pod, which only the
-# apiserver knows -- so this also says the pod watch is working.
+# apiserver knows -- so this also says the pod watch is working. The namespace
+# holds more than one application; every stream must carry a name, and the
+# logdemo entries must carry the right one.
 # (No apostrophes in here: this block is inside a single-quoted shell string.)
-out("app_labelled", int(all(s["stream"].get("app") == "logdemo" for s in res)))
+out("app_labelled", int(all(s["stream"].get("app") for s in res)
+                        and any(s["stream"].get("app") == "logdemo" for s in res)))
 
 out("has_info", int(any("accepted for customer" in l for _, _, l in entries)))
+
+# The spring parser reads the severity off the line and ships it as metadata;
+# the entry itself carries only the message. Both facts are asserted below.
+sev = [s for _, s, l in entries if "could not be reserved" in l]
+out("trace_severity", sev[-1].get("severity", "") if sev else "")
 
 # The point of the exercise: one entry holding the ERROR line, the exception,
 # a "Caused by:" and the frame-count tail.
@@ -78,10 +90,13 @@ if traces:
     out("trace_lines", l.count(chr(10)) + 1)
     out("trace_joined", s.get("joined_lines", "0"))
     out("trace_has_frames", int("common frames omitted" in l))
-    out("trace_starts_with_log_line", int(l.lstrip().startswith("20")))
+    # The first line is the *message* of the line that logged it: the spring
+    # parser lifted the timestamp/level/logger preamble into metadata, so a
+    # trace no longer opens with a wall of layout.
+    out("trace_starts_with_message", int("could not be reserved" in l.split(chr(10))[0]))
 else:
     out("trace_lines", 0); out("trace_joined", 0)
-    out("trace_has_frames", 0); out("trace_starts_with_log_line", 0)
+    out("trace_has_frames", 0); out("trace_starts_with_message", 0)
 
 # A trace must not also arrive as loose fragments.
 out("orphan_traces", sum(1 for _, _, l in entries
@@ -99,15 +114,24 @@ check "ordinary INFO lines are there"               "$has_info"     1
 # Asking it inside WINDOW would fail for no better reason than the application
 # having been up for a while.
 startup=$(curl -sG "$LOKI/loki/api/v1/query_range" \
-    --data-urlencode "query={namespace=\"$NS\"} |= \"Started LogdemoApplication\"" \
+    --data-urlencode "query={app=\"logdemo\"} |= \"Started LogdemoApplication\"" \
     --data-urlencode "limit=5" \
     --data-urlencode "start=$(($(date -u +%s) - 86400))000000000" |
     python3 -c 'import json,sys; print(sum(len(s["values"]) for s in json.load(sys.stdin)["data"]["result"]))')
-check "startup lines are there (read from byte 0)"  "$([ "$startup" -gt 0 ] && echo 1 || echo 0)" 1
+if [ "$startup" -gt 0 ]; then
+    check "startup lines are there (read from byte 0)" 1 1
+else
+    # The single-binary dev Loki can lose what it had not flushed when it is
+    # restarted, and the startup line is the oldest thing the application ever
+    # logged. Absent history is "cannot tell", not "the agent skipped bytes";
+    # the byte-zero behaviour itself is pinned by the integration suite.
+    echo "  skip startup lines: Loki no longer holds history from the application's start"
+fi
 check "a stack trace came back"                     "$([ "$n_traces" -gt 0 ] && echo 1 || echo 0)" 1
 check "the trace is one entry, not fragments"       "$orphan_traces" 0
 check "the trace kept its 'common frames omitted'"  "$trace_has_frames" 1
-check "the trace begins with the line that logged it" "$trace_starts_with_log_line" 1
+check "the trace begins with the message that logged it" "$trace_starts_with_message" 1
+check "the agent parsed the severity off the line"  "$trace_severity" ERROR
 check "the join is recorded in metadata"            "$([ "${trace_joined:-0}" -ge 8 ] && echo 1 || echo 0)" 1
 
 # The same run, seen through the thing that will actually watch it.
