@@ -173,7 +173,7 @@ spec:
                         maxLength: 256
                       mode:
                         type: string
-                        enum: [none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, auto]
+                        enum: [none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis, auto]
 
             # Written by the control plane, never by hand. The flat tier /
             # accepted / reason mirror what the Accepted condition says,

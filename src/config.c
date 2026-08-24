@@ -983,7 +983,7 @@ static bool bind_text(binder *b, yaml_node *parse)
         const char *s;
         if (!yaml_as_string(d, &s) || !text_mode_from_name(s, &b->c->text.dflt)) {
             berr(b, d->line,
-                 "parse.text.default must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish or auto");
+                 "parse.text.default must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis or auto");
             return false;
         }
     }
@@ -1024,7 +1024,7 @@ static bool bind_text(binder *b, yaml_node *parse)
         }
         const char *s;
         if (!yaml_as_string(m, &s) || !text_mode_from_name(s, &o->mode)) {
-            berr(b, m->line, "%s.mode must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish or auto", path);
+            berr(b, m->line, "%s.mode must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis or auto", path);
             return false;
         }
         b->c->text.rule_count++;
@@ -2106,7 +2106,7 @@ static bool bind_lc_text(binder *b, yaml_node *n, config_logconfig *d)
         yaml_node *m = yaml_map_get(item, "mode");
         const char *name;
         if (!m || !yaml_as_string(m, &name) || !text_mode_from_name(name, &ov[i].mode)) {
-            berr(b, m ? m->line : item->line, "%s.mode must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish or auto",
+            berr(b, m ? m->line : item->line, "%s.mode must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis or auto",
                  path);
             return false;
         }

@@ -60,6 +60,34 @@ static bool key_char(char c)
 /* key=value, key="value with spaces". Anything that is not a pair is skipped
  * rather than treated as an error: a logfmt line is usually a sentence with
  * some pairs at the end. */
+/* A quoted Go value with its escapes resolved, in the scratch arena, which
+ * lives as long as the parse. NULL on allocation failure, in which case the
+ * caller keeps the raw bytes: escaped is still readable. Only the escapes
+ * Go's quoting writes are decoded; anything else keeps its backslash. */
+static const char *logfmt_unescape(arena *scratch, const char *s, size_t *len)
+{
+    char *dst = arena_alloc(scratch, *len);
+    if (!dst)
+        return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < *len;) {
+        if (s[i] != '\\' || i + 1 >= *len) {
+            dst[o++] = s[i++];
+            continue;
+        }
+        switch (s[i + 1]) {
+        case '"':  dst[o++] = '"';  i += 2; break;
+        case '\\': dst[o++] = '\\'; i += 2; break;
+        case 'n':  dst[o++] = '\n'; i += 2; break;
+        case 't':  dst[o++] = '\t'; i += 2; break;
+        case 'r':  dst[o++] = '\r'; i += 2; break;
+        default:   dst[o++] = s[i++]; break;
+        }
+    }
+    *len = o;
+    return dst;
+}
+
 static uint32_t lift_logfmt(arena *scratch, parsed_line *out, const json_parse_config *cfg,
                             const char *s,
                             size_t len)
@@ -87,11 +115,18 @@ static uint32_t lift_logfmt(arena *scratch, parsed_line *out, const json_parse_c
 
         size_t val_start;
         size_t val_len;
+        bool   escaped = false;
         if (i < len && s[i] == '"') {
             i++;
             val_start = i;
-            while (i < len && s[i] != '"')
+            while (i < len && s[i] != '"') {
+                /* Go quotes its quotes: err="a \"b\" c" must not end at b. */
+                if (s[i] == '\\' && i + 1 < len) {
+                    escaped = true;
+                    i++;
+                }
                 i++;
+            }
             val_len = i - val_start;
             if (i < len)
                 i++; /* the closing quote */
@@ -102,7 +137,13 @@ static uint32_t lift_logfmt(arena *scratch, parsed_line *out, const json_parse_c
             val_len = i - val_start;
         }
 
-        if (add_field(scratch, out, cfg, s + key_start, key_len, s + val_start, val_len))
+        const char *val = s + val_start;
+        if (escaped) {
+            const char *u = logfmt_unescape(scratch, val, &val_len);
+            if (u)
+                val = u;
+        }
+        if (add_field(scratch, out, cfg, s + key_start, key_len, val, val_len))
             added++;
     }
     return added;
@@ -168,11 +209,17 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
         i++;
 
         size_t val_start, val_len;
+        bool   escaped = false;
         if (i < len && line[i] == '"') {
             i++;
             val_start = i;
-            while (i < len && line[i] != '"')
+            while (i < len && line[i] != '"') {
+                if (line[i] == '\\' && i + 1 < len) {
+                    escaped = true;
+                    i++;
+                }
                 i++;
+            }
             val_len = i - val_start;
             if (i < len)
                 i++;
@@ -184,6 +231,11 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
         }
 
         const char *val = line + val_start;
+        if (escaped) {
+            const char *u = logfmt_unescape(scratch, val, &val_len);
+            if (u)
+                val = u;
+        }
         pairs++;
 
         if (!out->has_ts && key_in(cfg->time_keys, cfg->time_key_count, key, key_len)) {
@@ -1122,6 +1174,378 @@ static bool parse_nextjs_line(arena *scratch, const json_parse_config *cfg, cons
 
 /* ----------------------------------------------------------------- api -- */
 
+/* ----------------------------------------------------------------- nats -- */
+
+/* nats-server's console, which argo-events' eventbus pods run verbatim:
+ *
+ *   [7] 2025/02/05 23:24:52.677852 [INF] Starting nats-server
+ *   [7] 2025/02/05 23:24:33.242146 [DBG] 10.1.2.3:6222 - rid:24 - Router Ping Timer
+ *
+ * The pid in brackets, a local yyyy/mm/dd clock with microseconds and no
+ * zone -- shape-checked, never believed -- then a three-letter level tag.
+ * Aligned continuation values ("  Version:  2.10.25") arrive as lines of
+ * their own and stay prose. */
+static bool parse_nats_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                            size_t len, parsed_line *out)
+{
+    (void)scratch;
+    (void)cfg;
+    if (len < 16 || line[0] != '[')
+        return false;
+    size_t i   = 1;
+    size_t pid = i;
+    while (i < len && line[i] >= '0' && line[i] <= '9')
+        i++;
+    if (i == pid || i + 1 >= len || line[i] != ']' || line[i + 1] != ' ')
+        return false;
+    i += 2;
+
+    static const char SHAPE[] = "NNNN/NN/NN NN:NN:NN.NNNNNN";
+    if (i + sizeof(SHAPE) - 1 > len)
+        return false;
+    for (size_t k = 0; SHAPE[k]; k++) {
+        char c = line[i + k];
+        if (SHAPE[k] == 'N' ? (c < '0' || c > '9') : c != SHAPE[k])
+            return false;
+    }
+    int mon = (line[i + 5] - '0') * 10 + (line[i + 6] - '0');
+    int day = (line[i + 8] - '0') * 10 + (line[i + 9] - '0');
+    int hh  = (line[i + 11] - '0') * 10 + (line[i + 12] - '0');
+    int mi  = (line[i + 14] - '0') * 10 + (line[i + 15] - '0');
+    int ss  = (line[i + 17] - '0') * 10 + (line[i + 18] - '0');
+    if (mon < 1 || mon > 12 || day < 1 || day > 31 || hh > 23 || mi > 59 || ss > 60)
+        return false;
+    i += sizeof(SHAPE) - 1;
+
+    if (i + 6 > len || line[i] != ' ' || line[i + 1] != '[' || line[i + 5] != ']')
+        return false;
+    static const struct {
+        const char  *tag;
+        log_severity sev;
+    } TAGS[] = {
+        { "TRC", LOG_SEV_TRACE }, { "DBG", LOG_SEV_DEBUG }, { "INF", LOG_SEV_INFO },
+        { "WRN", LOG_SEV_WARN },  { "ERR", LOG_SEV_ERROR }, { "FTL", LOG_SEV_FATAL },
+    };
+    log_severity sev   = LOG_SEV_INFO;
+    bool         found = false;
+    for (size_t t = 0; t < LA_ARRAY_LEN(TAGS) && !found; t++) {
+        if (memcmp(line + i + 2, TAGS[t].tag, 3) == 0) {
+            sev   = TAGS[t].sev;
+            found = true;
+        }
+    }
+    if (!found)
+        return false;
+    i += 6;
+    if (i < len && line[i] == ' ')
+        i++;
+
+    out->severity = sev;
+    out->msg      = line + i;
+    out->msg_len  = len - i;
+    out->matched  = true;
+    return true;
+}
+
+/* ---------------------------------------------------------------- redis -- */
+
+/* redis-server's console, running beside every Argo CD:
+ *
+ *   1:M 06 Jan 2021 02:19:16.201 * Ready to accept connections
+ *   1:C 06 Jan 2021 02:19:16.025 # oO0OoO0OoO0Oo Redis is starting oO0OoO0OoO0Oo
+ *
+ * pid:role, a local clock with a spelled month and no zone -- shape-checked,
+ * never believed -- then one character of level: . debug, - verbose,
+ * * notice, # warning. */
+static bool parse_redis_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                             size_t len, parsed_line *out)
+{
+    (void)scratch;
+    (void)cfg;
+    size_t i   = 0;
+    size_t pid = i;
+    while (i < len && line[i] >= '0' && line[i] <= '9')
+        i++;
+    if (i == pid || i - pid > 12 || i + 2 >= len || line[i] != ':')
+        return false;
+    i++;
+    if (line[i] != 'M' && line[i] != 'S' && line[i] != 'C' && line[i] != 'X')
+        return false;
+    i++;
+    if (line[i] != ' ')
+        return false;
+    i++;
+
+    /* The day is printed unpadded: "6 Jan" and "06 Jan" both occur. */
+    size_t d = i;
+    while (i < len && line[i] >= '0' && line[i] <= '9')
+        i++;
+    if (i == d || i - d > 2 || i >= len || line[i] != ' ')
+        return false;
+    int day = (int)(line[d] - '0');
+    if (i - d == 2)
+        day = day * 10 + (line[d + 1] - '0');
+    if (day < 1 || day > 31)
+        return false;
+    i++;
+    if (i + 4 > len)
+        return false;
+    int mon = 0;
+    for (const char *m = NGX_MONTHS; *m; m += 3) {
+        mon++;
+        if (memcmp(line + i, m, 3) == 0)
+            break;
+        if (mon == 12)
+            return false;
+    }
+    i += 3;
+    if (line[i] != ' ')
+        return false;
+    i++;
+
+    static const char SHAPE[] = "NNNN NN:NN:NN.NNN";
+    if (i + sizeof(SHAPE) - 1 + 3 > len)
+        return false;
+    for (size_t k = 0; SHAPE[k]; k++) {
+        char c = line[i + k];
+        if (SHAPE[k] == 'N' ? (c < '0' || c > '9') : c != SHAPE[k])
+            return false;
+    }
+    int hh = (line[i + 5] - '0') * 10 + (line[i + 6] - '0');
+    int mi = (line[i + 8] - '0') * 10 + (line[i + 9] - '0');
+    int ss = (line[i + 11] - '0') * 10 + (line[i + 12] - '0');
+    if (hh > 23 || mi > 59 || ss > 60)
+        return false;
+    i += sizeof(SHAPE) - 1;
+    if (line[i] != ' ')
+        return false;
+    i++;
+
+    log_severity sev;
+    switch (line[i]) {
+    case '.':
+    case '-': sev = LOG_SEV_DEBUG; break;
+    case '*': sev = LOG_SEV_NOTICE; break;
+    case '#': sev = LOG_SEV_WARN; break;
+    default: return false;
+    }
+    i++;
+    if (i >= len || line[i] != ' ')
+        return false;
+    i++;
+
+    out->severity = sev;
+    out->msg      = line + i;
+    out->msg_len  = len - i;
+    out->matched  = true;
+    return true;
+}
+
+/* ----------------------------------------------------------------- klog -- */
+
+/* Kubernetes' klog text, spoken by cert-manager's binaries and most of the
+ * ecosystem's controllers -- and by the client-go machinery inside them,
+ * whose free-text lines share only the header:
+ *
+ *   I0203 21:49:52.049002       1 util.go:96] "owning resource not found in cache" logger="cert-manager..." resource_name="..."
+ *   E0203 21:49:52.058394       1 controller.go:157] "re-queuing item due to error processing" err="ACME client ..."
+ *   W0615 15:13:10.657792       1 reflector.go:533] k8s.io/client-go@v0.27.1/tools/cache/reflector.go:231: failed to list ...
+ *   I0824 12:00:00.000000       1 sync.go:123] trust/bundle "msg"="syncing bundle" "bundle"="my-bundle"
+ *
+ * The header is Lmmdd hh:mm:ss.uuuuuu, a right-aligned pid, file:line and
+ * "] ". Its clock has neither year nor zone, so it is shape-checked and
+ * never believed -- the CRI timestamp beside the line is exact. The payload
+ * is one of: a quoted message with key="value" context (klog v2's
+ * structured form), the older form with quoted keys, optionally led by a
+ * bare logger prefix (trust-manager before v0.11), or plain text from the
+ * unstructured call sites every dependency still has. */
+static bool klog_header(const char *line, size_t len, log_severity *sev, size_t *payload)
+{
+    if (len < 30)
+        return false;
+    switch (line[0]) {
+    case 'I': *sev = LOG_SEV_INFO; break;
+    case 'W': *sev = LOG_SEV_WARN; break;
+    case 'E': *sev = LOG_SEV_ERROR; break;
+    case 'F': *sev = LOG_SEV_FATAL; break;
+    default: return false;
+    }
+    for (size_t k = 1; k <= 4; k++)
+        if (line[k] < '0' || line[k] > '9')
+            return false;
+    int mon = (line[1] - '0') * 10 + (line[2] - '0');
+    int day = (line[3] - '0') * 10 + (line[4] - '0');
+    if (mon < 1 || mon > 12 || day < 1 || day > 31 || line[5] != ' ')
+        return false;
+    static const char SHAPE[] = "NN:NN:NN.NNNNNN";
+    for (size_t k = 0; SHAPE[k]; k++) {
+        char c = line[6 + k];
+        if (SHAPE[k] == 'N' ? (c < '0' || c > '9') : c != SHAPE[k])
+            return false;
+    }
+    int hh = (line[6] - '0') * 10 + (line[7] - '0');
+    int mi = (line[9] - '0') * 10 + (line[10] - '0');
+    int ss = (line[12] - '0') * 10 + (line[13] - '0');
+    if (hh > 23 || mi > 59 || ss > 60)
+        return false;
+
+    size_t i = 21;
+    if (line[i] != ' ')
+        return false;
+    while (i < len && line[i] == ' ')
+        i++; /* the pid is right-aligned in a seven-column field */
+    size_t pid = i;
+    while (i < len && line[i] >= '0' && line[i] <= '9')
+        i++;
+    if (i == pid || i >= len || line[i] != ' ')
+        return false;
+    i++;
+    /* file.go:123 -- a directory prefix with --add_dir_header included. */
+    size_t file  = i;
+    bool   colon = false;
+    while (i < len && line[i] != ']' && line[i] != ' ')
+        colon |= line[i++] == ':';
+    if (i == file || !colon || i >= len || line[i] != ']')
+        return false;
+    i++;
+    if (i < len && line[i] == ' ')
+        i++;
+    *payload = i;
+    return true;
+}
+
+/* The old klogr serialisation: "msg"="..." "key"="value", keys quoted like
+ * the values. */
+static void klog_quoted_pairs(arena *scratch, parsed_line *out, const json_parse_config *cfg,
+                              const char *s, size_t n)
+{
+    const char *msg     = NULL;
+    size_t      msg_len = 0;
+
+    for (size_t i = 0; i < n;) {
+        while (i < n && s[i] == ' ')
+            i++;
+        if (i >= n || s[i] != '"')
+            break;
+        i++;
+        size_t ks = i;
+        while (i < n && s[i] != '"')
+            i++;
+        size_t klen = i - ks;
+        if (i >= n || klen == 0)
+            break;
+        i++;
+        if (i >= n || s[i] != '=')
+            break;
+        i++;
+        bool   esc = false;
+        size_t vs, vlen;
+        if (i < n && s[i] == '"') {
+            i++;
+            vs = i;
+            while (i < n && s[i] != '"') {
+                if (s[i] == '\\' && i + 1 < n) {
+                    esc = true;
+                    i++;
+                }
+                i++;
+            }
+            vlen = i - vs;
+            if (i < n)
+                i++;
+        } else {
+            vs = i;
+            while (i < n && s[i] != ' ')
+                i++;
+            vlen = i - vs;
+        }
+        const char *v = s + vs;
+        if (esc) {
+            const char *u = logfmt_unescape(scratch, v, &vlen);
+            if (u)
+                v = u;
+        }
+        if (klen == 3 && memcmp(s + ks, "msg", 3) == 0 && !msg) {
+            msg     = v;
+            msg_len = vlen;
+        } else {
+            add_field(scratch, out, cfg, s + ks, klen, v, vlen);
+        }
+    }
+
+    out->msg     = msg ? msg : s;
+    out->msg_len = msg ? msg_len : n;
+}
+
+static bool parse_klog_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                            size_t len, parsed_line *out)
+{
+    log_severity sev;
+    size_t       at;
+    if (!klog_header(line, len, &sev, &at))
+        return false;
+
+    const char *p = line + at;
+    size_t      n = len - at;
+
+    if (n && p[0] == '"') {
+        /* Find the end of the first quoted token; what follows it says
+         * which structured form this is. */
+        bool   esc = false;
+        size_t i   = 1;
+        while (i < n && p[i] != '"') {
+            if (p[i] == '\\' && i + 1 < n) {
+                esc = true;
+                i++;
+            }
+            i++;
+        }
+        if (i < n && i + 1 < n && p[i + 1] == '=') {
+            /* "msg"="..." -- the quoted token was a key. */
+            klog_quoted_pairs(scratch, out, cfg, p, n);
+        } else if (i < n) {
+            /* "message" key="value" ... */
+            size_t      mlen = i - 1;
+            const char *m    = p + 1;
+            if (esc) {
+                const char *u = logfmt_unescape(scratch, m, &mlen);
+                if (u)
+                    m = u;
+            }
+            out->msg     = m;
+            out->msg_len = mlen;
+            if (i + 1 < n)
+                lift_logfmt(scratch, out, cfg, p + i + 1, n - i - 1);
+        } else {
+            out->msg     = p;
+            out->msg_len = n;
+        }
+    } else {
+        /* A bare token, then the old quoted-key form, is the logger prefix
+         * trust-manager wrote before v0.11; anything else is plain text. */
+        size_t pre = 0;
+        while (pre < n && p[pre] != ' ')
+            pre++;
+        if (pre && pre + 2 < n && p[pre + 1] == '"' && !memchr(p, '=', pre)) {
+            add_field(scratch, out, cfg, "logger", 6, p, pre);
+            klog_quoted_pairs(scratch, out, cfg, p + pre + 1, n - pre - 1);
+            if (out->msg == p + pre + 1) {
+                /* No "msg" key after all: the whole payload is the message. */
+                out->msg     = p;
+                out->msg_len = n;
+                out->field_count = 0;
+            }
+        } else {
+            out->msg     = p;
+            out->msg_len = n;
+        }
+    }
+
+    out->severity = sev;
+    out->matched  = true;
+    return true;
+}
+
 bool text_mode_from_name(const char *name, text_mode *out)
 {
     static const struct {
@@ -1136,6 +1560,9 @@ bool text_mode_from_name(const char *name, text_mode *out)
         { "nginx", TEXT_NGINX },
         { "nextjs", TEXT_NEXTJS },
         { "varnish", TEXT_VARNISH },
+        { "klog", TEXT_KLOG },
+        { "nats", TEXT_NATS },
+        { "redis", TEXT_REDIS },
         { "auto", TEXT_AUTO },
     };
     for (size_t i = 0; i < LA_ARRAY_LEN(NAMES); i++) {
@@ -1157,6 +1584,9 @@ const char *text_mode_name(text_mode mode)
     case TEXT_NGINX:  return "nginx";
     case TEXT_NEXTJS: return "nextjs";
     case TEXT_VARNISH: return "varnish";
+    case TEXT_KLOG:   return "klog";
+    case TEXT_NATS:   return "nats";
+    case TEXT_REDIS:  return "redis";
     case TEXT_AUTO:   return "auto";
     case TEXT_NONE:   break;
     }
@@ -1201,6 +1631,15 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
 
     case TEXT_VARNISH:
         return parse_varnish_line(scratch, cfg, line, len, out);
+
+    case TEXT_KLOG:
+        return parse_klog_line(scratch, cfg, line, len, out);
+
+    case TEXT_NATS:
+        return parse_nats_line(scratch, cfg, line, len, out);
+
+    case TEXT_REDIS:
+        return parse_redis_line(scratch, cfg, line, len, out);
 
     case TEXT_AUTO: /* resolved by text_detect before parsing gets here */
     case TEXT_NONE:
@@ -1260,10 +1699,16 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
      * contract the per-line cascade in TEXT_ISTIO relies on. */
     if (parse_spring_line(scratch, cfg, line, len, out))
         return TEXT_SPRING;
+    if (parse_klog_line(scratch, cfg, line, len, out))
+        return TEXT_KLOG;
+    if (line[0] == '[' && parse_nats_line(scratch, cfg, line, len, out))
+        return TEXT_NATS;
     if (line[0] == '[' && parse_envoy_line(scratch, cfg, line, len, out))
         return TEXT_ENVOY;
     if (parse_nginx_line(scratch, cfg, line, len, out))
         return TEXT_NGINX;
+    if (parse_redis_line(scratch, cfg, line, len, out))
+        return TEXT_REDIS;
     /* Claimed on its Debug/Info openers, never on a bare Error line: an
      * Error-led line is also how a Node stack begins, and varnishd has
      * always announced itself with a Debug: version line first. */

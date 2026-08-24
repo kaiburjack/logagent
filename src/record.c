@@ -193,6 +193,20 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
         }
     }
 
+    /* slog spells fine-grained levels DEBUG+3 and DEBUG-1: the word is the
+     * level, the suffix relative verbosity. */
+    for (size_t i = 1; i < len; i++) {
+        if (s[i] != '+' && s[i] != '-')
+            continue;
+        for (size_t j = 0; j < LA_ARRAY_LEN(NAMES); j++) {
+            if (ieq(s, i, NAMES[j].name)) {
+                *out = NAMES[j].sev;
+                return true;
+            }
+        }
+        break;
+    }
+
     /* Numeric levels. Three conventions are common enough to be worth
      * handling, and their ranges happen not to overlap: syslog's 0-7 (where 0
      * is the *most* severe), bunyan/pino's 10-60, and Cloud Logging's

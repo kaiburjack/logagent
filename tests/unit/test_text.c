@@ -612,6 +612,210 @@ static void test_spring_decline_leaves_no_trace(void)
     CHECK_U64(pl.field_count, 0);
 }
 
+/* Kubernetes' klog text, in all three payload shapes the ecosystem writes:
+ * the structured quoted-message form (cert-manager v1.14+), the old
+ * quoted-key form with a logger prefix (trust-manager before v0.11), and
+ * the plain text every dependency's unstructured call sites still produce.
+ * The header's clock has no year and no zone, so it is never believed. */
+static void test_klog_console(void)
+{
+    parsed_line pl = run(TEXT_KLOG,
+                         "I0203 21:49:52.049002       1 util.go:96] \"owning resource not found "
+                         "in cache\" logger=\"cert-manager.controller\" resource_name=\"tls-1\"");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(!pl.has_ts);
+    CHECK(field_is(&pl, "logger", "cert-manager.controller"));
+    CHECK(field_is(&pl, "resource_name", "tls-1"));
+    CHECK(pl.msg_len == 34 && memcmp(pl.msg, "owning resource not found in cache", 34) == 0);
+
+    pl = run(TEXT_KLOG,
+             "E0203 21:49:52.058394       1 controller.go:157] \"re-queuing item due to error "
+             "processing\" err=\"ACME client for issuer not initialised/available\"");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    CHECK(field_is(&pl, "err", "ACME client for issuer not initialised/available"));
+
+    /* client-go's unstructured lines share only the header. */
+    pl = run(TEXT_KLOG,
+             "W0615 15:13:10.657792       1 reflector.go:533] "
+             "k8s.io/client-go@v0.27.1/tools/cache/reflector.go:231: failed to list "
+             "*v1.Challenge: the server could not find the requested resource");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_WARN);
+    CHECK(pl.msg_len > 4 && memcmp(pl.msg, "k8s.io", 6) == 0);
+
+    /* The old klogr serialisation, logger prefix included. */
+    pl = run(TEXT_KLOG,
+             "I0824 12:00:00.000000       1 sync.go:123] trust/bundle \"msg\"=\"syncing "
+             "bundle\" \"bundle\"=\"my-bundle\"");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "logger", "trust/bundle"));
+    CHECK(field_is(&pl, "bundle", "my-bundle"));
+    CHECK(pl.msg_len == 14 && memcmp(pl.msg, "syncing bundle", 14) == 0);
+
+    /* An escaped quote inside the message stays inside the message. */
+    pl = run(TEXT_KLOG,
+             "E0116 00:56:43.353000       1 x.go:1] \"cannot list \\\"secrets\\\" here\" "
+             "type=\"*v1.PartialObjectMetadata\"");
+    CHECK(pl.matched);
+    CHECK(pl.msg_len == 26 && memcmp(pl.msg, "cannot list \"secrets\" here", 26) == 0);
+    CHECK(field_is(&pl, "type", "*v1.PartialObjectMetadata"));
+
+    /* Not the header's shape: prose, a 99th month, a truncated clock. */
+    CHECK(!run(TEXT_KLOG, "Info: something else entirely happened here today").matched);
+    CHECK(!run(TEXT_KLOG, "I9924 21:49:52.049002       1 util.go:96] \"m\"").matched);
+    CHECK(!run(TEXT_KLOG, "I0203 21:49:52       1 util.go:96] plain").matched);
+}
+
+/* trust-manager v0.11+ writes slog text -- logfmt with conditionally quoted
+ * values, DEBUG+3-style level names, and Go escapes inside quoted values. */
+static void test_slog_text_reads_as_logfmt(void)
+{
+    parsed_line pl = run(TEXT_LOGFMT,
+                         "time=2024-09-10T13:37:16.460Z level=DEBUG+3 msg=\"Failed to build "
+                         "bundle sources\" logger=trust/manager/events type=Warning");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_DEBUG);
+    CHECK(pl.has_ts);
+    CHECK(field_is(&pl, "logger", "trust/manager/events"));
+    CHECK(field_is(&pl, "type", "Warning"));
+
+    /* Escaped quotes inside a value must not end it early. */
+    pl = run(TEXT_LOGFMT,
+             "time=2026-01-16T00:56:43.353Z level=ERROR msg=\"Failed to watch\" "
+             "err=\"secrets is forbidden: User \\\"system:serviceaccount:cert-manager:"
+             "trust-manager\\\" cannot list\" reflector=k8s.io/client-go@v0.34.3");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    CHECK(field_is(&pl, "err", "secrets is forbidden: User "
+                               "\"system:serviceaccount:cert-manager:trust-manager\" "
+                               "cannot list"));
+    CHECK(field_is(&pl, "reflector", "k8s.io/client-go@v0.34.3"));
+}
+
+/* Argo CD and Argo Rollouts write logrus text: time/level/msg first, data
+ * keys sorted, values bare unless they need quoting, empty values as
+ * nothing at all after the equals sign. */
+static void test_logrus_reads_as_logfmt(void)
+{
+    parsed_line pl = run(TEXT_LOGFMT,
+                         "time=\"2025-10-01T11:20:26Z\" level=info msg=\"finished call\" "
+                         "grpc.code=Unauthenticated grpc.component=server "
+                         "grpc.error=\"rpc error: code = Unauthenticated desc = invalid "
+                         "session\" grpc.method=WatchResourceTree grpc.time_ms=0.507 "
+                         "peer.address=\"[::1]:55068\" protocol=grpc");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(pl.has_ts);
+    CHECK(field_is(&pl, "grpc.code", "Unauthenticated"));
+    CHECK(field_is(&pl, "grpc.time_ms", "0.507"));
+    CHECK(field_is(&pl, "peer.address", "[::1]:55068"));
+    CHECK(pl.msg_len == 13 && memcmp(pl.msg, "finished call", 13) == 0);
+
+    /* logrus spells it "warning", and an empty value is nothing at all. */
+    pl = run(TEXT_LOGFMT,
+             "time=\"2022-01-05T09:49:34Z\" level=warning msg=\"Reconciliation completed\" "
+             "application=bm-in dest-name= dest-namespace=automation time_ms=583");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_WARN);
+    CHECK(field_is(&pl, "dest-name", ""));
+    CHECK(field_is(&pl, "dest-namespace", "automation"));
+
+    /* An escaped URL inside a quoted error value survives whole. */
+    pl = run(TEXT_LOGFMT,
+             "time=\"2023-05-28T20:45:26Z\" level=error msg=\"finished unary call\" "
+             "error=\"Get \\\"https://github.com/x.git/info/refs\\\": EOF\" "
+             "grpc.code=Unknown");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    CHECK(field_is(&pl, "error", "Get \"https://github.com/x.git/info/refs\": EOF"));
+
+    /* A bare msg= token is still the message. */
+    pl = run(TEXT_LOGFMT,
+             "time=\"2025-03-26T10:31:37Z\" level=info msg=Trace "
+             "operation_name=\"exec git\" time_ms=8.437247");
+    CHECK(pl.matched);
+    CHECK(pl.msg_len == 5 && memcmp(pl.msg, "Trace", 5) == 0);
+    CHECK(field_is(&pl, "operation_name", "exec git"));
+}
+
+/* nats-server, which argo-events' eventbus pods run verbatim. */
+static void test_nats_console(void)
+{
+    parsed_line pl = run(TEXT_NATS, "[7] 2025/02/05 23:24:52.677852 [INF] Starting nats-server");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(!pl.has_ts);
+    CHECK(pl.msg_len == 20 && memcmp(pl.msg, "Starting nats-server", 20) == 0);
+
+    pl = run(TEXT_NATS,
+             "[7] 2025/02/05 23:24:33.242146 [DBG] 10.1.2.3:6222 - rid:24 - Router Ping Timer");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_DEBUG);
+
+    pl = run(TEXT_NATS, "[1] 2025/02/05 23:24:35.274423 [ERR] connection refused");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+
+    /* An aligned continuation line has no header of its own. */
+    CHECK(!run(TEXT_NATS, "  Version:  2.10.25").matched);
+    CHECK(!run(TEXT_NATS, "[7] 2025/99/05 23:24:52.677852 [INF] bad month").matched);
+}
+
+/* redis-server, running beside every Argo CD. */
+static void test_redis_console(void)
+{
+    parsed_line pl = run(TEXT_REDIS, "1:M 06 Jan 2021 02:19:16.201 * Ready to accept connections");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_NOTICE);
+    CHECK(!pl.has_ts);
+    CHECK(pl.msg_len == 27 && memcmp(pl.msg, "Ready to accept connections", 27) == 0);
+
+    pl = run(TEXT_REDIS,
+             "1:C 06 Jan 2021 02:19:16.025 # oO0OoO0OoO0Oo Redis is starting oO0OoO0OoO0Oo");
+    CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
+
+    /* The day arrives unpadded too. */
+    pl = run(TEXT_REDIS, "14:S 6 Jan 2021 02:19:16.025 - Connecting to MASTER 10.0.0.5:6379");
+    CHECK(pl.matched && pl.severity == LOG_SEV_DEBUG);
+
+    CHECK(!run(TEXT_REDIS, "1:Q 06 Jan 2021 02:19:16.201 * bad role").matched);
+    CHECK(!run(TEXT_REDIS, "1:M 06 Jan 2021 02:19:16.201 ! bad level").matched);
+}
+
+/* The AUTO probe recognises all three new formats on their first lines. */
+static void test_new_formats_auto_detected(void)
+{
+    static arena a;
+    static bool  ready;
+    if (!ready) {
+        arena_init(&a, 8192);
+        ready = true;
+    }
+    json_parse_config cfg = limits();
+
+    parsed_line pl = { 0 };
+    const char *kl = "I0203 21:49:52.049002       1 util.go:96] \"owning resource not found in "
+                     "cache\" logger=\"cert-manager.controller\"";
+    CHECK(text_detect(&a, &cfg, kl, strlen(kl), &pl) == TEXT_KLOG);
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+
+    memset(&pl, 0, sizeof(pl));
+    const char *nats = "[7] 2025/02/05 23:24:52.677852 [INF] Starting nats-server";
+    CHECK(text_detect(&a, &cfg, nats, strlen(nats), &pl) == TEXT_NATS);
+
+    memset(&pl, 0, sizeof(pl));
+    const char *redis = "1:M 06 Jan 2021 02:19:16.201 * Ready to accept connections";
+    CHECK(text_detect(&a, &cfg, redis, strlen(redis), &pl) == TEXT_REDIS);
+
+    /* An Argo CD logrus line lands on logfmt, as it always has. */
+    memset(&pl, 0, sizeof(pl));
+    const char *lr = "time=\"2025-10-01T11:20:26Z\" level=info msg=\"finished call\" "
+                     "grpc.code=OK protocol=grpc";
+    CHECK(text_detect(&a, &cfg, lr, strlen(lr), &pl) == TEXT_LOGFMT);
+}
+
 static void test_varnish_console(void)
 {
     parsed_line pl = run(TEXT_VARNISH,
@@ -687,6 +891,12 @@ void suite_text(void)
     test_run("text/spring-default-layout", test_spring_default_layout);
     test_run("text/spring-single-bracket", test_spring_single_bracket);
     test_run("text/spring-joined-trace", test_spring_joined_trace);
+    test_run("text/klog-console", test_klog_console);
+    test_run("text/slog-reads-as-logfmt", test_slog_text_reads_as_logfmt);
+    test_run("text/logrus-reads-as-logfmt", test_logrus_reads_as_logfmt);
+    test_run("text/nats-console", test_nats_console);
+    test_run("text/redis-console", test_redis_console);
+    test_run("text/new-formats-auto-detected", test_new_formats_auto_detected);
     test_run("text/varnish-console", test_varnish_console);
     test_run("text/varnishncsa-reads-as-nginx", test_varnishncsa_reads_as_nginx);
     test_run("text/nextjs-glyph-lines", test_nextjs_glyph_lines);
