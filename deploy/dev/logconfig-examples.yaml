@@ -1,0 +1,55 @@
+# Example LogConfigs for the dev cluster, one per tier.
+#
+#   kubectl apply -f deploy/dev/crds.yaml            # the CRD first
+#   kubectl apply -f deploy/dev/logconfig-examples.yaml
+#   kubectl get lc -A                                # tier, accepted, reason
+#
+# Together they exercise the whole precedence story against the demo
+# workloads: the cluster default catches everything, the demo namespace
+# quiets its sidecars, and the logdemo application takes its own multiline
+# handling on top of both.
+---
+# Cluster default: everything ships to loki. Lives in the control plane's own
+# namespace, which is what makes it cluster-wide -- and is why creating
+# resources there is an operator's privilege, not a team's.
+apiVersion: logagent.dev/v1alpha1
+kind: LogConfig
+metadata:
+  name: default
+  namespace: logagent-dev
+spec:
+  routes:
+    - sinks: [loki]
+---
+# Namespace default for demo: istio-proxy sidecars are noisy, so only their
+# warnings and worse ship; the rest of their records are dropped. Every other
+# container in the namespace falls through to the cluster default above.
+apiVersion: logagent.dev/v1alpha1
+kind: LogConfig
+metadata:
+  name: default
+  namespace: demo
+spec:
+  routes:
+    - match: {container: istio-proxy, minSeverity: warn}
+      sinks: [loki]
+    - match: {container: istio-proxy}
+      action: drop
+---
+# Application-specific: the logdemo app is a Spring Boot service, so its
+# stack traces join into one record. The selector is what makes this the
+# app tier, outranking both defaults for the pods it matches.
+apiVersion: logagent.dev/v1alpha1
+kind: LogConfig
+metadata:
+  name: logdemo
+  namespace: demo
+spec:
+  selector:
+    matchLabels:
+      app: logdemo
+  multiline:
+    - container: logdemo
+      mode: java
+  routes:
+    - sinks: [loki]

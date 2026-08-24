@@ -92,6 +92,36 @@ subjects:
     name: logagent-control-plane
     namespace: logagent-dev
 ---
+# LogConfigs are watched cluster-wide and their verdicts written back, and
+# this is deliberately a *separate* ClusterRole rather than a line added to
+# the agents' one: that role is pods-only and shared by the DaemonSet, and the
+# whole security argument is that agents can read nothing else. Only the
+# control plane gets to see LogConfigs, and only its status may it write.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: logagent-control-plane-logconfigs
+rules:
+  - apiGroups: [logagent.dev]
+    resources: [logconfigs]
+    verbs: [get, list, watch]
+  - apiGroups: [logagent.dev]
+    resources: [logconfigs/status]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: logagent-control-plane-logconfigs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: logagent-control-plane-logconfigs
+subjects:
+  - kind: ServiceAccount
+    name: logagent-control-plane
+    namespace: logagent-dev
+---
 # Created empty rather than left to appear on the first save, so that `kubectl
 # get cm logagent-overrides -o yaml` answers "nothing is overridden" from the
 # moment the cluster is up instead of "not found" -- which reads as a mistake.

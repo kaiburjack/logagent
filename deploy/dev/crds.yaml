@@ -1,0 +1,212 @@
+# The LogConfig custom resource: how an application team configures logging
+# for its own pods without touching the central ConfigMap.
+#
+#   kubectl apply -f deploy/dev/crds.yaml
+#
+# Where a LogConfig lives decides how far it reaches:
+#
+#   in the control plane's own namespace   a cluster-wide default
+#   in any other namespace                 that namespace's default
+#   with spec.selector                     one application, overriding both
+#
+# There are no priorities to choose: placement and the selector are the whole
+# story, and the control plane compiles them into one ordered rule table. The
+# operators' override document still outranks everything a LogConfig says, and
+# the pod annotation (logagent.dev/sinks) still outranks the table entirely.
+#
+# What a LogConfig may say is exactly the per-application surface: where
+# records go (naming sinks the platform defined -- a team cannot invent an
+# endpoint), whether a container's files are read at all, how lines are joined
+# into records, and which text parser applies. Sink definitions, credentials,
+# buffers and limits stay in the platform's ConfigMap on purpose.
+#
+# The schema here is the first line of defence, not the authority: the control
+# plane revalidates every resource -- objects can predate the schema, and CEL
+# rules need a recent apiserver -- and writes the verdict into .status, so
+# `kubectl get logconfigs` shows whether a resource is in force and, if not,
+# why.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: logconfigs.logagent.dev
+spec:
+  group: logagent.dev
+  scope: Namespaced
+  names:
+    kind: LogConfig
+    listKind: LogConfigList
+    plural: logconfigs
+    singular: logconfig
+    shortNames: [lc]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Tier
+          type: string
+          jsonPath: .status.tier
+        - name: Accepted
+          type: string
+          jsonPath: .status.accepted
+        - name: Reason
+          type: string
+          jsonPath: .status.reason
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                # Which pods this applies to. Absent means "every pod in this
+                # namespace" (or in the cluster, from the control plane's
+                # namespace). Present means one application, and makes this
+                # resource outrank the namespace's default. v1alpha1 supports
+                # matchLabels only; all listed labels must match.
+                selector:
+                  type: object
+                  properties:
+                    matchLabels:
+                      type: object
+                      maxProperties: 8
+                      additionalProperties:
+                        type: string
+                        maxLength: 63
+                        pattern: '^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$'
+                  required: [matchLabels]
+
+                # Where records go: an ordered list, first match wins within
+                # this resource. Each entry either names sinks or drops.
+                routes:
+                  type: array
+                  maxItems: 32
+                  items:
+                    type: object
+                    x-kubernetes-validations:
+                      - rule: "has(self.sinks) != has(self.action)"
+                        message: "each route names sinks or says action: drop, not both and not neither"
+                    properties:
+                      match:
+                        type: object
+                        properties:
+                          container:
+                            type: string
+                            maxLength: 256
+                          stream:
+                            type: string
+                            enum: [stdout, stderr]
+                          minSeverity:
+                            type: string
+                            enum: [trace, debug, info, notice, warn, error, fatal]
+                      sinks:
+                        type: array
+                        maxItems: 8
+                        items:
+                          type: string
+                          maxLength: 31
+                          pattern: '^[a-z0-9][a-z0-9_-]*$'
+                      action:
+                        type: string
+                        enum: [drop]
+
+                # Whether files are read at all. `default: false` reads
+                # nothing from the matched pods; `exclude` names containers
+                # (globs) that are never read. A more specific LogConfig can
+                # turn collection back on for what a broader one excluded.
+                collect:
+                  type: object
+                  properties:
+                    default:
+                      type: boolean
+                    exclude:
+                      type: array
+                      maxItems: 16
+                      items:
+                        type: string
+                        maxLength: 256
+
+                # How lines join into records. Ordered; the first entry whose
+                # container glob matches decides. An absent container matches
+                # every container of the selected pods.
+                multiline:
+                  type: array
+                  maxItems: 16
+                  items:
+                    type: object
+                    x-kubernetes-validations:
+                      - rule: "self.mode == 'pattern' || (!has(self.startPattern) && !has(self.continuationPattern))"
+                        message: "startPattern/continuationPattern only apply to mode: pattern"
+                      - rule: "self.mode != 'pattern' || has(self.startPattern) || has(self.continuationPattern)"
+                        message: "mode: pattern needs startPattern or continuationPattern"
+                    required: [mode]
+                    properties:
+                      container:
+                        type: string
+                        maxLength: 256
+                      mode:
+                        type: string
+                        enum: [none, indented, java, python, go, timestamp, pattern]
+                      startPattern:
+                        type: string
+                        maxLength: 256
+                      continuationPattern:
+                        type: string
+                        maxLength: 256
+
+                # Which text parser reads lines that are not JSON. Ordered,
+                # first matching container glob decides.
+                parser:
+                  type: array
+                  maxItems: 16
+                  items:
+                    type: object
+                    required: [mode]
+                    properties:
+                      container:
+                        type: string
+                        maxLength: 256
+                      mode:
+                        type: string
+                        enum: [none, logfmt, istio, envoy]
+
+            # Written by the control plane, never by hand. The flat tier /
+            # accepted / reason mirror what the Accepted condition says,
+            # because printer columns cannot filter into a conditions list.
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                tier:
+                  type: string
+                accepted:
+                  type: string
+                reason:
+                  type: string
+                message:
+                  type: string
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    required: [type, status]
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      observedGeneration:
+                        type: integer
