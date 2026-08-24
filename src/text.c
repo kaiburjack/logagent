@@ -524,12 +524,67 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
 
     token tok[ENVOY_MAX_TOKENS];
     uint32_t n = tokenize(line, len, tok, ENVOY_MAX_TOKENS);
-    if (n < 3)
+    if (n < 2)
         return false;
 
-    /* [start_time] */
-    if (rfc3339_parse(tok[0].s, tok[0].len, &out->ts_ns))
-        out->has_ts = true;
+    const char *end = line + len;
+
+    /* [start_time] -- an access line always opens with the clock. */
+    uint64_t ts_ns  = 0;
+    bool     has_ts = rfc3339_parse(tok[0].s, tok[0].len, &ts_ns);
+
+    /* [ts][pid][level][component] -- the proxy's own log rather than an
+     * access line. Its clock is the access log's when Envoy writes it, but
+     * the shape alone is claim enough; a zoneless clock is not believed. */
+    if (n >= 4 && tok[1].len > 0) {
+        bool digits = true;
+        for (size_t k = 0; k < tok[1].len; k++)
+            if (tok[1].s[k] < '0' || tok[1].s[k] > '9')
+                digits = false;
+        log_severity own;
+        if (digits && log_severity_parse(tok[2].s, tok[2].len, &own)) {
+            const char *m = tok[3].s + tok[3].len;
+            if (m < end && *m == ']')
+                m++;
+            if (m < end && *m == ' ')
+                m++;
+            add_field(scratch, out, cfg, "component", 9, tok[3].s, tok[3].len);
+            if (has_ts) {
+                out->ts_ns  = ts_ns;
+                out->has_ts = true;
+            }
+            out->severity = own;
+            out->msg      = m;
+            out->msg_len  = (size_t)(end - m);
+            out->matched  = true;
+            return true;
+        }
+    }
+
+    if (!has_ts) {
+        /* [INFO] plugin/reload: ... -- CoreDNS, and whoever else leads with
+         * a bare severity word in brackets. The level and the prose are
+         * real; access fields invented from prose (response_code="Running")
+         * are not, which is what falling through here used to do. */
+        log_severity bare;
+        if (!log_severity_parse(tok[0].s, tok[0].len, &bare))
+            return false;
+        const char *m = tok[0].s + tok[0].len;
+        if (m < end && *m == ']')
+            m++;
+        if (m < end && *m == ' ')
+            m++;
+        out->severity = bare;
+        out->msg      = m;
+        out->msg_len  = (size_t)(end - m);
+        out->matched  = true;
+        return true;
+    }
+
+    if (n < 3)
+        return false;
+    out->ts_ns  = ts_ns;
+    out->has_ts = true;
 
     /* "GET /ok HTTP/1.1" */
     const char *req      = tok[1].s;
@@ -2063,9 +2118,8 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
                     } else {
                         add_field(scratch, out, cfg, "path", 4, rest, rrest);
                     }
-                }
-                if (methodish)
                     add_field(scratch, out, cfg, "method", 6, req, (size_t)(s1 - req));
+                }
             }
         }
     }

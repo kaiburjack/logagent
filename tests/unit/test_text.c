@@ -266,6 +266,33 @@ static void test_envoy_severity_from_status(void)
     CHECK(field_is(&pl, "response_code", "404"));
 }
 
+/* The sidecar's own [ts][pid][level][component] lines and the [LEVEL]-led
+ * voices (CoreDNS's, notably) are a level and prose, not access fields --
+ * response_code="Running" is how the old fall-through read them. */
+static void test_envoy_own_and_bracket_severity(void)
+{
+    parsed_line own = run(TEXT_ENVOY,
+                          "[2026-08-22T13:20:11.529Z][19][warning][config] gRPC config "
+                          "stream to xds-grpc closed: 13,");
+    CHECK(own.matched);
+    CHECK(own.severity == LOG_SEV_WARN);
+    CHECK(own.has_ts);
+    CHECK(field_is(&own, "component", "config"));
+    CHECK(!field_is(&own, "response_code", "warning"));
+    CHECK(own.msg_len == strlen("gRPC config stream to xds-grpc closed: 13,"));
+    CHECK(memcmp(own.msg, "gRPC config stream", 18) == 0);
+
+    parsed_line dns =
+        run(TEXT_ENVOY, "[INFO] plugin/reload: Running configuration SHA512 = 1b22");
+    CHECK(dns.matched);
+    CHECK(dns.severity == LOG_SEV_INFO);
+    CHECK(dns.field_count == 0);
+    CHECK(memcmp(dns.msg, "plugin/reload:", 14) == 0);
+
+    /* A bracket that opens neither a clock nor a level is not envoy. */
+    CHECK(!run(TEXT_ENVOY, "[foo] bar baz").matched);
+}
+
 /* One container, two formats, told apart per line -- which is what makes a
  * single rule for the sidecar enough. */
 static void test_istio_mode_handles_both(void)
@@ -1283,6 +1310,7 @@ void suite_text(void)
     test_run("text/istio-go-standard", test_istio_go_standard_line);
     test_run("text/envoy-access-log", test_envoy_access_log);
     test_run("text/envoy-severity", test_envoy_severity_from_status);
+    test_run("text/envoy-own-voice", test_envoy_own_and_bracket_severity);
     test_run("text/istio-both-formats", test_istio_mode_handles_both);
     test_run("text/rejects-other-shapes", test_rejects_other_shapes);
     test_run("text/mode-names", test_mode_names);
