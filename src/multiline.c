@@ -197,6 +197,16 @@ static const struct {
     { "pattern", ML_PATTERN },
 };
 
+multiline_rule multiline_rule_defaults(void)
+{
+    multiline_rule r = { 0 };
+    r.mode             = ML_NONE;
+    r.flush_timeout_ms = 1000;
+    r.max_lines        = 500;
+    r.max_bytes        = 64u * 1024u;
+    return r;
+}
+
 bool multiline_mode_from_name(const char *name, multiline_mode *out)
 {
     for (size_t i = 0; i < LA_ARRAY_LEN(MODES); i++) {

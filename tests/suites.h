@@ -19,6 +19,7 @@ void suite_snappy(void);
 void suite_text(void);
 void suite_podcache(void);
 void suite_overlay(void);
+void suite_logconfig(void);
 void suite_expr(void);
 void suite_matching(void);
 

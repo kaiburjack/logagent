@@ -67,6 +67,12 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
 bool        multiline_mode_from_name(const char *name, multiline_mode *out);
 const char *multiline_mode_name(multiline_mode m);
 
+/* The guard rails a rule carries when nothing says otherwise: no joining,
+ * flush after a second, five hundred lines, 64 KiB. One function rather than
+ * two copies of four numbers, because the configured default and a pushed
+ * document's rules must start from the same place. */
+multiline_rule multiline_rule_defaults(void);
+
 /* True when the rule can ever join anything, i.e. when the tailer needs to
  * carry per-file assembly state at all. */
 static inline bool multiline_active(const multiline_rule *r)

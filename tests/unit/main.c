@@ -19,6 +19,7 @@ int main(void)
         { "snappy", suite_snappy }, { "text", suite_text },
         { "podcache", suite_podcache },
         { "overlay", suite_overlay },
+        { "logconfig", suite_logconfig },
         { "expr", suite_expr },
         { "matching", suite_matching },
     };

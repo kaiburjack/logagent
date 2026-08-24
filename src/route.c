@@ -225,6 +225,28 @@ filter_result filter_check(const filter_set *f, const pod_identity *id, const po
     return include_pending ? FILTER_UNKNOWN : FILTER_REJECT;
 }
 
+/* --------------------------------------------------------------- collect -- */
+
+collect_verdict collect_check(const collect_rule *rules, uint32_t count, const pod_identity *id,
+                              const pod_meta *meta)
+{
+    bool pending = false;
+    for (uint32_t i = 0; i < count; i++) {
+        switch (match_rule_check(&rules[i].match, id, meta)) {
+        case MATCH_YES:
+            if (pending)
+                return COLLECT_UNKNOWN;
+            return rules[i].collect ? COLLECT_READ : COLLECT_SKIP;
+        case MATCH_UNKNOWN:
+            pending = true;
+            break;
+        case MATCH_NO:
+            break;
+        }
+    }
+    return pending ? COLLECT_UNKNOWN : COLLECT_DEFAULT;
+}
+
 /* ----------------------------------------------------------------- route -- */
 
 const route_rule *route_lookup(const route_table *t, const route_input *in,

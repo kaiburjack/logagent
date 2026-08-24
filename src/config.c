@@ -1361,6 +1361,21 @@ static bool bind_route_list(binder *b, yaml_node *n, const char *what, route_sou
         if (allow_catchall) {
             rules[i].priority = (i + 1) * ROUTE_PRIORITY_STEP;
         } else {
+            /* A LogConfig document is compiled by a machine that knows each
+             * rule's tier; a rule arriving without a priority is a compiler
+             * bug, and defaulting it to zero would silently jump the rule
+             * into the override band. It also says which resource it came
+             * from, so a drop can be attributed. */
+            if (src == ROUTE_FROM_LOGCONFIG) {
+                if (!yaml_map_get(item, "priority")) {
+                    berr(b, item->line, "%s has no priority; a compiled rule must say its tier",
+                         path);
+                    return false;
+                }
+                snprintf(sub, sizeof(sub), "%s.origin", path);
+                if (!bind_string(b, item, "origin", sub, &rules[i].origin))
+                    return false;
+            }
             snprintf(sub, sizeof(sub), "%s.priority", path);
             if (!bind_u32(b, item, "priority", sub, 0, UINT32_MAX, &rules[i].priority))
                 return false;
@@ -1549,10 +1564,7 @@ config *config_defaults(void)
 
     parse_config_defaults(&c->json);
 
-    c->multiline.dflt.mode             = ML_NONE;
-    c->multiline.dflt.flush_timeout_ms = 1000;
-    c->multiline.dflt.max_lines        = 500;
-    c->multiline.dflt.max_bytes        = 64u * 1024u;
+    c->multiline.dflt = multiline_rule_defaults();
 
     c->sinks[0].name             = "stdout";
     c->sinks[0].type             = "stdout";
@@ -1913,6 +1925,351 @@ uint32_t config_overlay_generation(const config_overlay *o)
 uint32_t config_overlay_rule_count(const config_overlay *o)
 {
     return o ? o->rule_count : 0;
+}
+
+/* -------------------------------------------------------------- logconfig --
+ *
+ * See config.h. Shaped like the overlay -- a shim config carrying the arena,
+ * the sink names and the route table -- plus the three decision lists that
+ * routing does not have. Machine-written by the control plane, so several
+ * things the overlay tolerates are errors here: a route without a priority,
+ * a version this parser does not speak.
+ */
+struct config_logconfig {
+    config             *shim;
+    collect_rule       *collect;
+    uint32_t            collect_count;
+    multiline_override *multiline;
+    uint32_t            multiline_count;
+    text_override      *text;
+    uint32_t            text_count;
+    char               *doc;
+    size_t              doc_len;
+    uint32_t            rule_count;
+};
+
+static bool bind_lc_collect(binder *b, yaml_node *n, config_logconfig *d)
+{
+    if (!want_kind(b, n, YAML_SEQ, "collect"))
+        return false;
+    if (n->u.seq.count > CONFIG_LOGCONFIG_MAX_RULES) {
+        berr(b, n->line, "%u collect rules; the limit is %u", n->u.seq.count,
+             CONFIG_LOGCONFIG_MAX_RULES);
+        return false;
+    }
+    if (n->u.seq.count == 0)
+        return true;
+
+    collect_rule *rules = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*rules));
+    if (!rules) {
+        berr(b, n->line, "out of memory");
+        return false;
+    }
+    for (uint32_t i = 0; i < n->u.seq.count; i++) {
+        yaml_node *item = n->u.seq.items[i];
+        char       path[48];
+        snprintf(path, sizeof(path), "collect[%u]", i);
+        if (!want_kind(b, item, YAML_MAP, path))
+            return false;
+
+        char sub[96];
+        snprintf(sub, sizeof(sub), "%s.match", path);
+        if (!bind_match(b, item, "match", sub, &rules[i].match))
+            return false;
+        if (!match_rule_is_specific(&rules[i].match)) {
+            berr(b, item->line,
+                 "%s matches everything; a deliberate cluster-wide rule says namespace: \"*\"",
+                 path);
+            return false;
+        }
+        if (!require_file_scoped(b, &rules[i].match, item, sub))
+            return false;
+        if (!yaml_map_get(item, "collect")) {
+            berr(b, item->line, "%s says neither collect: true nor collect: false", path);
+            return false;
+        }
+        snprintf(sub, sizeof(sub), "%s.collect", path);
+        if (!bind_bool(b, item, "collect", sub, &rules[i].collect))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.origin", path);
+        if (!bind_string(b, item, "origin", sub, &rules[i].origin))
+            return false;
+    }
+    d->collect       = rules;
+    d->collect_count = n->u.seq.count;
+    return true;
+}
+
+static bool bind_lc_multiline(binder *b, yaml_node *n, config_logconfig *d)
+{
+    if (!want_kind(b, n, YAML_SEQ, "multiline"))
+        return false;
+    if (n->u.seq.count > CONFIG_LOGCONFIG_MAX_RULES) {
+        berr(b, n->line, "%u multiline rules; the limit is %u", n->u.seq.count,
+             CONFIG_LOGCONFIG_MAX_RULES);
+        return false;
+    }
+    if (n->u.seq.count == 0)
+        return true;
+
+    multiline_override *ov = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*ov));
+    if (!ov) {
+        berr(b, n->line, "out of memory");
+        return false;
+    }
+    for (uint32_t i = 0; i < n->u.seq.count; i++) {
+        yaml_node *item = n->u.seq.items[i];
+        char       path[48];
+        snprintf(path, sizeof(path), "multiline[%u]", i);
+        if (!want_kind(b, item, YAML_MAP, path))
+            return false;
+
+        char sub[96];
+        snprintf(sub, sizeof(sub), "%s.match", path);
+        if (!bind_match(b, item, "match", sub, &ov[i].match))
+            return false;
+        /* File-scoped, not path-only: labels are allowed here, unlike the
+         * configured rules, because this list is resolved in the pipeline
+         * against pod metadata -- and a file whose metadata has not arrived
+         * defers rather than joining wrongly. */
+        if (!require_file_scoped(b, &ov[i].match, item, sub))
+            return false;
+        if (!yaml_map_get(item, "mode")) {
+            berr(b, item->line, "%s has no mode", path);
+            return false;
+        }
+        ov[i].rule = multiline_rule_defaults();
+        if (!bind_multiline_rule(b, item, path, &ov[i].rule))
+            return false;
+        const char *origin = NULL;
+        snprintf(sub, sizeof(sub), "%s.origin", path);
+        if (!bind_string(b, item, "origin", sub, &origin))
+            return false;
+    }
+    d->multiline       = ov;
+    d->multiline_count = n->u.seq.count;
+    return true;
+}
+
+static bool bind_lc_text(binder *b, yaml_node *n, config_logconfig *d)
+{
+    if (!want_kind(b, n, YAML_SEQ, "text"))
+        return false;
+    if (n->u.seq.count > CONFIG_LOGCONFIG_MAX_RULES) {
+        berr(b, n->line, "%u text rules; the limit is %u", n->u.seq.count,
+             CONFIG_LOGCONFIG_MAX_RULES);
+        return false;
+    }
+    if (n->u.seq.count == 0)
+        return true;
+
+    text_override *ov = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*ov));
+    if (!ov) {
+        berr(b, n->line, "out of memory");
+        return false;
+    }
+    for (uint32_t i = 0; i < n->u.seq.count; i++) {
+        yaml_node *item = n->u.seq.items[i];
+        char       path[48];
+        snprintf(path, sizeof(path), "text[%u]", i);
+        if (!want_kind(b, item, YAML_MAP, path))
+            return false;
+
+        char sub[96];
+        snprintf(sub, sizeof(sub), "%s.match", path);
+        if (!bind_match(b, item, "match", sub, &ov[i].match))
+            return false;
+        if (!require_file_scoped(b, &ov[i].match, item, sub))
+            return false;
+
+        yaml_node *m = yaml_map_get(item, "mode");
+        const char *name;
+        if (!m || !yaml_as_string(m, &name) || !text_mode_from_name(name, &ov[i].mode)) {
+            berr(b, m ? m->line : item->line, "%s.mode must be none, logfmt, istio or envoy",
+                 path);
+            return false;
+        }
+        const char *origin = NULL;
+        snprintf(sub, sizeof(sub), "%s.origin", path);
+        if (!bind_string(b, item, "origin", sub, &origin))
+            return false;
+    }
+    d->text       = ov;
+    d->text_count = n->u.seq.count;
+    return true;
+}
+
+config_logconfig *config_logconfig_parse(const config *base, const char *text, size_t len,
+                                         char *err, size_t errcap)
+{
+    const bool sinks_unknown = (base == NULL);
+
+    if (len > CONFIG_LOGCONFIG_MAX_BYTES) {
+        if (errcap)
+            snprintf(err, errcap, "the LogConfig document is %zu bytes; the limit is %u", len,
+                     CONFIG_LOGCONFIG_MAX_BYTES);
+        return NULL;
+    }
+
+    config_logconfig *d = calloc(1, sizeof(*d));
+    if (!d) {
+        if (errcap)
+            snprintf(err, errcap, "out of memory");
+        return NULL;
+    }
+    d->shim = calloc(1, sizeof(*d->shim));
+    d->doc  = malloc(len + 1);
+    if (!d->shim || !d->doc) {
+        config_logconfig_free(d);
+        if (errcap)
+            snprintf(err, errcap, "out of memory");
+        return NULL;
+    }
+    arena_init(&d->shim->arena, 8u * 1024u);
+    d->shim->generation = next_generation();
+    memcpy(d->doc, text, len);
+    d->doc[len] = '\0';
+    d->doc_len  = len;
+
+    /* Copied, not borrowed: the document outlives the configuration it was
+     * parsed against, exactly as the overlay does. */
+    for (uint32_t i = 0; base && i < base->sink_count && i < CONFIG_MAX_SINKS; i++) {
+        d->shim->sinks[i].name = arena_strdup(&d->shim->arena, base->sinks[i].name);
+        if (!d->shim->sinks[i].name) {
+            config_logconfig_free(d);
+            if (errcap)
+                snprintf(err, errcap, "out of memory");
+            return NULL;
+        }
+        d->shim->sink_count++;
+    }
+
+    /* The cleared document: no LogConfigs anywhere. It has to be spellable,
+     * because it is what deleting the last resource pushes. */
+    if (all_space(text, len))
+        return d;
+
+    yaml_error yerr;
+    yaml_node *root = yaml_parse(&d->shim->arena, text, len, &yerr);
+    if (!root) {
+        if (errcap) {
+            if (yerr.line > 0)
+                snprintf(err, errcap, "line %d: %s", yerr.line, yerr.msg);
+            else
+                snprintf(err, errcap, "%s", yerr.msg);
+        }
+        config_logconfig_free(d);
+        return NULL;
+    }
+    if (root->kind != YAML_MAP) {
+        if (errcap)
+            snprintf(err, errcap, "a LogConfig document must be a map with a \"version\" key");
+        config_logconfig_free(d);
+        return NULL;
+    }
+
+    binder b = { .c = d->shim, .err = err, .errcap = errcap, .sinks_unknown = sinks_unknown };
+
+    /* Refused whole rather than picked over: a future control plane that
+     * bumps the version is saying the meaning changed, and running the parts
+     * this parser happens to recognise would apply a policy nobody wrote. */
+    yaml_node  *v = yaml_map_get(root, "version");
+    const char *vs;
+    if (!v || !yaml_as_string(v, &vs)) {
+        berr(&b, root->line, "the document has no version; this agent speaks version 1");
+    } else if (strcmp(vs, "1") != 0) {
+        berr(&b, v->line, "document version \"%s\" is not understood; this agent speaks "
+                          "version 1 (is the control plane newer than this agent?)",
+             vs);
+    }
+
+    bool ok = !b.failed;
+
+    yaml_node *n;
+    if (ok && (n = yaml_map_get(root, "routes")) != NULL) {
+        if (n->kind == YAML_SEQ && n->u.seq.count > CONFIG_LOGCONFIG_MAX_ROUTES) {
+            berr(&b, n->line, "%u routes; the limit is %u, because every record is tested "
+                              "against them",
+                 n->u.seq.count, CONFIG_LOGCONFIG_MAX_ROUTES);
+            ok = false;
+        } else {
+            ok = bind_route_list(&b, n, "routes", ROUTE_FROM_LOGCONFIG, &d->shim->routes);
+        }
+    }
+    if (ok && (n = yaml_map_get(root, "collect")) != NULL)
+        ok = bind_lc_collect(&b, n, d);
+    if (ok && (n = yaml_map_get(root, "multiline")) != NULL)
+        ok = bind_lc_multiline(&b, n, d);
+    if (ok && (n = yaml_map_get(root, "text")) != NULL)
+        ok = bind_lc_text(&b, n, d);
+
+    const char *unknown_key  = NULL;
+    int         unknown_line = 0;
+    if (ok && find_unused(root, &unknown_key, &unknown_line)) {
+        berr(&b, unknown_line, "unknown setting \"%s\"", unknown_key);
+        ok = false;
+    }
+
+    if (!ok || b.failed) {
+        config_logconfig_free(d);
+        return NULL;
+    }
+
+    d->rule_count =
+        d->shim->routes.count + d->collect_count + d->multiline_count + d->text_count;
+    return d;
+}
+
+void config_logconfig_free(config_logconfig *d)
+{
+    if (!d)
+        return;
+    config_free(d->shim);
+    free(d->doc);
+    free(d);
+}
+
+const route_table *config_logconfig_routes(const config_logconfig *d)
+{
+    return d ? &d->shim->routes : NULL;
+}
+
+const collect_rule *config_logconfig_collect(const config_logconfig *d, uint32_t *count)
+{
+    *count = d ? d->collect_count : 0;
+    return d ? d->collect : NULL;
+}
+
+const multiline_override *config_logconfig_multiline(const config_logconfig *d, uint32_t *count)
+{
+    *count = d ? d->multiline_count : 0;
+    return d ? d->multiline : NULL;
+}
+
+const text_override *config_logconfig_text(const config_logconfig *d, uint32_t *count)
+{
+    *count = d ? d->text_count : 0;
+    return d ? d->text : NULL;
+}
+
+const char *config_logconfig_document(const config_logconfig *d)
+{
+    return d ? d->doc : "";
+}
+
+size_t config_logconfig_document_len(const config_logconfig *d)
+{
+    return d ? d->doc_len : 0;
+}
+
+uint32_t config_logconfig_generation(const config_logconfig *d)
+{
+    return d ? d->shim->generation : 0;
+}
+
+uint32_t config_logconfig_rule_count(const config_logconfig *d)
+{
+    return d ? d->rule_count : 0;
 }
 
 text_mode config_text_for(const config *c, const pod_identity *id)

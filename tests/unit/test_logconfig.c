@@ -1,0 +1,477 @@
+/* test_logconfig.c -- the compiled LogConfig document.
+ *
+ * The document is machine-written by the control plane, which changes what
+ * strictness means: an overlay tolerates what a person plausibly leaves out,
+ * this parser refuses it, because an omission here is a compiler bug on the
+ * other end of a socket. The cases mirror test_overlay.c where the two share
+ * a binder and diverge exactly where the documents do -- version, mandatory
+ * priorities, the collect list, and multiline rules that may name labels.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "config.h"
+#include "suites.h"
+#include "test.h"
+
+static char g_err[CONFIG_ERROR_MAX];
+
+static const char *BASE =
+    "sinks:\n"
+    "  - name: loki\n"
+    "    type: loki\n"
+    "    url: http://loki:3100/loki/api/v1/push\n"
+    "  - name: out\n"
+    "    type: stdout\n"
+    "routes:\n"
+    "  - match: {}\n"
+    "    sinks: [out]\n";
+
+static config *base_config(void)
+{
+    char    err[CONFIG_ERROR_MAX] = { 0 };
+    config *c                     = config_parse(BASE, strlen(BASE), err, sizeof(err));
+    if (!c)
+        test_failf(__FILE__, __LINE__, "the base configuration did not load: %s", err);
+    return c;
+}
+
+static config_logconfig *parse(const config *base, const char *text)
+{
+    g_err[0] = '\0';
+    return config_logconfig_parse(base, text, strlen(text), g_err, sizeof(g_err));
+}
+
+static void reject(const config *base, const char *text, const char *hint)
+{
+    config_logconfig *d = parse(base, text);
+    CHECK(d == NULL);
+    if (d) {
+        config_logconfig_free(d);
+        return;
+    }
+    CHECK(g_err[0] != '\0');
+    if (hint && !strstr(g_err, hint))
+        test_failf(__FILE__, __LINE__, "error \"%s\" does not mention \"%s\"", g_err, hint);
+}
+
+/* ------------------------------------------------------------------------- */
+
+static void test_empty_is_the_cleared_document(void)
+{
+    config *base = base_config();
+    if (!base)
+        return;
+
+    /* Deleting the last LogConfig in the cluster pushes an empty document,
+     * and it must apply -- silence cannot tell an agent its rules are gone. */
+    const char *blank[] = { "", "\n", "   \n\t\n" };
+    for (size_t i = 0; i < sizeof(blank) / sizeof(blank[0]); i++) {
+        config_logconfig *d = parse(base, blank[i]);
+        CHECK(d != NULL);
+        if (!d) {
+            test_failf(__FILE__, __LINE__, "blank[%zu] was refused: %s", i, g_err);
+            continue;
+        }
+        CHECK_U64(config_logconfig_rule_count(d), 0);
+        CHECK(config_logconfig_routes(d)->count == 0);
+        config_logconfig_free(d);
+    }
+    config_free(base);
+}
+
+static void test_version_is_mandatory_and_exact(void)
+{
+    config *base = base_config();
+    if (!base)
+        return;
+
+    reject(base, "routes: []\n", "version");
+    /* A version 2 document means the meaning changed. Applying the parts this
+     * parser recognises would run a policy nobody wrote. */
+    reject(base,
+           "version: 2\n"
+           "routes:\n"
+           "  - match: {namespace: a}\n"
+           "    priority: 40\n"
+           "    sinks: [loki]\n",
+           "version");
+
+    config_free(base);
+}
+
+static void test_all_four_sections_bind(void)
+{
+    config *base = base_config();
+    if (!base)
+        return;
+
+    config_logconfig *d = parse(base,
+                                "version: 1\n"
+                                "routes:\n"
+                                "  - origin: payments/checkout\n"
+                                "    priority: 40\n"
+                                "    match: {namespace: payments, where: 'label.app == "
+                                "\"checkout\"'}\n"
+                                "    sinks: [loki]\n"
+                                "  - origin: logagent-dev/default\n"
+                                "    priority: 80\n"
+                                "    match: {namespace: \"*\"}\n"
+                                "    sinks: [out]\n"
+                                "collect:\n"
+                                "  - origin: payments/checkout\n"
+                                "    match: {namespace: payments, container: istio-proxy}\n"
+                                "    collect: false\n"
+                                "multiline:\n"
+                                "  - origin: payments/checkout\n"
+                                "    match: {namespace: payments, label: app=checkout}\n"
+                                "    mode: java\n"
+                                "text:\n"
+                                "  - origin: payments/checkout\n"
+                                "    match: {namespace: payments, container: gw}\n"
+                                "    mode: istio\n");
+    CHECK(d != NULL);
+    if (!d) {
+        test_failf(__FILE__, __LINE__, "refused: %s", g_err);
+        config_free(base);
+        return;
+    }
+
+    const route_table *t = config_logconfig_routes(d);
+    CHECK_U64(t->count, 2);
+    if (t->count == 2) {
+        CHECK(t->rules[0].source == ROUTE_FROM_LOGCONFIG);
+        CHECK_STR(t->rules[0].origin, "payments/checkout");
+        CHECK_U64(t->rules[0].priority, 40);
+        CHECK_U64(t->rules[0].sinks, 1u); /* loki is sink 0 in the base */
+        CHECK(t->rules[0].match.where != NULL);
+        CHECK_STR(t->rules[1].match.namespace_, "*");
+        CHECK_U64(t->rules[1].priority, 80);
+    }
+
+    uint32_t            n  = 0;
+    const collect_rule *cr = config_logconfig_collect(d, &n);
+    CHECK_U64(n, 1);
+    if (n == 1) {
+        CHECK(!cr[0].collect);
+        CHECK_STR(cr[0].origin, "payments/checkout");
+        CHECK_STR(cr[0].match.container, "istio-proxy");
+    }
+
+    const multiline_override *ml = config_logconfig_multiline(d, &n);
+    CHECK_U64(n, 1);
+    if (n == 1) {
+        CHECK(ml[0].rule.mode == ML_JAVA);
+        /* The built-in guard rails, not any configuration file's: one
+         * document must mean the same thing on every node. */
+        CHECK_U64(ml[0].rule.flush_timeout_ms, 1000);
+        CHECK_U64(ml[0].rule.max_lines, 500);
+        CHECK_U64(ml[0].rule.max_bytes, 64u * 1024u);
+        CHECK_STR(ml[0].match.label.key, "app");
+    }
+
+    const text_override *tx = config_logconfig_text(d, &n);
+    CHECK_U64(n, 1);
+    if (n == 1)
+        CHECK(tx[0].mode == TEXT_ISTIO);
+
+    CHECK_U64(config_logconfig_rule_count(d), 5);
+    config_logconfig_free(d);
+    config_free(base);
+}
+
+static void test_routes_are_strict(void)
+{
+    config *base = base_config();
+    if (!base)
+        return;
+
+    /* No priority: a compiled rule that does not say its tier is a compiler
+     * bug, and defaulting to zero would jump it into the override band. */
+    reject(base,
+           "version: 1\n"
+           "routes:\n"
+           "  - match: {namespace: a}\n"
+           "    sinks: [loki]\n",
+           "priority");
+
+    /* A sink this agent does not have refuses the whole document; the
+     * previous one stays in force. Same rule as the overlay. */
+    reject(base,
+           "version: 1\n"
+           "routes:\n"
+           "  - match: {namespace: a}\n"
+           "    priority: 40\n"
+           "    sinks: [nowhere]\n",
+           "nowhere");
+
+    /* Match-everything is still refused: the compiler spells a deliberate
+     * cluster-wide rule namespace: "*". */
+    reject(base,
+           "version: 1\n"
+           "routes:\n"
+           "  - match: {}\n"
+           "    priority: 80\n"
+           "    sinks: [loki]\n",
+           "matches everything");
+
+    config_free(base);
+}
+
+static void test_collect_is_strict(void)
+{
+    config *base = base_config();
+    if (!base)
+        return;
+
+    /* The verdict itself is not optional. */
+    reject(base,
+           "version: 1\n"
+           "collect:\n"
+           "  - match: {namespace: a}\n",
+           "collect");
+
+    /* An unconditional collect: false is the collection analogue of the
+     * shadow-everything override. */
+    reject(base,
+           "version: 1\n"
+           "collect:\n"
+           "  - match: {}\n"
+           "    collect: false\n",
+           "matches everything");
+
+    /* Record-scoped conditions cannot decide whether to read a file. */
+    reject(base,
+           "version: 1\n"
+           "collect:\n"
+           "  - match: {namespace: a, stream: stderr}\n"
+           "    collect: false\n",
+           "stream");
+
+    /* Labels are fine: the watcher defers until the pod cache can answer. */
+    config_logconfig *d = parse(base,
+                                "version: 1\n"
+                                "collect:\n"
+                                "  - match: {label: noisy=true}\n"
+                                "    collect: false\n");
+    CHECK(d != NULL);
+    if (!d)
+        test_failf(__FILE__, __LINE__, "refused: %s", g_err);
+    config_logconfig_free(d);
+    config_free(base);
+}
+
+static void test_multiline_may_name_labels_but_not_records(void)
+{
+    config *base = base_config();
+    if (!base)
+        return;
+
+    /* The relaxation: a configured multiline rule is path-only because the
+     * tailer cannot wait, but this list is resolved in the pipeline against
+     * pod metadata, so labels are allowed... */
+    config_logconfig *d = parse(base,
+                                "version: 1\n"
+                                "multiline:\n"
+                                "  - match: {label: app=checkout}\n"
+                                "    mode: python\n");
+    CHECK(d != NULL);
+    if (!d)
+        test_failf(__FILE__, __LINE__, "refused: %s", g_err);
+    config_logconfig_free(d);
+
+    /* ...record conditions are still not: a join rule is per file. */
+    reject(base,
+           "version: 1\n"
+           "multiline:\n"
+           "  - match: {min_severity: error}\n"
+           "    mode: java\n",
+           "min_severity");
+
+    /* And a rule with no mode does nothing, which nobody compiled on purpose. */
+    reject(base,
+           "version: 1\n"
+           "multiline:\n"
+           "  - match: {namespace: a}\n",
+           "mode");
+
+    /* Pattern rules keep bind_multiline_rule's own checks. */
+    reject(base,
+           "version: 1\n"
+           "multiline:\n"
+           "  - match: {namespace: a}\n"
+           "    mode: java\n"
+           "    start: \"x*\"\n",
+           "pattern");
+
+    config_free(base);
+}
+
+static void test_text_needs_a_mode(void)
+{
+    config *base = base_config();
+    if (!base)
+        return;
+
+    reject(base,
+           "version: 1\n"
+           "text:\n"
+           "  - match: {namespace: a}\n",
+           "mode");
+    reject(base,
+           "version: 1\n"
+           "text:\n"
+           "  - match: {namespace: a}\n"
+           "    mode: csv\n",
+           "mode");
+
+    config_free(base);
+}
+
+static void test_unknown_keys_refuse_the_document(void)
+{
+    config *base = base_config();
+    if (!base)
+        return;
+
+    reject(base,
+           "version: 1\n"
+           "tier: app\n",
+           "unknown setting");
+    reject(base,
+           "version: 1\n"
+           "routes:\n"
+           "  - match: {namespace: a}\n"
+           "    priority: 40\n"
+           "    sinks: [loki]\n"
+           "    tier: app\n",
+           "unknown setting");
+
+    config_free(base);
+}
+
+static void test_the_document_outlives_the_configuration(void)
+{
+    config *base = base_config();
+    if (!base)
+        return;
+
+    config_logconfig *d = parse(base,
+                                "version: 1\n"
+                                "routes:\n"
+                                "  - origin: a/b\n"
+                                "    priority: 60\n"
+                                "    match: {namespace: payments}\n"
+                                "    sinks: [loki]\n");
+    CHECK(d != NULL);
+    if (!d) {
+        config_free(base);
+        return;
+    }
+
+    /* A reload frees the configuration this was parsed against. Nothing in
+     * the document may point into that arena. */
+    config_free(base);
+
+    const route_table *t = config_logconfig_routes(d);
+    CHECK_U64(t->count, 1);
+    if (t->count == 1) {
+        CHECK_STR(t->rules[0].match.namespace_, "payments");
+        CHECK_STR(t->rules[0].origin, "a/b");
+        CHECK_U64(t->rules[0].sinks, 1u);
+    }
+    CHECK(strstr(config_logconfig_document(d), "payments") != NULL);
+    config_logconfig_free(d);
+}
+
+static void test_shape_check_without_a_base(void)
+{
+    /* The control plane validating its own compiled output has no agent
+     * configuration; a NULL base takes sink names on trust, like the
+     * overlay's. */
+    config_logconfig *d = parse(NULL,
+                                "version: 1\n"
+                                "routes:\n"
+                                "  - origin: a/b\n"
+                                "    priority: 40\n"
+                                "    match: {namespace: a}\n"
+                                "    sinks: [whatever]\n");
+    CHECK(d != NULL);
+    if (!d) {
+        test_failf(__FILE__, __LINE__, "refused: %s", g_err);
+        return;
+    }
+    CHECK_U64(config_logconfig_rule_count(d), 1);
+    config_logconfig_free(d);
+}
+
+/* -------------------------------------------------------- collect_check -- */
+
+/* pod_identity's fields are mutable because they normally point into buffers
+ * the watcher owns; a test's literals need the same cast the podcache suite
+ * uses. */
+static pod_identity id_of(const char *ns, const char *pod, const char *container)
+{
+    return (pod_identity){ .namespace_ = (char *)ns, .pod = (char *)pod,
+                           .container = (char *)container };
+}
+
+static void test_collect_check_first_match_wins(void)
+{
+    collect_rule rules[2] = { 0 };
+    rules[0].match.container = "istio-proxy";
+    rules[0].collect         = false;
+    rules[1].match.namespace_ = "payments";
+    rules[1].collect          = true;
+
+    pod_identity id = id_of("payments", "p", "istio-proxy");
+
+    /* The first rule decides; the second never speaks. */
+    CHECK(collect_check(rules, 2, &id, NULL) == COLLECT_SKIP);
+
+    id = id_of("payments", "p", "app");
+    CHECK(collect_check(rules, 2, &id, NULL) == COLLECT_READ);
+
+    id = id_of("other", "p", "app");
+    CHECK(collect_check(rules, 2, &id, NULL) == COLLECT_DEFAULT);
+}
+
+static void test_collect_check_unknown_poisons(void)
+{
+    /* A label rule with no pod cache is undecidable. In front of a decisive
+     * match it leaves the answer open -- it might have decided differently --
+     * and behind one it is never consulted. */
+    collect_rule rules[2] = { 0 };
+    rules[0].match.label.key = "noisy";
+    rules[0].collect         = false;
+    rules[1].match.namespace_ = "payments";
+    rules[1].collect          = true;
+
+    pod_identity id = id_of("payments", "p", "c");
+    CHECK(collect_check(rules, 2, &id, NULL) == COLLECT_UNKNOWN);
+
+    /* Swapped, the decisive rule is first and the pending one is shadowed. */
+    collect_rule swapped[2] = { rules[1], rules[0] };
+    CHECK(collect_check(swapped, 2, &id, NULL) == COLLECT_READ);
+
+    /* Undecidable with nothing decisive after it: still unknown. */
+    id = id_of("other", "p", "c");
+    CHECK(collect_check(rules, 2, &id, NULL) == COLLECT_UNKNOWN);
+}
+
+void suite_logconfig(void)
+{
+    test_run("logconfig/empty-is-the-cleared-document", test_empty_is_the_cleared_document);
+    test_run("logconfig/version-is-mandatory-and-exact", test_version_is_mandatory_and_exact);
+    test_run("logconfig/all-four-sections-bind", test_all_four_sections_bind);
+    test_run("logconfig/routes-are-strict", test_routes_are_strict);
+    test_run("logconfig/collect-is-strict", test_collect_is_strict);
+    test_run("logconfig/multiline-labels-not-records",
+             test_multiline_may_name_labels_but_not_records);
+    test_run("logconfig/text-needs-a-mode", test_text_needs_a_mode);
+    test_run("logconfig/unknown-keys-refuse", test_unknown_keys_refuse_the_document);
+    test_run("logconfig/outlives-the-configuration", test_the_document_outlives_the_configuration);
+    test_run("logconfig/shape-check-without-a-base", test_shape_check_without_a_base);
+    test_run("logconfig/collect-first-match-wins", test_collect_check_first_match_wins);
+    test_run("logconfig/collect-unknown-poisons", test_collect_check_unknown_poisons);
+}

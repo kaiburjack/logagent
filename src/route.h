@@ -237,6 +237,32 @@ filter_result filter_check(const filter_set *f, const pod_identity *id, const po
 /* Whether any rule in the set needs the pod cache. */
 bool filter_needs_meta(const filter_set *f);
 
+/* --------------------------------------------------------------- collect --
+ *
+ * Whether a file is read at all, said by a pushed LogConfig document rather
+ * than by the configured include/exclude lists. Ordered, first match wins --
+ * which is what lets an application-tier "collect: true" defeat a namespace
+ * default's "collect: false" purely by being compiled in front of it, where
+ * include/exclude sets have no way to put anything back. */
+typedef struct {
+    match_rule  match;
+    bool        collect;
+    const char *origin; /* namespace/name of the resource this came from */
+} collect_rule;
+
+typedef enum {
+    COLLECT_DEFAULT = 0, /* no rule matched; the configured filters decide */
+    COLLECT_READ,
+    COLLECT_SKIP,
+    COLLECT_UNKNOWN, /* ask again once the pod cache knows this pod */
+} collect_verdict;
+
+/* First decisive match wins, with filter_check's discipline: a rule that
+ * cannot be decided yet, sitting in front of one that matched, leaves the
+ * whole answer open -- it might have decided differently. */
+collect_verdict collect_check(const collect_rule *rules, uint32_t count, const pod_identity *id,
+                              const pod_meta *meta);
+
 /* ----------------------------------------------------------------- route -- */
 
 /* The gap between two configured rules' priorities. Rules written in a

@@ -440,6 +440,66 @@ size_t             config_overlay_text_len(const config_overlay *o);
 uint32_t           config_overlay_generation(const config_overlay *o);
 uint32_t           config_overlay_rule_count(const config_overlay *o);
 
+/* -------------------------------------------------------------- logconfig --
+ *
+ * The compiled LogConfig document: what the control plane makes of every
+ * LogConfig custom resource in the cluster, pushed whole to every agent. It
+ * is machine-written, never typed, and carries four sections:
+ *
+ *     version: 1
+ *     routes:                        the routes:/overrides: language, plus a
+ *       - origin: payments/checkout  mandatory priority (the tier band) and
+ *         priority: 40               the resource each rule came from
+ *         match: {namespace: payments, where: 'label.app == "checkout"'}
+ *         sinks: [loki]
+ *     collect:                       ordered, first match wins, consulted
+ *       - origin: payments/checkout  before the configured include/exclude
+ *         match: {namespace: payments, container: istio-proxy}
+ *         collect: false
+ *     multiline:                     ordered; may match on labels, unlike the
+ *       - origin: payments/checkout  configured rules, because resolution
+ *         match: {namespace: payments}  waits for pod metadata (see pipeline)
+ *         mode: java
+ *     text:                          ordered, same shape
+ *       - origin: payments/checkout
+ *         match: {namespace: payments, container: gw}
+ *         mode: istio
+ *
+ * `version` is mandatory and this parser speaks exactly 1: a document from a
+ * future control plane is refused whole and the previous one stays in force,
+ * never half-applied. An empty or whitespace-only document is the cleared
+ * state -- no LogConfigs anywhere -- and must be spellable for the same
+ * reason the empty overlay is.
+ *
+ * Everything else follows the overlay's rules: all-or-nothing refusal, sink
+ * names resolved against `base` (NULL checks shape only, for the control
+ * plane validating its own output), nothing borrowed from `base`, and no
+ * rule may match everything -- the compiler spells a deliberate cluster-wide
+ * rule `namespace: "*"`.
+ *
+ * The ceilings are above the overlay's because this document aggregates a
+ * whole cluster's resources, and below what one NDJSON frame and a
+ * subscriber's stream buffer can carry alongside a pod snapshot. */
+#define CONFIG_LOGCONFIG_MAX_BYTES  (512u * 1024u)
+#define CONFIG_LOGCONFIG_MAX_ROUTES 1024u
+#define CONFIG_LOGCONFIG_MAX_RULES  1024u /* per non-route section */
+
+typedef struct config_logconfig config_logconfig;
+
+config_logconfig *config_logconfig_parse(const config *base, const char *text, size_t len,
+                                         char *err, size_t errcap);
+void              config_logconfig_free(config_logconfig *d);
+
+const route_table        *config_logconfig_routes(const config_logconfig *d);
+const collect_rule       *config_logconfig_collect(const config_logconfig *d, uint32_t *count);
+const multiline_override *config_logconfig_multiline(const config_logconfig *d, uint32_t *count);
+const text_override      *config_logconfig_text(const config_logconfig *d, uint32_t *count);
+const char               *config_logconfig_document(const config_logconfig *d);
+size_t                    config_logconfig_document_len(const config_logconfig *d);
+uint32_t                  config_logconfig_generation(const config_logconfig *d);
+/* Rules across all four sections; what the "is anything in force" gauge shows. */
+uint32_t config_logconfig_rule_count(const config_logconfig *d);
+
 /* The multiline rule that applies to a file, by its path-derived identity. */
 const multiline_rule *config_multiline_for(const config *c, const pod_identity *id);
 
