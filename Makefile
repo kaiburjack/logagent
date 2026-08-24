@@ -239,8 +239,8 @@ ifeq ($(ASAN),1)
 endif
 override MBEDTLS_CFLAGS += -ffunction-sections -fdata-sections
 
-.PHONY: all test itest analyze analyze-gcc analyze-clang analyze-cppcheck analyze-tidy \
-        fuzz fuzz-build fuzz-regress valgrind leakdrill \
+.PHONY: all test itest analyze analyze-all analyze-gcc analyze-clang analyze-cppcheck \
+        analyze-tidy fuzz fuzz-build fuzz-regress valgrind leakdrill \
         static static-amd64 static-arm64 native-static clean
 
 all: $(BIN)
@@ -286,22 +286,39 @@ itest: $(BIN) $(ITEST_BIN)
 
 # ------------------------------------------------------------------ analyze --
 #
-# Static analysis, run on demand rather than on every build: these take minutes
-# where a build takes seconds, and a check nobody can afford to run is a check
-# nobody runs.
+# Static analysis, run on demand rather than on every build: a cold pass is a
+# minute of CPU, and a check nobody can afford to run is a check nobody runs.
+# Which is why every analyzer below leaves a stamp per file: a warm `make
+# analyze` re-examines what changed and nothing else, and the target
+# parallelizes itself -- no -j to remember.
 #
 # The rule is that `make analyze` is clean before a release. Everything here is
 # a real finding or a suppression with a reason next to it -- an analyzer with
 # a backlog of known-noise reports the same as an analyzer with a new bug.
-ANALYZE_DIR := $(BUILD)/analyze
-ANALYZE_GCC := $(patsubst src/%.c,$(ANALYZE_DIR)/%.gcc,$(SRC))
+ANALYZE_DIR   := $(BUILD)/analyze
+ANALYZE_GCC   := $(patsubst src/%.c,$(ANALYZE_DIR)/%.gcc,$(SRC))
+ANALYZE_CLANG := $(patsubst src/%.c,$(ANALYZE_DIR)/%.clang,$(SRC))
+ANALYZE_TIDY  := $(patsubst src/%.c,$(ANALYZE_DIR)/%.tidy,$(SRC))
 
-analyze: analyze-gcc analyze-clang analyze-cppcheck analyze-tidy
+# CPPFLAGS carries -MMD for the build's own objects, whose dependency file is
+# derived from -o -- which is /dev/null here. Strip it and have each stamp say
+# where its dependency file goes instead: the .d files are what lets a header
+# edit re-analyze exactly the files that include it.
+ANALYZE_CPPFLAGS := $(filter-out -MMD -MP,$(CPPFLAGS))
+ANALYZE_DEP := $(ANALYZE_GCC:.gcc=.gcc.d) $(ANALYZE_CLANG:.clang=.clang.d) \
+               $(ANALYZE_TIDY:.tidy=.tidy.d)
+
+# Recursive on purpose: the analyzers are independent and everything under
+# them is a per-file rule, so one -j here is the whole difference between a
+# serial minute and a busy machine.
+NPROC := $(shell nproc 2>/dev/null || echo 4)
+analyze:
+	@$(MAKE) --no-print-directory -j$(NPROC) analyze-all
+
+analyze-all: analyze-gcc analyze-clang analyze-cppcheck analyze-tidy
 
 # GCC's own analyzer: path-sensitive and interprocedural, so it reasons about
-# what a caller did rather than one function at a time. That is also why it is
-# slow, and why each file gets a stamp -- `make -j8 analyze` then does the
-# eight-way thing, and an unchanged file is not re-analysed.
+# what a caller did rather than one function at a time.
 #
 # -Werror on purpose: a finding that does not fail the target is a finding
 # somebody scrolls past.
@@ -310,7 +327,8 @@ analyze-gcc: $(ANALYZE_GCC)
 
 $(ANALYZE_DIR)/%.gcc: src/%.c
 	@mkdir -p $(@D)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -fanalyzer -Werror -c -o /dev/null $<
+	$(CC) $(ANALYZE_CPPFLAGS) $(CFLAGS) -MMD -MP -MF $(@:.gcc=.gcc.d) -MT $@ \
+	    -fanalyzer -Werror -c -o /dev/null $<
 	@touch $@
 
 # A second frontend, run twice over each file: once as the clang static
@@ -321,16 +339,24 @@ $(ANALYZE_DIR)/%.gcc: src/%.c
 # -analyzer-werror, because --analyze reports its findings and exits zero
 # regardless: without it the target prints a division-by-zero report and then
 # says it is clean.
-analyze-clang:
-	@command -v $(CLANG) >/dev/null || { echo "analyze: no $(CLANG); skipping"; exit 0; }
-	@set -e; for f in $(SRC); do \
-	    $(CLANG) $(CPPFLAGS) -std=c11 -O2 $(WARNINGS_CLANG) $(filter-out $(WARNINGS_GCC),$(WARNINGS)) \
-	        --analyze -Xanalyzer -analyzer-output=text -Xanalyzer -analyzer-werror \
-	        $$f -o /dev/null; \
-	    $(CLANG) $(CPPFLAGS) -std=c11 -O2 $(WARNINGS_CLANG) $(filter-out $(WARNINGS_GCC),$(WARNINGS)) \
-	        -Werror -c -o /dev/null $$f; \
-	done
+CLANG_ANALYZE_FLAGS := $(ANALYZE_CPPFLAGS) -std=c11 -O2 $(WARNINGS_CLANG) \
+                       $(filter-out $(WARNINGS_GCC),$(WARNINGS))
+
+ifneq ($(shell command -v $(CLANG) 2>/dev/null),)
+analyze-clang: $(ANALYZE_CLANG)
 	@echo "analyze-clang: clean"
+
+$(ANALYZE_DIR)/%.clang: src/%.c
+	@mkdir -p $(@D)
+	$(CLANG) $(CLANG_ANALYZE_FLAGS) --analyze -Xanalyzer -analyzer-output=text \
+	    -Xanalyzer -analyzer-werror $< -o /dev/null
+	$(CLANG) $(CLANG_ANALYZE_FLAGS) -MMD -MP -MF $(@:.clang=.clang.d) -MT $@ \
+	    -Werror -c -o /dev/null $<
+	@touch $@
+else
+analyze-clang:
+	@echo "analyze: no $(CLANG); skipping"
+endif
 
 # cppcheck reaches conclusions the other two do not -- unused struct members
 # and dead conditions, mostly, which is how a 4 KB scratch buffer nobody reads
@@ -363,10 +389,22 @@ analyze-cppcheck:
 # The clang-analyzer-* checks overlap analyze-clang above and are kept anyway:
 # clang-tidy runs them with this project's configuration rather than the
 # defaults, and the duplicate costs seconds.
-analyze-tidy: $(ANALYZE_DIR)/compile_commands.json
-	@command -v $(CLANG_TIDY) >/dev/null || { echo "analyze: no $(CLANG_TIDY); skipping"; exit 0; }
-	$(CLANG_TIDY) -p $(ANALYZE_DIR) --warnings-as-errors='*' --quiet $(SRC)
+# clang-tidy generates no dependency file of its own, so a preprocessor pass
+# writes one; against the second of grinding through a file's checks it is
+# nothing, and it is what lets the stamp trust itself.
+ifneq ($(shell command -v $(CLANG_TIDY) 2>/dev/null),)
+analyze-tidy: $(ANALYZE_TIDY)
 	@echo "analyze-tidy: clean"
+
+$(ANALYZE_DIR)/%.tidy: src/%.c $(ANALYZE_DIR)/compile_commands.json
+	@mkdir -p $(@D)
+	@$(CC) $(ANALYZE_CPPFLAGS) -MM -MP -MT $@ -MF $(@:.tidy=.tidy.d) $<
+	$(CLANG_TIDY) -p $(ANALYZE_DIR) --warnings-as-errors='*' --quiet $<
+	@touch $@
+else
+analyze-tidy:
+	@echo "analyze: no $(CLANG_TIDY); skipping"
+endif
 
 # The "arguments" form, one JSON string per flag, rather than "command" with
 # the whole line in one string. Two of our flags carry embedded quotes --
@@ -568,3 +606,4 @@ clean:
 	rm -rf $(BUILD)
 
 -include $(DEP)
+-include $(ANALYZE_DEP)

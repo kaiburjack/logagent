@@ -1002,6 +1002,10 @@ static int stub_metadata_body(const it_stub *s, const char *path, unsigned token
  * closing per request is what lets them take turns. */
 static void stub_serve(it_stub *s, int lfd)
 {
+    /* A client that timed out and hung up must surface as a failed write,
+     * not as the death of the apiserver every other client still needs. */
+    signal(SIGPIPE, SIG_IGN);
+
     static char body[256 * 1024];
     unsigned    tokens  = 0;
     unsigned    watches = 0;
@@ -1136,7 +1140,14 @@ static void stub_serve(it_stub *s, int lfd)
 
                 bool is_watch = strstr(req.path, "watch=1") != NULL;
                 if (is_watch) {
+                    /* Consumed on delivery: the client rewatches within
+                     * 250ms of this stream closing, and an event replayed
+                     * onto the next stream would re-create what a DELETED
+                     * just removed. One watch, one delivery, like the real
+                     * thing. */
                     size_t plen = stub_read_file(s, "lcwatch", payload, sizeof(payload));
+                    if (plen)
+                        stub_write_file(s, "lcwatch", "");
                     stub_write_u64(s, "lcwatches", stub_read_count(s, "lcwatches") + 1);
                     n = snprintf(resp, sizeof(resp),
                                  "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
@@ -1420,6 +1431,11 @@ void it_stub_set_watch(const it_stub *s, const char *ndjson)
 void it_stub_set_logconfigs(const it_stub *s, const char *json)
 {
     stub_write_file(s, "logconfigs", json);
+}
+
+void it_stub_set_logconfig_watch(const it_stub *s, const char *ndjson)
+{
+    stub_write_file(s, "lcwatch", ndjson);
 }
 
 unsigned it_stub_logconfig_statuses(const it_stub *s)

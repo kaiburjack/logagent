@@ -192,6 +192,11 @@ unsigned it_stub_watches(const it_stub *s);
  * the CRD-not-installed case; seed a LogConfigList JSON to install it. Status
  * patches are captured verbatim (one per line) and counted. */
 void     it_stub_set_logconfigs(const it_stub *s, const char *json);
+/* The fast lane for a mid-run change: the client rewatches within 250ms of
+ * a stream ending, where a relist waits for the resync timer. Events are
+ * served once and consumed. Keep the list in agreement -- a resync can
+ * still land, and the list is what it reads. */
+void     it_stub_set_logconfig_watch(const it_stub *s, const char *ndjson);
 unsigned it_stub_logconfig_statuses(const it_stub *s);
 size_t   it_stub_logconfig_status_body(const it_stub *s, char *out, size_t cap);
 

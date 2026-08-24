@@ -4941,24 +4941,20 @@ static void scenario_override_priority_places_the_rule(void)
         it_free_lines(&l);
     }
 
-    /* The same rule in front of everything takes both. */
+    /* The same rule in front of everything takes both. The second rule
+     * matches nothing and is there so the rules gauge moving from one to two
+     * says the new document is in force before anything gets written. */
     resp = it_http_send(ce.ui, "PUT", "/api/overrides",
                         "overrides:\n"
                         "  - match: {namespace: prod}\n"
+                        "    action: drop\n"
+                        "  - match: {namespace: nowhere}\n"
                         "    action: drop\n",
                         &status);
     CHECK_U64(status, 200);
     free(resp);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 2, 8000));
 
-    unsigned long long matched = 0;
-    for (int i = 0; i < 80; i++) {
-        if (it_metric(e.port, "logagent_overlay_matched_total", &matched) && matched >= 3)
-            break;
-        it_sleep_ms(100);
-    }
-
-    unsigned long long before = 0;
-    it_metric(e.port, "logagent_records_emitted_total", &before);
     write_lines(keep, 2, "now taken by the override too");
     write_lines(drop, 2, "still dropped");
     it_wait_settled(e.out, 600, 3000);
@@ -6754,14 +6750,19 @@ static void scenario_logconfig_collect_off_stops_reading(void)
     CHECK(expect_lines(&e, 2, 8000));
 
     /* The resource appears: a namespace default turning the app container
-     * off. The next relist compiles and pushes it; the agent's scan poke
-     * retires the live file. */
+     * off. The watch delivers it, the control plane compiles and pushes it,
+     * and the agent's scan poke retires the live file. */
     it_stub_set_logconfigs(&ce.api,
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"51\"},\"items\":["
                            "{\"metadata\":{\"uid\":\"lc-off\",\"namespace\":\"prod\","
                            "\"name\":\"default\",\"resourceVersion\":\"52\",\"generation\":1},"
                            "\"spec\":{\"collect\":{\"exclude\":[\"app\"]}}}]}");
+    it_stub_set_logconfig_watch(&ce.api,
+                                "{\"type\":\"ADDED\",\"object\":"
+                                "{\"metadata\":{\"uid\":\"lc-off\",\"namespace\":\"prod\","
+                                "\"name\":\"default\",\"resourceVersion\":\"52\",\"generation\":1},"
+                                "\"spec\":{\"collect\":{\"exclude\":[\"app\"]}}}}\n");
     CHECK(it_wait_metric(e.port, "logagent_files_retired_collect_total", 1, 10000));
     CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 0, 8000));
 
@@ -6774,6 +6775,11 @@ static void scenario_logconfig_collect_off_stops_reading(void)
     it_stub_set_logconfigs(&ce.api,
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"60\"},\"items\":[]}");
+    it_stub_set_logconfig_watch(&ce.api,
+                                "{\"type\":\"DELETED\",\"object\":"
+                                "{\"metadata\":{\"uid\":\"lc-off\",\"namespace\":\"prod\","
+                                "\"name\":\"default\",\"resourceVersion\":\"60\",\"generation\":1},"
+                                "\"spec\":{\"collect\":{\"exclude\":[\"app\"]}}}}\n");
     bool revived = false;
     for (int i = 0; i < 100 && !revived; i++) {
         write_lines(log, 1, "after the rule lifted");
@@ -6949,6 +6955,12 @@ static void scenario_logconfig_multiline_by_label(void)
     it_stub_set_logconfigs(&ce.api,
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"60\"},\"items\":[]}");
+    it_stub_set_logconfig_watch(&ce.api,
+                                "{\"type\":\"DELETED\",\"object\":"
+                                "{\"metadata\":{\"uid\":\"lc-ml\",\"namespace\":\"prod\","
+                                "\"name\":\"checkout\",\"resourceVersion\":\"60\",\"generation\":1},"
+                                "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"
+                                "\"multiline\":[{\"container\":\"app\",\"mode\":\"java\"}]}}}\n");
     bool cleared = false;
     for (int i = 0; i < 100 && !cleared; i++) {
         unsigned long long rules = 99;
