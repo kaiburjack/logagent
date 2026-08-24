@@ -111,6 +111,7 @@ typedef struct {
     int         cfg_ifd;
     loop_timer *reload_timer;
     loop_timer *checkpoint_timer;
+    loop_timer *tick_bound; /* callback-less: bounds the sleep to the ticks' nearest deadline */
     uint64_t    checkpoint_ticks;
     uint64_t    start_mono_ms;
 
@@ -755,12 +756,13 @@ static void on_logconfig_pushed(void *ud, const char *text, size_t len)
     logconfig_apply(ud, text, len, true);
 }
 
-static void podsrc_tick(agent *a, uint64_t now)
+static uint64_t podsrc_tick(agent *a, uint64_t now)
 {
     if (a->k8s)
-        k8s_tick(a->k8s, now);
-    else if (a->cpc)
-        cpclient_tick(a->cpc, now);
+        return k8s_tick(a->k8s, now);
+    if (a->cpc)
+        return cpclient_tick(a->cpc, now);
+    return 60000;
 }
 
 static bool podsrc_ready(const agent *a)
@@ -797,18 +799,25 @@ static bool read_secret(const char *path, char *out, size_t cap)
  * fan-out, both driven from here for the same reason the agent's is. */
 static bool cp_work(void *ud)
 {
-    agent *a = ud;
-    k8s_tick(a->k8s, loop_now_ms(a->loop));
-    if (a->store)
-        cpstore_tick(a->store, loop_now_ms(a->loop));
-    if (a->agent_cfg)
-        cpstore_tick(a->agent_cfg, loop_now_ms(a->loop));
+    agent   *a    = ud;
+    uint64_t now  = loop_now_ms(a->loop);
+    uint64_t next = k8s_tick(a->k8s, now);
+    uint64_t w;
+    if (a->store && (w = cpstore_tick(a->store, now)) < next)
+        next = w;
+    if (a->agent_cfg && (w = cpstore_tick(a->agent_cfg, now)) < next)
+        next = w;
     if (a->lc_watch) {
-        k8s_tick(a->lc_watch, loop_now_ms(a->loop));
+        if ((w = k8s_tick(a->lc_watch, now)) < next)
+            next = w;
         metric_set(a->m_lc_available, k8s_absent(a->lc_watch) ? 0 : 1);
     }
-    if (a->lc)
-        lcstore_tick(a->lc, loop_now_ms(a->loop));
+    if (a->lc && (w = lcstore_tick(a->lc, now)) < next)
+        next = w;
+
+    if (next == 0)
+        return true;
+    loop_timer_set(a->loop, a->tick_bound, next);
     return false;
 }
 
@@ -1026,6 +1035,7 @@ static int run_control_plane(agent *a)
         return 1;
     sample_gauges(a);
 
+    a->tick_bound = loop_timer_new(a->loop, NULL, NULL);
     loop_set_work(a->loop, cp_work, a);
     log_info("logagent %s control plane started", LOGAGENT_VERSION);
     int rc = loop_run(a->loop) == 0 ? 0 : 1;
@@ -1041,8 +1051,14 @@ static bool agent_work(void *ud)
     uint64_t now = loop_now_ms(a->loop);
     /* Whichever pod-metadata client exists is driven from here rather than
      * from a timer of its own: it has to make progress even when no logs are
-     * moving, and the work function is the one thing that always runs. */
-    podsrc_tick(a, now);
+     * moving, and the work function is the one thing that always runs. Its
+     * next deadline bounds the loop's sleep, or a reconnect due in 250ms
+     * would wait for unrelated I/O to wake the loop. */
+    uint64_t next = podsrc_tick(a, now);
+    if (next == 0)
+        more = true;
+    else
+        loop_timer_set(a->loop, a->tick_bound, next);
 
     /* A file held back by a label filter is reconsidered only on a full tree
      * scan, so the answer it was waiting for could sit in the cache for a
@@ -1753,6 +1769,7 @@ int main(int argc, char **argv)
     if (!a.checkpoint_timer)
         goto out;
 
+    a.tick_bound = loop_timer_new(a.loop, NULL, NULL);
     loop_set_work(a.loop, agent_work, &a);
     sample_gauges(&a);
 
