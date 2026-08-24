@@ -178,6 +178,7 @@ static void test_quoting_and_comments(void)
                          "hashed: \"a # b\"\n"
                          "escaped: \"line\\nbreak\\ttab\"\n"
                          "single: 'it''s here'\n"
+                         "apo: don't-match-* # note\n"
                          "url: http://loki.loki-dev:3100/loki/api/v1/push\n"
                          "\n"
                          "   # indented comment on its own line\n"
@@ -190,6 +191,9 @@ static void test_quoting_and_comments(void)
     CHECK_STR(scalar_of(n, "hashed"), "a # b");
     CHECK_STR(scalar_of(n, "escaped"), "line\nbreak\ttab");
     CHECK_STR(scalar_of(n, "single"), "it's here");
+    /* An apostrophe mid-scalar is a character, not an opener; the comment
+     * after it still comes off. */
+    CHECK_STR(scalar_of(n, "apo"), "don't-match-*");
     /* The first ':' followed by a space is the separator, so a URL survives. */
     CHECK_STR(scalar_of(n, "url"), "http://loki.loki-dev:3100/loki/api/v1/push");
     CHECK_STR(scalar_of(n, "after"), "1");
@@ -197,7 +201,8 @@ static void test_quoting_and_comments(void)
 
 static void test_conversions(void)
 {
-    yaml_node *n = parse("t: true\nf: no\nnum: 1_000\nsize: 64KB\ndur: 250ms\nbad: hello\n");
+    yaml_node *n = parse("t: true\nf: no\nnum: 1_000\nsize: 64KB\ndur: 250ms\nbad: hello\n"
+                         "und: _\n");
     CHECK(n != NULL);
     if (!n)
         return;
@@ -209,6 +214,8 @@ static void test_conversions(void)
     CHECK(yaml_as_bool(yaml_map_get(n, "f"), &b) && !b);
     CHECK(yaml_as_u64(yaml_map_get(n, "num"), &v));
     CHECK_U64(v, 1000);
+    /* Underscores alone are not a number, let alone zero. */
+    CHECK(!yaml_as_u64(yaml_map_get(n, "und"), &v));
     CHECK(yaml_as_size(yaml_map_get(n, "size"), &v));
     CHECK_U64(v, 65536);
     CHECK(yaml_as_duration(yaml_map_get(n, "dur"), &v));

@@ -814,7 +814,13 @@ static int entry_cmp(const void *pa, const void *pb)
     int c = strcmp(a->ns, b->ns);
     if (c)
         return c;
-    return strcmp(a->name, b->name);
+    c = strcmp(a->name, b->name);
+    if (c)
+        return c;
+    /* Total on purpose: two UIDs can share ns/name for the moment a delete
+     * and a recreate straddle a tick, and byte-identical output on every
+     * replica is the contract. */
+    return strcmp(a->uid, b->uid);
 }
 
 static void compile(lcstore *s)

@@ -282,10 +282,20 @@ static char *flatten(const json_value *obj, uint32_t max_count, uint32_t *out_co
             break;
         if (!m->value || m->value->kind != JSON_STRING)
             continue;
-        if (b.len + m->key_len + m->value->u.str.len + 2 > PODCACHE_MAX_META_BYTES)
+        /* The blob is walked with strlen, so a decoded \u0000 inside a key
+         * or value would shift every later boundary. Truncated at the NUL:
+         * the walk stays in agreement with what was stored. */
+        size_t      klen = m->key_len, vlen = m->value->u.str.len;
+        const char *knul = memchr(m->key, '\0', klen);
+        const char *vnul = memchr(m->value->u.str.s, '\0', vlen);
+        if (knul)
+            klen = (size_t)(knul - m->key);
+        if (vnul)
+            vlen = (size_t)(vnul - m->value->u.str.s);
+        if (b.len + klen + vlen + 2 > PODCACHE_MAX_META_BYTES)
             break;
-        if (buf_append(&b, m->key, m->key_len) != 0 || buf_append(&b, "", 1) != 0 ||
-            buf_append(&b, m->value->u.str.s, m->value->u.str.len) != 0 ||
+        if (buf_append(&b, m->key, klen) != 0 || buf_append(&b, "", 1) != 0 ||
+            buf_append(&b, m->value->u.str.s, vlen) != 0 ||
             buf_append(&b, "", 1) != 0) {
             buf_free(&b);
             *out_count = 0;

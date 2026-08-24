@@ -878,6 +878,26 @@ static void test_text_rules_honor_labels(void)
     /* No cache at all: unanswerable, so the rule does not apply. */
     CHECK(config_text_for_meta(c, &id, NULL) == TEXT_NONE);
 
+    /* And the pipeline can see both halves of why: the rules read metadata,
+     * and for this container the answer is not in yet -- which is what makes
+     * the accept-time deferral hold the file instead of locking the default
+     * parser in. */
+    CHECK(config_text_needs_meta(c));
+    CHECK(config_text_undecided(c, &id, NULL));
+
+    /* Path-scoped rules need none of that. */
+    config *plain = load("parse:\n"
+                         "  text:\n"
+                         "    rules:\n"
+                         "      - { match: { container: app }, mode: logfmt }\n"
+                         "routes:\n  - { match: {}, sinks: [stdout] }\n");
+    CHECK(plain != NULL);
+    if (plain) {
+        CHECK(!config_text_needs_meta(plain));
+        CHECK(!config_text_undecided(plain, &id, NULL));
+        config_free(plain);
+    }
+
     /* The path-only resolver never could see the condition; the meta-aware
      * one exists so that it does. (A fake cache lives in test_matching.c;
      * here the point is only the unanswerable case and the default.) */

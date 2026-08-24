@@ -2317,6 +2317,26 @@ text_mode config_text_for_meta(const config *c, const pod_identity *id, const po
     return c->text.dflt;
 }
 
+bool config_text_needs_meta(const config *c)
+{
+    for (uint32_t i = 0; i < c->text.rule_count; i++)
+        if (match_rule_needs_meta(&c->text.rules[i].match))
+            return true;
+    return false;
+}
+
+bool config_text_undecided(const config *c, const pod_identity *id, const pod_meta *meta)
+{
+    for (uint32_t i = 0; i < c->text.rule_count; i++) {
+        match_result r = match_rule_check(&c->text.rules[i].match, id, meta);
+        if (r == MATCH_YES)
+            return false;
+        if (r == MATCH_UNKNOWN)
+            return true;
+    }
+    return false;
+}
+
 const multiline_rule *config_multiline_for(const config *c, const pod_identity *id)
 {
     for (uint32_t i = 0; i < c->multiline.rule_count; i++) {

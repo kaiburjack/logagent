@@ -262,6 +262,16 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
         if (mr != UINT32_MAX || tr != UINT32_MAX || sr != UINT32_MAX)
             continue;
 
+        /* One field per name. Routing already reads the first, and a sink
+         * that maps fields onto a keyed namespace would have a whole batch
+         * refused over a repeat. */
+        bool repeat = false;
+        for (uint32_t d = 0; d < out->field_count && !repeat; d++)
+            repeat = out->fields[d].key_len == m->key_len &&
+                     memcmp(out->fields[d].key, m->key, m->key_len) == 0;
+        if (repeat)
+            continue;
+
         log_field *f = &out->fields[out->field_count];
         f->key       = m->key;
         f->key_len   = (uint32_t)m->key_len;

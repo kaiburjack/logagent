@@ -134,6 +134,16 @@ static void test_istio_operational_line(void)
 /* The trailing pairs are context, not part of the message. This line is real:
  * "id=2" used to arrive twice, once as metadata and once glued to the end of
  * the message. */
+/* One tab is not yet an istio line. Declining must leave the output
+ * untouched -- the AUTO probe and the ISTIO cascade both rely on it -- or a
+ * timestamp left behind replaces the CRI clock on a line nothing matched. */
+static void test_istio_decline_leaves_no_trace(void)
+{
+    parsed_line pl = run(TEXT_ISTIO, "2026-08-22T13:10:33.737257Z\tonly one tab");
+    CHECK(!pl.matched);
+    CHECK(!pl.has_ts);
+}
+
 static void test_istio_message_excludes_trailing_pairs(void)
 {
     parsed_line pl = run(TEXT_ISTIO,
@@ -488,6 +498,18 @@ static void test_nginx_access_log(void)
     CHECK(pl.severity == LOG_SEV_WARN);
     CHECK(field_is(&pl, "response_code", "404"));
     CHECK(field_is(&pl, "path", "/missing-3"));
+
+    /* A fabricated clock is refused, not folded into a plausible one: the
+     * 99ths would shift the timestamp silently, and a year that far out
+     * wraps uint64 nanoseconds. */
+    pl = run(TEXT_NGINX,
+             "127.0.0.1 - - [99/Aug/2026:99:99:99 +0000] \"GET / HTTP/1.1\" 200 1 \"-\" "
+             "\"-\" \"-\"");
+    CHECK(!pl.matched);
+    pl = run(TEXT_NGINX,
+             "127.0.0.1 - - [24/Aug/9999:10:49:01 +0000] \"GET / HTTP/1.1\" 200 1 \"-\" "
+             "\"-\" \"-\"");
+    CHECK(!pl.matched);
 }
 
 static void test_nginx_error_log(void)
@@ -657,6 +679,7 @@ void suite_text(void)
     test_run("text/nextjs-glyph-lines", test_nextjs_glyph_lines);
     test_run("text/nextjs-error-stack", test_nextjs_error_stack);
     test_run("text/nginx-access-log", test_nginx_access_log);
+    test_run("text/istio-decline-leaves-no-trace", test_istio_decline_leaves_no_trace);
     test_run("text/nginx-error-log", test_nginx_error_log);
     test_run("text/nginx-auto-detected", test_nginx_auto_detected);
     test_run("text/auto-detection-probe", test_auto_detection_probe);

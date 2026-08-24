@@ -214,6 +214,17 @@ static void test_field_lifting(void)
     check_field(&pl, "list", "[1,2]");
 }
 
+/* One field per name: the first wins, the same answer routing gives, and a
+ * sink mapping fields onto a keyed namespace never sees a repeat. */
+static void test_duplicate_keys_lift_once(void)
+{
+    setup();
+    parsed_line pl;
+    CHECK(run("{\"msg\":\"hi\",\"a\":\"1\",\"a\":\"2\"}", &pl));
+    CHECK_U64(pl.field_count, 1);
+    check_field(&pl, "a", "1");
+}
+
 static void test_field_limits(void)
 {
     setup();
@@ -309,6 +320,7 @@ void suite_parse(void)
     test_run("parse/numeric-timestamp-overflow", test_numeric_timestamp_overflow);
     test_run("parse/severity-spellings", test_severity_spellings);
     test_run("parse/field-lifting", test_field_lifting);
+    test_run("parse/duplicate-keys-lift-once", test_duplicate_keys_lift_once);
     test_run("parse/field-limits", test_field_limits);
     test_run("parse/disabled", test_disabled_and_oversized);
     test_run("parse/wrong-typed-keys", test_wrong_typed_keys);

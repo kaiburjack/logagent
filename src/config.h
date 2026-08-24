@@ -520,6 +520,18 @@ const multiline_rule *config_multiline_for(const config *c, const pod_identity *
 text_mode config_text_for_meta(const config *c, const pod_identity *id,
                                const struct pod_meta *meta);
 
+/* Whether any configured parse.text rule reads pod labels or annotations:
+ * the resolver above answers differently once metadata arrives, so a memo
+ * over it must watch the metadata generation too. */
+bool config_text_needs_meta(const config *c);
+
+/* Whether the configured text rules cannot be resolved for this container
+ * yet -- some rule is UNKNOWN before any is YES. The accept-time deferral
+ * holds the file on this, so no file is locked to a parser chosen while its
+ * pod was unknown. */
+bool config_text_undecided(const config *c, const pod_identity *id,
+                           const struct pod_meta *meta);
+
 /* The text parsing mode for a container, from parse.text.rules and its
  * default. TEXT_NONE means a line that is not JSON stays a plain message. */
 text_mode config_text_for(const config *c, const pod_identity *id);

@@ -274,10 +274,13 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
     if (!t1)
         return false;
 
-    size_t ts_len = (size_t)(t1 - line);
-    if (!rfc3339_parse(line, ts_len, &out->ts_ns))
+    /* Into a local first: both tabs have to exist before anything touches
+     * `out`, or a declined line leaves a timestamp behind for the cascade
+     * after this parser to trust. */
+    size_t   ts_len = (size_t)(t1 - line);
+    uint64_t ts_ns  = 0;
+    if (!rfc3339_parse(line, ts_len, &ts_ns))
         return false;
-    out->has_ts = true;
 
     const char *rest     = t1 + 1;
     size_t      rest_len = len - ts_len - 1;
@@ -285,6 +288,9 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
     const char *t2 = memchr(rest, '\t', rest_len);
     if (!t2)
         return false;
+
+    out->ts_ns  = ts_ns;
+    out->has_ts = true;
 
     size_t       lvl_len = (size_t)(t2 - rest);
     log_severity sev;
@@ -583,12 +589,17 @@ static bool ngx_access_time(const char *s, size_t len, uint64_t *out_ns)
     int oh, om;
     if (!ngx_two(s + 22, &oh) || !ngx_two(s + 24, &om))
         return false;
+    /* Two digits is not yet a clock, and log lines are arbitrary bytes. The
+     * same discipline as rfc3339_parse: a date that cannot be represented is
+     * refused, never folded into a plausible-looking one. */
+    if (day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 60 || oh > 23 || om > 59)
+        return false;
     int64_t off = (int64_t)oh * 3600 + (int64_t)om * 60;
     if (s[21] == '-')
         off = -off;
 
     int64_t secs = ngx_days_from_civil(year, mon, day) * 86400 + hh * 3600 + mm * 60 + ss - off;
-    if (secs < 0)
+    if (secs < 0 || (uint64_t)secs > UINT64_MAX / 1000000000ull)
         return false;
     *out_ns = (uint64_t)secs * 1000000000ull;
     return true;

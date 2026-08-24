@@ -173,13 +173,23 @@ static bool split_lines(yparser *p, const char *text, size_t len)
             } else if (in_sq) {
                 if (ch == '\'')
                     in_sq = false;
-            } else if (ch == '"') {
-                in_dq = true;
-            } else if (ch == '\'') {
-                in_sq = true;
-            } else if (ch == '#' && (k == c || is_space(text[k - 1]))) {
-                stop = k;
-                break;
+            } else {
+                /* A quoted scalar only starts where a scalar can start:
+                 * after structure or space. An apostrophe inside a plain
+                 * scalar (don't) is a literal character, and reading it as
+                 * an opener would swallow the rest of the line, trailing
+                 * comment and all. */
+                char prev     = k == c ? '\0' : text[k - 1];
+                bool at_start = k == c || is_space(prev) || prev == ':' || prev == ',' ||
+                                prev == '[' || prev == '{' || prev == '-';
+                if (ch == '"' && at_start) {
+                    in_dq = true;
+                } else if (ch == '\'' && at_start) {
+                    in_sq = true;
+                } else if (ch == '#' && (k == c || is_space(prev))) {
+                    stop = k;
+                    break;
+                }
             }
         }
         while (stop > c && is_space(text[stop - 1]))
@@ -856,7 +866,8 @@ bool yaml_as_u64(const yaml_node *n, uint64_t *out)
     if (!yaml_as_string(n, &s) || !*s)
         return false;
 
-    uint64_t v = 0;
+    uint64_t v     = 0;
+    bool     digit = false;
     for (const char *p = s; *p; p++) {
         if (*p == '_')
             continue; /* 1_000_000 is legal YAML and readable in a config */
@@ -864,8 +875,11 @@ bool yaml_as_u64(const yaml_node *n, uint64_t *out)
             return false;
         if (v > (UINT64_MAX - 9) / 10)
             return false;
-        v = v * 10 + (uint64_t)(*p - '0');
+        v     = v * 10 + (uint64_t)(*p - '0');
+        digit = true;
     }
+    if (!digit)
+        return false; /* "_" alone is not zero */
     *out = v;
     return true;
 }

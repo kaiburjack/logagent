@@ -40,6 +40,7 @@ struct pipeline {
      * pod-cache generation lookup only when something could use it. */
     bool    lc_ml_needs_meta;
     bool    lc_text_needs_meta;
+    bool    cfg_text_needs_meta;
     metric *overlay_matched;
     metric *logconfig_matched;
     metric *lc_unresolved;
@@ -216,7 +217,8 @@ static text_mode text_mode_for(pipeline *p, const source *src)
      * same address, and "same pointer, same config generation" would then hand
      * a new container the parser resolved for the old one. */
     uint32_t doc_gen  = config_logconfig_generation(p->lc);
-    uint32_t meta_gen = p->lc_text_needs_meta ? meta_generation(p) : 0;
+    uint32_t meta_gen = (p->lc_text_needs_meta || p->cfg_text_needs_meta) ? meta_generation(p)
+                                                                          : 0;
     if (p->tmemo_src != src || p->tmemo_ino != src->ino ||
         p->tmemo_gen != p->cfg->generation || p->tmemo_doc_gen != doc_gen ||
         p->tmemo_meta_gen != meta_gen) {
@@ -514,6 +516,10 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
     p->sinks      = sinks;
     p->sink_count = sink_count;
 
+    /* Whether any configured text rule reads pod metadata: the parser memo's
+     * meta generation and the accept-time deferral are both gated on it. */
+    p->cfg_text_needs_meta = config_text_needs_meta(cfg);
+
     /* Before anything can route by it. A failure here is reported by
      * rebuild_merged and leaves routing on the configured table, which is what
      * this call just installed. */
@@ -708,6 +714,10 @@ filter_result pipeline_accept_file(void *ud, const pod_identity *id)
         return FILTER_UNKNOWN;
     const text_override *tr = config_logconfig_text(p->lc, &n);
     if (n && lc_first_match(&tr[0].match, sizeof(*tr), n, id, &p->meta) == -2)
+        return FILTER_UNKNOWN;
+    /* The configured text rules can read metadata too, and a parser locked
+     * in before the pod is known is the same unrecoverable start. */
+    if (p->cfg_text_needs_meta && config_text_undecided(p->cfg, id, &p->meta))
         return FILTER_UNKNOWN;
     return FILTER_ACCEPT;
 }

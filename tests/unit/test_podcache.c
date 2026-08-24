@@ -87,6 +87,34 @@ static void test_not_yet_is_not_no(void)
     arena_free(&a);
 }
 
+/* A decoded \u0000 inside a label value would desynchronise the
+ * NUL-delimited blob every later pair lives in. Truncated at the NUL
+ * instead: the walk and the store stay in agreement and the neighbours keep
+ * their values. */
+static void test_embedded_nul_cannot_shift_the_blob(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    podcache *pc = fresh(false);
+    CHECK(pc != NULL);
+    if (!pc)
+        return;
+
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    pod_identity id = id_of("prod", "api-0", UUID_A);
+
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1",
+                               "{\"a\":\"x\\u0000y\",\"b\":\"ok\"}", NULL, NULL)));
+    podcache_set_synced(pc, true);
+
+    CHECK_STR(m.label(m.ud, &id, "b"), "ok");
+    CHECK_STR(m.label(m.ud, &id, "a"), "x");
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
 /* Four memos across the agent key off the generation counter, so it moving
  * when nothing it holds has changed makes every open file re-resolve its
  * labels for the same answer. The apiserver sends MODIFIED for every status
@@ -306,6 +334,8 @@ static void test_full_cache_refuses_new_pods(void)
 void suite_podcache(void)
 {
     test_run("podcache/not-yet-is-not-no", test_not_yet_is_not_no);
+    test_run("podcache/embedded-nul-cannot-shift-the-blob",
+             test_embedded_nul_cannot_shift_the_blob);
     test_run("podcache/generation-only-on-change", test_generation_moves_only_on_change);
     test_run("podcache/older-update-ignored", test_older_update_is_ignored);
     test_run("podcache/sweep-respects-watermark", test_sweep_keeps_what_the_snapshot_could_not_know);
