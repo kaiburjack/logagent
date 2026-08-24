@@ -52,6 +52,14 @@ spec:
         - name: varnish
           image: docker.io/library/varnish:6.0
           imagePullPolicy: Never
+          # A demo cache, not a production one: varnishd's default two pools
+          # of a hundred threads apiece, times four majors, is most of a pid
+          # ceiling on its own (see the node limit raised in devpod.sh).
+          args: ["-p", "thread_pools=1", "-p", "thread_pool_min=10", "-p", "thread_pool_max=100"]
+          startupProbe:
+            tcpSocket: {port: 80}
+            periodSeconds: 1
+            failureThreshold: 120
           volumeMounts:
             - {name: vcl, mountPath: /etc/varnish/default.vcl, subPath: default.vcl}
             - {name: vsm, mountPath: /var/lib/varnish}
@@ -118,6 +126,14 @@ spec:
         - name: varnish
           image: docker.io/library/varnish:7
           imagePullPolicy: Never
+          # A demo cache, not a production one: varnishd's default two pools
+          # of a hundred threads apiece, times four majors, is most of a pid
+          # ceiling on its own (see the node limit raised in devpod.sh).
+          args: ["-p", "thread_pools=1", "-p", "thread_pool_min=10", "-p", "thread_pool_max=100"]
+          startupProbe:
+            tcpSocket: {port: 80}
+            periodSeconds: 1
+            failureThreshold: 120
           volumeMounts:
             - {name: vcl, mountPath: /etc/varnish/default.vcl, subPath: default.vcl}
             - {name: vsm, mountPath: /var/lib/varnish}
@@ -184,6 +200,14 @@ spec:
         - name: varnish
           image: docker.io/library/varnish:8
           imagePullPolicy: Never
+          # A demo cache, not a production one: varnishd's default two pools
+          # of a hundred threads apiece, times four majors, is most of a pid
+          # ceiling on its own (see the node limit raised in devpod.sh).
+          args: ["-p", "thread_pools=1", "-p", "thread_pool_min=10", "-p", "thread_pool_max=100"]
+          startupProbe:
+            tcpSocket: {port: 80}
+            periodSeconds: 1
+            failureThreshold: 120
           volumeMounts:
             - {name: vcl, mountPath: /etc/varnish/default.vcl, subPath: default.vcl}
             - {name: vsm, mountPath: /var/lib/varnish}
@@ -250,6 +274,14 @@ spec:
         - name: varnish
           image: docker.io/library/varnish:9
           imagePullPolicy: Never
+          # A demo cache, not a production one: varnishd's default two pools
+          # of a hundred threads apiece, times four majors, is most of a pid
+          # ceiling on its own (see the node limit raised in devpod.sh).
+          args: ["-p", "thread_pools=1", "-p", "thread_pool_min=10", "-p", "thread_pool_max=100"]
+          startupProbe:
+            tcpSocket: {port: 80}
+            periodSeconds: 1
+            failureThreshold: 120
           volumeMounts:
             - {name: vcl, mountPath: /etc/varnish/default.vcl, subPath: default.vcl}
             - {name: vsm, mountPath: /var/lib/varnish}

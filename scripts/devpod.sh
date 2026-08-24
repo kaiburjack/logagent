@@ -91,6 +91,26 @@ up)
         kind create cluster --config "$tmp"
         rm -f "$tmp"
     fi
+    # podman caps a container at 2048 tasks, and this cluster idles around
+    # 1800: one rollout burst -- two varnishd generations at ~200 threads
+    # each, a JVM booting -- and clone() fails node-wide, which surfaces as
+    # runc "Resource temporarily unavailable" and varnishd children dying in
+    # pthread_create. The limit lives in the node's cgroup on the podman
+    # machine, and `podman update` cannot set it (it trips an unrelated
+    # healthcheck validation), so it is written there directly. Docker sets
+    # no such default, so only the podman branch needs it.
+    if [ "$(engine)" = podman ]; then
+        node_id=$(podman inspect "$CLUSTER-control-plane" --format '{{.Id}}' 2>/dev/null)
+        if [ -n "$node_id" ]; then
+            # Two levels carry the limit -- the libpod scope and the nested
+            # `container` cgroup under it -- and the effective ceiling is
+            # their minimum, so both are raised.
+            scope="/sys/fs/cgroup/machine.slice/libpod-$node_id.scope"
+            podman machine ssh \
+                "echo 16384 | sudo tee $scope/pids.max $scope/container/pids.max" \
+                >/dev/null 2>&1 || echo "devpod: could not raise the node's pid limit" >&2
+        fi
+    fi
     # A Pod's spec is immutable apart from its image, so a builder created
     # before a change to this manifest cannot be updated into the new one --
     # apply fails and says so. Replace it instead: it holds nothing but a
