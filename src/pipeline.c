@@ -442,7 +442,7 @@ pipeline *pipeline_new(void)
      * whole reason to count it separately. */
     p->fam[PM_TEXT] =
         metrics_definev("logagent_text_parsed_total", METRIC_COUNTER,
-                        "Log lines a text parser recognised (logfmt, istio, envoy) and lifted.",
+                        "Log lines a text parser recognised (logfmt, spring, nginx and the rest) and lifted.",
                         W, SOURCE_LABEL_COUNT);
     p->fam[PM_FIELDS] = metrics_definev("logagent_fields_lifted_total", METRIC_COUNTER,
                                         "Key/value pairs lifted out of log lines by either parser.", W, SOURCE_LABEL_COUNT);
@@ -810,6 +810,17 @@ static void settle_dropped(const entry *e)
         source_ack(e->src, seq);
 }
 
+/* Which document a matched rule came from, counted once per record that
+ * settles on it -- past every backpressure retry, or one full sink would
+ * inflate the "is the override matching anything" signal on every attempt. */
+static void count_matched(pipeline *p, const route_rule *r)
+{
+    if (r && r->source == ROUTE_FROM_OVERRIDE)
+        metric_inc(p->overlay_matched);
+    else if (r && r->source == ROUTE_FROM_LOGCONFIG)
+        metric_inc(p->logconfig_matched);
+}
+
 bool pipeline_emit(void *ud, const entry *e)
 {
     pipeline *p = ud;
@@ -872,9 +883,12 @@ bool pipeline_emit(void *ud, const entry *e)
         .severity    = pl.severity,
         .fields      = pl.fields,
         .field_count = pl.field_count,
-        /* The parsed message, or the whole line when nothing recognised it:
-         * what a message condition should read either way. */
-        .msg         = pl.msg ? pl.msg : e->msg,
+        /* The parsed message, the whole line when nothing recognised it, or
+         * the empty string for a record that truly has none (an empty line
+         * joined alone): never NULL, because NULL is how a file-scoped check
+         * -- one with no record at all -- is told apart from a record whose
+         * message is empty. */
+        .msg         = pl.msg ? pl.msg : (e->msg ? e->msg : ""),
         .msg_len     = pl.msg ? pl.msg_len : e->msg_len,
     };
     /* One table, already in priority order, first match wins. An override is
@@ -882,10 +896,6 @@ bool pipeline_emit(void *ud, const entry *e)
      * it asked for -- so which document a rule came from is a property of the
      * rule rather than of which table was consulted. */
     const route_rule *r = route_lookup(&p->merged, &in, &p->meta);
-    if (r && r->source == ROUTE_FROM_OVERRIDE)
-        metric_inc(p->overlay_matched);
-    else if (r && r->source == ROUTE_FROM_LOGCONFIG)
-        metric_inc(p->logconfig_matched);
 
     if (!r) {
         metric_inc(pml(p, e->src, PM_DROPPED_UNROUTED, pl.severity));
@@ -902,6 +912,7 @@ bool pipeline_emit(void *ud, const entry *e)
     uint32_t sinks = e->src->has_sink_override ? e->src->sink_override : r->sinks;
 
     if (r->drop || sinks == 0) {
+        count_matched(p, r); /* a dropped record matched its rule, once */
         metric_inc(pml(p, e->src, PM_DROPPED_RULE, pl.severity));
         char who[SOURCE_DESCRIBE_MAX];
         if (r->source == ROUTE_FROM_LOGCONFIG)
@@ -937,6 +948,7 @@ bool pipeline_emit(void *ud, const entry *e)
      * not be offered again. Counting it any earlier counted it once per
      * backpressure retry, so a sink that was briefly full inflated the parse
      * counters of every source behind it. */
+    count_matched(p, r); /* delivered, and counted here for the same reason */
     if (json_matched)
         metric_inc(pm(p, e->src, PM_JSON));
     else if (text_matched)

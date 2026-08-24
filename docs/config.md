@@ -59,7 +59,7 @@ parse:
     enabled: true
     lift_fields: true
     severity_keys: [level, severity, lvl]
-    time_keys: [time, ts, timestamp, "@timestamp"]
+    time_keys: [time, ts, timestamp, "@timestamp", t]
     message_keys: [msg, message, log]
     max_fields: 32
     max_field_bytes: 1KB
@@ -187,7 +187,7 @@ One match language does three jobs, so there is only one to learn.
 | `namespace`, `pod`, `container` | the log file's path |
 | `label`, `annotation` | pod metadata from the apiserver, as `key` (presence) or `key=value` |
 | `field` | a field lifted out of the log line, same three forms |
-| `message` | the record's message, as a glob -- `"*pattern*"` is how "contains" is spelled |
+| `message` | the record's message, as a glob -- `"*pattern*"` is how "contains" is spelled. For a joined multiline record the message is the whole block, newlines and all, so `"*Caused by*"` finds a line deep in a stack trace |
 | `stream` | `stdout` or `stderr` |
 | `min_severity` | the entry's severity, after parsing |
 
@@ -231,7 +231,8 @@ Both have to hold: `where` narrows a match block, it does not replace one. `name
 stays the way to say `namespace: payments`.
 
 **What it can name.** `namespace`, `pod`, `container`, `stream`, `severity` (spelled `level` if
-you prefer), `label.<key>`, `annotation.<key>`, `field.<key>` — and a bare name that is none of
+you prefer), `msg` (also `message`, the record's message text), `label.<key>`,
+`annotation.<key>`, `field.<key>` — and a bare name that is none of
 those is a lifted field, which is what makes `response_code = 2*` read the way it looks. Use the
 bracket form (`label["app.kubernetes.io/name"]`) for a key the bare form cannot hold.
 
@@ -1389,7 +1390,9 @@ is refused whole, naming the setting:
 
 `input.pods_dir` · `input.read_chunk` · `input.max_line_bytes` · `input.max_record_bytes` ·
 `input.inflight_per_file` · `input.skip_unrouted` · `checkpoint.path` · `telemetry.listen` ·
-the set of sinks, including a sink's `type`, `url`, `labels` and `label_fields`
+`shutdown.drain_timeout`, and the whole of each sink — every one of its settings, from `type`,
+`url`, `labels` and `label_fields` through `tenant`, `insecure`, `batch_bytes`, `batch_entries`
+and the rest; the `buffer.*` sizes seed a sink's queue, so they are refused the same way
 
 And all of `enrich.kubernetes.*` — `enabled`, `source`, `resync`, `startup_grace`,
 `max_labels_per_pod`, `max_pods`, `endpoint`, `ca_file`, `token_file`, `insecure`, `plaintext`
@@ -1405,9 +1408,10 @@ settings: they arrive over the subscription and are applied the moment they do. 
 re-parses whichever of them is in force against the new configuration, and says so if one no
 longer applies. Everything else in the file applies in
 place: routes, filters, parsing, multiline and the log level, and
-also `input.scan_interval`, `input.rotated_linger`, `input.max_open_files`,
-`input.iteration_budget`, `input.start_position`, `checkpoint.interval`, and the three parts of
-`enrich` that are not about the watch — `sink_annotation`, `workload` and `workload_metrics`.
+also `input.collect_self`, `input.scan_interval`, `input.rotated_linger`,
+`input.max_open_files`, `input.iteration_budget`, `input.start_position`, `checkpoint.interval`,
+and the three parts of `enrich` that are not about the watch — `sink_annotation`, `workload`
+and `workload_metrics`.
 
 There is no third category. A setting that is neither refused by name nor applied would be a
 setting the agent accepts and ignores, which is the failure mode that costs an afternoon.

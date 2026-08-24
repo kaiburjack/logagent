@@ -176,10 +176,13 @@ bool match_rule_matches(const match_rule *m, const route_input *in, const pod_me
         return false;
     if (!field_condition(&m->field, in->fields, in->field_count))
         return false;
-    if (m->message && !glob_match_n(m->message, in->msg ? in->msg : "", in->msg_len))
-        return false;
     /* Routing cannot wait for enrichment, so undecidable is treated as no. */
     if (match_rule_check_pod(m, in->id, meta) != MATCH_YES)
+        return false;
+    /* The message glob reads the whole record body and backtracks, so it is
+     * the most expensive test on the most bytes -- and it runs last, once
+     * the pod and path have ruled most records out for nothing. */
+    if (m->message && !glob_match_n(m->message, in->msg, in->msg_len))
         return false;
     return !m->where || expr_eval(m->where, in, meta) == MATCH_YES;
 }

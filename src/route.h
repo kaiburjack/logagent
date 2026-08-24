@@ -118,8 +118,10 @@ typedef struct {
     const log_field *fields;
     uint32_t         field_count;
     /* The record's message: what a parser extracted, or the whole line when
-     * nothing did. NULL only where no record exists (a file-scoped check),
-     * which is exactly where message conditions are refused. */
+     * nothing did. Non-NULL for every real record (the empty string when it
+     * has no message); NULL only where no record exists at all -- a
+     * file-scoped check -- which is exactly where message conditions are
+     * refused, and how the expression evaluator tells the two apart. */
     const char *msg;
     size_t      msg_len;
 } route_input;

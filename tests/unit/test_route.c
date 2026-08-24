@@ -85,6 +85,20 @@ static void test_message_condition(void)
     CHECK(!match_rule_is_file_scoped(&m));
     CHECK(match_rule_applies(&m, &ID, NULL) == APPLIES_MAYBE);
     CHECK(match_rule_check(&m, &ID, NULL) == MATCH_UNKNOWN);
+
+    /* The pod narrowing gates the glob: a rule for another namespace never
+     * reads this record's body. */
+    m = (match_rule){ .namespace_ = "other", .message = "*timeout*" };
+    route_input other = { .id = &ID, .msg = "upstream timeout", .msg_len = 16 };
+    CHECK(!match_rule_matches(&m, &other, NULL));
+
+    /* An empty message is a real record's message, not "no record": it must
+     * not match a contains-glob, and must match a catch-all. */
+    route_input empty = { .id = &ID, .msg = "", .msg_len = 0 };
+    m = (match_rule){ .message = "*x*" };
+    CHECK(!match_rule_matches(&m, &empty, NULL));
+    m = (match_rule){ .message = "*" };
+    CHECK(match_rule_matches(&m, &empty, NULL));
 }
 
 static void test_path_globs(void)
