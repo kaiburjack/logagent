@@ -77,6 +77,8 @@ static route_input input_at(log_severity sev)
         .severity    = sev,
         .fields      = FIELDS,
         .field_count = 2,
+        .msg         = "connection refused",
+        .msg_len     = 18,
     };
 }
 
@@ -239,6 +241,27 @@ static void test_operator_chains_are_bounded(void)
     for (int i = 0; i < 40; i++)
         at += (size_t)snprintf(text + at, sizeof(text) - at, " && namespace = a");
     CHECK(ex(text) != NULL);
+}
+
+/* The msg accessor reads the record's message; without a record in hand the
+ * answer is "not yet", never a guess. */
+static void test_message_accessor(void)
+{
+    const expr *e = ex("msg = \"*connection refused*\"");
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    route_input hit  = { .msg = "dial tcp: connection refused by peer", .msg_len = 36 };
+    route_input miss = { .msg = "ready", .msg_len = 5 };
+    route_input none = { 0 };
+    CHECK(expr_eval(e, &hit, NULL) == MATCH_YES);
+    CHECK(expr_eval(e, &miss, NULL) == MATCH_NO);
+    CHECK(expr_eval(e, &none, NULL) == MATCH_UNKNOWN);
+
+    /* "message" spells the same accessor; a bare one is a rule that is true
+     * of every record, which is never what was meant. */
+    CHECK(ex("message = \"*x*\"") != NULL);
+    bad("msg", "always present");
 }
 
 static void test_text_is_kept(void)
@@ -451,5 +474,6 @@ void suite_expr(void)
     test_run("expr/absence", test_absence);
     test_run("expr/more-rejects", test_more_rejects);
     test_run("expr/operator-chains-bounded", test_operator_chains_are_bounded);
+    test_run("expr/message-accessor", test_message_accessor);
     arena_free(&g_arena);
 }

@@ -80,6 +80,7 @@ typedef enum {
     ACC_LABEL,
     ACC_ANNOTATION,
     ACC_FIELD,
+    ACC_MSG,
 } accessor;
 
 typedef enum {
@@ -322,6 +323,7 @@ static bool split_accessor(char *ident, accessor *acc, const char **key)
         { "namespace", ACC_NAMESPACE }, { "pod", ACC_POD },
         { "container", ACC_CONTAINER }, { "stream", ACC_STREAM },
         { "severity", ACC_SEVERITY },   { "level", ACC_SEVERITY },
+        { "msg", ACC_MSG },             { "message", ACC_MSG },
     };
     static const struct {
         const char *prefix;
@@ -419,7 +421,8 @@ static struct expr *parse_primary(parser *p, int depth)
 
     if (lx->kind != T_OP) {
         e->u.test.op = OP_PRESENT;
-        if (e->u.test.acc == ACC_SEVERITY || e->u.test.acc == ACC_STREAM) {
+        if (e->u.test.acc == ACC_SEVERITY || e->u.test.acc == ACC_STREAM ||
+            e->u.test.acc == ACC_MSG) {
             /* Both always have a value, so a presence test on one is a rule
              * that is true of every record -- which is never what was meant
              * and is invisible once it is running. */
@@ -574,11 +577,11 @@ bool expr_is_file_scoped(const expr *e)
     case EX_NOT:
         return expr_is_file_scoped(e->u.un);
     case EX_TEST:
-        /* Stream, severity and a lifted field are all properties of one
-         * record, and a filter decides about a whole file before any record
-         * exists. */
+        /* Stream, severity, a lifted field and the message are all
+         * properties of one record, and a filter decides about a whole file
+         * before any record exists. */
         return e->u.test.acc != ACC_STREAM && e->u.test.acc != ACC_SEVERITY &&
-               e->u.test.acc != ACC_FIELD;
+               e->u.test.acc != ACC_FIELD && e->u.test.acc != ACC_MSG;
     }
     return true;
 }
@@ -707,6 +710,11 @@ static match_result eval_test(const struct expr *e, const route_input *in, const
         v = get(meta->ud, in->id, e->u.test.key);
         break;
     }
+
+    case ACC_MSG:
+        if (!in->msg)
+            return MATCH_UNKNOWN; /* no record here; binders refuse this */
+        return compare(e, in->msg, in->msg_len) ? MATCH_YES : MATCH_NO;
 
     case ACC_FIELD: {
         size_t klen = strlen(e->u.test.key);

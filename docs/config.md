@@ -187,6 +187,7 @@ One match language does three jobs, so there is only one to learn.
 | `namespace`, `pod`, `container` | the log file's path |
 | `label`, `annotation` | pod metadata from the apiserver, as `key` (presence) or `key=value` |
 | `field` | a field lifted out of the log line, same three forms |
+| `message` | the record's message, as a glob -- `"*pattern*"` is how "contains" is spelled |
 | `stream` | `stdout` or `stderr` |
 | `min_severity` | the entry's severity, after parsing |
 
@@ -210,8 +211,9 @@ catch-all.
 Where a block is evaluated decides what it may test:
 
 - **`routes`** run per record and can use everything.
-- **`input.include` / `input.exclude`** decide whether to open a file at all, so `stream` and
-  `min_severity` are rejected at load time — a whole file has neither.
+- **`input.include` / `input.exclude`** decide whether to open a file at all, so `stream`,
+  `min_severity`, `field` and `message` are rejected at load time — a whole file has none of
+  them.
 - **`parse.multiline.rules`** are consulted per line from the tailer, which cannot wait for
   anything, so they are restricted to the path components.
 

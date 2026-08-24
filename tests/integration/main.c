@@ -4492,6 +4492,55 @@ static void scenario_override_from_the_configmap(void)
     env_done(&e);
 }
 
+/* A route that reads the record's content: everything whose message matches
+ * the glob is dropped, and everything else from the very same file ships. */
+static void scenario_route_by_message(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {message: \"*heartbeat*\"}\n"
+                      "    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    char *f = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+
+    write_lines(f, 2, "order accepted by the api");
+    write_lines(f, 2, "heartbeat from the balancer");
+    write_lines(f, 1, "and a trailing heartbeat, dropped too");
+
+    if (expect_lines(&e, 2, 8000)) {
+        it_wait_settled(e.out, 400, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK(has_message(&l, "order accepted by the api"));
+        CHECK(!has_message(&l, "heartbeat from the balancer"));
+        it_free_lines(&l);
+    }
+
+    unsigned long long matched = 0;
+    CHECK(it_metric(e.port, "logagent_overlay_matched_total", &matched));
+    CHECK(matched >= 3);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    free(f);
+    env_done(&e);
+}
+
 /* Saving through the page writes the ConfigMap and pushes it to the agents
  * already connected -- which is the whole feature in one scenario. */
 static void scenario_override_saved_through_the_page(void)
@@ -8948,6 +8997,7 @@ int main(int argc, char **argv)
     test_run("sinks none is not read", scenario_sinks_none_is_not_read);
     test_run("control plane end to end", scenario_control_plane_end_to_end);
     test_run("override from the configmap", scenario_override_from_the_configmap);
+    test_run("route by message", scenario_route_by_message);
     test_run("override saved through the page", scenario_override_saved_through_the_page);
     test_run("override refuses a catch-all", scenario_override_refuses_a_catchall);
     test_run("override conflict is reported", scenario_override_conflict_is_reported);

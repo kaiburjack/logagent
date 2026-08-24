@@ -65,6 +65,28 @@ static void test_empty_rule_matches_everything(void)
     CHECK(!match_rule_needs_meta(&m));
 }
 
+/* A message condition is a glob over the record's content -- and content
+ * conditions can never decide about a whole file. */
+static void test_message_condition(void)
+{
+    match_rule  m    = { .message = "*timeout*" };
+    route_input hit  = { .id = &ID, .msg = "upstream timeout after 3 retries", .msg_len = 32 };
+    route_input miss = { .id = &ID, .msg = "connection established", .msg_len = 22 };
+    CHECK(match_rule_matches(&m, &hit, NULL));
+    CHECK(!match_rule_matches(&m, &miss, NULL));
+
+    /* Globs are anchored: a bare word must be the whole message. */
+    m = (match_rule){ .message = "timeout" };
+    CHECK(!match_rule_matches(&m, &hit, NULL));
+    route_input exact = { .id = &ID, .msg = "timeout", .msg_len = 7 };
+    CHECK(match_rule_matches(&m, &exact, NULL));
+
+    m = (match_rule){ .message = "*timeout*" };
+    CHECK(!match_rule_is_file_scoped(&m));
+    CHECK(match_rule_applies(&m, &ID, NULL) == APPLIES_MAYBE);
+    CHECK(match_rule_check(&m, &ID, NULL) == MATCH_UNKNOWN);
+}
+
 static void test_path_globs(void)
 {
     match_rule m = { .namespace_ = "prod-*" };
@@ -660,6 +682,7 @@ void suite_route(void)
 {
     test_run("route/empty-matches-all", test_empty_rule_matches_everything);
     test_run("route/path-globs", test_path_globs);
+    test_run("route/message-condition", test_message_condition);
     test_run("route/unparsed-identity", test_unparsed_identity_never_matches);
     test_run("route/stream-and-severity", test_stream_and_severity);
     test_run("route/metadata-three-valued", test_metadata_three_valued);

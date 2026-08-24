@@ -335,6 +335,45 @@ static void test_empty_cluster_is_ready_and_empty(void)
     lcstore_free(s);
 }
 
+/* A message glob rides a CRD route through the compiler and back through
+ * the agents' parser; one carrying a quote is refused whole. */
+static void test_message_glob_rides_the_route(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    const char *cr =
+        "{\"metadata\":{\"uid\":\"u-msg\",\"namespace\":\"payments\",\"name\":\"quiet\","
+        "\"resourceVersion\":\"9\",\"generation\":1},"
+        "\"spec\":{\"routes\":[{\"match\":{\"message\":\"*ping ok*\"},"
+        "\"action\":\"drop\"}]}}";
+    const char *docs[] = { cr };
+    list_and_compile(s, docs, 1);
+
+    CHECK_U64(lcstore_rejected(s), 0);
+    CHECK(strstr(lcstore_text(s, NULL), "message: \"*ping ok*\"") != NULL);
+    CHECK_U64(lcstore_routes(s)->count, 1);
+    CHECK(lcstore_routes(s)->rules[0].match.message != NULL);
+
+    lcstore_free(s);
+
+    s = store_new();
+    if (!s)
+        return;
+    const char *evil =
+        "{\"metadata\":{\"uid\":\"u-msgevil\",\"namespace\":\"payments\",\"name\":\"evil\","
+        "\"resourceVersion\":\"9\",\"generation\":1},"
+        "\"spec\":{\"routes\":[{\"match\":{\"message\":\"x\\\" beep\"},"
+        "\"action\":\"drop\"}]}}";
+    const char *docs2[] = { evil };
+    list_and_compile(s, docs2, 1);
+    CHECK_U64(lcstore_rejected(s), 1);
+    CHECK(strstr(lcstore_text(s, NULL), "beep") == NULL);
+
+    lcstore_free(s);
+}
+
 static void test_injection_cannot_escape_the_quotes(void)
 {
     lcstore *s = store_new();
@@ -372,4 +411,5 @@ void suite_lcstore(void)
     test_run("lcstore/deletion-recompiles-to-less", test_deletion_recompiles_to_less);
     test_run("lcstore/empty-cluster-is-ready-and-empty", test_empty_cluster_is_ready_and_empty);
     test_run("lcstore/injection-cannot-escape-the-quotes", test_injection_cannot_escape_the_quotes);
+    test_run("lcstore/message-glob-rides-the-route", test_message_glob_rides_the_route);
 }

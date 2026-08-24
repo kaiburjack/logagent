@@ -224,7 +224,8 @@ static int put_quoted(buf *b, const char *s)
  * Everything reaching here was charset-checked, so plain concatenation cannot
  * produce invalid YAML -- and the round-trip parse would catch it if it did. */
 static int put_head(buf *b, const lc_entry *e, bool with_priority, const char *container,
-                    const char *stream, const char *minsev, const char *where)
+                    const char *stream, const char *minsev, const char *where,
+                    const char *message)
 {
     TRY(buf_puts(b, "  - origin: "));
     TRY(put_quoted(b, e->origin));
@@ -243,6 +244,11 @@ static int put_head(buf *b, const lc_entry *e, bool with_priority, const char *c
         TRY(buf_printf(b, "      stream: %s\n", stream));
     if (minsev)
         TRY(buf_printf(b, "      min_severity: %s\n", minsev));
+    if (message) {
+        TRY(buf_puts(b, "      message: "));
+        TRY(put_quoted(b, message));
+        TRY(buf_putc(b, '\n'));
+    }
     if (where)
         TRY(buf_printf(b, "      where: '%s'\n", where));
     return 0;
@@ -373,8 +379,16 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                 break;
             }
 
-            const char *container = NULL, *stream = NULL, *minsev = NULL;
+            const char *container = NULL, *stream = NULL, *minsev = NULL, *message = NULL;
             jstr        js;
+            js = jstr_of(json_object_get(match, "message"));
+            if (js.s) {
+                if (!safe_scalar(js)) {
+                    entry_reject(e, "InvalidValue", "routes[%u].match.message", i);
+                    break;
+                }
+                message = astrndup(e, js);
+            }
             js = jstr_of(json_object_get(match, "container"));
             if (js.s) {
                 if (!safe_scalar(js)) {
@@ -402,7 +416,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                 minsev = c;
             }
 
-            rc |= put_head(&b, e, true, container, stream, minsev, where);
+            rc |= put_head(&b, e, true, container, stream, minsev, where, message);
             if (act) {
                 js = jstr_of(act);
                 if (!JSTR_IS(js, "drop")) {
@@ -460,14 +474,14 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                     entry_reject(e, "InvalidValue", "collect.exclude[%u]", i);
                     break;
                 }
-                rc |= put_head(&b, e, false, astrndup(e, js), NULL, NULL, where);
+                rc |= put_head(&b, e, false, astrndup(e, js), NULL, NULL, where, NULL);
                 rc |= buf_puts(&b, "    collect: false\n");
                 e->n_collect++;
             }
         }
         const json_value *dflt = json_object_get(collect, "default");
         if (e->accepted && dflt && dflt->kind == JSON_BOOL) {
-            rc |= put_head(&b, e, false, NULL, NULL, NULL, where);
+            rc |= put_head(&b, e, false, NULL, NULL, NULL, where, NULL);
             rc |= buf_printf(&b, "    collect: %s\n", dflt->u.b ? "true" : "false");
             e->n_collect++;
         }
@@ -519,7 +533,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                 container = astrndup(e, js);
             }
 
-            rc |= put_head(&b, e, false, container, NULL, NULL, where);
+            rc |= put_head(&b, e, false, container, NULL, NULL, where, NULL);
             rc |= buf_printf(&b, "    mode: %s\n", ms);
             if (start.s) {
                 rc |= buf_puts(&b, "    start: ");
@@ -561,7 +575,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                 }
                 container = astrndup(e, js);
             }
-            rc |= put_head(&b, e, false, container, NULL, NULL, where);
+            rc |= put_head(&b, e, false, container, NULL, NULL, where, NULL);
             rc |= buf_printf(&b, "    mode: %s\n", ms);
             e->n_text++;
         }

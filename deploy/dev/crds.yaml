@@ -104,6 +104,9 @@ spec:
                           minSeverity:
                             type: string
                             enum: [trace, debug, info, notice, warn, error, fatal]
+                          message:
+                            type: string
+                            maxLength: 256
                       sinks:
                         type: array
                         maxItems: 8

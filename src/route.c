@@ -22,10 +22,11 @@ bool match_rule_needs_meta(const match_rule *m)
 
 bool match_rule_is_file_scoped(const match_rule *m)
 {
-    /* A field condition reads the log line, and a filter runs before any line
-     * has been read -- so a rule carrying one cannot decide about a file. */
+    /* A field or message condition reads the log line, and a filter runs
+     * before any line has been read -- so a rule carrying one cannot decide
+     * about a file. */
     return !m->has_stream && m->min_severity == LOG_SEV_UNKNOWN && m->field.key == NULL &&
-           expr_is_file_scoped(m->where);
+           m->message == NULL && expr_is_file_scoped(m->where);
 }
 
 match_applies match_rule_applies(const match_rule *m, const pod_identity *id,
@@ -56,7 +57,8 @@ match_applies match_rule_applies(const match_rule *m, const pod_identity *id,
 bool match_rule_is_specific(const match_rule *m)
 {
     return m->namespace_ || m->pod || m->container || m->has_stream || m->label.key ||
-           m->annotation.key || m->field.key || m->min_severity != LOG_SEV_UNKNOWN || m->where;
+           m->annotation.key || m->field.key || m->message ||
+           m->min_severity != LOG_SEV_UNKNOWN || m->where;
 }
 
 bool match_rule_matches_path(const match_rule *m, const pod_identity *id)
@@ -153,6 +155,10 @@ static match_result both(match_result a, match_result b)
 match_result match_rule_check(const match_rule *m, const pod_identity *id, const pod_meta *meta)
 {
     match_result r = match_rule_check_pod(m, id, meta);
+    /* No record exists here, so a message condition -- refused by every
+     * binder that leads to this call -- can only be answered "not yet". */
+    if (r != MATCH_NO && m->message)
+        return MATCH_UNKNOWN;
     if (r == MATCH_NO || !m->where)
         return r;
     /* File-scoped by construction -- require_file_scoped refuses anything else
@@ -169,6 +175,8 @@ bool match_rule_matches(const match_rule *m, const route_input *in, const pod_me
     if (m->min_severity != LOG_SEV_UNKNOWN && in->severity < m->min_severity)
         return false;
     if (!field_condition(&m->field, in->fields, in->field_count))
+        return false;
+    if (m->message && !glob_match_n(m->message, in->msg ? in->msg : "", in->msg_len))
         return false;
     /* Routing cannot wait for enrichment, so undecidable is treated as no. */
     if (match_rule_check_pod(m, in->id, meta) != MATCH_YES)

@@ -427,6 +427,9 @@ static bool bind_match_fields(binder *b, yaml_node *n, const char *path, match_r
     snprintf(sub, sizeof(sub), "%s.field", path);
     if (!bind_condition(b, n, "field", sub, &out->field))
         return false;
+    snprintf(sub, sizeof(sub), "%s.message", path);
+    if (!bind_string(b, n, "message", sub, &out->message))
+        return false;
 
     yaml_node *stream = yaml_map_get(n, "stream");
     if (stream) {
@@ -497,8 +500,8 @@ static bool require_file_scoped(binder *b, const match_rule *m, yaml_node *n, co
     if (match_rule_is_file_scoped(m))
         return true;
     berr(b, n ? n->line : 0,
-         "%s cannot use stream, min_severity, a field or an expression over any of them: it "
-         "decides whether to read a whole file, before any record exists",
+         "%s cannot use stream, min_severity, a field, the message, or an expression over any "
+         "of them: it decides whether to read a whole file, before any record exists",
          path);
     return false;
 }

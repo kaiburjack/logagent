@@ -872,6 +872,10 @@ bool pipeline_emit(void *ud, const entry *e)
         .severity    = pl.severity,
         .fields      = pl.fields,
         .field_count = pl.field_count,
+        /* The parsed message, or the whole line when nothing recognised it:
+         * what a message condition should read either way. */
+        .msg         = pl.msg ? pl.msg : e->msg,
+        .msg_len     = pl.msg ? pl.msg_len : e->msg_len,
     };
     /* One table, already in priority order, first match wins. An override is
      * not "before the configured rules" any more -- it is at whatever position

@@ -401,6 +401,8 @@ static void describe_match(const match_rule *m, char *out, size_t cap)
         at = (size_t)put_cond(out, cap, at, "annotation", &m->annotation);
     if (at + 1 < cap)
         at = (size_t)put_cond(out, cap, at, "field", &m->field);
+    if (m->message && at + 1 < cap)
+        at += (size_t)snprintf(out + at, cap - at, "%smessage: %s", at ? " " : "", m->message);
     if (m->min_severity != LOG_SEV_UNKNOWN && at + 1 < cap)
         at += (size_t)snprintf(out + at, cap - at, "%smin_severity: %s", at ? " " : "",
                                log_severity_name(m->min_severity));

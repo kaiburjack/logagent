@@ -27,6 +27,23 @@ static void reject(const char *text, const char *hint)
         test_failf(__FILE__, __LINE__, "error \"%s\" does not mention \"%s\"", g_err, hint);
 }
 
+/* Routes take a message glob; anything that decides about a whole file
+ * refuses it, expression form included. */
+static void test_message_condition_binding(void)
+{
+    config *c = load("routes:\n"
+                     "  - { match: { message: \"*heartbeat*\" }, action: drop }\n"
+                     "  - { match: {}, sinks: [stdout] }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK_STR(c->routes.rules[0].match.message, "*heartbeat*");
+        config_free(c);
+    }
+
+    reject("input:\n  exclude:\n    - { message: \"*x*\" }\n", "the message");
+    reject("input:\n  exclude:\n    - { where: 'msg = \"*x*\"' }\n", "the message");
+}
+
 static void test_defaults(void)
 {
     config *c = config_defaults();
@@ -909,6 +926,7 @@ static void test_text_rules_honor_labels(void)
 void suite_config(void)
 {
     test_run("config/defaults", test_defaults);
+    test_run("config/message-condition-binding", test_message_condition_binding);
     test_run("config/empty-document", test_empty_document);
     test_run("config/partial-override", test_partial_override);
     test_run("config/sinks-and-routes", test_sinks_and_routes);

@@ -87,11 +87,13 @@ typedef struct {
     kv_condition label;
     kv_condition annotation;
 
-    /* A field lifted out of the record's JSON payload. This is the only
-     * condition that depends on the *content* of a log line rather than on
-     * where it came from, which is why filters cannot use it -- a filter
-     * decides about a whole file, before any line has been read. */
+    /* A field lifted out of the record's JSON payload, and a glob over the
+     * record's message. These are the conditions that depend on the *content*
+     * of a log line rather than on where it came from, which is why filters
+     * cannot use them -- a filter decides about a whole file, before any
+     * line has been read. */
     kv_condition field;
+    const char  *message; /* "*pattern*" is how "contains" is spelled */
 
     log_severity min_severity; /* LOG_SEV_UNKNOWN disables the test */
 
@@ -115,6 +117,11 @@ typedef struct {
     /* The fields lifted out of a JSON payload, if it was one. */
     const log_field *fields;
     uint32_t         field_count;
+    /* The record's message: what a parser extracted, or the whole line when
+     * nothing did. NULL only where no record exists (a file-scoped check),
+     * which is exactly where message conditions are refused. */
+    const char *msg;
+    size_t      msg_len;
 } route_input;
 
 typedef enum {
