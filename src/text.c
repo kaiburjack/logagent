@@ -322,7 +322,13 @@ static bool looks_like_pairs(const char *s, size_t len)
 static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const char *line,
                              size_t len, parsed_line *out)
 {
-    const char *t1 = memchr(line, '\t', len);
+    /* The line opens with an RFC3339 stamp, which starts with a digit and is
+     * at most 35 bytes, so a first tab past 40 cannot open an istio line --
+     * and bounding the search is what keeps the AUTO probe's cost flat for
+     * prose of any length. */
+    if (len == 0 || line[0] < '0' || line[0] > '9')
+        return false;
+    const char *t1 = memchr(line, '\t', len < 40 ? len : 40);
     if (!t1)
         return false;
 
@@ -676,7 +682,7 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
                                size_t len, parsed_line *out)
 {
     /* $remote_addr - $remote_user [time] "request" status bytes "ref" "ua" */
-    const char *sp = memchr(line, ' ', len);
+    const char *sp = memchr(line, ' ', len < 256 ? len : 256); /* a hostname ends by 255 */
     if (!sp || sp == line)
         return false;
     size_t addr_len = (size_t)(sp - line);
@@ -959,9 +965,16 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
      * record's timestamp: the CRI timestamp beside every line is exact, and
      * replacing it with a zoneless guess would move records by whatever the
      * container's TZ happened to be. */
+    /* Spring's clock leads the line, so anything not digit-led is settled
+     * one byte in -- the AUTO probe runs this on every undecided line. */
+    if (len == 0 || line[0] < '0' || line[0] > '9')
+        return false;
     bool        zoned = true;
     uint64_t    ts_ns = 0;
-    const char *sp    = memchr(line, ' ', len);
+    /* The stamp is at most 35 bytes, so a later space cannot open a spring
+     * line -- and bounding the search keeps the probe flat on a line-long
+     * token. */
+    const char *sp    = memchr(line, ' ', len < 48 ? len : 48);
     if (!sp)
         return false;
     size_t ts_len = (size_t)(sp - line);
@@ -1274,7 +1287,7 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
         len  = plain_len;
     }
 
-    const char *sp = memchr(line, ' ', len);
+    const char *sp = memchr(line, ' ', len < 48 ? len : 48); /* a stamp is <= 35 bytes */
     if (!sp)
         return false;
     uint64_t ts_ns;
@@ -1515,10 +1528,12 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
     }
 
     size_t client = i;
-    while (i < len && line[i] != ' ')
+    size_t cstop  = len - i > 64 ? i + 64 : len; /* an address:port ends well before 64 */
+    while (i < cstop && line[i] != ' ')
         i++;
     size_t client_len = i - client;
-    if (client_len < 4 || !memchr(line + client, ':', client_len) || i >= len)
+    if (client_len < 4 || i >= len || line[i] != ' ' ||
+        !memchr(line + client, ':', client_len))
         return false;
     i++;
     if (i >= len || line[i] != '[')
@@ -2200,7 +2215,8 @@ static bool line_is_pairs(const char *s, size_t len)
         if (i >= len)
             break;
         size_t key = i;
-        while (i < len && key_char(s[i]))
+        size_t kstop = len - i > 64 ? i + 64 : len; /* no logfmt key runs longer */
+        while (i < kstop && key_char(s[i]))
             i++;
         if (i == key || i >= len || s[i] != '=')
             return false;

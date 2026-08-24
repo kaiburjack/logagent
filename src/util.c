@@ -795,10 +795,17 @@ bool line_error_led(const char *s, size_t len)
     while (i < len && s[i] == ' ')
         i++;
     size_t tok = i;
-    while (i < len &&
+    /* Even an application's own error class name ("DatabaseConnectionError")
+     * ends well inside 48 characters, and this runs on every undecided line
+     * -- the bounded walk keeps a line-long token (a base64 dump, say) from
+     * being scanned end to end for nothing. */
+    size_t stop = tok + 48 < len ? tok + 48 : len;
+    while (i < stop &&
            ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
             (s[i] >= '0' && s[i] <= '9') || s[i] == '_'))
         i++;
+    if (i == stop && stop != len)
+        return false; /* the token outruns any severity word */
     if (i - tok < 5 || i >= len || s[i] != ':')
         return false;
     return memcmp(s + i - 5, "Error", 5) == 0;
