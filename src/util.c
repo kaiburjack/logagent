@@ -327,7 +327,7 @@ int buf_printf(buf *b, const char *fmt, ...)
 
 /* Returns the length of the UTF-8 sequence starting at p, or 0 if the bytes
  * are not a valid, shortest-form, non-surrogate encoding. */
-static size_t utf8_seq_len(const unsigned char *p, size_t avail)
+size_t utf8_seq_len(const unsigned char *p, size_t avail)
 {
     unsigned char c = p[0];
     if (c < 0x80)

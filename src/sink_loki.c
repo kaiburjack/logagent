@@ -273,6 +273,22 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
             n        = utf8_cut(lf.val, lf.val_len, n);
             memcpy(value, lf.val, n);
             value[n] = '\0';
+            /* Loki validates stream-label values as UTF-8 and refuses the
+             * whole push over one bad byte -- the key fold below exists for
+             * the same reason. Invalid sequences (and embedded NULs, which
+             * would silently truncate the label) fold to '_' instead of
+             * taking the batch down. */
+            for (size_t b = 0; b < n;) {
+                if (value[b] == '\0') {
+                    value[b++] = '_';
+                    continue;
+                }
+                size_t sl = utf8_seq_len((const unsigned char *)value + b, n - b);
+                if (sl == 0)
+                    value[b++] = '_';
+                else
+                    b += sl;
+            }
             if ((v = append_label(out, cap, at, &first, ls->label_fields[f], value)) < 0)
                 return false;
             at = (size_t)v;
@@ -738,8 +754,12 @@ static bool loki_tick(sink *s, uint64_t now_ms)
 
     http_tick(ls->http, now_ms);
 
-    if (ls->state == LOKI_INFLIGHT)
+    if (ls->state == LOKI_INFLIGHT) {
+        /* Keep waking while the request is out: http_tick enforces the
+         * deadline even against a server that says nothing at all. */
+        arm_timer(ls, 1000);
         return false;
+    }
     if (ls->state == LOKI_BACKOFF) {
         if (now_ms < ls->next_try_ms)
             return false;

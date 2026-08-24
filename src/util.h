@@ -101,6 +101,11 @@ int  buf_append_json_escaped(buf *b, const char *s, size_t n);
  * has to deal with half a code point. Returns the length to use. */
 size_t utf8_cut(const char *s, size_t len, size_t cap);
 
+/* The byte length of the UTF-8 sequence starting at p, or 0 when it is not
+ * a valid sequence (bad lead, truncated, overlong, surrogate, past the
+ * plane ceiling). */
+size_t utf8_seq_len(const unsigned char *p, size_t avail);
+
 void buf_reset(buf *b); /* keeps capacity */
 void buf_free(buf *b);
 

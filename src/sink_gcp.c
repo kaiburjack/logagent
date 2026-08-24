@@ -62,6 +62,11 @@
  * escaping can double a line of control characters, so it is checked. */
 #define GCP_MAX_ENTRY       (256u * 1024)
 
+/* Encoding stops adding entries once the body reaches this, so a batch can
+ * never encode past the request ceiling: what can still follow is one entry
+ * (capped at GCP_MAX_ENTRY) plus separators. */
+#define GCP_SOFT_CEILING    (GCP_MAX_REQUEST - GCP_MAX_ENTRY - 64u * 1024)
+
 #define GCP_TOKEN_WAIT_MS   250
 
 typedef enum {
@@ -94,7 +99,8 @@ typedef struct {
     gcp_state state;
 
     record **recs;
-    uint32_t rec_count;
+    uint32_t rec_count; /* records held in recs[]: encoded prefix + carry */
+    uint32_t enc_count; /* how many of them the current body encodes */
     uint64_t rec_bytes;
     uint64_t first_added_ms;
     bool     flush_now;
@@ -333,6 +339,7 @@ static bool encode_gave_up(gcp_sink *gs, uint32_t written, uint32_t from)
     for (uint32_t j = from; j < gs->rec_count; j++)
         gs->recs[written++] = gs->recs[j];
     gs->rec_count = written;
+    gs->enc_count = 0;
     return false;
 }
 
@@ -342,9 +349,19 @@ static bool encode_batch(gcp_sink *gs)
     if (buf_puts_lit(&gs->body, "{\"partialSuccess\":true,\"entries\":[") != 0)
         return false;
 
-    uint32_t written = 0;
+    uint32_t written    = 0;
+    uint32_t carry_from = gs->rec_count;
     for (uint32_t i = 0; i < gs->rec_count; i++) {
         size_t before = gs->body.len;
+
+        /* Room is judged on the *encoded* body: raw bytes say little about
+         * escaped size, where one control byte becomes six. Whatever does
+         * not fit this request is not dropped -- it stays held and leads
+         * the next batch. */
+        if (written && gs->body.len >= GCP_SOFT_CEILING) {
+            carry_from = i;
+            break;
+        }
 
         if (written && buf_puts_lit(&gs->body, ",") != 0)
             return encode_gave_up(gs, written, i);
@@ -369,11 +386,19 @@ static bool encode_batch(gcp_sink *gs)
             record_release(gs->recs[i]);
             continue;
         }
-        /* Compact in place: the survivors are what the batch is, and rec_count
-         * is what gets counted as delivered. */
+        /* Compact in place: the encoded survivors sit at the front, and
+         * enc_count is what a response settles. */
         gs->recs[written++] = gs->recs[i];
     }
-    gs->rec_count = written;
+    uint32_t held = written;
+    for (uint32_t j = carry_from; j < gs->rec_count; j++)
+        gs->recs[held++] = gs->recs[j];
+    gs->enc_count = written;
+    gs->rec_count = held;
+    /* rec_bytes describes what is held, encoded and carried alike. */
+    gs->rec_bytes = 0;
+    for (uint32_t j = 0; j < held; j++)
+        gs->rec_bytes += record_footprint(gs->recs[j]);
 
     return buf_puts_lit(&gs->body, "]}") == 0;
 }
@@ -390,7 +415,24 @@ static void batch_release(gcp_sink *gs)
     for (uint32_t i = 0; i < gs->rec_count; i++)
         record_release(gs->recs[i]);
     gs->rec_count = 0;
+    gs->enc_count = 0;
     gs->rec_bytes = 0;
+    buf_reset(&gs->body);
+}
+
+/* Settles the records a response covered -- the encoded prefix -- releasing
+ * them and moving the carried tail up front to lead the next batch. */
+static void batch_settled(gcp_sink *gs)
+{
+    for (uint32_t i = 0; i < gs->enc_count; i++)
+        record_release(gs->recs[i]);
+    uint32_t carry = gs->rec_count - gs->enc_count;
+    memmove(gs->recs, gs->recs + gs->enc_count, carry * sizeof(*gs->recs));
+    gs->rec_count = carry;
+    gs->enc_count = 0;
+    gs->rec_bytes = 0;
+    for (uint32_t i = 0; i < carry; i++)
+        gs->rec_bytes += record_footprint(gs->recs[i]);
     buf_reset(&gs->body);
 }
 
@@ -409,7 +451,7 @@ static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
     gs->state     = GCP_INFLIGHT;
     gs->sent_at   = now_ms;
     gs->flush_now = false; /* a batch is going out, which is what it asked for */
-    log_debug("sink %s: writing %u entr(ies), %zu byte(s)", gs->base.name, gs->rec_count,
+    log_debug("sink %s: writing %u entr(ies), %zu byte(s)", gs->base.name, gs->enc_count,
               gs->body.len);
 
     /* While the request is out, keep waking up: http_tick enforces the
@@ -523,28 +565,28 @@ static void gcp_done(void *ud, const http_response *r)
         uint32_t refused = 0;
         if (r->body_len > 2 && body_mentions(r, "error")) {
             refused = partial_failures(r);
-            if (refused > gs->rec_count)
-                refused = gs->rec_count;
+            if (refused > gs->enc_count)
+                refused = gs->enc_count;
             log_warn("sink %s: Cloud Logging accepted the write but refused %u of %u entr(ies): "
                      "%.*s",
-                     gs->base.name, refused, gs->rec_count,
+                     gs->base.name, refused, gs->enc_count,
                      (int)(r->body_len > 400 ? 400 : r->body_len), r->body);
         }
 
-        metric_add(gs->base.m.sent, gs->rec_count - refused);
+        metric_add(gs->base.m.sent, gs->enc_count - refused);
         if (refused)
             metric_add(gs->base.m.dropped, refused);
         metric_inc(gs->m_writes);
         metric_add(gs->m_bytes, gs->body.len);
         log_debug("sink %s: Cloud Logging took %u entr(ies) with HTTP %d after %llums",
-                  gs->base.name, gs->rec_count - refused, r->status,
+                  gs->base.name, gs->enc_count - refused, r->status,
                   (unsigned long long)(now - gs->sent_at));
 
         if (gs->attempt)
             log_info("sink %s: recovered after %u attempt(s), %u entr(ies) written",
-                     gs->base.name, gs->attempt, gs->rec_count - refused);
+                     gs->base.name, gs->attempt, gs->enc_count - refused);
 
-        batch_release(gs);
+        batch_settled(gs);
         gs->state   = GCP_IDLE;
         gs->attempt = 0;
         return;
@@ -567,9 +609,9 @@ static void gcp_done(void *ud, const http_response *r)
     if (permanent) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         log_error("sink %s: Cloud Logging rejected %u entr(ies) with HTTP %d%s: %.*s",
-                  gs->base.name, gs->rec_count, r->status, rejection_hint(gs, r), n, r->body);
-        metric_add(gs->base.m.dropped, gs->rec_count);
-        batch_release(gs);
+                  gs->base.name, gs->enc_count, r->status, rejection_hint(gs, r), n, r->body);
+        metric_add(gs->base.m.dropped, gs->enc_count);
+        batch_settled(gs);
         gs->state   = GCP_IDLE;
         gs->attempt = 0;
         return;
@@ -680,6 +722,12 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
         metric_inc(s->m.errors);
         metric_add(s->m.dropped, gs->rec_count);
         batch_release(gs);
+        arm_timer(gs, wake);
+        return false;
+    }
+    if (gs->enc_count == 0) {
+        /* Every entry was dropped for size; there is nothing to write. */
+        buf_reset(&gs->body);
         arm_timer(gs, wake);
         return false;
     }
