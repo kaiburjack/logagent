@@ -34,6 +34,7 @@ struct cpserver {
     size_t   max_stream_bytes;
 
     cpstore *overrides;
+    lcstore *logconfigs;
 
     subscriber *subs;
     uint32_t    sub_cap;
@@ -121,14 +122,15 @@ static bool emit_pod(buf *b, const pod_entry *e, const char *type)
     return true;
 }
 
-/* The whole override document in one frame. Whole rather than incremental on
- * purpose: there is exactly one of these, it is bounded well under a
- * subscriber's buffer, and a complete document means an agent's rules cannot
- * drift from the ConfigMap's by having missed a message. */
-static bool emit_override(buf *b, const char *text, size_t len)
+/* A whole document in one frame -- the override document and the compiled
+ * LogConfig document travel identically, told apart by kind. Whole rather
+ * than incremental on purpose: there is exactly one of each, both are bounded
+ * well under a subscriber's buffer, and a complete document means an agent's
+ * rules cannot drift from the source's by having missed a message. */
+static bool emit_doc(buf *b, const char *kind, const char *text, size_t len)
 {
     buf_reset(b);
-    TRY(buf_puts(b, "{\"type\":\"ADDED\",\"kind\":\"Override\",\"object\":{\"text\":\""));
+    TRY(buf_printf(b, "{\"type\":\"ADDED\",\"kind\":\"%s\",\"object\":{\"text\":\"", kind));
     TRY(buf_append_json_escaped(b, text, len));
     TRY(buf_puts(b, "\"}}\n"));
     return true;
@@ -230,7 +232,7 @@ static void on_override_change(void *ud)
     size_t    n  = 0;
     const char *text = cpstore_text(cp->overrides, &n);
 
-    if (!emit_override(&cp->scratch, text, n)) {
+    if (!emit_doc(&cp->scratch, "Override", text, n)) {
         /* Nothing resends this. A subscriber that never hears about a change
          * keeps applying the previous rules until it reconnects, which is a
          * fleet split in two by whichever agents happened to be connected. */
@@ -239,6 +241,24 @@ static void on_override_change(void *ud)
         return;
     }
     log_info("control plane: pushing %zu byte(s) of overrides to %u subscriber(s)", n,
+             cp->sub_count);
+    broadcast_all(cp, cp->scratch.p, cp->scratch.len);
+}
+
+/* Same shape, same broadcast, same reasoning as the overrides: the compiled
+ * LogConfig document is cluster-wide and self-describing. */
+static void on_logconfig_change(void *ud)
+{
+    cpserver *cp = ud;
+    size_t    n  = 0;
+    const char *text = lcstore_text(cp->logconfigs, &n);
+
+    if (!emit_doc(&cp->scratch, "LogConfig", text, n)) {
+        log_warn("control plane: could not serialise the LogConfig document (%zu bytes); "
+                 "subscribers keep the rules they have until they reconnect", n);
+        return;
+    }
+    log_info("control plane: pushing %zu byte(s) of LogConfig rules to %u subscriber(s)", n,
              cp->sub_count);
     broadcast_all(cp, cp->scratch.p, cp->scratch.len);
 }
@@ -425,12 +445,29 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
     {
         size_t      olen = 0;
         const char *otext = cp->overrides ? cpstore_text(cp->overrides, &olen) : "";
-        if (!emit_override(&cp->scratch, otext, olen) ||
+        if (!emit_doc(&cp->scratch, "Override", otext, olen) ||
             !send_to(s, cp->scratch.p, cp->scratch.len)) {
             log_warn("control plane: could not send %s the override document; dropping the "
                      "subscriber rather than letting it run on stale rules",
                      r->peer);
             drop(s, "the override document could not be sent");
+            return HTTP_ROUTE_STREAM;
+        }
+    }
+
+    /* The LogConfig document next, for the same reason and with the same
+     * rule: sent even when empty, because an agent restarting with a
+     * persisted document has to be told it no longer applies, and silence
+     * cannot say that. */
+    {
+        size_t      llen = 0;
+        const char *ltext = cp->logconfigs ? lcstore_text(cp->logconfigs, &llen) : "";
+        if (!emit_doc(&cp->scratch, "LogConfig", ltext, llen) ||
+            !send_to(s, cp->scratch.p, cp->scratch.len)) {
+            log_warn("control plane: could not send %s the LogConfig document; dropping the "
+                     "subscriber rather than letting it run on stale rules",
+                     r->peer);
+            drop(s, "the LogConfig document could not be sent");
             return HTTP_ROUTE_STREAM;
         }
     }
@@ -521,6 +558,7 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     cp->loop         = loop;
     cp->watch        = cfg->watch;
     cp->overrides    = cfg->overrides;
+    cp->logconfigs   = cfg->logconfigs;
     cp->cache        = k8s_podcache(cfg->watch);
     cp->keepalive_ms = cfg->keepalive_ms ? cfg->keepalive_ms : 20000;
     /* Kept so the snapshot path can say what it did not fit in. Zero means the
@@ -583,6 +621,8 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     podcache_set_observer(cp->cache, on_change, cp);
     if (cp->overrides)
         cpstore_set_observer(cp->overrides, on_override_change, cp);
+    if (cp->logconfigs)
+        lcstore_set_observer(cp->logconfigs, on_logconfig_change, cp);
     cp->keepalive = loop_timer_add(loop, cp->keepalive_ms, cp->keepalive_ms, keepalive_tick, cp);
     return cp;
 }
@@ -594,6 +634,8 @@ void cpserver_free(cpserver *cp)
     podcache_set_observer(cp->cache, NULL, NULL);
     if (cp->overrides)
         cpstore_set_observer(cp->overrides, NULL, NULL);
+    if (cp->logconfigs)
+        lcstore_set_observer(cp->logconfigs, NULL, NULL);
     if (cp->keepalive)
         loop_timer_cancel(cp->loop, cp->keepalive);
     http_server_stop(cp->http);

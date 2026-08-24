@@ -51,6 +51,12 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
  * already open rather than only the next one. */
 bool pipeline_set_overlay(pipeline *p, const route_table *overlay);
 
+/* The routing section of the compiled LogConfig document, with exactly
+ * pipeline_set_overlay's contract: borrowed, NULL clears, false means the
+ * merged table could not be built and routing runs on the configured table
+ * alone -- report that as a refusal. */
+bool pipeline_set_logconfig(pipeline *p, const route_table *rules);
+
 /* tailer_emit_fn: the entry point for everything the tailer assembles. */
 bool pipeline_emit(void *ud, const entry *e);
 

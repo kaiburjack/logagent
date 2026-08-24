@@ -29,9 +29,14 @@ struct pipeline {
     unsigned      sink_count;
 
     /* Rules pushed from the control plane. Borrowed, and NULL is the ordinary
-     * state -- nothing has been overridden. */
+     * state -- nothing has been overridden. The overlay is the operators'
+     * override document; the logconfig table is compiled from the LogConfig
+     * resources. Two slots because they are two documents with independent
+     * lives, meeting only in the merge below. */
     const route_table *overlay;
+    const route_table *logconfig;
     metric            *overlay_matched;
+    metric            *logconfig_matched;
 
     /* The two tables merged into one evaluation order, rebuilt whenever either
      * changes and walked once per record. Merging here rather than at lookup
@@ -318,6 +323,10 @@ pipeline *pipeline_new(void)
                        "Records routed by a rule pushed from the control plane rather than by "
                        "the configured table.", NULL),
         NULL);
+    p->logconfig_matched = metrics_series(
+        metrics_define("logagent_logconfig_matched_total", METRIC_COUNTER,
+                       "Records routed by a rule compiled from a LogConfig resource.", NULL),
+        NULL);
 
     metric_family *dropped = metrics_definev("logagent_records_dropped_total", METRIC_COUNTER,
                                              "Records discarded before delivery.", RW, 1 + SOURCE_LABEL_COUNT);
@@ -371,10 +380,11 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
 static bool rebuild_merged(pipeline *p)
 {
     uint32_t n_cfg = p->cfg ? p->cfg->routes.count : 0;
+    uint32_t n_lc  = p->logconfig ? p->logconfig->count : 0;
     uint32_t n_ov  = p->overlay ? p->overlay->count : 0;
-    uint32_t want  = n_cfg + n_ov;
+    uint32_t want  = n_cfg + n_lc + n_ov;
 
-    if (!n_ov) {
+    if (!n_ov && !n_lc) {
         /* Nothing to merge. Borrowing the configured table costs no allocation
          * and cannot fail, which matters because this is also the fallback
          * below. */
@@ -395,8 +405,10 @@ static bool rebuild_merged(pipeline *p)
         p->merge_cap = want;
     }
 
+    const route_table *const tables[] = { p->cfg ? &p->cfg->routes : NULL, p->logconfig,
+                                          p->overlay };
     uint32_t n = 0;
-    if (!route_merge(p->cfg ? &p->cfg->routes : NULL, p->overlay, p->merge_buf, p->merge_cap, &n)) {
+    if (!route_merge_n(tables, 3, p->merge_buf, p->merge_cap, &n)) {
         p->merged = p->cfg ? p->cfg->routes : (route_table){ NULL, 0 };
         return false;
     }
@@ -408,6 +420,12 @@ static bool rebuild_merged(pipeline *p)
 bool pipeline_set_overlay(pipeline *p, const route_table *overlay)
 {
     p->overlay = overlay;
+    return rebuild_merged(p);
+}
+
+bool pipeline_set_logconfig(pipeline *p, const route_table *rules)
+{
+    p->logconfig = rules;
     return rebuild_merged(p);
 }
 
@@ -600,10 +618,11 @@ bool pipeline_emit(void *ud, const entry *e)
      * not "before the configured rules" any more -- it is at whatever position
      * it asked for -- so which document a rule came from is a property of the
      * rule rather than of which table was consulted. */
-    const route_rule *r          = route_lookup(&p->merged, &in, &p->meta);
-    bool              overridden = r && r->source == ROUTE_FROM_OVERRIDE;
-    if (overridden)
+    const route_rule *r = route_lookup(&p->merged, &in, &p->meta);
+    if (r && r->source == ROUTE_FROM_OVERRIDE)
         metric_inc(p->overlay_matched);
+    else if (r && r->source == ROUTE_FROM_LOGCONFIG)
+        metric_inc(p->logconfig_matched);
 
     if (!r) {
         metric_inc(pm(p, e->src, PM_DROPPED_UNROUTED));
@@ -622,9 +641,14 @@ bool pipeline_emit(void *ud, const entry *e)
     if (r->drop || sinks == 0) {
         metric_inc(pm(p, e->src, PM_DROPPED_RULE));
         char who[SOURCE_DESCRIBE_MAX];
-        log_debug("route: %s: dropped by the rule on %s line %d",
-                  source_describe(e->src, who, sizeof who),
-                  overridden ? "override" : "config", r->line);
+        if (r->source == ROUTE_FROM_LOGCONFIG)
+            log_debug("route: %s: dropped by the LogConfig rule from %s",
+                      source_describe(e->src, who, sizeof who),
+                      r->origin ? r->origin : "an unnamed resource");
+        else
+            log_debug("route: %s: dropped by the rule on %s line %d",
+                      source_describe(e->src, who, sizeof who),
+                      r->source == ROUTE_FROM_OVERRIDE ? "override" : "config", r->line);
         settle_dropped(e);
         return true;
     }

@@ -54,6 +54,8 @@ struct cpclient {
 
     void (*on_override)(void *ud, const char *text, size_t len);
     void *on_override_ud;
+    void (*on_logconfig)(void *ud, const char *text, size_t len);
+    void *on_logconfig_ud;
 
     metric *m_connects;
     metric *m_failures;
@@ -139,6 +141,17 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
         jstr              t   = jstr_of(json_object_get(obj, "text"));
         if (cc->on_override)
             cc->on_override(cc->on_override_ud, t.s ? t.s : "", t.len);
+        return;
+    }
+
+    if (JSTR_IS(kind, "LogConfig")) {
+        /* The compiled LogConfig document: same contract as the overrides,
+         * different callback because it is a different document with its own
+         * life on the agent. */
+        const json_value *obj = json_object_get(ev, "object");
+        jstr              t   = jstr_of(json_object_get(obj, "text"));
+        if (cc->on_logconfig)
+            cc->on_logconfig(cc->on_logconfig_ud, t.s ? t.s : "", t.len);
         return;
     }
 
@@ -350,6 +363,8 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
     cc->max_ms = cfg->reconnect_max_ms ? cfg->reconnect_max_ms : 30000;
     cc->on_override    = cfg->on_override;
     cc->on_override_ud = cfg->on_override_ud;
+    cc->on_logconfig    = cfg->on_logconfig;
+    cc->on_logconfig_ud = cfg->on_logconfig_ud;
     str_copy(cc->node, sizeof(cc->node), cfg->node);
     if (cfg->sinks)
         str_copy(cc->sinks, sizeof(cc->sinks), cfg->sinks);

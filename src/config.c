@@ -890,7 +890,7 @@ static bool bind_control_plane(binder *b, yaml_node *root)
             return false;
         if (!bind_bool(b, lc, "enabled", "control_plane.logconfigs.enabled",
                        &cp->logconfigs.enabled) ||
-            !bind_duration(b, lc, "resync", "control_plane.logconfigs.resync", 60000, 86400000,
+            !bind_duration(b, lc, "resync", "control_plane.logconfigs.resync", 1000, 86400000,
                            &cp->logconfigs.resync_ms) ||
             !bind_bool(b, lc, "status_updates", "control_plane.logconfigs.status_updates",
                        &cp->logconfigs.status_updates))

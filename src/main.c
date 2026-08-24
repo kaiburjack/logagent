@@ -91,6 +91,14 @@ typedef struct {
     config_overlay *overlay;
     char            overlay_path[512];
 
+    /* The compiled LogConfig document, with the overlay's exact lifecycle:
+     * pushed whole, refused whole, remembered beside the checkpoint. A
+     * different slot because it is a different document -- one belongs to the
+     * operators, one is compiled from the teams' resources -- and clearing
+     * one must never touch the other. */
+    config_logconfig *logconfig;
+    char              logconfig_path[512];
+
     const char *config_path;
     char        config_name[64]; /* basename, to filter directory events */
     bool        config_from_file;
@@ -119,6 +127,8 @@ typedef struct {
         metric *live_records;
         metric *overlay_rules;
         metric *overlay_errors;
+        metric *logconfig_rules[4]; /* routes, collect, multiline, text */
+        metric *logconfig_errors;
         metric *alloc_calls;
         metric *alloc_frees;
         metric *alloc_resizes;
@@ -312,6 +322,29 @@ static void reload_config(agent *a)
         }
     }
 
+    /* And the LogConfig document, for the same reason and with the same
+     * outcome on failure: the previous parse stays in force. */
+    if (a->logconfig) {
+        char              lerr[CONFIG_ERROR_MAX] = { 0 };
+        size_t            len  = config_logconfig_document_len(a->logconfig);
+        const char       *text = config_logconfig_document(a->logconfig);
+        config_logconfig *rebound = config_logconfig_parse(next, text, len, lerr, sizeof(lerr));
+        if (rebound) {
+            if (!pipeline_set_logconfig(a->pipe, config_logconfig_routes(rebound))) {
+                metric_inc(a->m.logconfig_errors);
+                for (int i = 0; i < 4; i++)
+                    metric_set(a->m.logconfig_rules[i], 0);
+            }
+            config_logconfig_free(a->logconfig);
+            a->logconfig = rebound;
+        } else {
+            log_error("the LogConfig document no longer applies under the reloaded "
+                      "configuration: %s",
+                      lerr);
+            metric_inc(a->m.logconfig_errors);
+        }
+    }
+
     if (a->watcher) {
         watcher_config wcfg;
         watcher_config_from(a, next, &wcfg);
@@ -475,17 +508,17 @@ static void overlay_path_from(agent *a)
  * a truncated one -- and a truncated override document is not a smaller set of
  * rules, it is a parse error, which on the next start means the agent runs on
  * the ConfigMap alone without anybody asking it to. */
-static void overlay_remember(agent *a, const char *text, size_t len)
+static void document_remember(const char *path, const char *what, const char *text, size_t len)
 {
-    if (!a->overlay_path[0])
+    if (!path[0])
         return;
 
-    char tmp[sizeof(a->overlay_path) + 8];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", a->overlay_path);
+    char tmp[520 + 8];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) {
-        log_warn("overrides: cannot write %s: %s", tmp, strerror(errno));
+        log_warn("%s: cannot write %s: %s", what, tmp, strerror(errno));
         return;
     }
     bool ok = true;
@@ -503,12 +536,50 @@ static void overlay_remember(agent *a, const char *text, size_t len)
         ok = fsync(fd) == 0;
     if (close(fd) != 0)
         ok = false;
-    if (!ok || rename(tmp, a->overlay_path) != 0) {
-        log_warn("overrides: cannot save to %s: %s", a->overlay_path, strerror(errno));
+    if (!ok || rename(tmp, path) != 0) {
+        log_warn("%s: cannot save to %s: %s", what, path, strerror(errno));
         (void)unlink(tmp);
         return;
     }
-    log_debug("overrides: %zu byte(s) saved to %s", len, a->overlay_path);
+    log_debug("%s: %zu byte(s) saved to %s", what, len, path);
+}
+
+/* Reads a remembered document back, bounded by the same ceiling its parser
+ * enforces. False means unreadable -- distinct from absent, which is simply
+ * "nothing was remembered" and returns an empty buffer. */
+static bool document_recall(const char *path, const char *what, size_t max_bytes, buf *out)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno != ENOENT)
+            log_warn("%s: cannot read %s: %s", what, path, strerror(errno));
+        return errno == ENOENT;
+    }
+
+    char chunk[4096];
+    bool ok = true;
+    for (;;) {
+        ssize_t r = read(fd, chunk, sizeof(chunk));
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            ok = false;
+            break;
+        }
+        if (r == 0)
+            break;
+        if (out->len + (size_t)r > max_bytes || buf_append(out, chunk, (size_t)r) != 0) {
+            ok = false;
+            break;
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+static void overlay_remember(agent *a, const char *text, size_t len)
+{
+    document_remember(a->overlay_path, "overrides", text, len);
 }
 
 /* Installs a document, or keeps the one already running.
@@ -573,43 +644,17 @@ static void overlay_recall(agent *a)
     if (!a->overlay_path[0])
         return;
 
-    int fd = open(a->overlay_path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        if (errno != ENOENT)
-            log_warn("overrides: cannot read %s: %s", a->overlay_path, strerror(errno));
-        return;
-    }
-
-    buf   text = BUF_INIT;
-    char  chunk[4096];
-    bool  ok = true;
-    for (;;) {
-        ssize_t r = read(fd, chunk, sizeof(chunk));
-        if (r < 0) {
-            if (errno == EINTR)
-                continue;
-            ok = false;
-            break;
-        }
-        if (r == 0)
-            break;
-        if (text.len + (size_t)r > CONFIG_OVERLAY_MAX_BYTES ||
-            buf_append(&text, chunk, (size_t)r) != 0) {
-            ok = false;
-            break;
-        }
-    }
-    close(fd);
-
-    if (!ok) {
+    buf text = BUF_INIT;
+    if (!document_recall(a->overlay_path, "overrides", CONFIG_OVERLAY_MAX_BYTES, &text)) {
         log_warn("overrides: %s could not be read; starting on the configured routes alone",
                  a->overlay_path);
         buf_free(&text);
         return;
     }
-
-    log_info("overrides: recalling %zu byte(s) from %s", text.len, a->overlay_path);
-    overlay_apply(a, text.p ? text.p : "", text.len, false);
+    if (text.len) {
+        log_info("overrides: recalling %zu byte(s) from %s", text.len, a->overlay_path);
+        overlay_apply(a, text.p, text.len, false);
+    }
     buf_free(&text);
 }
 
@@ -618,6 +663,90 @@ static void overlay_recall(agent *a)
 static void on_override_pushed(void *ud, const char *text, size_t len)
 {
     overlay_apply(ud, text, len, true);
+}
+
+/* The LogConfig document's lifecycle: each function the twin of an overlay
+ * one, sharing the remember/recall plumbing and diverging only in what a
+ * successful install touches. */
+static void logconfig_path_from(agent *a)
+{
+    a->logconfig_path[0] = '\0';
+    if (!a->cfg->checkpoint.path || !*a->cfg->checkpoint.path)
+        return;
+    int n = snprintf(a->logconfig_path, sizeof(a->logconfig_path), "%s.logconfig",
+                     a->cfg->checkpoint.path);
+    if (n < 0 || (size_t)n >= sizeof(a->logconfig_path))
+        a->logconfig_path[0] = '\0';
+}
+
+static void logconfig_apply(agent *a, const char *text, size_t len, bool remember)
+{
+    if (a->logconfig && config_logconfig_document_len(a->logconfig) == len &&
+        memcmp(config_logconfig_document(a->logconfig), text, len) == 0)
+        return;
+
+    char              err[CONFIG_ERROR_MAX] = { 0 };
+    config_logconfig *next = config_logconfig_parse(a->cfg, text, len, err, sizeof(err));
+    if (!next) {
+        log_error("app config refused: %s (still running %u rule(s))", err,
+                  config_logconfig_rule_count(a->logconfig));
+        metric_inc(a->m.logconfig_errors);
+        return;
+    }
+
+    /* New table in force before the old document is released, exactly as the
+     * overlay does it: the order is the invariant. */
+    bool merged = pipeline_set_logconfig(a->pipe, config_logconfig_routes(next));
+    config_logconfig_free(a->logconfig);
+    a->logconfig = next;
+
+    if (!merged) {
+        metric_inc(a->m.logconfig_errors);
+        for (int i = 0; i < 4; i++)
+            metric_set(a->m.logconfig_rules[i], 0);
+        return;
+    }
+
+    uint32_t n_routes = config_logconfig_routes(next)->count;
+    metric_set(a->m.logconfig_rules[0], n_routes);
+
+    uint32_t total = config_logconfig_rule_count(next);
+    if (total)
+        log_info("app config: %u rule(s) from the LogConfig resources now held", total);
+    else
+        log_info("app config: none; the LogConfig document is empty");
+
+    /* A changed document can flip whether a live file is worth reading;
+     * without this the flip waits for the next periodic scan. */
+    if (a->watcher)
+        watcher_scan(a->watcher);
+
+    if (remember)
+        document_remember(a->logconfig_path, "app config", text, len);
+}
+
+static void logconfig_recall(agent *a)
+{
+    if (!a->logconfig_path[0])
+        return;
+
+    buf text = BUF_INIT;
+    if (!document_recall(a->logconfig_path, "app config", CONFIG_LOGCONFIG_MAX_BYTES, &text)) {
+        log_warn("app config: %s could not be read; starting without the LogConfig document",
+                 a->logconfig_path);
+        buf_free(&text);
+        return;
+    }
+    if (text.len) {
+        log_info("app config: recalling %zu byte(s) from %s", text.len, a->logconfig_path);
+        logconfig_apply(a, text.p, text.len, false);
+    }
+    buf_free(&text);
+}
+
+static void on_logconfig_pushed(void *ud, const char *text, size_t len)
+{
+    logconfig_apply(ud, text, len, true);
 }
 
 static void podsrc_tick(agent *a, uint64_t now)
@@ -852,6 +981,7 @@ static int run_control_plane(agent *a)
         .listen           = a->cfg->control_plane.listen,
         .watch            = a->k8s,
         .overrides        = a->store,
+        .logconfigs       = a->lc,
         .max_subscribers  = a->cfg->control_plane.max_subscribers,
         .keepalive_ms     = a->cfg->control_plane.keepalive_ms,
         .max_stream_bytes = (size_t)a->cfg->control_plane.subscriber_buffer,
@@ -1186,6 +1316,22 @@ static void register_metrics(agent *a)
                        "Override documents this agent could not apply.", NULL),
         NULL);
 
+    /* The LogConfig document's twin set. Per section, because "the routing
+     * rules are in force but the collect rules are not" is a state worth
+     * being able to see from a dashboard. */
+    metric_family *lcr = metrics_define("logagent_logconfig_rules", METRIC_GAUGE,
+                                        "Rules from the compiled LogConfig document currently "
+                                        "applied.",
+                                        "section");
+    a->m.logconfig_rules[0] = metrics_series(lcr, "routes");
+    a->m.logconfig_rules[1] = metrics_series(lcr, "collect");
+    a->m.logconfig_rules[2] = metrics_series(lcr, "multiline");
+    a->m.logconfig_rules[3] = metrics_series(lcr, "text");
+    a->m.logconfig_errors   = metrics_series(
+        metrics_define("logagent_logconfig_errors_total", METRIC_COUNTER,
+                       "LogConfig documents this agent could not apply.", NULL),
+        NULL);
+
     /* What the allocator is doing, which resident size only shows the
      * consequence of. The rate of these is the churn that fragments a heap,
      * and the gap between them is the cheapest leak alarm there is. */
@@ -1517,6 +1663,8 @@ int main(int argc, char **argv)
                 .reconnect_max_ms   = a.cfg->enrich.control_plane.reconnect_max_ms,
                 .on_override        = on_override_pushed,
                 .on_override_ud     = &a,
+                .on_logconfig       = on_logconfig_pushed,
+                .on_logconfig_ud    = &a,
             };
 
             /* What this agent was last told, before it is told anything. A
@@ -1525,6 +1673,8 @@ int main(int argc, char **argv)
              * with nobody asking it to. */
             overlay_path_from(&a);
             overlay_recall(&a);
+            logconfig_path_from(&a);
+            logconfig_recall(&a);
 
             a.cpc = cpclient_new(a.loop, &ccfg);
             if (a.cpc)
@@ -1623,6 +1773,7 @@ out:
     pipeline_free(a.pipe);
     /* After the pipeline, which borrows its table. */
     config_overlay_free(a.overlay);
+    config_logconfig_free(a.logconfig);
     for (unsigned i = 0; i < a.sink_count; i++)
         sink_destroy(a.sinks[i]);
     http_server_stop(a.server);

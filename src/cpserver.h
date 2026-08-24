@@ -48,6 +48,7 @@
 #include <stdint.h>
 
 #include "cpstore.h"
+#include "lcstore.h"
 #include "k8s.h"
 #include "loop.h"
 #include "podcache.h"
@@ -69,6 +70,11 @@ typedef struct {
      * applying what it had persisted from a control plane that has since
      * stopped serving overrides would be the one state nobody can see. */
     cpstore *overrides;
+
+    /* The compiled LogConfig document, pushed exactly like the overrides:
+     * whole, to everyone, and first thing on a new subscription. NULL means
+     * the resources are not watched. */
+    lcstore *logconfigs;
 
     uint32_t max_subscribers;
     uint64_t keepalive_ms;

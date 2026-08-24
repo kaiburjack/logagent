@@ -83,6 +83,11 @@ typedef struct {
      * a second mode. */
     void (*on_override)(void *ud, const char *text, size_t len);
     void *on_override_ud;
+
+    /* The compiled LogConfig document, same contract: the whole text every
+     * time, empty meaning cleared, first frames of every subscription. */
+    void (*on_logconfig)(void *ud, const char *text, size_t len);
+    void *on_logconfig_ud;
 } cpclient_config;
 
 cpclient *cpclient_new(evloop *l, const cpclient_config *cfg);

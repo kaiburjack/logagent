@@ -4358,7 +4358,8 @@ typedef struct {
     int     ui;
 } cp_env;
 
-static bool cp_env_start(env *e, cp_env *ce, const char *seed_overrides, const char *poll)
+static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, const char *poll,
+                              const char *seed_logconfigs)
 {
     char dir[PATH_MAX];
 
@@ -4369,6 +4370,8 @@ static bool cp_env_start(env *e, cp_env *ce, const char *seed_overrides, const c
         return false;
     it_stub_set_pods(&ce->api, CP_TWO_PODS);
     it_stub_set_configmap(&ce->api, seed_overrides);
+    if (seed_logconfigs)
+        it_stub_set_logconfigs(&ce->api, seed_logconfigs);
 
     ce->ui = g_next_port++;
     char extra[512];
@@ -4378,8 +4381,13 @@ static bool cp_env_start(env *e, cp_env *ce, const char *seed_overrides, const c
              "  overrides:\n"
              "    configmap: logagent-overrides\n"
              "    key: overrides.yaml\n"
-             "    poll: %s\n",
-             ce->ui, poll);
+             "    poll: %s\n"
+             /* A fast relist when LogConfigs are in play, because the stub's
+              * watch stream ends immediately and a changed LIST is the only
+              * way a scenario changes the resources mid-run. */
+             "%s",
+             ce->ui, poll,
+             seed_logconfigs ? "  logconfigs:\n    resync: 1s\n" : "");
 
     setenv("POD_NAMESPACE", "logagent-ns", 1);
     ce->fan = cp_start(e, &ce->cp, ce->api_port, &ce->tel, extra);
@@ -4394,6 +4402,11 @@ static bool cp_env_start(env *e, cp_env *ce, const char *seed_overrides, const c
         return false;
     }
     return it_wait_metric(ce->tel, "logagent_k8s_lists_total", 1, 8000);
+}
+
+static bool cp_env_start(env *e, cp_env *ce, const char *seed_overrides, const char *poll)
+{
+    return cp_env_start_full(e, ce, seed_overrides, poll, NULL);
 }
 
 static void cp_env_stop(cp_env *ce)
@@ -6451,6 +6464,270 @@ static void scenario_cp_snapshot_larger_than_the_buffer(void)
  * signal, and the process is gone; and a container that dies on a signal
  * somebody sends by hand, or a config-reloader sidecar sends on a schedule,
  * takes every subscription in the cluster with it. */
+/* One LogConfig, three moving parts: the control plane compiles it, the
+ * fan-out delivers it, and the agent routes by it -- records from the
+ * selected pod land in the sink the resource named, everything else keeps
+ * the configured path. */
+#define LC_LIST_APP(sink)                                                                          \
+    "{\"kind\":\"LogConfigList\",\"metadata\":{\"resourceVersion\":\"60\"},\"items\":["            \
+    "{\"metadata\":{\"uid\":\"lc-app\",\"namespace\":\"prod\",\"name\":\"api\","                 \
+    "\"resourceVersion\":\"61\",\"generation\":1},"                                                \
+    "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"                             \
+    "\"routes\":[{\"sinks\":[\"" sink "\"]}]}}]}"
+
+/* The agent side of these cases: two sinks, the interesting one being e->out
+ * so the existing line helpers read it, and the configured catch-all going
+ * elsewhere. A record in e->out therefore proves a LogConfig rule routed it. */
+static void lc_agent_config(env *e, int fan, const char *other)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  skip_unrouted: false\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 2s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "  - { name: alt, type: stdout, path: \"%s\" }\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               fan, e->out, other);
+}
+
+static void scenario_logconfig_routes_by_label(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, NULL, "1s", LC_LIST_APP("alt"))) {
+        env_done(&e);
+        return;
+    }
+
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    lc_agent_config(&e, ce.fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    /* The document arrived with the first frames and the routes are held. */
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+
+    write_lines(log, 2, "steered by a LogConfig");
+    if (expect_lines(&e, 2, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "steered by a LogConfig"));
+        it_free_lines(&l);
+    }
+    /* By the resource's rule, not the configured table. */
+    unsigned long long matched = 0;
+    CHECK(it_metric(e.port, "logagent_logconfig_matched_total", &matched));
+    CHECK(matched >= 2);
+    CHECK_U64(it_count_lines(other), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* At the same priority the operators' override outranks the resource: the
+ * emergency lever stays an emergency lever, whatever a team deploys. */
+static void scenario_ui_override_beats_logconfig(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce,
+                           "overrides:\n"
+                           "  - match: {namespace: prod}\n"
+                           "    priority: 40\n"
+                           "    sinks: [alt]\n",
+                           "1s", LC_LIST_APP("out"))) {
+        env_done(&e);
+        return;
+    }
+
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    lc_agent_config(&e, ce.fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+
+    /* The LogConfig says "out" (the other file); the override says "alt"
+     * (e.out). Both sit at priority 40 for the same records. */
+    write_lines(log, 2, "the override wins the tie");
+    if (expect_lines(&e, 2, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "the override wins the tie"));
+        it_free_lines(&l);
+    }
+    unsigned long long v = 0;
+    CHECK(it_metric(e.port, "logagent_overlay_matched_total", &v));
+    CHECK(v >= 2);
+    v = 99;
+    it_metric(e.port, "logagent_logconfig_matched_total", &v);
+    CHECK_U64(v, 0);
+    CHECK_U64(it_count_lines(other), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* A reboot while the control plane is down comes back doing what the fleet
+ * was told, not what the ConfigMap alone says. A namespace default rather
+ * than a selector on purpose: the pod cache is empty until the control plane
+ * returns, a label rule is undecidable then, and routing never waits -- so
+ * only a rule the path can answer shows the remembered document working. */
+#define LC_LIST_NS(sink)                                                                           \
+    "{\"kind\":\"LogConfigList\",\"metadata\":{\"resourceVersion\":\"60\"},\"items\":["            \
+    "{\"metadata\":{\"uid\":\"lc-ns\",\"namespace\":\"prod\",\"name\":\"default\","              \
+    "\"resourceVersion\":\"61\",\"generation\":1},"                                                \
+    "\"spec\":{\"routes\":[{\"sinks\":[\"" sink "\"]}]}}]}"
+
+static void scenario_agent_remembers_logconfig_across_a_restart(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, NULL, "1s", LC_LIST_NS("alt"))) {
+        env_done(&e);
+        return;
+    }
+
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    lc_agent_config(&e, ce.fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+    env_stop(&e);
+
+    /* Nothing can tell it anything now. */
+    cp_env_stop(&ce);
+
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+
+    write_lines(log, 2, "remembered across the restart");
+    if (expect_lines(&e, 2, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "remembered across the restart"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    env_done(&e);
+}
+
+/* A document naming a sink this agent lacks is refused whole -- the compiled
+ * document is one policy, and running the half a node happens to understand
+ * would be a policy nobody wrote. Routing stays on the configured table. */
+static void scenario_logconfig_unknown_sink_refused(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, NULL, "1s", LC_LIST_APP("nowhere"))) {
+        env_done(&e);
+        return;
+    }
+
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    lc_agent_config(&e, ce.fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_errors_total", 1, 8000));
+    unsigned long long rules = 99;
+    it_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", &rules);
+    CHECK_U64(rules, 0);
+
+    /* The configured catch-all still delivers -- to the other sink. */
+    write_lines(log, 2, "still on the configured table");
+    CHECK(it_wait_lines(other, 2, 8000));
+    CHECK_U64(it_count_lines(e.out), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* Deleting the resources pushes the empty document, and the empty document
+ * reverts everything: routing falls back to the configured table without a
+ * restart anywhere. */
+static void scenario_logconfig_cleared_reverts(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, NULL, "1s", LC_LIST_APP("alt"))) {
+        env_done(&e);
+        return;
+    }
+
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    lc_agent_config(&e, ce.fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+
+    /* The resource is deleted: the next relist finds nothing, the control
+     * plane compiles the empty document and pushes it. */
+    it_stub_set_logconfigs(&ce.api,
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"70\"},\"items\":[]}");
+
+    /* Gone from the agent: the gauge drops to zero... */
+    bool cleared = false;
+    for (int i = 0; i < 100 && !cleared; i++) {
+        unsigned long long rules = 99;
+        it_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", &rules);
+        cleared = rules == 0;
+        if (!cleared)
+            it_sleep_ms(100);
+    }
+    CHECK(cleared);
+
+    /* ...and records take the configured path again. */
+    write_lines(log, 2, "back on the configured table");
+    CHECK(it_wait_lines(other, 2, 8000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* The LogConfig CRD is simply not installed: 404 on the LIST. That is a
  * working cluster -- the control plane becomes ready, serves pods, and says
  * so on a gauge rather than climbing an error backoff. */
@@ -8188,6 +8465,13 @@ int main(int argc, char **argv)
     test_run("control plane survives SIGHUP", scenario_cp_survives_sighup);
     test_run("logconfig crd absent", scenario_logconfig_crd_absent);
     test_run("logconfig compiles and writes status", scenario_logconfig_compiles_and_writes_status);
+    test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
+    test_run("ui override beats a logconfig rule", scenario_ui_override_beats_logconfig);
+    test_run("agent remembers the logconfig document",
+             scenario_agent_remembers_logconfig_across_a_restart);
+    test_run("logconfig naming an unknown sink is refused whole",
+             scenario_logconfig_unknown_sink_refused);
+    test_run("logconfig cleared reverts routing", scenario_logconfig_cleared_reverts);
     test_run("control plane client staleness counts from startup",
              scenario_cp_client_staleness_counts_from_startup);
     test_run("control plane snapshot larger than the buffer",
