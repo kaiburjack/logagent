@@ -813,7 +813,7 @@ static int entry_cmp(const void *pa, const void *pb)
 
 static void compile(lcstore *s)
 {
-    lc_entry *list[LC_MAX_CRS];
+    lc_entry *list[LC_MAX_CRS] = { NULL };
     uint32_t  n = 0;
     for (uint32_t i = 0; i < LC_BUCKETS; i++)
         for (lc_entry *e = s->buckets[i]; e; e = e->next)
@@ -1153,7 +1153,7 @@ const route_table *lcstore_routes(const lcstore *s)
 void lcstore_walk(const lcstore *s, void (*fn)(void *ud, const lcstore_item *it), void *ud)
 {
     /* Sorted, so the interface lists resources in the order they apply. */
-    lc_entry *list[LC_MAX_CRS];
+    lc_entry *list[LC_MAX_CRS] = { NULL };
     uint32_t  n = 0;
     for (uint32_t i = 0; i < LC_BUCKETS; i++)
         for (lc_entry *e = s->buckets[i]; e; e = e->next)

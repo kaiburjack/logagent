@@ -31,6 +31,7 @@
 
 #include "cpserver.h"
 #include "cpstore.h"
+#include "lcstore.h"
 #include "k8s.h"
 #include "loop.h"
 
@@ -48,6 +49,12 @@ typedef struct {
      * asks the operator to hold the configured order in their head, which is
      * the thing priorities exist to stop. */
     cpstore  *agent_cfg;
+
+    /* The LogConfig store, read-only: the page lists each resource with its
+     * verdict and folds the compiled routes into the one evaluation order.
+     * NULL when the resources are not watched. Editing happens with kubectl
+     * by design -- the resources belong to the teams, not to this page. */
+    lcstore *logconfigs;
 
     /* Shown in the header, so that a person with two tabs open can tell which
      * replica each one is talking to. */

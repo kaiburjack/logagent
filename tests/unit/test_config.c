@@ -797,6 +797,39 @@ static void test_reload_refuses_kubernetes(void)
     v = K8S_DEFAULTS; v.plaintext = "true";
     reload_of(base, &v, false, "enrich.kubernetes.plaintext");
 
+    /* The control plane's LogConfig watch, same reasoning: built once. */
+    {
+#define WITH_LC                                                                            \
+    "sinks:\n  - {name: out, type: stdout}\n"                                              \
+    "routes:\n  - {match: {}, sinks: [out]}\n"                                             \
+    "control_plane:\n  logconfigs: {enabled: %s, resync: %s, status_updates: %s}\n"
+        char a[512], b[512];
+        snprintf(a, sizeof(a), WITH_LC, "true", "10m", "true");
+        config *lc_base = load(a);
+        CHECK(lc_base != NULL);
+        if (lc_base) {
+            const struct { const char *en, *re, *st, *hint; } cases[] = {
+                { "false", "10m", "true", "control_plane.logconfigs.enabled" },
+                { "true", "5m", "true", "control_plane.logconfigs.resync" },
+                { "true", "10m", "false", "control_plane.logconfigs.status_updates" },
+            };
+            for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+                snprintf(b, sizeof(b), WITH_LC, cases[i].en, cases[i].re, cases[i].st);
+                config *next = load(b);
+                CHECK(next != NULL);
+                if (!next)
+                    continue;
+                char rerr[CONFIG_ERROR_MAX] = { 0 };
+                CHECK(!config_reload_ok(lc_base, next, rerr, sizeof(rerr)));
+                if (!strstr(rerr, cases[i].hint))
+                    test_failf(__FILE__, __LINE__, "\"%s\" does not mention %s", rerr,
+                               cases[i].hint);
+                config_free(next);
+            }
+            config_free(lc_base);
+        }
+    }
+
     /* And the three enrich settings that genuinely do reach a running agent
      * are still allowed through. Refusing everything would be a correct-looking
      * test of a useless behaviour. */

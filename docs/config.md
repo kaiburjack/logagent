@@ -133,8 +133,13 @@ parse:
 ```
 
 Rules are consulted in order and the first match wins; `default` applies to
-everything else. A rule may only match on the path -- namespace, pod, container
--- because it chooses a parser for a whole file, before any line has been read.
+everything else. A rule chooses a parser for a whole file, before any line has
+been read, so it may not test stream, severity or fields -- but it may test the
+path, and it may test pod labels and annotations, resolved against the pod
+cache. A rule whose label cannot be answered yet simply does not apply, and the
+default does: a parser choice never holds a line hostage to enrichment. (Label
+conditions on these rules were accepted and silently ignored before; they are
+honored now.)
 
 | mode | for | lifts |
 |---|---|---|
@@ -970,6 +975,111 @@ running still begins at byte zero, however late the decision arrives. Watch
 Routing does the opposite and never waits: an undecidable route rule simply does not match, so
 a record falls through to the next rule instead of being held up by enrichment.
 
+## LogConfigs: per-application configuration by custom resource
+
+A team configures logging for its own services with a `LogConfig` resource in its own
+namespace, under its own RBAC, and never touches the central ConfigMap:
+
+```yaml
+apiVersion: logagent.dev/v1alpha1
+kind: LogConfig
+metadata:
+  name: checkout
+  namespace: payments
+spec:
+  selector:                    # optional; present = this application only
+    matchLabels:
+      app: checkout
+  routes:                      # ordered, first match wins within this resource
+    - match: {container: istio-proxy, minSeverity: warn}
+      sinks: [loki]
+    - match: {container: istio-proxy}
+      action: drop
+    - sinks: [loki]
+  collect:                     # whether files are read at all
+    default: true
+    exclude: [debug-sidecar]
+  multiline:                   # how lines join into records
+    - {container: checkout, mode: java}
+  parser:                      # which text parser reads non-JSON lines
+    - {container: istio-proxy, mode: istio}
+```
+
+The CRD and examples live in `deploy/dev/crds.yaml` and `deploy/dev/logconfig-examples.yaml`.
+`kubectl get logconfigs -A` (short name `lc`) shows every resource with its tier and verdict.
+
+**Placement is the whole precedence story.** A LogConfig in the control plane's own namespace
+is a cluster-wide default. One in any other namespace is that namespace's default. One with a
+`selector` is application-specific and outranks both. There are no priorities to choose and
+nothing to coordinate between teams: the control plane compiles the resources into one ordered
+document, application tier first (priority 40), then namespace defaults (60), then cluster
+defaults (80) — all ahead of the ConfigMap's own `routes:`, which start at 100. The operators'
+override document outranks everything a LogConfig says, and wins ties: the emergency lever
+stays an emergency lever. The pod's own `logagent.dev/sinks` annotation still outranks the
+whole table, exactly as before.
+
+A LogConfig names sinks; it cannot define them. Sink definitions, credentials, buffers and
+limits stay in the platform's ConfigMap on purpose — a team that could point logs at an
+arbitrary endpoint would be a much larger grant than routing its own records among the sinks
+the platform provides. At most one selector-less LogConfig per namespace is in force; extras
+are rejected, and the lexicographically-first name wins, the same winner on every replica. A
+`selector` in the control plane's namespace is rejected outright: whether a platform-wide
+application rule should beat or lose to the team's own has no answer anyone agreed to yet.
+
+**Verdicts are per resource.** The control plane validates each one and writes the answer onto
+its status — `Accepted`, or the reason it is not: an invalid selector, a sink no agent has, a
+duplicate default, the compiled document at its ceiling. One team's broken resource is skipped
+with its reason on it; every other team's stays in force. `logagent_cp_logconfigs_rejected`
+counts them, and the web interface lists them with their reasons.
+
+**What the agents do with it.** The compiled document is pushed whole beside the override
+document, with the same rules: an agent that cannot apply it keeps the previous one and counts
+`logagent_logconfig_errors_total`; the document in force is remembered beside the checkpoint
+and replayed at startup, so a node that reboots while the control plane is down comes back
+doing what the fleet was told; deleting the last resource pushes the empty document, which is
+a real state and reverts everything.
+
+Three behaviours are worth knowing exactly:
+
+- **`collect: false` is a decision, not a wait.** The file's recorded position is discarded
+  and, if the rule lifts, reading resumes at the end of the file — replaying the window nobody
+  wanted would be the opposite of what turning collection off meant. An explicit
+  `collect: true` from a more specific resource re-includes what a broader exclusion turned
+  off, which the ConfigMap's include/exclude sets cannot express.
+- **Selector-targeted multiline and parser rules may wait.** A join rule needs an answer
+  before the first line, and a selector is a question about pod labels — so a file whose rule
+  cannot be decided yet is deferred, losslessly, until the pod's metadata arrives (pushed
+  proactively in control-plane mode, so the window is small). Routing never waits; parsing
+  must, briefly, or it would join wrongly forever. `logagent_logconfig_unresolved_total`
+  counts the rare case where the window was pierced anyway and the configured fallback decided
+  instead; it should sit at zero.
+- **Label changes apply within a bounded delay.** Records route by the new labels immediately.
+  Files waiting on a label answer re-evaluate within about a second of it arriving. A live
+  tail that a label change should now stop is caught by the periodic scan, within
+  `input.scan_interval`.
+
+The control plane's side is configured under `control_plane.logconfigs`:
+
+```yaml
+control_plane:
+  logconfigs:
+    enabled: true        # watch logagent.dev/v1alpha1 LogConfigs, cluster-wide
+    resync: 10m          # periodic re-list, like the pod watch's
+    status_updates: true # write each resource's verdict onto its status
+```
+
+All three need a restart, like everything else under `control_plane`. The group and version
+are compiled in: they are the wire contract with the CRD, not a deployment choice. A cluster
+where the CRD is simply not installed is a working cluster — the control plane treats a 404 as
+"no resources", stays ready, checks again every few minutes, and says so on
+`logagent_cp_logconfig_available`. The RBAC is a ClusterRole of its own, bound only to the
+control plane: the agents' role stays pods-only.
+
+Watch `logagent_logconfig_rules` (what each agent holds, by section),
+`logagent_logconfig_matched_total` (whether the routing rules are deciding records, as opposed
+to merely being present) and `logagent_logconfig_errors_total` (nodes that refused a
+document) — the same trio the overrides have, for the same reasons.
+
 ## Parsing
 
 ### JSON lifting
@@ -1249,15 +1359,16 @@ including a sink's `type`, `url`, `labels` and `label_fields`
 And all of `enrich.kubernetes.*` — `enabled`, `source`, `resync`, `startup_grace`,
 `max_labels_per_pod`, `max_pods`, `endpoint`, `ca_file`, `token_file`, `insecure`, `plaintext`
 and the whole `control_plane` block — together with every `control_plane.*` setting, including
-`control_plane.ui.listen`, all of `control_plane.overrides` and all of
-`control_plane.agent_config`. Whichever
+`control_plane.ui.listen`, all of `control_plane.overrides`, all of
+`control_plane.agent_config` and all of `control_plane.logconfigs`. Whichever
 pod-metadata client exists is built once, at startup, and copies what it needs; there is no
 reconfigure for it. A reload that changed one would be accepted and then quietly ignored, which
 is the failure this list exists to prevent.
 
-Overrides are not on either list, because they are not a file setting: they arrive over the
-subscription and are applied the moment they do. A reload re-parses the one in force against the
-new configuration, and says so if it no longer applies. Everything else in the file applies in
+Overrides and the LogConfig document are not on either list, because they are not file
+settings: they arrive over the subscription and are applied the moment they do. A reload
+re-parses whichever of them is in force against the new configuration, and says so if one no
+longer applies. Everything else in the file applies in
 place: routes, filters, parsing, multiline and the log level, and
 also `input.scan_interval`, `input.rotated_linger`, `input.max_open_files`,
 `input.iteration_budget`, `input.start_position`, `checkpoint.interval`, and the three parts of

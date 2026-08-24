@@ -192,7 +192,6 @@ unsigned it_stub_watches(const it_stub *s);
  * the CRD-not-installed case; seed a LogConfigList JSON to install it. Status
  * patches are captured verbatim (one per line) and counted. */
 void     it_stub_set_logconfigs(const it_stub *s, const char *json);
-void     it_stub_set_logconfig_watch(const it_stub *s, const char *ndjson);
 unsigned it_stub_logconfig_statuses(const it_stub *s);
 size_t   it_stub_logconfig_status_body(const it_stub *s, char *out, size_t cap);
 

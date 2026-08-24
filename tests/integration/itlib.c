@@ -1422,11 +1422,6 @@ void it_stub_set_logconfigs(const it_stub *s, const char *json)
     stub_write_file(s, "logconfigs", json);
 }
 
-void it_stub_set_logconfig_watch(const it_stub *s, const char *ndjson)
-{
-    stub_write_file(s, "lcwatch", ndjson);
-}
-
 unsigned it_stub_logconfig_statuses(const it_stub *s)
 {
     return (unsigned)stub_read_count(s, "lcstatuses");

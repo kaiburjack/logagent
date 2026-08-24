@@ -223,22 +223,29 @@ output file, `-b end|beginning`, `-a` listen address, `-l` log level. `GET /metr
 ```
 src/     loop, util, log, metrics, server      the runtime
          watcher, tailer, cri, source          reading files into entries
-         multiline, parse, json                turning entries into records
-         yaml, config, route                   deciding what happens to them
+         multiline, parse, json, text          turning entries into records
+         yaml, config, route, expr             deciding what happens to them
          pipeline, record, queue, sink         getting them out again
          conn, http, proto, snappy             the wire
          gcemeta, cacerts                      who we are, and who we trust
-         k8s                                   pod labels, from a watch
+         k8s, podcache                         pod labels, from a watch
+         cpserver, cpclient, cpstore           the control plane's fan-out
+         lcstore                               LogConfig resources, compiled
+         cpui                                  the web interface
          sink_stdout, sink_loki, sink_gcp      the destinations
-         checkpoint                            remembering where we were
+         checkpoint, memstat                   remembering, and accounting
 third_party/ mbedtls/ + logagent_mbedtls_config.h
 tests/   unit/        parsers, ring, queue, config, routing, protobuf, snappy
          integration/ the real binary against real files, plus a stub server
+         fuzz/        the parsers under a fuzzer, with a regression corpus
 docs/    config.md
 deploy/  dev/  kind.yaml, builder.yaml, loki.yaml, prometheus.yaml, agent.yaml
-               springapp/ a stock Spring Boot app to read the logs of
-scripts/ devpod.sh, repro.sh, mkcacerts.sh
+               controlplane.yaml, crds.yaml, logconfig-examples.yaml
+               grafana.yaml + dashboards/, metrics-server.yaml, istio.yaml
+               probes.yaml, springapp/ + loadgen/  workloads to read the logs of
+scripts/ devpod.sh, repro.sh, mkcacerts.sh, soak.sh
          loki-check.sh, tls-check.sh, springboot-check.sh
+         memdrill.sh, allocdrill.sh, leakdrill.sh
 ```
 
 `make` and `make static` build our own sources warning-free under `-Wall -Wextra` and a further

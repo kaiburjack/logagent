@@ -97,6 +97,7 @@ struct cpui {
     cpserver *fanout;
     cpstore  *store;
     cpstore  *agent_cfg;
+    lcstore  *logconfigs;
 
     /* The DaemonSet's configuration, parsed. Kept between requests and rebuilt
      * only when the document behind it changes: parsing a whole configuration
@@ -569,6 +570,40 @@ static bool put_agents(buf *b, const cpui *ui, const cpserver_subscriber *subs, 
     return true;
 }
 
+/* One row per LogConfig resource, for emit_state's walk. */
+typedef struct {
+    buf *b;
+    bool ok;
+    bool first;
+} lc_items;
+
+static void put_lc_item(void *ud, const lcstore_item *it)
+{
+    lc_items *w = ud;
+    if (!w->ok)
+        return;
+    if (!w->first && buf_putc(w->b, ',') != 0) {
+        w->ok = false;
+        return;
+    }
+    w->first = false;
+
+    bool ok = true;
+    ok      = ok && buf_puts(w->b, "{\"namespace\":") == 0;
+    ok      = ok && put_json_string(w->b, it->ns, strlen(it->ns));
+    ok      = ok && buf_puts(w->b, ",\"name\":") == 0;
+    ok      = ok && put_json_string(w->b, it->name, strlen(it->name));
+    ok      = ok && buf_puts(w->b, ",\"tier\":") == 0;
+    ok      = ok && put_json_string(w->b, it->tier, strlen(it->tier));
+    ok      = ok && buf_printf(w->b, ",\"accepted\":%s,\"rules\":%u,\"reason\":",
+                               it->accepted ? "true" : "false", it->rules) == 0;
+    ok      = ok && put_json_string(w->b, it->reason, strlen(it->reason));
+    ok      = ok && buf_puts(w->b, ",\"message\":") == 0;
+    ok      = ok && put_json_string(w->b, it->message, strlen(it->message));
+    ok      = ok && buf_putc(w->b, '}') == 0;
+    w->ok   = ok;
+}
+
 static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscriber *subs,
                        uint32_t nsubs, uint64_t now, const config *sinkcfg,
                        const config_overlay *ov)
@@ -714,6 +749,60 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
         }
         TRY(buf_puts(b, "],\"step\":"));
         TRY(buf_printf(b, "%u}", ROUTE_PRIORITY_STEP));
+    }
+
+    /* The LogConfig resources: each with its verdict, plus the compiled
+     * routes so the page can fold them into the one evaluation order. The
+     * document is re-parsed against the known sinks for the same reason the
+     * override document is: the store validated shape without them, and a
+     * mask built without sinks describes nothing. */
+    TRY(buf_puts(b, ",\"logconfigs\":{"));
+    if (!ui->logconfigs) {
+        TRY(buf_puts(b, "\"enabled\":false,\"ready\":false,\"generation\":0,\"bytes\":0,"
+                        "\"resources\":[],\"routes\":[]}"));
+    } else {
+        size_t      lclen  = 0;
+        const char *lctext = lcstore_text(ui->logconfigs, &lclen);
+        TRY(buf_printf(b, "\"enabled\":true,\"ready\":%s,\"generation\":%u,\"bytes\":%zu",
+                       lcstore_ready(ui->logconfigs) ? "true" : "false",
+                       lcstore_generation(ui->logconfigs), lclen));
+
+        TRY(buf_puts(b, ",\"resources\":["));
+        {
+            lc_items w = { .b = b, .ok = true, .first = true };
+            lcstore_walk(ui->logconfigs, put_lc_item, &w);
+            ok = ok && w.ok;
+        }
+        TRY(buf_puts(b, "]"));
+
+        TRY(buf_puts(b, ",\"routes\":["));
+        {
+            char              lerr[CONFIG_ERROR_MAX] = { 0 };
+            config_logconfig *lc = config_logconfig_parse(sinkcfg, lctext, lclen, lerr,
+                                                          sizeof(lerr));
+            const route_table *lt = config_logconfig_routes(lc);
+            for (uint32_t i = 0; lc && i < lt->count; i++) {
+                const route_rule *r = &lt->rules[i];
+                char              m[512], a[256];
+                describe_match(&r->match, m, sizeof(m));
+                if (sinkcfg)
+                    describe_action(sinkcfg, r, a, sizeof(a));
+                else
+                    str_copy(a, sizeof(a), r->drop ? "drop" : "(sinks unknown here)");
+                if (i)
+                    TRY(buf_putc(b, ','));
+                TRY(buf_printf(b, "{\"priority\":%u,\"origin\":", r->priority));
+                ok = ok && put_json_string(b, r->origin ? r->origin : "",
+                                           r->origin ? strlen(r->origin) : 0);
+                TRY(buf_puts(b, ",\"match\":"));
+                ok = ok && put_json_string(b, m, strlen(m));
+                TRY(buf_puts(b, ",\"action\":"));
+                ok = ok && put_json_string(b, a, strlen(a));
+                TRY(buf_putc(b, '}'));
+            }
+            config_logconfig_free(lc);
+        }
+        TRY(buf_puts(b, "]}"));
     }
 
     /* Every sink the fleet is known to have, not just the ones reported by
@@ -933,6 +1022,7 @@ typedef struct {
 typedef struct {
     uint32_t      priority;
     bool          from_override;
+    char          origin[128]; /* the LogConfig resource, or empty */
     match_applies verdict;
     char          match[512];
     char          action[256];
@@ -1012,6 +1102,7 @@ static void walk_table(explain *x, const pod_identity *id, decision *out)
             trail_step *s   = &out->step[out->steps++];
             s->priority     = r->priority;
             s->from_override = r->source == ROUTE_FROM_OVERRIDE;
+            str_copy(s->origin, sizeof(s->origin), r->origin ? r->origin : "");
             s->verdict      = a;
             describe_match(&r->match, s->match, sizeof(s->match));
             if (x->names)
@@ -1222,21 +1313,36 @@ static http_route_result on_explain(void *ud, const http_request *r, http_conn *
     x.want_ctr = ctr;
     x.asked    = ns[0] || pod[0] || ctr[0];
 
-    /* The table an agent would evaluate: its configured rules with this
-     * document merged in, in the order route_merge puts them. Built here from
-     * the same function the agents use, so the order shown is the order run. */
-    uint32_t    n_cfg  = x.agent ? x.agent->routes.count : 0;
-    uint32_t    n_ov   = x.overlay ? x.overlay->count : 0;
-    route_rule *merged = (n_cfg + n_ov) ? calloc(n_cfg + n_ov, sizeof(*merged)) : NULL;
+    /* The table an agent would evaluate: its configured rules, the compiled
+     * LogConfig routes, and this document, in the order route_merge_n puts
+     * them. Built here from the same function the agents use, so the order
+     * shown is the order run. */
+    /* The compiled document, re-parsed against the known sinks: the store's
+     * own table was validated with none, so its masks describe nothing, and
+     * an explanation that says "nowhere" about a rule that routes somewhere
+     * is confident and wrong. */
+    config_logconfig *lcdoc = NULL;
+    if (ui->logconfigs) {
+        size_t      lclen  = 0;
+        const char *lctext = lcstore_text(ui->logconfigs, &lclen);
+        char        lcerr[CONFIG_ERROR_MAX];
+        lcdoc = config_logconfig_parse(sinkcfg, lctext, lclen, lcerr, sizeof(lcerr));
+    }
+    const route_table *lct   = config_logconfig_routes(lcdoc);
+    uint32_t           n_cfg = x.agent ? x.agent->routes.count : 0;
+    uint32_t           n_lc  = lct ? lct->count : 0;
+    uint32_t           n_ov  = x.overlay ? x.overlay->count : 0;
+    route_rule *merged = (n_cfg + n_lc + n_ov) ? calloc(n_cfg + n_lc + n_ov, sizeof(*merged))
+                                               : NULL;
     uint32_t    merged_count = 0;
-    if (merged && x.agent &&
-        route_merge(&x.agent->routes, x.overlay, merged, n_cfg + n_ov, &merged_count)) {
+    const route_table *const tables[] = { x.agent ? &x.agent->routes : NULL, lct, x.overlay };
+    if (merged && route_merge_n(tables, 3, merged, n_cfg + n_lc + n_ov, &merged_count)) {
         x.merged       = merged;
         x.merged_count = merged_count;
     } else if (x.overlay) {
-        /* No configured table to merge with -- the DaemonSet's ConfigMap is
-         * not readable from here. The overrides alone are still worth walking,
-         * and the answer says what it could not see. */
+        /* Nothing to merge with, or no memory to do it. The overrides alone
+         * are still worth walking, and the answer says what it could not
+         * see. */
         x.merged       = x.overlay->rules;
         x.merged_count = x.overlay->count;
     }
@@ -1247,6 +1353,7 @@ static http_route_result on_explain(void *ud, const http_request *r, http_conn *
         reach = calloc(nrules, sizeof(*reach));
         if (!reach) {
             free(merged);
+            config_logconfig_free(lcdoc);
             config_overlay_free(ov);
             config_free(sinkcfg);
             reply_json(c, 503, "Service Unavailable", "error", "out of memory", 0);
@@ -1325,8 +1432,10 @@ static http_route_result on_explain(void *ud, const http_request *r, http_conn *
                 const trail_step *s = &dq->step[i];
                 if (i)
                     TRY(buf_putc(b, ','));
-                TRY(buf_printf(b, "{\"priority\":%u,\"override\":%s,\"verdict\":\"%s\",\"match\":",
-                               s->priority, s->from_override ? "true" : "false",
+                TRY(buf_printf(b, "{\"priority\":%u,\"override\":%s,\"origin\":",
+                               s->priority, s->from_override ? "true" : "false"));
+                ok = ok && put_json_string(b, s->origin, strlen(s->origin));
+                TRY(buf_printf(b, ",\"verdict\":\"%s\",\"match\":",
                                s->verdict == APPLIES_ALWAYS ? "always" : "maybe"));
                 ok = ok && put_json_string(b, s->match, strlen(s->match));
                 TRY(buf_puts(b, ",\"action\":"));
@@ -1343,6 +1452,7 @@ done:
 #undef TRY
     free(reach);
     free(merged);
+    config_logconfig_free(lcdoc);
     config_overlay_free(ov);
     config_free(sinkcfg);
     if (!ok) {
@@ -1436,6 +1546,7 @@ cpui *cpui_new(evloop *loop, const cpui_config *cfg)
     ui->fanout   = cfg->fanout;
     ui->store     = cfg->store;
     ui->agent_cfg = cfg->agent_cfg;
+    ui->logconfigs = cfg->logconfigs;
     ui->start_ms  = cfg->start_ms;
     ui->out      = (buf)BUF_INIT;
     str_copy(ui->pod_name, sizeof(ui->pod_name), cfg->pod_name ? cfg->pod_name : "control-plane");

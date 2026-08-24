@@ -877,6 +877,164 @@
       }
     },
     {
+      "type": "timeseries",
+      "title": "Records emitted, by level",
+      "description": "What ships, split by the severity the parsers read off each line. The level is a label on the record counters, so \"how many warnings did this app produce\" is a sum here rather than a Loki query.\n\nRecords whose lines carry no recognisable severity count as *unknown*, which for most workloads is the biggest slice.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (level) (rate(logagent_records_emitted_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))",
+          "legendFormat": "{{level}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "records/s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Records dropped, by level",
+      "description": "What was discarded on purpose, split the same way. A drop rule aimed at debug noise should show its work here as a *debug* stream and nothing else; an *error* slice in this panel is a rule eating records somebody probably wants.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (level) (rate(logagent_records_dropped_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))",
+          "legendFormat": "{{level}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "records/s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
       "type": "row",
       "title": "Loss and backpressure, by container",
       "collapsed": false,
@@ -884,7 +1042,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 24
+        "y": 33
       },
       "panels": []
     },
@@ -900,7 +1058,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 25
+        "y": 34
       },
       "targets": [
         {
@@ -979,7 +1137,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 25
+        "y": 34
       },
       "targets": [
         {
@@ -1054,7 +1212,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 34
+        "y": 43
       },
       "panels": []
     },
@@ -1070,7 +1228,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 35
+        "y": 44
       },
       "targets": [
         {
@@ -1150,7 +1308,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 35
+        "y": 44
       },
       "targets": [
         {
@@ -1229,7 +1387,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 44
+        "y": 53
       },
       "targets": [
         {
@@ -1390,7 +1548,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 44
+        "y": 53
       },
       "targets": [
         {
@@ -1483,7 +1641,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 53
+        "y": 62
       },
       "panels": []
     },
@@ -1499,7 +1657,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 54
+        "y": 63
       },
       "targets": [
         {
@@ -1578,7 +1736,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 54
+        "y": 63
       },
       "targets": [
         {
@@ -1657,7 +1815,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 63
+        "y": 72
       },
       "targets": [
         {
@@ -1736,7 +1894,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 63
+        "y": 72
       },
       "targets": [
         {
@@ -1815,7 +1973,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 72
+        "y": 81
       },
       "targets": [
         {
@@ -1903,7 +2061,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 72
+        "y": 81
       },
       "targets": [
         {
@@ -1978,7 +2136,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 81
+        "y": 90
       },
       "panels": []
     },
@@ -1994,7 +2152,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 82
+        "y": 91
       },
       "targets": [
         {
@@ -2147,7 +2305,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 82
+        "y": 91
       },
       "targets": [
         {
@@ -2341,7 +2499,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 82
+        "y": 91
       },
       "targets": [
         {
@@ -2443,7 +2601,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 91
+        "y": 100
       },
       "panels": []
     },
@@ -2459,7 +2617,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 92
+        "y": 101
       },
       "targets": [
         {
@@ -2555,7 +2713,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 92
+        "y": 101
       },
       "targets": [
         {
@@ -2683,7 +2841,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 92
+        "y": 101
       },
       "targets": [
         {
@@ -2758,7 +2916,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 101
+        "y": 110
       },
       "panels": []
     },
@@ -2774,7 +2932,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 102
+        "y": 111
       },
       "targets": [
         {
@@ -2853,7 +3011,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 102
+        "y": 111
       },
       "targets": [
         {
@@ -2932,7 +3090,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 102
+        "y": 111
       },
       "targets": [
         {
@@ -3062,7 +3220,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 111
+        "y": 120
       },
       "targets": [
         {
@@ -3181,7 +3339,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 111
+        "y": 120
       },
       "targets": [
         {
@@ -3300,7 +3458,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 111
+        "y": 120
       },
       "targets": [
         {
@@ -3435,7 +3593,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 120
+        "y": 129
       },
       "targets": [
         {
@@ -3528,7 +3686,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 129
+        "y": 138
       },
       "panels": []
     },
@@ -3544,7 +3702,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 130
+        "y": 139
       },
       "targets": [
         {
@@ -3623,7 +3781,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 130
+        "y": 139
       },
       "targets": [
         {
@@ -3702,7 +3860,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 130
+        "y": 139
       },
       "targets": [
         {
@@ -3781,7 +3939,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 139
+        "y": 148
       },
       "targets": [
         {
@@ -3860,7 +4018,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 139
+        "y": 148
       },
       "targets": [
         {
@@ -3966,7 +4124,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 139
+        "y": 148
       },
       "targets": [
         {
@@ -4053,13 +4211,579 @@
     },
     {
       "type": "row",
+      "title": "LogConfigs",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 157
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "LogConfig resources",
+      "description": "The custom resources the control plane is compiling, and how many are not in force. A rejected resource carries its reason in its own status -- `kubectl get logconfigs -A` shows it -- and in the web interface.\n\n*Available* is whether the CRD is installed and readable at all; a cluster without it runs happily at zero.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 0,
+        "y": 158
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "logagent_cp_logconfigs",
+          "legendFormat": "{{pod}} \u00b7 resources"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "logagent_cp_logconfigs_rejected",
+          "legendFormat": "{{pod}} \u00b7 rejected"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "logagent_cp_logconfig_available",
+          "legendFormat": "{{pod}} \u00b7 available"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "LogConfig rules held by the agents",
+      "description": "What each agent is actually running, split by what the rules do. Every node should hold the same numbers; one that does not has refused a document or not been reached -- see the refusals panel beside this.\n\n_Per node._",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 8,
+        "y": 158
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "logagent_logconfig_rules",
+          "legendFormat": "{{pod}} \u00b7 {{section}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Routed, refused, fallen back",
+      "description": "*Routed* is records decided by a LogConfig rule rather than the configured table -- the difference between rules that are in force and rules that are inert.\n\n*Refused* is documents an agent could not apply (it keeps the previous one). *Fallen back* is multiline or text choices made without the metadata their rule wanted; it should sit at zero, because files defer at open until the answer exists.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 16,
+        "y": 158
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_logconfig_matched_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "routed"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_logconfig_errors_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "refused"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_logconfig_unresolved_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "fallen back"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "The LogConfig watch",
+      "description": "The control plane's second apiserver watch, over the custom resources. The same shape as the pod watch above: lists succeed, watches restart, events arrive, and errors back off. A 404 -- the CRD not installed -- is not an error here; it shows as *available* dropping on the resources panel instead.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 0,
+        "y": 167
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_cp_logconfig_lists_total[$__rate_interval]))",
+          "legendFormat": "lists"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_cp_logconfig_watches_total[$__rate_interval]))",
+          "legendFormat": "watches"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_cp_logconfig_events_total[$__rate_interval]))",
+          "legendFormat": "events"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_cp_logconfig_errors_total[$__rate_interval]))",
+          "legendFormat": "errors"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Verdicts written back",
+      "description": "Each resource's Accepted condition, patched onto its status -- only when it changed, so a quiet cluster writes nothing. Two replicas compute the same verdicts and write them once between them.\n\nErrors climbing here usually mean RBAC: the control plane needs patch on logconfigs/status.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 8,
+        "y": 167
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_cp_logconfig_status_writes_total[$__rate_interval]))",
+          "legendFormat": "writes"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_cp_logconfig_status_errors_total[$__rate_interval]))",
+          "legendFormat": "errors"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Collection turned off",
+      "description": "Files not being read because a collect rule says not to. The gauge is how many are off right now; the counter is live tails stopped by a rule arriving. Their positions are deliberately forgotten -- lifting the rule resumes at the end of the file, never replaying the window nobody wanted.\n\n_Per node._",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 16,
+        "y": 167
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "logagent_files_collect_off{node=~\"$node\"}",
+          "legendFormat": "{{pod}} \u00b7 off now"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(increase(logagent_files_retired_collect_total{node=~\"$node\"}[$__range]))",
+          "legendFormat": "stopped in range"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "type": "row",
       "title": "Resources",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 148
+        "y": 176
       },
       "panels": []
     },
@@ -4075,7 +4799,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 149
+        "y": 177
       },
       "targets": [
         {
@@ -4194,7 +4918,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 149
+        "y": 177
       },
       "targets": [
         {
@@ -4298,7 +5022,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 158
+        "y": 186
       },
       "targets": [
         {
@@ -4395,7 +5119,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 158
+        "y": 186
       },
       "targets": [
         {
@@ -4492,7 +5216,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 158
+        "y": 186
       },
       "targets": [
         {
@@ -4580,7 +5304,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 167
+        "y": 195
       },
       "targets": [
         {
@@ -4677,7 +5401,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 167
+        "y": 195
       },
       "fieldConfig": {
         "defaults": {

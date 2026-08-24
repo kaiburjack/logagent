@@ -1011,6 +1011,7 @@ static int run_control_plane(agent *a)
             .fanout   = a->cps,
             .store     = a->store,
             .agent_cfg = a->agent_cfg,
+            .logconfigs = a->lc,
             .pod_name = getenv("POD_NAME"),
             .start_ms = a->start_mono_ms,
         };
