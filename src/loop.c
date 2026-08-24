@@ -16,6 +16,7 @@ typedef struct {
     loop_io_fn cb;
     void      *ud;
     uint32_t   events;
+    uint64_t   added_seq; /* the dispatch batch that registered it */
     bool       active;
 } io_slot;
 
@@ -37,6 +38,7 @@ struct evloop {
     loop_work_fn work;
     void        *work_ud;
     uint64_t     now_ms;
+    uint64_t     dispatch_seq;
     bool         stop;
 };
 
@@ -99,10 +101,11 @@ int loop_add_fd(evloop *l, int fd, uint32_t events, loop_io_fn cb, void *ud)
         log_error("epoll_ctl(ADD, %d) failed: %s", fd, strerror(errno));
         return -1;
     }
-    s->cb     = cb;
-    s->ud     = ud;
-    s->events = events;
-    s->active = true;
+    s->cb        = cb;
+    s->ud        = ud;
+    s->events    = events;
+    s->added_seq = l->dispatch_seq;
+    s->active    = true;
     return 0;
 }
 
@@ -296,11 +299,21 @@ int loop_run_once(evloop *l, int max_wait_ms)
 
     l->now_ms = now_mono_ms();
 
+    /* Each batch gets a number and every registration remembers the batch it
+     * was made in. An event in this array can only belong to a registration
+     * that predates the batch, so a slot carrying the current number is a new
+     * registration on a recycled fd -- a callback here closed the old one and
+     * the kernel handed its number straight back -- and the event is the dead
+     * registration's, not the new owner's. */
+    l->dispatch_seq++;
+
     for (int i = 0; i < n; i++) {
         int      fd = events[i].data.fd;
         io_slot *s  = slot_for(l, fd, false);
         if (!s || !s->active || !s->cb)
             continue; /* deregistered by an earlier callback in this batch */
+        if (s->added_seq == l->dispatch_seq)
+            continue; /* registered by an earlier callback in this batch */
         s->cb(s->ud, events[i].events);
     }
 

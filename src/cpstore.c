@@ -381,7 +381,10 @@ uint64_t cpstore_tick(cpstore *s, uint64_t now_ms)
     if (s->state == CPS_IDLE && now_ms >= s->next_poll_ms)
         start_read(s, now_ms);
 
-    return s->state == CPS_IDLE ? s->next_poll_ms : now_ms + 100;
+    /* Relative, like every tick: how long until this wants running again. */
+    if (s->state != CPS_IDLE)
+        return 100;
+    return s->next_poll_ms > now_ms ? s->next_poll_ms - now_ms : 0;
 }
 
 /* ------------------------------------------------------------ accessors -- */

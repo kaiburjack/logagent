@@ -64,8 +64,8 @@ typedef struct {
 cpstore *cpstore_new(evloop *l, const cpstore_config *cfg);
 void     cpstore_free(cpstore *s);
 
-/* Drives the poll and any pending write. Returns the deadline it next wants to
- * be called by, in the same shape as k8s_tick. */
+/* Drives the poll and any pending write. Returns how many milliseconds until
+ * it wants to be called again, the same shape as k8s_tick. */
 uint64_t cpstore_tick(cpstore *s, uint64_t now_ms);
 
 /* The document as it currently stands. Borrowed, and invalidated by the next
