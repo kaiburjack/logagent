@@ -92,6 +92,11 @@ bool multiline_leads_timestamp(const char *line, size_t len);
  * a stack, or a frame from one. */
 bool multiline_node_evidence(const char *line, size_t len);
 
+/* A klog header -- "E0824 20:11:01.123456 ..." -- the evidence on which
+ * ML_AUTO locks a file's stream to indented joining, for the tab-led
+ * continuation detail klog writers append below a record. */
+bool multiline_klog_evidence(const char *line, size_t len);
+
 static inline bool multiline_active(const multiline_rule *r)
 {
     return r && r->mode != ML_NONE;

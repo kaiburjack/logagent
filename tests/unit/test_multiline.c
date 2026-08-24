@@ -266,10 +266,47 @@ static void test_node_mode(void)
     CHECK(multiline_classify(&r, head, strlen(head), frame, strlen(frame)) == ML_CONTINUE);
     CHECK(multiline_classify(&r, head, strlen(head), prose, strlen(prose)) == ML_START);
 
+    /* console.error(err) where the error carries own properties: Node
+     * appends the object literal after the frames, and the closing brace
+     * closes the record. */
+    const char *dump[] = {
+        "Error: ENOENT: no such file or directory, open '/does-not-exist'",
+        "    at Object.openSync (node:fs:560:18)",
+        "    at process.processTimers (node:internal/timers:521:7) {",
+        "  errno: -2,",
+        "  code: 'ENOENT',",
+        "  syscall: 'open',",
+        "  path: '/does-not-exist'",
+        "}",
+        "handled hello 2 for customer cust-2",
+    };
+    CHECK_SHAPE(&r, dump, "[++++++][");
+
+    /* pino-pretty's indented field lines belong to their head; a brace or
+     * an indented line after a non-pino, non-Error head does not join. */
+    const char *pino[] = {
+        "[20:18:42.698] INFO (1): order accepted",
+        "    order: 1999",
+        "info: shipment 1999 scheduled",
+        "  stray: indent",
+        "}",
+    };
+    CHECK_SHAPE(&r, pino, "[+[[[");
+
     CHECK(multiline_node_evidence(head, strlen(head)));
     CHECK(multiline_node_evidence("TypeError: no", 13));
     CHECK(multiline_node_evidence(frame, strlen(frame)));
     CHECK(!multiline_node_evidence(prose, strlen(prose)));
+
+    const char *clock = "[20:18:42.698] INFO (1): order accepted";
+    CHECK(multiline_node_evidence(clock, strlen(clock)));
+    CHECK(!multiline_node_evidence("[Nest] 1  - LOG [App] started", 29));
+    CHECK(!multiline_node_evidence("[20:18:42.698] info lower", 25));
+
+    const char *klog = "E0824 20:11:01.123456       1 aggregator.go:1] failed";
+    CHECK(multiline_klog_evidence(klog, strlen(klog)));
+    CHECK(!multiline_klog_evidence("Imports were fine today", 23));
+    CHECK(!multiline_klog_evidence("I08 4 short", 11));
     /* "at" needs indentation: prose that begins with the word does not
      * continue anything. */
     CHECK(!multiline_node_evidence("at the end of the day", 21));

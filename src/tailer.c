@@ -267,8 +267,13 @@ static bool deliver(tailer *t, source *src, entry *e)
                 *lock = 1;
             else if (multiline_node_evidence(e->msg, e->msg_len))
                 *lock = 2;
+            else if (multiline_klog_evidence(e->msg, e->msg_len))
+                *lock = 3;
         }
-        mode = *lock == 1 ? ML_TIMESTAMP : *lock == 2 ? ML_NODE : ML_NONE;
+        mode = *lock == 1   ? ML_TIMESTAMP
+               : *lock == 2 ? ML_NODE
+               : *lock == 3 ? ML_INDENTED
+                            : ML_NONE;
     }
 
     if (mode == ML_NONE || !multiline_active(r)) {

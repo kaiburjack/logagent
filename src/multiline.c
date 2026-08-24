@@ -161,6 +161,29 @@ static multiline_action classify_pattern(const multiline_rule *r, const char *li
     return ML_START;
 }
 
+/* pino-pretty heads a record with a bracketed console clock and an
+ * upper-case level -- "[20:18:42.698] INFO (1): order accepted" -- and
+ * prints the record's own fields indented beneath it. */
+static bool node_clock_head(const char *s, size_t n)
+{
+    if (n < 16 || s[0] != '[' || s[13] != ']' || s[14] != ' ')
+        return false;
+    static const char shape[] = "dd:dd:dd.ddd";
+    for (size_t i = 0; i < 12; i++) {
+        char c = s[i + 1];
+        if (shape[i] == 'd' ? (c < '0' || c > '9') : c != shape[i])
+            return false;
+    }
+    return s[15] >= 'A' && s[15] <= 'Z';
+}
+
+/* The column-zero brace that closes the object literal Node appends to a
+ * stack when the error carries own properties. */
+static bool brace_close(const char *s, size_t n)
+{
+    return n == 1 && s[0] == '}';
+}
+
 /* ------------------------------------------------------------------ api -- */
 
 multiline_action multiline_classify(const multiline_rule *r, const char *first, size_t first_len,
@@ -182,10 +205,24 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
         return looks_like_timestamp(line, len) ? ML_START : ML_CONTINUE;
 
     case ML_NODE:
-        /* Frames continue whatever they follow; everything else -- the
-         * Error line that heads a stack included -- starts its own record.
-         * That is the whole grammar of a V8 stack as a console prints it. */
-        return line_v8_frame(line, len) ? ML_CONTINUE : ML_START;
+        /* Frames continue whatever they follow. A group headed by an Error
+         * line also owns the object literal Node appends when the error
+         * carries own properties -- the indented `code: 'ENOENT',` lines
+         * and the column-zero brace that closes both literal and record.
+         * A pino-pretty head owns its indented field lines the same way.
+         * Everything else -- the Error line that heads a stack included --
+         * starts its own record. */
+        if (line_v8_frame(line, len))
+            return ML_CONTINUE;
+        if (line_error_led(first, first_len)) {
+            if (is_indented(line, len))
+                return ML_CONTINUE;
+            if (brace_close(line, len))
+                return ML_END;
+        }
+        if (node_clock_head(first, first_len) && is_indented(line, len))
+            return ML_CONTINUE;
+        return ML_START;
 
     case ML_AUTO:
         /* The tailer resolves ML_AUTO to a concrete mode before classifying;
@@ -228,7 +265,19 @@ bool multiline_leads_timestamp(const char *line, size_t len)
 
 bool multiline_node_evidence(const char *line, size_t len)
 {
-    return line_error_led(line, len) || line_v8_frame(line, len);
+    return line_error_led(line, len) || line_v8_frame(line, len) ||
+           node_clock_head(line, len);
+}
+
+bool multiline_klog_evidence(const char *line, size_t len)
+{
+    if (len < 6 ||
+        (line[0] != 'I' && line[0] != 'W' && line[0] != 'E' && line[0] != 'F'))
+        return false;
+    for (size_t i = 1; i < 5; i++)
+        if (line[i] < '0' || line[i] > '9')
+            return false;
+    return line[5] == ' ';
 }
 
 bool multiline_mode_from_name(const char *name, multiline_mode *out)
