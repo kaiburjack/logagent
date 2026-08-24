@@ -291,6 +291,31 @@ static void test_envoy_own_and_bracket_severity(void)
 
     /* A bracket that opens neither a clock nor a level is not envoy. */
     CHECK(!run(TEXT_ENVOY, "[foo] bar baz").matched);
+
+    /* gunicorn's "[ts] [pid] [LEVEL] msg" has spaces between its brackets;
+     * the proxy's own voice does not, and the difference is the claim. */
+    CHECK(!run(TEXT_ENVOY, "[2026-08-24 12:00:00 +0000] [1] [INFO] Starting gunicorn").matched);
+}
+
+/* Vanilla Envoy's default format has no details/termination/transport
+ * columns; the same positions carry different fields than Istio's. */
+static void test_envoy_vanilla_field_order(void)
+{
+    parsed_line pl = run(TEXT_ENVOY,
+                         "[2026-08-24T12:00:00.123Z] \"GET /healthz HTTP/1.1\" 200 - 0 61 3 2 "
+                         "\"-\" \"kube-probe/1.29\" \"8b6f4c1d\" \"10.0.0.5:8080\" "
+                         "\"10.1.2.3:8080\"");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "bytes_sent", "61"));
+    CHECK(field_is(&pl, "duration", "3"));
+    CHECK(field_is(&pl, "user_agent", "kube-probe/1.29"));
+    CHECK(field_is(&pl, "authority", "10.0.0.5:8080"));
+    CHECK(!field_is(&pl, "duration", "kube-probe/1.29"));
+
+    /* Istio's longer line keeps its own order. */
+    parsed_line ist = run(TEXT_ENVOY, ACCESS_500);
+    CHECK(ist.matched);
+    CHECK(field_is(&ist, "response_code", "500"));
 }
 
 /* One container, two formats, told apart per line -- which is what makes a
@@ -1116,10 +1141,78 @@ static void test_node_auto_detected(void)
     const char *ws = "info: shipment 4 scheduled";
     CHECK(text_detect(a, &cfg, ws, strlen(ws), &pl) == TEXT_NONE);
 
-    /* And pino-pretty's bracket does not get mistaken for envoy's. */
+    /* And pino-pretty's bracket does not get mistaken for envoy's -- an
+     * envoy win locks the istio mode, which reads both sidecar voices. */
     memset(&pl, 0, sizeof(pl));
     const char *ev = "[2026-08-24T13:12:01.001Z] \"GET /ok HTTP/1.1\" 200 - 1 12";
-    CHECK(text_detect(a, &cfg, ev, strlen(ev), &pl) == TEXT_ENVOY);
+    CHECK(text_detect(a, &cfg, ev, strlen(ev), &pl) == TEXT_ISTIO);
+}
+
+/* A container that speaks two formats locks the mode that reads both: an
+ * Envoy access line locks istio (the sidecar's tab lines still parse), and
+ * a Traefik-tailed CLF locks zerolog (the app log still parses). */
+static void test_detect_locks_the_wider_voice(void)
+{
+    arena            *a = scratch_arena();
+    json_parse_config cfg;
+    parse_config_defaults(&cfg);
+    parsed_line pl;
+
+    memset(&pl, 0, sizeof(pl));
+    const char *clf = "10.0.0.1 - - [24/Aug/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 200 615 "
+                      "\"-\" \"-\" 6 \"whoami@docker\" \"http://172.24.0.2:80\" 1ms";
+    CHECK(text_detect(a, &cfg, clf, strlen(clf), &pl) == TEXT_ZEROLOG);
+
+    /* Plain nginx CLF stays nginx. */
+    memset(&pl, 0, sizeof(pl));
+    const char *ngx = "10.0.0.1 - - [24/Aug/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 200 615 "
+                      "\"-\" \"curl/8.0\"";
+    CHECK(text_detect(a, &cfg, ngx, strlen(ngx), &pl) == TEXT_NGINX);
+
+    /* Traefik's zerolog voice then parses under the zerolog lock. */
+    memset(&pl, 0, sizeof(pl));
+    CHECK(text_parse(TEXT_ZEROLOG, a, &cfg, clf, strlen(clf), &pl));
+    CHECK(field_is(&pl, "router", "whoami@docker"));
+}
+
+/* The varnish manager's relay is varnish's own line, inner level and all --
+ * not the head of a Node stack. */
+static void test_varnish_relay_detected(void)
+{
+    arena            *a = scratch_arena();
+    json_parse_config cfg;
+    parse_config_defaults(&cfg);
+    parsed_line pl;
+
+    memset(&pl, 0, sizeof(pl));
+    const char *relay = "Error: Child (27) said Info: Child starts";
+    CHECK(text_detect(a, &cfg, relay, strlen(relay), &pl) == TEXT_VARNISH);
+    CHECK(pl.severity == LOG_SEV_INFO);
+
+    /* A bare Error line is still not varnish's to claim. */
+    memset(&pl, 0, sizeof(pl));
+    const char *bare = "Error: reservation failed for order 12";
+    CHECK(text_detect(a, &cfg, bare, strlen(bare), &pl) == TEXT_NEXTJS);
+}
+
+/* An istio chunk with a tab glued to a pair is message, not context; judging
+ * it all-pairs dropped the text from the record. */
+static void test_istio_tab_chunk_stays(void)
+{
+    parsed_line pl =
+        run(TEXT_ISTIO, "2026-08-22T13:10:33.737257Z\tinfo\tads\tpart-a\tpart-b\tpart-c\tid=2");
+    CHECK(pl.matched);
+    CHECK(memmem(pl.msg, pl.msg_len, "part-c", 6) != NULL);
+}
+
+/* morgan writes "-" for a response with no Content-Length; a placeholder is
+ * not a value. */
+static void test_morgan_dash_placeholder(void)
+{
+    parsed_line pl = run(TEXT_NODE, "GET /style.css 304 1.234 ms - -");
+    CHECK(pl.matched);
+    CHECK(!field_is(&pl, "bytes", "-"));
+    CHECK(field_is(&pl, "response_code", "304"));
 }
 
 /* nats-server, which argo-events' eventbus pods run verbatim. */
@@ -1311,6 +1404,11 @@ void suite_text(void)
     test_run("text/envoy-access-log", test_envoy_access_log);
     test_run("text/envoy-severity", test_envoy_severity_from_status);
     test_run("text/envoy-own-voice", test_envoy_own_and_bracket_severity);
+    test_run("text/envoy-vanilla-order", test_envoy_vanilla_field_order);
+    test_run("text/detect-multi-voice", test_detect_locks_the_wider_voice);
+    test_run("text/varnish-relay-detected", test_varnish_relay_detected);
+    test_run("text/istio-tab-chunk-stays", test_istio_tab_chunk_stays);
+    test_run("text/morgan-dash-placeholder", test_morgan_dash_placeholder);
     test_run("text/istio-both-formats", test_istio_mode_handles_both);
     test_run("text/rejects-other-shapes", test_rejects_other_shapes);
     test_run("text/mode-names", test_mode_names);

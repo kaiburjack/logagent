@@ -305,7 +305,9 @@ static bool looks_like_pairs(const char *s, size_t len)
         size_t start = i;
         while (i < len && s[i] != ' ')
             i++;
-        if (!memchr(s + start, '=', i - start))
+        /* A tab inside the token means the chunk holds message text glued to
+         * a pair; judging it all-pairs would drop the text from the record. */
+        if (!memchr(s + start, '=', i - start) || memchr(s + start, '\t', i - start))
             return false;
     }
     return true;
@@ -491,6 +493,20 @@ static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap)
  * parser and the list it can be asked for are the same strings. */
 static const char *const ENVOY_REQUEST_FIELDS[] = { "method", "path", "protocol" };
 
+/* Vanilla Envoy's default format has no details/termination/transport
+ * columns; thirteen tokens against Istio's twenty-plus. */
+static const char *const ENVOY_FIELDS_VANILLA[] = {
+    NULL,             /* [start_time] */
+    NULL,             /* "METHOD PATH PROTOCOL" */
+    "response_code",  "response_flags",
+    "bytes_received", "bytes_sent", "duration",
+    NULL, /* upstream service time */
+    NULL, /* x-forwarded-for */
+    "user_agent",
+    NULL, /* request id */
+    "authority",      "upstream_host",
+};
+
 static const char *const ENVOY_FIELDS[] = {
     NULL,             /* [start_time], handled as the timestamp */
     NULL,             /* "METHOD PATH PROTOCOL", split below */
@@ -536,7 +552,8 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
     /* [ts][pid][level][component] -- the proxy's own log rather than an
      * access line. Its clock is the access log's when Envoy writes it, but
      * the shape alone is claim enough; a zoneless clock is not believed. */
-    if (n >= 4 && tok[1].len > 0) {
+    if (n >= 4 && tok[1].len > 0 && tok[1].s[-1] == '[' && tok[2].s[-1] == '[' &&
+        tok[3].s[-1] == '[') {
         bool digits = true;
         for (size_t k = 0; k < tok[1].len; k++)
             if (tok[1].s[k] < '0' || tok[1].s[k] > '9')
@@ -606,8 +623,11 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
         }
     }
 
-    for (uint32_t i = 2; i < n && i < LA_ARRAY_LEN(ENVOY_FIELDS); i++) {
-        const char *name = ENVOY_FIELDS[i];
+    const char *const *table = n >= 16 ? ENVOY_FIELDS : ENVOY_FIELDS_VANILLA;
+    uint32_t table_len = n >= 16 ? (uint32_t)LA_ARRAY_LEN(ENVOY_FIELDS)
+                                 : (uint32_t)LA_ARRAY_LEN(ENVOY_FIELDS_VANILLA);
+    for (uint32_t i = 2; i < n && i < table_len; i++) {
+        const char *name = table[i];
         if (!name || tok[i].len == 0)
             continue;
         /* Envoy writes "-" for a field it has no value for. */
@@ -758,7 +778,10 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
     const char *close = memchr(line + i, ']', len - i);
     if (!close)
         return false;
-    if (!ngx_access_time(line + i + 1, (size_t)(close - (line + i + 1)), &out->ts_ns))
+    /* Held locally until the request settles the line: five decline points
+     * follow, and a declined line must leave `out` untouched. */
+    uint64_t ts_ns;
+    if (!ngx_access_time(line + i + 1, (size_t)(close - (line + i + 1)), &ts_ns))
         return false;
     i = (size_t)(close - line) + 1;
     if (i >= len || line[i] != ' ')
@@ -848,6 +871,7 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
         }
     }
 
+    out->ts_ns  = ts_ns;
     out->has_ts = true;
     add_field(scratch, out, cfg, "remote_addr", 11, line, addr_len);
     if (!(user_len == 1 && line[user] == '-'))
@@ -1744,7 +1768,9 @@ static bool node_morgan_dev(arena *scratch, const json_parse_config *cfg, const 
     if (!no_status)
         add_field(scratch, out, cfg, "response_code", 13, line + st, st_len);
     add_field(scratch, out, cfg, "duration_ms", 11, line + tm, tm_len);
-    add_field(scratch, out, cfg, "bytes", 5, line + by, i - by);
+    /* morgan writes "-" for a response with no Content-Length. */
+    if (!(i - by == 1 && line[by] == '-'))
+        add_field(scratch, out, cfg, "bytes", 5, line + by, i - by);
     out->msg     = line;
     out->msg_len = len;
     out->matched = true;
@@ -2781,19 +2807,34 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
     if ((c0 == '[' || c0 == 0x1b || (c0 >= 'A' && c0 <= 'Z')) &&
         parse_node_probe(scratch, cfg, line, len, out))
         return TEXT_NODE;
+    /* An envoy win locks TEXT_ISTIO, not TEXT_ENVOY: the sidecar writes
+     * access lines and its own tab-separated lines to one stream, and only
+     * the istio mode reads both. For a pure-Envoy container the two are the
+     * same answer, per line. */
     if (c0 == '[' && parse_envoy_line(scratch, cfg, line, len, out))
-        return TEXT_ENVOY;
-    if (parse_nginx_line(scratch, cfg, line, len, out))
+        return TEXT_ISTIO;
+    if (parse_nginx_line(scratch, cfg, line, len, out)) {
+        /* The Traefik tail (router, service, duration) proves whose CLF
+         * this is, and that container's other voice is zerolog -- the mode
+         * that reads both. */
+        for (uint32_t f = 0; f < out->field_count; f++)
+            if (out->fields[f].key_len == 6 && memcmp(out->fields[f].key, "router", 6) == 0)
+                return TEXT_ZEROLOG;
         return TEXT_NGINX;
+    }
     if (digit0 && parse_redis_line(scratch, cfg, line, len, out))
         return TEXT_REDIS;
-    /* Claimed on its Debug/Info/Security/Cli openers, never on an Error
-     * line: a bare one is also how a Node stack begins, and "Error" is the
+    /* Claimed on its Debug/Info/Security/Cli openers, never on a bare
+     * Error line: that is also how a Node stack begins, and "Error" is the
      * only opener an E-led token could be -- leaving 'E' out of the gate is
-     * the old line_error_led guard with the token walk saved. varnishd
-     * announces itself with a Debug: version line first, so detection loses
-     * nothing. */
-    if ((c0 == 'D' || c0 == 'I' || c0 == 'S' || c0 == 'C') &&
+     * the old line_error_led guard with the token walk saved. The one
+     * exception is the manager's relay -- "Error: Child (27) said Info:
+     * ..." -- whose exact prefix no stack head wears, and whose inner level
+     * is the honest one. varnishd announces itself with a Debug: version
+     * line first, so detection loses nothing else. */
+    if ((c0 == 'D' || c0 == 'I' || c0 == 'S' || c0 == 'C' ||
+         (c0 == 'E' && len > 14 && memcmp(line, "Error: Child (", 14) == 0) ||
+         (c0 == 'W' && len > 16 && memcmp(line, "Warning: Child (", 16) == 0)) &&
         parse_varnish_line(scratch, cfg, line, len, out))
         return TEXT_VARNISH;
     if (parse_nextjs_line(scratch, cfg, line, len, out))
