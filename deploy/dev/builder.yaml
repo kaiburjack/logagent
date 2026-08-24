@@ -11,6 +11,23 @@ kind: Namespace
 metadata:
   name: logagent-build
 ---
+# The apt cache, kept across pod restarts. The tools themselves cannot live on
+# a volume -- apt installs across /usr, /etc and /var, and mounting anything
+# over /usr would shadow the image's own compiler -- so what persists is the
+# downloaded packages and the fetched lists. A restarted pod still provisions
+# itself (see the install loop below), but from local disk in seconds rather
+# than from two networks' worth of mirrors.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: builder-apt-cache
+  namespace: logagent-build
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
 apiVersion: v1
 kind: Pod
 metadata:
@@ -57,7 +74,13 @@ spec:
           # answers a question nobody asked.
           export DEBIAN_FRONTEND=noninteractive
           log=/tmp/tools-install.log
-          echo "builder: installing analysis tools"
+
+          # The base image ships apt configured to delete downloaded packages
+          # after install (docker-clean). Here they are the point: the cache
+          # volume is what turns a re-provision into a local unpack.
+          rm -f /etc/apt/apt.conf.d/docker-clean
+          echo 'APT::Keep-Downloaded-Packages "true";' \
+              > /etc/apt/apt.conf.d/keep-cache
 
           # LLVM_VERSION is the branch to install. apt.llvm.org keeps every
           # release, so this is a version to move forward deliberately rather
@@ -65,44 +88,52 @@ spec:
           # run and the next.
           LLVM_VERSION=22
 
-          ok=1
-          apt-get update -qq > $log 2>&1 || ok=0
-          apt-get install -y -qq --no-install-recommends \
-              wget gnupg ca-certificates cppcheck shellcheck valgrind gdb \
-              >> $log 2>&1 || ok=0
+          # Retried until every tool is present, and the pod is not Ready
+          # until they are. A transient apt failure at startup used to leave
+          # the pod Running with the analyzers quietly missing, and `make
+          # analyze` skipping a tool looks exactly like the tool passing --
+          # the failure mode this pod exists to prevent. Ten minutes of
+          # retries is the readiness window below; a cluster with no network
+          # at all shows a pod that never becomes Ready, which is the honest
+          # answer.
+          attempt=0
+          until [ -f /tmp/tools-ready ]; do
+            attempt=$((attempt+1))
+            echo "builder: installing analysis tools (attempt $attempt)"
+            {
+              apt-get update -qq &&
+              apt-get install -y -qq --no-install-recommends \
+                  wget gnupg ca-certificates cppcheck shellcheck valgrind gdb &&
+              wget -qO /usr/share/keyrings/llvm.asc \
+                  https://apt.llvm.org/llvm-snapshot.gpg.key &&
+              echo "deb [signed-by=/usr/share/keyrings/llvm.asc]" \
+                   "http://apt.llvm.org/trixie/ llvm-toolchain-trixie-$LLVM_VERSION main" \
+                   > /etc/apt/sources.list.d/llvm.list &&
+              apt-get update -qq &&
+              apt-get install -y -qq --no-install-recommends \
+                  clang-$LLVM_VERSION llvm-$LLVM_VERSION clang-tidy-$LLVM_VERSION \
+                  clang-tools-$LLVM_VERSION libclang-rt-$LLVM_VERSION-dev &&
+              command -v cppcheck && command -v shellcheck && command -v valgrind &&
+              command -v clang-$LLVM_VERSION && command -v clang-tidy-$LLVM_VERSION
+            } > $log 2>&1 && touch /tmp/tools-ready || {
+              echo "builder: attempt $attempt failed (see $log); retrying in 10s"
+              sleep 10
+            }
+          done
 
-          if [ $ok = 1 ]; then
-            wget -qO /usr/share/keyrings/llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key \
-                >> $log 2>&1 &&
-            echo "deb [signed-by=/usr/share/keyrings/llvm.asc]" \
-                 "http://apt.llvm.org/trixie/ llvm-toolchain-trixie-$LLVM_VERSION main" \
-                 > /etc/apt/sources.list.d/llvm.list &&
-            apt-get update -qq >> $log 2>&1 &&
-            apt-get install -y -qq --no-install-recommends \
-                clang-$LLVM_VERSION llvm-$LLVM_VERSION clang-tidy-$LLVM_VERSION \
-                clang-tools-$LLVM_VERSION libclang-rt-$LLVM_VERSION-dev \
-                >> $log 2>&1 || ok=0
-          fi
-
-          if [ $ok = 1 ]; then
-            echo "builder: gcc $(gcc -dumpfullversion), $(clang-$LLVM_VERSION --version | head -1)"
-            echo "builder: $(cppcheck --version), $(shellcheck --version | grep version:)"
-          else
-            # No network, most likely. Say so and carry on: the build and the
-            # tests need none of this, and every analyze and fuzz target
-            # reports the tool it is missing rather than pretending to run.
-            echo "builder: analysis tools unavailable, make analyze and make fuzz will skip"
-            echo "builder: see $log"
-          fi
+          echo "builder: gcc $(gcc -dumpfullversion), $(clang-$LLVM_VERSION --version | head -1)"
+          echo "builder: $(cppcheck --version), $(shellcheck --version | grep version:)"
           echo "builder: source is bind-mounted at /work; run things with devpod.sh"
-          touch /tmp/tools-ready
           exec sleep infinity
       workingDir: /work
       volumeMounts:
         - {name: work, mountPath: /work}
-      # Nothing gates on the pod being Ready except devpod.sh, which waits for
-      # it before running anything -- which is exactly the wait needed, or the
-      # first `make analyze` after `devpod.sh up` races the apt-get above.
+        - {name: apt-cache, mountPath: /var/cache/apt/archives, subPath: archives}
+        - {name: apt-cache, mountPath: /var/lib/apt/lists, subPath: lists}
+      # Ready means provisioned: devpod.sh waits for it before running
+      # anything, so the first `make analyze` after `devpod.sh up` cannot race
+      # the install loop above -- and cannot run against a pod whose tools
+      # never arrived. 300 x 2s is ten minutes of retries.
       readinessProbe:
         exec: {command: ["test", "-f", "/tmp/tools-ready"]}
         periodSeconds: 2
@@ -118,3 +149,6 @@ spec:
       hostPath:
         path: /work
         type: Directory
+    - name: apt-cache
+      persistentVolumeClaim:
+        claimName: builder-apt-cache
