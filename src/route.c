@@ -239,27 +239,26 @@ const route_rule *route_lookup(const route_table *t, const route_input *in,
 
 /* Whether `a` must be evaluated after `b`. The tie-break is the whole reason
  * this is a function and not a comparison: two rules at the same priority are
- * ordered override-first, and everything else keeps the order it arrived in. */
+ * ordered by source rank -- override before app config before configured --
+ * and everything else keeps the order it arrived in. */
 static bool sorts_after(const route_rule *a, const route_rule *b)
 {
     if (a->priority != b->priority)
         return a->priority > b->priority;
-    return !a->from_override && b->from_override;
+    return a->source < b->source;
 }
 
-bool route_merge(const route_table *base, const route_table *overlay, route_rule *out, uint32_t cap,
-                 uint32_t *out_count)
+bool route_merge_n(const route_table *const *tables, uint32_t table_count, route_rule *out,
+                   uint32_t cap, uint32_t *out_count)
 {
-    uint32_t n_base = base ? base->count : 0;
-    uint32_t n_ov   = overlay ? overlay->count : 0;
-    if (n_base + n_ov > cap)
-        return false;
-
     uint32_t n = 0;
-    for (uint32_t i = 0; i < n_ov; i++)
-        out[n++] = overlay->rules[i];
-    for (uint32_t i = 0; i < n_base; i++)
-        out[n++] = base->rules[i];
+    for (uint32_t t = 0; t < table_count; t++) {
+        uint32_t count = tables[t] ? tables[t]->count : 0;
+        if (n + count > cap)
+            return false;
+        for (uint32_t i = 0; i < count; i++)
+            out[n++] = tables[t]->rules[i];
+    }
 
     /* Insertion sort, and deliberately: it is stable without a tie-break
      * index, it runs once per configuration change rather than per record, and
@@ -277,4 +276,11 @@ bool route_merge(const route_table *base, const route_table *overlay, route_rule
 
     *out_count = n;
     return true;
+}
+
+bool route_merge(const route_table *base, const route_table *overlay, route_rule *out, uint32_t cap,
+                 uint32_t *out_count)
+{
+    const route_table *const tables[] = { overlay, base };
+    return route_merge_n(tables, 2, out, cap, out_count);
 }

@@ -1311,18 +1311,21 @@ static bool bind_sinks(binder *b, yaml_node *root)
  * read what the web interface writes, and a rule can be moved between the two
  * by cutting and pasting it.
  *
- * `allow_catchall` is the only difference between the two callers. A rule with
- * an empty match block matches every record: at the bottom of the configured
- * table that is the catch-all the whole file is built around, but an overlay
- * is consulted *before* that table, so there the same rule shadows all of it.
- * That is never what overriding one workload means, and it is exactly what an
- * unfilled form field produces. An overlay that really does want to reach
+ * `src` decides the two ways the callers differ. A rule with an empty match
+ * block matches every record: at the bottom of the configured table that is
+ * the catch-all the whole file is built around, but a pushed table is
+ * consulted *before* that one, so there the same rule shadows all of it. That
+ * is never what overriding one workload means, and it is exactly what an
+ * unfilled form field produces. A pushed rule that really does want to reach
  * every record says so with a pattern -- which is a deliberate act, and is
- * legible as one to the next person reading the ConfigMap.
+ * legible as one to the next person reading the document. And only the
+ * configured table is numbered by position; a pushed rule says where it goes.
  */
-static bool bind_route_list(binder *b, yaml_node *n, const char *what, bool allow_catchall,
+static bool bind_route_list(binder *b, yaml_node *n, const char *what, route_source src,
                             route_table *out)
 {
+    bool allow_catchall = src == ROUTE_FROM_CONFIG;
+
     if (!want_kind(b, n, YAML_SEQ, what))
         return false;
 
@@ -1345,8 +1348,9 @@ static bool bind_route_list(binder *b, yaml_node *n, const char *what, bool allo
             return false;
 
         char sub[80];
-        rules[i].line          = item->line;
-        rules[i].from_override = !allow_catchall;
+        rules[i].line   = item->line;
+        rules[i].source = src;
+        rules[i].origin = NULL;
 
         /* A configured rule is numbered by where it is written: the file's
          * order is the evaluation order, and nobody has to maintain numbers by
@@ -1436,7 +1440,7 @@ static bool bind_routes(binder *b, yaml_node *root)
         berr(b, n->line, "routes must not be empty; write \"- match: {}\" for a catch-all");
         return false;
     }
-    return bind_route_list(b, n, "routes", true, &b->c->routes);
+    return bind_route_list(b, n, "routes", ROUTE_FROM_CONFIG, &b->c->routes);
 }
 
 /* -------------------------------------------------------------- defaults -- */
@@ -1857,7 +1861,7 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
                  n->u.seq.count, CONFIG_OVERLAY_MAX_RULES);
             ok = false;
         } else {
-            ok = bind_route_list(&b, n, "overrides", false, &o->shim->routes);
+            ok = bind_route_list(&b, n, "overrides", ROUTE_FROM_OVERRIDE, &o->shim->routes);
         }
     }
 

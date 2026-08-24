@@ -243,7 +243,7 @@ static void test_merge_can_place_a_rule_out_of_reach(void)
     route_table cfg    = { base, 2 };
 
     route_rule  after[] = { { .match = { .namespace_ = "prod" }, .drop = true,
-                              .priority = 999, .from_override = true } };
+                              .priority = 999, .source = ROUTE_FROM_OVERRIDE } };
     route_table o       = { after, 1 };
 
     route_rule out[8];

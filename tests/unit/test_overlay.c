@@ -262,7 +262,7 @@ static route_rule ov_rule(uint32_t priority, const char *ns)
     route_rule r       = { 0 };
     r.match.namespace_ = ns;
     r.priority         = priority;
-    r.from_override    = true;
+    r.source           = ROUTE_FROM_OVERRIDE;
     return r;
 }
 
@@ -336,6 +336,44 @@ static void test_merge_is_stable(void)
     check_order(out, n, "X,a,Y,b,Z");
 }
 
+static route_rule lc_rule(uint32_t priority, const char *ns)
+{
+    route_rule r       = { 0 };
+    r.match.namespace_ = ns;
+    r.priority         = priority;
+    r.source           = ROUTE_FROM_LOGCONFIG;
+    return r;
+}
+
+static void test_merge_ranks_three_sources(void)
+{
+    /* At one priority, the source rank is the whole order: an operator's
+     * override runs before a pushed app config, which runs before the
+     * configured table. Written once, in sorts_after, and asserted here so a
+     * reshuffle of the enum cannot silently invert who wins. */
+    route_rule  base[] = { cfg_rule(0, "c") };
+    route_table cfg    = { base, 1 };
+    route_rule  lc[]   = { lc_rule(100, "L") };
+    route_table l      = { lc, 1 };
+    route_rule  ov[]   = { ov_rule(100, "O") };
+    route_table o      = { ov, 1 };
+
+    const route_table *const tables[] = { &cfg, &l, &o };
+    route_rule               out[8];
+    uint32_t                 n = 0;
+    CHECK(route_merge_n(tables, 3, out, LA_ARRAY_LEN(out), &n));
+    CHECK_U64(n, 3);
+    check_order(out, n, "O,L,c");
+
+    /* And priority still outranks source: a LogConfig rule below the
+     * override's number runs first regardless of rank. */
+    route_rule  early[] = { lc_rule(40, "L") };
+    route_table e       = { early, 1 };
+    const route_table *const tables2[] = { &cfg, &e, &o };
+    CHECK(route_merge_n(tables2, 3, out, LA_ARRAY_LEN(out), &n));
+    check_order(out, n, "L,O,c");
+}
+
 static void test_merge_refuses_what_does_not_fit(void)
 {
     route_rule  base[] = { cfg_rule(0, "a") };
@@ -378,9 +416,9 @@ static void test_priority_is_bound_from_the_document(void)
     CHECK_U64(t->count, 2);
     if (t->count == 2) {
         CHECK_U64(t->rules[0].priority, 250);
-        CHECK(t->rules[0].from_override);
+        CHECK(t->rules[0].source == ROUTE_FROM_OVERRIDE);
         CHECK_U64(t->rules[1].priority, 0); /* absent means ahead of everything */
-        CHECK(t->rules[1].from_override);
+        CHECK(t->rules[1].source == ROUTE_FROM_OVERRIDE);
     }
     config_overlay_free(o);
 
@@ -392,7 +430,7 @@ static void test_priority_is_bound_from_the_document(void)
     if (c) {
         CHECK_U64(c->routes.count, 1);
         CHECK_U64(c->routes.rules[0].priority, ROUTE_PRIORITY_STEP);
-        CHECK(!c->routes.rules[0].from_override);
+        CHECK(c->routes.rules[0].source == ROUTE_FROM_CONFIG);
         config_free(c);
     }
 
@@ -419,6 +457,7 @@ void suite_overlay(void)
     test_run("overlay/a-config-file-is-not-an-overlay", test_a_configuration_file_is_not_an_overlay);
     test_run("overlay/priority-orders-the-merge", test_priority_orders_the_merge);
     test_run("overlay/merge-is-stable", test_merge_is_stable);
+    test_run("overlay/merge-ranks-three-sources", test_merge_ranks_three_sources);
     test_run("overlay/merge-refuses-what-does-not-fit", test_merge_refuses_what_does_not_fit);
     test_run("overlay/priority-is-bound", test_priority_is_bound_from_the_document);
 }

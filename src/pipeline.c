@@ -601,7 +601,7 @@ bool pipeline_emit(void *ud, const entry *e)
      * it asked for -- so which document a rule came from is a property of the
      * rule rather than of which table was consulted. */
     const route_rule *r          = route_lookup(&p->merged, &in, &p->meta);
-    bool              overridden = r && r->from_override;
+    bool              overridden = r && r->source == ROUTE_FROM_OVERRIDE;
     if (overridden)
         metric_inc(p->overlay_matched);
 

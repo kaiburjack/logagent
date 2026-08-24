@@ -1011,7 +1011,7 @@ static void walk_table(explain *x, const pod_identity *id, decision *out)
         if (out->steps < EXPLAIN_TRAIL) {
             trail_step *s   = &out->step[out->steps++];
             s->priority     = r->priority;
-            s->from_override = r->from_override;
+            s->from_override = r->source == ROUTE_FROM_OVERRIDE;
             s->verdict      = a;
             describe_match(&r->match, s->match, sizeof(s->match));
             if (x->names)

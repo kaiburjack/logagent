@@ -247,13 +247,23 @@ bool filter_needs_meta(const filter_set *f);
  * costs nothing to leave. */
 #define ROUTE_PRIORITY_STEP 100u
 
+/* Which document a rule came from. Order matters: at equal priority a rule
+ * from a higher-numbered source is evaluated first, which is how "an operator's
+ * override beats a pushed app config beats the configured table" is written
+ * down exactly once (see sorts_after in route.c). */
+typedef enum {
+    ROUTE_FROM_CONFIG = 0,    /* the configuration file's routes: table */
+    ROUTE_FROM_LOGCONFIG = 1, /* compiled from LogConfig custom resources */
+    ROUTE_FROM_OVERRIDE = 2,  /* the operators' override document */
+} route_source;
+
 typedef struct {
     match_rule match;
     bool       drop;
     uint32_t   sinks; /* bitmask over the configured sinks */
     int        line;  /* where the rule was written, for diagnostics */
 
-    /* Where this rule sits in the single order the two tables are merged into.
+    /* Where this rule sits in the single order the tables are merged into.
      * Lower is earlier, and first match still wins -- priority decides *which*
      * rule is first, not what happens once one matches.
      *
@@ -261,14 +271,20 @@ typedef struct {
      * order a file is written in is the order it runs in and nothing has to be
      * numbered by hand. An override takes the number it asks for, defaulting
      * to zero: ahead of everything, which is what "override" means when
-     * nothing more specific is said. */
+     * nothing more specific is said. A LogConfig rule always says, because it
+     * is compiled by a machine that knows its tier. */
     uint32_t priority;
 
-    /* Whether this rule was pushed rather than configured. Carried on the rule
-     * because the merged table interleaves the two, so "which document did the
-     * rule that decided this record come from" cannot be answered by asking
-     * which table was consulted. */
-    bool from_override;
+    /* Which document this rule was pushed or read from. Carried on the rule
+     * because the merged table interleaves the sources, so "which document did
+     * the rule that decided this record come from" cannot be answered by
+     * asking which table was consulted. */
+    route_source source;
+
+    /* For a LogConfig rule, the "namespace/name" of the custom resource it was
+     * compiled from; NULL for the other sources. Borrowed from the producing
+     * document, like every other string on the rule. */
+    const char *origin;
 } route_rule;
 
 typedef struct {
@@ -285,16 +301,21 @@ typedef struct {
 const route_rule *route_lookup(const route_table *t, const route_input *in,
                                const pod_meta *meta);
 
-/* Merges `overlay` into `base` in priority order, writing at most `cap` rules
- * into `out` and returning how many were written -- or false if they do not
- * fit.
+/* Merges any number of tables into one priority order, writing at most `cap`
+ * rules into `out` and returning how many were written -- or false if they do
+ * not fit. A NULL table is an empty one.
  *
- * Stable, and overrides win a tie: an override at the same priority as a
- * configured rule is evaluated immediately before it, which is what makes
- * "priority 200" mean "in front of configured rule 2" rather than something an
- * operator has to work out. Rules are copied by value and borrow their strings
- * from whichever document they came from, so the result must be rebuilt
- * whenever either is replaced and must not outlive them. */
+ * Stable, and a tie goes to the higher-ranked source: an override at the same
+ * priority as a configured rule is evaluated immediately before it, which is
+ * what makes "priority 200" mean "in front of configured rule 2" rather than
+ * something an operator has to work out; a LogConfig rule sits between the
+ * two. Rules are copied by value and borrow their strings from whichever
+ * document they came from, so the result must be rebuilt whenever any of them
+ * is replaced and must not outlive them. */
+bool route_merge_n(const route_table *const *tables, uint32_t table_count, route_rule *out,
+                   uint32_t cap, uint32_t *out_count);
+
+/* The two-table case, kept because most callers merge a base and one overlay. */
 bool route_merge(const route_table *base, const route_table *overlay, route_rule *out, uint32_t cap,
                  uint32_t *out_count);
 
