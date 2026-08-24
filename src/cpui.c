@@ -974,6 +974,30 @@ static bool document_ok(cpui *ui, const char *text, size_t len, char *err, size_
         return false;
     }
 
+    /* The frame this document becomes is sent first on every subscription,
+     * so one that cannot fit a subscriber's stream buffer does not degrade --
+     * it wedges every agent in a connect/drop loop. JSON escaping is what
+     * grows it (a control byte becomes six), so the check is against the
+     * escaped size, and it is made here, where the operator reads the answer. */
+    if (ui->fanout) {
+        buf    esc = BUF_INIT;
+        int    rc  = buf_append_json_escaped(&esc, text, len);
+        size_t frame = esc.len + 128; /* framing around the text is small */
+        size_t cap   = cpserver_max_stream_bytes(ui->fanout);
+        buf_free(&esc);
+        if (rc != 0) {
+            snprintf(err, errcap, "out of memory sizing the document");
+            return false;
+        }
+        if (frame > cap) {
+            snprintf(err, errcap,
+                     "escaped for fan-out the document is about %zu bytes; the "
+                     "subscriber buffer holds %zu (control_plane.subscriber_buffer)",
+                     frame, cap);
+            return false;
+        }
+    }
+
     cpserver_subscriber subs[512];
     uint32_t nsubs = ui->fanout ? cpserver_subscribers(ui->fanout, subs, LA_ARRAY_LEN(subs)) : 0;
     config  *sinkcfg = known_sinks(ui, subs, nsubs);

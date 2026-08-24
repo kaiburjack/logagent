@@ -4862,6 +4862,25 @@ static void scenario_override_refuses_a_bad_length(void)
     CHECK_U64(status, 400);
     free(resp);
 
+    /* No length at all on a body-carrying method: 411, not "saved nothing".
+     * A body read as absent would be an empty document, and an empty document
+     * clears every rule. */
+    static const char NOLEN[] = "PUT /api/overrides HTTP/1.1\r\nHost: h\r\n\r\n";
+    resp = it_http_raw(ce.ui, NOLEN, sizeof(NOLEN) - 1, &status);
+    CHECK_U64(status, 411);
+    free(resp);
+
+    /* A chunked body would be read the same way; refused instead. */
+    static const char CHUNKED[] =
+        "PUT /api/overrides HTTP/1.1\r\n"
+        "Host: h\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "0\r\n\r\n";
+    resp = it_http_raw(ce.ui, CHUNKED, sizeof(CHUNKED) - 1, &status);
+    CHECK_U64(status, 400);
+    free(resp);
+
     /* Refused means the rule that was there is still there. */
     char held[4096] = { 0 };
     it_stub_configmap(&ce.api, held, sizeof(held));

@@ -97,6 +97,7 @@ struct lcstore {
     lc_entry *buckets[LC_BUCKETS];
     uint32_t  count;
     bool      synced;
+    bool      listing; /* a LIST is mid-flight: entries are half re-applied */
     bool      dirty;
     uint64_t  compile_at_ms;
     bool      compiled_once;
@@ -643,6 +644,10 @@ static bool status_current(const lc_entry *e)
 static void sink_mark_unseen(void *ud)
 {
     lcstore *s = ud;
+    /* From here until the sweep the store is a mix of re-applied and stale
+     * entries -- a list can span pages -- and a compile over that mix would
+     * push a document nobody declared. The sweep lifts this. */
+    s->listing = true;
     for (uint32_t i = 0; i < LC_BUCKETS; i++)
         for (lc_entry *e = s->buckets[i]; e; e = e->next)
             e->seen = false;
@@ -752,6 +757,7 @@ static void sink_sweep(void *ud)
             s->dirty = true;
         }
     }
+    s->listing = false;
 }
 
 static bool sink_synced(void *ud)
@@ -1090,7 +1096,7 @@ uint64_t lcstore_tick(lcstore *s, uint64_t now_ms)
     if (s->http)
         http_tick(s->http, now_ms);
 
-    if (s->dirty && s->synced) {
+    if (s->dirty && s->synced && !s->listing) {
         if (!s->compile_at_ms)
             s->compile_at_ms = now_ms + LC_COMPILE_DEBOUNCE_MS;
         if (now_ms >= s->compile_at_ms) {
@@ -1110,7 +1116,7 @@ uint64_t lcstore_tick(lcstore *s, uint64_t now_ms)
                 }
     }
 
-    if (s->writing || (s->dirty && s->synced))
+    if (s->writing || (s->dirty && s->synced && !s->listing))
         return 100;
     return 1000;
 }

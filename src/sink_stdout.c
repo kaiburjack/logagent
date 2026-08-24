@@ -102,6 +102,7 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
     (void)now_ms;
 
     unsigned written = 0;
+    unsigned flushed = 0; /* the fwrite-successful subset of `written` */
     for (; written < STDOUT_SINK_BATCH; written++) {
         record *r = rqueue_pop(&s->q);
         if (!r)
@@ -121,6 +122,7 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
             metric_inc(s->m.dropped);
         } else {
             metric_inc(s->m.sent);
+            flushed++;
         }
         record_release(r);
     }
@@ -134,8 +136,10 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
         log_warn("sink %s: flush failed after %u record(s): %s", s->name, written,
                  strerror(errno));
         metric_inc(s->m.errors);
-        metric_add(s->m.dropped, written);
-        metric_sub(s->m.sent, written);
+        /* Only the records counted sent were riding on this flush; the rest
+         * were counted dropped at their own fwrite already. */
+        metric_add(s->m.dropped, flushed);
+        metric_sub(s->m.sent, flushed);
         clearerr(ss->out);
     }
 

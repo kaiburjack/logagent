@@ -111,4 +111,8 @@ uint32_t cpserver_subscribers(const cpserver *cp, cpserver_subscriber *out, uint
 /* How many are connected, whether or not they fit in a caller's array. */
 uint32_t cpserver_subscriber_count(const cpserver *cp);
 
+/* The per-subscriber stream buffer's capacity, for callers that must know
+ * whether a frame can fit one at all. */
+size_t cpserver_max_stream_bytes(const cpserver *cp);
+
 #endif /* LOGAGENT_CPSERVER_H */

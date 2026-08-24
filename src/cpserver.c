@@ -561,6 +561,11 @@ uint32_t cpserver_subscriber_count(const cpserver *cp)
     return cp->sub_count;
 }
 
+size_t cpserver_max_stream_bytes(const cpserver *cp)
+{
+    return cp->max_stream_bytes;
+}
+
 /* -------------------------------------------------------------- lifetime -- */
 
 cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)

@@ -271,6 +271,38 @@ typedef enum {
     CL_BAD, /* malformed, or given twice with any values at all */
 } content_length_result;
 
+/* Whether the header block carries a header of this name (lowercase, colon
+ * included). The value is not read: the one caller refuses such requests
+ * whatever it says. */
+static bool has_header(const char *p, size_t len, const char *name)
+{
+    size_t      nlen = strlen(name);
+    const char *line = memchr(p, '\n', len);
+    if (!line)
+        return false;
+    line++;
+    while ((size_t)(line - p) < len) {
+        const char *eol = memchr(line, '\n', len - (size_t)(line - p));
+        size_t      l   = eol ? (size_t)(eol - line) : len - (size_t)(line - p);
+        while (l && line[l - 1] == '\r')
+            l--;
+        if (l == 0)
+            break; /* the blank line: end of the headers */
+        if (l > nlen && strncasecmp(line, name, nlen) == 0)
+            return true;
+        if (!eol)
+            break;
+        line = eol + 1;
+    }
+    return false;
+}
+
+/* Whether the request line's method is one whose handlers read a body. */
+static bool method_takes_body(const char *p, size_t len)
+{
+    return (len >= 4 && memcmp(p, "PUT ", 4) == 0) || (len >= 5 && memcmp(p, "POST ", 5) == 0);
+}
+
 /* Reads Content-Length out of a header block.
  *
  * Malformed and repeated are refused rather than guessed at, and refusing has
@@ -564,8 +596,26 @@ static void conn_event(void *ud, uint32_t events)
      * handler that saw half a document would parse half a document. */
     size_t body_len = 0;
     if (c->srv->cfg.max_body_bytes) {
+        /* Nothing here decodes chunked transfer, and reading such a request
+         * as body-less would quietly act on an empty document. */
+        if (has_header(c->in.p, body_at, "transfer-encoding:")) {
+            (void)respond_buf(&c->out, 400, "Bad Request", "text/plain",
+                              "chunked bodies are not supported; send a Content-Length\n", 56,
+                              false);
+            conn_flush(c);
+            return;
+        }
         size_t                want = 0;
         content_length_result cl   = content_length(c->in.p, body_at, &want);
+        if (cl == CL_ABSENT && method_takes_body(c->in.p, body_at)) {
+            /* An empty body is a *valid* document -- it means "clear every
+             * rule" -- so a body-carrying method that declared no length is
+             * refused rather than read as having saved nothing. */
+            (void)respond_buf(&c->out, 411, "Length Required", "text/plain",
+                              "a body-carrying method needs a Content-Length\n", 46, false);
+            conn_flush(c);
+            return;
+        }
         if (cl == CL_BAD) {
             (void)respond_buf(&c->out, 400, "Bad Request", "text/plain",
                               "bad Content-Length\n", 19, false);
