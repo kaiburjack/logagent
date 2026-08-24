@@ -736,8 +736,11 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
                   "lower batch_bytes or batch_entries",
                   s->name, gs->body.len);
         metric_inc(s->m.errors);
-        metric_add(s->m.dropped, gs->rec_count);
-        batch_release(gs);
+        /* Only the encoded entries were in this body; the carry it held back
+         * leads the next batch rather than being dropped with a request it
+         * was never part of. */
+        metric_add(s->m.dropped, gs->enc_count);
+        batch_settled(gs);
         arm_timer(gs, wake);
         return false;
     }

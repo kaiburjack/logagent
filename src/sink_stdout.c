@@ -102,7 +102,7 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
     (void)now_ms;
 
     unsigned written = 0;
-    unsigned flushed = 0; /* the fwrite-successful subset of `written` */
+    unsigned buffered = 0; /* fwrite reached stdio, but not yet the sink */
     for (; written < STDOUT_SINK_BATCH; written++) {
         record *r = rqueue_pop(&s->q);
         if (!r)
@@ -121,26 +121,26 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
             metric_inc(s->m.errors);
             metric_inc(s->m.dropped);
         } else {
-            metric_inc(s->m.sent);
-            flushed++;
+            buffered++;
         }
         record_release(r);
     }
 
-    /* fwrite only reached stdio's buffer; this is the write. Its failure was
-     * being discarded, so a full disk or a closed pipe was reported as records
-     * sent. They are already released by now -- holding them to re-flush would
-     * stall the checkpoint behind an output that is not coming back -- so the
-     * honest thing is to correct the count and say so. */
-    if (written && fflush(ss->out) != 0) {
-        log_warn("sink %s: flush failed after %u record(s): %s", s->name, written,
-                 strerror(errno));
-        metric_inc(s->m.errors);
-        /* Only the records counted sent were riding on this flush; the rest
-         * were counted dropped at their own fwrite already. */
-        metric_add(s->m.dropped, flushed);
-        metric_sub(s->m.sent, flushed);
-        clearerr(ss->out);
+    /* fwrite only reached stdio's buffer; the flush is the write, and its
+     * outcome is what a record was sent or dropped on. `sent` is counted
+     * only here, and only up -- a counter that goes down reads to Prometheus
+     * as a restart and turns one lost flush into a rate() spike of the whole
+     * counter. */
+    if (buffered) {
+        if (fflush(ss->out) != 0) {
+            log_warn("sink %s: flush failed after %u record(s): %s", s->name, buffered,
+                     strerror(errno));
+            metric_inc(s->m.errors);
+            metric_add(s->m.dropped, buffered);
+            clearerr(ss->out);
+        } else {
+            metric_add(s->m.sent, buffered);
+        }
     }
 
     return !rqueue_empty(&s->q);

@@ -261,7 +261,7 @@ static bool bind_labels(binder *b, yaml_node *map, const char *path, uint32_t *o
         if (!bit) {
             berr(b, item->line,
                  "%s: \"%s\" is not a label; use namespace, pod, container, node, stream, "
-                 "pod_uid or app",
+                 "pod_uid, app, instance or component",
                  path, name);
             return false;
         }

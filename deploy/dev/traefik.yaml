@@ -32,6 +32,8 @@ spec:
   template:
     metadata:
       labels: {app: traefik}
+      annotations:
+        sidecar.istio.io/inject: "false"
     spec:
       containers:
         - name: traefik
