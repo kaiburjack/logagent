@@ -34,6 +34,7 @@ typedef enum {
     TEXT_LOGFMT,
     TEXT_ISTIO,
     TEXT_ENVOY,
+    TEXT_SPRING,
 } text_mode;
 
 bool        text_mode_from_name(const char *name, text_mode *out);

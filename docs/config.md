@@ -146,6 +146,7 @@ honored now.)
 | `logfmt` | Grafana, Loki, Prometheus, most of Go | every `key=value` pair, with the timestamp, severity and message keys becoming the record itself |
 | `envoy` | Envoy's default access log | method, path, protocol, response code, byte counts, duration, user agent, authority, upstream |
 | `istio` | the Istio sidecar | all of the above, plus Istio's own tab-separated lines and Go's standard logger -- told apart per line |
+| `spring` | Spring Boot's default console format | the timestamp, the severity, and the pid, application, thread and logger as fields, with the message freed of all of it |
 | `none` | the default | nothing; a non-JSON line is a message |
 
 **logfmt is a format, not a bag of pairs.** `t=`, `level=` and `msg=` are the

@@ -51,5 +51,8 @@ spec:
   multiline:
     - container: logdemo
       mode: java
+  parser:
+    - container: logdemo
+      mode: spring
   routes:
     - sinks: [loki]

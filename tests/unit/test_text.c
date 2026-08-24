@@ -334,8 +334,71 @@ static void test_long_field_is_cut_on_a_boundary(void)
     arena_free(&a);
 }
 
+/* Copied from the logdemo pod in the development cluster, like everything
+ * else in this file: Boot 3.4's default layout, application name included. */
+static void test_spring_default_layout(void)
+{
+    parsed_line pl =
+        run(TEXT_SPRING,
+            "2026-08-24T09:55:33.242Z  INFO 1 --- [logdemo] [      log-noise] "
+            "dev.logagent.logdemo.LogNoise            : order 8411 accepted for customer "
+            "cust-4");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(pl.has_ts);
+    CHECK(field_is(&pl, "pid", "1"));
+    CHECK(field_is(&pl, "application", "logdemo"));
+    CHECK(field_is(&pl, "thread", "log-noise"));
+    CHECK(field_is(&pl, "logger", "dev.logagent.logdemo.LogNoise"));
+    CHECK(pl.msg_len == strlen("order 8411 accepted for customer cust-4"));
+    CHECK(memcmp(pl.msg, "order 8411 accepted for customer cust-4", pl.msg_len) == 0);
+}
+
+/* Before Boot 3.4 -- or without spring.application.name -- there is one
+ * bracketed token, and it is the thread. */
+static void test_spring_single_bracket(void)
+{
+    parsed_line pl =
+        run(TEXT_SPRING, "2026-08-24T09:55:33.242Z ERROR 7 --- [nio-8080-exec-1] "
+                         "c.e.demo.Handler : boom");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    CHECK(field_is(&pl, "thread", "nio-8080-exec-1"));
+    CHECK(field_is(&pl, "logger", "c.e.demo.Handler"));
+    size_t len;
+    CHECK(field(&pl, "application", &len) == NULL);
+    CHECK(pl.msg_len == 4 && memcmp(pl.msg, "boom", 4) == 0);
+}
+
+/* A joined stack trace: the multiline joiner put the continuation lines
+ * behind the message, and they stay there. */
+static void test_spring_joined_trace(void)
+{
+    parsed_line pl =
+        run(TEXT_SPRING, "2026-08-24T09:55:33.242Z ERROR 1 --- [logdemo] [exec-2] "
+                         "d.l.Handler : boom\njava.lang.RuntimeException: no\n"
+                         "\tat d.l.Handler.go(Handler.java:12)");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    CHECK(memcmp(pl.msg, "boom\njava.lang.RuntimeException", 31) == 0);
+}
+
+/* Everything that is not the layout ships as a message, untouched. */
+static void test_spring_rejects_other_shapes(void)
+{
+    CHECK(!run(TEXT_SPRING, "  .   ____          _            __ _ _").matched);
+    CHECK(!run(TEXT_SPRING, "plain words, no timestamp").matched);
+    CHECK(!run(TEXT_SPRING, "2026-08-24T09:55:33.242Z  INFO 1 -- missing the dashes").matched);
+    CHECK(!run(TEXT_SPRING, "2026-08-24T09:55:33.242Z  NOISE 1 --- [t] l : not a severity")
+               .matched);
+}
+
 void suite_text(void)
 {
+    test_run("text/spring-default-layout", test_spring_default_layout);
+    test_run("text/spring-single-bracket", test_spring_single_bracket);
+    test_run("text/spring-joined-trace", test_spring_joined_trace);
+    test_run("text/spring-rejects-other-shapes", test_spring_rejects_other_shapes);
     test_run("text/logfmt", test_logfmt);
     test_run("text/long-field-cut-on-boundary", test_long_field_is_cut_on_a_boundary);
     test_run("text/logfmt-grafana", test_logfmt_grafana);

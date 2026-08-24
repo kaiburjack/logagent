@@ -518,6 +518,118 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
     return true;
 }
 
+/* ------------------------------------------------------------- spring -- */
+
+/* Spring Boot's default console line:
+ *
+ *   2026-08-24T09:55:33.242Z  INFO 1 --- [logdemo] [  log-noise] d.l.LogNoise : order accepted
+ *
+ * timestamp, right-padded severity, the PID, a literal "---", one or two
+ * bracketed tokens (the application name arrived in Boot 3.4 and only when
+ * spring.application.name is set; the thread was always there), the logger
+ * padded to forty columns, " : ", and the message. The joined lines of a
+ * stack trace ride behind the message, which is exactly where the multiline
+ * joiner put them.
+ *
+ * Anything that deviates -- an actuator banner, a line from a different
+ * logger layout -- fails the parse and ships as a plain message, per the
+ * nothing-is-dropped rule. */
+static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                              size_t len, parsed_line *out)
+{
+    size_t i = 0;
+
+    const char *sp = memchr(line, ' ', len);
+    if (!sp)
+        return false;
+    size_t ts_len = (size_t)(sp - line);
+    if (!rfc3339_parse(line, ts_len, &out->ts_ns))
+        return false;
+    i = ts_len;
+
+    while (i < len && line[i] == ' ')
+        i++;
+    size_t lvl = i;
+    while (i < len && line[i] >= 'A' && line[i] <= 'Z')
+        i++;
+    log_severity sev;
+    if (i == lvl || !log_severity_parse(line + lvl, i - lvl, &sev))
+        return false;
+
+    while (i < len && line[i] == ' ')
+        i++;
+    size_t pid = i;
+    while (i < len && line[i] >= '0' && line[i] <= '9')
+        i++;
+    if (i == pid)
+        return false;
+    add_field(scratch, out, cfg, "pid", 3, line + pid, i - pid);
+
+    while (i < len && line[i] == ' ')
+        i++;
+    if (i + 3 > len || memcmp(line + i, "---", 3) != 0)
+        return false;
+    i += 3;
+
+    /* One or two bracketed tokens, inner padding trimmed. With two, the
+     * first is the application name; alone, it is the thread. */
+    token braced[2];
+    uint32_t nb = 0;
+    while (nb < 2) {
+        size_t at = i;
+        while (at < len && line[at] == ' ')
+            at++;
+        if (at >= len || line[at] != '[')
+            break;
+        const char *close = memchr(line + at, ']', len - at);
+        if (!close)
+            break;
+        const char *b = line + at + 1;
+        size_t      n = (size_t)(close - b);
+        while (n && *b == ' ') {
+            b++;
+            n--;
+        }
+        while (n && b[n - 1] == ' ')
+            n--;
+        braced[nb].s   = b;
+        braced[nb].len = n;
+        nb++;
+        i = (size_t)(close - line) + 1;
+    }
+    if (nb == 0)
+        return false;
+    if (nb == 2)
+        add_field(scratch, out, cfg, "application", 11, braced[0].s, braced[0].len);
+    add_field(scratch, out, cfg, "thread", 6, braced[nb - 1].s, braced[nb - 1].len);
+
+    while (i < len && line[i] == ' ')
+        i++;
+    size_t logger = i;
+    while (i < len && line[i] != ' ')
+        i++;
+    if (i == logger)
+        return false;
+    add_field(scratch, out, cfg, "logger", 6, line + logger, i - logger);
+
+    /* The " : " between logger and message, with the logger's padding
+     * already consumed above and any further padding here. */
+    while (i < len && line[i] == ' ')
+        i++;
+    if (i >= len || line[i] != ':')
+        return false;
+    i++;
+    if (i < len && line[i] == ' ')
+        i++;
+
+    out->severity = sev;
+    out->has_ts   = true;
+    out->msg      = line + i;
+    out->msg_len  = len - i;
+    out->matched  = true;
+    return true;
+}
+
 /* ----------------------------------------------------------------- api -- */
 
 bool text_mode_from_name(const char *name, text_mode *out)
@@ -530,6 +642,7 @@ bool text_mode_from_name(const char *name, text_mode *out)
         { "logfmt", TEXT_LOGFMT },
         { "istio", TEXT_ISTIO },
         { "envoy", TEXT_ENVOY },
+        { "spring", TEXT_SPRING },
     };
     for (size_t i = 0; i < LA_ARRAY_LEN(NAMES); i++) {
         if (strcmp(name, NAMES[i].name) == 0) {
@@ -546,6 +659,7 @@ const char *text_mode_name(text_mode mode)
     case TEXT_LOGFMT: return "logfmt";
     case TEXT_ISTIO:  return "istio";
     case TEXT_ENVOY:  return "envoy";
+    case TEXT_SPRING: return "spring";
     case TEXT_NONE:   break;
     }
     return "none";
@@ -577,6 +691,9 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
 
     case TEXT_LOGFMT:
         return parse_logfmt_line(scratch, cfg, line, len, out);
+
+    case TEXT_SPRING:
+        return parse_spring_line(scratch, cfg, line, len, out);
 
     case TEXT_NONE:
         break;
