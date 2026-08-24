@@ -149,6 +149,7 @@ honored now.)
 | `spring` | Spring Boot's default console format | the timestamp, the severity, and the pid, application, thread and logger as fields, with the message freed of all of it |
 | `nginx` | nginx's access ("combined") and error logs, told apart per line | the access side lifts the address, method, path, code, bytes and agent with the severity the status implies; the error side reads its own [level] and lifts the client/server/request context nginx appends |
 | `nextjs` | Next.js's own logger, and Node consoles generally | the glyph-led framework lines (✓ ⚠ ⨯) carry the severity the glyph means, and an Error-led line -- the head of a V8 stack, joined behind it by `node` mode -- is an error by its own admission |
+| `varnish` | varnishd's console, identical from the 6.0 LTS through 9 | each line's leading Debug/Info/Error/Security/Cli is its severity, with a relayed child line ("Info: Child (27) said Warning: ...") read at the level it carries inside; the access log is varnishncsa's NCSA output, which `nginx` already reads |
 | `auto` | when nobody wants to say | probes each file's early lines against the parsers above, most specific first, and locks in the first that recognises one; a file nothing recognises ships plain messages, permanently |
 | `none` | the default | nothing; a non-JSON line is a message |
 

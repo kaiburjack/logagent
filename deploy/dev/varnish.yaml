@@ -1,0 +1,289 @@
+# The Varnish version matrix: every major from the 6.0 LTS onward, each a
+# varnishd whose own console output lands on stdout, beside a varnishncsa
+# reading the shared memory log and printing NCSA lines -- two containers,
+# two formats, and no LogConfig naming either: the cluster default's auto is
+# expected to recognise both. The backend is the demo nginx; the sidecar
+# keeps 200s and 404s flowing through the cache.
+#
+#   for v in 6.0 7 8 9; do
+#     podman pull docker.io/library/varnish:$v
+#     podman save --format docker-archive docker.io/library/varnish:$v | \
+#         podman exec -i logagent-control-plane ctr -n k8s.io images import -
+#   done
+#   kubectl apply -f deploy/dev/varnish.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: varnish-vcl
+  namespace: demo
+data:
+  default.vcl: |
+    vcl 4.1;
+    backend default {
+        .host = "nginx.demo.svc.cluster.local";
+        .port = "80";
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: varnish6
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: varnish6}
+  template:
+    metadata:
+      labels: {app: varnish6}
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      # The images disagree about which user varnishd runs as across four
+      # majors; a world-writable workdir sidesteps the archaeology in a
+      # development cluster.
+      initContainers:
+        - name: workdir
+          image: docker.io/library/busybox:1.36
+          command: ["chmod", "1777", "/var/lib/varnish"]
+          volumeMounts:
+            - {name: vsm, mountPath: /var/lib/varnish}
+      containers:
+        - name: varnish
+          image: docker.io/library/varnish:6.0
+          imagePullPolicy: Never
+          volumeMounts:
+            - {name: vcl, mountPath: /etc/varnish/default.vcl, subPath: default.vcl}
+            - {name: vsm, mountPath: /var/lib/varnish}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+        - name: ncsa
+          image: docker.io/library/varnish:6.0
+          imagePullPolicy: Never
+          command: ["sh", "-c"]
+          args:
+            - |
+              # The shared memory log takes a moment to exist; keep trying,
+              # and keep running if varnishd restarts under us.
+              while true; do varnishncsa 2>/dev/null; sleep 2; done
+          volumeMounts:
+            - {name: vsm, mountPath: /var/lib/varnish}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+        - name: traffic
+          image: docker.io/library/busybox:1.36
+          command: ["sh", "-c"]
+          args:
+            - |
+              sleep 8
+              while true; do
+                wget -qO- http://127.0.0.1/ >/dev/null 2>&1
+                wget -qO- http://127.0.0.1/missing-$((count % 7)) >/dev/null 2>&1
+                count=$((count + 1))
+                sleep 2
+              done
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+      volumes:
+        - name: vcl
+          configMap: {name: varnish-vcl}
+        - name: vsm
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: varnish7
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: varnish7}
+  template:
+    metadata:
+      labels: {app: varnish7}
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      # The images disagree about which user varnishd runs as across four
+      # majors; a world-writable workdir sidesteps the archaeology in a
+      # development cluster.
+      initContainers:
+        - name: workdir
+          image: docker.io/library/busybox:1.36
+          command: ["chmod", "1777", "/var/lib/varnish"]
+          volumeMounts:
+            - {name: vsm, mountPath: /var/lib/varnish}
+      containers:
+        - name: varnish
+          image: docker.io/library/varnish:7
+          imagePullPolicy: Never
+          volumeMounts:
+            - {name: vcl, mountPath: /etc/varnish/default.vcl, subPath: default.vcl}
+            - {name: vsm, mountPath: /var/lib/varnish}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+        - name: ncsa
+          image: docker.io/library/varnish:7
+          imagePullPolicy: Never
+          command: ["sh", "-c"]
+          args:
+            - |
+              # The shared memory log takes a moment to exist; keep trying,
+              # and keep running if varnishd restarts under us.
+              while true; do varnishncsa 2>/dev/null; sleep 2; done
+          volumeMounts:
+            - {name: vsm, mountPath: /var/lib/varnish}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+        - name: traffic
+          image: docker.io/library/busybox:1.36
+          command: ["sh", "-c"]
+          args:
+            - |
+              sleep 8
+              while true; do
+                wget -qO- http://127.0.0.1/ >/dev/null 2>&1
+                wget -qO- http://127.0.0.1/missing-$((count % 7)) >/dev/null 2>&1
+                count=$((count + 1))
+                sleep 2
+              done
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+      volumes:
+        - name: vcl
+          configMap: {name: varnish-vcl}
+        - name: vsm
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: varnish8
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: varnish8}
+  template:
+    metadata:
+      labels: {app: varnish8}
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      # The images disagree about which user varnishd runs as across four
+      # majors; a world-writable workdir sidesteps the archaeology in a
+      # development cluster.
+      initContainers:
+        - name: workdir
+          image: docker.io/library/busybox:1.36
+          command: ["chmod", "1777", "/var/lib/varnish"]
+          volumeMounts:
+            - {name: vsm, mountPath: /var/lib/varnish}
+      containers:
+        - name: varnish
+          image: docker.io/library/varnish:8
+          imagePullPolicy: Never
+          volumeMounts:
+            - {name: vcl, mountPath: /etc/varnish/default.vcl, subPath: default.vcl}
+            - {name: vsm, mountPath: /var/lib/varnish}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+        - name: ncsa
+          image: docker.io/library/varnish:8
+          imagePullPolicy: Never
+          command: ["sh", "-c"]
+          args:
+            - |
+              # The shared memory log takes a moment to exist; keep trying,
+              # and keep running if varnishd restarts under us.
+              while true; do varnishncsa 2>/dev/null; sleep 2; done
+          volumeMounts:
+            - {name: vsm, mountPath: /var/lib/varnish}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+        - name: traffic
+          image: docker.io/library/busybox:1.36
+          command: ["sh", "-c"]
+          args:
+            - |
+              sleep 8
+              while true; do
+                wget -qO- http://127.0.0.1/ >/dev/null 2>&1
+                wget -qO- http://127.0.0.1/missing-$((count % 7)) >/dev/null 2>&1
+                count=$((count + 1))
+                sleep 2
+              done
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+      volumes:
+        - name: vcl
+          configMap: {name: varnish-vcl}
+        - name: vsm
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: varnish9
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: varnish9}
+  template:
+    metadata:
+      labels: {app: varnish9}
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      # The images disagree about which user varnishd runs as across four
+      # majors; a world-writable workdir sidesteps the archaeology in a
+      # development cluster.
+      initContainers:
+        - name: workdir
+          image: docker.io/library/busybox:1.36
+          command: ["chmod", "1777", "/var/lib/varnish"]
+          volumeMounts:
+            - {name: vsm, mountPath: /var/lib/varnish}
+      containers:
+        - name: varnish
+          image: docker.io/library/varnish:9
+          imagePullPolicy: Never
+          volumeMounts:
+            - {name: vcl, mountPath: /etc/varnish/default.vcl, subPath: default.vcl}
+            - {name: vsm, mountPath: /var/lib/varnish}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+        - name: ncsa
+          image: docker.io/library/varnish:9
+          imagePullPolicy: Never
+          command: ["sh", "-c"]
+          args:
+            - |
+              # The shared memory log takes a moment to exist; keep trying,
+              # and keep running if varnishd restarts under us.
+              while true; do varnishncsa 2>/dev/null; sleep 2; done
+          volumeMounts:
+            - {name: vsm, mountPath: /var/lib/varnish}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+        - name: traffic
+          image: docker.io/library/busybox:1.36
+          command: ["sh", "-c"]
+          args:
+            - |
+              sleep 8
+              while true; do
+                wget -qO- http://127.0.0.1/ >/dev/null 2>&1
+                wget -qO- http://127.0.0.1/missing-$((count % 7)) >/dev/null 2>&1
+                count=$((count + 1))
+                sleep 2
+              done
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+      volumes:
+        - name: vcl
+          configMap: {name: varnish-vcl}
+        - name: vsm
+          emptyDir: {}

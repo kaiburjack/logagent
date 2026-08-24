@@ -8,6 +8,17 @@
 #
 # The sidecar keeps traffic flowing: a page that exists, one that does not
 # (a 404 in the access log and an open() failure in the error log).
+# The Varnish deployments cache for this nginx, so it answers by name too.
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginx
+  namespace: demo
+spec:
+  selector: {app: nginx}
+  ports:
+    - {port: 80, targetPort: 80}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:

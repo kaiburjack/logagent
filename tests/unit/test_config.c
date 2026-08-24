@@ -354,7 +354,7 @@ static void test_text_parsing_section(void)
         config_free(c);
     }
 
-    reject("parse:\n  text:\n    default: yaml\n", "none, logfmt, istio, envoy, spring, nginx, nextjs or auto");
+    reject("parse:\n  text:\n    default: yaml\n", "none, logfmt, istio, envoy, spring, nginx, nextjs, varnish or auto");
     reject("parse:\n"
            "  text:\n"
            "    rules:\n"

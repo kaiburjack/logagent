@@ -574,11 +574,86 @@ static void test_nextjs_error_stack(void)
     CHECK(!run(TEXT_NEXTJS, "   - Local:        http://localhost:3000").matched);
 }
 
+/* varnishd, copied from the version-matrix pods -- the same console from
+ * the 6.0 LTS through 9. The relayed child lines carry the honest level
+ * inside; the bare ones carry none and ship as prose. */
+static void test_varnish_console(void)
+{
+    parsed_line pl = run(TEXT_VARNISH,
+                         "Debug: Version: varnish-6.0.18 revision 38d88c9ede52a19a2d7bbae3");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_DEBUG);
+    CHECK(pl.msg_len > 8 && memcmp(pl.msg, "Version:", 8) == 0);
+
+    pl = run(TEXT_VARNISH, "Info: Child (27) said Child starts");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+
+    /* The relay: outer Info, inner Warning -- the inner one is the truth. */
+    pl = run(TEXT_VARNISH,
+             "Info: Child (27) said Warning: mlock() of VSM failed: Cannot allocate memory");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_WARN);
+
+    pl = run(TEXT_VARNISH, "Error: Child (27) died signal=6 (core dumped)");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+
+    /* The launch-time relay runs at Error -- the inner level still wins,
+     * downward as well as up. */
+    pl = run(TEXT_VARNISH, "Error: Child (25) said Info: Child starts");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+
+    /* The two rarer manager prefixes, from the mgt sources: CLI
+     * authentication failures and CLI command traffic. */
+    pl = run(TEXT_VARNISH, "Security: CLI Authentication failure from telnet");
+    CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
+    pl = run(TEXT_VARNISH, "Cli: CLI telnet Rd ping");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+
+    /* A panic's head line is a plain Error line; its backtrace body arrives
+     * as bare lines and ships as prose, as do the launch messages. varnishd
+     * never says Notice. */
+    pl = run(TEXT_VARNISH,
+             "Error: Child (27) Panic at: Mon, 24 Aug 2026 12:00:00 GMT");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+    CHECK(!run(TEXT_VARNISH, "Assert error in CNT_Request(), cache_req_fsm.c line 820:").matched);
+    CHECK(!run(TEXT_VARNISH, "Child launched OK").matched);
+    CHECK(!run(TEXT_VARNISH, "VCL compiled.").matched);
+    CHECK(!run(TEXT_VARNISH, "Notice: nothing varnish would ever say").matched);
+}
+
+/* varnishncsa's NCSA output -- the request URL absolute rather than a bare
+ * path -- is the nginx parser's food, and detection agrees. */
+static void test_varnishncsa_reads_as_nginx(void)
+{
+    static arena a;
+    static bool  ready;
+    if (!ready) {
+        arena_init(&a, 8192);
+        ready = true;
+    }
+    json_parse_config cfg = limits();
+    parsed_line       pl  = { 0 };
+
+    const char *acc = "127.0.0.1 - - [24/Aug/2026:11:05:30 +0000] "
+                      "\"GET http://127.0.0.1/ HTTP/1.1\" 200 896 \"-\" \"Wget\"";
+    CHECK(text_detect(&a, &cfg, acc, strlen(acc), &pl) == TEXT_NGINX);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "path", "http://127.0.0.1/"));
+
+    /* And a varnishd file is claimed on its Debug opener, not mistaken for
+     * a Node console. */
+    memset(&pl, 0, sizeof(pl));
+    const char *dbg = "Debug: Version: varnish-9.0.0 revision abc";
+    CHECK(text_detect(&a, &cfg, dbg, strlen(dbg), &pl) == TEXT_VARNISH);
+}
+
 void suite_text(void)
 {
     test_run("text/spring-default-layout", test_spring_default_layout);
     test_run("text/spring-single-bracket", test_spring_single_bracket);
     test_run("text/spring-joined-trace", test_spring_joined_trace);
+    test_run("text/varnish-console", test_varnish_console);
+    test_run("text/varnishncsa-reads-as-nginx", test_varnishncsa_reads_as_nginx);
     test_run("text/nextjs-glyph-lines", test_nextjs_glyph_lines);
     test_run("text/nextjs-error-stack", test_nextjs_error_stack);
     test_run("text/nginx-access-log", test_nginx_access_log);

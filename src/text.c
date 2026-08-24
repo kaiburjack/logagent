@@ -951,6 +951,90 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     return true;
 }
 
+/* ------------------------------------------------------------- varnish -- */
+
+/* varnishd's own console, identical from the 6.0 LTS through 9 in the pods
+ * this was copied from:
+ *
+ *   Debug: Version: varnish-6.0.18 revision 38d88c9e...
+ *   Info: Child (27) said Child starts
+ *   Info: Child (27) said Warning: mlock() of VSM failed: Cannot allocate...
+ *   Child launched OK
+ *
+ * The manager's full prefix set (bin/varnishd/mgt in the varnish-cache
+ * sources) is Debug/Info/Error plus Security (CLI authentication failures)
+ * and Cli (CLI command traffic); Warning only ever arrives inside a relayed
+ * child line. The line's own level leads it -- except in the relay, where
+ * the inner level is the honest one: the relay severity is Error during
+ * launch and Info after, so a benign "Error: Child (27) said Info: ..." is
+ * an info line whoever carried it. A child panic is one complaint with
+ * embedded newlines -- an Error-led head ("Error: Child (27) Panic at:
+ * ...") whose backtrace body arrives as bare lines and ships as prose, like
+ * "Child launched OK" and "VCL compiled." do. The access log is
+ * varnishncsa's NCSA output, which the nginx parser already reads. */
+static const struct {
+    const char  *name;
+    size_t       len;
+    log_severity sev;
+} VARNISH_LEVELS[] = {
+    { "Debug", 5, LOG_SEV_DEBUG },   { "Info", 4, LOG_SEV_INFO },
+    { "Warning", 7, LOG_SEV_WARN },  { "Error", 5, LOG_SEV_ERROR },
+    { "Security", 8, LOG_SEV_WARN }, { "Cli", 3, LOG_SEV_INFO },
+};
+
+static bool varnish_level(const char *s, size_t len, log_severity *sev, size_t *skip)
+{
+    for (size_t k = 0; k < LA_ARRAY_LEN(VARNISH_LEVELS); k++) {
+        size_t n = VARNISH_LEVELS[k].len;
+        if (len < n + 1 || memcmp(s, VARNISH_LEVELS[k].name, n) != 0 || s[n] != ':')
+            continue;
+        if (len > n + 1 && s[n + 1] != ' ')
+            return false;
+        *sev  = VARNISH_LEVELS[k].sev;
+        *skip = len > n + 1 ? n + 2 : n + 1;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_varnish_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                               size_t len, parsed_line *out)
+{
+    (void)scratch;
+    (void)cfg;
+
+    log_severity sev;
+    size_t       skip;
+    if (!varnish_level(line, len, &sev, &skip))
+        return false;
+
+    const char *msg     = line + skip;
+    size_t      msg_len = len - skip;
+
+    /* "Child (27) said Warning: ..." -- the relayed line's own level wins. */
+    if (msg_len > 7 && memcmp(msg, "Child (", 7) == 0) {
+        const char *said = NULL;
+        for (size_t i = 7; i + 7 < msg_len; i++) {
+            if (memcmp(msg + i, ") said ", 7) == 0) {
+                said = msg + i + 7;
+                break;
+            }
+        }
+        if (said) {
+            log_severity inner;
+            size_t       inner_skip;
+            if (varnish_level(said, msg_len - (size_t)(said - msg), &inner, &inner_skip))
+                sev = inner;
+        }
+    }
+
+    out->severity = sev;
+    out->msg      = msg;
+    out->msg_len  = msg_len;
+    out->matched  = true;
+    return true;
+}
+
 /* ------------------------------------------------------------- next.js -- */
 
 /* What a production `next start` actually prints, from the pod in the
@@ -1034,6 +1118,7 @@ bool text_mode_from_name(const char *name, text_mode *out)
         { "spring", TEXT_SPRING },
         { "nginx", TEXT_NGINX },
         { "nextjs", TEXT_NEXTJS },
+        { "varnish", TEXT_VARNISH },
         { "auto", TEXT_AUTO },
     };
     for (size_t i = 0; i < LA_ARRAY_LEN(NAMES); i++) {
@@ -1054,6 +1139,7 @@ const char *text_mode_name(text_mode mode)
     case TEXT_SPRING: return "spring";
     case TEXT_NGINX:  return "nginx";
     case TEXT_NEXTJS: return "nextjs";
+    case TEXT_VARNISH: return "varnish";
     case TEXT_AUTO:   return "auto";
     case TEXT_NONE:   break;
     }
@@ -1095,6 +1181,9 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
 
     case TEXT_NEXTJS:
         return parse_nextjs_line(scratch, cfg, line, len, out);
+
+    case TEXT_VARNISH:
+        return parse_varnish_line(scratch, cfg, line, len, out);
 
     case TEXT_AUTO: /* resolved by text_detect before parsing gets here */
     case TEXT_NONE:
@@ -1158,6 +1247,11 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
         return TEXT_ENVOY;
     if (parse_nginx_line(scratch, cfg, line, len, out))
         return TEXT_NGINX;
+    /* Claimed on its Debug/Info openers, never on a bare Error line: an
+     * Error-led line is also how a Node stack begins, and varnishd has
+     * always announced itself with a Debug: version line first. */
+    if (!line_error_led(line, len) && parse_varnish_line(scratch, cfg, line, len, out))
+        return TEXT_VARNISH;
     if (parse_nextjs_line(scratch, cfg, line, len, out))
         return TEXT_NEXTJS;
     if (parse_istio_line(scratch, cfg, line, len, out))
