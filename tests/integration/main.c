@@ -6392,7 +6392,7 @@ static void scenario_cp_snapshot_larger_than_the_buffer(void)
                                "\"resourceVersion\":\"1\",\"annotations\":{\"pad\":\"%s\"}},"
                                "\"spec\":{\"nodeName\":\"test-node\"},"
                                "\"status\":{\"podIP\":\"127.0.0.1\"}}",
-                               i ? "," : "", i + 1, i, pad);
+                               i ? "," : "", (unsigned)(i + 1), i, pad);
         CHECK(at < sizeof(pods));
     }
     snprintf(pods + at, sizeof(pods) - at, "]}");
@@ -6451,6 +6451,110 @@ static void scenario_cp_snapshot_larger_than_the_buffer(void)
  * signal, and the process is gone; and a container that dies on a signal
  * somebody sends by hand, or a config-reloader sidecar sends on a schedule,
  * takes every subscription in the cluster with it. */
+/* The LogConfig CRD is simply not installed: 404 on the LIST. That is a
+ * working cluster -- the control plane becomes ready, serves pods, and says
+ * so on a gauge rather than climbing an error backoff. */
+static void scenario_logconfig_crd_absent(void)
+{
+    env    e;
+    cp_env ce;
+    env_init(&e);
+    if (!cp_env_start(&e, &ce, NULL, "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    /* Readiness includes the LogConfig document, and adopted-absent counts:
+     * "the cluster has no such API" is an answer. */
+    bool ready = false;
+    for (int i = 0; i < 80 && !ready; i++) {
+        char *r = it_http_get(ce.tel, "/readyz");
+        ready   = r && strstr(r, "200") != NULL;
+        free(r);
+        if (!ready)
+            it_sleep_ms(100);
+    }
+    CHECK(ready);
+
+    unsigned long long v = 99;
+    CHECK(it_metric(ce.tel, "logagent_cp_logconfig_available", &v));
+    CHECK_U64(v, 0);
+    v = 99;
+    CHECK(it_metric(ce.tel, "logagent_cp_logconfigs", &v));
+    CHECK_U64(v, 0);
+    /* And none of this counted as an apiserver failure. */
+    v = 99;
+    it_metric(ce.tel, "logagent_cp_logconfig_errors_total", &v);
+    CHECK_U64(v, 0);
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* Two resources, one broken: the broken one is skipped with its reason
+ * written to its status, the valid one compiles, and the metrics say which
+ * is which. Per-resource failure is the whole safety story here. */
+#define LC_LIST_TWO                                                                                \
+    "{\"kind\":\"LogConfigList\",\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["            \
+    "{\"metadata\":{\"uid\":\"lc-good\",\"namespace\":\"prod\",\"name\":\"default\","            \
+    "\"resourceVersion\":\"41\",\"generation\":1},"                                                \
+    "\"spec\":{\"routes\":[{\"match\":{\"minSeverity\":\"error\"},\"sinks\":[\"loki\"]}]}},"       \
+    "{\"metadata\":{\"uid\":\"lc-bad\",\"namespace\":\"logagent-ns\",\"name\":\"sneaky\","       \
+    "\"resourceVersion\":\"42\",\"generation\":1},"                                                \
+    "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"x\"}},"                                    \
+    "\"routes\":[{\"action\":\"drop\"}]}}]}"
+
+static void scenario_logconfig_compiles_and_writes_status(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, CP_TWO_PODS);
+    it_stub_set_logconfigs(&api, LC_LIST_TWO);
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel, "");
+    unsetenv("POD_NAMESPACE");
+    if (fan < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+
+    CHECK(it_wait_metric(tel, "logagent_cp_logconfigs", 2, 8000));
+    CHECK(it_wait_metric(tel, "logagent_cp_logconfigs_rejected", 1, 8000));
+    CHECK(it_wait_metric(tel, "logagent_cp_logconfig_available", 1, 8000));
+    CHECK(it_wait_metric(tel, "logagent_cp_logconfig_generation", 1, 8000));
+
+    /* Both resources get their verdict written -- Accepted is a verdict too. */
+    bool wrote = false;
+    for (int i = 0; i < 80 && !wrote; i++) {
+        wrote = it_stub_logconfig_statuses(&api) >= 2;
+        if (!wrote)
+            it_sleep_ms(100);
+    }
+    CHECK(wrote);
+    CHECK(it_wait_metric(tel, "logagent_cp_logconfig_status_writes_total", 2, 8000));
+
+    char captured[8192] = { 0 };
+    it_stub_logconfig_status_body(&api, captured, sizeof(captured));
+    CHECK(strstr(captured, "SelectorInControlPlaneNamespace") != NULL);
+    CHECK(strstr(captured, "\"accepted\":\"True\"") != NULL);
+    CHECK(strstr(captured, "\"tier\":\"namespace\"") != NULL);
+
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
 static void scenario_cp_survives_sighup(void)
 {
     env e;
@@ -8082,6 +8186,8 @@ int main(int argc, char **argv)
     test_run("override expression", scenario_override_expression);
     test_run("page reports the fleet", scenario_page_reports_the_fleet);
     test_run("control plane survives SIGHUP", scenario_cp_survives_sighup);
+    test_run("logconfig crd absent", scenario_logconfig_crd_absent);
+    test_run("logconfig compiles and writes status", scenario_logconfig_compiles_and_writes_status);
     test_run("control plane client staleness counts from startup",
              scenario_cp_client_staleness_counts_from_startup);
     test_run("control plane snapshot larger than the buffer",

@@ -883,6 +883,19 @@ static bool bind_control_plane(binder *b, yaml_node *root)
                            &cp->agent_config.poll_ms))
             return false;
     }
+
+    yaml_node *lc = yaml_map_get(n, "logconfigs");
+    if (lc) {
+        if (!want_kind(b, lc, YAML_MAP, "control_plane.logconfigs"))
+            return false;
+        if (!bind_bool(b, lc, "enabled", "control_plane.logconfigs.enabled",
+                       &cp->logconfigs.enabled) ||
+            !bind_duration(b, lc, "resync", "control_plane.logconfigs.resync", 60000, 86400000,
+                           &cp->logconfigs.resync_ms) ||
+            !bind_bool(b, lc, "status_updates", "control_plane.logconfigs.status_updates",
+                       &cp->logconfigs.status_updates))
+            return false;
+    }
     return true;
 }
 
@@ -1568,6 +1581,9 @@ config *config_defaults(void)
 
     c->sinks[0].name             = "stdout";
     c->sinks[0].type             = "stdout";
+    c->control_plane.logconfigs.enabled        = true;
+    c->control_plane.logconfigs.resync_ms      = 10 * 60 * 1000;
+    c->control_plane.logconfigs.status_updates = true;
     c->control_plane.overrides.configmap = "logagent-overrides";
     c->control_plane.overrides.key       = "overrides.yaml";
     c->control_plane.overrides.poll_ms   = 5000;
@@ -2388,6 +2404,13 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
           "control_plane.agent_config.configmap" },
         { differs(cur->control_plane.agent_config.key, next->control_plane.agent_config.key),
           "control_plane.agent_config.key" },
+        { cur->control_plane.logconfigs.enabled != next->control_plane.logconfigs.enabled,
+          "control_plane.logconfigs.enabled" },
+        { cur->control_plane.logconfigs.resync_ms != next->control_plane.logconfigs.resync_ms,
+          "control_plane.logconfigs.resync" },
+        { cur->control_plane.logconfigs.status_updates !=
+              next->control_plane.logconfigs.status_updates,
+          "control_plane.logconfigs.status_updates" },
         { cur->control_plane.agent_config.poll_ms != next->control_plane.agent_config.poll_ms,
           "control_plane.agent_config.poll" },
     };

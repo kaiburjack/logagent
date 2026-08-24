@@ -320,6 +320,17 @@ typedef struct {
         const char *key;
         uint64_t    poll_ms;
     } agent_config;
+
+    /* The LogConfig custom resources: watched cluster-wide, compiled into
+     * one document, pushed beside the overrides. The group and version are
+     * compiled in -- they are the wire contract with the CRD, not a
+     * deployment choice. status_updates false runs read-only, for a
+     * deployment whose RBAC stops at get/list/watch. */
+    struct {
+        bool     enabled;
+        uint64_t resync_ms;
+        bool     status_updates;
+    } logconfigs;
 } control_plane_config;
 
 typedef struct config {

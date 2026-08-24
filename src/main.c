@@ -25,6 +25,7 @@
 #include "cpui.h"
 #include "config.h"
 #include "k8s.h"
+#include "lcstore.h"
 #include "log.h"
 #include "loop.h"
 #include "memstat.h"
@@ -77,6 +78,9 @@ typedef struct {
     cpserver    *cps; /* control-plane mode only */
     cpstore     *store; /* control-plane mode only: the override document */
     cpstore     *agent_cfg; /* control-plane mode only: the DaemonSet's ConfigMap, read-only */
+    lcstore     *lc;       /* control-plane mode only: the LogConfig resources */
+    k8s         *lc_watch; /* control-plane mode only: the watch feeding them */
+    metric      *m_lc_available;
     cpui        *ui;    /* control-plane mode only: the web interface */
     bool         control_plane;
     pod_meta     meta;
@@ -664,6 +668,12 @@ static bool cp_work(void *ud)
         cpstore_tick(a->store, loop_now_ms(a->loop));
     if (a->agent_cfg)
         cpstore_tick(a->agent_cfg, loop_now_ms(a->loop));
+    if (a->lc_watch) {
+        k8s_tick(a->lc_watch, loop_now_ms(a->loop));
+        metric_set(a->m_lc_available, k8s_absent(a->lc_watch) ? 0 : 1);
+    }
+    if (a->lc)
+        lcstore_tick(a->lc, loop_now_ms(a->loop));
     return false;
 }
 
@@ -773,6 +783,68 @@ static int run_control_plane(agent *a)
             .poll_ms    = a->cfg->control_plane.agent_config.poll_ms,
         };
         if (!(a->agent_cfg = cpstore_new(a->loop, &acfg)))
+            return 1;
+    }
+
+    /* The LogConfig resources: a second watcher, feeding the store that
+     * compiles them. Skipped without $POD_NAMESPACE for the same reason the
+     * overrides are -- the tiering is meaningless without knowing which
+     * namespace means "cluster-wide". */
+    if (!a->cfg->control_plane.logconfigs.enabled) {
+        log_info("control plane: logconfigs are disabled; teams configure nothing");
+    } else if (!ns || !*ns) {
+        log_warn("control plane: $POD_NAMESPACE is not set, so LogConfig tiers cannot be "
+                 "told apart; the resources are not watched. Set it from the Downward API.");
+    } else {
+        lcstore_config lcfg = {
+            .cp_namespace   = ns,
+            .agent_config   = a->agent_cfg,
+            .status_updates = a->cfg->control_plane.logconfigs.status_updates,
+            .endpoint       = a->cfg->enrich.endpoint,
+            .ca_file        = a->cfg->enrich.ca_file,
+            .token_file     = a->cfg->enrich.token_file,
+            .insecure       = a->cfg->enrich.insecure,
+            .plaintext      = a->cfg->enrich.plaintext,
+        };
+        if (!(a->lc = lcstore_new(a->loop, &lcfg)))
+            return 1;
+
+        a->m_lc_available = metrics_series(
+            metrics_define("logagent_cp_logconfig_available", METRIC_GAUGE,
+                           "Whether the LogConfig CRD is installed and readable.", NULL),
+            NULL);
+        k8s_config lck = {
+            .all_nodes  = true,
+            .endpoint   = a->cfg->enrich.endpoint,
+            .ca_file    = a->cfg->enrich.ca_file,
+            .token_file = a->cfg->enrich.token_file,
+            .insecure   = a->cfg->enrich.insecure,
+            .plaintext  = a->cfg->enrich.plaintext,
+            .resync_ms  = a->cfg->control_plane.logconfigs.resync_ms,
+            .path       = "/apis/logagent.dev/v1alpha1/logconfigs",
+            .what       = "logconfigs",
+            .sink       = lcstore_sink(a->lc),
+            .m_lists    = metrics_series(
+                metrics_define("logagent_cp_logconfig_lists_total", METRIC_COUNTER,
+                                  "LogConfig LIST requests that succeeded.", NULL), NULL),
+            .m_watches = metrics_series(
+                metrics_define("logagent_cp_logconfig_watches_total", METRIC_COUNTER,
+                               "LogConfig WATCH requests started.", NULL), NULL),
+            .m_events = metrics_series(
+                metrics_define("logagent_cp_logconfig_events_total", METRIC_COUNTER,
+                               "LogConfig watch events received.", NULL), NULL),
+            .m_errors = metrics_series(
+                metrics_define("logagent_cp_logconfig_errors_total", METRIC_COUNTER,
+                               "Failed LogConfig apiserver requests.", NULL), NULL),
+            /* LogConfigs are small; a response nearing this is not a list of
+             * them, it is a problem. */
+            .max_response_bytes = 8u * 1024u * 1024u,
+            /* The CRD may simply not be installed. That is a working cluster,
+             * and readiness must not be held hostage by a feature it does not
+             * have. */
+            .absent_ok = true,
+        };
+        if (!(a->lc_watch = k8s_new(a->loop, &lck)))
             return 1;
     }
 
@@ -1004,6 +1076,10 @@ static bool is_ready(void *ud)
          * between, a rule holding back a noisy workload is not in force
          * anywhere. */
         if (a->store && !cpstore_ready(a->store))
+            return false;
+        /* The LogConfig document too, absent CRD included: "the cluster has
+         * no such API" is an answer, "I have not looked yet" is not. */
+        if (a->lc && !lcstore_ready(a->lc))
             return false;
         return a->k8s && k8s_ready(a->k8s);
     }
@@ -1537,6 +1613,8 @@ out:
     /* Before the things it borrows. */
     cpui_free(a.ui);
     cpserver_free(a.cps);
+    k8s_free(a.lc_watch);
+    lcstore_free(a.lc);
     cpstore_free(a.store);
     cpstore_free(a.agent_cfg);
     cpclient_free(a.cpc);

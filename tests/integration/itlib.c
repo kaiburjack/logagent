@@ -591,7 +591,7 @@ char *it_http_send(int port, const char *method, const char *path, const char *b
     size_t blen = body ? strlen(body) : 0;
     char   head[512];
     int    n = snprintf(head, sizeof(head),
-                        "%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/yaml\r\n"
+                        "%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/yaml\r\n"
                         "Content-Length: %zu\r\n\r\n",
                         method, path, blen);
     if (write(fd, head, (size_t)n) != n || (blen && write(fd, body, blen) != (ssize_t)blen)) {
@@ -749,6 +749,28 @@ static void stub_write_u64(const it_stub *s, const char *what, unsigned long v)
     char buf[32];
     snprintf(buf, sizeof(buf), "%lu", v);
     stub_write_file(s, what, buf);
+}
+
+/* Like stub_read_u64, but a missing file is zero: for counters that start at
+ * nothing rather than versions that start at one. */
+static unsigned long stub_read_count(const it_stub *s, const char *what)
+{
+    char buf[64];
+    if (!stub_read_file(s, what, buf, sizeof(buf)))
+        return 0;
+    return strtoul(buf, NULL, 10);
+}
+
+static void stub_append_file(const it_stub *s, const char *what, const char *text)
+{
+    char path[600];
+    stub_file(s, what, path, sizeof(path));
+    FILE *f = fopen(path, "a");
+    if (!f)
+        return;
+    fputs(text, f);
+    fputc('\n', f);
+    fclose(f);
 }
 
 static void stub_note_watch(const it_stub *s, unsigned count)
@@ -914,6 +936,13 @@ static int stub_metadata_body(const it_stub *s, const char *path, unsigned token
     return -1; /* 404 */
 }
 
+/* One connection at a time, one request per connection. Every response says
+ * Connection: close, and deliberately: the serve loop below is serial, and a
+ * client that held an idle keep-alive connection between polls -- which is
+ * what http.c does -- would own the stub while every other client waited in
+ * the listen backlog. Three clients share this stub in control-plane
+ * scenarios (the pod watch, the override store, the LogConfig watch);
+ * closing per request is what lets them take turns. */
 static void stub_serve(it_stub *s, int lfd)
 {
     static char body[256 * 1024];
@@ -962,7 +991,7 @@ static void stub_serve(it_stub *s, int lfd)
                 if (strcmp(req.method, "GET") == 0) {
                     if (!have) {
                         n = snprintf(resp, sizeof(resp),
-                                     "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n"
+                                     "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: text/plain\r\n"
                                      "Content-Length: 9\r\n\r\nnot found");
                         if (write(fd, resp, (size_t)n) != n)
                             break;
@@ -970,7 +999,7 @@ static void stub_serve(it_stub *s, int lfd)
                     }
                     int plen = snprintf(payload, sizeof(payload), CM_SHAPE, rv, stored);
                     n = snprintf(resp, sizeof(resp),
-                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
                                  "Content-Length: %d\r\n\r\n",
                                  plen);
                     if (write(fd, resp, (size_t)n) != n)
@@ -989,7 +1018,7 @@ static void stub_serve(it_stub *s, int lfd)
                     snprintf(want, sizeof(want), "\"resourceVersion\":\"%lu\"", rv);
                     if (!strstr(body, want)) {
                         n = snprintf(resp, sizeof(resp),
-                                     "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain\r\n"
+                                     "HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Type: text/plain\r\n"
                                      "Content-Length: 8\r\n\r\nconflict");
                         if (write(fd, resp, (size_t)n) != n)
                             break;
@@ -1017,12 +1046,66 @@ static void stub_serve(it_stub *s, int lfd)
 
                 int plen = snprintf(payload, sizeof(payload), CM_SHAPE, rv, stored);
                 n = snprintf(resp, sizeof(resp),
-                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
                              "Content-Length: %d\r\n\r\n",
                              plen);
                 if (write(fd, resp, (size_t)n) != n)
                     break;
                 if (write(fd, payload, (size_t)plen) != plen)
+                    break;
+                continue;
+            }
+
+            /* The LogConfig API. Before the generic branch, which keys only
+             * on watch=1 and would answer a LogConfig LIST with the pod
+             * list. An unseeded LIST is a 404 -- the CRD-not-installed case,
+             * which the control plane must treat as a working cluster. */
+            if (s->mode == IT_STUB_APISERVER && strstr(req.path, "/apis/logagent.dev/")) {
+                static char payload[256 * 1024];
+
+                if (strstr(req.path, "/status")) {
+                    /* A status patch: captured for the scenario to assert
+                     * on, answered with the empty object a client needs. */
+                    body[req.body_have < sizeof(body) ? req.body_have : sizeof(body) - 1] = '\0';
+                    stub_append_file(s, "lcstatus", body);
+                    stub_write_u64(s, "lcstatuses", stub_read_count(s, "lcstatuses") + 1);
+                    n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
+                                 "Content-Length: 2\r\n\r\n{}");
+                    if (write(fd, resp, (size_t)n) != n)
+                        break;
+                    continue;
+                }
+
+                bool is_watch = strstr(req.path, "watch=1") != NULL;
+                if (is_watch) {
+                    size_t plen = stub_read_file(s, "lcwatch", payload, sizeof(payload));
+                    stub_write_u64(s, "lcwatches", stub_read_count(s, "lcwatches") + 1);
+                    n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
+                    if (write(fd, resp, (size_t)n) != n)
+                        break;
+                    if (plen && write(fd, payload, plen) != (ssize_t)plen)
+                        break;
+                    break; /* close, as a real apiserver eventually does */
+                }
+
+                size_t plen = stub_read_file(s, "logconfigs", payload, sizeof(payload));
+                if (plen == 0) {
+                    n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: text/plain\r\n"
+                                 "Content-Length: 9\r\n\r\nnot found");
+                    if (write(fd, resp, (size_t)n) != n)
+                        break;
+                    continue;
+                }
+                n = snprintf(resp, sizeof(resp),
+                             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
+                             "Content-Length: %zu\r\n\r\n",
+                             plen);
+                if (write(fd, resp, (size_t)n) != n)
+                    break;
+                if (write(fd, payload, plen) != (ssize_t)plen)
                     break;
                 continue;
             }
@@ -1034,7 +1117,7 @@ static void stub_serve(it_stub *s, int lfd)
                 if (status != 200) {
                     int plen = snprintf(payload, sizeof(payload), "stub says %d", status);
                     n = snprintf(resp, sizeof(resp),
-                                 "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\n"
+                                 "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Type: text/plain\r\n"
                                  "Content-Length: %d\r\n\r\n%s",
                                  status, stub_reason(status), plen, payload);
                     if (write(fd, resp, (size_t)n) != n)
@@ -1057,7 +1140,7 @@ static void stub_serve(it_stub *s, int lfd)
                      * connection does, which is exactly what the agent has to
                      * cope with. */
                     n = snprintf(resp, sizeof(resp),
-                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n");
+                                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
                     if (write(fd, resp, (size_t)n) != n)
                         break;
                     if (plen && write(fd, payload, plen) != (ssize_t)plen)
@@ -1066,7 +1149,7 @@ static void stub_serve(it_stub *s, int lfd)
                 }
 
                 n = snprintf(resp, sizeof(resp),
-                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
                              "Content-Length: %zu\r\n\r\n",
                              plen);
                 if (write(fd, resp, (size_t)n) != n)
@@ -1103,11 +1186,11 @@ static void stub_serve(it_stub *s, int lfd)
                 if (plen < 0)
                     plen = snprintf(payload, sizeof(payload), "stub says %d", status);
                 n = snprintf(resp, sizeof(resp),
-                             "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n"
+                             "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Type: %s\r\n"
                              "Content-Length: %d\r\n\r\n%s",
                              status, stub_reason(status), ctype, plen, payload);
             } else if (status == 204 || status == 304) {
-                n = snprintf(resp, sizeof(resp), "HTTP/1.1 %d %s\r\nContent-Length: 0\r\n\r\n",
+                n = snprintf(resp, sizeof(resp), "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                              status, stub_reason(status));
             } else {
                 /* Whatever the case asked to be answered with, or the
@@ -1122,7 +1205,7 @@ static void stub_serve(it_stub *s, int lfd)
                     ctype = "text/plain";
                 }
                 n = snprintf(resp, sizeof(resp),
-                             "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n"
+                             "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Type: %s\r\n"
                              "Content-Length: %d\r\n\r\n%s",
                              status, stub_reason(status), ctype, mlen, msg);
             }
@@ -1275,6 +1358,26 @@ void it_stub_set_pods(const it_stub *s, const char *json)
 void it_stub_set_watch(const it_stub *s, const char *ndjson)
 {
     stub_write_file(s, "watch", ndjson);
+}
+
+void it_stub_set_logconfigs(const it_stub *s, const char *json)
+{
+    stub_write_file(s, "logconfigs", json);
+}
+
+void it_stub_set_logconfig_watch(const it_stub *s, const char *ndjson)
+{
+    stub_write_file(s, "lcwatch", ndjson);
+}
+
+unsigned it_stub_logconfig_statuses(const it_stub *s)
+{
+    return (unsigned)stub_read_count(s, "lcstatuses");
+}
+
+size_t it_stub_logconfig_status_body(const it_stub *s, char *out, size_t cap)
+{
+    return stub_read_file(s, "lcstatus", out, cap);
 }
 
 unsigned it_stub_watches(const it_stub *s)
