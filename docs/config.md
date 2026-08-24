@@ -144,7 +144,7 @@ honored now.)
 | mode | for | lifts |
 |---|---|---|
 | `logfmt` | Grafana, Loki, Prometheus, most of Go | every `key=value` pair, with the timestamp, severity and message keys becoming the record itself |
-| `envoy` | Envoy's default access log | method, path, protocol, response code, byte counts, duration, user agent, authority, upstream |
+| `envoy` | Envoy's default access log, its own [ts][pid][level][component] lines, and [LEVEL]-led consoles (CoreDNS's, notably) | the access side lifts method, path, protocol, response code, byte counts, duration, user agent, authority and upstream; the other two carry the level they name and the prose after it |
 | `istio` | the Istio sidecar | all of the above, plus Istio's own tab-separated lines and Go's standard logger -- told apart per line |
 | `spring` | Spring Boot's default console format | the timestamp, the severity, and the pid, application, thread and logger as fields, with the message freed of all of it |
 | `nginx` | nginx's access ("combined") and error logs, told apart per line | the access side lifts the address, method, path, code, bytes and agent with the severity the status implies; the error side reads its own [level] and lifts the client/server/request context nginx appends |
@@ -1152,8 +1152,8 @@ forty records makes it forty rows in Loki and unreadable in both backends.
 | `go` | `panic:` and the goroutine dump under it |
 | `timestamp` | a new record wherever a line starts with a date or a time |
 | `pattern` | your own globs, via `start` and/or `continuation` |
-| `node` | a V8 stack frame (`    at f (file:1:2)`) continues the record before it, so a console-printed stack stays one event |
-| `auto` | nothing, until the file shows a timestamp-led line -- then like `timestamp`: traces, banners and wrapped output join the timestamped line before them. A file whose stream instead shows an Error-led line or a V8 frame locks to `node` joining. One that shows neither never joins, which is the safe answer. Decided per file and per stream. |
+| `node` | a V8 stack frame (`    at f (file:1:2)`) continues the record before it; under an Error-led head the object literal Node appends when the error carries own properties (`  code: 'ENOENT',` ... `}`) joins too, and under a pino-pretty clock head (`[20:18:42.698] INFO`) the indented field lines do -- a console-printed stack or record stays one event |
+| `auto` | nothing, until the file shows a timestamp-led line -- then like `timestamp`: traces, banners and wrapped output join the timestamped line before them. A file whose stream instead shows an Error-led line, a V8 frame or a pino-pretty clock head locks to `node` joining; one led by a klog header (`E0824 ...`) locks to `indented`, for the tab-led continuation detail klog writers append. One that shows none of these never joins, which is the safe answer. Decided per file and per stream. |
 
 There is no regex engine, on purpose: it is a large amount of code with pathological
 backtracking cases, running once per log line on every node. Bracket expressions cover the case

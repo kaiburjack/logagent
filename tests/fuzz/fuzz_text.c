@@ -34,6 +34,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     parsed_line pl;
     memset(&pl, 0, sizeof(pl));
+    /* Sentinels: a declined line must leave every one of these exactly as
+     * it found them -- the decline-untouched contract, whole. The message
+     * sentinel mirrors what the pipeline's own pre-fill once was; ts_ns is a
+     * value no parser would compute. */
+    pl.msg      = line;
+    pl.msg_len  = len;
+    pl.ts_ns    = 0x5EEDF00DULL;
+    pl.severity = LOG_SEV_UNKNOWN;
+
     if (detect) {
         text_detect(fuzz_scratch(), &cfg, line, len, &pl);
     } else {
@@ -41,10 +50,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         text_parse(mode, fuzz_scratch(), &cfg, line, len, &pl);
     }
 
-    /* A parser that did not recognise its line must leave nothing behind for
-     * the next one in the cascade -- the decline-untouched contract. */
-    FUZZ_ASSERT(pl.matched || pl.field_count == 0,
-                "a declined line left fields behind");
+    if (!pl.matched) {
+        FUZZ_ASSERT(pl.field_count == 0, "a declined line left fields behind");
+        FUZZ_ASSERT(pl.msg == line && pl.msg_len == len,
+                    "a declined line moved the message");
+        FUZZ_ASSERT(pl.ts_ns == 0x5EEDF00DULL && !pl.has_ts,
+                    "a declined line left a timestamp behind");
+        FUZZ_ASSERT(pl.severity == LOG_SEV_UNKNOWN,
+                    "a declined line left a severity behind");
+    }
 
     sink_bool(pl.matched);
     sink_u64(pl.ts_ns);
