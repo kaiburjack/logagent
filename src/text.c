@@ -2096,7 +2096,9 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
         while (i < len && line[i] >= '0' && line[i] <= '9')
             i++;
         size_t st_len = i - st;
-        if (st_len == 0 || i >= len || line[i] != ' ')
+        /* %ST is three digits or -1; an endless digit run is not haproxy,
+         * and unbounded it would overflow the accumulator below. */
+        if (st_len == 0 || st_len > 4 || i >= len || line[i] != ' ')
             return false;
         long status = line[st] == '-' ? -1 : 0;
         if (status == 0)
