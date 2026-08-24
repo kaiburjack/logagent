@@ -97,6 +97,34 @@
           ]
         },
         "sort": 1
+      },
+      {
+        "name": "level",
+        "label": "Level",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "query": {
+          "query": "label_values(logagent_records_emitted_total, level)",
+          "refId": "level"
+        },
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "sort": 1,
+        "description": "Filters the record counters by parsed severity. Applies only to panels over metrics that carry the level label."
       }
     ]
   },
@@ -192,7 +220,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(logagent_sink_dropped_total{node=~\"$node\"}[$__range])) + sum(increase(logagent_records_dropped_total{node=~\"$node\"}[$__range]))",
+          "expr": "sum(increase(logagent_sink_dropped_total{node=~\"$node\"}[$__range])) + sum(increase(logagent_records_dropped_total{level=~\"$level\",node=~\"$node\"}[$__range]))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -671,7 +699,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, sum by (app, container) (rate(logagent_records_emitted_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_records_emitted_total{level=~\"$level\",node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}}",
           "datasource": {
             "type": "prometheus",
@@ -750,7 +778,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(logagent_records_emitted_total{node=~\"$node\"}[$__rate_interval]))",
+          "expr": "sum(rate(logagent_records_emitted_total{level=~\"$level\",node=~\"$node\"}[$__rate_interval]))",
           "legendFormat": "emitted",
           "datasource": {
             "type": "prometheus",
@@ -759,7 +787,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(rate(logagent_sink_submitted_total{node=~\"$node\"}[$__rate_interval]))",
+          "expr": "sum(rate(logagent_sink_submitted_total{level=~\"$level\",node=~\"$node\"}[$__rate_interval]))",
           "legendFormat": "queued",
           "datasource": {
             "type": "prometheus",
@@ -897,7 +925,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (level) (rate(logagent_records_emitted_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))",
+          "expr": "sum by (level) (rate(logagent_records_emitted_total{level=~\"$level\",node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))",
           "legendFormat": "{{level}}"
         }
       ],
@@ -976,7 +1004,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (level) (rate(logagent_records_dropped_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))",
+          "expr": "sum by (level) (rate(logagent_records_dropped_total{level=~\"$level\",node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))",
           "legendFormat": "{{level}}"
         }
       ],
@@ -1063,7 +1091,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, sum by (app, container, reason) (rate(logagent_records_dropped_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
+          "expr": "topk(8, sum by (app, container, reason) (rate(logagent_records_dropped_total{level=~\"$level\",node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
           "legendFormat": "{{app}} / {{container}} \u00b7 {{reason}}",
           "datasource": {
             "type": "prometheus",
