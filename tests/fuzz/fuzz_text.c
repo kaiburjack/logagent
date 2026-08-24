@@ -18,8 +18,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (size < 1)
         return 0;
 
-    static const text_mode MODES[] = { TEXT_LOGFMT, TEXT_ISTIO, TEXT_ENVOY, TEXT_NONE };
-    text_mode              mode    = MODES[data[0] % (sizeof(MODES) / sizeof(MODES[0]))];
+    static const text_mode MODES[] = {
+        TEXT_LOGFMT, TEXT_ISTIO,  TEXT_ENVOY,   TEXT_SPRING, TEXT_NGINX,
+        TEXT_NEXTJS, TEXT_VARNISH, TEXT_KLOG,   TEXT_NATS,   TEXT_REDIS,
+        TEXT_ZEROLOG, TEXT_HAPROXY, TEXT_NODE,   TEXT_NONE,
+    };
+    /* The low bit picks detect-vs-parse; the rest pick the explicit mode. */
+    bool detect = data[0] & 1;
 
     const char *line = (const char *)data + 1;
     size_t      len  = size - 1;
@@ -29,7 +34,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     parsed_line pl;
     memset(&pl, 0, sizeof(pl));
-    text_parse(mode, fuzz_scratch(), &cfg, line, len, &pl);
+    if (detect) {
+        text_detect(fuzz_scratch(), &cfg, line, len, &pl);
+    } else {
+        text_mode mode = MODES[(data[0] >> 1) % (sizeof(MODES) / sizeof(MODES[0]))];
+        text_parse(mode, fuzz_scratch(), &cfg, line, len, &pl);
+    }
+
+    /* A parser that did not recognise its line must leave nothing behind for
+     * the next one in the cascade -- the decline-untouched contract. */
+    FUZZ_ASSERT(pl.matched || pl.field_count == 0,
+                "a declined line left fields behind");
 
     sink_bool(pl.matched);
     sink_u64(pl.ts_ns);

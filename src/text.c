@@ -1240,6 +1240,25 @@ static bool parse_nextjs_line(arena *scratch, const json_parse_config *cfg, cons
 
 /* ----------------------------------------------------------------- api -- */
 
+/* Whether a token is shaped like a Go caller -- path/file.go:NNN: a slash
+ * or dot before the last colon, and only digits after it. What the zerolog
+ * and ingress-controller parsers demand before lifting one. */
+static bool caller_shaped(const char *s, size_t n)
+{
+    const char *colon = NULL;
+    for (size_t k = 0; k < n; k++)
+        if (s[k] == ':')
+            colon = s + k;
+    if (!colon || colon == s || colon == s + n - 1)
+        return false;
+    if (!memchr(s, '/', (size_t)(colon - s)) && !memchr(s, '.', (size_t)(colon - s)))
+        return false;
+    for (const char *c = colon + 1; c < s + n; c++)
+        if (*c < '0' || *c > '9')
+            return false;
+    return true;
+}
+
 /* -------------------------------------------------------------- zerolog -- */
 
 /* zerolog's console encoding, which Traefik v3 writes by default:
@@ -1319,13 +1338,15 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
     while (i < len && line[i] == ' ')
         i++;
 
-    /* The caller, when the level is debug: one token ending " > ". */
+    /* The caller, when the level is debug: one token ending " > ". It has
+     * to look like one -- path/file.go:NNN -- or a message opening with a
+     * colon-carrying word would lose its head to a phantom caller. */
     if (i < len) {
         size_t tok = i;
         while (tok < len && line[tok] != ' ')
             tok++;
         if (tok + 2 < len && line[tok + 1] == '>' && line[tok + 2] == ' ' &&
-            memchr(line + i, ':', tok - i)) {
+            caller_shaped(line + i, tok - i)) {
             add_field(scratch, out, cfg, "caller", 6, line + i, tok - i);
             i = tok + 3;
         }
@@ -1568,14 +1589,18 @@ static bool node_pino_pretty(arena *scratch, const json_parse_config *cfg, const
     if (!found)
         return false;
 
-    /* (pid), (name/pid), (pid on hostname) -- kept whole as one field. */
+    /* (pid), (name/pid), (pid on hostname) -- kept whole as one field, and
+     * held in locals until the colon settles the line: a decline must leave
+     * `out` untouched, or the phantom field rides whatever parses it next. */
+    const char *proc     = NULL;
+    size_t      proc_len = 0;
     if (i < len && line[i] == '(') {
         const char *rparen = memchr(line + i, ')', len - i);
         if (!rparen)
             return false;
-        add_field(scratch, out, cfg, "process", 7, line + i + 1,
-                  (size_t)(rparen - (line + i + 1)));
-        i = (size_t)(rparen - line) + 1;
+        proc     = line + i + 1;
+        proc_len = (size_t)(rparen - (line + i + 1));
+        i        = (size_t)(rparen - line) + 1;
     }
     if (i + 1 < len && line[i] == ':' && line[i + 1] == ' ')
         i += 2;
@@ -1583,6 +1608,8 @@ static bool node_pino_pretty(arena *scratch, const json_parse_config *cfg, const
         i++;
     else
         return false;
+    if (proc)
+        add_field(scratch, out, cfg, "process", 7, proc, proc_len);
 
     out->severity = sev;
     out->msg      = line + i;
@@ -1662,7 +1689,7 @@ static bool node_morgan_dev(arena *scratch, const json_parse_config *cfg, const 
     if (!no_status)
         add_field(scratch, out, cfg, "response_code", 13, line + st, st_len);
     add_field(scratch, out, cfg, "duration_ms", 11, line + tm, tm_len);
-    add_field(scratch, out, cfg, "bytes", 5, line + by, len - by);
+    add_field(scratch, out, cfg, "bytes", 5, line + by, i - by);
     out->msg     = line;
     out->msg_len = len;
     out->matched = true;
@@ -2006,17 +2033,26 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
 
         /* The request is the final quoted token; everything between the
          * bytes and it -- cookies, termination state, queues, header
-         * captures -- ships inside the message. */
+         * captures -- ships inside the message. The opener is the first
+         * quote after a space, scanning forward: haproxy quotes the request
+         * without escaping quotes inside it, so a backscan from the end
+         * would hand a crafted request line its own choice of opener. */
         if (i + 2 < len && line[len - 1] == '"') {
-            size_t open = len - 1;
-            while (open > i && line[open - 1] != '"')
-                open--;
+            size_t open = 0;
+            for (size_t q = i + 1; q + 1 < len; q++) {
+                if (line[q] == '"' && line[q - 1] == ' ') {
+                    open = q + 1;
+                    break;
+                }
+            }
             if (open > i && open < len - 1) {
                 const char *req  = line + open;
                 size_t      rlen = len - 1 - open;
                 const char *s1   = memchr(req, ' ', rlen);
-                if (s1) {
-                    add_field(scratch, out, cfg, "method", 6, req, (size_t)(s1 - req));
+                bool        methodish = s1 && s1 > req && (size_t)(s1 - req) <= 16;
+                for (const char *c = req; methodish && c < s1; c++)
+                    methodish = *c >= 'A' && *c <= 'Z';
+                if (methodish) {
                     const char *rest  = s1 + 1;
                     size_t      rrest = rlen - (size_t)(s1 - req) - 1;
                     const char *s2    = memchr(rest, ' ', rrest);
@@ -2028,6 +2064,8 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
                         add_field(scratch, out, cfg, "path", 4, rest, rrest);
                     }
                 }
+                if (methodish)
+                    add_field(scratch, out, cfg, "method", 6, req, (size_t)(s1 - req));
             }
         }
     }
@@ -2084,11 +2122,12 @@ static bool haproxy_controller(arena *scratch, const json_parse_config *cfg, con
     while (i < len && line[i] == ' ')
         i++;
 
-    /* file.go:NNN, then the message. */
+    /* file.go:NNN, then the message -- and it has to look like one, or a
+     * URL opening the message would be lifted as a phantom caller. */
     size_t tok = i;
     while (tok < len && line[tok] != ' ')
         tok++;
-    if (tok > i && memchr(line + i, ':', tok - i) && tok < len) {
+    if (tok > i && tok < len && caller_shaped(line + i, tok - i)) {
         add_field(scratch, out, cfg, "caller", 6, line + i, tok - i);
         i = tok;
         while (i < len && line[i] == ' ')

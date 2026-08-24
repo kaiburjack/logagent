@@ -801,6 +801,12 @@ static void test_zerolog_console(void)
     CHECK(pl.matched);
     CHECK(pl.msg_len == 14 && memcmp(pl.msg, "truncated tail", 14) == 0);
 
+    /* A message opening with a colon-word is not a caller; it keeps its head. */
+    pl = run(TEXT_ZEROLOG, "2024-04-09T06:49:32Z INF error: > threshold exceeded");
+    CHECK(pl.matched);
+    CHECK(field(&pl, "caller", &(size_t){0}) == NULL);
+    CHECK(pl.msg_len > 6 && memcmp(pl.msg, "error:", 6) == 0);
+
     /* A four-letter token is somebody else's level. */
     CHECK(!run(TEXT_ZEROLOG, "2024-04-09T06:49:32Z INFO not zerolog").matched);
     CHECK(!run(TEXT_ZEROLOG, "prose that starts with words").matched);
@@ -898,6 +904,30 @@ static void test_haproxy_console(void)
     /* An unleveled banner line is prose. */
     CHECK(!run(TEXT_HAPROXY, "2021/02/03 17:19:42 HAProxy Ingress Controller v1.5.0 a5e81ae")
                .matched);
+
+    /* A quote inside the client's own request line cannot steer the field
+     * split: the opener is the first quote after a space, forward. */
+    pl = run(TEXT_HAPROXY,
+             "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 200 4 - - ---- "
+             "1/1/0/0/0 0/0 \"GET /a\\\"b HTTP/1.0\"");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "method", "GET"));
+    CHECK(field_is(&pl, "protocol", "HTTP/1.0"));
+
+    /* A request that is not method-led lifts no method or path, but the line
+     * still parses on its structure. */
+    pl = run(TEXT_HAPROXY,
+             "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 400 4 - - ---- "
+             "1/1/0/0/0 0/0 \"<garbage>\"");
+    CHECK(pl.matched);
+    CHECK(field(&pl, "method", &(size_t){0}) == NULL);
+
+    /* The ingress controller's caller must be shaped like one; a message
+     * that opens with a URL keeps its head. */
+    pl = run(TEXT_HAPROXY, "2024/07/26 20:23:24 INFO  http://x is down");
+    CHECK(pl.matched);
+    CHECK(field(&pl, "caller", &(size_t){0}) == NULL);
+    CHECK(pl.msg_len > 8 && memcmp(pl.msg, "http://x", 8) == 0);
 }
 
 /* The Node ecosystem's console voices under one mode. Only the distinctive
@@ -1019,6 +1049,19 @@ static void test_node_console(void)
     /* Frames and prose stay prose. */
     CHECK(!run(TEXT_NODE, "    at handler (/app/server.js:4:14)").matched);
     CHECK(!run(TEXT_NODE, "Info: not a winston line, wrong case").matched);
+
+    /* A pino-shaped line whose paren is not followed by a colon declines and
+     * leaves nothing behind -- a phantom "process" field would ride whatever
+     * parses the line next and could flip a container's locked mode. */
+    pl = run(TEXT_NODE, "[12:34:56.789] INFO (1) hello");
+    CHECK(!pl.matched);
+    CHECK_U64(pl.field_count, 0);
+
+    /* A joined morgan record keeps only the bytes count in "bytes", not the
+     * stack trace glued underneath it. */
+    pl = run(TEXT_NODE, "GET /x 500 12.3 ms - 99\nError: boom\n    at f (/a.js:1:1)");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "bytes", "99"));
 }
 
 static void test_node_auto_detected(void)
