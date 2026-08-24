@@ -285,10 +285,18 @@ static bool deliver(tailer *t, source *src, entry *e)
             return false;
     }
 
-    multiline_rule eff = *r;
-    eff.mode           = mode;
+    /* The copy exists only for ML_AUTO's translated mode; every configured
+     * mode passes the shared rule straight through, as it always did. This
+     * runs once per line, which is why it is a branch and not a copy. */
+    const multiline_rule *use = r;
+    multiline_rule        eff;
+    if (mode != r->mode) {
+        eff      = *r;
+        eff.mode = mode;
+        use      = &eff;
+    }
     multiline_action act =
-        multiline_classify(&eff, src->join_active ? src->joined.p : NULL, src->join_first_len,
+        multiline_classify(use, src->join_active ? src->joined.p : NULL, src->join_first_len,
                            e->msg, e->msg_len);
 
     if (act == ML_START) {
