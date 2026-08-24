@@ -211,7 +211,7 @@ void checkpoint_gc(checkpoint *cp)
  * previous positions in place. The failure mode is replay rather than loss --
  * duplicate records after an unclean shutdown -- which is the one worth paying
  * one fsync per interval to avoid. */
-static int fsync_parent(const char *path)
+int checkpoint_fsync_parent(const char *path)
 {
     char dir[PATH_MAX];
     str_copy(dir, sizeof(dir), path);
@@ -226,12 +226,12 @@ static int fsync_parent(const char *path)
 
     int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
-        log_warn("checkpoint: cannot open %s to sync it: %s", dir, strerror(errno));
+        log_warn("cannot open %s to sync it: %s", dir, strerror(errno));
         return -1;
     }
     int rc = fsync(fd);
     if (rc != 0)
-        log_warn("checkpoint: fsync of %s failed: %s", dir, strerror(errno));
+        log_warn("fsync of %s failed: %s", dir, strerror(errno));
     close(fd);
     return rc;
 }
@@ -274,7 +274,7 @@ int checkpoint_flush(checkpoint *cp)
         rc = -1;
     }
     if (rc == 0)
-        rc = fsync_parent(cp->path);
+        rc = checkpoint_fsync_parent(cp->path);
     if (rc != 0) {
         unlink(tmp_path.p);
     } else {

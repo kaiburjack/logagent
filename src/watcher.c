@@ -265,13 +265,24 @@ static void deferred_sweep(watcher *w)
 
 /* ------------------------------------------------------------- sources -- */
 
-static source *find_source(watcher *w, dev_t dev, ino_t ino)
+/* Path-preferring: a retired source can outlive its file while its records
+ * drain, and the kernel is free to hand the inode number to a new file at
+ * another path in the meantime. When both are tracked, the one whose path
+ * matches is the file being scanned; a numbers-only match is returned only
+ * when no path agrees, which is what inode reuse looks like. */
+static source *find_source(watcher *w, dev_t dev, ino_t ino, const char *path)
 {
+    source *numeric = NULL;
     for (uint32_t i = 0; i < w->count; i++) {
-        if (w->sources[i]->dev == dev && w->sources[i]->ino == ino)
-            return w->sources[i];
+        source *s = w->sources[i];
+        if (s->dev != dev || s->ino != ino)
+            continue;
+        if (path && s->path && strcmp(s->path, path) == 0)
+            return s;
+        if (!numeric)
+            numeric = s;
     }
-    return NULL;
+    return numeric;
 }
 
 static bool push_source(watcher *w, source *src)
@@ -339,7 +350,7 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, const char *pa
 
 static void adopt_file(watcher *w, const char *path, const struct stat *st)
 {
-    source *existing = find_source(w, st->st_dev, st->st_ino);
+    source *existing = find_source(w, st->st_dev, st->st_ino, path);
 
     /* A device and inode pair identifies a file only while that file exists.
      * The kubelet deletes rotated logs, and the filesystem is free to hand the
@@ -462,8 +473,12 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     if (verdict == FILTER_UNKNOWN) {
         w->scan_deferred++;
         if (pending) {
-            pending->seen    = true;
-            pending->decided = false;
+            /* A decided entry stays decided: its offset is the meaningless
+             * placeholder 0, and downgrading it here would turn the eventual
+             * accept into a replay from byte 0 of everything the decision
+             * suppressed. Revival at the file's end is the accept path's
+             * job, whenever it comes. */
+            pending->seen = true;
         } else if (deferred_add(w, st->st_dev, st->st_ino, path, offset, false)) {
             log_debug("watcher: %s waiting on pod metadata before being tailed", path);
         } else if (!w->open_limit_warned) {

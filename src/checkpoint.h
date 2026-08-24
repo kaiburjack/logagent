@@ -52,4 +52,10 @@ void checkpoint_gc(checkpoint *cp);
  * is safe to skip over logs that are already there. */
 bool checkpoint_existed(const checkpoint *cp);
 
+/* Makes a rename over `path` durable: fsyncs the directory holding it.
+ * Shared with the persisted control-plane documents, which are written the
+ * same tmp-fsync-rename way the position file is. Warns and returns -1 when
+ * the directory cannot be synced. */
+int checkpoint_fsync_parent(const char *path);
+
 #endif /* LOGAGENT_CHECKPOINT_H */

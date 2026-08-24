@@ -322,8 +322,16 @@ static bool deliver(tailer *t, source *src, entry *e)
     bool     saved_trunc = src->join_truncated;
     bool     saved_reasm = src->join_reassembled;
 
-    if (!group_append(t, src, e))
+    if (!group_append(t, src, e)) {
+        /* A failed append can leave its separator behind; the same restore
+         * the refused flush gets keeps a retry from stacking them up. */
+        src->joined.len       = saved_len;
+        src->join_lines       = saved_lines;
+        src->join_end_offset  = saved_end;
+        src->join_truncated   = saved_trunc;
+        src->join_reassembled = saved_reasm;
         return false;
+    }
 
     bool at_limit = (r->max_lines && src->join_lines >= r->max_lines) ||
                     (r->max_bytes && src->joined.len >= r->max_bytes);
@@ -627,11 +635,14 @@ bool tailer_flush(tailer *t, source *src)
 
     if (src->partial_active && src->partial.len > 0) {
         /* The file is going away with an unterminated entry in it. Emitting
-         * what we have loses less than discarding it. */
+         * what we have loses less than discarding it. Its bytes end where
+         * `pending` begins: on a live source at shutdown the torn tail in
+         * `pending` is left to be re-read from the checkpoint, and an end
+         * offset past it would checkpoint bytes nothing ever shipped. */
         entry e = {
             .src         = src,
             .ts_ns       = src->partial_ts_ns,
-            .end_offset  = src->read_offset,
+            .end_offset  = src->read_offset - src->pending.len,
             .stream      = src->partial_stream,
             .msg         = src->partial.p,
             .msg_len     = src->partial.len,

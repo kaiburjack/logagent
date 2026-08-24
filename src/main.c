@@ -542,6 +542,8 @@ static void document_remember(const char *path, const char *what, const char *te
         (void)unlink(tmp);
         return;
     }
+    /* The rename is durable only once the directory holding it is. */
+    (void)checkpoint_fsync_parent(path);
     log_debug("%s: %zu byte(s) saved to %s", what, len, path);
 }
 
@@ -552,9 +554,10 @@ static bool document_recall(const char *path, const char *what, size_t max_bytes
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        if (errno != ENOENT)
-            log_warn("%s: cannot read %s: %s", what, path, strerror(errno));
-        return errno == ENOENT;
+        int e = errno; /* the logging below is free to clobber it */
+        if (e != ENOENT)
+            log_warn("%s: cannot read %s: %s", what, path, strerror(e));
+        return e == ENOENT;
     }
 
     char chunk[4096];
