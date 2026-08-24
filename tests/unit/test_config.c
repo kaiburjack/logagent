@@ -357,7 +357,7 @@ static void test_text_parsing_section(void)
 
     reject("parse:\n  text:\n    default: yaml\n",
            "none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis, "
-           "zerolog, haproxy or auto");
+           "zerolog, haproxy, node or auto");
     reject("parse:\n"
            "  text:\n"
            "    rules:\n"

@@ -1385,6 +1385,413 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
     return true;
 }
 
+/* ----------------------------------------------------------------- node -- */
+
+/* The Node ecosystem's console voices, which share a container's stream the
+ * way haproxy's do:
+ *
+ *   [Nest] 1  - 08/24/2026, 3:49:28 PM     LOG [NoiseService] order 4 accepted
+ *   [15:49:32.144] INFO (1): order accepted
+ *   GET /missing 404 0.518 ms - 2
+ *   info: shipment 4 scheduled
+ *
+ * NestJS's ConsoleLogger (which colors even piped -- stripped first), pino
+ * through pino-pretty, morgan's dev access format, winston's simple format,
+ * and the runtime's Error-led stacks. Only the first three may claim a file
+ * in AUTO: "info: ..." is a shape prose can wear, the same reasoning that
+ * keeps varnish off bare Error lines. Every clock here is local and partial,
+ * so the CRI timestamp is always believed instead. */
+static bool node_nest(arena *scratch, const json_parse_config *cfg, const char *line, size_t len,
+                      parsed_line *out)
+{
+    static const struct {
+        const char  *name;
+        size_t       len;
+        log_severity sev;
+    } LEVELS[] = {
+        { "LOG", 3, LOG_SEV_INFO },     { "ERROR", 5, LOG_SEV_ERROR },
+        { "WARN", 4, LOG_SEV_WARN },    { "DEBUG", 5, LOG_SEV_DEBUG },
+        { "VERBOSE", 7, LOG_SEV_TRACE }, { "FATAL", 5, LOG_SEV_FATAL },
+    };
+    if (len < 24 || memcmp(line, "[Nest] ", 7) != 0)
+        return false;
+    size_t i   = 7;
+    size_t pid = i;
+    while (i < len && line[i] >= '0' && line[i] <= '9')
+        i++;
+    if (i == pid)
+        return false;
+    while (i < len && line[i] == ' ')
+        i++;
+    if (i >= len || line[i] != '-')
+        return false;
+    i++;
+    if (i >= len || line[i] != ' ')
+        return false;
+    i++;
+    /* The locale clock: M/D/YYYY, h:MM:SS AM|PM -- shape only, never
+     * believed. Digit groups first. */
+    /* The locale clock: 08/24/2026, 3:49:28 PM in the usual bare container,
+     * 24.08.2026, 15:47:42 with a German locale, and ICU 72 puts U+202F
+     * before the AM/PM. Shape only, never believed. */
+    int part = 0;
+    for (; part < 2; part++) {
+        size_t d = i;
+        while (i < len && line[i] >= '0' && line[i] <= '9')
+            i++;
+        if (i == d || i - d > 2 || i >= len || (line[i] != '/' && line[i] != '.'))
+            return false;
+        i++;
+    }
+    size_t y = i;
+    while (i < len && line[i] >= '0' && line[i] <= '9')
+        i++;
+    if (i - y != 4 || i + 2 >= len || line[i] != ',' || line[i + 1] != ' ')
+        return false;
+    i += 2;
+    for (part = 0; part < 3; part++) {
+        size_t d = i;
+        while (i < len && line[i] >= '0' && line[i] <= '9')
+            i++;
+        if (i == d || i - d > 2 || i >= len)
+            return false;
+        if (part < 2) {
+            if (line[i] != ':')
+                return false;
+            i++;
+        }
+    }
+    if (i + 3 < len && line[i] == '\xe2' && line[i + 1] == '\x80' && line[i + 2] == '\xaf')
+        i += 3; /* the narrow no-break space ICU 72 writes */
+    if (i + 2 < len && (line[i + 1] == 'A' || line[i + 1] == 'P') && line[i + 2] == 'M' &&
+        line[i] == ' ')
+        i += 3;
+    else if (i + 2 < len && (line[i] == 'A' || line[i] == 'P') && line[i + 1] == 'M')
+        i += 2;
+    if (i >= len || line[i] != ' ')
+        return false;
+    while (i < len && line[i] == ' ')
+        i++;
+
+    log_severity sev   = LOG_SEV_INFO;
+    bool         found = false;
+    for (size_t t = 0; t < LA_ARRAY_LEN(LEVELS) && !found; t++) {
+        if (i + LEVELS[t].len <= len && memcmp(line + i, LEVELS[t].name, LEVELS[t].len) == 0 &&
+            (i + LEVELS[t].len == len || line[i + LEVELS[t].len] == ' ')) {
+            sev = LEVELS[t].sev;
+            i += LEVELS[t].len;
+            found = true;
+        }
+    }
+    if (!found)
+        return false;
+    while (i < len && line[i] == ' ')
+        i++;
+
+    /* [Context], when the caller named one. */
+    if (i < len && line[i] == '[') {
+        const char *close = memchr(line + i, ']', len - i);
+        if (close) {
+            add_field(scratch, out, cfg, "context", 7, line + i + 1,
+                      (size_t)(close - (line + i + 1)));
+            i = (size_t)(close - line) + 1;
+            if (i < len && line[i] == ' ')
+                i++;
+        }
+    }
+
+    /* The trailing " +Nms" diff is the logger's, not the message's. */
+    size_t end = len;
+    if (end > i + 4 && line[end - 2] == 'm' && line[end - 1] == 's') {
+        size_t d = end - 2;
+        while (d > i && line[d - 1] >= '0' && line[d - 1] <= '9')
+            d--;
+        if (d > i + 1 && d < end - 2 && line[d - 1] == '+' && line[d - 2] == ' ') {
+            add_field(scratch, out, cfg, "diff_ms", 7, line + d, end - 2 - d);
+            end = d - 2;
+        }
+    }
+
+    out->severity = sev;
+    out->msg      = line + i;
+    out->msg_len  = end - i;
+    out->matched  = true;
+    return true;
+}
+
+static bool node_pino_pretty(arena *scratch, const json_parse_config *cfg, const char *line,
+                             size_t len, parsed_line *out)
+{
+    /* [HH:MM:ss.l] since v9, [epoch] before it, [yyyy-mm-dd HH:MM:ss.l
+     * +zzzz] under translateTime SYS -- the bracket's clock is either
+     * partial or local, so it is shape-checked and never believed. */
+    if (len < 20 || line[0] != '[')
+        return false;
+    const char *close = memchr(line + 1, ']', len < 40 ? len - 1 : 39);
+    if (!close)
+        return false;
+    size_t clen   = (size_t)(close - (line + 1));
+    size_t digits = 0;
+    for (size_t k = 0; k < clen; k++) {
+        char c = line[1 + k];
+        if (c >= '0' && c <= '9')
+            digits++;
+        else if (c != ':' && c != '.' && c != '-' && c != '+' && c != ' ')
+            return false;
+    }
+    if (digits < 9 || clen < 10)
+        return false; /* an epoch or a clock, not a word in brackets */
+    size_t i = (size_t)(close - line) + 1;
+    if (i >= len || line[i] != ' ')
+        return false;
+    i++;
+
+    static const struct {
+        const char  *name;
+        size_t       len;
+        log_severity sev;
+    } LEVELS[] = {
+        { "TRACE", 5, LOG_SEV_TRACE }, { "DEBUG", 5, LOG_SEV_DEBUG },
+        { "INFO", 4, LOG_SEV_INFO },   { "WARN", 4, LOG_SEV_WARN },
+        { "ERROR", 5, LOG_SEV_ERROR }, { "FATAL", 5, LOG_SEV_FATAL },
+    };
+    log_severity sev   = LOG_SEV_INFO;
+    bool         found = false;
+    for (size_t t = 0; t < LA_ARRAY_LEN(LEVELS) && !found; t++) {
+        if (i + LEVELS[t].len < len && memcmp(line + i, LEVELS[t].name, LEVELS[t].len) == 0 &&
+            line[i + LEVELS[t].len] == ' ') {
+            sev = LEVELS[t].sev;
+            i += LEVELS[t].len + 1;
+            found = true;
+        }
+    }
+    if (!found)
+        return false;
+
+    /* (pid), (name/pid), (pid on hostname) -- kept whole as one field. */
+    if (i < len && line[i] == '(') {
+        const char *rparen = memchr(line + i, ')', len - i);
+        if (!rparen)
+            return false;
+        add_field(scratch, out, cfg, "process", 7, line + i + 1,
+                  (size_t)(rparen - (line + i + 1)));
+        i = (size_t)(rparen - line) + 1;
+    }
+    if (i + 1 < len && line[i] == ':' && line[i + 1] == ' ')
+        i += 2;
+    else if (i < len && line[i] == ':')
+        i++;
+    else
+        return false;
+
+    out->severity = sev;
+    out->msg      = line + i;
+    out->msg_len  = len - i;
+    out->matched  = true;
+    return true;
+}
+
+static bool node_morgan_dev(arena *scratch, const json_parse_config *cfg, const char *line,
+                            size_t len, parsed_line *out)
+{
+    /* METHOD /url status time ms - length */
+    static const char *const METHODS[] = { "GET",    "HEAD",    "POST",  "PUT",   "DELETE",
+                                           "PATCH",  "OPTIONS", "TRACE", "CONNECT" };
+    size_t i = 0, m = 0;
+    bool   found = false;
+    for (size_t t = 0; t < LA_ARRAY_LEN(METHODS) && !found; t++) {
+        size_t ml = strlen(METHODS[t]);
+        if (len > ml + 1 && memcmp(line, METHODS[t], ml) == 0 && line[ml] == ' ') {
+            m     = ml;
+            i     = ml + 1;
+            found = true;
+        }
+    }
+    if (!found)
+        return false;
+
+    size_t url = i;
+    while (i < len && line[i] != ' ')
+        i++;
+    size_t url_len = i - url;
+    if (url_len == 0 || i >= len)
+        return false;
+    i++;
+    size_t st = i;
+    while (i < len && line[i] >= '0' && line[i] <= '9')
+        i++;
+    size_t st_len = i - st;
+    bool   no_status = false;
+    if (st_len == 0 && i < len && line[i] == '-') {
+        no_status = true;
+        i++;
+    } else if (st_len != 3) {
+        return false;
+    }
+    if (i >= len || line[i] != ' ')
+        return false;
+    i++;
+    size_t tm = i;
+    while (i < len && ((line[i] >= '0' && line[i] <= '9') || line[i] == '.'))
+        i++;
+    size_t tm_len = i - tm;
+    if (tm_len == 0 || i + 6 > len || memcmp(line + i, " ms - ", 6) != 0)
+        return false;
+    i += 6;
+    if (i >= len)
+        return false; /* the length token is required */
+    size_t by = i;
+    while (i < len && line[i] != ' ' && line[i] != '\n')
+        i++;
+    if (by == i)
+        return false;
+    /* The length ends its line: a multiline rule may have joined further
+     * voices underneath, and the head line still names this record. */
+    if (i != len && line[i] != '\n')
+        return false;
+
+    long status = 0;
+    for (size_t k = st; k < st + st_len; k++)
+        status = status * 10 + (line[k] - '0');
+    out->severity = no_status          ? LOG_SEV_INFO
+                    : status >= 500   ? LOG_SEV_ERROR
+                    : status >= 400   ? LOG_SEV_WARN
+                                      : LOG_SEV_INFO;
+    add_field(scratch, out, cfg, "method", 6, line, m);
+    add_field(scratch, out, cfg, "path", 4, line + url, url_len);
+    if (!no_status)
+        add_field(scratch, out, cfg, "response_code", 13, line + st, st_len);
+    add_field(scratch, out, cfg, "duration_ms", 11, line + tm, tm_len);
+    add_field(scratch, out, cfg, "bytes", 5, line + by, len - by);
+    out->msg     = line;
+    out->msg_len = len;
+    out->matched = true;
+    return true;
+}
+
+/* The shapes distinctive enough for AUTO to lock a file on, expecting
+ * escapes already stripped. */
+static bool node_probe_plain(arena *scratch, const json_parse_config *cfg, const char *line,
+                             size_t len, parsed_line *out)
+{
+    if (len == 0)
+        return false;
+    if (line[0] == '[')
+        return node_nest(scratch, cfg, line, len, out) ||
+               node_pino_pretty(scratch, cfg, line, len, out);
+    if (line[0] >= 'A' && line[0] <= 'Z')
+        return node_morgan_dev(scratch, cfg, line, len, out);
+    return false;
+}
+
+/* NestJS, morgan and winston's cli format all color even piped; the escapes
+ * go before anything else. NULL when there were none to strip. */
+static const char *node_plain(arena *scratch, const char *line, size_t *len)
+{
+    if (!memchr(line, 0x1b, *len < 8 ? *len : 8))
+        return NULL;
+    return strip_ansi(scratch, line, len);
+}
+
+static bool parse_node_probe(arena *scratch, const json_parse_config *cfg, const char *line,
+                             size_t len, parsed_line *out)
+{
+    size_t      plen  = len;
+    const char *plain = node_plain(scratch, line, &plen);
+    if (plain) {
+        line = plain;
+        len  = plen;
+    }
+    return node_probe_plain(scratch, cfg, line, len, out);
+}
+
+/* The locked mode adds the voices prose can imitate: winston's simple
+ * "level: message" lines and the runtime's Error-led stack heads. */
+static bool parse_node_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                            size_t len, parsed_line *out)
+{
+    size_t      plen  = len;
+    const char *plain = node_plain(scratch, line, &plen);
+    if (plain) {
+        line = plain;
+        len  = plen;
+    }
+    if (node_probe_plain(scratch, cfg, line, len, out))
+        return true;
+    if (len == 0)
+        return false;
+
+    if (line[0] >= 'a' && line[0] <= 'z') {
+        size_t i = 0;
+        while (i < len && line[i] >= 'a' && line[i] <= 'z' && i < 8)
+            i++;
+        log_severity sev = LOG_SEV_INFO;
+        bool         ok  = false;
+        if (i + 1 < len && line[i] == ':' && line[i + 1] == ' ') {
+            if (log_severity_parse(line, i, &sev)) {
+                ok = true;
+            } else if (i == 4 && memcmp(line, "http", 4) == 0) {
+                sev = LOG_SEV_DEBUG; /* winston's request level */
+                ok  = true;
+            } else if (i == 5 && memcmp(line, "silly", 5) == 0) {
+                sev = LOG_SEV_TRACE;
+                ok  = true;
+            }
+        }
+        if (ok) {
+            i += 2;
+            while (i < len && line[i] == ' ')
+                i++; /* the cli format pads the level column */
+            out->severity = sev;
+            out->msg      = line + i;
+            out->msg_len  = len - i;
+            out->matched  = true;
+            return true;
+        }
+    }
+    /* The debug package's non-TTY voice: an ISO clock with a zone -- the
+     * one Node clock that is believed -- then the namespace, then prose. */
+    if (line[0] >= '0' && line[0] <= '9') {
+        const char *sp = memchr(line, ' ', len < 40 ? len : 40);
+        uint64_t    ts_ns;
+        if (sp && rfc3339_parse(line, (size_t)(sp - line), &ts_ns)) {
+            size_t i  = (size_t)(sp - line) + 1;
+            size_t ns = i;
+            while (i < len && line[i] != ' ')
+                i++;
+            if (i > ns && i < len && memchr(line + ns, ':', i - ns)) {
+                add_field(scratch, out, cfg, "namespace", 9, line + ns, i - ns);
+                out->ts_ns    = ts_ns;
+                out->has_ts   = true;
+                out->severity = LOG_SEV_DEBUG;
+                out->msg      = line + i + 1;
+                out->msg_len  = len - i - 1;
+                out->matched  = true;
+                return true;
+            }
+        }
+    }
+
+    /* (node:1) [DEP0005] DeprecationWarning: ... -- the runtime's own
+     * process warnings. */
+    if (len > 8 && memcmp(line, "(node:", 6) == 0) {
+        out->severity = LOG_SEV_WARN;
+        out->msg      = line;
+        out->msg_len  = len;
+        out->matched  = true;
+        return true;
+    }
+
+    if (line_error_led(line, len)) {
+        out->severity = LOG_SEV_ERROR;
+        out->msg      = line;
+        out->msg_len  = len;
+        out->matched  = true;
+        return true;
+    }
+    return false;
+}
+
 /* -------------------------------------------------------------- haproxy -- */
 
 /* haproxy's voices, all of which share a container's stream:
@@ -2103,6 +2510,7 @@ bool text_mode_from_name(const char *name, text_mode *out)
         { "redis", TEXT_REDIS },
         { "zerolog", TEXT_ZEROLOG },
         { "haproxy", TEXT_HAPROXY },
+        { "node", TEXT_NODE },
         { "auto", TEXT_AUTO },
     };
     for (size_t i = 0; i < LA_ARRAY_LEN(NAMES); i++) {
@@ -2129,6 +2537,7 @@ const char *text_mode_name(text_mode mode)
     case TEXT_REDIS:  return "redis";
     case TEXT_ZEROLOG: return "zerolog";
     case TEXT_HAPROXY: return "haproxy";
+    case TEXT_NODE:   return "node";
     case TEXT_AUTO:   return "auto";
     case TEXT_NONE:   break;
     }
@@ -2193,6 +2602,9 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
 
     case TEXT_HAPROXY:
         return parse_haproxy_line(scratch, cfg, line, len, out);
+
+    case TEXT_NODE:
+        return parse_node_line(scratch, cfg, line, len, out);
 
     case TEXT_AUTO: /* resolved by text_detect before parsing gets here */
     case TEXT_NONE:
@@ -2270,6 +2682,12 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
     if ((c0 == '[' || digit0 || c0 == 'h') &&
         parse_haproxy_line(scratch, cfg, line, len, out))
         return TEXT_HAPROXY;
+    /* Before envoy for the same reason haproxy is: envoy's lenient bracket
+     * shape would claim pino-pretty's clock. Only the distinctive Node
+     * voices claim here; winston's "info: ..." waits for the lock. */
+    if ((c0 == '[' || c0 == 0x1b || (c0 >= 'A' && c0 <= 'Z')) &&
+        parse_node_probe(scratch, cfg, line, len, out))
+        return TEXT_NODE;
     if (c0 == '[' && parse_envoy_line(scratch, cfg, line, len, out))
         return TEXT_ENVOY;
     if (parse_nginx_line(scratch, cfg, line, len, out))

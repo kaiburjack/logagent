@@ -1,0 +1,43 @@
+# The Node.js polyglot demo: named by no LogConfig anywhere, the cluster
+# default's auto is expected to make what it can of each container's voices.
+#
+#   podman build -t localhost/nodenoise:dev deploy/dev/nodeapp
+#   podman save --format docker-archive localhost/nodenoise:dev | \
+#       podman exec -i logagent-control-plane ctr -n k8s.io images import -
+#   kubectl apply -f deploy/dev/nodeapp/nodenoise.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nodenoise
+  namespace: demo
+  labels: {app: nodenoise}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: nodenoise}
+  template:
+    metadata:
+      labels: {app: nodenoise}
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      containers:
+        - name: nodenoise
+          image: localhost/nodenoise:dev
+          imagePullPolicy: Never
+          startupProbe:
+            exec: {command: ["true"]}
+            periodSeconds: 1
+            failureThreshold: 60
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}
+        - name: nestnoise
+          image: localhost/nodenoise:dev
+          imagePullPolicy: Never
+          command: ["node", "nest.js"]
+          startupProbe:
+            exec: {command: ["true"]}
+            periodSeconds: 1
+            failureThreshold: 60
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}

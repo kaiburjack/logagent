@@ -888,6 +888,158 @@ static void test_haproxy_console(void)
                .matched);
 }
 
+/* The Node ecosystem's console voices under one mode. Only the distinctive
+ * three -- NestJS, pino-pretty, morgan dev -- may claim a file in AUTO;
+ * winston's "info: ..." and Error-led stack heads parse once locked. */
+static void test_node_console(void)
+{
+    parsed_line pl = run(TEXT_NODE,
+                         "[Nest] 71270  - 08/24/2026, 5:56:11 PM     LOG [NestFactory] "
+                         "Starting Nest application...");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(!pl.has_ts);
+    CHECK(field_is(&pl, "context", "NestFactory"));
+    CHECK(pl.msg_len == 28 && memcmp(pl.msg, "Starting Nest application...", 28) == 0);
+
+    /* The bootstrap loggers append a time diff; it is the logger's, not the
+     * message's. */
+    pl = run(TEXT_NODE,
+             "[Nest] 71270  - 08/24/2026, 5:56:11 PM     LOG [RouterExplorer] "
+             "Mapped {/health, GET} route +1ms");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "diff_ms", "1"));
+    CHECK(pl.msg_len == 27 && memcmp(pl.msg, "Mapped {/health, GET} route", 27) == 0);
+
+    pl = run(TEXT_NODE,
+             "[Nest] 68247  - 08/24/2026, 5:47:22 PM   ERROR [RouterExplorer] "
+             "Cannot read properties of undefined +0ms");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+
+    /* Colored, as Nest actually writes into a pipe. */
+    pl = run(TEXT_NODE,
+             "\x1b[32m[Nest] 1  - \x1b[39m08/24/2026, 3:49:28 PM \x1b[32m    LOG\x1b[39m "
+             "\x1b[38;5;3m[NoiseService] \x1b[39m\x1b[32morder 4 accepted\x1b[39m");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "context", "NoiseService"));
+    CHECK(pl.msg_len == 16 && memcmp(pl.msg, "order 4 accepted", 16) == 0);
+
+    /* A German locale writes dots and a 24-hour clock; ICU 72 a narrow
+     * no-break space before the PM. */
+    pl = run(TEXT_NODE, "[Nest] 1  - 24.08.2026, 15:47:42     LOG [Ctx] served");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    pl = run(TEXT_NODE, "[Nest] 1  - 08/24/2026, 3:49:28\xe2\x80\xafPM   ERROR [Ctx] boom");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+
+    /* pino-pretty, current and the epoch bracket of v6. */
+    pl = run(TEXT_NODE, "[17:48:24.011] ERROR (68579): db connect failed");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    CHECK(!pl.has_ts);
+    CHECK(field_is(&pl, "process", "68579"));
+    CHECK(pl.msg_len == 17 && memcmp(pl.msg, "db connect failed", 17) == 0);
+
+    pl = run(TEXT_NODE,
+             "[1787586591488] INFO (69120 on mac.local): Server listening at "
+             "http://0.0.0.0:3000");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "process", "69120 on mac.local"));
+
+    /* morgan's dev format colors its status even piped. */
+    pl = run(TEXT_NODE, "\x1b[0mGET /missing \x1b[33m404\x1b[0m 0.130 ms - 4\x1b[0m");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_WARN);
+    CHECK(field_is(&pl, "method", "GET"));
+    CHECK(field_is(&pl, "path", "/missing"));
+    CHECK(field_is(&pl, "response_code", "404"));
+    CHECK(field_is(&pl, "duration_ms", "0.130"));
+    CHECK(field_is(&pl, "bytes", "4"));
+
+    pl = run(TEXT_NODE, "\x1b[0mGET /boom \x1b[31m500\x1b[0m 0.082 ms - 3\x1b[0m");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+
+    /* A multiline rule can glue the timestamp-less voices underneath a
+     * morgan line; the head still names the record. */
+    pl = run(TEXT_NODE, "GET / 200 1.073 ms - 2\ninfo: shipment 4 scheduled");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "response_code", "200"));
+
+    /* And two colored morgan lines glued by the join, exactly as captured
+     * live. */
+    pl = run(TEXT_NODE,
+             "\x1b[0mGET / \x1b[32m200\x1b[0m 0.480 ms - 2\x1b[0m\n"
+             "\x1b[0mGET /missing \x1b[33m404\x1b[0m 0.467 ms - 2\x1b[0m");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "response_code", "200"));
+
+    /* winston: simple, simple with its meta blob, and the padded cli form. */
+    pl = run(TEXT_NODE, "info: shipment 4 scheduled");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    CHECK(pl.msg_len == 20 && memcmp(pl.msg, "shipment 4 scheduled", 20) == 0);
+
+    pl = run(TEXT_NODE, "warn: cache miss ratio high {\"ratio\":0.93,\"window\":\"5m\"}");
+    CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
+
+    pl = run(TEXT_NODE,
+             "\x1b[32minfo\x1b[39m:    Server started on port 3000");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    CHECK(pl.msg_len == 27 && memcmp(pl.msg, "Server started on port 3000", 27) == 0);
+
+    /* The debug package's ISO clock carries a zone: the one Node clock that
+     * is believed. */
+    pl = run(TEXT_NODE, "2026-08-24T15:51:09.402Z app:server listening on port 3000");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_DEBUG);
+    CHECK(pl.has_ts);
+    CHECK(field_is(&pl, "namespace", "app:server"));
+    CHECK(pl.msg_len == 22 && memcmp(pl.msg, "listening on port 3000", 22) == 0);
+
+    /* The runtime's own voices: process warnings and stack heads. */
+    pl = run(TEXT_NODE,
+             "(node:1) [DEP0005] DeprecationWarning: Buffer() is deprecated due to "
+             "security and usability issues.");
+    CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
+
+    pl = run(TEXT_NODE, "TypeError: Cannot read properties of undefined (reading 'name')");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+
+    /* Frames and prose stay prose. */
+    CHECK(!run(TEXT_NODE, "    at handler (/app/server.js:4:14)").matched);
+    CHECK(!run(TEXT_NODE, "Info: not a winston line, wrong case").matched);
+}
+
+static void test_node_auto_detected(void)
+{
+    arena            *a   = scratch_arena();
+    json_parse_config cfg = limits();
+
+    parsed_line pl   = { 0 };
+    const char *nest = "\x1b[32m[Nest] 1  - \x1b[39m08/24/2026, 3:49:28 PM \x1b[32m    "
+                       "LOG\x1b[39m \x1b[38;5;3m[NoiseService] \x1b[39m\x1b[32morder 4 "
+                       "accepted\x1b[39m";
+    CHECK(text_detect(a, &cfg, nest, strlen(nest), &pl) == TEXT_NODE);
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+
+    memset(&pl, 0, sizeof(pl));
+    const char *pp = "[17:48:24.011] WARN (68579): disk usage above 80%";
+    CHECK(text_detect(a, &cfg, pp, strlen(pp), &pl) == TEXT_NODE);
+
+    memset(&pl, 0, sizeof(pl));
+    const char *mg = "\x1b[0mGET / \x1b[32m200\x1b[0m 1.073 ms - 2\x1b[0m";
+    CHECK(text_detect(a, &cfg, mg, strlen(mg), &pl) == TEXT_NODE);
+
+    /* winston's shape is one prose can wear; it never claims a file. */
+    memset(&pl, 0, sizeof(pl));
+    const char *ws = "info: shipment 4 scheduled";
+    CHECK(text_detect(a, &cfg, ws, strlen(ws), &pl) == TEXT_NONE);
+
+    /* And pino-pretty's bracket does not get mistaken for envoy's. */
+    memset(&pl, 0, sizeof(pl));
+    const char *ev = "[2026-08-24T13:12:01.001Z] \"GET /ok HTTP/1.1\" 200 - 1 12";
+    CHECK(text_detect(a, &cfg, ev, strlen(ev), &pl) == TEXT_ENVOY);
+}
+
 /* nats-server, which argo-events' eventbus pods run verbatim. */
 static void test_nats_console(void)
 {
@@ -1047,6 +1199,8 @@ void suite_text(void)
     test_run("text/zerolog-console", test_zerolog_console);
     test_run("text/traefik-clf-reads-as-nginx", test_traefik_clf_reads_as_nginx);
     test_run("text/haproxy-console", test_haproxy_console);
+    test_run("text/node-console", test_node_console);
+    test_run("text/node-auto-detected", test_node_auto_detected);
     test_run("text/nats-console", test_nats_console);
     test_run("text/redis-console", test_redis_console);
     test_run("text/new-formats-auto-detected", test_new_formats_auto_detected);

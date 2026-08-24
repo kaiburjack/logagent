@@ -167,6 +167,7 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
         { "verbose", LOG_SEV_TRACE },   { "debug", LOG_SEV_DEBUG },
         { "fine", LOG_SEV_DEBUG },      { "dbg", LOG_SEV_DEBUG },
         { "info", LOG_SEV_INFO },       { "information", LOG_SEV_INFO },
+        { "log", LOG_SEV_INFO },
         { "informational", LOG_SEV_INFO }, { "notice", LOG_SEV_NOTICE },
         { "warn", LOG_SEV_WARN },       { "warning", LOG_SEV_WARN },
         { "error", LOG_SEV_ERROR },     { "err", LOG_SEV_ERROR },

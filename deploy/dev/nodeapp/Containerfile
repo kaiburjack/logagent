@@ -1,0 +1,15 @@
+# The Node half of the polyglot demo, two real voices from one image:
+# app.js (express + morgan dev + pino-pretty + winston simple + stacks) and
+# nest.js (a stock NestJS application context and its ConsoleLogger).
+#
+#   podman build -t localhost/nodenoise:dev deploy/dev/nodeapp
+#   podman save --format docker-archive localhost/nodenoise:dev | \
+#       podman exec -i logagent-control-plane ctr -n k8s.io images import -
+#   kubectl apply -f deploy/dev/nodeapp/nodenoise.yaml
+FROM docker.io/library/node:22-alpine
+WORKDIR /app
+COPY package.json .
+RUN npm install --no-audit --no-fund
+COPY nest.js app.js ./
+ENV NODE_ENV=production
+CMD ["node", "app.js"]
