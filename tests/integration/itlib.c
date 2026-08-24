@@ -629,27 +629,84 @@ char *it_http_send(int port, const char *method, const char *path, const char *b
     return buf;
 }
 
+/* Whether one queried label pair -- `key="value"`, `plen` bytes, not
+ * NUL-terminated -- appears in a series' label section, at a pair boundary so
+ * `app="x"` cannot match `myapp="x"`. */
+static bool label_pair_present(const char *labels, size_t llen, const char *pair, size_t plen)
+{
+    if (plen > llen)
+        return false;
+    for (size_t i = 0; i + plen <= llen; i++) {
+        if (memcmp(labels + i, pair, plen) != 0)
+            continue;
+        if (i == 0 || labels[i - 1] == '{' || labels[i - 1] == ',')
+            return true;
+    }
+    return false;
+}
+
 bool it_metric(int port, const char *name, unsigned long long *out)
 {
     char *body = http_get(port, "/metrics");
     if (!body)
         return false;
 
-    bool   found = false;
-    size_t nlen  = strlen(name);
+    /* The queried name splits into a family and the label pairs it insists
+     * on. Matching is by subset -- every queried pair must appear, extra
+     * labels on the series are fine -- and matches are summed. That is what
+     * lets a family grow a label without breaking every test that never
+     * asked about it, and it makes an unlabelled query mean the family
+     * total, which is what those queries meant all along. */
+    const char *brace = strchr(name, '{');
+    size_t      flen  = brace ? (size_t)(brace - name) : strlen(name);
+
+    bool               found = false;
+    unsigned long long sum   = 0;
     for (char *line = body; line && *line;) {
         char *nl = strchr(line, '\n');
         if (nl)
             *nl = '\0';
-        /* The value follows the series name and a single space, so an exact
-         * prefix match avoids confusing a family with a longer one. */
-        if (strncmp(line, name, nlen) == 0 && line[nlen] == ' ') {
-            *out  = strtoull(line + nlen + 1, NULL, 10);
-            found = true;
-            break;
+
+        if (strncmp(line, name, flen) == 0 && (line[flen] == ' ' || line[flen] == '{')) {
+            const char *val = NULL;
+            if (line[flen] == ' ') {
+                if (!brace)
+                    val = line + flen + 1;
+            } else {
+                const char *close = strchr(line + flen, '}');
+                if (close && close[1] == ' ') {
+                    bool ok = true;
+                    if (brace) {
+                        /* Walk the queried pairs. */
+                        const char *q = brace + 1;
+                        while (ok && *q && *q != '}') {
+                            const char *end = strchr(q, '"');
+                            end             = end ? strchr(end + 1, '"') : NULL;
+                            if (!end) {
+                                ok = false;
+                                break;
+                            }
+                            ok = label_pair_present(line + flen,
+                                                    (size_t)(close + 1 - (line + flen)), q,
+                                                    (size_t)(end + 1 - q));
+                            q  = end + 1;
+                            if (*q == ',')
+                                q++;
+                        }
+                    }
+                    if (ok)
+                        val = close + 2;
+                }
+            }
+            if (val) {
+                sum += strtoull(val, NULL, 10);
+                found = true;
+            }
         }
         line = nl ? nl + 1 : NULL;
     }
+    if (found)
+        *out = sum;
     free(body);
     return found;
 }

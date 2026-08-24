@@ -87,6 +87,11 @@ struct pipeline {
     ino_t         memo_ino;
     uint32_t      memo_gen;
     metric       *memo[PM_COUNT];
+    /* The record-counting families carry a "level" label as well, so their
+     * series are per (file, severity). Filled lazily: a file logs one or two
+     * levels in practice, and resolving all eight eagerly would be series
+     * churn for combinations that never occur. */
+    metric *memo_lvl[PM_COUNT][LOG_SEV_FATAL + 1];
 
     /* The text parser for the file the last record came from. */
     const source *tmemo_src;
@@ -110,9 +115,42 @@ static const char *reason_of(unsigned which)
     }
 }
 
+/* The families that count records rather than events about records, which is
+ * what makes a severity dimension meaningful on them and on nothing else. */
+static bool leveled(unsigned which)
+{
+    return which == PM_EMITTED || which == PM_DROPPED_RULE || which == PM_DROPPED_UNROUTED ||
+           which == PM_DROPPED_OOM;
+}
+
+/* The level label's values: the configuration language's spellings, not
+ * Cloud Logging's, because this is what somebody types into a PromQL query
+ * next to a min_severity they wrote in YAML. */
+static const char *level_label(log_severity sev)
+{
+    switch (sev) {
+    case LOG_SEV_TRACE:  return "trace";
+    case LOG_SEV_DEBUG:  return "debug";
+    case LOG_SEV_INFO:   return "info";
+    case LOG_SEV_NOTICE: return "notice";
+    case LOG_SEV_WARN:   return "warn";
+    case LOG_SEV_ERROR:  return "error";
+    case LOG_SEV_FATAL:  return "fatal";
+    case LOG_SEV_UNKNOWN: break;
+    }
+    return "unknown";
+}
+
 static void resolve(pipeline *p, const source *src)
 {
     for (unsigned i = 0; i < PM_COUNT; i++) {
+        /* The leveled families resolve in pml(), where the severity is in
+         * hand. Resolving them here would misalign the value list against a
+         * key list that has "level" in the middle of it. */
+        if (leveled(i)) {
+            p->memo[i] = NULL;
+            continue;
+        }
         const char *reason = reason_of(i);
         const char *values[1 + SOURCE_LABEL_COUNT];
         unsigned    n = 0;
@@ -125,6 +163,7 @@ static void resolve(pipeline *p, const source *src)
         }
         p->memo[i] = metrics_seriesv(p->fam[i], values, n);
     }
+    memset(p->memo_lvl, 0, sizeof(p->memo_lvl));
 }
 
 static void set_workload_labels(pipeline *p, bool on)
@@ -326,6 +365,36 @@ static metric *pm(pipeline *p, const source *src, unsigned which)
     return p->memo[which];
 }
 
+/* pm() for the leveled families: same file memo, one series per severity
+ * actually seen. */
+static metric *pml(pipeline *p, const source *src, unsigned which, log_severity sev)
+{
+    if (p->workload_labels &&
+        (p->memo_src != src || p->memo_ino != src->ino || p->memo_gen != src->workload_gen)) {
+        resolve(p, src);
+        p->memo_src = src;
+        p->memo_ino = src->ino;
+        p->memo_gen = src->workload_gen;
+    }
+
+    metric **slot = &p->memo_lvl[which][sev];
+    if (!*slot) {
+        const char *reason = reason_of(which);
+        const char *values[2 + SOURCE_LABEL_COUNT];
+        unsigned    n = 0;
+
+        if (reason)
+            values[n++] = reason;
+        values[n++] = level_label(sev);
+        if (p->workload_labels && src) {
+            source_label_values(src, &values[n]);
+            n += SOURCE_LABEL_COUNT;
+        }
+        *slot = metrics_seriesv(p->fam[which], values, n);
+    }
+    return *slot;
+}
+
 pipeline *pipeline_new(void)
 {
     pipeline *p = calloc(1, sizeof(*p));
@@ -343,9 +412,23 @@ pipeline *pipeline_new(void)
     RW[0] = "reason";
     for (unsigned i = 0; i < SOURCE_LABEL_COUNT; i++)
         RW[1 + i] = SOURCE_LABEL_KEYS[i];
+    /* The record counters carry the severity too. It sits ahead of the
+     * workload labels because a family renders a series' trailing NULL labels
+     * as absent -- which is how these stay usable with workload_metrics off,
+     * where the workload values are the NULLs. */
+    static const char *LW[2 + SOURCE_LABEL_COUNT];
+    LW[0] = "level";
+    for (unsigned i = 0; i < SOURCE_LABEL_COUNT; i++)
+        LW[1 + i] = SOURCE_LABEL_KEYS[i];
+    static const char *RLW[2 + SOURCE_LABEL_COUNT];
+    RLW[0] = "reason";
+    RLW[1] = "level";
+    for (unsigned i = 0; i < SOURCE_LABEL_COUNT; i++)
+        RLW[2 + i] = SOURCE_LABEL_KEYS[i];
 
     p->fam[PM_EMITTED] = metrics_definev("logagent_records_emitted_total", METRIC_COUNTER,
-                                         "Records handed to the sinks.", W, SOURCE_LABEL_COUNT);
+                                         "Records handed to the sinks.", LW,
+                                         1 + SOURCE_LABEL_COUNT);
     p->fam[PM_JSON] =
         metrics_definev("logagent_json_parsed_total", METRIC_COUNTER,
                         "Log lines that parsed as a JSON object and were lifted.", W, SOURCE_LABEL_COUNT);
@@ -394,7 +477,8 @@ pipeline *pipeline_new(void)
         NULL);
 
     metric_family *dropped = metrics_definev("logagent_records_dropped_total", METRIC_COUNTER,
-                                             "Records discarded before delivery.", RW, 1 + SOURCE_LABEL_COUNT);
+                                             "Records discarded before delivery.", RLW,
+                                             2 + SOURCE_LABEL_COUNT);
     p->fam[PM_DROPPED_RULE]     = dropped;
     p->fam[PM_DROPPED_UNROUTED] = dropped;
     p->fam[PM_DROPPED_OOM]      = dropped;
@@ -772,7 +856,7 @@ bool pipeline_emit(void *ud, const entry *e)
         metric_inc(p->logconfig_matched);
 
     if (!r) {
-        metric_inc(pm(p, e->src, PM_DROPPED_UNROUTED));
+        metric_inc(pml(p, e->src, PM_DROPPED_UNROUTED, pl.severity));
         char who[SOURCE_DESCRIBE_MAX];
         log_debug("route: %s: no rule matched, record dropped",
                   source_describe(e->src, who, sizeof who));
@@ -786,7 +870,7 @@ bool pipeline_emit(void *ud, const entry *e)
     uint32_t sinks = e->src->has_sink_override ? e->src->sink_override : r->sinks;
 
     if (r->drop || sinks == 0) {
-        metric_inc(pm(p, e->src, PM_DROPPED_RULE));
+        metric_inc(pml(p, e->src, PM_DROPPED_RULE, pl.severity));
         char who[SOURCE_DESCRIBE_MAX];
         if (r->source == ROUTE_FROM_LOGCONFIG)
             log_debug("route: %s: dropped by the LogConfig rule from %s",
@@ -852,7 +936,7 @@ bool pipeline_emit(void *ud, const entry *e)
         /* Out of memory. Settle the slot and move on rather than spinning on a
          * line we cannot allocate for. */
         source_ack(e->src, seq);
-        metric_inc(pm(p, e->src, PM_DROPPED_OOM));
+        metric_inc(pml(p, e->src, PM_DROPPED_OOM, pl.severity));
         return true;
     }
 
@@ -865,6 +949,6 @@ bool pipeline_emit(void *ud, const entry *e)
     }
     record_release(rec); /* the pipeline's own reference */
 
-    metric_inc(pm(p, e->src, PM_EMITTED));
+    metric_inc(pml(p, e->src, PM_EMITTED, pl.severity));
     return true;
 }

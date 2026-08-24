@@ -7004,6 +7004,12 @@ static void scenario_logconfig_text_by_match(void)
     write_lines(log, 2, "level=warn path=/checkout status=503");
     CHECK(expect_lines(&e, 2, 8000));
     CHECK(it_wait_metric(e.port, "logagent_text_parsed_total", 2, 8000));
+    /* The parsed severity is a metric dimension: these two records are warn
+     * records, and can be summed as such. */
+    CHECK(it_wait_metric(e.port, "logagent_records_emitted_total{level=\"warn\"}", 2, 8000));
+    unsigned long long other = 0;
+    it_metric(e.port, "logagent_records_emitted_total{level=\"error\"}", &other);
+    CHECK_U64(other, 0);
 
     env_stop(&e);
     unsetenv("NODE_NAME");

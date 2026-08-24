@@ -30,7 +30,7 @@
 
 #include "util.h"
 
-#define METRIC_MAX_LABELS 5
+#define METRIC_MAX_LABELS 6
 
 typedef enum {
     METRIC_COUNTER,
