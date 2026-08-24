@@ -50,6 +50,7 @@ static void test_defaults(void)
     CHECK_U64(c->routes.count, 1);
     CHECK_U64(c->routes.rules[0].sinks, 1);
     CHECK(!c->routes.rules[0].drop);
+    CHECK_U64(c->routes.rules[0].priority, ROUTE_PRIORITY_STEP);
     CHECK(c->generation != 0);
 
     config_free(c);

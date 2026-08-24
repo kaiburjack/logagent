@@ -1603,13 +1603,17 @@ config *config_defaults(void)
     c->sink_count                = 1;
 
     /* A catch-all to the one sink. Allocated from the arena like everything
-     * else so config_free stays a single arena_free. */
+     * else so config_free stays a single arena_free. Its priority is the one
+     * a written single-rule routes list gets, so everything that belongs in
+     * front of the configured band -- an override, a LogConfig tier -- sits
+     * in front of the default table too. */
     route_rule *r = arena_calloc(&c->arena, sizeof(*r));
     if (!r) {
         config_free(c);
         return NULL;
     }
     r->sinks         = 1u;
+    r->priority      = ROUTE_PRIORITY_STEP;
     c->routes.rules  = r;
     c->routes.count  = 1;
     return c;

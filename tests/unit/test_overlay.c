@@ -374,6 +374,29 @@ static void test_merge_ranks_three_sources(void)
     check_order(out, n, "L,O,c");
 }
 
+/* The defaults' catch-all sits on the same number a written one-rule routes
+ * list gets, so a LogConfig band pushed to an agent that never wrote a
+ * routes: section still runs first. */
+static void test_default_catchall_sits_behind_the_bands(void)
+{
+    config *c = config_defaults();
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    route_rule                lc[]     = { lc_rule(40, "L") };
+    route_table               doc      = { lc, 1 };
+    const route_table *const  tables[] = { &c->routes, &doc };
+    route_rule                out[4];
+    uint32_t                  n = 0;
+    CHECK(route_merge_n(tables, 2, out, LA_ARRAY_LEN(out), &n));
+    CHECK_U64(n, 2);
+    CHECK(out[0].source == ROUTE_FROM_LOGCONFIG);
+    CHECK_U64(out[1].priority, ROUTE_PRIORITY_STEP);
+
+    config_free(c);
+}
+
 static void test_merge_refuses_what_does_not_fit(void)
 {
     route_rule  base[] = { cfg_rule(0, "a") };
@@ -458,6 +481,8 @@ void suite_overlay(void)
     test_run("overlay/priority-orders-the-merge", test_priority_orders_the_merge);
     test_run("overlay/merge-is-stable", test_merge_is_stable);
     test_run("overlay/merge-ranks-three-sources", test_merge_ranks_three_sources);
+    test_run("overlay/default-catchall-behind-the-bands",
+             test_default_catchall_sits_behind_the_bands);
     test_run("overlay/merge-refuses-what-does-not-fit", test_merge_refuses_what_does_not_fit);
     test_run("overlay/priority-is-bound", test_priority_is_bound_from_the_document);
 }
