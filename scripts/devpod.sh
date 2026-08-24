@@ -100,6 +100,14 @@ up)
     # healthcheck validation), so it is written there directly. Docker sets
     # no such default, so only the podman branch needs it.
     if [ "$(engine)" = podman ]; then
+        # The podman VM's clock pauses while the host sleeps, and chrony's
+        # default step policy then leaves it hours behind -- Prometheus
+        # stamps samples in the past (the dashboard reads "no data") and the
+        # eventual correction fires every liveness deadline at once. Always
+        # stepping keeps a wake-up boring.
+        podman machine ssh \
+            'grep -q "^makestep 1 -1" /etc/chrony.conf 2>/dev/null || { echo "makestep 1 -1" | sudo tee -a /etc/chrony.conf >/dev/null && sudo systemctl restart chronyd; }' \
+            >/dev/null 2>&1 || echo "devpod: could not adjust the VM clock policy" >&2
         node_id=$(podman inspect "$CLUSTER-control-plane" --format '{{.Id}}' 2>/dev/null)
         if [ -n "$node_id" ]; then
             # Two levels carry the limit -- the libpod scope and the nested
