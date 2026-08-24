@@ -35,6 +35,7 @@ typedef enum {
     TEXT_ISTIO,
     TEXT_ENVOY,
     TEXT_SPRING,
+    TEXT_NGINX,
     /* Not a format: an instruction to find one. Each file's early lines are
      * probed against the parsers, most specific first, and the first that
      * recognises one is locked in for the file. Until something matches,

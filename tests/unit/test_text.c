@@ -461,11 +461,89 @@ static void test_auto_detection_probe(void)
     CHECK(text_detect(&a, &cfg, banner, strlen(banner), &pl) == TEXT_NONE);
 }
 
+/* nginx, copied from the pod in the development cluster: the docker image's
+ * access format is "combined" plus a trailing x-forwarded-for, which the
+ * parser tolerates by not demanding the line end where combined does. */
+static void test_nginx_access_log(void)
+{
+    parsed_line pl =
+        run(TEXT_NGINX,
+            "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000] \"GET / HTTP/1.1\" 200 896 \"-\" "
+            "\"Wget\" \"-\"");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(pl.has_ts);
+    CHECK(field_is(&pl, "remote_addr", "127.0.0.1"));
+    CHECK(field_is(&pl, "method", "GET"));
+    CHECK(field_is(&pl, "path", "/"));
+    CHECK(field_is(&pl, "protocol", "HTTP/1.1"));
+    CHECK(field_is(&pl, "response_code", "200"));
+    CHECK(field_is(&pl, "bytes", "896"));
+    CHECK(field_is(&pl, "user_agent", "Wget"));
+
+    pl = run(TEXT_NGINX,
+             "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000] \"GET /missing-3 HTTP/1.1\" 404 153 "
+             "\"-\" \"Wget\" \"-\"");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_WARN);
+    CHECK(field_is(&pl, "response_code", "404"));
+    CHECK(field_is(&pl, "path", "/missing-3"));
+}
+
+static void test_nginx_error_log(void)
+{
+    parsed_line pl =
+        run(TEXT_NGINX,
+            "2026/08/24 10:49:01 [error] 44#44: *8 open() \"/usr/share/nginx/html/missing-3\" "
+            "failed (2: No such file or directory), client: 127.0.0.1, server: localhost, "
+            "request: \"GET /missing-3 HTTP/1.1\", host: \"127.0.0.1\"");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    /* Local wall clock, no zone: the CRI timestamp is believed instead. */
+    CHECK(!pl.has_ts);
+    CHECK(field_is(&pl, "client", "127.0.0.1"));
+    CHECK(field_is(&pl, "server", "localhost"));
+    CHECK(field_is(&pl, "request", "GET /missing-3 HTTP/1.1"));
+    CHECK(field_is(&pl, "host", "127.0.0.1"));
+    CHECK(pl.msg_len > 2 && memcmp(pl.msg, "*8", 2) == 0);
+
+    pl = run(TEXT_NGINX, "2026/08/24 10:48:57 [notice] 1#1: nginx/1.29.1");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_NOTICE);
+
+    /* The entrypoint's own chatter is neither format. */
+    CHECK(!run(TEXT_NGINX,
+               "/docker-entrypoint.sh: Configuration complete; ready for start up").matched);
+}
+
+static void test_nginx_auto_detected(void)
+{
+    static arena a;
+    static bool  ready;
+    if (!ready) {
+        arena_init(&a, 8192);
+        ready = true;
+    }
+    json_parse_config cfg = limits();
+    parsed_line       pl  = { 0 };
+
+    const char *acc = "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000] \"GET / HTTP/1.1\" 200 896 "
+                      "\"-\" \"Wget\" \"-\"";
+    CHECK(text_detect(&a, &cfg, acc, strlen(acc), &pl) == TEXT_NGINX);
+
+    memset(&pl, 0, sizeof(pl));
+    const char *err = "2026/08/24 10:49:01 [error] 44#44: *8 open() failed";
+    CHECK(text_detect(&a, &cfg, err, strlen(err), &pl) == TEXT_NGINX);
+}
+
 void suite_text(void)
 {
     test_run("text/spring-default-layout", test_spring_default_layout);
     test_run("text/spring-single-bracket", test_spring_single_bracket);
     test_run("text/spring-joined-trace", test_spring_joined_trace);
+    test_run("text/nginx-access-log", test_nginx_access_log);
+    test_run("text/nginx-error-log", test_nginx_error_log);
+    test_run("text/nginx-auto-detected", test_nginx_auto_detected);
     test_run("text/auto-detection-probe", test_auto_detection_probe);
     test_run("text/spring-boot2-layout", test_spring_boot2_layout);
     test_run("text/spring-boot35-layout", test_spring_boot35_layout);

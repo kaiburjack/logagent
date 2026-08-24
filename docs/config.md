@@ -147,6 +147,7 @@ honored now.)
 | `envoy` | Envoy's default access log | method, path, protocol, response code, byte counts, duration, user agent, authority, upstream |
 | `istio` | the Istio sidecar | all of the above, plus Istio's own tab-separated lines and Go's standard logger -- told apart per line |
 | `spring` | Spring Boot's default console format | the timestamp, the severity, and the pid, application, thread and logger as fields, with the message freed of all of it |
+| `nginx` | nginx's access ("combined") and error logs, told apart per line | the access side lifts the address, method, path, code, bytes and agent with the severity the status implies; the error side reads its own [level] and lifts the client/server/request context nginx appends |
 | `auto` | when nobody wants to say | probes each file's early lines against the parsers above, most specific first, and locks in the first that recognises one; a file nothing recognises ships plain messages, permanently |
 | `none` | the default | nothing; a non-JSON line is a message |
 
@@ -158,11 +159,12 @@ whole `logger=... t=... level=... msg=...` string as its message and no level
 at all, which is exactly how such logs look in a viewer that does not know the
 format.
 
-**An access log gets the severity its status code implies.** Envoy does not
-write one: `5xx` becomes `ERROR`, `4xx` becomes `WARNING`, `2xx` and `3xx`
-become `INFO`. This is the only place in the agent where a severity is inferred
-from something other than the application saying so, and it is here because the
-alternative is every access log line showing as "unknown" forever.
+**An access log gets the severity its status code implies.** Neither Envoy nor
+nginx writes one: `5xx` becomes `ERROR`, `4xx` becomes `WARNING`, `2xx` and
+`3xx` become `INFO`. Access logs are the only place in the agent where a
+severity is inferred from something other than the application saying so, and
+it is done because the alternative is every access log line showing as
+"unknown" forever.
 
 **Nothing is ever dropped for failing to parse.** JSON is tried first, then the
 container's text mode, and if neither recognises the line then the line is the

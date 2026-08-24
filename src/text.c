@@ -518,6 +518,304 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
     return true;
 }
 
+/* -------------------------------------------------------------- nginx -- */
+
+/* One container, two formats, told apart by their first bytes: the access
+ * log (stdout, "combined") opens with the client address, the error log
+ * (stderr) with a slash-dated local timestamp.
+ *
+ *   10.244.0.1 - - [24/Aug/2026:10:00:00 +0000] "GET / HTTP/1.1" 200 615 "-" "curl/8.0"
+ *   2026/08/24 10:00:00 [error] 29#29: *1 open() "..." failed (2: ...), client: 10.244.0.1, ...
+ *
+ * The docker entrypoint's own chatter matches neither and ships as plain
+ * messages, per the nothing-is-dropped rule. */
+
+static const char NGX_MONTHS[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+
+/* Days since the epoch for a civil date -- Howard Hinnant's algorithm, the
+ * same arithmetic rfc3339_parse uses internally but out of reach there. */
+static int64_t ngx_days_from_civil(int y, int m, int d)
+{
+    y -= m <= 2;
+    int      era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1);
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (int64_t)era * 146097 + (int64_t)doe - 719468;
+}
+
+static bool ngx_two(const char *s, int *out)
+{
+    if (s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9')
+        return false;
+    *out = (s[0] - '0') * 10 + (s[1] - '0');
+    return true;
+}
+
+/* [24/Aug/2026:10:00:00 +0000] -- the access log's clock, zone included, so
+ * unlike the error log's it is believed. `s` points after the '['. */
+static bool ngx_access_time(const char *s, size_t len, uint64_t *out_ns)
+{
+    int day, hh, mm, ss;
+    if (len < 26 || !ngx_two(s, &day) || s[2] != '/')
+        return false;
+    int mon = 0;
+    for (const char *m = NGX_MONTHS; *m; m += 3) {
+        mon++;
+        if (memcmp(s + 3, m, 3) == 0)
+            break;
+        if (mon == 12)
+            return false;
+    }
+    if (s[6] != '/')
+        return false;
+    int year = 0;
+    for (int i = 7; i < 11; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+        year = year * 10 + (s[i] - '0');
+    }
+    if (s[11] != ':' || !ngx_two(s + 12, &hh) || s[14] != ':' || !ngx_two(s + 15, &mm) ||
+        s[17] != ':' || !ngx_two(s + 18, &ss) || s[20] != ' ')
+        return false;
+    if ((s[21] != '+' && s[21] != '-') || len < 26)
+        return false;
+    int oh, om;
+    if (!ngx_two(s + 22, &oh) || !ngx_two(s + 24, &om))
+        return false;
+    int64_t off = (int64_t)oh * 3600 + (int64_t)om * 60;
+    if (s[21] == '-')
+        off = -off;
+
+    int64_t secs = ngx_days_from_civil(year, mon, day) * 86400 + hh * 3600 + mm * 60 + ss - off;
+    if (secs < 0)
+        return false;
+    *out_ns = (uint64_t)secs * 1000000000ull;
+    return true;
+}
+
+/* A quoted access-log token; `*i` past the closing quote on success. */
+static bool ngx_quoted(const char *line, size_t len, size_t *i, token *out)
+{
+    if (*i >= len || line[*i] != '"')
+        return false;
+    size_t start = *i + 1;
+    const char *close = memchr(line + start, '"', len - start);
+    if (!close)
+        return false;
+    out->s   = line + start;
+    out->len = (size_t)(close - (line + start));
+    *i       = (size_t)(close - line) + 1;
+    return true;
+}
+
+static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, const char *line,
+                               size_t len, parsed_line *out)
+{
+    /* $remote_addr - $remote_user [time] "request" status bytes "ref" "ua" */
+    const char *sp = memchr(line, ' ', len);
+    if (!sp || sp == line)
+        return false;
+    size_t addr_len = (size_t)(sp - line);
+    size_t i        = addr_len;
+    if (i + 3 >= len || memcmp(line + i, " - ", 3) != 0)
+        return false;
+    i += 3;
+    size_t user = i;
+    while (i < len && line[i] != ' ')
+        i++;
+    if (i >= len || i == user)
+        return false;
+    size_t user_len = i - user;
+    i++;
+
+    if (i >= len || line[i] != '[')
+        return false;
+    const char *close = memchr(line + i, ']', len - i);
+    if (!close)
+        return false;
+    if (!ngx_access_time(line + i + 1, (size_t)(close - (line + i + 1)), &out->ts_ns))
+        return false;
+    i = (size_t)(close - line) + 1;
+    if (i >= len || line[i] != ' ')
+        return false;
+    i++;
+
+    token req;
+    if (!ngx_quoted(line, len, &i, &req))
+        return false;
+    if (i >= len || line[i] != ' ')
+        return false;
+    i++;
+
+    size_t st = i;
+    while (i < len && line[i] >= '0' && line[i] <= '9')
+        i++;
+    size_t st_len = i - st;
+    if (st_len < 3 || i >= len || line[i] != ' ')
+        return false;
+    i++;
+    size_t by = i;
+    while (i < len && ((line[i] >= '0' && line[i] <= '9') || line[i] == '-'))
+        i++;
+    size_t by_len = i - by;
+    if (by_len == 0)
+        return false;
+
+    token ref = { NULL, 0 }, ua = { NULL, 0 };
+    if (i < len && line[i] == ' ') {
+        i++;
+        if (ngx_quoted(line, len, &i, &ref) && i < len && line[i] == ' ') {
+            i++;
+            (void)ngx_quoted(line, len, &i, &ua);
+        }
+    }
+
+    out->has_ts = true;
+    add_field(scratch, out, cfg, "remote_addr", 11, line, addr_len);
+    if (!(user_len == 1 && line[user] == '-'))
+        add_field(scratch, out, cfg, "user", 4, line + user, user_len);
+
+    /* "GET /path HTTP/1.1" split into what people route on. */
+    const char *m1 = memchr(req.s, ' ', req.len);
+    if (m1) {
+        add_field(scratch, out, cfg, "method", 6, req.s, (size_t)(m1 - req.s));
+        const char *path     = m1 + 1;
+        size_t      path_len = req.len - (size_t)(path - req.s);
+        const char *m2       = memchr(path, ' ', path_len);
+        if (m2) {
+            add_field(scratch, out, cfg, "protocol", 8, m2 + 1,
+                      path_len - (size_t)(m2 + 1 - path));
+            path_len = (size_t)(m2 - path);
+        }
+        add_field(scratch, out, cfg, "path", 4, path, path_len);
+    }
+    add_field(scratch, out, cfg, "response_code", 13, line + st, st_len);
+    if (!(by_len == 1 && line[by] == '-'))
+        add_field(scratch, out, cfg, "bytes", 5, line + by, by_len);
+    if (ref.len && !(ref.len == 1 && ref.s[0] == '-'))
+        add_field(scratch, out, cfg, "referer", 7, ref.s, ref.len);
+    if (ua.len && !(ua.len == 1 && ua.s[0] == '-'))
+        add_field(scratch, out, cfg, "user_agent", 10, ua.s, ua.len);
+
+    /* Derived, exactly as the envoy parser derives it and for the same
+     * reason: an access log reports no severity of its own. */
+    switch (line[st]) {
+    case '5': out->severity = LOG_SEV_ERROR; break;
+    case '4': out->severity = LOG_SEV_WARN; break;
+    case '2':
+    case '3': out->severity = LOG_SEV_INFO; break;
+    default: break;
+    }
+
+    out->msg     = line;
+    out->msg_len = len;
+    out->matched = true;
+    return true;
+}
+
+static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, const char *line,
+                              size_t len, parsed_line *out)
+{
+    /* YYYY/MM/DD HH:MM:SS [level] pid#tid: message, key: value, ... */
+    int mo, dd, hh, mi, ss;
+    if (len < 22)
+        return false;
+    for (int i = 0; i < 4; i++)
+        if (line[i] < '0' || line[i] > '9')
+            return false;
+    if (line[4] != '/' || !ngx_two(line + 5, &mo) || line[7] != '/' || !ngx_two(line + 8, &dd) ||
+        line[10] != ' ' || !ngx_two(line + 11, &hh) || line[13] != ':' ||
+        !ngx_two(line + 14, &mi) || line[16] != ':' || !ngx_two(line + 17, &ss) ||
+        line[19] != ' ' || line[20] != '[')
+        return false;
+    /* Local wall clock with no zone: the shape is checked, the CRI timestamp
+     * is believed -- the Boot 2 rule, for the Boot 2 reason. */
+
+    const char *close = memchr(line + 20, ']', len - 20);
+    if (!close)
+        return false;
+    size_t lvl     = 21;
+    size_t lvl_len = (size_t)(close - line) - lvl;
+
+    static const struct {
+        const char  *name;
+        log_severity sev;
+    } LEVELS[] = {
+        { "debug", LOG_SEV_DEBUG }, { "info", LOG_SEV_INFO },   { "notice", LOG_SEV_NOTICE },
+        { "warn", LOG_SEV_WARN },   { "error", LOG_SEV_ERROR }, { "crit", LOG_SEV_FATAL },
+        { "alert", LOG_SEV_FATAL }, { "emerg", LOG_SEV_FATAL },
+    };
+    log_severity sev   = LOG_SEV_UNKNOWN;
+    for (size_t k = 0; k < LA_ARRAY_LEN(LEVELS); k++) {
+        if (lvl_len == strlen(LEVELS[k].name) &&
+            memcmp(line + lvl, LEVELS[k].name, lvl_len) == 0) {
+            sev = LEVELS[k].sev;
+            break;
+        }
+    }
+    if (sev == LOG_SEV_UNKNOWN)
+        return false;
+
+    /* Past "pid#tid: " to the message. */
+    size_t i = (size_t)(close - line) + 1;
+    if (i >= len || line[i] != ' ')
+        return false;
+    i++;
+    size_t pid = i;
+    while (i < len && line[i] != ':' && line[i] != ' ')
+        i++;
+    if (i == pid || i >= len || line[i] != ':' || !memchr(line + pid, '#', i - pid))
+        return false;
+    i++;
+    if (i < len && line[i] == ' ')
+        i++;
+
+    /* The context nginx appends -- ", client: 1.2.3.4, server: x, request:
+     * "GET ...", host: "x"" -- lifted so a rule can route on it, with the
+     * message kept whole the way the access parsers keep theirs. */
+    static const char *const TAIL[] = { "client", "server", "request", "host",
+                                        "upstream", "referrer" };
+    for (size_t k = 0; k < LA_ARRAY_LEN(TAIL); k++) {
+        const char *key  = TAIL[k];
+        size_t      klen = strlen(key);
+        for (size_t at = i; at + klen + 4 < len; at++) {
+            if (line[at] != ',' || line[at + 1] != ' ')
+                continue;
+            if (memcmp(line + at + 2, key, klen) != 0 || line[at + 2 + klen] != ':' ||
+                line[at + 3 + klen] != ' ')
+                continue;
+            size_t vs = at + 4 + klen;
+            size_t ve = vs;
+            if (vs < len && line[vs] == '"') {
+                vs++;
+                const char *q = memchr(line + vs, '"', len - vs);
+                ve            = q ? (size_t)(q - line) : len;
+            } else {
+                while (ve < len && line[ve] != ',')
+                    ve++;
+            }
+            if (ve > vs)
+                add_field(scratch, out, cfg, key, klen, line + vs, ve - vs);
+            break;
+        }
+    }
+
+    out->severity = sev;
+    out->msg      = line + i;
+    out->msg_len  = len - i;
+    out->matched  = true;
+    return true;
+}
+
+static bool parse_nginx_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                             size_t len, parsed_line *out)
+{
+    if (len > 4 && line[4] == '/')
+        return parse_nginx_error(scratch, cfg, line, len, out);
+    return parse_nginx_access(scratch, cfg, line, len, out);
+}
+
 /* ------------------------------------------------------------- spring -- */
 
 /* Spring Boot's default console line:
@@ -666,6 +964,7 @@ bool text_mode_from_name(const char *name, text_mode *out)
         { "istio", TEXT_ISTIO },
         { "envoy", TEXT_ENVOY },
         { "spring", TEXT_SPRING },
+        { "nginx", TEXT_NGINX },
         { "auto", TEXT_AUTO },
     };
     for (size_t i = 0; i < LA_ARRAY_LEN(NAMES); i++) {
@@ -684,6 +983,7 @@ const char *text_mode_name(text_mode mode)
     case TEXT_ISTIO:  return "istio";
     case TEXT_ENVOY:  return "envoy";
     case TEXT_SPRING: return "spring";
+    case TEXT_NGINX:  return "nginx";
     case TEXT_AUTO:   return "auto";
     case TEXT_NONE:   break;
     }
@@ -719,6 +1019,9 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
 
     case TEXT_SPRING:
         return parse_spring_line(scratch, cfg, line, len, out);
+
+    case TEXT_NGINX:
+        return parse_nginx_line(scratch, cfg, line, len, out);
 
     case TEXT_AUTO: /* resolved by text_detect before parsing gets here */
     case TEXT_NONE:
@@ -780,6 +1083,8 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
         return TEXT_SPRING;
     if (line[0] == '[' && parse_envoy_line(scratch, cfg, line, len, out))
         return TEXT_ENVOY;
+    if (parse_nginx_line(scratch, cfg, line, len, out))
+        return TEXT_NGINX;
     if (parse_istio_line(scratch, cfg, line, len, out))
         return TEXT_ISTIO;
     /* logfmt last, and only for a line that is pairs through and through:

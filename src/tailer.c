@@ -254,15 +254,17 @@ static bool deliver(tailer *t, source *src, entry *e)
 {
     const multiline_rule *r = rule_for(t, src);
 
-    /* ML_AUTO resolves against what this file has shown so far. The lock is
-     * on the source, not the rule: the rule object is shared between every
-     * file it matches, and one file leading with timestamps says nothing
-     * about another. */
+    /* ML_AUTO resolves against what this stream of this file has shown so
+     * far. The lock is on the source and the stream, not the rule: the rule
+     * object is shared between every file it matches, and within a file the
+     * two streams are separate conversations -- one dating its lines says
+     * nothing about the other. */
     multiline_mode mode = r ? r->mode : ML_NONE;
     if (mode == ML_AUTO) {
-        if (!src->ml_auto_ts && multiline_leads_timestamp(e->msg, e->msg_len))
-            src->ml_auto_ts = true;
-        mode = src->ml_auto_ts ? ML_TIMESTAMP : ML_NONE;
+        bool *lock = &src->ml_auto_ts[e->stream == LOG_STREAM_STDERR ? 1 : 0];
+        if (!*lock && multiline_leads_timestamp(e->msg, e->msg_len))
+            *lock = true;
+        mode = *lock ? ML_TIMESTAMP : ML_NONE;
     }
 
     if (mode == ML_NONE || !multiline_active(r)) {
