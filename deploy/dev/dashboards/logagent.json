@@ -143,6 +143,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "records/s",
+          "min": 0,
           "decimals": 2,
           "color": {
             "mode": "thresholds"
@@ -201,6 +202,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
+          "min": 0,
           "decimals": 0,
           "color": {
             "mode": "thresholds"
@@ -263,6 +265,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "reqps",
+          "min": 0,
           "decimals": 2,
           "color": {
             "mode": "thresholds"
@@ -325,6 +328,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
+          "min": 0,
           "decimals": 0,
           "color": {
             "mode": "thresholds"
@@ -383,6 +387,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
+          "min": 0,
           "color": {
             "mode": "thresholds"
           },
@@ -448,6 +453,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "s",
+          "min": 0,
           "color": {
             "mode": "thresholds"
           },
@@ -1418,6 +1424,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "Bps",
+          "min": 0,
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "smooth",
@@ -2377,6 +2384,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
+          "min": 0,
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "smooth",
@@ -2961,6 +2969,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
+          "min": 0,
           "decimals": 0,
           "color": {
             "mode": "thresholds"
@@ -3460,6 +3469,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
+          "min": 0,
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "smooth",
@@ -4604,6 +4614,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
+          "min": 0,
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "smooth",
@@ -4671,6 +4682,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
+          "min": 0,
           "color": {
             "mode": "fixed",
             "fixedColor": "text"
