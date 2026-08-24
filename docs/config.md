@@ -1380,8 +1380,8 @@ none of it can be rebuilt underneath work that is already in flight. A reload th
 is refused whole, naming the setting:
 
 `input.pods_dir` · `input.read_chunk` · `input.max_line_bytes` · `input.max_record_bytes` ·
-`input.inflight_per_file` · `checkpoint.path` · `telemetry.listen` · the set of sinks,
-including a sink's `type`, `url`, `labels` and `label_fields`
+`input.inflight_per_file` · `input.skip_unrouted` · `checkpoint.path` · `telemetry.listen` ·
+the set of sinks, including a sink's `type`, `url`, `labels` and `label_fields`
 
 And all of `enrich.kubernetes.*` — `enabled`, `source`, `resync`, `startup_grace`,
 `max_labels_per_pod`, `max_pods`, `endpoint`, `ca_file`, `token_file`, `insecure`, `plaintext`

@@ -494,6 +494,17 @@ static void test_reload_rules(void)
         config_free(resized);
     }
 
+    /* The unrouted-file policy is wired into the watcher once, at startup. */
+    config *unrouted = load("input: { pods_dir: /a, skip_unrouted: false }\n"
+                            "checkpoint: { path: /p }\n");
+    CHECK(unrouted != NULL);
+    if (unrouted) {
+        err[0] = '\0';
+        CHECK(!config_reload_ok(base, unrouted, err, sizeof(err)));
+        CHECK(strstr(err, "skip_unrouted") != NULL);
+        config_free(unrouted);
+    }
+
     config *extra_sink = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
                               "sinks:\n  - { name: a, type: stdout }\n"
                               "  - { name: b, type: stdout }\n"

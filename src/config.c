@@ -2363,6 +2363,10 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
           "input.max_record_bytes" },
         { cur->input.inflight_per_file != next->input.inflight_per_file,
           "input.inflight_per_file" },
+        /* The watcher's accept and routes-nowhere callbacks are startup
+         * wiring, like the listener socket: watcher_reconfigure applies
+         * neither, so a flipped value here would be accepted and ignored. */
+        { cur->input.skip_unrouted != next->input.skip_unrouted, "input.skip_unrouted" },
 
         /* The apiserver watch is built once, at startup, from all of these --
          * there is no k8s_reconfigure -- so a reload that changed one would be
