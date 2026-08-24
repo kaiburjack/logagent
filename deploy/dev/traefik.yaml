@@ -1,0 +1,68 @@
+# Traefik v3 in front of the demo nginx: the zerolog console voice (colors
+# on, which is its default even piped) and the CLF access log the nginx
+# parser reads with its longer tail.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: traefik-dynamic
+  namespace: demo
+data:
+  dyn.yml: |
+    http:
+      routers:
+        web:
+          rule: PathPrefix(`/`)
+          service: nginx
+      services:
+        nginx:
+          loadBalancer:
+            servers:
+              - url: http://nginx.demo.svc.cluster.local:80/
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: traefik
+  namespace: demo
+  labels: {app: traefik}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: traefik}
+  template:
+    metadata:
+      labels: {app: traefik}
+    spec:
+      containers:
+        - name: traefik
+          image: docker.io/library/traefik:v3.3
+          args:
+            - --entrypoints.web.address=:80
+            - --providers.file.filename=/etc/traefik-dyn/dyn.yml
+            - --accesslog=true
+            - --log.level=INFO
+          ports:
+            - {containerPort: 80}
+          startupProbe:
+            tcpSocket: {port: 80}
+            periodSeconds: 1
+            failureThreshold: 60
+          volumeMounts:
+            - {name: dyn, mountPath: /etc/traefik-dyn}
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}
+        - name: traffic
+          image: docker.io/library/busybox:1.36
+          command: ["sh", "-c"]
+          args:
+            - |
+              sleep 5
+              while true; do
+                wget -qO- http://127.0.0.1/ >/dev/null 2>&1
+                wget -qO- http://127.0.0.1/missing-t >/dev/null 2>&1
+                sleep 3
+              done
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+      volumes:
+        - {name: dyn, configMap: {name: traefik-dynamic}}

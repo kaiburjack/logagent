@@ -41,6 +41,8 @@ typedef enum {
     TEXT_KLOG,
     TEXT_NATS,
     TEXT_REDIS,
+    TEXT_ZEROLOG,
+    TEXT_HAPROXY,
     /* Not a format: an instruction to find one. Each file's early lines are
      * probed against the parsers, most specific first, and the first that
      * recognises one is locked in for the file. Until something matches,

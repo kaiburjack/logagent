@@ -741,6 +741,153 @@ static void test_logrus_reads_as_logfmt(void)
     CHECK(field_is(&pl, "operation_name", "exec git"));
 }
 
+/* zerolog's console encoding, Traefik v3's default voice. Its clock has a
+ * zone, so unlike most consoles it is believed. */
+static void test_zerolog_console(void)
+{
+    parsed_line pl = run(TEXT_ZEROLOG, "2024-04-09T06:49:32Z INF Stats collection is enabled.");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(pl.has_ts);
+    CHECK(pl.msg_len == 28 && memcmp(pl.msg, "Stats collection is enabled.", 28) == 0);
+
+    /* Context pairs at the tail, the error's escapes resolved. */
+    pl = run(TEXT_ZEROLOG,
+             "2024-05-09T14:49:01Z ERR error=\"service \\\"redacted\\\" error: port is "
+             "missing\" container=redacted-szcg providerName=swarm");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    CHECK(field_is(&pl, "error", "service \"redacted\" error: port is missing"));
+    CHECK(field_is(&pl, "providerName", "swarm"));
+    CHECK_U64(pl.msg_len, 0);
+
+    /* The caller segment debug level adds, and a bare error value. */
+    pl = run(TEXT_ZEROLOG,
+             "2024-11-25T21:40:19+01:00 ERR "
+             "github.com/traefik/traefik/v3/pkg/server/router/tcp/router.go:407 > "
+             "Error while peeking client hello bytes error=EOF");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    CHECK(field_is(&pl, "caller",
+                   "github.com/traefik/traefik/v3/pkg/server/router/tcp/router.go:407"));
+    CHECK(field_is(&pl, "error", "EOF"));
+    CHECK(pl.msg_len == 38 && memcmp(pl.msg, "Error while peeking", 19) == 0);
+
+    /* The colors are on by default, even piped into a container. */
+    pl = run(TEXT_ZEROLOG,
+             "\x1b[90m2024-04-09T06:49:32Z\x1b[0m \x1b[32mINF\x1b[0m "
+             "\x1b[1mStats collection is enabled.\x1b[0m");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(pl.msg_len == 28 && memcmp(pl.msg, "Stats collection is enabled.", 28) == 0);
+
+    /* The mode is a cascade: a Traefik container's access-log voice parses
+     * through the same nginx CLF reader the AUTO probe would pick. */
+    pl = run(TEXT_ZEROLOG,
+             "172.24.0.1 - - [14/Aug/2022:00:00:00 +0000] \"GET / HTTP/1.1\" 200 691 \"-\" "
+             "\"-\" 6 \"whoami@docker\" \"http://172.24.0.2:80\" 1ms");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "router", "whoami@docker"));
+
+    /* A four-letter token is somebody else's level. */
+    CHECK(!run(TEXT_ZEROLOG, "2024-04-09T06:49:32Z INFO not zerolog").matched);
+    CHECK(!run(TEXT_ZEROLOG, "prose that starts with words").matched);
+}
+
+/* Traefik's access log is nginx's CLF with a longer tail; the nginx parser
+ * reads it and lifts the extras. */
+static void test_traefik_clf_reads_as_nginx(void)
+{
+    parsed_line pl =
+        run(TEXT_NGINX,
+            "172.24.0.1 - - [14/Aug/2022:00:00:00 +0000] \"GET / HTTP/1.1\" 200 691 \"-\" "
+            "\"-\" 6 \"whoami@docker\" \"http://172.24.0.2:80\" 1ms");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(pl.has_ts);
+    CHECK(field_is(&pl, "response_code", "200"));
+    CHECK(field_is(&pl, "request_count", "6"));
+    CHECK(field_is(&pl, "router", "whoami@docker"));
+    CHECK(field_is(&pl, "service_url", "http://172.24.0.2:80"));
+    CHECK(field_is(&pl, "duration_ms", "1"));
+
+    /* And plain nginx lines gain nothing. */
+    pl = run(TEXT_NGINX,
+             "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000] \"GET / HTTP/1.1\" 200 896 \"-\" "
+             "\"Wget\" \"-\"");
+    CHECK(pl.matched);
+    CHECK(!field_is(&pl, "request_count", "6"));
+}
+
+/* haproxy's three voices: the padded stderr diagnostics, the httplog and
+ * tcplog traffic lines, and the kubernetes-ingress controller's own log. */
+static void test_haproxy_console(void)
+{
+    parsed_line pl = run(TEXT_HAPROXY, "[NOTICE]   (1) : New worker (8) forked");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_NOTICE);
+    CHECK(pl.msg_len == 21 && memcmp(pl.msg, "New worker (8) forked", 21) == 0);
+
+    pl = run(TEXT_HAPROXY, "[ALERT]    (8) : [haproxy.main()] Cannot chroot(/dummydir).");
+    CHECK(pl.matched && pl.severity == LOG_SEV_FATAL);
+
+    pl = run(TEXT_HAPROXY, "[WARNING]  (1) : Current worker (8) exited with code 1 (Exit)");
+    CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
+
+    /* Releases before 2.4 kept a day-of-year clock in the middle. */
+    pl = run(TEXT_HAPROXY, "[NOTICE] 283/143500 (1) : New worker #1 (8) forked");
+    CHECK(pl.matched && pl.severity == LOG_SEV_NOTICE);
+    CHECK(pl.msg_len == 24 && memcmp(pl.msg, "New worker #1 (8) forked", 24) == 0);
+
+    /* httplog: status-led severity, the request split into fields. */
+    pl = run(TEXT_HAPROXY,
+             "127.0.0.1:33318 [15/Oct/2003:08:31:57.130] px-http px-http/srv1 "
+             "6559/0/7/147/6723 200 243 - - ---- 5/3/3/1/0 0/0 \"HEAD / HTTP/1.0\"");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(!pl.has_ts);
+    CHECK(field_is(&pl, "frontend", "px-http"));
+    CHECK(field_is(&pl, "backend", "px-http"));
+    CHECK(field_is(&pl, "server", "srv1"));
+    CHECK(field_is(&pl, "response_code", "200"));
+    CHECK(field_is(&pl, "bytes", "243"));
+    CHECK(field_is(&pl, "method", "HEAD"));
+    CHECK(field_is(&pl, "path", "/"));
+    CHECK(field_is(&pl, "protocol", "HTTP/1.0"));
+
+    pl = run(TEXT_HAPROXY,
+             "haproxy[674]: 127.0.0.1:33320 [15/Oct/2003:08:32:17.925] px-http px-http/srv1 "
+             "9/0/7/14/30 502 243 - - PH-- 3/2/2/0/0 0/0 \"GET /cgi-bin/bug.cgi? HTTP/1.0\"");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+    CHECK(field_is(&pl, "path", "/cgi-bin/bug.cgi?"));
+
+    /* A connection that never reached a server: -1 status, empty request. */
+    pl = run(TEXT_HAPROXY,
+             "127.0.0.1:34548 [15/Oct/2003:15:18:55.798] px-http px-http/<NOSRV> "
+             "-1/-1/-1/-1/8490 -1 0 - - CR-- 2/2/2/0/0 0/0 \"\"");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+    CHECK(field_is(&pl, "server", "<NOSRV>"));
+
+    /* tcplog: three timers, no request. */
+    pl = run(TEXT_HAPROXY,
+             "127.0.0.1:34550 [15/Oct/2003:15:24:28.312] px-tcp px-tcp/srv1 0/0/5007 0 cD "
+             "0/0/0/0/0 0/0");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "frontend", "px-tcp"));
+
+    /* The ingress controller's own Go log shares the stream. */
+    pl = run(TEXT_HAPROXY,
+             "2024/07/26 20:23:24 INFO    controller/monitor.go:118  restart required : "
+             "auxiliary configuration file created");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "caller", "controller/monitor.go:118"));
+    CHECK(pl.msg_len > 16 && memcmp(pl.msg, "restart required", 16) == 0);
+
+    /* An unleveled banner line is prose. */
+    CHECK(!run(TEXT_HAPROXY, "2021/02/03 17:19:42 HAProxy Ingress Controller v1.5.0 a5e81ae")
+               .matched);
+}
+
 /* nats-server, which argo-events' eventbus pods run verbatim. */
 static void test_nats_console(void)
 {
@@ -808,6 +955,19 @@ static void test_new_formats_auto_detected(void)
     memset(&pl, 0, sizeof(pl));
     const char *redis = "1:M 06 Jan 2021 02:19:16.201 * Ready to accept connections";
     CHECK(text_detect(&a, &cfg, redis, strlen(redis), &pl) == TEXT_REDIS);
+
+    memset(&pl, 0, sizeof(pl));
+    const char *zl = "2024-04-09T06:49:32Z INF Stats collection is enabled.";
+    CHECK(text_detect(&a, &cfg, zl, strlen(zl), &pl) == TEXT_ZEROLOG);
+
+    memset(&pl, 0, sizeof(pl));
+    const char *hap = "127.0.0.1:33318 [15/Oct/2003:08:31:57.130] px-http px-http/srv1 "
+                      "6559/0/7/147/6723 200 243 - - ---- 5/3/3/1/0 0/0 \"HEAD / HTTP/1.0\"";
+    CHECK(text_detect(&a, &cfg, hap, strlen(hap), &pl) == TEXT_HAPROXY);
+
+    memset(&pl, 0, sizeof(pl));
+    const char *hd = "[NOTICE]   (1) : New worker (8) forked";
+    CHECK(text_detect(&a, &cfg, hd, strlen(hd), &pl) == TEXT_HAPROXY);
 
     /* An Argo CD logrus line lands on logfmt, as it always has. */
     memset(&pl, 0, sizeof(pl));
@@ -894,6 +1054,9 @@ void suite_text(void)
     test_run("text/klog-console", test_klog_console);
     test_run("text/slog-reads-as-logfmt", test_slog_text_reads_as_logfmt);
     test_run("text/logrus-reads-as-logfmt", test_logrus_reads_as_logfmt);
+    test_run("text/zerolog-console", test_zerolog_console);
+    test_run("text/traefik-clf-reads-as-nginx", test_traefik_clf_reads_as_nginx);
+    test_run("text/haproxy-console", test_haproxy_console);
     test_run("text/nats-console", test_nats_console);
     test_run("text/redis-console", test_redis_console);
     test_run("text/new-formats-auto-detected", test_new_formats_auto_detected);

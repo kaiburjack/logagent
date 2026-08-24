@@ -734,6 +734,59 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
         }
     }
 
+    /* Traefik's CLF keeps going where nginx stops:
+     *   ... "-" "-" 6 "whoami@docker" "http://172.24.0.2:80" 1ms
+     * request count, router, service URL (quoted or bare), duration. Lifted
+     * only when the whole tail parses; anything else stays ignored, which is
+     * what it was before Traefik came along. */
+    if (i < len && line[i] == ' ') {
+        size_t save = i;
+        i++;
+        size_t rc = i;
+        while (i < len && line[i] >= '0' && line[i] <= '9')
+            i++;
+        size_t rc_len = i - rc;
+        token  router = { NULL, 0 }, svc = { NULL, 0 };
+        bool   ok     = rc_len > 0 && i < len && line[i] == ' ';
+        if (ok) {
+            i++;
+            ok = ngx_quoted(line, len, &i, &router);
+        }
+        if (ok && i < len && line[i] == ' ') {
+            i++;
+            if (!ngx_quoted(line, len, &i, &svc)) {
+                svc.s = line + i;
+                while (i < len && line[i] != ' ')
+                    i++;
+                svc.len = (size_t)(line + i - svc.s);
+            }
+        } else {
+            ok = false;
+        }
+        size_t dur = 0, dur_len = 0;
+        if (ok && i < len && line[i] == ' ') {
+            i++;
+            dur = i;
+            while (i < len && line[i] >= '0' && line[i] <= '9')
+                i++;
+            dur_len = i - dur;
+            ok      = dur_len > 0 && i + 2 == len && line[i] == 'm' && line[i + 1] == 's';
+        } else {
+            ok = false;
+        }
+        if (ok) {
+            add_field(scratch, out, cfg, "request_count", 13, line + rc, rc_len);
+            if (!(router.len == 1 && router.s[0] == '-'))
+                add_field(scratch, out, cfg, "router", 6, router.s, router.len);
+            if (!(svc.len == 1 && svc.s[0] == '-'))
+                add_field(scratch, out, cfg, "service_url", 11, svc.s, svc.len);
+            add_field(scratch, out, cfg, "duration_ms", 11, line + dur, dur_len);
+            i = len;
+        } else {
+            i = save;
+        }
+    }
+
     out->has_ts = true;
     add_field(scratch, out, cfg, "remote_addr", 11, line, addr_len);
     if (!(user_len == 1 && line[user] == '-'))
@@ -1174,6 +1227,476 @@ static bool parse_nextjs_line(arena *scratch, const json_parse_config *cfg, cons
 
 /* ----------------------------------------------------------------- api -- */
 
+/* -------------------------------------------------------------- zerolog -- */
+
+/* zerolog's console encoding, which Traefik v3 writes by default:
+ *
+ *   2024-04-09T06:49:32Z INF Stats collection is enabled.
+ *   2024-05-09T14:49:01Z ERR error="service "x" error: port is missing" container=x providerName=swarm
+ *   2024-11-25T21:40:19+01:00 ERR pkg/server/router/tcp/router.go:407 > Error while peeking error=EOF
+ *
+ * An RFC3339 clock with a zone -- believed -- a three-letter level, an
+ * optional caller ending in " > " at debug level, then the message with the
+ * context pairs, alphabetized, at its tail. The colors are on by default
+ * even piped into a container, so escapes are stripped before parsing. */
+static const char *strip_ansi(arena *scratch, const char *s, size_t *len)
+{
+    char *dst = arena_alloc(scratch, *len);
+    if (!dst)
+        return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < *len;) {
+        if (s[i] == 0x1b && i + 1 < *len && s[i + 1] == '[') {
+            i += 2;
+            while (i < *len && (s[i] < 0x40 || s[i] > 0x7e))
+                i++;
+            if (i < *len)
+                i++; /* the final byte, 'm' for a color */
+            continue;
+        }
+        dst[o++] = s[i++];
+    }
+    *len = o;
+    return dst;
+}
+
+static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                               size_t len, parsed_line *out)
+{
+    if (len == 0 || (line[0] != 0x1b && (line[0] < '0' || line[0] > '9')))
+        return false;
+    if (memchr(line, 0x1b, len)) {
+        size_t      plain_len = len;
+        const char *plain     = strip_ansi(scratch, line, &plain_len);
+        if (!plain)
+            return false;
+        line = plain;
+        len  = plain_len;
+    }
+
+    const char *sp = memchr(line, ' ', len);
+    if (!sp)
+        return false;
+    uint64_t ts_ns;
+    if (!rfc3339_parse(line, (size_t)(sp - line), &ts_ns))
+        return false;
+
+    size_t i = (size_t)(sp - line) + 1;
+    if (i + 3 > len)
+        return false;
+    static const struct {
+        char         tag[4];
+        log_severity sev;
+    } LVL[] = {
+        { "TRC", LOG_SEV_TRACE }, { "DBG", LOG_SEV_DEBUG }, { "INF", LOG_SEV_INFO },
+        { "WRN", LOG_SEV_WARN },  { "ERR", LOG_SEV_ERROR }, { "FTL", LOG_SEV_FATAL },
+        { "PNC", LOG_SEV_FATAL },
+    };
+    log_severity sev   = LOG_SEV_INFO;
+    bool         found = false;
+    for (size_t t = 0; t < LA_ARRAY_LEN(LVL) && !found; t++) {
+        if (memcmp(line + i, LVL[t].tag, 3) == 0) {
+            sev   = LVL[t].sev;
+            found = true;
+        }
+    }
+    if (!found || (i + 3 < len && line[i + 3] != ' '))
+        return false;
+    i += 3;
+    while (i < len && line[i] == ' ')
+        i++;
+
+    /* The caller, when the level is debug: one token ending " > ". */
+    if (i < len) {
+        size_t tok = i;
+        while (tok < len && line[tok] != ' ')
+            tok++;
+        if (tok + 2 < len && line[tok + 1] == '>' && line[tok + 2] == ' ' &&
+            memchr(line + i, ':', tok - i)) {
+            add_field(scratch, out, cfg, "caller", 6, line + i, tok - i);
+            i = tok + 3;
+        }
+    }
+
+    /* The pairs sit at the message's tail, so the message is everything
+     * before the longest suffix of key=value tokens -- the same judgement
+     * istio's trailing chunk gets. */
+    size_t run = len; /* start of the trailing pair run; len = none */
+    size_t at  = i;
+    while (at < len) {
+        while (at < len && line[at] == ' ')
+            at++;
+        if (at >= len)
+            break;
+        size_t tok = at;
+        size_t key = at;
+        while (at < len && key_char(line[at]))
+            at++;
+        bool pair = at > key && at < len && line[at] == '=';
+        if (pair) {
+            at++;
+            if (at < len && line[at] == '"') {
+                at++;
+                while (at < len && line[at] != '"') {
+                    if (line[at] == '\\' && at + 1 < len)
+                        at++;
+                    at++;
+                }
+                if (at < len)
+                    at++;
+            } else {
+                while (at < len && line[at] != ' ')
+                    at++;
+            }
+            if (run == len)
+                run = tok;
+        } else {
+            while (at < len && line[at] != ' ')
+                at++;
+            run = len;
+        }
+    }
+
+    size_t msg_end = run;
+    while (msg_end > i && line[msg_end - 1] == ' ')
+        msg_end--;
+    if (run < len)
+        lift_logfmt(scratch, out, cfg, line + run, len - run);
+
+    out->ts_ns    = ts_ns;
+    out->has_ts   = true;
+    out->severity = sev;
+    out->msg      = line + i;
+    out->msg_len  = msg_end - i;
+    out->matched  = true;
+    return true;
+}
+
+/* -------------------------------------------------------------- haproxy -- */
+
+/* haproxy's voices, all of which share a container's stream:
+ *
+ *   [NOTICE]   (1) : New worker (8) forked
+ *   [ALERT]    (1) : config : parsing [/etc/haproxy.cfg:13] : ...
+ *   127.0.0.1:33318 [15/Oct/2003:08:31:57.130] px-http px-http/srv1 6559/0/7/147/6723 200 243 - - ---- 5/3/3/1/0 0/0 "HEAD / HTTP/1.0"
+ *   127.0.0.1:34550 [15/Oct/2003:15:24:28.312] px-tcp px-tcp/srv1 0/0/5007 0 cD 0/0/0/0/0 0/0
+ *   2024/07/26 20:23:24 INFO    controller/monitor.go:118  restart required
+ *
+ * The bracketed diagnostics (stderr, label padded to ten columns, the old
+ * releases with a day-of-year clock in between), the httplog and tcplog
+ * traffic lines as `log stdout format raw` emits them -- their clock is
+ * local and zoneless, so never believed -- and the kubernetes-ingress
+ * controller's own Go log. An optional "haproxy[pid]: " tag is stripped. */
+static bool haproxy_diag(arena *scratch, const json_parse_config *cfg, const char *line,
+                         size_t len, parsed_line *out)
+{
+    (void)scratch;
+    (void)cfg;
+    static const struct {
+        const char  *name;
+        size_t       len;
+        log_severity sev;
+    } LABELS[] = {
+        { "ALERT", 5, LOG_SEV_FATAL },
+        { "WARNING", 7, LOG_SEV_WARN },
+        { "NOTICE", 6, LOG_SEV_NOTICE },
+        { "DIAG", 4, LOG_SEV_DEBUG },
+    };
+    if (len < 8 || line[0] != '[')
+        return false;
+    size_t       i   = 0;
+    log_severity sev = LOG_SEV_INFO;
+    bool         found = false;
+    for (size_t t = 0; t < LA_ARRAY_LEN(LABELS) && !found; t++) {
+        if (len > LABELS[t].len + 2 && memcmp(line + 1, LABELS[t].name, LABELS[t].len) == 0 &&
+            line[1 + LABELS[t].len] == ']') {
+            sev = LABELS[t].sev;
+            i   = LABELS[t].len + 2;
+            found = true;
+        }
+    }
+    if (!found)
+        return false;
+    while (i < len && line[i] == ' ')
+        i++;
+    /* Releases before 2.4 put a day-of-year clock here: 283/143500. */
+    if (i + 10 < len && line[i] >= '0' && line[i] <= '9') {
+        size_t d = i;
+        while (d < len && line[d] >= '0' && line[d] <= '9')
+            d++;
+        if (d - i == 3 && d < len && line[d] == '/') {
+            d++;
+            size_t h = d;
+            while (d < len && line[d] >= '0' && line[d] <= '9')
+                d++;
+            if (d - h == 6 && d < len && line[d] == ' ') {
+                i = d + 1;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    if (i >= len || line[i] != '(')
+        return false;
+    i++;
+    size_t pid = i;
+    while (i < len && line[i] >= '0' && line[i] <= '9')
+        i++;
+    if (i == pid || i + 2 >= len || line[i] != ')')
+        return false;
+    i++;
+    while (i < len && line[i] == ' ')
+        i++;
+    if (i >= len || line[i] != ':')
+        return false;
+    i++;
+    if (i < len && line[i] == ' ')
+        i++;
+
+    out->severity = sev;
+    out->msg      = line + i;
+    out->msg_len  = len - i;
+    out->matched  = true;
+    return true;
+}
+
+/* dd/Mon/yyyy:hh:mm:ss.mmm -- the traffic lines' clock, shape only. */
+static bool haproxy_clock(const char *s, size_t n)
+{
+    static const char SHAPE[] = "NN/MMM/NNNN:NN:NN:NN.NNN";
+    if (n != sizeof(SHAPE) - 1)
+        return false;
+    for (size_t k = 0; SHAPE[k]; k++) {
+        char c = s[k];
+        if (SHAPE[k] == 'N' && (c < '0' || c > '9'))
+            return false;
+        if (SHAPE[k] != 'N' && SHAPE[k] != 'M' && c != SHAPE[k])
+            return false;
+    }
+    int mon = 0;
+    for (const char *m = NGX_MONTHS; *m; m += 3) {
+        mon++;
+        if (memcmp(s + 3, m, 3) == 0)
+            break;
+        if (mon == 12)
+            return false;
+    }
+    return true;
+}
+
+/* A digits-or-minus token bounded by a separator. */
+static bool haproxy_timers(const char *s, size_t n, unsigned *slashes)
+{
+    *slashes = 0;
+    if (n == 0)
+        return false;
+    for (size_t k = 0; k < n; k++) {
+        char c = s[k];
+        if (c == '/')
+            (*slashes)++;
+        else if (c != '-' && c != '+' && (c < '0' || c > '9'))
+            return false;
+    }
+    return true;
+}
+
+static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const char *line,
+                            size_t len, parsed_line *out)
+{
+    size_t i = 0;
+    /* The syslog tag some formats keep: "haproxy[674]: ". */
+    if (len > 10 && memcmp(line, "haproxy[", 8) == 0) {
+        const char *close = memchr(line + 8, ']', len - 8);
+        if (!close || (size_t)(close - line) + 2 >= len || close[1] != ':' || close[2] != ' ')
+            return false;
+        i = (size_t)(close - line) + 3;
+    }
+
+    size_t client = i;
+    while (i < len && line[i] != ' ')
+        i++;
+    size_t client_len = i - client;
+    if (client_len < 4 || !memchr(line + client, ':', client_len) || i >= len)
+        return false;
+    i++;
+    if (i >= len || line[i] != '[')
+        return false;
+    const char *close = memchr(line + i, ']', len - i);
+    if (!close || !haproxy_clock(line + i + 1, (size_t)(close - (line + i + 1))))
+        return false;
+    i = (size_t)(close - line) + 1;
+    if (i >= len || line[i] != ' ')
+        return false;
+    i++;
+
+    size_t fe = i;
+    while (i < len && line[i] != ' ')
+        i++;
+    size_t fe_len = i - fe;
+    if (fe_len == 0 || i >= len)
+        return false;
+    i++;
+    size_t be = i;
+    while (i < len && line[i] != ' ')
+        i++;
+    size_t      be_len = i - be;
+    const char *slash  = be_len ? memchr(line + be, '/', be_len) : NULL;
+    if (!slash || i >= len)
+        return false;
+    i++;
+
+    size_t   tm = i;
+    while (i < len && line[i] != ' ')
+        i++;
+    unsigned slashes = 0;
+    if (!haproxy_timers(line + tm, i - tm, &slashes) || (slashes != 4 && slashes != 2))
+        return false;
+    bool http = slashes == 4;
+
+    log_severity sev = LOG_SEV_INFO;
+    if (http) {
+        if (i >= len)
+            return false;
+        i++;
+        size_t st = i;
+        if (i < len && line[i] == '-')
+            i++;
+        while (i < len && line[i] >= '0' && line[i] <= '9')
+            i++;
+        size_t st_len = i - st;
+        if (st_len == 0 || i >= len || line[i] != ' ')
+            return false;
+        long status = line[st] == '-' ? -1 : 0;
+        if (status == 0)
+            for (size_t k = st; k < st + st_len; k++)
+                status = status * 10 + (line[k] - '0');
+        sev = status < 0 || status >= 500 ? LOG_SEV_ERROR
+              : status >= 400            ? LOG_SEV_WARN
+                                         : LOG_SEV_INFO;
+        add_field(scratch, out, cfg, "response_code", 13, line + st, st_len);
+        i++;
+        size_t by = i;
+        while (i < len && line[i] != ' ')
+            i++;
+        add_field(scratch, out, cfg, "bytes", 5, line + by, i - by);
+
+        /* The request is the final quoted token; everything between the
+         * bytes and it -- cookies, termination state, queues, header
+         * captures -- ships inside the message. */
+        if (i + 2 < len && line[len - 1] == '"') {
+            size_t open = len - 1;
+            while (open > i && line[open - 1] != '"')
+                open--;
+            if (open > i && open < len - 1) {
+                const char *req  = line + open;
+                size_t      rlen = len - 1 - open;
+                const char *s1   = memchr(req, ' ', rlen);
+                if (s1) {
+                    add_field(scratch, out, cfg, "method", 6, req, (size_t)(s1 - req));
+                    const char *rest  = s1 + 1;
+                    size_t      rrest = rlen - (size_t)(s1 - req) - 1;
+                    const char *s2    = memchr(rest, ' ', rrest);
+                    if (s2) {
+                        add_field(scratch, out, cfg, "path", 4, rest, (size_t)(s2 - rest));
+                        add_field(scratch, out, cfg, "protocol", 8, s2 + 1,
+                                  rrest - (size_t)(s2 - rest) - 1);
+                    } else {
+                        add_field(scratch, out, cfg, "path", 4, rest, rrest);
+                    }
+                }
+            }
+        }
+    }
+
+    add_field(scratch, out, cfg, "frontend", 8, line + fe, fe_len);
+    add_field(scratch, out, cfg, "backend", 7, line + be, (size_t)(slash - (line + be)));
+    size_t sv     = (size_t)(slash - line) + 1;
+    size_t sv_len = be + be_len - sv;
+    if (sv_len)
+        add_field(scratch, out, cfg, "server", 6, line + sv, sv_len);
+
+    out->severity = sev;
+    out->msg      = line + client;
+    out->msg_len  = len - client;
+    out->matched  = true;
+    return true;
+}
+
+static bool haproxy_controller(arena *scratch, const json_parse_config *cfg, const char *line,
+                               size_t len, parsed_line *out)
+{
+    /* 2024/07/26 20:23:24 INFO    controller/monitor.go:118  message */
+    static const char SHAPE[] = "NNNN/NN/NN NN:NN:NN ";
+    if (len < sizeof(SHAPE) - 1 + 6)
+        return false;
+    for (size_t k = 0; SHAPE[k]; k++) {
+        char c = line[k];
+        if (SHAPE[k] == 'N' ? (c < '0' || c > '9') : c != SHAPE[k])
+            return false;
+    }
+    size_t i = sizeof(SHAPE) - 1;
+
+    static const struct {
+        const char  *name;
+        size_t       len;
+        log_severity sev;
+    } LEVELS[] = {
+        { "TRACE", 5, LOG_SEV_TRACE }, { "DEBUG", 5, LOG_SEV_DEBUG },
+        { "INFO", 4, LOG_SEV_INFO },   { "WARNING", 7, LOG_SEV_WARN },
+        { "ERROR", 5, LOG_SEV_ERROR }, { "PANIC", 5, LOG_SEV_FATAL },
+    };
+    log_severity sev   = LOG_SEV_INFO;
+    bool         found = false;
+    for (size_t t = 0; t < LA_ARRAY_LEN(LEVELS) && !found; t++) {
+        if (i + LEVELS[t].len < len && memcmp(line + i, LEVELS[t].name, LEVELS[t].len) == 0 &&
+            line[i + LEVELS[t].len] == ' ') {
+            sev = LEVELS[t].sev;
+            i += LEVELS[t].len;
+            found = true;
+        }
+    }
+    if (!found)
+        return false;
+    while (i < len && line[i] == ' ')
+        i++;
+
+    /* file.go:NNN, then the message. */
+    size_t tok = i;
+    while (tok < len && line[tok] != ' ')
+        tok++;
+    if (tok > i && memchr(line + i, ':', tok - i) && tok < len) {
+        add_field(scratch, out, cfg, "caller", 6, line + i, tok - i);
+        i = tok;
+        while (i < len && line[i] == ' ')
+            i++;
+    }
+
+    out->severity = sev;
+    out->msg      = line + i;
+    out->msg_len  = len - i;
+    out->matched  = true;
+    return true;
+}
+
+static bool parse_haproxy_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                               size_t len, parsed_line *out)
+{
+    if (len == 0)
+        return false;
+    if (line[0] == '[')
+        return haproxy_diag(scratch, cfg, line, len, out);
+    if (line[0] >= '0' && line[0] <= '9') {
+        if (haproxy_controller(scratch, cfg, line, len, out))
+            return true;
+        return haproxy_traffic(scratch, cfg, line, len, out);
+    }
+    if (line[0] == 'h')
+        return haproxy_traffic(scratch, cfg, line, len, out);
+    return false;
+}
+
 /* ----------------------------------------------------------------- nats -- */
 
 /* nats-server's console, which argo-events' eventbus pods run verbatim:
@@ -1563,6 +2086,8 @@ bool text_mode_from_name(const char *name, text_mode *out)
         { "klog", TEXT_KLOG },
         { "nats", TEXT_NATS },
         { "redis", TEXT_REDIS },
+        { "zerolog", TEXT_ZEROLOG },
+        { "haproxy", TEXT_HAPROXY },
         { "auto", TEXT_AUTO },
     };
     for (size_t i = 0; i < LA_ARRAY_LEN(NAMES); i++) {
@@ -1587,6 +2112,8 @@ const char *text_mode_name(text_mode mode)
     case TEXT_KLOG:   return "klog";
     case TEXT_NATS:   return "nats";
     case TEXT_REDIS:  return "redis";
+    case TEXT_ZEROLOG: return "zerolog";
+    case TEXT_HAPROXY: return "haproxy";
     case TEXT_AUTO:   return "auto";
     case TEXT_NONE:   break;
     }
@@ -1640,6 +2167,17 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
 
     case TEXT_REDIS:
         return parse_redis_line(scratch, cfg, line, len, out);
+
+    case TEXT_ZEROLOG:
+        /* Traefik keeps two voices in one stream -- zerolog for itself, CLF
+         * for the access log -- so the mode is a cascade, the same answer
+         * TEXT_ISTIO settled on. */
+        if (parse_zerolog_line(scratch, cfg, line, len, out))
+            return true;
+        return parse_nginx_line(scratch, cfg, line, len, out);
+
+    case TEXT_HAPROXY:
+        return parse_haproxy_line(scratch, cfg, line, len, out);
 
     case TEXT_AUTO: /* resolved by text_detect before parsing gets here */
     case TEXT_NONE:
@@ -1703,6 +2241,10 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
         return TEXT_KLOG;
     if (line[0] == '[' && parse_nats_line(scratch, cfg, line, len, out))
         return TEXT_NATS;
+    /* Before envoy: its probe is lenient enough to claim haproxy's bracketed
+     * diagnostics, where this one takes only haproxy's exact shapes. */
+    if (parse_haproxy_line(scratch, cfg, line, len, out))
+        return TEXT_HAPROXY;
     if (line[0] == '[' && parse_envoy_line(scratch, cfg, line, len, out))
         return TEXT_ENVOY;
     if (parse_nginx_line(scratch, cfg, line, len, out))
@@ -1718,6 +2260,8 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
         return TEXT_NEXTJS;
     if (parse_istio_line(scratch, cfg, line, len, out))
         return TEXT_ISTIO;
+    if (parse_zerolog_line(scratch, cfg, line, len, out))
+        return TEXT_ZEROLOG;
     /* logfmt last, and only for a line that is pairs through and through:
      * the parser itself is forgiving enough to lift a stray equals sign out
      * of prose, and locking a file to logfmt on that evidence would garble
