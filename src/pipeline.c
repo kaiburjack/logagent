@@ -821,6 +821,24 @@ bool pipeline_emit(void *ud, const entry *e)
      * because a workload that logs JSON should not be second-guessed. */
     if (!pl.matched) {
         text_mode mode = text_mode_for(p, e->src);
+        if (mode == TEXT_AUTO) {
+            /* Probing until a parser recognises a line, then locked for the
+             * file. The probe itself parses, so a hit costs the same as a
+             * configured mode; the lines before the first hit -- a startup
+             * banner, prose -- ship as messages, which is also what a
+             * configured mode would have done with them. */
+            if (e->src->text_detected) {
+                mode = (text_mode)e->src->text_mode_detected;
+            } else {
+                text_mode won = text_detect(&p->scratch, &p->cfg->json, e->msg, e->msg_len, &pl);
+                if (won != TEXT_NONE) {
+                    e->src->text_mode_detected = (uint8_t)won;
+                    e->src->text_detected      = true;
+                }
+                mode         = TEXT_NONE; /* this line is already settled */
+                text_matched = pl.matched;
+            }
+        }
         if (mode != TEXT_NONE) {
             text_parse(mode, &p->scratch, &p->cfg->json, e->msg, e->msg_len, &pl);
             text_matched = pl.matched;

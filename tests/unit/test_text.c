@@ -427,11 +427,46 @@ static void test_spring_rejects_other_shapes(void)
                .matched);
 }
 
+/* TEXT_AUTO's probe: the first parser that recognises a line names the
+ * file's format; prose names nothing and is left untouched. */
+static void test_auto_detection_probe(void)
+{
+    static arena a;
+    static bool  ready;
+    if (!ready) {
+        arena_init(&a, 8192);
+        ready = true;
+    }
+    json_parse_config cfg = limits();
+
+    parsed_line pl  = { 0 };
+    const char *spr = "2026-08-24T10:11:33.957Z  INFO 1 --- [springnoise] [      log-noise] "
+                      "d.l.LogNoise : order 1 accepted";
+    CHECK(text_detect(&a, &cfg, spr, strlen(spr), &pl) == TEXT_SPRING);
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+
+    memset(&pl, 0, sizeof(pl));
+    const char *lf = "level=warn msg=\"queue deep\" queue=ingest depth=90210";
+    CHECK(text_detect(&a, &cfg, lf, strlen(lf), &pl) == TEXT_LOGFMT);
+    CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
+
+    /* Prose with a stray equals sign must not lock the file to logfmt. */
+    memset(&pl, 0, sizeof(pl));
+    const char *prose = "cache ratio hit=miss imbalance detected during warmup";
+    CHECK(text_detect(&a, &cfg, prose, strlen(prose), &pl) == TEXT_NONE);
+    CHECK(!pl.matched);
+
+    memset(&pl, 0, sizeof(pl));
+    const char *banner = "  .   ____          _            __ _ _";
+    CHECK(text_detect(&a, &cfg, banner, strlen(banner), &pl) == TEXT_NONE);
+}
+
 void suite_text(void)
 {
     test_run("text/spring-default-layout", test_spring_default_layout);
     test_run("text/spring-single-bracket", test_spring_single_bracket);
     test_run("text/spring-joined-trace", test_spring_joined_trace);
+    test_run("text/auto-detection-probe", test_auto_detection_probe);
     test_run("text/spring-boot2-layout", test_spring_boot2_layout);
     test_run("text/spring-boot35-layout", test_spring_boot35_layout);
     test_run("text/spring-rejects-other-shapes", test_spring_rejects_other_shapes);

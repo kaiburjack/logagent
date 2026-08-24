@@ -31,6 +31,13 @@ typedef enum {
     ML_GO,        /* "panic:" / "fatal error:" and the goroutine dump below it */
     ML_TIMESTAMP, /* a new record starts wherever a line starts with a date or time */
     ML_PATTERN,   /* caller-supplied globs */
+    /* Not a policy: an instruction to find one. Lines ship singly until the
+     * file shows a timestamp-led line, and from then on it is ML_TIMESTAMP:
+     * traces, banners and wrapped output join the timestamped line before
+     * them. A file that never leads with timestamps -- JSON, klog -- never
+     * locks and never joins, which is the safe answer. The lock is per file
+     * and lives with the tailer's source state. */
+    ML_AUTO,
 } multiline_mode;
 
 typedef struct {
@@ -75,6 +82,11 @@ multiline_rule multiline_rule_defaults(void);
 
 /* True when the rule can ever join anything, i.e. when the tailer needs to
  * carry per-file assembly state at all. */
+/* Whether a line opens with something the ML_TIMESTAMP and ML_AUTO modes
+ * would call a timestamp. Exported for ML_AUTO's per-file lock, which the
+ * tailer owns because the rule object is shared between files. */
+bool multiline_leads_timestamp(const char *line, size_t len);
+
 static inline bool multiline_active(const multiline_rule *r)
 {
     return r && r->mode != ML_NONE;

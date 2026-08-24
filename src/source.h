@@ -175,6 +175,16 @@ struct source {
     /* The multiline rule for this file. Owned by the configuration, not by the
      * source; `ml_gen` is the configuration generation it was resolved from,
      * so a reload re-resolves it rather than leaving a dangling pointer. */
+    /* TEXT_AUTO's per-file verdict: which parser first recognised a line of
+     * this file, held as a byte because text.h cannot be included here
+     * (record.h sits between them). 0 -- TEXT_NONE -- with text_detected
+     * false means still probing. */
+    uint8_t text_mode_detected;
+    bool    text_detected;
+    /* ML_AUTO's per-file lock: this file has shown a timestamp-led line, so
+     * from now on it joins like ML_TIMESTAMP. */
+    bool ml_auto_ts;
+
     const multiline_rule *ml_rule;
     uint32_t              ml_gen;
     /* And the LogConfig document and pod-cache generations it was resolved

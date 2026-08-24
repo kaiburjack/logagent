@@ -933,7 +933,8 @@ static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, multi
         const char *s;
         if (!yaml_as_string(mode, &s) || !multiline_mode_from_name(s, &out->mode)) {
             berr(b, mode->line,
-                 "%s.mode must be none, indented, java, python, go, timestamp or pattern", path);
+                 "%s.mode must be none, indented, java, python, go, timestamp, pattern or auto",
+                 path);
             return false;
         }
     }

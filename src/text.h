@@ -35,6 +35,12 @@ typedef enum {
     TEXT_ISTIO,
     TEXT_ENVOY,
     TEXT_SPRING,
+    /* Not a format: an instruction to find one. Each file's early lines are
+     * probed against the parsers, most specific first, and the first that
+     * recognises one is locked in for the file. Until something matches,
+     * every line ships as a plain message -- which is also the permanent
+     * answer for a file nothing recognises. */
+    TEXT_AUTO,
 } text_mode;
 
 bool        text_mode_from_name(const char *name, text_mode *out);
@@ -50,6 +56,13 @@ const char *text_mode_name(text_mode mode);
  */
 bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out);
+
+/* One probe for TEXT_AUTO: tries the parsers on this line, most specific
+ * first, filling `out` and returning the mode that recognised it -- the mode
+ * the caller should lock in for the file -- or TEXT_NONE with `out`
+ * untouched. */
+text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *line, size_t len,
+                      parsed_line *out);
 
 /* Every field name the access log parser can produce, written into `out` and
  * returned as a count. Fixed, unlike the keys lifted out of JSON or logfmt,

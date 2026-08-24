@@ -68,7 +68,7 @@ parse:
     rules:
       - { match: { container: istio-proxy }, mode: istio }
   multiline:
-    default: none              # none|indented|java|python|go|timestamp|pattern
+    default: none              # none|indented|java|python|go|timestamp|pattern|auto
     flush_timeout: 1s
     max_lines: 500
     max_bytes: 64KB
@@ -147,6 +147,7 @@ honored now.)
 | `envoy` | Envoy's default access log | method, path, protocol, response code, byte counts, duration, user agent, authority, upstream |
 | `istio` | the Istio sidecar | all of the above, plus Istio's own tab-separated lines and Go's standard logger -- told apart per line |
 | `spring` | Spring Boot's default console format | the timestamp, the severity, and the pid, application, thread and logger as fields, with the message freed of all of it |
+| `auto` | when nobody wants to say | probes each file's early lines against the parsers above, most specific first, and locks in the first that recognises one; a file nothing recognises ships plain messages, permanently |
 | `none` | the default | nothing; a non-JSON line is a message |
 
 **logfmt is a format, not a bag of pairs.** `t=`, `level=` and `msg=` are the
@@ -1059,6 +1060,25 @@ Three behaviours are worth knowing exactly:
   tail that a label change should now stop is caught by the periodic scan, within
   `input.scan_interval`.
 
+**Nobody has to name a format.** Both `parser` and `multiline` accept `mode: auto`, and one
+cluster-default resource saying so is what lets every team's resource say nothing at all:
+
+```yaml
+apiVersion: logagent.dev/v1alpha1
+kind: LogConfig
+metadata: {name: default, namespace: logagent-dev}
+spec:
+  multiline: [{mode: auto}]
+  parser:    [{mode: auto}]
+  routes:    [{sinks: [loki]}]
+```
+
+Detection is per file: the early lines are probed against the parsers, most specific first,
+and the first that recognises one is locked in; joining arms itself the moment a file shows a
+timestamp-led line. An explicit mode anywhere -- a team's resource, the ConfigMap -- always
+wins over `auto`, and a file nothing recognises ships plain messages, exactly as it would
+have with no configuration at all.
+
 The control plane's side is configured under `control_plane.logconfigs`:
 
 ```yaml
@@ -1119,6 +1139,7 @@ forty records makes it forty rows in Loki and unreadable in both backends.
 | `go` | `panic:` and the goroutine dump under it |
 | `timestamp` | a new record wherever a line starts with a date or a time |
 | `pattern` | your own globs, via `start` and/or `continuation` |
+| `auto` | nothing, until the file shows a timestamp-led line -- then like `timestamp`: traces, banners and wrapped output join the timestamped line before them. A file that never leads with timestamps (JSON, klog) never joins, which is the safe answer. Decided per file. |
 
 There is no regex engine, on purpose: it is a large amount of code with pathological
 backtracking cases, running once per log line on every node. Bracket expressions cover the case

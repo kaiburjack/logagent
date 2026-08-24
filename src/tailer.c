@@ -253,7 +253,19 @@ static bool group_append(tailer *t, source *src, const entry *e)
 static bool deliver(tailer *t, source *src, entry *e)
 {
     const multiline_rule *r = rule_for(t, src);
-    if (!multiline_active(r)) {
+
+    /* ML_AUTO resolves against what this file has shown so far. The lock is
+     * on the source, not the rule: the rule object is shared between every
+     * file it matches, and one file leading with timestamps says nothing
+     * about another. */
+    multiline_mode mode = r ? r->mode : ML_NONE;
+    if (mode == ML_AUTO) {
+        if (!src->ml_auto_ts && multiline_leads_timestamp(e->msg, e->msg_len))
+            src->ml_auto_ts = true;
+        mode = src->ml_auto_ts ? ML_TIMESTAMP : ML_NONE;
+    }
+
+    if (mode == ML_NONE || !multiline_active(r)) {
         /* A reload can turn joining off for a file that has a group open. Every
          * other exit from this function closes the group first; falling through
          * without doing so strands those bytes in src->joined while this later
@@ -273,8 +285,10 @@ static bool deliver(tailer *t, source *src, entry *e)
             return false;
     }
 
+    multiline_rule eff = *r;
+    eff.mode           = mode;
     multiline_action act =
-        multiline_classify(r, src->join_active ? src->joined.p : NULL, src->join_first_len,
+        multiline_classify(&eff, src->join_active ? src->joined.p : NULL, src->join_first_len,
                            e->msg, e->msg_len);
 
     if (act == ML_START) {

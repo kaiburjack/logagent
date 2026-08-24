@@ -180,6 +180,12 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
         return classify_go(first, first_len, line, len);
     case ML_TIMESTAMP:
         return looks_like_timestamp(line, len) ? ML_START : ML_CONTINUE;
+
+    case ML_AUTO:
+        /* The tailer resolves ML_AUTO to a concrete mode before classifying;
+         * reaching here means it did not, and starting a record is the
+         * behaviour that loses nothing. */
+        return ML_START;
     case ML_PATTERN:
         return classify_pattern(r, line, len);
     case ML_NONE:
@@ -194,6 +200,7 @@ static const struct {
 } MODES[] = {
     { "none", ML_NONE },   { "indented", ML_INDENTED },   { "java", ML_JAVA },
     { "python", ML_PYTHON }, { "go", ML_GO },             { "timestamp", ML_TIMESTAMP },
+    { "auto", ML_AUTO },
     { "pattern", ML_PATTERN },
 };
 
@@ -205,6 +212,11 @@ multiline_rule multiline_rule_defaults(void)
     r.max_lines        = 500;
     r.max_bytes        = 64u * 1024u;
     return r;
+}
+
+bool multiline_leads_timestamp(const char *line, size_t len)
+{
+    return looks_like_timestamp(line, len);
 }
 
 bool multiline_mode_from_name(const char *name, multiline_mode *out)

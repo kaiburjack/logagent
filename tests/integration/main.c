@@ -7018,6 +7018,62 @@ static void scenario_logconfig_text_by_match(void)
     env_done(&e);
 }
 
+/* Nobody names a format anywhere: one cluster-default resource says "auto"
+ * for parsing and joining, and a Spring-shaped file gets its severity read
+ * and its trace joined -- the probe locking the parser, the timestamp lock
+ * arming the joiner, both per file. */
+static void scenario_logconfig_auto_detects_formats(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
+                           "{\"metadata\":{\"uid\":\"lc-auto\",\"namespace\":\"logagent-ns\","
+                           "\"name\":\"default\",\"resourceVersion\":\"51\",\"generation\":1},"
+                           "\"spec\":{\"multiline\":[{\"mode\":\"auto\"}],"
+                           "\"parser\":[{\"mode\":\"auto\"}]}}]}")) {
+        env_done(&e);
+        return;
+    }
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"multiline\"}", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"text\"}", 1, 8000));
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "2026-08-24T10:11:33.100Z  WARN 1 --- [main] d.l.Noise : queue deep");
+    it_append_cri(log, TS, "stdout", "F",
+                  "2026-08-24T10:11:34.100Z ERROR 1 --- [main] d.l.Noise : boom");
+    it_append_cri(log, TS, "stdout", "F", "java.lang.RuntimeException: no");
+    it_append_cri(log, TS, "stdout", "F", "\tat d.l.Noise.go(Noise.java:9)");
+    it_append_cri(log, TS, "stdout", "F",
+                  "2026-08-24T10:11:35.100Z  INFO 1 --- [main] d.l.Noise : after");
+
+    if (expect_lines(&e, 3, 8000)) {
+        it_wait_settled(e.out, 600, 4000);
+        it_lines l = it_read_lines(e.out);
+        /* The trace joined behind the message that raised it... */
+        CHECK(has_message(&l, "boom\njava.lang.RuntimeException: no\n"
+                              "\tat d.l.Noise.go(Noise.java:9)"));
+        it_free_lines(&l);
+    }
+    /* ...and the severities were read without anyone naming a format. */
+    CHECK(it_wait_metric(e.port, "logagent_records_emitted_total{level=\"warn\"}", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_records_emitted_total{level=\"error\"}", 1, 8000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* The LogConfig CRD is simply not installed: 404 on the LIST. That is a
  * working cluster -- the control plane becomes ready, serves pods, and says
  * so on a gauge rather than climbing an error backoff. */
@@ -8767,6 +8823,7 @@ int main(int argc, char **argv)
     test_run("logconfig collect defers on labels", scenario_logconfig_collect_defers_on_labels);
     test_run("logconfig multiline by label", scenario_logconfig_multiline_by_label);
     test_run("logconfig text by match", scenario_logconfig_text_by_match);
+    test_run("logconfig auto detects formats", scenario_logconfig_auto_detects_formats);
     test_run("control plane client staleness counts from startup",
              scenario_cp_client_staleness_counts_from_startup);
     test_run("control plane snapshot larger than the buffer",

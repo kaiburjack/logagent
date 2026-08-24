@@ -666,6 +666,7 @@ bool text_mode_from_name(const char *name, text_mode *out)
         { "istio", TEXT_ISTIO },
         { "envoy", TEXT_ENVOY },
         { "spring", TEXT_SPRING },
+        { "auto", TEXT_AUTO },
     };
     for (size_t i = 0; i < LA_ARRAY_LEN(NAMES); i++) {
         if (strcmp(name, NAMES[i].name) == 0) {
@@ -683,6 +684,7 @@ const char *text_mode_name(text_mode mode)
     case TEXT_ISTIO:  return "istio";
     case TEXT_ENVOY:  return "envoy";
     case TEXT_SPRING: return "spring";
+    case TEXT_AUTO:   return "auto";
     case TEXT_NONE:   break;
     }
     return "none";
@@ -718,8 +720,73 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
     case TEXT_SPRING:
         return parse_spring_line(scratch, cfg, line, len, out);
 
+    case TEXT_AUTO: /* resolved by text_detect before parsing gets here */
     case TEXT_NONE:
         break;
     }
     return false;
+}
+
+/* Whether a whole line is key=value pairs, quotes respected. Stricter than
+ * looks_like_pairs -- which splits on spaces first and so rejects any quoted
+ * value containing one, i.e. most real logfmt messages -- and demanding at
+ * least two pairs, because prose with one stray equals sign is not a format. */
+static bool line_is_pairs(const char *s, size_t len)
+{
+    size_t   i     = 0;
+    unsigned pairs = 0;
+    while (i < len) {
+        while (i < len && s[i] == ' ')
+            i++;
+        if (i >= len)
+            break;
+        size_t key = i;
+        while (i < len && key_char(s[i]))
+            i++;
+        if (i == key || i >= len || s[i] != '=')
+            return false;
+        i++;
+        if (i < len && s[i] == '"') {
+            i++;
+            while (i < len && s[i] != '"') {
+                if (s[i] == '\\' && i + 1 < len)
+                    i++;
+                i++;
+            }
+            if (i >= len)
+                return false;
+            i++;
+        } else {
+            while (i < len && s[i] != ' ')
+                i++;
+        }
+        pairs++;
+    }
+    return pairs >= 2;
+}
+
+text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *line, size_t len,
+                      parsed_line *out)
+{
+    if (len == 0)
+        return TEXT_NONE;
+
+    /* Most specific first, so a format that happens to contain another --
+     * a spring message carrying key=value pairs, say -- is named for what
+     * the whole line is rather than for what its tail resembles. Each
+     * parser leaves `out` untouched when it declines, which is the same
+     * contract the per-line cascade in TEXT_ISTIO relies on. */
+    if (parse_spring_line(scratch, cfg, line, len, out))
+        return TEXT_SPRING;
+    if (line[0] == '[' && parse_envoy_line(scratch, cfg, line, len, out))
+        return TEXT_ENVOY;
+    if (parse_istio_line(scratch, cfg, line, len, out))
+        return TEXT_ISTIO;
+    /* logfmt last, and only for a line that is pairs through and through:
+     * the parser itself is forgiving enough to lift a stray equals sign out
+     * of prose, and locking a file to logfmt on that evidence would garble
+     * every later line. */
+    if (line_is_pairs(line, len) && parse_logfmt_line(scratch, cfg, line, len, out))
+        return TEXT_LOGFMT;
+    return TEXT_NONE;
 }

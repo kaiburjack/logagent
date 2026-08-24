@@ -18,6 +18,14 @@ metadata:
   name: default
   namespace: logagent-dev
 spec:
+  # Nobody below names a format. auto probes each file's early lines against
+  # the parsers and locks in the first that recognises one; joining arms
+  # itself the moment a file shows a timestamp-led line. One line here is
+  # what lets every team's resource say nothing at all.
+  multiline:
+    - mode: auto
+  parser:
+    - mode: auto
   routes:
     - sinks: [loki]
 ---
@@ -48,15 +56,6 @@ spec:
   selector:
     matchLabels:
       app: logdemo
-  multiline:
-    # timestamp rather than java: every Boot line opens with one, so anything
-    # that does not -- a stack trace, and the startup banner's art -- joins
-    # the record before it. The banner arrives as one record instead of eight.
-    - container: logdemo
-      mode: timestamp
-  parser:
-    - container: logdemo
-      mode: spring
   routes:
     - sinks: [loki]
 ---
@@ -70,12 +69,6 @@ spec:
   selector:
     matchLabels:
       app: logdemo2
-  multiline:
-    - container: springnoise
-      mode: timestamp
-  parser:
-    - container: springnoise
-      mode: spring
   routes:
     - sinks: [loki]
 ---
@@ -89,11 +82,5 @@ spec:
   selector:
     matchLabels:
       app: logdemo3
-  multiline:
-    - container: springnoise
-      mode: timestamp
-  parser:
-    - container: springnoise
-      mode: spring
   routes:
     - sinks: [loki]
