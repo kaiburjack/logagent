@@ -388,6 +388,48 @@ static void scenario_partial_reassembly(void)
     env_done(&e);
 }
 
+/* containerd copies each stream with its own goroutine, so another stream's
+ * complete line can land between a P fragment and its F. The held partial
+ * belongs to its stream alone. */
+static void scenario_partial_streams_interleaved(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    env_start(&e, "end");
+
+    it_append_cri(p, TS, "stdout", "P", "big-head ");
+    it_append_cri(p, TS, "stderr", "F", "interloper");
+    it_append_cri(p, TS, "stdout", "F", "big-tail");
+
+    if (expect_lines(&e, 2, 8000)) {
+        it_wait_settled(e.out, 300, 2000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+
+        char *m0 = it_json_str(l.line[0], "message");
+        char *s0 = it_json_str(l.line[0], "stream");
+        CHECK_STR(m0, "interloper");
+        CHECK_STR(s0, "stderr");
+        CHECK(!it_json_true(l.line[0], "reassembled"));
+        free(m0);
+        free(s0);
+
+        char *m1 = it_json_str(l.line[1], "message");
+        char *s1 = it_json_str(l.line[1], "stream");
+        CHECK_STR(m1, "big-head big-tail");
+        CHECK_STR(s1, "stdout");
+        CHECK(it_json_true(l.line[1], "reassembled"));
+        free(m1);
+        free(s1);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
 static void scenario_rotation(void)
 {
     env e;
@@ -8969,6 +9011,7 @@ int main(int argc, char **argv)
     test_run("start from beginning", scenario_start_from_beginning);
     test_run("stdout and stderr streams", scenario_stream_and_stderr);
     test_run("CRI partial reassembly", scenario_partial_reassembly);
+    test_run("CRI partials keep their streams", scenario_partial_streams_interleaved);
     test_run("rotation", scenario_rotation);
     test_run("rotation late write", scenario_rotation_late_write);
     test_run("rotation without a final newline", scenario_rotation_without_a_final_newline);

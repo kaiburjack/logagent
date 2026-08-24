@@ -151,12 +151,14 @@ struct source {
     buf  pending;
     bool skipping; /* discarding the tail of an over-long line */
 
-    /* CRI partial-line (P tag) reassembly */
-    buf        partial;
-    uint64_t   partial_ts_ns;
-    log_stream partial_stream;
-    bool       partial_active;
-    bool       partial_truncated;
+    /* CRI partial-line (P tag) reassembly, held per stream: the runtime
+     * copies stdout and stderr independently, so one stream's complete
+     * lines land between another's fragment and its close. Indexed 0 for
+     * stdout, 1 for stderr. */
+    buf        partial[2];
+    uint64_t   partial_ts_ns[2];
+    bool       partial_active[2];
+    bool       partial_truncated[2];
 
     /* Multiline assembly: several physical entries making up one logical one.
      * The group's opening line sits at the front of `joined` and is what the

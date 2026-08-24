@@ -426,8 +426,10 @@ static void test_seek_resets_line_assembly(void)
 
     s->skipping = true;
     CHECK_U64(buf_puts(&s->pending, "half a line"), 0);
-    CHECK_U64(buf_puts(&s->partial, "half a CRI record"), 0);
-    s->partial_active = true;
+    CHECK_U64(buf_puts(&s->partial[0], "half a CRI record"), 0);
+    CHECK_U64(buf_puts(&s->partial[1], "the other stream's half"), 0);
+    s->partial_active[0] = true;
+    s->partial_active[1] = true;
     CHECK_U64(buf_puts(&s->joined, "half a stack trace"), 0);
     s->join_active = true;
     s->join_lines  = 3;
@@ -436,8 +438,10 @@ static void test_seek_resets_line_assembly(void)
 
     CHECK(!s->skipping);
     CHECK_U64(s->pending.len, 0);
-    CHECK_U64(s->partial.len, 0);
-    CHECK(!s->partial_active);
+    CHECK_U64(s->partial[0].len, 0);
+    CHECK_U64(s->partial[1].len, 0);
+    CHECK(!s->partial_active[0]);
+    CHECK(!s->partial_active[1]);
     CHECK_U64(s->joined.len, 0);
     CHECK(!s->join_active);
     CHECK_U64(s->join_lines, 0);

@@ -136,8 +136,8 @@ void tailer_free(tailer *t)
 
 bool tailer_has_buffered(const source *src)
 {
-    return src->join_active || (src->partial_active && src->partial.len > 0) ||
-           src->pending.len > 0;
+    return src->join_active || (src->partial_active[0] && src->partial[0].len > 0) ||
+           (src->partial_active[1] && src->partial[1].len > 0) || src->pending.len > 0;
 }
 
 /* Applies the record size cap and hands the result to the pipeline. */
@@ -247,6 +247,22 @@ static bool group_append(tailer *t, source *src, const entry *e)
     return true;
 }
 
+/* Opens a group on this entry, honouring the caps from the very first line:
+ * max_lines of one, or an opening line already at max_bytes, closes the
+ * group at exactly this line -- the append-side check never sees a group
+ * of one. A refused flush leaves the group open for a later tick; the line
+ * itself is consumed either way. */
+static bool group_open_capped(tailer *t, source *src, entry *e, const multiline_rule *r)
+{
+    if (!group_open(src, e))
+        return emit_entry(t, e);
+    if (((r->max_lines && src->join_lines >= r->max_lines) ||
+         (r->max_bytes && src->joined.len >= r->max_bytes)) &&
+        flush_group(t, src))
+        metric_inc(tm(t, src, TM_JOIN_LIMIT));
+    return true;
+}
+
 /* The multiline layer. Returns false to refuse the entry, which means the
  * caller must present exactly this entry again later; every path below either
  * completes or leaves the group untouched. */
@@ -262,7 +278,7 @@ static bool deliver(tailer *t, source *src, entry *e)
     multiline_mode mode = r ? r->mode : ML_NONE;
     if (mode == ML_AUTO) {
         uint8_t *lock = &src->ml_auto[e->stream == LOG_STREAM_STDERR ? 1 : 0];
-        if (*lock == 0) {
+        if (*lock == 0 && !e->malformed) {
             if (multiline_leads_timestamp(e->msg, e->msg_len))
                 *lock = 1;
             else if (multiline_node_evidence(e->msg, e->msg_len))
@@ -315,17 +331,18 @@ static bool deliver(tailer *t, source *src, entry *e)
             return false;
         /* Out of memory here loses nothing: the group was already emitted and
          * the caller will re-present this line. */
-        return group_open(src, e) ? true : emit_entry(t, e);
+        return group_open_capped(t, src, e, r);
     }
 
     if (!src->join_active)
-        return group_open(src, e) ? true : emit_entry(t, e);
+        return group_open_capped(t, src, e, r);
 
     size_t   saved_len   = src->joined.len;
     uint32_t saved_lines = src->join_lines;
     uint64_t saved_end   = src->join_end_offset;
     bool     saved_trunc = src->join_truncated;
     bool     saved_reasm = src->join_reassembled;
+    uint64_t saved_dl    = src->join_deadline_ms;
 
     if (!group_append(t, src, e)) {
         /* A failed append can leave its separator behind; the same restore
@@ -335,6 +352,7 @@ static bool deliver(tailer *t, source *src, entry *e)
         src->join_end_offset  = saved_end;
         src->join_truncated   = saved_trunc;
         src->join_reassembled = saved_reasm;
+        src->join_deadline_ms = saved_dl;
         return false;
     }
 
@@ -350,6 +368,7 @@ static bool deliver(tailer *t, source *src, entry *e)
             src->join_end_offset  = saved_end;
             src->join_truncated   = saved_trunc;
             src->join_reassembled = saved_reasm;
+            src->join_deadline_ms = saved_dl;
             return false;
         }
         /* After the flush, for the same reason as everything else here: the
@@ -377,18 +396,18 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
 
 /* Appends a fragment to the partial buffer, respecting the record size cap.
  * Returns false only on allocation failure. */
-static bool partial_append(tailer *t, source *src, const char *msg, size_t len)
+static bool partial_append(tailer *t, source *src, int pi, const char *msg, size_t len)
 {
-    if (src->partial.len >= t->max_record_bytes) {
-        src->partial_truncated = true;
+    if (src->partial[pi].len >= t->max_record_bytes) {
+        src->partial_truncated[pi] = true;
         return true;
     }
-    size_t room = t->max_record_bytes - src->partial.len;
+    size_t room = t->max_record_bytes - src->partial[pi].len;
     if (len > room) {
-        len                    = room;
-        src->partial_truncated = true;
+        len                        = room;
+        src->partial_truncated[pi] = true;
     }
-    return buf_append(&src->partial, msg, len) == 0;
+    return buf_append(&src->partial[pi], msg, len) == 0;
 }
 
 /* `cut` marks a line that the caller had to sever at the size limit, so the
@@ -411,54 +430,61 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
     if (!cri_parse(line, len, &cl)) {
         /* Unparseable bytes are still somebody's log output. Ship them with
          * the current wall clock rather than dropping them on the floor. */
-        e.ts_ns   = now_real_ns();
-        e.stream  = LOG_STREAM_STDOUT;
-        e.msg     = line;
-        e.msg_len = len;
+        e.ts_ns     = now_real_ns();
+        e.stream    = LOG_STREAM_STDOUT;
+        e.msg       = line;
+        e.msg_len   = len;
+        /* Marked, so ML_AUTO never reads runtime-written bytes (the CRI
+         * clock this line usually begins with) as the file's own voice. */
+        e.malformed = true;
         if (!deliver(t, src, &e))
             return false;
         count_line(t, src, true);
         return true;
     }
 
+    int pi = cl.stream == LOG_STREAM_STDERR ? 1 : 0;
+
     if (cl.partial) {
-        if (!src->partial_active) {
-            src->partial_active    = true;
-            src->partial_ts_ns     = cl.ts_ns;
-            src->partial_stream    = cl.stream;
-            src->partial_truncated = false;
-            buf_reset(&src->partial);
+        if (!src->partial_active[pi]) {
+            src->partial_active[pi]    = true;
+            src->partial_ts_ns[pi]     = cl.ts_ns;
+            src->partial_truncated[pi] = false;
+            buf_reset(&src->partial[pi]);
         }
-        if (!partial_append(t, src, cl.msg, cl.msg_len))
+        /* A fragment the caller cut short leaves bytes missing from the
+         * middle of the record; the flag must survive to the emit. */
+        src->partial_truncated[pi] |= cut;
+        if (!partial_append(t, src, pi, cl.msg, cl.msg_len))
             return false;
         count_line(t, src, false);
         return true; /* not an entry until the closing F line */
     }
 
-    if (src->partial_active) {
+    if (src->partial_active[pi]) {
         /* Closing fragment. Append it, but be ready to undo that: if the
          * pipeline refuses the record we will see this exact line again. */
-        size_t saved_len       = src->partial.len;
-        bool   saved_truncated = src->partial_truncated;
+        size_t saved_len       = src->partial[pi].len;
+        bool   saved_truncated = src->partial_truncated[pi];
 
-        if (!partial_append(t, src, cl.msg, cl.msg_len))
+        if (!partial_append(t, src, pi, cl.msg, cl.msg_len))
             return false;
 
-        e.ts_ns       = src->partial_ts_ns;
-        e.stream      = src->partial_stream;
-        e.msg         = src->partial.p;
-        e.msg_len     = src->partial.len;
-        e.truncated   = src->partial_truncated || cut;
+        e.ts_ns       = src->partial_ts_ns[pi];
+        e.stream      = cl.stream;
+        e.msg         = src->partial[pi].p;
+        e.msg_len     = src->partial[pi].len;
+        e.truncated   = src->partial_truncated[pi] || cut;
         e.reassembled = true;
 
         if (!deliver(t, src, &e)) {
-            src->partial.len       = saved_len;
-            src->partial_truncated = saved_truncated;
+            src->partial[pi].len       = saved_len;
+            src->partial_truncated[pi] = saved_truncated;
             return false;
         }
-        src->partial_active    = false;
-        src->partial_truncated = false;
-        buf_reset(&src->partial);
+        src->partial_active[pi]    = false;
+        src->partial_truncated[pi] = false;
+        buf_reset(&src->partial[pi]);
         count_line(t, src, false);
         return true;
     }
@@ -638,7 +664,9 @@ bool tailer_flush(tailer *t, source *src)
         }
     }
 
-    if (src->partial_active && src->partial.len > 0) {
+    for (int pi = 0; pi < 2; pi++) {
+        if (!src->partial_active[pi] || src->partial[pi].len == 0)
+            continue;
         /* The file is going away with an unterminated entry in it. Emitting
          * what we have loses less than discarding it. Its bytes end where
          * `pending` begins: on a live source at shutdown the torn tail in
@@ -646,19 +674,19 @@ bool tailer_flush(tailer *t, source *src)
          * offset past it would checkpoint bytes nothing ever shipped. */
         entry e = {
             .src         = src,
-            .ts_ns       = src->partial_ts_ns,
+            .ts_ns       = src->partial_ts_ns[pi],
             .end_offset  = src->read_offset - src->pending.len,
-            .stream      = src->partial_stream,
-            .msg         = src->partial.p,
-            .msg_len     = src->partial.len,
+            .stream      = pi ? LOG_STREAM_STDERR : LOG_STREAM_STDOUT,
+            .msg         = src->partial[pi].p,
+            .msg_len     = src->partial[pi].len,
             .truncated   = true,
             .reassembled = true,
         };
         if (!deliver(t, src, &e))
             return false;
-        src->partial_active    = false;
-        src->partial_truncated = false;
-        buf_reset(&src->partial);
+        src->partial_active[pi]    = false;
+        src->partial_truncated[pi] = false;
+        buf_reset(&src->partial[pi]);
     }
     return flush_group(t, src);
 }

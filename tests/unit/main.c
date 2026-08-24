@@ -12,7 +12,8 @@ int main(void)
         void (*fn)(void);
     } suites[] = {
         { "util", suite_util },     { "metrics", suite_metrics }, { "cri", suite_cri },
-        { "source", suite_source }, { "queue", suite_queue },
+        { "source", suite_source }, { "tailer", suite_tailer },
+        { "queue", suite_queue },
         { "yaml", suite_yaml },     { "json", suite_json },
         { "multiline", suite_multiline },
         { "parse", suite_parse },   { "route", suite_route },

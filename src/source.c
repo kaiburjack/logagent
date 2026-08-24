@@ -204,7 +204,8 @@ void source_release(source *src)
     if (src->fd >= 0)
         close(src->fd);
     buf_free(&src->pending);
-    buf_free(&src->partial);
+    buf_free(&src->partial[0]);
+    buf_free(&src->partial[1]);
     buf_free(&src->joined);
     pod_identity_free(&src->pod);
     free(src->ring);
@@ -381,9 +382,11 @@ void source_seek(source *src, uint64_t offset)
      * after a truncation there is no such line any more, and leaving this set
      * discards the first real line of the new content instead. */
     src->skipping = false;
-    buf_reset(&src->partial);
-    src->partial_active    = false;
-    src->partial_truncated = false;
+    for (int pi = 0; pi < 2; pi++) {
+        buf_reset(&src->partial[pi]);
+        src->partial_active[pi]    = false;
+        src->partial_truncated[pi] = false;
+    }
 
     /* A multiline group spans offsets that no longer mean anything after a
      * seek, so it goes too. */

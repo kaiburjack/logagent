@@ -7,6 +7,7 @@ void suite_util(void);
 void suite_metrics(void);
 void suite_cri(void);
 void suite_source(void);
+void suite_tailer(void);
 void suite_queue(void);
 void suite_yaml(void);
 void suite_json(void);

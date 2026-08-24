@@ -47,6 +47,7 @@ typedef struct {
     bool        truncated;   /* hit a size cap and was cut */
     bool        reassembled; /* rebuilt from CRI partial lines */
     bool        joined;      /* several physical lines joined by a multiline rule */
+    bool        malformed;   /* raw bytes that failed CRI parsing */
     uint32_t    line_count;
 } entry;
 
