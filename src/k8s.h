@@ -37,6 +37,28 @@
 
 typedef struct k8s k8s;
 
+/* Where a watched resource's objects go. The state machine below -- list,
+ * paginate, watch, reconcile, back off -- is the same for any resource; what
+ * differs is what is remembered. The default sink is the podcache, which is
+ * what the agent and the pod fan-out want; a second watcher instance hands in
+ * its own, which is how a custom resource is watched without this file
+ * learning what one is.
+ *
+ * mark_unseen / sweep bracket an authoritative LIST: everything not put()
+ * between them was deleted while nobody was watching. put() is called for
+ * ADDED and MODIFIED alike and returns whether the object was kept. synced /
+ * set_synced carry the "a complete snapshot has been seen" latch that
+ * readiness is built on. */
+typedef struct {
+    void (*mark_unseen)(void *ud);
+    bool (*put)(void *ud, const json_value *obj);
+    void (*remove)(void *ud, const char *uid);
+    void (*sweep)(void *ud);
+    bool (*synced)(void *ud);
+    void (*set_synced)(void *ud);
+    void *ud;
+} k8s_object_sink;
+
 typedef struct {
     /* Which node's pods to watch. Normally $NODE_NAME from the Downward API;
      * without it there is nothing to select on and the client refuses to
@@ -67,6 +89,33 @@ typedef struct {
     uint64_t resync_ms;          /* re-LIST this often even while healthy */
     uint32_t max_labels_per_pod; /* beyond this the rest are dropped */
     uint32_t max_pods;
+
+    /* The resource being watched. NULL means pods: path "/api/v1/pods",
+     * described as "pods" in every log line, remembered in an internal
+     * podcache, counted under the logagent_k8s_* metric names. A second
+     * instance watching something else must fill all four of the fields
+     * below, plus the metric handles -- metric families register by literal
+     * name once, so two instances counting under one name would double
+     * every rate. */
+    const char            *path; /* "/apis/<group>/<version>/<plural>" */
+    const char            *what; /* the plural noun for log lines */
+    const k8s_object_sink *sink; /* where the objects go */
+
+    metric *m_lists;   /* LISTs that succeeded */
+    metric *m_watches; /* WATCHes started */
+    metric *m_events;  /* watch events received */
+    metric *m_errors;  /* failed requests */
+
+    /* 0 means the pod default (64 MB). A resource whose objects are small can
+     * say so and turn a runaway response into an error sooner. */
+    size_t max_response_bytes;
+
+    /* Treat a 404 -- and a 403 -- on the LIST as "this resource does not
+     * exist here": adopt the empty set, become synced, and check again every
+     * few minutes. For a custom resource whose CRD may simply not be
+     * installed, that is a working cluster, not an error; readiness must not
+     * be held hostage by a feature the cluster does not have. */
+    bool absent_ok;
 } k8s_config;
 
 k8s *k8s_new(evloop *l, const k8s_config *cfg);
@@ -76,11 +125,13 @@ void k8s_free(k8s *k);
  * milliseconds until it wants to be called again. */
 uint64_t k8s_tick(k8s *k, uint64_t now_ms);
 
-/* Fills in the pod_meta view that route.c and the filters already speak. */
+/* Fills in the pod_meta view that route.c and the filters already speak.
+ * Empty callbacks when this instance feeds an external sink. */
 void k8s_pod_meta(k8s *k, pod_meta *out);
 
 /* The cache this client fills. The control plane needs it to serve snapshots
- * and to be told about changes; nothing else should reach in here. */
+ * and to be told about changes; nothing else should reach in here. NULL when
+ * the instance feeds an external sink. */
 podcache *k8s_podcache(k8s *k);
 
 /* The resourceVersion this client has reached: the watermark a snapshot built
@@ -90,5 +141,10 @@ const char *k8s_resource_version(const k8s *k);
 /* Whether the first LIST has completed. Until then nothing is known about any
  * pod, which filters treat as "ask again later". */
 bool k8s_ready(const k8s *k);
+
+/* Whether the resource is currently answering 404/403 and being treated as
+ * empty (absent_ok only). Ready and absent are deliberately both true then:
+ * "the cluster has no such API" is an answer, not a wait. */
+bool k8s_absent(const k8s *k);
 
 #endif /* LOGAGENT_K8S_H */

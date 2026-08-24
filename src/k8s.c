@@ -45,6 +45,11 @@
  * storm aimed at the control plane. */
 #define K8S_REWATCH_MIN_MS 250u
 
+/* How often to look again for a resource whose API answered 404 or 403.
+ * Installing a CRD is a rare, human-paced event; five minutes is prompt
+ * enough and costs one request. */
+#define K8S_ABSENT_RECHECK_MS (5u * 60u * 1000u)
+
 typedef enum {
     K8S_START = 0, /* nothing yet: LIST */
     K8S_LISTING,
@@ -66,6 +71,16 @@ struct k8s {
     bool     insecure;
     bool     plaintext;
 
+    /* What is being watched: the collection path and the noun for log lines.
+     * "/api/v1/pods" and "pods" unless the configuration said otherwise. */
+    char   path[256];
+    char   what[32];
+    size_t max_bytes;
+
+    /* 404/403 means "treat the resource as absent" rather than an error. */
+    bool absent_ok;
+    bool absent;
+
     uint64_t resync_ms;
 
     k8s_state state;
@@ -86,9 +101,13 @@ struct k8s {
     buf   stream;
     arena events;
 
-    /* Where the pods actually live. This file owns the connection and the
-     * state machine; podcache owns everything that is remembered. */
-    podcache *cache;
+    /* Where the objects actually live. This file owns the connection and the
+     * state machine; the sink owns everything that is remembered. For pods
+     * that is the podcache below and `sink` is filled with its adapters; a
+     * second instance watching something else hands in its own sink and
+     * `cache` stays NULL. */
+    podcache       *cache;
+    k8s_object_sink sink;
 
     char err[192];
     bool have_err;
@@ -143,6 +162,39 @@ static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...)
     k->have_err = true;
 }
 
+/* The default sink: the podcache, spoken through the vtable so the state
+ * machine below never needs to know which resource it is walking. */
+static void cache_mark_unseen(void *ud)
+{
+    podcache_mark_unseen(ud);
+}
+
+static bool cache_put(void *ud, const json_value *obj)
+{
+    return podcache_put(ud, obj);
+}
+
+static void cache_remove(void *ud, const char *uid)
+{
+    podcache_remove(ud, uid);
+}
+
+static void cache_sweep(void *ud)
+{
+    /* A LIST from the apiserver is authoritative: nothing it omits exists. */
+    podcache_sweep(ud, UINT64_MAX);
+}
+
+static bool cache_synced(void *ud)
+{
+    return podcache_synced(ud);
+}
+
+static void cache_set_synced(void *ud)
+{
+    podcache_set_synced(ud, true);
+}
+
 /* -------------------------------------------------------------- listing -- */
 
 static void start_list(k8s *k, uint64_t now_ms);
@@ -177,23 +229,59 @@ static size_t auth_headers(k8s *k, http_header *hdrs, size_t cap)
     return n;
 }
 
+/* The resource's API answered 404 or 403 and the caller said that can mean
+ * "not installed here". Adopt the empty set -- becoming synced, because "the
+ * cluster has no such API" is an answer -- and look again on a slow timer
+ * that deliberately skips the error accounting: an uninstalled CRD held at
+ * sixty seconds of backoff would look like an outage on every dashboard. */
+static void list_absent(k8s *k, uint64_t now_ms, int status)
+{
+    k->continue_token[0] = '\0';
+    k->list_kept         = 0;
+
+    k->sink.mark_unseen(k->sink.ud);
+    k->sink.sweep(k->sink.ud);
+    k->sink.set_synced(k->sink.ud);
+
+    if (!k->absent) {
+        if (status == 403)
+            log_warn("kubernetes: HTTP 403 listing %s -- the service account lacks "
+                     "get/list/watch on them; treating the resource as empty and "
+                     "checking again every %u minutes",
+                     k->what, K8S_ABSENT_RECHECK_MS / 60000u);
+        else
+            log_info("kubernetes: the %s API is not installed; treating it as empty "
+                     "and checking again every %u minutes",
+                     k->what, K8S_ABSENT_RECHECK_MS / 60000u);
+    }
+    k->absent   = true;
+    k->attempt  = 0;
+    k->have_err = false;
+    k->state    = K8S_BACKOFF;
+    k->next_ms  = now_ms + jitter_ms(K8S_ABSENT_RECHECK_MS);
+}
+
 static void list_done(void *ud, const http_response *r)
 {
     k8s     *k   = ud;
     uint64_t now = now_mono_ms();
 
     if (!r->ok) {
-        fail(k, now, "listing pods: %s", r->error);
+        fail(k, now, "listing %s: %s", k->what, r->error);
+        return;
+    }
+    if (k->absent_ok && (r->status == 404 || r->status == 403)) {
+        list_absent(k, now, r->status);
         return;
     }
     if (r->status == 401 || r->status == 403) {
         fail(k, now,
-             "listing pods: HTTP %d -- the service account needs get/list/watch on pods",
-             r->status);
+             "listing %s: HTTP %d -- the service account needs get/list/watch on %s",
+             k->what, r->status, k->what);
         return;
     }
     if (r->status != 200) {
-        fail(k, now, "listing pods: HTTP %d", r->status);
+        fail(k, now, "listing %s: HTTP %d", k->what, r->status);
         return;
     }
 
@@ -202,7 +290,7 @@ static void list_done(void *ud, const http_response *r)
     json_value *doc = json_parse_object(&a, r->body, r->body_len);
     if (!doc) {
         arena_free(&a);
-        fail(k, now, "the pod list was not JSON");
+        fail(k, now, "listing %s: the response was not JSON", k->what);
         return;
     }
 
@@ -210,21 +298,21 @@ static void list_done(void *ud, const http_response *r)
     if (!jstr_copy(k->resource_version, sizeof(k->resource_version),
                    jstr_of(json_object_get(meta, "resourceVersion")))) {
         arena_free(&a);
-        fail(k, now, "the pod list carried no usable resourceVersion");
+        fail(k, now, "listing %s: no usable resourceVersion", k->what);
         return;
     }
 
     /* Mark and sweep: a LIST is the truth, so anything it does not mention is
-     * gone, however the cache came to believe otherwise. Marking happens once,
+     * gone, however the sink came to believe otherwise. Marking happens once,
      * on the first page; the sweep waits until the last, or a list spanning
      * pages would delete everything the earlier pages had just confirmed. */
     if (!k->continue_token[0])
-        podcache_mark_unseen(k->cache);
+        k->sink.mark_unseen(k->sink.ud);
 
     const json_value *items = json_object_get(doc, "items");
     if (items && items->kind == JSON_ARRAY)
         for (uint32_t i = 0; i < items->u.arr.count; i++)
-            if (podcache_put(k->cache, items->u.arr.items[i]))
+            if (k->sink.put(k->sink.ud, items->u.arr.items[i]))
                 k->list_kept++;
 
     /* More pages? A list served from the watch cache ignores `limit` and
@@ -233,7 +321,7 @@ static void list_done(void *ud, const http_response *r)
     if (cont.s && cont.len > 0) {
         if (!jstr_copy(k->continue_token, sizeof(k->continue_token), cont)) {
             arena_free(&a);
-            fail(k, now, "the pod list's continue token was too long");
+            fail(k, now, "listing %s: the continue token was too long", k->what);
             return;
         }
         arena_free(&a);
@@ -244,19 +332,20 @@ static void list_done(void *ud, const http_response *r)
     k->continue_token[0] = '\0';
     uint32_t kept        = k->list_kept;
     k->list_kept         = 0;
-    /* A LIST from the apiserver is authoritative: nothing it omits exists. */
-    podcache_sweep(k->cache, UINT64_MAX);
+    k->sink.sweep(k->sink.ud);
 
     arena_free(&a);
 
     metric_inc(k->m_lists);
     k->attempt  = 0;
     k->have_err = false;
-    if (!podcache_synced(k->cache))
-        log_info("kubernetes: %u pod(s) %s", kept, k->all_nodes ? "in the cluster" : "on this node");
+    k->absent   = false;
+    if (!k->sink.synced(k->sink.ud))
+        log_info("kubernetes: %u %s %s", kept, k->what,
+                 k->all_nodes ? "in the cluster" : "on this node");
     else
-        log_debug("kubernetes: relisted, %u pod(s)", kept);
-    podcache_set_synced(k->cache, true);
+        log_debug("kubernetes: relisted, %u %s", kept, k->what);
+    k->sink.set_synced(k->sink.ud);
     k->resync_at_ms = now + jitter_ms(k->resync_ms);
 
     start_watch(k, now);
@@ -285,14 +374,14 @@ static void start_list(k8s *k, uint64_t now_ms)
      * A continue request carries neither: the token encodes the position *and*
      * the resourceVersion of the snapshot being walked, and sending our own
      * alongside it is an error. */
-    int n = snprintf(path, sizeof(path), "/api/v1/pods?limit=%u", K8S_LIST_PAGE);
+    int n = snprintf(path, sizeof(path), "%s?limit=%u", k->path, K8S_LIST_PAGE);
     if (!k->all_nodes)
         n += snprintf(path + n, sizeof(path) - (size_t)n, "&fieldSelector=spec.nodeName=%s",
                       k->node);
     if (k->continue_token[0]) {
         char esc[sizeof(k->continue_token) * 3];
         if (!url_escape_query(esc, sizeof(esc), k->continue_token)) {
-            fail(k, now_ms, "the pod list's continue token did not fit");
+            fail(k, now_ms, "listing %s: the continue token did not fit", k->what);
             return;
         }
         snprintf(path + n, sizeof(path) - (size_t)n, "&continue=%s", esc);
@@ -305,7 +394,7 @@ static void start_list(k8s *k, uint64_t now_ms)
 
     k->state = K8S_LISTING;
     if (!http_request(k->http, "GET", path, hdrs, nh, NULL, 0, list_done, k))
-        fail(k, now_ms, "could not start the pod list");
+        fail(k, now_ms, "could not start listing %s", k->what);
 }
 
 /* --------------------------------------------------------------- watch -- */
@@ -349,12 +438,12 @@ static void handle_event(k8s *k, const char *line, size_t len)
     if (JSTR_IS(type, "DELETED")) {
         char uid[PODCACHE_UID_MAX];
         if (jstr_copy(uid, sizeof(uid), jstr_of(json_object_get(meta, "uid"))))
-            podcache_remove(k->cache, uid);
+            k->sink.remove(k->sink.ud, uid);
         return;
     }
 
-    /* ADDED and MODIFIED are both "this is the pod now". */
-    podcache_put(k->cache, obj);
+    /* ADDED and MODIFIED are both "this is the object now". */
+    k->sink.put(k->sink.ud, obj);
 }
 
 static bool watch_chunk(void *ud, const char *data, size_t len)
@@ -379,8 +468,8 @@ static bool watch_chunk(void *ud, const char *data, size_t len)
         memmove(k->stream.p, k->stream.p + start, k->stream.len - start);
         k->stream.len -= start;
     }
-    /* A single event larger than this is not a Pod, it is a problem. */
-    return k->stream.len <= K8S_MAX_LIST_BYTES;
+    /* A single event larger than this is not one object, it is a problem. */
+    return k->stream.len <= k->max_bytes;
 }
 
 static void watch_done(void *ud, const http_response *r)
@@ -399,16 +488,20 @@ static void watch_done(void *ud, const http_response *r)
         k->next_ms = now + K8S_REWATCH_MIN_MS;
         return;
     }
-    if (r->ok && r->status == 410) {
+    if (r->ok && (r->status == 410 || (k->absent_ok && r->status == 404))) {
+        /* 410: the resourceVersion expired; relisting is the documented
+         * recovery. 404 on a watch means the resource's API went away under
+         * us -- a CRD being uninstalled -- and the LIST that follows will
+         * find that out and adopt the empty set. */
         k->resource_version[0] = '\0';
         k->state               = K8S_START;
         k->next_ms             = now;
         return;
     }
     if (!r->ok)
-        fail(k, now, "watching pods: %s", r->error);
+        fail(k, now, "watching %s: %s", k->what, r->error);
     else
-        fail(k, now, "watching pods: HTTP %d", r->status);
+        fail(k, now, "watching %s: HTTP %d", k->what, r->status);
 }
 
 static void start_watch(k8s *k, uint64_t now_ms)
@@ -430,14 +523,13 @@ static void start_watch(k8s *k, uint64_t now_ms)
      * all come back at the same instant. Pinning it to half an hour recreated
      * the herd that parameter exists to prevent. */
     if (k->all_nodes)
-        snprintf(path, sizeof(path),
-                 "/api/v1/pods?watch=1&resourceVersion=%s&allowWatchBookmarks=true",
-                 k->resource_version);
+        snprintf(path, sizeof(path), "%s?watch=1&resourceVersion=%s&allowWatchBookmarks=true",
+                 k->path, k->resource_version);
     else
         snprintf(path, sizeof(path),
-                 "/api/v1/pods?fieldSelector=spec.nodeName=%s&watch=1&resourceVersion=%s"
+                 "%s?fieldSelector=spec.nodeName=%s&watch=1&resourceVersion=%s"
                  "&allowWatchBookmarks=true",
-                 k->node, k->resource_version);
+                 k->path, k->node, k->resource_version);
 
     http_header hdrs[2];
     size_t      nh = auth_headers(k, hdrs, LA_ARRAY_LEN(hdrs));
@@ -446,14 +538,17 @@ static void start_watch(k8s *k, uint64_t now_ms)
     k->state = K8S_WATCHING;
     metric_inc(k->m_watches);
     if (!http_request_stream(k->http, "GET", path, hdrs, nh, NULL, 0, watch_chunk, watch_done, k))
-        fail(k, now_ms, "could not start the pod watch");
+        fail(k, now_ms, "could not start watching %s", k->what);
 }
 
 /* ----------------------------------------------------------------- api -- */
 
 void k8s_pod_meta(k8s *k, pod_meta *out)
 {
-    podcache_pod_meta(k->cache, out);
+    if (k->cache)
+        podcache_pod_meta(k->cache, out);
+    else
+        *out = (pod_meta){ 0 };
 }
 
 podcache *k8s_podcache(k8s *k)
@@ -468,7 +563,12 @@ const char *k8s_resource_version(const k8s *k)
 
 bool k8s_ready(const k8s *k)
 {
-    return podcache_synced(k->cache);
+    return k->sink.synced(k->sink.ud);
+}
+
+bool k8s_absent(const k8s *k)
+{
+    return k->absent;
 }
 
 uint64_t k8s_tick(k8s *k, uint64_t now_ms)
@@ -517,6 +617,12 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
                   "set it from the Downward API or turn enrich.kubernetes off");
         return NULL;
     }
+    /* Half a resource description is a bug at the call site, not a default. */
+    if (cfg->sink && (!cfg->path || !cfg->what || !cfg->m_lists || !cfg->m_watches ||
+                      !cfg->m_events || !cfg->m_errors)) {
+        log_error("kubernetes: an external sink needs path, what and its own metrics");
+        return NULL;
+    }
 
     k8s *k = calloc(1, sizeof(*k));
     if (!k)
@@ -527,6 +633,10 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
     k->insecure  = cfg->insecure;
     k->plaintext = cfg->plaintext;
     k->all_nodes = cfg->all_nodes;
+    k->absent_ok = cfg->absent_ok;
+    k->max_bytes = cfg->max_response_bytes ? cfg->max_response_bytes : K8S_MAX_LIST_BYTES;
+    str_copy(k->path, sizeof(k->path), cfg->path ? cfg->path : "/api/v1/pods");
+    str_copy(k->what, sizeof(k->what), cfg->what ? cfg->what : "pods");
     if (cfg->node)
         str_copy(k->node, sizeof(k->node), cfg->node);
     arena_init(&k->events, 16 * 1024);
@@ -576,55 +686,79 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
         .insecure           = k->insecure,
         .connect_timeout_ms = 10000,
         .request_timeout_ms = K8S_WATCH_IDLE_MS,
-        .max_response_bytes = K8S_MAX_LIST_BYTES,
+        .max_response_bytes = k->max_bytes,
     };
     k->http = http_new(l, &hcfg);
     if (!k->http)
         goto fail;
 
-    k->m_lists = metrics_series(
-        metrics_define("logagent_k8s_lists_total", METRIC_COUNTER,
-                       "Pod LIST requests that succeeded.", NULL), NULL);
-    k->m_watches = metrics_series(
-        metrics_define("logagent_k8s_watches_total", METRIC_COUNTER,
-                       "Pod WATCH requests started.", NULL), NULL);
-    k->m_events = metrics_series(
-        metrics_define("logagent_k8s_events_total", METRIC_COUNTER,
-                       "Watch events received.", NULL), NULL);
-    k->m_errors = metrics_series(
-        metrics_define("logagent_k8s_errors_total", METRIC_COUNTER,
-                       "Failed apiserver requests.", NULL), NULL);
-    /* A cluster's worth of pods and a node's worth are different quantities,
-     * and a dashboard that adds them together is worse than one that shows
-     * neither. So they get different names rather than the same one meaning
-     * two things depending on who exported it. */
-    k->m_pods = k->all_nodes
-                    ? metrics_series(metrics_define("logagent_cp_pods", METRIC_GAUGE,
-                                                    "Pods in the cluster, in the cache.", NULL),
-                                     NULL)
-                    : metrics_series(metrics_define("logagent_k8s_pods", METRIC_GAUGE,
-                                                    "Pods on this node in the cache.", NULL),
-                                     NULL);
+    if (cfg->sink) {
+        /* An external sink brings its own metrics: families register by
+         * literal name exactly once, and two resources counted under one
+         * name would be a rate nobody can read. */
+        k->sink      = *cfg->sink;
+        k->m_lists   = cfg->m_lists;
+        k->m_watches = cfg->m_watches;
+        k->m_events  = cfg->m_events;
+        k->m_errors  = cfg->m_errors;
+    } else {
+        k->m_lists = metrics_series(
+            metrics_define("logagent_k8s_lists_total", METRIC_COUNTER,
+                           "Pod LIST requests that succeeded.", NULL), NULL);
+        k->m_watches = metrics_series(
+            metrics_define("logagent_k8s_watches_total", METRIC_COUNTER,
+                           "Pod WATCH requests started.", NULL), NULL);
+        k->m_events = metrics_series(
+            metrics_define("logagent_k8s_events_total", METRIC_COUNTER,
+                           "Watch events received.", NULL), NULL);
+        k->m_errors = metrics_series(
+            metrics_define("logagent_k8s_errors_total", METRIC_COUNTER,
+                           "Failed apiserver requests.", NULL), NULL);
+        /* A cluster's worth of pods and a node's worth are different
+         * quantities, and a dashboard that adds them together is worse than
+         * one that shows neither. So they get different names rather than the
+         * same one meaning two things depending on who exported it. */
+        k->m_pods = k->all_nodes
+                        ? metrics_series(metrics_define("logagent_cp_pods", METRIC_GAUGE,
+                                                        "Pods in the cluster, in the cache.",
+                                                        NULL),
+                                         NULL)
+                        : metrics_series(metrics_define("logagent_k8s_pods", METRIC_GAUGE,
+                                                        "Pods on this node in the cache.",
+                                                        NULL),
+                                         NULL);
 
-    podcache_config pcfg = {
-        .max_labels_per_pod = cfg->max_labels_per_pod,
-        .max_pods           = cfg->max_pods,
-        .pods               = k->m_pods,
-        /* Cluster-wide means a control plane, which needs each pod's node to
-         * fan out by and each pod's address to tell one subscriber from
-         * another -- and needs more buckets, because a cluster's worth of pods
-         * in a table sized for a node's is an eighty-deep chain per lookup. */
-        .track_node = cfg->all_nodes,
-        .buckets    = cfg->all_nodes ? 4096 : 256,
-    };
-    if (!(k->cache = podcache_new(&pcfg)))
-        goto fail;
+        podcache_config pcfg = {
+            .max_labels_per_pod = cfg->max_labels_per_pod,
+            .max_pods           = cfg->max_pods,
+            .pods               = k->m_pods,
+            /* Cluster-wide means a control plane, which needs each pod's node
+             * to fan out by and each pod's address to tell one subscriber
+             * from another -- and needs more buckets, because a cluster's
+             * worth of pods in a table sized for a node's is an eighty-deep
+             * chain per lookup. */
+            .track_node = cfg->all_nodes,
+            .buckets    = cfg->all_nodes ? 4096 : 256,
+        };
+        if (!(k->cache = podcache_new(&pcfg)))
+            goto fail;
+
+        k->sink = (k8s_object_sink){
+            .mark_unseen = cache_mark_unseen,
+            .put         = cache_put,
+            .remove      = cache_remove,
+            .sweep       = cache_sweep,
+            .synced      = cache_synced,
+            .set_synced  = cache_set_synced,
+            .ud          = k->cache,
+        };
+    }
 
     if (k->all_nodes)
-        log_info("kubernetes: watching every pod in the cluster via %s://%s:%u",
+        log_info("kubernetes: watching every one of the cluster's %s via %s://%s:%u", k->what,
                  k->plaintext ? "http" : "https", k->host, (unsigned)k->port);
     else
-        log_info("kubernetes: watching pods on %s via %s://%s:%u", k->node,
+        log_info("kubernetes: watching %s on %s via %s://%s:%u", k->what, k->node,
                  k->plaintext ? "http" : "https", k->host, (unsigned)k->port);
     return k;
 
