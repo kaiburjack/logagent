@@ -66,11 +66,12 @@ typedef struct {
      * lossless: the file starts where it would have started when it was first
      * seen, and `offset` is that point.
      *
-     * Being discarded by a rule is a decision that *was* made. Its lines were
-     * explicitly not wanted, so there is no position worth resuming to --
+     * Being discarded by a rule -- unroutable, or turned off by a pushed
+     * collect rule -- is a decision that *was* made. Its lines were
+     * explicitly not wanted, so there is no position worth resuming to:
      * `offset` means nothing for one of these, the recorded checkpoint is
      * deleted, and adoption starts at the end of the file as it is then. */
-    bool     unroutable;
+    bool     decided;
 } deferred;
 
 struct watcher {
@@ -106,6 +107,7 @@ struct watcher {
     bool        self_warned;
     uint32_t    scan_filtered;
     uint32_t    scan_unrouted;
+    uint32_t    scan_collect_off;
     uint32_t    scan_deferred;
     loop_timer *scan_timer;
     loop_timer *tick_timer;
@@ -131,7 +133,9 @@ struct watcher {
         metric *deferred;
         metric *retired_by_filter;
     metric *retired_unrouted;
+    metric *retired_collect;
     metric *unrouted;
+    metric *collect_off;
     } m;
 };
 
@@ -204,7 +208,7 @@ static deferred *deferred_find(watcher *w, dev_t dev, ino_t ino, const char *pat
 }
 
 static bool deferred_add(watcher *w, dev_t dev, ino_t ino, const char *path, uint64_t offset,
-                         bool unroutable)
+                         bool decided)
 {
     /* Bounded by the same limit as open files: a cluster where every pod is
      * excluded must not be able to grow this without end. */
@@ -229,7 +233,7 @@ static bool deferred_add(watcher *w, dev_t dev, ino_t ino, const char *path, uin
     d->path     = copy;
     d->offset     = offset;
     d->seen       = true;
-    d->unroutable = unroutable;
+    d->decided = decided;
     return true;
 }
 
@@ -403,19 +407,27 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         pod_identity_free(&id);
     }
 
-    if (unroutable) {
-        w->scan_unrouted++;
+    if (unroutable || verdict == FILTER_SUPPRESS) {
+        if (unroutable)
+            w->scan_unrouted++;
+        else
+            w->scan_collect_off++;
         /* Remembered rather than forgotten, and remembered as "skipped by a
          * rule" -- so that if the rules change, this file is picked up at the
          * end rather than replaying what the rule was discarding. */
         deferred *held = deferred_find(w, st->st_dev, st->st_ino, path);
         if (held) {
-            held->seen       = true;
-            held->unroutable = true;
+            held->seen    = true;
+            held->decided = true;
         } else if (deferred_add(w, st->st_dev, st->st_ino, path, 0, true)) {
-            log_info("watcher: not reading %s: every record it could produce is discarded by "
-                     "the rules",
-                     path);
+            if (unroutable)
+                log_info("watcher: not reading %s: every record it could produce is discarded "
+                         "by the rules",
+                         path);
+            else
+                log_info("watcher: not reading %s: collection is turned off by the app "
+                         "configuration",
+                         path);
         }
         /* And the position goes with it. Keeping one would mean that lifting
          * the rule replayed the lines it had been discarding, which is the
@@ -436,7 +448,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
      * pre-existing file into a replay of its whole backlog. */
     deferred *pending = deferred_find(w, st->st_dev, st->st_ino, path);
     uint64_t  offset;
-    if (pending && pending->unroutable) {
+    if (pending && pending->decided) {
         /* Nothing from before this moment was wanted, so nothing from before
          * this moment is read. */
         offset = (uint64_t)st->st_size;
@@ -450,8 +462,8 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     if (verdict == FILTER_UNKNOWN) {
         w->scan_deferred++;
         if (pending) {
-            pending->seen       = true;
-            pending->unroutable = false;
+            pending->seen    = true;
+            pending->decided = false;
         } else if (deferred_add(w, st->st_dev, st->st_ino, path, offset, false)) {
             log_debug("watcher: %s waiting on pod metadata before being tailed", path);
         } else if (!w->open_limit_warned) {
@@ -577,9 +589,10 @@ void watcher_scan(watcher *w)
         w->sources[i]->seen = false;
     for (uint32_t i = 0; i < w->deferred_count; i++)
         w->deferred_files[i].seen = false;
-    w->scan_filtered = 0;
-    w->scan_unrouted = 0;
-    w->scan_deferred = 0;
+    w->scan_filtered    = 0;
+    w->scan_unrouted    = 0;
+    w->scan_collect_off = 0;
+    w->scan_deferred    = 0;
 
     DIR *d = opendir(w->cfg.pods_dir);
     if (!d) {
@@ -632,14 +645,28 @@ void watcher_scan(watcher *w)
                 w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &src->pod)) {
                 log_info("watcher: every record from %s is discarded by the rules, stopping it",
                          src->path);
-                src->retired       = true;
-                src->excluded      = true;
-                src->idle_since_ms = now_mono_ms();
+                src->retired         = true;
+                src->excluded        = true;
+                src->forget_position = true;
+                src->idle_since_ms   = now_mono_ms();
                 metric_inc(w->m.retired_unrouted);
                 continue;
             }
 
-            if (!w->cfg.accept || w->cfg.accept(w->cfg.accept_ud, &src->pod) != FILTER_REJECT)
+            filter_result v =
+                w->cfg.accept ? w->cfg.accept(w->cfg.accept_ud, &src->pod) : FILTER_ACCEPT;
+            if (v == FILTER_SUPPRESS) {
+                log_info("watcher: collection for %s is turned off by the app configuration, "
+                         "stopping it",
+                         src->path);
+                src->retired         = true;
+                src->excluded        = true;
+                src->forget_position = true;
+                src->idle_since_ms   = now_mono_ms();
+                metric_inc(w->m.retired_collect);
+                continue;
+            }
+            if (v != FILTER_REJECT)
                 continue;
             log_info("watcher: %s no longer passes the input filter, stopping it", src->path);
             src->retired       = true;
@@ -655,6 +682,7 @@ void watcher_scan(watcher *w)
     metric_set(w->m.files_open, w->count);
     metric_set(w->m.filtered, w->scan_filtered);
     metric_set(w->m.unrouted, w->scan_unrouted);
+    metric_set(w->m.collect_off, w->scan_collect_off);
     /* Only the files actually waiting on pod metadata. The same table also
      * holds the ones the rules discard, which are not waiting for anything --
      * and this gauge is the one an operator watches to see whether a filter is
@@ -789,7 +817,15 @@ static void reap(watcher *w)
          * the retry below comes back for it if a sink queue refused it. */
         if (src->retired && quiet && src->fd >= 0) {
             tailer_flush(&w->t, src);
-            checkpoint_update(w->cp, src);
+            /* A decided stop takes its position with it; recording one here
+             * would hand the next adoption exactly the window the decision
+             * suppressed. The next scan's suppress path forgets it too, but
+             * only if a scan runs while the rule is still in force -- and
+             * whether one does is timing, which an invariant must not be. */
+            if (src->forget_position)
+                checkpoint_forget(w->cp, src->dev, src->ino);
+            else
+                checkpoint_update(w->cp, src);
             drop_watch(w, src->wd);
             src->wd = -1;
             close(src->fd);
@@ -805,7 +841,19 @@ static void reap(watcher *w)
         /* Hold on until every record has been acknowledged, so the final
          * checkpoint for this inode reflects what actually shipped. */
         if (src->fd < 0 && !tailer_has_buffered(src) && source_inflight(src) == 0) {
-            checkpoint_update(w->cp, src);
+            if (src->forget_position) {
+                checkpoint_forget(w->cp, src->dev, src->ino);
+                /* The decided marker outlives the source, so revival starts
+                 * at the file's end however the scans happen to fall around
+                 * this removal. */
+                deferred *held = deferred_find(w, src->dev, src->ino, src->path);
+                if (held)
+                    held->decided = true;
+                else
+                    (void)deferred_add(w, src->dev, src->ino, src->path, 0, true);
+            } else {
+                checkpoint_update(w->cp, src);
+            }
             remove_source_at(w, i);
             continue;
         }
@@ -988,6 +1036,14 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
         metrics_define("logagent_files_retired_by_filter_total", METRIC_COUNTER,
                        "Files that stopped being tailed because a filter began to exclude them.",
                        NULL),
+        NULL);
+    w->m.collect_off = metrics_series(
+        metrics_define("logagent_files_collect_off", METRIC_GAUGE,
+                       "Files not read because a pushed collect rule turns them off.", NULL),
+        NULL);
+    w->m.retired_collect = metrics_series(
+        metrics_define("logagent_files_retired_collect_total", METRIC_COUNTER,
+                       "Files stopped because a pushed collect rule turned them off.", NULL),
         NULL);
 
     watcher_scan(w);

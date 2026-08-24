@@ -140,6 +140,12 @@ struct source {
      * exists to keep out. What is already buffered is flushed and the file is
      * closed, and a later scan will not adopt it back. */
     bool     excluded;
+    /* Stopped by a *decision* -- unroutable, or a pushed collect rule -- so
+     * the recorded position must die with the tail: the lines in the stopped
+     * window were explicitly not wanted, and a kept checkpoint would replay
+     * them the moment the rule lifts. A filter exclusion deliberately keeps
+     * its position; this is the other model. */
+    bool     forget_position;
 
     /* line assembly: bytes read but not yet terminated by a newline */
     buf  pending;

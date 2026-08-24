@@ -330,7 +330,7 @@ static void reload_config(agent *a)
         const char       *text = config_logconfig_document(a->logconfig);
         config_logconfig *rebound = config_logconfig_parse(next, text, len, lerr, sizeof(lerr));
         if (rebound) {
-            if (!pipeline_set_logconfig(a->pipe, config_logconfig_routes(rebound))) {
+            if (!pipeline_set_logconfig(a->pipe, rebound)) {
                 metric_inc(a->m.logconfig_errors);
                 for (int i = 0; i < 4; i++)
                     metric_set(a->m.logconfig_rules[i], 0);
@@ -696,7 +696,7 @@ static void logconfig_apply(agent *a, const char *text, size_t len, bool remembe
 
     /* New table in force before the old document is released, exactly as the
      * overlay does it: the order is the invariant. */
-    bool merged = pipeline_set_logconfig(a->pipe, config_logconfig_routes(next));
+    bool merged = pipeline_set_logconfig(a->pipe, next);
     config_logconfig_free(a->logconfig);
     a->logconfig = next;
 

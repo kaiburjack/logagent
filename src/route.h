@@ -227,6 +227,12 @@ typedef enum {
     FILTER_ACCEPT = 0,
     FILTER_REJECT,
     FILTER_UNKNOWN, /* ask again once the pod cache knows this pod */
+    /* Turned off by a pushed collect rule: a decision, not a wait. The file's
+     * position is forgotten and it revives at its end if the rule lifts --
+     * the unroutable model, because replaying the suppressed backlog is the
+     * opposite of what turning collection off meant. Produced only by
+     * pipeline_accept_file, never by filter_check. */
+    FILTER_SUPPRESS,
 } filter_result;
 
 /* An empty include list means "everything"; a non-empty one means "only

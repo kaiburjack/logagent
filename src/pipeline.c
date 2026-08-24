@@ -33,10 +33,10 @@ struct pipeline {
      * override document; the logconfig table is compiled from the LogConfig
      * resources. Two slots because they are two documents with independent
      * lives, meeting only in the merge below. */
-    const route_table *overlay;
-    const route_table *logconfig;
-    metric            *overlay_matched;
-    metric            *logconfig_matched;
+    const route_table      *overlay;
+    const config_logconfig *lc;
+    metric                 *overlay_matched;
+    metric                 *logconfig_matched;
 
     /* The two tables merged into one evaluation order, rebuilt whenever either
      * changes and walked once per record. Merging here rather than at lookup
@@ -379,8 +379,10 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
  * out of two arenas. */
 static bool rebuild_merged(pipeline *p)
 {
+    const route_table *lct = config_logconfig_routes(p->lc);
+
     uint32_t n_cfg = p->cfg ? p->cfg->routes.count : 0;
-    uint32_t n_lc  = p->logconfig ? p->logconfig->count : 0;
+    uint32_t n_lc  = lct ? lct->count : 0;
     uint32_t n_ov  = p->overlay ? p->overlay->count : 0;
     uint32_t want  = n_cfg + n_lc + n_ov;
 
@@ -405,8 +407,7 @@ static bool rebuild_merged(pipeline *p)
         p->merge_cap = want;
     }
 
-    const route_table *const tables[] = { p->cfg ? &p->cfg->routes : NULL, p->logconfig,
-                                          p->overlay };
+    const route_table *const tables[] = { p->cfg ? &p->cfg->routes : NULL, lct, p->overlay };
     uint32_t n = 0;
     if (!route_merge_n(tables, 3, p->merge_buf, p->merge_cap, &n)) {
         p->merged = p->cfg ? p->cfg->routes : (route_table){ NULL, 0 };
@@ -423,9 +424,9 @@ bool pipeline_set_overlay(pipeline *p, const route_table *overlay)
     return rebuild_merged(p);
 }
 
-bool pipeline_set_logconfig(pipeline *p, const route_table *rules)
+bool pipeline_set_logconfig(pipeline *p, const config_logconfig *doc)
 {
-    p->logconfig = rules;
+    p->lc = doc;
     return rebuild_merged(p);
 }
 
@@ -507,6 +508,24 @@ filter_result pipeline_accept_file(void *ud, const pod_identity *id)
         }
         return FILTER_REJECT;
     }
+
+    /* The pushed collect list is consulted before the configured filters and
+     * can overrule them in either direction: an explicit "read this" from a
+     * more specific resource defeats a broader exclusion, which include and
+     * exclude sets have no way to express. Undecidable defers, like any
+     * metadata question a filter asks. */
+    uint32_t            cn = 0;
+    const collect_rule *cr = config_logconfig_collect(p->lc, &cn);
+    switch (collect_check(cr, cn, id, &p->meta)) {
+    case COLLECT_SKIP:
+        return FILTER_SUPPRESS;
+    case COLLECT_READ:
+        return FILTER_ACCEPT;
+    case COLLECT_UNKNOWN:
+        return FILTER_UNKNOWN;
+    case COLLECT_DEFAULT:
+        break;
+    }
     return filter_check(&p->cfg->input.filter, id, &p->meta);
 }
 
@@ -521,6 +540,12 @@ bool pipeline_needs_pod_metadata(const pipeline *p)
         return true;
     for (uint32_t i = 0; i < p->cfg->routes.count; i++) {
         if (match_rule_needs_meta(&p->cfg->routes.rules[i].match))
+            return true;
+    }
+    uint32_t            cn = 0;
+    const collect_rule *cr = config_logconfig_collect(p->lc, &cn);
+    for (uint32_t i = 0; i < cn; i++) {
+        if (match_rule_needs_meta(&cr[i].match))
             return true;
     }
     return false;

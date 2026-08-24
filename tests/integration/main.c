@@ -6728,6 +6728,184 @@ static void scenario_logconfig_cleared_reverts(void)
     env_done(&e);
 }
 
+/* collect: false stops a live file mid-tail, discards its position, and a
+ * cleared document revives it at its end: the window's lines were explicitly
+ * not wanted, so lifting the rule must not replay them. */
+static void scenario_logconfig_collect_off_stops_reading(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    /* Present but empty, so the collect rule can arrive mid-run. */
+    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":[]}")) {
+        env_done(&e);
+        return;
+    }
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    write_lines(log, 2, "before the rule");
+    CHECK(expect_lines(&e, 2, 8000));
+
+    /* The resource appears: a namespace default turning the app container
+     * off. The next relist compiles and pushes it; the agent's scan poke
+     * retires the live file. */
+    it_stub_set_logconfigs(&ce.api,
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"51\"},\"items\":["
+                           "{\"metadata\":{\"uid\":\"lc-off\",\"namespace\":\"prod\","
+                           "\"name\":\"default\",\"resourceVersion\":\"52\",\"generation\":1},"
+                           "\"spec\":{\"collect\":{\"exclude\":[\"app\"]}}}]}");
+    CHECK(it_wait_metric(e.port, "logagent_files_retired_collect_total", 1, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 0, 8000));
+
+    /* Written into the suppressed window: explicitly unwanted. */
+    write_lines(log, 2, "while turned off");
+    it_wait_settled(e.out, 400, 3000);
+    CHECK_U64(it_count_lines(e.out), 2);
+
+    /* The resource is deleted; the file comes back at its end. */
+    it_stub_set_logconfigs(&ce.api,
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"60\"},\"items\":[]}");
+    bool revived = false;
+    for (int i = 0; i < 100 && !revived; i++) {
+        write_lines(log, 1, "after the rule lifted");
+        revived = it_wait_lines(e.out, 3, 200);
+    }
+    CHECK(revived);
+
+    it_wait_settled(e.out, 400, 3000);
+    it_lines l = it_read_lines(e.out);
+    CHECK(has_message(&l, "before the rule"));
+    CHECK(!has_message(&l, "while turned off"));
+    CHECK(has_message(&l, "after the rule lifted"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* collect: true from a resource re-includes what the ConfigMap excludes --
+ * the one direction an exclude list can never express. */
+static void scenario_logconfig_collect_on_reincludes(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
+                           "{\"metadata\":{\"uid\":\"lc-on\",\"namespace\":\"prod\","
+                           "\"name\":\"default\",\"resourceVersion\":\"51\",\"generation\":1},"
+                           "\"spec\":{\"collect\":{\"default\":true}}}]}")) {
+        env_done(&e);
+        return;
+    }
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  exclude:\n"
+               "    - container: app\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 2s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               ce.fan, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    /* Without the resource this file would never be opened. */
+    write_lines(log, 2, "re-included by the resource");
+    CHECK(expect_lines(&e, 2, 8000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* A label-conditioned collect rule for a pod the cache does not know defers
+ * the file -- losslessly -- until metadata arrives and the rule can answer. */
+#define UID_C "3c4d5e6f-7081-92a3-b4c5-d6e7f8091a2b"
+
+static void scenario_logconfig_collect_defers_on_labels(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
+                           "{\"metadata\":{\"uid\":\"lc-sel\",\"namespace\":\"prod\","
+                           "\"name\":\"quiet\",\"resourceVersion\":\"51\",\"generation\":1},"
+                           "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"
+                           "\"collect\":{\"default\":false}}}]}")) {
+        env_done(&e);
+        return;
+    }
+
+    /* ghost-0 is not in the pod list: the collect rule's selector cannot be
+     * answered for it, so its file must wait rather than guess. (api-0 is
+     * what lets the agent subscribe at all -- the control plane maps the
+     * connection to a node by peer address.) */
+    char *log = it_make_container_dir(e.root, "prod", "ghost-0", UID_C, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    write_lines(log, 2, "written while unknown");
+    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
+    it_wait_settled(e.out, 400, 2000);
+    CHECK_U64(it_count_lines(e.out), 0);
+
+    /* The pod appears, with a label the selector does not match: the rule
+     * answers "not this one", the configured filter accepts, and the file is
+     * read from where it was first seen -- nothing lost to the wait. */
+    it_stub_set_pods(&ce.api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"90\"},\"items\":["
+                     "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
+                     "\"name\":\"api-0\",\"resourceVersion\":\"90\","
+                     "\"labels\":{\"app\":\"checkout\"}},"
+                     "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}},"
+                     "{\"metadata\":{\"uid\":\"" UID_C "\",\"namespace\":\"prod\","
+                     "\"name\":\"ghost-0\",\"resourceVersion\":\"90\","
+                     "\"labels\":{\"app\":\"other\"}},"
+                     "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.3\"}}]}");
+
+    CHECK(expect_lines(&e, 2, 10000));
+    it_lines l = it_read_lines(e.out);
+    CHECK(has_message(&l, "written while unknown"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* The LogConfig CRD is simply not installed: 404 on the LIST. That is a
  * working cluster -- the control plane becomes ready, serves pods, and says
  * so on a gauge rather than climbing an error backoff. */
@@ -8472,6 +8650,9 @@ int main(int argc, char **argv)
     test_run("logconfig naming an unknown sink is refused whole",
              scenario_logconfig_unknown_sink_refused);
     test_run("logconfig cleared reverts routing", scenario_logconfig_cleared_reverts);
+    test_run("logconfig collect off stops reading", scenario_logconfig_collect_off_stops_reading);
+    test_run("logconfig collect on re-includes", scenario_logconfig_collect_on_reincludes);
+    test_run("logconfig collect defers on labels", scenario_logconfig_collect_defers_on_labels);
     test_run("control plane client staleness counts from startup",
              scenario_cp_client_staleness_counts_from_startup);
     test_run("control plane snapshot larger than the buffer",

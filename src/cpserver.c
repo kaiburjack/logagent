@@ -375,6 +375,20 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
      * answered would be telling every agent its node has no pods, and an agent
      * cannot tell that from the truth: it would mark itself synced against an
      * empty cache and treat every real pod as one that does not exist. */
+    /* The documents count as much as the pod cache, and for the same reason:
+     * a subscription answered before the stores are read hands the agent the
+     * empty document -- which is "nothing is configured", a statement, not
+     * "I have not looked yet". The Service's readiness gate enforces this for
+     * traffic that comes through it; this enforces it for a connection that
+     * does not. */
+    if ((cp->overrides && !cpstore_ready(cp->overrides)) ||
+        (cp->logconfigs && !lcstore_ready(cp->logconfigs))) {
+        metric_inc(cp->m_connects_denied);
+        (void)http_respond(c, 503, "Service Unavailable", "text/plain",
+                           "the pushed documents are not read yet\n", 38, false);
+        return HTTP_ROUTE_DONE;
+    }
+
     if (!podcache_synced(cp->cache)) {
         metric_inc(cp->m_connects_denied);
         (void)http_respond(c, 503, "Service Unavailable", "text/plain",
