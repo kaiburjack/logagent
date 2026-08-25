@@ -196,6 +196,10 @@ static bool flush_group(tailer *t, source *src)
     src->join_active = false;
     src->join_lines  = 0;
     buf_reset(&src->joined);
+    /* Keep room for twice the group just shipped and return the rest --
+     * the loki sink's decay, for the same reason: a one-off giant trace
+     * must not pin its high-water capacity for the life of the file. */
+    buf_shrink(&src->joined, 2 * e.msg_len);
     return true;
 }
 
@@ -485,6 +489,7 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
         src->partial_active[pi]    = false;
         src->partial_truncated[pi] = false;
         buf_reset(&src->partial[pi]);
+        buf_shrink(&src->partial[pi], 2 * e.msg_len);
         count_line(t, src, false);
         return true;
     }
@@ -687,6 +692,7 @@ bool tailer_flush(tailer *t, source *src)
         src->partial_active[pi]    = false;
         src->partial_truncated[pi] = false;
         buf_reset(&src->partial[pi]);
+        buf_shrink(&src->partial[pi], 2 * e.msg_len);
     }
     return flush_group(t, src);
 }
