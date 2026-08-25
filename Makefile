@@ -216,11 +216,17 @@ SAN_ENV := ASAN_OPTIONS='$(ASAN_RUNTIME_OPTIONS)' UBSAN_OPTIONS='$(UBSAN_RUNTIME
 comma       := ,
 WRAP_SYMS   := malloc calloc realloc free strdup strndup
 WRAP_LDFLAGS := $(addprefix -Wl$(comma)--wrap=,$(WRAP_SYMS))
-override CFLAGS += -DLOGAGENT_WRAP_MALLOC
-# `override` because the static targets pass LDFLAGS on the command line, which
-# would otherwise replace this rather than add to it -- and a link without the
-# wrap flags cannot resolve __real_malloc, so the two must never come apart.
-override LDFLAGS += $(WRAP_LDFLAGS)
+# One switch for both halves, because they must agree: a link without the
+# wrap flags cannot resolve __real_malloc. WRAP=0 exists for zig's linker,
+# which refuses --wrap outright; memstat.c compiles its not-counting
+# fallback and the allocation gauges read zero rather than the build
+# failing. `override` because the static targets pass LDFLAGS on the
+# command line, which would otherwise replace rather than add.
+WRAP ?= 1
+ifeq ($(WRAP),1)
+  override CFLAGS += -DLOGAGENT_WRAP_MALLOC
+  override LDFLAGS += $(WRAP_LDFLAGS)
+endif
 
 # Drops every section nothing references, which is only possible because the
 # objects were compiled one section per function. See the CFLAGS above.
@@ -587,11 +593,11 @@ static: static-amd64 static-arm64
 RELEASE_OPT ?= -O3 $(LTO)
 
 static-amd64:
-	$(MAKE) BUILD=$(BUILD)/amd64 CC="$(ZIG) cc -target x86_64-linux-musl" \
+	$(MAKE) WRAP=0 BUILD=$(BUILD)/amd64 CC="$(ZIG) cc -target x86_64-linux-musl" \
 	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="-static -s" all
 
 static-arm64:
-	$(MAKE) BUILD=$(BUILD)/arm64 CC="$(ZIG) cc -target aarch64-linux-musl" \
+	$(MAKE) WRAP=0 BUILD=$(BUILD)/arm64 CC="$(ZIG) cc -target aarch64-linux-musl" \
 	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="-static -s" all
 
 # The image is built from this: one statically linked binary for whatever

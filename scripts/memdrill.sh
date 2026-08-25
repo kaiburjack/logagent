@@ -17,6 +17,11 @@
 # MALLOC_MMAP_THRESHOLD_ is honoured (main.c leaves glibc's tunable alone when
 # it is set), which is how the pinned threshold is measured against its
 # absence.
+#
+# The static musl build measures very differently under this same drill:
+# mallocng holds ~42 MB peak and resting where glibc reads 19.6 peak and 8.3
+# resting -- it does not return the burst's large spans in this allocation
+# pattern. The FROM scratch image pays that; the glibc build does not.
 set -e
 ulimit -n 4096 2>/dev/null || true
 R=/tmp/loaddrill
