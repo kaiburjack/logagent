@@ -18,6 +18,14 @@
 # it is set), which is how the pinned threshold is measured against its
 # absence.
 #
+# The resting number itemizes completely: ~2.2 MB of text and libraries,
+# ~2.8 MB of mmap'd batch-buffer remainder (glibc serves the 8 MB batches
+# from mmap; the 2x-of-last-batch decay is what it shrinks to), and ~3.4 MB
+# of heap that is 40 sources' recurring working set -- the in-flight ring at
+# this drill's 8192 depth, the pending cap, the structs. Nothing in it is
+# waste; each piece is floor, configuration, or working set that a burst
+# would immediately re-grow.
+#
 # The static musl build measures very differently under this same drill:
 # mallocng holds ~42 MB peak and resting where glibc reads 19.6 peak and 8.3
 # resting -- it does not return the burst's large spans in this allocation
