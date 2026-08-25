@@ -106,6 +106,16 @@ typedef struct {
      * answer turns almost every stream lookup into two comparisons. */
     const source *memo_src;
     log_stream    memo_stream;
+
+    /* The identity-metadata fragment, encoded once per (file, stream) run:
+     * these pairs are the same bytes for every entry of the run. The inode
+     * catches a source replaced at the same address, the generation a pod
+     * relabelled under a running batch. */
+    buf           id_memo;
+    const source *id_src;
+    ino_t         id_ino;
+    uint32_t      id_wgen;
+    log_stream    id_stream;
     /* The version of the source's workload strings the memo was taken at.
      * build_labels() reads them, and they change under a running batch when
      * the pod cache learns something. */
@@ -414,17 +424,23 @@ static size_t sanitize_key(const char *k, size_t len, char *out, size_t cap)
 
 /* Writes one pair with the key exactly as given. Only for keys the agent
  * chose itself, which are already label names. */
+static bool put_metadata_raw_to(buf *b, const char *key, size_t key_len, const char *val,
+                                size_t val_len)
+{
+    size_t m;
+    if (pb_begin(b, PB_ENTRY_METADATA, &m) != 0)
+        return false;
+    if (pb_bytes(b, PB_LABELPAIR_NAME, key, key_len) != 0)
+        return false;
+    if (pb_bytes(b, PB_LABELPAIR_VALUE, val, val_len) != 0)
+        return false;
+    return pb_end(b, m) == 0;
+}
+
 static bool put_metadata_raw(loki_sink *ls, const char *key, size_t key_len, const char *val,
                              size_t val_len)
 {
-    size_t m;
-    if (pb_begin(&ls->raw, PB_ENTRY_METADATA, &m) != 0)
-        return false;
-    if (pb_bytes(&ls->raw, PB_LABELPAIR_NAME, key, key_len) != 0)
-        return false;
-    if (pb_bytes(&ls->raw, PB_LABELPAIR_VALUE, val, val_len) != 0)
-        return false;
-    return pb_end(&ls->raw, m) == 0;
+    return put_metadata_raw_to(&ls->raw, key, key_len, val, val_len);
 }
 
 static bool put_metadata(loki_sink *ls, const char *key, size_t key_len, const char *val,
@@ -476,16 +492,25 @@ static bool identity_metadata(loki_sink *ls, const record *r)
         { SINK_LABEL_STREAM, "stream", sizeof("stream") - 1, log_stream_name(r->stream) },
     };
 
-    for (size_t i = 0; i < LA_ARRAY_LEN(FACTS); i++) {
-        if (ls->label_mask & FACTS[i].bit)
-            continue; /* already a stream label */
-        if (!FACTS[i].value || !*FACTS[i].value)
-            continue;
-        if (!put_metadata_raw(ls, FACTS[i].name, FACTS[i].name_len, FACTS[i].value,
-                              strlen(FACTS[i].value)))
-            return false;
+    if (ls->id_src != r->src || ls->id_ino != r->src->ino ||
+        ls->id_wgen != r->src->workload_gen || ls->id_stream != r->stream) {
+        ls->id_src      = NULL; /* poisoned until the build below succeeds */
+        ls->id_memo.len = 0;
+        for (size_t i = 0; i < LA_ARRAY_LEN(FACTS); i++) {
+            if (ls->label_mask & FACTS[i].bit)
+                continue; /* already a stream label */
+            if (!FACTS[i].value || !*FACTS[i].value)
+                continue;
+            if (!put_metadata_raw_to(&ls->id_memo, FACTS[i].name, FACTS[i].name_len,
+                                     FACTS[i].value, strlen(FACTS[i].value)))
+                return false;
+        }
+        ls->id_src    = r->src;
+        ls->id_ino    = r->src->ino;
+        ls->id_wgen   = r->src->workload_gen;
+        ls->id_stream = r->stream;
     }
-    return true;
+    return buf_append(&ls->raw, ls->id_memo.p, ls->id_memo.len) == 0;
 }
 
 static bool encode_entry(loki_sink *ls, const record *r)
@@ -860,6 +885,7 @@ static void loki_destroy(sink *s)
         free(ls->label_fields[i]);
     buf_free(&ls->raw);
     buf_free(&ls->packed);
+    buf_free(&ls->id_memo);
     free(ls);
 }
 

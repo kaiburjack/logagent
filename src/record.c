@@ -187,8 +187,10 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
     if (!len)
         return false;
 
+    /* The table is lower case, so one compare gates the scan. */
+    char c0 = (char)(*s | 0x20);
     for (size_t i = 0; i < LA_ARRAY_LEN(NAMES); i++) {
-        if (ieq(s, len, NAMES[i].name)) {
+        if (NAMES[i].name[0] == c0 && ieq(s, len, NAMES[i].name)) {
             *out = NAMES[i].sev;
             return true;
         }
