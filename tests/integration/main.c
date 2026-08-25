@@ -7583,6 +7583,49 @@ static void scenario_auto_re_detects_a_changed_voice(void)
     env_done(&e);
 }
 
+/* Bare prose is not a state: a line nobody recognises ships as a message
+ * and moves nothing, so the logfmt line after "   Hello!" parses as logfmt
+ * exactly as it would have without the interruption -- in both orders, as
+ * many times as it happens. */
+static void scenario_prose_between_voices_changes_nothing(void)
+{
+    env e;
+    env_init(&e);
+    char *log = parse_env(&e, "parse:\n  text:\n    default: auto\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "   Hello!");
+    it_append_cri(log, TS, "stdout", "F", "level=info msg=\"first structured\" component=a");
+    it_append_cri(log, TS, "stdout", "F", "just some words again");
+    it_append_cri(log, TS, "stdout", "F", "level=warn msg=\"still structured\" component=a");
+
+    if (expect_lines(&e, 4, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 4);
+        for (size_t i = 0; i < l.count; i++) {
+            char *m = it_json_str(l.line[i], "message");
+            char *s = it_json_str(l.line[i], "severity");
+            /* The prose keeps its bytes and gains no severity... */
+            if (m && strcmp(m, "   Hello!") == 0)
+                CHECK(s == NULL);
+            if (m && strcmp(m, "just some words again") == 0)
+                CHECK(s == NULL);
+            /* ...and the structured lines around it stay structured. */
+            if (m && strcmp(m, "first structured") == 0)
+                CHECK_STR(s ? s : "", "INFO");
+            if (m && strcmp(m, "still structured") == 0)
+                CHECK_STR(s ? s : "", "WARNING");
+            free(m);
+            free(s);
+        }
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 /* The istio sidecar's opening bars: a fresh file begins with one Go-standard
  * line on stderr before Envoy's access log ever speaks on stdout. The
  * banner must not decide the file -- the access lines carry the severity
@@ -9438,6 +9481,8 @@ int main(int argc, char **argv)
     test_run("auto locks streams apart", scenario_auto_locks_streams_apart);
     test_run("auto joins node stacks", scenario_auto_joins_node_stacks);
     test_run("auto re-detects a changed voice", scenario_auto_re_detects_a_changed_voice);
+    test_run("prose between voices changes nothing",
+             scenario_prose_between_voices_changes_nothing);
     test_run("sidecar banner does not capture the file",
              scenario_sidecar_banner_does_not_capture_the_file);
     test_run("go panic is one fatal record", scenario_go_panic_is_one_fatal_record);
