@@ -232,6 +232,54 @@ static void test_auto_locks_node_and_klog(void)
     tailer_free(&t);
 }
 
+/* A stream that opens a Go runtime dump locks go joining: the dump under
+ * the panic head -- blank line, goroutine header, frames, the exit status
+ * that closes it -- is one record, and the next column-zero line starts its
+ * own. */
+static void test_auto_locks_go_on_a_panic_head(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    source *src = feed(&t, TS " stderr F panic: runtime error: index out of range [5]\n" TS
+                           " stderr F \n" TS " stderr F goroutine 1 [running]:\n" TS
+                           " stderr F main.main()\n" TS " stderr F \t/app/main.go:12 +0x1d\n" TS
+                           " stderr F exit status 2\n" TS " stderr F unrelated line\n");
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], "panic: runtime error: index out of range [5]\n\n"
+                        "goroutine 1 [running]:\nmain.main()\n\t/app/main.go:12 +0x1d\n"
+                        "exit status 2");
+    CHECK(s.joined[0]);
+    CHECK_STR(s.msg[1], "unrelated line");
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* First evidence wins: a stream that dated its lines keeps timestamp
+ * joining, and a later panic joins the record before it the way every other
+ * undated line does -- the dump still arrives whole, under that head. */
+static void test_auto_timestamp_outranks_a_later_panic(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    source *src = feed(&t, TS " stderr F 2026/08/25 10:00:00 starting\n" TS
+                           " stderr F panic: boom\n" TS " stderr F goroutine 1 [running]:\n" TS
+                           " stderr F 2026/08/25 10:00:01 restarted\n");
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], "2026/08/25 10:00:00 starting\npanic: boom\ngoroutine 1 [running]:");
+    CHECK(s.joined[0]);
+    CHECK_STR(s.msg[1], "2026/08/25 10:00:01 restarted");
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* console.error(err) with own properties: frames, the object literal, and
  * the closing brace arrive as one record; the brace closes it. */
 static void test_node_error_dump_is_one_record(void)
@@ -395,6 +443,8 @@ void suite_tailer(void)
     test_run("tailer/cut-fragment-flagged", test_cut_fragment_marks_the_record);
     test_run("tailer/malformed-never-locks", test_malformed_line_never_locks_auto);
     test_run("tailer/auto-node-and-klog", test_auto_locks_node_and_klog);
+    test_run("tailer/auto-go-panic", test_auto_locks_go_on_a_panic_head);
+    test_run("tailer/auto-timestamp-outranks-panic", test_auto_timestamp_outranks_a_later_panic);
     test_run("tailer/node-dump-one-record", test_node_error_dump_is_one_record);
     test_run("tailer/cap-from-first-line", test_group_capped_at_its_first_line);
     test_run("tailer/refused-line-once", test_refused_line_arrives_exactly_once);

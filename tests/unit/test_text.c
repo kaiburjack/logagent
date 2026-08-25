@@ -5,6 +5,7 @@
  * whole point of these tests: the formats are somebody else's and the only
  * thing worth asserting against is what they actually emit.
  */
+#include <stdio.h>
 #include <string.h>
 
 #include "parse.h"
@@ -212,6 +213,259 @@ static void test_istio_go_standard_line(void)
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_INFO);
     CHECK(field_is(&pl, "GOMEMLIMIT", "1073741824"));
+}
+
+/* -------------------------------------------------------------- go std -- */
+
+static bool msg_is(const parsed_line *pl, const char *want)
+{
+    size_t n = strlen(want);
+    return pl->msg_len == n && memcmp(pl->msg, want, n) == 0;
+}
+
+/* Go's standard logger as a mode of its own: what a binary writes when
+ * nobody chose a logging library. Every optional piece -- level, caller,
+ * pairs -- in every seat it actually appears in. */
+static void test_go_std_console(void)
+{
+    parsed_line pl = run(TEXT_GO, "2026/08/22 13:20:12 INFO starting server port=8080");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(!pl.has_ts);
+    CHECK(field_is(&pl, "port", "8080"));
+    CHECK(msg_is(&pl, "starting server port=8080"));
+
+    /* The Lmicroseconds flag widens the clock. */
+    pl = run(TEXT_GO, "2026/08/22 13:20:12.123456 WARN disk nearly full");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_WARN);
+    CHECK(msg_is(&pl, "disk nearly full"));
+
+    /* log.Printf carries no level at all; the clock still comes off. */
+    pl = run(TEXT_GO, "2026/08/22 13:20:12 starting server on :8080");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_UNKNOWN);
+    CHECK(msg_is(&pl, "starting server on :8080"));
+
+    /* Lshortfile puts the file:line before the message. */
+    pl = run(TEXT_GO, "2026/08/22 13:20:12 server.go:42: listening");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "caller", "server.go:42"));
+    CHECK(msg_is(&pl, "listening"));
+
+    /* The printf convention: any-case level with the colon meant as one. */
+    pl = run(TEXT_GO, "2026/08/22 13:20:12 error: connection refused");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    CHECK(msg_is(&pl, "connection refused"));
+
+    /* A lower-case bare word may just open a sentence, and stays one. */
+    pl = run(TEXT_GO, "2026/08/22 13:20:12 error rate is low");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_UNKNOWN);
+    CHECK(msg_is(&pl, "error rate is low"));
+
+    /* The haproxy ingress controller's order: level first, then file:line. */
+    pl = run(TEXT_GO, "2024/07/26 20:23:24 INFO    controller/monitor.go:118  restart required");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "caller", "controller/monitor.go:118"));
+    CHECK(msg_is(&pl, "restart required"));
+
+    /* slog's fine-grained spelling still reads as its base level. */
+    pl = run(TEXT_GO, "2026/08/22 13:20:12 DEBUG+3 cache warm");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_DEBUG);
+
+    /* A URL's port is not a caller. */
+    pl = run(TEXT_GO, "2026/08/22 13:20:12 INFO http://x.com/a:8080 down");
+    CHECK(pl.matched);
+    size_t      flen;
+    const char *fv = field(&pl, "caller", &flen);
+    CHECK(fv == NULL);
+    CHECK(msg_is(&pl, "http://x.com/a:8080 down"));
+
+    /* The istio sidecar's stderr voice -- the line whose haproxy claim once
+     * cost a fleet its access-log severities. */
+    pl = run(TEXT_GO, "2026/08/25 14:07:21 INFO GOMEMLIMIT is already set, skipping "
+                      "package=github.com/KimMachineGun/automemlimit/memlimit "
+                      "GOMEMLIMIT=1073741824");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "GOMEMLIMIT", "1073741824"));
+
+    /* A bracket after the clock is nginx's error voice, not claimed here. */
+    CHECK(!run(TEXT_GO, "2026/08/22 13:20:12 [error] 44#44: *8 open() failed").matched);
+    /* Not the clock's shape: a short date, a short time, prose. */
+    CHECK(!run(TEXT_GO, "2026/8/22 13:20:12 INFO m").matched);
+    CHECK(!run(TEXT_GO, "2026/08/22 13:20 INFO m").matched);
+    CHECK(!run(TEXT_GO, "2026/08/22 was warn day").matched);
+
+    /* The logfmt tail is gated on pairs through and through: a foreign line
+     * with one stray equals sign must decline, so the auto memo can move. */
+    pl = run(TEXT_GO, "level=warn msg=\"queue deep\" component=store");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_WARN);
+    CHECK(!run(TEXT_GO, "plain prose with one stray=pair inside").matched);
+}
+
+/* The chain claims the generic Go voice as itself, ahead of the haproxy
+ * ingress-controller voice that wears the same shape -- a fresh istio
+ * sidecar file opens with exactly this stderr line, and haproxy claiming it
+ * is how six minutes of access logs once shipped without a severity. */
+static void test_go_std_auto_detected(void)
+{
+    arena            *a   = scratch_arena();
+    json_parse_config cfg = limits();
+
+    parsed_line pl = { 0 };
+    const char *gm = "2026/08/25 14:07:21 INFO GOMEMLIMIT is already set, skipping "
+                     "package=github.com/KimMachineGun/automemlimit/memlimit "
+                     "GOMEMLIMIT=1073741824";
+    CHECK(text_detect(a, &cfg, gm, strlen(gm), &pl, TEXT_NONE) == TEXT_GO);
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+
+    /* The ingress controller's own line is the same voice, and now says so. */
+    memset(&pl, 0, sizeof(pl));
+    const char *ic = "2024/07/26 20:23:24 INFO    controller/monitor.go:118  restart required";
+    CHECK(text_detect(a, &cfg, ic, strlen(ic), &pl, TEXT_NONE) == TEXT_GO);
+    CHECK(pl.matched && field_is(&pl, "caller", "controller/monitor.go:118"));
+
+    /* nginx's slash-dated error voice still lands on nginx. */
+    memset(&pl, 0, sizeof(pl));
+    const char *ng = "2026/08/24 10:49:01 [error] 44#44: *8 open() \"/x\" failed, "
+                     "client: 10.0.0.9, server: localhost";
+    CHECK(text_detect(a, &cfg, ng, strlen(ng), &pl, TEXT_NONE) == TEXT_NGINX);
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+
+    /* The sidecar's dash-dated tab voice still lands on istio. */
+    memset(&pl, 0, sizeof(pl));
+    const char *fl = "2026-08-25T14:07:21.210225Z\tinfo\tFLAG: --concurrency=\"0\"";
+    CHECK(text_detect(a, &cfg, fl, strlen(fl), &pl, TEXT_NONE) == TEXT_ISTIO);
+
+    /* haproxy's traffic voice keeps its claim. */
+    memset(&pl, 0, sizeof(pl));
+    const char *hap = "127.0.0.1:33318 [15/Oct/2003:08:31:57.130] px-http px-http/srv1 "
+                      "6559/0/7/147/6723 200 243 - - ---- 5/3/3/1/0 0/0 \"HEAD / HTTP/1.0\"";
+    CHECK(text_detect(a, &cfg, hap, strlen(hap), &pl, TEXT_NONE) == TEXT_HAPROXY);
+
+    /* And spring's dash-dated console never looked slash-dated. */
+    memset(&pl, 0, sizeof(pl));
+    const char *sp = "2026-08-24T10:11:33.100Z  WARN 1 --- [main] d.l.Noise : queue deep";
+    CHECK(text_detect(a, &cfg, sp, strlen(sp), &pl, TEXT_NONE) == TEXT_SPRING);
+}
+
+/* Every voice changing to every other voice: with any stream memo as the
+ * hint, a line of any format must yield that format's own answer. The hint
+ * may accelerate detection, never distort it -- a hinted claim carries the
+ * severity the full chain would have found (possibly under a sibling mode
+ * that reads the same shape the same way), and a declined hint falls
+ * through to the chain. Bare prose claims nothing under any hint and leaves
+ * the record untouched, so the memo it did not move stays available for the
+ * next recognisable line. */
+static void test_every_voice_after_every_other(void)
+{
+    static const struct {
+        const char  *name;
+        text_mode    mode; /* what the unhinted chain answers */
+        const char  *line;
+        log_severity sev;
+    } V[] = {
+        { "spring", TEXT_SPRING,
+          "2026-08-24T10:11:33.100Z  WARN 1 --- [main] d.l.Noise : queue deep",
+          LOG_SEV_WARN },
+        { "klog", TEXT_KLOG,
+          "E0203 21:49:52.058394       1 controller.go:157] \"re-queuing item due to error "
+          "processing\" err=\"ACME client not initialised\"",
+          LOG_SEV_ERROR },
+        { "nats", TEXT_NATS, "[7] 2025/02/05 23:24:52.677852 [INF] Starting nats-server",
+          LOG_SEV_INFO },
+        { "go", TEXT_GO,
+          "2026/08/25 14:07:21 INFO GOMEMLIMIT is already set, skipping "
+          "package=github.com/KimMachineGun/automemlimit/memlimit GOMEMLIMIT=1073741824",
+          LOG_SEV_INFO },
+        { "haproxy-diag", TEXT_HAPROXY, "[NOTICE]   (1) : New worker (8) forked",
+          LOG_SEV_NOTICE },
+        { "haproxy-traffic", TEXT_HAPROXY,
+          "127.0.0.1:33318 [15/Oct/2003:08:31:57.130] px-http px-http/srv1 "
+          "6559/0/7/147/6723 200 243 - - ---- 5/3/3/1/0 0/0 \"HEAD / HTTP/1.0\"",
+          LOG_SEV_INFO },
+        { "node", TEXT_NODE, "[20:18:42.698] INFO (1): order accepted", LOG_SEV_INFO },
+        { "envoy-access", TEXT_ISTIO,
+          "[2026-08-25T13:53:33.644Z] \"GET /boom HTTP/1.1\" 500 - via_upstream - \"-\" 0 5 "
+          "30 30 \"-\" \"oha/1.15.0\" \"43250c38-af5d-4f06-937d-cc8a3673b6b3\" "
+          "\"logdemo:8080\" \"10.244.0.41:8080\" inbound|8080|| 127.0.0.6:41129 "
+          "10.244.0.41:8080 10.244.0.12:34012 - default",
+          LOG_SEV_ERROR },
+        { "istio-tab", TEXT_ISTIO,
+          "2026-08-25T14:07:21.210225Z\tinfo\tFLAG: --concurrency=\"0\"", LOG_SEV_INFO },
+        { "nginx-access", TEXT_NGINX,
+          "10.0.0.9 - - [24/Aug/2026:10:49:01 +0000] \"GET /b HTTP/1.1\" 404 5 \"-\" \"x\"",
+          LOG_SEV_WARN },
+        { "nginx-error", TEXT_NGINX,
+          "2026/08/24 10:49:01 [error] 44#44: *8 open() \"/x\" failed, client: 10.0.0.9",
+          LOG_SEV_ERROR },
+        { "redis", TEXT_REDIS, "1:M 06 Jan 2021 02:19:16.201 * Ready to accept connections",
+          LOG_SEV_NOTICE },
+        { "varnish", TEXT_VARNISH,
+          "Debug: Version: varnish-6.0.18 revision 38d88c9ede52a19a2d7bbae3", LOG_SEV_DEBUG },
+        { "nextjs", TEXT_NEXTJS, " \xe2\x9a\xa0 metadata.metadataBase is not set",
+          LOG_SEV_WARN },
+        { "zerolog", TEXT_ZEROLOG, "2024-04-09T06:49:32Z INF Stats collection is enabled.",
+          LOG_SEV_INFO },
+        { "logfmt", TEXT_LOGFMT,
+          "time=\"2025-10-01T11:20:26Z\" level=info msg=\"finished call\" grpc.code=OK",
+          LOG_SEV_INFO },
+    };
+
+    arena            *a   = scratch_arena();
+    json_parse_config cfg = limits();
+
+    /* The chain's own answers first: the baseline every hinted run below
+     * must reproduce. */
+    for (size_t b = 0; b < LA_ARRAY_LEN(V); b++) {
+        parsed_line pl = { 0 };
+        arena_reset(a);
+        text_mode won = text_detect(a, &cfg, V[b].line, strlen(V[b].line), &pl, TEXT_NONE);
+        if (won != V[b].mode || !pl.matched || pl.severity != V[b].sev)
+            fprintf(stderr, "  baseline %s: mode %s, matched %d, severity %d\n", V[b].name,
+                    text_mode_name(won), (int)pl.matched, (int)pl.severity);
+        CHECK(won == V[b].mode);
+        CHECK(pl.matched && pl.severity == V[b].sev);
+    }
+
+    for (size_t h = 0; h < LA_ARRAY_LEN(V); h++) {
+        for (size_t b = 0; b < LA_ARRAY_LEN(V); b++) {
+            parsed_line pl = { 0 };
+            arena_reset(a);
+            text_mode won =
+                text_detect(a, &cfg, V[b].line, strlen(V[b].line), &pl, V[h].mode);
+            if (won == TEXT_NONE || !pl.matched || pl.severity != V[b].sev)
+                fprintf(stderr, "  %s then %s: mode %s, matched %d, severity %d\n",
+                        V[h].name, V[b].name, text_mode_name(won), (int)pl.matched,
+                        (int)pl.severity);
+            CHECK(won != TEXT_NONE);
+            CHECK(pl.matched);
+            CHECK(pl.severity == V[b].sev);
+        }
+    }
+
+    /* Bare prose after every voice. */
+    const char *prose = "   Hello! just some words with no format at all";
+    for (size_t h = 0; h < LA_ARRAY_LEN(V); h++) {
+        parsed_line pl = { 0 };
+        pl.msg     = prose;
+        pl.msg_len = strlen(prose);
+        arena_reset(a);
+        text_mode won = text_detect(a, &cfg, prose, strlen(prose), &pl, V[h].mode);
+        if (won != TEXT_NONE)
+            fprintf(stderr, "  %s then prose: claimed as %s\n", V[h].name,
+                    text_mode_name(won));
+        CHECK(won == TEXT_NONE);
+        CHECK(!pl.matched);
+        CHECK(pl.severity == LOG_SEV_UNKNOWN);
+        CHECK(pl.msg == prose && pl.msg_len == strlen(prose));
+    }
 }
 
 /* --------------------------------------------------------------- envoy -- */
@@ -509,23 +763,23 @@ static void test_auto_detection_probe(void)
     parsed_line pl  = { 0 };
     const char *spr = "2026-08-24T10:11:33.957Z  INFO 1 --- [springnoise] [      log-noise] "
                       "d.l.LogNoise : order 1 accepted";
-    CHECK(text_detect(a, &cfg, spr, strlen(spr), &pl) == TEXT_SPRING);
+    CHECK(text_detect(a, &cfg, spr, strlen(spr), &pl, TEXT_NONE) == TEXT_SPRING);
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
 
     memset(&pl, 0, sizeof(pl));
     const char *lf = "level=warn msg=\"queue deep\" queue=ingest depth=90210";
-    CHECK(text_detect(a, &cfg, lf, strlen(lf), &pl) == TEXT_LOGFMT);
+    CHECK(text_detect(a, &cfg, lf, strlen(lf), &pl, TEXT_NONE) == TEXT_LOGFMT);
     CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
 
     /* Prose with a stray equals sign must not lock the file to logfmt. */
     memset(&pl, 0, sizeof(pl));
     const char *prose = "cache ratio hit=miss imbalance detected during warmup";
-    CHECK(text_detect(a, &cfg, prose, strlen(prose), &pl) == TEXT_NONE);
+    CHECK(text_detect(a, &cfg, prose, strlen(prose), &pl, TEXT_NONE) == TEXT_NONE);
     CHECK(!pl.matched);
 
     memset(&pl, 0, sizeof(pl));
     const char *banner = "  .   ____          _            __ _ _";
-    CHECK(text_detect(a, &cfg, banner, strlen(banner), &pl) == TEXT_NONE);
+    CHECK(text_detect(a, &cfg, banner, strlen(banner), &pl, TEXT_NONE) == TEXT_NONE);
 }
 
 /* nginx, copied from the pod in the development cluster: the docker image's
@@ -603,11 +857,11 @@ static void test_nginx_auto_detected(void)
 
     const char *acc = "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000] \"GET / HTTP/1.1\" 200 896 "
                       "\"-\" \"Wget\" \"-\"";
-    CHECK(text_detect(a, &cfg, acc, strlen(acc), &pl) == TEXT_NGINX);
+    CHECK(text_detect(a, &cfg, acc, strlen(acc), &pl, TEXT_NONE) == TEXT_NGINX);
 
     memset(&pl, 0, sizeof(pl));
     const char *err = "2026/08/24 10:49:01 [error] 44#44: *8 open() failed";
-    CHECK(text_detect(a, &cfg, err, strlen(err), &pl) == TEXT_NGINX);
+    CHECK(text_detect(a, &cfg, err, strlen(err), &pl, TEXT_NONE) == TEXT_NGINX);
 }
 
 /* Next.js 15.5.23 in production, copied from the pod: the framework's own
@@ -1125,27 +1379,27 @@ static void test_node_auto_detected(void)
     const char *nest = "\x1b[32m[Nest] 1  - \x1b[39m08/24/2026, 3:49:28 PM \x1b[32m    "
                        "LOG\x1b[39m \x1b[38;5;3m[NoiseService] \x1b[39m\x1b[32morder 4 "
                        "accepted\x1b[39m";
-    CHECK(text_detect(a, &cfg, nest, strlen(nest), &pl) == TEXT_NODE);
+    CHECK(text_detect(a, &cfg, nest, strlen(nest), &pl, TEXT_NONE) == TEXT_NODE);
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
 
     memset(&pl, 0, sizeof(pl));
     const char *pp = "[17:48:24.011] WARN (68579): disk usage above 80%";
-    CHECK(text_detect(a, &cfg, pp, strlen(pp), &pl) == TEXT_NODE);
+    CHECK(text_detect(a, &cfg, pp, strlen(pp), &pl, TEXT_NONE) == TEXT_NODE);
 
     memset(&pl, 0, sizeof(pl));
     const char *mg = "\x1b[0mGET / \x1b[32m200\x1b[0m 1.073 ms - 2\x1b[0m";
-    CHECK(text_detect(a, &cfg, mg, strlen(mg), &pl) == TEXT_NODE);
+    CHECK(text_detect(a, &cfg, mg, strlen(mg), &pl, TEXT_NONE) == TEXT_NODE);
 
     /* winston's shape is one prose can wear; it never claims a file. */
     memset(&pl, 0, sizeof(pl));
     const char *ws = "info: shipment 4 scheduled";
-    CHECK(text_detect(a, &cfg, ws, strlen(ws), &pl) == TEXT_NONE);
+    CHECK(text_detect(a, &cfg, ws, strlen(ws), &pl, TEXT_NONE) == TEXT_NONE);
 
     /* And pino-pretty's bracket does not get mistaken for envoy's -- an
      * envoy win locks the istio mode, which reads both sidecar voices. */
     memset(&pl, 0, sizeof(pl));
     const char *ev = "[2026-08-24T13:12:01.001Z] \"GET /ok HTTP/1.1\" 200 - 1 12";
-    CHECK(text_detect(a, &cfg, ev, strlen(ev), &pl) == TEXT_ISTIO);
+    CHECK(text_detect(a, &cfg, ev, strlen(ev), &pl, TEXT_NONE) == TEXT_ISTIO);
 }
 
 /* A container that speaks two formats locks the mode that reads both: an
@@ -1161,13 +1415,13 @@ static void test_detect_locks_the_wider_voice(void)
     memset(&pl, 0, sizeof(pl));
     const char *clf = "10.0.0.1 - - [24/Aug/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 200 615 "
                       "\"-\" \"-\" 6 \"whoami@docker\" \"http://172.24.0.2:80\" 1ms";
-    CHECK(text_detect(a, &cfg, clf, strlen(clf), &pl) == TEXT_ZEROLOG);
+    CHECK(text_detect(a, &cfg, clf, strlen(clf), &pl, TEXT_NONE) == TEXT_ZEROLOG);
 
     /* Plain nginx CLF stays nginx. */
     memset(&pl, 0, sizeof(pl));
     const char *ngx = "10.0.0.1 - - [24/Aug/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 200 615 "
                       "\"-\" \"curl/8.0\"";
-    CHECK(text_detect(a, &cfg, ngx, strlen(ngx), &pl) == TEXT_NGINX);
+    CHECK(text_detect(a, &cfg, ngx, strlen(ngx), &pl, TEXT_NONE) == TEXT_NGINX);
 
     /* Traefik's zerolog voice then parses under the zerolog lock. */
     memset(&pl, 0, sizeof(pl));
@@ -1186,13 +1440,13 @@ static void test_varnish_relay_detected(void)
 
     memset(&pl, 0, sizeof(pl));
     const char *relay = "Error: Child (27) said Info: Child starts";
-    CHECK(text_detect(a, &cfg, relay, strlen(relay), &pl) == TEXT_VARNISH);
+    CHECK(text_detect(a, &cfg, relay, strlen(relay), &pl, TEXT_NONE) == TEXT_VARNISH);
     CHECK(pl.severity == LOG_SEV_INFO);
 
     /* A bare Error line is still not varnish's to claim. */
     memset(&pl, 0, sizeof(pl));
     const char *bare = "Error: reservation failed for order 12";
-    CHECK(text_detect(a, &cfg, bare, strlen(bare), &pl) == TEXT_NEXTJS);
+    CHECK(text_detect(a, &cfg, bare, strlen(bare), &pl, TEXT_NONE) == TEXT_NEXTJS);
 }
 
 /* An istio chunk with a tab glued to a pair is message, not context; judging
@@ -1261,7 +1515,7 @@ static void test_mode_names_round_trip(void)
     static const text_mode MODES[] = {
         TEXT_LOGFMT, TEXT_ISTIO,   TEXT_ENVOY, TEXT_SPRING, TEXT_NGINX,
         TEXT_NEXTJS, TEXT_VARNISH, TEXT_KLOG,  TEXT_NATS,   TEXT_REDIS,
-        TEXT_ZEROLOG, TEXT_HAPROXY, TEXT_NODE, TEXT_AUTO,
+        TEXT_ZEROLOG, TEXT_HAPROXY, TEXT_NODE, TEXT_GO,     TEXT_AUTO,
     };
     for (size_t i = 0; i < LA_ARRAY_LEN(MODES); i++) {
         text_mode back;
@@ -1336,35 +1590,35 @@ static void test_new_formats_auto_detected(void)
     parsed_line pl = { 0 };
     const char *kl = "I0203 21:49:52.049002       1 util.go:96] \"owning resource not found in "
                      "cache\" logger=\"cert-manager.controller\"";
-    CHECK(text_detect(a, &cfg, kl, strlen(kl), &pl) == TEXT_KLOG);
+    CHECK(text_detect(a, &cfg, kl, strlen(kl), &pl, TEXT_NONE) == TEXT_KLOG);
     CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
 
     memset(&pl, 0, sizeof(pl));
     const char *nats = "[7] 2025/02/05 23:24:52.677852 [INF] Starting nats-server";
-    CHECK(text_detect(a, &cfg, nats, strlen(nats), &pl) == TEXT_NATS);
+    CHECK(text_detect(a, &cfg, nats, strlen(nats), &pl, TEXT_NONE) == TEXT_NATS);
 
     memset(&pl, 0, sizeof(pl));
     const char *redis = "1:M 06 Jan 2021 02:19:16.201 * Ready to accept connections";
-    CHECK(text_detect(a, &cfg, redis, strlen(redis), &pl) == TEXT_REDIS);
+    CHECK(text_detect(a, &cfg, redis, strlen(redis), &pl, TEXT_NONE) == TEXT_REDIS);
 
     memset(&pl, 0, sizeof(pl));
     const char *zl = "2024-04-09T06:49:32Z INF Stats collection is enabled.";
-    CHECK(text_detect(a, &cfg, zl, strlen(zl), &pl) == TEXT_ZEROLOG);
+    CHECK(text_detect(a, &cfg, zl, strlen(zl), &pl, TEXT_NONE) == TEXT_ZEROLOG);
 
     memset(&pl, 0, sizeof(pl));
     const char *hap = "127.0.0.1:33318 [15/Oct/2003:08:31:57.130] px-http px-http/srv1 "
                       "6559/0/7/147/6723 200 243 - - ---- 5/3/3/1/0 0/0 \"HEAD / HTTP/1.0\"";
-    CHECK(text_detect(a, &cfg, hap, strlen(hap), &pl) == TEXT_HAPROXY);
+    CHECK(text_detect(a, &cfg, hap, strlen(hap), &pl, TEXT_NONE) == TEXT_HAPROXY);
 
     memset(&pl, 0, sizeof(pl));
     const char *hd = "[NOTICE]   (1) : New worker (8) forked";
-    CHECK(text_detect(a, &cfg, hd, strlen(hd), &pl) == TEXT_HAPROXY);
+    CHECK(text_detect(a, &cfg, hd, strlen(hd), &pl, TEXT_NONE) == TEXT_HAPROXY);
 
     /* An Argo CD logrus line lands on logfmt, as it always has. */
     memset(&pl, 0, sizeof(pl));
     const char *lr = "time=\"2025-10-01T11:20:26Z\" level=info msg=\"finished call\" "
                      "grpc.code=OK protocol=grpc";
-    CHECK(text_detect(a, &cfg, lr, strlen(lr), &pl) == TEXT_LOGFMT);
+    CHECK(text_detect(a, &cfg, lr, strlen(lr), &pl, TEXT_NONE) == TEXT_LOGFMT);
 }
 
 static void test_varnish_console(void)
@@ -1421,7 +1675,7 @@ static void test_varnishncsa_reads_as_nginx(void)
 
     const char *acc = "127.0.0.1 - - [24/Aug/2026:11:05:30 +0000] "
                       "\"GET http://127.0.0.1/ HTTP/1.1\" 200 896 \"-\" \"Wget\"";
-    CHECK(text_detect(a, &cfg, acc, strlen(acc), &pl) == TEXT_NGINX);
+    CHECK(text_detect(a, &cfg, acc, strlen(acc), &pl, TEXT_NONE) == TEXT_NGINX);
     CHECK(pl.severity == LOG_SEV_INFO);
     CHECK(field_is(&pl, "path", "http://127.0.0.1/"));
 
@@ -1429,7 +1683,7 @@ static void test_varnishncsa_reads_as_nginx(void)
      * a Node console. */
     memset(&pl, 0, sizeof(pl));
     const char *dbg = "Debug: Version: varnish-9.0.0 revision abc";
-    CHECK(text_detect(a, &cfg, dbg, strlen(dbg), &pl) == TEXT_VARNISH);
+    CHECK(text_detect(a, &cfg, dbg, strlen(dbg), &pl, TEXT_NONE) == TEXT_VARNISH);
 }
 
 void suite_text(void)
@@ -1470,6 +1724,9 @@ void suite_text(void)
     test_run("text/istio-tabs-in-message", test_istio_tabs_inside_the_message);
     test_run("text/istio-no-scope", test_istio_operational_without_scope);
     test_run("text/istio-go-standard", test_istio_go_standard_line);
+    test_run("text/go-std-console", test_go_std_console);
+    test_run("text/go-std-auto-detected", test_go_std_auto_detected);
+    test_run("text/every-voice-after-every-other", test_every_voice_after_every_other);
     test_run("text/envoy-access-log", test_envoy_access_log);
     test_run("text/envoy-severity", test_envoy_severity_from_status);
     test_run("text/envoy-own-voice", test_envoy_own_and_bracket_severity);

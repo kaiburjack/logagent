@@ -248,6 +248,31 @@ static void test_go_panic(void)
     CHECK_SHAPE(&r, LINES, "[++++][");
 }
 
+/* The heads a Go runtime dump opens with are the evidence ML_AUTO locks a
+ * stream to go joining on; continuation lines and other runtimes' heads are
+ * not. */
+static void test_go_evidence(void)
+{
+    CHECK(multiline_go_evidence("panic: boom", 11));
+    const char *fe = "fatal error: concurrent map writes";
+    CHECK(multiline_go_evidence(fe, strlen(fe)));
+    CHECK(multiline_go_evidence("SIGQUIT: quit", 13));
+    const char *sig = "[signal SIGSEGV: segmentation violation code=0x1 addr=0x0]";
+    CHECK(multiline_go_evidence(sig, strlen(sig)));
+    CHECK(multiline_go_evidence("runtime: out of memory", 22));
+
+    /* A dump's continuation is not its head. */
+    CHECK(!multiline_go_evidence("goroutine 1 [running]:", 22));
+    /* Node's head is Node's evidence, not Go's. */
+    CHECK(!multiline_go_evidence("Error: boom", 11));
+    /* A timestamped mention of a panic is a log line about one. */
+    const char *ts = "2026-08-25 10:00:00 panic in module";
+    CHECK(!multiline_go_evidence(ts, strlen(ts)));
+    /* The word alone, without its colon, is prose. */
+    const char *pr = "panicking prose without the colon";
+    CHECK(!multiline_go_evidence(pr, strlen(pr)));
+}
+
 static void test_timestamp_mode(void)
 {
     static const char *const LINES[] = {
@@ -401,6 +426,7 @@ void suite_multiline(void)
     test_run("multiline/go", test_go_panic);
     test_run("multiline/go-plain", test_go_without_a_panic);
     test_run("multiline/go-two-panics", test_go_two_panics);
+    test_run("multiline/go-evidence", test_go_evidence);
     test_run("multiline/timestamp", test_timestamp_mode);
     test_run("multiline/pattern-start", test_pattern_start);
     test_run("multiline/pattern-continuation", test_pattern_continuation);

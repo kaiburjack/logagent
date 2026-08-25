@@ -374,12 +374,55 @@ static void test_text_parsing_section(void)
 
     reject("parse:\n  text:\n    default: yaml\n",
            "none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis, "
-           "zerolog, haproxy, node or auto");
+           "zerolog, haproxy, node, go or auto");
     reject("parse:\n"
            "  text:\n"
            "    rules:\n"
            "      - { match: { stream: stderr }, mode: logfmt }\n",
            "cannot use stream, min_severity, a field");
+}
+
+/* What a LogConfig's `auto` yields to: a configured rule that names this
+ * container's format -- never the configured default, and not a configured
+ * rule that itself says auto. */
+static void test_auto_yields_to_configured_rules(void)
+{
+    config *c = load("parse:\n"
+                     "  text:\n"
+                     "    default: logfmt\n"
+                     "    rules:\n"
+                     "      - { match: { container: probe }, mode: auto }\n"
+                     "      - { match: { container: istio-proxy }, mode: istio }\n"
+                     "  multiline:\n"
+                     "    default: java\n"
+                     "    rules:\n"
+                     "      - { match: { container: crashy }, mode: go }\n"
+                     "routes:\n  - { match: {}, sinks: [stdout] }\n");
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    pod_identity proxy  = { .namespace_ = (char *)"prod", .pod = (char *)"p",
+                            .container = (char *)"istio-proxy" };
+    pod_identity plain  = { .namespace_ = (char *)"prod", .pod = (char *)"p",
+                            .container = (char *)"app" };
+    pod_identity probe  = { .namespace_ = (char *)"prod", .pod = (char *)"p",
+                            .container = (char *)"probe" };
+    pod_identity crashy = { .namespace_ = (char *)"prod", .pod = (char *)"p",
+                            .container = (char *)"crashy" };
+
+    text_mode m;
+    CHECK(config_text_rule_for_meta(c, &proxy, NULL, &m) && m == TEXT_ISTIO);
+    /* No rule names this container: the default is not consulted. */
+    CHECK(!config_text_rule_for_meta(c, &plain, NULL, &m));
+    /* The first decisive rule says auto, which is no explicit claim. */
+    CHECK(!config_text_rule_for_meta(c, &probe, NULL, &m));
+
+    const multiline_rule *r = config_multiline_rule_for(c, &crashy);
+    CHECK(r != NULL && r->mode == ML_GO);
+    CHECK(config_multiline_rule_for(c, &plain) == NULL);
+
+    config_free(c);
 }
 
 static void test_cloud_logging_sink(void)
@@ -939,6 +982,7 @@ void suite_config(void)
     test_run("config/sink-and-route-errors", test_sink_and_route_errors);
     test_run("config/loki-sink", test_loki_sink);
     test_run("config/text-parsing", test_text_parsing_section);
+    test_run("config/auto-yields-to-rules", test_auto_yields_to_configured_rules);
     test_run("config/text-rules-honor-labels", test_text_rules_honor_labels);
     test_run("config/loki-label-fields", test_loki_label_fields);
     test_run("config/cloud-logging-sink", test_cloud_logging_sink);

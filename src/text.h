@@ -44,11 +44,14 @@ typedef enum {
     TEXT_ZEROLOG,
     TEXT_HAPROXY,
     TEXT_NODE,
-    /* Not a format: an instruction to find one. Each file's early lines are
-     * probed against the parsers, most specific first, and the first that
-     * recognises one is locked in for the file. Until something matches,
-     * every line ships as a plain message -- which is also the permanent
-     * answer for a file nothing recognises. */
+    TEXT_GO,
+    /* Not a format: an instruction to find one. Lines are probed against
+     * the parsers, most specific first, and the winner is remembered per
+     * stream -- a memo, not a verdict, because a container can change its
+     * voice at any time. Each line tries the remembered parser first (one
+     * probe, the price a lock would pay) and goes back through detection
+     * when that parser declines. A line nothing recognises ships as a
+     * plain message. */
     TEXT_AUTO,
 } text_mode;
 
@@ -67,11 +70,13 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
                 size_t len, parsed_line *out);
 
 /* One probe for TEXT_AUTO: tries the parsers on this line, most specific
- * first, filling `out` and returning the mode that recognised it -- the mode
- * the caller should lock in for the file -- or TEXT_NONE with `out`
- * untouched. */
+ * first, filling `out` and returning the mode that recognised it -- the
+ * stream's next memo -- or TEXT_NONE with `out` untouched. `hint` is the
+ * stream's current memo, tried before the chain under the chain's own
+ * strictness: it may only accelerate the answer, never change it. Pass
+ * TEXT_NONE for no hint. */
 text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *line, size_t len,
-                      parsed_line *out);
+                      parsed_line *out, text_mode hint);
 
 /* Every field name the access log parser can produce, written into `out` and
  * returned as a count. Fixed, unlike the keys lifted out of JSON or logfmt,

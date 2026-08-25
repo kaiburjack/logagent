@@ -289,10 +289,13 @@ static bool deliver(tailer *t, source *src, entry *e)
                 *lock = 2;
             else if (multiline_klog_evidence(e->msg, e->msg_len))
                 *lock = 3;
+            else if (multiline_go_evidence(e->msg, e->msg_len))
+                *lock = 4;
         }
         mode = *lock == 1   ? ML_TIMESTAMP
                : *lock == 2 ? ML_NODE
                : *lock == 3 ? ML_INDENTED
+               : *lock == 4 ? ML_GO
                             : ML_NONE;
     }
 

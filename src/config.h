@@ -514,11 +514,20 @@ uint32_t config_logconfig_rule_count(const config_logconfig *d);
 /* The multiline rule that applies to a file, by its path-derived identity. */
 const multiline_rule *config_multiline_for(const config *c, const pod_identity *id);
 
+/* The ConfigMap's explicitly configured multiline rule for a file, or NULL:
+ * rules only, never the default. What a LogConfig's `auto` yields to. */
+const multiline_rule *config_multiline_rule_for(const config *c, const pod_identity *id);
+
 /* The text parser for a file, honoring label and annotation conditions
  * against the pod cache. The path-only config_text_for remains for callers
  * with no cache in hand. */
 text_mode config_text_for_meta(const config *c, const pod_identity *id,
                                const struct pod_meta *meta);
+
+/* The ConfigMap's explicitly configured parser for a file, or false: rules
+ * only, never the default. What a LogConfig's `auto` yields to. */
+bool config_text_rule_for_meta(const config *c, const pod_identity *id,
+                               const struct pod_meta *meta, text_mode *out);
 
 /* Whether any configured parse.text rule reads pod labels or annotations:
  * the resolver above answers differently once metadata arrives, so a memo

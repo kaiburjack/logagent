@@ -5,6 +5,7 @@
 
 #include "log.h"
 #include "metrics.h"
+#include "multiline.h"
 
 /* The families the pipeline owns. The dropped_* and bp_* entries share a
  * family with a "reason" label; they are separate slots here because the
@@ -235,6 +236,15 @@ static text_mode text_mode_for(pipeline *p, const source *src)
                                     : -1;
         if (at >= 0) {
             p->tmemo_mode = tr[at].mode;
+            /* auto from a resource is a request to find the format, not to
+             * unlearn one: a configured rule that names this container's
+             * format still wins, the way the docs promise. The ConfigMap's
+             * default does not -- auto exists to replace exactly that. */
+            if (p->tmemo_mode == TEXT_AUTO) {
+                text_mode named;
+                if (config_text_rule_for_meta(p->cfg, &src->pod, &p->meta, &named))
+                    p->tmemo_mode = named;
+            }
         } else {
             if (at == -2)
                 metric_inc(p->lc_unresolved);
@@ -776,6 +786,14 @@ const multiline_rule *pipeline_multiline(void *ud, source *src)
         int at = n ? lc_first_match(&mr[0].match, sizeof(*mr), n, &src->pod, &p->meta) : -1;
         if (at >= 0) {
             src->ml_rule = &mr[at].rule;
+            /* The same yield the parser resolution makes: a resource's auto
+             * loses to a configured rule that names this file's joining,
+             * never to the configured default. */
+            if (src->ml_rule->mode == ML_AUTO) {
+                const multiline_rule *named = config_multiline_rule_for(p->cfg, &src->pod);
+                if (named)
+                    src->ml_rule = named;
+            }
         } else {
             /* Unresolvable is counted and falls back to the configured
              * answer rather than waiting: a join rule chosen late is a
@@ -843,28 +861,37 @@ bool pipeline_emit(void *ud, const entry *e)
     if (!pl.matched) {
         text_mode mode = text_mode_for(p, e->src);
         if (mode == TEXT_AUTO) {
-            /* Probing until a parser recognises a line, then locked for the
-             * file. The probe itself parses, so a hit costs the same as a
-             * configured mode; the lines before the first hit -- a startup
-             * banner, prose -- ship as messages, which is also what a
-             * configured mode would have done with them. */
-            if (e->src->text_detected) {
-                mode = (text_mode)e->src->text_mode_detected;
-            } else {
-                text_mode won = text_detect(&p->scratch, &p->cfg->json, e->msg, e->msg_len, &pl);
-                if (won != TEXT_NONE) {
-                    e->src->text_mode_detected = (uint8_t)won;
-                    e->src->text_detected      = true;
-                }
-                mode         = TEXT_NONE; /* this line is already settled */
-                text_matched = pl.matched;
-            }
+            /* Detection with the stream's last winner as the hint: one
+             * parser probe per line on a stable stream, the price a
+             * permanent lock would pay. It is a memo and not a verdict -- a
+             * container can change its voice at any time, and a first
+             * impression can be wrong: an istio sidecar's file opens with
+             * one Go-standard line on stderr, and a file-lifetime lock
+             * taken there once read six minutes of access logs as something
+             * else. A line the remembered parser declines re-runs the full
+             * chain, and whatever recognises it is both this line's answer
+             * and the stream's new memo. A line nothing recognises -- bare
+             * prose -- leaves the memo alone. */
+            int       si  = e->stream == LOG_STREAM_STDERR ? 1 : 0;
+            text_mode won = text_detect(&p->scratch, &p->cfg->json, e->msg, e->msg_len, &pl,
+                                        (text_mode)e->src->text_memo[si]);
+            if (won != TEXT_NONE)
+                e->src->text_memo[si] = (uint8_t)won;
+            text_matched = pl.matched;
+            mode         = TEXT_NONE; /* this line is already settled */
         }
         if (mode != TEXT_NONE) {
             text_parse(mode, &p->scratch, &p->cfg->json, e->msg, e->msg_len, &pl);
             text_matched = pl.matched;
         }
     }
+
+    /* A record that opens the way a Go runtime dump does is the process
+     * dying, whatever level nobody wrote on it -- checked against the raw
+     * head, and only when no parser said otherwise: a JSON line whose msg
+     * mentions a panic already carries its own level. */
+    if (pl.severity == LOG_SEV_UNKNOWN && multiline_go_evidence(e->msg, e->msg_len))
+        pl.severity = LOG_SEV_FATAL;
 
     /* Nothing recognised it: the line is the message, which is what a log line
      * is when nobody can say more about it. */

@@ -177,12 +177,15 @@ struct source {
     /* The multiline rule for this file. Owned by the configuration, not by the
      * source; `ml_gen` is the configuration generation it was resolved from,
      * so a reload re-resolves it rather than leaving a dangling pointer. */
-    /* TEXT_AUTO's per-file verdict: which parser first recognised a line of
-     * this file, held as a byte because text.h cannot be included here
-     * (record.h sits between them). 0 -- TEXT_NONE -- with text_detected
-     * false means still probing. */
-    uint8_t text_mode_detected;
-    bool    text_detected;
+    /* TEXT_AUTO's memory: the parser that last recognised a line of this
+     * stream, held as a byte because text.h cannot be included here
+     * (record.h sits between them). Not a verdict -- a container can change
+     * its voice at any time -- so a line the remembered parser declines goes
+     * back through detection and the memo moves. On a stable stream that is
+     * one parser probe per line, the same price a permanent lock paid; the
+     * difference only shows on the line where the format actually changed.
+     * Per stream, for the same reason ml_auto below is. 0 is TEXT_NONE. */
+    uint8_t text_memo[2];
     /* ML_AUTO's lock: what this stream of this file has shown. 0 is still
      * looking; 1 is timestamp-led lines, joining like ML_TIMESTAMP; 2 is
      * Node-style output -- an Error line or a V8 frame -- joining like

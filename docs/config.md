@@ -64,11 +64,11 @@ parse:
     max_fields: 32
     max_field_bytes: 1KB
   text:
-    default: none              # none|logfmt|istio|envoy
+    default: none              # none|auto, or any mode from the parser table below
     rules:
       - { match: { container: istio-proxy }, mode: istio }
   multiline:
-    default: none              # none|indented|java|python|go|timestamp|pattern|auto
+    default: none              # none|indented|java|python|go|node|timestamp|pattern|auto
     flush_timeout: 1s
     max_lines: 500
     max_bytes: 64KB
@@ -156,7 +156,8 @@ honored now.)
 | `zerolog` | zerolog's console, Traefik v3's default voice | the three-letter INF/WRN/ERR token is the severity; the RFC3339 clock carries a zone and is believed; trailing key=value context is lifted and ANSI colors -- on by default even piped -- are stripped; Traefik's CLF access log is `nginx` with a longer tail, which that parser reads, extras included |
 | `haproxy` | haproxy's console voices: the padded [NOTICE]-style diagnostics, httplog and tcplog traffic lines, and the kubernetes-ingress controller's own log | the bracketed label or the response code decides the severity (ALERT reads as fatal, the syslog way); the traffic clock is local and zoneless, so the CRI timestamp is believed instead |
 | `node` | the Node ecosystem's console voices: NestJS's ConsoleLogger, pino-pretty, morgan's dev format, winston's simple and cli lines, the debug package, and the runtime's own warnings and stack heads | NestJS, morgan and winston's cli color even piped, so escapes are stripped first; under auto only the distinctive voices claim a file -- winston's "info: ..." is a shape prose can wear, and waits for the lock; every clock here is partial or local except the debug package's, which carries a zone and is believed |
-| `auto` | when nobody wants to say | probes each file's early lines against the parsers above, most specific first, and locks in the first that recognises one; a file nothing recognises ships plain messages, permanently |
+| `go` | Go's standard logger: what a binary writes when nobody chose a logging library, the istio sidecar's stderr voice, the haproxy ingress controller's log | the slash-dated clock is local and zoneless, so the CRI timestamp is believed instead; a level is read when the line carries one -- "INFO" bare the way slog's default handler writes it, or any-case "error:" the way log.Printf conventions do, never a lower-case bare word that may just open a sentence; the file:line is lifted as `caller` from either seat (a Lshortfile flag puts it before the message, the ingress controller after the level); trailing key=value context is lifted; a line of some other shape falls through to `logfmt` only when it is pairs through and through |
+| `auto` | when nobody wants to say | probes lines against the parsers above, most specific first, and remembers the winner per stream -- a memo, not a verdict, because a container can change its voice at any time: each line tries the remembered parser first (one probe, the price a lock would pay) and goes back through detection when it declines. A line nothing recognises ships as a plain message |
 | `none` | the default | nothing; a non-JSON line is a message |
 
 **logfmt is a format, not a bag of pairs.** `t=`, `level=` and `msg=` are the
@@ -169,10 +170,15 @@ format.
 
 **An access log gets the severity its status code implies.** Neither Envoy nor
 nginx writes one: `5xx` becomes `ERROR`, `4xx` becomes `WARNING`, `2xx` and
-`3xx` become `INFO`. Access logs are the only place in the agent where a
-severity is inferred from something other than the application saying so, and
-it is done because the alternative is every access log line showing as
-"unknown" forever.
+`3xx` become `INFO`. It is done because the alternative is every access log
+line showing as "unknown" forever.
+
+**A crash is fatal by its own admission.** A record that opens the way a Go
+runtime dump does -- `panic:`, `fatal error:`, `SIGQUIT:` -- ships as `FATAL`
+when no parser read a level off it. With `go` joining (which `auto` locks onto
+at the first such head), the whole dump is one fatal record. These two -- the
+status code and the dump head -- are the only places where a severity is
+inferred from something other than the application naming one.
 
 **Nothing is ever dropped for failing to parse.** JSON is tried first, then the
 container's text mode, and if neither recognises the line then the line is the
@@ -1086,11 +1092,14 @@ spec:
   routes:    [{sinks: [loki]}]
 ```
 
-Detection is per file: the early lines are probed against the parsers, most specific first,
-and the first that recognises one is locked in; joining arms itself the moment a file shows a
-timestamp-led line. An explicit mode anywhere -- a team's resource, the ConfigMap -- always
-wins over `auto`, and a file nothing recognises ships plain messages, exactly as it would
-have with no configuration at all.
+Parser detection is per stream: lines are probed against the parsers, most specific first,
+and the winner is remembered -- a memo, not a verdict, so a container that changes its voice
+is re-detected on the first line the remembered parser declines. Joining arms itself the
+moment a file shows its evidence -- a timestamp-led line, a Node stack's voice, a klog
+header, or the `panic:` head of a Go runtime dump. An explicit *rule* anywhere -- a team's
+resource, the ConfigMap's `rules:` -- always wins over `auto`; the ConfigMap's *default*
+does not, because one cluster-wide `auto` exists to replace exactly that. A file nothing
+recognises ships plain messages, exactly as it would have with no configuration at all.
 
 The control plane's side is configured under `control_plane.logconfigs`:
 
@@ -1153,7 +1162,7 @@ forty records makes it forty rows in Loki and unreadable in both backends.
 | `timestamp` | a new record wherever a line starts with a date or a time |
 | `pattern` | your own globs, via `start` and/or `continuation` |
 | `node` | a V8 stack frame (`    at f (file:1:2)`) continues the record before it; under an Error-led head the object literal Node appends when the error carries own properties (`  code: 'ENOENT',` ... `}`) joins too, and under a pino-pretty clock head (`[20:18:42.698] INFO`) the indented field lines do -- a console-printed stack or record stays one event |
-| `auto` | nothing, until the file shows a timestamp-led line -- then like `timestamp`: traces, banners and wrapped output join the timestamped line before them. A file whose stream instead shows an Error-led line, a V8 frame or a pino-pretty clock head locks to `node` joining; one led by a klog header (`E0824 ...`) locks to `indented`, for the tab-led continuation detail klog writers append. One that shows none of these never joins, which is the safe answer. Decided per file and per stream. |
+| `auto` | nothing, until the file shows a timestamp-led line -- then like `timestamp`: traces, banners and wrapped output join the timestamped line before them. A file whose stream instead shows an Error-led line, a V8 frame or a pino-pretty clock head locks to `node` joining; one led by a klog header (`E0824 ...`) locks to `indented`, for the tab-led continuation detail klog writers append; one that opens a Go runtime dump (`panic:`, `fatal error:`, `SIGQUIT:`) locks to `go`, so the goroutine dump under it is one record. One that shows none of these never joins, which is the safe answer. Decided per file and per stream. |
 
 There is no regex engine, on purpose: it is a large amount of code with pathological
 backtracking cases, running once per log line on every node. Bracket expressions cover the case

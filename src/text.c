@@ -403,16 +403,87 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
     return true;
 }
 
-/* Some of what runs inside the sidecar predates Istio's own format and uses
- * Go's standard logger: "2026/08/22 13:20:12 INFO message key=value". Worth
- * recognising because otherwise those lines arrive with no level at all. */
+/* ------------------------------------------------------- go std logger -- */
+
+/* "2026/08/22" -- the date Go's standard logger leads with. */
+static bool go_std_date(const char *s, size_t n)
+{
+    if (n != 10 || s[4] != '/' || s[7] != '/')
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (i != 4 && i != 7 && (s[i] < '0' || s[i] > '9'))
+            return false;
+    return true;
+}
+
+/* "13:20:12", or "13:20:12.123456" under the Lmicroseconds flag. */
+static bool go_std_clock(const char *s, size_t n)
+{
+    if (n != 8 && (n < 10 || n > 15 || s[8] != '.'))
+        return false;
+    if (s[2] != ':' || s[5] != ':')
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        if (i == 2 || i == 5 || i == 8)
+            continue;
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+    }
+    return true;
+}
+
+/* "server.go:42:" as the Lshortfile flag writes it before the message, or
+ * "pkg/file.go:118" bare, which is where the haproxy ingress controller puts
+ * it after the level -- ".go:<digits>" with an optional trailing colon, a
+ * tail a URL's port never wears. Llongfile makes the front a full path, so
+ * only the tail is shape. */
+static bool go_std_caller(const char *s, size_t n)
+{
+    if (n > 1 && s[n - 1] == ':')
+        n--;
+    if (n < 6)
+        return false;
+    size_t i = n;
+    while (i > 0 && s[i - 1] >= '0' && s[i - 1] <= '9')
+        i--;
+    if (i == n || i < 5 || s[i - 1] != ':')
+        return false;
+    return memcmp(s + i - 4, ".go:", 4) == 0;
+}
+
+/* A token that is a level and not the first word of a sentence: bare only in
+ * upper case ("INFO", slog's "DEBUG+3"), any case with the colon somebody who
+ * writes log.Printf("error: ...") meant as one. Without that line, every
+ * message that happens to open with the word "error" would lose its first
+ * word and gain a severity it never claimed. */
+static bool go_std_level(const char *s, size_t n, log_severity *sev)
+{
+    if (n == 0)
+        return false;
+    bool colon = s[n - 1] == ':';
+    if (colon)
+        n--;
+    if (!colon)
+        for (size_t i = 0; i < n; i++)
+            if (s[i] >= 'a' && s[i] <= 'z')
+                return false;
+    return n > 0 && log_severity_parse(s, n, sev);
+}
+
+/* Go's standard logger: "2026/08/22 13:20:12 INFO message key=value". What a
+ * Go binary writes when nobody chose a logging library, and one of the istio
+ * sidecar's three voices. The clock is local and zoneless, so the CRI
+ * timestamp is believed instead. Everything after it is optional: a level
+ * (log itself never writes one -- slog's default handler and printf
+ * conventions do), and the file:line the Lshortfile flag inserts, which is
+ * lifted as a field rather than left to open every message differently. */
 static bool parse_go_std_line(arena *scratch, const json_parse_config *cfg, const char *line,
                               size_t len,
                               parsed_line *out)
 {
-    /* date, time, LEVEL -- three space-separated tokens, then the message. */
-    size_t at = 0, tokens = 0, starts[3] = { 0 }, lens[3] = { 0 };
-    while (at < len && tokens < 3) {
+    /* date, clock -- two exactly-shaped tokens; whatever follows is payload. */
+    size_t at = 0, tokens = 0, starts[2] = { 0 }, lens[2] = { 0 };
+    while (at < len && tokens < 2) {
         while (at < len && line[at] == ' ')
             at++;
         starts[tokens] = at;
@@ -421,16 +492,55 @@ static bool parse_go_std_line(arena *scratch, const json_parse_config *cfg, cons
         lens[tokens] = at - starts[tokens];
         tokens++;
     }
-    if (tokens < 3 || lens[0] != 10 || line[starts[0] + 4] != '/')
+    if (tokens < 2 || !go_std_date(line + starts[0], lens[0]) ||
+        !go_std_clock(line + starts[1], lens[1]))
         return false;
-
-    log_severity sev;
-    if (!log_severity_parse(line + starts[2], lens[2], &sev))
-        return false;
-    out->severity = sev;
 
     while (at < len && line[at] == ' ')
         at++;
+    /* A bracket here is a different voice wearing the same clock -- nginx's
+     * error log puts its [level] there -- and is not claimed. */
+    if (at < len && line[at] == '[')
+        return false;
+
+    /* Committed from here: the optional tokens below leave `out` alone when
+     * they decline, so the walk writes as it goes. */
+    size_t tok = at, tlen = 0;
+    while (at + tlen < len && line[at + tlen] != ' ')
+        tlen++;
+    if (go_std_caller(line + tok, tlen)) {
+        add_field(scratch, out, cfg, "caller", 6, line + tok,
+                  line[tok + tlen - 1] == ':' ? tlen - 1 : tlen);
+        at = tok + tlen;
+        while (at < len && line[at] == ' ')
+            at++;
+        tok  = at;
+        tlen = 0;
+        while (at + tlen < len && line[at + tlen] != ' ')
+            tlen++;
+    }
+
+    log_severity sev;
+    if (go_std_level(line + tok, tlen, &sev)) {
+        out->severity = sev;
+        at            = tok + tlen;
+        while (at < len && line[at] == ' ')
+            at++;
+        /* The haproxy ingress controller orders it the other way round --
+         * level first, then the file:line. */
+        tok  = at;
+        tlen = 0;
+        while (at + tlen < len && line[at + tlen] != ' ')
+            tlen++;
+        if (go_std_caller(line + tok, tlen)) {
+            add_field(scratch, out, cfg, "caller", 6, line + tok,
+                      line[tok + tlen - 1] == ':' ? tlen - 1 : tlen);
+            at = tok + tlen;
+            while (at < len && line[at] == ' ')
+                at++;
+        }
+    }
+
     lift_logfmt(scratch, out, cfg, line + at, len - at);
 
     out->msg     = line + at;
@@ -582,9 +692,12 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
         /* [INFO] plugin/reload: ... -- CoreDNS, and whoever else leads with
          * a bare severity word in brackets. The level and the prose are
          * real; access fields invented from prose (response_code="Running")
-         * are not, which is what falling through here used to do. */
+         * are not, which is what falling through here used to do. A worded
+         * level only: "[7]" is nats's pid, not syslog's seventh severity. */
         log_severity bare;
-        if (!log_severity_parse(tok[0].s, tok[0].len, &bare))
+        if (tok[0].len == 0 || !((tok[0].s[0] >= 'A' && tok[0].s[0] <= 'Z') ||
+                                 (tok[0].s[0] >= 'a' && tok[0].s[0] <= 'z')) ||
+            !log_severity_parse(tok[0].s, tok[0].len, &bare))
             return false;
         const char *m = tok[0].s + tok[0].len;
         if (m < end && *m == ']')
@@ -1777,7 +1890,7 @@ static bool node_morgan_dev(arena *scratch, const json_parse_config *cfg, const 
     return true;
 }
 
-/* The shapes distinctive enough for AUTO to lock a file on, expecting
+/* The shapes distinctive enough for AUTO to remember a stream by, expecting
  * escapes already stripped. */
 static bool node_probe_plain(arena *scratch, const json_parse_config *cfg, const char *line,
                              size_t len, parsed_line *out)
@@ -1813,7 +1926,7 @@ static bool parse_node_probe(arena *scratch, const json_parse_config *cfg, const
     return node_probe_plain(scratch, cfg, line, len, out);
 }
 
-/* The locked mode adds the voices prose can imitate: winston's simple
+/* The settled mode adds the voices prose can imitate: winston's simple
  * "level: message" lines and the runtime's Error-led stack heads. */
 static bool parse_node_line(arena *scratch, const json_parse_config *cfg, const char *line,
                             size_t len, parsed_line *out)
@@ -2632,6 +2745,7 @@ bool text_mode_from_name(const char *name, text_mode *out)
         { "zerolog", TEXT_ZEROLOG },
         { "haproxy", TEXT_HAPROXY },
         { "node", TEXT_NODE },
+        { "go", TEXT_GO },
         { "auto", TEXT_AUTO },
     };
     for (size_t i = 0; i < LA_ARRAY_LEN(NAMES); i++) {
@@ -2659,11 +2773,14 @@ const char *text_mode_name(text_mode mode)
     case TEXT_ZEROLOG: return "zerolog";
     case TEXT_HAPROXY: return "haproxy";
     case TEXT_NODE:   return "node";
+    case TEXT_GO:     return "go";
     case TEXT_AUTO:   return "auto";
     case TEXT_NONE:   break;
     }
     return "none";
 }
+
+static bool line_is_pairs(const char *s, size_t len);
 
 bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out)
@@ -2685,12 +2802,29 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
             return true;
         if (parse_go_std_line(scratch, cfg, line, len, out))
             return true;
-        /* Anything else in that stream is treated as logfmt, which is what
-         * the rest of the Go ecosystem writes. */
-        return parse_logfmt_line(scratch, cfg, line, len, out);
+        /* logfmt for the rest of what the Go ecosystem writes -- but only a
+         * line that is pairs through and through, so a foreign voice landing
+         * in this stream declines cleanly instead of being read as a bag of
+         * stray equals signs. */
+        if (line_is_pairs(line, len))
+            return parse_logfmt_line(scratch, cfg, line, len, out);
+        return false;
 
     case TEXT_LOGFMT:
         return parse_logfmt_line(scratch, cfg, line, len, out);
+
+    case TEXT_GO:
+        /* The standard logger first, then logfmt for what the binary's
+         * libraries write -- but only a line that is pairs through and
+         * through. The forgiving tail the istio cascade ends on is right
+         * for a sidecar's closed world; here it would claim any foreign
+         * voice with a stray equals sign, and under auto that claim keeps
+         * the memo from moving to the parser the line asked for. */
+        if (parse_go_std_line(scratch, cfg, line, len, out))
+            return true;
+        if (line_is_pairs(line, len))
+            return parse_logfmt_line(scratch, cfg, line, len, out);
+        return false;
 
     case TEXT_SPRING:
         return parse_spring_line(scratch, cfg, line, len, out);
@@ -2774,10 +2908,30 @@ static bool line_is_pairs(const char *s, size_t len)
 }
 
 text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *line, size_t len,
-                      parsed_line *out)
+                      parsed_line *out, text_mode hint)
 {
     if (len == 0)
         return TEXT_NONE;
+
+    /* The stream's remembered voice goes first -- one probe, the price a
+     * permanent lock paid -- but a hint may only accelerate, never distort:
+     * a claim it makes must be the same answer the chain would have reached.
+     * logfmt, the one shape-forgiving parser, therefore keeps its pairs-
+     * through-and-through gate even as a hint, or the first prose line with
+     * a stray equals sign would hold the memo forever; every other mode's
+     * parser only claims its own shapes (the cascades -- istio, zerolog,
+     * go -- claim their closed set of companion voices, each read as
+     * itself). A declined hint falls through to the full chain, which is
+     * how a container that changes its voice is re-detected on the very
+     * line that changed. */
+    if (hint != TEXT_NONE && hint != TEXT_AUTO) {
+        bool won = hint == TEXT_LOGFMT
+                       ? line_is_pairs(line, len) &&
+                             parse_logfmt_line(scratch, cfg, line, len, out)
+                       : text_parse(hint, scratch, cfg, line, len, out);
+        if (won)
+            return hint;
+    }
 
     /* Most specific first, so a format that happens to contain another --
      * a spring message carrying key=value pairs, say -- is named for what
@@ -2787,7 +2941,8 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
      *
      * The first-byte gates repeat what each parser's own first check
      * demands -- they change no answer, they only spare the call: this
-     * chain runs on every line of every file no parser has claimed. */
+     * chain runs on every line the stream's remembered parser declined,
+     * which is every line of a stream nothing has recognised yet. */
     char c0     = line[0];
     bool digit0 = c0 >= '0' && c0 <= '9';
 
@@ -2798,6 +2953,15 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
         return TEXT_KLOG;
     if (c0 == '[' && parse_nats_line(scratch, cfg, line, len, out))
         return TEXT_NATS;
+    /* Before haproxy: the ingress controller's log IS Go's standard logger,
+     * and the shared shape must win as the voice it is everywhere -- an
+     * istio sidecar's fresh file opens with one Go-standard line on stderr,
+     * and haproxy claiming that line is how six minutes of a sidecar's
+     * access logs once shipped without a severity. The '[' guard inside the
+     * parser keeps nginx's slash-dated error voice, which brackets its
+     * [level], out of this claim. */
+    if (digit0 && parse_go_std_line(scratch, cfg, line, len, out))
+        return TEXT_GO;
     /* Before envoy: its probe is lenient enough to claim haproxy's bracketed
      * diagnostics, where this one takes only haproxy's exact shapes. */
     if ((c0 == '[' || digit0 || c0 == 'h') &&
@@ -2805,11 +2969,11 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
         return TEXT_HAPROXY;
     /* Before envoy for the same reason haproxy is: envoy's lenient bracket
      * shape would claim pino-pretty's clock. Only the distinctive Node
-     * voices claim here; winston's "info: ..." waits for the lock. */
+     * voices claim here; winston's "info: ..." waits for the memo. */
     if ((c0 == '[' || c0 == 0x1b || (c0 >= 'A' && c0 <= 'Z')) &&
         parse_node_probe(scratch, cfg, line, len, out))
         return TEXT_NODE;
-    /* An envoy win locks TEXT_ISTIO, not TEXT_ENVOY: the sidecar writes
+    /* An envoy win answers TEXT_ISTIO, not TEXT_ENVOY: the sidecar writes
      * access lines and its own tab-separated lines to one stream, and only
      * the istio mode reads both. For a pure-Envoy container the two are the
      * same answer, per line. */
@@ -2847,8 +3011,8 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
         return TEXT_ZEROLOG;
     /* logfmt last, and only for a line that is pairs through and through:
      * the parser itself is forgiving enough to lift a stray equals sign out
-     * of prose, and locking a file to logfmt on that evidence would garble
-     * every later line. */
+     * of prose, and remembering a stream as logfmt on that evidence would
+     * misread its prose until a stricter voice won it back. */
     if (line_is_pairs(line, len) && parse_logfmt_line(scratch, cfg, line, len, out))
         return TEXT_LOGFMT;
     return TEXT_NONE;

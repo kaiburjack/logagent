@@ -36,7 +36,8 @@ typedef enum {
      * file shows a timestamp-led line, and from then on it is ML_TIMESTAMP:
      * traces, banners and wrapped output join the timestamped line before
      * them. An Error-led line, a V8 frame or a pino-pretty clock head locks
-     * the stream to ML_NODE, and a klog header to ML_INDENTED, the same
+     * the stream to ML_NODE, a klog header to ML_INDENTED, and the head of
+     * a Go runtime dump -- "panic:", "fatal error:" -- to ML_GO, the same
      * way. A stream that shows none of these -- JSON, say -- never locks
      * and never joins, which is the safe answer. The lock is per file and
      * per stream, and lives with the tailer's source state. */
@@ -93,6 +94,11 @@ bool multiline_leads_timestamp(const char *line, size_t len);
 /* Whether a line is the ML_AUTO evidence for Node-style joining: the head of
  * a stack, or a frame from one. */
 bool multiline_node_evidence(const char *line, size_t len);
+
+/* The lines a Go runtime dump opens with -- "panic:", "fatal error:",
+ * "SIGQUIT:" -- the evidence on which ML_AUTO locks a stream to go joining,
+ * and the head that marks a whole record as the process dying. */
+bool multiline_go_evidence(const char *line, size_t len);
 
 /* A klog header -- "E0824 20:11:01.123456 ..." -- the evidence on which
  * ML_AUTO locks a file's stream to indented joining, for the tab-led

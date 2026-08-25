@@ -986,7 +986,7 @@ static bool bind_text(binder *b, yaml_node *parse)
         const char *s;
         if (!yaml_as_string(d, &s) || !text_mode_from_name(s, &b->c->text.dflt)) {
             berr(b, d->line,
-                 "parse.text.default must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis, zerolog, haproxy, node or auto");
+                 "parse.text.default must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis, zerolog, haproxy, node, go or auto");
             return false;
         }
     }
@@ -1027,7 +1027,7 @@ static bool bind_text(binder *b, yaml_node *parse)
         }
         const char *s;
         if (!yaml_as_string(m, &s) || !text_mode_from_name(s, &o->mode)) {
-            berr(b, m->line, "%s.mode must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis, zerolog, haproxy, node or auto", path);
+            berr(b, m->line, "%s.mode must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis, zerolog, haproxy, node, go or auto", path);
             return false;
         }
         b->c->text.rule_count++;
@@ -2109,7 +2109,7 @@ static bool bind_lc_text(binder *b, yaml_node *n, config_logconfig *d)
         yaml_node *m = yaml_map_get(item, "mode");
         const char *name;
         if (!m || !yaml_as_string(m, &name) || !text_mode_from_name(name, &ov[i].mode)) {
-            berr(b, m ? m->line : item->line, "%s.mode must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis, zerolog, haproxy, node or auto",
+            berr(b, m ? m->line : item->line, "%s.mode must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis, zerolog, haproxy, node, go or auto",
                  path);
             return false;
         }
@@ -2320,6 +2320,25 @@ text_mode config_text_for_meta(const config *c, const pod_identity *id, const po
     return c->text.dflt;
 }
 
+/* The ConfigMap's explicit per-container knowledge, rules only. A LogConfig
+ * that says `auto` yields to a configured rule that names this container's
+ * format, and to nothing else: the ConfigMap's *default* is exactly what
+ * auto exists to replace. First decisive match answers; a matching rule
+ * that itself says auto declines the claim rather than passing it down. */
+bool config_text_rule_for_meta(const config *c, const pod_identity *id, const pod_meta *meta,
+                               text_mode *out)
+{
+    for (uint32_t i = 0; i < c->text.rule_count; i++) {
+        if (match_rule_check(&c->text.rules[i].match, id, meta) == MATCH_YES) {
+            if (c->text.rules[i].mode == TEXT_AUTO)
+                return false;
+            *out = c->text.rules[i].mode;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool config_text_needs_meta(const config *c)
 {
     for (uint32_t i = 0; i < c->text.rule_count; i++)
@@ -2347,6 +2366,20 @@ const multiline_rule *config_multiline_for(const config *c, const pod_identity *
             return &c->multiline.rules[i].rule;
     }
     return &c->multiline.dflt;
+}
+
+/* The multiline twin of config_text_rule_for_meta: rules only, never the
+ * default, and a matching rule that says auto declines the claim. */
+const multiline_rule *config_multiline_rule_for(const config *c, const pod_identity *id)
+{
+    for (uint32_t i = 0; i < c->multiline.rule_count; i++) {
+        if (match_rule_matches_path(&c->multiline.rules[i].match, id)) {
+            if (c->multiline.rules[i].rule.mode == ML_AUTO)
+                return NULL;
+            return &c->multiline.rules[i].rule;
+        }
+    }
+    return NULL;
 }
 
 /* --------------------------------------------------------------- reload -- */

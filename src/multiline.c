@@ -321,6 +321,11 @@ bool multiline_node_evidence(const char *line, size_t len)
            node_clock_head(line, len);
 }
 
+bool multiline_go_evidence(const char *line, size_t len)
+{
+    return go_dump_header(line, len);
+}
+
 bool multiline_klog_evidence(const char *line, size_t len)
 {
     if (len < 6 ||

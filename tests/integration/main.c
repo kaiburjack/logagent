@@ -7526,6 +7526,158 @@ static void scenario_auto_joins_node_stacks(void)
     env_done(&e);
 }
 
+/* A container that changes its voice mid-stream: Go's standard logger, then
+ * Envoy access lines, then the standard logger again. The memo is not a
+ * verdict -- every line ends up read by its own format, whatever the line
+ * before it was. */
+static void scenario_auto_re_detects_a_changed_voice(void)
+{
+    env e;
+    env_init(&e);
+    char *log = parse_env(&e, "parse:\n  text:\n    default: auto\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "2026/08/25 14:07:21 INFO GOMEMLIMIT is already set, skipping "
+                  "package=github.com/KimMachineGun/automemlimit/memlimit "
+                  "GOMEMLIMIT=1073741824");
+    it_append_cri(log, TS, "stdout", "F",
+                  "[2026-08-25T13:53:33.644Z] \"GET /boom HTTP/1.1\" 500 - via_upstream - "
+                  "\"-\" 0 5 30 30 \"-\" \"oha/1.15.0\" "
+                  "\"43250c38-af5d-4f06-937d-cc8a3673b6b3\" \"logdemo:8080\" "
+                  "\"10.244.0.41:8080\" inbound|8080|| 127.0.0.6:41129 10.244.0.41:8080 "
+                  "10.244.0.12:34012 - default");
+    it_append_cri(log, TS, "stdout", "F",
+                  "[2026-08-25T13:53:33.654Z] \"GET /ok HTTP/1.1\" 200 - via_upstream - "
+                  "\"-\" 0 3 20 20 \"-\" \"oha/1.15.0\" "
+                  "\"6c10e158-e78c-4f06-937d-cc8a3673b6b3\" \"logdemo:8080\" "
+                  "\"10.244.0.41:8080\" inbound|8080|| 127.0.0.6:47123 10.244.0.41:8080 "
+                  "10.244.0.12:34020 - default");
+    it_append_cri(log, TS, "stdout", "F", "2026/08/25 14:07:22 WARN retrying istiod dial");
+
+    if (expect_lines(&e, 4, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 4);
+        int info = 0, warn = 0, err = 0, bare = 0;
+        for (size_t i = 0; i < l.count; i++) {
+            char *s = it_json_str(l.line[i], "severity");
+            if (!s)
+                bare++;
+            else if (strcmp(s, "INFO") == 0)
+                info++;
+            else if (strcmp(s, "WARNING") == 0)
+                warn++;
+            else if (strcmp(s, "ERROR") == 0)
+                err++;
+            free(s);
+        }
+        CHECK_U64((uint64_t)info, 2);
+        CHECK_U64((uint64_t)warn, 1);
+        CHECK_U64((uint64_t)err, 1);
+        CHECK_U64((uint64_t)bare, 0);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* The istio sidecar's opening bars: a fresh file begins with one Go-standard
+ * line on stderr before Envoy's access log ever speaks on stdout. The
+ * banner must not decide the file -- the access lines carry the severity
+ * their status implies from the very first one. This exact shape once
+ * shipped six minutes of a sidecar's access logs with no severity at all. */
+static void scenario_sidecar_banner_does_not_capture_the_file(void)
+{
+    env e;
+    env_init(&e);
+    char *log = parse_env(&e, "parse:\n  text:\n    default: auto\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stderr", "F",
+                  "2026/08/25 14:07:21 INFO GOMEMLIMIT is already set, skipping "
+                  "package=github.com/KimMachineGun/automemlimit/memlimit "
+                  "GOMEMLIMIT=1073741824");
+    it_append_cri(log, TS, "stdout", "F",
+                  "2026-08-25T14:07:21.210225Z\tinfo\tFLAG: --concurrency=\"0\"");
+    it_append_cri(log, TS, "stdout", "F",
+                  "[2026-08-25T13:53:33.644Z] \"GET /boom HTTP/1.1\" 500 - via_upstream - "
+                  "\"-\" 0 5 30 30 \"-\" \"oha/1.15.0\" "
+                  "\"43250c38-af5d-4f06-937d-cc8a3673b6b3\" \"logdemo:8080\" "
+                  "\"10.244.0.41:8080\" inbound|8080|| 127.0.0.6:41129 10.244.0.41:8080 "
+                  "10.244.0.12:34012 - default");
+    it_append_cri(log, TS, "stdout", "F",
+                  "[2026-08-25T13:53:33.654Z] \"GET /ok HTTP/1.1\" 200 - via_upstream - "
+                  "\"-\" 0 3 20 20 \"-\" \"oha/1.15.0\" "
+                  "\"6c10e158-e78c-4f06-937d-cc8a3673b6b3\" \"logdemo:8080\" "
+                  "\"10.244.0.41:8080\" inbound|8080|| 127.0.0.6:47123 10.244.0.41:8080 "
+                  "10.244.0.12:34020 - default");
+
+    if (expect_lines(&e, 4, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 4);
+        int with = 0, err = 0;
+        for (size_t i = 0; i < l.count; i++) {
+            char *s = it_json_str(l.line[i], "severity");
+            if (s)
+                with++;
+            if (s && strcmp(s, "ERROR") == 0)
+                err++;
+            free(s);
+        }
+        /* Every record carries a severity -- the regression was all four
+         * shipping bare. */
+        CHECK_U64((uint64_t)with, 4);
+        CHECK_U64((uint64_t)err, 1);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A Go runtime dump under auto: the panic head locks go joining, the dump
+ * arrives as one record, and a crash is fatal by its own admission. */
+static void scenario_go_panic_is_one_fatal_record(void)
+{
+    env e;
+    env_init(&e);
+    char *log = parse_env(&e, "parse:\n"
+                              "  text:\n"
+                              "    default: auto\n"
+                              "  multiline:\n"
+                              "    default: auto\n"
+                              "    flush_timeout: 300ms\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stderr", "F", "panic: runtime error: index out of range [5]");
+    it_append_cri(log, TS, "stderr", "F", "");
+    it_append_cri(log, TS, "stderr", "F", "goroutine 1 [running]:");
+    it_append_cri(log, TS, "stderr", "F", "main.main()");
+    it_append_cri(log, TS, "stderr", "F", "\t/app/main.go:12 +0x1d");
+
+    if (expect_lines(&e, 1, 8000)) {
+        it_wait_settled(e.out, 600, 4000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 1);
+        CHECK(has_message(&l, "panic: runtime error: index out of range [5]\n\n"
+                              "goroutine 1 [running]:\nmain.main()\n\t/app/main.go:12 +0x1d"));
+        if (l.count == 1) {
+            char *s = it_json_str(l.line[0], "severity");
+            CHECK_STR(s ? s : "", "CRITICAL");
+            free(s);
+        }
+        it_free_lines(&l);
+    }
+    CHECK(it_wait_metric(e.port, "logagent_records_emitted_total{level=\"fatal\"}", 1, 8000));
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 /* The LogConfig CRD is simply not installed: 404 on the LIST. That is a
  * working cluster -- the control plane becomes ready, serves pods, and says
  * so on a gauge rather than climbing an error backoff. */
@@ -9285,6 +9437,10 @@ int main(int argc, char **argv)
     test_run("logconfig auto detects formats", scenario_logconfig_auto_detects_formats);
     test_run("auto locks streams apart", scenario_auto_locks_streams_apart);
     test_run("auto joins node stacks", scenario_auto_joins_node_stacks);
+    test_run("auto re-detects a changed voice", scenario_auto_re_detects_a_changed_voice);
+    test_run("sidecar banner does not capture the file",
+             scenario_sidecar_banner_does_not_capture_the_file);
+    test_run("go panic is one fatal record", scenario_go_panic_is_one_fatal_record);
     test_run("control plane client staleness counts from startup",
              scenario_cp_client_staleness_counts_from_startup);
     test_run("control plane snapshot larger than the buffer",

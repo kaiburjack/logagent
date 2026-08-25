@@ -18,10 +18,12 @@ metadata:
   name: default
   namespace: logagent-dev
 spec:
-  # Nobody below names a format. auto probes each file's early lines against
-  # the parsers and locks in the first that recognises one; joining arms
-  # itself the moment a file shows a timestamp-led line. One line here is
-  # what lets every team's resource say nothing at all.
+  # Nobody below names a format. auto probes lines against the parsers and
+  # remembers each stream's winner, re-detecting the moment a line stops
+  # fitting; joining arms itself when a file shows its evidence -- a
+  # timestamp-led line, a Node stack's voice, a klog header, a Go dump's
+  # panic: head. One line here is what lets every team's resource say
+  # nothing at all.
   multiline:
     - mode: auto
   parser:
