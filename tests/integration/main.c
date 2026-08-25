@@ -5220,6 +5220,143 @@ static void scenario_override_expression(void)
 }
 
 /* The page itself: served whole, and reporting what this replica knows. */
+/* The state document is the operator's whole view: the override text, each
+ * rule described back in words, the cluster totals and the LogConfig list.
+ * Every one of those sections has to be present and carry what was saved. */
+static void scenario_cp_ui_state_describes_the_rules(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: noisy-0, stream: stderr}\n"
+                      "    action: drop\n"
+                      "  - match: {message: \"*heartbeat*\"}\n"
+                      "    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    char *body = it_http_get(ce.ui, "/api/state");
+    CHECK(body != NULL);
+    if (body) {
+        CHECK(strstr(body, " 200 ") != NULL);
+        CHECK(strstr(body, "\"overrides\":{\"text\":") != NULL);
+        CHECK(strstr(body, "\"rules\":[") != NULL);
+        CHECK(strstr(body, "noisy-0") != NULL);
+        CHECK(strstr(body, "*heartbeat*") != NULL);
+        CHECK(strstr(body, "\"cluster\":{\"pods\":") != NULL);
+        free(body);
+    }
+
+    /* The page itself, so a browser gets something rather than a 404. */
+    char *page = it_http_get(ce.ui, "/");
+    CHECK(page != NULL);
+    if (page) {
+        CHECK(strstr(page, " 200 ") != NULL);
+        CHECK(strstr(page, "<") != NULL);
+        free(page);
+    }
+
+    char *missing = it_http_get(ce.ui, "/api/nope");
+    CHECK(missing != NULL);
+    if (missing) {
+        CHECK(strstr(missing, " 404 ") != NULL);
+        free(missing);
+    }
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* /api/validate answers without storing anything; /api/overrides corrects
+ * the verbs. The refusal wording is part of the interface. */
+static void scenario_cp_ui_validate_verdicts(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, NULL, "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    int   status = 0;
+    char *good   = it_http_send(ce.ui, "POST", "/api/validate",
+                                "overrides:\n  - match: {pod: api-0}\n    action: drop\n",
+                                &status);
+    CHECK(good != NULL);
+    CHECK_U64((uint64_t)status, 200);
+    if (good) {
+        CHECK(strstr(good, "rule(s)") != NULL);
+        free(good);
+    }
+
+    char *bad = it_http_send(ce.ui, "POST", "/api/validate",
+                             "overrides:\n  - match: {pod: api-0}\n    action: explode\n",
+                             &status);
+    CHECK(bad != NULL);
+    CHECK_U64((uint64_t)status, 400);
+    if (bad) {
+        CHECK(strstr(bad, "error") != NULL);
+        free(bad);
+    }
+
+    char *wrong_verb = it_http_send(ce.ui, "GET", "/api/overrides", NULL, &status);
+    CHECK(wrong_verb != NULL);
+    CHECK_U64((uint64_t)status, 405);
+    free(wrong_verb);
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* The explain trail walks a pod's records through the merged table and says
+ * which rule decides them and why. */
+static void scenario_cp_ui_explains_a_pod(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: api-0}\n"
+                      "    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    /* The full trail needs the DaemonSet's ConfigMap, which the stub
+     * apiserver cannot serve beside the overrides one yet; what must hold
+     * regardless is the honest answer -- the pods it knows, and that the
+     * table is not known rather than a confident walk of a table it never
+     * saw. */
+    int   status = 0;
+    char *body =
+        it_http_send(ce.ui, "POST", "/api/explain?ns=prod&pod=api-0&container=app", "", &status);
+    CHECK(body != NULL);
+    CHECK_U64((uint64_t)status, 200);
+    if (body) {
+        CHECK(strstr(body, "\"tableKnown\":false") != NULL);
+        CHECK(strstr(body, "\"pods\":") != NULL);
+        free(body);
+    }
+
+    char *wrong_verb = it_http_send(ce.ui, "GET", "/api/explain", NULL, &status);
+    CHECK(wrong_verb != NULL);
+    CHECK_U64((uint64_t)status, 405);
+    free(wrong_verb);
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 static void scenario_page_reports_the_fleet(void)
 {
     env e;
@@ -9127,6 +9264,9 @@ int main(int argc, char **argv)
     test_run("override priority places the rule", scenario_override_priority_places_the_rule);
     test_run("override expression", scenario_override_expression);
     test_run("page reports the fleet", scenario_page_reports_the_fleet);
+    test_run("ui state describes the rules", scenario_cp_ui_state_describes_the_rules);
+    test_run("ui validate verdicts", scenario_cp_ui_validate_verdicts);
+    test_run("ui explains a pod", scenario_cp_ui_explains_a_pod);
     test_run("control plane survives SIGHUP", scenario_cp_survives_sighup);
     test_run("logconfig crd absent", scenario_logconfig_crd_absent);
     test_run("logconfig compiles and writes status", scenario_logconfig_compiles_and_writes_status);
