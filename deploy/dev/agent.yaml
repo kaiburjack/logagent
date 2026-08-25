@@ -13,42 +13,17 @@ kind: Namespace
 metadata:
   name: logagent-dev
 ---
-# Reading pod labels means reading pods. Nothing else, and only pods.
-#
-# With `enrich.kubernetes.source: control_plane` below, the agent does not read
-# them at all -- the ClusterRole and its binding exist only so that switching
-# `source` back to `apiserver` works. Deleting them, and
-# setting `automountServiceAccountToken: false` on the DaemonSet, is what turns
-# "two hundred nodes may list every pod in the cluster" into "two pods may",
-# and it is the whole security argument for this change. Do it once you are
-# confident you will not be switching back.
+# The agent's identity holds no grants and its pod mounts no apiserver
+# token: pod metadata arrives over the control-plane subscription, so only
+# the two control-plane pods may list pods, not every node. Switching
+# `enrich.kubernetes.source` back to `apiserver` means giving this account
+# a pods get/list/watch ClusterRole and binding again, and removing
+# `automountServiceAccountToken: false` from the DaemonSet.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: logagent
   namespace: logagent-dev
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: logagent
-rules:
-  - apiGroups: [""]
-    resources: [pods]
-    verbs: [get, list, watch]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: logagent
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: logagent
-subjects:
-  - kind: ServiceAccount
-    name: logagent
-    namespace: logagent-dev
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -218,12 +193,28 @@ spec:
       # The kind control-plane node is tainted; a log agent belongs on every
       # node including that one.
       serviceAccountName: logagent
+      automountServiceAccountToken: false
       tolerations:
         - {operator: Exists}
+      # Root, because the runtime writes /var/log/pods as root with 0640 and
+      # the reader must be the owner -- that is the whole requirement, so
+      # everything else is off: every capability dropped, no escalation
+      # (which also masks no-new-privs into the process), a read-only root
+      # filesystem (checkpoints land on the /var/lib/logagent volume), and
+      # the runtime's default syscall filter.
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+        seccompProfile: {type: RuntimeDefault}
       containers:
         - name: logagent
           image: gcc:16-trixie
           command: ["/work/build/logagent", "-c", "/etc/logagent/config.yaml"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
           env:
             - name: NODE_NAME
               valueFrom: {fieldRef: {fieldPath: spec.nodeName}}

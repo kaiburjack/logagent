@@ -33,8 +33,18 @@ metadata:
   name: logagent-control-plane
   namespace: logagent-dev
 ---
-# Reusing the agent's ClusterRole: it already grants exactly get/list/watch on
-# pods and nothing else, which is precisely what a cluster-wide watch needs.
+# The one place in the cluster allowed to read pods: get/list/watch and
+# nothing else, held by the control plane's own account -- the agents hold
+# no grants at all.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: logagent-control-plane-pods
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
@@ -42,7 +52,7 @@ metadata:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: logagent
+  name: logagent-control-plane-pods
 subjects:
   - kind: ServiceAccount
     name: logagent-control-plane
@@ -304,6 +314,15 @@ spec:
         sidecar.istio.io/inject: "false"
     spec:
       serviceAccountName: logagent-control-plane
+      # Nothing here needs the host or root: it watches the apiserver and
+      # serves three ports. fsGroup is what lets a non-root uid read its own
+      # projected service-account token, which the kubelet writes 0600.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
       # Nothing forces them apart in a one-node kind cluster, but on a real one
       # two replicas on the same node is one replica with extra steps.
       affinity:
@@ -322,6 +341,11 @@ spec:
             - --control-plane
             - -c
             - /etc/logagent/config.yaml
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
           env:
             - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
             - {name: POD_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
