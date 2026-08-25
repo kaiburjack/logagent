@@ -532,6 +532,79 @@ static void test_record_keeps_its_own_offset(void)
     source_release(s);
 }
 
+/* Fields ride the record as a length-prefixed blob after the message; the
+ * iterator must hand back exactly what went in, in order, and the live
+ * accounting must return to zero when the record dies. */
+static void test_record_field_blob_round_trip(void)
+{
+    source  *s = make_source(8);
+    uint64_t seq;
+    CHECK(source_track(s, 10, &seq));
+
+    log_field in[] = {
+        { .key = "response_code", .key_len = 13, .val = "503", .val_len = 3 },
+        { .key = "empty", .key_len = 5, .val = "", .val_len = 0 },
+        { .key = "router", .key_len = 6, .val = "whoami@docker", .val_len = 13 },
+    };
+    uint64_t    bytes_before = record_live_bytes();
+    uint64_t    count_before = record_live_count();
+    record_spec spec         = { .src = s,       .seq = seq,      .ts_ns = 1,
+                                 .msg = "hello", .msg_len = 5,    .fields = in,
+                                 .field_count = 3 };
+    record     *r            = record_new(&spec);
+    CHECK(r != NULL);
+    CHECK(record_live_count() == count_before + 1);
+    CHECK(record_live_bytes() > bytes_before);
+
+    record_field_iter it;
+    record_fields_begin(r, &it);
+    log_field f;
+    CHECK(record_field_next(&it, &f));
+    CHECK(f.key_len == 13 && memcmp(f.key, "response_code", 13) == 0);
+    CHECK(f.val_len == 3 && memcmp(f.val, "503", 3) == 0);
+    CHECK(record_field_next(&it, &f));
+    CHECK(f.key_len == 5 && f.val_len == 0);
+    CHECK(record_field_next(&it, &f));
+    CHECK(f.key_len == 6 && memcmp(f.val, "whoami@docker", 13) == 0);
+    CHECK(!record_field_next(&it, &f));
+
+    record_release(r);
+    CHECK(record_live_count() == count_before);
+    CHECK(record_live_bytes() == bytes_before);
+    source_release(s);
+}
+
+/* Every name the wire knows, and the three numeric families applications
+ * actually write: syslog 0-7, bunyan 10-60, Cloud Logging 100-800. */
+static void test_severity_names_and_numbers(void)
+{
+    CHECK_STR(log_severity_name(LOG_SEV_TRACE), "TRACE");
+    CHECK_STR(log_severity_name(LOG_SEV_DEBUG), "DEBUG");
+    CHECK_STR(log_severity_name(LOG_SEV_INFO), "INFO");
+    CHECK_STR(log_severity_name(LOG_SEV_NOTICE), "NOTICE");
+    CHECK_STR(log_severity_name(LOG_SEV_WARN), "WARNING");
+    CHECK_STR(log_severity_name(LOG_SEV_ERROR), "ERROR");
+    CHECK_STR(log_severity_name(LOG_SEV_FATAL), "CRITICAL");
+    CHECK_STR(log_severity_name(LOG_SEV_UNKNOWN), "DEFAULT");
+
+    log_severity v;
+    CHECK(log_severity_parse("0", 1, &v) && v == LOG_SEV_FATAL);
+    CHECK(log_severity_parse("3", 1, &v) && v == LOG_SEV_ERROR);
+    CHECK(log_severity_parse("6", 1, &v) && v == LOG_SEV_INFO);
+    CHECK(log_severity_parse("7", 1, &v) && v == LOG_SEV_DEBUG);
+    CHECK(log_severity_parse("10", 2, &v) && v == LOG_SEV_TRACE);
+    CHECK(log_severity_parse("30", 2, &v) && v == LOG_SEV_INFO);
+    CHECK(log_severity_parse("50", 2, &v) && v == LOG_SEV_ERROR);
+    CHECK(log_severity_parse("60", 2, &v) && v == LOG_SEV_FATAL);
+    CHECK(log_severity_parse("200", 3, &v) && v == LOG_SEV_INFO);
+    CHECK(log_severity_parse("400", 3, &v) && v == LOG_SEV_WARN);
+    CHECK(log_severity_parse("800", 3, &v) && v == LOG_SEV_FATAL);
+    CHECK(!log_severity_parse("99", 2, &v));
+    CHECK(log_severity_parse("999999", 6, &v) && v == LOG_SEV_FATAL); /* >=800 is open-ended */
+    CHECK(!log_severity_parse("9999999", 7, &v)); /* the runaway guard */
+    CHECK(!log_severity_parse("12a", 3, &v));
+}
+
 void suite_source(void)
 {
     test_run("source/parse-path", test_parse_path);
@@ -551,4 +624,6 @@ void suite_source(void)
     test_run("source/seek-resets-line-assembly", test_seek_resets_line_assembly);
     test_run("source/seek-distinguishes-offsets", test_seek_makes_offsets_distinguishable);
     test_run("record/keeps-its-own-offset", test_record_keeps_its_own_offset);
+    test_run("record/field-blob-round-trip", test_record_field_blob_round_trip);
+    test_run("record/severity-names-numbers", test_severity_names_and_numbers);
 }

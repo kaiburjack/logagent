@@ -1215,6 +1215,75 @@ static void test_morgan_dash_placeholder(void)
     CHECK(field_is(&pl, "response_code", "304"));
 }
 
+/* The branches the coverage report said nothing had ever walked: logfmt's
+ * escape decoding, klog's bare pair values, winston's http and silly
+ * levels, Traefik's unquoted service URL, and the field-name export. */
+static void test_logfmt_escapes_decode(void)
+{
+    parsed_line pl = run(TEXT_LOGFMT, "level=info msg=\"a\\nb\\tc\" q=1");
+    CHECK(pl.matched);
+    CHECK(pl.msg_len == 5);
+    CHECK(memcmp(pl.msg, "a\nb\tc", 5) == 0);
+}
+
+static void test_klog_bare_pair_value(void)
+{
+    parsed_line pl =
+        run(TEXT_KLOG, "I0824 10:00:00.000000       1 x.go:1] \"done\" count=3 logger=cm");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "count", "3"));
+    CHECK(field_is(&pl, "logger", "cm"));
+}
+
+static void test_winston_minor_levels(void)
+{
+    parsed_line http = run(TEXT_NODE, "http: GET /health 200 2ms");
+    CHECK(http.matched);
+    CHECK(http.severity == LOG_SEV_DEBUG);
+
+    parsed_line silly = run(TEXT_NODE, "silly: cache warm in 3ms");
+    CHECK(silly.matched);
+    CHECK(silly.severity == LOG_SEV_TRACE);
+}
+
+static void test_traefik_unquoted_service_url(void)
+{
+    parsed_line pl = run(TEXT_NGINX,
+                         "10.0.0.1 - - [24/Aug/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 200 615 "
+                         "\"-\" \"-\" 6 \"whoami@docker\" http://172.24.0.2:80 1ms");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "router", "whoami@docker"));
+    CHECK(field_is(&pl, "service_url", "http://172.24.0.2:80"));
+}
+
+static void test_mode_names_round_trip(void)
+{
+    static const text_mode MODES[] = {
+        TEXT_LOGFMT, TEXT_ISTIO,   TEXT_ENVOY, TEXT_SPRING, TEXT_NGINX,
+        TEXT_NEXTJS, TEXT_VARNISH, TEXT_KLOG,  TEXT_NATS,   TEXT_REDIS,
+        TEXT_ZEROLOG, TEXT_HAPROXY, TEXT_NODE, TEXT_AUTO,
+    };
+    for (size_t i = 0; i < LA_ARRAY_LEN(MODES); i++) {
+        text_mode back;
+        CHECK(text_mode_from_name(text_mode_name(MODES[i]), &back));
+        CHECK(back == MODES[i]);
+    }
+    CHECK_STR(text_mode_name(TEXT_NONE), "none");
+}
+
+static void test_access_log_field_export(void)
+{
+    const char *names[32];
+    uint32_t    n = text_access_log_fields(names, 32);
+    CHECK(n >= 10);
+    CHECK_STR(names[0], "method");
+    bool has_code = false;
+    for (uint32_t i = 0; i < n; i++)
+        if (strcmp(names[i], "response_code") == 0)
+            has_code = true;
+    CHECK(has_code);
+}
+
 /* nats-server, which argo-events' eventbus pods run verbatim. */
 static void test_nats_console(void)
 {
@@ -1409,6 +1478,12 @@ void suite_text(void)
     test_run("text/varnish-relay-detected", test_varnish_relay_detected);
     test_run("text/istio-tab-chunk-stays", test_istio_tab_chunk_stays);
     test_run("text/morgan-dash-placeholder", test_morgan_dash_placeholder);
+    test_run("text/logfmt-escapes", test_logfmt_escapes_decode);
+    test_run("text/klog-bare-pair", test_klog_bare_pair_value);
+    test_run("text/winston-minor-levels", test_winston_minor_levels);
+    test_run("text/traefik-unquoted-service", test_traefik_unquoted_service_url);
+    test_run("text/mode-name-round-trip", test_mode_names_round_trip);
+    test_run("text/access-field-export", test_access_log_field_export);
     test_run("text/istio-both-formats", test_istio_mode_handles_both);
     test_run("text/rejects-other-shapes", test_rejects_other_shapes);
     test_run("text/mode-names", test_mode_names);

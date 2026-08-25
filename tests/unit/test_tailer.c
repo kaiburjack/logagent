@@ -25,11 +25,16 @@ typedef struct {
     bool reassembled[SINK_MAX];
     bool joined[SINK_MAX];
     int  n;
+    int  refuse; /* refuse this many emits first, like a full queue */
 } sink;
 
 static bool collect(void *ud, const entry *e)
 {
     sink *s = ud;
+    if (s->refuse > 0) {
+        s->refuse--;
+        return false;
+    }
     if (s->n >= SINK_MAX)
         return false;
     size_t l = e->msg_len < SINK_MSG - 1 ? e->msg_len : SINK_MSG - 1;
@@ -49,8 +54,16 @@ static const multiline_rule *rule_ret(void *ud, source *src)
     return ud;
 }
 
-/* Writes `content` to a scratch file and pumps it dry through `t`. */
-static source *feed(tailer *t, const char *content)
+static void pump_dry(tailer *t, source *src)
+{
+    bool blocked = false;
+    while (tailer_pump(t, src, 4096, &blocked) > 0)
+        ;
+}
+
+/* Writes `content` to a scratch file; `path_out` (when given) receives the
+ * file's name so a test can shrink or grow it later. */
+static source *feed_file(tailer *t, const char *content, char *path_out)
 {
     char path[] = "/tmp/logagent-test-tailer-XXXXXX";
     int  fd     = mkstemp(path);
@@ -64,12 +77,19 @@ static source *feed(tailer *t, const char *content)
     CHECK(src != NULL);
     src->fd = open(path, O_RDONLY);
     CHECK(src->fd >= 0);
-    unlink(path);
+    if (path_out)
+        strcpy(path_out, path);
+    else
+        unlink(path);
 
-    bool blocked = false;
-    while (tailer_pump(t, src, 4096, &blocked) > 0)
-        ;
+    pump_dry(t, src);
     return src;
+}
+
+/* Writes `content` to a scratch file and pumps it dry through `t`. */
+static source *feed(tailer *t, const char *content)
+{
+    return feed_file(t, content, NULL);
 }
 
 static void tailer_for(tailer *t, sink *s, const multiline_rule *r)
@@ -259,6 +279,114 @@ static void test_group_capped_at_its_first_line(void)
     tailer_free(&t);
 }
 
+/* --- backpressure: a refused entry is presented again, exactly once --- */
+
+static void test_refused_line_arrives_exactly_once(void)
+{
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, NULL);
+    s.refuse    = 1;
+    source *src = feed(&t, TS " stdout F only line\n");
+    pump_dry(&t, src); /* the retry, now accepted */
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_STR(s.msg[0], "only line");
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* A refused group flush rolls the just-appended closer back; the retry must
+ * not stack a second copy of it into the record. */
+static void test_refused_group_flush_keeps_the_join(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_NODE;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    s.refuse    = 1; /* hits the ML_END flush of the dump */
+    source *src = feed(&t, TS " stdout F Error: boom\n" TS
+                           " stdout F     at f (a.js:1:1)\n" TS " stdout F }\n" TS
+                           " stdout F after\n");
+    pump_dry(&t, src);
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], "Error: boom\n    at f (a.js:1:1)\n}");
+    CHECK_STR(s.msg[1], "after");
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* Same for a refused partial close: the F fragment's bytes must appear once
+ * in the reassembled record, not once per retry. */
+static void test_refused_partial_close_not_doubled(void)
+{
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, NULL);
+    s.refuse    = 1;
+    source *src = feed(&t, TS " stdout P big-head \n" TS " stdout F big-tail\n");
+    pump_dry(&t, src);
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_STR(s.msg[0], "big-head big-tail");
+    CHECK(s.reassembled[0]);
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* The flush timer: not due, nothing happens; due but refused, the group
+ * survives; due and accepted, the group ships. */
+static void test_flush_expired_timing(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_NODE;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    source *src = feed(&t, TS " stdout F Error: waiting\n");
+    CHECK_U64((uint64_t)s.n, 0);
+
+    CHECK(tailer_flush_expired(&t, src, 0)); /* long before the deadline */
+    CHECK_U64((uint64_t)s.n, 0);
+
+    s.refuse = 1;
+    CHECK(tailer_flush_expired(&t, src, UINT64_MAX / 2)); /* due, refused */
+    CHECK_U64((uint64_t)s.n, 0);
+    CHECK(tailer_has_buffered(src));
+
+    CHECK(!tailer_flush_expired(&t, src, UINT64_MAX / 2)); /* due, accepted */
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_STR(s.msg[0], "Error: waiting");
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* A file that shrank was truncated in place; reading restarts from zero and
+ * the content written after the truncation is not lost. */
+static void test_shrunken_file_restarts(void)
+{
+    tailer t;
+    sink   s;
+    char   path[64];
+    tailer_for(&t, &s, NULL);
+    source *src = feed_file(&t, TS " stdout F before one\n" TS " stdout F before two\n", path);
+    CHECK_U64((uint64_t)s.n, 2);
+
+    int fd = open(path, O_WRONLY | O_TRUNC);
+    CHECK(fd >= 0);
+    const char *fresh = TS " stdout F after truncation\n";
+    CHECK(write(fd, fresh, strlen(fresh)) == (ssize_t)strlen(fresh));
+    close(fd);
+    unlink(path);
+
+    pump_dry(&t, src); /* notices the shrink */
+    pump_dry(&t, src); /* reads from the top */
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[2], "after truncation");
+    source_release(src);
+    tailer_free(&t);
+}
+
 void suite_tailer(void)
 {
     test_run("tailer/partial-reassembly", test_partial_reassembles_across_reads);
@@ -269,4 +397,9 @@ void suite_tailer(void)
     test_run("tailer/auto-node-and-klog", test_auto_locks_node_and_klog);
     test_run("tailer/node-dump-one-record", test_node_error_dump_is_one_record);
     test_run("tailer/cap-from-first-line", test_group_capped_at_its_first_line);
+    test_run("tailer/refused-line-once", test_refused_line_arrives_exactly_once);
+    test_run("tailer/refused-flush-keeps-join", test_refused_group_flush_keeps_the_join);
+    test_run("tailer/refused-partial-once", test_refused_partial_close_not_doubled);
+    test_run("tailer/flush-expired-timing", test_flush_expired_timing);
+    test_run("tailer/shrunken-file-restarts", test_shrunken_file_restarts);
 }
