@@ -130,9 +130,12 @@ data:
         rules:
           - { match: { container: istio-proxy }, mode: istio }
       multiline:
-        # Spring Boot's default console format: a stack trace is one event that
-        # happens to span forty lines, and it should arrive in Loki that way.
-        default: java
+        # Each stream shows its own evidence -- a Spring line leads with its
+        # timestamp, a V8 stack opens with an Error, a Go dump with panic: --
+        # and auto locks each to the joining it asked for. A stack trace is
+        # one event that happens to span forty lines, and it arrives in Loki
+        # that way whichever runtime printed it.
+        default: auto
         flush_timeout: 1s
 
     sinks:
