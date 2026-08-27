@@ -21,23 +21,13 @@ static bool prev_slash(const char *path, size_t from, size_t *out)
     return false;
 }
 
-static char *dup_range(const char *s, size_t start, size_t end)
-{
-    size_t n = end - start;
-    char  *p = malloc(n + 1);
-    if (!p)
-        return NULL;
-    memcpy(p, s + start, n);
-    p[n] = '\0';
-    return p;
-}
-
 void pod_identity_free(pod_identity *id)
 {
+    /* The four strings live in one block that namespace_ heads -- see
+     * source_parse_path, the only producer of an identity this is called
+     * on. Everything else builds identities out of borrowed strings and
+     * never frees them. */
     free(id->namespace_);
-    free(id->pod);
-    free(id->pod_uid);
-    free(id->container);
     id->namespace_ = NULL;
     id->pod        = NULL;
     id->pod_uid    = NULL;
@@ -98,15 +88,36 @@ bool source_parse_path(const char *path, pod_identity *out)
     if (last_us <= first_us + 1)                 /* empty pod name */
         return false;
 
-    pod_identity id = { 0 };
-    id.namespace_   = dup_range(path, poddir_start, first_us);
-    id.pod          = dup_range(path, first_us + 1, last_us);
-    id.pod_uid      = dup_range(path, last_us + 1, container_slash);
-    id.container    = dup_range(path, container_start, file_slash);
-    if (!id.namespace_ || !id.pod || !id.pod_uid || !id.container) {
-        pod_identity_free(&id);
+    /* One block for all four: they are born together from one path and die
+     * together in pod_identity_free, and separate blocks per tracked file
+     * add up to a real share of what the agent keeps live at rest.
+     * namespace_ heads the block; the other three point into it. */
+    size_t ns_n  = first_us - poddir_start;
+    size_t pod_n = last_us - (first_us + 1);
+    size_t uid_n = container_slash - (last_us + 1);
+    size_t con_n = file_slash - container_start;
+
+    char *block = malloc(ns_n + pod_n + uid_n + con_n + 4);
+    if (!block)
         return false;
-    }
+
+    pod_identity id = { 0 };
+    char        *at = block;
+    id.namespace_   = at;
+    memcpy(at, path + poddir_start, ns_n);
+    at[ns_n] = '\0';
+    at += ns_n + 1;
+    id.pod = at;
+    memcpy(at, path + first_us + 1, pod_n);
+    at[pod_n] = '\0';
+    at += pod_n + 1;
+    id.pod_uid = at;
+    memcpy(at, path + last_us + 1, uid_n);
+    at[uid_n] = '\0';
+    at += uid_n + 1;
+    id.container = at;
+    memcpy(at, path + container_start, con_n);
+    at[con_n] = '\0';
 
     *out = id;
     return true;
@@ -127,21 +138,19 @@ static uint32_t round_up_pow2(uint32_t v)
 
 source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap)
 {
-    source *src = calloc(1, sizeof(*src));
+    /* The path rides in the struct's own block: it is set once here and
+     * lives exactly as long as the source. */
+    size_t  path_n = strlen(path) + 1;
+    source *src    = calloc(1, sizeof(*src) + path_n);
     if (!src)
         return NULL;
-
-    src->path = strdup(path);
-    if (!src->path) {
-        free(src);
-        return NULL;
-    }
+    src->path = (char *)(src + 1);
+    memcpy(src->path, path, path_n);
 
     src->ring_max = round_up_pow2(ring_cap);
     src->ring_cap = src->ring_max < SOURCE_RING_MIN ? src->ring_max : SOURCE_RING_MIN;
     src->ring     = calloc(src->ring_cap, sizeof(*src->ring));
     if (!src->ring) {
-        free(src->path);
         free(src);
         return NULL;
     }
@@ -211,8 +220,7 @@ void source_release(source *src)
     free(src->ring);
     for (unsigned d = 0; d < WL_COUNT; d++)
         free(src->workload[d]);
-    free(src->path);
-    free(src);
+    free(src); /* the path lives in this block */
 }
 
 uint32_t source_inflight(const source *src)

@@ -36,7 +36,10 @@
 #include "multiline.h"
 #include "util.h"
 
-/* Kubernetes identity, parsed from the log file's path. */
+/* Kubernetes identity, parsed from the log file's path. When produced by
+ * source_parse_path the four strings share one allocation that namespace_
+ * heads and pod_identity_free returns; identities built out of borrowed
+ * strings for matching are never passed to it. */
 typedef struct {
     char *namespace_;
     char *pod;
@@ -224,8 +227,9 @@ struct source {
 };
 
 /* Splits "/var/log/pods/<ns>_<pod>_<uid>/<container>/<restart>.log" into its
- * parts. Returns false if the path does not have that shape. The strings are
- * newly allocated and owned by the caller. */
+ * parts. Returns false if the path does not have that shape. The strings live
+ * in one newly allocated block owned by the caller, who returns it with
+ * pod_identity_free. */
 bool source_parse_path(const char *path, pod_identity *out);
 void pod_identity_free(pod_identity *id);
 

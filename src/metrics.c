@@ -18,6 +18,51 @@ static size_t        g_family_count;
 static metric        g_series[METRICS_MAX_SERIES];
 static size_t        g_series_count;
 static bool          g_series_full_reported;
+static bool          g_intern_full_reported;
+
+/* Label values are interned. Series are never retired, so their values live
+ * for the life of the registry -- and they repeat: every family a file feeds
+ * carries the same namespace, pod, container and application strings. One
+ * copy of each value, in slabs that only metrics_reset() returns, holds the
+ * whole population; the alternative is one heap block per label per series,
+ * which on a busy node is a large share of everything the agent keeps live
+ * at rest. */
+#define INTERN_MAX  4096 /* distinct values; matches the series table's scale */
+#define INTERN_SLAB 4096 /* bytes per slab; label values are pod-name sized */
+
+static const char *g_interned[INTERN_MAX];
+static size_t      g_interned_count;
+static char       *g_intern_slabs[64];
+static size_t      g_intern_slab_count;
+static size_t      g_intern_slab_used; /* into the newest slab */
+
+static const char *intern(const char *s)
+{
+    for (size_t i = 0; i < g_interned_count; i++) {
+        if (strcmp(g_interned[i], s) == 0)
+            return g_interned[i];
+    }
+    size_t n = strlen(s) + 1;
+    if (n > INTERN_SLAB)
+        return NULL; /* longer than a slab has no business being a label */
+    if (g_intern_slab_count == 0 || g_intern_slab_used + n > INTERN_SLAB) {
+        if (g_intern_slab_count == sizeof(g_intern_slabs) / sizeof(g_intern_slabs[0]))
+            return NULL;
+        char *slab = malloc(INTERN_SLAB);
+        if (!slab)
+            return NULL;
+        g_intern_slabs[g_intern_slab_count++] = slab;
+        g_intern_slab_used                    = 0;
+    }
+    char *copy = g_intern_slabs[g_intern_slab_count - 1] + g_intern_slab_used;
+    memcpy(copy, s, n);
+    g_intern_slab_used += n;
+    /* A full table degrades only the dedup: the copy is still returned, and
+     * later duplicates cost slab bytes rather than correctness. */
+    if (g_interned_count < INTERN_MAX)
+        g_interned[g_interned_count++] = copy;
+    return copy;
+}
 
 metric_family *metrics_define(const char *name, metric_kind kind, const char *help,
                               const char *label_key)
@@ -100,9 +145,20 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
     for (unsigned i = 0; i < METRIC_MAX_LABELS; i++) {
         if (!want[i])
             continue;
-        if (!(m->label_values[i] = strdup(want[i]))) {
-            for (unsigned k = 0; k < i; k++)
-                free(m->label_values[k]);
+        /* Values already interned stay interned on failure -- the next
+         * series to want them finds them for free. */
+        if (!(m->label_values[i] = intern(want[i]))) {
+            /* Once, like the series table: past this point a series with
+             * label values not seen before cannot be created, and the
+             * counters behind it stop moving rather than the agent. The
+             * series table fills first on any realistic node; this exists
+             * so that the other order does not fail silently. */
+            if (!g_intern_full_reported) {
+                g_intern_full_reported = true;
+                log_error("metrics: label value pool full; %s and anything else "
+                          "with new label values will not be counted.",
+                          family->name);
+            }
             memset(m, 0, sizeof(*m));
             return NULL;
         }
@@ -203,12 +259,17 @@ int metrics_render(buf *out)
 
 void metrics_reset(void)
 {
-    for (size_t i = 0; i < g_series_count; i++)
-        for (unsigned k = 0; k < METRIC_MAX_LABELS; k++)
-            free(g_series[i].label_values[k]);
+    for (size_t i = 0; i < g_intern_slab_count; i++)
+        free(g_intern_slabs[i]);
+    memset(g_intern_slabs, 0, sizeof(g_intern_slabs));
+    memset(g_interned, 0, sizeof(g_interned));
+    g_intern_slab_count = 0;
+    g_intern_slab_used  = 0;
+    g_interned_count    = 0;
     memset(g_series, 0, sizeof(g_series));
     memset(g_families, 0, sizeof(g_families));
     g_series_count         = 0;
     g_family_count         = 0;
     g_series_full_reported = false;
+    g_intern_full_reported = false;
 }
