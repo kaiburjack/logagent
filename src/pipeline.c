@@ -6,6 +6,7 @@
 #include "log.h"
 #include "metrics.h"
 #include "multiline.h"
+#include "redact.h"
 
 /* The families the pipeline owns. The dropped_* and bp_* entries share a
  * family with a "reason" label; they are separate slots here because the
@@ -16,6 +17,7 @@ enum {
     PM_JSON,
     PM_TEXT,
     PM_FIELDS,
+    PM_REDACTIONS,
     PM_DROPPED_RULE,
     PM_DROPPED_UNROUTED,
     PM_DROPPED_OOM,
@@ -69,6 +71,10 @@ struct pipeline {
      * altogether. */
     arena scratch;
     buf   rendered;
+    /* Where a masked message is rebuilt. Its own buffer rather than a corner
+     * of `rendered`, because the message being masked may point into
+     * `rendered` -- rebuilding into the buffer being read would tear it. */
+    buf redacted;
 
     /* Filled in by M5. Until then every rule that needs a label or an
      * annotation simply does not match. */
@@ -102,6 +108,15 @@ struct pipeline {
     uint32_t      tmemo_doc_gen;
     uint32_t      tmemo_meta_gen;
     text_mode     tmemo_mode;
+
+    /* The redact rule for that file. The cached pointer aims into the config
+     * arena, so the generation check is what makes a reload safe: a new
+     * document means a new generation means a fresh resolution. Redact rules
+     * are path-only, so no metadata generation is watched. */
+    const source      *rmemo_src;
+    ino_t              rmemo_ino;
+    uint32_t           rmemo_gen;
+    const redact_rule *rmemo_rule;
 };
 
 /* The "reason" a slot counts, or NULL for a family that has no such label. */
@@ -252,6 +267,19 @@ static text_mode text_mode_for(pipeline *p, const source *src)
         }
     }
     return p->tmemo_mode;
+}
+
+/* Which redact rule this file's records get. Resolved once per file, like
+ * the text parser above and for the same reason. */
+static const redact_rule *redact_for(pipeline *p, const source *src)
+{
+    if (p->rmemo_src != src || p->rmemo_ino != src->ino || p->rmemo_gen != p->cfg->generation) {
+        p->rmemo_src  = src;
+        p->rmemo_ino  = src->ino;
+        p->rmemo_gen  = p->cfg->generation;
+        p->rmemo_rule = config_redact_for(p->cfg, &src->pod);
+    }
+    return p->rmemo_rule;
 }
 
 /* The sinks a pod's annotation names, as a bitmask.
@@ -456,6 +484,10 @@ pipeline *pipeline_new(void)
                         W, SOURCE_LABEL_COUNT);
     p->fam[PM_FIELDS] = metrics_definev("logagent_fields_lifted_total", METRIC_COUNTER,
                                         "Key/value pairs lifted out of log lines by either parser.", W, SOURCE_LABEL_COUNT);
+    p->fam[PM_REDACTIONS] =
+        metrics_definev("logagent_redactions_total", METRIC_COUNTER,
+                        "Sensitive values masked out of records before delivery.", W,
+                        SOURCE_LABEL_COUNT);
 
     /* This one is about the agent rather than about a workload. */
     p->self_skipped = metrics_series(
@@ -514,6 +546,7 @@ void pipeline_free(pipeline *p)
         return;
     arena_free(&p->scratch);
     buf_free(&p->rendered);
+    buf_free(&p->redacted);
     free(p->merge_buf);
     free(p);
 }
@@ -900,6 +933,17 @@ bool pipeline_emit(void *ud, const entry *e)
         pl.msg_len = e->msg_len;
     }
 
+    /* Masking, before routing on purpose: a `message:` glob or a `where:`
+     * expression sees what the sinks will see, and a secret decides nothing
+     * downstream of this line. The rewrite lands in pipeline-owned memory --
+     * e->msg belongs to the tailer, which re-presents it byte-for-byte if
+     * this emit is refused. */
+    uint32_t masked = 0;
+    const redact_rule *rr = redact_for(p, e->src);
+    if (redact_rule_active(rr))
+        masked = redact_apply(rr, &p->scratch, &p->redacted, &pl.msg, &pl.msg_len, pl.fields,
+                              pl.field_count);
+
     source_resolve_workload(e->src, &p->meta, p->cfg->enrich.workload,
                             p->cfg->generation);
     resolve_sink_override(p, e->src);
@@ -984,6 +1028,8 @@ bool pipeline_emit(void *ud, const entry *e)
      * its help text was claiming otherwise. */
     if (pl.matched)
         metric_add(pm(p, e->src, PM_FIELDS), pl.field_count);
+    if (masked)
+        metric_add(pm(p, e->src, PM_REDACTIONS), masked);
 
     record_spec spec = {
         .src         = e->src,

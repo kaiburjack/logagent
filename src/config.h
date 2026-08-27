@@ -24,6 +24,7 @@
 #include "multiline.h"
 #include "workload.h"
 #include "parse.h"
+#include "redact.h"
 #include "route.h"
 #include "text.h"
 #include "util.h"
@@ -116,6 +117,21 @@ typedef struct {
     text_override *rules;
     uint32_t       rule_count;
 } text_config;
+
+typedef struct {
+    match_rule  match;
+    redact_rule rule;
+} redact_override;
+
+/* What must be masked before a record reaches any sink. The default applies
+ * everywhere; an override replaces it wholesale for the files its match
+ * covers, which is also how a workload whose business is secrets opts out:
+ * empty keys, empty shapes. */
+typedef struct {
+    redact_rule      dflt;
+    redact_override *rules;
+    uint32_t         rule_count;
+} redact_config;
 
 typedef struct {
     const char *pods_dir;
@@ -347,6 +363,7 @@ typedef struct config {
     json_parse_config json;
     multiline_config  multiline;
     text_config       text;
+    redact_config     redact;
 
     sink_config sinks[CONFIG_MAX_SINKS];
     uint32_t    sink_count;
@@ -517,6 +534,10 @@ const multiline_rule *config_multiline_for(const config *c, const pod_identity *
 /* The ConfigMap's explicitly configured multiline rule for a file, or NULL:
  * rules only, never the default. What a LogConfig's `auto` yields to. */
 const multiline_rule *config_multiline_rule_for(const config *c, const pod_identity *id);
+
+/* The redact rule for a file, by its path-derived identity: the first
+ * matching rule, else the default. Never NULL. */
+const redact_rule *config_redact_for(const config *c, const pod_identity *id);
 
 /* The text parser for a file, honoring label and annotation conditions
  * against the pod cache. The path-only config_text_for remains for callers

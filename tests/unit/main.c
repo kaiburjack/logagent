@@ -25,6 +25,7 @@ int main(void)
         { "lcstore", suite_lcstore },
         { "expr", suite_expr },
         { "matching", suite_matching },
+        { "redact", suite_redact },
     };
 
     for (size_t i = 0; i < sizeof(suites) / sizeof(suites[0]); i++) {

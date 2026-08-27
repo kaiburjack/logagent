@@ -1,0 +1,541 @@
+/* redact.c -- the scanners behind redact.h.
+ *
+ * One pass, index always moving forward. Every detector sits behind a
+ * first-byte gate and a word boundary, so the common line -- one with no
+ * secrets on it -- costs a walk and nothing else: no allocation, no copy,
+ * no touched output buffer. Only a hit pays for a rebuild.
+ */
+#include <string.h>
+
+#include "redact.h"
+
+/* The token class logfmt keys use (text.c's key_char): what a key looks like
+ * wherever applications write pairs. Deliberately the same class the config
+ * validates configured keys against, so a configured key can always be a
+ * token this scanner produces. */
+static bool key_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == '.' || c == '-';
+}
+
+static bool word_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static bool b64url_char(char c)
+{
+    return word_char(c) || c == '-' || c == '_';
+}
+
+/* What a bearer token may be made of: RFC 6750's token68 alphabet. '[' is
+ * deliberately not in it, which is what makes "Bearer [REDACTED]" scan to
+ * nothing on a second pass. */
+static bool bearer_char(char c)
+{
+    return word_char(c) || c == '.' || c == '_' || c == '~' || c == '+' || c == '/' ||
+           c == '=' || c == '-';
+}
+
+/* Where an unquoted value ends. ']' is not here on purpose: the mask itself
+ * ends in one, and cutting "[REDACTED]" short would make the idempotence
+ * check below miss it. */
+static bool val_end_char(char c)
+{
+    return c == ' ' || c == '\t' || c == ',' || c == ';' || c == '&' || c == '"' ||
+           c == '\'' || c == '}' || c == ')';
+}
+
+/* One byte of a key, canonicalised: case folded, and '-' folded onto '_' so
+ * that a configured "api_key" covers X-Api-Key -- the header spelling and
+ * the logfmt spelling are the same name in different dialects. Exact over
+ * the key alphabet: no two distinct bytes of [A-Za-z0-9_.] land together. */
+static char key_fold(char c)
+{
+    return (char)((c == '-' ? '_' : c) | 0x20);
+}
+
+/* Whether tok[p..] equals `key`, folded, in place -- the key_rank()
+ * discipline from parse.c: no strlen on the candidate, the first byte
+ * settles nearly every comparison. */
+static bool tail_is(const char *tok, size_t p, size_t tok_len, const char *key)
+{
+    if (key_fold(tok[p]) != key_fold(key[0]))
+        return false;
+    size_t j = 1;
+    while (p + j < tok_len && key[j] != '\0' && key_fold(tok[p + j]) == key_fold(key[j]))
+        j++;
+    return p + j == tok_len && key[j] == '\0';
+}
+
+/* Whether a key token names a secret: the whole token, or its tail after a
+ * '-', '_' or '.'. The separator rule is what lets "password" cover
+ * DB_PASSWORD, X-Api-Key's "key", and user.password without a pattern
+ * language -- a separator is a word boundary the application chose, where
+ * "oauth" containing "auth" is just spelling. */
+static bool key_names_secret(const redact_rule *r, const char *tok, size_t tok_len)
+{
+    if (tok_len == 0 || tok_len > REDACT_MAX_KEY_LEN)
+        return false;
+    for (size_t p = 0; p < tok_len; p++) {
+        if (p != 0 && tok[p - 1] != '-' && tok[p - 1] != '_' && tok[p - 1] != '.')
+            continue;
+        for (uint32_t k = 0; k < r->key_count; k++)
+            if (tail_is(tok, p, tok_len, r->keys[k]))
+                return true;
+    }
+    return false;
+}
+
+static bool is_mask(const char *s, size_t len)
+{
+    return len == REDACT_MASK_LEN && memcmp(s, REDACT_MASK, REDACT_MASK_LEN) == 0;
+}
+
+/* ---------------------------------------------------------------- shapes -- */
+
+/* Case-insensitive literal, in place. `lit` must be lower case. */
+static bool lit_ci(const char *s, size_t len, size_t i, const char *lit, size_t lit_len)
+{
+    if (len - i < lit_len)
+        return false;
+    for (size_t j = 0; j < lit_len; j++)
+        if ((char)(s[i + j] | 0x20) != lit[j])
+            return false;
+    return true;
+}
+
+/* "Bearer <token>" / "Basic <token>". The scheme word survives -- it is how a
+ * reader knows what was masked -- only the token span is returned. A token
+ * shorter than 16 bytes declines: prose writes "Basic auth failed" and
+ * "Bearer of bad news", and no credential either scheme carries is that
+ * short (base64 of the shortest real user:pass is already 16). A pair whose
+ * *key* names a secret is masked by the key detector regardless of length,
+ * where the context is evidence enough. */
+#define BEARER_MIN_TOKEN 16
+
+static bool scan_bearer(const char *s, size_t len, size_t i, size_t *tok_start, size_t *end)
+{
+    size_t wlen;
+    if (lit_ci(s, len, i, "bearer ", 7))
+        wlen = 7;
+    else if (lit_ci(s, len, i, "basic ", 6))
+        wlen = 6;
+    else
+        return false;
+    size_t t0 = i + wlen;
+    size_t j  = t0;
+    while (j < len && bearer_char(s[j]))
+        j++;
+    if (j - t0 < BEARER_MIN_TOKEN)
+        return false;
+    *tok_start = t0;
+    *end       = j;
+    return true;
+}
+
+/* A JWT in compact serialisation: eyJ + base64url, '.', eyJ + base64url,
+ * optionally '.' + signature. Requiring *both* leading segments to open with
+ * eyJ -- the base64 of '{"' -- and to carry at least eight payload bytes is
+ * what keeps ordinary base64 from matching; a token cut after two segments
+ * (a truncated line) still does, which is the failing-closed direction. */
+static bool scan_jwt(const char *s, size_t len, size_t i, size_t *end)
+{
+    if (len - i < 11 + 1 + 11) /* two minimum segments and their dot */
+        return false;
+    if (memcmp(s + i, "eyJ", 3) != 0)
+        return false;
+    size_t j = i + 3;
+    while (j < len && b64url_char(s[j]))
+        j++;
+    if (j - i < 11 || j >= len || s[j] != '.')
+        return false;
+    size_t seg2 = j + 1;
+    if (len - seg2 < 11 || memcmp(s + seg2, "eyJ", 3) != 0)
+        return false;
+    j = seg2 + 3;
+    while (j < len && b64url_char(s[j]))
+        j++;
+    if (j - seg2 < 11)
+        return false;
+    if (j < len && s[j] == '.') {
+        j++;
+        while (j < len && b64url_char(s[j]))
+            j++;
+    }
+    *end = j;
+    return true;
+}
+
+/* An AWS access key ID: AKIA then exactly sixteen of [A-Z0-9], with a
+ * non-alphanumeric byte (or the end) on both flanks. Fifteen or seventeen is
+ * some other token that happens to start the same way. */
+static bool scan_aws(const char *s, size_t len, size_t i, size_t *end)
+{
+    if (len - i < 20)
+        return false;
+    if (memcmp(s + i, "AKIA", 4) != 0)
+        return false;
+    for (size_t j = i + 4; j < i + 20; j++)
+        if (!((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9')))
+            return false;
+    if (i + 20 < len && word_char(s[i + 20]))
+        return false;
+    *end = i + 20;
+    return true;
+}
+
+/* GCP-issued credentials that carry their own prefix: an API key ("AIza" +
+ * exactly 35 of base64url), an OAuth access token ("ya29." + a long run),
+ * and a GCS HMAC access ID for the S3-interoperable API ("GOOG1" + 20 or
+ * more of [A-Z0-9]). A service account's JSON key needs no shape of its own:
+ * its private_key value is a PEM block, which the pem shape masks wherever
+ * it appears -- and the matching HMAC *secret* is 40 bytes of unmarked
+ * base64, which only a key name can identify. */
+static bool scan_gcp(const char *s, size_t len, size_t i, size_t *end)
+{
+    size_t j;
+    switch (s[i]) {
+    case 'A': /* AIza + 35, exact: longer is some other token */
+        if (len - i < 39 || memcmp(s + i, "AIza", 4) != 0)
+            return false;
+        j = i + 4;
+        while (j < len && b64url_char(s[j]))
+            j++;
+        if (j - i != 39)
+            return false;
+        break;
+    case 'y': /* ya29. + a long opaque run, dots included */
+        if (len - i < 5 + 20 || memcmp(s + i, "ya29.", 5) != 0)
+            return false;
+        j = i + 5;
+        while (j < len && (b64url_char(s[j]) || s[j] == '.'))
+            j++;
+        if (j - (i + 5) < 20)
+            return false;
+        break;
+    case 'G': /* GOOG1 + 20 or more of [A-Z0-9], word-bounded */
+        if (len - i < 5 + 20 || memcmp(s + i, "GOOG1", 5) != 0)
+            return false;
+        j = i + 5;
+        while (j < len && ((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9')))
+            j++;
+        if (j - (i + 5) < 20 || (j < len && word_char(s[j])))
+            return false;
+        break;
+    default:
+        return false;
+    }
+    *end = j;
+    return true;
+}
+
+/* Finds `lit` in s[from..stop), a forward search behind a first-byte gate.
+ * Returns the index just past the match, or 0 for none. */
+static size_t find_past(const char *s, size_t from, size_t stop, const char *lit, size_t lit_len)
+{
+    if (stop < lit_len)
+        return 0;
+    for (size_t j = from; j + lit_len <= stop; j++)
+        if (s[j] == lit[0] && memcmp(s + j, lit, lit_len) == 0)
+            return j + lit_len;
+    return 0;
+}
+
+/* A PEM private-key block: "-----BEGIN <label> PRIVATE KEY-----" through the
+ * matching END armor. The label search is capped at 48 bytes past BEGIN,
+ * which covers the labels openssl and openssh write (RSA, EC, DSA,
+ * ENCRYPTED, OPENSSH, or nothing). No END armor -- a block cut by a size
+ * limit -- masks through to the end of the text. A certificate's armor never
+ * says PRIVATE KEY and is left alone: certificates are handed out, not
+ * leaked. Newlines are just bytes here, which is what lets one detector
+ * cover a block the joiner reassembled into a single record. */
+static bool scan_pem(const char *s, size_t len, size_t i, size_t *end)
+{
+    static const char BEGIN[] = "-----BEGIN ";
+    static const char PK[]    = "PRIVATE KEY-----";
+    static const char END[]   = "-----END ";
+
+    if (len - i < sizeof(BEGIN) - 1)
+        return false;
+    if (memcmp(s + i, BEGIN, sizeof(BEGIN) - 1) != 0)
+        return false;
+    size_t lab     = i + sizeof(BEGIN) - 1;
+    size_t hdr_end = find_past(s, lab, LA_MIN(len, lab + 48 + sizeof(PK) - 1), PK, sizeof(PK) - 1);
+    if (!hdr_end)
+        return false;
+
+    size_t at = hdr_end;
+    for (;;) {
+        size_t end_word = find_past(s, at, len, END, sizeof(END) - 1);
+        if (!end_word) {
+            *end = len; /* truncated block: mask what there is */
+            return true;
+        }
+        size_t armor_end =
+            find_past(s, end_word, LA_MIN(len, end_word + 48 + sizeof(PK) - 1), PK, sizeof(PK) - 1);
+        if (armor_end) {
+            *end = armor_end;
+            return true;
+        }
+        at = end_word; /* an END of something else inside the body; keep looking */
+    }
+}
+
+/* ------------------------------------------------------------- key pairs -- */
+
+/* Attempts to read a `key=value`, `key: value` or `"key":"value"` pair whose
+ * key token starts at i. True only for a configured key with a non-empty
+ * value that is not already the mask; *v0 and *v1 then bound the value bytes;
+ * *resume is where scanning continues. On false, *resume never reaches past
+ * anything unscanned that could hide a credential: a quoted key that came to
+ * nothing resumes just inside its quote, and a skipped token resumes at its
+ * first '.', '-' or '_' sub-boundary if it has one, so a shape glued on
+ * after a separator is still seen at its own boundary. */
+static bool match_pair(const redact_rule *r, const char *s, size_t len, size_t i, size_t *v0,
+                       size_t *v1, size_t *resume)
+{
+    size_t k0  = i + (s[i] == '"' ? 1 : 0);
+    size_t seg = 0;
+    bool   quoted_key = s[i] == '"';
+
+    /* The walk is capped: a kilobyte of base64 is all key_char, and walking
+     * it to learn it is too long, from every position that retries it, is
+     * how a scanner goes quadratic. */
+    size_t j    = k0;
+    size_t stop = LA_MIN(len, k0 + REDACT_MAX_KEY_LEN + 1);
+    while (j < stop && key_char(s[j])) {
+        if (!seg && j > k0 && (s[j] == '.' || s[j] == '-' || s[j] == '_'))
+            seg = j + 1;
+        j++;
+    }
+    size_t klen = j - k0;
+
+    if (quoted_key) {
+        *resume = i + 1;
+        if (klen == 0 || j >= len || s[j] != '"')
+            return false; /* not a quoted key; rescan the interior */
+        j++;              /* the closing quote */
+    } else {
+        if (j < len && key_char(s[j])) {
+            /* Over-long: a payload, not a key. Skip the rest of it whole. */
+            while (j < len && key_char(s[j]))
+                j++;
+            *resume = seg ? seg : j;
+            return false;
+        }
+        *resume = seg ? seg : j;
+    }
+
+    if (j >= len || (s[j] != '=' && s[j] != ':'))
+        return false;
+    bool colon = s[j] == ':';
+    j++;
+    if (colon)
+        while (j < len && (s[j] == ' ' || s[j] == '\t'))
+            j++;
+
+    if (!key_names_secret(r, s + k0, klen))
+        return false;
+    if (j >= len)
+        return false;
+
+    size_t res;
+    if (s[j] == '"' || s[j] == '\'') {
+        char q = s[j];
+        j++;
+        *v0 = j;
+        while (j < len && s[j] != q) {
+            if (s[j] == '\\' && j + 1 < len)
+                j++; /* err="a \"b\" c" must not end at b */
+            j++;
+        }
+        *v1 = j; /* unterminated: through to the end -- fail closed */
+        res  = j < len ? j + 1 : j;
+    } else {
+        *v0 = j;
+        while (j < len && !val_end_char(s[j]))
+            j++;
+        *v1 = j;
+        /* An unquoted value spelled Bearer or Basic is a scheme, not a
+         * secret; the secret is the token after it. Here the key is the
+         * evidence, so unlike the standalone shape there is no length
+         * floor. */
+        size_t w = *v1 - *v0;
+        if (((w == 6 && lit_ci(s, len, *v0, "bearer", 6)) ||
+             (w == 5 && lit_ci(s, len, *v0, "basic", 5))) &&
+            *v1 < len && s[*v1] == ' ') {
+            size_t t = *v1 + 1;
+            while (t < len && bearer_char(s[t]))
+                t++;
+            if (t > *v1 + 1)
+                *v1 = t;
+        }
+        res = *v1;
+    }
+
+    if (*v1 == *v0)
+        return false; /* "password=" carries nothing to hide */
+    if (is_mask(s + *v0, *v1 - *v0))
+        return false; /* already masked; counting it again would lie */
+    *resume = res;
+    return true;
+}
+
+/* ------------------------------------------------------------------ scan -- */
+
+/* False means the table overflowed: the last span now runs to the end and
+ * the caller stops scanning. Whatever the unscanned tail held, it is masked. */
+static bool push_span(redact_span *spans, uint32_t cap, uint32_t *n, size_t start, size_t end,
+                      size_t len)
+{
+    if (*n == cap) {
+        spans[cap - 1].end = (uint32_t)len;
+        return false;
+    }
+    spans[*n].start = (uint32_t)start;
+    spans[*n].end   = (uint32_t)end;
+    (*n)++;
+    return true;
+}
+
+uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_span *spans,
+                     uint32_t cap)
+{
+    uint32_t n = 0;
+    size_t   i = 0;
+
+    while (i < len) {
+        char c = s[i];
+
+        /* A detector fires only at a boundary: half a token is nobody's key
+         * and nobody's credential. Bytes >= 0x80 are in no gate and no
+         * terminator, so a span can neither open nor close inside a UTF-8
+         * sequence. */
+        if (r->shapes && (i == 0 || !word_char(s[i - 1]))) {
+            size_t sp0 = i, sp1 = 0;
+            bool   hit = false;
+            if ((c == 'B' || c == 'b') && (r->shapes & REDACT_SHAPE_BEARER))
+                hit = scan_bearer(s, len, i, &sp0, &sp1);
+            else if (c == 'e' && (r->shapes & REDACT_SHAPE_JWT))
+                hit = scan_jwt(s, len, i, &sp1);
+            else if (c == 'A' && (r->shapes & REDACT_SHAPE_AWS_KEY))
+                hit = scan_aws(s, len, i, &sp1);
+            else if (c == '-' && (r->shapes & REDACT_SHAPE_PEM))
+                hit = scan_pem(s, len, i, &sp1);
+            /* 'A' opens both AKIA and AIza, so the GCP scanner is a second
+             * chance rather than an else-if branch of its own. */
+            if (!hit && (c == 'A' || c == 'y' || c == 'G') && (r->shapes & REDACT_SHAPE_GCP_KEY))
+                hit = scan_gcp(s, len, i, &sp1);
+            if (hit) {
+                if (!push_span(spans, cap, &n, sp0, sp1, len))
+                    return n;
+                i = sp1;
+                continue;
+            }
+        }
+
+        if (r->key_count && (key_char(c) || c == '"') && (i == 0 || !key_char(s[i - 1]))) {
+            size_t v0 = 0, v1 = 0, resume = i;
+            if (match_pair(r, s, len, i, &v0, &v1, &resume)) {
+                if (!push_span(spans, cap, &n, v0, v1, len))
+                    return n;
+                i = resume > v1 ? resume : v1;
+                continue;
+            }
+            i = resume > i ? resume : i + 1;
+            continue;
+        }
+
+        i++;
+    }
+    return n;
+}
+
+/* ----------------------------------------------------------------- apply -- */
+
+static int rebuild_buf(buf *out, const char *s, size_t len, const redact_span *sp, uint32_t n)
+{
+    buf_reset(out);
+    size_t at = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (buf_append(out, s + at, sp[i].start - at) != 0)
+            return -1;
+        if (buf_puts_lit(out, REDACT_MASK) != 0)
+            return -1;
+        at = sp[i].end;
+    }
+    return buf_append(out, s + at, len - at);
+}
+
+static const char *rebuild_arena(arena *a, const char *s, size_t len, const redact_span *sp,
+                                 uint32_t n, size_t *out_len)
+{
+    size_t need = len;
+    for (uint32_t i = 0; i < n; i++)
+        need = need - (sp[i].end - sp[i].start) + REDACT_MASK_LEN;
+    char *dst = arena_alloc(a, need);
+    if (!dst)
+        return NULL;
+    size_t o = 0, at = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        memcpy(dst + o, s + at, sp[i].start - at);
+        o += sp[i].start - at;
+        memcpy(dst + o, REDACT_MASK, REDACT_MASK_LEN);
+        o += REDACT_MASK_LEN;
+        at = sp[i].end;
+    }
+    memcpy(dst + o, s + at, len - at);
+    *out_len = need;
+    return dst;
+}
+
+uint32_t redact_apply(const redact_rule *r, arena *scratch, buf *out, const char **msg,
+                      size_t *msg_len, log_field *fields, uint32_t field_count)
+{
+    redact_span spans[REDACT_MAX_SPANS];
+    uint32_t    total = 0;
+
+    if (*msg && *msg_len) {
+        uint32_t n = redact_scan(r, *msg, *msg_len, spans, REDACT_MAX_SPANS);
+        if (n) {
+            if (rebuild_buf(out, *msg, *msg_len, spans, n) == 0) {
+                *msg     = out->p;
+                *msg_len = out->len;
+            } else {
+                *msg     = REDACT_MASK; /* over-mask, never leak */
+                *msg_len = REDACT_MASK_LEN;
+            }
+            total += n;
+        }
+    }
+
+    for (uint32_t f = 0; f < field_count; f++) {
+        log_field *fld = &fields[f];
+        if (fld->val_len == 0)
+            continue;
+        if (key_names_secret(r, fld->key, fld->key_len)) {
+            if (is_mask(fld->val, fld->val_len))
+                continue;
+            fld->val     = REDACT_MASK;
+            fld->val_len = REDACT_MASK_LEN;
+            total++;
+            continue;
+        }
+        uint32_t n = redact_scan(r, fld->val, fld->val_len, spans, REDACT_MAX_SPANS);
+        if (!n)
+            continue;
+        size_t      rlen = 0;
+        const char *re   = rebuild_arena(scratch, fld->val, fld->val_len, spans, n, &rlen);
+        if (re) {
+            fld->val     = re;
+            fld->val_len = (uint32_t)rlen;
+        } else {
+            fld->val     = REDACT_MASK; /* over-mask, never leak */
+            fld->val_len = REDACT_MASK_LEN;
+        }
+        total += n;
+    }
+    return total;
+}

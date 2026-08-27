@@ -2157,6 +2157,85 @@
       }
     },
     {
+      "type": "timeseries",
+      "title": "Secrets redacted",
+      "description": "Values masked out of records before delivery -- a password in a logfmt pair, a bearer token pasted into prose, a key the JSON lifter pulled into a field. Zero is the healthy reading: movement here names a workload logging something it should not, which is worth a conversation with its owners even though nothing leaked.  \n\n_Top 8 containers, and only those that produced anything in the window. A container that has been silent is not drawn._",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 90
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "topk(8, sum by (app, container) (rate(logagent_redactions_total{node=~\"$node\",app=~\"$app\",container=~\"$container\"}[$__rate_interval]))) > 0",
+          "legendFormat": "{{app}} / {{container}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic-by-name"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
       "type": "row",
       "title": "Files",
       "collapsed": false,
@@ -2164,7 +2243,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 90
+        "y": 99
       },
       "panels": []
     },
@@ -2180,7 +2259,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 91
+        "y": 100
       },
       "targets": [
         {
@@ -2333,7 +2412,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 91
+        "y": 100
       },
       "targets": [
         {
@@ -2527,7 +2606,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 91
+        "y": 100
       },
       "targets": [
         {
@@ -2629,7 +2708,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 100
+        "y": 109
       },
       "panels": []
     },
@@ -2645,7 +2724,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 101
+        "y": 110
       },
       "targets": [
         {
@@ -2741,7 +2820,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 101
+        "y": 110
       },
       "targets": [
         {
@@ -2869,7 +2948,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 101
+        "y": 110
       },
       "targets": [
         {
@@ -2944,7 +3023,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 110
+        "y": 119
       },
       "panels": []
     },
@@ -2960,7 +3039,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 111
+        "y": 120
       },
       "targets": [
         {
@@ -3039,7 +3118,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 111
+        "y": 120
       },
       "targets": [
         {
@@ -3118,7 +3197,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 111
+        "y": 120
       },
       "targets": [
         {
@@ -3248,7 +3327,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 120
+        "y": 129
       },
       "targets": [
         {
@@ -3367,7 +3446,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 120
+        "y": 129
       },
       "targets": [
         {
@@ -3486,7 +3565,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 120
+        "y": 129
       },
       "targets": [
         {
@@ -3621,7 +3700,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 129
+        "y": 138
       },
       "targets": [
         {
@@ -3714,7 +3793,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 138
+        "y": 147
       },
       "panels": []
     },
@@ -3730,7 +3809,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 139
+        "y": 148
       },
       "targets": [
         {
@@ -3809,7 +3888,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 139
+        "y": 148
       },
       "targets": [
         {
@@ -3888,7 +3967,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 139
+        "y": 148
       },
       "targets": [
         {
@@ -3967,7 +4046,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 148
+        "y": 157
       },
       "targets": [
         {
@@ -4046,7 +4125,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 148
+        "y": 157
       },
       "targets": [
         {
@@ -4152,7 +4231,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 148
+        "y": 157
       },
       "targets": [
         {
@@ -4245,7 +4324,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 157
+        "y": 166
       }
     },
     {
@@ -4260,7 +4339,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 158
+        "y": 167
       },
       "targets": [
         {
@@ -4357,7 +4436,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 158
+        "y": 167
       },
       "targets": [
         {
@@ -4436,7 +4515,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 158
+        "y": 167
       },
       "targets": [
         {
@@ -4533,7 +4612,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 167
+        "y": 176
       },
       "targets": [
         {
@@ -4639,7 +4718,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 167
+        "y": 176
       },
       "targets": [
         {
@@ -4727,7 +4806,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 167
+        "y": 176
       },
       "targets": [
         {
@@ -4811,7 +4890,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 176
+        "y": 185
       },
       "panels": []
     },
@@ -4827,7 +4906,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 177
+        "y": 186
       },
       "targets": [
         {
@@ -4946,7 +5025,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 177
+        "y": 186
       },
       "targets": [
         {
@@ -5050,7 +5129,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 186
+        "y": 195
       },
       "targets": [
         {
@@ -5147,7 +5226,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 186
+        "y": 195
       },
       "targets": [
         {
@@ -5244,7 +5323,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 186
+        "y": 195
       },
       "targets": [
         {
@@ -5332,7 +5411,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 195
+        "y": 204
       },
       "targets": [
         {
@@ -5429,7 +5508,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 195
+        "y": 204
       },
       "fieldConfig": {
         "defaults": {

@@ -688,6 +688,9 @@ static void test_documented_example(void)
         "    time_keys: [time, ts, timestamp]\n"
         "    message_keys: [msg, message]\n"
         "  multiline: { default: none, flush_timeout: 1s, max_lines: 500, max_bytes: 64KB }\n"
+        "redact:\n"
+        "  keys: [password, api_key]\n"
+        "  shapes: [bearer, jwt, aws_key, gcp_key, pem]\n"
         "sinks:\n"
         "  - { name: dev, type: stdout, path: \"-\" }\n"
         "routes:\n"
@@ -966,6 +969,87 @@ static void test_text_rules_honor_labels(void)
     config_free(c);
 }
 
+static void test_redact_section(void)
+{
+    config *c = load("redact:\n"
+                     "  keys: [password, api_key]\n"
+                     "  shapes: [bearer, jwt]\n"
+                     "  rules:\n"
+                     "    - match: { namespace: vault }\n"
+                     "      keys: []\n"
+                     "      shapes: []\n"
+                     "    - match: { container: gateway }\n"
+                     "      shapes: [bearer, jwt, aws_key, pem]\n");
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    CHECK_U64(c->redact.dflt.key_count, 2);
+    CHECK_STR(c->redact.dflt.keys[0], "password");
+    CHECK_U64(c->redact.dflt.shapes, REDACT_SHAPE_BEARER | REDACT_SHAPE_JWT);
+    CHECK_U64(c->redact.rule_count, 2);
+
+    /* The vault opt-out: empty lists really do empty the inherited rule. */
+    pod_identity vault = { .namespace_ = (char *)"vault", .pod = (char *)"p",
+                           .container = (char *)"c" };
+    const redact_rule *r = config_redact_for(c, &vault);
+    CHECK(!redact_rule_active(r));
+
+    /* An override that only restates shapes inherits the keys. */
+    pod_identity gw = { .namespace_ = (char *)"demo", .pod = (char *)"p",
+                       .container = (char *)"gateway" };
+    r = config_redact_for(c, &gw);
+    CHECK_U64(r->key_count, 2);
+    CHECK_U64(r->shapes, REDACT_SHAPE_BEARER | REDACT_SHAPE_JWT | REDACT_SHAPE_AWS_KEY |
+                             REDACT_SHAPE_PEM);
+
+    /* Everything else gets the default. */
+    pod_identity other = { .namespace_ = (char *)"x", .pod = (char *)"p",
+                           .container = (char *)"c" };
+    CHECK(config_redact_for(c, &other) == &c->redact.dflt);
+
+    config_free(c);
+
+    /* An absent section is masking off, which is the built-in default. */
+    config *off = load("input: { pods_dir: /a }\n");
+    CHECK(off != NULL);
+    if (off) {
+        CHECK(!redact_rule_active(&off->redact.dflt));
+        CHECK_U64(off->redact.rule_count, 0);
+        config_free(off);
+    }
+}
+
+static void test_redact_errors(void)
+{
+    reject("redact:\n  shapes: [jwts]\n", "not a shape");
+    reject("redact:\n  keys: [\"has space\"]\n", "cannot name a key");
+    reject("redact:\n  keys: [x]\n", "cannot name a key");
+    reject("redact:\n  mask: \"***\"\n", "unknown setting");
+    reject("redact:\n  rules:\n    - match: { label: \"a=b\" }\n      keys: [password]\n",
+           "label or annotation");
+    reject("redact:\n  rules:\n    - match: { message: \"*x*\" }\n      keys: [password]\n",
+           "whole file");
+}
+
+static void test_redact_reload_is_live(void)
+{
+    config *base = load("input: { pods_dir: /a }\n");
+    CHECK(base != NULL);
+    if (!base)
+        return;
+    config *masked = load("input: { pods_dir: /a }\nredact: { keys: [password] }\n");
+    CHECK(masked != NULL);
+    if (masked) {
+        /* Turning masking on is exactly the kind of change that must not
+         * wait for a restart. */
+        char err[CONFIG_ERROR_MAX];
+        CHECK(config_reload_ok(base, masked, err, sizeof(err)));
+        config_free(masked);
+    }
+    config_free(base);
+}
+
 void suite_config(void)
 {
     test_run("config/defaults", test_defaults);
@@ -994,4 +1078,7 @@ void suite_config(void)
     test_run("config/empty-sink-annotation", test_empty_sink_annotation);
     test_run("config/duplicate-label-names", test_duplicate_label_names);
     test_run("config/reload-refuses-kubernetes", test_reload_refuses_kubernetes);
+    test_run("config/redact-section", test_redact_section);
+    test_run("config/redact-errors", test_redact_errors);
+    test_run("config/redact-reload-is-live", test_redact_reload_is_live);
 }

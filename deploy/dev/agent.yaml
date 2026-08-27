@@ -138,6 +138,15 @@ data:
         default: auto
         flush_timeout: 1s
 
+    # What must not reach Loki, whatever an application decided to log: keys
+    # cover the spellings a secret travels under, shapes cover credentials
+    # that carry their own evidence. The secretgen workload in the demo
+    # namespace exists to prove this list earns its keep -- its needle string
+    # must never appear in Loki.
+    redact:
+      keys: [password, passwd, secret, token, api_key, apikey, access_key, secret_key, private_key, authorization, credential, cookie, session]
+      shapes: [bearer, jwt, aws_key, gcp_key, pem]
+
     sinks:
       - name: loki
         type: loki

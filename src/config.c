@@ -506,9 +506,9 @@ static bool require_file_scoped(binder *b, const match_rule *m, yaml_node *n, co
     return false;
 }
 
-/* A multiline rule is stricter still. It is consulted for every line, from the
- * tailer, which has no way to wait for the pod cache -- so it stays on the
- * path components, which are known the moment the file is found. */
+/* Stricter still: path components only. The multiline and redact rules both
+ * live behind per-file memos with no way to wait for the pod cache -- so they
+ * stay on what is known the moment the file is found. */
 static bool require_path_only(binder *b, const match_rule *m, yaml_node *n, const char *path)
 {
     if (!require_file_scoped(b, m, n, path))
@@ -516,8 +516,8 @@ static bool require_path_only(binder *b, const match_rule *m, yaml_node *n, cons
     if (!match_rule_needs_meta(m))
         return true;
     berr(b, n ? n->line : 0,
-         "%s cannot match on a label or annotation: a multiline rule is chosen per line and "
-         "cannot wait for pod metadata",
+         "%s cannot match on a label or annotation: the rule is chosen from the file's path "
+         "alone and cannot wait for pod metadata",
          path);
     return false;
 }
@@ -1145,6 +1145,127 @@ static bool bind_parse(binder *b, yaml_node *root)
     return true;
 }
 
+/* A key must be a token the redact scanner can produce: the logfmt key
+ * class, 2..REDACT_MAX_KEY_LEN bytes. Anything else can never match, and
+ * saying so at load time beats a rule that silently does nothing. */
+static bool redact_key_ok(const char *s)
+{
+    size_t n = 0;
+    for (; s[n]; n++) {
+        char c  = s[n];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '_' || c == '.' || c == '-';
+        if (!ok)
+            return false;
+    }
+    return n >= 2 && n <= REDACT_MAX_KEY_LEN;
+}
+
+static bool bind_redact_rule(binder *b, yaml_node *n, const char *path, redact_rule *out)
+{
+    char sub[160];
+    snprintf(sub, sizeof(sub), "%s.keys", path);
+    yaml_node *keys = yaml_map_get(n, "keys");
+    if (keys) {
+        if (!bind_string_list(b, n, "keys", sub, out->keys, &out->key_count, REDACT_MAX_KEYS))
+            return false;
+        for (uint32_t i = 0; i < out->key_count; i++) {
+            if (!redact_key_ok(out->keys[i])) {
+                berr(b, keys->line,
+                     "%s: \"%s\" cannot name a key: 2 to %d characters of letters, digits, "
+                     "'_', '.' or '-'",
+                     sub, out->keys[i], REDACT_MAX_KEY_LEN);
+                return false;
+            }
+        }
+    }
+
+    snprintf(sub, sizeof(sub), "%s.shapes", path);
+    yaml_node *shapes = yaml_map_get(n, "shapes");
+    if (shapes) {
+        if (!want_kind(b, shapes, YAML_SEQ, sub))
+            return false;
+        out->shapes = 0; /* a list is a replacement, like keys */
+        for (uint32_t i = 0; i < shapes->u.seq.count; i++) {
+            yaml_node  *item = shapes->u.seq.items[i];
+            const char *name;
+            if (!yaml_as_string(item, &name)) {
+                berr(b, item->line, "%s entries must be shape names", sub);
+                return false;
+            }
+            if (strcmp(name, "bearer") == 0)
+                out->shapes |= REDACT_SHAPE_BEARER;
+            else if (strcmp(name, "jwt") == 0)
+                out->shapes |= REDACT_SHAPE_JWT;
+            else if (strcmp(name, "aws_key") == 0)
+                out->shapes |= REDACT_SHAPE_AWS_KEY;
+            else if (strcmp(name, "gcp_key") == 0)
+                out->shapes |= REDACT_SHAPE_GCP_KEY;
+            else if (strcmp(name, "pem") == 0)
+                out->shapes |= REDACT_SHAPE_PEM;
+            else {
+                berr(b, item->line,
+                     "%s: \"%s\" is not a shape; use bearer, jwt, aws_key, gcp_key or pem", sub,
+                     name);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Top-level redact: what must be masked before a record reaches any sink.
+ * The section's own keys and shapes are the cluster default; rules: replaces
+ * them per workload, matching on path identity only -- the restriction
+ * multiline rules carry, for the same reason: the answer is memoised per
+ * file, before pod metadata is guaranteed to exist. */
+static bool bind_redact(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "redact");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "redact"))
+        return false;
+
+    if (!bind_redact_rule(b, n, "redact", &b->c->redact.dflt))
+        return false;
+
+    yaml_node *rules = yaml_map_get(n, "rules");
+    if (!rules)
+        return true;
+    if (!want_kind(b, rules, YAML_SEQ, "redact.rules"))
+        return false;
+    if (rules->u.seq.count == 0)
+        return true;
+
+    redact_override *ov = arena_calloc(&b->c->arena, rules->u.seq.count * sizeof(*ov));
+    if (!ov) {
+        berr(b, rules->line, "out of memory");
+        return false;
+    }
+
+    for (uint32_t i = 0; i < rules->u.seq.count; i++) {
+        yaml_node *item = rules->u.seq.items[i];
+        char       path[64];
+        snprintf(path, sizeof(path), "redact.rules[%u]", i);
+        if (!want_kind(b, item, YAML_MAP, path))
+            return false;
+
+        ov[i].rule = b->c->redact.dflt; /* inherit keys and shapes */
+
+        char sub[96];
+        snprintf(sub, sizeof(sub), "%s.match", path);
+        if (!bind_match(b, item, "match", sub, &ov[i].match) ||
+            !require_path_only(b, &ov[i].match, yaml_map_get(item, "match"), sub) ||
+            !bind_redact_rule(b, item, path, &ov[i].rule))
+            return false;
+    }
+
+    b->c->redact.rules      = ov;
+    b->c->redact.rule_count = rules->u.seq.count;
+    return true;
+}
+
 static bool bind_sinks(binder *b, yaml_node *root)
 {
     yaml_node *n = yaml_map_get(root, "sinks");
@@ -1582,6 +1703,8 @@ config *config_defaults(void)
     parse_config_defaults(&c->json);
 
     c->multiline.dflt = multiline_rule_defaults();
+    /* c->redact stays zeroed: no keys, no shapes, masking off. What counts as
+     * a secret is an operator's decision, not a default's guess. */
 
     c->sinks[0].name             = "stdout";
     c->sinks[0].type             = "stdout";
@@ -1659,7 +1782,7 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
     bool ok = bind_input(&b, root) && bind_checkpoint(&b, root) && bind_buffer(&b, root) &&
               bind_telemetry(&b, root) && bind_shutdown(&b, root) && bind_enrich(&b, root) &&
               bind_control_plane(&b, root) &&
-              bind_parse(&b, root) &&
+              bind_parse(&b, root) && bind_redact(&b, root) &&
               bind_sinks(&b, root) && bind_routes(&b, root);
 
     const char *unknown_key = NULL;
@@ -2380,6 +2503,15 @@ const multiline_rule *config_multiline_rule_for(const config *c, const pod_ident
         }
     }
     return NULL;
+}
+
+const redact_rule *config_redact_for(const config *c, const pod_identity *id)
+{
+    for (uint32_t i = 0; i < c->redact.rule_count; i++) {
+        if (match_rule_matches_path(&c->redact.rules[i].match, id))
+            return &c->redact.rules[i].rule;
+    }
+    return &c->redact.dflt;
 }
 
 /* --------------------------------------------------------------- reload -- */

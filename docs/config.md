@@ -75,6 +75,14 @@ parse:
     rules:
       - { match: { container: api }, mode: java }
 
+redact:                        # masking off unless keys or shapes are given
+  keys: [password, passwd, secret, token, api_key, apikey, access_key, secret_key, private_key, authorization, credential, cookie, session]
+  shapes: [bearer, jwt, aws_key, gcp_key, pem]
+  rules:
+    - match: { namespace: vault }
+      keys: []                 # this workload's business is secrets
+      shapes: []
+
 sinks:
   - { name: dev, type: stdout, path: "-" }
   - name: loki
@@ -788,6 +796,68 @@ collected.
 Set `input.skip_unrouted: false` to turn the whole thing off and go back to reading and
 discarding, which is what the drop counters measure.
 
+## Redaction
+
+The agent is the last chokepoint on the node: past `pipeline_emit` a record is immutable, shared
+by every sink that routed it, and on its way into systems whose whole point is to remember. A
+password that reaches Loki is a password with a retention period. `redact:` masks sensitive
+values before that record exists, replacing each one with the fixed marker `[REDACTED]`.
+
+```yaml
+redact:
+  keys: [password, secret, token, api_key, authorization]
+  shapes: [bearer, jwt, aws_key, gcp_key, pem]
+  rules:
+    - match: { namespace: vault }   # path identity only, like multiline rules
+      keys: []                      # empty lists are the opt-out: this
+      shapes: []                    # workload's operational log stays readable
+```
+
+Detection is two mechanisms, both fixed-shape scanners in the house style — there is no regex
+engine here, for the reason the parsing sections give.
+
+**Keys** mask the value of any pair whose key names a secret, wherever pairs appear: a lifted
+JSON or logfmt field, and `key=value`, `key: value` or `"key":"value"` spelled out inside
+message text. A key matches case-insensitively, as the whole token or as its tail after a `-`,
+`_` or `.` — so `password` covers `DB_PASSWORD` and `user.password`, and `api_key` covers
+`X-Api-Key` (`-` and `_` match each other) — but never as a bare substring: `auth` does not fire
+inside `oauth`. Masking the lifted fields matters as much as the message: the sinks serialise
+them, and a `password=` pair the parser lifted would otherwise leave through the side door.
+
+**Shapes** recognise credentials that carry their own evidence, no key name in sight:
+
+| shape | what it recognises |
+|---|---|
+| `bearer` | `Bearer <token>` and `Basic <token>` — the scheme word survives, the token goes; a token under 16 bytes is prose, not a credential |
+| `jwt` | a compact JWT — both leading segments must open with `eyJ`, which is what keeps ordinary base64 out; a truncated two-segment token still matches |
+| `aws_key` | an AWS access key ID: `AKIA` plus exactly sixteen of `[A-Z0-9]`, word-bounded |
+| `gcp_key` | a GCP API key (`AIza` + 35), an OAuth access token (`ya29.` + a long run), a GCS HMAC access ID for the S3-interoperable API (`GOOG1` + 20 or more) |
+| `pem` | `-----BEGIN … PRIVATE KEY-----` through its END armor — certificates are left alone; a GCP service-account JSON key is caught here, via its `private_key` value. Recognising a block spelled across lines needs the joiner: with no multiline joining, only the BEGIN line itself is masked, and the body lines carry nothing a scanner can recognise |
+
+**Every ambiguity resolves toward masking.** An unterminated quote masks to the end of the
+text; a PEM block whose END armor was cut off by a size limit masks everything after BEGIN;
+more than 64 hits in one record mask from the last one through to the end; an allocation
+failure mid-rewrite replaces the whole value. Over-masking costs a reader a value; the other
+direction costs a credential rotation.
+
+**Routing runs after redaction.** A `message:` glob or a `where:` expression sees what the
+sinks will see, so a rule cannot match on a secret — and a rule that globbed for one stops
+matching, which is the point. The same goes for a sink's `label_fields`: a redacted field named
+there becomes a `[REDACTED]` stream label, collapsing its cardinality to one, which is what
+should happen to a label that was leaking.
+
+**Rules match on path identity only** — namespace, pod, container — like multiline rules and
+for the same reason: the answer is memoised per file, before pod metadata is guaranteed to
+exist. An override inherits the default's lists and replaces whichever it restates; restating
+one as empty is how a workload opts out.
+
+The cost is one gated linear scan per record — first-byte gates, bounded walks, no
+backtracking — and a record with nothing to mask allocates and copies nothing. The masked
+values are counted by `logagent_redactions_total`, which carries the workload labels when
+`enrich.workload_metrics` is on: "which workload is leaking secrets into its logs" is the
+question this section exists to make answerable. Per-application redaction through LogConfig
+resources is a planned follow-up; today the section lives in the ConfigMap alone.
+
 ## Filtering which files are read
 
 `input.exclude` wins over `input.include`, and an empty include list means "everything".
@@ -1424,7 +1494,7 @@ Overrides and the LogConfig document are not on either list, because they are no
 settings: they arrive over the subscription and are applied the moment they do. A reload
 re-parses whichever of them is in force against the new configuration, and says so if one no
 longer applies. Everything else in the file applies in
-place: routes, filters, parsing, multiline and the log level, and
+place: routes, filters, parsing, multiline, redaction and the log level, and
 also `input.collect_self`, `input.scan_interval`, `input.rotated_linger`,
 `input.max_open_files`, `input.iteration_budget`, `input.start_position`, `checkpoint.interval`,
 and the three parts of `enrich` that are not about the watch — `sink_annotation`, `workload`

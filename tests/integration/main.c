@@ -2521,6 +2521,179 @@ static void scenario_multiline_max_lines(void)
     env_done(&e);
 }
 
+/* ------------------------------------------------------------- redaction -- */
+
+/* A config with a redact section, one container, stdout sink. The section
+ * body is passed in so each case reads as its own policy. */
+static char *redact_env(env *e, const char *redact)
+{
+    char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "%s"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               redact, e->out);
+    return log;
+}
+
+/* True when any byte sequence in the file matches `needle` -- the leak
+ * check, deliberately over the raw output rather than any parsed field. */
+static bool output_contains(env *e, const char *needle)
+{
+    bool     found = false;
+    it_lines l     = it_read_lines(e->out);
+    for (size_t i = 0; i < l.count; i++)
+        if (strstr(l.line[i], needle))
+            found = true;
+    it_free_lines(&l);
+    return found;
+}
+
+static void scenario_redact_masks_a_pair(void)
+{
+    env e;
+    env_init(&e);
+    char *log = redact_env(&e, "redact:\n  keys: [password]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "login ok password=hunter2 user=bob");
+
+    if (expect_lines(&e, 1, 5000)) {
+        it_wait_settled(e.out, 500, 3000);
+        CHECK(!output_contains(&e, "hunter2"));
+        CHECK(output_contains(&e, "[REDACTED]"));
+        CHECK(it_wait_metric(e.port, "logagent_redactions_total", 1, 3000));
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* The JSON lifter pulls api_key out of the object and the sinks serialise
+ * the lifted field -- so the field, not only the message, must be masked. */
+static void scenario_redact_lifted_field(void)
+{
+    env e;
+    env_init(&e);
+    char *log = redact_env(&e,
+                           "parse:\n"
+                           "  json: { enabled: true }\n"
+                           "redact:\n"
+                           "  keys: [api_key]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"level\":\"info\",\"msg\":\"rotate\",\"api_key\":\"sk-treasure123\"}");
+
+    if (expect_lines(&e, 1, 5000)) {
+        it_wait_settled(e.out, 500, 3000);
+        CHECK(!output_contains(&e, "sk-treasure123"));
+        CHECK(output_contains(&e, "[REDACTED]"));
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_redact_shapes_in_text(void)
+{
+    env e;
+    env_init(&e);
+    char *log = redact_env(&e, "redact:\n  shapes: [bearer, jwt]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "peer sent Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.fakesig and left");
+
+    if (expect_lines(&e, 1, 5000)) {
+        it_wait_settled(e.out, 500, 3000);
+        CHECK(!output_contains(&e, "eyJhbGciOiJIUzI1NiJ9"));
+        CHECK(output_contains(&e, "Bearer [REDACTED]"));
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* An override with empty lists is the opt-out: the vault container's lines
+ * pass untouched while the same pair is masked everywhere else. */
+static void scenario_redact_per_workload_optout(void)
+{
+    env e;
+    env_init(&e);
+    char *app = redact_env(&e,
+                           "redact:\n"
+                           "  keys: [password]\n"
+                           "  rules:\n"
+                           "    - match: { container: vault }\n"
+                           "      keys: []\n");
+    char *vault = it_make_container_dir(e.root, "sec", "vault-0", UID_B, "vault", "0.log");
+    env_start_config(&e);
+
+    it_append_cri(app, TS, "stdout", "F", "app says password=hunter2");
+    it_append_cri(vault, TS, "stdout", "F", "vault says password=hunter2");
+
+    if (expect_lines(&e, 2, 8000)) {
+        it_wait_settled(e.out, 500, 3000);
+        it_lines l      = it_read_lines(e.out);
+        size_t   masked = 0, kept = 0;
+        for (size_t i = 0; i < l.count; i++) {
+            if (strstr(l.line[i], "[REDACTED]"))
+                masked++;
+            if (strstr(l.line[i], "hunter2"))
+                kept++;
+        }
+        CHECK_U64(masked, 1);
+        CHECK_U64(kept, 1);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(app);
+    free(vault);
+    env_done(&e);
+}
+
+/* A PEM block arrives as many physical lines; the joiner reassembles it and
+ * the masking sees one record, so the whole block becomes one mask. */
+static void scenario_redact_pem_across_join(void)
+{
+    env e;
+    env_init(&e);
+    char *log = redact_env(&e,
+                           "parse:\n"
+                           "  multiline:\n"
+                           "    default: timestamp\n"
+                           "    flush_timeout: 300ms\n"
+                           "redact:\n"
+                           "  shapes: [pem]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "2026-08-21 09:00:00 dumping the key");
+    it_append_cri(log, TS, "stdout", "F", "-----BEGIN RSA PRIVATE KEY-----");
+    it_append_cri(log, TS, "stdout", "F", "MIIfakekeybody");
+    it_append_cri(log, TS, "stdout", "F", "-----END RSA PRIVATE KEY-----");
+    it_append_cri(log, TS, "stdout", "F", "2026-08-21 09:00:01 done");
+
+    if (expect_lines(&e, 2, 5000)) {
+        it_wait_settled(e.out, 500, 3000);
+        CHECK(!output_contains(&e, "MIIfakekeybody"));
+        CHECK(output_contains(&e, "[REDACTED]"));
+        CHECK(output_contains(&e, "done"));
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 /* A rotated file's last group closes when the drain reaches end of file, not
  * when the flush timeout expires: the successor line lives in the next file,
  * so there is nothing to wait for and nothing to count as cut. The timeout
@@ -9431,6 +9604,11 @@ int main(int argc, char **argv)
     test_run("multiline max_lines cuts", scenario_multiline_max_lines);
     test_run("rotation closes the last group", scenario_rotation_closes_the_last_group);
     test_run("multiline per-container rules", scenario_multiline_per_container_rules);
+    test_run("redact masks a pair", scenario_redact_masks_a_pair);
+    test_run("redact masks a lifted field", scenario_redact_lifted_field);
+    test_run("redact masks shapes in text", scenario_redact_shapes_in_text);
+    test_run("redact per-workload opt-out", scenario_redact_per_workload_optout);
+    test_run("redact masks a joined pem block", scenario_redact_pem_across_join);
     test_run("SIGHUP reload changes routing", scenario_reload_changes_routing);
     test_run("reload rejects a bad config", scenario_reload_rejects_bad_config);
     test_run("does not tail its own output", scenario_does_not_tail_its_own_output);
