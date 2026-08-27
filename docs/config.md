@@ -696,7 +696,24 @@ Each entry is written with:
 | `timestamp` | the container runtime's timestamp for the line |
 | `severity` | the derived severity, in Cloud Logging's spelling; absent when unknown |
 | `insertId` | `<node>-<inode>-<offset>` |
+| `labels` | the node, as `compute.googleapis.com/resource_name`, and whichever of `app`, `instance` and `component` the pod carries |
+| `httpRequest` | an access log's method, url, protocol, status, sizes, latency, user agent, remote address and referer -- when the record is one |
 | `textPayload` or `jsonPayload` | the message, or the message plus the fields lifted from it |
+
+**An access log is sent as a request.** Cloud Logging models one natively:
+the viewer renders it as a request rather than as prose, and
+`httpRequest.status >= 500` is a query rather than a string match. The
+access-log parsers already lift every part, so the sink only has to say which
+lifted name means which field -- and then leaves those fields out of the
+payload rather than saying them twice, which is free because the message is
+still the whole raw line.
+
+Each value is checked before it is believed: a status is three digits, sizes
+and latencies are whole numbers, a method is a short run of capitals. The
+whole mapping is gated on a method or a status being present, which is what
+keeps an application's `duration=31.2ms` out of a latency it never meant --
+a line with neither is not an access log, whatever else it carries. Latency
+is read as milliseconds, which is what the parsers that produce it write.
 
 **`insertId` is what makes at-least-once delivery survivable.** Delivery
 guarantees mean a record can be sent twice -- after a restart, or after a retry

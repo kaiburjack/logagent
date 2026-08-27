@@ -244,39 +244,6 @@ static int encode_resource(gcp_sink *gs, buf *b, const record *r)
     return buf_puts_lit(b, "}}");
 }
 
-/* A record with fields lifted out of a JSON payload becomes a jsonPayload, so
- * that Cloud Logging indexes them and the log viewer shows them as fields
- * rather than as one long string. Everything else is a textPayload. */
-static int encode_payload(buf *b, const record *r)
-{
-    record_field_iter it;
-    log_field         f;
-
-    record_fields_begin(r, &it);
-    if (!record_field_next(&it, &f)) {
-        if (buf_puts_lit(b, "\"textPayload\":") != 0)
-            return -1;
-        return put_json_str(b, r->msg, r->msg_len);
-    }
-
-    if (buf_puts_lit(b, "\"jsonPayload\":{\"message\":") != 0)
-        return -1;
-    if (put_json_str(b, r->msg, r->msg_len) != 0)
-        return -1;
-
-    for (record_fields_begin(r, &it); record_field_next(&it, &f);) {
-        /* The message was lifted into r->msg already; a field of the same name
-         * would silently replace it, since a later key wins in JSON. */
-        if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
-            continue;
-        if (buf_puts_lit(b, ",") != 0 || put_json_str(b, f.key, f.key_len) != 0)
-            return -1;
-        if (buf_puts_lit(b, ":") != 0 || put_json_str(b, f.val, f.val_len) != 0)
-            return -1;
-    }
-    return buf_puts_lit(b, "}");
-}
-
 /* Decimal digits of v at p, which needs room for twenty. Returns how many.
  * Written out rather than left to snprintf: this runs on every record, and
  * parsing a format string to learn it says "%llu" was three percent of the
@@ -292,6 +259,231 @@ static size_t put_u64(char *p, uint64_t v)
     for (size_t i = 0; i < n; i++)
         p[i] = tmp[n - 1 - i];
     return n;
+}
+
+/* ---------------------------------------------------------- httpRequest -- */
+
+/* Cloud Logging models an HTTP request natively: the log viewer renders it as
+ * a request rather than as prose, and `httpRequest.status >= 500` is a query.
+ * The access-log parsers already lift every part of it, so the only work here
+ * is saying which lifted name means which field.
+ *
+ * The values arrive as text with no type and no unit, so each one is checked
+ * before it is believed, and the whole mapping is gated on a method or a
+ * status being present. That gate is what keeps an application's `duration=`
+ * out of a latency it never meant: a logfmt line with neither is not an
+ * access log, whatever else it happens to carry. */
+enum {
+    HR_METHOD,
+    HR_URL,
+    HR_PROTOCOL,
+    HR_STATUS,
+    HR_REQ_SIZE,
+    HR_RESP_SIZE,
+    HR_LATENCY_MS,
+    HR_UA,
+    HR_REMOTE_IP,
+    HR_REFERER,
+    HR_COUNT
+};
+
+static const struct {
+    const char *name;
+    uint8_t     len;
+    uint8_t     slot;
+} HTTP_FIELDS[] = {
+    { "method", 6, HR_METHOD },          { "path", 4, HR_URL },
+    { "protocol", 8, HR_PROTOCOL },      { "response_code", 13, HR_STATUS },
+    { "status", 6, HR_STATUS },          { "bytes_received", 14, HR_REQ_SIZE },
+    { "bytes_sent", 10, HR_RESP_SIZE },  { "bytes", 5, HR_RESP_SIZE },
+    /* Both spellings are milliseconds where our parsers produce them: envoy
+     * writes the request duration bare, haproxy names its unit. A value that
+     * is not a whole number of them -- "31.2ms" out of a logfmt line -- fails
+     * the digit check below and stays an ordinary field. */
+    { "duration", 8, HR_LATENCY_MS },    { "duration_ms", 11, HR_LATENCY_MS },
+    { "user_agent", 10, HR_UA },         { "remote_addr", 11, HR_REMOTE_IP },
+    { "referer", 7, HR_REFERER },
+};
+
+typedef struct {
+    const char *v;
+    uint32_t    len;
+} hr_val;
+
+static bool all_digits(const char *s, uint32_t n)
+{
+    if (n == 0 || n > 19)
+        return false;
+    for (uint32_t i = 0; i < n; i++)
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+    return true;
+}
+
+/* An HTTP method as the access logs write it: a short run of capitals. */
+static bool looks_like_method(const char *s, uint32_t n)
+{
+    if (n < 3 || n > 10)
+        return false;
+    for (uint32_t i = 0; i < n; i++)
+        if (s[i] < 'A' || s[i] > 'Z')
+            return false;
+    return true;
+}
+
+/* Fills the slots from the record's fields and returns a mask of the field
+ * indices it took, so the payload below can leave them out rather than say
+ * everything twice. Zero means this is not an HTTP record and nothing was
+ * taken. */
+static uint64_t http_slots(const record *r, hr_val *slot)
+{
+    record_field_iter it;
+    log_field         f;
+    uint64_t          consumed = 0;
+    unsigned          idx      = 0;
+
+    for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
+        if (idx >= 64)
+            break; /* the mask cannot describe it, so it stays a field */
+        for (size_t k = 0; k < LA_ARRAY_LEN(HTTP_FIELDS); k++) {
+            if (f.key_len != HTTP_FIELDS[k].len ||
+                memcmp(f.key, HTTP_FIELDS[k].name, f.key_len) != 0)
+                continue;
+            unsigned s = HTTP_FIELDS[k].slot;
+            if (slot[s].v || f.val_len == 0)
+                break; /* first spelling wins; an empty value says nothing */
+
+            bool ok = true;
+            switch (s) {
+            case HR_METHOD:   ok = looks_like_method(f.val, f.val_len); break;
+            case HR_STATUS:   ok = f.val_len == 3 && all_digits(f.val, 3) &&
+                                   f.val[0] >= '1' && f.val[0] <= '5';
+                              break;
+            case HR_REQ_SIZE:
+            case HR_RESP_SIZE:
+            case HR_LATENCY_MS: ok = all_digits(f.val, f.val_len); break;
+            default: break; /* the string fields are whatever they are */
+            }
+            if (!ok)
+                break;
+
+            slot[s].v   = f.val;
+            slot[s].len = f.val_len;
+            consumed |= UINT64_C(1) << idx;
+            break;
+        }
+    }
+
+    /* Neither a method nor a status: not a request, whatever else matched. */
+    if (!slot[HR_METHOD].v && !slot[HR_STATUS].v)
+        return 0;
+    return consumed;
+}
+
+static int put_hr_str(buf *b, bool *any, const char *key, const hr_val *v)
+{
+    if (!v->v)
+        return 0;
+    if (buf_puts(b, *any ? ",\"" : "\"") != 0 || buf_puts(b, key) != 0 ||
+        buf_puts_lit(b, "\":") != 0)
+        return -1;
+    *any = true;
+    return put_json_str(b, v->v, v->len);
+}
+
+static int encode_http_request(buf *b, const hr_val *slot)
+{
+    bool any = false;
+
+    if (buf_puts_lit(b, "\"httpRequest\":{") != 0)
+        return -1;
+    if (put_hr_str(b, &any, "requestMethod", &slot[HR_METHOD]) != 0 ||
+        put_hr_str(b, &any, "requestUrl", &slot[HR_URL]) != 0 ||
+        put_hr_str(b, &any, "protocol", &slot[HR_PROTOCOL]) != 0 ||
+        put_hr_str(b, &any, "userAgent", &slot[HR_UA]) != 0 ||
+        put_hr_str(b, &any, "remoteIp", &slot[HR_REMOTE_IP]) != 0 ||
+        put_hr_str(b, &any, "referer", &slot[HR_REFERER]) != 0)
+        return -1;
+
+    /* status is an int32 and goes bare; the two sizes are int64, which
+     * proto3's JSON mapping writes as strings -- which is also how they
+     * arrived. */
+    if (slot[HR_STATUS].v) {
+        if (buf_puts(b, any ? ",\"status\":" : "\"status\":") != 0 ||
+            buf_append(b, slot[HR_STATUS].v, slot[HR_STATUS].len) != 0)
+            return -1;
+        any = true;
+    }
+    if (put_hr_str(b, &any, "requestSize", &slot[HR_REQ_SIZE]) != 0 ||
+        put_hr_str(b, &any, "responseSize", &slot[HR_RESP_SIZE]) != 0)
+        return -1;
+
+    /* A Duration, which the API spells in seconds with a fractional part. */
+    if (slot[HR_LATENCY_MS].v) {
+        char     num[24];
+        uint64_t ms = 0;
+        for (uint32_t i = 0; i < slot[HR_LATENCY_MS].len; i++)
+            ms = ms * 10 + (uint64_t)(slot[HR_LATENCY_MS].v[i] - '0');
+        size_t n = put_u64(num, ms / 1000);
+        num[n++] = '.';
+        uint64_t rem = ms % 1000;
+        num[n++]     = (char)('0' + (rem / 100));
+        num[n++]     = (char)('0' + ((rem / 10) % 10));
+        num[n++]     = (char)('0' + (rem % 10));
+        num[n++]     = 's';
+        if (buf_puts(b, any ? ",\"latency\":\"" : "\"latency\":\"") != 0 ||
+            buf_append(b, num, n) != 0 || buf_puts_lit(b, "\"") != 0)
+            return -1;
+    }
+    return buf_puts_lit(b, "}");
+}
+
+/* A record with fields lifted out of a JSON payload becomes a jsonPayload, so
+ * that Cloud Logging indexes them and the log viewer shows them as fields
+ * rather than as one long string. Everything else is a textPayload.
+ *
+ * `consumed` names the fields httpRequest already carries. They are left out
+ * rather than repeated: the raw line is still the message, so nothing is
+ * lost, and an access log entry is not paid for twice on a billed API. */
+static int encode_payload(buf *b, const record *r, uint64_t consumed)
+{
+    record_field_iter it;
+    log_field         f;
+    unsigned          idx  = 0;
+    bool              left = false;
+
+    for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
+        if (idx < 64 && (consumed >> idx & 1))
+            continue;
+        left = true;
+        break;
+    }
+
+    if (!left) {
+        if (buf_puts_lit(b, "\"textPayload\":") != 0)
+            return -1;
+        return put_json_str(b, r->msg, r->msg_len);
+    }
+
+    if (buf_puts_lit(b, "\"jsonPayload\":{\"message\":") != 0)
+        return -1;
+    if (put_json_str(b, r->msg, r->msg_len) != 0)
+        return -1;
+
+    idx = 0;
+    for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
+        if (idx < 64 && (consumed >> idx & 1))
+            continue;
+        /* The message was lifted into r->msg already; a field of the same name
+         * would silently replace it, since a later key wins in JSON. */
+        if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
+            continue;
+        if (buf_puts_lit(b, ",") != 0 || put_json_str(b, f.key, f.key_len) != 0)
+            return -1;
+        if (buf_puts_lit(b, ":") != 0 || put_json_str(b, f.val, f.val_len) != 0)
+            return -1;
+    }
+    return buf_puts_lit(b, "}");
 }
 
 /* Stable across restarts, unique within a node: the same record replayed from
@@ -353,8 +545,20 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
         /* The workload, as entry labels. Not part of the monitored resource:
          * k8s_container has a fixed label set and none of these are in it, so
          * they go where user-defined facts go and stay queryable as
-         * labels.app, labels.instance and labels.component. */
-        bool any = false;
+         * labels.app, labels.instance and labels.component.
+         *
+         * The node leads them under the name GKE's own agent uses, so that
+         * "everything from this node" is the same query here as it is for a
+         * managed cluster. It is in the insertId too, but that is an identity
+         * rather than something anybody can filter on. */
+        bool        any  = false;
+        const char *node = node_of(gs);
+        if (*node) {
+            if (buf_puts_lit(&gs->id_memo, ",\"labels\":{") != 0 ||
+                put_kv(&gs->id_memo, "compute.googleapis.com/resource_name", node) != 0)
+                return false;
+            any = true;
+        }
         for (unsigned d = 0; d < WL_COUNT; d++) {
             if (!r->src->workload[d])
                 continue;
@@ -393,7 +597,14 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
     if (sev && (buf_puts_lit(b, ",") != 0 || put_kv(b, "severity", sev) != 0))
         return -1;
 
-    if (buf_puts_lit(b, ",") != 0 || encode_payload(b, r) != 0)
+    /* An access log says what it is: give Cloud Logging the request rather
+     * than a bag of strings that happen to describe one. */
+    hr_val   slot[HR_COUNT] = { { 0 } };
+    uint64_t consumed       = http_slots(r, slot);
+    if (consumed && (buf_puts_lit(b, ",") != 0 || encode_http_request(b, slot) != 0))
+        return -1;
+
+    if (buf_puts_lit(b, ",") != 0 || encode_payload(b, r, consumed) != 0)
         return -1;
     return buf_puts_lit(b, "}");
 }

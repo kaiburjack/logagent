@@ -1813,6 +1813,101 @@ static void scenario_gcp_delivers(void)
     env_done(&e);
 }
 
+/* An access log arrives as a request, not as prose: the fields the parsers
+ * lift become Cloud Logging's own httpRequest, where the log viewer renders
+ * them and `httpRequest.status` is a query. What maps moves out of the
+ * payload rather than being said twice -- the raw line is still the message,
+ * so nothing is lost -- and what does not map stays a field. */
+static void scenario_gcp_http_request(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+    gcp_config(&e, &g, "parse:\n  text:\n    default: envoy\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "[2026-08-22T13:21:06.564Z] \"GET /boom HTTP/1.1\" 503 UF via_upstream - "
+                  "\"-\" 12 34 147 0 \"-\" \"curl/8.14.1\" \"req-1\" \"logdemo:8080\" "
+                  "\"10.244.0.26:8080\" inbound|8080|| 127.0.0.6:42005 10.244.0.26:8080 "
+                  "10.244.0.27:57110 outbound_.8080_._.logdemo.demo.svc.cluster.local default");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    /* The request, in Cloud Logging's own shape. */
+    CHECK(strstr(body, "\"httpRequest\":{") != NULL);
+    CHECK(strstr(body, "\"requestMethod\":\"GET\"") != NULL);
+    CHECK(strstr(body, "\"requestUrl\":\"/boom\"") != NULL);
+    CHECK(strstr(body, "\"protocol\":\"HTTP/1.1\"") != NULL);
+    CHECK(strstr(body, "\"userAgent\":\"curl/8.14.1\"") != NULL);
+    /* A bare number, because status is an int32. */
+    CHECK(strstr(body, "\"status\":503") != NULL);
+    /* Sizes are int64, which proto3 JSON writes as strings. */
+    CHECK(strstr(body, "\"requestSize\":\"12\"") != NULL);
+    CHECK(strstr(body, "\"responseSize\":\"34\"") != NULL);
+    /* Envoy's milliseconds, as the Duration the API asks for. */
+    CHECK(strstr(body, "\"latency\":\"0.147s\"") != NULL);
+
+    /* Mapped fields left the payload; the ones with no home in httpRequest
+     * stayed, and the message is still the whole line. */
+    CHECK(strstr(body, "\"response_code\"") == NULL);
+    CHECK(strstr(body, "\"user_agent\"") == NULL);
+    CHECK(strstr(body, "\"response_flags\":\"UF\"") != NULL);
+    CHECK(strstr(body, "\"message\":\"[2026-08-22T13:21:06.564Z] ") != NULL);
+
+    /* The node, under the name a managed cluster uses for it. */
+    CHECK(strstr(body, "\"compute.googleapis.com/resource_name\":\"it-node\"") != NULL);
+
+    /* A 5xx access log is an error, which is severity rather than payload. */
+    CHECK(strstr(body, "\"severity\":\"ERROR\"") != NULL);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* An ordinary application line is not an access log, however much it looks
+ * like one field at a time: without a method or a status there is no request
+ * to describe, and a duration that is not whole milliseconds is not a
+ * latency. Both stay ordinary fields. */
+static void scenario_gcp_http_request_not_invented(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "parse:\n  text:\n    default: logfmt\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "level=info msg=\"completed chunk\" duration=31.2ms user_agent=internal");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    CHECK(strstr(body, "\"httpRequest\"") == NULL);
+    CHECK(strstr(body, "\"duration\":\"31.2ms\"") != NULL);
+    CHECK(strstr(body, "\"user_agent\":\"internal\"") != NULL);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 /* stderr goes to its own log, and a JSON line becomes a jsonPayload with the
  * severity Cloud Logging spells its own way. */
 /* partialSuccess means a 200 can still be a partial loss.
@@ -9806,6 +9901,9 @@ int main(int argc, char **argv)
     test_run("cloud logging partial success counts refusals",
              scenario_gcp_partial_success_counts_refusals);
     test_run("cloud logging lifts json and maps severity", scenario_gcp_json_and_severity);
+    test_run("cloud logging maps an access log to httpRequest", scenario_gcp_http_request);
+    test_run("cloud logging does not invent an httpRequest",
+             scenario_gcp_http_request_not_invented);
     test_run("cloud logging waits for credentials", scenario_gcp_waits_for_credentials);
     test_run("cloud logging refreshes its token", scenario_gcp_refreshes_token);
     test_run("cloud logging retries a 5xx", scenario_gcp_retries_5xx);
