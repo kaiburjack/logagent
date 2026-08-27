@@ -109,17 +109,32 @@ static bool tail_is(const char *tok, size_t p, size_t tok_len, const char *key)
     return p + j == tok_len && key[j] == '\0';
 }
 
+/* The folded first bytes of the configured keys, as bits, so a candidate
+ * position that opens with a letter no key opens with is rejected by one AND
+ * instead of a compare per key. Sixteen keys cost sixteen ops to summarise,
+ * once per record. */
+static uint32_t key_first_mask(const redact_rule *r)
+{
+    uint32_t mask = 0;
+    for (uint32_t k = 0; k < r->key_count; k++)
+        mask |= 1u << ((uint8_t)key_fold(r->keys[k][0]) & 31u);
+    return mask;
+}
+
 /* Whether a key token names a secret: the whole token, or its tail after a
  * '-', '_' or '.'. The separator rule is what lets "password" cover
  * DB_PASSWORD, X-Api-Key's "key", and user.password without a pattern
  * language -- a separator is a word boundary the application chose, where
  * "oauth" containing "auth" is just spelling. */
-static bool key_names_secret(const redact_rule *r, const char *tok, size_t tok_len)
+static bool key_names_secret(const redact_rule *r, uint32_t kmask, const char *tok,
+                             size_t tok_len)
 {
     if (tok_len == 0 || tok_len > REDACT_MAX_KEY_LEN)
         return false;
     for (size_t p = 0; p < tok_len; p++) {
         if (p != 0 && tok[p - 1] != '-' && tok[p - 1] != '_' && tok[p - 1] != '.')
+            continue;
+        if (!(kmask & (1u << ((uint8_t)key_fold(tok[p]) & 31u))))
             continue;
         for (uint32_t k = 0; k < r->key_count; k++)
             if (tail_is(tok, p, tok_len, r->keys[k]))
@@ -333,12 +348,16 @@ static bool scan_pem(const char *s, size_t len, size_t i, size_t *end)
  * nothing resumes just inside its quote, and a skipped token resumes at its
  * first '.', '-' or '_' sub-boundary if it has one, so a shape glued on
  * after a separator is still seen at its own boundary. */
-static bool match_pair(const redact_rule *r, const char *s, size_t len, size_t i, size_t *v0,
-                       size_t *v1, size_t *resume)
+static bool match_pair(const redact_rule *r, uint32_t kmask, const char *s, size_t len,
+                       size_t i, size_t *v0, size_t *v1, size_t *resume)
 {
     size_t k0  = i + (s[i] == '"' ? 1 : 0);
     size_t seg = 0;
     bool   quoted_key = s[i] == '"';
+    /* A sub-boundary is only worth resuming at to re-expose a shape gate; a
+     * key candidate can never start mid-token. With no shapes configured, a
+     * skipped token is skipped whole. */
+    bool want_seg = r->shapes != 0;
 
     /* The walk is capped: a kilobyte of base64 is all key_char, and walking
      * it to learn it is too long, from every position that retries it, is
@@ -349,7 +368,7 @@ static bool match_pair(const redact_rule *r, const char *s, size_t len, size_t i
         uint8_t cj = class_of(s[j]);
         if (!(cj & C_KEY))
             break;
-        if (!seg && (cj & C_SEG) && j > k0)
+        if (want_seg && !seg && (cj & C_SEG) && j > k0)
             seg = j + 1;
         j++;
     }
@@ -379,7 +398,7 @@ static bool match_pair(const redact_rule *r, const char *s, size_t len, size_t i
         while (j < len && (s[j] == ' ' || s[j] == '\t'))
             j++;
 
-    if (!key_names_secret(r, s + k0, klen))
+    if (!key_names_secret(r, kmask, s + k0, klen))
         return false;
     if (j >= len)
         return false;
@@ -443,12 +462,9 @@ static bool push_span(redact_span *spans, uint32_t cap, uint32_t *n, size_t star
     return true;
 }
 
-uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_span *spans,
-                     uint32_t cap)
+static uint32_t scan_masked(const redact_rule *r, uint32_t kmask, const char *s, size_t len,
+                            redact_span *spans, uint32_t cap)
 {
-    if (!g_class_ready)
-        class_init();
-
     uint32_t n = 0;
     size_t   i = 0;
 
@@ -485,7 +501,7 @@ uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_spa
 
         if (r->key_count && (c_cls & (C_KEY | C_QK)) && !(p_cls & C_KEY)) {
             size_t v0 = 0, v1 = 0, resume = i;
-            if (match_pair(r, s, len, i, &v0, &v1, &resume)) {
+            if (match_pair(r, kmask, s, len, i, &v0, &v1, &resume)) {
                 if (!push_span(spans, cap, &n, v0, v1, len))
                     return n;
                 i = resume > v1 ? resume : v1;
@@ -498,6 +514,14 @@ uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_spa
         i++;
     }
     return n;
+}
+
+uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_span *spans,
+                     uint32_t cap)
+{
+    if (!g_class_ready)
+        class_init();
+    return scan_masked(r, key_first_mask(r), s, len, spans, cap);
 }
 
 /* ----------------------------------------------------------------- apply -- */
@@ -544,11 +568,12 @@ uint32_t redact_apply(const redact_rule *r, arena *scratch, buf *out, const char
     if (!g_class_ready)
         class_init(); /* key_names_secret runs on fields before any scan */
 
+    uint32_t    kmask = key_first_mask(r);
     redact_span spans[REDACT_MAX_SPANS];
     uint32_t    total = 0;
 
     if (*msg && *msg_len) {
-        uint32_t n = redact_scan(r, *msg, *msg_len, spans, REDACT_MAX_SPANS);
+        uint32_t n = scan_masked(r, kmask, *msg, *msg_len, spans, REDACT_MAX_SPANS);
         if (n) {
             if (rebuild_buf(out, *msg, *msg_len, spans, n) == 0) {
                 *msg     = out->p;
@@ -565,7 +590,7 @@ uint32_t redact_apply(const redact_rule *r, arena *scratch, buf *out, const char
         log_field *fld = &fields[f];
         if (fld->val_len == 0)
             continue;
-        if (key_names_secret(r, fld->key, fld->key_len)) {
+        if (key_names_secret(r, kmask, fld->key, fld->key_len)) {
             if (is_mask(fld->val, fld->val_len))
                 continue;
             fld->val     = REDACT_MASK;
@@ -573,7 +598,7 @@ uint32_t redact_apply(const redact_rule *r, arena *scratch, buf *out, const char
             total++;
             continue;
         }
-        uint32_t n = redact_scan(r, fld->val, fld->val_len, spans, REDACT_MAX_SPANS);
+        uint32_t n = scan_masked(r, kmask, fld->val, fld->val_len, spans, REDACT_MAX_SPANS);
         if (!n)
             continue;
         size_t      rlen = 0;
