@@ -588,10 +588,13 @@ static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap)
         if (close) {
             i++;
             size_t start = i;
-            while (i < len && line[i] != close)
-                i++;
-            out[n].s   = line + start;
-            out[n].len = i - start;
+            /* Delimited spans are the long ones -- a request id is 36 bytes,
+             * a route name longer -- which is where memchr earns its setup;
+             * the bare words below are short and keep the plain walk. */
+            const char *q = memchr(line + i, close, len - i);
+            i             = q ? (size_t)(q - line) : len;
+            out[n].s      = line + start;
+            out[n].len    = i - start;
             n++;
             if (i < len)
                 i++;
@@ -614,43 +617,57 @@ static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap)
 /* The three lifted out of the request line, which is one token rather than
  * three and so cannot be described by position above. Named here so that the
  * parser and the list it can be asked for are the same strings. */
-static const char *const ENVOY_REQUEST_FIELDS[] = { "method", "path", "protocol" };
+/* Name and length together, so a constant is never measured with strlen on
+ * every line of every access log. */
+typedef struct {
+    const char *name;
+    uint8_t     len;
+} envoy_field;
+
+#define EF(s) { s, sizeof(s) - 1 }
+#define EF_SKIP { NULL, 0 }
+
+static const envoy_field ENVOY_REQUEST_FIELDS[] = { EF("method"), EF("path"), EF("protocol") };
 
 /* Vanilla Envoy's default format has no details/termination/transport
  * columns; thirteen tokens against Istio's twenty-plus. */
-static const char *const ENVOY_FIELDS_VANILLA[] = {
-    NULL,             /* [start_time] */
-    NULL,             /* "METHOD PATH PROTOCOL" */
-    "response_code",  "response_flags",
-    "bytes_received", "bytes_sent", "duration",
-    NULL, /* upstream service time */
-    NULL, /* x-forwarded-for */
-    "user_agent",
-    NULL, /* request id */
-    "authority",      "upstream_host",
+static const envoy_field ENVOY_FIELDS_VANILLA[] = {
+    EF_SKIP,             /* [start_time] */
+    EF_SKIP,             /* "METHOD PATH PROTOCOL" */
+    EF("response_code"),  EF("response_flags"),
+    EF("bytes_received"), EF("bytes_sent"), EF("duration"),
+    EF_SKIP, /* upstream service time */
+    EF_SKIP, /* x-forwarded-for */
+    EF("user_agent"),
+    EF_SKIP, /* request id */
+    EF("authority"),      EF("upstream_host"),
 };
 
-static const char *const ENVOY_FIELDS[] = {
-    NULL,             /* [start_time], handled as the timestamp */
-    NULL,             /* "METHOD PATH PROTOCOL", split below */
-    "response_code",  "response_flags", "response_code_details", NULL, /* termination details */
-    NULL,                                                             /* transport failure */
-    "bytes_received", "bytes_sent",     "duration",
-    NULL, /* upstream service time */
-    NULL, /* x-forwarded-for */
-    "user_agent",
-    NULL, /* request id */
-    "authority",      "upstream_host",  "upstream_cluster",
+static const envoy_field ENVOY_FIELDS[] = {
+    EF_SKIP,             /* [start_time], handled as the timestamp */
+    EF_SKIP,             /* "METHOD PATH PROTOCOL", split below */
+    EF("response_code"),  EF("response_flags"), EF("response_code_details"),
+    EF_SKIP,                                   /* termination details */
+    EF_SKIP,                                   /* transport failure */
+    EF("bytes_received"), EF("bytes_sent"),    EF("duration"),
+    EF_SKIP, /* upstream service time */
+    EF_SKIP, /* x-forwarded-for */
+    EF("user_agent"),
+    EF_SKIP, /* request id */
+    EF("authority"),      EF("upstream_host"), EF("upstream_cluster"),
 };
+
+#undef EF
+#undef EF_SKIP
 
 uint32_t text_access_log_fields(const char **out, uint32_t cap)
 {
     uint32_t n = 0;
     for (size_t i = 0; i < LA_ARRAY_LEN(ENVOY_REQUEST_FIELDS) && n < cap; i++)
-        out[n++] = ENVOY_REQUEST_FIELDS[i];
+        out[n++] = ENVOY_REQUEST_FIELDS[i].name;
     for (size_t i = 0; i < LA_ARRAY_LEN(ENVOY_FIELDS) && n < cap; i++) {
-        if (ENVOY_FIELDS[i])
-            out[n++] = ENVOY_FIELDS[i];
+        if (ENVOY_FIELDS[i].name)
+            out[n++] = ENVOY_FIELDS[i].name;
     }
     return n;
 }
@@ -738,28 +755,27 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
         const char *after      = sp1 + 1;
         size_t      after_len  = req_len - method_len - 1;
         const char *sp2        = memchr(after, ' ', after_len);
-        const char *const *rf = ENVOY_REQUEST_FIELDS;
-        add_field(scratch, out, cfg, rf[0], strlen(rf[0]), req, method_len);
+        const envoy_field *rf = ENVOY_REQUEST_FIELDS;
+        add_field(scratch, out, cfg, rf[0].name, rf[0].len, req, method_len);
         if (sp2) {
-            add_field(scratch, out, cfg, rf[1], strlen(rf[1]), after, (size_t)(sp2 - after));
-            add_field(scratch, out, cfg, rf[2], strlen(rf[2]), sp2 + 1,
+            add_field(scratch, out, cfg, rf[1].name, rf[1].len, after, (size_t)(sp2 - after));
+            add_field(scratch, out, cfg, rf[2].name, rf[2].len, sp2 + 1,
                       after_len - (size_t)(sp2 - after) - 1);
         } else {
-            add_field(scratch, out, cfg, rf[1], strlen(rf[1]), after, after_len);
+            add_field(scratch, out, cfg, rf[1].name, rf[1].len, after, after_len);
         }
     }
 
-    const char *const *table = n >= 16 ? ENVOY_FIELDS : ENVOY_FIELDS_VANILLA;
+    const envoy_field *table = n >= 16 ? ENVOY_FIELDS : ENVOY_FIELDS_VANILLA;
     uint32_t table_len = n >= 16 ? (uint32_t)LA_ARRAY_LEN(ENVOY_FIELDS)
                                  : (uint32_t)LA_ARRAY_LEN(ENVOY_FIELDS_VANILLA);
     for (uint32_t i = 2; i < n && i < table_len; i++) {
-        const char *name = table[i];
-        if (!name || tok[i].len == 0)
+        if (!table[i].name || tok[i].len == 0)
             continue;
         /* Envoy writes "-" for a field it has no value for. */
         if (tok[i].len == 1 && tok[i].s[0] == '-')
             continue;
-        add_field(scratch, out, cfg, name, strlen(name), tok[i].s, tok[i].len);
+        add_field(scratch, out, cfg, table[i].name, table[i].len, tok[i].s, tok[i].len);
     }
 
     /* The status code is the one thing here that everybody wants to filter on,
