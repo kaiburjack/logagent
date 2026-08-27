@@ -969,6 +969,41 @@ static void test_text_rules_honor_labels(void)
     config_free(c);
 }
 
+/* label_fields is not a Loki setting that Cloud Logging borrows: both sinks
+ * have an indexed space and a cheaper one, and this is the line between them
+ * either way. The validation is shared, so what matters here is that a
+ * cloud_logging sink keeps the list and that the shared rules still bite. */
+static void test_gcp_label_fields(void)
+{
+    config *c = load("sinks:\n"
+                     "  - name: gcp\n"
+                     "    type: cloud_logging\n"
+                     "    project: my-project\n"
+                     "    label_fields: [response_code, tenant]\n"
+                     "routes:\n  - { match: {}, sinks: [gcp] }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK_U64(c->sinks[0].label_field_count, 2);
+        CHECK_STR(c->sinks[0].label_fields[0], "response_code");
+        CHECK_STR(c->sinks[0].label_fields[1], "tenant");
+        CHECK_STR(c->sinks[0].project, "my-project");
+        config_free(c);
+    }
+
+    /* A name Cloud Logging could not carry, and one asked for twice. */
+    reject("sinks:\n  - { name: gcp, type: cloud_logging, label_fields: [\"has-dash\"] }\n"
+           "routes:\n  - { match: {}, sinks: [gcp] }\n",
+           "not a usable label name");
+    reject("sinks:\n  - { name: gcp, type: cloud_logging, label_fields: [a, a] }\n"
+           "routes:\n  - { match: {}, sinks: [gcp] }\n",
+           "listed twice");
+
+    /* The ceiling is four, and the fifth says so rather than being ignored. */
+    reject("sinks:\n  - { name: gcp, type: cloud_logging, label_fields: [a, b, c, d, e] }\n"
+           "routes:\n  - { match: {}, sinks: [gcp] }\n",
+           "at most");
+}
+
 static void test_redact_section(void)
 {
     config *c = load("redact:\n"
@@ -1078,6 +1113,7 @@ void suite_config(void)
     test_run("config/empty-sink-annotation", test_empty_sink_annotation);
     test_run("config/duplicate-label-names", test_duplicate_label_names);
     test_run("config/reload-refuses-kubernetes", test_reload_refuses_kubernetes);
+    test_run("config/gcp-label-fields", test_gcp_label_fields);
     test_run("config/redact-section", test_redact_section);
     test_run("config/redact-errors", test_redact_errors);
     test_run("config/redact-reload-is-live", test_redact_reload_is_live);

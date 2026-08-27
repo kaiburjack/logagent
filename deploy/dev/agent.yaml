@@ -183,6 +183,13 @@ data:
         cluster: kind-logagent
         location: europe-west3
         metadata_endpoint: gcp-metadata.logagent-dev:80
+        # Cloud Logging indexes labels and leaves jsonPayload to a custom
+        # index on the bucket, so the one field worth filtering on is
+        # promoted -- the same field the Loki sink beside it indexes, for
+        # the same reason. Note that a key the JSON parser consumed is not a
+        # field any more: "level" became the severity and cannot be promoted,
+        # which is why the choice here is the status code.
+        label_fields: [response_code]
         # Small and prompt: this sink exists to be watched, not to be fast,
         # and a batch that waits is a batch nobody can see the effect of.
         batch_entries: 200

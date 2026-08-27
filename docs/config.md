@@ -696,9 +696,38 @@ Each entry is written with:
 | `timestamp` | the container runtime's timestamp for the line |
 | `severity` | the derived severity, in Cloud Logging's spelling; absent when unknown |
 | `insertId` | `<node>-<inode>-<offset>` |
-| `labels` | the node, as `compute.googleapis.com/resource_name`, and whichever of `app`, `instance` and `component` the pod carries |
+| `labels` | the node, as `compute.googleapis.com/resource_name`, whichever of `app`, `instance` and `component` the pod carries, and any lifted field named in `label_fields` |
 | `httpRequest` | an access log's method, url, protocol, status, sizes, latency, user agent, remote address and referer -- when the record is one |
 | `textPayload` or `jsonPayload` | the message, or the message plus the fields lifted from it |
+
+**`label_fields` decides what is indexed.** Cloud Logging indexes `labels.*`
+by default and leaves `jsonPayload.*` to a custom index on the log bucket that
+nobody has configured, so a field you filter on every day is worth promoting:
+
+```yaml
+sinks:
+  - name: gcp
+    type: cloud_logging
+    label_fields: [response_code]   # labels.response_code, indexed
+```
+
+It is the same setting the Loki sink uses and it is deliberately not a
+default: labels are the indexed space, and putting a request id or a trace id
+there is how an index stops being cheap. A promoted field leaves the payload
+rather than appearing twice, and a field can be both a label and part of the
+request below -- `response_code` indexed and `httpRequest.status` compared are
+two different questions.
+
+**A number is sent as a number.** A lifted value that plainly is one goes into
+`jsonPayload` unquoted, so `jsonPayload.free_pct < 10` compares rather than
+matching text; `true` and `false` go the same way. The rules are narrow on
+purpose, because being wrong here changes what a value *is*: a leading zero
+stays a string, since `007` is an identifier; more than fifteen integer digits
+stays a string, since Cloud Logging holds a number as a double and a trace id
+would come back a different number than it went in as; and anything with an
+exponent, a unit or a second dot -- `1e5`, `31.2ms`, `1.2.3` -- is text. Labels
+are unaffected: Cloud Logging's labels are a map of strings, so a promoted
+`response_code` is `"503"` there and `503` in the payload.
 
 **An access log is sent as a request.** Cloud Logging models one natively:
 the viewer renders it as a request rather than as prose, and

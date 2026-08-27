@@ -1874,6 +1874,375 @@ static void scenario_gcp_http_request(void)
     env_done(&e);
 }
 
+/* label_fields promotes a lifted field into the entry's labels, which Cloud
+ * Logging indexes and jsonPayload is not. A field can be both a label and
+ * part of the request -- asking for response_code indexed and having it as
+ * httpRequest.status are two different answers to two different questions --
+ * and either way it leaves the payload rather than being said a third time. */
+static void scenario_gcp_label_fields(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "    label_fields: [response_code, tenant]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"served\",\"response_code\":\"503\",\"tenant\":\"acme\","
+                  "\"note\":\"kept\"}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    /* Indexed, beside the labels the file already contributes. */
+    CHECK(strstr(body, "\"response_code\":\"503\"") != NULL);
+    CHECK(strstr(body, "\"tenant\":\"acme\"") != NULL);
+    CHECK(strstr(body, "\"compute.googleapis.com/resource_name\":\"it-node\"") != NULL);
+
+    /* A status is still a status: the same field is the request's, as a
+     * number, and the severity that follows from it. */
+    CHECK(strstr(body, "\"status\":503") != NULL);
+    CHECK(strstr(body, "\"severity\":\"ERROR\"") != NULL);
+
+    /* What was not asked for stays an ordinary payload field, and the
+     * promoted ones are not repeated there. */
+    CHECK(strstr(body, "\"note\":\"kept\"") != NULL);
+    CHECK(strstr(body, "\"jsonPayload\":{\"message\":\"served\"") != NULL);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* A value that plainly is a number goes out as one, so that a filter can
+ * compare it instead of matching its text. The rules are deliberately narrow,
+ * and the cases that stay strings are the point of the test: an identifier
+ * with a leading zero, something too long to survive being a double, and
+ * anything wearing a unit. */
+static void scenario_gcp_numeric_payload_fields(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"m\",\"code\":503,\"took\":31.25,\"below\":-2,\"zero\":0,"
+                  "\"ok\":true,\"off\":false,"
+                  "\"order\":\"007\",\"trace\":\"12345678901234567890\","
+                  "\"dur\":\"31.2ms\",\"sci\":\"1e5\",\"ver\":\"1.2.3\"}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    /* Compared, not matched. */
+    CHECK(strstr(body, "\"code\":503") != NULL);
+    CHECK(strstr(body, "\"took\":31.25") != NULL);
+    CHECK(strstr(body, "\"below\":-2") != NULL);
+    CHECK(strstr(body, "\"zero\":0") != NULL);
+    CHECK(strstr(body, "\"ok\":true") != NULL);
+    CHECK(strstr(body, "\"off\":false") != NULL);
+
+    /* Left alone, each for its own reason: a leading zero is an identifier,
+     * twenty digits do not survive a double, and a unit is not a number. */
+    CHECK(strstr(body, "\"order\":\"007\"") != NULL);
+    CHECK(strstr(body, "\"trace\":\"12345678901234567890\"") != NULL);
+    CHECK(strstr(body, "\"dur\":\"31.2ms\"") != NULL);
+    CHECK(strstr(body, "\"sci\":\"1e5\"") != NULL);
+    CHECK(strstr(body, "\"ver\":\"1.2.3\"") != NULL);
+
+    /* The server took it, which is the part a hand-built JSON number can get
+     * wrong in a way no assertion above would notice. */
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* A promoted label is a string even when it looks like a number: Cloud
+ * Logging's labels are a map of strings, and a bare number there is a
+ * malformed entry rather than a cleverer one. */
+static void scenario_gcp_labels_stay_strings(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "    label_fields: [code]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"m\",\"code\":503,\"other\":7}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    CHECK(strstr(body, "\"code\":\"503\"") != NULL);  /* the label, quoted */
+    CHECK(strstr(body, "\"code\":503") == NULL);      /* and nowhere bare */
+    CHECK(strstr(body, "\"other\":7") != NULL);       /* the payload, bare */
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* Severity is what the record says, and Cloud Logging's vocabulary is not
+ * ours: it has no TRACE, so the lowest thing it does have is what a trace
+ * line becomes. A record nobody gave a level keeps none -- an absent
+ * severity reads as DEFAULT there, which is the truth, where INFO would be
+ * an invention. */
+static void scenario_gcp_severity_vocabulary(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"trace\",\"msg\":\"down here\"}");
+    it_append_cri(log, TS, "stdout", "F", "just prose, no level anywhere");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    /* TRACE has no Cloud Logging spelling; DEBUG is the floor. */
+    CHECK(strstr(body, "\"severity\":\"DEBUG\"") != NULL);
+    CHECK(strstr(body, "\"severity\":\"TRACE\"") == NULL);
+
+    /* Exactly one entry carries a severity: the prose line carries none. */
+    const char *at = strstr(body, "\"severity\":");
+    CHECK(at != NULL);
+    CHECK(at && strstr(at + 1, "\"severity\":") == NULL);
+    CHECK(strstr(body, "just prose, no level anywhere") != NULL);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* An entry the server would refuse on size is refused here instead, where the
+ * agent can say which container it came from. Escaping is what gets there:
+ * control bytes become six characters each, so a line well inside
+ * max_line_bytes can still encode past the API's ceiling. The rest of the
+ * batch is unaffected, which is the part worth pinning -- one enormous line
+ * must not cost its neighbours their delivery. */
+static void scenario_gcp_drops_an_oversized_entry(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    /* 60 KB of control bytes, six characters each once escaped: past the
+     * 256 KB an entry may be, while the raw line is far inside the 256 KB a
+     * line may be. */
+    static char huge[60 * 1024];
+    memset(huge, '\a', sizeof(huge) - 1);
+    huge[sizeof(huge) - 1] = '\0';
+
+    it_append_cri(log, TS, "stdout", "F", "before the big one");
+    it_append_cri(log, TS, "stdout", "F", huge);
+    it_append_cri(log, TS, "stdout", "F", "after the big one");
+
+    /* Its neighbours arrive. */
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[512 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "before the big one") != NULL);
+    CHECK(strstr(body, "after the big one") != NULL);
+
+    /* And the agent said which one it was, rather than letting the API say
+     * it for the whole batch. */
+    it_lines l = it_read_lines(e.errlog);
+    bool     said = false;
+    for (size_t i = 0; i < l.count; i++)
+        if (strstr(l.line[i], "dropping a") && strstr(l.line[i], "prod/api-0/app"))
+            said = true;
+    CHECK(said);
+    it_free_lines(&l);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* insertId exists so that a record delivered twice is stored once, which only
+ * works if the second copy carries the identifier the first one did. It is
+ * built from the node, the file's inode and the record's end offset -- none
+ * of which a restart changes -- so replaying the same file from the start
+ * produces the same identifiers. A counter would not: it starts again. */
+static void scenario_gcp_insert_id_survives_a_restart(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "replay me");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char first[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, first, sizeof(first)) > 0);
+    char *id_at = strstr(first, "\"insertId\":\"");
+    CHECK(id_at != NULL);
+    char id[192];
+    id[0] = '\0';
+    if (id_at) {
+        id_at += strlen("\"insertId\":\"");
+        char *end = strchr(id_at, '"');
+        CHECK(end != NULL);
+        if (end && (size_t)(end - id_at) < sizeof(id)) {
+            memcpy(id, id_at, (size_t)(end - id_at));
+            id[end - id_at] = '\0';
+        }
+    }
+    CHECK(id[0] != '\0');
+
+    env_stop(&e);
+
+    /* Forget where we were: the same bytes are read again, as they would be
+     * after a restart that lost its checkpoint. */
+    unlink(e.positions);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char second[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, second, sizeof(second)) > 0);
+    CHECK(strstr(second, "replay me") != NULL);
+    if (id[0])
+        CHECK(strstr(second, id) != NULL);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* A label the record cannot supply is not a label. An absent field and an
+ * empty one both mean there is nothing to index, and an entry that says
+ * "tenant":"" is an index entry bought for nothing. */
+static void scenario_gcp_label_fields_absent_and_empty(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "    label_fields: [tenant]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"no tenant here\",\"other\":\"x\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"empty tenant\",\"tenant\":\"\"}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    /* Neither entry's labels gained a tenant: the object closes on the node
+     * label, which is all the file itself contributed. */
+    CHECK(strstr(body, "\"labels\":{\"compute.googleapis.com/resource_name\":\"it-node\"}") !=
+          NULL);
+    CHECK(strstr(body, "\"labels\":{\"compute.googleapis.com/resource_name\":\"it-node\","
+                       "\"tenant\"") == NULL);
+
+    /* The empty one is still a field, because a payload records what the
+     * application wrote. Only the index is spared it. */
+    CHECK(strstr(body, "\"tenant\":\"\"") != NULL);
+    CHECK(strstr(body, "no tenant here") != NULL);
+    CHECK(strstr(body, "empty tenant") != NULL);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* Log lines are arbitrary bytes and the request is JSON, so everything that
+ * would end the string early has to be escaped -- and bytes that are not
+ * valid UTF-8 have to become something that is, because the API refuses a
+ * request it cannot decode. The entry still arrives, and the server still
+ * accepts it. */
+static void scenario_gcp_escapes_hostile_bytes(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    /* A quote, a backslash, a tab, and a byte that is no UTF-8 sequence. */
+    it_append_cri(log, TS, "stdout", "F", "say \"hi\" \\ here\tand \xC3\x28 there");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    CHECK(strstr(body, "say \\\"hi\\\" \\\\ here\\t") != NULL);
+    /* The undecodable byte became the replacement character rather than
+     * travelling as itself. */
+    CHECK(strstr(body, "\xEF\xBF\xBD") != NULL);
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 /* An ordinary application line is not an access log, however much it looks
  * like one field at a time: without a method or a status there is no request
  * to describe, and a duration that is not whole milliseconds is not a
@@ -1980,7 +2349,9 @@ static void scenario_gcp_json_and_severity(void)
     /* "warn" is what the application wrote; WARNING is what the API calls it. */
     CHECK(strstr(body, "\"severity\":\"WARNING\"") != NULL);
     CHECK(strstr(body, "\"jsonPayload\":{\"message\":\"disk filling up\"") != NULL);
-    CHECK(strstr(body, "\"free_pct\":\"7\"") != NULL);
+    /* A number, not the text of one: the application wrote 7 and a filter
+     * asking for less than ten has to be able to find it. */
+    CHECK(strstr(body, "\"free_pct\":7") != NULL);
     CHECK(strstr(body, "\"textPayload\"") == NULL);
 
     env_stop(&e);
@@ -9904,6 +10275,18 @@ int main(int argc, char **argv)
     test_run("cloud logging maps an access log to httpRequest", scenario_gcp_http_request);
     test_run("cloud logging does not invent an httpRequest",
              scenario_gcp_http_request_not_invented);
+    test_run("cloud logging indexes label_fields", scenario_gcp_label_fields);
+    test_run("cloud logging severity vocabulary", scenario_gcp_severity_vocabulary);
+    test_run("cloud logging drops an oversized entry",
+             scenario_gcp_drops_an_oversized_entry);
+    test_run("cloud logging insertId survives a restart",
+             scenario_gcp_insert_id_survives_a_restart);
+    test_run("cloud logging label_fields absent and empty",
+             scenario_gcp_label_fields_absent_and_empty);
+    test_run("cloud logging escapes hostile bytes", scenario_gcp_escapes_hostile_bytes);
+    test_run("cloud logging sends numbers as numbers",
+             scenario_gcp_numeric_payload_fields);
+    test_run("cloud logging labels stay strings", scenario_gcp_labels_stay_strings);
     test_run("cloud logging waits for credentials", scenario_gcp_waits_for_credentials);
     test_run("cloud logging refreshes its token", scenario_gcp_refreshes_token);
     test_run("cloud logging retries a 5xx", scenario_gcp_retries_5xx);

@@ -128,11 +128,23 @@ typedef struct {
      * project, cluster and location, and those arrive from the metadata
      * server after the sink already exists. */
     buf              id_memo;
+    /* The label pairs that are constant for the file, without their braces:
+     * the node and the workload. They are kept apart from id_memo because
+     * label_fields puts a record's own values in the same object, so the
+     * braces cannot be written until the record is in hand. */
+    buf              lbl_memo;
     const source    *id_src;
     ino_t            id_ino;
     uint32_t         id_wgen;
     log_stream       id_stream;
     const gce_facts *id_facts;
+
+    /* Lifted fields the operator wants indexed. Cloud Logging indexes
+     * labels.* and leaves jsonPayload to a custom index nobody has
+     * configured, so this is the same lever the Loki sink's label_fields
+     * is, aimed at the same problem. */
+    char    *label_fields[SINK_MAX_LABEL_FIELDS];
+    uint32_t label_field_count;
 
     metric *m_writes;
     metric *m_retries;
@@ -438,6 +450,124 @@ static int encode_http_request(buf *b, const hr_val *slot)
     return buf_puts_lit(b, "}");
 }
 
+/* Whether a lifted value can travel as a JSON number rather than as a string,
+ * so that `jsonPayload.duration > 1000` compares rather than matches text.
+ * Everything arrives here as bytes -- the parsers lift text, because a log
+ * line is text -- so this decides by shape, and decides narrowly:
+ *
+ *   - a leading zero keeps it a string. "007" is an identifier, and JSON has
+ *     no way to write it as a number anyway.
+ *   - more than fifteen integer digits keeps it a string. Cloud Logging holds
+ *     a JSON number as a double, and past that a trace id would come back a
+ *     different number than it went in as. Silently wrong beats loudly wrong
+ *     nowhere, so it stays exact as text.
+ *   - no exponent, no suffix, no leading plus: "1e5" and "31.2ms" are both
+ *     text as far as this is concerned.
+ *
+ * The cost of being wrong in the permissive direction is a value that reads
+ * differently than it was written, which is why every rule above errs toward
+ * leaving it alone. */
+static bool numeric_value(const char *s, uint32_t n)
+{
+    if (n == 0 || n > 24)
+        return false;
+
+    uint32_t i = 0;
+    if (s[0] == '-' && ++i == n)
+        return false;
+
+    uint32_t start = i;
+    while (i < n && s[i] >= '0' && s[i] <= '9')
+        i++;
+    uint32_t digits = i - start;
+    if (digits == 0 || digits > 15)
+        return false;
+    if (digits > 1 && s[start] == '0')
+        return false;
+
+    if (i == n)
+        return true;
+    if (s[i++] != '.')
+        return false;
+
+    uint32_t frac = i;
+    while (i < n && s[i] >= '0' && s[i] <= '9')
+        i++;
+    return i > frac && i == n;
+}
+
+/* A lifted value as JSON: a number or a boolean when it plainly is one, and
+ * a string otherwise. Only payload values get this -- labels are a map of
+ * strings by definition, and the message is always text. */
+static int put_field_value(buf *b, const char *v, uint32_t n)
+{
+    if ((n == 4 && memcmp(v, "true", 4) == 0) || (n == 5 && memcmp(v, "false", 5) == 0) ||
+        numeric_value(v, n))
+        return buf_append(b, v, n);
+    return put_json_str(b, v, n);
+}
+
+/* Which of the record's fields the operator asked to have indexed. Returns a
+ * mask of their indices, so the payload can leave them out the same way it
+ * leaves out what httpRequest already carries. */
+static uint64_t label_field_mask(const gcp_sink *gs, const record *r)
+{
+    record_field_iter it;
+    log_field         f;
+    uint64_t          mask = 0;
+    unsigned          idx  = 0;
+
+    if (gs->label_field_count == 0)
+        return 0;
+
+    for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
+        if (idx >= 64)
+            break;
+        if (f.val_len == 0)
+            continue; /* an empty label says nothing and costs an index entry */
+        for (uint32_t k = 0; k < gs->label_field_count; k++) {
+            size_t n = strlen(gs->label_fields[k]);
+            if (f.key_len == n && memcmp(f.key, gs->label_fields[k], n) == 0) {
+                mask |= UINT64_C(1) << idx;
+                break;
+            }
+        }
+    }
+    return mask;
+}
+
+/* The entry's labels: what is constant for the file, from the memo, plus
+ * whatever this record contributes. Nothing at all if there is neither. */
+static int encode_labels(gcp_sink *gs, buf *b, const record *r, uint64_t mask)
+{
+    record_field_iter it;
+    log_field         f;
+    unsigned          idx = 0;
+
+    if (gs->lbl_memo.len == 0 && mask == 0)
+        return 0;
+
+    if (buf_puts_lit(b, ",\"labels\":{") != 0)
+        return -1;
+    bool any = false;
+    if (gs->lbl_memo.len) {
+        if (buf_append(b, gs->lbl_memo.p, gs->lbl_memo.len) != 0)
+            return -1;
+        any = true;
+    }
+    for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
+        if (idx >= 64 || !(mask >> idx & 1))
+            continue;
+        if (any && buf_puts_lit(b, ",") != 0)
+            return -1;
+        if (put_json_str(b, f.key, f.key_len) != 0 || buf_puts_lit(b, ":") != 0 ||
+            put_json_str(b, f.val, f.val_len) != 0)
+            return -1;
+        any = true;
+    }
+    return buf_puts_lit(b, "}");
+}
+
 /* A record with fields lifted out of a JSON payload becomes a jsonPayload, so
  * that Cloud Logging indexes them and the log viewer shows them as fields
  * rather than as one long string. Everything else is a textPayload.
@@ -480,7 +610,7 @@ static int encode_payload(buf *b, const record *r, uint64_t consumed)
             continue;
         if (buf_puts_lit(b, ",") != 0 || put_json_str(b, f.key, f.key_len) != 0)
             return -1;
-        if (buf_puts_lit(b, ":") != 0 || put_json_str(b, f.val, f.val_len) != 0)
+        if (buf_puts_lit(b, ":") != 0 || put_field_value(b, f.val, f.val_len) != 0)
             return -1;
     }
     return buf_puts_lit(b, "}");
@@ -550,25 +680,26 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
          * The node leads them under the name GKE's own agent uses, so that
          * "everything from this node" is the same query here as it is for a
          * managed cluster. It is in the insertId too, but that is an identity
-         * rather than something anybody can filter on. */
+         * rather than something anybody can filter on.
+         *
+         * Pairs only: whoever writes the object owns the braces, because a
+         * record's own label_fields go inside the same one. */
+        gs->lbl_memo.len = 0;
         bool        any  = false;
         const char *node = node_of(gs);
         if (*node) {
-            if (buf_puts_lit(&gs->id_memo, ",\"labels\":{") != 0 ||
-                put_kv(&gs->id_memo, "compute.googleapis.com/resource_name", node) != 0)
+            if (put_kv(&gs->lbl_memo, "compute.googleapis.com/resource_name", node) != 0)
                 return false;
             any = true;
         }
         for (unsigned d = 0; d < WL_COUNT; d++) {
             if (!r->src->workload[d])
                 continue;
-            if (put_str(&gs->id_memo, any ? "," : ",\"labels\":{") != 0 ||
-                put_kv(&gs->id_memo, WORKLOAD_KEYS[d], r->src->workload[d]) != 0)
+            if ((any && buf_puts_lit(&gs->lbl_memo, ",") != 0) ||
+                put_kv(&gs->lbl_memo, WORKLOAD_KEYS[d], r->src->workload[d]) != 0)
                 return false;
             any = true;
         }
-        if (any && buf_puts_lit(&gs->id_memo, "}") != 0)
-            return false;
 
         gs->id_src    = r->src;
         gs->id_ino    = r->src->ino;
@@ -604,7 +735,15 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
     if (consumed && (buf_puts_lit(b, ",") != 0 || encode_http_request(b, slot) != 0))
         return -1;
 
-    if (buf_puts_lit(b, ",") != 0 || encode_payload(b, r, consumed) != 0)
+    /* A field named in label_fields is indexed rather than merely present.
+     * It may also be part of the request above -- asking for response_code
+     * as a label and having it as httpRequest.status are both true, and
+     * neither is the other's answer. */
+    uint64_t labelled = label_field_mask(gs, r);
+    if (encode_labels(gs, b, r, labelled) != 0)
+        return -1;
+
+    if (buf_puts_lit(b, ",") != 0 || encode_payload(b, r, consumed | labelled) != 0)
         return -1;
     return buf_puts_lit(b, "}");
 }
@@ -1057,6 +1196,9 @@ static void gcp_destroy(sink *s)
     free(gs->cfg_location);
     buf_free(&gs->body);
     buf_free(&gs->id_memo);
+    buf_free(&gs->lbl_memo);
+    for (uint32_t i = 0; i < gs->label_field_count; i++)
+        free(gs->label_fields[i]);
     free(gs);
 }
 
@@ -1132,6 +1274,12 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
         (sc->location && !(gs->cfg_location = strdup(sc->location))))
         goto fail;
 
+    for (uint32_t i = 0; i < sc->label_field_count; i++) {
+        if (!(gs->label_fields[gs->label_field_count] = strdup(sc->label_fields[i])))
+            goto fail;
+        gs->label_field_count++;
+    }
+
     gs->recs = calloc(gs->batch_entries, sizeof(*gs->recs));
     if (!gs->recs)
         goto fail;
@@ -1191,6 +1339,8 @@ fail:
     free(gs->cfg_project);
     free(gs->cfg_cluster);
     free(gs->cfg_location);
+    for (uint32_t i = 0; i < gs->label_field_count; i++)
+        free(gs->label_fields[i]);
     free(gs);
     return NULL;
 }
