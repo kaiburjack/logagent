@@ -62,4 +62,10 @@ int pb_end(buf *b, size_t marker);
 /* Bytes a varint will occupy. Exposed for size estimation. */
 size_t pb_varint_size(uint64_t v);
 
+/* Writes v at p -- which must have room for pb_varint_size(v) bytes -- and
+ * returns how many bytes it wrote. For callers that size a whole message
+ * ahead and then lay it down with one reserve and straight-line stores,
+ * instead of a framed append per field. */
+size_t pb_varint_put(char *p, uint64_t v);
+
 #endif /* LOGAGENT_PROTO_H */

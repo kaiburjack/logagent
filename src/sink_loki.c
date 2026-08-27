@@ -428,17 +428,30 @@ static size_t sanitize_key(const char *k, size_t len, char *out, size_t cap)
 
 /* Writes one pair with the key exactly as given. Only for keys the agent
  * chose itself, which are already label names. */
+/* One reserve and straight-line stores. A pair is four framed writes, and at
+ * hundreds of thousands of pairs per second the framing -- reserve, tag,
+ * varint, append, four times over -- cost more than the bytes. Every length
+ * is known before the first byte, so nothing is marked and nothing shifts;
+ * all four field numbers fit one-byte tags. */
 static bool put_metadata_raw_to(buf *b, const char *key, size_t key_len, const char *val,
                                 size_t val_len)
 {
-    size_t m;
-    if (pb_begin(b, PB_ENTRY_METADATA, &m) != 0)
+    size_t body = 1 + pb_varint_size(key_len) + key_len + 1 + pb_varint_size(val_len) + val_len;
+    size_t need = 1 + pb_varint_size(body) + body;
+    if (buf_reserve(b, need) != 0)
         return false;
-    if (pb_bytes(b, PB_LABELPAIR_NAME, key, key_len) != 0)
-        return false;
-    if (pb_bytes(b, PB_LABELPAIR_VALUE, val, val_len) != 0)
-        return false;
-    return pb_end(b, m) == 0;
+    char *p = b->p + b->len;
+    *p++ = (char)((PB_ENTRY_METADATA << 3) | PB_WIRE_LEN);
+    p += pb_varint_put(p, body);
+    *p++ = (char)((PB_LABELPAIR_NAME << 3) | PB_WIRE_LEN);
+    p += pb_varint_put(p, key_len);
+    memcpy(p, key, key_len);
+    p += key_len;
+    *p++ = (char)((PB_LABELPAIR_VALUE << 3) | PB_WIRE_LEN);
+    p += pb_varint_put(p, val_len);
+    memcpy(p, val, val_len);
+    b->len += need;
+    return true;
 }
 
 static bool put_metadata_raw(loki_sink *ls, const char *key, size_t key_len, const char *val,
@@ -530,19 +543,26 @@ static bool identity_metadata(loki_sink *ls, const record *r)
 
 static bool encode_entry(loki_sink *ls, const record *r)
 {
-    size_t e, t;
+    size_t e;
 
     if (pb_begin(&ls->raw, PB_STREAM_ENTRIES, &e) != 0)
         return false;
 
-    if (pb_begin(&ls->raw, PB_ENTRY_TIMESTAMP, &t) != 0)
+    /* Sized ahead like the metadata pairs: two varints whose widths are
+     * known, written with one reserve and no end-shift. */
+    uint64_t secs  = r->ts_ns / 1000000000u;
+    uint64_t nanos = r->ts_ns % 1000000000u;
+    size_t   tsb   = 1 + pb_varint_size(secs) + 1 + pb_varint_size(nanos);
+    if (buf_reserve(&ls->raw, 1 + pb_varint_size(tsb) + tsb) != 0)
         return false;
-    if (pb_int64(&ls->raw, PB_TIMESTAMP_SECONDS, (int64_t)(r->ts_ns / 1000000000u)) != 0)
-        return false;
-    if (pb_int32(&ls->raw, PB_TIMESTAMP_NANOS, (int32_t)(r->ts_ns % 1000000000u)) != 0)
-        return false;
-    if (pb_end(&ls->raw, t) != 0)
-        return false;
+    char *p = ls->raw.p + ls->raw.len;
+    *p++ = (char)((PB_ENTRY_TIMESTAMP << 3) | PB_WIRE_LEN);
+    p += pb_varint_put(p, tsb);
+    *p++ = (char)((PB_TIMESTAMP_SECONDS << 3) | PB_WIRE_VARINT);
+    p += pb_varint_put(p, secs);
+    *p++ = (char)((PB_TIMESTAMP_NANOS << 3) | PB_WIRE_VARINT);
+    p += pb_varint_put(p, nanos);
+    ls->raw.len = (size_t)(p - ls->raw.p);
 
     if (pb_bytes(&ls->raw, PB_ENTRY_LINE, r->msg, r->msg_len) != 0)
         return false;

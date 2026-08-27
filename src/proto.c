@@ -12,14 +12,21 @@ size_t pb_varint_size(uint64_t v)
     return n;
 }
 
+size_t pb_varint_put(char *p, uint64_t v)
+{
+    char *at = p;
+    while (v >= 0x80) {
+        *at++ = (char)((v & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    *at = (char)v;
+    return (size_t)(at - p) + 1;
+}
+
 /* Writes v at p, which must have room for pb_varint_size(v) bytes. */
 static void varint_put(char *p, uint64_t v)
 {
-    while (v >= 0x80) {
-        *p++ = (char)((v & 0x7f) | 0x80);
-        v >>= 7;
-    }
-    *p = (char)v;
+    (void)pb_varint_put(p, v);
 }
 
 int pb_varint_slow(buf *b, uint64_t v)
