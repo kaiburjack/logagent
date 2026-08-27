@@ -326,3 +326,47 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
 
     return true;
 }
+
+/* The last chance at a severity, from the fields a parser lifted. A JSON
+ * access log carries response_code and no level; a custom format may spell
+ * its level under a key the parser had no rule for. The words win over the
+ * number: an application that wrote level=warn beside status=200 meant the
+ * warning. A status must be exactly three digits, so a duration ("5000") or
+ * a gRPC code ("0") can never pass as one, and the digit map is the access
+ * parsers' own: 5xx an error, 4xx a warning, 2xx and 3xx routine. */
+bool parse_severity_from_fields(const log_field *fields, uint32_t count, log_severity *out)
+{
+    log_severity status = LOG_SEV_UNKNOWN;
+
+    for (uint32_t i = 0; i < count; i++) {
+        const log_field *f = &fields[i];
+
+        if ((f->key_len == 5 && memcmp(f->key, "level", 5) == 0) ||
+            (f->key_len == 8 && memcmp(f->key, "severity", 8) == 0)) {
+            log_severity sev;
+            if (log_severity_parse(f->val, f->val_len, &sev)) {
+                *out = sev;
+                return true;
+            }
+            continue;
+        }
+
+        if (status == LOG_SEV_UNKNOWN &&
+            ((f->key_len == 6 && memcmp(f->key, "status", 6) == 0) ||
+             (f->key_len == 13 && memcmp(f->key, "response_code", 13) == 0)) &&
+            f->val_len == 3 && f->val[0] >= '1' && f->val[0] <= '5' &&
+            f->val[1] >= '0' && f->val[1] <= '9' && f->val[2] >= '0' && f->val[2] <= '9') {
+            if (f->val[0] == '5')
+                status = LOG_SEV_ERROR;
+            else if (f->val[0] == '4')
+                status = LOG_SEV_WARN;
+            else if (f->val[0] == '2' || f->val[0] == '3')
+                status = LOG_SEV_INFO;
+        }
+    }
+
+    if (status == LOG_SEV_UNKNOWN)
+        return false;
+    *out = status;
+    return true;
+}

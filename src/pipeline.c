@@ -926,6 +926,14 @@ bool pipeline_emit(void *ud, const entry *e)
     if (pl.severity == LOG_SEV_UNKNOWN && multiline_go_evidence(e->msg, e->msg_len))
         pl.severity = LOG_SEV_FATAL;
 
+    /* Still unknown, but fields were lifted: one of them may be a level
+     * under a key no parser had a rule for, or an HTTP status -- a JSON
+     * access log carries response_code and no level at all. Here rather
+     * than in any one parser, so every format that lifts the field gets
+     * the same answer. */
+    if (pl.severity == LOG_SEV_UNKNOWN && pl.field_count)
+        (void)parse_severity_from_fields(pl.fields, pl.field_count, &pl.severity);
+
     /* Nothing recognised it: the line is the message, which is what a log line
      * is when nobody can say more about it. */
     if (!pl.msg) {

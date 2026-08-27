@@ -308,11 +308,61 @@ static void test_custom_keys(void)
     check_field(&pl, "msg", "decoy");
 }
 
+#define FLD(k, v) { (k), sizeof(k) - 1, (v), sizeof(v) - 1 }
+
+static void test_severity_from_fields(void)
+{
+    log_severity sev;
+
+    /* A level spelled under its own key. */
+    log_field level[] = { FLD("user", "bob"), FLD("level", "warn") };
+    sev               = LOG_SEV_UNKNOWN;
+    CHECK(parse_severity_from_fields(level, 2, &sev));
+    CHECK(sev == LOG_SEV_WARN);
+
+    /* The words win over the number, whichever comes first. */
+    log_field both[] = { FLD("status", "500"), FLD("severity", "info") };
+    CHECK(parse_severity_from_fields(both, 2, &sev));
+    CHECK(sev == LOG_SEV_INFO);
+
+    /* The access parsers' map, from a lifted status. */
+    log_field s5[] = { FLD("response_code", "503") };
+    CHECK(parse_severity_from_fields(s5, 1, &sev) && sev == LOG_SEV_ERROR);
+    log_field s4[] = { FLD("status", "404") };
+    CHECK(parse_severity_from_fields(s4, 1, &sev) && sev == LOG_SEV_WARN);
+    log_field s2[] = { FLD("status", "200") };
+    CHECK(parse_severity_from_fields(s2, 1, &sev) && sev == LOG_SEV_INFO);
+
+    /* An unreadable level still leaves the status to speak. ("verbose"
+     * would not do here: it is a real spelling, and it would win.) */
+    log_field fallback[] = { FLD("level", "chatty"), FLD("response_code", "500") };
+    CHECK(parse_severity_from_fields(fallback, 2, &sev) && sev == LOG_SEV_ERROR);
+
+    /* What can never pass as a status: words, durations, gRPC codes,
+     * truncated or masked values, and 1xx, which maps to nothing. */
+    struct {
+        log_field f;
+    } no[] = {
+        { FLD("status", "OK") },      { FLD("status", "5000") },
+        { FLD("status", "0") },       { FLD("status", "50") },
+        { FLD("response_code", "[REDACTED]") },
+        { FLD("status", "100") },     { FLD("statuses", "500") },
+    };
+    for (size_t i = 0; i < LA_ARRAY_LEN(no); i++) {
+        sev = LOG_SEV_UNKNOWN;
+        CHECK(!parse_severity_from_fields(&no[i].f, 1, &sev));
+        CHECK(sev == LOG_SEV_UNKNOWN); /* a refusal touches nothing */
+    }
+}
+
+#undef FLD
+
 void suite_parse(void)
 {
     arena_init(&g_arena, 16 * 1024);
 
     test_run("parse/plain-line", test_plain_line_untouched);
+    test_run("parse/severity-from-fields", test_severity_from_fields);
     test_run("parse/not-an-object", test_not_an_object);
     test_run("parse/lifts-core-keys", test_lifts_message_severity_time);
     test_run("parse/key-priority", test_key_priority);

@@ -91,6 +91,12 @@ static inline void parsed_line_reset(parsed_line *out)
 
 void parse_config_defaults(json_parse_config *cfg);
 
+/* Reads a severity out of lifted fields, for a record no parser gave one:
+ * a level or severity field whose value spells a level, else a status or
+ * response_code carrying a three-digit HTTP status, mapped the way the
+ * access parsers map their own. False leaves *out untouched. */
+bool parse_severity_from_fields(const log_field *fields, uint32_t count, log_severity *out);
+
 /* Attempts to lift structure out of one line. Returns false -- leaving *out
  * entirely empty, message included -- when the line is not a JSON object, when
  * parsing fails, or when parsing is disabled.

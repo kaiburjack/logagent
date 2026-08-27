@@ -2661,6 +2661,52 @@ static void scenario_redact_per_workload_optout(void)
     env_done(&e);
 }
 
+/* A JSON access log carries a status and no level; the record's severity
+ * comes from the lifted field, by the same map the text access parsers use.
+ * An explicit level beside the status still wins. */
+static void scenario_severity_from_lifted_status(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json: { enabled: true }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"GET /boom\",\"response_code\":500}");
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"GET /ok\",\"level\":\"info\",\"response_code\":500}");
+
+    if (expect_lines(&e, 2, 5000)) {
+        it_wait_settled(e.out, 500, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        for (size_t i = 0; i < l.count; i++) {
+            char *m   = it_json_str(l.line[i], "message");
+            char *sev = it_json_str(l.line[i], "severity");
+            if (m && strstr(m, "boom"))
+                CHECK(sev && strcmp(sev, "ERROR") == 0);
+            if (m && strstr(m, "/ok"))
+                CHECK(sev && strcmp(sev, "INFO") == 0);
+            free(m);
+            free(sev);
+        }
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 /* A PEM block arrives as many physical lines; the joiner reassembles it and
  * the masking sees one record, so the whole block becomes one mask. */
 static void scenario_redact_pem_across_join(void)
@@ -6573,8 +6619,9 @@ static void scenario_full_table_fans_correctly(void)
     (void)e.out;
     env_start_config(&e);
 
-    /* Sidecar: only the 5xx survives the first rule, and it is not an error
-     * severity, so it lands in cheap alone. */
+    /* Sidecar: only the 5xx survives the first rule, and its status derives
+     * an error severity -- a 503 with no level is still an error -- so it
+     * matches the severity rule and fans to both sinks. */
     it_append_cri(proxy, TS, "stdout", "F", "{\"response_code\":200,\"msg\":\"proxy ok\"}");
     it_append_cri(proxy, TS, "stdout", "F", "{\"response_code\":503,\"msg\":\"proxy bad\"}");
     /* Application: an error goes to both, anything else to cheap. */
@@ -6593,8 +6640,9 @@ static void scenario_full_table_fans_correctly(void)
     it_free_lines(&c);
 
     it_lines d = it_read_lines(dear);
-    CHECK_U64(d.count, 1);
+    CHECK_U64(d.count, 2);
     CHECK(has_message(&d, "app broke"));
+    CHECK(has_message(&d, "proxy bad"));
     it_free_lines(&d);
 
     env_stop(&e);
@@ -9620,6 +9668,7 @@ int main(int argc, char **argv)
     test_run("redact masks shapes in text", scenario_redact_shapes_in_text);
     test_run("redact per-workload opt-out", scenario_redact_per_workload_optout);
     test_run("redact masks a joined pem block", scenario_redact_pem_across_join);
+    test_run("severity from a lifted status", scenario_severity_from_lifted_status);
     test_run("SIGHUP reload changes routing", scenario_reload_changes_routing);
     test_run("reload rejects a bad config", scenario_reload_rejects_bad_config);
     test_run("does not tail its own output", scenario_does_not_tail_its_own_output);

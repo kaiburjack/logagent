@@ -181,6 +181,14 @@ nginx writes one: `5xx` becomes `ERROR`, `4xx` becomes `WARNING`, `2xx` and
 `3xx` become `INFO`. It is done because the alternative is every access log
 line showing as "unknown" forever.
 
+The same map runs once more, at the end, for any record still without a
+severity whose parser lifted fields: a `level` or `severity` field whose value
+spells a level is believed first, else a `status` or `response_code` carrying
+exactly three digits is mapped as above. That is what gives a JSON access log
+-- Envoy's `accessLogEncoding: JSON`, say, which carries `response_code` and
+no level -- the same severity its text twin gets. Three digits exactly, so a
+duration or a gRPC code can never pass as a status.
+
 **A crash is fatal by its own admission.** A record that opens the way a Go
 runtime dump does -- `panic:`, `fatal error:`, `SIGQUIT:` -- ships as `FATAL`
 when no parser read a level off it. With `go` joining (which `auto` locks onto

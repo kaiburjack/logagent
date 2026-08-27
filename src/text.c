@@ -781,8 +781,9 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
     /* The status code is the one thing here that everybody wants to filter on,
      * and an access log with no severity of its own is hard to look at. This
      * is derived rather than reported -- 5xx is an error, 4xx is a warning --
-     * and it is the only place in the agent where a severity is inferred from
-     * something other than the application saying so. */
+     * trusted from the position alone because this parser knows the format;
+     * the pipeline applies the same map to a lifted status or response_code
+     * field when no parser read a level (parse_severity_from_fields). */
     if (tok[2].len >= 1) {
         char c = tok[2].s[0];
         if (c == '5')
