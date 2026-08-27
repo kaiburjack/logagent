@@ -128,6 +128,7 @@ typedef struct {
     struct {
         metric *uptime;
         metric *rss;
+        metric *working_set;
         metric *log_suppressed;
         metric *reloads;
         metric *reload_errors;
@@ -1139,6 +1140,52 @@ static uint64_t read_rss_bytes(void)
     return (uint64_t)pages * (uint64_t)page;
 }
 
+/* Reads one small pseudo-file whole. Returns the byte count, or -1. */
+static ssize_t read_small(const char *path, char *out, size_t cap)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, out, cap - 1);
+    close(fd);
+    if (n <= 0)
+        return -1;
+    out[n] = '\0';
+    return n;
+}
+
+/* What the kubelet charges this container: cgroup v2 usage minus the file
+ * pages the kernel could reclaim -- the same arithmetic cAdvisor performs
+ * for container_memory_working_set_bytes, which is what kubectl top, k9s
+ * and the OOM killer reason about. It is not the resident-set gauge above:
+ * RSS counts every page mapped into the process, including binary text and
+ * shared libraries whose page-cache charge landed on whichever cgroup
+ * faulted them first. Zero where cgroup v2 accounting is not visible. */
+static uint64_t read_working_set_bytes(void)
+{
+    char tmp[8192];
+
+    if (read_small("/sys/fs/cgroup/memory.current", tmp, sizeof(tmp)) < 0)
+        return 0;
+    uint64_t current = strtoull(tmp, NULL, 10);
+
+    if (read_small("/sys/fs/cgroup/memory.stat", tmp, sizeof(tmp)) < 0)
+        return 0;
+    uint64_t          inactive_file = 0;
+    static const char KEY[]         = "inactive_file ";
+    const char       *p             = tmp;
+    while (p) {
+        if (strncmp(p, KEY, sizeof(KEY) - 1) == 0) {
+            inactive_file = strtoull(p + sizeof(KEY) - 1, NULL, 10);
+            break;
+        }
+        p = strchr(p, '\n');
+        if (p)
+            p++;
+    }
+    return current > inactive_file ? current - inactive_file : 0;
+}
+
 static void sample_gauges(void *ud)
 {
     agent *a = ud;
@@ -1148,6 +1195,7 @@ static void sample_gauges(void *ud)
      * difference then wraps to about 584 years of uptime. */
     metric_set(a->m.uptime, (now_mono_ms() - a->start_mono_ms) / 1000u);
     metric_set(a->m.rss, read_rss_bytes());
+    metric_set(a->m.working_set, read_working_set_bytes());
     metric_set(a->m.log_suppressed, log_suppressed_count());
     metric_set(a->m.live_bytes, record_live_bytes());
     metric_set(a->m.live_records, record_live_count());
@@ -1342,6 +1390,13 @@ static void register_metrics(agent *a)
     a->m.rss = metrics_series(metrics_define("logagent_resident_memory_bytes", METRIC_GAUGE,
                                              "Resident set size in bytes.", NULL),
                               NULL);
+    a->m.working_set = metrics_series(
+        metrics_define("logagent_cgroup_working_set_bytes", METRIC_GAUGE,
+                       "What the kubelet charges this container: cgroup memory usage minus "
+                       "reclaimable file pages, the number kubectl top and the OOM killer "
+                       "see. Zero where cgroup v2 accounting is not visible.",
+                       NULL),
+        NULL);
     a->m.log_suppressed = metrics_series(
         metrics_define("logagent_log_suppressed_total", METRIC_COUNTER,
                        "Agent log messages dropped by the internal rate limiter.", NULL),
