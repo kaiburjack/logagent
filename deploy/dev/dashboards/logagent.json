@@ -938,14 +938,14 @@
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "fillOpacity": 8,
+            "lineWidth": 1,
+            "fillOpacity": 45,
             "showPoints": "never",
             "pointSize": 8,
             "spanNulls": true,
             "gradientMode": "none",
             "stacking": {
-              "mode": "none",
+              "mode": "normal",
               "group": "A"
             },
             "axisPlacement": "auto",
@@ -1017,14 +1017,14 @@
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "fillOpacity": 8,
+            "lineWidth": 1,
+            "fillOpacity": 45,
             "showPoints": "never",
             "pointSize": 8,
             "spanNulls": true,
             "gradientMode": "none",
             "stacking": {
-              "mode": "none",
+              "mode": "normal",
               "group": "A"
             },
             "axisPlacement": "auto",
@@ -5184,8 +5184,8 @@
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "fillOpacity": 25,
+            "lineWidth": 1,
+            "fillOpacity": 45,
             "showPoints": "never",
             "pointSize": 8,
             "spanNulls": true,
