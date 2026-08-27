@@ -171,7 +171,30 @@ data:
         labels: [app, container]
         label_fields: [response_code]
 
+      # Cloud Logging, against a real project. Everything the sink needs to
+      # identify itself would come from the GCE metadata server on GKE; here
+      # deploy/dev/gcp-metadata.yaml stands in for one, which is what
+      # metadata_endpoint is for. project, cluster and location are stated
+      # rather than discovered because this cluster is not GKE and there is
+      # nothing truthful to discover.
+      - name: gcp
+        type: cloud_logging
+        project: the-project-test-372213
+        cluster: kind-logagent
+        location: europe-west3
+        metadata_endpoint: gcp-metadata.logagent-dev:80
+        # Small and prompt: this sink exists to be watched, not to be fast,
+        # and a batch that waits is a batch nobody can see the effect of.
+        batch_entries: 200
+        batch_timeout: 2s
+
+    # Only the probes namespace goes to Cloud Logging, and it goes to both.
+    # Two lines a second with a level on each is enough to prove severity
+    # mapping, jsonPayload and insertId, where routing the whole cluster
+    # there would be six thousand a second into a billed API for no more
+    # information. Everything else keeps going to Loki alone.
     routes:
+      - { match: { namespace: probes }, sinks: [loki, gcp] }
       - { match: {}, sinks: [loki] }
 
     telemetry:

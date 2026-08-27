@@ -1,0 +1,24 @@
+# Sends the probes namespace to Cloud Logging as well as Loki.
+#
+# The agent's ConfigMap already carries a route saying this, and it never
+# fires: the cluster default in logagent-dev is a LogConfig, every LogConfig
+# tier is evaluated ahead of the configured table, and its catch-all matches
+# first. That is the precedence working as documented, not a bug -- and the
+# fix is to say it at a tier that outranks the catch-all. A namespace default
+# does, which is also the honest place for it: whose logs leave the cluster is
+# the namespace's business.
+#
+# probes is the subject because it is small and legible -- two lines a second,
+# each carrying a level -- so severity mapping, jsonPayload and insertId are
+# all visible without routing six thousand lines a second into a billed API.
+#
+#   kubectl apply -f deploy/dev/logconfig-gcp.yaml
+#   kubectl get lc -A
+apiVersion: logagent.dev/v1alpha1
+kind: LogConfig
+metadata:
+  name: default
+  namespace: probes
+spec:
+  routes:
+    - sinks: [loki, gcp]

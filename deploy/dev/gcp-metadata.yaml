@@ -1,0 +1,112 @@
+# A stand-in for the GCE metadata server, so the Cloud Logging sink can be
+# exercised from a cluster that is not GKE.
+#
+# The sink takes two things from http://metadata.google.internal: the facts
+# that identify the node, and an OAuth access token. Neither exists in kind.
+# The sink's `metadata_endpoint` setting is there so it can be pointed
+# somewhere else -- the integration suite points it at a stub in-process, and
+# this is the same idea with a Service in front of it.
+#
+# The facts are made up but shaped correctly: the zone is served in the full
+# "projects/N/zones/Z" form the real server uses, because the agent parses the
+# short form out of it. What is NOT made up is the token: it is a real one,
+# minted by scripts/gcp-token.sh from whoever gcloud is logged in as, and kept
+# in a Secret this pod mounts. Refreshing the Secret is enough -- nginx reads
+# the file per request, so no restart is involved.
+#
+# The token in that Secret is a live Google credential. This manifest belongs
+# in a development cluster and nowhere else.
+#
+#   sh scripts/gcp-token.sh                       # mint, and refresh later
+#   kubectl apply -f deploy/dev/gcp-metadata.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gcp-metadata
+  namespace: logagent-dev
+data:
+  default.conf: |
+    server {
+      listen 80;
+      default_type text/plain;
+      access_log off;
+
+      # The three facts the agent insists on. project-id is asked for first,
+      # so a stub that is not reachable says so before anything else.
+      location = /computeMetadata/v1/project/project-id {
+        return 200 'the-project-test-372213';
+      }
+      location = /computeMetadata/v1/instance/name {
+        return 200 'logagent-control-plane';
+      }
+      location = /computeMetadata/v1/instance/zone {
+        return 200 'projects/0/zones/europe-west3-a';
+      }
+
+      # GKE-only attributes. A plain instance 404s here and the agent treats
+      # that as normal, but answering keeps the k8s_container resource
+      # labelled with something recognisable.
+      location = /computeMetadata/v1/instance/attributes/cluster-name {
+        return 200 'kind-logagent';
+      }
+      location = /computeMetadata/v1/instance/attributes/cluster-location {
+        return 200 'europe-west3';
+      }
+
+      # The real credential, from the mounted Secret. Served from the file on
+      # every request so a refreshed Secret takes effect on its own.
+      location = /computeMetadata/v1/instance/service-accounts/default/token {
+        default_type application/json;
+        alias /var/run/gcp/token.json;
+      }
+
+      location / { return 404; }
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gcp-metadata
+  namespace: logagent-dev
+spec:
+  selector: {app: gcp-metadata}
+  ports:
+    - {name: http, port: 80, targetPort: 80}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gcp-metadata
+  namespace: logagent-dev
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: gcp-metadata}
+  template:
+    metadata:
+      labels: {app: gcp-metadata}
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      containers:
+        - name: nginx
+          image: docker.io/library/nginx:alpine
+          imagePullPolicy: Never
+          env:
+            - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
+          ports:
+            - {containerPort: 80}
+          startupProbe:
+            httpGet: {path: /computeMetadata/v1/project/project-id, port: 80}
+            periodSeconds: 1
+            failureThreshold: 60
+          volumeMounts:
+            - {name: conf, mountPath: /etc/nginx/conf.d}
+            - {name: token, mountPath: /var/run/gcp, readOnly: true}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+      volumes:
+        - name: conf
+          configMap: {name: gcp-metadata}
+        - name: token
+          secret: {secretName: gcp-token}
