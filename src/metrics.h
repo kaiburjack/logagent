@@ -124,6 +124,15 @@ static inline uint64_t metric_get(const metric *m)
 }
 
 /* Renders the whole registry in Prometheus text exposition format. */
+/* One label pair rendered onto every series this process exposes -- the
+ * in-process equivalent of an external label. What it exists for: the agent
+ * and the control plane are the same binary with the same families, and
+ * telling their series apart by pod-name pattern is how a control-plane
+ * reading gets mistaken for an agent's. Set once at start-up, before
+ * anything renders; the pointers are borrowed and must outlive the registry.
+ * A NULL key clears it, which the tests use. */
+void metrics_global_label(const char *key, const char *value);
+
 int metrics_render(buf *out);
 
 /* Drops every family and series. Tests only. */

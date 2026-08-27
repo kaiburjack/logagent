@@ -391,7 +391,7 @@
     {
       "type": "stat",
       "title": "Memory",
-      "description": "Resident set size against the 32 MB the agent is budgeted for.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
+      "description": "Resident set size against the 32 MB the agent is budgeted for -- one number per role, because the control plane runs the same binary on a bigger job and its reading once passed for an agent's.\n\n_Per process: no workload dimension applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -405,7 +405,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max(logagent_resident_memory_bytes{node=~\"$node\"})",
+          "expr": "max by (role) (logagent_resident_memory_bytes{node=~\"$node\"})",
+          "legendFormat": "{{role}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -457,7 +458,7 @@
     {
       "type": "stat",
       "title": "Uptime",
-      "description": "Time since the youngest agent started. A number that keeps resetting is a crash loop.  \n\n_Per agent: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
+      "description": "Time since the youngest process started, by role. A number that keeps resetting is a crash loop, and the role says whose.\n\n_Per process: no workload dimension applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -471,7 +472,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "min(logagent_uptime_seconds{node=~\"$node\"})",
+          "expr": "min by (role) (logagent_uptime_seconds{node=~\"$node\"})",
+          "legendFormat": "{{role}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"

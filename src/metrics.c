@@ -205,9 +205,25 @@ static int append_escaped(buf *out, const char *s, bool escape_quote)
     return 0;
 }
 
+static const char *g_global_key;
+static const char *g_global_value;
+
+void metrics_global_label(const char *key, const char *value)
+{
+    g_global_key   = key;
+    g_global_value = key ? value : NULL;
+}
+
 static int render_labels(buf *out, const metric_family *f, const metric *m)
 {
     bool any = false;
+    if (g_global_key) {
+        if (buf_putc(out, '{') != 0 || buf_puts(out, g_global_key) != 0 ||
+            buf_puts(out, "=\"") != 0 || append_escaped(out, g_global_value, true) != 0 ||
+            buf_putc(out, '"') != 0)
+            return -1;
+        any = true;
+    }
     for (unsigned i = 0; i < f->label_count; i++) {
         if (!m->label_values[i])
             continue;
@@ -272,4 +288,6 @@ void metrics_reset(void)
     g_family_count         = 0;
     g_series_full_reported = false;
     g_intern_full_reported = false;
+    g_global_key           = NULL;
+    g_global_value         = NULL;
 }

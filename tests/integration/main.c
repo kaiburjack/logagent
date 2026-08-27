@@ -6685,6 +6685,17 @@ static void scenario_control_plane_end_to_end(void)
     CHECK(it_metric(tel, "logagent_cp_subscribers", &subs));
     CHECK_U64(subs, 1);
 
+    /* And it says nothing only an agent could mean: it holds no records and
+     * applies no pushed documents, so those families are absent from its
+     * exposition rather than zero for ever. */
+    unsigned long long ghost = 0;
+    CHECK(!it_metric(tel, "logagent_records_live", &ghost));
+    CHECK(!it_metric(tel, "logagent_records_live_bytes", &ghost));
+    CHECK(!it_metric(tel, "logagent_overlay_rules", &ghost));
+    CHECK(!it_metric(tel, "logagent_logconfig_rules", &ghost));
+    CHECK(!it_metric(tel, "logagent_logconfig_errors_total", &ghost));
+    CHECK(!it_metric(tel, "logagent_overlay_errors_total", &ghost));
+
     env_stop(&e);
     unsetenv("NODE_NAME");
     it_kill(&cp);

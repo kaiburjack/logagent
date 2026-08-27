@@ -430,6 +430,13 @@ accepted -- are per sink, and a batch spans workloads; attributing one to a
 single container would be a lie. Process-level gauges -- resident memory,
 uptime, DNS timings -- have no workload at all.
 
+**Every series carries `role`.** The agent and the control plane are the same
+binary exposing the same families, and telling their series apart by pod-name
+pattern is how a control-plane reading gets mistaken for an agent's. So every
+metric the process renders -- the allocator gauges, the apiserver watch either
+mode can hold, all of it -- carries `role="agent"` or `role="control_plane"`,
+stamped once at start-up.
+
 **It is off by default because it is not free.** It multiplies about a dozen
 families by the number of containers on the node, and `pod` is the expensive
 half: a pod name changes on every rollout and metric series are never retired,

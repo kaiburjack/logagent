@@ -193,9 +193,38 @@ static void test_counter_folds_for_float64(void)
     CHECK(contains(render(), "test_fold_gauge 4503599627370503"));
 }
 
+static void test_global_label(void)
+{
+    metrics_reset();
+
+    metrics_global_label("role", "agent");
+    metric_family *plain = metrics_define("logagent_test_plain", METRIC_GAUGE, "Plain.", NULL);
+    metric_set(metrics_series(plain, NULL), 7);
+    metric_family *lab =
+        metrics_define("logagent_test_labelled", METRIC_GAUGE, "Labelled.", "state");
+    metric_set(metrics_series(lab, "free"), 9);
+
+    const char *text = render();
+    /* The pair lands on every series: alone on an unlabelled one, ahead of
+     * the family's own labels otherwise. */
+    CHECK(contains(text, "\nlogagent_test_plain{role=\"agent\"} 7\n"));
+    CHECK(contains(text, "\nlogagent_test_labelled{role=\"agent\",state=\"free\"} 9\n"));
+    /* HELP and TYPE stay bare: the label belongs to series, not families. */
+    CHECK(contains(text, "# TYPE logagent_test_plain gauge\n"));
+
+    /* Cleared with the registry, so no other suite inherits it. */
+    metrics_reset();
+    metric_family *after = metrics_define("logagent_test_after", METRIC_GAUGE, "After.", NULL);
+    metric_set(metrics_series(after, NULL), 1);
+    CHECK(contains(render(), "\nlogagent_test_after 1\n"));
+
+    metrics_reset();
+}
+
 void suite_metrics(void)
 {
     test_run("metrics/counter-unlabelled", test_counter_unlabelled);
+    test_run("metrics/global-label", test_global_label);
     test_run("metrics/labelled-series", test_labelled_series);
     test_run("metrics/define-idempotent", test_define_is_idempotent);
     test_run("metrics/gauge-semantics", test_gauge_semantics);

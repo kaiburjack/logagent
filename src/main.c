@@ -1408,42 +1408,51 @@ static void register_metrics(agent *a)
     a->m.reloads       = metrics_series(reloads, "applied");
     a->m.reload_errors = metrics_series(reloads, "rejected");
 
-    a->m.live_bytes = metrics_series(
-        metrics_define("logagent_records_live_bytes", METRIC_GAUGE,
-                       "Bytes held by records that have not been released.", NULL),
-        NULL);
-    a->m.live_records = metrics_series(
-        metrics_define("logagent_records_live", METRIC_GAUGE,
-                       "Records that have not been released.", NULL),
-        NULL);
-    a->m.overlay_rules = metrics_series(
-        metrics_define("logagent_overlay_rules", METRIC_GAUGE,
-                       "Routing rules pushed from the control plane and currently applied.",
-                       NULL),
-        NULL);
-    /* An agent running rules older than the fleet's is invisible from the
-     * control plane, which only knows what it sent. This is where that shows
-     * up: a document refused here is a node that kept the previous one. */
-    a->m.overlay_errors = metrics_series(
-        metrics_define("logagent_overlay_errors_total", METRIC_COUNTER,
-                       "Override documents this agent could not apply.", NULL),
-        NULL);
+    /* What only an agent can mean. A control plane holds no records, and it
+     * distributes the pushed documents rather than applying them -- its own
+     * side of that story is the cp_* families. A family left unregistered is
+     * not rendered at all, where a zero for ever from the wrong role reads
+     * as an agent that lost its work. The metric helpers take NULL as a
+     * no-op, so the shared sampling below needs no second opinion. */
+    if (!a->control_plane) {
+        a->m.live_bytes = metrics_series(
+            metrics_define("logagent_records_live_bytes", METRIC_GAUGE,
+                           "Bytes held by records that have not been released.", NULL),
+            NULL);
+        a->m.live_records = metrics_series(
+            metrics_define("logagent_records_live", METRIC_GAUGE,
+                           "Records that have not been released.", NULL),
+            NULL);
+        a->m.overlay_rules = metrics_series(
+            metrics_define("logagent_overlay_rules", METRIC_GAUGE,
+                           "Routing rules pushed from the control plane and currently applied.",
+                           NULL),
+            NULL);
+        /* An agent running rules older than the fleet's is invisible from the
+         * control plane, which only knows what it sent. This is where that
+         * shows up: a document refused here is a node that kept the previous
+         * one. */
+        a->m.overlay_errors = metrics_series(
+            metrics_define("logagent_overlay_errors_total", METRIC_COUNTER,
+                           "Override documents this agent could not apply.", NULL),
+            NULL);
 
-    /* The LogConfig document's twin set. Per section, because "the routing
-     * rules are in force but the collect rules are not" is a state worth
-     * being able to see from a dashboard. */
-    metric_family *lcr = metrics_define("logagent_logconfig_rules", METRIC_GAUGE,
-                                        "Rules from the compiled LogConfig document currently "
-                                        "applied.",
-                                        "section");
-    a->m.logconfig_rules[0] = metrics_series(lcr, "routes");
-    a->m.logconfig_rules[1] = metrics_series(lcr, "collect");
-    a->m.logconfig_rules[2] = metrics_series(lcr, "multiline");
-    a->m.logconfig_rules[3] = metrics_series(lcr, "text");
-    a->m.logconfig_errors   = metrics_series(
-        metrics_define("logagent_logconfig_errors_total", METRIC_COUNTER,
-                       "LogConfig documents this agent could not apply.", NULL),
-        NULL);
+        /* The LogConfig document's twin set. Per section, because "the
+         * routing rules are in force but the collect rules are not" is a
+         * state worth being able to see from a dashboard. */
+        metric_family *lcr =
+            metrics_define("logagent_logconfig_rules", METRIC_GAUGE,
+                           "Rules from the compiled LogConfig document currently applied.",
+                           "section");
+        a->m.logconfig_rules[0] = metrics_series(lcr, "routes");
+        a->m.logconfig_rules[1] = metrics_series(lcr, "collect");
+        a->m.logconfig_rules[2] = metrics_series(lcr, "multiline");
+        a->m.logconfig_rules[3] = metrics_series(lcr, "text");
+        a->m.logconfig_errors   = metrics_series(
+            metrics_define("logagent_logconfig_errors_total", METRIC_COUNTER,
+                           "LogConfig documents this agent could not apply.", NULL),
+            NULL);
+    }
 
     /* What the allocator is doing, which resident size only shows the
      * consequence of. The rate of these is the churn that fragments a heap,
@@ -1688,6 +1697,12 @@ int main(int argc, char **argv)
     if (!a.loop)
         return 1;
 
+    /* The agent and the control plane are the same binary with the same
+     * families; the role label is what keeps their series apart without
+     * anybody matching pod-name patterns. On every series, so nothing shared
+     * -- the allocator gauges, an apiserver watch either mode can hold -- has
+     * to remember to opt in. */
+    metrics_global_label("role", a.control_plane ? "control_plane" : "agent");
     register_metrics(&a);
 
     int rc = 1;
