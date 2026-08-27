@@ -2597,7 +2597,7 @@
     {
       "type": "timeseries",
       "title": "File discovery",
-      "description": "How files are found and let go.\n\nThe watcher learns about a file two ways: inotify tells it, or a scan finds it. inotify is the fast path and the scan is the safety net -- events can be missed under load, and the interval scan is what makes that recoverable rather than permanent. A node where *found by a scan* is not near zero is a node where inotify is not keeping up, which is usually fs.inotify.max_user_watches.\n\n*Discovered* and *retired* should balance over time on a cluster whose pod count is steady. Discovery permanently ahead of retirement means files are being tracked and never let go.\n\n_Per agent._",
+      "description": "How files are found and let go.\n\nThe watcher learns about a file two ways: inotify tells it, or a scan finds it. inotify is the fast path and the scan is the safety net -- events can be missed under load, and the interval scan is what makes that recoverable rather than permanent. A node where *found by a scan* is not near zero is a node where inotify is not keeping up, which is usually fs.inotify.max_user_watches.\n\n*Discovered* and *retired* should balance over time on a cluster whose pod count is steady. Discovery permanently ahead of retirement means files are being tracked and never let go.\n\n_Per agent._\n\nThe `scans` line is a heartbeat by construction: one tick per `input.scan_interval` whether or not anything is found. Its level is the configuration; its stopping is the signal.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -3556,7 +3556,7 @@
     {
       "type": "timeseries",
       "title": "Fan-out",
-      "description": "What the replicas are actually sending. `events` counts pod changes seen before fan-out -- it does not move for the status churn the cache filters out, which is most of what an apiserver sends.",
+      "description": "What the replicas are actually sending. `events` counts pod changes seen before fan-out -- it does not move for the status churn the cache filters out, which is most of what an apiserver sends.\n\n`sent` never quite reaches zero: each keepalive is a 21-byte frame per agent every twenty seconds, about a byte per second of heartbeat per subscriber.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -3691,7 +3691,7 @@
     {
       "type": "timeseries",
       "title": "The subscription, from the agent's side",
-      "description": "The same connection the panels above show, counted at the other end.\n\nBoth ends are here because they disagree in the interesting cases. The control plane counts an agent as subscribed until the socket closes; the agent knows it stopped receiving. A failure rate above zero with a flat subscriber count on the replica is exactly that disagreement.\n\n*Events* is pod metadata arriving. It is bursty by nature -- a rollout is thousands of them and an idle cluster is none -- so a flat zero only means something if pods are changing.\n\n_Per agent._",
+      "description": "The same connection the panels above show, counted at the other end.\n\nBoth ends are here because they disagree in the interesting cases. The control plane counts an agent as subscribed until the socket closes; the agent knows it stopped receiving. A failure rate above zero with a flat subscriber count on the replica is exactly that disagreement.\n\n*Events* is pod metadata arriving. It is bursty by nature -- a rollout is thousands of them and an idle cluster is none -- so a flat zero only means something if pods are changing.\n\n_Per agent._\n\n**Keepalives are counted.** The control plane sends every agent one frame per twenty seconds, so `events` has a floor of three a minute per agent. A line sitting exactly on that floor is a quiet subscription proving it is alive -- the same frame that keeps the staleness panel's clock near zero.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -4603,7 +4603,7 @@
     {
       "type": "timeseries",
       "title": "The LogConfig watch",
-      "description": "The control plane's second apiserver watch, over the custom resources. The same shape as the pod watch above: lists succeed, watches restart, events arrive, and errors back off. A 404 -- the CRD not installed -- is not an error here; it shows as *available* dropping on the resources panel instead.",
+      "description": "The control plane's second apiserver watch, over the custom resources. The same shape as the pod watch above: lists succeed, watches restart, events arrive, and errors back off. A 404 -- the CRD not installed -- is not an error here; it shows as *available* dropping on the resources panel instead.\n\n**Bookmarks are counted**, exactly as on the pod watch: the apiserver sends about one a minute whether or not a resource changed. A steady ~0.017/s on `events` while the generation gauge sits still is the connection's heartbeat, not LogConfigs churning.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
