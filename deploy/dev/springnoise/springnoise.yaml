@@ -35,6 +35,7 @@ spec:
             failureThreshold: 60
           env:
             - {name: SPRING_APPLICATION_NAME, value: springnoise}
+            - {name: TZ, value: Europe/Berlin}
           resources:
             requests: {cpu: 50m, memory: 192Mi}
 ---
@@ -63,5 +64,6 @@ spec:
             failureThreshold: 60
           env:
             - {name: SPRING_APPLICATION_NAME, value: springnoise}
+            - {name: TZ, value: Europe/Berlin}
           resources:
             requests: {cpu: 50m, memory: 192Mi}

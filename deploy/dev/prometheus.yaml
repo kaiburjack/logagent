@@ -173,6 +173,8 @@ spec:
       containers:
         - name: prometheus
           image: prom/prometheus:latest
+          env:
+            - {name: TZ, value: Europe/Berlin}
           args:
             - --config.file=/etc/prometheus/prometheus.yml
             - --storage.tsdb.path=/prometheus

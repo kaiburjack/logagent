@@ -162,6 +162,8 @@ spec:
         - --kubelet-request-timeout=5s
         image: registry.k8s.io/metrics-server/metrics-server:v0.9.0
         imagePullPolicy: IfNotPresent
+        env:
+          - {name: TZ, value: Europe/Berlin}
         livenessProbe:
           failureThreshold: 3
           httpGet:

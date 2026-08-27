@@ -225,6 +225,8 @@ spec:
               valueFrom: {fieldRef: {fieldPath: metadata.name}}
             - name: POD_NAMESPACE
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: TZ
+              value: Europe/Berlin
           ports:
             - {name: telemetry, containerPort: 9550}
           # Probed every second until the first success, at which point the

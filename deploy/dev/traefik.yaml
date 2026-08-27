@@ -38,6 +38,8 @@ spec:
       containers:
         - name: traefik
           image: docker.io/library/traefik:v3.3
+          env:
+            - {name: TZ, value: Europe/Berlin}
           args:
             - --entrypoints.web.address=:80
             - --providers.file.filename=/etc/traefik-dyn/dyn.yml
@@ -55,6 +57,8 @@ spec:
             requests: {cpu: 25m, memory: 64Mi}
         - name: traffic
           image: docker.io/library/busybox:1.36
+          env:
+            - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
           command: ["sh", "-c"]
           args:
             - |

@@ -349,6 +349,7 @@ spec:
           env:
             - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
             - {name: POD_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: TZ, value: Europe/Berlin}
           ports:
             - {name: fanout, containerPort: 9551}
             - {name: telemetry, containerPort: 9550}

@@ -110,6 +110,8 @@ spec:
             - {name: GF_ANALYTICS_REPORTING_ENABLED, value: "false"}
             - {name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false"}
             - {name: GF_USERS_DEFAULT_THEME, value: dark}
+            - {name: GF_USERS_DEFAULT_TIMEZONE, value: Europe/Berlin}
+            - {name: TZ, value: Europe/Berlin}
           ports:
             - {name: http, containerPort: 3000}
           startupProbe:

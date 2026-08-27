@@ -71,6 +71,9 @@ spec:
         - name: oha
           image: localhost/oha:dev
           imagePullPolicy: Never
+          # Alpine carries no tzdata; musl reads the POSIX form directly.
+          env:
+            - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
           startupProbe:
             exec: {command: ["true"]}
             periodSeconds: 1

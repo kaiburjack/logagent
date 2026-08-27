@@ -6,7 +6,7 @@
     "logagent",
     "logs"
   ],
-  "timezone": "browser",
+  "timezone": "Europe/Berlin",
   "editable": true,
   "graphTooltip": 1,
   "schemaVersion": 39,

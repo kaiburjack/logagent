@@ -162,6 +162,12 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns);
  * returns the number of bytes written, or 0 if cap is too small. */
 size_t rfc3339_format(uint64_t ns, char *out, size_t cap);
 
+/* The same instant as local wall-clock time with a numeric offset suffix,
+ * honouring TZ the way every other workload's logger does. Renders the plain
+ * UTC form when TZ is unset or UTC. Needs cap >= 36. Used for the agent's own
+ * diagnostics only -- record timestamps stay epoch or UTC on the wire. */
+size_t rfc3339_format_local(uint64_t ns, char *out, size_t cap);
+
 /* --------------------------------------------------------------- string -- */
 
 /* Shell-style glob supporting '*', '?', bracket expressions ("[a-z]", "[!0-9]")

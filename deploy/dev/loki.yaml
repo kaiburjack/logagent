@@ -159,6 +159,8 @@ spec:
         - name: loki
           image: grafana/loki:latest
           args: ["-config.file=/etc/loki/loki.yaml"]
+          env:
+            - {name: TZ, value: Europe/Berlin}
           ports:
             - name: http
               containerPort: 3100

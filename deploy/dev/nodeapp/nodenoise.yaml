@@ -25,6 +25,8 @@ spec:
         - name: nodenoise
           image: localhost/nodenoise:dev
           imagePullPolicy: Never
+          env:
+            - {name: TZ, value: Europe/Berlin}
           startupProbe:
             exec: {command: ["true"]}
             periodSeconds: 1
@@ -34,6 +36,8 @@ spec:
         - name: nestnoise
           image: localhost/nodenoise:dev
           imagePullPolicy: Never
+          env:
+            - {name: TZ, value: Europe/Berlin}
           command: ["node", "nest.js"]
           startupProbe:
             exec: {command: ["true"]}

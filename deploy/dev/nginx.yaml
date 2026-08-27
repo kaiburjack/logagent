@@ -37,6 +37,9 @@ spec:
       containers:
         - name: nginx
           image: docker.io/library/nginx:alpine
+          # Alpine carries no tzdata; musl reads the POSIX form directly.
+          env:
+            - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
           ports:
             - {containerPort: 80}
           startupProbe:
@@ -47,6 +50,8 @@ spec:
             requests: {cpu: 50m, memory: 64Mi}
         - name: traffic
           image: docker.io/library/busybox:1.36
+          env:
+            - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
           command: ["sh", "-c"]
           args:
             - |

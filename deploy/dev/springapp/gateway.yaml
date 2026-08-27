@@ -47,6 +47,7 @@ spec:
             # pod's sidecar and in through logdemo's -- which is the entire
             # point. Naming the pod IP would skip the mesh.
             - {name: LOGDEMO_UPSTREAM, value: "http://logdemo:8080"}
+            - {name: TZ, value: Europe/Berlin}
             # Spring relaxed binding maps LOGDEMO_UPSTREAM onto this, but
             # saying it outright means the manifest and the code use the same
             # name.

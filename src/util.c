@@ -681,6 +681,44 @@ size_t rfc3339_format(uint64_t ns, char *out, size_t cap)
     return (size_t)(p - out);
 }
 
+size_t rfc3339_format_local(uint64_t ns, char *out, size_t cap)
+{
+    time_t    secs = (time_t)(ns / 1000000000u);
+    struct tm tm;
+    /* An unset or UTC TZ renders the established shape: +00:00 and Z name
+     * the same instant, and Z is what this agent's logs have always said. */
+    if (!localtime_r(&secs, &tm) || tm.tm_gmtoff == 0)
+        return rfc3339_format(ns, out, cap);
+    if (cap < 36)
+        return 0;
+
+    long     off  = tm.tm_gmtoff;
+    uint32_t frac = (uint32_t)(ns % 1000000000u);
+
+    char *p = out;
+    p    = put_digits(p, (unsigned)(tm.tm_year + 1900), 4);
+    *p++ = '-';
+    p    = put_digits(p, (unsigned)(tm.tm_mon + 1), 2);
+    *p++ = '-';
+    p    = put_digits(p, (unsigned)tm.tm_mday, 2);
+    *p++ = 'T';
+    p    = put_digits(p, (unsigned)tm.tm_hour, 2);
+    *p++ = ':';
+    p    = put_digits(p, (unsigned)tm.tm_min, 2);
+    *p++ = ':';
+    p    = put_digits(p, (unsigned)tm.tm_sec, 2);
+    *p++ = '.';
+    p    = put_digits(p, frac, 9);
+    *p++ = off < 0 ? '-' : '+';
+    if (off < 0)
+        off = -off;
+    p    = put_digits(p, (unsigned)(off / 3600), 2);
+    *p++ = ':';
+    p    = put_digits(p, (unsigned)((off / 60) % 60), 2);
+    *p   = '\0';
+    return (size_t)(p - out);
+}
+
 /* --------------------------------------------------------------- string -- */
 
 /* Returns the position just past the ']' of the bracket expression that starts

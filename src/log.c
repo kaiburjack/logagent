@@ -94,8 +94,8 @@ static void emit(buf *b)
 
 static int start_line(buf *b, log_level level, uint64_t now_real)
 {
-    char ts[32];
-    size_t tslen = rfc3339_format(now_real, ts, sizeof(ts));
+    char ts[40];
+    size_t tslen = rfc3339_format_local(now_real, ts, sizeof(ts));
 
     buf_reset(b);
     if (buf_puts(b, "{\"ts\":\"") != 0)

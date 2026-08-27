@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "suites.h"
 #include "test.h"
@@ -251,6 +252,37 @@ static void test_rfc3339_format(void)
     char small[8] = { 'k' };
     CHECK_U64(rfc3339_format(0, small, sizeof(small)), 0);
     CHECK_U64((unsigned char)small[0], 'k');
+}
+
+/* The local variant follows TZ -- across a DST boundary -- and renders the
+ * established Z shape when TZ is UTC or unset. */
+static void test_rfc3339_format_local(void)
+{
+    const char *had = getenv("TZ");
+    char       *old = had ? strdup(had) : NULL;
+    char        out[40];
+
+    setenv("TZ", "Europe/Berlin", 1);
+    tzset();
+    /* 2026-08-27T10:00:00Z is summer time in Berlin... */
+    CHECK(rfc3339_format_local(UINT64_C(1787824800) * 1000000000u + 5, out, sizeof(out)) > 0);
+    CHECK_STR(out, "2026-08-27T12:00:00.000000005+02:00");
+    /* ...and 2026-01-15T10:00:00Z is standard time. */
+    CHECK(rfc3339_format_local(UINT64_C(1768471200) * 1000000000u, out, sizeof(out)) > 0);
+    CHECK_STR(out, "2026-01-15T11:00:00.000000000+01:00");
+
+    setenv("TZ", "UTC", 1);
+    tzset();
+    CHECK(rfc3339_format_local(UINT64_C(1768471200) * 1000000000u, out, sizeof(out)) > 0);
+    CHECK_STR(out, "2026-01-15T10:00:00.000000000Z");
+
+    if (old) {
+        setenv("TZ", old, 1);
+        free(old);
+    } else {
+        unsetenv("TZ");
+    }
+    tzset();
 }
 
 static void test_rfc3339_roundtrip(void)
@@ -600,6 +632,7 @@ void suite_util(void)
     test_run("rfc3339/parse", test_rfc3339_parse);
     test_run("rfc3339/reject", test_rfc3339_reject);
     test_run("rfc3339/format", test_rfc3339_format);
+    test_run("rfc3339/format-local", test_rfc3339_format_local);
     test_run("rfc3339/roundtrip", test_rfc3339_roundtrip);
     test_run("glob", test_glob);
     test_run("glob-classes", test_glob_classes);
