@@ -38,6 +38,8 @@ R=/tmp/allocdrill
 N=${N:-16}           # containers
 LINES=${LINES:-4000} # lines per container
 FORMAT=${FORMAT:-json} # json | logfmt | spring -- which parser the corpus exercises
+SINK=${SINK:-loki}     # loki | gcp -- which encoder the delivery path exercises
+STUB_PORT=${STUB_PORT:-19701}
 
 rm -rf $R; mkdir -p $R/pods
 i=0
@@ -85,6 +87,17 @@ parse:
 buffer:
   max_bytes: 16MB
 sinks:
+$(if [ "$SINK" = gcp ]; then cat <<GCP
+  - name: gcp
+    type: cloud_logging
+    url: "http://127.0.0.1:$STUB_PORT/v2/entries:write"
+    metadata_endpoint: "127.0.0.1:$STUB_PORT"
+    queue_records: 200000
+    queue_bytes: 16MB
+    batch_entries: 1000
+    batch_timeout: 500ms
+GCP
+else cat <<LOKI
   - name: loki
     type: loki
     url: http://loki.loki-dev:3100/loki/api/v1/push
@@ -93,9 +106,27 @@ sinks:
     batch_bytes: 8MB
     batch_entries: 100000
     batch_timeout: 500ms
+LOKI
+fi)
 routes:
-  - { match: {}, sinks: [loki] }
+  - { match: {}, sinks: [$SINK] }
 YAML
+
+# The Cloud Logging sink talks to two Google endpoints, so the drill brings
+# its own: one process answering the metadata facts, a token, and an
+# entries:write that always accepts. Nothing is billed and nothing leaves the
+# machine -- what is being measured is the encoder, not the API.
+if [ "$SINK" = gcp ]; then
+  python3 "$(dirname "$0")/gcp-stub.py" $STUB_PORT &
+  STUB_PID=$!
+  trap 'kill $STUB_PID 2>/dev/null || true' EXIT INT TERM
+  waited=0
+  until wget -qO- "http://127.0.0.1:$STUB_PORT/computeMetadata/v1/project/project-id" >/dev/null 2>&1; do
+    waited=$((waited + 1))
+    [ $waited -gt 50 ] && { echo "gcp stub did not come up" >&2; exit 1; }
+    sleep 0.1
+  done
+fi
 
 $PROF ./build/logagent -c $R/config.yaml -p $R/positions -a 127.0.0.1:19621 -l warn \
     >/dev/null 2>$R/err &

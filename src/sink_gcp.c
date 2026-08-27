@@ -116,6 +116,24 @@ typedef struct {
     bool     waiting_for_token; /* so the wait is logged once, not every tick */
     uint64_t token_serial;      /* which token the batch in flight was signed with */
 
+    /* Everything an entry says that depends only on the sink's configuration,
+     * the record's source and its stream: the log name, the monitored
+     * resource, and the workload labels. It used to be rendered per record --
+     * six escaped values and a dozen measured key literals -- which made JSON
+     * escaping a fifth of the agent's instructions on a Cloud Logging drill.
+     * Rendered once per file now and copied per record, which is the trick
+     * the Loki sink plays with its identity metadata.
+     *
+     * The facts pointer is part of the key because the resource carries the
+     * project, cluster and location, and those arrive from the metadata
+     * server after the sink already exists. */
+    buf              id_memo;
+    const source    *id_src;
+    ino_t            id_ino;
+    uint32_t         id_wgen;
+    log_stream       id_stream;
+    const gce_facts *id_facts;
+
     metric *m_writes;
     metric *m_retries;
     metric *m_bytes;
@@ -259,39 +277,112 @@ static int encode_payload(buf *b, const record *r)
     return buf_puts_lit(b, "}");
 }
 
+/* Decimal digits of v at p, which needs room for twenty. Returns how many.
+ * Written out rather than left to snprintf: this runs on every record, and
+ * parsing a format string to learn it says "%llu" was three percent of the
+ * agent on the drill. */
+static size_t put_u64(char *p, uint64_t v)
+{
+    char   tmp[20];
+    size_t n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v);
+    for (size_t i = 0; i < n; i++)
+        p[i] = tmp[n - 1 - i];
+    return n;
+}
+
 /* Stable across restarts, unique within a node: the same record replayed from
  * the same checkpoint produces the same identifier, which is exactly what
  * Cloud Logging deduplicates on. */
 static int encode_insert_id(gcp_sink *gs, buf *b, const record *r)
 {
-    /* The API caps insertId at 128 characters. The two numbers need at most 40
-     * between them, so the node name is what gets trimmed -- and it only has
-     * to separate nodes, which the first 80 characters of a Kubernetes node
-     * name do. */
-    char id[128];
-    snprintf(id, sizeof(id), "%.72s-%llu-%lu-%llu", node_of(gs),
-             (unsigned long long)r->src->ino, (unsigned long)r->seek_gen,
-             (unsigned long long)r->end_offset);
+    /* The API caps insertId at 128 characters. The three numbers need at most
+     * 60 between them, so the node name is what gets trimmed -- and it only
+     * has to separate nodes, which the first 72 characters of a Kubernetes
+     * node name do. */
+    char        id[128];
+    const char *node = node_of(gs);
+    size_t      n    = strlen(node);
+    if (n > 72)
+        n = 72;
+    memcpy(id, node, n);
+    id[n++] = '-';
+    n += put_u64(id + n, (uint64_t)r->src->ino);
+    id[n++] = '-';
+    n += put_u64(id + n, (uint64_t)r->seek_gen);
+    id[n++] = '-';
+    n += put_u64(id + n, (uint64_t)r->end_offset);
+
     if (buf_puts_lit(b, "\"insertId\":") != 0)
         return -1;
-    return put_json_str(b, id, strlen(id));
+    return put_json_str(b, id, n);
+}
+
+/* The constant half of an entry, built once per file and copied thereafter.
+ * The keys are in a different order than they were written by hand -- labels
+ * now sit beside the resource rather than after the timestamp -- because a
+ * JSON object is unordered and this is what makes the constant part one
+ * contiguous run of bytes. */
+static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
+{
+    const gce_facts *f = gcemeta_facts(gs->meta);
+
+    if (gs->id_src != r->src || gs->id_ino != r->src->ino ||
+        gs->id_wgen != r->src->workload_gen || gs->id_stream != r->stream ||
+        gs->id_facts != f) {
+        gs->id_src      = NULL; /* poisoned until the build below succeeds */
+        gs->id_memo.len = 0;
+
+        /* One log per stream, which is what makes "show me stderr" a query
+         * rather than a filter. The id is a bare word, so nothing here needs
+         * escaping. */
+        char log_name[512];
+        snprintf(log_name, sizeof(log_name), "projects/%s/logs/%s", or_empty(project_of(gs)),
+                 r->stream == LOG_STREAM_STDERR ? "stderr" : "stdout");
+
+        if (buf_puts_lit(&gs->id_memo, "{") != 0 ||
+            put_kv(&gs->id_memo, "logName", log_name) != 0)
+            return false;
+        if (buf_puts_lit(&gs->id_memo, ",") != 0 ||
+            encode_resource(gs, &gs->id_memo, r) != 0)
+            return false;
+
+        /* The workload, as entry labels. Not part of the monitored resource:
+         * k8s_container has a fixed label set and none of these are in it, so
+         * they go where user-defined facts go and stay queryable as
+         * labels.app, labels.instance and labels.component. */
+        bool any = false;
+        for (unsigned d = 0; d < WL_COUNT; d++) {
+            if (!r->src->workload[d])
+                continue;
+            if (put_str(&gs->id_memo, any ? "," : ",\"labels\":{") != 0 ||
+                put_kv(&gs->id_memo, WORKLOAD_KEYS[d], r->src->workload[d]) != 0)
+                return false;
+            any = true;
+        }
+        if (any && buf_puts_lit(&gs->id_memo, "}") != 0)
+            return false;
+
+        gs->id_src    = r->src;
+        gs->id_ino    = r->src->ino;
+        gs->id_wgen   = r->src->workload_gen;
+        gs->id_stream = r->stream;
+        gs->id_facts  = f;
+    }
+    return buf_append(b, gs->id_memo.p, gs->id_memo.len) == 0;
 }
 
 static int encode_entry(gcp_sink *gs, buf *b, const record *r)
 {
     char ts[40];
-    char log_name[512];
 
     size_t ts_len = rfc3339_format(r->ts_ns, ts, sizeof(ts));
 
-    /* One log per stream, which is what makes "show me stderr" a query rather
-     * than a filter. The id is a bare word, so nothing here needs escaping. */
-    snprintf(log_name, sizeof(log_name), "projects/%s/logs/%s", or_empty(project_of(gs)),
-             r->stream == LOG_STREAM_STDERR ? "stderr" : "stdout");
-
-    if (buf_puts_lit(b, "{") != 0 || put_kv(b, "logName", log_name) != 0)
-        return -1;
-    if (buf_puts_lit(b, ",") != 0 || encode_resource(gs, b, r) != 0)
+    /* The log name, the resource and the labels, from the per-file memo. */
+    if (!entry_prefix(gs, b, r))
         return -1;
     if (buf_puts_lit(b, ",\"timestamp\":") != 0 || put_json_str(b, ts, ts_len) != 0)
         return -1;
@@ -300,22 +391,6 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
 
     const char *sev = gcp_severity(r->severity);
     if (sev && (buf_puts_lit(b, ",") != 0 || put_kv(b, "severity", sev) != 0))
-        return -1;
-
-    /* The workload, as entry labels. Not part of the monitored resource:
-     * k8s_container has a fixed label set and none of these are in it, so they
-     * go where user-defined facts go and stay queryable as labels.app,
-     * labels.instance and labels.component. */
-    bool any = false;
-    for (unsigned d = 0; d < WL_COUNT; d++) {
-        if (!r->src->workload[d])
-            continue;
-        if (put_str(b, any ? "," : ",\"labels\":{") != 0 ||
-            put_kv(b, WORKLOAD_KEYS[d], r->src->workload[d]) != 0)
-            return -1;
-        any = true;
-    }
-    if (any && buf_puts_lit(b, "}") != 0)
         return -1;
 
     if (buf_puts_lit(b, ",") != 0 || encode_payload(b, r) != 0)
@@ -770,6 +845,7 @@ static void gcp_destroy(sink *s)
     free(gs->cfg_cluster);
     free(gs->cfg_location);
     buf_free(&gs->body);
+    buf_free(&gs->id_memo);
     free(gs);
 }
 
