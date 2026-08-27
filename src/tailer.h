@@ -131,8 +131,19 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked);
 
 /* Emits a multiline group whose flush timeout has passed. Returns true when a
  * group is still open afterwards -- either because nothing was due or because
- * the emission was refused -- so the caller knows to come back. */
+ * the emission was refused -- so the caller knows to come back. Counts a cut
+ * only for a group of more than one line on a file that has not ended: a
+ * group of one is a complete record the timeout severed nothing from. */
 bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms);
+
+/* Closes the open group of a file that has ended -- rotated away or deleted,
+ * and drained to end of file. The next entry, which is what normally closes
+ * a group, starts the successor file instead, so there is nothing to wait
+ * for and nothing is counted as cut. Partial-line residue is left alone: a
+ * write racing the rename can still complete it, which the linger before
+ * tailer_flush() allows for. Returns false when the emission was refused,
+ * so the caller comes back. */
+bool tailer_flush_eof(tailer *t, source *src);
 
 /* Flushes every kind of half-assembled state as records. Used when a file is
  * retired so a container's last, unterminated entry is not silently lost.

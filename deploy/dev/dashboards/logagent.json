@@ -1992,7 +1992,7 @@
     {
       "type": "timeseries",
       "title": "Multiline joins",
-      "description": "Stack traces and the like arriving as one event instead of forty.  \n\n_Top 8 containers, and only those that produced anything in the window. A container that has been silent is not drawn._",
+      "description": "Stack traces and the like arriving as one event instead of forty. A `cut` series is a join a limit ended: the group was still growing when max_lines, max_bytes or the flush timeout closed it.  \n\n_Top 8 containers, and only those that produced anything in the window. A container that has been silent is not drawn._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

@@ -1177,7 +1177,13 @@ parse:
 
 A group is normally closed by the next line that starts one. `flush_timeout` closes it when a
 container falls silent instead, and `max_lines` / `max_bytes` close it when something runs
-away. Groups never span the boundary between `stdout` and `stderr`.
+away. A file that rotates away closes its last group the moment the drain reaches end of
+file — the next line lives in the successor file, so there is nothing to wait for. Groups
+never span the boundary between `stdout` and `stderr`.
+
+`logagent_multiline_cut_total` counts the joins these limits end: a group of more than one
+line closed by the timeout or by a cap rather than by its next entry. A group of one line
+closed the same way is a complete record that lost nothing, and moves no counter.
 
 Lines held in an open group are safe across a crash: a group's bytes always sit after the end
 offset of every record that has been acknowledged, so the checkpoint cannot advance past them.

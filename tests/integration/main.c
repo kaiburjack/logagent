@@ -2521,6 +2521,50 @@ static void scenario_multiline_max_lines(void)
     env_done(&e);
 }
 
+/* A rotated file's last group closes when the drain reaches end of file, not
+ * when the flush timeout expires: the successor line lives in the next file,
+ * so there is nothing to wait for and nothing to count as cut. The timeout
+ * here is deliberately far beyond the waits below -- the record arriving at
+ * all proves it was the drain, not the timer, that shipped it. */
+static void scenario_rotation_closes_the_last_group(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = multiline_env(&e, "    default: timestamp\n    flush_timeout: 60s\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "2026-08-21 09:00:00 first");
+    it_append_cri(log, TS, "stdout", "F", "2026-08-21 09:00:01 second");
+    /* "second" closes "first" and stays open, waiting for a successor. */
+    if (!expect_lines(&e, 1, 8000))
+        goto out;
+
+    char rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-090002", log);
+    CHECK(rename(log, rotated) == 0);
+    it_append_cri(log, TS, "stdout", "F", "2026-08-21 09:00:03 third");
+
+    /* "second"'s successor is "third" -- in the next file. Only the drain
+     * reaching the rotated file's end can ship "second" before the 60s
+     * timer would. */
+    if (expect_lines(&e, 2, 8000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "2026-08-21 09:00:01 second"));
+        it_free_lines(&l);
+
+        unsigned long long cut = 0;
+        it_metric(e.port, "logagent_multiline_cut_total", &cut);
+        CHECK_U64(cut, 0);
+    }
+
+out:
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 /* Different containers, different languages: the rule list picks per file. */
 static void scenario_multiline_per_container_rules(void)
 {
@@ -9385,6 +9429,7 @@ int main(int argc, char **argv)
     test_run("multiline timestamp mode", scenario_multiline_timestamp_mode);
     test_run("multiline pattern mode", scenario_multiline_pattern_mode);
     test_run("multiline max_lines cuts", scenario_multiline_max_lines);
+    test_run("rotation closes the last group", scenario_rotation_closes_the_last_group);
     test_run("multiline per-container rules", scenario_multiline_per_container_rules);
     test_run("SIGHUP reload changes routing", scenario_reload_changes_routing);
     test_run("reload rejects a bad config", scenario_reload_rejects_bad_config);

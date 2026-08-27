@@ -44,7 +44,7 @@ bool tailer_init(tailer *t, size_t read_chunk, size_t max_line_bytes, size_t max
                         "Records assembled from more than one line.", KEYS, SOURCE_LABEL_COUNT);
     t->fam[TM_JOIN_LIMIT] =
         metrics_definev("logagent_multiline_cut_total", METRIC_COUNTER,
-                        "Multiline groups closed by a size, line or time limit rather than by "
+                        "Joined groups closed by a size, line or time limit rather than by "
                         "the next entry starting.",
                         KEYS, SOURCE_LABEL_COUNT);
 
@@ -254,16 +254,17 @@ static bool group_append(tailer *t, source *src, const entry *e)
 /* Opens a group on this entry, honouring the caps from the very first line:
  * max_lines of one, or an opening line already at max_bytes, closes the
  * group at exactly this line -- the append-side check never sees a group
- * of one. A refused flush leaves the group open for a later tick; the line
- * itself is consumed either way. */
+ * of one. Closing a group of one is not a cut: the line inside is a complete
+ * record and nothing was severed from it, so no counter moves here. A
+ * refused flush leaves the group open for a later tick; the line itself is
+ * consumed either way. */
 static bool group_open_capped(tailer *t, source *src, entry *e, const multiline_rule *r)
 {
     if (!group_open(src, e))
         return emit_entry(t, e);
-    if (((r->max_lines && src->join_lines >= r->max_lines) ||
-         (r->max_bytes && src->joined.len >= r->max_bytes)) &&
-        flush_group(t, src))
-        metric_inc(tm(t, src, TM_JOIN_LIMIT));
+    if ((r->max_lines && src->join_lines >= r->max_lines) ||
+        (r->max_bytes && src->joined.len >= r->max_bytes))
+        flush_group(t, src);
     return true;
 }
 
@@ -393,9 +394,18 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
     if (now_ms < src->join_deadline_ms)
         return true;
 
+    /* A cut is a join the timeout ended: a group of one line is a complete
+     * record that merely had no successor yet, so shipping it severs nothing.
+     * And a file that rotated away and drained holds a record whose successor
+     * starts the next file -- the watcher closes that group the moment the
+     * drain ends, so reaching the deadline here means only that the emission
+     * was refused then. Either way the file ended; no limit acted. */
+    uint32_t lines      = src->join_lines;
+    bool     file_ended = src->retired && src->eof && !src->maybe_more;
     if (!flush_group(t, src))
         return true; /* refused: the group survives and we try again */
-    metric_inc(tm(t, src, TM_JOIN_LIMIT));
+    if (lines > 1 && !file_ended)
+        metric_inc(tm(t, src, TM_JOIN_LIMIT));
     return false;
 }
 
@@ -697,5 +707,14 @@ bool tailer_flush(tailer *t, source *src)
         buf_reset(&src->partial[pi]);
         buf_shrink(&src->partial[pi], 2 * e.msg_len);
     }
+    return flush_group(t, src);
+}
+
+bool tailer_flush_eof(tailer *t, source *src)
+{
+    /* Only the group. The torn residue in `pending` and `partial` stays put:
+     * a write racing the rename can still complete it, which is what the
+     * linger before tailer_flush() exists for. The group holds complete
+     * lines, so there is nothing a late write could make more whole. */
     return flush_group(t, src);
 }

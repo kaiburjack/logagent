@@ -806,6 +806,18 @@ static void reap(watcher *w)
     for (uint32_t i = 0; i < w->count;) {
         source *src = w->sources[i];
 
+        /* A retired file drained to its end has no next entry: the line that
+         * would close its open multiline group starts the successor file
+         * instead. The group is closed the moment the drain ends rather than
+         * when the flush timeout expires -- its records are complete, so the
+         * timeout would be a wait for something that cannot happen, and its
+         * cut counter would claim a cut that never was. The linger below
+         * still holds the *file* open: a write racing the rename appends
+         * complete lines, which open a new group and are closed here again
+         * on a later pass. A refused flush is retried the same way. */
+        if (src->retired && src->fd >= 0 && src->eof && !src->maybe_more && src->join_active)
+            tailer_flush_eof(&w->t, src);
+
         /* `eof` means the last read came back empty, which is not the same as
          * the file being finished: whoever holds the descriptor may write to
          * it after the rename, and closing here drops the inotify watch along

@@ -307,7 +307,8 @@ static void test_node_error_dump_is_one_record(void)
 /* --- group caps ------------------------------------------------------ */
 
 /* max_lines: 1 means every group closes at its opening line; the cap holds
- * from the first line, not one line late. */
+ * from the first line, not one line late. And a group of one closed by its
+ * cap is not a cut -- each line ships whole -- so the counter stays put. */
 static void test_group_capped_at_its_first_line(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -316,6 +317,8 @@ static void test_group_capped_at_its_first_line(void)
     tailer t;
     sink   s;
     tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
     source *src =
         feed(&t, TS " stdout F head\n" TS " stdout F   indented one\n" TS " stdout F tail\n");
     CHECK(tailer_flush(&t, src));
@@ -323,6 +326,7 @@ static void test_group_capped_at_its_first_line(void)
     CHECK_STR(s.msg[0], "head");
     CHECK_STR(s.msg[1], "  indented one");
     CHECK_STR(s.msg[2], "tail");
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
     source_release(src);
     tailer_free(&t);
 }
@@ -409,6 +413,90 @@ static void test_flush_expired_timing(void)
     tailer_free(&t);
 }
 
+/* The timeout closing a group of one line ships a complete record and cuts
+ * nothing; only a joined group -- more than one line -- counts. */
+static void test_flush_expired_counts_only_joined_groups(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+
+    source *src = feed(&t, TS " stdout F alone\n");
+    CHECK(!tailer_flush_expired(&t, src, UINT64_MAX / 2));
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK(!s.joined[0]);
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+    source_release(src);
+
+    src = feed(&t, TS " stdout F head\n" TS " stdout F   still going\n");
+    CHECK(!tailer_flush_expired(&t, src, UINT64_MAX / 2));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK(s.joined[1]);
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts + 1);
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* A rotated-away file drained to its end: tailer_flush_eof ships the group at
+ * once -- joined and whole -- and the cut counter stays put, because the
+ * record ended with the file. A refused emission leaves the group for the
+ * caller to come back to, like every other flush here. */
+static void test_flush_eof_ships_the_group_without_a_cut(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+
+    source *src = feed(&t, TS " stdout F head\n" TS " stdout F   under it\n");
+    CHECK_U64((uint64_t)s.n, 0); /* the group is open, waiting */
+
+    s.refuse = 1;
+    CHECK(!tailer_flush_eof(&t, src)); /* refused: the group survives */
+    CHECK(tailer_has_buffered(src));
+
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK(s.joined[0]);
+    CHECK_STR(s.msg[0], "head\n  under it");
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* The straggler path: the deadline passes on a file that rotated away and
+ * drained -- the flush at drain time was refused -- and the timer ships the
+ * joined group without counting a cut, because the file ending is not a
+ * limit acting. */
+static void test_flush_expired_on_a_finished_file(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+
+    source *src = feed(&t, TS " stdout F head\n" TS " stdout F   under it\n");
+    src->retired = true;
+    CHECK(src->eof); /* feed() drains, so the file has ended */
+
+    CHECK(!tailer_flush_expired(&t, src, UINT64_MAX / 2));
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK(s.joined[0]);
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* A file that shrank was truncated in place; reading restarts from zero and
  * the content written after the truncation is not lost. */
 static void test_shrunken_file_restarts(void)
@@ -451,5 +539,8 @@ void suite_tailer(void)
     test_run("tailer/refused-flush-keeps-join", test_refused_group_flush_keeps_the_join);
     test_run("tailer/refused-partial-once", test_refused_partial_close_not_doubled);
     test_run("tailer/flush-expired-timing", test_flush_expired_timing);
+    test_run("tailer/flush-expired-counts-joins-only", test_flush_expired_counts_only_joined_groups);
+    test_run("tailer/flush-eof-not-a-cut", test_flush_eof_ships_the_group_without_a_cut);
+    test_run("tailer/flush-expired-finished-file", test_flush_expired_on_a_finished_file);
     test_run("tailer/shrunken-file-restarts", test_shrunken_file_restarts);
 }
