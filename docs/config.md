@@ -1369,7 +1369,9 @@ so the next batch buffer is served from the `brk` heap, where `free()` cannot
 return it at all. That is why trimming alone recovers 1.5 MB of the 3.1 MB and
 the other 2 MB reappears as heap. `malloc_trim()` releases the free pages
 inside the heap with `MADV_DONTNEED`, which is the only thing that hands them
-back. It runs once a minute, alongside the checkpoint GC.
+back. It runs once a minute, alongside the checkpoint GC -- and immediately
+after a deep sink queue drains, so the burst of records a sink outage freed is
+handed back within a second of the recovery instead of at the next minute.
 
 Both are glibc behaviours. musl -- what `make static` links against -- returns
 memory on its own, and `malloc_trim` is compiled out there.

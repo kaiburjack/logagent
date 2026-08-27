@@ -214,6 +214,9 @@ struct source {
      * starts far below it, because that setting is sized for the busiest file
      * on the node and every file would otherwise pay it. */
     uint32_t       ring_max;
+    /* The deepest the ring has actually run since it last drained dry, which
+     * is what an empty ring's capacity decays towards -- see source_ack. */
+    uint32_t       ring_hw;
     uint64_t       ring_head;
     uint64_t       ring_tail;
     uint64_t       safe_offset;

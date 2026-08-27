@@ -124,6 +124,38 @@ static void test_ring_full_is_backpressure(void)
     source_release(s);
 }
 
+/* A ring grown by a deep backlog decays once it drains: the cycle right
+ * after the burst still remembers the burst's depth and keeps the capacity,
+ * and the first quiet cycle after that shrinks it to twice its actual need.
+ * A ring already sized to its flow never shrinks below where it started. */
+static void test_ring_decays_after_a_burst(void)
+{
+    source  *s = make_source(8192);
+    uint64_t seq[2048];
+
+    /* The burst: a sink outage's worth of unacknowledged records. */
+    for (int i = 0; i < 2048; i++)
+        CHECK(source_track(s, (uint64_t)(i + 1) * 10, &seq[i]));
+    CHECK(s->ring_cap >= 2048);
+    for (int i = 0; i < 2048; i++)
+        source_ack(s, seq[i]);
+    /* Drained, but this cycle's high-water was the burst itself. */
+    CHECK(s->ring_cap >= 2048);
+
+    /* One quiet cycle later the capacity follows the actual need down. */
+    uint64_t one;
+    CHECK(source_track(s, 99999, &one));
+    source_ack(s, one);
+    CHECK_U64(s->ring_cap, SOURCE_RING_MIN);
+
+    /* And never below its floor: quiet cycles keep a small ring put. */
+    CHECK(source_track(s, 100009, &one));
+    source_ack(s, one);
+    CHECK_U64(s->ring_cap, SOURCE_RING_MIN);
+
+    source_release(s);
+}
+
 static void test_ring_wraps(void)
 {
     source *s = make_source(4);
@@ -613,6 +645,7 @@ void suite_source(void)
     test_run("source/ring-out-of-order", test_ring_out_of_order);
     test_run("source/ring-full-backpressure", test_ring_full_is_backpressure);
     test_run("source/ring-wraps", test_ring_wraps);
+    test_run("source/ring-decays-after-a-burst", test_ring_decays_after_a_burst);
     test_run("source/late-ack-harmless", test_late_ack_is_harmless);
     test_run("source/seek-discards-inflight", test_seek_discards_inflight);
     test_run("record/release-acks", test_record_release_acks);

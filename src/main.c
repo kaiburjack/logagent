@@ -114,6 +114,13 @@ typedef struct {
     loop_timer *tick_bound; /* callback-less: bounds the sleep to the ticks' nearest deadline */
     uint64_t    checkpoint_ticks;
     uint64_t    start_mono_ms;
+#if defined(__GLIBC__)
+    /* Whether the sink queues have been deep since the last drain-triggered
+     * trim, and when that trim last ran -- see sample_gauges. Glibc only,
+     * like the trim itself: musl returns memory on its own. */
+    bool     queues_were_deep;
+    uint64_t last_drain_trim_ms;
+#endif
 
     bool     ready;
     uint64_t start_real_ns;
@@ -1168,6 +1175,31 @@ static void sample_gauges(void *ud)
      * exist when there is no watcher to register it. */
     for (unsigned i = 0; i < a->sink_count; i++)
         sink_sample_gauges(a->sinks[i]);
+
+#if defined(__GLIBC__)
+    /* A drained backlog is handed back at once rather than at the minute.
+     * The records a sink outage queued are freed in one burst when the sink
+     * recovers, and the pages under them would otherwise sit resident until
+     * the next housekeeping trim -- which is exactly the minute in which
+     * someone watches the graph to see whether the memory comes back. Deep
+     * then near-empty is the signature of that burst; the spacing keeps a
+     * busy sink that legitimately cycles its queue from paying for a trim
+     * every second. */
+    enum { QUEUE_DEEP_BYTES = 4u << 20 };
+    uint64_t queued = 0;
+    for (unsigned i = 0; i < a->sink_count; i++)
+        queued += rqueue_bytes(&a->sinks[i]->q);
+    if (queued > QUEUE_DEEP_BYTES) {
+        a->queues_were_deep = true;
+    } else if (a->queues_were_deep && queued < QUEUE_DEEP_BYTES / 16) {
+        uint64_t now = now_mono_ms();
+        if (now - a->last_drain_trim_ms >= 30000) {
+            a->queues_were_deep   = false;
+            a->last_drain_trim_ms = now;
+            malloc_trim(0);
+        }
+    }
+#endif
 }
 
 static void on_checkpoint_timer(void *ud)

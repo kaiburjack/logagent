@@ -280,6 +280,10 @@ bool source_track(source *src, uint64_t end_offset, uint64_t *out_seq)
     slot->done          = false;
     slot->used          = true;
     *out_seq            = seq;
+
+    uint32_t inflight = source_inflight(src);
+    if (inflight > src->ring_hw)
+        src->ring_hw = inflight;
     return true;
 }
 
@@ -347,6 +351,34 @@ void source_resolve_workload(source *src, const struct pod_meta *meta,
     }
 }
 
+/* The ring grows to what a sink outage needs and would otherwise keep that
+ * capacity for the life of the file: after one deep queue, every busy file
+ * holds an inflight_per_file-sized ring, allocated at the heap's worst
+ * moment and pinning its pages against malloc_trim long after the queue has
+ * drained. So an empty ring decays -- to twice the deepest it actually ran
+ * since it last drained dry, never below where a ring starts. Steady flow
+ * pays nothing: the ring is already no larger than twice its need, and the
+ * decay right after the drain itself is a no-op because that cycle's
+ * high-water is the outage's. The shrink lands one quiet cycle later. */
+static void ring_decay(source *src)
+{
+    uint32_t want = round_up_pow2(2 * src->ring_hw);
+    if (want < SOURCE_RING_MIN)
+        want = SOURCE_RING_MIN;
+    if (want > src->ring_max)
+        want = src->ring_max;
+    src->ring_hw = 0;
+    if (want >= src->ring_cap)
+        return;
+
+    inflight_slot *ring = calloc(want, sizeof(*ring));
+    if (!ring)
+        return; /* the big ring still works; low memory is the wrong moment to insist */
+    free(src->ring);
+    src->ring     = ring;
+    src->ring_cap = want;
+}
+
 void source_ack(source *src, uint64_t seq)
 {
     /* Sequences below the head belong to a window that was already reaped, or
@@ -372,6 +404,9 @@ void source_ack(source *src, uint64_t seq)
         head->done = false;
         src->ring_head++;
     }
+
+    if (src->ring_head == src->ring_tail)
+        ring_decay(src);
 }
 
 void source_seek(source *src, uint64_t offset)
