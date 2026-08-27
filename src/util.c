@@ -553,29 +553,51 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
     if (len < 20)
         return false;
 
-    if (!is_digit(s[0]) || !is_digit(s[1]) || !is_digit(s[2]) || !is_digit(s[3]))
-        return false;
-    int year = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+    /* Consecutive lines land within the same second, so the civil front of
+     * the timestamp -- "2026-08-27T14:21:02" -- repeats for hundreds of lines
+     * while only the fraction moves. One memcmp against the last prefix
+     * replaces six field parses and their validation. The memo keys on the
+     * exact bytes, holds only prefixes that passed validation, and stores
+     * wall-clock seconds with no zone applied: the zone is part of the tail
+     * and is parsed fresh every time. Single-threaded, like everything here. */
+    static char    memo_prefix[19];
+    static bool    memo_ok;
+    static int64_t memo_wall;
 
-    int month, day, hour, minute, sec;
-    if (s[4] != '-' || !two_digits(s + 5, &month) || s[7] != '-' || !two_digits(s + 8, &day))
-        return false;
-    if (s[10] != 'T' && s[10] != 't' && s[10] != ' ')
-        return false;
-    if (!two_digits(s + 11, &hour) || s[13] != ':' || !two_digits(s + 14, &minute) ||
-        s[16] != ':' || !two_digits(s + 17, &sec))
-        return false;
+    int64_t wall;
+    if (memo_ok && memcmp(s, memo_prefix, sizeof(memo_prefix)) == 0) {
+        wall = memo_wall;
+    } else {
+        if (!is_digit(s[0]) || !is_digit(s[1]) || !is_digit(s[2]) || !is_digit(s[3]))
+            return false;
+        int year = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
 
-    if (month < 1 || month > 12 || day < 1 || day > days_in_month(year, month))
-        return false;
-    if (hour > 23 || minute > 59 || sec > 60)
-        return false;
-    if (sec == 60) /* leap second: clamp rather than reject */
-        sec = 59;
+        int month, day, hour, minute, sec;
+        if (s[4] != '-' || !two_digits(s + 5, &month) || s[7] != '-' || !two_digits(s + 8, &day))
+            return false;
+        if (s[10] != 'T' && s[10] != 't' && s[10] != ' ')
+            return false;
+        if (!two_digits(s + 11, &hour) || s[13] != ':' || !two_digits(s + 14, &minute) ||
+            s[16] != ':' || !two_digits(s + 17, &sec))
+            return false;
+
+        if (month < 1 || month > 12 || day < 1 || day > days_in_month(year, month))
+            return false;
+        if (hour > 23 || minute > 59 || sec > 60)
+            return false;
+        if (sec == 60) /* leap second: clamp rather than reject */
+            sec = 59;
+
+        wall = days_from_civil_cached(year, month, day) * 86400 + hour * 3600 + minute * 60 +
+               sec;
+        memcpy(memo_prefix, s, sizeof(memo_prefix));
+        memo_wall = wall;
+        memo_ok   = true;
+    }
 
     size_t   i    = 19;
     uint32_t frac = 0;
-    if (i < len && s[i] == '.') {
+    if (s[i] == '.') { /* s[19] exists: len >= 20 was checked at entry */
         i++;
         size_t start = i;
         /* The first digit is worth 1e8 ns, the ninth 1. Looked up rather than
@@ -620,8 +642,7 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
     if (i != len)
         return false;
 
-    int64_t secs = days_from_civil_cached(year, month, day) * 86400 + hour * 3600 +
-                   minute * 60 + sec - offset_sec;
+    int64_t secs = wall - offset_sec;
     if (secs < 0) /* pre-epoch timestamps are not something we ship */
         return false;
     /* Nanoseconds in a uint64 run out on 2554-07-21, and the year here comes

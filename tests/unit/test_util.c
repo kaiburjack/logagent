@@ -198,6 +198,15 @@ static void test_rfc3339_parse(void)
     CHECK(rfc3339_parse("2024-02-29T00:00:00Z", 20, &ns));
     CHECK(!rfc3339_parse("2023-02-29T00:00:00Z", 20, &ns));
     CHECK(!rfc3339_parse("2100-02-29T00:00:00Z", 20, &ns)); /* not a leap year */
+
+    /* The same-second memo: one prefix, several tails, one of them garbage.
+     * A bad tail after a cached prefix must fail without poisoning it. */
+    CHECK(rfc3339_parse("2026-08-21T00:00:00.100000000Z", 30, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u + 100000000u);
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00.1x", 22, &ns));
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00.", 20, &ns));
+    CHECK(rfc3339_parse("2026-08-21T00:00:00.2+01:00", 27, &ns));
+    CHECK_U64(ns, (T_20260821 - 3600) * 1000000000u + 200000000u);
 }
 
 static void test_rfc3339_reject(void)

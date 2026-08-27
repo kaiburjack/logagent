@@ -112,6 +112,10 @@ typedef struct {
      * catches a source replaced at the same address, the generation a pod
      * relabelled under a running batch. */
     buf           id_memo;
+    /* severity=NAME as an encoded metadata pair, one buf per severity ever
+     * shipped: eight possible values against millions of records, so the
+     * escaping and length arithmetic run once each. */
+    buf sev_memo[LOG_SEV_FATAL + 1];
     const source *id_src;
     ino_t         id_ino;
     uint32_t      id_wgen;
@@ -464,6 +468,17 @@ static bool put_identity_str(loki_sink *ls, const char *key, const char *val)
     return put_metadata_raw(ls, key, strlen(key), val, strlen(val));
 }
 
+static bool put_severity(loki_sink *ls, log_severity sev)
+{
+    buf *m = &ls->sev_memo[sev];
+    if (m->len == 0) {
+        const char *name = log_severity_name(sev);
+        if (!put_metadata_raw_to(m, "severity", sizeof("severity") - 1, name, strlen(name)))
+            return false;
+    }
+    return buf_append(&ls->raw, m->p, m->len) == 0;
+}
+
 /* The identity facts the label set left out. Sending them as metadata costs a
  * few dozen bytes per entry and keeps "which pod was that" answerable without
  * multiplying the number of streams by the number of pods. */
@@ -540,8 +555,7 @@ static bool encode_entry(loki_sink *ls, const record *r)
         if (!identity_metadata(ls, r))
             return false;
 
-        if (r->severity != LOG_SEV_UNKNOWN &&
-            !put_identity_str(ls, "severity", log_severity_name(r->severity)))
+        if (r->severity != LOG_SEV_UNKNOWN && !put_severity(ls, r->severity))
             return false;
         /* Only when true, and only because they explain a surprising line:
          * a truncated message, one rebuilt from CRI partials, or a stack trace
@@ -886,6 +900,8 @@ static void loki_destroy(sink *s)
     buf_free(&ls->raw);
     buf_free(&ls->packed);
     buf_free(&ls->id_memo);
+    for (size_t i = 0; i < LA_ARRAY_LEN(ls->sev_memo); i++)
+        buf_free(&ls->sev_memo[i]);
     free(ls);
 }
 

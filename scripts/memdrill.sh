@@ -86,7 +86,7 @@ if [ -z "$PROF" ]; then
   awk '/^[0-9a-f]+-[0-9a-f]+ /{n=$6; if(n=="")n="[anon-mmap]"} /^Rss:/{r[n]+=$2} END{for(k in r) if(r[k]>64) printf "%9d kB  %s\n", r[k], k}' /proc/$PID/smaps | sort -rn | head -8
   awk '/^VmRSS/{printf "%9s kB  TOTAL\n", $2}' /proc/$PID/status
   wget -qO- http://127.0.0.1:19621/metrics 2>/dev/null | awk '
-    /^logagent_records_live_bytes |^logagent_records_live |^logagent_sink_queue_bytes|^logagent_files_open /{printf "  %-40s %s\n", $1, $2}'
+    /^logagent_records_live_bytes[ {]|^logagent_records_live[ {]|^logagent_sink_queue_bytes|^logagent_files_open[ {]/{printf "  %-40s %s\n", $1, $2}'
 fi
 kill -TERM $PID 2>/dev/null || true
 wait $PID 2>/dev/null || true

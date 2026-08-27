@@ -50,9 +50,9 @@ sleep 1
 m() { wget -qO- http://127.0.0.1:19631/metrics 2>/dev/null; }
 
 sample() {
-    blocks=$(m | awk '$1 == "logagent_alloc_blocks_live" { print $2 }')
-    heap=$(m | grep -F 'logagent_heap_bytes{state="in_use"}' | awk '{ print $2 }')
-    files=$(m | awk '$1 == "logagent_files_open" { print $2 }')
+    blocks=$(m | awk '$1 ~ /^logagent_alloc_blocks_live/ { print $2 }')
+    heap=$(m | grep '^logagent_heap_bytes{' | grep -F 'state="in_use"' | awk '{ print $2 }')
+    files=$(m | awk '$1 ~ /^logagent_files_open/ { print $2 }')
     series=$(m | grep -c '^logagent_' || true)
     rss=$(awk '/^VmRSS/ { print $2 }' /proc/$PID/status)
     pos=$(wc -c < $R/positions 2>/dev/null || echo 0)

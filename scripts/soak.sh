@@ -51,12 +51,26 @@ NODE_NAME=soak-node build/logagent -c "$ROOT/config.yaml" -p "$ROOT/positions" -
     2> "$ROOT/agent.log" &
 pid=$!
 
+# A series by family name and one required label pair, whatever other labels
+# it carries and in whatever order: every series wears the role label now.
+get() {
+    fam=${1%%\{*}
+    pair=$(printf '%s' "$1" | sed -n 's/^[^{]*{\(.*\)}$/\1/p')
+    printf '%s\n' "$m" | awk -v fam="$fam" -v pair="$pair" '
+        substr($0, 1, length(fam)) == fam {
+            c = substr($0, length(fam) + 1, 1)
+            if (c != " " && c != "{") next
+            if (pair != "" && index($0, pair) == 0) next
+            print $2; exit
+        }'
+}
+
 peak=0
 sent=0
 for i in $(seq 1 600); do
     m=$(curl -s "http://$ADDR/metrics" 2>/dev/null || true)
-    sent=$(printf '%s' "$m" | sed -n 's/^logagent_sink_sent_total{sink="loki"} \([0-9]*\)$/\1/p')
-    rss=$(printf '%s' "$m" | sed -n 's/^logagent_resident_memory_bytes \([0-9]*\)$/\1/p')
+    sent=$(get 'logagent_sink_sent_total{sink="loki"}')
+    rss=$(get 'logagent_resident_memory_bytes')
     [ -n "$rss" ] && [ "$rss" -gt "$peak" ] && peak=$rss
     [ -n "$sent" ] && [ "$sent" -ge "$LINES" ] && break
     sleep 0.25
@@ -64,7 +78,6 @@ done
 end=$(date +%s%N)
 
 m=$(curl -s "http://$ADDR/metrics")
-get() { printf '%s' "$m" | sed -n "s/^$1 \([0-9]*\)\$/\1/p"; }
 
 elapsed_ms=$(( (end - start) / 1000000 ))
 echo "  delivered      : ${sent:-0} / $LINES"

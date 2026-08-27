@@ -35,8 +35,9 @@
 set -e
 ulimit -n 4096 2>/dev/null || true
 R=/tmp/allocdrill
-N=${N:-16}          # containers
+N=${N:-16}           # containers
 LINES=${LINES:-4000} # lines per container
+FORMAT=${FORMAT:-json} # json | logfmt | spring -- which parser the corpus exercises
 
 rm -rf $R; mkdir -p $R/pods
 i=0
@@ -44,10 +45,26 @@ while [ $i -lt $N ]; do
   i=$((i+1))
   d=$R/pods/ns${i}_pod${i}_$(printf '%08d-0000-0000-0000-000000000000' $i)/app
   mkdir -p "$d"
-  awk -v n="$LINES" -v c="$i" 'BEGIN{
-    for (j = 1; j <= n; j++)
-      printf "2026-08-23T10:00:00.000000000Z stdout F {\"level\":\"info\",\"msg\":\"line %d container %d\",\"response_code\":200,\"duration\":12}\n", j, c
-  }' > "$d/0.log"
+  if [ "$FORMAT" = logfmt ]; then
+    # The shape Grafana's own components write: a level, a zoned ts= the
+    # parser must believe, a quoted message, and a handful of plain pairs.
+    awk -v n="$LINES" -v c="$i" 'BEGIN{
+      for (j = 1; j <= n; j++)
+        printf "2026-08-23T10:00:00.000000000Z stdout F level=info ts=2026-08-23T10:00:00.000000000Z caller=flush.go:224 msg=\"completed chunk %d\" tenant=%d shards=12 duration=31.2ms success=true\n", j, c
+    }' > "$d/0.log"
+  elif [ "$FORMAT" = spring ]; then
+    # Spring Boot's default console pattern: wall-clock date, padded level,
+    # pid, thread in brackets, abbreviated logger, and prose.
+    awk -v n="$LINES" -v c="$i" 'BEGIN{
+      for (j = 1; j <= n; j++)
+        printf "2026-08-23T10:00:00.000000000Z stdout F 2026-08-23 10:00:00.000  INFO 1 --- [http-nio-8080-exec-4] c.e.demo.OrderController                : Completed order %d for customer %d in 3ms\n", j, c
+    }' > "$d/0.log"
+  else
+    awk -v n="$LINES" -v c="$i" 'BEGIN{
+      for (j = 1; j <= n; j++)
+        printf "2026-08-23T10:00:00.000000000Z stdout F {\"level\":\"info\",\"msg\":\"line %d container %d\",\"response_code\":200,\"duration\":12}\n", j, c
+    }' > "$d/0.log"
+  fi
 done
 TOTAL=$((N * LINES))
 
@@ -59,6 +76,12 @@ input:
   inflight_per_file: 8192
 enrich:
   workload_metrics: true
+# Harmless for the JSON corpus -- a line that parses as JSON never reaches
+# the text parser -- and what makes the text corpora exercise their parser
+# rather than shipping bare lines.
+parse:
+  text:
+    default: $([ "$FORMAT" = spring ] && echo spring || echo logfmt)
 buffer:
   max_bytes: 16MB
 sinks:
@@ -106,7 +129,10 @@ for line in open('/tmp/allocdrill/m.txt'):
     except ValueError:
         pass
 lines = sum(v for k, v in m.items() if k.startswith('logagent_lines_read_total'))
-alloc = m.get('logagent_alloc_calls_total{kind="allocate"}', 0)
+# Matched by family and label pair rather than the exact series name: every
+# series carries the role label now, and more labels may yet arrive.
+alloc = sum(v for k, v in m.items()
+            if k.startswith('logagent_alloc_calls_total') and 'kind="allocate"' in k)
 want  = float(sys.argv[3])
 print('lines read        %12.0f  of %.0f%s' % (lines, want, '' if lines >= want else '   INCOMPLETE'))
 print('allocations       %12.0f' % alloc)

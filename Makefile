@@ -559,6 +559,14 @@ bench-redact: tests/bench/bench_redact.c src/redact.c src/util.c
 	$(CC) $(CPPFLAGS) -O3 $(WARNINGS) -o $(BUILD)/bench_redact $^
 	$(BUILD)/bench_redact
 
+# One line of every supported format through its parser. Linked against the
+# build's own objects, so run it from a plain build, not an ASAN one.
+bench-text: tests/bench/bench_text.c $(OBJ_LIB) $(MBEDTLS_OBJ)
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(LDFLAGS) -o $(BUILD)/bench_text $< \
+	    $(OBJ_LIB) $(MBEDTLS_OBJ) $(LDLIBS)
+	$(BUILD)/bench_text
+
 valgrind: $(UNIT_BIN)
 	@command -v $(VALGRIND) >/dev/null || { echo "valgrind: not installed; skipping"; exit 0; }
 	@# The descriptor limit inside a container is often a billion, and valgrind

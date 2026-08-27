@@ -16,12 +16,31 @@ static json_value *parse_value(jparser *p, int depth);
 
 static json_value *value_new(jparser *p, json_kind kind)
 {
-    json_value *v = arena_calloc(p->a, sizeof(*v));
+    /* Not calloc: a node is allocated for every value of every line, and
+     * zeroing the whole union was a visible slice of the parse. The
+     * aggregate kinds start their arm empty here because their parsers
+     * append into it; every scalar parser writes its arm whole before the
+     * node is returned to anybody. */
+    json_value *v = arena_alloc(p->a, sizeof(*v));
     if (!v) {
         p->failed = true;
         return NULL;
     }
     v->kind = kind;
+    switch (kind) {
+    case JSON_OBJECT:
+        v->u.obj.first = NULL;
+        v->u.obj.last  = NULL;
+        v->u.obj.count = 0;
+        break;
+    case JSON_ARRAY:
+        v->u.arr.items = NULL;
+        v->u.arr.count = 0;
+        v->u.arr.cap   = 0;
+        break;
+    default:
+        break;
+    }
     return v;
 }
 
@@ -111,6 +130,50 @@ static bool parse_string(jparser *p, const char **out, size_t *out_len)
         return false;
     size_t start = p->i + 1;
 
+    /* Two regimes, decided by where the string ends. A short string -- every
+     * key, "info", most values -- closes within a couple of dozen bytes,
+     * where memchr's setup costs more than the walk it replaces: the plain
+     * window below resolves it. A long one -- a stack trace shipped as a
+     * JSON string -- is worth two memchr sweeps and a one-compare range
+     * check instead of a byte-state machine. Either way a clean string is
+     * borrowed and nothing is copied; anything carrying a backslash falls
+     * through to the decoding walk, which then always copies, because every
+     * escape consumes at least two input bytes and produces at most one
+     * code point. */
+    size_t probe = start;
+    size_t pstop = p->len < start + 24 ? p->len : start + 24;
+    while (probe < pstop) {
+        unsigned char c = (unsigned char)p->s[probe];
+        if (c == '"' || c == '\\' || c < 0x20)
+            break;
+        probe++;
+    }
+    if (probe < pstop && p->s[probe] == '"') { /* short and clean: borrow */
+        p->i     = probe + 1;
+        *out     = p->s + start;
+        *out_len = probe - start;
+        return true;
+    }
+    if (probe == pstop && pstop < p->len) {
+        /* Long: the window held no quote, escape or control byte; hunt the
+         * quote from here with memchr. A backslash before it would be the
+         * only thing able to escape it, so a second memchr settles that. */
+        const char *close = memchr(p->s + probe, '"', p->len - probe);
+        if (!close)
+            return false; /* unterminated */
+        size_t span_end = (size_t)(close - p->s);
+        if (!memchr(p->s + probe, '\\', span_end - probe)) {
+            const unsigned char *b = (const unsigned char *)p->s;
+            for (size_t j = probe; j < span_end; j++)
+                if (b[j] < 0x20)
+                    return false; /* raw control characters are not legal */
+            p->i     = span_end + 1;
+            *out     = p->s + start;
+            *out_len = span_end - start;
+            return true;
+        }
+    }
+
     size_t need = 0;
     size_t k    = start;
     for (; k < p->len && p->s[k] != '"'; k++) {
@@ -154,18 +217,6 @@ static bool parse_string(jparser *p, const char **out, size_t *out_len)
     }
     if (k >= p->len)
         return false; /* unterminated */
-
-    /* No escapes at all, which is every key and most values: the bytes the
-     * caller wants are already in the input, exactly as they are. Borrow them
-     * and copy nothing. The test is exact -- every escape consumes at least
-     * two input bytes and produces at most one code point, so `need` equals
-     * the raw span if and only if nothing was escaped. */
-    if (need == k - start) {
-        p->i     = k + 1;
-        *out     = p->s + start;
-        *out_len = need;
-        return true;
-    }
 
     /* Escapes, whose decoded bytes exist nowhere but here. */
     char *dst = arena_alloc(p->a, need + 1);
@@ -309,8 +360,9 @@ static json_value *parse_number(jparser *p)
         return NULL;
     v->u.num.raw     = raw;
     v->u.num.raw_len = n;
-    if (is_int)
-        v->u.num.is_int = int_from_span(raw, n, &v->u.num.i);
+    /* Written on every path: the node is no longer zeroed at birth, so a
+     * float leaving is_int untouched would leave it as garbage. */
+    v->u.num.is_int = is_int && int_from_span(raw, n, &v->u.num.i);
     return v;
 }
 
@@ -407,7 +459,7 @@ static json_value *parse_object(jparser *p, int depth)
         if (!val)
             return NULL;
 
-        json_member *m = arena_calloc(p->a, sizeof(*m));
+        json_member *m = arena_alloc(p->a, sizeof(*m));
         if (!m) {
             p->failed = true;
             return NULL;
@@ -415,6 +467,7 @@ static json_value *parse_object(jparser *p, int depth)
         m->key     = key;
         m->key_len = key_len;
         m->value   = val;
+        m->next    = NULL;
         if (v->u.obj.last)
             v->u.obj.last->next = m;
         else

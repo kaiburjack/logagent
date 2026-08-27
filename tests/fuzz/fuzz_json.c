@@ -29,9 +29,13 @@ static void walk(const json_value *v, unsigned depth)
             walk(m->value, depth + 1);
         }
         break;
-    case JSON_NULL:
     case JSON_BOOL:
         sink_bool(v->u.b);
+        break;
+    case JSON_NULL:
+        /* A null owns no arm, and value_new no longer zeroes nodes: there is
+         * nothing defined here to read, which every real consumer respects
+         * by switching on the kind first. */
         break;
     }
 }

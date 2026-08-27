@@ -51,10 +51,23 @@ static bool add_field(arena *scratch, parsed_line *out, const json_parse_config 
     return true;
 }
 
+/* What a key is made of, looked up rather than range-compared: the pair
+ * walkers run this on nearly every byte of every logfmt line the fleet
+ * writes. Filled once, from the entry points; single-threaded, per util.h. */
+static uint8_t g_keyclass[256];
+static bool    g_keyclass_ready;
+
+static void keyclass_init(void)
+{
+    for (unsigned c = 0; c < 256; c++)
+        g_keyclass[c] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+    g_keyclass_ready = true;
+}
+
 static bool key_char(char c)
 {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-           c == '_' || c == '.' || c == '-';
+    return g_keyclass[(unsigned char)c];
 }
 
 /* key=value, key="value with spaces". Anything that is not a pair is skipped
@@ -1087,30 +1100,42 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
 
     /* The context nginx appends -- ", client: 1.2.3.4, server: x, request:
      * "GET ...", host: "x"" -- lifted so a rule can route on it, with the
-     * message kept whole the way the access parsers keep theirs. */
-    static const char *const TAIL[] = { "client", "server", "request", "host",
-                                        "upstream", "referrer" };
-    for (size_t k = 0; k < LA_ARRAY_LEN(TAIL); k++) {
-        const char *key  = TAIL[k];
-        size_t      klen = strlen(key);
-        for (size_t at = i; at + klen + 4 < len; at++) {
-            if (line[at] != ',' || line[at + 1] != ' ')
+     * message kept whole the way the access parsers keep theirs. One pass:
+     * the commas are found once and each key claimed at most once, where a
+     * sweep of the whole line per key was most of what this parser cost.
+     * Fields land in line order, and a claimed value is stepped over, so a
+     * key spelled inside a quoted request can never be lifted from it. */
+    static const struct {
+        const char *name;
+        size_t      len;
+    } TAIL[] = { { "client", 6 }, { "server", 6 },   { "request", 7 },
+                 { "host", 4 },   { "upstream", 8 }, { "referrer", 8 } };
+    uint32_t claimed = 0;
+    for (size_t at = i; at + 3 < len; at++) {
+        if (line[at] != ',' || line[at + 1] != ' ')
+            continue;
+        for (size_t k = 0; k < LA_ARRAY_LEN(TAIL); k++) {
+            size_t klen = TAIL[k].len;
+            if ((claimed & (1u << k)) || line[at + 2] != TAIL[k].name[0])
                 continue;
-            if (memcmp(line + at + 2, key, klen) != 0 || line[at + 2 + klen] != ':' ||
-                line[at + 3 + klen] != ' ')
+            if (at + klen + 4 >= len || memcmp(line + at + 2, TAIL[k].name, klen) != 0 ||
+                line[at + 2 + klen] != ':' || line[at + 3 + klen] != ' ')
                 continue;
             size_t vs = at + 4 + klen;
             size_t ve = vs;
-            if (vs < len && line[vs] == '"') {
+            if (line[vs] == '"') {
                 vs++;
                 const char *q = memchr(line + vs, '"', len - vs);
                 ve            = q ? (size_t)(q - line) : len;
+                at            = ve; /* the byte after this is past the quote */
             } else {
                 while (ve < len && line[ve] != ',')
                     ve++;
+                at = ve - 1; /* re-inspect the comma that ended the value */
             }
             if (ve > vs)
-                add_field(scratch, out, cfg, key, klen, line + vs, ve - vs);
+                add_field(scratch, out, cfg, TAIL[k].name, klen, line + vs, ve - vs);
+            claimed |= 1u << k;
             break;
         }
     }
@@ -2785,6 +2810,8 @@ static bool line_is_pairs(const char *s, size_t len);
 bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out)
 {
+    if (!g_keyclass_ready)
+        keyclass_init();
     if (mode == TEXT_NONE || len == 0)
         return false;
 
@@ -2910,6 +2937,8 @@ static bool line_is_pairs(const char *s, size_t len)
 text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *line, size_t len,
                       parsed_line *out, text_mode hint)
 {
+    if (!g_keyclass_ready)
+        keyclass_init();
     if (len == 0)
         return TEXT_NONE;
 

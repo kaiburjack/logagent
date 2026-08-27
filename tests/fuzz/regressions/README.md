@@ -16,6 +16,8 @@ repository is not a cache.
 | `parse/huge-exponent-2` | the same, through a different magnitude |
 | `json/bad-unicode-escape` | `hex4`'s result went unchecked in the unescape pass, so a `\u` the measuring pass had rejected would have been a read of an uninitialised codepoint |
 | `json/lone-surrogate` | the surrogate-pair path, which the above sits in the middle of |
+| `json/bare-null` | when nodes stopped being zeroed at birth, a null's union arm became undefined -- and the fuzz walk was reading `u.b` for null and bool alike |
+| `json/null-member` | the same undefined arm, reached through an object member |
 
 To add one: drop the reproducer libFuzzer wrote (`corpus/<target>/crash-...`)
 in here under a name that says what it is, and fix the bug.
