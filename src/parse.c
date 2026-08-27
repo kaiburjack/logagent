@@ -225,10 +225,27 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
     copied_ref refs[PARSE_MAX_FIELDS];
     uint32_t   ref_count = 0;
 
+    /* The first bytes of each candidate list, as bits: most members of most
+     * objects are ordinary fields, and one AND per list spares its walk. */
+    uint32_t mmask = 0, tmask = 0, smask = 0;
+    for (uint32_t i = 0; i < cfg->message_key_count; i++)
+        mmask |= 1u << ((uint8_t)cfg->message_keys[i][0] & 31u);
+    for (uint32_t i = 0; i < cfg->time_key_count; i++)
+        tmask |= 1u << ((uint8_t)cfg->time_keys[i][0] & 31u);
+    for (uint32_t i = 0; i < cfg->severity_key_count; i++)
+        smask |= 1u << ((uint8_t)cfg->severity_keys[i][0] & 31u);
+
     for (const json_member *m = obj->u.obj.first; m; m = m->next) {
-        uint32_t mr = key_rank(cfg->message_keys, cfg->message_key_count, m->key, m->key_len);
-        uint32_t tr = key_rank(cfg->time_keys, cfg->time_key_count, m->key, m->key_len);
-        uint32_t sr = key_rank(cfg->severity_keys, cfg->severity_key_count, m->key, m->key_len);
+        uint32_t mr = UINT32_MAX, tr = UINT32_MAX, sr = UINT32_MAX;
+        if (m->key_len) {
+            uint32_t kbit = 1u << ((uint8_t)m->key[0] & 31u);
+            if (mmask & kbit)
+                mr = key_rank(cfg->message_keys, cfg->message_key_count, m->key, m->key_len);
+            if (tmask & kbit)
+                tr = key_rank(cfg->time_keys, cfg->time_key_count, m->key, m->key_len);
+            if (smask & kbit)
+                sr = key_rank(cfg->severity_keys, cfg->severity_key_count, m->key, m->key_len);
+        }
 
         if (mr < msg_rank && m->value->kind == JSON_STRING) {
             msg_member = m;

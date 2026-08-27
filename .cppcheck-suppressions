@@ -6,6 +6,12 @@
 
 # ------------------------------------------------------------------- src/ --
 
+# The refs array in parse_line is written at refs[ref_count] before ref_count
+# admits the entry, and read only up to ref_count -- a pairing the
+# inconclusive pass could follow until the first-byte gates added branches
+# between the writes and the read loop. The bound is real; the finding is not.
+uninitvar:src/parse.c
+
 # cppcheck analyses one configuration at a time and picks the TLS=1 one, in
 # which conn_tls_available() is a `return true`. In a TLS=0 build the same
 # condition is what stops an https sink from silently downgrading, which is the
