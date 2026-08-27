@@ -551,6 +551,14 @@ DEP += $(FUZZ_LIB_OBJ:.o=.d)
 # Slow -- twenty times slower -- so it runs the unit tests and not the
 # integration suite, which is mostly waiting anyway.
 VALGRIND ?= valgrind
+# How much a line costs the redactor, in nanoseconds, at the optimisation
+# level the release build uses. Built from sources rather than $(OBJ_LIB) so
+# a sanitised build directory cannot quietly hand it instrumented objects.
+bench-redact: tests/bench/bench_redact.c src/redact.c src/util.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) -O3 $(WARNINGS) -o $(BUILD)/bench_redact $^
+	$(BUILD)/bench_redact
+
 valgrind: $(UNIT_BIN)
 	@command -v $(VALGRIND) >/dev/null || { echo "valgrind: not installed; skipping"; exit 0; }
 	@# The descriptor limit inside a container is often a billion, and valgrind

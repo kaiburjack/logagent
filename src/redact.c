@@ -9,42 +9,82 @@
 
 #include "redact.h"
 
-/* The token class logfmt keys use (text.c's key_char): what a key looks like
- * wherever applications write pairs. Deliberately the same class the config
- * validates configured keys against, so a configured key can always be a
- * token this scanner produces. */
+/* Every character class the scanner asks about, as bits in one table, so the
+ * hot loops classify a byte with one load instead of a chain of range
+ * compares -- this runs on every byte of every line the fleet writes. Filled
+ * once; the agent is single-threaded by design (util.h). */
+enum {
+    C_KEY  = 1u << 0, /* [A-Za-z0-9_.-]: what a key token is made of (text.c's key_char) */
+    C_WORD = 1u << 1, /* [A-Za-z0-9]: the boundary class shapes respect */
+    C_B64  = 1u << 2, /* base64url */
+    C_BEAR = 1u << 3, /* RFC 6750 token68. '[' is deliberately absent, which is
+                       * what makes "Bearer [REDACTED]" scan to nothing on a
+                       * second pass. */
+    C_VEND = 1u << 4, /* ends an unquoted value. ']' is not here on purpose:
+                       * the mask ends in one, and cutting "[REDACTED]" short
+                       * would make the idempotence check miss it. */
+    C_SEG  = 1u << 5, /* '.', '-', '_': a sub-boundary inside a key token */
+    C_GATE = 1u << 6, /* a shape detector's first byte */
+    C_QK   = 1u << 7, /* '"': may open a quoted key */
+};
+
+static uint8_t g_class[256];
+static bool    g_class_ready;
+
+static void class_init(void)
+{
+    for (unsigned c = 0; c < 256; c++) {
+        uint8_t v = 0;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+            v |= C_WORD | C_KEY | C_B64 | C_BEAR;
+        if (c == '_')
+            v |= C_KEY | C_B64 | C_BEAR | C_SEG;
+        if (c == '-')
+            v |= C_KEY | C_B64 | C_BEAR | C_SEG | C_GATE; /* PEM armor */
+        if (c == '.')
+            v |= C_KEY | C_BEAR | C_SEG;
+        if (c == '~' || c == '+' || c == '/' || c == '=')
+            v |= C_BEAR;
+        if (c == ' ' || c == '\t' || c == ',' || c == ';' || c == '&' || c == '"' ||
+            c == '\'' || c == '}' || c == ')')
+            v |= C_VEND;
+        if (c == 'B' || c == 'b' || c == 'e' || c == 'A' || c == 'y' || c == 'G')
+            v |= C_GATE; /* bearer/basic, eyJ, AKIA/AIza, ya29., GOOG1 */
+        if (c == '"')
+            v |= C_QK;
+        g_class[c] = v;
+    }
+    g_class_ready = true;
+}
+
+static inline uint8_t class_of(char c)
+{
+    return g_class[(unsigned char)c];
+}
+
 static bool key_char(char c)
 {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-           c == '_' || c == '.' || c == '-';
+    return class_of(c) & C_KEY;
 }
 
 static bool word_char(char c)
 {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    return class_of(c) & C_WORD;
 }
 
 static bool b64url_char(char c)
 {
-    return word_char(c) || c == '-' || c == '_';
+    return class_of(c) & C_B64;
 }
 
-/* What a bearer token may be made of: RFC 6750's token68 alphabet. '[' is
- * deliberately not in it, which is what makes "Bearer [REDACTED]" scan to
- * nothing on a second pass. */
 static bool bearer_char(char c)
 {
-    return word_char(c) || c == '.' || c == '_' || c == '~' || c == '+' || c == '/' ||
-           c == '=' || c == '-';
+    return class_of(c) & C_BEAR;
 }
 
-/* Where an unquoted value ends. ']' is not here on purpose: the mask itself
- * ends in one, and cutting "[REDACTED]" short would make the idempotence
- * check below miss it. */
 static bool val_end_char(char c)
 {
-    return c == ' ' || c == '\t' || c == ',' || c == ';' || c == '&' || c == '"' ||
-           c == '\'' || c == '}' || c == ')';
+    return class_of(c) & C_VEND;
 }
 
 /* One byte of a key, canonicalised: case folded, and '-' folded onto '_' so
@@ -305,8 +345,11 @@ static bool match_pair(const redact_rule *r, const char *s, size_t len, size_t i
      * how a scanner goes quadratic. */
     size_t j    = k0;
     size_t stop = LA_MIN(len, k0 + REDACT_MAX_KEY_LEN + 1);
-    while (j < stop && key_char(s[j])) {
-        if (!seg && j > k0 && (s[j] == '.' || s[j] == '-' || s[j] == '_'))
+    while (j < stop) {
+        uint8_t cj = class_of(s[j]);
+        if (!(cj & C_KEY))
+            break;
+        if (!seg && (cj & C_SEG) && j > k0)
             seg = j + 1;
         j++;
     }
@@ -403,17 +446,21 @@ static bool push_span(redact_span *spans, uint32_t cap, uint32_t *n, size_t star
 uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_span *spans,
                      uint32_t cap)
 {
+    if (!g_class_ready)
+        class_init();
+
     uint32_t n = 0;
     size_t   i = 0;
 
     while (i < len) {
-        char c = s[i];
+        char    c     = s[i];
+        uint8_t c_cls = class_of(c);
+        uint8_t p_cls = i ? class_of(s[i - 1]) : 0;
 
         /* A detector fires only at a boundary: half a token is nobody's key
-         * and nobody's credential. Bytes >= 0x80 are in no gate and no
-         * terminator, so a span can neither open nor close inside a UTF-8
-         * sequence. */
-        if (r->shapes && (i == 0 || !word_char(s[i - 1]))) {
+         * and nobody's credential. Bytes >= 0x80 are in no class at all, so
+         * a span can neither open nor close inside a UTF-8 sequence. */
+        if (r->shapes && (c_cls & C_GATE) && !(p_cls & C_WORD)) {
             size_t sp0 = i, sp1 = 0;
             bool   hit = false;
             if ((c == 'B' || c == 'b') && (r->shapes & REDACT_SHAPE_BEARER))
@@ -436,7 +483,7 @@ uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_spa
             }
         }
 
-        if (r->key_count && (key_char(c) || c == '"') && (i == 0 || !key_char(s[i - 1]))) {
+        if (r->key_count && (c_cls & (C_KEY | C_QK)) && !(p_cls & C_KEY)) {
             size_t v0 = 0, v1 = 0, resume = i;
             if (match_pair(r, s, len, i, &v0, &v1, &resume)) {
                 if (!push_span(spans, cap, &n, v0, v1, len))
@@ -494,6 +541,9 @@ static const char *rebuild_arena(arena *a, const char *s, size_t len, const reda
 uint32_t redact_apply(const redact_rule *r, arena *scratch, buf *out, const char **msg,
                       size_t *msg_len, log_field *fields, uint32_t field_count)
 {
+    if (!g_class_ready)
+        class_init(); /* key_names_secret runs on fields before any scan */
+
     redact_span spans[REDACT_MAX_SPANS];
     uint32_t    total = 0;
 
