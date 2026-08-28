@@ -554,6 +554,7 @@ of into memory -- see [Backpressure](#backpressure).
 | `project`, `cluster`, `location` | cloud_logging | override what the metadata server says |
 | `sink_annotation` | (enrich) | the pod annotation that overrides sink selection |
 | `metadata_endpoint` | cloud_logging | where the metadata server is, for testing |
+| `transport` | cloud_logging | `rest` (default) or `grpc` |
 
 ### Loki
 
@@ -699,6 +700,39 @@ Each entry is written with:
 | `labels` | the node, as `compute.googleapis.com/resource_name`, whichever of `app`, `instance` and `component` the pod carries, and any lifted field named in `label_fields` |
 | `httpRequest` | an access log's method, url, protocol, status, sizes, latency, user agent, remote address and referer -- when the record is one |
 | `textPayload` or `jsonPayload` | the message, or the message plus the fields lifted from it |
+
+**The transport is `rest` or `grpc`, and the entries are the same either way.**
+
+    sinks:
+      - name: gcp
+        type: cloud_logging
+        transport: grpc
+
+`rest` is the default: a JSON POST to `entries:write`, over HTTP/1.1. `grpc` is the API's
+native transport -- protobuf over HTTP/2, which is what Google's own client libraries speak and
+what the REST endpoint is transcoded into on their side. Nothing about *what* an entry says
+changes: the same resource, the same labels, the same `insertId`, the same rules about which
+fields become an `httpRequest` and which values are numbers.
+
+What changes is the spelling, and in three places the protobuf one is more exact. `int64`
+fields -- `httpRequest.requestSize` and `responseSize` -- are numbers rather than the strings
+proto3's JSON mapping makes of them. `httpRequest.latency` is a real `Duration` rather than the
+text `"1.500s"`. And the timestamp is seconds and nanoseconds rather than an RFC 3339 string the
+server parses back, which is one rendering per record that no longer happens.
+
+The verdict arrives differently too, and this is the part worth knowing when reading logs: over
+gRPC a refused write is HTTP 200 with a status code in a *trailer*. A batch Cloud Logging cannot
+accept comes back as `INVALID_ARGUMENT` rather than as `400`, and the agent's own messages name
+the gRPC code. Which codes are retried is the same policy by another name -- `UNAVAILABLE`,
+`RESOURCE_EXHAUSTED` and `DEADLINE_EXCEEDED` are retried, `UNAUTHENTICATED` and
+`PERMISSION_DENIED` fetch a fresh token first, and `INVALID_ARGUMENT` or `NOT_FOUND` end the
+batch because the same bytes would be refused the same way forever.
+
+The transport is fixed when the sink is built, so `transport` is one of the settings a reload
+refuses; changing it needs a restart. A build without HTTP/2 support refuses a `grpc` sink at
+load rather than falling back to REST, for the same reason a build without TLS refuses an
+`https` url: a sink that quietly used the other transport would still be delivering, and
+impossible to notice.
 
 **`label_fields` decides what is indexed.** Cloud Logging indexes `labels.*`
 by default and leaves `jsonPayload.*` to a custom index on the log bucket that

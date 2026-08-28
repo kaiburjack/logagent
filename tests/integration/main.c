@@ -15,6 +15,9 @@
 #include <unistd.h>
 
 #include "itlib.h"
+#include "grpc.h"
+#include "loop.h"
+#include "proto.h"
 #include "test.h"
 #include "util.h"
 
@@ -10294,6 +10297,933 @@ static void scenario_reload_off_flushes_an_open_group(void)
 }
 
 
+/* --------------------------------------------- Cloud Logging over gRPC -- */
+
+#if LOGAGENT_HAVE_H2
+
+/* The same sink, the same entries, the other transport.
+ *
+ * The REST scenarios above assert on the JSON text the stub captured. These
+ * assert on the protobuf it captured, with the reader the sink itself uses to
+ * read Google's error details -- which is why the helpers below exist and why
+ * they are this small: a field number and a wire type is all an assertion
+ * needs, and anything more would be a second decoder to keep honest.
+ */
+
+/* The first field with this number at the top level of a message. */
+static bool pb_first(const void *data, size_t len, uint32_t field, pb_field *out)
+{
+    pb_reader r;
+    pb_field  f;
+
+    pb_read_init(&r, data, len);
+    while (pb_read(&r, &f)) {
+        if (f.field == field) {
+            *out = f;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* One entry of a map<string, X>, found by key. `out` is the value field. */
+static bool pb_map_find(const void *data, size_t len, uint32_t field, const char *key,
+                        pb_field *out)
+{
+    pb_reader r;
+    pb_field  f;
+    size_t    klen = strlen(key);
+
+    pb_read_init(&r, data, len);
+    while (pb_read(&r, &f)) {
+        if (f.field != field || f.wire != PB_WIRE_LEN)
+            continue;
+        pb_field k, v;
+        if (!pb_first(f.data, f.len, 1, &k) || k.len != klen ||
+            memcmp(k.data, key, klen) != 0)
+            continue;
+        if (pb_first(f.data, f.len, 2, &v)) {
+            *out = v;
+            return true;
+        }
+        /* A map value that is the type's default is left out by proto3, and
+         * an absent value is an empty one. */
+        memset(out, 0, sizeof(*out));
+        out->wire = PB_WIRE_LEN;
+        out->data = "";
+        return true;
+    }
+    return false;
+}
+
+static bool pb_str_is(const pb_field *f, const char *want)
+{
+    return f->wire == PB_WIRE_LEN && f->len == strlen(want) &&
+           memcmp(f->data, want, f->len) == 0;
+}
+
+/* Bit-exact, and deliberately so. Every value compared here is one a double
+ * represents exactly, and a tolerance would hide the failure this is looking
+ * for -- a number that arrived through the wrong wire type, or not at all. */
+static bool pb_double_is(const pb_field *f, double want)
+{
+    double got = 0;
+    memcpy(&got, &f->varint, sizeof(got));
+    return memcmp(&got, &want, sizeof(got)) == 0;
+}
+
+/* The request the stub last captured. Static because it is up to nine
+ * megabytes in production and a scenario's stack is not. */
+static char  g_pb_body[256 * 1024];
+static size_t g_pb_len;
+
+static bool grpc_last_request(const it_stub *api)
+{
+    g_pb_len = it_stub_last_body(api, g_pb_body, sizeof(g_pb_body));
+    return g_pb_len > 0;
+}
+
+/* Entry `n` of the captured WriteLogEntriesRequest. */
+static bool grpc_entry(unsigned n, pb_field *out)
+{
+    pb_reader r;
+    pb_field  f;
+    unsigned  seen = 0;
+
+    pb_read_init(&r, g_pb_body, g_pb_len);
+    while (pb_read(&r, &f)) {
+        if (f.field != 4 || f.wire != PB_WIRE_LEN)
+            continue;
+        if (seen++ == n) {
+            *out = f;
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    gcp_stubs g;   /* only .meta is used; the API stub speaks gRPC */
+    it_stub   api;
+    char      api_dir[512];
+    int       api_port;
+} grpc_gcp;
+
+static void grpc_gcp_start(grpc_gcp *gg, env *e)
+{
+    snprintf(gg->g.meta_dir, sizeof(gg->g.meta_dir), "%s/metastub", e->root);
+    snprintf(gg->api_dir, sizeof(gg->api_dir), "%s/grpcapi", e->root);
+    CHECK(it_mkdirs(gg->g.meta_dir) == 0);
+    CHECK(it_mkdirs(gg->api_dir) == 0);
+
+    gg->g.meta_port = g_next_port++;
+    gg->api_port    = g_next_port++;
+    CHECK(it_stub_start_mode(&gg->g.meta, gg->g.meta_port, gg->g.meta_dir, 200,
+                             IT_STUB_METADATA));
+    CHECK(it_stub_start_mode(&gg->api, gg->api_port, gg->api_dir, 200, IT_STUB_GRPC));
+    it_stub_grpc_reply(&gg->api, 0, NULL, 0);
+}
+
+static void grpc_gcp_stop(grpc_gcp *gg)
+{
+    it_stub_stop(&gg->g.meta);
+    it_stub_stop(&gg->api);
+}
+
+static void grpc_gcp_config(env *e, const grpc_gcp *gg, const char *extra)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    transport: grpc\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "%s"
+               "routes:\n"
+               "  - { match: {}, sinks: [gcp] }\n",
+               gg->api_port, gg->g.meta_port, extra);
+}
+
+/* The whole shape of one write, in protobuf: the request says
+ * partial_success, and every entry carries the identity Cloud Logging needs to
+ * file it -- which is the same list the REST scenario asserts, differently
+ * spelled. */
+static void scenario_grpc_gcp_delivers(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    grpc_gcp_config(&e, &gg, "");
+    env_start_config(&e);
+
+    write_lines(log, 4, "over grpc");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 4, 10000));
+
+    CHECK(grpc_last_request(&gg.api));
+
+    pb_field partial;
+    CHECK(pb_first(g_pb_body, g_pb_len, 5, &partial));
+    CHECK_U64(partial.varint, 1);
+
+    pb_field entry;
+    CHECK(grpc_entry(0, &entry));
+
+    pb_field f;
+    CHECK(pb_first(entry.data, entry.len, 12, &f)); /* log_name */
+    CHECK(pb_str_is(&f, "projects/it-project/logs/stdout"));
+
+    pb_field resource;
+    CHECK(pb_first(entry.data, entry.len, 8, &resource));
+    CHECK(pb_first(resource.data, resource.len, 1, &f));
+    CHECK(pb_str_is(&f, "k8s_container"));
+
+    /* All six resource labels, from the metadata stub and the file's path. */
+    CHECK(pb_map_find(resource.data, resource.len, 2, "project_id", &f));
+    CHECK(pb_str_is(&f, "it-project"));
+    CHECK(pb_map_find(resource.data, resource.len, 2, "cluster_name", &f));
+    CHECK(pb_str_is(&f, "it-cluster"));
+    CHECK(pb_map_find(resource.data, resource.len, 2, "location", &f));
+    CHECK(pb_str_is(&f, "europe-west3"));
+    CHECK(pb_map_find(resource.data, resource.len, 2, "namespace_name", &f));
+    CHECK(pb_str_is(&f, "prod"));
+    CHECK(pb_map_find(resource.data, resource.len, 2, "pod_name", &f));
+    CHECK(pb_str_is(&f, "api-0"));
+    CHECK(pb_map_find(resource.data, resource.len, 2, "container_name", &f));
+    CHECK(pb_str_is(&f, "app"));
+
+    /* A timestamp with seconds in it, an insertId, and the line as text. */
+    pb_field ts;
+    CHECK(pb_first(entry.data, entry.len, 9, &ts));
+    CHECK(pb_first(ts.data, ts.len, 1, &f));
+    CHECK(f.varint > 1700000000ull); /* a real epoch second, not zero */
+
+    CHECK(pb_first(entry.data, entry.len, 4, &f)); /* insert_id */
+    CHECK(f.len > 0);
+
+    CHECK(pb_first(entry.data, entry.len, 3, &f)); /* text_payload */
+    CHECK(pb_str_is(&f, "over grpc"));
+
+    /* The node, under the name GKE's own agent uses. */
+    CHECK(pb_map_find(entry.data, entry.len, 11, "compute.googleapis.com/resource_name", &f));
+
+    unsigned long long dropped = 99;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    /* One token, fetched once, not per batch. */
+    CHECK_U64(it_stub_tokens_issued(&gg.g.meta), 1);
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
+/* Severity is an enum on the wire, not the word it is over REST. The numbers
+ * are spaced a hundred apart, and getting one wrong files an error as an
+ * info. */
+static void scenario_grpc_gcp_severity(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    grpc_gcp_config(&e, &gg, "");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"error\",\"msg\":\"it broke\"}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    CHECK(grpc_last_request(&gg.api));
+    pb_field entry, f;
+    CHECK(grpc_entry(0, &entry));
+    CHECK(pb_first(entry.data, entry.len, 10, &f)); /* severity */
+    CHECK_U64(f.varint, 500);                       /* ERROR */
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
+/* A number stays a number -- as an IEEE 754 double, which is what a
+ * google.protobuf.Value holds -- and the counterexamples stay strings. This is
+ * the same rule the REST path applies; what differs is that here it decides
+ * between two wire types rather than between quoted and unquoted text. */
+static void scenario_grpc_gcp_numbers(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    grpc_gcp_config(&e, &gg, "");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"m\",\"free_pct\":7,\"healthy\":true,\"node_id\":\"007\","
+                  "\"ratio\":0.25}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    CHECK(grpc_last_request(&gg.api));
+    pb_field entry, payload, v;
+    CHECK(grpc_entry(0, &entry));
+    CHECK(pb_first(entry.data, entry.len, 6, &payload)); /* json_payload, a Struct */
+
+    /* Struct.fields is a map<string, Value>; a Value is a oneof, so which
+     * field number is set is the whole assertion. */
+    CHECK(pb_map_find(payload.data, payload.len, 1, "free_pct", &v));
+    pb_field kind;
+    CHECK(pb_first(v.data, v.len, 2, &kind)); /* number_value */
+    CHECK(pb_double_is(&kind, 7.0));
+
+    CHECK(pb_map_find(payload.data, payload.len, 1, "ratio", &v));
+    CHECK(pb_first(v.data, v.len, 2, &kind));
+    CHECK(pb_double_is(&kind, 0.25));
+
+    CHECK(pb_map_find(payload.data, payload.len, 1, "healthy", &v));
+    CHECK(pb_first(v.data, v.len, 4, &kind)); /* bool_value */
+    CHECK_U64(kind.varint, 1);
+
+    /* A leading zero is an identifier, not a number. */
+    CHECK(pb_map_find(payload.data, payload.len, 1, "node_id", &v));
+    CHECK(pb_first(v.data, v.len, 3, &kind)); /* string_value */
+    CHECK(pb_str_is(&kind, "007"));
+
+    /* And the message is a field of the payload, not a second copy. */
+    CHECK(pb_map_find(payload.data, payload.len, 1, "message", &v));
+    CHECK(pb_first(v.data, v.len, 3, &kind));
+    CHECK(pb_str_is(&kind, "m"));
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
+/* An access log becomes an HttpRequest, where the sizes are real int64s and
+ * the latency is a Duration -- both of which the REST path has to spell as
+ * text because that is what proto3's JSON mapping does. */
+static void scenario_grpc_gcp_http_request(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    char *log = it_make_container_dir(e.root, "prod", "gw-0", UID_A, "istio-proxy", "0.log");
+    grpc_gcp_config(&e, &gg, "");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"access\",\"method\":\"GET\",\"path\":\"/api/items\","
+                  "\"response_code\":\"404\",\"duration\":\"1500\","
+                  "\"bytes_sent\":\"321\",\"protocol\":\"HTTP/1.1\"}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    CHECK(grpc_last_request(&gg.api));
+    pb_field entry, hr, f;
+    CHECK(grpc_entry(0, &entry));
+    CHECK(pb_first(entry.data, entry.len, 7, &hr)); /* http_request */
+
+    CHECK(pb_first(hr.data, hr.len, 1, &f));
+    CHECK(pb_str_is(&f, "GET"));
+    CHECK(pb_first(hr.data, hr.len, 2, &f));
+    CHECK(pb_str_is(&f, "/api/items"));
+    CHECK(pb_first(hr.data, hr.len, 15, &f));
+    CHECK(pb_str_is(&f, "HTTP/1.1"));
+
+    /* status is an int32 and response_size an int64: numbers, not text. */
+    CHECK(pb_first(hr.data, hr.len, 4, &f));
+    CHECK_U64(f.varint, 404);
+    CHECK(pb_first(hr.data, hr.len, 5, &f));
+    CHECK_U64(f.varint, 321);
+
+    /* 1500ms is one second and half a billion nanoseconds. */
+    pb_field latency;
+    CHECK(pb_first(hr.data, hr.len, 14, &latency));
+    CHECK(pb_first(latency.data, latency.len, 1, &f));
+    CHECK_U64(f.varint, 1);
+    CHECK(pb_first(latency.data, latency.len, 2, &f));
+    CHECK_U64(f.varint, 500000000);
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
+/* label_fields still promotes a field into the indexed space, and labels are
+ * still a map of strings there -- a number promoted to a label is the text it
+ * was, because that is what the type is. */
+static void scenario_grpc_gcp_label_fields(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    grpc_gcp_config(&e, &gg, "    label_fields: [tenant]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"m\",\"tenant\":\"acme\",\"n\":5}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    CHECK(grpc_last_request(&gg.api));
+    pb_field entry, f;
+    CHECK(grpc_entry(0, &entry));
+    CHECK(pb_map_find(entry.data, entry.len, 11, "tenant", &f));
+    CHECK(pb_str_is(&f, "acme"));
+
+    /* Promoted out of the payload rather than repeated into both. */
+    pb_field payload, v;
+    CHECK(pb_first(entry.data, entry.len, 6, &payload));
+    CHECK(!pb_map_find(payload.data, payload.len, 1, "tenant", &v));
+    CHECK(pb_map_find(payload.data, payload.len, 1, "n", &v));
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
+/* partialSuccess over gRPC: the call comes back INVALID_ARGUMENT with the
+ * refused entries in the status details, and everything else was written. A
+ * client that read only the status would throw the whole batch away. */
+static void scenario_grpc_gcp_partial_success(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    buf detail = BUF_INIT;
+    pb_int32(&detail, 1, 3);
+    pb_string(&detail, 2, "some entries could not be written");
+    size_t any;
+    pb_begin(&detail, 3, &any);
+    pb_string(&detail, 1,
+              "type.googleapis.com/google.logging.v2.WriteLogEntriesPartialErrors");
+    size_t val;
+    pb_begin(&detail, 2, &val);
+    for (int i = 1; i <= 2; i++) {
+        size_t ent;
+        pb_begin(&detail, 1, &ent);
+        pb_int32(&detail, 1, i);
+        pb_end(&detail, ent);
+    }
+    pb_end(&detail, val);
+    pb_end(&detail, any);
+    it_stub_grpc_reply(&gg.api, GRPC_INVALID_ARGUMENT, detail.p, detail.len);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    grpc_gcp_config(&e, &gg, "");
+    env_start_config(&e);
+
+    write_lines(log, 4, "partly refused");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 2, 10000));
+
+    unsigned long long sent = 0;
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
+    CHECK_U64(sent, 2);
+
+    buf_free(&detail);
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
+/* UNAUTHENTICATED is not permanent: the token is dropped, a fresh one fetched,
+ * and the batch tried again. Nothing is lost while that happens. */
+static void scenario_grpc_gcp_refreshes_token(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    it_stub_grpc_reply(&gg.api, GRPC_UNAUTHENTICATED, NULL, 0);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    grpc_gcp_config(&e, &gg, "");
+    env_start_config(&e);
+
+    write_lines(log, 2, "needs a token");
+    CHECK(it_stub_wait_requests(&gg.api, 2, 10000));
+
+    /* Refused, retried, and nothing thrown away. */
+    unsigned long long dropped = 99;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+    /* And a second token was asked for, which is the point of invalidating it:
+     * without that every retry re-sends the one the server just refused. */
+    CHECK(it_stub_tokens_issued(&gg.g.meta) >= 2);
+
+    it_stub_grpc_reply(&gg.api, 0, NULL, 0);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 20000));
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
+/* A code that cannot heal ends the batch; a code that can is tried again. The
+ * two are the whole of the delivery policy, and getting them the wrong way
+ * round is either a permanent loop or a silent loss. */
+static void scenario_grpc_gcp_drops_and_retries(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    /* NOT_FOUND: the project does not exist. Nothing about resending helps. */
+    it_stub_grpc_reply(&gg.api, GRPC_NOT_FOUND, NULL, 0);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    grpc_gcp_config(&e, &gg, "");
+    env_start_config(&e);
+
+    write_lines(log, 2, "nowhere to put it");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 2, 10000));
+    it_sleep_ms(600);
+    CHECK(it_stub_requests(&gg.api) <= 2); /* dropped, not retried in a loop */
+
+    /* UNAVAILABLE is the other half: held, retried, and delivered when the
+     * server comes back. */
+    it_stub_grpc_reply(&gg.api, GRPC_UNAVAILABLE, NULL, 0);
+    write_lines(log, 2, "come back later");
+    CHECK(it_wait_metric(e.port, "logagent_gcp_retries_total{sink=\"gcp\"}", 1, 10000));
+
+    it_stub_grpc_reply(&gg.api, 0, NULL, 0);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 20000));
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
+#endif /* LOGAGENT_HAVE_H2 */
+
+/* ------------------------------------------------------------------ gRPC -- */
+
+#if LOGAGENT_HAVE_H2
+
+/* The gRPC client, driven directly rather than through an agent.
+ *
+ * Everything else in this file spawns the binary and watches what comes out
+ * the far end, which is the right shape for behaviour and the wrong one for a
+ * transport: a batch that arrives proves the framing worked, but a batch that
+ * does not tells you nothing about which of five layers dropped it. These run
+ * the client in this process against the stub, so a failure names the layer.
+ */
+
+typedef struct {
+    bool     fired;
+    bool     ok;
+    int      code;
+    char     message[256];
+    size_t   body_len;
+    size_t   details_len;
+    uint64_t retry_after_ms;
+    char     error[192];
+} grpc_result;
+
+static void grpc_capture(void *ud, const grpc_response *r)
+{
+    grpc_result *out = ud;
+    out->fired       = true;
+    out->ok          = r->ok;
+    out->code        = r->code;
+    out->body_len    = r->body_len;
+    out->details_len = r->details_len;
+    out->retry_after_ms = r->retry_after_ms;
+    snprintf(out->message, sizeof(out->message), "%s", r->message ? r->message : "");
+    snprintf(out->error, sizeof(out->error), "%s", r->error ? r->error : "");
+}
+
+/* Runs the loop until the call answers or the deadline passes. */
+static bool grpc_pump(evloop *l, grpc_client *gc, grpc_result *res, int timeout_ms)
+{
+    for (int waited = 0; waited < timeout_ms && !res->fired; waited += 20) {
+        loop_run_once(l, 20);
+        grpc_tick(gc, loop_now_ms(l));
+    }
+    return res->fired;
+}
+
+/* One request message, encoded, so the stub has something recognisable to
+ * capture: field 1 is a string, which is what every message here starts with. */
+static size_t grpc_test_message(char *out, size_t cap, const char *text)
+{
+    buf b = BUF_INIT;
+    pb_string(&b, 1, text);
+    size_t n = b.len < cap ? b.len : cap;
+    memcpy(out, b.p, n);
+    buf_free(&b);
+    return n;
+}
+
+typedef struct {
+    it_stub  stub;
+    evloop  *loop;
+    grpc_client *gc;
+    char     dir[PATH_MAX];
+} grpc_env;
+
+static bool grpc_env_start(grpc_env *g, env *e)
+{
+    memset(g, 0, sizeof(*g));
+    snprintf(g->dir, sizeof(g->dir), "%s/grpcstub", e->root);
+    if (it_mkdirs(g->dir) != 0)
+        return false;
+
+    int port = g_next_port++;
+    if (!it_stub_start_mode(&g->stub, port, g->dir, 200, IT_STUB_GRPC))
+        return false;
+
+    g->loop = loop_new();
+    CHECK(g->loop != NULL);
+    if (!g->loop)
+        return false;
+
+    const grpc_config cfg = {
+        .host               = "127.0.0.1",
+        .port               = (uint16_t)port,
+        .tls                = false,
+        .connect_timeout_ms = 4000,
+        .request_timeout_ms = 6000,
+    };
+    g->gc = grpc_new(g->loop, &cfg);
+    CHECK(g->gc != NULL);
+    return g->gc != NULL;
+}
+
+static void grpc_env_stop(grpc_env *g)
+{
+    grpc_free(g->gc);
+    loop_free(g->loop);
+    it_stub_stop(&g->stub);
+}
+
+/* The whole round trip: a request with a body, a response with a message and
+ * trailers, and OK read out of the trailer rather than out of :status. */
+static void scenario_grpc_round_trip(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    it_stub_grpc_reply(&g.stub, 0, NULL, 0);
+
+    char   msg[64];
+    size_t n = grpc_test_message(msg, sizeof(msg), "hello grpc");
+
+    grpc_result res = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", "a-token", msg, n, grpc_capture, &res));
+    CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
+
+    CHECK(res.ok);
+    CHECK_U64(res.code, GRPC_OK);
+    /* The stub answers with an empty WriteLogEntriesResponse: five bytes of
+     * frame header and no message, so the body the client hands back is
+     * empty and the framing is what proved it arrived. */
+    CHECK_U64(res.body_len, 0);
+
+    /* And the stub saw the message, with the five-byte prefix stripped. */
+    static char got[256];
+    size_t      got_len = it_stub_last_body(&g.stub, got, sizeof(got));
+    CHECK_U64(got_len, n);
+    if (got_len == n)
+        CHECK_MEM(got, n, msg);
+
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
+/* A status that is not OK, arriving after the body, with details attached.
+ * This is the shape Cloud Logging uses to say which entries it refused. */
+static void scenario_grpc_status_with_details(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    /* A google.rpc.Status carrying a WriteLogEntriesPartialErrors with two
+     * entries in it, built the way the server builds it. */
+    buf detail = BUF_INIT;
+    pb_int32(&detail, 1, 3);
+    pb_string(&detail, 2, "some entries could not be written");
+    size_t any;
+    pb_begin(&detail, 3, &any);
+    pb_string(&detail, 1,
+              "type.googleapis.com/google.logging.v2.WriteLogEntriesPartialErrors");
+    size_t val;
+    pb_begin(&detail, 2, &val);
+    for (int i = 1; i <= 2; i++) {
+        size_t ent;
+        pb_begin(&detail, 1, &ent);
+        pb_int32(&detail, 1, i);
+        pb_end(&detail, ent);
+    }
+    pb_end(&detail, val);
+    pb_end(&detail, any);
+
+    it_stub_grpc_reply(&g.stub, GRPC_INVALID_ARGUMENT, detail.p, detail.len);
+
+    char        msg[64];
+    size_t      n   = grpc_test_message(msg, sizeof(msg), "entries");
+    grpc_result res = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &res));
+    CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
+
+    /* A refused call still reached a verdict: ok is about the transport. */
+    CHECK(res.ok);
+    CHECK_U64(res.code, GRPC_INVALID_ARGUMENT);
+    CHECK_STR(res.message, "the stub said so");
+    CHECK_U64(res.details_len, detail.len);
+
+    buf_free(&detail);
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
+/* Trailers-Only: one HEADERS frame, no body, the status in it. A server sends
+ * this when it refuses the call outright, and a client that only looked for
+ * trailers after a body would wait forever. */
+static void scenario_grpc_trailers_only(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    it_stub_grpc_trailers_only(&g.stub, true);
+    it_stub_grpc_reply(&g.stub, GRPC_UNAUTHENTICATED, NULL, 0);
+
+    char        msg[64];
+    size_t      n   = grpc_test_message(msg, sizeof(msg), "no token");
+    grpc_result res = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &res));
+    CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
+
+    CHECK(res.ok);
+    CHECK_U64(res.code, GRPC_UNAUTHENTICATED);
+    CHECK_U64(res.body_len, 0);
+    CHECK(grpc_code_is_auth(res.code));
+    CHECK(grpc_code_retryable(res.code));
+
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
+/* An HTTP status that is not 200 means the call never reached the service --
+ * a proxy or a load balancer answered. There is no gRPC status to read, so the
+ * client has to make one up, and which one it makes up decides whether the
+ * batch is retried or thrown away. */
+static void scenario_grpc_http_status_is_translated(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    const struct {
+        int http;
+        int want;
+    } CASES[] = {
+        { 503, GRPC_UNAVAILABLE },  { 429, GRPC_UNAVAILABLE },
+        { 401, GRPC_UNAUTHENTICATED }, { 403, GRPC_PERMISSION_DENIED },
+        { 404, GRPC_UNIMPLEMENTED }, { 418, GRPC_UNKNOWN },
+    };
+
+    for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
+        it_stub_respond(&g.stub, CASES[i].http);
+
+        char        msg[64];
+        size_t      n   = grpc_test_message(msg, sizeof(msg), "proxied");
+        grpc_result res = { 0 };
+        CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &res));
+        CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
+        CHECK(res.ok);
+        CHECK_U64(res.code, CASES[i].want);
+    }
+
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
+/* A connection that dies mid-call is not a verdict. The distinction is the
+ * whole contract: `ok` false means the request may be sent again, and a client
+ * that reported this as a failed RPC would have the sink throw the batch away. */
+static void scenario_grpc_reset_is_not_a_verdict(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    it_stub_respond(&g.stub, IT_STUB_RESET);
+
+    char        msg[64];
+    size_t      n   = grpc_test_message(msg, sizeof(msg), "dropped");
+    grpc_result res = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &res));
+    CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
+
+    CHECK(!res.ok);
+    CHECK(res.error[0] != '\0');
+
+    /* And the client recovers: the next call opens a fresh connection. */
+    it_stub_respond(&g.stub, 200);
+    it_stub_grpc_reply(&g.stub, 0, NULL, 0);
+    grpc_result again = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &again));
+    CHECK(grpc_pump(g.loop, g.gc, &again, 8000));
+    CHECK(again.ok);
+    CHECK_U64(again.code, GRPC_OK);
+
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
+/* A server that reads the request and answers nothing. The request deadline is
+ * the only thing that ends this, and h2_tick is what enforces it. */
+static void scenario_grpc_times_out(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    it_stub_respond(&g.stub, IT_STUB_HANG);
+
+    /* A deadline of its own, so the case does not take six seconds. */
+    grpc_free(g.gc);
+    const grpc_config cfg = {
+        .host               = "127.0.0.1",
+        .port               = (uint16_t)g.stub.port,
+        .connect_timeout_ms = 2000,
+        .request_timeout_ms = 700,
+    };
+    g.gc = grpc_new(g.loop, &cfg);
+    CHECK(g.gc != NULL);
+    if (!g.gc)
+        goto stop;
+
+    char        msg[64];
+    size_t      n   = grpc_test_message(msg, sizeof(msg), "silence");
+    grpc_result res = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &res));
+    CHECK(grpc_pump(g.loop, g.gc, &res, 6000));
+    CHECK(!res.ok);
+    CHECK(strstr(res.error, "no response") != NULL);
+
+stop:
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
+/* A body larger than one HTTP/2 frame and larger than the connection's initial
+ * flow-control window, which is the case that is entirely nghttp2's to get
+ * right and entirely ours to drive correctly: the DATA frames only go out as
+ * the peer's WINDOW_UPDATEs allow, and the sender must not re-serialize what
+ * it already handed to a write that blocked. */
+static void scenario_grpc_large_body(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    it_stub_grpc_reply(&g.stub, 0, NULL, 0);
+
+    /* Past the 16 KB default frame size and past the 64 KB default connection
+     * window, several times over -- which is what makes the flow control and
+     * the pinned-write rule matter rather than being theoretical. */
+    buf big = BUF_INIT;
+    while (big.len < 300u * 1024u)
+        pb_string(&big, 1, "a hundred bytes of padding to make this message worth framing, "
+                           "repeated until it is large");
+    CHECK(big.len > 300u * 1024u);
+
+    grpc_result res = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, big.p, big.len, grpc_capture, &res));
+    CHECK(grpc_pump(g.loop, g.gc, &res, 15000));
+    CHECK(res.ok);
+    CHECK_U64(res.code, GRPC_OK);
+
+    /* The stub counts what it received, which is how "all of it arrived" is
+     * checked without keeping 300 KB to compare against. */
+    CHECK_U64(it_stub_body_bytes(&g.stub), big.len);
+
+    buf_free(&big);
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
+/* The connection is kept and reused. Three calls, one connection: HTTP/2 has
+ * no reason to reconnect, and a client that did would pay a handshake per
+ * batch against an endpoint that is being written to continuously. */
+static void scenario_grpc_reuses_the_connection(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    it_stub_grpc_reply(&g.stub, 0, NULL, 0);
+
+    char   msg[64];
+    size_t n = grpc_test_message(msg, sizeof(msg), "again");
+
+    for (int i = 0; i < 3; i++) {
+        grpc_result res = { 0 };
+        CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &res));
+        CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
+        CHECK(res.ok);
+        CHECK_U64(res.code, GRPC_OK);
+    }
+    CHECK_U64(it_stub_requests(&g.stub), 3);
+
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
+#endif /* LOGAGENT_HAVE_H2 */
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -10541,6 +11471,24 @@ int main(int argc, char **argv)
     test_run("cloud logging drops a 4xx", scenario_gcp_drops_4xx);
     test_run("cloud logging retries a 401", scenario_gcp_retries_401);
     test_run("cloud logging config overrides metadata", scenario_gcp_config_overrides_metadata);
+#if LOGAGENT_HAVE_H2
+    test_run("cloud logging over grpc delivers", scenario_grpc_gcp_delivers);
+    test_run("cloud logging over grpc severity", scenario_grpc_gcp_severity);
+    test_run("cloud logging over grpc numbers", scenario_grpc_gcp_numbers);
+    test_run("cloud logging over grpc httpRequest", scenario_grpc_gcp_http_request);
+    test_run("cloud logging over grpc label_fields", scenario_grpc_gcp_label_fields);
+    test_run("cloud logging over grpc partial success", scenario_grpc_gcp_partial_success);
+    test_run("cloud logging over grpc refreshes the token", scenario_grpc_gcp_refreshes_token);
+    test_run("cloud logging over grpc drops and retries", scenario_grpc_gcp_drops_and_retries);
+    test_run("grpc round trip", scenario_grpc_round_trip);
+    test_run("grpc status with details", scenario_grpc_status_with_details);
+    test_run("grpc trailers only", scenario_grpc_trailers_only);
+    test_run("grpc http status is translated", scenario_grpc_http_status_is_translated);
+    test_run("grpc reset is not a verdict", scenario_grpc_reset_is_not_a_verdict);
+    test_run("grpc times out", scenario_grpc_times_out);
+    test_run("grpc large body", scenario_grpc_large_body);
+    test_run("grpc reuses the connection", scenario_grpc_reuses_the_connection);
+#endif
 
     return test_report();
 }

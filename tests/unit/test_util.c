@@ -630,8 +630,67 @@ static void test_url_query_get(void)
     CHECK(!url_query_get("", 0, "node", v, sizeof(v)));
 }
 
+/* base64, which exists for exactly one caller: gRPC's binary metadata, where
+ * the errors Cloud Logging returns for the entries it refused arrive as a
+ * base64 header value. So the input is a header a server wrote, and the
+ * failures worth testing are the ones a server can produce. */
+static void test_base64_decode(void)
+{
+    unsigned char out[64];
+
+    /* The RFC's own vectors, which cover all three padding cases. */
+    const struct {
+        const char *in;
+        const char *want;
+    } OK[] = {
+        { "", "" },           { "Zg==", "f" },        { "Zm8=", "fo" },
+        { "Zm9v", "foo" },    { "Zm9vYg==", "foob" }, { "Zm9vYmE=", "fooba" },
+        { "Zm9vYmFy", "foobar" },
+    };
+    for (size_t i = 0; i < sizeof(OK) / sizeof(OK[0]); i++) {
+        ssize_t n = base64_decode(out, sizeof(out), OK[i].in, strlen(OK[i].in));
+        CHECK_U64((uint64_t)(n < 0 ? 0 : n), strlen(OK[i].want));
+        if (n > 0)
+            CHECK_MEM(out, (size_t)n, OK[i].want);
+    }
+
+    /* Unpadded, which is what gRPC servers are allowed to send and what many
+     * of them do. A decoder that insisted on padding would refuse them. */
+    CHECK_U64((uint64_t)base64_decode(out, sizeof(out), "Zg", 2), 1);
+    CHECK_MEM(out, 1, "f");
+    CHECK_U64((uint64_t)base64_decode(out, sizeof(out), "Zm8", 3), 2);
+    CHECK_MEM(out, 2, "fo");
+
+    /* Both alphabets: '+/' and the URL-safe '-_' decode to the same bytes.
+     * CHECK_MEM is not the tool here or below -- it compares against a C
+     * string, and these are bytes, one of which is a NUL. */
+    unsigned char standard[8], urlsafe[8];
+    CHECK_U64((uint64_t)base64_decode(standard, sizeof(standard), "++//", 4), 3);
+    CHECK_U64((uint64_t)base64_decode(urlsafe, sizeof(urlsafe), "--__", 4), 3);
+    CHECK(memcmp(standard, urlsafe, 3) == 0);
+    CHECK_U64(standard[0], 0xfb);
+
+    /* Arbitrary bytes, including the ones a text decoder would mangle: a NUL
+     * in the middle, a high bit set, a newline and a carriage return. */
+    const unsigned char raw[] = { 0x00, 0xff, 0x0a, 0x0d, 0x80, 0x7f };
+    CHECK_U64((uint64_t)base64_decode(out, sizeof(out), "AP8KDYB/", 8), sizeof(raw));
+    CHECK(memcmp(out, raw, sizeof(raw)) == 0);
+
+    /* A digit that is not one. */
+    CHECK(base64_decode(out, sizeof(out), "Zm9v!", 5) < 0);
+    CHECK(base64_decode(out, sizeof(out), "Zm 9v", 5) < 0);
+    /* One digit left over is six bits, which is not a byte and never was. */
+    CHECK(base64_decode(out, sizeof(out), "Zm9vZ", 5) < 0);
+    /* Bits past the end that are set: the last digit encoded something no
+     * byte claims, so the input was not produced by an encoder. */
+    CHECK(base64_decode(out, sizeof(out), "Zh==", 4) < 0);
+    /* And no room. */
+    CHECK(base64_decode(out, 2, "Zm9vYmFy", 8) < 0);
+}
+
 void suite_util(void)
 {
+    test_run("base64/decode", test_base64_decode);
     test_run("arena/basic", test_arena_basic);
     test_run("arena/large-alloc", test_arena_large_alloc);
     test_run("arena/reset", test_arena_reset);

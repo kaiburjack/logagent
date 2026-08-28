@@ -976,3 +976,69 @@ size_t str_copy(char *dst, size_t dst_size, const char *src)
     }
     return len;
 }
+
+/* ---------------------------------------------------------------- base64 -- */
+
+/* One lookup per digit. '-' and '_' map to the same values as '+' and '/':
+ * the two alphabets differ only in those two characters, so accepting both
+ * costs two entries and refuses nothing that either would have produced. */
+static const unsigned char B64[256] = {
+    ['A'] = 0,  ['B'] = 1,  ['C'] = 2,  ['D'] = 3,  ['E'] = 4,  ['F'] = 5,  ['G'] = 6,
+    ['H'] = 7,  ['I'] = 8,  ['J'] = 9,  ['K'] = 10, ['L'] = 11, ['M'] = 12, ['N'] = 13,
+    ['O'] = 14, ['P'] = 15, ['Q'] = 16, ['R'] = 17, ['S'] = 18, ['T'] = 19, ['U'] = 20,
+    ['V'] = 21, ['W'] = 22, ['X'] = 23, ['Y'] = 24, ['Z'] = 25, ['a'] = 26, ['b'] = 27,
+    ['c'] = 28, ['d'] = 29, ['e'] = 30, ['f'] = 31, ['g'] = 32, ['h'] = 33, ['i'] = 34,
+    ['j'] = 35, ['k'] = 36, ['l'] = 37, ['m'] = 38, ['n'] = 39, ['o'] = 40, ['p'] = 41,
+    ['q'] = 42, ['r'] = 43, ['s'] = 44, ['t'] = 45, ['u'] = 46, ['v'] = 47, ['w'] = 48,
+    ['x'] = 49, ['y'] = 50, ['z'] = 51, ['0'] = 52, ['1'] = 53, ['2'] = 54, ['3'] = 55,
+    ['4'] = 56, ['5'] = 57, ['6'] = 58, ['7'] = 59, ['8'] = 60, ['9'] = 61, ['+'] = 62,
+    ['/'] = 63, ['-'] = 62, ['_'] = 63,
+};
+
+/* Everything not in the table above reads as zero, which is also what 'A'
+ * legitimately decodes to -- so the one character that means zero is named
+ * here, and every other zero is a byte that is not base64 at all. */
+static bool b64_bad(unsigned char c)
+{
+    return B64[c] == 0 && c != 'A';
+}
+
+ssize_t base64_decode(void *dst, size_t cap, const char *src, size_t src_len)
+{
+    /* Trailing padding carries no bits; anything after it is not input. */
+    while (src_len && src[src_len - 1] == '=')
+        src_len--;
+
+    /* Four digits carry three bytes. A remainder of one digit is impossible:
+     * six bits is not a byte, and an encoder that produced it was not
+     * encoding. */
+    if (src_len % 4 == 1)
+        return -1;
+
+    size_t   out = 0;
+    uint32_t acc = 0;
+    unsigned bits = 0;
+
+    for (size_t i = 0; i < src_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (b64_bad(c))
+            return -1;
+        acc  = (acc << 6) | B64[c];
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (out >= cap)
+                return -1;
+            ((unsigned char *)dst)[out++] = (unsigned char)((acc >> bits) & 0xff);
+        }
+    }
+
+    /* Whatever is left is the padding's worth of zero bits. If any of them are
+     * set, the last digit encoded bits that no byte claims -- which means the
+     * input was not produced by an encoder, and the bytes before it are not
+     * necessarily what was meant either. */
+    if (bits && (acc & ((1u << bits) - 1u)) != 0)
+        return -1;
+
+    return (ssize_t)out;
+}

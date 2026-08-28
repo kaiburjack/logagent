@@ -112,3 +112,127 @@ int pb_end(buf *b, size_t marker)
     b->len += n - 1;
     return 0;
 }
+
+int pb_fixed64(buf *b, uint32_t field, uint64_t v)
+{
+    if (pb_tag(b, field, PB_WIRE_I64) != 0 || buf_reserve(b, 8) != 0)
+        return -1;
+    char *p = b->p + b->len;
+    for (unsigned i = 0; i < 8; i++)
+        p[i] = (char)((v >> (i * 8)) & 0xff);
+    b->len += 8;
+    return 0;
+}
+
+int pb_double(buf *b, uint32_t field, double v)
+{
+    /* Through memcpy rather than a union or a cast: it is the one spelling
+     * that is not an aliasing violation, and every compiler folds it to a
+     * register move. */
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    return pb_fixed64(b, field, bits);
+}
+
+/* ------------------------------------------------------------- reading -- */
+
+void pb_read_init(pb_reader *r, const void *data, size_t len)
+{
+    r->p   = data;
+    r->end = r->p + len;
+    r->bad = false;
+}
+
+static bool read_varint(pb_reader *r, uint64_t *out)
+{
+    uint64_t v     = 0;
+    unsigned shift = 0;
+
+    while (r->p < r->end) {
+        uint8_t byte = *r->p++;
+        /* Ten bytes is the most a 64-bit value can occupy; the tenth carries
+         * one bit. An eleventh means the encoding is not one. */
+        if (shift > 63) {
+            r->bad = true;
+            return false;
+        }
+        v |= (uint64_t)(byte & 0x7f) << shift;
+        if (!(byte & 0x80)) {
+            *out = v;
+            return true;
+        }
+        shift += 7;
+    }
+    /* Ran off the end mid-varint. */
+    r->bad = true;
+    return false;
+}
+
+static uint64_t load_le(const uint8_t *p, unsigned n)
+{
+    uint64_t v = 0;
+    for (unsigned i = 0; i < n; i++)
+        v |= (uint64_t)p[i] << (i * 8);
+    return v;
+}
+
+bool pb_read(pb_reader *r, pb_field *f)
+{
+    if (r->bad || r->p >= r->end)
+        return false;
+
+    uint64_t tag;
+    if (!read_varint(r, &tag))
+        return false;
+
+    memset(f, 0, sizeof *f);
+    f->field = (uint32_t)(tag >> 3);
+    f->wire  = (uint32_t)(tag & 7);
+    /* Field number zero does not exist, and accepting it would let a run of
+     * zero bytes read as an endless message of empty fields. */
+    if (f->field == 0) {
+        r->bad = true;
+        return false;
+    }
+
+    switch (f->wire) {
+    case PB_WIRE_VARINT:
+        return read_varint(r, &f->varint);
+
+    case PB_WIRE_I64:
+        if ((size_t)(r->end - r->p) < 8)
+            break;
+        f->varint = load_le(r->p, 8);
+        r->p += 8;
+        return true;
+
+    case PB_WIRE_LEN: {
+        uint64_t n;
+        if (!read_varint(r, &n))
+            return false;
+        /* The one check the whole reader exists for: a length is a claim made
+         * by the sender, and this is where it stops being taken on trust. */
+        if (n > (uint64_t)(r->end - r->p))
+            break;
+        f->data = r->p;
+        f->len  = (size_t)n;
+        r->p += n;
+        return true;
+    }
+
+    case PB_WIRE_I32:
+        if ((size_t)(r->end - r->p) < 4)
+            break;
+        f->varint = load_le(r->p, 4);
+        r->p += 4;
+        return true;
+
+    default:
+        /* 3 and 4 are the group markers, removed from the language before
+         * proto3; 6 and 7 have never meant anything. */
+        break;
+    }
+
+    r->bad = true;
+    return false;
+}

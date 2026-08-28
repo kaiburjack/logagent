@@ -1,0 +1,119 @@
+/* grpc.h -- unary gRPC calls over an h2 client.
+ *
+ * gRPC is a thin thing sitting on HTTP/2, and this is the thin part: a set of
+ * required headers, a five-byte length prefix in front of every message, and a
+ * status that arrives *after* the body in a trailer. What it adds over h2 is
+ * the last of those -- turning "the stream closed" into "the server accepted
+ * it", "the token is stale", or "come back later" -- because those are three
+ * different things to a sink and HTTP/2 has one word for all of them.
+ *
+ * Only unary calls. Streaming is a real part of gRPC and no part of writing
+ * log entries: the API method here takes one request and gives one response.
+ *
+ * The status code is the answer, not the HTTP status. A refused call is
+ * HTTP 200 with `grpc-status: 7` in its trailers, and a client that read the
+ * HTTP status would call that a success.
+ */
+#ifndef LOGAGENT_GRPC_H
+#define LOGAGENT_GRPC_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "loop.h"
+
+typedef struct grpc_client grpc_client;
+
+/* The status codes this agent distinguishes, from the canonical list. The
+ * others exist and arrive as numbers; nothing here needs to name them. */
+#define GRPC_OK                  0
+#define GRPC_UNKNOWN             2
+#define GRPC_INVALID_ARGUMENT    3
+#define GRPC_DEADLINE_EXCEEDED   4
+#define GRPC_NOT_FOUND           5
+#define GRPC_PERMISSION_DENIED   7
+#define GRPC_RESOURCE_EXHAUSTED  8
+#define GRPC_FAILED_PRECONDITION 9
+#define GRPC_OUT_OF_RANGE        11
+#define GRPC_UNIMPLEMENTED       12
+#define GRPC_INTERNAL            13
+#define GRPC_UNAVAILABLE         14
+#define GRPC_UNAUTHENTICATED     16
+
+typedef struct {
+    const char *host;
+    uint16_t    port;
+
+    bool        tls;
+    const char *ca_file;
+    const char *ca_pem;
+    bool        insecure;
+
+    uint32_t connect_timeout_ms;
+    uint32_t request_timeout_ms;
+    size_t   max_response_bytes;
+} grpc_config;
+
+typedef struct {
+    /* True when the call reached a verdict -- which includes a verdict of
+     * "no". False means it never got one and may safely be sent again. */
+    bool ok;
+
+    /* The gRPC status. Meaningful only when ok. */
+    int         code;
+    const char *message; /* grpc-message, percent-decoded; "" when absent */
+
+    /* The response message with its five-byte frame header removed. Empty for
+     * WriteLogEntries, which answers with a message that has no fields. */
+    const char *body;
+    size_t      body_len;
+
+    /* google.rpc.Status from grpc-status-details-bin, base64-decoded and
+     * otherwise untouched: it is protobuf, and reading it is the caller's
+     * business. NULL when the server sent none. */
+    const void *details;
+    size_t      details_len;
+
+    /* From grpc-retry-pushback-ms: how long the server asks us to wait. 0 when
+     * it did not say. A server that knows when to come back knows better than
+     * a backoff curve, which is the same reasoning as Retry-After. */
+    uint64_t retry_after_ms;
+
+    const char *error; /* why ok is false */
+} grpc_response;
+
+typedef void (*grpc_done_fn)(void *ud, const grpc_response *r);
+
+grpc_client *grpc_new(evloop *l, const grpc_config *cfg);
+void         grpc_free(grpc_client *gc);
+
+/* One unary call. `method` is the full path, "/package.Service/Method".
+ * `bearer` is the OAuth token, without the "Bearer " prefix, or NULL.
+ * `msg` is the encoded request message, borrowed until `done` fires.
+ *
+ * False means the call was not started and `done` will not be called. */
+bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const char *msg,
+               size_t msg_len, grpc_done_fn done, void *ud);
+
+/* Drives deadlines and the connection; returns milliseconds until it wants to
+ * be called again. Must be called, or a silent server hangs the call. */
+uint64_t grpc_tick(grpc_client *gc, uint64_t now_ms);
+
+/* The canonical name of a status code, for a log line. Unknown codes come back
+ * as "CODE_<n>" rather than NULL. */
+const char *grpc_code_name(int code);
+
+/* Whether the call may be tried again as it stands. Codes that mean "the
+ * server is not able right now" retry; codes that mean "this request is wrong"
+ * do not, because the same bytes would be refused the same way forever. */
+bool grpc_code_retryable(int code);
+
+/* Whether the code means the credential was the problem, and a fresh one is
+ * worth fetching before the retry. */
+bool grpc_code_is_auth(int code);
+
+/* False in a build without nghttp2, where grpc_new() returns NULL. */
+bool grpc_available(void);
+
+#endif /* LOGAGENT_GRPC_H */

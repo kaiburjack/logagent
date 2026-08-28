@@ -1085,6 +1085,77 @@ static void test_redact_reload_is_live(void)
     config_free(base);
 }
 
+/* Which of the two spellings of the Cloud Logging API a sink speaks. Named
+ * rather than a flag, so a configuration says which transport it means and a
+ * typo is refused rather than read as "not grpc". */
+static void test_gcp_transport(void)
+{
+    config *c = load("sinks:\n"
+                     "  - name: gcp\n"
+                     "    type: cloud_logging\n"
+                     "    transport: grpc\n"
+                     "routes:\n  - { match: {}, sinks: [gcp] }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK(c->sinks[0].grpc);
+        config_free(c);
+    }
+
+    /* Spelled out, and the default, which must be the transport with the
+     * evidence behind it rather than the newer one. */
+    c = load("sinks:\n"
+             "  - { name: gcp, type: cloud_logging, transport: rest }\n"
+             "routes:\n  - { match: {}, sinks: [gcp] }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK(!c->sinks[0].grpc);
+        config_free(c);
+    }
+
+    c = load("sinks:\n"
+             "  - { name: gcp, type: cloud_logging }\n"
+             "routes:\n  - { match: {}, sinks: [gcp] }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK(!c->sinks[0].grpc);
+        config_free(c);
+    }
+
+    /* Anything else is a refusal at load, not a silent fallback: a sink that
+     * quietly used the other transport would be delivering, and impossible to
+     * notice. */
+    reject("sinks:\n  - { name: gcp, type: cloud_logging, transport: http2 }\n"
+           "routes:\n  - { match: {}, sinks: [gcp] }\n",
+           "transport");
+    reject("sinks:\n  - { name: gcp, type: cloud_logging, transport: \"\" }\n"
+           "routes:\n  - { match: {}, sinks: [gcp] }\n",
+           "transport");
+}
+
+/* A sink is never rebuilt under a live batch, and the transport decides which
+ * client it was built with -- so changing it needs a restart, and a reload has
+ * to say so rather than pretend. */
+static void test_reload_refuses_transport(void)
+{
+    const char *before = "sinks:\n"
+                         "  - { name: gcp, type: cloud_logging }\n"
+                         "routes:\n  - { match: {}, sinks: [gcp] }\n";
+    const char *after  = "sinks:\n"
+                         "  - { name: gcp, type: cloud_logging, transport: grpc }\n"
+                         "routes:\n  - { match: {}, sinks: [gcp] }\n";
+
+    config *a = load(before);
+    config *b = load(after);
+    CHECK(a != NULL && b != NULL);
+    if (a && b) {
+        char err[256] = { 0 };
+        CHECK(!config_reload_ok(a, b, err, sizeof(err)));
+        CHECK(strstr(err, "transport") != NULL);
+    }
+    config_free(a);
+    config_free(b);
+}
+
 void suite_config(void)
 {
     test_run("config/defaults", test_defaults);
@@ -1114,6 +1185,8 @@ void suite_config(void)
     test_run("config/duplicate-label-names", test_duplicate_label_names);
     test_run("config/reload-refuses-kubernetes", test_reload_refuses_kubernetes);
     test_run("config/gcp-label-fields", test_gcp_label_fields);
+    test_run("config/gcp-transport", test_gcp_transport);
+    test_run("config/reload-refuses-transport", test_reload_refuses_transport);
     test_run("config/redact-section", test_redact_section);
     test_run("config/redact-errors", test_redact_errors);
     test_run("config/redact-reload-is-live", test_redact_reload_is_live);

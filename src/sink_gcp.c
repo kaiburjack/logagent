@@ -37,9 +37,11 @@
 
 #include "cacerts.h"
 #include "gcemeta.h"
+#include "grpc.h"
 #include "http.h"
 #include "json.h"
 #include "log.h"
+#include "proto.h"
 #include "sink.h"
 #include "util.h"
 
@@ -49,6 +51,57 @@
 
 #define GCP_BACKOFF_BASE 500u
 #define GCP_BACKOFF_MAX  60000u
+
+/* The gRPC endpoint. The same service, the same project, the same entries --
+ * the difference is entirely in how they are spelled on the wire. */
+#define GCP_GRPC_METHOD "/google.logging.v2.LoggingServiceV2/WriteLogEntries"
+
+/* Field numbers, read off the published protos rather than remembered. Wrong
+ * numbers do not fail loudly: the server decodes some other field, or none,
+ * and the entry arrives missing whatever this got wrong -- which is why they
+ * are gathered here where they can be checked against the source in one look.
+ *
+ * google/logging/v2/logging.proto, google/logging/v2/log_entry.proto,
+ * google/logging/type/http_request.proto, google/api/monitored_resource.proto,
+ * google/protobuf/{timestamp,duration,struct}.proto. */
+#define PB_WRITE_ENTRIES         4
+#define PB_WRITE_PARTIAL_SUCCESS 5
+
+#define PB_ENTRY_INSERT_ID    4
+#define PB_ENTRY_TEXT_PAYLOAD 3
+#define PB_ENTRY_JSON_PAYLOAD 6
+#define PB_ENTRY_HTTP_REQUEST 7
+#define PB_ENTRY_RESOURCE     8
+#define PB_ENTRY_TIMESTAMP    9
+#define PB_ENTRY_SEVERITY     10
+#define PB_ENTRY_LABELS       11
+#define PB_ENTRY_LOG_NAME     12
+
+#define PB_RESOURCE_TYPE   1
+#define PB_RESOURCE_LABELS 2
+
+/* Both Timestamp and Duration, which have the same shape. */
+#define PB_TIME_SECONDS 1
+#define PB_TIME_NANOS   2
+
+#define PB_MAP_KEY   1
+#define PB_MAP_VALUE 2
+
+#define PB_STRUCT_FIELDS 1
+#define PB_VALUE_NUMBER  2
+#define PB_VALUE_STRING  3
+#define PB_VALUE_BOOL    4
+
+#define PB_HR_METHOD    1
+#define PB_HR_URL       2
+#define PB_HR_REQ_SIZE  3
+#define PB_HR_STATUS    4
+#define PB_HR_RESP_SIZE 5
+#define PB_HR_UA        6
+#define PB_HR_REMOTE_IP 7
+#define PB_HR_REFERER   8
+#define PB_HR_LATENCY   14
+#define PB_HR_PROTOCOL  15
 
 /* The API's own ceilings, from the Cloud Logging quota documentation: 10 MB
  * per request and 1000 entries. The configured batch limits are clamped to
@@ -75,10 +128,27 @@ typedef enum {
     GCP_BACKOFF,
 } gcp_state;
 
+/* Which spelling of the same API this sink speaks. REST is the JSON POST the
+ * sink was built on; gRPC is the transport Google's own clients use, where the
+ * entries are protobuf and the verdict arrives in a trailer.
+ *
+ * The difference stops at the wire. Every decision about what an entry says --
+ * which fields become an httpRequest, which values are numbers, what the
+ * insertId is built from -- is made once and shared, because two encoders that
+ * disagreed about that would be two products. */
+typedef enum {
+    GCP_TRANSPORT_REST = 0,
+    GCP_TRANSPORT_GRPC,
+} gcp_transport;
+
 typedef struct {
     sink         base;
     evloop      *loop;
+    gcp_transport transport;
+    /* Exactly one of these is non-NULL, decided at construction and never
+     * changed: `transport` is on the list of settings a reload refuses. */
     http_client *http;
+    grpc_client *grpc;
     gcemeta     *meta;
     bool         own_meta;
 
@@ -105,7 +175,7 @@ typedef struct {
     uint64_t first_added_ms;
     bool     flush_now;
 
-    buf  body; /* the JSON request; borrowed by http while in flight */
+    buf  body; /* the encoded request; borrowed by the transport in flight */
     char auth[2304];
 
     uint32_t    attempt;
@@ -150,6 +220,11 @@ typedef struct {
     metric *m_retries;
     metric *m_bytes;
 } gcp_sink;
+
+static bool is_grpc(const gcp_sink *gs)
+{
+    return gs->transport == GCP_TRANSPORT_GRPC;
+}
 
 /* ------------------------------------------------------------ identity -- */
 
@@ -212,6 +287,28 @@ static const char *gcp_severity(log_severity s)
     if (s == LOG_SEV_TRACE)
         return "DEBUG";
     return log_severity_name(s);
+}
+
+/* The same vocabulary as a number, which is what the enum is on the wire.
+ * The values are not consecutive -- they are spaced a hundred apart so that
+ * levels can be inserted between them -- so this is a table rather than an
+ * offset. Zero means DEFAULT, which is what an absent field already means, so
+ * an unknown severity is left out rather than sent. */
+static int gcp_severity_value(log_severity s)
+{
+    switch (s) {
+    /* TRACE is not one of Cloud Logging's levels and DEBUG is the honest
+     * rounding, which is the same call gcp_severity() makes above. */
+    case LOG_SEV_TRACE:
+    case LOG_SEV_DEBUG:  return 100;
+    case LOG_SEV_INFO:   return 200;
+    case LOG_SEV_NOTICE: return 300;
+    case LOG_SEV_WARN:   return 400;
+    case LOG_SEV_ERROR:  return 500;
+    case LOG_SEV_FATAL:  return 600; /* CRITICAL */
+    case LOG_SEV_UNKNOWN:
+    default:             return 0;
+    }
 }
 
 /* ------------------------------------------------------------- encoding -- */
@@ -619,13 +716,17 @@ static int encode_payload(buf *b, const record *r, uint64_t consumed)
 /* Stable across restarts, unique within a node: the same record replayed from
  * the same checkpoint produces the same identifier, which is exactly what
  * Cloud Logging deduplicates on. */
-static int encode_insert_id(gcp_sink *gs, buf *b, const record *r)
+/* The API caps insertId at 128 characters. The three numbers need at most 60
+ * between them, so the node name is what gets trimmed -- and it only has to
+ * separate nodes, which the first 72 characters of a Kubernetes node name do.
+ *
+ * Shared by both encoders on purpose: the identifier is what Cloud Logging
+ * deduplicates on, so the same record must produce the same one whichever
+ * transport carried it. A batch replayed after a transport change would
+ * otherwise arrive twice. */
+static size_t build_insert_id(gcp_sink *gs, char *id, size_t cap, const record *r)
 {
-    /* The API caps insertId at 128 characters. The three numbers need at most
-     * 60 between them, so the node name is what gets trimmed -- and it only
-     * has to separate nodes, which the first 72 characters of a Kubernetes
-     * node name do. */
-    char        id[128];
+    (void)cap; /* 128, and the bound above is what keeps it true */
     const char *node = node_of(gs);
     size_t      n    = strlen(node);
     if (n > 72)
@@ -637,10 +738,289 @@ static int encode_insert_id(gcp_sink *gs, buf *b, const record *r)
     n += put_u64(id + n, (uint64_t)r->seek_gen);
     id[n++] = '-';
     n += put_u64(id + n, (uint64_t)r->end_offset);
+    return n;
+}
+
+static int encode_insert_id(gcp_sink *gs, buf *b, const record *r)
+{
+    char   id[128];
+    size_t n = build_insert_id(gs, id, sizeof(id), r);
 
     if (buf_puts_lit(b, "\"insertId\":") != 0)
         return -1;
     return put_json_str(b, id, n);
+}
+
+/* Defined below, and used by the protobuf encoders here: the memo it fills is
+ * the one thing both spellings share, so one of the two has to be forward
+ * declared and this is the smaller half. */
+static bool entry_prefix(gcp_sink *gs, buf *b, const record *r);
+
+/* ------------------------------------------------------ encoding: proto -- */
+
+/* Everything below is the twin of the JSON above, entry field for entry field.
+ * The two are kept side by side rather than one being generated from the other
+ * because they are genuinely different shapes -- an int64 is a string in one
+ * and a varint in the other, a Duration is "1.500s" here and {seconds, nanos}
+ * there -- and a layer that hid that would be hiding the only thing that
+ * differs. What is *not* duplicated is every decision about what to send:
+ * http_slots, label_field_mask, numeric_value and the insertId are called from
+ * both. */
+
+/* One map<string,string> entry: protobuf spells a map as a repeated message of
+ * key and value, so the field number is repeated per pair rather than opening
+ * an object the way JSON does. Which is also why the label memo below is a
+ * plain run of bytes that can be appended anywhere. */
+static int pb_map_entry(buf *b, uint32_t field, const char *k, size_t klen, const char *v,
+                        size_t vlen)
+{
+    size_t m;
+    if (pb_begin(b, field, &m) != 0)
+        return -1;
+    if (pb_bytes(b, PB_MAP_KEY, k, klen) != 0)
+        return -1;
+    if (pb_bytes(b, PB_MAP_VALUE, v, vlen) != 0)
+        return -1;
+    return pb_end(b, m);
+}
+
+static int pb_map_entry_str(buf *b, uint32_t field, const char *k, const char *v)
+{
+    return pb_map_entry(b, field, k, strlen(k), v, strlen(v));
+}
+
+/* A Timestamp or a Duration -- the same two fields, and the reason the
+ * timestamp no longer costs an RFC 3339 rendering per record. */
+static int encode_time_pb(buf *b, uint32_t field, uint64_t seconds, uint32_t nanos)
+{
+    size_t m;
+    if (pb_begin(b, field, &m) != 0)
+        return -1;
+    if (pb_int64(b, PB_TIME_SECONDS, (int64_t)seconds) != 0)
+        return -1;
+    /* Zero nanos is the default and proto3 leaves defaults out; writing it
+     * anyway would be legal and would cost two bytes on every whole second. */
+    if (nanos && pb_int32(b, PB_TIME_NANOS, (int32_t)nanos) != 0)
+        return -1;
+    return pb_end(b, m);
+}
+
+static int encode_resource_pb(gcp_sink *gs, buf *b, const record *r)
+{
+    const pod_identity *id = &r->src->pod;
+    size_t              m;
+
+    if (pb_begin(b, PB_ENTRY_RESOURCE, &m) != 0)
+        return -1;
+    if (pb_string(b, PB_RESOURCE_TYPE, "k8s_container") != 0)
+        return -1;
+    /* All six, always, and empty when unknown: k8s_container has exactly this
+     * label set, and a resource missing one of them is a different resource as
+     * far as the log viewer's grouping is concerned. */
+    if (pb_map_entry_str(b, PB_RESOURCE_LABELS, "project_id", or_empty(project_of(gs))) != 0 ||
+        pb_map_entry_str(b, PB_RESOURCE_LABELS, "location", or_empty(location_of(gs))) != 0 ||
+        pb_map_entry_str(b, PB_RESOURCE_LABELS, "cluster_name", or_empty(cluster_of(gs))) != 0 ||
+        pb_map_entry_str(b, PB_RESOURCE_LABELS, "namespace_name", or_empty(id->namespace_)) != 0 ||
+        pb_map_entry_str(b, PB_RESOURCE_LABELS, "pod_name", or_empty(id->pod)) != 0 ||
+        pb_map_entry_str(b, PB_RESOURCE_LABELS, "container_name", or_empty(id->container)) != 0)
+        return -1;
+    return pb_end(b, m);
+}
+
+/* Digits to a number, for the slots http_slots already checked are digits. */
+static uint64_t hr_number(const hr_val *v)
+{
+    uint64_t n = 0;
+    for (uint32_t i = 0; i < v->len; i++)
+        n = n * 10 + (uint64_t)(v->v[i] - '0');
+    return n;
+}
+
+static int put_hr_bytes(buf *b, uint32_t field, const hr_val *v)
+{
+    if (!v->v)
+        return 0;
+    return pb_bytes(b, field, v->v, v->len);
+}
+
+static int encode_http_request_pb(buf *b, const hr_val *slot)
+{
+    size_t m;
+    if (pb_begin(b, PB_ENTRY_HTTP_REQUEST, &m) != 0)
+        return -1;
+
+    if (put_hr_bytes(b, PB_HR_METHOD, &slot[HR_METHOD]) != 0 ||
+        put_hr_bytes(b, PB_HR_URL, &slot[HR_URL]) != 0 ||
+        put_hr_bytes(b, PB_HR_PROTOCOL, &slot[HR_PROTOCOL]) != 0 ||
+        put_hr_bytes(b, PB_HR_UA, &slot[HR_UA]) != 0 ||
+        put_hr_bytes(b, PB_HR_REMOTE_IP, &slot[HR_REMOTE_IP]) != 0 ||
+        put_hr_bytes(b, PB_HR_REFERER, &slot[HR_REFERER]) != 0)
+        return -1;
+
+    /* The three that stop being text. Over REST these are a bare int and two
+     * strings, because that is what proto3's JSON mapping does with an int64;
+     * here they are what they always were. */
+    if (slot[HR_STATUS].v && pb_int32(b, PB_HR_STATUS, (int32_t)hr_number(&slot[HR_STATUS])) != 0)
+        return -1;
+    if (slot[HR_REQ_SIZE].v &&
+        pb_int64(b, PB_HR_REQ_SIZE, (int64_t)hr_number(&slot[HR_REQ_SIZE])) != 0)
+        return -1;
+    if (slot[HR_RESP_SIZE].v &&
+        pb_int64(b, PB_HR_RESP_SIZE, (int64_t)hr_number(&slot[HR_RESP_SIZE])) != 0)
+        return -1;
+
+    if (slot[HR_LATENCY_MS].v) {
+        uint64_t ms = hr_number(&slot[HR_LATENCY_MS]);
+        if (encode_time_pb(b, PB_HR_LATENCY, ms / 1000, (uint32_t)((ms % 1000) * 1000000u)) != 0)
+            return -1;
+    }
+    return pb_end(b, m);
+}
+
+/* A google.protobuf.Value, which is a oneof: exactly one of the six fields is
+ * set, and it is set even when it holds the type's default -- a oneof member
+ * is written whenever it is the one selected, which is how `false` and `0`
+ * survive a round trip that would otherwise drop them. */
+static int encode_value_pb(buf *b, uint32_t field, const char *v, uint32_t n)
+{
+    size_t m;
+    if (pb_begin(b, field, &m) != 0)
+        return -1;
+
+    if (n == 4 && memcmp(v, "true", 4) == 0) {
+        if (pb_uint64(b, PB_VALUE_BOOL, 1) != 0)
+            return -1;
+    } else if (n == 5 && memcmp(v, "false", 5) == 0) {
+        if (pb_uint64(b, PB_VALUE_BOOL, 0) != 0)
+            return -1;
+    } else if (numeric_value(v, n)) {
+        /* numeric_value caps the text well below this, and the cap is what
+         * makes the copy safe rather than a bound nobody enforces. */
+        char tmp[32];
+        memcpy(tmp, v, n);
+        tmp[n] = '\0';
+        if (pb_double(b, PB_VALUE_NUMBER, strtod(tmp, NULL)) != 0)
+            return -1;
+    } else if (pb_bytes(b, PB_VALUE_STRING, v, n) != 0) {
+        return -1;
+    }
+    return pb_end(b, m);
+}
+
+/* One entry of Struct's map<string, Value>. */
+static int encode_struct_field_pb(buf *b, const char *k, uint32_t klen, const char *v, uint32_t n)
+{
+    size_t m;
+    if (pb_begin(b, PB_STRUCT_FIELDS, &m) != 0)
+        return -1;
+    if (pb_bytes(b, PB_MAP_KEY, k, klen) != 0)
+        return -1;
+    if (encode_value_pb(b, PB_MAP_VALUE, v, n) != 0)
+        return -1;
+    return pb_end(b, m);
+}
+
+static int encode_labels_pb(gcp_sink *gs, buf *b, const record *r, uint64_t mask)
+{
+    record_field_iter it;
+    log_field         f;
+    unsigned          idx = 0;
+
+    /* The memo is already a run of complete map entries, so it goes in
+     * verbatim -- no braces to own, which is the one place protobuf is simpler
+     * than the JSON it replaces. */
+    if (gs->lbl_memo.len && buf_append(b, gs->lbl_memo.p, gs->lbl_memo.len) != 0)
+        return -1;
+
+    if (mask == 0)
+        return 0;
+    for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
+        if (idx >= 64 || !(mask >> idx & 1))
+            continue;
+        if (pb_map_entry(b, PB_ENTRY_LABELS, f.key, f.key_len, f.val, f.val_len) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int encode_payload_pb(buf *b, const record *r, uint64_t consumed)
+{
+    record_field_iter it;
+    log_field         f;
+    unsigned          idx  = 0;
+    bool              left = false;
+
+    for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
+        if (idx < 64 && (consumed >> idx & 1))
+            continue;
+        left = true;
+        break;
+    }
+
+    if (!left)
+        return pb_bytes(b, PB_ENTRY_TEXT_PAYLOAD, r->msg, r->msg_len);
+
+    size_t m;
+    if (pb_begin(b, PB_ENTRY_JSON_PAYLOAD, &m) != 0)
+        return -1;
+    if (encode_struct_field_pb(b, "message", 7, r->msg, (uint32_t)r->msg_len) != 0)
+        return -1;
+
+    idx = 0;
+    for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
+        if (idx < 64 && (consumed >> idx & 1))
+            continue;
+        /* Same reason as the JSON path: a map with the key twice is a map
+         * whose value depends on which one the server keeps. */
+        if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
+            continue;
+        if (encode_struct_field_pb(b, f.key, f.key_len, f.val, f.val_len) != 0)
+            return -1;
+    }
+    return pb_end(b, m);
+}
+
+static int encode_insert_id_pb(gcp_sink *gs, buf *b, const record *r)
+{
+    char   id[128];
+    size_t n = build_insert_id(gs, id, sizeof(id), r);
+    return pb_bytes(b, PB_ENTRY_INSERT_ID, id, n);
+}
+
+static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r)
+{
+    size_t m;
+    if (pb_begin(b, PB_WRITE_ENTRIES, &m) != 0)
+        return -1;
+
+    /* The log name and the resource, from the same per-file memo the JSON
+     * path uses -- holding protobuf rather than JSON, and rebuilt on the same
+     * key. */
+    if (!entry_prefix(gs, b, r))
+        return -1;
+
+    if (encode_time_pb(b, PB_ENTRY_TIMESTAMP, r->ts_ns / 1000000000u,
+                       (uint32_t)(r->ts_ns % 1000000000u)) != 0)
+        return -1;
+    if (encode_insert_id_pb(gs, b, r) != 0)
+        return -1;
+
+    int sev = gcp_severity_value(r->severity);
+    if (sev && pb_int32(b, PB_ENTRY_SEVERITY, sev) != 0)
+        return -1;
+
+    hr_val   slot[HR_COUNT] = { { 0 } };
+    uint64_t consumed       = http_slots(r, slot);
+    if (consumed && encode_http_request_pb(b, slot) != 0)
+        return -1;
+
+    uint64_t labelled = label_field_mask(gs, r);
+    if (encode_labels_pb(gs, b, r, labelled) != 0)
+        return -1;
+
+    if (encode_payload_pb(b, r, consumed | labelled) != 0)
+        return -1;
+    return pb_end(b, m);
 }
 
 /* The constant half of an entry, built once per file and copied thereafter.
@@ -665,12 +1045,19 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
         snprintf(log_name, sizeof(log_name), "projects/%s/logs/%s", or_empty(project_of(gs)),
                  r->stream == LOG_STREAM_STDERR ? "stderr" : "stdout");
 
-        if (buf_puts_lit(&gs->id_memo, "{") != 0 ||
-            put_kv(&gs->id_memo, "logName", log_name) != 0)
-            return false;
-        if (buf_puts_lit(&gs->id_memo, ",") != 0 ||
-            encode_resource(gs, &gs->id_memo, r) != 0)
-            return false;
+        if (is_grpc(gs)) {
+            if (pb_string(&gs->id_memo, PB_ENTRY_LOG_NAME, log_name) != 0)
+                return false;
+            if (encode_resource_pb(gs, &gs->id_memo, r) != 0)
+                return false;
+        } else {
+            if (buf_puts_lit(&gs->id_memo, "{") != 0 ||
+                put_kv(&gs->id_memo, "logName", log_name) != 0)
+                return false;
+            if (buf_puts_lit(&gs->id_memo, ",") != 0 ||
+                encode_resource(gs, &gs->id_memo, r) != 0)
+                return false;
+        }
 
         /* The workload, as entry labels. Not part of the monitored resource:
          * k8s_container has a fixed label set and none of these are in it, so
@@ -687,18 +1074,35 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
         gs->lbl_memo.len = 0;
         bool        any  = false;
         const char *node = node_of(gs);
-        if (*node) {
-            if (put_kv(&gs->lbl_memo, "compute.googleapis.com/resource_name", node) != 0)
+        if (is_grpc(gs)) {
+            /* Complete map entries, which concatenate: protobuf has no object
+             * to open, so the "whoever writes the object owns the braces" rule
+             * above simply does not arise here. */
+            if (*node &&
+                pb_map_entry_str(&gs->lbl_memo, PB_ENTRY_LABELS,
+                                 "compute.googleapis.com/resource_name", node) != 0)
                 return false;
-            any = true;
-        }
-        for (unsigned d = 0; d < WL_COUNT; d++) {
-            if (!r->src->workload[d])
-                continue;
-            if ((any && buf_puts_lit(&gs->lbl_memo, ",") != 0) ||
-                put_kv(&gs->lbl_memo, WORKLOAD_KEYS[d], r->src->workload[d]) != 0)
-                return false;
-            any = true;
+            for (unsigned d = 0; d < WL_COUNT; d++) {
+                if (!r->src->workload[d])
+                    continue;
+                if (pb_map_entry_str(&gs->lbl_memo, PB_ENTRY_LABELS, WORKLOAD_KEYS[d],
+                                     r->src->workload[d]) != 0)
+                    return false;
+            }
+        } else {
+            if (*node) {
+                if (put_kv(&gs->lbl_memo, "compute.googleapis.com/resource_name", node) != 0)
+                    return false;
+                any = true;
+            }
+            for (unsigned d = 0; d < WL_COUNT; d++) {
+                if (!r->src->workload[d])
+                    continue;
+                if ((any && buf_puts_lit(&gs->lbl_memo, ",") != 0) ||
+                    put_kv(&gs->lbl_memo, WORKLOAD_KEYS[d], r->src->workload[d]) != 0)
+                    return false;
+                any = true;
+            }
         }
 
         gs->id_src    = r->src;
@@ -748,6 +1152,7 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
     return buf_puts_lit(b, "}");
 }
 
+
 /* An encode gave up partway through the batch.
  *
  * By this point the array is in three states at once: `[0, written)` holds the
@@ -771,8 +1176,16 @@ static bool encode_gave_up(gcp_sink *gs, uint32_t written, uint32_t from)
 static bool encode_batch(gcp_sink *gs)
 {
     buf_reset(&gs->body);
-    if (buf_puts_lit(&gs->body, "{\"partialSuccess\":true,\"entries\":[") != 0)
+    /* partialSuccess first in both spellings, for the same reason: one entry
+     * the server dislikes must not fail the whole request, since a retryable
+     * failure is retried forever. Protobuf does not care about field order,
+     * and putting it here keeps the two encoders readable side by side. */
+    if (is_grpc(gs)) {
+        if (pb_uint64(&gs->body, PB_WRITE_PARTIAL_SUCCESS, 1) != 0)
+            return false;
+    } else if (buf_puts_lit(&gs->body, "{\"partialSuccess\":true,\"entries\":[") != 0) {
         return false;
+    }
 
     uint32_t written    = 0;
     uint32_t carry_from = gs->rec_count;
@@ -788,10 +1201,15 @@ static bool encode_batch(gcp_sink *gs)
             break;
         }
 
-        if (written && buf_puts_lit(&gs->body, ",") != 0)
-            return encode_gave_up(gs, written, i);
-        if (encode_entry(gs, &gs->body, gs->recs[i]) != 0)
-            return encode_gave_up(gs, written, i);
+        if (is_grpc(gs)) {
+            if (encode_entry_pb(gs, &gs->body, gs->recs[i]) != 0)
+                return encode_gave_up(gs, written, i);
+        } else {
+            if (written && buf_puts_lit(&gs->body, ",") != 0)
+                return encode_gave_up(gs, written, i);
+            if (encode_entry(gs, &gs->body, gs->recs[i]) != 0)
+                return encode_gave_up(gs, written, i);
+        }
 
         /* An entry the server would reject on size is dropped here instead,
          * where we can say which one it was. Sending it would cost the whole
@@ -825,6 +1243,8 @@ static bool encode_batch(gcp_sink *gs)
     for (uint32_t j = 0; j < held; j++)
         gs->rec_bytes += record_footprint(gs->recs[j]);
 
+    if (is_grpc(gs))
+        return true; /* nothing to close: the entries are top-level fields */
     return buf_puts_lit(&gs->body, "]}") == 0;
 }
 
@@ -863,25 +1283,37 @@ static void batch_settled(gcp_sink *gs)
 
 static void gcp_done(void *ud, const http_response *r);
 
+static void grpc_done(void *ud, const grpc_response *r);
+
 static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
 {
-    snprintf(gs->auth, sizeof(gs->auth), "Bearer %s", token);
     gs->token_serial = gcemeta_token_serial(gs->meta);
+
+    gs->state     = GCP_INFLIGHT;
+    gs->sent_at   = now_ms;
+    gs->flush_now = false;
+    log_debug("sink %s: writing %u entr(ies), %zu byte(s)", gs->base.name, gs->enc_count,
+              gs->body.len);
+    /* While the request is out, keep waking up: the transport's tick is what
+     * enforces the deadline against a server that says nothing at all. */
+    arm_timer(gs, 1000);
+
+    if (is_grpc(gs)) {
+        if (!grpc_call(gs->grpc, GCP_GRPC_METHOD, token, gs->body.p, gs->body.len, grpc_done,
+                       gs)) {
+            log_warn("sink %s: could not start the write", gs->base.name);
+            grpc_response failed = { .ok = false, .error = "the call could not be started" };
+            grpc_done(gs, &failed);
+        }
+        return;
+    }
+
+    snprintf(gs->auth, sizeof(gs->auth), "Bearer %s", token);
 
     http_header hdrs[2] = {
         { "Content-Type", "application/json; charset=utf-8" },
         { "Authorization", gs->auth },
     };
-
-    gs->state     = GCP_INFLIGHT;
-    gs->sent_at   = now_ms;
-    gs->flush_now = false; /* a batch is going out, which is what it asked for */
-    log_debug("sink %s: writing %u entr(ies), %zu byte(s)", gs->base.name, gs->enc_count,
-              gs->body.len);
-
-    /* While the request is out, keep waking up: http_tick enforces the
-     * deadline even against a server that says nothing at all. */
-    arm_timer(gs, 1000);
 
     if (!http_request(gs->http, "POST", gs->path, hdrs, 2, gs->body.p, gs->body.len, gcp_done,
                       gs)) {
@@ -1063,6 +1495,159 @@ static void want_wake(uint64_t *wake, uint64_t delay_ms)
         *wake = delay_ms;
 }
 
+/* ------------------------------------------------------- gRPC responses -- */
+
+/* The type this sink knows how to read out of a Status. Matched on the last
+ * component: the "type.googleapis.com/" prefix is a convention, not part of
+ * the identity, and a server is free to use another host. */
+#define GCP_PARTIAL_TYPE "/google.logging.v2.WriteLogEntriesPartialErrors"
+
+#define PB_STATUS_DETAILS 3
+#define PB_ANY_TYPE_URL   1
+#define PB_ANY_VALUE      2
+#define PB_PARTIAL_ERRORS 1
+
+static bool type_url_is(const void *p, size_t n, const char *suffix)
+{
+    size_t w = strlen(suffix);
+    return n >= w && memcmp((const char *)p + n - w, suffix, w) == 0;
+}
+
+/* How many entries the server refused, out of a google.rpc.Status.
+ *
+ * The same answer the JSON path gets, from the same information: a count, not
+ * a list. The indices are in there -- log_entry_errors is keyed by them -- but
+ * the sink has no use for which ones, because a refused entry is refused for
+ * good and there is nothing to do with its identity except say the number. */
+static uint32_t partial_failures_pb(const void *details, size_t len)
+{
+    pb_reader r;
+    pb_field  f;
+    uint32_t  refused = 0;
+
+    pb_read_init(&r, details, len);
+    while (pb_read(&r, &f)) {
+        if (f.field != PB_STATUS_DETAILS || f.wire != PB_WIRE_LEN)
+            continue;
+
+        pb_reader any;
+        pb_field  af;
+        bool      is_partial = false;
+        pb_read_init(&any, f.data, f.len);
+        while (pb_read(&any, &af)) {
+            if (af.field == PB_ANY_TYPE_URL && af.wire == PB_WIRE_LEN) {
+                is_partial = type_url_is(af.data, af.len, GCP_PARTIAL_TYPE);
+            } else if (af.field == PB_ANY_VALUE && af.wire == PB_WIRE_LEN && is_partial) {
+                pb_reader errs;
+                pb_field  ef;
+                pb_read_init(&errs, af.data, af.len);
+                while (pb_read(&errs, &ef))
+                    if (ef.field == PB_PARTIAL_ERRORS && ef.wire == PB_WIRE_LEN)
+                        refused++;
+            }
+        }
+    }
+    return refused;
+}
+
+/* The same advice as rejection_hint, against codes rather than HTTP statuses.
+ * The codes are coarser -- PERMISSION_DENIED covers what 403 and 404 said
+ * separately -- so the message says less and says it honestly. */
+static const char *grpc_rejection_hint(int code)
+{
+    switch (code) {
+    case GRPC_UNAUTHENTICATED:
+        return " (the access token was refused; check Workload Identity on this pod's "
+               "service account)";
+    case GRPC_PERMISSION_DENIED:
+        return " (this service account needs roles/logging.logWriter, and the project must "
+               "exist)";
+    case GRPC_INVALID_ARGUMENT:
+        return " (the entries were rejected as malformed; the resource labels or the "
+               "timestamps are the usual cause)";
+    case GRPC_RESOURCE_EXHAUSTED:
+        return " (a quota; lowering batch_bytes or the ingest rate is what helps)";
+    case GRPC_UNIMPLEMENTED:
+        return " (the endpoint does not offer this method; check the url)";
+    default:
+        return "";
+    }
+}
+
+static void grpc_done(void *ud, const grpc_response *r)
+{
+    gcp_sink *gs  = ud;
+    uint64_t  now = now_mono_ms();
+
+    if (r->ok && r->code == GRPC_OK) {
+        metric_add(gs->base.m.sent, gs->enc_count);
+        metric_inc(gs->m_writes);
+        metric_add(gs->m_bytes, gs->body.len);
+        log_debug("sink %s: Cloud Logging took %u entr(ies) after %llums", gs->base.name,
+                  gs->enc_count, (unsigned long long)(now - gs->sent_at));
+        if (gs->attempt)
+            log_info("sink %s: recovered after %u attempt(s), %u entr(ies) written",
+                     gs->base.name, gs->attempt, gs->enc_count);
+
+        batch_settled(gs);
+        gs->state   = GCP_IDLE;
+        gs->attempt = 0;
+        return;
+    }
+
+    metric_inc(gs->base.m.errors);
+
+    /* partialSuccess over gRPC is not a success: the call comes back
+     * INVALID_ARGUMENT with the entries it refused named in the details, and
+     * everything else in the batch was written. Without the details this is
+     * indistinguishable from a batch that was rejected whole -- so a refusal
+     * we can count is a partial success, and one we cannot is a drop. */
+    if (r->ok && r->code == GRPC_INVALID_ARGUMENT && r->details) {
+        uint32_t refused = partial_failures_pb(r->details, r->details_len);
+        if (refused) {
+            if (refused > gs->enc_count)
+                refused = gs->enc_count;
+            log_warn("sink %s: Cloud Logging wrote the batch but refused %u of %u entr(ies): %s",
+                     gs->base.name, refused, gs->enc_count, r->message);
+            metric_add(gs->base.m.sent, gs->enc_count - refused);
+            metric_add(gs->base.m.dropped, refused);
+            metric_inc(gs->m_writes);
+            metric_add(gs->m_bytes, gs->body.len);
+            batch_settled(gs);
+            gs->state   = GCP_IDLE;
+            gs->attempt = 0;
+            return;
+        }
+    }
+
+    /* Same reasoning as the REST path: the token is cached until its own
+     * expiry, so without this every retry re-sends the one just refused. */
+    if (r->ok && grpc_code_is_auth(r->code))
+        gcemeta_invalidate_token(gs->meta, gs->token_serial);
+
+    bool permanent = r->ok && !grpc_code_retryable(r->code);
+
+    if (permanent) {
+        log_error("sink %s: Cloud Logging refused %u entr(ies) with %s: %s%s", gs->base.name,
+                  gs->enc_count, grpc_code_name(r->code), r->message,
+                  grpc_rejection_hint(r->code));
+        metric_add(gs->base.m.dropped, gs->enc_count);
+        batch_settled(gs);
+        gs->state   = GCP_IDLE;
+        gs->attempt = 0;
+        return;
+    }
+
+    if (r->ok)
+        log_debug("sink %s: Cloud Logging said %s (%s); retrying", gs->base.name,
+                  grpc_code_name(r->code), r->message);
+    else
+        log_debug("sink %s: the write did not complete (%s); retrying", gs->base.name,
+                  r->error ? r->error : "no reason given");
+
+    schedule_retry(gs, now, r->retry_after_ms);
+}
+
 static bool gcp_tick(sink *s, uint64_t now_ms)
 {
     gcp_sink *gs   = (gcp_sink *)s;
@@ -1070,11 +1655,14 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
 
     if (gs->own_meta)
         want_wake(&wake, gcemeta_tick(gs->meta, now_ms));
-    http_tick(gs->http, now_ms);
+    if (is_grpc(gs))
+        want_wake(&wake, grpc_tick(gs->grpc, now_ms));
+    else
+        http_tick(gs->http, now_ms);
 
     if (gs->state == GCP_INFLIGHT) {
-        /* Keep waking while the request is out: http_tick enforces the
-         * deadline even against a server that says nothing at all. */
+        /* Keep waking while the request is out: the transport's tick enforces
+         * the deadline even against a server that says nothing at all. */
         arm_timer(gs, 1000);
         return false;
     }
@@ -1188,6 +1776,7 @@ static void gcp_destroy(sink *s)
     if (gs->timer)
         loop_timer_cancel(gs->loop, gs->timer);
     http_free(gs->http);
+    grpc_free(gs->grpc);
     if (gs->own_meta)
         gcemeta_free(gs->meta);
     free(gs->recs);
@@ -1245,6 +1834,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
         return NULL;
 
     gs->loop             = l;
+    gs->transport        = sc->grpc ? GCP_TRANSPORT_GRPC : GCP_TRANSPORT_REST;
     /* Both limits are clamped the same shape, testing the input rather than
      * comparing the result back against it: the ternary form told cppcheck
      * that the comparison below it was always true, and an analyzer that has
@@ -1284,22 +1874,41 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
     if (!gs->recs)
         goto fail;
 
-    http_config hcfg = {
-        .host               = host,
-        .port               = port,
-        .tls                = tls,
-        .ca_file            = sc->ca_file,
-        /* No ca_file means the anchors compiled into the binary: there is no
-         * /etc/ssl in a FROM scratch image to fall back on. */
-        .ca_pem             = sc->ca_file ? NULL : LOGAGENT_GOOGLE_CA_PEM,
-        .insecure           = sc->insecure,
-        .connect_timeout_ms = 10000,
-        .request_timeout_ms = (uint32_t)sc->timeout_ms,
-        .max_response_bytes = 256 * 1024,
-    };
-    gs->http = http_new(l, &hcfg);
-    if (!gs->http)
-        goto fail;
+    if (is_grpc(gs)) {
+        const grpc_config gcfg = {
+            .host               = host,
+            .port               = port,
+            .tls                = tls,
+            .ca_file            = sc->ca_file,
+            .ca_pem             = sc->ca_file ? NULL : LOGAGENT_GOOGLE_CA_PEM,
+            .insecure           = sc->insecure,
+            .connect_timeout_ms = 10000,
+            .request_timeout_ms = (uint32_t)sc->timeout_ms,
+            .max_response_bytes = 256 * 1024,
+        };
+        gs->grpc = grpc_new(l, &gcfg);
+        if (!gs->grpc) {
+            log_error("sink %s: this build cannot speak HTTP/2", sc->name);
+            goto fail;
+        }
+    } else {
+        http_config hcfg = {
+            .host               = host,
+            .port               = port,
+            .tls                = tls,
+            .ca_file            = sc->ca_file,
+            /* No ca_file means the anchors compiled into the binary: there is
+             * no /etc/ssl in a FROM scratch image to fall back on. */
+            .ca_pem             = sc->ca_file ? NULL : LOGAGENT_GOOGLE_CA_PEM,
+            .insecure           = sc->insecure,
+            .connect_timeout_ms = 10000,
+            .request_timeout_ms = (uint32_t)sc->timeout_ms,
+            .max_response_bytes = 256 * 1024,
+        };
+        gs->http = http_new(l, &hcfg);
+        if (!gs->http)
+            goto fail;
+    }
 
     gs->meta = gcemeta_new(l, sc->metadata_endpoint);
     if (!gs->meta)
@@ -1335,6 +1944,7 @@ fail:
     if (gs->own_meta)
         gcemeta_free(gs->meta);
     http_free(gs->http);
+    grpc_free(gs->grpc);
     free(gs->recs);
     free(gs->cfg_project);
     free(gs->cfg_cluster);

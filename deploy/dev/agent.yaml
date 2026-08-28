@@ -179,6 +179,12 @@ data:
       # nothing truthful to discover.
       - name: gcp
         type: cloud_logging
+        # The API's native transport: protobuf over HTTP/2, which is what
+        # Google's own clients speak and what the REST endpoint is transcoded
+        # into on their side. The entries are identical either way; what this
+        # buys is int64s that are numbers, a latency that is a Duration, and
+        # one RFC 3339 rendering per record that no longer happens.
+        transport: grpc
         project: the-project-test-372213
         cluster: kind-logagent
         location: europe-west3

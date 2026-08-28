@@ -65,6 +65,18 @@ typedef struct {
     const char *ca_pem; /* in-memory PEM, NUL-terminated */
     bool        insecure;
 
+    /* Protocols to offer by ALPN, NULL-terminated and in preference order, or
+     * NULL to offer none. mbedTLS keeps the array by pointer for the life of
+     * the configuration, so it has to outlive the conn -- a static list in the
+     * caller, never a local.
+     *
+     * A protocol offered is a protocol required: if the list is non-empty and
+     * the server agrees to none of it, the connection fails rather than
+     * proceeding on whatever the server assumed. Speaking HTTP/2 frames at a
+     * server that thinks it is answering HTTP/1.1 is not a thing to discover
+     * from the reply. */
+    const char *const *alpn;
+
     uint32_t connect_timeout_ms;
 } conn_config;
 

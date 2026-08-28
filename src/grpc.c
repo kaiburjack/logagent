@@ -1,0 +1,341 @@
+#include "grpc.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "h2.h"
+#include "log.h"
+#include "util.h"
+
+/* The frame header in front of every message: one byte saying whether the
+ * message is compressed, then its length as a big-endian 32-bit number. */
+#define GRPC_PREFIX_LEN 5
+
+#define GRPC_MSG_MAX     512  /* of grpc-message we keep */
+#define GRPC_DETAILS_MAX 8192 /* of decoded status details we keep */
+#define GRPC_AUTH_MAX    2304 /* "Bearer " plus a Google access token */
+
+struct grpc_client {
+    h2_client *h2;
+
+    char auth[GRPC_AUTH_MAX];
+    char prefix[GRPC_PREFIX_LEN];
+
+    char          message[GRPC_MSG_MAX];
+    unsigned char details[GRPC_DETAILS_MAX];
+    size_t        details_len;
+
+    grpc_done_fn done;
+    void        *ud;
+};
+
+/* ------------------------------------------------------------- decoding -- */
+
+/* grpc-message is percent-encoded, but only just: the spec escapes bytes
+ * outside a small printable range, and everything else is itself. Anything
+ * that is not a valid escape is kept literally, because this is a message for
+ * a human in a log line and refusing to show it would help nobody. */
+static void percent_decode(char *dst, size_t cap, const char *src)
+{
+    static const char HEX[] = "0123456789abcdefABCDEF";
+    size_t            out   = 0;
+
+    for (const char *p = src; *p && out + 1 < cap; p++) {
+        if (p[0] == '%' && p[1] && p[2] && strchr(HEX, p[1]) && strchr(HEX, p[2])) {
+            unsigned hi = (unsigned)(strchr(HEX, p[1]) - HEX);
+            unsigned lo = (unsigned)(strchr(HEX, p[2]) - HEX);
+            hi          = hi > 15 ? hi - 6 : hi;
+            lo          = lo > 15 ? lo - 6 : lo;
+            dst[out++]  = (char)((hi << 4) | lo);
+            p += 2;
+            continue;
+        }
+        dst[out++] = *p;
+    }
+    dst[out] = '\0';
+}
+
+/* The gRPC status a non-200 HTTP status stands for. The protocol says a client
+ * must synthesize one rather than pass the HTTP status up, because the
+ * application above only speaks gRPC codes. */
+static int status_from_http(int http)
+{
+    switch (http) {
+    case 400:
+        return GRPC_INTERNAL;
+    case 401:
+        return GRPC_UNAUTHENTICATED;
+    case 403:
+        return GRPC_PERMISSION_DENIED;
+    case 404:
+        return GRPC_UNIMPLEMENTED;
+    case 429:
+    case 502:
+    case 503:
+    case 504:
+        return GRPC_UNAVAILABLE;
+    default:
+        return GRPC_UNKNOWN;
+    }
+}
+
+const char *grpc_code_name(int code)
+{
+    switch (code) {
+    case GRPC_OK:                  return "OK";
+    case 1:                        return "CANCELLED";
+    case GRPC_UNKNOWN:             return "UNKNOWN";
+    case GRPC_INVALID_ARGUMENT:    return "INVALID_ARGUMENT";
+    case GRPC_DEADLINE_EXCEEDED:   return "DEADLINE_EXCEEDED";
+    case GRPC_NOT_FOUND:           return "NOT_FOUND";
+    case 6:                        return "ALREADY_EXISTS";
+    case GRPC_PERMISSION_DENIED:   return "PERMISSION_DENIED";
+    case GRPC_RESOURCE_EXHAUSTED:  return "RESOURCE_EXHAUSTED";
+    case GRPC_FAILED_PRECONDITION: return "FAILED_PRECONDITION";
+    case 10:                       return "ABORTED";
+    case GRPC_OUT_OF_RANGE:        return "OUT_OF_RANGE";
+    case GRPC_UNIMPLEMENTED:       return "UNIMPLEMENTED";
+    case GRPC_INTERNAL:            return "INTERNAL";
+    case GRPC_UNAVAILABLE:         return "UNAVAILABLE";
+    case 15:                       return "DATA_LOSS";
+    case GRPC_UNAUTHENTICATED:     return "UNAUTHENTICATED";
+    default:                       break;
+    }
+    /* Not a code this build knows. Returned rather than NULL so a log line
+     * still says something specific, and static because the caller prints it
+     * before doing anything else. */
+    static char other[16];
+    snprintf(other, sizeof(other), "CODE_%d", code);
+    return other;
+}
+
+bool grpc_code_retryable(int code)
+{
+    switch (code) {
+    case GRPC_UNAVAILABLE:        /* the backend is not there right now */
+    case GRPC_DEADLINE_EXCEEDED:  /* it did not finish in time */
+    case GRPC_RESOURCE_EXHAUSTED: /* a quota, which refills */
+    case GRPC_INTERNAL:           /* Google's own transient failures wear this */
+    case GRPC_UNKNOWN:            /* including a stream that died without a status */
+    case GRPC_UNAUTHENTICATED:    /* after a fresh token */
+    case GRPC_PERMISSION_DENIED:  /* IAM changes propagate; this can heal */
+        return true;
+    default:
+        /* INVALID_ARGUMENT, NOT_FOUND, FAILED_PRECONDITION, OUT_OF_RANGE,
+         * UNIMPLEMENTED: the same bytes would be refused the same way forever,
+         * so retrying is a loop that never ends and never delivers. */
+        return false;
+    }
+}
+
+bool grpc_code_is_auth(int code)
+{
+    return code == GRPC_UNAUTHENTICATED || code == GRPC_PERMISSION_DENIED;
+}
+
+/* ------------------------------------------------------------ responses -- */
+
+static void on_h2_done(void *ud, const h2_response *hr)
+{
+    grpc_client *gc = ud;
+
+    grpc_done_fn done = gc->done;
+    void        *cbud = gc->ud;
+    gc->done          = NULL;
+
+    grpc_response r = { .message = "", .body = "", .body_len = 0 };
+
+    if (!hr->ok) {
+        r.ok    = false;
+        r.error = hr->error;
+        if (done)
+            done(cbud, &r);
+        return;
+    }
+
+    r.ok = true;
+
+    const char *status = h2_header_last(hr, "grpc-status");
+    if (hr->status != 200) {
+        /* A non-200 means the request never reached the service -- a proxy, a
+         * load balancer, an auth layer in front. Whatever grpc-status says (it
+         * usually says nothing), the HTTP status is the more informative half. */
+        r.code = status_from_http(hr->status);
+        snprintf(gc->message, sizeof(gc->message), "HTTP %d", hr->status);
+        r.message = gc->message;
+    } else if (!status) {
+        /* 200 with no grpc-status at all. The protocol requires one even for
+         * success, so this is a peer that is not speaking gRPC -- and calling
+         * it success would silently drop every record in the batch. */
+        r.code    = GRPC_INTERNAL;
+        r.message = "the server sent no grpc-status";
+    } else {
+        r.code = 0;
+        for (const char *p = status; *p >= '0' && *p <= '9'; p++)
+            r.code = r.code * 10 + (*p - '0');
+
+        const char *msg = h2_header_last(hr, "grpc-message");
+        if (msg) {
+            percent_decode(gc->message, sizeof(gc->message), msg);
+            r.message = gc->message;
+        }
+    }
+
+    const char *pushback = h2_header_last(hr, "grpc-retry-pushback-ms");
+    if (pushback) {
+        uint64_t ms = 0;
+        bool     ok = *pushback != '\0';
+        for (const char *p = pushback; *p; p++) {
+            if (*p < '0' || *p > '9' || ms > (UINT64_MAX - 9) / 10) {
+                ok = false;
+                break;
+            }
+            ms = ms * 10 + (uint64_t)(*p - '0');
+        }
+        if (ok)
+            r.retry_after_ms = ms;
+    }
+
+    const char *details = h2_header_last(hr, "grpc-status-details-bin");
+    if (details) {
+        ssize_t n = base64_decode(gc->details, sizeof(gc->details), details, strlen(details));
+        if (n > 0) {
+            gc->details_len = (size_t)n;
+            r.details       = gc->details;
+            r.details_len   = gc->details_len;
+        } else if (n < 0) {
+            /* Not fatal: the status itself is the verdict and the details are
+             * an elaboration. Said at debug because a server that sends
+             * unparseable details is worth knowing about eventually. */
+            log_debug("grpc: could not decode grpc-status-details-bin (%zu bytes)",
+                      strlen(details));
+        }
+    }
+
+    /* The response message, with its frame header removed. An empty body is
+     * normal -- WriteLogEntriesResponse has no fields, and a failed call sends
+     * no message at all. */
+    if (hr->body_len >= GRPC_PREFIX_LEN) {
+        const unsigned char *p   = (const unsigned char *)hr->body;
+        uint32_t             len = ((uint32_t)p[1] << 24) | ((uint32_t)p[2] << 16) |
+                       ((uint32_t)p[3] << 8) | (uint32_t)p[4];
+        if (p[0] == 0 && (size_t)len + GRPC_PREFIX_LEN <= hr->body_len) {
+            r.body     = hr->body + GRPC_PREFIX_LEN;
+            r.body_len = len;
+        }
+        /* p[0] == 1 would mean the message is compressed, which cannot happen:
+         * the request says grpc-accept-encoding: identity. A server that did
+         * it anyway is answering a question nobody asked, and the body is left
+         * empty rather than handed over as if it were protobuf. */
+    }
+
+    if (done)
+        done(cbud, &r);
+}
+
+/* ------------------------------------------------------------------- API -- */
+
+bool grpc_available(void)
+{
+    return h2_available();
+}
+
+grpc_client *grpc_new(evloop *l, const grpc_config *cfg)
+{
+    if (!h2_available())
+        return NULL;
+
+    grpc_client *gc = calloc(1, sizeof(*gc));
+    if (!gc)
+        return NULL;
+
+    const h2_config hc = {
+        .host               = cfg->host,
+        .port               = cfg->port,
+        .tls                = cfg->tls,
+        .ca_file            = cfg->ca_file,
+        .ca_pem             = cfg->ca_pem,
+        .insecure           = cfg->insecure,
+        .connect_timeout_ms = cfg->connect_timeout_ms,
+        .request_timeout_ms = cfg->request_timeout_ms,
+        .max_response_bytes = cfg->max_response_bytes,
+    };
+    gc->h2 = h2_new(l, &hc);
+    if (!gc->h2) {
+        free(gc);
+        return NULL;
+    }
+    return gc;
+}
+
+void grpc_free(grpc_client *gc)
+{
+    if (!gc)
+        return;
+    h2_free(gc->h2);
+    free(gc);
+}
+
+uint64_t grpc_tick(grpc_client *gc, uint64_t now_ms)
+{
+    return h2_tick(gc->h2, now_ms);
+}
+
+bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const char *msg,
+               size_t msg_len, grpc_done_fn done, void *ud)
+{
+    /* Four gigabytes is the format's ceiling; nothing here comes close, and a
+     * caller that did would otherwise write a truncated length. */
+    if (msg_len > 0xffffffffu)
+        return false;
+
+    gc->prefix[0] = 0; /* not compressed */
+    gc->prefix[1] = (char)((msg_len >> 24) & 0xff);
+    gc->prefix[2] = (char)((msg_len >> 16) & 0xff);
+    gc->prefix[3] = (char)((msg_len >> 8) & 0xff);
+    gc->prefix[4] = (char)(msg_len & 0xff);
+
+    h2_header hdrs[8];
+    uint32_t  nh = 0;
+
+    hdrs[nh++] = (h2_header){ ":method", "POST" };
+    hdrs[nh++] = (h2_header){ ":path", method };
+    /* The bare form, not "application/grpc+proto". The protocol allows the
+     * suffix and it is the more precise of the two, but Google's API frontend
+     * routes on the exact string and answers 404 to the suffixed one -- an
+     * HTTP 404 rather than a gRPC status, because it never recognised the
+     * request as gRPC at all. Verified against logging.googleapis.com: the
+     * same request differs only here and gets 200 with grpc-status 0. */
+    hdrs[nh++] = (h2_header){ "content-type", "application/grpc" };
+    /* Required by the protocol, and the point of it is proxies: a hop that
+     * cannot carry trailers must refuse the request rather than deliver a call
+     * whose status can never arrive. */
+    hdrs[nh++] = (h2_header){ "te", "trailers" };
+    /* Identity, because compressing on our side would mean carrying a
+     * compressor for a saving that TLS record compression does not give and
+     * that the batch's own encoding already got most of. */
+    hdrs[nh++] = (h2_header){ "grpc-accept-encoding", "identity" };
+    hdrs[nh++] = (h2_header){ "user-agent", "logagent/" LOGAGENT_VERSION " grpc-c/0" };
+
+    if (bearer) {
+        snprintf(gc->auth, sizeof(gc->auth), "Bearer %s", bearer);
+        hdrs[nh++] = (h2_header){ "authorization", gc->auth };
+    }
+
+    const h2_slice body[] = {
+        { gc->prefix, GRPC_PREFIX_LEN },
+        { msg, msg_len },
+    };
+
+    gc->done        = done;
+    gc->ud          = ud;
+    gc->details_len = 0;
+    gc->message[0]  = '\0';
+
+    if (!h2_request(gc->h2, hdrs, nh, body, msg_len ? 2 : 1, on_h2_done, gc)) {
+        gc->done = NULL;
+        return false;
+    }
+    return true;
+}

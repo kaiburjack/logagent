@@ -156,6 +156,9 @@ struct conn {
     bool     insecure;
     char    *ca_file;
     char    *ca_pem;
+    /* Borrowed, not copied: conn_config documents that the list outlives the
+     * conn, because mbedTLS holds it by pointer for the life of ssl_conf. */
+    const char *const *alpn;
     uint32_t connect_timeout_ms;
 
     int        fd;
@@ -346,6 +349,16 @@ static bool tls_start(conn *c)
 
     mbedtls_ssl_conf_rng(&c->ssl_conf, mbedtls_ctr_drbg_random, &g_drbg);
 
+    /* Before ssl_setup, which is when the configuration is read. The cast
+     * drops one const: mbedTLS wants `const char **` and never writes through
+     * it, and the caller's list is const all the way down. */
+    if (c->alpn && *c->alpn &&
+        (ret = mbedtls_ssl_conf_alpn_protocols(&c->ssl_conf, (const char **)(uintptr_t)c->alpn)) !=
+            0) {
+        fail(c, "TLS ALPN: %s", tls_strerror(ret));
+        return false;
+    }
+
     if ((ret = mbedtls_ssl_setup(&c->ssl, &c->ssl_conf)) != 0) {
         fail(c, "TLS setup: %s", tls_strerror(ret));
         return false;
@@ -375,7 +388,23 @@ static void tls_pump_handshake(conn *c)
     if (ret == 0) {
         c->io_want_read  = false;
         c->io_want_write = false;
-        c->state         = CONN_READY;
+        if (c->alpn && *c->alpn) {
+            const char *agreed = mbedtls_ssl_get_alpn_protocol(&c->ssl);
+            if (!agreed) {
+                /* Offered and refused. The server will speak something, and
+                 * whatever it is, it is not what the caller is about to
+                 * write -- so say so here rather than let a framing error
+                 * arrive as a puzzle three layers up. */
+                fail(c, "%s did not agree to %s over ALPN", c->host, c->alpn[0]);
+                return;
+            }
+            log_debug("conn: TLS established with %s (%s, %s, alpn %s)", c->host,
+                      mbedtls_ssl_get_version(&c->ssl), mbedtls_ssl_get_ciphersuite(&c->ssl),
+                      agreed);
+            c->state = CONN_READY;
+            return;
+        }
+        c->state = CONN_READY;
         log_debug("conn: TLS established with %s (%s, %s)", c->host,
                   mbedtls_ssl_get_version(&c->ssl), mbedtls_ssl_get_ciphersuite(&c->ssl));
         return;
@@ -458,6 +487,7 @@ conn *conn_new(evloop *l, const conn_config *cfg, conn_event_fn cb, void *ud)
     c->port               = cfg->port;
     c->tls                = cfg->tls;
     c->insecure           = cfg->insecure;
+    c->alpn               = cfg->alpn;
     c->connect_timeout_ms = cfg->connect_timeout_ms ? cfg->connect_timeout_ms
                                                     : CONN_DEFAULT_TIMEOUT;
 

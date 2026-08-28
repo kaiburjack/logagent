@@ -1,0 +1,715 @@
+#include "h2.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "log.h"
+#include "util.h"
+
+#if LOGAGENT_HAVE_H2
+
+#include <nghttp2/nghttp2.h>
+
+#include "conn.h"
+
+#define H2_ERR_MAX          256
+/* Long enough for conn's own host ceiling plus ":65535". conn keeps that
+ * ceiling to itself, so this is a separate number that has to be at least as
+ * large -- an authority is only ever built from a host conn already accepted. */
+#define H2_AUTHORITY_MAX    288
+#define H2_MAX_HEADERS      64 /* response headers and trailers together */
+#define H2_MAX_REQ_HEADERS  24
+#define H2_MAX_BODY_SEGS    4
+#define H2_READ_CHUNK       8192
+#define H2_DEFAULT_TIMEOUT  30000
+#define H2_DEFAULT_MAX_RESP (256u * 1024u)
+/* Buffers are trimmed back to this while idle, so a single large batch does
+ * not keep its working set for the life of the process. */
+#define H2_KEEP_BYTES (16u * 1024u)
+
+/* Offered by ALPN and required. Static, because mbedTLS keeps the array by
+ * pointer for the life of the TLS configuration -- conn_config says so. */
+static const char *const H2_ALPN[] = { "h2", NULL };
+
+/* A header held as offsets rather than pointers: the text they name lives in a
+ * buf that moves as it grows, and a pointer taken before the next append would
+ * be a use-after-realloc. They become pointers once, at completion, when
+ * nothing more will be appended. */
+typedef struct {
+    uint32_t name_off;
+    uint32_t value_off;
+} hdr_slot;
+
+typedef enum {
+    HP_IDLE = 0,  /* nothing in flight */
+    HP_CONNECTING, /* a request is waiting for the connection */
+    HP_ACTIVE      /* submitted; waiting for the stream to close */
+} h2_phase;
+
+struct h2_client {
+    evloop *loop;
+    conn   *c;
+
+    nghttp2_session *sess;
+
+    uint32_t request_timeout_ms;
+    size_t   max_response_bytes;
+    char     authority[H2_AUTHORITY_MAX]; /* host:port, for :authority */
+    char     scheme[8];
+
+    h2_phase phase;
+    int32_t  stream_id;
+    uint64_t deadline_ms;
+
+    /* Bumped by every request and by h2_disconnect(). A done callback is
+     * allowed to start the next request, so every frame that unwinds after
+     * one compares this before touching anything. Same device as http.c. */
+    uint32_t seq;
+
+    /* Outbound. One stable buffer written from a monotonic offset, because
+     * conn_write pins the arguments of a write that returned CONN_AGAIN
+     * (conn.h, note 1). An h2 writer's natural shape -- re-serialize the frame
+     * queue on every flush -- would violate that pin, so nothing is appended
+     * here while `sent` is short of `out.len`. */
+    buf    out;
+    size_t sent;
+
+    /* The request: headers copied (submission may be deferred until the
+     * connection is up, and the caller's array is a stack local), body
+     * borrowed (it is a whole encoded batch, and copying it would undo the
+     * point of the sink's retry). */
+    buf      req_text;
+    hdr_slot req_hdr[H2_MAX_REQ_HEADERS];
+    uint32_t req_hdr_count;
+    h2_slice body[H2_MAX_BODY_SEGS];
+    uint32_t body_segs;
+    uint32_t body_seg;  /* the piece being read from */
+    size_t   body_off;  /* how far into it */
+    size_t   body_len;  /* the total, for deciding there is a body at all */
+
+    /* Inbound. */
+    buf       in;
+    buf       hdr_text;
+    hdr_slot  hdr[H2_MAX_HEADERS];
+    uint32_t  hdr_count;
+    h2_header view[H2_MAX_HEADERS];
+    int       status;
+    bool      overflowed;
+
+    h2_done_fn done;
+    void      *ud;
+    char       err[H2_ERR_MAX];
+};
+
+/* ------------------------------------------------------------ completion -- */
+
+static void materialize(h2_client *hc)
+{
+    for (uint32_t i = 0; i < hc->hdr_count; i++) {
+        hc->view[i].name  = hc->hdr_text.p + hc->hdr[i].name_off;
+        hc->view[i].value = hc->hdr_text.p + hc->hdr[i].value_off;
+    }
+}
+
+/* Hands the caller one verdict and forgets the request. Called exactly once
+ * per accepted request, from wherever the stream ends. */
+static void finish(h2_client *hc, bool ok, const char *error)
+{
+    if (hc->phase == HP_IDLE)
+        return;
+
+    h2_done_fn done = hc->done;
+    void      *ud   = hc->ud;
+
+    hc->phase     = HP_IDLE;
+    hc->stream_id = -1;
+    hc->done      = NULL;
+    hc->body_segs = 0;
+    hc->body_len  = 0;
+
+    materialize(hc);
+
+    h2_response r = {
+        .ok           = ok,
+        .status       = hc->status,
+        .body         = hc->in.len ? hc->in.p : "",
+        .body_len     = hc->in.len,
+        .error        = error,
+        .headers      = hc->view,
+        .header_count = hc->hdr_count,
+    };
+    if (done)
+        done(ud, &r);
+}
+
+static void finish_error(h2_client *hc, const char *fmt, ...) LA_PRINTF(2, 3);
+
+static void finish_error(h2_client *hc, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(hc->err, sizeof(hc->err), fmt, ap);
+    va_end(ap);
+
+    /* The session's state is unknown after a transport failure and a half-read
+     * frame stream cannot be resumed, so the connection goes with the request.
+     * Dropped before the callback, so a request started from inside it opens a
+     * fresh one rather than inheriting this. */
+    h2_disconnect(hc);
+    finish(hc, false, hc->err);
+}
+
+/* ------------------------------------------------------------- callbacks -- */
+
+static int store_header(h2_client *hc, const uint8_t *name, size_t namelen, const uint8_t *value,
+                        size_t valuelen)
+{
+    if (hc->hdr_count >= H2_MAX_HEADERS)
+        return 0; /* kept what we can; a verdict does not need sixty-five */
+
+    size_t   name_off  = hc->hdr_text.len;
+    if (buf_append(&hc->hdr_text, name, namelen) != 0 || buf_putc(&hc->hdr_text, '\0') != 0)
+        return -1;
+    size_t   value_off = hc->hdr_text.len;
+    if (buf_append(&hc->hdr_text, value, valuelen) != 0 || buf_putc(&hc->hdr_text, '\0') != 0)
+        return -1;
+
+    hc->hdr[hc->hdr_count].name_off  = (uint32_t)name_off;
+    hc->hdr[hc->hdr_count].value_off = (uint32_t)value_off;
+    hc->hdr_count++;
+    return 0;
+}
+
+static int on_header(nghttp2_session *s, const nghttp2_frame *frame, const uint8_t *name,
+                     size_t namelen, const uint8_t *value, size_t valuelen, uint8_t flags,
+                     void *ud)
+{
+    (void)s;
+    (void)flags;
+    h2_client *hc = ud;
+
+    if (frame->hd.stream_id != hc->stream_id)
+        return 0;
+
+    if (namelen == 7 && memcmp(name, ":status", 7) == 0) {
+        int st = 0;
+        for (size_t i = 0; i < valuelen && value[i] >= '0' && value[i] <= '9'; i++)
+            st = st * 10 + (value[i] - '0');
+        hc->status = st;
+    }
+    return store_header(hc, name, namelen, value, valuelen) == 0
+               ? 0
+               : NGHTTP2_ERR_CALLBACK_FAILURE;
+}
+
+static int on_data_chunk(nghttp2_session *s, uint8_t flags, int32_t stream_id,
+                         const uint8_t *data, size_t len, void *ud)
+{
+    (void)flags;
+    h2_client *hc = ud;
+
+    if (stream_id != hc->stream_id)
+        return 0;
+
+    if (hc->in.len + len > hc->max_response_bytes) {
+        /* A verdict this large is a server that has misunderstood the request.
+         * Abandon the stream rather than the connection: the session is fine,
+         * and on_stream_close will report the failure. */
+        if (!hc->overflowed) {
+            hc->overflowed = true;
+            nghttp2_submit_rst_stream(s, NGHTTP2_FLAG_NONE, stream_id, NGHTTP2_ENHANCE_YOUR_CALM);
+        }
+        return 0;
+    }
+    return buf_append(&hc->in, data, len) == 0 ? 0 : NGHTTP2_ERR_CALLBACK_FAILURE;
+}
+
+static int on_stream_close(nghttp2_session *s, int32_t stream_id, uint32_t error_code, void *ud)
+{
+    (void)s;
+    h2_client *hc = ud;
+
+    if (stream_id != hc->stream_id || hc->phase != HP_ACTIVE)
+        return 0;
+
+    if (hc->overflowed) {
+        finish_error(hc, "the response exceeded %zu bytes", hc->max_response_bytes);
+        return 0;
+    }
+    if (error_code != NGHTTP2_NO_ERROR) {
+        /* REFUSED_STREAM in particular means the server never looked at it --
+         * a GOAWAY landed first -- which is exactly the case the caller may
+         * safely resend, and false here is how that is said. */
+        finish_error(hc, "stream reset by %s", nghttp2_http2_strerror(error_code));
+        return 0;
+    }
+    finish(hc, true, NULL);
+    return 0;
+}
+
+static nghttp2_ssize body_read(nghttp2_session *s, int32_t stream_id, uint8_t *out, size_t length,
+                               uint32_t *data_flags, nghttp2_data_source *src, void *ud)
+{
+    (void)s;
+    (void)stream_id;
+    (void)src;
+    h2_client *hc = ud;
+
+    /* Fills as much of nghttp2's frame buffer as the pieces have left. The
+     * copy is into the frame it is about to send, so it happens once per
+     * 16 KB of batch and never duplicates the batch itself. */
+    size_t written = 0;
+    while (written < length && hc->body_seg < hc->body_segs) {
+        const h2_slice *seg  = &hc->body[hc->body_seg];
+        size_t          left = seg->len - hc->body_off;
+        size_t          n    = length - written;
+        if (n > left)
+            n = left;
+        if (n) {
+            memcpy(out + written, seg->p + hc->body_off, n);
+            written += n;
+            hc->body_off += n;
+        }
+        if (hc->body_off == seg->len) {
+            hc->body_seg++;
+            hc->body_off = 0;
+        }
+    }
+    if (hc->body_seg >= hc->body_segs)
+        *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+    return (nghttp2_ssize)written;
+}
+
+/* --------------------------------------------------------------- session -- */
+
+static bool session_start(h2_client *hc)
+{
+    nghttp2_session_callbacks *cbs = NULL;
+    if (nghttp2_session_callbacks_new(&cbs) != 0) {
+        finish_error(hc, "http/2: out of memory");
+        return false;
+    }
+    nghttp2_session_callbacks_set_on_header_callback(cbs, on_header);
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, on_data_chunk);
+    nghttp2_session_callbacks_set_on_stream_close_callback(cbs, on_stream_close);
+
+    int rv = nghttp2_session_client_new(&hc->sess, cbs, hc);
+    nghttp2_session_callbacks_del(cbs);
+    if (rv != 0) {
+        hc->sess = NULL;
+        finish_error(hc, "http/2: %s", nghttp2_strerror(rv));
+        return false;
+    }
+
+    /* One stream at a time is the whole design, and saying so lets the server
+     * size its own bookkeeping accordingly. The window is raised from the
+     * 64 KB default because a verdict arrives in one burst and a client that
+     * has to WINDOW_UPDATE its way through it pays a round trip to say so;
+     * push is refused because there is nothing here to push to. */
+    const nghttp2_settings_entry iv[] = {
+        { NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 1 },
+        { NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 1u << 20 },
+        { NGHTTP2_SETTINGS_ENABLE_PUSH, 0 },
+    };
+    rv = nghttp2_submit_settings(hc->sess, NGHTTP2_FLAG_NONE, iv, LA_ARRAY_LEN(iv));
+    if (rv != 0) {
+        finish_error(hc, "http/2 settings: %s", nghttp2_strerror(rv));
+        return false;
+    }
+    return true;
+}
+
+static void session_stop(h2_client *hc)
+{
+    if (hc->sess) {
+        nghttp2_session_del(hc->sess);
+        hc->sess = NULL;
+    }
+}
+
+/* ------------------------------------------------------------------ pump -- */
+
+/* Returns false when the request has been settled and the caller must not
+ * touch this client again on this pass. */
+static bool pump_send(h2_client *hc, uint32_t seq)
+{
+    for (;;) {
+        /* Nothing may be appended while a write is short: the pinned pointer
+         * would move under a realloc and the pinned length would change. */
+        if (hc->sent == hc->out.len) {
+            buf_reset(&hc->out);
+            hc->sent = 0;
+            for (;;) {
+                const uint8_t *data = NULL;
+                nghttp2_ssize  n    = nghttp2_session_mem_send2(hc->sess, &data);
+                if (n < 0) {
+                    finish_error(hc, "http/2: %s", nghttp2_strerror((int)n));
+                    return false;
+                }
+                if (n == 0)
+                    break;
+                if (buf_append(&hc->out, data, (size_t)n) != 0) {
+                    finish_error(hc, "out of memory");
+                    return false;
+                }
+            }
+            if (hc->out.len == 0) {
+                conn_want_write(hc->c, false);
+                return true;
+            }
+        }
+
+        ssize_t w = conn_write(hc->c, hc->out.p + hc->sent, hc->out.len - hc->sent);
+        if (w == CONN_AGAIN) {
+            conn_want_write(hc->c, true);
+            return true;
+        }
+        if (w < 0) {
+            finish_error(hc, "%s", conn_error(hc->c));
+            return false;
+        }
+        hc->sent += (size_t)w;
+        if (hc->seq != seq)
+            return false;
+    }
+}
+
+static bool pump_recv(h2_client *hc, uint32_t seq)
+{
+    uint8_t chunk[H2_READ_CHUNK];
+    for (;;) {
+        ssize_t n = conn_read(hc->c, chunk, sizeof chunk);
+        if (n == CONN_AGAIN)
+            return true;
+        if (n == CONN_EOF) {
+            finish_error(hc, "the connection was closed before the response finished");
+            return false;
+        }
+        if (n < 0) {
+            finish_error(hc, "%s", conn_error(hc->c));
+            return false;
+        }
+
+        nghttp2_ssize rv = nghttp2_session_mem_recv2(hc->sess, chunk, (size_t)n);
+        /* mem_recv2 runs the callbacks, one of which may have completed the
+         * request and been handed a new one from inside the completion. */
+        if (hc->seq != seq || hc->phase == HP_IDLE)
+            return false;
+        if (rv < 0) {
+            finish_error(hc, "http/2: %s", nghttp2_strerror((int)rv));
+            return false;
+        }
+    }
+}
+
+static bool submit(h2_client *hc)
+{
+    nghttp2_nv nva[H2_MAX_REQ_HEADERS];
+
+    for (uint32_t i = 0; i < hc->req_hdr_count; i++) {
+        char  *name  = hc->req_text.p + hc->req_hdr[i].name_off;
+        char  *value = hc->req_text.p + hc->req_hdr[i].value_off;
+        nva[i].name  = (uint8_t *)name;
+        nva[i].value = (uint8_t *)value;
+        nva[i].namelen  = strlen(name);
+        nva[i].valuelen = strlen(value);
+        /* A bearer token is exactly what HPACK's never-indexed flag is for:
+         * without it the credential is copied into a compression table that
+         * outlives the request and is shared with every later one. */
+        nva[i].flags = (nva[i].namelen == 13 && memcmp(name, "authorization", 13) == 0)
+                           ? NGHTTP2_NV_FLAG_NO_INDEX
+                           : NGHTTP2_NV_FLAG_NONE;
+    }
+
+    nghttp2_data_provider2 prd = {
+        .source        = { .ptr = hc },
+        .read_callback = body_read,
+    };
+
+    hc->body_seg = 0;
+    hc->body_off = 0;
+    int32_t sid  = nghttp2_submit_request2(hc->sess, NULL, nva, hc->req_hdr_count,
+                                           hc->body_len ? &prd : NULL, hc);
+    if (sid < 0) {
+        finish_error(hc, "http/2 submit: %s", nghttp2_strerror(sid));
+        return false;
+    }
+    hc->stream_id = sid;
+    hc->phase     = HP_ACTIVE;
+    return true;
+}
+
+static void on_conn_event(void *ud)
+{
+    h2_client *hc  = ud;
+    uint32_t   seq = hc->seq;
+
+    if (conn_state_of(hc->c) == CONN_FAILED) {
+        finish_error(hc, "%s", conn_error(hc->c));
+        return;
+    }
+    if (conn_state_of(hc->c) != CONN_READY)
+        return;
+
+    if (!hc->sess && !session_start(hc))
+        return;
+    if (hc->phase == HP_CONNECTING && !submit(hc))
+        return;
+
+    if (!pump_recv(hc, seq))
+        return;
+    (void)pump_send(hc, seq);
+}
+
+/* ------------------------------------------------------------------- API -- */
+
+bool h2_available(void)
+{
+    return true;
+}
+
+h2_client *h2_new(evloop *l, const h2_config *cfg)
+{
+    h2_client *hc = calloc(1, sizeof(*hc));
+    if (!hc)
+        return NULL;
+
+    hc->loop               = l;
+    hc->stream_id          = -1;
+    hc->request_timeout_ms = cfg->request_timeout_ms ? cfg->request_timeout_ms : H2_DEFAULT_TIMEOUT;
+    hc->max_response_bytes = cfg->max_response_bytes ? cfg->max_response_bytes
+                                                     : H2_DEFAULT_MAX_RESP;
+
+    str_copy(hc->scheme, sizeof(hc->scheme), cfg->tls ? "https" : "http");
+    /* The port is left out when it is the scheme's own, which is what RFC 9113
+     * says an authority should look like and, more to the point, what servers
+     * route on: Google's gRPC frontend answers 404 to a request whose
+     * :authority says "logging.googleapis.com:443", because that is a
+     * different name than the one its services are registered under. The
+     * HTTP/1.1 client's Host header has always carried the port and has always
+     * been accepted, which is why this only shows up here. */
+    bool default_port = cfg->port == (cfg->tls ? 443 : 80);
+    if (default_port)
+        snprintf(hc->authority, sizeof(hc->authority), "%s", cfg->host ? cfg->host : "");
+    else
+        snprintf(hc->authority, sizeof(hc->authority), "%s:%u", cfg->host ? cfg->host : "",
+                 (unsigned)cfg->port);
+
+    const conn_config cc = {
+        .host               = cfg->host,
+        .port               = cfg->port,
+        .tls                = cfg->tls,
+        .ca_file            = cfg->ca_file,
+        .ca_pem             = cfg->ca_pem,
+        .insecure           = cfg->insecure,
+        .alpn               = cfg->tls ? H2_ALPN : NULL,
+        .connect_timeout_ms = cfg->connect_timeout_ms,
+    };
+    hc->c = conn_new(l, &cc, on_conn_event, hc);
+    if (!hc->c) {
+        free(hc);
+        return NULL;
+    }
+    return hc;
+}
+
+void h2_free(h2_client *hc)
+{
+    if (!hc)
+        return;
+    session_stop(hc);
+    conn_free(hc->c);
+    buf_free(&hc->out);
+    buf_free(&hc->in);
+    buf_free(&hc->hdr_text);
+    buf_free(&hc->req_text);
+    free(hc);
+}
+
+void h2_disconnect(h2_client *hc)
+{
+    session_stop(hc);
+    conn_close(hc->c);
+    buf_reset(&hc->out);
+    hc->sent = 0;
+    hc->seq++;
+}
+
+static bool add_req_header(h2_client *hc, const char *name, const char *value)
+{
+    if (hc->req_hdr_count >= H2_MAX_REQ_HEADERS)
+        return false;
+    /* Nothing here may contain a NUL or a newline: nghttp2 rejects malformed
+     * names and values itself, but the copy below is NUL-terminated and a name
+     * carrying one would be silently truncated rather than refused. */
+    size_t name_off = hc->req_text.len;
+    if (buf_append(&hc->req_text, name, strlen(name)) != 0 || buf_putc(&hc->req_text, '\0') != 0)
+        return false;
+    size_t value_off = hc->req_text.len;
+    if (buf_append(&hc->req_text, value, strlen(value)) != 0 || buf_putc(&hc->req_text, '\0') != 0)
+        return false;
+
+    hc->req_hdr[hc->req_hdr_count].name_off  = (uint32_t)name_off;
+    hc->req_hdr[hc->req_hdr_count].value_off = (uint32_t)value_off;
+    hc->req_hdr_count++;
+    return true;
+}
+
+static bool has_header(const h2_header *hdrs, uint32_t nh, const char *name)
+{
+    for (uint32_t i = 0; i < nh; i++)
+        if (strcmp(hdrs[i].name, name) == 0)
+            return true;
+    return false;
+}
+
+bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_slice *body,
+                uint32_t nseg, h2_done_fn done, void *ud)
+{
+    if (hc->phase != HP_IDLE || nseg > H2_MAX_BODY_SEGS)
+        return false;
+
+    hc->seq++;
+    hc->status     = 0;
+    hc->overflowed = false;
+    hc->hdr_count  = 0;
+    hc->req_hdr_count = 0;
+    buf_reset(&hc->in);
+    buf_reset(&hc->hdr_text);
+    buf_reset(&hc->req_text);
+
+    /* Pseudo-headers must precede the rest, which is why the two the caller
+     * usually leaves to us are added first and the caller's own follow. */
+    if (!has_header(headers, nh, ":scheme") && !add_req_header(hc, ":scheme", hc->scheme))
+        return false;
+    if (!has_header(headers, nh, ":authority") && !add_req_header(hc, ":authority", hc->authority))
+        return false;
+    for (uint32_t i = 0; i < nh; i++) {
+        if (headers[i].name[0] != ':')
+            continue;
+        if (!add_req_header(hc, headers[i].name, headers[i].value))
+            return false;
+    }
+    for (uint32_t i = 0; i < nh; i++) {
+        if (headers[i].name[0] == ':')
+            continue;
+        if (!add_req_header(hc, headers[i].name, headers[i].value))
+            return false;
+    }
+
+    hc->body_segs = nseg;
+    hc->body_len  = 0;
+    hc->body_seg  = 0;
+    hc->body_off  = 0;
+    for (uint32_t i = 0; i < nseg; i++) {
+        hc->body[i] = body[i];
+        hc->body_len += body[i].len;
+    }
+    hc->done      = done;
+    hc->ud        = ud;
+    hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
+
+    if (conn_state_of(hc->c) == CONN_READY && hc->sess) {
+        hc->phase = HP_ACTIVE;
+        if (!submit(hc))
+            return true; /* done() has already fired with the failure */
+        uint32_t seq = hc->seq;
+        if (pump_recv(hc, seq))
+            (void)pump_send(hc, seq);
+        return true;
+    }
+
+    hc->phase = HP_CONNECTING;
+    if (conn_state_of(hc->c) != CONN_CONNECTING && conn_state_of(hc->c) != CONN_HANDSHAKING &&
+        conn_open(hc->c) != 0) {
+        finish_error(hc, "%s", conn_error(hc->c));
+        return true;
+    }
+    return true;
+}
+
+uint64_t h2_tick(h2_client *hc, uint64_t now_ms)
+{
+    conn_tick(hc->c, now_ms);
+
+    if (hc->phase == HP_IDLE) {
+        /* Trimmed here rather than at the start of the next request, because
+         * the caller may still be reading the response these hold. */
+        buf_reset(&hc->in);
+        buf_reset(&hc->hdr_text);
+        buf_shrink(&hc->in, H2_KEEP_BYTES);
+        buf_shrink(&hc->hdr_text, H2_KEEP_BYTES);
+        buf_shrink(&hc->out, H2_KEEP_BYTES);
+        return 60000;
+    }
+
+    if (now_ms >= hc->deadline_ms) {
+        finish_error(hc, "no response within %ums", hc->request_timeout_ms);
+        return 60000;
+    }
+    return hc->deadline_ms - now_ms;
+}
+
+const char *h2_header_last(const h2_response *r, const char *name)
+{
+    const char *found = NULL;
+    for (uint32_t i = 0; i < r->header_count; i++)
+        if (strcmp(r->headers[i].name, name) == 0)
+            found = r->headers[i].value;
+    return found;
+}
+
+#else /* !LOGAGENT_HAVE_H2 */
+
+bool h2_available(void)
+{
+    return false;
+}
+
+h2_client *h2_new(evloop *l, const h2_config *cfg)
+{
+    (void)l;
+    (void)cfg;
+    return NULL;
+}
+
+void h2_free(h2_client *hc)
+{
+    (void)hc;
+}
+
+bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_slice *body,
+                uint32_t nseg, h2_done_fn done, void *ud)
+{
+    (void)hc;
+    (void)headers;
+    (void)nh;
+    (void)body;
+    (void)nseg;
+    (void)done;
+    (void)ud;
+    return false;
+}
+
+uint64_t h2_tick(h2_client *hc, uint64_t now_ms)
+{
+    (void)hc;
+    (void)now_ms;
+    return 60000;
+}
+
+void h2_disconnect(h2_client *hc)
+{
+    (void)hc;
+}
+
+const char *h2_header_last(const h2_response *r, const char *name)
+{
+    (void)r;
+    (void)name;
+    return NULL;
+}
+
+#endif /* LOGAGENT_HAVE_H2 */

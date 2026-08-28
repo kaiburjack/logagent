@@ -186,6 +186,286 @@ static void test_loki_push_request(void)
     check_hex("0a 15 0a 07 7b 61 3d 22 62 22 7d 12 0a 0a 04 08 01 10 02 12 02 68 69");
 }
 
+/* ------------------------------------------------------------ fixed64 -- */
+
+static void test_fixed_width(void)
+{
+    reset();
+    pb_fixed64(&g_b, 1, 0);
+    check_hex("09 00 00 00 00 00 00 00 00");
+
+    reset();
+    pb_fixed64(&g_b, 2, 0x0102030405060708ull);
+    /* Little-endian, so the low byte leads. */
+    check_hex("11 08 07 06 05 04 03 02 01");
+
+    /* A double is those eight bytes with an IEEE 754 pattern in them. 1.0 is
+     * 0x3ff0000000000000, and 0.5 is that exponent one lower. */
+    reset();
+    pb_double(&g_b, 2, 1.0);
+    check_hex("11 00 00 00 00 00 00 f0 3f");
+
+    reset();
+    pb_double(&g_b, 2, 0.5);
+    check_hex("11 00 00 00 00 00 00 e0 3f");
+
+    reset();
+    pb_double(&g_b, 2, -2.0);
+    check_hex("11 00 00 00 00 00 00 00 c0");
+
+    /* The one number the Cloud Logging encoder cares about being exact: a
+     * fifteen-digit integer survives the trip through a double, which is why
+     * the sink's ceiling is where it is. */
+    reset();
+    pb_double(&g_b, 1, 999999999999999.0);
+    pb_reader r;
+    pb_field  f;
+    pb_read_init(&r, g_b.p, g_b.len);
+    CHECK(pb_read(&r, &f));
+    CHECK_U64(f.wire, PB_WIRE_I64);
+    /* Bit-exact: the point is that the pattern survived, not that it is
+     * close, and -Wfloat-equal is right that == is usually the wrong question
+     * about a double. */
+    double back, want = 999999999999999.0;
+    memcpy(&back, &f.varint, sizeof back);
+    CHECK(memcmp(&back, &want, sizeof back) == 0);
+}
+
+/* ------------------------------------------------------------ reading -- */
+
+/* What the encoder wrote, read back. The two halves are tested against each
+ * other on purpose here and against fixed bytes everywhere else: a round trip
+ * that agrees proves consistency, not correctness, and the hex above is what
+ * proves correctness. */
+static void test_read_round_trip(void)
+{
+    reset();
+    pb_uint64(&g_b, 1, 300);
+    pb_string(&g_b, 2, "hello");
+    pb_double(&g_b, 3, 2.5);
+    pb_int32(&g_b, 4, -1);
+
+    pb_reader r;
+    pb_field  f;
+    pb_read_init(&r, g_b.p, g_b.len);
+
+    CHECK(pb_read(&r, &f));
+    CHECK_U64(f.field, 1);
+    CHECK_U64(f.wire, PB_WIRE_VARINT);
+    CHECK_U64(f.varint, 300);
+
+    CHECK(pb_read(&r, &f));
+    CHECK_U64(f.field, 2);
+    CHECK_U64(f.wire, PB_WIRE_LEN);
+    CHECK_U64(f.len, 5);
+    CHECK_MEM(f.data, f.len, "hello");
+
+    CHECK(pb_read(&r, &f));
+    CHECK_U64(f.field, 3);
+    CHECK_U64(f.wire, PB_WIRE_I64);
+    double d, want25 = 2.5;
+    memcpy(&d, &f.varint, sizeof d);
+    CHECK(memcmp(&d, &want25, sizeof d) == 0);
+
+    CHECK(pb_read(&r, &f));
+    CHECK_U64(f.field, 4);
+    /* proto3 sign-extends a negative int32 to ten bytes. */
+    CHECK_U64(f.varint, 0xffffffffffffffffull);
+
+    CHECK(!pb_read(&r, &f)); /* the end */
+    CHECK(pb_read_ok(&r));   /* and it is the end, not a failure */
+}
+
+static void test_read_nested(void)
+{
+    reset();
+    size_t m;
+    pb_begin(&g_b, 7, &m);
+    pb_string(&g_b, 1, "inner");
+    pb_uint64(&g_b, 2, 42);
+    pb_end(&g_b, m);
+
+    pb_reader outer;
+    pb_field  f;
+    pb_read_init(&outer, g_b.p, g_b.len);
+    CHECK(pb_read(&outer, &f));
+    CHECK_U64(f.field, 7);
+    CHECK_U64(f.wire, PB_WIRE_LEN);
+
+    pb_reader inner;
+    pb_read_init(&inner, f.data, f.len);
+    CHECK(pb_read(&inner, &f));
+    CHECK_U64(f.field, 1);
+    CHECK_MEM(f.data, f.len, "inner");
+    CHECK(pb_read(&inner, &f));
+    CHECK_U64(f.varint, 42);
+    CHECK(!pb_read(&inner, &f));
+    CHECK(pb_read_ok(&inner));
+}
+
+/* Fields nobody asked about are stepped over, whatever their shape. A reader
+ * that could only walk messages it fully understood would break on the first
+ * field Google adds. */
+static void test_read_skips_unknown(void)
+{
+    reset();
+    pb_fixed64(&g_b, 1, 0xdeadbeefull);
+    pb_string(&g_b, 2, "skip me");
+    pb_uint64(&g_b, 3, 1);
+    pb_tag(&g_b, 4, PB_WIRE_I32);
+    buf_append(&g_b, "\x01\x02\x03\x04", 4);
+    pb_string(&g_b, 5, "wanted");
+
+    pb_reader r;
+    pb_field  f;
+    pb_read_init(&r, g_b.p, g_b.len);
+
+    const char *found = NULL;
+    size_t      flen  = 0;
+    while (pb_read(&r, &f)) {
+        if (f.field == 5 && f.wire == PB_WIRE_LEN) {
+            found = f.data;
+            flen  = f.len;
+        }
+    }
+    CHECK(pb_read_ok(&r));
+    CHECK(found != NULL);
+    if (found)
+        CHECK_MEM(found, flen, "wanted");
+}
+
+/* Every way a message can be malformed ends the walk and says so. These are
+ * bytes from the network, and the failure that matters is the one that reads
+ * past the end of the buffer rather than the one that returns nonsense. */
+static void test_read_rejects(void)
+{
+    pb_reader r;
+    pb_field  f;
+
+    /* A length that claims more than is there. */
+    pb_read_init(&r, "\x0a\x7f" "short", 7);
+    CHECK(!pb_read(&r, &f));
+    CHECK(!pb_read_ok(&r));
+
+    /* A varint that never terminates. */
+    pb_read_init(&r, "\x08\xff\xff\xff", 4);
+    CHECK(!pb_read(&r, &f));
+    CHECK(!pb_read_ok(&r));
+
+    /* Eleven continuation bytes: longer than any 64-bit value. */
+    pb_read_init(&r, "\x08\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01", 12);
+    CHECK(!pb_read(&r, &f));
+    CHECK(!pb_read_ok(&r));
+
+    /* Field number zero. */
+    pb_read_init(&r, "\x00\x01", 2);
+    CHECK(!pb_read(&r, &f));
+    CHECK(!pb_read_ok(&r));
+
+    /* A group marker: wire type 3, gone from the language. */
+    pb_read_init(&r, "\x0b", 1);
+    CHECK(!pb_read(&r, &f));
+    CHECK(!pb_read_ok(&r));
+
+    /* Wire type 7, which has never existed. */
+    pb_read_init(&r, "\x0f", 1);
+    CHECK(!pb_read(&r, &f));
+    CHECK(!pb_read_ok(&r));
+
+    /* A truncated fixed64: the tag is there, the eight bytes are not. */
+    pb_read_init(&r, "\x09\x01\x02\x03", 4);
+    CHECK(!pb_read(&r, &f));
+    CHECK(!pb_read_ok(&r));
+
+    /* An empty message is the end, not a failure. */
+    pb_read_init(&r, "", 0);
+    CHECK(!pb_read(&r, &f));
+    CHECK(pb_read_ok(&r));
+
+    /* And once it has failed it stays failed, so a caller may check once. */
+    pb_read_init(&r, "\x0a\x7f", 2);
+    CHECK(!pb_read(&r, &f));
+    CHECK(!pb_read(&r, &f));
+    CHECK(!pb_read_ok(&r));
+}
+
+/* An Any names its type by a URL whose last component is the message's full
+ * name. Only that component is worth checking -- the prefix is a convention,
+ * not an identity. */
+static bool type_url_is(const void *p, size_t n, const char *suffix)
+{
+    size_t w = strlen(suffix);
+    return n >= w && memcmp((const char *)p + n - w, suffix, w) == 0;
+}
+
+/* The message this reader was built for, byte for byte: a google.rpc.Status
+ * whose details carry a WriteLogEntriesPartialErrors naming the entries Cloud
+ * Logging refused. Assembled here with the encoder and walked with the reader,
+ * because that is exactly the shape the sink has to get out of a trailer. */
+static void test_read_partial_errors(void)
+{
+    reset();
+    pb_int32(&g_b, 1, 3); /* Status.code = INVALID_ARGUMENT */
+    pb_string(&g_b, 2, "some entries could not be written");
+
+    size_t any;
+    pb_begin(&g_b, 3, &any); /* Status.details[0], a google.protobuf.Any */
+    pb_string(&g_b, 1,
+              "type.googleapis.com/google.logging.v2.WriteLogEntriesPartialErrors");
+    size_t val;
+    pb_begin(&g_b, 2, &val); /* Any.value */
+    for (int idx = 1; idx <= 2; idx++) {
+        size_t ent;
+        pb_begin(&g_b, 1, &ent); /* log_entry_errors map entry */
+        pb_int32(&g_b, 1, idx);  /* key */
+        size_t st;
+        pb_begin(&g_b, 2, &st); /* value: a Status of its own */
+        pb_int32(&g_b, 1, 3);
+        pb_end(&g_b, st);
+        pb_end(&g_b, ent);
+    }
+    pb_end(&g_b, val);
+    pb_end(&g_b, any);
+
+    /* Walk it the way the sink will: find the Any, confirm the type, count the
+     * map entries inside. */
+    pb_reader r;
+    pb_field  f;
+    pb_read_init(&r, g_b.p, g_b.len);
+
+    int      code    = -1;
+    unsigned refused = 0;
+    while (pb_read(&r, &f)) {
+        if (f.field == 1 && f.wire == PB_WIRE_VARINT) {
+            code = (int)f.varint;
+        } else if (f.field == 3 && f.wire == PB_WIRE_LEN) {
+            pb_reader d;
+            pb_field  df;
+            bool      is_partial = false;
+            pb_read_init(&d, f.data, f.len);
+            while (pb_read(&d, &df)) {
+                if (df.field == 1 && df.wire == PB_WIRE_LEN) {
+                    is_partial = type_url_is(
+                      df.data, df.len,
+                      "/google.logging.v2.WriteLogEntriesPartialErrors");
+                } else if (df.field == 2 && df.wire == PB_WIRE_LEN && is_partial) {
+                    pb_reader m;
+                    pb_field  mf;
+                    pb_read_init(&m, df.data, df.len);
+                    while (pb_read(&m, &mf))
+                        if (mf.field == 1 && mf.wire == PB_WIRE_LEN)
+                            refused++;
+                    CHECK(pb_read_ok(&m));
+                }
+            }
+            CHECK(pb_read_ok(&d));
+        }
+    }
+    CHECK(pb_read_ok(&r));
+    CHECK_U64(code, 3);
+    CHECK_U64(refused, 2);
+}
+
 void suite_proto(void)
 {
     test_run("proto/varint", test_varint);
@@ -193,6 +473,12 @@ void suite_proto(void)
     test_run("proto/nesting", test_nesting);
     test_run("proto/nesting-long-body", test_nesting_long_body);
     test_run("proto/loki-push-request", test_loki_push_request);
+    test_run("proto/fixed-width", test_fixed_width);
+    test_run("proto/read-round-trip", test_read_round_trip);
+    test_run("proto/read-nested", test_read_nested);
+    test_run("proto/read-skips-unknown", test_read_skips_unknown);
+    test_run("proto/read-rejects", test_read_rejects);
+    test_run("proto/read-partial-errors", test_read_partial_errors);
 
     buf_free(&g_b);
 }

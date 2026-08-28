@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "grpc.h"
 #include "yaml.h"
 
 /* A configuration file that does not fit in this is not a configuration file. */
@@ -1382,6 +1383,24 @@ static bool bind_sinks(binder *b, yaml_node *root)
         if (!bind_string(b, item, "metadata_endpoint", sub, &s->metadata_endpoint))
             return false;
 
+        /* Two spellings of the same API. Named rather than a bool, because
+         * "transport: grpc" says which one and "grpc: true" only says that
+         * something is on -- and because a third would fit here without the
+         * key having to be renamed. */
+        snprintf(sub, sizeof(sub), "%s.transport", path);
+        const char *transport = NULL;
+        if (!bind_string(b, item, "transport", sub, &transport))
+            return false;
+        if (transport) {
+            if (strcmp(transport, "grpc") == 0) {
+                s->grpc = true;
+            } else if (strcmp(transport, "rest") != 0) {
+                berr(b, item->line, "%s.transport \"%s\" is not known; \"rest\" and \"grpc\" are",
+                     path, transport);
+                return false;
+            }
+        }
+
         if (!s->name || !s->type) {
             berr(b, item->line, "%s needs both a name and a type", path);
             return false;
@@ -1424,6 +1443,15 @@ static bool bind_sinks(binder *b, yaml_node *root)
             return false;
         }
 #endif
+        /* Refused here rather than at startup, and refused rather than
+         * downgraded: a sink that quietly used the other transport would
+         * still be delivering, and impossible to notice. Same reasoning as
+         * the TLS check above. */
+        if (s->grpc && !grpc_available()) {
+            berr(b, item->line,
+                 "%s.transport is grpc, which this build cannot speak (build with H2=1)", path);
+            return false;
+        }
         if (is_loki && s->labels == 0) {
             berr(b, item->line,
                  "%s.labels is empty; Loki needs at least one stream label", path);
@@ -2665,6 +2693,9 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
             { differs(a->location, b->location), "location" },
             { differs(a->metadata_endpoint, b->metadata_endpoint), "metadata_endpoint" },
             { a->insecure != b->insecure, "insecure" },
+            /* The transport decides which client the sink was built with, and
+             * a sink is never rebuilt under a live batch. */
+            { a->grpc != b->grpc, "transport" },
             { a->structured_metadata != b->structured_metadata, "structured_metadata" },
             { a->labels != b->labels, "labels" },
             { label_fields_differ(a, b), "label_fields" },

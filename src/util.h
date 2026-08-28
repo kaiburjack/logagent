@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h> /* ssize_t */
 
 #if defined(__GNUC__)
 #  define LA_PRINTF(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
@@ -139,6 +140,19 @@ bool url_unescape(char *dst, size_t cap, const char *src, size_t src_len);
 /* Finds one parameter in a borrowed query string ("a=1&b=2"), unescaped.
  * False when it is absent, malformed, or does not fit. */
 bool url_query_get(const char *query, size_t query_len, const char *name, char *dst, size_t cap);
+
+/* Decodes base64 into `dst`, returning the number of bytes written, or -1 if
+ * the input is not base64 or the result does not fit.
+ *
+ * Padding is optional, because the thing this decodes -- gRPC's binary
+ * metadata, where a `-bin` header carries bytes -- is allowed to omit it, and
+ * a decoder that insisted would refuse half the servers in the world. Both
+ * alphabets are accepted for the same reason: '+/' is what the standard says
+ * and '-_' is what a URL-safe encoder emits, and no byte means one thing in
+ * one and something else in the other.
+ *
+ * Whitespace is not skipped. This decodes a header value, not a PEM file. */
+ssize_t base64_decode(void *dst, size_t cap, const char *src, size_t src_len);
 
 /* Spreads a repeating delay over [0.75x, 1.25x).
  *

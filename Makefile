@@ -48,6 +48,15 @@ HARNESS_OBJ := $(BUILD)/tests/harness.o
 TLS         ?= 1
 MBEDTLS_DIR := third_party/mbedtls
 
+# HTTP/2 comes from a vendored nghttp2, which the Cloud Logging sink's gRPC
+# transport speaks. Built the same way and for the same reason as mbedTLS
+# above -- its own flags, its headers behind -isystem -- with one addition:
+# HAVE_CONFIG_H is deliberately left undefined, so nghttp2_net.h takes its
+# "no generated config" branch and the library builds from the release
+# tarball's sources alone, with no autotools step to reproduce.
+H2           ?= 1
+NGHTTP2_DIR  := third_party/nghttp2
+
 UNIT_SRC := $(sort $(wildcard tests/unit/*.c))
 UNIT_OBJ := $(patsubst tests/%.c,$(BUILD)/tests/%.o,$(UNIT_SRC))
 UNIT_BIN := $(BUILD)/unit_tests
@@ -74,6 +83,15 @@ else
   # -Wundef is right that a build whose behaviour turns on a macro nobody
   # defined is one typo away from silently taking the wrong branch.
   CPPFLAGS    += -DLOGAGENT_HAVE_TLS=0
+endif
+
+ifeq ($(H2),1)
+  NGHTTP2_SRC := $(sort $(wildcard $(NGHTTP2_DIR)/lib/*.c))
+  NGHTTP2_OBJ := $(patsubst $(NGHTTP2_DIR)/lib/%.c,$(BUILD)/nghttp2/%.o,$(NGHTTP2_SRC))
+  CPPFLAGS    += -DLOGAGENT_HAVE_H2=1 -isystem $(NGHTTP2_DIR)/lib/includes
+  DEP         += $(NGHTTP2_OBJ:.o=.d)
+else
+  CPPFLAGS    += -DLOGAGENT_HAVE_H2=0
 endif
 
 # The warning set, in a variable because the cross-builds at the bottom need
@@ -245,13 +263,22 @@ ifeq ($(ASAN),1)
 endif
 override MBEDTLS_CFLAGS += -ffunction-sections -fdata-sections
 
+NGHTTP2_CFLAGS ?= -O2 -std=c11 -Wall -fno-common
+ifeq ($(ASAN),1)
+  # Same split as mbedTLS: ASan over a protocol library's buffer arithmetic is
+  # exactly what we want to hear about, and the library is ours to build but
+  # not to fix, so its style is not a build error here.
+  NGHTTP2_CFLAGS := -O1 -std=c11 -Wall -fno-common -fno-omit-frame-pointer -fsanitize=address
+endif
+override NGHTTP2_CFLAGS += -ffunction-sections -fdata-sections
+
 .PHONY: all test itest analyze analyze-all analyze-gcc analyze-clang analyze-cppcheck \
         analyze-tidy fuzz fuzz-build fuzz-regress valgrind leakdrill \
         static static-amd64 static-arm64 native-static clean
 
 all: $(BIN)
 
-$(BIN): $(OBJ) $(MBEDTLS_OBJ)
+$(BIN): $(OBJ) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -262,6 +289,20 @@ $(BUILD)/%.o: src/%.c
 $(BUILD)/mbedtls/%.o: $(MBEDTLS_DIR)/library/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) -I$(MBEDTLS_DIR)/library $(MBEDTLS_CFLAGS) -c -o $@ $<
+
+# The four platform facts nghttp2's sources ask about, answered directly
+# rather than through a generated config.h. There are exactly four -- the
+# library tests HAVE_ARPA_INET_H, HAVE_NETINET_IN_H, HAVE_CLOCK_GETTIME,
+# HAVE_DECL_CLOCK_MONOTONIC and two Windows ones -- and this is a Linux-only
+# agent, so answering them here is shorter and more honest than reproducing
+# an autotools step. Not passed through CPPFLAGS: they are true of nghttp2's
+# build, not of ours.
+NGHTTP2_DEFS := -DHAVE_ARPA_INET_H=1 -DHAVE_NETINET_IN_H=1 \
+                -DHAVE_CLOCK_GETTIME=1 -DHAVE_DECL_CLOCK_MONOTONIC=1
+
+$(BUILD)/nghttp2/%.o: $(NGHTTP2_DIR)/lib/%.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(NGHTTP2_DEFS) -I$(NGHTTP2_DIR)/lib $(NGHTTP2_CFLAGS) -c -o $@ $<
 
 # The tests build with the same warnings as the code, minus one. -Wcast-qual
 # is unusable here: execv takes `char *const argv[]`, so every command an
@@ -274,14 +315,14 @@ $(BUILD)/tests/%.o: tests/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(TEST_CFLAGS) -Itests -c -o $@ $<
 
-$(UNIT_BIN): $(UNIT_OBJ) $(HARNESS_OBJ) $(OBJ_LIB) $(MBEDTLS_OBJ)
+$(UNIT_BIN): $(UNIT_OBJ) $(HARNESS_OBJ) $(OBJ_LIB) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 test: $(UNIT_BIN)
 	$(SAN_ENV) $(UNIT_BIN)
 
-$(ITEST_BIN): $(ITEST_OBJ) $(HARNESS_OBJ) $(OBJ_LIB) $(MBEDTLS_OBJ)
+$(ITEST_BIN): $(ITEST_OBJ) $(HARNESS_OBJ) $(OBJ_LIB) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -383,8 +424,8 @@ analyze-cppcheck:
 	    --check-level=exhaustive --cppcheck-build-dir=$(ANALYZE_DIR)/cppcheck \
 	    --suppress=missingIncludeSystem --suppress=checkersReport \
 	    --suppress=unmatchedSuppression --suppressions-list=.cppcheck-suppressions \
-	    -D_GNU_SOURCE -DLOGAGENT_HAVE_TLS=1 -DLOGAGENT_VERSION='"$(VERSION)"' \
-	    -Isrc -Itests -j$(shell nproc 2>/dev/null || echo 4) src/ tests/
+	    -D_GNU_SOURCE -DLOGAGENT_HAVE_TLS=1 -DLOGAGENT_HAVE_H2=1 -DLOGAGENT_VERSION='"$(VERSION)"' \
+	    -Isrc -Itests -isystem $(NGHTTP2_DIR)/lib/includes -j$(shell nproc 2>/dev/null || echo 4) src/ tests/
 	@echo "analyze-cppcheck: clean"
 
 # clang-tidy, whose check list lives in .clang-tidy with a reason beside every
@@ -472,7 +513,7 @@ FUZZ_LIB_OBJ := $(patsubst src/%.c,$(FUZZ_DIR)/obj/%.o,$(FUZZ_LIB_SRC))
 # point, and -fno-sanitize-recover so that an overflow stops rather than being
 # counted.
 FUZZ_CPPFLAGS := -D_GNU_SOURCE -DLOGAGENT_VERSION='"$(VERSION)-fuzz"' -DLOGAGENT_HAVE_TLS=0 \
-                 -Isrc -Itests/fuzz
+                 -DLOGAGENT_HAVE_H2=0 -Isrc -Itests/fuzz
 FUZZ_CFLAGS   := -std=c11 -O1 -g -fno-omit-frame-pointer -fno-sanitize-recover=all
 FUZZ_SAN_LIB  := -fsanitize=fuzzer-no-link,address,undefined
 FUZZ_SAN_BIN  := -fsanitize=fuzzer,address,undefined
@@ -561,10 +602,10 @@ bench-redact: tests/bench/bench_redact.c src/redact.c src/util.c
 
 # One line of every supported format through its parser. Linked against the
 # build's own objects, so run it from a plain build, not an ASAN one.
-bench-text: tests/bench/bench_text.c $(OBJ_LIB) $(MBEDTLS_OBJ)
+bench-text: tests/bench/bench_text.c $(OBJ_LIB) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ)
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(LDFLAGS) -o $(BUILD)/bench_text $< \
-	    $(OBJ_LIB) $(MBEDTLS_OBJ) $(LDLIBS)
+	    $(OBJ_LIB) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ) $(LDLIBS)
 	$(BUILD)/bench_text
 
 valgrind: $(UNIT_BIN)

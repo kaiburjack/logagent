@@ -123,6 +123,14 @@ typedef enum {
      * before closing the connection -- which is what a real apiserver does on
      * its own schedule anyway. */
     IT_STUB_APISERVER,
+    /* Speaks HTTP/2 and gRPC, for the Cloud Logging sink's other transport.
+     * Built on the same nghttp2 the agent uses, from the server side -- which
+     * means the client is answered by a real HPACK encoder and a real frame
+     * layer rather than by bytes a test hand-wrote to look like some.
+     *
+     * Plaintext h2 with no upgrade dance, which is what the agent does when a
+     * gRPC endpoint is configured with an http:// url. */
+    IT_STUB_GRPC,
 } it_stub_mode;
 
 typedef struct {
@@ -201,6 +209,22 @@ void     it_stub_set_logconfigs(const it_stub *s, const char *json);
 void     it_stub_set_logconfig_watch(const it_stub *s, const char *ndjson);
 unsigned it_stub_logconfig_statuses(const it_stub *s);
 size_t   it_stub_logconfig_status_body(const it_stub *s, char *out, size_t cap);
+
+/* gRPC mode: the status to answer with, and an optional google.rpc.Status to
+ * attach as grpc-status-details-bin -- which is how Cloud Logging reports the
+ * individual entries it refused, and the only way to reach that path from a
+ * test. Pass NULL details to send none.
+ *
+ * This is the gRPC status, not the HTTP one. it_stub_respond still sets the
+ * HTTP status, and setting it to anything but 200 in this mode is how the
+ * "a proxy answered instead of the service" path is reached. */
+void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t details_len);
+
+/* gRPC mode: answer with a Trailers-Only response -- one HEADERS frame
+ * carrying :status, grpc-status and nothing else, no body at all. It is what a
+ * server sends when it refuses a call outright, and it is a different code
+ * path in the client from a status that arrives after a message. */
+void it_stub_grpc_trailers_only(it_stub *s, bool yes);
 
 /* Changes what the stub says to *subsequent* requests. A request already
  * being held by IT_STUB_HANG stays held. */

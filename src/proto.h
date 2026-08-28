@@ -1,8 +1,15 @@
-/* proto.h -- just enough protobuf to write a Loki push request.
+/* proto.h -- just enough protobuf for the messages the agent exchanges.
  *
- * Encoding only: the agent never parses protobuf, so there is no decoder here
- * and no generated code. Four wire primitives and a way to nest messages is
- * the whole of it.
+ * Mostly encoding: a Loki push request, and a Cloud Logging write over gRPC.
+ * A few wire primitives and a way to nest messages is the whole of it, with
+ * no generated code.
+ *
+ * There is also a reader, which exists for one job: the errors Cloud Logging
+ * returns for the entries it refused arrive as a google.rpc.Status carrying a
+ * WriteLogEntriesPartialErrors, and over gRPC there is no JSON to read them
+ * out of. It parses bytes from the network, so it trusts nothing -- every
+ * length is checked against what is left, and a malformed field ends the
+ * walk rather than being stepped over.
  *
  * Nesting is the only part with any subtlety. A length-delimited field is
  * prefixed with its byte count, which is not known until the child has been
@@ -18,9 +25,13 @@
 
 #include "util.h"
 
-/* Wire types. Only these two occur in the messages we write. */
+/* Wire types. The two the encoder mostly writes, plus the fixed-width pair,
+ * which appear because google.protobuf.Struct holds every number as a double
+ * and because a reader has to recognise what it is asked to skip. */
 #define PB_WIRE_VARINT 0
+#define PB_WIRE_I64    1
 #define PB_WIRE_LEN    2
+#define PB_WIRE_I32    5
 
 /* Every function returns 0 on success and -1 if the buffer could not grow. */
 
@@ -46,6 +57,10 @@ int pb_int64(buf *b, uint32_t field, int64_t v);
 int pb_int32(buf *b, uint32_t field, int32_t v);
 int pb_bytes(buf *b, uint32_t field, const void *p, size_t n);
 int pb_string(buf *b, uint32_t field, const char *s);
+int pb_fixed64(buf *b, uint32_t field, uint64_t v);
+/* IEEE 754 binary64, little-endian, which is what a proto3 `double` is on the
+ * wire. Cloud Logging holds every jsonPayload number as one of these. */
+int pb_double(buf *b, uint32_t field, double v);
 
 /* Nested message. Everything appended between the two calls becomes the body:
  *
@@ -67,5 +82,42 @@ size_t pb_varint_size(uint64_t v);
  * ahead and then lay it down with one reserve and straight-line stores,
  * instead of a framed append per field. */
 size_t pb_varint_put(char *p, uint64_t v);
+
+/* ------------------------------------------------------------- reading -- */
+
+/* A cursor over an encoded message. `bad` latches: once something did not
+ * parse, every later call declines, so a caller may walk a whole message and
+ * ask once at the end whether any of it was real. */
+typedef struct {
+    const uint8_t *p;
+    const uint8_t *end;
+    bool           bad;
+} pb_reader;
+
+/* One field, tag and value together. Reading them in one step is deliberate:
+ * a reader that hands back a tag and trusts the caller to consume the matching
+ * value desynchronises the moment a caller forgets a case. */
+typedef struct {
+    uint32_t field;
+    uint32_t wire;
+    /* VARINT, I64 and I32 land here; a fixed-width value is zero-extended. */
+    uint64_t varint;
+    /* LEN lands here, pointing into the buffer being read -- no copy, and
+     * valid only as long as that buffer is. */
+    const void *data;
+    size_t      len;
+} pb_field;
+
+void pb_read_init(pb_reader *r, const void *data, size_t len);
+
+/* Reads the next field. False at the end of the message and on the first
+ * thing that does not parse; pb_read_ok() tells the two apart. */
+bool pb_read(pb_reader *r, pb_field *f);
+
+/* Whether everything read so far parsed. */
+static inline bool pb_read_ok(const pb_reader *r)
+{
+    return !r->bad;
+}
 
 #endif /* LOGAGENT_PROTO_H */

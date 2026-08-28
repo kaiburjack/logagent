@@ -1,5 +1,9 @@
 #include "itlib.h"
 
+#if LOGAGENT_HAVE_H2
+#include <nghttp2/nghttp2.h>
+#endif
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1000,6 +1004,283 @@ static int stub_metadata_body(const it_stub *s, const char *path, unsigned token
  * the listen backlog. Three clients share this stub in control-plane
  * scenarios (the pod watch, the override store, the LogConfig watch);
  * closing per request is what lets them take turns. */
+
+/* --------------------------------------------------------------- gRPC -- */
+
+#if LOGAGENT_HAVE_H2
+
+/* A gRPC server, from the same nghttp2 the agent links. It exists because
+ * every other stub in this file is a printf of a protocol that happens to be
+ * text, and HTTP/2 is not: a hand-written frame stream would be a second
+ * implementation of the thing under test, agreeing with the client's bugs.
+ *
+ * It answers one call per connection and closes, like the HTTP stub above and
+ * for the same reason -- the accept loop is serial.
+ */
+
+typedef struct {
+    it_stub *s;
+    int32_t  stream_id;
+    char    *msg;      /* the request message, prefix stripped */
+    size_t   cap;
+    size_t   len;
+    bool     overflow; /* more arrived than there was room for */
+    size_t   seen;     /* bytes of DATA, including the five-byte prefix */
+    bool     answered;
+} grpc_conn;
+
+/* How the parent tells the child what to answer: "<grpc-status> <trailers
+ * only>", written by it_stub_grpc_reply and re-read per request so a scenario
+ * can change it mid-run. */
+static void grpc_read_reply(const it_stub *s, int *code, bool *trailers_only)
+{
+    char   text[64];
+    size_t n = stub_read_file(s, "grpc", text, sizeof(text));
+
+    *code          = 0;
+    *trailers_only = false;
+    if (n == 0)
+        return;
+
+    int c = 0, t = 0;
+    if (sscanf(text, "%d %d", &c, &t) >= 1) {
+        *code          = c;
+        *trailers_only = t != 0;
+    }
+}
+
+static nghttp2_ssize grpc_body_read(nghttp2_session *sess, int32_t stream_id, uint8_t *out,
+                                    size_t length, uint32_t *data_flags,
+                                    nghttp2_data_source *source, void *ud)
+{
+    (void)sess;
+    (void)stream_id;
+    (void)source;
+    (void)ud;
+
+    /* One WriteLogEntriesResponse, which has no fields: five bytes of frame
+     * header and a zero-length message. */
+    static const uint8_t EMPTY[5] = { 0, 0, 0, 0, 0 };
+    if (length < sizeof(EMPTY))
+        return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+    memcpy(out, EMPTY, sizeof(EMPTY));
+    /* EOF but not END_STREAM: the trailers still have to follow, and the
+     * stream ends with them. */
+    *data_flags |= NGHTTP2_DATA_FLAG_EOF | NGHTTP2_DATA_FLAG_NO_END_STREAM;
+    return (nghttp2_ssize)sizeof(EMPTY);
+}
+
+/* Standard base64 with padding, for grpc-status-details-bin. */
+static size_t grpc_b64(char *out, size_t cap, const unsigned char *in, size_t n)
+{
+    static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t            o   = 0;
+
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v    = (uint32_t)in[i] << 16;
+        size_t   have = 1;
+        if (i + 1 < n) {
+            v |= (uint32_t)in[i + 1] << 8;
+            have = 2;
+        }
+        if (i + 2 < n) {
+            v |= in[i + 2];
+            have = 3;
+        }
+        if (o + 4 >= cap)
+            break;
+        out[o++] = A[(v >> 18) & 0x3f];
+        out[o++] = A[(v >> 12) & 0x3f];
+        out[o++] = have > 1 ? A[(v >> 6) & 0x3f] : '=';
+        out[o++] = have > 2 ? A[v & 0x3f] : '=';
+    }
+    out[o] = '\0';
+    return o;
+}
+
+#define GRPC_NV(n, v)                                                                              \
+    {                                                                                              \
+        (uint8_t *)(n), (uint8_t *)(v), strlen(n), strlen(v), NGHTTP2_NV_FLAG_NONE                  \
+    }
+
+static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
+{
+    if (gc->answered)
+        return;
+    gc->answered = true;
+
+    int  http = stub_read_status(gc->s);
+    int  code = 0;
+    bool trailers_only = false;
+    grpc_read_reply(gc->s, &code, &trailers_only);
+
+    /* What arrived, not what fitted: the capture buffer is bounded and a
+     * scenario that pushes a batch through this still wants the byte count to
+     * be the truth. */
+    stub_note(gc->s, (unsigned long long)(gc->seen >= 5 ? gc->seen - 5 : 0),
+              http == 0 ? 200 : http);
+    stub_save_body(gc->s, gc->msg, gc->len);
+
+    char http_status[8];
+    snprintf(http_status, sizeof(http_status), "%d", http == 0 ? 200 : http);
+    char code_text[16];
+    snprintf(code_text, sizeof(code_text), "%d", code);
+
+    static char details[16384];
+    details[0] = '\0';
+    unsigned char raw[8192];
+    size_t        raw_len = stub_read_file(gc->s, "details", (char *)raw, sizeof(raw));
+    if (raw_len)
+        grpc_b64(details, sizeof(details), raw, raw_len);
+
+    /* A non-200 never carries a gRPC status: the call did not reach the
+     * service, and the client is required to make one up from the HTTP status
+     * alone. Sending one here would test the wrong path. */
+    if (http != 0 && http != 200) {
+        const nghttp2_nv nva[] = { GRPC_NV(":status", http_status) };
+        nghttp2_submit_response2(sess, stream_id, nva, 1, NULL);
+        return;
+    }
+
+    if (trailers_only) {
+        nghttp2_nv nva[4] = {
+            GRPC_NV(":status", "200"),
+            GRPC_NV("content-type", "application/grpc"),
+            GRPC_NV("grpc-status", code_text),
+        };
+        size_t n = 3;
+        if (details[0])
+            nva[n++] = (nghttp2_nv)GRPC_NV("grpc-status-details-bin", details);
+        nghttp2_submit_response2(sess, stream_id, nva, n, NULL);
+        return;
+    }
+
+    const nghttp2_nv head[] = {
+        GRPC_NV(":status", "200"),
+        GRPC_NV("content-type", "application/grpc"),
+    };
+    const nghttp2_data_provider2 prd = { .source = { .ptr = NULL },
+                                         .read_callback = grpc_body_read };
+    nghttp2_submit_response2(sess, stream_id, head, 2, &prd);
+
+    nghttp2_nv trailers[4] = {
+        GRPC_NV("grpc-status", code_text),
+    };
+    size_t nt = 1;
+    if (code != 0)
+        trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-message", "the stub said so");
+    if (details[0])
+        trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-status-details-bin", details);
+    nghttp2_submit_trailer(sess, stream_id, trailers, nt);
+}
+
+static int grpc_on_data(nghttp2_session *sess, uint8_t flags, int32_t stream_id,
+                        const uint8_t *data, size_t len, void *ud)
+{
+    (void)sess;
+    (void)flags;
+    (void)stream_id;
+    grpc_conn *gc = ud;
+
+    /* Drop the five-byte frame header so what a scenario asserts on is the
+     * protobuf message, the way it asserts on JSON in the HTTP stub. */
+    size_t skip = 0;
+    if (gc->seen < 5) {
+        skip = 5 - gc->seen;
+        if (skip > len)
+            skip = len;
+    }
+    gc->seen += len;
+    data += skip;
+    len -= skip;
+
+    if (gc->len + len > gc->cap) {
+        gc->overflow = true;
+        len          = gc->cap - gc->len;
+    }
+    memcpy(gc->msg + gc->len, data, len);
+    gc->len += len;
+    return 0;
+}
+
+static int grpc_on_frame_recv(nghttp2_session *sess, const nghttp2_frame *frame, void *ud)
+{
+    grpc_conn *gc = ud;
+
+    if (frame->hd.type == NGHTTP2_HEADERS && frame->headers.cat == NGHTTP2_HCAT_REQUEST) {
+        /* HTTP/2 connections are long-lived and the agent keeps one for the
+         * life of the sink, so this serves call after call on the same socket
+         * -- which is also the only way a scenario can prove it is reused. */
+        gc->stream_id = frame->hd.stream_id;
+        gc->len       = 0;
+        gc->seen      = 0;
+        gc->overflow  = false;
+        gc->answered  = false;
+    }
+
+    if ((frame->hd.type == NGHTTP2_DATA || frame->hd.type == NGHTTP2_HEADERS) &&
+        (frame->hd.flags & NGHTTP2_FLAG_END_STREAM))
+        grpc_answer(sess, gc, frame->hd.stream_id);
+
+    return 0;
+}
+
+/* Serves one gRPC call on `fd`, then returns. */
+static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
+{
+    nghttp2_session_callbacks *cbs = NULL;
+    if (nghttp2_session_callbacks_new(&cbs) != 0)
+        return;
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, grpc_on_data);
+    nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, grpc_on_frame_recv);
+
+    grpc_conn gc = { .s = s, .stream_id = -1, .msg = body, .cap = bodycap };
+
+    nghttp2_session *sess = NULL;
+    if (nghttp2_session_server_new(&sess, cbs, &gc) != 0) {
+        nghttp2_session_callbacks_del(cbs);
+        return;
+    }
+    nghttp2_session_callbacks_del(cbs);
+
+    const nghttp2_settings_entry iv[] = {
+        { NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 4 },
+    };
+    nghttp2_submit_settings(sess, NGHTTP2_FLAG_NONE, iv, 1);
+
+    for (;;) {
+        /* Everything nghttp2 wants to say, said. */
+        for (;;) {
+            const uint8_t *out = NULL;
+            nghttp2_ssize  n   = nghttp2_session_mem_send2(sess, &out);
+            if (n <= 0)
+                break;
+            size_t off = 0;
+            while (off < (size_t)n) {
+                ssize_t w = write(fd, out + off, (size_t)n - off);
+                if (w <= 0)
+                    goto done;
+                off += (size_t)w;
+            }
+        }
+
+        if (!nghttp2_session_want_read(sess) && !nghttp2_session_want_write(sess))
+            break;
+
+        uint8_t in[8192];
+        ssize_t r = read(fd, in, sizeof(in));
+        if (r <= 0)
+            break;
+        if (nghttp2_session_mem_recv2(sess, in, (size_t)r) < 0)
+            break;
+    }
+
+done:
+    nghttp2_session_del(sess);
+}
+
+#endif /* LOGAGENT_HAVE_H2 */
+
 static void stub_serve(it_stub *s, int lfd)
 {
     /* A client that timed out and hung up must surface as a failed write,
@@ -1017,6 +1298,23 @@ static void stub_serve(it_stub *s, int lfd)
                 continue;
             _exit(1);
         }
+
+#if LOGAGENT_HAVE_H2
+        if (s->mode == IT_STUB_GRPC) {
+            int st = stub_read_status(s);
+            if (st == IT_STUB_RESET) {
+                close(fd);
+                continue;
+            }
+            if (st == IT_STUB_HANG) {
+                for (;;)
+                    pause();
+            }
+            stub_serve_grpc(s, fd, body, sizeof(body));
+            close(fd);
+            continue;
+        }
+#endif
 
         for (;;) {
             /* The early behavior answers from the headers alone and never
@@ -1374,6 +1672,46 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
     }
     close(lfd);
     return true;
+}
+
+void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t details_len)
+{
+    char text[64];
+    /* The trailers-only flag lives in the same file, and is preserved by
+     * reading it back first: a scenario sets the two independently. */
+    int  code = 0;
+    bool only = false;
+    grpc_read_reply(s, &code, &only);
+    snprintf(text, sizeof(text), "%d %d\n", grpc_status, only ? 1 : 0);
+    stub_write_file(s, "grpc", text);
+
+    if (details && details_len) {
+        char path[600];
+        char tmp[600];
+        snprintf(path, sizeof(path), "%s/stub.details", s->dir);
+        snprintf(tmp, sizeof(tmp), "%s/stub.details.tmp", s->dir);
+        FILE *f = fopen(tmp, "wb");
+        if (f) {
+            fwrite(details, 1, details_len, f);
+            fclose(f);
+            rename(tmp, path);
+        }
+    } else {
+        char path[600];
+        snprintf(path, sizeof(path), "%s/stub.details", s->dir);
+        unlink(path);
+    }
+}
+
+void it_stub_grpc_trailers_only(it_stub *s, bool yes)
+{
+    int  code = 0;
+    bool only = false;
+    grpc_read_reply(s, &code, &only);
+
+    char text[64];
+    snprintf(text, sizeof(text), "%d %d\n", code, yes ? 1 : 0);
+    stub_write_file(s, "grpc", text);
 }
 
 void it_stub_respond(it_stub *s, int status)

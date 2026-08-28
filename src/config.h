@@ -91,6 +91,12 @@ typedef struct {
     /* host:port of the metadata server. Exists so the sink can be pointed at a
      * stub; there is no other reason to move it. */
     const char *metadata_endpoint;
+    /* `transport: grpc` -- the entries go out as protobuf over HTTP/2, which
+     * is the API's native transport and what Google's own clients speak. The
+     * default is the REST/JSON transcoding the sink was built on, because that
+     * is the one with a year of evidence behind it. The entries themselves are
+     * identical either way. */
+    bool grpc;
 } sink_config;
 
 typedef struct {
