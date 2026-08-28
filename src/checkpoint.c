@@ -14,11 +14,19 @@
 
 #define CHECKPOINT_MAGIC "logagent-positions 1"
 
+/* What stands where an offset would, on the line of a file the rules were
+ * discarding everything from. A word rather than a sentinel number: an older
+ * agent reading this file counts the line as malformed and says so, where a
+ * huge offset would look like a position and be acted on as one. */
+#define CHECKPOINT_SKIP     "skip "
+#define CHECKPOINT_SKIP_LEN (sizeof(CHECKPOINT_SKIP) - 1)
+
 typedef struct {
     dev_t    dev;
     ino_t    ino;
     uint64_t offset;
     char    *path;
+    bool     skip; /* a mark, not a position: adopt at the end of the file */
 } cp_entry;
 
 struct checkpoint {
@@ -39,7 +47,8 @@ static cp_entry *find(const checkpoint *cp, dev_t dev, ino_t ino)
     return NULL;
 }
 
-static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t offset, const char *path)
+static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t offset, const char *path,
+                        bool skip)
 {
     if (cp->count == cp->cap) {
         uint32_t  cap = cp->cap ? cp->cap * 2 : 64;
@@ -53,6 +62,7 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t offset, c
     e->dev      = dev;
     e->ino      = ino;
     e->offset   = offset;
+    e->skip     = skip;
     e->path     = strdup(path);
     if (!e->path)
         return NULL;
@@ -83,14 +93,23 @@ static void load(checkpoint *cp)
     }
 
     unsigned skipped = 0;
+    unsigned marks   = 0;
     while (fgets(line, sizeof(line), f)) {
-        unsigned long long dev, ino, off;
+        unsigned long long dev, ino, off = 0;
         int                path_pos = 0;
-        if (sscanf(line, "%llu %llu %llu %n", &dev, &ino, &off, &path_pos) < 3 || path_pos == 0) {
+        int                got;
+        bool               mark = strncmp(line, CHECKPOINT_SKIP, CHECKPOINT_SKIP_LEN) == 0;
+        char              *rest = line + (mark ? CHECKPOINT_SKIP_LEN : 0);
+
+        if (mark)
+            got = sscanf(rest, "%llu %llu %n", &dev, &ino, &path_pos);
+        else
+            got = sscanf(rest, "%llu %llu %llu %n", &dev, &ino, &off, &path_pos);
+        if (got < (mark ? 2 : 3) || path_pos == 0) {
             skipped++;
             continue;
         }
-        char *path = line + path_pos;
+        char *path = rest + path_pos;
         size_t plen = strlen(path);
         while (plen && (path[plen - 1] == '\n' || path[plen - 1] == '\r'))
             path[--plen] = '\0';
@@ -98,14 +117,20 @@ static void load(checkpoint *cp)
             skipped++;
             continue;
         }
-        if (!insert(cp, (dev_t)dev, (ino_t)ino, off, path))
+        if (!insert(cp, (dev_t)dev, (ino_t)ino, off, path, mark))
             break;
+        if (mark)
+            marks++;
     }
     fclose(f);
 
     if (skipped)
         log_warn("checkpoint: skipped %u malformed line(s) in %s", skipped, cp->path);
-    log_info("checkpoint: loaded %u position(s) from %s", cp->count, cp->path);
+    if (marks)
+        log_info("checkpoint: loaded %u position(s) and %u skip mark(s) from %s",
+                 cp->count - marks, marks, cp->path);
+    else
+        log_info("checkpoint: loaded %u position(s) from %s", cp->count, cp->path);
 }
 
 checkpoint *checkpoint_open(const char *path)
@@ -136,7 +161,7 @@ void checkpoint_close(checkpoint *cp)
 bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t *out_offset)
 {
     const cp_entry *e = find(cp, dev, ino);
-    if (!e)
+    if (!e || e->skip)
         return false;
     *out_offset = e->offset;
     return true;
@@ -158,8 +183,17 @@ void checkpoint_update(checkpoint *cp, const source *src)
         }
     }
     if (!e) {
-        if (!insert(cp, src->dev, src->ino, src->safe_offset, src->path))
+        if (!insert(cp, src->dev, src->ino, src->safe_offset, src->path, false))
             return;
+        cp->dirty = true;
+        return;
+    }
+    if (e->skip) {
+        /* Being read again is the end of the mark's usefulness: it has already
+         * put this adoption at the file's end, and what it holds now is an
+         * ordinary position like any other. */
+        e->skip   = false;
+        e->offset = src->safe_offset;
         cp->dirty = true;
         return;
     }
@@ -169,17 +203,39 @@ void checkpoint_update(checkpoint *cp, const source *src)
     }
 }
 
-void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino)
+void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, const char *path)
 {
-    for (uint32_t i = 0; i < cp->count; i++) {
-        if (cp->entries[i].dev != dev || cp->entries[i].ino != ino)
-            continue;
-        free(cp->entries[i].path);
-        cp->entries[i] = cp->entries[cp->count - 1];
-        cp->count--;
-        cp->dirty = true;
+    if (!path)
+        return;
+
+    cp_entry *e = find(cp, dev, ino);
+    if (!e) {
+        if (insert(cp, dev, ino, 0, path, true))
+            cp->dirty = true;
         return;
     }
+
+    if (e->skip && e->path && strcmp(e->path, path) == 0)
+        return; /* already marked, and at this name: nothing to rewrite */
+
+    /* The name is part of what a mark is checked against, so it has to be the
+     * one the file was last seen at. A failed copy leaves the old name in
+     * place, and a mark that does not match is simply not honoured -- the file
+     * is read from the start instead, which is the safe half of the trade. */
+    char *dup = strdup(path);
+    if (dup) {
+        free(e->path);
+        e->path = dup;
+    }
+    e->skip   = true;
+    e->offset = 0;
+    cp->dirty = true;
+}
+
+bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, const char *path)
+{
+    const cp_entry *e = find(cp, dev, ino);
+    return e && e->skip && e->path && path && strcmp(e->path, path) == 0;
 }
 
 void checkpoint_gc(checkpoint *cp)
@@ -257,8 +313,14 @@ int checkpoint_flush(checkpoint *cp)
         rc = -1;
     for (uint32_t i = 0; rc == 0 && i < cp->count; i++) {
         const cp_entry *e = &cp->entries[i];
-        if (fprintf(f, "%llu %llu %llu %s\n", (unsigned long long)e->dev,
-                    (unsigned long long)e->ino, (unsigned long long)e->offset, e->path) < 0)
+        int             n;
+        if (e->skip)
+            n = fprintf(f, CHECKPOINT_SKIP "%llu %llu %s\n", (unsigned long long)e->dev,
+                        (unsigned long long)e->ino, e->path);
+        else
+            n = fprintf(f, "%llu %llu %llu %s\n", (unsigned long long)e->dev,
+                        (unsigned long long)e->ino, (unsigned long long)e->offset, e->path);
+        if (n < 0)
             rc = -1;
     }
 

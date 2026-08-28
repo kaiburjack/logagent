@@ -334,6 +334,19 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, const char *pa
         }
         return offset;
     }
+
+    /* A skip mark instead of a position: the rules were discarding everything
+     * from this file when it was last seen, so the same answer the in-memory
+     * deferral gives -- start at the end -- is the one that survived the
+     * restart. Without it this would fall through to byte zero below and
+     * deliver exactly the backlog the decision refused. */
+    if (checkpoint_skipped(w->cp, st->st_dev, st->st_ino, path)) {
+        log_info("watcher: reading %s again: the rules can deliver from it now, starting at its "
+                 "end (%llu)",
+                 path, (unsigned long long)st->st_size);
+        return (uint64_t)st->st_size;
+    }
+
     /* No checkpoint for this inode. On a genuinely first run, files already on
      * the node are skipped so that installing the agent does not replay the
      * whole rotation window.
@@ -440,10 +453,14 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
                          "configuration",
                          path);
         }
-        /* And the position goes with it. Keeping one would mean that lifting
-         * the rule replayed the lines it had been discarding, which is the
-         * opposite of what asking for them to be discarded meant. */
-        checkpoint_forget(w->cp, st->st_dev, st->st_ino);
+        /* And the position goes with it, replaced by a mark saying why.
+         * Keeping the position would mean that lifting the rule replayed the
+         * lines it had been discarding, which is the opposite of what asking
+         * for them to be discarded meant; keeping nothing at all would mean a
+         * restart reading the file from byte zero, which is that same replay
+         * arriving by the other door. The mark is the deferral above, written
+         * where it survives the process. */
+        checkpoint_skip(w->cp, st->st_dev, st->st_ino, path);
         return;
     }
 
@@ -846,11 +863,11 @@ static void reap(watcher *w)
             tailer_flush(&w->t, src);
             /* A decided stop takes its position with it; recording one here
              * would hand the next adoption exactly the window the decision
-             * suppressed. The next scan's suppress path forgets it too, but
+             * suppressed. The next scan's suppress path marks it too, but
              * only if a scan runs while the rule is still in force -- and
              * whether one does is timing, which an invariant must not be. */
             if (src->forget_position)
-                checkpoint_forget(w->cp, src->dev, src->ino);
+                checkpoint_skip(w->cp, src->dev, src->ino, src->path);
             else
                 checkpoint_update(w->cp, src);
             drop_watch(w, src->wd);
@@ -869,10 +886,11 @@ static void reap(watcher *w)
          * checkpoint for this inode reflects what actually shipped. */
         if (src->fd < 0 && !tailer_has_buffered(src) && source_inflight(src) == 0) {
             if (src->forget_position) {
-                checkpoint_forget(w->cp, src->dev, src->ino);
+                checkpoint_skip(w->cp, src->dev, src->ino, src->path);
                 /* The decided marker outlives the source, so revival starts
                  * at the file's end however the scans happen to fall around
-                 * this removal. */
+                 * this removal. It outlives the process too, as the mark just
+                 * written; this one is what answers before the next flush. */
                 deferred *held = deferred_find(w, src->dev, src->ino, src->path);
                 if (held)
                     held->decided = true;

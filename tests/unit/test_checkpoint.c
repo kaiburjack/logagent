@@ -1,0 +1,497 @@
+/* test_checkpoint.c -- the position file.
+ *
+ * Two kinds of entry live in it and the difference is the point of most of
+ * what follows: a position says "resume here", a skip mark says "there is
+ * nothing here worth resuming to, start at the end". The mark exists because
+ * the watcher's own memory of that decision dies with the process, so every
+ * case below that reopens the file is asking the same question -- does the
+ * decision survive a restart, or does the next start read the file from byte
+ * zero and deliver exactly the backlog the decision refused.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "checkpoint.h"
+#include "source.h"
+#include "suites.h"
+#include "test.h"
+
+#define PATH_A "/var/log/pods/prod_api-0_11111111-1111-1111-1111-111111111111/app/0.log"
+#define PATH_B "/var/log/pods/prod_api-0_11111111-1111-1111-1111-111111111111/sidecar/0.log"
+
+/* A scratch position file, removed by scratch_done(). */
+static void scratch_path(char *out, size_t n)
+{
+    char tmpl[] = "/tmp/logagent-test-cp-XXXXXX";
+    int  fd     = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    close(fd);
+    /* mkstemp created it; the checkpoint must open a *missing* file to behave
+     * like a first run, so the name is taken and the file is not. */
+    unlink(tmpl);
+    snprintf(out, n, "%s", tmpl);
+}
+
+static void scratch_done(const char *path)
+{
+    char tmp[512];
+    unlink(path);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    unlink(tmp);
+}
+
+/* A source carrying just what checkpoint_update() reads out of one. */
+static source *src_at(const char *path, dev_t dev, ino_t ino, uint64_t safe)
+{
+    source *s = source_new(path, dev, ino, 8);
+    CHECK(s != NULL);
+    if (s)
+        s->safe_offset = safe;
+    return s;
+}
+
+static void update_at(checkpoint *cp, const char *path, dev_t dev, ino_t ino, uint64_t safe)
+{
+    source *s = src_at(path, dev, ino, safe);
+    if (!s)
+        return;
+    checkpoint_update(cp, s);
+    source_release(s);
+}
+
+/* The whole file as text, so a case can assert on how a line is spelled and
+ * not merely on what this build reads back. */
+static char *slurp(const char *path)
+{
+    FILE *f = fopen(path, "re");
+    if (!f) {
+        test_failf(__FILE__, __LINE__, "cannot read %s", path);
+        return NULL;
+    }
+    static char text[8192];
+    size_t      n = fread(text, 1, sizeof(text) - 1, f);
+    text[n]       = '\0';
+    fclose(f);
+    return text;
+}
+
+static unsigned line_count(const char *text)
+{
+    unsigned n = 0;
+    if (!text)
+        return 0;
+    for (const char *p = text; *p; p++)
+        if (*p == '\n')
+            n++;
+    return n;
+}
+
+/* ------------------------------------------------------------ positions -- */
+
+static void test_roundtrip(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    /* Nothing on disk: this node has never been collected. */
+    CHECK(!checkpoint_existed(cp));
+
+    update_at(cp, PATH_A, 64, 100, 4096);
+    update_at(cp, PATH_B, 64, 101, 17);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    CHECK(checkpoint_existed(cp));
+
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(cp, 64, 100, &off));
+    CHECK_U64(off, 4096);
+    CHECK(checkpoint_lookup(cp, 64, 101, &off));
+    CHECK_U64(off, 17);
+    /* An inode nobody recorded, and the same inode on another device. */
+    CHECK(!checkpoint_lookup(cp, 64, 999, &off));
+    CHECK(!checkpoint_lookup(cp, 65, 100, &off));
+
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* An empty flush still creates the file: its existence is what tells the next
+ * start that a crash is not a fresh install. */
+static void test_empty_file_is_written(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    CHECK(checkpoint_existed(cp));
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* ----------------------------------------------------------- skip marks -- */
+
+static void test_skip_survives_a_reload(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    checkpoint_skip(cp, 64, 100, PATH_A);
+    CHECK_U64(checkpoint_flush(cp), 0);
+
+    /* In this process already: a mark is not a position. */
+    uint64_t off = 12345;
+    CHECK(!checkpoint_lookup(cp, 64, 100, &off));
+    CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
+    checkpoint_close(cp);
+
+    /* And after a restart, which is the whole reason it is written down. */
+    cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    CHECK(!checkpoint_lookup(cp, 64, 100, &off));
+    CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* The mark replaces whatever position was there: keeping the offset would
+ * resume in the middle of what the rule was discarding. */
+static void test_skip_replaces_a_position(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    update_at(cp, PATH_A, 64, 100, 900);
+    update_at(cp, PATH_B, 64, 101, 900);
+    checkpoint_skip(cp, 64, 100, PATH_A);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    uint64_t off = 0;
+    CHECK(!checkpoint_lookup(cp, 64, 100, &off));
+    CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
+    /* Its neighbour is untouched. */
+    CHECK(checkpoint_lookup(cp, 64, 101, &off));
+    CHECK_U64(off, 900);
+    CHECK(!checkpoint_skipped(cp, 64, 101, PATH_B));
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* A marked file is not open, so nothing pins its inode: the number can be
+ * handed to the next container's log, and the mark must not be honoured for
+ * it. Answering on the pair alone would start that new file at its end and
+ * silently swallow everything already in it. */
+static void test_skip_is_matched_on_the_path(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    checkpoint_skip(cp, 64, 100, PATH_A);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
+    CHECK(!checkpoint_skipped(cp, 64, 100, PATH_B));
+    CHECK(!checkpoint_skipped(cp, 64, 100, NULL));
+    /* Right name, wrong file. */
+    CHECK(!checkpoint_skipped(cp, 64, 101, PATH_A));
+    CHECK(!checkpoint_skipped(cp, 65, 100, PATH_A));
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* The inode reached a new name while it was marked -- a rotation the agent was
+ * not reading through. The mark follows the name, or it stops answering. */
+static void test_skip_follows_a_rename(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    checkpoint_skip(cp, 64, 100, PATH_A);
+    checkpoint_skip(cp, 64, 100, PATH_B);
+    CHECK_U64(checkpoint_flush(cp), 0);
+
+    CHECK(checkpoint_skipped(cp, 64, 100, PATH_B));
+    CHECK(!checkpoint_skipped(cp, 64, 100, PATH_A));
+    /* One entry, not two. */
+    CHECK_U64(line_count(slurp(path)), 2); /* magic + one mark */
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* Marking twice is what a scan does every interval while the rule stands. It
+ * must not grow the file. */
+static void test_skip_is_idempotent(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    for (int i = 0; i < 5; i++)
+        checkpoint_skip(cp, 64, 100, PATH_A);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    CHECK_U64(line_count(slurp(path)), 2);
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* Reading resumes: the mark has done its work and becomes an ordinary
+ * position, or every later restart would keep jumping to the end. */
+static void test_update_clears_a_mark(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    checkpoint_skip(cp, 64, 100, PATH_A);
+    update_at(cp, PATH_A, 64, 100, 500);
+
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(cp, 64, 100, &off));
+    CHECK_U64(off, 500);
+    CHECK(!checkpoint_skipped(cp, 64, 100, PATH_A));
+
+    /* And a later update still moves it, which the early return in the mark
+     * branch could plausibly have broken. */
+    update_at(cp, PATH_A, 64, 100, 700);
+    CHECK(checkpoint_lookup(cp, 64, 100, &off));
+    CHECK_U64(off, 700);
+
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    CHECK(checkpoint_lookup(cp, 64, 100, &off));
+    CHECK_U64(off, 700);
+    CHECK(!checkpoint_skipped(cp, 64, 100, PATH_A));
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* ---------------------------------------------------------- the format -- */
+
+/* A mark is spelled with a word where a position spells a number, so an older
+ * agent counts the line as malformed and ignores it -- reading the file from
+ * the start, which is the safe answer -- rather than reading "skip" as an
+ * offset it should seek to. */
+static void test_mark_is_spelled_with_a_word(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    update_at(cp, PATH_B, 64, 101, 42);
+    checkpoint_skip(cp, 64, 100, PATH_A);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    const char *text = slurp(path);
+    CHECK(text != NULL);
+    if (text) {
+        CHECK(strstr(text, "skip 64 100 " PATH_A "\n") != NULL);
+        CHECK(strstr(text, "64 101 42 " PATH_B "\n") != NULL);
+        /* The magic is unchanged: a file with no marks in it is byte for byte
+         * what the previous version wrote. */
+        CHECK(strncmp(text, "logagent-positions 1\n", 21) == 0);
+        CHECK_U64(line_count(text), 3);
+    }
+    checkpoint_close(NULL); /* a no-op, and proof it is one */
+    scratch_done(path);
+}
+
+/* Positions written by a build that had never heard of marks still load. */
+static void test_reads_a_file_without_marks(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    FILE *f = fopen(path, "we");
+    CHECK(f != NULL);
+    if (f) {
+        fprintf(f, "logagent-positions 1\n");
+        fprintf(f, "64 100 4096 %s\n", PATH_A);
+        fclose(f);
+    }
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(cp, 64, 100, &off));
+    CHECK_U64(off, 4096);
+    CHECK(!checkpoint_skipped(cp, 64, 100, PATH_A));
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* A truncated or corrupt mark is a line to ignore, not a reason to lose the
+ * rest of the file. */
+static void test_malformed_marks_are_skipped(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    FILE *f = fopen(path, "we");
+    CHECK(f != NULL);
+    if (f) {
+        fprintf(f, "logagent-positions 1\n");
+        fprintf(f, "skip\n");             /* nothing at all */
+        fprintf(f, "skip 64\n");          /* no inode */
+        fprintf(f, "skip 64 100\n");      /* no path */
+        fprintf(f, "skip 64 100 \n");     /* empty path */
+        fprintf(f, "skipping 64 100 x\n") /* not the keyword */;
+        fprintf(f, "skip 64 100 %s\n", PATH_A); /* the good one */
+        fprintf(f, "64 101 42 %s\n", PATH_B);   /* and an ordinary position */
+        fclose(f);
+    }
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(cp, 64, 101, &off));
+    CHECK_U64(off, 42);
+
+    /* Rewriting drops the noise and keeps the two real entries. */
+    checkpoint_skip(cp, 64, 102, PATH_B);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    CHECK_U64(line_count(slurp(path)), 4); /* magic + mark + position + mark */
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* ------------------------------------------------------------------ gc -- */
+
+/* Marks are collected like positions: the file they name is what keeps them
+ * alive, so a node that churns through excluded containers does not grow a
+ * position file without end. */
+static void test_gc_collects_marks(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    /* Two real files, so stat() has something to agree with. */
+    char kept[] = "/tmp/logagent-test-cp-kept-XXXXXX";
+    char gone[] = "/tmp/logagent-test-cp-gone-XXXXXX";
+    int  fd_k   = mkstemp(kept);
+    int  fd_g   = mkstemp(gone);
+    CHECK(fd_k >= 0 && fd_g >= 0);
+    close(fd_k);
+    close(fd_g);
+
+    struct stat st_k, st_g;
+    if (stat(kept, &st_k) != 0 || stat(gone, &st_g) != 0) {
+        test_failf(__FILE__, __LINE__, "cannot stat the scratch files");
+        return;
+    }
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != NULL);
+    if (!cp)
+        return;
+    checkpoint_skip(cp, st_k.st_dev, st_k.st_ino, kept);
+    checkpoint_skip(cp, st_g.st_dev, st_g.st_ino, gone);
+
+    checkpoint_gc(cp);
+    CHECK(checkpoint_skipped(cp, st_k.st_dev, st_k.st_ino, kept));
+    CHECK(checkpoint_skipped(cp, st_g.st_dev, st_g.st_ino, gone));
+
+    /* The container is deleted and its log with it. */
+    unlink(gone);
+    checkpoint_gc(cp);
+    CHECK(checkpoint_skipped(cp, st_k.st_dev, st_k.st_ino, kept));
+    CHECK(!checkpoint_skipped(cp, st_g.st_dev, st_g.st_ino, gone));
+
+    CHECK_U64(checkpoint_flush(cp), 0);
+    CHECK_U64(line_count(slurp(path)), 2);
+    checkpoint_close(cp);
+
+    unlink(kept);
+    scratch_done(path);
+}
+
+void suite_checkpoint(void)
+{
+    test_run("checkpoint/roundtrip", test_roundtrip);
+    test_run("checkpoint/empty_file_is_written", test_empty_file_is_written);
+    test_run("checkpoint/skip_survives_a_reload", test_skip_survives_a_reload);
+    test_run("checkpoint/skip_replaces_a_position", test_skip_replaces_a_position);
+    test_run("checkpoint/skip_is_matched_on_the_path", test_skip_is_matched_on_the_path);
+    test_run("checkpoint/skip_follows_a_rename", test_skip_follows_a_rename);
+    test_run("checkpoint/skip_is_idempotent", test_skip_is_idempotent);
+    test_run("checkpoint/update_clears_a_mark", test_update_clears_a_mark);
+    test_run("checkpoint/mark_is_spelled_with_a_word", test_mark_is_spelled_with_a_word);
+    test_run("checkpoint/reads_a_file_without_marks", test_reads_a_file_without_marks);
+    test_run("checkpoint/malformed_marks_are_skipped", test_malformed_marks_are_skipped);
+    test_run("checkpoint/gc_collects_marks", test_gc_collects_marks);
+}

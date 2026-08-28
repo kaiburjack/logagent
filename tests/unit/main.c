@@ -26,6 +26,7 @@ int main(void)
         { "expr", suite_expr },
         { "matching", suite_matching },
         { "redact", suite_redact },
+        { "checkpoint", suite_checkpoint },
     };
 
     for (size_t i = 0; i < sizeof(suites) / sizeof(suites[0]); i++) {

@@ -3943,6 +3943,30 @@ static unsigned long long position_offset(const char *path)
     return off;
 }
 
+/* Whether the position file holds a skip mark for any file: the record that
+ * the rules were discarding everything a file could produce, kept so that the
+ * next start adopts it at its end instead of replaying it from byte zero. */
+static bool positions_have_mark(const char *path)
+{
+    it_lines l     = it_read_lines(path);
+    bool     found = false;
+    for (size_t i = 1; i < l.count; i++) /* line 0 is the magic */
+        if (strncmp(l.line[i], "skip ", 5) == 0)
+            found = true;
+    it_free_lines(&l);
+    return found;
+}
+
+static bool wait_for_mark(const char *path, int timeout_ms)
+{
+    for (int waited = 0; waited < timeout_ms; waited += 50) {
+        if (positions_have_mark(path))
+            return true;
+        it_sleep_ms(50);
+    }
+    return false;
+}
+
 /* Positions reach disk while the agent runs, not only when it stops: a kill
  * -9 must not cost more than the interval. */
 static void scenario_checkpoint_written_periodically(void)
@@ -6265,6 +6289,227 @@ static void scenario_unrouted_container_comes_back(void)
     unsigned long long unrouted = 99;
     CHECK(it_metric(e.port, "logagent_files_unrouted", &unrouted));
     CHECK_U64(unrouted, 0);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* The same promise across a restart, which is the harder half of it.
+ *
+ * "Re-matching starts at the end" is held in memory while the agent runs, and
+ * that memory dies with the process -- so without a mark in the position file
+ * a restart meets an inode it has no record of and, under `start_position:
+ * beginning`, reads it from byte zero: the entire backlog the rule existed to
+ * discard, delivered by the one door the decision did not cover. */
+static void scenario_unrouted_container_survives_a_restart(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+    write_lines(log, 3, "before the rule was written");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "checkpoint:\n"
+               "  interval: 200ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {container: istio-proxy}, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 6000));
+
+    /* On disk while the agent is still running: the mark is written by the
+     * ordinary checkpoint interval, so it is already there when the process
+     * ends without warning. */
+    CHECK(wait_for_mark(e.positions, 6000));
+    env_stop(&e);
+    CHECK(positions_have_mark(e.positions));
+
+    /* Lines written while nothing was running are still lines the rule said
+     * to throw away. */
+    write_lines(log, 3, "while stopped");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "checkpoint:\n"
+               "  interval: 200ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_files_open", 1, 8000));
+
+    write_lines(log, 2, "after the restart");
+    CHECK(expect_lines(&e, 2, 8000));
+    it_wait_settled(e.out, 500, 3000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 2);
+    CHECK(has_message(&l, "after the restart"));
+    CHECK(!has_message(&l, "before the rule was written"));
+    CHECK(!has_message(&l, "while stopped"));
+    it_free_lines(&l);
+
+    /* Reading it again turned the mark back into an ordinary position. */
+    CHECK(!positions_have_mark(e.positions));
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* The other way a file gets marked: it was open and being read when the rules
+ * changed under it, so the decision arrives at a live source rather than at a
+ * scan. SIGKILL then stands in for the node going away -- there is no clean
+ * shutdown to write anything, and the mark has to have reached disk already. */
+static void scenario_retired_container_survives_a_kill(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "checkpoint:\n"
+               "  interval: 200ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+    write_lines(log, 2, "collected");
+    CHECK(expect_lines(&e, 2, 8000));
+
+    /* Now the rule arrives, and the file it applies to is already open. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "checkpoint:\n"
+               "  interval: 200ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {container: istio-proxy}, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 8000));
+    CHECK(wait_for_mark(e.positions, 6000));
+
+    write_lines(log, 3, "discarded by the rule");
+    it_kill(&e.proc); /* no flush, no final checkpoint */
+
+    /* Restart with the rule lifted again. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "checkpoint:\n"
+               "  interval: 200ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_files_open", 1, 8000));
+
+    write_lines(log, 2, "after the kill");
+    CHECK(expect_lines(&e, 4, 8000)); /* the two from before, plus these */
+    it_wait_settled(e.out, 500, 3000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 4);
+    CHECK_U64(count_message(&l, "collected"), 2);
+    CHECK_U64(count_message(&l, "after the kill"), 2);
+    CHECK(!has_message(&l, "discarded by the rule"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A rule that discards only *some* of a file's lines proves nothing about the
+ * file, and must leave every one of these mechanisms alone: the file is read,
+ * the records are dropped one at a time after parsing, and what the position
+ * file holds is an ordinary offset. No mark, so a restart resumes exactly
+ * where it was -- neither jumping to the end, which would lose the lines
+ * written while it was down, nor starting over. */
+static void scenario_partial_drop_keeps_its_position(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    /* A message glob varies from record to record, so the rule "could apply"
+     * and the proof never settles -- unlike the container match above, which
+     * is decided by the path alone. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "checkpoint:\n"
+               "  interval: 200ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {message: \"*noisy*\"}, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    write_lines(log, 3, "noisy chatter nobody wants");
+    write_lines(log, 2, "kept");
+    CHECK(expect_lines(&e, 2, 8000));
+
+    /* The file is open and counted, not skipped. */
+    unsigned long long unrouted = 99;
+    CHECK(it_metric(e.port, "logagent_files_unrouted", &unrouted));
+    CHECK_U64(unrouted, 0);
+    CHECK(it_wait_metric(e.port, "logagent_files_open", 1, 4000));
+
+    /* And its position is a position. */
+    for (int waited = 0; waited < 4000 && position_offset(e.positions) == 0; waited += 50)
+        it_sleep_ms(50);
+    CHECK(position_offset(e.positions) > 0);
+    CHECK(!positions_have_mark(e.positions));
+
+    env_stop(&e);
+    CHECK(!positions_have_mark(e.positions));
+
+    /* Lines written while it is down are collected on the way back, because
+     * this file never lost its resume point. */
+    write_lines(log, 1, "noisy while stopped");
+    write_lines(log, 2, "kept while stopped");
+
+    env_start_config(&e);
+    write_lines(log, 1, "kept after");
+    CHECK(expect_lines(&e, 5, 8000));
+    it_wait_settled(e.out, 500, 3000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 5);
+    CHECK_U64(count_message(&l, "kept"), 2);
+    CHECK_U64(count_message(&l, "kept while stopped"), 2);
+    CHECK_U64(count_message(&l, "kept after"), 1);
+    CHECK(!has_message(&l, "noisy chatter nobody wants"));
+    CHECK(!has_message(&l, "noisy while stopped"));
+    it_free_lines(&l);
 
     env_stop(&e);
     free(log);
@@ -10193,6 +10438,9 @@ int main(int argc, char **argv)
     test_run("partial drop still reads", scenario_partial_drop_still_reads);
     test_run("unrouted respects record scope", scenario_unrouted_respects_record_scope);
     test_run("unrouted container comes back", scenario_unrouted_container_comes_back);
+    test_run("unrouted container survives a restart", scenario_unrouted_container_survives_a_restart);
+    test_run("retired container survives a kill", scenario_retired_container_survives_a_kill);
+    test_run("partial drop keeps its position", scenario_partial_drop_keeps_its_position);
     test_run("sinks none is not read", scenario_sinks_none_is_not_read);
     test_run("control plane end to end", scenario_control_plane_end_to_end);
     test_run("override from the configmap", scenario_override_from_the_configmap);

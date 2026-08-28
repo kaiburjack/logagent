@@ -846,13 +846,35 @@ forgot to write a rule" look identical to the engine and mean opposite things to
 because "not read" has two very different explanations and the answer to "why isn't my file being
 read" has to say which.
 
-**The position is forgotten, and re-matching starts at the end.** Lines produced while the rules
-discarded them were explicitly not wanted, so no resume point is kept: the recorded position is
-deleted when tailing stops, and when the rules match the container again reading begins at the end
-of the file as it is then. Lifting a rule therefore gives you what the container writes from that
-moment on, never a backlog of what you had asked to throw away. The one gap that follows is the
-window between the rule changing and the next scan (`input.scan_interval`), whose lines are not
-collected.
+**The position is replaced by a mark, and re-matching starts at the end.** Lines produced while
+the rules discarded them were explicitly not wanted, so no resume point is kept: the recorded
+position is dropped when tailing stops, and when the rules match the container again reading
+begins at the end of the file as it is then. Lifting a rule therefore gives you what the container
+writes from that moment on, never a backlog of what you had asked to throw away. The one gap that
+follows is the window between the rule changing and the next scan (`input.scan_interval`), whose
+lines are not collected.
+
+What takes the position's place in the file is a *skip mark* — the same `(device, inode, path)`
+identity with the word `skip` where an offset would be:
+
+    logagent-positions 1
+    64516 148437036 3493974 /var/log/pods/prod_api-0_1f2e.../app/0.log
+    skip 64516 148437400 /var/log/pods/prod_istio-0_2a3b.../istio-proxy/0.log
+
+It is written because the decision has to outlive the process. Deleting the entry and nothing more
+would leave a restart facing an inode it has no record of, which under `start_position: beginning`
+is read from byte zero — the whole backlog the rule existed to discard, arriving by the one door
+the decision did not cover. The mark closes it: a marked file is adopted at its end, whether the
+rule was lifted a second ago or across a reboot. Reading it again turns the mark back into an
+ordinary position, and the mark is collected like any other entry once the file is gone. An older
+agent reading a file with marks in it counts those lines as malformed and says so, which costs a
+replay of those files and never a silent skip.
+
+**A rule that discards only *some* of a file's lines changes none of this.** `min_severity`,
+a `message` glob, a field or expression condition — anything decided per record — is not proof
+about the file, so the file is opened and read as usual, the records are dropped one at a time
+after parsing, and what the position file holds is an ordinary offset. Such a file resumes exactly
+where it was, and lines written while the agent was down are still collected.
 
 Set `input.skip_unrouted: false` to turn the whole thing off and go back to reading and
 discarding, which is what the drop counters measure.
@@ -1587,6 +1609,8 @@ want when the question is "is it reading this container at all, and where is it 
 | `sink <name>: pushing N record(s) in M stream(s), X byte(s) -> Y compressed` | a batch left, how big it was and what compression achieved |
 | `sink <name>: Loki took N record(s) with HTTP 204 after Zms` | it was acknowledged, and how long the server took |
 | `checkpoint: wrote N position(s) to <path>` | offsets reached disk; a restart resumes from here |
+| `checkpoint: loaded N position(s) and M skip mark(s) from <path>` | what the last run left behind; the marks are files the rules were discarding everything from |
+| `watcher: reading <path> again: the rules can deliver from it now, starting at its end (N)` | a marked file was picked up, at its end rather than from the start |
 
 The read and route lines are per record or per read, so `debug` on a busy node produces more
 output than the node's own logs. It is a diagnostic level, not a running one.

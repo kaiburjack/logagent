@@ -8,6 +8,14 @@
  *
  * Written by rename(2) over a fsync'd temporary, so a crash mid-write leaves
  * the previous generation intact rather than a half-file.
+ *
+ * An entry is one of two things. Most are positions. The rest are skip marks,
+ * written for a file whose every record the rules were discarding: there is no
+ * offset worth resuming to, but there is something worth remembering, which is
+ * that the next adoption must start at the end of the file rather than at byte
+ * zero. Both wear the same (device, inode, path) identity and are collected by
+ * the same GC; only the offset column differs, and a mark is spelled with the
+ * word `skip` where a position spells a number.
  */
 #ifndef LOGAGENT_CHECKPOINT_H
 #define LOGAGENT_CHECKPOINT_H
@@ -24,23 +32,41 @@ typedef struct checkpoint checkpoint;
 checkpoint *checkpoint_open(const char *path);
 void        checkpoint_close(checkpoint *cp);
 
-/* Offset previously recorded for this inode, if any. */
+/* Offset previously recorded for this inode, if any. A skip mark is not a
+ * position and does not answer here; ask checkpoint_skipped() for that. */
 bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t *out_offset);
 
-/* Copies a source's current safe offset into the in-memory table. */
+/* Copies a source's current safe offset into the in-memory table. A skip mark
+ * for the same inode is replaced: the file is being read again, so the mark has
+ * already done the only thing it was for. */
 void checkpoint_update(checkpoint *cp, const source *src);
 
 /* Writes the table out if anything changed. Returns 0 on success. */
 int checkpoint_flush(checkpoint *cp);
 
-/* Forgets one inode's position.
+/* Replaces one inode's position with a skip mark.
  *
  * For a file the rules have stopped delivering anything from: the bytes it
  * produces while that is true are discarded on purpose, so a position pointing
- * into them is not a resume point, it is a replay waiting to happen. Dropping
- * it is what makes re-matching the container start at the end rather than in
- * the middle of what nobody wanted. */
-void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino);
+ * into them is not a resume point, it is a replay waiting to happen. Losing it
+ * is what makes re-matching the container start at the end rather than in the
+ * middle of what nobody wanted.
+ *
+ * The mark is why this is not simply a deletion. The watcher holds the same
+ * decision in memory and revives such a file at its end, but that table dies
+ * with the process while the position file outlives it -- so a deletion alone
+ * means a restart meets an inode it has no record of, and reads it from byte
+ * zero, which is the replay the decision was meant to prevent. */
+void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, const char *path);
+
+/* Whether this file carries a skip mark, and so must be adopted at its end.
+ *
+ * Matched on the path as well as the pair, because a marked file is by
+ * definition not open: nothing pins the inode, and the next container's log can
+ * be handed the number. A mark that does not match on all three is no answer,
+ * and the caller falls back to reading from the start -- duplicates rather than
+ * a silent skip, which is the direction this file always errs in. */
+bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, const char *path);
 
 /* Drops entries whose file no longer exists at the recorded path or no longer
  * has the recorded inode, so the file cannot grow without bound. */
