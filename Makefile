@@ -609,6 +609,15 @@ bench-proto: tests/bench/bench_proto.c src/proto.c src/util.c
 	$(CC) $(CPPFLAGS) -O3 $(WARNINGS) -o $(BUILD)/bench_proto $^
 	$(BUILD)/bench_proto
 
+# Links the integration stub, which is the only real HTTP/2 server this tree
+# has. Not a test: it reports a number and asserts nothing.
+bench-grpc: tests/bench/bench_grpc.c tests/integration/itlib.c $(OBJ_LIB) $(MBEDTLS_OBJ) \
+            $(NGHTTP2_OBJ)
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(filter-out -Wcast-qual,$(CFLAGS)) -Itests -o $(BUILD)/bench_grpc $^ \
+	    $(LDLIBS)
+	$(BUILD)/bench_grpc
+
 bench-text: tests/bench/bench_text.c $(OBJ_LIB) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ)
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(LDFLAGS) -o $(BUILD)/bench_text $< \

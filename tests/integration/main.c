@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "itlib.h"
@@ -10872,6 +10874,225 @@ static void scenario_grpc_gcp_hostile_bytes(void)
     env_done(&e);
 }
 
+/* What the two transports actually cost.
+ *
+ * The gRPC path exists because it is the API's native shape, not because
+ * anybody measured it -- so this measures it. Three runs over the *same*
+ * twenty thousand lines, written to disk before the agent starts so the
+ * generator is not part of what is being timed: one delivering to a file, one
+ * over REST, one over gRPC. Everything before the sink -- the tailing, the
+ * parse, the routing -- is identical in all three, so the difference from the
+ * baseline is the transport and nothing else.
+ *
+ * TLS is off in all three, because both stubs are plaintext: what this
+ * compares is encoding and framing, not crypto, which is the same either way.
+ *
+ * It asserts only the thing that would be a defect -- protobuf must not be
+ * larger than the JSON it replaces -- and prints the rest, because a number
+ * that moves with the machine is a measurement, not a test. At this size the
+ * REST sink's own cost is below the noise floor and the sink-only line does
+ * not print; raise CMP_LINES to see it.
+ *
+ * One number here is about the stub rather than about Google: the wakeup count
+ * is driven by the peer's flow-control window, and the stub advertises
+ * nghttp2's default of 64 KB. A server that offers a larger one costs fewer
+ * round trips for the same batch.
+ */
+#if LOGAGENT_HAVE_H2
+
+#define CMP_LINES 20000
+
+/* The agent's CPU, in microseconds, taken where it can be taken exactly.
+ *
+ * /proc/<pid>/stat counts in clock ticks -- ten milliseconds here -- which is
+ * coarser than the thing being measured and would let a real difference hide
+ * inside one tick. wait4() reports the child's rusage at microsecond
+ * resolution, so the agent is stopped and reaped here rather than by
+ * env_stop(), and the pid is cleared so that nothing waits for it twice. */
+static uint64_t g_last_switches;
+
+static uint64_t stop_and_measure_cpu_us(env *e)
+{
+    if (e->proc.pid <= 0)
+        return 0;
+
+    kill(e->proc.pid, SIGTERM);
+
+    int           st;
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
+    /* Polled rather than blocking: an agent that ignored the signal would
+     * otherwise hang the suite rather than fail it. */
+    pid_t got = 0;
+    for (int waited = 0; waited < 10000; waited += 20) {
+        got = wait4(e->proc.pid, &st, WNOHANG, &ru);
+        if (got != 0)
+            break;
+        it_sleep_ms(20);
+    }
+    if (got == 0) {
+        kill(e->proc.pid, SIGKILL);
+        got = wait4(e->proc.pid, &st, 0, &ru);
+    }
+    if (got < 0)
+        return 0;
+    e->proc.pid = 0;
+    /* Voluntary switches are the loop blocking in epoll_wait and being woken:
+     * a count of round trips, which tells a per-byte cost apart from a
+     * per-wakeup one. */
+    g_last_switches = (uint64_t)ru.ru_nvcsw + (uint64_t)ru.ru_nivcsw;
+
+    return (uint64_t)ru.ru_utime.tv_sec * 1000000u + (uint64_t)ru.ru_utime.tv_usec +
+           (uint64_t)ru.ru_stime.tv_sec * 1000000u + (uint64_t)ru.ru_stime.tv_usec;
+}
+
+typedef struct {
+    uint64_t cpu_us;
+    uint64_t wire_bytes;
+    uint64_t entries;
+    uint64_t writes;
+    uint64_t switches;
+} cmp_result;
+
+/* One run: the same lines, one sink configuration. */
+static void cmp_run(const char *sink_yaml, const char *metric, cmp_result *out,
+                    const grpc_gcp *gg, const gcp_stubs *rest)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    /* Written before the agent exists, so the whole file is backlog and the
+     * run is dominated by the work under test rather than by a generator. */
+    for (int i = 0; i < CMP_LINES; i++) {
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "{\"msg\":\"handled request for /api/v1/items\",\"method\":\"GET\","
+                 "\"path\":\"/api/v1/items/%d\",\"response_code\":\"200\","
+                 "\"duration\":\"%d\",\"user_id\":\"u-88127%02d\","
+                 "\"region\":\"europe-west3\",\"upstream\":\"items.prod.svc:8080\"}",
+                 i, i % 400, i % 100);
+        it_append_cri(log, TS, "stdout", "F", msg);
+    }
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "%s"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               sink_yaml);
+    env_start_config(&e);
+
+    memset(out, 0, sizeof(*out));
+    if (!it_wait_metric(e.port, metric, CMP_LINES, 120000)) {
+        unsigned long long got = 0;
+        it_metric(e.port, metric, &got);
+        test_failf(__FILE__, __LINE__, "only %llu of %d delivered", got, CMP_LINES);
+        goto out;
+    }
+
+    unsigned long long v = 0;
+    if (it_metric(e.port, "logagent_gcp_sent_bytes_total{sink=\"out\"}", &v))
+        out->wire_bytes = v;
+    v = 0;
+    if (it_metric(e.port, "logagent_gcp_writes_total{sink=\"out\"}", &v))
+        out->writes = v;
+    out->entries = CMP_LINES;
+    /* Last, because it ends the process the reading comes from. */
+    out->cpu_us   = stop_and_measure_cpu_us(&e);
+    out->switches = g_last_switches;
+
+out:
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+    (void)gg;
+    (void)rest;
+}
+
+static void scenario_transport_comparison(void)
+{
+    env holder;
+    env_init(&holder);
+
+    grpc_gcp  gg;
+    gcp_stubs rest;
+    grpc_gcp_start(&gg, &holder);
+    snprintf(rest.meta_dir, sizeof(rest.meta_dir), "%s/restmeta", holder.root);
+    snprintf(rest.api_dir, sizeof(rest.api_dir), "%s/restapi", holder.root);
+    CHECK(it_mkdirs(rest.meta_dir) == 0);
+    CHECK(it_mkdirs(rest.api_dir) == 0);
+    rest.meta_port = g_next_port++;
+    rest.api_port  = g_next_port++;
+    CHECK(it_stub_start_mode(&rest.meta, rest.meta_port, rest.meta_dir, 200, IT_STUB_METADATA));
+    CHECK(it_stub_start(&rest.api, rest.api_port, rest.api_dir, 200));
+
+    char base_yaml[512], rest_yaml[512], grpc_yaml[512];
+    snprintf(base_yaml, sizeof(base_yaml),
+             "  - { name: out, type: stdout, path: \"%s\" }\n", holder.out);
+    snprintf(rest_yaml, sizeof(rest_yaml),
+             "  - name: out\n"
+             "    type: cloud_logging\n"
+             "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+             "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+             "    batch_timeout: 200ms\n",
+             rest.api_port, rest.meta_port);
+    snprintf(grpc_yaml, sizeof(grpc_yaml),
+             "  - name: out\n"
+             "    type: cloud_logging\n"
+             "    transport: grpc\n"
+             "    url: \"http://127.0.0.1:%d\"\n"
+             "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+             "    batch_timeout: 200ms\n",
+             gg.api_port, gg.g.meta_port);
+
+    cmp_result base = { 0 }, r = { 0 }, g = { 0 };
+    cmp_run(base_yaml, "logagent_sink_sent_total{sink=\"out\"}", &base, &gg, &rest);
+    cmp_run(rest_yaml, "logagent_sink_sent_total{sink=\"out\"}", &r, &gg, &rest);
+    cmp_run(grpc_yaml, "logagent_sink_sent_total{sink=\"out\"}", &g, &gg, &rest);
+
+    fprintf(stderr,
+            "\n       transport comparison over %d identical records\n"
+            "         %-8s %8s CPU  %14s\n"
+            "         %-8s %7.1f ms    %14s\n"
+            "         %-8s %7.1f ms    %8.1f bytes/entry\n"
+            "         %-8s %7.1f ms    %8.1f bytes/entry\n",
+            CMP_LINES, "", "total", "on the wire", "file", (double)base.cpu_us / 1000.0, "-",
+            "rest", (double)r.cpu_us / 1000.0,
+            r.entries ? (double)r.wire_bytes / (double)r.entries : 0.0, "grpc",
+            (double)g.cpu_us / 1000.0,
+            g.entries ? (double)g.wire_bytes / (double)g.entries : 0.0);
+
+    fprintf(stderr,
+            "         requests: rest %llu, grpc %llu    wakeups: file %llu, rest %llu, "
+            "grpc %llu\n",
+            (unsigned long long)r.writes, (unsigned long long)g.writes,
+            (unsigned long long)base.switches, (unsigned long long)r.switches,
+            (unsigned long long)g.switches);
+    if (r.cpu_us > base.cpu_us && g.cpu_us > base.cpu_us)
+        fprintf(stderr,
+                "         sink only: rest %.1f ms (%.2f us/entry), "
+                "grpc %.1f ms (%.2f us/entry)\n",
+                (double)(r.cpu_us - base.cpu_us) / 1000.0,
+                (double)(r.cpu_us - base.cpu_us) / CMP_LINES,
+                (double)(g.cpu_us - base.cpu_us) / 1000.0,
+                (double)(g.cpu_us - base.cpu_us) / CMP_LINES);
+
+    /* The one thing that would be a defect rather than a datum. */
+    CHECK(g.wire_bytes > 0 && r.wire_bytes > 0);
+    CHECK(g.wire_bytes <= r.wire_bytes);
+
+    grpc_gcp_stop(&gg);
+    it_stub_stop(&rest.meta);
+    it_stub_stop(&rest.api);
+    env_done(&holder);
+}
+
+#endif /* LOGAGENT_HAVE_H2 */
+
 /* ------------------------------------------------------------------ gRPC -- */
 
 #if LOGAGENT_HAVE_H2
@@ -11534,6 +11755,7 @@ int main(int argc, char **argv)
     test_run("cloud logging over grpc partial success", scenario_grpc_gcp_partial_success);
     test_run("cloud logging over grpc refreshes the token", scenario_grpc_gcp_refreshes_token);
     test_run("cloud logging over grpc drops and retries", scenario_grpc_gcp_drops_and_retries);
+    test_run("transport comparison", scenario_transport_comparison);
     test_run("grpc round trip", scenario_grpc_round_trip);
     test_run("grpc status with details", scenario_grpc_status_with_details);
     test_run("grpc trailers only", scenario_grpc_trailers_only);
