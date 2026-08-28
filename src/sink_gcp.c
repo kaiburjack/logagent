@@ -203,6 +203,27 @@ typedef struct {
      * label_fields puts a record's own values in the same object, so the
      * braces cannot be written until the record is in hand. */
     buf              lbl_memo;
+    /* The date-and-time half of an RFC 3339 stamp -- everything before the
+     * fractional second. It changes once a second, and a container writing
+     * thousands of lines a second was paying the civil-calendar arithmetic and
+     * six digit conversions for each of them, to get back the bytes it got
+     * last time. Same trick, and the same reason, as rfc3339_parse's own
+     * same-second memo in util.c. */
+    char     ts_head[20];
+    uint64_t ts_sec;
+    bool     ts_valid;
+
+    /* "<node>-<inode>-<seekgen>-": everything of an insertId except the byte
+     * offset that makes it unique. The node name alone is up to 72 bytes
+     * copied per record for a value that changes when the metadata server
+     * answers and never again. */
+    char             iid_prefix[128];
+    size_t           iid_prefix_len;
+    const source    *iid_src;
+    ino_t            iid_ino;
+    uint64_t         iid_gen;
+    const gce_facts *iid_facts;
+
     const source    *id_src;
     ino_t            id_ino;
     uint32_t         id_wgen;
@@ -419,6 +440,23 @@ typedef struct {
     uint32_t    len;
 } hr_val;
 
+/* Which HTTP_FIELDS entries a key could possibly be, indexed by its first
+ * byte. Thirteen name comparisons per field per record is most of what
+ * http_slots() costs, and almost all of them are answered by one byte: a log
+ * line's fields are mostly `level`, `msg`, `caller`, `tenant`, none of which
+ * can begin any of these names.
+ *
+ * Built from the table rather than written out beside it, because a hand-kept
+ * copy of a table's first letters is a thing that goes stale the first time
+ * somebody adds a row. */
+static uint16_t HF_FIRST[256];
+
+static void http_fields_index(void)
+{
+    for (size_t k = 0; k < LA_ARRAY_LEN(HTTP_FIELDS); k++)
+        HF_FIRST[(unsigned char)HTTP_FIELDS[k].name[0]] |= (uint16_t)(1u << k);
+}
+
 static bool all_digits(const char *s, uint32_t n)
 {
     if (n == 0 || n > 19)
@@ -454,13 +492,20 @@ static uint64_t http_slots(const record *r, hr_val *slot)
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
         if (idx >= 64)
             break; /* the mask cannot describe it, so it stays a field */
-        for (size_t k = 0; k < LA_ARRAY_LEN(HTTP_FIELDS); k++) {
+
+        /* One lookup rejects a key that cannot be any of them, and narrows the
+         * rest to the entries that share its first letter. */
+        uint16_t candidates = f.key_len ? HF_FIRST[(unsigned char)f.key[0]] : 0;
+        while (candidates) {
+            size_t k = (size_t)__builtin_ctz(candidates);
+            candidates &= (uint16_t)(candidates - 1);
             if (f.key_len != HTTP_FIELDS[k].len ||
                 memcmp(f.key, HTTP_FIELDS[k].name, f.key_len) != 0)
                 continue;
             unsigned s = HTTP_FIELDS[k].slot;
             if (slot[s].v || f.val_len == 0)
                 break; /* first spelling wins; an empty value says nothing */
+
 
             bool ok = true;
             switch (s) {
@@ -727,18 +772,66 @@ static int encode_payload(buf *b, const record *r, uint64_t consumed)
 static size_t build_insert_id(gcp_sink *gs, char *id, size_t cap, const record *r)
 {
     (void)cap; /* 128, and the bound above is what keeps it true */
-    const char *node = node_of(gs);
-    size_t      n    = strlen(node);
-    if (n > 72)
-        n = 72;
-    memcpy(id, node, n);
-    id[n++] = '-';
-    n += put_u64(id + n, (uint64_t)r->src->ino);
-    id[n++] = '-';
-    n += put_u64(id + n, (uint64_t)r->seek_gen);
-    id[n++] = '-';
-    n += put_u64(id + n, (uint64_t)r->end_offset);
-    return n;
+
+    /* The facts pointer is part of the key for the same reason it is part of
+     * the entry memo's: the node name arrives from the metadata server after
+     * the sink already exists, and an id built before it must not outlive it. */
+    const gce_facts *f = gcemeta_facts(gs->meta);
+    if (gs->iid_src != r->src || gs->iid_ino != r->src->ino ||
+        gs->iid_gen != (uint64_t)r->seek_gen || gs->iid_facts != f) {
+        const char *node = node_of(gs);
+        size_t      n    = strlen(node);
+        if (n > 72)
+            n = 72;
+        memcpy(gs->iid_prefix, node, n);
+        gs->iid_prefix[n++] = '-';
+        n += put_u64(gs->iid_prefix + n, (uint64_t)r->src->ino);
+        gs->iid_prefix[n++] = '-';
+        n += put_u64(gs->iid_prefix + n, (uint64_t)r->seek_gen);
+        gs->iid_prefix[n++] = '-';
+
+        gs->iid_prefix_len = n;
+        gs->iid_src        = r->src;
+        gs->iid_ino        = r->src->ino;
+        gs->iid_gen        = (uint64_t)r->seek_gen;
+        gs->iid_facts      = f;
+    }
+
+    memcpy(id, gs->iid_prefix, gs->iid_prefix_len);
+    return gs->iid_prefix_len + put_u64(id + gs->iid_prefix_len, (uint64_t)r->end_offset);
+}
+
+/* An RFC 3339 stamp, with everything above the fractional second remembered.
+ * Writes exactly 30 bytes: nineteen of date and time, a dot, nine digits and
+ * a Z. */
+#define GCP_TS_LEN 30
+
+static size_t format_ts(gcp_sink *gs, uint64_t ns, char *out, size_t cap)
+{
+    uint64_t secs = ns / 1000000000u;
+    uint32_t frac = (uint32_t)(ns % 1000000000u);
+
+    if (cap < GCP_TS_LEN + 1)
+        return 0;
+
+    if (!gs->ts_valid || secs != gs->ts_sec) {
+        char   full[40];
+        size_t n = rfc3339_format(secs * 1000000000u, full, sizeof(full));
+        if (n < 19)
+            return rfc3339_format(ns, out, cap); /* a clock nobody can render */
+        memcpy(gs->ts_head, full, 19);
+        gs->ts_sec   = secs;
+        gs->ts_valid = true;
+    }
+
+    memcpy(out, gs->ts_head, 19);
+    out[19] = '.';
+    for (int i = 28; i >= 20; i--) {
+        out[i] = (char)('0' + (frac % 10u));
+        frac /= 10u;
+    }
+    out[29] = 'Z';
+    return GCP_TS_LEN;
 }
 
 static int encode_insert_id(gcp_sink *gs, buf *b, const record *r)
@@ -1185,12 +1278,16 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
 {
     char ts[40];
 
-    size_t ts_len = rfc3339_format(r->ts_ns, ts, sizeof(ts));
+    size_t ts_len = format_ts(gs, r->ts_ns, ts, sizeof(ts));
 
     /* The log name, the resource and the labels, from the per-file memo. */
     if (!entry_prefix(gs, b, r))
         return -1;
-    if (buf_puts_lit(b, ",\"timestamp\":") != 0 || put_json_str(b, ts, ts_len) != 0)
+    /* Appended rather than escaped: this is digits, dashes, colons, a dot and
+     * a Z, and running an escaper over thirty bytes that provably contain
+     * nothing to escape is thirty comparisons for a known answer. */
+    if (buf_puts_lit(b, ",\"timestamp\":\"") != 0 || buf_append(b, ts, ts_len) != 0 ||
+        buf_puts_lit(b, "\"") != 0)
         return -1;
     if (buf_puts_lit(b, ",") != 0 || encode_insert_id(gs, b, r) != 0)
         return -1;
@@ -1899,6 +1996,8 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
     gcp_sink *gs = calloc(1, sizeof(*gs));
     if (!gs)
         return NULL;
+
+    http_fields_index();
 
     gs->loop             = l;
     gs->transport        = sc->grpc ? GCP_TRANSPORT_GRPC : GCP_TRANSPORT_REST;

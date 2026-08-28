@@ -10976,14 +10976,32 @@ static void cmp_run(const char *sink_yaml, const char *metric, cmp_result *out,
         it_append_cri(log, TS, "stdout", "F", msg);
     }
 
-    env_config(&e,
-               "input:\n"
-               "  start_position: beginning\n"
-               "sinks:\n"
-               "%s"
-               "routes:\n"
-               "  - { match: {}, sinks: [out] }\n",
-               sink_yaml);
+    /* A configuration with no sinks at all cannot be spelled -- a route has
+     * to name one -- so the null case is a drop rule instead, which is the
+     * pipeline doing everything up to the point of delivery and then not
+     * delivering. */
+    if (sink_yaml[0] == '\0')
+        env_config(&e,
+                   "input:\n"
+                   "  start_position: beginning\n"
+                   /* Without this the file is never opened at all: a rule that
+                    * provably discards everything is proof the watcher acts
+                    * on, which is the right behaviour and measures nothing.
+                    * Here the point is to read and discard. */
+                   "  skip_unrouted: false\n"
+                   "sinks:\n"
+                   "  - { name: out, type: stdout, path: \"/dev/null\" }\n"
+                   "routes:\n"
+                   "  - { match: {}, action: drop }\n");
+    else
+        env_config(&e,
+                   "input:\n"
+                   "  start_position: beginning\n"
+                   "sinks:\n"
+                   "%s"
+                   "routes:\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   sink_yaml);
     env_start_config(&e);
 
     memset(out, 0, sizeof(*out));
@@ -11049,7 +11067,12 @@ static void scenario_transport_comparison(void)
              "    batch_timeout: 200ms\n",
              gg.api_port, gg.g.meta_port);
 
-    cmp_result base = { 0 }, r = { 0 }, g = { 0 };
+    cmp_result none = { 0 }, base = { 0 }, r = { 0 }, g = { 0 };
+    /* Everything except a sink: the pipeline's own cost, which is what the
+     * three below have to be measured against. Subtracting the file sink
+     * instead would subtract a second JSON encoder and a write syscall, and
+     * report the difference between two sinks as the cost of one. */
+    cmp_run("", "logagent_records_dropped_total", &none, &gg, &rest);
     cmp_run(base_yaml, "logagent_sink_sent_total{sink=\"out\"}", &base, &gg, &rest);
     cmp_run(rest_yaml, "logagent_sink_sent_total{sink=\"out\"}", &r, &gg, &rest);
     cmp_run(grpc_yaml, "logagent_sink_sent_total{sink=\"out\"}", &g, &gg, &rest);
@@ -11059,9 +11082,10 @@ static void scenario_transport_comparison(void)
             "         %-8s %8s CPU  %14s\n"
             "         %-8s %7.1f ms    %14s\n"
             "         %-8s %7.1f ms    %8.1f bytes/entry\n"
+            "         %-8s %7.1f ms    %8.1f bytes/entry\n"
             "         %-8s %7.1f ms    %8.1f bytes/entry\n",
-            CMP_LINES, "", "total", "on the wire", "file", (double)base.cpu_us / 1000.0, "-",
-            "rest", (double)r.cpu_us / 1000.0,
+            CMP_LINES, "", "total", "on the wire", "none", (double)none.cpu_us / 1000.0, "-",
+            "file", (double)base.cpu_us / 1000.0, 0.0, "rest", (double)r.cpu_us / 1000.0,
             r.entries ? (double)r.wire_bytes / (double)r.entries : 0.0, "grpc",
             (double)g.cpu_us / 1000.0,
             g.entries ? (double)g.wire_bytes / (double)g.entries : 0.0);
@@ -11072,14 +11096,13 @@ static void scenario_transport_comparison(void)
             (unsigned long long)r.writes, (unsigned long long)g.writes,
             (unsigned long long)base.switches, (unsigned long long)r.switches,
             (unsigned long long)g.switches);
-    if (r.cpu_us > base.cpu_us && g.cpu_us > base.cpu_us)
+    if (r.cpu_us > none.cpu_us && g.cpu_us > none.cpu_us && base.cpu_us > none.cpu_us)
         fprintf(stderr,
-                "         sink only: rest %.1f ms (%.2f us/entry), "
-                "grpc %.1f ms (%.2f us/entry)\n",
-                (double)(r.cpu_us - base.cpu_us) / 1000.0,
-                (double)(r.cpu_us - base.cpu_us) / CMP_LINES,
-                (double)(g.cpu_us - base.cpu_us) / 1000.0,
-                (double)(g.cpu_us - base.cpu_us) / CMP_LINES);
+                "         sink only: file %.2f us/entry, rest %.2f us/entry, "
+                "grpc %.2f us/entry\n",
+                (double)(base.cpu_us - none.cpu_us) / CMP_LINES,
+                (double)(r.cpu_us - none.cpu_us) / CMP_LINES,
+                (double)(g.cpu_us - none.cpu_us) / CMP_LINES);
 
     /* The one thing that would be a defect rather than a datum. */
     CHECK(g.wire_bytes > 0 && r.wire_bytes > 0);
@@ -11092,6 +11115,49 @@ static void scenario_transport_comparison(void)
 }
 
 #endif /* LOGAGENT_HAVE_H2 */
+
+/* The timestamp is rendered once a second and the fraction filled in per
+ * record, which is worth about three percent of the agent -- and would be
+ * worth nothing at all if it ever handed one record another's second. Three
+ * records: two inside one second, one after it, and a fourth back at the
+ * start, because a memo that only ever moves forward is not a memo. */
+static void scenario_gcp_timestamps_across_seconds(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    /* Written before the agent starts, so all four are read together and the
+     * one body the stub keeps is the one with all of them in it. */
+    it_append_cri(log, "2026-08-21T09:00:00.000000001Z", "stdout", "F", "one");
+    it_append_cri(log, "2026-08-21T09:00:00.999999999Z", "stdout", "F", "two");
+    it_append_cri(log, "2026-08-21T09:00:01.500000000Z", "stdout", "F", "three");
+    it_append_cri(log, "2026-08-21T09:00:00.250000000Z", "stdout", "F", "four");
+
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 4, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    /* Each one exact, including the nine digits: a fraction written into a
+     * remembered second is the one thing this could get subtly wrong. */
+    CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:00.000000001Z\"") != NULL);
+    CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:00.999999999Z\"") != NULL);
+    CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:01.500000000Z\"") != NULL);
+    CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:00.250000000Z\"") != NULL);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
 
 /* ------------------------------------------------------------------ gRPC -- */
 
@@ -11736,6 +11802,7 @@ int main(int argc, char **argv)
     test_run("cloud logging label_fields absent and empty",
              scenario_gcp_label_fields_absent_and_empty);
     test_run("cloud logging escapes hostile bytes", scenario_gcp_escapes_hostile_bytes);
+    test_run("cloud logging timestamps across seconds", scenario_gcp_timestamps_across_seconds);
     test_run("cloud logging sends numbers as numbers",
              scenario_gcp_numeric_payload_fields);
     test_run("cloud logging labels stay strings", scenario_gcp_labels_stay_strings);
