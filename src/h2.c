@@ -68,13 +68,15 @@ struct h2_client {
      * one compares this before touching anything. Same device as http.c. */
     uint32_t seq;
 
-    /* Outbound. One stable buffer written from a monotonic offset, because
-     * conn_write pins the arguments of a write that returned CONN_AGAIN
-     * (conn.h, note 1). An h2 writer's natural shape -- re-serialize the frame
-     * queue on every flush -- would violate that pin, so nothing is appended
-     * here while `sent` is short of `out.len`. */
-    buf    out;
-    size_t sent;
+    /* Outbound: nghttp2's own serialized bytes, written straight to the
+     * conn. The library says the block it hands back stays valid until the
+     * next mem_send2, and nothing here calls that again until this one has
+     * been written in full -- so there is no second copy of a batch, and the
+     * pointer conn_write pins after a CONN_AGAIN (conn.h, note 1) is the same
+     * one on every retry because it is not ours to move. */
+    const uint8_t *out;
+    size_t         out_len;
+    size_t         out_sent;
 
     /* The request: headers copied (submission may be deferred until the
      * connection is up, and the caller's array is a stack local), body
@@ -336,32 +338,28 @@ static void session_stop(h2_client *hc)
 static bool pump_send(h2_client *hc, uint32_t seq)
 {
     for (;;) {
-        /* Nothing may be appended while a write is short: the pinned pointer
-         * would move under a realloc and the pinned length would change. */
-        if (hc->sent == hc->out.len) {
-            buf_reset(&hc->out);
-            hc->sent = 0;
-            for (;;) {
-                const uint8_t *data = NULL;
-                nghttp2_ssize  n    = nghttp2_session_mem_send2(hc->sess, &data);
-                if (n < 0) {
-                    finish_error(hc, "http/2: %s", nghttp2_strerror((int)n));
-                    return false;
-                }
-                if (n == 0)
-                    break;
-                if (buf_append(&hc->out, data, (size_t)n) != 0) {
-                    finish_error(hc, "out of memory");
-                    return false;
-                }
+        /* Only ask for the next block once this one is gone: asking earlier
+         * would invalidate the bytes a blocked write is still pointing at. */
+        if (hc->out_sent == hc->out_len) {
+            const uint8_t *data = NULL;
+            nghttp2_ssize  n    = nghttp2_session_mem_send2(hc->sess, &data);
+            if (n < 0) {
+                finish_error(hc, "http/2: %s", nghttp2_strerror((int)n));
+                return false;
             }
-            if (hc->out.len == 0) {
+            if (n == 0) {
+                hc->out      = NULL;
+                hc->out_len  = 0;
+                hc->out_sent = 0;
                 conn_want_write(hc->c, false);
                 return true;
             }
+            hc->out      = data;
+            hc->out_len  = (size_t)n;
+            hc->out_sent = 0;
         }
 
-        ssize_t w = conn_write(hc->c, hc->out.p + hc->sent, hc->out.len - hc->sent);
+        ssize_t w = conn_write(hc->c, hc->out + hc->out_sent, hc->out_len - hc->out_sent);
         if (w == CONN_AGAIN) {
             conn_want_write(hc->c, true);
             return true;
@@ -370,7 +368,7 @@ static bool pump_send(h2_client *hc, uint32_t seq)
             finish_error(hc, "%s", conn_error(hc->c));
             return false;
         }
-        hc->sent += (size_t)w;
+        hc->out_sent += (size_t)w;
         if (hc->seq != seq)
             return false;
     }
@@ -521,7 +519,6 @@ void h2_free(h2_client *hc)
         return;
     session_stop(hc);
     conn_free(hc->c);
-    buf_free(&hc->out);
     buf_free(&hc->in);
     buf_free(&hc->hdr_text);
     buf_free(&hc->req_text);
@@ -530,10 +527,13 @@ void h2_free(h2_client *hc)
 
 void h2_disconnect(h2_client *hc)
 {
+    /* Order matters: the pending block belongs to the session, so it stops
+     * being a valid pointer the moment the session is gone. */
     session_stop(hc);
+    hc->out      = NULL;
+    hc->out_len  = 0;
+    hc->out_sent = 0;
     conn_close(hc->c);
-    buf_reset(&hc->out);
-    hc->sent = 0;
     hc->seq++;
 }
 
@@ -611,6 +611,15 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
     hc->ud        = ud;
     hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
 
+    /* A peer that sent GOAWAY will refuse the next stream, and nghttp2 knows
+     * it before we ask. Without this the batch is submitted, refused, reported
+     * as a failure and retried on a fresh connection -- which works, and costs
+     * an error line and a round trip for something that was never in doubt.
+     * Google closes long-lived connections on its own schedule, so this is a
+     * routine event rather than a rare one. */
+    if (hc->sess && !nghttp2_session_check_request_allowed(hc->sess))
+        h2_disconnect(hc);
+
     if (conn_state_of(hc->c) == CONN_READY && hc->sess) {
         hc->phase = HP_ACTIVE;
         if (!submit(hc))
@@ -641,7 +650,6 @@ uint64_t h2_tick(h2_client *hc, uint64_t now_ms)
         buf_reset(&hc->hdr_text);
         buf_shrink(&hc->in, H2_KEEP_BYTES);
         buf_shrink(&hc->hdr_text, H2_KEEP_BYTES);
-        buf_shrink(&hc->out, H2_KEEP_BYTES);
         return 60000;
     }
 

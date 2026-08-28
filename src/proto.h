@@ -74,6 +74,20 @@ int pb_double(buf *b, uint32_t field, double v);
 int pb_begin(buf *b, uint32_t field, size_t *marker);
 int pb_end(buf *b, size_t marker);
 
+/* The same, for a child that is expected to need two length bytes rather than
+ * one. Reserving one byte is right for the Loki push request, whose inner
+ * messages are a label pair and a timestamp; a Cloud Logging entry and the
+ * Struct inside it are a few hundred bytes each, so both would shift their
+ * whole body forward every time. Measured at 8% of the encoder on a 397-byte
+ * entry (`make bench-proto`), which is what this pair exists for.
+ *
+ * A body that turns out not to need two bytes is still written correctly --
+ * the gap is closed, or opened further -- so a wrong guess costs a memmove and
+ * nothing else. Guessing wrong in the other direction is what pb_begin does
+ * every time here. */
+int pb_begin_big(buf *b, uint32_t field, size_t *marker);
+int pb_end_big(buf *b, size_t marker);
+
 /* Bytes a varint will occupy. Exposed for size estimation. */
 size_t pb_varint_size(uint64_t v);
 

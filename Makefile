@@ -602,6 +602,13 @@ bench-redact: tests/bench/bench_redact.c src/redact.c src/util.c
 
 # One line of every supported format through its parser. Linked against the
 # build's own objects, so run it from a plain build, not an ASAN one.
+# Built from sources, like bench-redact above and for the same reason: a
+# sanitised build directory must not be able to hand it instrumented objects.
+bench-proto: tests/bench/bench_proto.c src/proto.c src/util.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) -O3 $(WARNINGS) -o $(BUILD)/bench_proto $^
+	$(BUILD)/bench_proto
+
 bench-text: tests/bench/bench_text.c $(OBJ_LIB) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ)
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(LDFLAGS) -o $(BUILD)/bench_text $< \

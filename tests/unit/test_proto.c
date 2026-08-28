@@ -466,12 +466,119 @@ static void test_read_partial_errors(void)
     CHECK_U64(refused, 2);
 }
 
+/* The two-byte reservation, which exists so a Cloud Logging entry does not
+ * shift its own body forward on every encode. All three outcomes matter: the
+ * one it is sized for, the one that turns out smaller, and the one that
+ * outgrows it -- and the last two have to move bytes correctly rather than
+ * merely not crash, because a wrong length is a message the server reads as
+ * some other message. */
+static void test_nesting_sized(void)
+{
+    /* Smaller than the reservation: the gap closes. */
+    reset();
+    size_t m;
+    pb_begin_big(&g_b, 1, &m);
+    pb_uint64(&g_b, 1, 1);
+    pb_end_big(&g_b, m);
+    check_hex("0a 02 08 01");
+
+    /* Exactly at the boundary, on both sides of it. A 127-byte body is one
+     * length byte and a 128-byte body is two, which is the whole question. */
+    for (size_t body = 126; body <= 129; body++) {
+        reset();
+        pb_begin_big(&g_b, 1, &m);
+        /* A string of `body - 2` bytes: two for its own tag and length. */
+        char filler[200];
+        memset(filler, 'x', sizeof(filler));
+        pb_bytes(&g_b, 1, filler, body - 2);
+        pb_end_big(&g_b, m);
+
+        pb_reader r;
+        pb_field  f;
+        pb_read_init(&r, g_b.p, g_b.len);
+        CHECK(pb_read(&r, &f));
+        CHECK_U64(f.field, 1);
+        CHECK_U64(f.len, body);
+        CHECK(pb_read_ok(&r));
+
+        /* And the child inside it survived the shift, whichever way it went. */
+        pb_reader in;
+        pb_field  cf;
+        pb_read_init(&in, f.data, f.len);
+        CHECK(pb_read(&in, &cf));
+        CHECK_U64(cf.len, body - 2);
+        CHECK(((const char *)cf.data)[0] == 'x');
+        CHECK(((const char *)cf.data)[body - 3] == 'x');
+        CHECK(!pb_read(&in, &cf));
+        CHECK(pb_read_ok(&in));
+    }
+
+    /* Past what two bytes can say: 16384 needs three, so the body moves
+     * forward by one and the length is rewritten as a three-byte varint. */
+    reset();
+    static char big[20000];
+    memset(big, 'y', sizeof(big));
+    pb_begin_big(&g_b, 2, &m);
+    pb_bytes(&g_b, 1, big, 16382); /* + 3 bytes of tag and length = 16385 */
+    pb_end_big(&g_b, m);
+
+    pb_reader r;
+    pb_field  f;
+    pb_read_init(&r, g_b.p, g_b.len);
+    CHECK(pb_read(&r, &f));
+    CHECK_U64(f.field, 2);
+    CHECK_U64(f.len, 16385);
+    pb_reader in;
+    pb_field  cf;
+    pb_read_init(&in, f.data, f.len);
+    CHECK(pb_read(&in, &cf));
+    CHECK_U64(cf.len, 16382);
+    CHECK(((const char *)cf.data)[16381] == 'y');
+    CHECK(pb_read_ok(&in));
+
+    /* Nesting the two kinds, which is what the sink does: a sized entry
+     * holding a sized payload holding ordinary small children. */
+    reset();
+    size_t outer, inner;
+    pb_begin_big(&g_b, 4, &outer);
+    pb_string(&g_b, 12, "projects/p/logs/stdout");
+    pb_begin_big(&g_b, 6, &inner);
+    for (int i = 0; i < 8; i++) {
+        size_t leaf;
+        pb_begin(&g_b, 1, &leaf);
+        pb_string(&g_b, 1, "a-key-of-some-length");
+        pb_string(&g_b, 2, "a-value-of-some-length");
+        pb_end(&g_b, leaf);
+    }
+    pb_end_big(&g_b, inner);
+    pb_end_big(&g_b, outer);
+
+    pb_read_init(&r, g_b.p, g_b.len);
+    CHECK(pb_read(&r, &f));
+    CHECK_U64(f.field, 4);
+    pb_read_init(&in, f.data, f.len);
+    unsigned leaves = 0;
+    while (pb_read(&in, &cf)) {
+        if (cf.field != 6)
+            continue;
+        pb_reader deep;
+        pb_field  df;
+        pb_read_init(&deep, cf.data, cf.len);
+        while (pb_read(&deep, &df))
+            leaves++;
+        CHECK(pb_read_ok(&deep));
+    }
+    CHECK(pb_read_ok(&in));
+    CHECK_U64(leaves, 8);
+}
+
 void suite_proto(void)
 {
     test_run("proto/varint", test_varint);
     test_run("proto/scalar-fields", test_scalar_fields);
     test_run("proto/nesting", test_nesting);
     test_run("proto/nesting-long-body", test_nesting_long_body);
+    test_run("proto/nesting-sized", test_nesting_sized);
     test_run("proto/loki-push-request", test_loki_push_request);
     test_run("proto/fixed-width", test_fixed_width);
     test_run("proto/read-round-trip", test_read_round_trip);

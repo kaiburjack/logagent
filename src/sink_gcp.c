@@ -767,6 +767,68 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r);
  * http_slots, label_field_mask, numeric_value and the insertId are called from
  * both. */
 
+/* A proto3 `string` has to be valid UTF-8, and Cloud Logging enforces it at
+ * the parse stage: a request carrying one undecodable byte comes back
+ * INVALID_ARGUMENT with "Invalid request message" and no details at all, so
+ * partial_success cannot save the rest and the whole batch is refused. One
+ * container writing a Latin-1 byte would take out every batch it landed in.
+ * Verified against the API -- the same request differing only in that byte
+ * gets grpc-status 0.
+ *
+ * So an undecodable byte becomes U+FFFD, which is exactly what the JSON path
+ * has always done (buf_append_json_escaped): both transports send the same
+ * text, and a log line stays shippable whatever bytes are in it.
+ *
+ * The cost is a scan for a byte above 0x7f and nothing more. Only a line that
+ * has one validates its sequences, and only a line that is genuinely malformed
+ * is rewritten -- which is the same shape, and the same reasoning, as the
+ * escaper's run-finding loop. */
+static int put_text_pb(buf *b, uint32_t field, const char *s, uint32_t n)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    uint32_t             i = 0;
+
+    while (i < n && p[i] < 0x80)
+        i++;
+    if (i == n)
+        return pb_bytes(b, field, s, n); /* ASCII, which is almost every line */
+
+    for (uint32_t j = i; j < n;) {
+        size_t seq = utf8_seq_len(p + j, n - j);
+        if (seq == 0)
+            goto rewrite;
+        j += (uint32_t)seq;
+    }
+    return pb_bytes(b, field, s, n); /* not ASCII, but valid: still no copy */
+
+rewrite:;
+    size_t m;
+    if (pb_begin(b, field, &m) != 0)
+        return -1;
+    for (uint32_t k = 0; k < n;) {
+        if (p[k] < 0x80) {
+            uint32_t run = k;
+            while (run < n && p[run] < 0x80)
+                run++;
+            if (buf_append(b, p + k, run - k) != 0)
+                return -1;
+            k = run;
+            continue;
+        }
+        size_t seq = utf8_seq_len(p + k, n - k);
+        if (seq == 0) {
+            if (buf_append(b, "\xEF\xBF\xBD", 3) != 0)
+                return -1;
+            k++;
+            continue;
+        }
+        if (buf_append(b, p + k, seq) != 0)
+            return -1;
+        k += (uint32_t)seq;
+    }
+    return pb_end(b, m);
+}
+
 /* One map<string,string> entry: protobuf spells a map as a repeated message of
  * key and value, so the field number is repeated per pair rather than opening
  * an object the way JSON does. Which is also why the label memo below is a
@@ -777,9 +839,9 @@ static int pb_map_entry(buf *b, uint32_t field, const char *k, size_t klen, cons
     size_t m;
     if (pb_begin(b, field, &m) != 0)
         return -1;
-    if (pb_bytes(b, PB_MAP_KEY, k, klen) != 0)
+    if (put_text_pb(b, PB_MAP_KEY, k, (uint32_t)klen) != 0)
         return -1;
-    if (pb_bytes(b, PB_MAP_VALUE, v, vlen) != 0)
+    if (put_text_pb(b, PB_MAP_VALUE, v, (uint32_t)vlen) != 0)
         return -1;
     return pb_end(b, m);
 }
@@ -840,7 +902,7 @@ static int put_hr_bytes(buf *b, uint32_t field, const hr_val *v)
 {
     if (!v->v)
         return 0;
-    return pb_bytes(b, field, v->v, v->len);
+    return put_text_pb(b, field, v->v, v->len);
 }
 
 static int encode_http_request_pb(buf *b, const hr_val *slot)
@@ -901,7 +963,7 @@ static int encode_value_pb(buf *b, uint32_t field, const char *v, uint32_t n)
         tmp[n] = '\0';
         if (pb_double(b, PB_VALUE_NUMBER, strtod(tmp, NULL)) != 0)
             return -1;
-    } else if (pb_bytes(b, PB_VALUE_STRING, v, n) != 0) {
+    } else if (put_text_pb(b, PB_VALUE_STRING, v, n) != 0) {
         return -1;
     }
     return pb_end(b, m);
@@ -913,7 +975,7 @@ static int encode_struct_field_pb(buf *b, const char *k, uint32_t klen, const ch
     size_t m;
     if (pb_begin(b, PB_STRUCT_FIELDS, &m) != 0)
         return -1;
-    if (pb_bytes(b, PB_MAP_KEY, k, klen) != 0)
+    if (put_text_pb(b, PB_MAP_KEY, k, klen) != 0)
         return -1;
     if (encode_value_pb(b, PB_MAP_VALUE, v, n) != 0)
         return -1;
@@ -958,10 +1020,12 @@ static int encode_payload_pb(buf *b, const record *r, uint64_t consumed)
     }
 
     if (!left)
-        return pb_bytes(b, PB_ENTRY_TEXT_PAYLOAD, r->msg, r->msg_len);
+        return put_text_pb(b, PB_ENTRY_TEXT_PAYLOAD, r->msg, (uint32_t)r->msg_len);
 
+    /* An entry's payload and the entry itself are the two children that are
+     * reliably past 127 bytes; everything smaller keeps the one-byte form. */
     size_t m;
-    if (pb_begin(b, PB_ENTRY_JSON_PAYLOAD, &m) != 0)
+    if (pb_begin_big(b, PB_ENTRY_JSON_PAYLOAD, &m) != 0)
         return -1;
     if (encode_struct_field_pb(b, "message", 7, r->msg, (uint32_t)r->msg_len) != 0)
         return -1;
@@ -977,20 +1041,23 @@ static int encode_payload_pb(buf *b, const record *r, uint64_t consumed)
         if (encode_struct_field_pb(b, f.key, f.key_len, f.val, f.val_len) != 0)
             return -1;
     }
-    return pb_end(b, m);
+    return pb_end_big(b, m);
 }
 
 static int encode_insert_id_pb(gcp_sink *gs, buf *b, const record *r)
 {
     char   id[128];
     size_t n = build_insert_id(gs, id, sizeof(id), r);
-    return pb_bytes(b, PB_ENTRY_INSERT_ID, id, n);
+    /* Digits and a node name, so this is ASCII in every case anybody has seen
+     * -- but the node name comes from the environment, and the whole batch is
+     * what an invalid byte costs. The scan is over a hundred bytes. */
+    return put_text_pb(b, PB_ENTRY_INSERT_ID, id, (uint32_t)n);
 }
 
 static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r)
 {
     size_t m;
-    if (pb_begin(b, PB_WRITE_ENTRIES, &m) != 0)
+    if (pb_begin_big(b, PB_WRITE_ENTRIES, &m) != 0)
         return -1;
 
     /* The log name and the resource, from the same per-file memo the JSON
@@ -1020,7 +1087,7 @@ static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r)
 
     if (encode_payload_pb(b, r, consumed | labelled) != 0)
         return -1;
-    return pb_end(b, m);
+    return pb_end_big(b, m);
 }
 
 /* The constant half of an entry, built once per file and copied thereafter.

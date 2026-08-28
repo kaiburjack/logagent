@@ -10819,6 +10819,59 @@ static void scenario_grpc_gcp_drops_and_retries(void)
 
 #endif /* LOGAGENT_HAVE_H2 */
 
+/* Bytes that are no UTF-8 sequence, which a log line is entirely free to
+ * contain. Over REST they are escaped; here they would be a proto3 string that
+ * is not valid UTF-8, and Cloud Logging refuses such a request whole -- at the
+ * parse stage, before partial_success applies, so one bad byte would drop
+ * every entry batched with it. They become U+FFFD instead, which is what the
+ * JSON path has always done with them. */
+static void scenario_grpc_gcp_hostile_bytes(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    grpc_gcp_config(&e, &gg, "");
+    env_start_config(&e);
+
+    /* In the message, and in a lifted field's key and value: all three are
+     * proto3 strings, and all three come out of the line. */
+    it_append_cri(log, TS, "stdout", "F", "plain \xC3\x28 text");
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"fields \xE0\x80 here\",\"ke\xF5y\":\"va\xC3\x28lue\"}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
+
+    unsigned long long dropped = 99;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    CHECK(grpc_last_request(&gg.api));
+
+    /* The first entry's payload is the line with the bad byte replaced. */
+    pb_field entry, f;
+    CHECK(grpc_entry(0, &entry));
+    CHECK(pb_first(entry.data, entry.len, 3, &f)); /* text_payload */
+    CHECK(pb_str_is(&f, "plain \xEF\xBF\xBD( text"));
+
+    /* And the second's key and value, in the Struct. */
+    pb_field payload, v, kind;
+    CHECK(grpc_entry(1, &entry));
+    CHECK(pb_first(entry.data, entry.len, 6, &payload));
+    CHECK(pb_map_find(payload.data, payload.len, 1, "message", &v));
+    CHECK(pb_first(v.data, v.len, 3, &kind));
+    CHECK(pb_str_is(&kind, "fields \xEF\xBF\xBD\xEF\xBF\xBD here"));
+    CHECK(pb_map_find(payload.data, payload.len, 1, "ke\xEF\xBF\xBDy", &v));
+    CHECK(pb_first(v.data, v.len, 3, &kind));
+    CHECK(pb_str_is(&kind, "va\xEF\xBF\xBD(lue"));
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
 /* ------------------------------------------------------------------ gRPC -- */
 
 #if LOGAGENT_HAVE_H2
@@ -11477,6 +11530,7 @@ int main(int argc, char **argv)
     test_run("cloud logging over grpc numbers", scenario_grpc_gcp_numbers);
     test_run("cloud logging over grpc httpRequest", scenario_grpc_gcp_http_request);
     test_run("cloud logging over grpc label_fields", scenario_grpc_gcp_label_fields);
+    test_run("cloud logging over grpc hostile bytes", scenario_grpc_gcp_hostile_bytes);
     test_run("cloud logging over grpc partial success", scenario_grpc_gcp_partial_success);
     test_run("cloud logging over grpc refreshes the token", scenario_grpc_gcp_refreshes_token);
     test_run("cloud logging over grpc drops and retries", scenario_grpc_gcp_drops_and_retries);

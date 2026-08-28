@@ -236,3 +236,42 @@ bool pb_read(pb_reader *r, pb_field *f)
     r->bad = true;
     return false;
 }
+
+int pb_begin_big(buf *b, uint32_t field, size_t *marker)
+{
+    if (pb_tag(b, field, PB_WIRE_LEN) != 0 || buf_reserve(b, 2) != 0)
+        return -1;
+    *marker = b->len;
+    b->len += 2;
+    return 0;
+}
+
+int pb_end_big(buf *b, size_t marker)
+{
+    size_t body = b->len - marker - 2;
+    size_t n    = pb_varint_size(body);
+
+    if (n == 2) {
+        /* What the reservation was for: 128 through 16383 bytes, written where
+         * it stands with nothing moved. */
+        b->p[marker]     = (char)(0x80 | (body & 0x7f));
+        b->p[marker + 1] = (char)(body >> 7);
+        return 0;
+    }
+    if (n == 1) {
+        /* Smaller than expected. Close the gap -- one byte of the child moves,
+         * which is the same shift pb_end() would have paid in reverse. */
+        memmove(b->p + marker + 1, b->p + marker + 2, body);
+        b->p[marker] = (char)body;
+        b->len -= 1;
+        return 0;
+    }
+    /* Larger than two bytes can say. Same argument as pb_end(): the child is
+     * the tail of the buffer, so only its own bytes move. */
+    if (buf_reserve(b, n - 2) != 0)
+        return -1;
+    memmove(b->p + marker + n, b->p + marker + 2, body);
+    varint_put(b->p + marker, body);
+    b->len += n - 2;
+    return 0;
+}
