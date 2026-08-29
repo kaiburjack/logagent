@@ -245,9 +245,24 @@ data:
       #
       # The apiserver replies with SYN-ACK, the SYN-ACK reaches the node, and
       # it never reaches the pod: conntrack stays in SYN_RECV and the client
-      # retransmits into silence. Not the KUBE-FORWARD INVALID drop, whose
-      # counter stays at zero. A node-level NAT fault in kind on podman, and
-      # nothing this agent does or can undo.
+      # retransmits into silence.
+      #
+      # It is not masquerade port allocation, which is the first thing to
+      # suspect and the thing that is easiest to check: the port is preserved
+      # end to end (40890 in the pod, 40890 on the wire), and conntrack's
+      # clashres, insert_failed, drop and early_drop are all zero against
+      # 1200 entries of 262144. Nor is it any filter rule -- no DROP counter
+      # in the whole table moves across a probe, KUBE-FORWARD's INVALID rule
+      # included -- nor checksums, nor the backlog.
+      #
+      # Which leaves a packet lost inside the forwarding path with nothing
+      # anywhere accounting for it. Fedora CoreOS 41, kernel
+      # 6.12.13-200.fc41.aarch64, under applehv. Worth noting that kind's
+      # KIND-MASQ-AGENT masquerades without --random-fully, though with no
+      # recorded collisions that is a latent hazard rather than this one.
+      #
+      # A node-level fault either way, and nothing this agent does or can
+      # undo.
       #
       # Meanwhile flows that already existed keep working perfectly -- the
       # same capture shows the ConfigMap pollers exchanging data every five
