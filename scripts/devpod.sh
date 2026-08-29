@@ -40,6 +40,56 @@ export KIND_EXPERIMENTAL_PROVIDER
 
 k() { kubectl --context "$CTX" "$@"; }
 
+# podman caps a container at 2048 tasks, and this cluster idles around 1900:
+# one rollout burst -- two varnishd generations at ~200 threads each, a JVM
+# booting -- and clone() fails node-wide, which surfaces as runc "Resource
+# temporarily unavailable", varnishd children dying in pthread_create, and an
+# integration run that cannot fork the agent it is meant to be testing. Docker
+# sets no such default, so only podman needs any of this.
+#
+# Two settings, answering two different questions.
+PID_LIMIT=16384
+
+# What a node created from here on is born with. The API service inside the VM
+# resolves containers.conf -- not the client on this side -- so it is restarted
+# when the file is written, or the setting would not be seen until the VM next
+# boots. Only `up` needs this: it is the only thing here that creates a node,
+# and it is a round trip to the VM.
+pid_limit_default() {
+    [ "$(engine)" = podman ] || return 0
+    podman machine ssh "grep -qs '^pids_limit = $PID_LIMIT\$' \
+        /etc/containers/containers.conf.d/10-pids-limit.conf || \
+        { sudo mkdir -p /etc/containers/containers.conf.d && \
+          printf '[containers]\npids_limit = $PID_LIMIT\n' | \
+          sudo tee /etc/containers/containers.conf.d/10-pids-limit.conf >/dev/null && \
+          sudo systemctl restart podman.service; }" \
+        >/dev/null 2>&1 || echo "devpod: could not set the machine's default pid limit" >&2
+}
+
+# What the node in front of us has. A node keeps the limit it was created with,
+# wherever its cgroup has been poked since, because podman writes the stored
+# figure again every time the container starts -- so the stored figure is what
+# has to change, and `podman update` is what changes it, applying to the
+# running cgroup at the same time.
+#
+# It also validates the healthcheck fields on every update and refuses a
+# container whose timeout is zero, which is every container that has no
+# healthcheck, this node included. Naming the healthcheck the node actually
+# has -- none -- is what gets past that.
+#
+# Called by everything that talks to the cluster. It is one inspect, 80ms, when
+# the limit is already right; the alternative is finding out it is wrong from a
+# test suite that fails three scenarios in and does not say why.
+pid_limit() {
+    [ "$(engine)" = podman ] || return 0
+    node="$CLUSTER-control-plane"
+    if [ "$(podman inspect "$node" --format '{{.HostConfig.PidsLimit}}' 2>/dev/null)" \
+             != "$PID_LIMIT" ]; then
+        podman update --pids-limit "$PID_LIMIT" --health-cmd none --health-timeout 30s "$node" \
+            >/dev/null 2>&1 || echo "devpod: could not raise $node's pid limit" >&2
+    fi
+}
+
 # Runs a command in the builder, mirroring it and everything it prints into the
 # container's own log.
 #
@@ -91,14 +141,6 @@ up)
         kind create cluster --config "$tmp"
         rm -f "$tmp"
     fi
-    # podman caps a container at 2048 tasks, and this cluster idles around
-    # 1800: one rollout burst -- two varnishd generations at ~200 threads
-    # each, a JVM booting -- and clone() fails node-wide, which surfaces as
-    # runc "Resource temporarily unavailable" and varnishd children dying in
-    # pthread_create. The limit lives in the node's cgroup on the podman
-    # machine, and `podman update` cannot set it (it trips an unrelated
-    # healthcheck validation), so it is written there directly. Docker sets
-    # no such default, so only the podman branch needs it.
     if [ "$(engine)" = podman ]; then
         # The podman VM's clock pauses while the host sleeps, and chrony's
         # default step policy then leaves it hours behind -- Prometheus
@@ -108,17 +150,9 @@ up)
         podman machine ssh \
             'grep -q "^makestep 1 -1" /etc/chrony.conf 2>/dev/null || { echo "makestep 1 -1" | sudo tee -a /etc/chrony.conf >/dev/null && sudo systemctl restart chronyd; }' \
             >/dev/null 2>&1 || echo "devpod: could not adjust the VM clock policy" >&2
-        node_id=$(podman inspect "$CLUSTER-control-plane" --format '{{.Id}}' 2>/dev/null)
-        if [ -n "$node_id" ]; then
-            # Two levels carry the limit -- the libpod scope and the nested
-            # `container` cgroup under it -- and the effective ceiling is
-            # their minimum, so both are raised.
-            scope="/sys/fs/cgroup/machine.slice/libpod-$node_id.scope"
-            podman machine ssh \
-                "echo 16384 | sudo tee $scope/pids.max $scope/container/pids.max" \
-                >/dev/null 2>&1 || echo "devpod: could not raise the node's pid limit" >&2
-        fi
     fi
+    pid_limit_default
+    pid_limit
     # A Pod's spec is immutable apart from its image, so a builder created
     # before a change to this manifest cannot be updated into the new one --
     # apply fails and says so. Replace it instead: it holds nothing but a
@@ -143,6 +177,7 @@ up)
 run)
     shift
     [ $# -gt 0 ] || { echo "usage: devpod.sh run <command>" >&2; exit 2; }
+    pid_limit
     builder_exec "$*"
     ;;
 check)
@@ -153,6 +188,7 @@ check)
     # four of them are mostly waiting, so running them in sequence is most of
     # a minute of an idle machine. Output is printed per check when everything
     # is done, because five interleaved streams are unreadable.
+    pid_limit
     builder_exec '
         make -j8 build/logagent build/unit_tests build/itest > /tmp/build.log 2>&1 ||
             { cat /tmp/build.log; exit 1; }
