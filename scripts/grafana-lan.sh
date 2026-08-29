@@ -89,7 +89,7 @@ trim_log() {
 }
 
 set_agent_path() {
-    p=$(command -v kubectl) || { echo "grafana-lan: kubectl is not on PATH" >&2; return 1; }
+    p=$(command -v kubectl) || { echo "$NAME-lan: kubectl is not on PATH" >&2; return 1; }
     AGENT_PATH="$(dirname "$p"):/usr/bin:/bin:/usr/sbin:/sbin"
 }
 
@@ -106,7 +106,7 @@ install)
         say "port $PORT is already listening here; installing anyway, but set PORT to"
         say "something else if the log below shows it could not bind:"
         lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | sed -n '2,4p' |
-            sed 's/^/grafana-lan:   /'
+            sed "s/^/$NAME-lan:   /"
     fi
     mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG")"
     cat > "$PLIST" <<EOF
@@ -146,7 +146,11 @@ EOF
     say "installed $LABEL, listening on $ADDRESS:$PORT, logging to $LOG"
     lan=$(lan_address)
     [ -n "$lan" ] && say "on the phone: http://$lan:$PORT"
-    say "anonymous access is Admin: whoever reaches that port administers Grafana"
+    # Not a footnote. Both things this forwards are unauthenticated: Grafana
+    # runs anonymous access as Admin, and Kibana has nobody to authenticate
+    # against because the Elasticsearch under it has security off.
+    say "there is no login at the other end: whoever reaches that port has the"
+    say "run of $NAME, which includes every log line the cluster has collected"
     ;;
 
 uninstall)
@@ -162,14 +166,14 @@ status)
         # repeat `state` and would be reported as if they were the job's.
         tab=$(printf '\t')
         launchctl print "$DOMAIN/$LABEL" |
-            sed -nE "s/^${tab}(runs|last exit code|state) = /grafana-lan:   \\1 = /p"
+            sed -nE "s/^${tab}(runs|last exit code|state) = /$NAME-lan:   \\1 = /p"
         lan=$(lan_address)
         [ -n "$lan" ] && say "on the phone: http://$lan:$PORT"
     else
         say "$LABEL is not installed; run: sh scripts/grafana-lan.sh install"
     fi
     if [ -f "$LOG" ]; then
-        echo "grafana-lan: --- last lines of $LOG ---"
+        echo "$NAME-lan: --- last lines of $LOG ---"
         tail -n 6 "$LOG"
     fi
     ;;
