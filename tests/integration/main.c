@@ -1970,6 +1970,12 @@ static void scenario_es_retries_only_the_rejected(void)
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
     CHECK_U64(dropped, 0);
 
+    /* And nothing is still being held. Settling a batch one document at a time
+     * means releasing some references and keeping others, out of an array that
+     * is compacted in place -- a slip either way is a record released twice or
+     * one never released at all, and only the second of those is quiet. */
+    CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+
     env_stop(&e);
     it_stub_stop(&stub);
     free(log);
@@ -2010,8 +2016,11 @@ static void scenario_es_drops_a_rejected_document(void)
     CHECK_U64(sent, 2);
     it_metric(e.port, "logagent_es_items_rejected_total{sink=\"es\"}", &rejected);
     CHECK_U64(rejected, 0);
-    /* And the batch is finished with: nothing is sent a second time. */
+    /* And the batch is finished with: nothing is sent a second time, and
+     * nothing is still held -- a dropped document has to be released like a
+     * delivered one. */
     CHECK_U64(it_stub_requests(&stub), 1);
+    CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
 
     env_stop(&e);
     it_stub_stop(&stub);

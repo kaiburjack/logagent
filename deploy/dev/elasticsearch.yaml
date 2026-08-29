@@ -66,6 +66,22 @@ data:
     # test data on a laptop.
     xpack.security.enabled: false
 
+    # Uncomment to make this node refuse writes under any load worth the name.
+    #
+    # The sink settles a bulk response document by document, and only a real
+    # server refusing a real subset proves it keeps what was refused and
+    # releases what was not. A queue of one does that: with six agents writing
+    # at once, thirty documents came back 429, all thirty went again, and
+    # nothing was dropped -- which is the whole contract, demonstrated rather
+    # than asserted.
+    #
+    # One sink alone cannot provoke it: it has a single request in flight and
+    # waits for the answer, so it never queues behind itself. It takes the
+    # fleet.
+    #
+    # thread_pool.write.size: 1
+    # thread_pool.write.queue_size: 1
+
     # Nothing here is worth a licence check or a phone call home.
     xpack.license.self_generated.type: basic
     xpack.monitoring.collection.enabled: false
