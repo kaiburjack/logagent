@@ -181,18 +181,32 @@ data:
         # subscribe to another control plane, and saying so is an error rather
         # than a loop.
         #
-        # Cluster-wide, so this is the list that has to paginate. It walks 500
-        # pods at a time and follows the continue token.
+        # Cluster-wide, so this is the list that has to paginate, a hundred
+        # pods at a time, following the continue token to the end.
         resync: 10m
-        # Cluster-wide, not per node. The per-node default of 512 is about a
-        # fortieth of what two hundred nodes hold, and over the cap the cache
-        # thrashes rather than plateaus.
-        max_pods: 100000
+        # Cluster-wide, not per node -- and a memory bound as much as a
+        # capacity one. A pod costs an entry plus up to three 4 KB blobs of
+        # labels, annotations and container names: 12.6 KB at the very worst
+        # and about 800 bytes in practice. Five hundred bounds the cache at
+        # 6.3 MB, against the fifty-odd pods actually here.
+        #
+        # A real cluster sets this above its own pod count with room to grow,
+        # and pays 12.6 KB of the request for each one it allows.
+        max_pods: 500
 
     control_plane:
       listen: 0.0.0.0:9551
-      # One slot per agent, plus room to answer the ones being refused.
-      max_subscribers: 512
+      # One slot per agent, plus room to answer the ones being refused -- and
+      # it is a memory number as much as a capacity one, because
+      # max_subscribers x subscriber_buffer is what an unresponsive fleet can
+      # cost. This cluster has one node; eight leaves room for a rollout
+      # overlapping itself and still costs 4 MB at the very worst.
+      #
+      # A real cluster sets this to its node count and redoes the arithmetic
+      # at the bottom of this file. Four hundred nodes at the buffer below is
+      # 200 MB, which is a larger request, not a smaller buffer: the buffer
+      # has a job and being too small for a snapshot is how it fails.
+      max_subscribers: 8
       # Sent to every subscriber on this interval. It re-arms the agent's idle
       # deadline -- a node whose pods are not changing produces no other
       # traffic at all -- and a failed write is how a peer that vanished
@@ -209,11 +223,12 @@ data:
       # and sizing it against the largest node in the cluster is the mistake it
       # invites.
       #
-      # The number to size the pod against is the other one:
-      # max_subscribers x subscriber_buffer is 512 MB here against a request of
-      # 256Mi, reached only if every subscriber stops reading at once, and with
-      # no memory limit to turn that into a kill rather than a slowdown.
-      subscriber_buffer: 1MB
+      # Half a megabyte is four times what this cluster's largest node needs
+      # for a snapshot, and eight of them is the 4 MB the budget below
+      # allows. Lowering it further is the mistake the paragraph above warns
+      # about: a snapshot that does not fit is a subscriber dropped on every
+      # reconnect, for ever.
+      subscriber_buffer: 512KB
       token_file: /etc/logagent-cp/token
 
       # The web interface: seeing what the fleet is doing, and changing where a
@@ -371,13 +386,35 @@ spec:
             httpGet: {path: /healthz, port: telemetry}
             periodSeconds: 10
           resources:
-            # A cluster's worth of pods, not a node's: about 120 bytes of entry
-            # plus its labels and annotations each, and annotations are capped
-            # at 4 KB apiece. Twenty thousand pods is 8-12 MB typical and rather
-            # more if every pod carries a full last-applied-configuration.
-            requests: {cpu: 100m, memory: 256Mi}
+            # 32Mi, and the arithmetic that says it is not reachable. Every
+            # term is a configured maximum rather than an observation, so this
+            # is what the process can cost, not what it does:
+            #
+            #   apiserver connection   12.0 MB   K8S_MAX_PAGE_BYTES is 2 MB; a
+            #                                    page costs six times it -- two
+            #                                    receive buffers and a parse
+            #                                    about four times the bytes
+            #   pod cache               6.3 MB   max_pods 500 x 12.6 KB, a pod
+            #                                    with all three blobs full
+            #   subscriber buffers      4.0 MB   max_subscribers 8 x 512KB
+            #   the rest                2.5 MB   binary, TLS, listeners, the
+            #                                    web interface, the LogConfig
+            #                                    and override documents
+            #   pod cache buckets       0.2 MB   4096 x 4 tables of pointers
+            #   ----------------------------------------------------------
+            #                          25.0 MB   against 33.5 MB of request
+            #
+            # Measured at rest with 56 pods and one agent: 3.3 MB resident,
+            # 1.8 MB working set. The gap between that and 25 is every bound
+            # being hit at once, which nothing here does.
+            #
+            # Raising max_pods or max_subscribers spends this budget. The
+            # arithmetic is above so it can be redone rather than guessed at.
+            requests: {cpu: 100m, memory: 32Mi}
             # CPU only, for the reason every other container here gives: a
-            # memory limit turns a spike into a kill.
+            # memory limit turns a spike into a kill. The bound above is what
+            # keeps this honest; a limit would only decide what happens when
+            # the bound is wrong.
             limits: {cpu: "2"}
           volumeMounts:
             - {name: work, mountPath: /work}

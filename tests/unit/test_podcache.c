@@ -331,6 +331,99 @@ static void test_full_cache_refuses_new_pods(void)
     arena_free(&a);
 }
 
+/* What one pod can cost the cache, which is the term a memory budget is
+ * written against.
+ *
+ * An annotation is user input and some controllers write enormous ones --
+ * last-applied-configuration is the whole manifest. Without a byte cap the
+ * cache's size is a function of what somebody else's controller decided to
+ * annotate with, and the control plane's memory request stops being a bound
+ * and becomes a hope. Two shapes get past a cap on the *number* of entries,
+ * and both are pinned here: one pair too large on its own, and many pairs
+ * that are individually reasonable.
+ */
+static void test_metadata_bytes_are_capped(void)
+{
+    /* Room for far more entries than the byte ceiling allows, so it is the
+     * bytes being tested and not the count. */
+    podcache_config cfg = { .max_labels_per_pod = 256, .max_pods = 16, .track_node = true };
+    podcache       *pc  = podcache_new(&cfg);
+    CHECK(pc != NULL);
+    if (!pc)
+        return;
+
+    arena a;
+    arena_init(&a, 1 << 20);
+
+    /* Many pairs, each unremarkable, 25 KB in total. */
+    buf ann = BUF_INIT;
+    for (int i = 0; i < 250; i++)
+        buf_printf(&ann, "%s\"k%03d\":\"%058d\"", i ? "," : "", i, i);
+
+    buf b = BUF_INIT;
+    buf_printf(&b,
+               "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"prod\",\"name\":\"many\","
+               "\"resourceVersion\":\"1\",\"annotations\":{%s}},"
+               "\"spec\":{\"nodeName\":\"node-a\"}}",
+               UUID_A, ann.p);
+    char *text = arena_calloc(&a, b.len);
+    memcpy(text, b.p, b.len);
+    json_value *v = json_parse_object(&a, text, b.len);
+    CHECK(v != NULL);
+    CHECK(podcache_put(pc, v));
+
+    const pod_entry *e = podcache_node_first(pc, "node-a");
+    CHECK(e != NULL);
+    if (e) {
+        size_t      bytes = 0;
+        const char *pp    = e->annotations;
+        uint32_t    left  = e->ann_count;
+        const char *k, *val;
+        while (podcache_blob_next(&pp, &left, &k, &val))
+            bytes += strlen(k) + strlen(val) + 2;
+        /* Some of them, and not all of them, and never past the ceiling. */
+        CHECK(bytes > 0);
+        CHECK(bytes <= 4096);
+        CHECK(e->ann_count < 250);
+    }
+
+    /* And one pair that is too large on its own: the blob stops before it
+     * rather than growing to fit it, so the pod costs nothing extra at all. */
+    buf huge = BUF_INIT;
+    for (int i = 0; i < 262144; i++)
+        buf_putc(&huge, 'v');
+    buf b2 = BUF_INIT;
+    buf_printf(&b2,
+               "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"prod\",\"name\":\"fat\","
+               "\"resourceVersion\":\"1\",\"annotations\":{\"b\":\"%s\"}},"
+               "\"spec\":{\"nodeName\":\"node-b\"}}",
+               HASH_A, huge.p);
+    char *t2 = arena_calloc(&a, b2.len);
+    memcpy(t2, b2.p, b2.len);
+    json_value *v2 = json_parse_object(&a, t2, b2.len);
+    CHECK(v2 != NULL);
+    CHECK(podcache_put(pc, v2));
+
+    const pod_entry *e2 = podcache_node_first(pc, "node-b");
+    CHECK(e2 != NULL);
+    if (e2) {
+        size_t      bytes = 0;
+        const char *pp    = e2->annotations;
+        uint32_t    left  = e2->ann_count;
+        const char *k, *val;
+        while (podcache_blob_next(&pp, &left, &k, &val))
+            bytes += strlen(k) + strlen(val) + 2;
+        CHECK_U64(bytes, 0);
+    }
+
+    buf_free(&huge);
+    buf_free(&b2);
+    buf_free(&ann);
+    buf_free(&b);
+    podcache_free(pc);
+    arena_free(&a);
+}
+
 void suite_podcache(void)
 {
     test_run("podcache/not-yet-is-not-no", test_not_yet_is_not_no);
@@ -343,4 +436,5 @@ void suite_podcache(void)
     test_run("podcache/node-and-address-indexes", test_node_and_address_indexes);
     test_run("podcache/node-index-off-by-default", test_node_index_is_off_by_default);
     test_run("podcache/full-cache-refuses-new", test_full_cache_refuses_new_pods);
+    test_run("podcache/metadata-bytes-are-capped", test_metadata_bytes_are_capped);
 }

@@ -35,10 +35,32 @@
  * twenty pages once at startup and again every resync. */
 #define K8S_LIST_PAGE 100u
 
-/* The ceiling on one page, not on a cluster. Kept generous because a list
- * served from the apiserver's watch cache -- which is what resourceVersion=0
- * asks for -- may ignore `limit` and hand back everything in one response. */
-#define K8S_MAX_LIST_BYTES (64u * 1024 * 1024)
+/* The ceiling on one response, and so on the two buffers that hold it: what
+ * arrives and what chunked framing decodes it into.
+ *
+ * Only two shapes reach it. A control plane's page is K8S_LIST_PAGE pods at
+ * about 11 KB each, so a megabyte. An agent's list is one node's slice, served
+ * whole from the watch cache because that path ignores `limit` -- bounded by
+ * what a kubelet will run, which is 110 pods by default and 256 configured, so
+ * a few megabytes at the same weight.
+ *
+ * Eight is several times either, and small enough to be a number a memory
+ * budget can be written against: two buffers of this is the whole of what the
+ * apiserver connection can cost. It was sixty-four while the control plane's
+ * list was one unpaginated response and had to be able to hold a cluster --
+ * which is the thing that could not work, rather than the reason for a
+ * ceiling this high. */
+#define K8S_MAX_LIST_BYTES (8u * 1024 * 1024)
+
+/* And the tighter one a paginated list can afford, which is the control
+ * plane's. Its page is K8S_LIST_PAGE pods and nothing else, so two megabytes
+ * is nearly twice what a page of a hundred weighs -- and it is the number the
+ * control plane's memory budget is written against, because the parse is
+ * about four times the bytes it parses and the two receive buffers are two
+ * times, so the whole apiserver connection costs six times this and no more.
+ * A cluster whose pods are fat enough to hit it wants a smaller page, and the
+ * refusal says which resource ran out. */
+#define K8S_MAX_PAGE_BYTES (2u * 1024 * 1024)
 
 /* A watch is silent between events. What has to be noticed is a connection
  * that has stopped saying anything at all, and the apiserver's bookmarks make
@@ -656,7 +678,9 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
     k->plaintext = cfg->plaintext;
     k->all_nodes = cfg->all_nodes;
     k->absent_ok = cfg->absent_ok;
-    k->max_bytes = cfg->max_response_bytes ? cfg->max_response_bytes : K8S_MAX_LIST_BYTES;
+    k->max_bytes = cfg->max_response_bytes  ? cfg->max_response_bytes
+                   : cfg->all_nodes         ? K8S_MAX_PAGE_BYTES
+                                            : K8S_MAX_LIST_BYTES;
     str_copy(k->path, sizeof(k->path), cfg->path ? cfg->path : "/api/v1/pods");
     str_copy(k->what, sizeof(k->what), cfg->what ? cfg->what : "pods");
     if (cfg->node)
