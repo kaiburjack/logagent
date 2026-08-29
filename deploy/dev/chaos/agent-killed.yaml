@@ -1,0 +1,39 @@
+# An agent dies without warning, repeatedly, while it is reading.
+#
+#   kubectl apply -f deploy/dev/chaos/agent-killed.yaml
+#   ... let it run, then reconcile what Loki holds against what was written ...
+#   kubectl delete -f deploy/dev/chaos/agent-killed.yaml
+#
+# This is the one thing pod-killing chaos does, and the suite already covers it
+# deterministically -- "crash restart loses nothing" is a SIGKILL mid-write with
+# exact counts asserted afterwards. What this adds is the fleet: six agents, on
+# six nodes, against workloads that are themselves moving, for longer than a
+# test runs.
+#
+# The property is the same and it is not "the pod came back". It is that the
+# checkpoint means what it says: every line written to a file is delivered
+# once. A crash between reading and checkpointing must replay rather than skip,
+# and the sinks must not duplicate -- Cloud Logging's insertId is what makes
+# the replay harmless there, and it is worth checking that the same lines do
+# not arrive twice in Loki.
+#
+# Every ten minutes rather than every minute: a kill that lands before the
+# agent has finished recovering from the last one measures the recovery, not
+# the steady state.
+apiVersion: chaos-mesh.org/v1alpha1
+kind: Schedule
+metadata:
+  name: agent-killed
+  namespace: logagent-dev
+spec:
+  schedule: "*/10 * * * *"
+  historyLimit: 5
+  concurrencyPolicy: Forbid
+  type: PodChaos
+  podChaos:
+    action: pod-kill
+    mode: one
+    selector:
+      namespaces: [logagent-dev]
+      labelSelectors:
+        app: logagent

@@ -1,0 +1,53 @@
+# The failure that started this: a control plane that cannot reach the
+# apiserver while everything around it can.
+#
+#   kubectl apply -f deploy/dev/chaos/apiserver-partition.yaml
+#   kubectl -n logagent-dev port-forward deploy/logagent-control-plane 9551
+#   watch 'curl -s localhost:9551/metrics | grep k8s_stale_seconds'
+#   kubectl delete -f deploy/dev/chaos/apiserver-partition.yaml
+#
+# It was seen once, in the wild, and cost half an hour of stale enrichment
+# before anything said so: both of the process's apiserver clients timing out
+# on connect to 10.96.0.1:443, a busybox pod pinned to the same node reaching
+# it in under a millisecond, and a restart curing it every time. This is that,
+# on demand.
+#
+# What it should show, in order: logagent_k8s_stale_seconds climbing from zero,
+# LogagentEnrichmentStale going pending and then firing, cp_pods holding steady
+# rather than emptying -- a stale cache is still an answer -- and agents still
+# shipping records the whole time, because the log paths carry namespace, pod
+# and container and only the labels go stale. Then /healthz turning 503 fifteen
+# minutes in, and the kubelet replacing the pod six probes later.
+#
+# `direction: to` and the apiserver's ClusterIP rather than a pod selector:
+# what is being cut is this pod's route to a Service VIP, which is the shape
+# the real failure had. Everything else it talks to -- the agents subscribing
+# to it, its own telemetry -- stays up, which is the half that makes it
+# interesting.
+apiVersion: chaos-mesh.org/v1alpha1
+kind: NetworkChaos
+metadata:
+  name: apiserver-partition
+  namespace: logagent-dev
+spec:
+  action: partition
+  mode: all
+  selector:
+    namespaces: [logagent-dev]
+    labelSelectors:
+      app: logagent-control-plane
+  direction: to
+  # Both addresses, and that is not belt and braces. 10.96.0.1 is the Service
+  # VIP the agent is configured with; 10.89.0.7 is what kube-proxy's DNAT
+  # rewrites it to before the packet leaves the pod, which is where a filter
+  # rule sees it. Blocking only the first would install a rule nothing matches.
+  #
+  # The second is this cluster's control-plane node address. `kubectl get
+  # endpoints kubernetes -n default` is where it comes from, and it changes if
+  # the cluster is recreated.
+  externalTargets:
+    - 10.96.0.1
+    - 10.89.0.7
+  # Nothing here stops on its own. A chaos experiment that expires while
+  # somebody is reading a graph is a chaos experiment that lies to them;
+  # delete it when the point has been made.

@@ -1,0 +1,55 @@
+# Chaos Mesh for the development cluster: the values, not the chart.
+#
+#   helm repo add chaos-mesh https://charts.chaos-mesh.org
+#   helm upgrade --install chaos-mesh chaos-mesh/chaos-mesh \
+#       --version 2.8.4 --namespace chaos-mesh --create-namespace \
+#       -f deploy/dev/chaos-mesh.yaml
+#   kubectl -n chaos-mesh port-forward svc/chaos-dashboard 2333:2333
+#
+# Rendered rather than vendored, the same way deploy/dev/istio.yaml is: with
+# its CRDs the chart is fifty thousand lines, which is a file nobody reads and
+# a diff nobody can review. The version is pinned here instead, so what gets
+# installed is decided in the repository and not by whatever the chart repo
+# served that morning.
+#
+# WHY THIS IS HERE. The integration suite already kills things deliberately --
+# "crash restart loses nothing" is a SIGKILL mid-write, and it asserts exact
+# record counts afterwards. What it cannot do is the faults that are not a
+# process dying, and those are the ones this cluster actually produced: an
+# apiserver that became unreachable from one pod's network namespace while
+# every other pod on the same node reached it in under a millisecond, and a
+# disk that filled until Loki stopped accepting writes. Pod-killing chaos would
+# have found neither. NetworkChaos and StressChaos reproduce both on demand,
+# which is the difference between a bug seen once and a bug with a test.
+#
+# See deploy/dev/chaos/ for the experiments themselves, which are manifests
+# rather than clicks: a fault worth injecting is worth being able to review.
+
+# kind runs containerd, not docker, and the daemon has to reach its socket to
+# enter a container's namespaces. Wrong values here fail at injection time
+# rather than at install, which is a bad place to find out.
+chaosDaemon:
+  runtime: containerd
+  socketPath: /run/containerd/containerd.sock
+  # Every node, including the control-plane one. A fault is injected by the
+  # daemon on the same node as its victim, so a node without one is a node
+  # whose pods cannot be faulted -- and the logagent DaemonSet tolerates
+  # everything, so there is an agent up there to fault.
+  tolerations:
+    - operator: Exists
+
+controllerManager:
+  # One. The chart defaults to three for an election quorum, which is right for
+  # a cluster where chaos is scheduled unattended and wrong for six nodes on a
+  # laptop.
+  replicaCount: 1
+
+dashboard:
+  # No token, no login. Reaching this port is authority to kill any pod in the
+  # cluster and partition any of them from anything -- a larger grant than the
+  # unauthenticated Grafana beside it, and the same reasoning applies: it is a
+  # ClusterIP with nothing in front of it, reached by port-forward, in a
+  # cluster that holds nothing anybody minds losing.
+  #
+  # This is the setting to change first if any of that stops being true.
+  securityMode: false
