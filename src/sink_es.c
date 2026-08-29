@@ -46,6 +46,7 @@
 #include "httplog.h"
 #include "log.h"
 #include "sink.h"
+#include "workload.h"
 #include "util.h"
 
 #define ES_BACKOFF_BASE     500u
@@ -360,12 +361,31 @@ static bool identity_memo(es_sink *es, const record *r)
         PUT_LIT(b, "log.file.path", src->path) != 0)
         return false;
 
-    /* The application has an ECS home. The other two dimensions do not, so
-     * they go where ECS says to put a fact it has no field for. */
-    if (PUT_LIT(b, "service.name", src->workload[WL_APP]) != 0 ||
-        PUT_LIT(b, "labels.instance", src->workload[WL_INSTANCE]) != 0 ||
-        PUT_LIT(b, "labels.component", src->workload[WL_COMPONENT]) != 0)
+    /* The three workload dimensions, twice over for the first of them.
+     *
+     * ECS has a home for exactly one: service.name is "the name of the service
+     * data is collected from", which is what `app` means and what Kibana
+     * groups by. It has nothing for a release or for a component, so those go
+     * where ECS says to put a fact it has no field for.
+     *
+     * That would leave `app` renamed and its two neighbours not, so it goes
+     * under labels as well. The three travel together everywhere else in this
+     * agent -- they are one table in record.c and three stream labels in the
+     * Loki sink -- and a query moved from there should find all three where it
+     * left them. Same argument as container.name above, and the same cost: a
+     * few bytes in a string that is memcpy'd rather than built. */
+    if (PUT_LIT(b, "service.name", src->workload[WL_APP]) != 0)
         return false;
+    for (int w = 0; w < WL_COUNT; w++) {
+        const char *v = src->workload[w];
+        if (!v || !*v)
+            continue;
+        if (buf_puts_lit(b, ",\"labels.") != 0 ||
+            buf_append(b, WORKLOAD_KEYS[w], WORKLOAD_KEY_LENS[w]) != 0 ||
+            buf_puts_lit(b, "\":\"") != 0 || buf_append_json_escaped(b, v, strlen(v)) != 0 ||
+            buf_putc(b, '"') != 0)
+            return false;
+    }
 
     es->id_src    = src;
     es->id_ino    = src->ino;
@@ -511,13 +531,21 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
 
     /* What the agent had to do to produce this entry, and only when it did
      * any of it. Strings rather than booleans for the same reason everything
-     * else here is a string: the first document decides the mapping. */
+     * else here is a string: the first document decides the mapping.
+     *
+     * The names are the Loki sink's, so that a query written against one of
+     * them reads the same against the other -- and joined_lines is the count
+     * rather than a flag, because its presence already says it was joined and
+     * "how many lines" is the part somebody actually asks. */
     if (r->truncated && put_pair(b, "labels.truncated", 16, "true", 4) != 0)
         return -1;
     if (r->reassembled && put_pair(b, "labels.reassembled", 18, "true", 4) != 0)
         return -1;
-    if (r->joined && put_pair(b, "labels.joined", 13, "true", 4) != 0)
-        return -1;
+    if (r->joined) {
+        if (buf_puts_lit(b, ",\"labels.joined_lines\":\"") != 0 ||
+            put_u64(b, r->line_count) != 0 || buf_putc(b, '"') != 0)
+            return -1;
+    }
 
     /* An access log gets ECS's http.*, url.* and client.* as well. `consumed`
      * says which fields went there, so they are not also repeated under

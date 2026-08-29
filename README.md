@@ -246,12 +246,14 @@ tests/   unit/        parsers, ring, queue, config, routing, protobuf, snappy
          fuzz/        the parsers under a fuzzer, with a regression corpus
 docs/    config.md
 deploy/  dev/  kind.yaml, builder.yaml, loki.yaml, elasticsearch.yaml
-               kibana.yaml, prometheus.yaml, agent.yaml
+               kibana.yaml + kibana-dashboards.ndjson, prometheus.yaml
+               agent.yaml
                controlplane.yaml, crds.yaml, logconfig-examples.yaml
                grafana.yaml + dashboards/, metrics-server.yaml, istio.yaml
                probes.yaml, springapp/ + loadgen/  workloads to read the logs of
 scripts/ devpod.sh, repro.sh, mkcacerts.sh, soak.sh
          loki-check.sh, es-check.sh, tls-check.sh, springboot-check.sh
+         kibana-load.sh, grafana-lan.sh
          memdrill.sh, allocdrill.sh, leakdrill.sh
 ```
 

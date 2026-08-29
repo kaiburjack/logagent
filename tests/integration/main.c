@@ -2486,6 +2486,89 @@ static void scenario_es_client_address(void)
     env_done(&e);
 }
 
+/* Everything a record knows about itself has to arrive somewhere.
+ *
+ * Three of those are things the agent had to *do* to produce the entry, and
+ * they are the ones easiest to leave out because they are rare: a line cut at
+ * the size cap, an entry rebuilt from CRI partial writes, and several physical
+ * lines joined into one. The names are the Loki sink's, so a query written
+ * against one reads the same against the other -- and the joined one is a
+ * count, because "how many lines" is the part somebody asks. */
+static void scenario_es_record_flags(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port,
+              "    index: logs-k8s\n"
+              "    batch_entries: 3\n"
+              "    batch_timeout: 30s\n");
+    /* A cap low enough that the line below runs into it, and a java rule so
+     * the stack trace becomes one entry. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_line_bytes: 1024\n"
+               "  max_record_bytes: 1024\n"
+               "parse:\n"
+               "  multiline:\n"
+               "    rules:\n"
+               "      - { match: {}, mode: java }\n"
+               "sinks:\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: logs-k8s\n"
+               "    batch_entries: 3\n"
+               "    batch_timeout: 30s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [es] }\n",
+               port);
+    env_start_config(&e);
+
+    /* One: rebuilt out of two CRI writes. 'P' says the line continues. */
+    it_append_cri(log, TS, "stdout", "P", "the first half of a line ");
+    it_append_cri(log, TS, "stdout", "F", "and the second");
+
+    /* Two: longer than the cap, so it arrives cut. */
+    char big[2048];
+    memset(big, 'x', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+    it_append_cri(log, TS, "stdout", "F", big);
+
+    /* Three: a stack trace, which is four physical lines and one event. */
+    it_append_cri(log, TS, "stdout", "F", "java.lang.IllegalStateException: boom");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.Service.handle(Service.java:42)");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.Main.main(Main.java:7)");
+    it_append_cri(log, TS, "stdout", "F", "Caused by: java.io.IOException: nope");
+    /* A line that is not part of it, which is what closes the group. */
+    it_append_cri(log, TS, "stdout", "F", "after the trace");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 10000));
+
+    static char body[128 * 1024];
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+
+    CHECK(strstr(body, "\"labels.reassembled\":\"true\"") != NULL);
+    CHECK(strstr(body, "\"labels.truncated\":\"true\"") != NULL);
+    /* The count, not a flag. */
+    CHECK(strstr(body, "\"labels.joined_lines\":\"4\"") != NULL);
+    CHECK(strstr(body, "\"labels.joined\"") == NULL);
+
+    /* And the reassembled entry really is both halves. */
+    CHECK(strstr(body, "the first half of a line and the second") != NULL);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* --------------------------------------------- elasticsearch, unreachable -- */
 
 /* Everything below is one question asked nine ways: what happens to a node's
@@ -13315,6 +13398,7 @@ int main(int argc, char **argv)
     test_run("es sink escapes hostile bytes", scenario_es_hostile_bytes);
     test_run("es sink builds its request path", scenario_es_request_path);
     test_run("es sink names an absent placeholder", scenario_es_index_placeholder_is_unknown);
+    test_run("es sink records what it had to do", scenario_es_record_flags);
     test_run("es sink maps an access log to ecs http fields", scenario_es_http_request);
     test_run("es sink does not invent an http request", scenario_es_http_request_not_invented);
     test_run("es sink checks a client address before calling it an ip",

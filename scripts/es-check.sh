@@ -229,7 +229,9 @@ hasnt "and is not said twice"       "$parsed" '"labels.method"'
 
 # The stack trace: one document, four lines.
 has "stack trace joined"            "$parsed" 'at com.example.Main.main'
-has "join is recorded"              "$parsed" '"labels.joined": "true"'
+# The count, not a flag: four physical lines became one document, and that
+# number is the part somebody asks about.
+has "the join count is recorded"    "$parsed" '"labels.joined_lines": "4"'
 
 # --- and the types, which are the half a stub could never check -------------
 

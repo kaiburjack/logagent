@@ -753,9 +753,23 @@ which Elasticsearch expands at index time.
 | `log.file.path` | the file it was read from |
 | `kubernetes.namespace`, `.pod.name`, `.pod.uid`, `.container.name`, `.node.name` | the path, and `$NODE_NAME` |
 | `container.name`, `host.name` | the same two facts, in ECS's own spellings |
-| `service.name` | the pod's `app` label |
+| `service.name` | the pod's `app` label -- the ECS field for "which software is this", and what Kibana groups by |
+| `labels.app`, `labels.instance`, `labels.component` | the three workload dimensions, under the names the rest of the agent uses |
+| `labels.truncated`, `labels.reassembled`, `labels.joined_lines` | what the agent had to do to produce the entry, and only when it did any of it |
 | `labels.<key>` | every field lifted out of the log line |
 | `<key>` | a field named in `label_fields`, promoted to the top level |
+
+`app` appears twice on purpose. ECS has a home for exactly one of the three
+workload dimensions -- `service.name` -- and none for a release or a component,
+so those two go under `labels`. Leaving `app` renamed while its two neighbours
+were not would mean a query moved from the Loki sink finds two of the three
+where it left them, so it is written in both places. It is the same trade as
+`container.name` beside `kubernetes.container.name` above, and the same cost: a
+few bytes in a string that is memcpy'd rather than built.
+
+`joined_lines` is a count rather than a flag, and named as the Loki sink names
+it: its presence already says the entry was joined, and "out of how many lines"
+is the part somebody asks.
 
 **Everything is a string except the fields ECS types.** Elasticsearch infers a
 field's type from the first document that carries it and holds that type for the
@@ -856,6 +870,18 @@ single-node Elasticsearch and a Kibana over it, with a data view on
 rather than on a setup page. Grafana has an Elasticsearch datasource pointed at
 the same indices, with `message` and `log.level` named, which is what makes its
 Explore view render them as logs rather than as rows of JSON.
+
+Two dashboards come with it, loaded by `sh scripts/kibana-load.sh` from
+`deploy/dev/kibana-dashboards.ndjson`:
+
+| | |
+|---|---|
+| **Logs: overview** | volume over time by application, by level and by namespace; the busiest applications and noisiest containers; and which containers are logging errors |
+| **Logs: HTTP requests** | requests, 4xx and 5xx; status over time; median and 95th-percentile duration; the most requested paths, and which application is serving -- and failing -- them |
+
+The file is in Kibana's own export format, so the round trip works both ways:
+change a dashboard in the UI, export it from Stack Management, and commit what
+comes out.
 
 #### OpenSearch
 

@@ -3,6 +3,7 @@
 #
 #   kubectl apply -f deploy/dev/kibana.yaml
 #   kubectl -n es-dev port-forward svc/kibana 5601:5601      # then :5601
+#   sh scripts/kibana-load.sh                               # the dashboards
 #
 # Or on the LAN, the way Grafana gets there:
 #
