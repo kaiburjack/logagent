@@ -50,6 +50,72 @@ metadata:
   name: prometheus
   namespace: monitoring
 data:
+  logagent.rules.yml: |
+    # What a counter cannot tell you.
+    #
+    # These all watch the same shape of failure: a cache the agents enrich
+    # from that has quietly stopped being true. logagent_k8s_errors_total says
+    # a request failed, which is normal and self-healing; only elapsed time
+    # says the answer has been wrong for half an hour, which is not.
+    #
+    # It happened. A control plane lost the apiserver, retried correctly for
+    # thirty minutes -- twenty-six attempts, each a fresh connection timing out
+    # -- and logged one line about it, because the log is deliberately loud the
+    # first time and quiet after. Its pod cache stayed frozen at the snapshot
+    # from before, six agents went on enriching from it, and every pod created
+    # in that window reached the sinks with no labels at all.
+    groups:
+      - name: logagent-enrichment
+        rules:
+          # Five minutes. The watch asks for bookmarks and the apiserver sends
+          # about one a minute whether or not pods change, and each one moves
+          # this back to zero -- so a healthy watch sits near zero even on a
+          # cluster where nothing is happening, and five minutes is five missed
+          # bookmarks rather than a quiet afternoon. It is also inside the ten
+          # minute resync that would repair the cache by itself, so a firing
+          # rule means the repair is not happening either.
+          #
+          # `for` covers the restart: a process that has just started has a
+          # staleness of zero, so there is nothing to suppress there, but a
+          # scrape landing mid-relist should not page anyone.
+          - alert: LogagentEnrichmentStale
+            expr: logagent_k8s_stale_seconds > 300
+            for: 1m
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} has not heard from the apiserver in {{ $value | humanizeDuration }}"
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship --
+                the paths give namespace, pod and container -- but every label-derived
+                field is stale, and pods created since are enriched with nothing at all.
+                Check the pod's log for "listing pods" and whether it can reach the
+                apiserver Service.
+
+          - alert: LogagentLogConfigStale
+            expr: logagent_cp_logconfig_stale_seconds > 300
+            for: 1m
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} has not heard from the apiserver about LogConfigs in {{ $value | humanizeDuration }}"
+              description: >-
+                The compiled rule document the fleet routes by is frozen. A LogConfig
+                edited since has not reached any agent, so what the cluster collects is
+                what it collected before the change.
+
+          # The other hop. An agent that has lost its control plane keeps the
+          # slice it was last given, which goes stale the same way and for the
+          # same reasons -- and this gauge already existed, which is where the
+          # one above came from.
+          - alert: LogagentControlPlaneStale
+            expr: logagent_cp_client_stale_seconds > 300
+            for: 1m
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} has not heard from the control plane in {{ $value | humanizeDuration }}"
+              description: >-
+                This agent's pod metadata is frozen. Check whether the control plane is
+                up and whether this node can reach it.
+
   prometheus.yml: |
     global:
       # 5s. This is a development cluster with one node and a handful of
@@ -60,6 +126,16 @@ data:
       # what will end up terminating retention at this rate.
       scrape_interval: 5s
       evaluation_interval: 5s
+
+    # Alerting rules live beside this file in the same ConfigMap, so they
+    # arrive at /etc/prometheus with it and need no second volume.
+    #
+    # There is no Alertmanager in this cluster: a firing rule shows up at
+    # /alerts and notifies nobody. That is deliberate rather than unfinished --
+    # the rule is the artefact worth having, and it is what would be shipped to
+    # a cluster that does have somewhere to send it.
+    rule_files:
+      - logagent.rules.yml
 
     scrape_configs:
       # Prometheus itself. Its storage is a real volume now and its sample rate
