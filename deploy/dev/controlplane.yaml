@@ -231,29 +231,40 @@ data:
       subscriber_buffer: 512KB
       token_file: /etc/logagent-cp/token
 
-      # Off, and the reason is a test that said so.
+      # Off, for one reason that is measured and one that is not.
       #
-      # This was set to 15m on the belief that a restart escapes the failure
-      # it is for: a control plane whose network namespace stops reaching the
-      # apiserver while every other pod on its node still does. Chaos Mesh can
-      # now inject exactly that, so the belief was checkable, and it was wrong.
+      # The measured one: a liveness probe restarts the *container*, inside
+      # the same pod sandbox, on the same address -- pod
+      # logagent-control-plane-656c994779-jhcbm, ip=10.244.3.25 before and
+      # after. So whatever it escapes, it does not escape anything living in
+      # the pod's network namespace. Only replacing the pod changes the
+      # address, and a probe cannot do that.
       #
-      # A liveness probe restarts the *container*, inside the same pod
-      # sandbox. Measured: pod logagent-control-plane-656c994779-jhcbm,
-      # ip=10.244.3.25 before and 10.244.3.25 after, and the fresh process
-      # could not list either -- k8s_lists_total stuck at 0, errors climbing,
-      # the NetworkChaos still reporting AllInjected. Only replacing the *pod*
-      # changes the address, and a probe cannot do that.
+      # The one that is not: whether the failure this was written for lives
+      # there. A Chaos Mesh partition does, by construction, so watching a
+      # container restart fail to escape one proves nothing about the real
+      # thing -- and the obvious explanation for the real thing does not hold
+      # up either, because conntrack keys on the source port and every retry
+      # gets a fresh one. The mechanism is unknown.
       #
-      # Worse than useless, then: a control plane that has already synced goes
-      # on serving a stale cache and stays in the Service endpoints, which is
-      # the better of the bad answers. Killing it drops it into the startup
-      # probe's restart loop instead -- /readyz cannot pass without a first
-      # list -- so it leaves the endpoints and the fleet has nothing to
-      # subscribe to at all.
+      # What settles it is one command, the next time it happens, from inside
+      # the failing pod rather than beside it:
       #
-      # Kept as a setting because the mechanism is sound for a fault a fresh
-      # process does escape. It is not this one.
+      #   kubectl -n logagent-dev exec <cp-pod> -- \
+      #       wget -qO- --no-check-certificate https://10.96.0.1:443/version
+      #
+      # Succeeds: the namespace is fine and the fault is the process's, which
+      # a container restart would cure. Fails: the namespace is not, and it
+      # would not. Testing from a *different* pod on the same node, which is
+      # what was done at the time, only says the node is fine.
+      #
+      # And a reason to stay off whatever that says: a control plane that has
+      # already synced goes on serving a stale cache and stays in the Service
+      # endpoints, which is the better of two bad answers. Killing it drops it
+      # into the startup probe's restart loop -- /readyz cannot pass without a
+      # first list -- so it leaves the endpoints and the fleet has nothing to
+      # subscribe to. That loop is not hypothetical; the pod above hit it four
+      # times while the fault was injected.
       restart_when_stale: 0
 
       # The web interface: seeing what the fleet is doing, and changing where a

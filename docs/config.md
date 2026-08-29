@@ -1055,14 +1055,21 @@ in agent mode — one configuration shape serves both roles, so a typo fails on 
 Past this long without reaching the apiserver, `/healthz` answers 503 and the kubelet replaces
 the pod. `/readyz` is unaffected and answers the question it always did.
 
-**Not for the failure it was written for.** It was added believing it escaped this one: a
-control plane's network namespace stops reaching the apiserver Service while every other pod on
-the same node still reaches it in under a millisecond, and replacing the pod cures it. Injecting
-that fault with Chaos Mesh showed the belief was wrong. A liveness probe restarts the
-*container*, inside the same pod sandbox — same network namespace, same address — and the fresh
-process could not reach the apiserver either: `logagent_k8s_lists_total` stuck at zero, errors
-climbing, the fault still injected. Only replacing the pod changes the address, and a probe
-cannot do that.
+**Careful what you expect from it.** A liveness probe restarts the *container*, inside the same
+pod sandbox, on the same address — measured, with a fault injected and a container restarted in
+place. So it escapes nothing that lives in the pod's network namespace; only replacing the pod
+does that, and a probe cannot.
+
+Whether the failure it was written for lives there is unknown. A control plane's apiserver
+connections can start timing out while a pod beside it on the same node reaches the same address
+in under a millisecond, and replacing the pod always cures it — but a Chaos Mesh partition lives
+in the namespace by construction, so watching a container restart fail to escape one proves
+nothing about the real thing, and the obvious explanation does not hold either: conntrack keys on
+the source port and every retry gets a fresh one.
+
+One command settles it, from inside the failing pod rather than beside it — `wget` the apiserver
+through `kubectl exec`. If that succeeds the namespace is fine and the fault is the process's,
+which a restart would cure; if it fails, it is not and would not.
 
 It is worse than neutral there, too. A control plane that has already synced goes on serving a
 stale cache and stays in the Service endpoints, which is the better of the two bad answers.
