@@ -917,9 +917,7 @@ static bool bind_telemetry(binder *b, yaml_node *root)
         return false;
 
     if (!bind_bool(b, n, "instructions", "telemetry.instructions",
-
                    &b->c->telemetry.instructions))
-
         return false;
 
     yaml_node *lvl = yaml_map_get(n, "log_level");

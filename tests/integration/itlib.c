@@ -1699,6 +1699,13 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
     it_stub_respond(s, status);
     unlink(s->log);
     unlink(s->body);
+    /* The headers of the last request, like its body: a stub started in a
+     * directory that already holds one would otherwise answer questions about
+     * somebody else's run -- and the assertion most likely to be fooled is the
+     * negative one, "this request carried no Authorization". */
+    char headers[600];
+    stub_file(s, "headers", headers, sizeof(headers));
+    unlink(headers);
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0)
@@ -1791,8 +1798,9 @@ void it_stub_token_ttl(it_stub *s, int seconds)
  * thing worth asserting in its own right. */
 bool it_stub_last_header(const it_stub *s, const char *name, char *out, size_t cap)
 {
-    if (cap)
-        out[0] = '\0';
+    if (cap == 0)
+        return false; /* nowhere to put an answer, not even a terminator */
+    out[0] = '\0';
 
     char head[4096];
     if (stub_read_file(s, "headers", head, sizeof(head)) == 0)
@@ -1803,14 +1811,19 @@ bool it_stub_last_header(const it_stub *s, const char *name, char *out, size_t c
         const char *eol = strstr(line, "\r\n");
         size_t      len = eol ? (size_t)(eol - line) : strlen(line);
         if (len > nlen && line[nlen] == ':' && strncasecmp(line, name, nlen) == 0) {
-            const char *v = line + nlen + 1;
+            const char *v    = line + nlen + 1;
             size_t      vlen = len - nlen - 1;
             while (vlen && (*v == ' ' || *v == '\t')) {
                 v++;
                 vlen--;
             }
+            /* Both ends, which is what the header above promises. A value with
+             * a trailing space would otherwise fail a string comparison
+             * against two things that look identical in the output. */
+            while (vlen && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t'))
+                vlen--;
             if (vlen >= cap)
-                vlen = cap ? cap - 1 : 0;
+                vlen = cap - 1;
             memcpy(out, v, vlen);
             out[vlen] = '\0';
             return true;

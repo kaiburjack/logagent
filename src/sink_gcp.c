@@ -548,7 +548,7 @@ static uint64_t label_field_mask(const gcp_sink *gs, const record *r)
  * was joined and the number is the part somebody wants.
  *
  * One list, read by both encoders below. Two copies of it would be two
- * products, which is the same reason http_slots and numeric_value are shared.
+ * products, which is the same reason httplog_slots and numeric_value are shared.
  */
 #define GCP_MAX_MARKERS 3
 
@@ -769,7 +769,7 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r);
  * and a varint in the other, a Duration is "1.500s" here and {seconds, nanos}
  * there -- and a layer that hid that would be hiding the only thing that
  * differs. What is *not* duplicated is every decision about what to send:
- * http_slots, label_field_mask, numeric_value and the insertId are called from
+ * httplog_slots, label_field_mask, numeric_value and the insertId are called from
  * both. */
 
 /* A proto3 `string` has to be valid UTF-8, and Cloud Logging enforces it at
