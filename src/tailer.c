@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "log.h"
+#include "phase.h"
 #include "util.h"
 
 bool tailer_init(tailer *t, size_t read_chunk, size_t max_line_bytes, size_t max_record_bytes,
@@ -620,8 +621,23 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
         if (consumed >= budget || src->fd < 0)
             return consumed;
 
-        size_t  want = LA_MIN(t->read_chunk, budget - consumed);
-        ssize_t n    = read(src->fd, t->chunk, want);
+        size_t want = LA_MIN(t->read_chunk, budget - consumed);
+
+        /* The syscall alone. The copy into `pending` below is this agent's own
+         * work rather than the kernel's, and belongs on the other side of the
+         * line.
+         *
+         * errno is carried across the switch by hand: phase_switch reads the
+         * clock, and clock_gettime is entitled to set errno whether or not it
+         * fails. Reading errno after it -- which is what the EINTR check below
+         * does -- is reading a value nothing promised, and the analyzer says
+         * so. */
+        phase_switch(PHASE_READ);
+        ssize_t n   = read(src->fd, t->chunk, want);
+        int     err = errno;
+        phase_switch(PHASE_WATCHER);
+        errno = err;
+
         if (n < 0) {
             if (errno == EINTR)
                 continue;

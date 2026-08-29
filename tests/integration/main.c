@@ -2658,8 +2658,9 @@ static void scenario_phase_accounting(void)
 
     /* Every phase is exported, whether or not it has done anything: an absent
      * series and a zero are different answers, and only one of them is true. */
-    static const char *const PHASES[] = { "idle",    "io",    "timers", "work",
-                                          "watcher", "sinks", "metadata", "scan" };
+    static const char *const PHASES[] = { "idle",    "io",    "timers",   "work",
+                                          "watcher", "read",  "sinks",    "metadata",
+                                          "scan" };
     unsigned long long total = 0, idle = 0, watcher = 0, sinks = 0;
     for (size_t i = 0; i < sizeof(PHASES) / sizeof(PHASES[0]); i++) {
         char name[128];

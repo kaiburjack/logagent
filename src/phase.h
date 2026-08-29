@@ -14,13 +14,28 @@
  * costs one clock read rather than two.
  *
  * WHAT IT COSTS, measured rather than assumed. clock_gettime(CLOCK_MONOTONIC)
- * is 14.4ns here -- it is a vDSO call, not a syscall -- and there are at most
- * eight switches per turn of the loop. A turn reads a whole byte budget, which
- * is thousands of lines, so the reads amortise into nothing: allocdrill over
- * 1.6 million lines is 0.43 CPU seconds with this compiled in and 0.43
- * without, three runs each way. That is below the drill's own resolution,
- * which is why there is no switch to turn this off -- a knob for a cost
- * nobody can measure is a knob that only ever gets set wrong.
+ * is 14.4ns here -- it is a vDSO call, not a syscall -- and every boundary
+ * below is crossed once per turn of the loop or once per 64KB read, never once
+ * per line. A turn reads a whole byte budget and a read holds hundreds of
+ * lines, so the clock reads amortise into nothing: allocdrill over 1.6 million
+ * lines is 0.44 CPU seconds with this compiled in and 0.44 without, four runs
+ * each way. That is below the drill's own resolution, which is why there is no
+ * switch to turn this off -- a knob for a cost nobody can measure is a knob
+ * that only ever gets set wrong.
+ *
+ * WHY IT STOPS HERE. The obvious next split is inside the watcher: what the
+ * CRI envelope costs against what lifting fields and routing cost. That
+ * boundary is crossed once per *line*, and the same drill says what that
+ * costs: 0.48 CPU seconds against 0.44, four runs each way -- about eight per
+ * cent, for one number on a dashboard. Two clock reads are 29ns and a line is
+ * around 270ns, so this is arithmetic rather than bad luck, and a cheaper
+ * clock would only move it: reading the counter register directly is a few
+ * nanoseconds, still one per cent, and costs two architectures of inline
+ * assembly.
+ *
+ * That granularity is callgrind's, and callgrind already has it: deterministic,
+ * per function rather than per phase, and free because it is not running in
+ * production. scripts/allocdrill.sh documents the recipe.
  *
  * WHAT IT MEASURES is elapsed time inside each phase, not CPU time. On this
  * agent the two are the same to within preemption, because the loop is
@@ -44,7 +59,8 @@ typedef enum {
 
     /* What the agent's work function is doing. The control plane has a work
      * function of its own that does not narrow, and stays in PHASE_WORK. */
-    PHASE_WATCHER,  /* reading files, parsing, routing, submitting */
+    PHASE_WATCHER,  /* everything done with the bytes once they are in hand */
+    PHASE_READ,     /* the read() itself, and buffering what it returned */
     PHASE_SINKS,    /* encoding a batch, and driving the client that sends it */
     PHASE_METADATA, /* the apiserver watch, or the control-plane client */
     PHASE_SCAN,     /* re-walking the log tree for files held back */

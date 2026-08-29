@@ -1867,7 +1867,8 @@ makes them trustworthy, and the one the integration suite asserts.
 | `io` | the fd callbacks that wait wakes -- sockets, and every byte of TLS in them |
 | `timers` | timer callbacks |
 | `work` | the work function, before it says what it is doing; all of the control plane's time |
-| `watcher` | reading files, parsing, routing, submitting |
+| `read` | the `read()` syscall, and buffering what it returned |
+| `watcher` | everything done with those bytes: lines, the CRI envelope, multiline, lifting fields, routing, the record |
 | `sinks` | encoding a batch and driving the client that sends it |
 | `metadata` | the apiserver watch, or the control-plane client |
 | `scan` | re-walking the log tree for files held back by a filter |
@@ -1889,9 +1890,20 @@ This is not a profiler and does not pretend to be: it says which part of the
 loop, never which function. What it has instead is that it works on every node
 without a PMU, a privileged pod or an eBPF agent, it aggregates across a fleet,
 and it is comparable between two releases -- none of which is true of a flame
-graph. **It costs nothing measurable**: eight clock reads per turn of the loop,
-and a turn reads thousands of lines. Over 1.6 million lines the drill is 0.43
-CPU seconds either way.
+graph. **It costs nothing measurable**: every boundary is crossed once per turn of the
+loop or once per 64 KB read, never once per line. Over 1.6 million lines the
+drill is 0.44 CPU seconds either way, four runs each.
+
+**It stops at `watcher` on purpose.** The obvious next split is what the CRI
+envelope costs against what lifting fields and routing cost -- and that
+boundary is crossed once per *line*. The same drill puts it at 0.48 CPU seconds
+against 0.44, about eight per cent, for one number on a dashboard: two clock
+reads are 29 ns and a line is around 270 ns, so it is arithmetic rather than
+bad luck. A cheaper clock only moves it -- reading the counter register
+directly is a few nanoseconds, still one per cent, and costs two architectures
+of inline assembly. That granularity belongs to callgrind, which has it
+already: deterministic, per function rather than per phase, and free because it
+is not running in production. `scripts/allocdrill.sh` documents the recipe.
 
 ### What a log line costs
 

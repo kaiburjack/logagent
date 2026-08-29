@@ -5812,7 +5812,7 @@
     {
       "type": "timeseries",
       "title": "Where the loop's time went",
-      "description": "The event loop is one thread doing one thing at a time, so its parts are sequential and their share of a second is their share of a core. Stacked, the top of this is the agent's whole CPU cost.\n\n**`idle` is left out.** It is time spent waiting in `epoll_wait` and it is normally 99% of the wall clock, which would flatten everything worth seeing here into the floor. Its absence is the point: what is drawn is the working part.\n\n**`io` is where TLS lives.** A sink hands its batch to a non-blocking client and returns; the encryption and the writing happen in an epoll callback afterwards, not inside `sinks`. Somebody looking for the cost of TLS under `sinks` would find nothing.\n\n_Per agent process: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
+      "description": "The event loop is one thread doing one thing at a time, so its parts are sequential and their share of a second is their share of a core. Stacked, the top of this is the agent's whole CPU cost.\n\n**`idle` is left out.** It is time spent waiting in `epoll_wait` and it is normally 99% of the wall clock, which would flatten everything worth seeing here into the floor. Its absence is the point: what is drawn is the working part.\n\n**`read` is the syscall, `watcher` is everything done with what it returned** -- finding lines, the CRI envelope, multiline, lifting fields, routing, and the record itself. That boundary is crossed once per 64KB read, which is why it is free; splitting `watcher` further means crossing one per line, which the drill puts at about eight per cent. That granularity is callgrind's.\n\n**`io` is where TLS lives.** A sink hands its batch to a non-blocking client and returns; the encryption and the writing happen in an epoll callback afterwards, not inside `sinks`. Somebody looking for the cost of TLS under `sinks` would find nothing.\n\n_Per agent process: no workload dimension, so neither the App filter nor a per-container breakdown applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -5975,6 +5975,21 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "read"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
                 }
               }
             ]
