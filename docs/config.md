@@ -1315,6 +1315,57 @@ carrying `source:` in front of an older binary stops log collection rather than 
 The control plane's own settings live under a top-level `control_plane:` block, which is ignored
 in agent mode — one configuration shape serves both roles, so a typo fails on both.
 
+### The subscription the agents connect to
+
+    control_plane:
+      listen: 0.0.0.0:9551        # where agents subscribe; this is the default
+      token_file: /etc/logagent-cp/token
+      max_subscribers: 256        # slots; 1-8192
+      keepalive: 20s              # 1s-10m
+      subscriber_buffer: 1MB      # per subscriber; 64KB-64MB
+
+`token_file` holds the bearer token an agent must present. Without it the endpoint accepts
+anyone who can reach the port, and reaching it is enough to be told which pods run where.
+
+**`max_subscribers` × `subscriber_buffer` is a memory number, not just a capacity one.** It is
+what an entirely unresponsive fleet can cost this process: four hundred nodes at the default
+buffer is 400 MB held on behalf of peers that have stopped reading. Set the slot count to the
+node count with room for a rollout overlapping itself, and size the request from the product.
+
+**`subscriber_buffer` bounds what has *not* drained, not what is sent.** Every write goes to the
+socket immediately; only the part the kernel would not take is held. So it does not have to fit
+a node's whole slice — sixty pods and 130 KB of frames go through a 64 KB buffer without
+touching it — and sizing it against the largest node in the cluster is the mistake it invites.
+Past the ceiling the subscriber is dropped rather than queued for: it reconnects and takes a
+fresh snapshot, which is bounded, where buffering for a peer that has stopped reading is not.
+The one way to get this wrong is downward. A buffer too small for a *snapshot* is a subscriber
+dropped on every reconnect, for ever, and the log line says so by name:
+
+    control plane: could not send 10.244.1.7 the snapshot for node kind-worker: it does not
+    fit in 65536 byte(s), reached 41 pod(s). Raise control_plane.subscriber_buffer.
+
+**`keepalive` is what makes a silent connection legible.** A node whose pods are not changing
+produces no traffic at all, so the interval re-arms the agent's idle deadline; and a write that
+fails is how a peer that vanished without a FIN is noticed at all. The agent gives up on a
+silent subscription after 90 seconds, which is compiled in rather than configured, so keep
+this well under it.
+
+All five need a restart, like everything else under `control_plane`.
+
+The agent's side of the same connection has two more, bounding the reconnect backoff:
+
+    enrich:
+      kubernetes:
+        source: control_plane
+        control_plane:
+          reconnect_min: 250ms    # 50ms-1m
+          reconnect_max: 30s      # 1s-10m
+
+Doubling from the floor to the ceiling, and jittered at every step — which is not cosmetic.
+The stampede this architecture takes off the apiserver reappears against the control plane
+the moment a replica restarts: every agent notices within one round trip and would otherwise
+come back in lockstep.
+
 ### Asking to be restarted
 
     control_plane:

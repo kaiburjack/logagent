@@ -1464,6 +1464,24 @@
           },
           "expr": "sum(rate(logagent_gcp_retries_total{node=~\"$node\"}[$__rate_interval]))",
           "legendFormat": "retried \u00b7 gcp"
+        },
+        {
+          "refId": "F",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_es_bulks_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "accepted \u00b7 es"
+        },
+        {
+          "refId": "G",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_es_retries_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "retried \u00b7 es"
         }
       ],
       "fieldConfig": {
@@ -1508,8 +1526,8 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byName",
-              "options": "accepted"
+              "id": "byRegexp",
+              "options": "/^accepted/"
             },
             "properties": [
               {
@@ -1523,15 +1541,15 @@
           },
           {
             "matcher": {
-              "id": "byName",
-              "options": "retried"
+              "id": "byRegexp",
+              "options": "/^retried/"
             },
             "properties": [
               {
                 "id": "color",
                 "value": {
                   "mode": "fixed",
-                  "fixedColor": "#d95926"
+                  "fixedColor": "#3987e5"
                 }
               }
             ]
@@ -1607,6 +1625,15 @@
           },
           "expr": "sum(rate(logagent_gcp_sent_bytes_total{node=~\"$node\"}[$__rate_interval]))",
           "legendFormat": "sent \u00b7 gcp"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_es_sent_bytes_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "sent \u00b7 es"
         }
       ],
       "fieldConfig": {
@@ -1664,6 +1691,125 @@
       }
     },
     {
+      "type": "timeseries",
+      "title": "Elasticsearch backpressure",
+      "description": "Documents Elasticsearch refused because it is busy, against documents actually lost.\n\n`_bulk` answers 200 and then says, per document, that this one was indexed and that one was not. A 429 on a document is Elasticsearch asking for less load: the sink keeps that document, sends the rest, and tries it again -- so the refused line rising while dropped stays flat is the design working, not data going missing.\n\nThe two lines diverging is the signal. Refused rising means the cluster is at its write capacity and the queue behind it is the next thing to watch. Dropped rising means documents Elasticsearch will never take -- a mapping conflict, most often -- and those are gone.\n\nA cluster with no Elasticsearch sink draws nothing.\n\n_Per agent._",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 62
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_es_items_rejected_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "refused for load, sent again"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (sink) (rate(logagent_sink_dropped_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "dropped \u00b7 {{sink}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "refused for load, sent again"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^dropped/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
       "type": "row",
       "title": "Parsing, by container",
       "collapsed": false,
@@ -1671,7 +1817,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 62
+        "y": 71
       },
       "panels": []
     },
@@ -1687,7 +1833,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 63
+        "y": 72
       },
       "targets": [
         {
@@ -1766,7 +1912,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 63
+        "y": 72
       },
       "targets": [
         {
@@ -1845,7 +1991,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 72
+        "y": 81
       },
       "targets": [
         {
@@ -1924,7 +2070,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 72
+        "y": 81
       },
       "targets": [
         {
@@ -2003,7 +2149,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 81
+        "y": 90
       },
       "targets": [
         {
@@ -2091,7 +2237,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 81
+        "y": 90
       },
       "targets": [
         {
@@ -2170,7 +2316,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 90
+        "y": 99
       },
       "targets": [
         {
@@ -2245,7 +2391,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 99
+        "y": 108
       },
       "panels": []
     },
@@ -2261,7 +2407,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 100
+        "y": 109
       },
       "targets": [
         {
@@ -2414,7 +2560,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 100
+        "y": 109
       },
       "targets": [
         {
@@ -2608,7 +2754,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 100
+        "y": 109
       },
       "targets": [
         {
@@ -2710,7 +2856,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 109
+        "y": 118
       },
       "panels": []
     },
@@ -2726,7 +2872,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 110
+        "y": 119
       },
       "targets": [
         {
@@ -2822,7 +2968,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 110
+        "y": 119
       },
       "targets": [
         {
@@ -2895,8 +3041,8 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byName",
-              "options": "watches started"
+              "id": "byRegexp",
+              "options": "/^started/"
             },
             "properties": [
               {
@@ -2910,8 +3056,8 @@
           },
           {
             "matcher": {
-              "id": "byName",
-              "options": "errors"
+              "id": "byRegexp",
+              "options": "/^errors/"
             },
             "properties": [
               {
@@ -2950,7 +3096,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 110
+        "y": 119
       },
       "targets": [
         {
@@ -3029,7 +3175,7 @@
         "h": 9,
         "w": 24,
         "x": 0,
-        "y": 119
+        "y": 128
       },
       "targets": [
         {
@@ -3130,7 +3276,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 128
+        "y": 137
       },
       "panels": []
     },
@@ -3146,7 +3292,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 129
+        "y": 138
       },
       "targets": [
         {
@@ -3225,7 +3371,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 129
+        "y": 138
       },
       "targets": [
         {
@@ -3304,7 +3450,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 129
+        "y": 138
       },
       "targets": [
         {
@@ -3434,7 +3580,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 138
+        "y": 147
       },
       "targets": [
         {
@@ -3553,7 +3699,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 138
+        "y": 147
       },
       "targets": [
         {
@@ -3672,7 +3818,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 138
+        "y": 147
       },
       "targets": [
         {
@@ -3807,7 +3953,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 147
+        "y": 156
       },
       "targets": [
         {
@@ -3900,7 +4046,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 156
+        "y": 165
       },
       "panels": []
     },
@@ -3916,7 +4062,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 157
+        "y": 166
       },
       "targets": [
         {
@@ -3995,7 +4141,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 157
+        "y": 166
       },
       "targets": [
         {
@@ -4074,7 +4220,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 157
+        "y": 166
       },
       "targets": [
         {
@@ -4153,7 +4299,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 166
+        "y": 175
       },
       "targets": [
         {
@@ -4232,7 +4378,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 166
+        "y": 175
       },
       "targets": [
         {
@@ -4338,7 +4484,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 166
+        "y": 175
       },
       "targets": [
         {
@@ -4431,7 +4577,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 175
+        "y": 184
       }
     },
     {
@@ -4446,7 +4592,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 176
+        "y": 185
       },
       "targets": [
         {
@@ -4543,7 +4689,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 176
+        "y": 185
       },
       "targets": [
         {
@@ -4622,7 +4768,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 176
+        "y": 185
       },
       "targets": [
         {
@@ -4719,7 +4865,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 185
+        "y": 194
       },
       "targets": [
         {
@@ -4825,7 +4971,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 185
+        "y": 194
       },
       "targets": [
         {
@@ -4913,7 +5059,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 185
+        "y": 194
       },
       "targets": [
         {
@@ -4990,6 +5136,85 @@
       }
     },
     {
+      "type": "timeseries",
+      "title": "LogConfig document version",
+      "description": "Increments on each replica whenever the compiled LogConfig document changes -- a resource edited, added or deleted anywhere in the cluster.\n\nBoth replicas watch the same resources and neither talks to the other, so they converge within one watch event. Series that stay apart mean one replica has stopped watching, and the agents subscribed to it are running rules the other replica has already replaced.\n\n_Control plane._",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 0,
+        "y": 203
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "logagent_cp_logconfig_generation",
+          "legendFormat": "{{pod}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": true,
+            "gradientMode": "none",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "axisSoftMin": 0,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
       "type": "row",
       "title": "Resources",
       "collapsed": false,
@@ -4997,7 +5222,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 194
+        "y": 212
       },
       "panels": []
     },
@@ -5013,7 +5238,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 195
+        "y": 213
       },
       "targets": [
         {
@@ -5077,23 +5302,8 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byName",
-              "options": "resident"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#3987e5"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "held by queued records"
+              "id": "byRegexp",
+              "options": "/queued records$/"
             },
             "properties": [
               {
@@ -5132,7 +5342,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 195
+        "y": 213
       },
       "targets": [
         {
@@ -5196,30 +5406,15 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byName",
-              "options": "resident"
+              "id": "byRegexp",
+              "options": "/\\(cAdvisor\\)$/"
             },
             "properties": [
               {
                 "id": "color",
                 "value": {
                   "mode": "fixed",
-                  "fixedColor": "#3987e5"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "held by queued records"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#199e70"
+                  "fixedColor": "#8e8e8e"
                 }
               }
             ]
@@ -5251,7 +5446,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 204
+        "y": 222
       },
       "targets": [
         {
@@ -5348,7 +5543,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 204
+        "y": 222
       },
       "targets": [
         {
@@ -5445,7 +5640,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 204
+        "y": 222
       },
       "targets": [
         {
@@ -5533,7 +5728,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 213
+        "y": 231
       },
       "targets": [
         {
@@ -5630,7 +5825,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 213
+        "y": 231
       },
       "fieldConfig": {
         "defaults": {
@@ -5704,7 +5899,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 213
+        "y": 231
       },
       "targets": [
         {
@@ -5804,7 +5999,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 222
+        "y": 240
       },
       "panels": [],
       "id": 900
@@ -5821,7 +6016,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 223
+        "y": 241
       },
       "targets": [
         {
@@ -6022,7 +6217,7 @@
         "h": 9,
         "w": 6,
         "x": 12,
-        "y": 223
+        "y": 241
       },
       "targets": [
         {
@@ -6102,7 +6297,7 @@
         "h": 9,
         "w": 6,
         "x": 18,
-        "y": 223
+        "y": 241
       },
       "targets": [
         {
