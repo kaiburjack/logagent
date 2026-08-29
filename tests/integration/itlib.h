@@ -86,6 +86,11 @@ bool it_metric(int port, const char *name, unsigned long long *out);
 /* Polls until a metric reaches `want` (or more). */
 bool it_wait_metric(int port, const char *name, unsigned long long want, int timeout_ms);
 
+/* And the other direction, for a gauge that is supposed to come back down --
+ * a staleness that recovers, a queue that drains. Polls until the metric is
+ * below `want`. */
+bool it_wait_metric_below(int port, const char *name, unsigned long long want, int timeout_ms);
+
 /* One GET against the telemetry server. Returns the whole response including
  * its status line, or NULL if the connection failed; caller frees. */
 char *it_http_get(int port, const char *path);

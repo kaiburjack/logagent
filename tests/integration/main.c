@@ -5996,6 +5996,68 @@ static void scenario_override_expression(void)
  * would be handed the one-pod body below and would never ask for a second
  * page, and would end up knowing about one pod instead of two.
  */
+/* An apiserver that stops answering has to be visible for as long as it lasts,
+ * not once at the start.
+ *
+ * The failure this comes from: the control plane lost the apiserver for half
+ * an hour, retried correctly the whole time, and said so exactly once --
+ * because the log is deliberately loud the first time and quiet afterwards, an
+ * apiserver being unreachable being a thing that lasts. That is the right
+ * logging policy and it was the whole signal, so what the fleet actually
+ * showed was a pod cache frozen at a snapshot from before, agents enriching
+ * from it, and nothing anywhere saying the enrichment had stopped being true.
+ * Every pod created in that half hour arrived with no labels at all.
+ *
+ * cpclient.c already had the answer for the other half of the same problem --
+ * a gauge counting seconds since the last good exchange, which stays wrong for
+ * as long as the thing is wrong. This is that gauge for the apiserver side,
+ * and this case is what says it moves.
+ */
+static void scenario_k8s_staleness_is_visible(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = g_next_port++;
+    CHECK(it_stub_start_mode(&api, api_port, e.root, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    it_proc cp;
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel, "");
+    CHECK(fan > 0);
+
+    /* Healthy: it has just listed, so nothing is stale. cp_start already
+     * waited for the first list. */
+    unsigned long long stale = 999;
+    CHECK(it_metric(tel, "logagent_k8s_stale_seconds", &stale));
+    CHECK_U64(stale, 0);
+
+    /* The apiserver stops answering. cp_start configures resync: 1s, so the
+     * next relist is a second away and every one after it fails. */
+    it_stub_respond(&api, 500);
+
+    /* It climbs, and it keeps climbing -- which is the part a counter of
+     * failed requests cannot say. */
+    CHECK(it_wait_metric(tel, "logagent_k8s_stale_seconds", 3, 15000));
+    CHECK(it_wait_metric(tel, "logagent_k8s_stale_seconds", 6, 15000));
+
+    /* And the cache is still serving what it last knew, rather than having
+     * thrown it away: stale is not empty. */
+    unsigned long long pods = 0;
+    CHECK(it_metric(tel, "logagent_cp_pods", &pods));
+    CHECK_U64(pods, 1);
+
+    /* Recovery puts it back to nothing, so an alert on it clears by itself. */
+    it_stub_respond(&api, 200);
+    CHECK(it_wait_metric_below(tel, "logagent_k8s_stale_seconds", 2, 15000));
+
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
 static void scenario_cp_list_paginates(void)
 {
     env e;
@@ -11950,6 +12012,7 @@ int main(int argc, char **argv)
     test_run("override priority places the rule", scenario_override_priority_places_the_rule);
     test_run("override expression", scenario_override_expression);
     test_run("page reports the fleet", scenario_page_reports_the_fleet);
+    test_run("k8s staleness is visible", scenario_k8s_staleness_is_visible);
     test_run("cp list paginates", scenario_cp_list_paginates);
     test_run("ui state describes the rules", scenario_cp_ui_state_describes_the_rules);
     test_run("ui validate verdicts", scenario_cp_ui_validate_verdicts);

@@ -992,6 +992,10 @@ static int run_control_plane(agent *a)
             .m_errors = metrics_series(
                 metrics_define("logagent_cp_logconfig_errors_total", METRIC_COUNTER,
                                "Failed LogConfig apiserver requests.", NULL), NULL),
+            .m_stale = metrics_series(
+                metrics_define("logagent_cp_logconfig_stale_seconds", METRIC_GAUGE,
+                               "Seconds since the apiserver last confirmed the LogConfigs.",
+                               NULL), NULL),
             /* LogConfigs are small; a response nearing this is not a list of
              * them, it is a problem. */
             .max_response_bytes = 8u * 1024u * 1024u,

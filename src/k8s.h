@@ -104,7 +104,11 @@ typedef struct {
     metric *m_lists;   /* LISTs that succeeded */
     metric *m_watches; /* WATCHes started */
     metric *m_events;  /* watch events received */
-    metric *m_errors;  /* failed requests */
+    metric *m_errors;
+    /* Seconds since this watcher last heard anything true from the apiserver.
+     * Counters say a request failed; only this says the cache has been wrong
+     * for twenty minutes, which is the thing worth alerting on. */
+    metric *m_stale;  /* failed requests */
 
     /* 0 means the pod default (64 MB). A resource whose objects are small can
      * say so and turn a runaway response into an error sooner. */

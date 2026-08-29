@@ -144,6 +144,14 @@ struct k8s {
     metric *m_watches;
     metric *m_events;
     metric *m_errors;
+    metric *m_stale;
+
+    /* When the apiserver last told us something true: a list that completed
+     * or a watch event that applied. Everything else -- a connection that
+     * refuses, a request that times out, a retry that fails again -- leaves
+     * this where it was, which is what makes it measure the outage rather
+     * than the attempts. */
+    uint64_t last_good_ms;
     metric *m_pods;
 };
 
@@ -365,6 +373,7 @@ static void list_done(void *ud, const http_response *r)
     arena_free(&a);
 
     metric_inc(k->m_lists);
+    k->last_good_ms = now;
     k->attempt  = 0;
     k->have_err = false;
     k->absent   = false;
@@ -458,6 +467,7 @@ static void handle_event(k8s *k, const char *line, size_t len)
         return;
 
     metric_inc(k->m_events);
+    k->last_good_ms = now_mono_ms();
 
     /* Every object carries the resourceVersion to resume from, bookmarks
      * included -- that is the entire point of asking for bookmarks. */
@@ -619,6 +629,13 @@ uint64_t k8s_tick(k8s *k, uint64_t now_ms)
 {
     http_tick(k->http, now_ms);
 
+    /* Published here rather than where it changes: what matters is how long
+     * it has been, and nothing happening is exactly the case that produces no
+     * event to publish from. */
+    metric_set(k->m_stale, k->last_good_ms && now_ms > k->last_good_ms
+                               ? (now_ms - k->last_good_ms) / 1000u
+                               : 0);
+
     switch (k->state) {
     case K8S_LISTING:
         return 100;
@@ -663,7 +680,7 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
     }
     /* Half a resource description is a bug at the call site, not a default. */
     if (cfg->sink && (!cfg->path || !cfg->what || !cfg->m_lists || !cfg->m_watches ||
-                      !cfg->m_events || !cfg->m_errors)) {
+                      !cfg->m_events || !cfg->m_errors || !cfg->m_stale)) {
         log_error("kubernetes: an external sink needs path, what and its own metrics");
         return NULL;
     }
@@ -678,6 +695,7 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
     k->plaintext = cfg->plaintext;
     k->all_nodes = cfg->all_nodes;
     k->absent_ok = cfg->absent_ok;
+    k->last_good_ms = now_mono_ms();
     k->max_bytes = cfg->max_response_bytes  ? cfg->max_response_bytes
                    : cfg->all_nodes         ? K8S_MAX_PAGE_BYTES
                                             : K8S_MAX_LIST_BYTES;
@@ -747,6 +765,7 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
         k->m_watches = cfg->m_watches;
         k->m_events  = cfg->m_events;
         k->m_errors  = cfg->m_errors;
+        k->m_stale   = cfg->m_stale;
     } else {
         k->m_lists = metrics_series(
             metrics_define("logagent_k8s_lists_total", METRIC_COUNTER,
@@ -760,6 +779,13 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
         k->m_errors = metrics_series(
             metrics_define("logagent_k8s_errors_total", METRIC_COUNTER,
                            "Failed apiserver requests.", NULL), NULL);
+        /* One name for both roles, unlike the pods gauge below: how long the
+         * apiserver has been unreachable is the same quantity whoever is
+         * asking, and the role label already says who. */
+        k->m_stale = metrics_series(
+            metrics_define("logagent_k8s_stale_seconds", METRIC_GAUGE,
+                           "Seconds since the apiserver last confirmed the cache.", NULL),
+            NULL);
         /* A cluster's worth of pods and a node's worth are different
          * quantities, and a dashboard that adds them together is worse than
          * one that shows neither. So they get different names rather than the

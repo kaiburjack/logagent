@@ -733,6 +733,17 @@ bool it_wait_metric(int port, const char *name, unsigned long long want, int tim
     return wait_for_progress(probe_metric, &mp, want, timeout_ms);
 }
 
+bool it_wait_metric_below(int port, const char *name, unsigned long long want, int timeout_ms)
+{
+    for (int waited = 0; waited < timeout_ms; waited += 100) {
+        unsigned long long v = 0;
+        if (it_metric(port, name, &v) && v < want)
+            return true;
+        it_sleep_ms(100);
+    }
+    return false;
+}
+
 /* ------------------------------------------------------------ stub sink -- */
 
 static int stub_read_status(const it_stub *s)
