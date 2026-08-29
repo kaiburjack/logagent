@@ -110,6 +110,11 @@ static void test_the_gate(void)
         return;
     httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
     CHECK_U64(httplog_slots(r, slot), 0);
+    /* And nothing is left behind. All three of those names are in the table
+     * and all three fill a slot on the way through, so a caller reading the
+     * slots before the mask would find a request where there is none. */
+    for (int i = 0; i < HTTPLOG_COUNT; i++)
+        check_slot(slot, i, NULL);
     record_release(r);
 
     /* A status alone is enough, and so is a method alone. */

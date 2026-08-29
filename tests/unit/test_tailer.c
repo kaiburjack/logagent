@@ -20,6 +20,9 @@ enum { SINK_MAX = 64, SINK_MSG = 768 };
 
 typedef struct {
     char msg[SINK_MAX][SINK_MSG];
+    /* What the record actually measured, which is not what msg[] holds: the
+     * copy above is cut to fit, and the caps are about the real length. */
+    size_t msg_len[SINK_MAX];
     char stream[SINK_MAX]; /* 'o' or 'e' */
     bool truncated[SINK_MAX];
     bool reassembled[SINK_MAX];
@@ -40,6 +43,7 @@ static bool collect(void *ud, const entry *e)
     size_t l = e->msg_len < SINK_MSG - 1 ? e->msg_len : SINK_MSG - 1;
     memcpy(s->msg[s->n], e->msg, l);
     s->msg[s->n][l]      = '\0';
+    s->msg_len[s->n]     = e->msg_len;
     s->stream[s->n]      = e->stream == LOG_STREAM_STDERR ? 'e' : 'o';
     s->truncated[s->n]   = e->truncated;
     s->reassembled[s->n] = e->reassembled;
@@ -331,6 +335,49 @@ static void test_group_capped_at_its_first_line(void)
     tailer_free(&t);
 }
 
+/* input.max_record_bytes caps a joined record, and keeps capping it.
+ *
+ * The configuration that reaches this is an ordinary one: a multiline rule
+ * sized for long stack traces sits under a record cap sized for everything
+ * else, so the group runs past max_record_bytes long before the rule's own
+ * max_bytes would close it. What holds the line is the cut in emit_entry --
+ * the group buffer itself goes on taking a separator per line -- and the
+ * record that leaves has to be capped and has to end in the group rather
+ * than in the separators of lines that never fitted. */
+static void test_record_cap_holds_across_a_group(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    r.max_lines      = 1000;
+    r.max_bytes      = 64u * 1024u; /* far past the harness's 512-byte record cap */
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+
+    static char text[16384];
+    size_t      at = (size_t)snprintf(text, sizeof(text), "%s stdout F head\n", TS);
+    for (int i = 0; i < 200; i++)
+        at += (size_t)snprintf(text + at, sizeof(text) - at, "%s stdout F   line %03d\n", TS, i);
+
+    source *src = feed(&t, text);
+    CHECK(tailer_flush(&t, src));
+
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK(s.joined[0]);
+    CHECK(s.truncated[0]);
+    /* 512 is what tailer_for passes as max_record_bytes. */
+    if (s.msg_len[0] > 512)
+        test_failf(__FILE__, __LINE__, "a record of %zu bytes under a 512-byte cap",
+                   s.msg_len[0]);
+    /* And the bytes that did fit are the group, not padding: a record ending
+     * in blank lines is one whose separators outlived the lines they were
+     * written for. */
+    CHECK(s.msg[0][strlen(s.msg[0]) - 1] != '\n');
+
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* --- backpressure: a refused entry is presented again, exactly once --- */
 
 static void test_refused_line_arrives_exactly_once(void)
@@ -535,6 +582,7 @@ void suite_tailer(void)
     test_run("tailer/auto-timestamp-outranks-panic", test_auto_timestamp_outranks_a_later_panic);
     test_run("tailer/node-dump-one-record", test_node_error_dump_is_one_record);
     test_run("tailer/cap-from-first-line", test_group_capped_at_its_first_line);
+    test_run("tailer/record-cap-holds-across-a-group", test_record_cap_holds_across_a_group);
     test_run("tailer/refused-line-once", test_refused_line_arrives_exactly_once);
     test_run("tailer/refused-flush-keeps-join", test_refused_group_flush_keeps_the_join);
     test_run("tailer/refused-partial-once", test_refused_partial_close_not_doubled);

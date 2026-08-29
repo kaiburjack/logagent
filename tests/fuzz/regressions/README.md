@@ -18,6 +18,7 @@ repository is not a cache.
 | `json/lone-surrogate` | the surrogate-pair path, which the above sits in the middle of |
 | `json/bare-null` | when nodes stopped being zeroed at birth, a null's union arm became undefined -- and the fuzz walk was reading `u.b` for null and bool alike |
 | `json/null-member` | the same undefined arm, reached through an object member |
+| `httplog/gate-leaves-slots-filled` | a record with a `path` and no method or status filled the URL slot on the way through, and the gate returned "not a request" without taking it back -- so "zero means nothing was taken" was true of the answer and false of the slots |
 
 To add one: drop the reproducer libFuzzer wrote (`corpus/<target>/crash-...`)
 in here under a name that says what it is, and fix the bug.

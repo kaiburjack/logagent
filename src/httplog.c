@@ -129,9 +129,17 @@ uint64_t httplog_slots(const record *r, httplog_val *slot)
         }
     }
 
-    /* Neither a method nor a status: not a request, whatever else matched. */
-    if (!slot[HTTPLOG_METHOD].v && !slot[HTTPLOG_STATUS].v)
+    /* Neither a method nor a status: not a request, whatever else matched.
+     *
+     * The slots go back with the verdict. A line carrying `path` and nothing
+     * else fills the URL slot on the way through, and leaving it filled makes
+     * "nothing was taken" untrue of the only thing a caller would read: every
+     * caller here checks the mask first, so this is what keeps the next one
+     * from having to know that it must. */
+    if (!slot[HTTPLOG_METHOD].v && !slot[HTTPLOG_STATUS].v) {
+        memset(slot, 0, HTTPLOG_COUNT * sizeof(*slot));
         return 0;
+    }
     return consumed;
 }
 
