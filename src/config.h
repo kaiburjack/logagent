@@ -50,13 +50,19 @@
 #define SINK_LABEL_INSTANCE  (1u << 7)
 #define SINK_LABEL_COMPONENT (1u << 8)
 
+/* The bit a name in that vocabulary goes by, or 0 for a name that is not one
+ * of them. Public because an Elasticsearch index template is built from the
+ * same closed set -- see eswire.h -- and two lists of the same nine names
+ * would eventually be two different lists. */
+uint32_t sink_label_bit_named(const char *name);
+
 /* Enough to index a status code and a route, which is what people ask for.
  * More than that and the answer is a query, not an index. */
 #define SINK_MAX_LABEL_FIELDS 4
 
 typedef struct {
     const char *name;
-    const char *type; /* "stdout" and "loki"; "cloud_logging" follows */
+    const char *type; /* "stdout", "loki", "cloud_logging" or "elasticsearch" */
     const char *path; /* stdout sink: "-" for standard output, or a file */
     const char *url;
 
@@ -97,6 +103,19 @@ typedef struct {
      * is the one with a year of evidence behind it. The entries themselves are
      * identical either way. */
     bool grpc;
+
+    /* Elasticsearch. `index` is a name template -- see eswire.h -- and is
+     * the one required setting; the rest are optional.
+     *
+     * The credentials are files rather than values so that they arrive from a
+     * Secret and never sit in the ConfigMap beside the routing rules. They are
+     * re-read when the server rejects them, so rotating one is a Secret update
+     * and not a rollout. */
+    const char *index;
+    const char *pipeline;      /* an ingest pipeline to run server-side */
+    const char *username;      /* HTTP basic, with password_file */
+    const char *password_file;
+    const char *api_key_file;  /* Authorization: ApiKey, instead of basic */
 } sink_config;
 
 typedef struct {

@@ -163,6 +163,17 @@ bool url_query_get(const char *query, size_t query_len, const char *name, char *
  * Whitespace is not skipped. This decodes a header value, not a PEM file. */
 ssize_t base64_decode(void *dst, size_t cap, const char *src, size_t src_len);
 
+/* Encodes `len` bytes into `dst` as padded base64, NUL-terminates it, and
+ * returns the number of digits written -- or -1 if the result does not fit.
+ * `cap` must have room for the terminator too.
+ *
+ * The standard '+/' alphabet, and always padded: this builds an HTTP
+ * Authorization header, which is the one spelling every server is obliged to
+ * understand. The decoder above is deliberately the more forgiving of the
+ * two, because it reads what other people wrote and this writes what they
+ * read. */
+ssize_t base64_encode(char *dst, size_t cap, const void *src, size_t len);
+
 /* Spreads a repeating delay over [0.75x, 1.25x).
  *
  * Every agent in a DaemonSet starts within a second of its neighbours and then

@@ -739,9 +739,56 @@ static void test_base64_decode(void)
     CHECK(base64_decode(out, 2, "Zm9vYmFy", 8) < 0);
 }
 
+/* The encoder exists for one caller too: an Elasticsearch sink building a
+ * Basic authorization header. So it always pads and always uses '+/' -- the
+ * two things a server reading that header is entitled to assume. */
+static void test_base64_encode(void)
+{
+    char out[64];
+
+    const struct {
+        const char *in;
+        const char *want;
+    } OK[] = {
+        { "", "" },           { "f", "Zg==" },        { "fo", "Zm8=" },
+        { "foo", "Zm9v" },    { "foob", "Zm9vYg==" }, { "fooba", "Zm9vYmE=" },
+        { "foobar", "Zm9vYmFy" },
+    };
+    for (size_t i = 0; i < sizeof(OK) / sizeof(OK[0]); i++) {
+        ssize_t n = base64_encode(out, sizeof(out), OK[i].in, strlen(OK[i].in));
+        CHECK_U64((uint64_t)(n < 0 ? 0 : n), strlen(OK[i].want));
+        CHECK_STR(out, OK[i].want);
+    }
+
+    /* The shape it is actually for. */
+    CHECK(base64_encode(out, sizeof(out), "elastic:s3cr3t", 14) == 20);
+    CHECK_STR(out, "ZWxhc3RpYzpzM2NyM3Q=");
+
+    /* Bytes rather than text: a NUL in the middle and a high bit set, neither
+     * of which a password is forbidden to contain. */
+    const unsigned char raw[] = { 0x00, 0xff, 0x0a, 0x0d, 0x80, 0x7f };
+    CHECK(base64_encode(out, sizeof(out), raw, sizeof(raw)) == 8);
+    CHECK_STR(out, "AP8KDYB/");
+
+    /* Whatever this writes, the decoder reads back. */
+    unsigned char back[64];
+    ssize_t       n = base64_encode(out, sizeof(out), raw, sizeof(raw));
+    CHECK_U64((uint64_t)base64_decode(back, sizeof(back), out, (size_t)n), sizeof(raw));
+    CHECK(memcmp(back, raw, sizeof(raw)) == 0);
+
+    /* Room for the digits and the terminator, exactly -- and one byte less,
+     * which is a refusal and not a truncation. */
+    char tight[9];
+    CHECK(base64_encode(tight, sizeof(tight), "foobar", 6) == 8);
+    CHECK_STR(tight, "Zm9vYmFy");
+    CHECK(base64_encode(tight, 8, "foobar", 6) < 0);
+    CHECK(base64_encode(tight, 0, "", 0) < 0);
+}
+
 void suite_util(void)
 {
     test_run("base64/decode", test_base64_decode);
+    test_run("base64/encode", test_base64_encode);
     test_run("arena/basic", test_arena_basic);
     test_run("arena/large-alloc", test_arena_large_alloc);
     test_run("arena/reset", test_arena_reset);

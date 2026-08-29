@@ -540,21 +540,25 @@ of into memory -- see [Backpressure](#backpressure).
 | setting | applies to | meaning |
 |---|---|---|
 | `name` | all | how routes refer to it |
-| `type` | all | `stdout`, `loki` or `cloud_logging` |
+| `type` | all | `stdout`, `loki`, `cloud_logging` or `elasticsearch` |
 | `queue_records`, `queue_bytes` | all | the bound on what may wait |
-| `batch_bytes`, `batch_entries`, `batch_timeout` | loki, cloud_logging | when a batch goes |
-| `timeout` | loki, cloud_logging | how long to wait for a verdict |
-| `ca_file`, `insecure` | loki, cloud_logging | TLS trust |
+| `batch_bytes`, `batch_entries`, `batch_timeout` | the network sinks | when a batch goes |
+| `timeout` | the network sinks | how long to wait for a verdict |
+| `ca_file`, `insecure` | the network sinks | TLS trust |
 | `path` | stdout | `-` for standard output, or a file |
-| `url` | loki | `http://host:port/loki/api/v1/push` |
+| `url` | loki, elasticsearch | the push endpoint, or the Elasticsearch base URL |
 | `tenant` | loki | sent as `X-Scope-OrgID` |
 | `labels` | loki | which facts become stream labels |
-| `label_fields` | loki | lifted fields to index as stream labels too |
+| `label_fields` | loki, cloud_logging, elasticsearch | lifted fields to promote to a field of their own |
 | `structured_metadata` | loki | attach lifted fields and severity |
 | `project`, `cluster`, `location` | cloud_logging | override what the metadata server says |
 | `sink_annotation` | (enrich) | the pod annotation that overrides sink selection |
 | `metadata_endpoint` | cloud_logging | where the metadata server is, for testing |
 | `transport` | cloud_logging | `rest` (default) or `grpc` |
+| `index` | elasticsearch | the index name, with placeholders |
+| `pipeline` | elasticsearch | an ingest pipeline to run server-side |
+| `username`, `password_file` | elasticsearch | HTTP basic auth |
+| `api_key_file` | elasticsearch | `Authorization: ApiKey`, instead of basic |
 
 ### Loki
 
@@ -674,6 +678,182 @@ and says what it is in the log every time the agent starts.
 
 A binary built with `make TLS=0` refuses an `https://` url at configuration
 time rather than sending logs to it in the clear.
+
+### Elasticsearch
+
+```yaml
+sinks:
+  - name: es
+    type: elasticsearch
+    url: http://elasticsearch.es-dev:9200
+    index: "logs-k8s-%{namespace}"
+```
+
+Records are encoded as NDJSON and posted to `_bulk`: for each document, a line
+saying where it goes and then the document itself. A batch goes when it reaches
+`batch_entries` or `batch_bytes`, or when `batch_timeout` has passed since its
+first record -- whichever comes first, so a busy node batches for throughput and
+an idle one still ships promptly.
+
+The action is always `create`, never `index`. That is the only one a **data
+stream** accepts, and on a plain index with no explicit document id the two do
+the same thing, so one spelling works for both.
+
+#### Name the index so Elastic's own template maps it
+
+**`index` is a template**, and the placeholders come from the same closed
+vocabulary `labels:` uses:
+
+| | from |
+|---|---|
+| `namespace`, `pod`, `container`, `pod_uid` | the log file's path |
+| `app`, `instance`, `component` | the pod's labels, via the apiserver |
+| `node` | `$NODE_NAME`, via the Downward API |
+| `stream` | `stdout` or `stderr` |
+
+A placeholder that resolves to nothing becomes `unknown` rather than dropping
+the record -- a pod without an `app` label is ordinary. Substituted values are
+folded into what Elasticsearch accepts in an index name: lowercase, and
+anything outside `[a-z0-9._-]` becomes `-`. The literal parts are *not* folded;
+an index name with a capital letter in it is a configuration error, because
+correcting it silently would hide the typo rather than report it.
+
+**The default worth using is `logs-<dataset>-<namespace>`**, as in
+`logs-k8s-%{namespace}`. Elasticsearch ships an index template named `logs`
+matching `logs-*-*`, and it composes `ecs@mappings` -- which types the entire
+ECS field set. Every field this sink sends is then mapped without you writing
+anything: `@timestamp` as a date, `http.response.status_code` and
+`event.duration` as longs, `client.ip` as an ip, `labels.*` as keywords,
+`message` as `match_only_text` and `url.original` as `wildcard`. To add to that
+rather than replace it, define the component template `logs@custom`; the
+built-in composes it and tolerates it being absent.
+
+Two consequences. The name needs two dashes in it or it does not match
+`logs-*-*`, and what gets created is a data stream rather than an index -- which
+is why the action above is `create`.
+
+**Splitting by namespace is not free.** Every distinct index is at least one
+shard, and a shard is a Lucene index with its own files, its own heap and its
+own place in the cluster state. This is the same warning the Loki section gives
+about streams, for the same reason. `%{pod}` in particular is a trap: a pod name
+changes on every rollout, so it means a new index per deploy, forever.
+
+#### The document
+
+Field names are ECS, because that is what Kibana's index templates, saved
+searches and dashboards read. They are written with dots rather than nested,
+which Elasticsearch expands at index time.
+
+| field | from |
+|---|---|
+| `@timestamp` | the record's timestamp, RFC 3339 |
+| `message` | the log line |
+| `log.level` | the severity, in ECS's lower case; absent when unknown |
+| `stream` | `stdout` or `stderr` |
+| `log.file.path` | the file it was read from |
+| `kubernetes.namespace`, `.pod.name`, `.pod.uid`, `.container.name`, `.node.name` | the path, and `$NODE_NAME` |
+| `container.name`, `host.name` | the same two facts, in ECS's own spellings |
+| `service.name` | the pod's `app` label |
+| `labels.<key>` | every field lifted out of the log line |
+| `<key>` | a field named in `label_fields`, promoted to the top level |
+
+**Everything is a string except the fields ECS types.** Elasticsearch infers a
+field's type from the first document that carries it and holds that type for the
+life of the index, so a `response_code` that arrives as `"200"` on Monday and
+`200` on Tuesday makes every later document fail with a mapping conflict. The
+set of keys an application can lift is open, so those travel as text -- and
+Elasticsearch will coerce them into whatever your template declares. The one
+place values go out as numbers is the access-log mapping below, where the set of
+fields is closed and this sink always sends the same type for the same name.
+
+#### An access log
+
+A record carrying a method or a status is recognised as an HTTP request and
+mapped into ECS's own fields, so Kibana renders it as a request and
+`http.response.status_code >= 500` is a query rather than a substring match.
+It is the same recogniser the Cloud Logging sink uses for `httpRequest`, and it
+is gated the same way: without a method or a status it is not a request,
+whatever else the line happens to carry, which is what keeps an application's
+own `duration=` out of a latency it never meant.
+
+| ECS field | from | |
+|---|---|---|
+| `http.request.method` | `method` | |
+| `url.original` | `path` | |
+| `http.version` | `protocol` | `HTTP/1.1` becomes `1.1` |
+| `http.response.status_code` | `response_code`, `status` | a number |
+| `http.request.body.bytes` | `bytes_received` | a number |
+| `http.response.body.bytes` | `bytes_sent`, `bytes` | a number |
+| `event.duration` | `duration`, `duration_ms` | milliseconds, sent as nanoseconds |
+| `user_agent.original` | `user_agent` | |
+| `http.request.referrer` | `referer` | |
+| `client.ip` | `remote_addr` | only when it really is an address |
+
+That last row matters more than it looks. ECS types `client.ip` as an `ip`, and
+Elasticsearch refuses the whole *document* when a field typed that way is not
+one -- and what a proxy logs is as often `10.0.0.1:53124` or a hostname. The
+value is checked, and what is not an address goes to `client.address` instead,
+which is ECS's own answer for exactly this.
+
+Fields that became part of the request are not repeated under `labels.`, unless
+`label_fields` named one, which is a request to have it where you asked for it.
+
+#### What happens when part of a batch is refused
+
+`_bulk` answers `200` and then says, document by document, which ones it took.
+Under load Elasticsearch refuses a *subset* with `429` -- that is its
+backpressure signal, not an outage -- so the response is read one document at a
+time:
+
+| the server said | |
+|---|---|
+| `200`, `201`, `409` | delivered, and the record is released |
+| `429`, `502`, `503`, `504` | held, and sent again after a backoff |
+| anything else | dropped and counted, with the error type in the log |
+
+A document refused for load is **not lost and not counted as dropped**; it leads
+the next attempt, alone. That distinction is why there are two counters:
+
+| metric | |
+|---|---|
+| `logagent_es_items_rejected_total` | documents Elasticsearch asked for again |
+| `logagent_sink_dropped_total` | documents that will never be accepted |
+
+A rising rejection rate with a flat drop rate is a cluster asking for less load
+and getting it. A rising drop rate is a mapping conflict, and the log names the
+`error.type` that says which.
+
+A response that cannot be lined up with the batch at all -- unreadable, or naming
+a different number of documents than were sent -- settles nothing and the whole
+request goes again. That can duplicate, which is the at-least-once contract; the
+alternative is releasing records the server may never have indexed.
+
+#### Credentials
+
+```yaml
+    username: elastic
+    password_file: /var/run/secrets/es/password
+```
+
+or, for an API key, which is what Elastic recommends over the `elastic` user:
+
+```yaml
+    api_key_file: /var/run/secrets/es/apikey
+```
+
+Files rather than values, so the credential arrives from a Secret and never sits
+in the ConfigMap beside the routing rules. **The file is re-read whenever the
+server rejects it**, so rotating a Secret is a Secret update and not a rollout --
+and a `401` is retried rather than dropped for the same reason. A password that
+is simply wrong therefore backs the sink up rather than losing anything, and says
+so in the log every attempt or so.
+
+#### OpenSearch
+
+OpenSearch speaks the same `_bulk` and the same `filter_path`, so this sink
+should work against it unchanged. It is not tested against one, and none of the
+index-template behaviour above applies -- OpenSearch does not ship Elastic's
+`logs-*-*` template, so the mapping is yours to define.
 
 ### Cloud Logging
 

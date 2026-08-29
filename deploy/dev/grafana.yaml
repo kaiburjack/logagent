@@ -1,4 +1,4 @@
-# Grafana for the development cluster, with both datasources already wired:
+# Grafana for the development cluster, with all three datasources already wired:
 # Prometheus for what the agent says about itself, Loki for what it shipped.
 #
 # Dashboards are provisioned from deploy/dev/dashboards/, which is the source of
@@ -47,6 +47,23 @@ data:
         type: loki
         access: proxy
         url: http://loki.loki-dev:3100
+      - name: Elasticsearch
+        uid: elasticsearch
+        type: elasticsearch
+        access: proxy
+        url: http://elasticsearch.es-dev:9200
+        jsonData:
+          # One datasource across every namespace's index. The sink writes
+          # logs-k8s-<namespace>, and Elastic's built-in template turns each
+          # of those into a data stream -- which a wildcard reads as one thing.
+          index: "logs-k8s-*"
+          timeField: "@timestamp"
+          # What makes the Explore view render these as *logs* rather than as
+          # rows of JSON: which field is the line, and which one is the level
+          # it gets coloured by. Both are ECS names, which is the point of
+          # sending ECS names.
+          logMessageField: message
+          logLevelField: log.level
 ---
 apiVersion: v1
 kind: Service

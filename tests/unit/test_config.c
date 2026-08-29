@@ -455,7 +455,68 @@ static void test_cloud_logging_sink(void)
     CHECK_U64(c->sinks[0].batch_timeout_ms, 2000);
     config_free(c);
 
-    reject("sinks:\n  - { name: a, type: kafka }\n", "is not implemented yet");
+    reject("sinks:\n  - { name: a, type: kafka }\n",
+           "\"stdout\", \"loki\", \"cloud_logging\" and \"elasticsearch\" are available");
+}
+
+/* An Elasticsearch sink needs somewhere to send and something to call the
+ * index. Both are checked here rather than at startup so that -t reports
+ * them, and the index template is compiled -- and thrown away -- for the same
+ * reason: a template that cannot work should not be found out about by the
+ * first record. */
+static void test_elasticsearch_sink(void)
+{
+    config *c = load("sinks:\n"
+                     "  - name: es\n"
+                     "    type: elasticsearch\n"
+                     "    url: \"http://es:9200\"\n"
+                     "    index: \"logs-k8s-%{namespace}\"\n"
+                     "    pipeline: enrich\n"
+                     "    label_fields: [response_code]\n"
+                     "routes:\n  - { match: {}, sinks: [es] }\n");
+    CHECK_U64(c->sink_count, 1);
+    CHECK_STR(c->sinks[0].type, "elasticsearch");
+    CHECK_STR(c->sinks[0].index, "logs-k8s-%{namespace}");
+    CHECK_STR(c->sinks[0].pipeline, "enrich");
+    config_free(c);
+
+    c = load("sinks:\n"
+             "  - name: es\n"
+             "    type: elasticsearch\n"
+             "    url: \"http://es:9200\"\n"
+             "    index: logs\n"
+             "    username: elastic\n"
+             "    password_file: /var/run/es/password\n"
+             "routes:\n  - { match: {}, sinks: [es] }\n");
+    CHECK_STR(c->sinks[0].username, "elastic");
+    CHECK_STR(c->sinks[0].password_file, "/var/run/es/password");
+    config_free(c);
+
+    reject("sinks:\n  - { name: es, type: elasticsearch, index: logs }\n"
+           "routes:\n  - { match: {}, sinks: [es] }\n",
+           "needs a url");
+    reject("sinks:\n  - { name: es, type: elasticsearch, url: \"http://es:9200\" }\n"
+           "routes:\n  - { match: {}, sinks: [es] }\n",
+           "an index name is required");
+    /* The template's own vocabulary, refused by name so that "namespaces"
+     * cannot quietly become part of a literal index name. */
+    reject("sinks:\n  - { name: es, type: elasticsearch, url: \"http://es:9200\","
+           " index: \"logs-%{namespaces}\" }\n"
+           "routes:\n  - { match: {}, sinks: [es] }\n",
+           "is not a name the index can be built from");
+    reject("sinks:\n  - { name: es, type: elasticsearch, url: \"http://es:9200\","
+           " index: \"Logs\" }\n"
+           "routes:\n  - { match: {}, sinks: [es] }\n",
+           "lowercase");
+    /* Half a basic credential authenticates as nobody. */
+    reject("sinks:\n  - { name: es, type: elasticsearch, url: \"http://es:9200\","
+           " index: logs, username: elastic }\n"
+           "routes:\n  - { match: {}, sinks: [es] }\n",
+           "username and password_file together");
+    reject("sinks:\n  - { name: es, type: elasticsearch, url: \"http://es:9200\","
+           " index: logs, api_key_file: /k, username: elastic, password_file: /p }\n"
+           "routes:\n  - { match: {}, sinks: [es] }\n",
+           "choose");
 }
 
 /* Indexing a value that came out of the log line rather than out of the path.
@@ -509,6 +570,103 @@ static void test_multiline_pattern_errors(void)
            "    rules:\n      - { match: { container: c }, mode: pattern }\n",
            "neither start nor continuation");
     reject("parse:\n  multiline:\n    default: nope\n", "not a mode");
+}
+
+/* Every Elasticsearch setting is startup-only, because a sink is never rebuilt
+ * under a batch that is already in flight. A setting that is neither refused
+ * here nor applied at runtime is the bug this list exists to prevent, so each
+ * one is checked by name rather than by trusting the list to be complete. */
+static void test_elasticsearch_reload_rules(void)
+{
+    static const char *const BASE =
+        "input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
+        "sinks:\n"
+        "  - name: es\n"
+        "    type: elasticsearch\n"
+        "    url: \"http://es:9200\"\n"
+        "    index: logs\n"
+        "    pipeline: p1\n"
+        "    username: elastic\n"
+        "    password_file: /run/a\n"
+        "routes:\n  - { match: {}, sinks: [es] }\n";
+
+    config *base = load(BASE);
+    CHECK(base != NULL);
+    if (!base)
+        return;
+
+    const struct {
+        const char *what;
+        const char *from;
+        const char *to;
+    } CHANGES[] = {
+        { "index", "index: logs\n", "index: other\n" },
+        { "pipeline", "pipeline: p1\n", "pipeline: p2\n" },
+        { "username", "username: elastic\n", "username: someone\n" },
+        /* The path, not what is in it: a rotated Secret keeps the file name
+         * and is picked up on the next rejection, which is the whole reason
+         * these are files. Pointing at a different file is the change a
+         * running sink cannot make. */
+        { "password_file", "password_file: /run/a\n", "password_file: /run/b\n" },
+    };
+
+    char err[CONFIG_ERROR_MAX];
+    for (size_t i = 0; i < sizeof(CHANGES) / sizeof(CHANGES[0]); i++) {
+        char text[1024];
+        str_copy(text, sizeof(text), BASE);
+        char *at = strstr(text, CHANGES[i].from);
+        CHECK(at != NULL);
+        if (!at)
+            continue;
+        char tail[1024];
+        str_copy(tail, sizeof(tail), at + strlen(CHANGES[i].from));
+        snprintf(at, sizeof(text) - (size_t)(at - text), "%s%s", CHANGES[i].to, tail);
+
+        config *next = load(text);
+        CHECK(next != NULL);
+        if (!next)
+            continue;
+        err[0] = '\0';
+        if (config_reload_ok(base, next, err, sizeof(err)))
+            test_failf(__FILE__, __LINE__, "changing %s was allowed", CHANGES[i].what);
+        else if (!strstr(err, CHANGES[i].what))
+            test_failf(__FILE__, __LINE__, "\"%s\" does not name %s", err, CHANGES[i].what);
+        config_free(next);
+    }
+
+    /* api_key_file has no place in BASE -- it excludes the username -- so it
+     * gets its own pair. */
+    config *keyed = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
+                         "sinks:\n  - { name: es, type: elasticsearch,"
+                         " url: \"http://es:9200\", index: logs, api_key_file: /run/k1 }\n"
+                         "routes:\n  - { match: {}, sinks: [es] }\n");
+    config *rekeyed = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
+                           "sinks:\n  - { name: es, type: elasticsearch,"
+                           " url: \"http://es:9200\", index: logs, api_key_file: /run/k2 }\n"
+                           "routes:\n  - { match: {}, sinks: [es] }\n");
+    CHECK(keyed != NULL);
+    CHECK(rekeyed != NULL);
+    if (keyed && rekeyed) {
+        err[0] = '\0';
+        CHECK(!config_reload_ok(keyed, rekeyed, err, sizeof(err)));
+        CHECK(strstr(err, "api_key_file") != NULL);
+        /* And an unchanged one reloads, so the refusals above are about the
+         * change and not about the sink type. */
+        config *identical = load(
+            "input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
+            "sinks:\n  - { name: es, type: elasticsearch,"
+            " url: \"http://es:9200\", index: logs, api_key_file: /run/k1 }\n"
+            "routes:\n  - { match: {}, action: drop }\n"
+            "  - { match: {}, sinks: [es] }\n");
+        CHECK(identical != NULL);
+        if (identical) {
+            CHECK(config_reload_ok(keyed, identical, err, sizeof(err)));
+            config_free(identical);
+        }
+    }
+    config_free(keyed);
+    config_free(rekeyed);
+    config_free(base);
 }
 
 /* What can and cannot change under a running agent. */
@@ -1176,6 +1334,8 @@ void suite_config(void)
     test_run("config/text-rules-honor-labels", test_text_rules_honor_labels);
     test_run("config/loki-label-fields", test_loki_label_fields);
     test_run("config/cloud-logging-sink", test_cloud_logging_sink);
+    test_run("config/elasticsearch-sink", test_elasticsearch_sink);
+    test_run("config/elasticsearch-reload-rules", test_elasticsearch_reload_rules);
     test_run("config/scope-errors", test_scope_errors);
     test_run("config/multiline-pattern-errors", test_multiline_pattern_errors);
     test_run("config/workload-labels", test_workload_labels);

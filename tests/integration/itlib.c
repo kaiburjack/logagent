@@ -785,6 +785,19 @@ static void stub_file(const it_stub *s, const char *what, char *out, size_t cap)
     snprintf(out, cap, "%s/stub.%s", s->dir, what);
 }
 
+/* The header block of the request just read, so a case can ask what was sent
+ * without the stub having to understand it. */
+static void stub_save_headers(const it_stub *s, const char *head)
+{
+    char path[600];
+    stub_file(s, "headers", path, sizeof(path));
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return;
+    fputs(head, f);
+    fclose(f);
+}
+
 /* Reads one of the apiserver bodies the test set. Returns 0 when there is
  * none, which for a LIST means "no pods" rather than an error. */
 /* The stored `data` block, wrapped in the object a client expects back. */
@@ -883,6 +896,11 @@ static void stub_note(const it_stub *s, unsigned long long body_bytes, int statu
 typedef struct {
     char   method[12];
     char   path[512];
+    /* The whole header block, verbatim and terminated, so a case can assert
+     * on a header the stub itself has no opinion about -- a Content-Type, an
+     * Authorization. Truncated rather than grown: a request whose headers do
+     * not fit in four kilobytes is not one any sink here sends. */
+    char   headers[4096];
     bool   metadata_flavor;
     long   body_len;
     size_t body_have; /* what fitted in the capture buffer */
@@ -926,6 +944,10 @@ static bool stub_read_request(int fd, stub_req *req, char *bodybuf, size_t bodyc
             req->path[n] = '\0';
         }
     }
+
+    size_t hlen = end < sizeof(req->headers) ? end : sizeof(req->headers) - 1;
+    memcpy(req->headers, head, hlen);
+    req->headers[hlen] = '\0';
 
     /* The metadata server refuses to answer without this header, and so does
      * the stub: forgetting it is exactly the bug worth catching. */
@@ -1357,6 +1379,7 @@ static void stub_serve(it_stub *s, int lfd)
             int status = stub_read_status(s);
             stub_note(s, (unsigned long long)req.body_len, status);
             stub_save_body(s, body, req.body_have);
+            stub_save_headers(s, req.headers);
 
             if (status == IT_STUB_INTERIM) {
                 /* RFC 9110: an interim response is not the answer. */
@@ -1375,7 +1398,7 @@ static void stub_serve(it_stub *s, int lfd)
                     pause();
             }
 
-            char resp[1024];
+            char resp[8192];
             int  n;
 
             if (s->mode == IT_STUB_APISERVER && strstr(req.path, "/configmaps")) {
@@ -1638,7 +1661,7 @@ static void stub_serve(it_stub *s, int lfd)
                  * placeholder. Sized to fit inside `resp` along with its
                  * headers, so a reply that would not fit is truncated here
                  * rather than producing a Content-Length that lies. */
-                char        msg[512];
+                char        msg[4096];
                 const char *ctype = "application/json";
                 int         mlen  = (int)stub_read_file(s, "reply", msg, sizeof(msg));
                 if (mlen <= 0) {
@@ -1761,6 +1784,65 @@ void it_stub_token_ttl(it_stub *s, int seconds)
 {
     s->ttl = seconds;
     it_stub_respond(s, s->status);
+}
+
+/* One header out of the most recent request, by name, with the surrounding
+ * whitespace trimmed. False when the request did not carry it -- which is a
+ * thing worth asserting in its own right. */
+bool it_stub_last_header(const it_stub *s, const char *name, char *out, size_t cap)
+{
+    if (cap)
+        out[0] = '\0';
+
+    char head[4096];
+    if (stub_read_file(s, "headers", head, sizeof(head)) == 0)
+        return false;
+
+    size_t nlen = strlen(name);
+    for (const char *line = head; line && *line;) {
+        const char *eol = strstr(line, "\r\n");
+        size_t      len = eol ? (size_t)(eol - line) : strlen(line);
+        if (len > nlen && line[nlen] == ':' && strncasecmp(line, name, nlen) == 0) {
+            const char *v = line + nlen + 1;
+            size_t      vlen = len - nlen - 1;
+            while (vlen && (*v == ' ' || *v == '\t')) {
+                v++;
+                vlen--;
+            }
+            if (vlen >= cap)
+                vlen = cap ? cap - 1 : 0;
+            memcpy(out, v, vlen);
+            out[vlen] = '\0';
+            return true;
+        }
+        line = eol ? eol + 2 : NULL;
+    }
+    return false;
+}
+
+/* The path of the most recent request, query string included. */
+bool it_stub_last_path(const it_stub *s, char *out, size_t cap)
+{
+    if (cap)
+        out[0] = '\0';
+
+    char head[4096];
+    if (stub_read_file(s, "headers", head, sizeof(head)) == 0)
+        return false;
+
+    /* "METHOD /path?query HTTP/1.1" */
+    const char *sp = strchr(head, ' ');
+    if (!sp)
+        return false;
+    const char *end = strchr(sp + 1, ' ');
+    if (!end)
+        return false;
+    size_t n = (size_t)(end - sp - 1);
+    if (n == 0 || n >= cap)
+        return false;
+    memcpy(out, sp + 1, n);
+    out[n] = '\0';
+    return true;
 }
 
 size_t it_stub_last_body(const it_stub *s, char *out, size_t cap)

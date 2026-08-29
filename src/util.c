@@ -1057,3 +1057,45 @@ ssize_t base64_decode(void *dst, size_t cap, const char *src, size_t src_len)
 
     return (ssize_t)out;
 }
+
+/* The alphabet in its canonical order: six bits index straight into it. Only
+ * '+/' appears -- an encoder has to choose one spelling, and the URL-safe one
+ * would be wrong in the header this builds. */
+static const char B64_DIGIT[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                  "abcdefghijklmnopqrstuvwxyz"
+                                  "0123456789+/";
+
+ssize_t base64_encode(char *dst, size_t cap, const void *src, size_t len)
+{
+    /* Three bytes become four digits, and a remainder still costs a whole
+     * quantum because it is padded out to one. Plus the terminator. */
+    size_t need = (len + 2) / 3 * 4;
+    if (cap < need + 1)
+        return -1;
+
+    const unsigned char *p   = src;
+    size_t               out = 0;
+    size_t               i   = 0;
+    for (; i + 3 <= len; i += 3) {
+        uint32_t v = ((uint32_t)p[i] << 16) | ((uint32_t)p[i + 1] << 8) | p[i + 2];
+        dst[out++] = B64_DIGIT[(v >> 18) & 0x3f];
+        dst[out++] = B64_DIGIT[(v >> 12) & 0x3f];
+        dst[out++] = B64_DIGIT[(v >> 6) & 0x3f];
+        dst[out++] = B64_DIGIT[v & 0x3f];
+    }
+
+    /* One or two bytes left over: pad the value out to a full quantum, emit
+     * the digits that carry real bits, and '=' for the ones that do not. */
+    if (i < len) {
+        uint32_t v = (uint32_t)p[i] << 16;
+        if (i + 1 < len)
+            v |= (uint32_t)p[i + 1] << 8;
+        dst[out++] = B64_DIGIT[(v >> 18) & 0x3f];
+        dst[out++] = B64_DIGIT[(v >> 12) & 0x3f];
+        dst[out++] = i + 1 < len ? B64_DIGIT[(v >> 6) & 0x3f] : '=';
+        dst[out++] = '=';
+    }
+
+    dst[out] = '\0';
+    return (ssize_t)out;
+}

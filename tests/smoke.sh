@@ -27,6 +27,21 @@ contains() {
     fi
 }
 
+# One metric series, by name and by whichever of its labels the case cares
+# about, without spelling out the whole label set.
+#
+# Every series carries a role label as well as its own, and its position among
+# them is not ours to depend on: the assertions below named the full label set
+# and stopped matching the day the control plane gave every series a role.
+series() {
+    if printf '%s' "$2" | grep -qE "^$3\{[^}]*$4[^}]*\} $5\$"; then
+        echo "  ok   $1"
+    else
+        echo "  FAIL $1: no $3 series with $4 = $5"
+        fails=$((fails + 1))
+    fi
+}
+
 # A real configuration file, so that SIGHUP exercises an actual reload rather
 # than the "nothing to reload" path.
 CONF=/tmp/logagent-smoke.yaml
@@ -60,13 +75,13 @@ check "query string ignored" "$(curl -s "http://$ADDR/healthz?x=1")" "ok"
 
 metrics=$(curl -s "http://$ADDR/metrics")
 contains "metrics content type" "$(curl -sI "http://$ADDR/metrics")" "text/plain; version=0.0.4"
-contains "build_info" "$metrics" "logagent_build_info{version="
+contains "build_info" "$metrics" "logagent_build_info{"
 contains "uptime" "$metrics" "logagent_uptime_seconds "
-contains "rss" "$metrics" "logagent_resident_memory_bytes "
+contains "rss" "$metrics" "logagent_resident_memory_bytes{"
 contains "start_time" "$metrics" "logagent_start_time_seconds "
 
 # RSS should be a plausible number, not zero: this is the budget we design to.
-rss=$(printf '%s' "$metrics" | awk '/^logagent_resident_memory_bytes /{print $2}')
+rss=$(printf '%s' "$metrics" | awk '/^logagent_resident_memory_bytes[ {]/{print $NF}')
 if [ "$rss" -gt 100000 ] && [ "$rss" -lt 67108864 ]; then
     echo "  ok   rss plausible ($rss bytes)"
 else
@@ -88,8 +103,8 @@ kill -HUP $pid
 sleep 0.3
 contains "SIGHUP logged" "$(cat /tmp/logagent-smoke.log)" "SIGHUP"
 check "alive after SIGHUP" "$(curl -s "http://$ADDR/healthz")" "ok"
-contains "reload applied" "$(curl -s "http://$ADDR/metrics")" \
-    'logagent_config_reloads_total{outcome="applied"} 1'
+series "reload applied" "$(curl -s "http://$ADDR/metrics")" \
+    logagent_config_reloads_total 'outcome="applied"' 1
 
 # A configuration that cannot be applied must be refused, not half-applied, and
 # must never take the running agent down with it.
@@ -100,8 +115,8 @@ YAML
 kill -HUP $pid
 sleep 0.3
 check "alive after a bad reload" "$(curl -s "http://$ADDR/healthz")" "ok"
-contains "reload rejected" "$(curl -s "http://$ADDR/metrics")" \
-    'logagent_config_reloads_total{outcome="rejected"} 1'
+series "reload rejected" "$(curl -s "http://$ADDR/metrics")" \
+    logagent_config_reloads_total 'outcome="rejected"' 1
 
 kill -TERM $pid
 wait $pid

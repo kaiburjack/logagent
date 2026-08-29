@@ -1,8 +1,8 @@
 # logagent
 
 A lightweight, Kubernetes-native log agent in C. It runs as a DaemonSet on GKE, tails the
-container log files the kubelet writes, and ships them to Grafana Loki and/or Google Cloud
-Logging.
+container log files the kubelet writes, and ships them to Grafana Loki, Elasticsearch and/or
+Google Cloud Logging.
 
 It exists because the usual agents bring a runtime, a plugin system and a dependency tree far
 larger than the job needs. logagent is one statically linked binary — **975 KB**, of which 536 KB
@@ -21,14 +21,15 @@ designed to hold ~32 MB RSS while moving ~10 MB/s per node.
 | M5 | pod labels/annotations from the apiserver, or from a control plane | ✅ done |
 | M5.1 | control-plane web interface: routing overrides pushed to the fleet | ✅ done |
 | M6 | image, manifests, soak and perf against the budget | |
+| M7 | Elasticsearch sink: ECS documents, `_bulk`, per-document settling | ✅ done |
 
 What works end to end today: the agent discovers every container log file under
 `/var/log/pods`, applies include/exclude filters, tails what is left, parses the CRI format,
 reassembles partial lines, joins multiline events, lifts structure out of JSON payloads, routes
 each record by an ordered rule list, enriches it with the pod's labels from an apiserver watch,
-batches it into a Loki push (protobuf, snappy, over HTTP or TLS) or a Cloud Logging write (JSON,
-TLS, Workload Identity) or writes it as NDJSON, retries what fails, and resumes exactly where it
-left off across restarts — reloading its configuration on SIGHUP or a ConfigMap change without
+batches it into a Loki push (protobuf, snappy, over HTTP or TLS), an Elasticsearch `_bulk` (ECS
+field names, one verdict per document) or a Cloud Logging write (JSON, TLS, Workload Identity) or
+writes it as NDJSON, retries what fails, and resumes exactly where it left off across restarts — reloading its configuration on SIGHUP or a ConfigMap change without
 dropping a position.
 
 See [docs/config.md](docs/config.md) for the configuration reference.
@@ -49,6 +50,10 @@ watcher ──> tailer ──> pipeline ──> queue ──> sink_loki ──> 
   │           │           │            │        ├─ group by stream labels │
   │           │           │            │        ├─ protobuf, then snappy  │
   │           │           │            │        └─ retry until acknowledged
+  │           │           │            ├──────> sink_es   ──> http ───────┤
+  │           │           │            │          │                       │
+  │           │           │            │          ├─ ECS fields, NDJSON   │
+  │           │           │            │          └─ settle each document │
   │           │           │            └──────> sink_gcp  ──> http ───────┘
   │           │           │                       │
   │           │           │                       ├─ one JSON entry per record
@@ -232,19 +237,21 @@ src/     loop, util, log, metrics, server      the runtime
          cpserver, cpclient, cpstore           the control plane's fan-out
          lcstore                               LogConfig resources, compiled
          cpui                                  the web interface
-         sink_stdout, sink_loki, sink_gcp      the destinations
+         sink_stdout, sink_loki, sink_gcp,     the destinations
+         sink_es, eswire, httplog
          checkpoint, memstat                   remembering, and accounting
 third_party/ mbedtls/ + logagent_mbedtls_config.h
 tests/   unit/        parsers, ring, queue, config, routing, protobuf, snappy
          integration/ the real binary against real files, plus a stub server
          fuzz/        the parsers under a fuzzer, with a regression corpus
 docs/    config.md
-deploy/  dev/  kind.yaml, builder.yaml, loki.yaml, prometheus.yaml, agent.yaml
+deploy/  dev/  kind.yaml, builder.yaml, loki.yaml, elasticsearch.yaml
+               prometheus.yaml, agent.yaml
                controlplane.yaml, crds.yaml, logconfig-examples.yaml
                grafana.yaml + dashboards/, metrics-server.yaml, istio.yaml
                probes.yaml, springapp/ + loadgen/  workloads to read the logs of
 scripts/ devpod.sh, repro.sh, mkcacerts.sh, soak.sh
-         loki-check.sh, tls-check.sh, springboot-check.sh
+         loki-check.sh, es-check.sh, tls-check.sh, springboot-check.sh
          memdrill.sh, allocdrill.sh, leakdrill.sh
 ```
 

@@ -1,0 +1,152 @@
+# A single-node Elasticsearch for the development cluster.
+#
+#   kubectl apply -f deploy/dev/elasticsearch.yaml
+#   sh scripts/devpod.sh run scripts/es-check.sh     # ship, then read it back
+#
+# Not production, and not close to it: one node, no replicas, no security, and
+# a heap sized to fit beside everything else on a laptop. It exists so the
+# Elasticsearch sink can be exercised against a real server, for the reason
+# scripts/loki-check.sh gives about Loki -- a stub proves the agent sends
+# something, and only the real thing proves the bulk framing, the ECS field
+# names and the mapping are right.
+#
+# The bulk endpoint is http://elasticsearch.es-dev:9200, addressed by the short
+# service name so the pod's own search domains finish it. That is deliberate,
+# and the same choice loki.yaml makes: the GKE cluster this was developed
+# against does not use cluster.local.
+#
+# THERE IS NO INDEX TEMPLATE HERE, and that is the interesting part. Elastic
+# ships one: an index template named `logs`, matching `logs-*-*`, composing
+# `ecs@mappings` -- which types the whole ECS field set -- and `logs@settings`.
+# Point the sink at `logs-k8s-%{namespace}` and every field the agent sends is
+# already mapped, better than by hand: @timestamp as a date that accepts the
+# agent's nine fractional digits, http.response.status_code and event.duration
+# as longs, client.ip as an ip, labels.* as keywords, message as
+# match_only_text and url.original as wildcard -- the last two being types a
+# hand-written template would not have thought to use.
+#
+# Two consequences worth knowing. The name has to have two dashes in it, or it
+# does not match `logs-*-*` and gets dynamic mapping instead. And what it
+# creates is a *data stream*, which accepts only the `create` action -- which
+# is the one the sink sends, and the reason it sends it.
+#
+# To add to that mapping rather than replace it, define the component template
+# `logs@custom`: the built-in composes it and tolerates it being absent, which
+# is Elastic's designated extension point and about a tenth of the YAML that
+# owning the whole template would be.
+#
+# Security is off. Reaching port 9200 is authority to read and delete every
+# log the cluster has collected -- the same grant the unauthenticated Grafana
+# beside it carries, in a cluster that holds nothing anybody minds losing.
+# This is the setting to change first if that stops being true.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: es-dev
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: elasticsearch
+  namespace: es-dev
+data:
+  elasticsearch.yml: |
+    cluster.name: logagent-dev
+    network.host: 0.0.0.0
+
+    # One node that forms its own cluster and skips the bootstrap checks.
+    # Those checks are right for a real deployment and wrong for this one:
+    # every single one of them is about a setting we have deliberately not
+    # made production-shaped.
+    discovery.type: single-node
+
+    # No TLS, no users, no API keys. The sink can do all three -- there are
+    # integration cases for basic auth and for an API key -- and turning them
+    # on here would mean a Secret to mint and rotate for a server that holds
+    # test data on a laptop.
+    xpack.security.enabled: false
+
+    # Nothing here is worth a licence check or a phone call home.
+    xpack.license.self_generated.type: basic
+    xpack.monitoring.collection.enabled: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: elasticsearch
+  namespace: es-dev
+spec:
+  selector: {app: elasticsearch}
+  ports:
+    - {name: http, port: 9200, targetPort: 9200}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: elasticsearch
+  namespace: es-dev
+spec:
+  replicas: 1
+  strategy: {type: Recreate}   # one volume, one writer
+  selector:
+    matchLabels: {app: elasticsearch}
+  template:
+    metadata:
+      labels: {app: elasticsearch}
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      containers:
+        - name: elasticsearch
+          # The current release, and the -wolfi variant of it: Elastic's
+          # hardened image, built on Chainguard's base rather than on UBI.
+          # It is 742MB against 759MB, which is not the point -- a bundled JDK
+          # and Lucene are most of both, and the base OS is the rounding error.
+          # The point is the package set that is not in it.
+          #
+          # The version is not incidental. 8.17 bundles a JDK that dies with
+          # SIGILL on its first native call under this hypervisor: the guest
+          # advertises SVE2, the SVE vector-length probe fails, and that JDK
+          # crashed rather than coped. The JDK in 9.5 copes -- it warns and
+          # disables SVE -- and the flag below says so up front rather than
+          # leaving that warning in the log of every start.
+          image: docker.elastic.co/elasticsearch/elasticsearch-wolfi:9.5.2
+          imagePullPolicy: IfNotPresent
+          env:
+            # A gigabyte each way. The JVM wants the two equal, and this
+            # cluster has five other workloads on the same virtual machine.
+            - {name: ES_JAVA_OPTS, value: "-Xms1g -Xmx1g -XX:UseSVE=0"}
+            - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
+          ports:
+            - {containerPort: 9200}
+          # Elasticsearch takes the better part of a minute to come up on this
+          # hardware, and a liveness probe that starts before it has finished
+          # is a restart loop rather than a health check.
+          startupProbe:
+            httpGet: {path: /_cluster/health, port: 9200}
+            periodSeconds: 3
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /_cluster/health, port: 9200}
+            periodSeconds: 10
+            failureThreshold: 6
+          volumeMounts:
+            - {name: conf, mountPath: /usr/share/elasticsearch/config/elasticsearch.yml, subPath: elasticsearch.yml}
+            - {name: data, mountPath: /usr/share/elasticsearch/data}
+          resources:
+            requests: {cpu: 200m, memory: 1500Mi}
+      volumes:
+        - name: conf
+          configMap: {name: elasticsearch}
+        - name: data
+          persistentVolumeClaim: {claimName: elasticsearch-data}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: elasticsearch-data
+  namespace: es-dev
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 5Gi}

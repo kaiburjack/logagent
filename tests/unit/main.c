@@ -27,6 +27,8 @@ int main(void)
         { "matching", suite_matching },
         { "redact", suite_redact },
         { "checkpoint", suite_checkpoint },
+        { "es", suite_es },
+        { "httplog", suite_httplog },
     };
 
     for (size_t i = 0; i < sizeof(suites) / sizeof(suites[0]); i++) {

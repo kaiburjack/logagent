@@ -15,6 +15,8 @@ void suite_multiline(void);
 void suite_parse(void);
 void suite_route(void);
 void suite_config(void);
+void suite_es(void);
+void suite_httplog(void);
 void suite_proto(void);
 void suite_snappy(void);
 void suite_text(void);

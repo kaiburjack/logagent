@@ -39,6 +39,7 @@
 #include "gcemeta.h"
 #include "grpc.h"
 #include "http.h"
+#include "httplog.h"
 #include "json.h"
 #include "log.h"
 #include "proto.h"
@@ -92,16 +93,16 @@
 #define PB_VALUE_STRING  3
 #define PB_VALUE_BOOL    4
 
-#define PB_HR_METHOD    1
-#define PB_HR_URL       2
-#define PB_HR_REQ_SIZE  3
-#define PB_HR_STATUS    4
-#define PB_HR_RESP_SIZE 5
-#define PB_HR_UA        6
-#define PB_HR_REMOTE_IP 7
-#define PB_HR_REFERER   8
+#define PB_HTTPLOG_METHOD    1
+#define PB_HTTPLOG_URL       2
+#define PB_HTTPLOG_REQ_SIZE  3
+#define PB_HTTPLOG_STATUS    4
+#define PB_HTTPLOG_RESP_SIZE 5
+#define PB_HTTPLOG_UA        6
+#define PB_HTTPLOG_REMOTE_IP 7
+#define PB_HTTPLOG_REFERER   8
 #define PB_HR_LATENCY   14
-#define PB_HR_PROTOCOL  15
+#define PB_HTTPLOG_PROTOCOL  15
 
 /* The API's own ceilings, from the Cloud Logging quota documentation: 10 MB
  * per request and 1000 entries. The configured batch limits are clamped to
@@ -393,148 +394,7 @@ static size_t put_u64(char *p, uint64_t v)
 
 /* ---------------------------------------------------------- httpRequest -- */
 
-/* Cloud Logging models an HTTP request natively: the log viewer renders it as
- * a request rather than as prose, and `httpRequest.status >= 500` is a query.
- * The access-log parsers already lift every part of it, so the only work here
- * is saying which lifted name means which field.
- *
- * The values arrive as text with no type and no unit, so each one is checked
- * before it is believed, and the whole mapping is gated on a method or a
- * status being present. That gate is what keeps an application's `duration=`
- * out of a latency it never meant: a logfmt line with neither is not an
- * access log, whatever else it happens to carry. */
-enum {
-    HR_METHOD,
-    HR_URL,
-    HR_PROTOCOL,
-    HR_STATUS,
-    HR_REQ_SIZE,
-    HR_RESP_SIZE,
-    HR_LATENCY_MS,
-    HR_UA,
-    HR_REMOTE_IP,
-    HR_REFERER,
-    HR_COUNT
-};
-
-static const struct {
-    const char *name;
-    uint8_t     len;
-    uint8_t     slot;
-} HTTP_FIELDS[] = {
-    { "method", 6, HR_METHOD },          { "path", 4, HR_URL },
-    { "protocol", 8, HR_PROTOCOL },      { "response_code", 13, HR_STATUS },
-    { "status", 6, HR_STATUS },          { "bytes_received", 14, HR_REQ_SIZE },
-    { "bytes_sent", 10, HR_RESP_SIZE },  { "bytes", 5, HR_RESP_SIZE },
-    /* Both spellings are milliseconds where our parsers produce them: envoy
-     * writes the request duration bare, haproxy names its unit. A value that
-     * is not a whole number of them -- "31.2ms" out of a logfmt line -- fails
-     * the digit check below and stays an ordinary field. */
-    { "duration", 8, HR_LATENCY_MS },    { "duration_ms", 11, HR_LATENCY_MS },
-    { "user_agent", 10, HR_UA },         { "remote_addr", 11, HR_REMOTE_IP },
-    { "referer", 7, HR_REFERER },
-};
-
-typedef struct {
-    const char *v;
-    uint32_t    len;
-} hr_val;
-
-/* Which HTTP_FIELDS entries a key could possibly be, indexed by its first
- * byte. Thirteen name comparisons per field per record is most of what
- * http_slots() costs, and almost all of them are answered by one byte: a log
- * line's fields are mostly `level`, `msg`, `caller`, `tenant`, none of which
- * can begin any of these names.
- *
- * Built from the table rather than written out beside it, because a hand-kept
- * copy of a table's first letters is a thing that goes stale the first time
- * somebody adds a row. */
-static uint16_t HF_FIRST[256];
-
-static void http_fields_index(void)
-{
-    for (size_t k = 0; k < LA_ARRAY_LEN(HTTP_FIELDS); k++)
-        HF_FIRST[(unsigned char)HTTP_FIELDS[k].name[0]] |= (uint16_t)(1u << k);
-}
-
-static bool all_digits(const char *s, uint32_t n)
-{
-    if (n == 0 || n > 19)
-        return false;
-    for (uint32_t i = 0; i < n; i++)
-        if (s[i] < '0' || s[i] > '9')
-            return false;
-    return true;
-}
-
-/* An HTTP method as the access logs write it: a short run of capitals. */
-static bool looks_like_method(const char *s, uint32_t n)
-{
-    if (n < 3 || n > 10)
-        return false;
-    for (uint32_t i = 0; i < n; i++)
-        if (s[i] < 'A' || s[i] > 'Z')
-            return false;
-    return true;
-}
-
-/* Fills the slots from the record's fields and returns a mask of the field
- * indices it took, so the payload below can leave them out rather than say
- * everything twice. Zero means this is not an HTTP record and nothing was
- * taken. */
-static uint64_t http_slots(const record *r, hr_val *slot)
-{
-    record_field_iter it;
-    log_field         f;
-    uint64_t          consumed = 0;
-    unsigned          idx      = 0;
-
-    for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
-        if (idx >= 64)
-            break; /* the mask cannot describe it, so it stays a field */
-
-        /* One lookup rejects a key that cannot be any of them, and narrows the
-         * rest to the entries that share its first letter. */
-        uint16_t candidates = f.key_len ? HF_FIRST[(unsigned char)f.key[0]] : 0;
-        while (candidates) {
-            size_t k = (size_t)__builtin_ctz(candidates);
-            candidates &= (uint16_t)(candidates - 1);
-            if (f.key_len != HTTP_FIELDS[k].len ||
-                memcmp(f.key, HTTP_FIELDS[k].name, f.key_len) != 0)
-                continue;
-            unsigned s = HTTP_FIELDS[k].slot;
-            if (slot[s].v || f.val_len == 0)
-                break; /* first spelling wins; an empty value says nothing */
-
-
-            bool ok = true;
-            switch (s) {
-            case HR_METHOD:   ok = looks_like_method(f.val, f.val_len); break;
-            case HR_STATUS:   ok = f.val_len == 3 && all_digits(f.val, 3) &&
-                                   f.val[0] >= '1' && f.val[0] <= '5';
-                              break;
-            case HR_REQ_SIZE:
-            case HR_RESP_SIZE:
-            case HR_LATENCY_MS: ok = all_digits(f.val, f.val_len); break;
-            default: break; /* the string fields are whatever they are */
-            }
-            if (!ok)
-                break;
-
-            slot[s].v   = f.val;
-            slot[s].len = f.val_len;
-            consumed |= UINT64_C(1) << idx;
-            break;
-        }
-    }
-
-    /* Neither a method nor a status: not a request, whatever else matched. */
-    if (!slot[HR_METHOD].v && !slot[HR_STATUS].v)
-        return 0;
-    return consumed;
-}
-
-static int put_hr_str(buf *b, bool *any, const char *key, const hr_val *v)
+static int put_hr_str(buf *b, bool *any, const char *key, const httplog_val *v)
 {
     if (!v->v)
         return 0;
@@ -545,39 +405,39 @@ static int put_hr_str(buf *b, bool *any, const char *key, const hr_val *v)
     return put_json_str(b, v->v, v->len);
 }
 
-static int encode_http_request(buf *b, const hr_val *slot)
+static int encode_http_request(buf *b, const httplog_val *slot)
 {
     bool any = false;
 
     if (buf_puts_lit(b, "\"httpRequest\":{") != 0)
         return -1;
-    if (put_hr_str(b, &any, "requestMethod", &slot[HR_METHOD]) != 0 ||
-        put_hr_str(b, &any, "requestUrl", &slot[HR_URL]) != 0 ||
-        put_hr_str(b, &any, "protocol", &slot[HR_PROTOCOL]) != 0 ||
-        put_hr_str(b, &any, "userAgent", &slot[HR_UA]) != 0 ||
-        put_hr_str(b, &any, "remoteIp", &slot[HR_REMOTE_IP]) != 0 ||
-        put_hr_str(b, &any, "referer", &slot[HR_REFERER]) != 0)
+    if (put_hr_str(b, &any, "requestMethod", &slot[HTTPLOG_METHOD]) != 0 ||
+        put_hr_str(b, &any, "requestUrl", &slot[HTTPLOG_URL]) != 0 ||
+        put_hr_str(b, &any, "protocol", &slot[HTTPLOG_PROTOCOL]) != 0 ||
+        put_hr_str(b, &any, "userAgent", &slot[HTTPLOG_UA]) != 0 ||
+        put_hr_str(b, &any, "remoteIp", &slot[HTTPLOG_REMOTE_IP]) != 0 ||
+        put_hr_str(b, &any, "referer", &slot[HTTPLOG_REFERER]) != 0)
         return -1;
 
     /* status is an int32 and goes bare; the two sizes are int64, which
      * proto3's JSON mapping writes as strings -- which is also how they
      * arrived. */
-    if (slot[HR_STATUS].v) {
+    if (slot[HTTPLOG_STATUS].v) {
         if (buf_puts(b, any ? ",\"status\":" : "\"status\":") != 0 ||
-            buf_append(b, slot[HR_STATUS].v, slot[HR_STATUS].len) != 0)
+            buf_append(b, slot[HTTPLOG_STATUS].v, slot[HTTPLOG_STATUS].len) != 0)
             return -1;
         any = true;
     }
-    if (put_hr_str(b, &any, "requestSize", &slot[HR_REQ_SIZE]) != 0 ||
-        put_hr_str(b, &any, "responseSize", &slot[HR_RESP_SIZE]) != 0)
+    if (put_hr_str(b, &any, "requestSize", &slot[HTTPLOG_REQ_SIZE]) != 0 ||
+        put_hr_str(b, &any, "responseSize", &slot[HTTPLOG_RESP_SIZE]) != 0)
         return -1;
 
     /* A Duration, which the API spells in seconds with a fractional part. */
-    if (slot[HR_LATENCY_MS].v) {
+    if (slot[HTTPLOG_LATENCY_MS].v) {
         char     num[24];
         uint64_t ms = 0;
-        for (uint32_t i = 0; i < slot[HR_LATENCY_MS].len; i++)
-            ms = ms * 10 + (uint64_t)(slot[HR_LATENCY_MS].v[i] - '0');
+        for (uint32_t i = 0; i < slot[HTTPLOG_LATENCY_MS].len; i++)
+            ms = ms * 10 + (uint64_t)(slot[HTTPLOG_LATENCY_MS].v[i] - '0');
         size_t n = put_u64(num, ms / 1000);
         num[n++] = '.';
         uint64_t rem = ms % 1000;
@@ -982,50 +842,41 @@ static int encode_resource_pb(gcp_sink *gs, buf *b, const record *r)
     return pb_end(b, m);
 }
 
-/* Digits to a number, for the slots http_slots already checked are digits. */
-static uint64_t hr_number(const hr_val *v)
-{
-    uint64_t n = 0;
-    for (uint32_t i = 0; i < v->len; i++)
-        n = n * 10 + (uint64_t)(v->v[i] - '0');
-    return n;
-}
-
-static int put_hr_bytes(buf *b, uint32_t field, const hr_val *v)
+static int put_hr_bytes(buf *b, uint32_t field, const httplog_val *v)
 {
     if (!v->v)
         return 0;
     return put_text_pb(b, field, v->v, v->len);
 }
 
-static int encode_http_request_pb(buf *b, const hr_val *slot)
+static int encode_http_request_pb(buf *b, const httplog_val *slot)
 {
     size_t m;
     if (pb_begin(b, PB_ENTRY_HTTP_REQUEST, &m) != 0)
         return -1;
 
-    if (put_hr_bytes(b, PB_HR_METHOD, &slot[HR_METHOD]) != 0 ||
-        put_hr_bytes(b, PB_HR_URL, &slot[HR_URL]) != 0 ||
-        put_hr_bytes(b, PB_HR_PROTOCOL, &slot[HR_PROTOCOL]) != 0 ||
-        put_hr_bytes(b, PB_HR_UA, &slot[HR_UA]) != 0 ||
-        put_hr_bytes(b, PB_HR_REMOTE_IP, &slot[HR_REMOTE_IP]) != 0 ||
-        put_hr_bytes(b, PB_HR_REFERER, &slot[HR_REFERER]) != 0)
+    if (put_hr_bytes(b, PB_HTTPLOG_METHOD, &slot[HTTPLOG_METHOD]) != 0 ||
+        put_hr_bytes(b, PB_HTTPLOG_URL, &slot[HTTPLOG_URL]) != 0 ||
+        put_hr_bytes(b, PB_HTTPLOG_PROTOCOL, &slot[HTTPLOG_PROTOCOL]) != 0 ||
+        put_hr_bytes(b, PB_HTTPLOG_UA, &slot[HTTPLOG_UA]) != 0 ||
+        put_hr_bytes(b, PB_HTTPLOG_REMOTE_IP, &slot[HTTPLOG_REMOTE_IP]) != 0 ||
+        put_hr_bytes(b, PB_HTTPLOG_REFERER, &slot[HTTPLOG_REFERER]) != 0)
         return -1;
 
     /* The three that stop being text. Over REST these are a bare int and two
      * strings, because that is what proto3's JSON mapping does with an int64;
      * here they are what they always were. */
-    if (slot[HR_STATUS].v && pb_int32(b, PB_HR_STATUS, (int32_t)hr_number(&slot[HR_STATUS])) != 0)
+    if (slot[HTTPLOG_STATUS].v && pb_int32(b, PB_HTTPLOG_STATUS, (int32_t)httplog_number(&slot[HTTPLOG_STATUS])) != 0)
         return -1;
-    if (slot[HR_REQ_SIZE].v &&
-        pb_int64(b, PB_HR_REQ_SIZE, (int64_t)hr_number(&slot[HR_REQ_SIZE])) != 0)
+    if (slot[HTTPLOG_REQ_SIZE].v &&
+        pb_int64(b, PB_HTTPLOG_REQ_SIZE, (int64_t)httplog_number(&slot[HTTPLOG_REQ_SIZE])) != 0)
         return -1;
-    if (slot[HR_RESP_SIZE].v &&
-        pb_int64(b, PB_HR_RESP_SIZE, (int64_t)hr_number(&slot[HR_RESP_SIZE])) != 0)
+    if (slot[HTTPLOG_RESP_SIZE].v &&
+        pb_int64(b, PB_HTTPLOG_RESP_SIZE, (int64_t)httplog_number(&slot[HTTPLOG_RESP_SIZE])) != 0)
         return -1;
 
-    if (slot[HR_LATENCY_MS].v) {
-        uint64_t ms = hr_number(&slot[HR_LATENCY_MS]);
+    if (slot[HTTPLOG_LATENCY_MS].v) {
+        uint64_t ms = httplog_number(&slot[HTTPLOG_LATENCY_MS]);
         if (encode_time_pb(b, PB_HR_LATENCY, ms / 1000, (uint32_t)((ms % 1000) * 1000000u)) != 0)
             return -1;
     }
@@ -1169,8 +1020,8 @@ static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r)
     if (sev && pb_int32(b, PB_ENTRY_SEVERITY, sev) != 0)
         return -1;
 
-    hr_val   slot[HR_COUNT] = { { 0 } };
-    uint64_t consumed       = http_slots(r, slot);
+    httplog_val   slot[HTTPLOG_COUNT] = { { 0 } };
+    uint64_t consumed       = httplog_slots(r, slot);
     if (consumed && encode_http_request_pb(b, slot) != 0)
         return -1;
 
@@ -1298,8 +1149,8 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
 
     /* An access log says what it is: give Cloud Logging the request rather
      * than a bag of strings that happen to describe one. */
-    hr_val   slot[HR_COUNT] = { { 0 } };
-    uint64_t consumed       = http_slots(r, slot);
+    httplog_val   slot[HTTPLOG_COUNT] = { { 0 } };
+    uint64_t consumed       = httplog_slots(r, slot);
     if (consumed && (buf_puts_lit(b, ",") != 0 || encode_http_request(b, slot) != 0))
         return -1;
 
@@ -1997,7 +1848,6 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
     if (!gs)
         return NULL;
 
-    http_fields_index();
 
     gs->loop             = l;
     gs->transport        = sc->grpc ? GCP_TRANSPORT_GRPC : GCP_TRANSPORT_REST;

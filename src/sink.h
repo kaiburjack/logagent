@@ -113,4 +113,9 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node);
  * across nodes writing the same inode number, which cannot happen anyway. */
 sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node);
 
+/* node becomes host.name and kubernetes.node.name on every document, and is
+ * available to the index template as %{node}. An empty or missing one simply
+ * leaves those fields out. */
+sink *sink_es_new(const sink_config *sc, evloop *l, const char *node);
+
 #endif /* LOGAGENT_SINK_H */

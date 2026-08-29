@@ -1712,6 +1712,1264 @@ static void scenario_loki_flushes_when_stalled(void)
 }
 
 
+
+/* --------------------------------------------------------- elasticsearch -- */
+
+/* The stub answers every bulk request the way a healthy Elasticsearch does.
+ * It has to be told to: the default reply is a plain-text placeholder, and a
+ * bulk response that cannot be parsed is one the sink will not settle records
+ * from -- which is the correct behaviour and a hung test. */
+static void es_stub_start(it_stub *s, int port, const env *e, int status)
+{
+    CHECK(it_stub_start(s, port, e->root, status));
+    it_stub_set_reply(s, "{\"took\":3,\"errors\":false}");
+}
+
+/* The index and the batching are part of `extra` rather than fixed here: a
+ * YAML map cannot carry the same key twice, and the cases below disagree about
+ * both. ES_DEFAULTS is what a case says when it has no opinion. */
+#define ES_DEFAULTS "    index: logs-k8s\n    batch_timeout: 100ms\n"
+
+static void es_config(env *e, int stub_port, const char *extra)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "%s"
+               "routes:\n"
+               "  - { match: {}, sinks: [es] }\n",
+               stub_port, extra);
+}
+
+/* The happy path: records leave the queue, become NDJSON, and are only counted
+ * as sent once the response has said which of them landed. */
+static void scenario_es_delivers(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    write_lines(log, 5, "hello from the es sink");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 5, 5000));
+    CHECK(it_stub_requests(&stub) >= 1);
+
+    /* NDJSON, and said to be: Elasticsearch refuses a bulk body sent as
+     * anything else, and it is the one header this sink cannot get wrong. */
+    char ctype[64] = "";
+    CHECK(it_stub_last_header(&stub, "Content-Type", ctype, sizeof(ctype)));
+    CHECK_STR(ctype, "application/x-ndjson");
+    /* Nothing configured a credential, so nothing should be claiming one. */
+    char auth[64] = "";
+    CHECK(!it_stub_last_header(&stub, "Authorization", auth, sizeof(auth)));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+    /* create, not index: it is the only action a data stream takes, and on a
+     * plain index with no _id the two do the same thing. */
+    CHECK(strstr(body, "{\"create\":{\"_index\":\"logs-k8s\"}}\n") != NULL);
+    CHECK(strstr(body, "\"message\":\"hello from the es sink\"") != NULL);
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* The field names are ECS, because that is the whole reason to send to
+ * Elasticsearch rather than anywhere else: Kibana's index templates and its
+ * dashboards are written against these spellings and no others. */
+static void scenario_es_ecs_fields(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stderr", "F",
+                  "{\"level\":\"warn\",\"msg\":\"disk filling up\",\"free_pct\":7}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+
+    CHECK(strstr(body, "\"@timestamp\":\"2026-") != NULL);
+    /* "warn" is what the application wrote; ECS spells the level in lower
+     * case and calls that one warning. */
+    CHECK(strstr(body, "\"log.level\":\"warning\"") != NULL);
+    CHECK(strstr(body, "\"stream\":\"stderr\"") != NULL);
+    CHECK(strstr(body, "\"kubernetes.namespace\":\"prod\"") != NULL);
+    CHECK(strstr(body, "\"kubernetes.pod.name\":\"api-0\"") != NULL);
+    CHECK(strstr(body, "\"kubernetes.container.name\":\"app\"") != NULL);
+    /* Both spellings of the container, because generic dashboards read the
+     * short one and the Kubernetes ones read the other. */
+    CHECK(strstr(body, "\"container.name\":\"app\"") != NULL);
+    CHECK(strstr(body, "\"message\":\"disk filling up\"") != NULL);
+
+    /* A lifted field nobody asked for by name goes under labels, and goes as
+     * a string: the first document to carry a field decides its mapping for
+     * the life of the index, and a number that arrives as text later is a
+     * mapper_parsing_exception rather than a coercion. */
+    CHECK(strstr(body, "\"labels.free_pct\":\"7\"") != NULL);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* One request, two indices. The action line carries the name, so a template
+ * that splits by namespace costs nothing on the wire -- which is the reason
+ * this sink has no grouping pass and the Loki one does. */
+static void scenario_es_index_template(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *a = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *b = it_make_container_dir(e.root, "demo", "web-0", UID_B, "web", "0.log");
+    /* The batch goes when it is full and not before, so all four documents
+     * are in one request and the assertion below is about one body. */
+    es_config(&e, port,
+              "    index: \"logs-k8s-%{namespace}\"\n"
+              "    batch_entries: 4\n"
+              "    batch_timeout: 30s\n");
+    env_start_config(&e);
+
+    write_lines(a, 2, "from prod");
+    write_lines(b, 2, "from demo");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 4, 10000));
+    CHECK_U64(it_stub_requests(&stub), 1);
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "\"_index\":\"logs-k8s-prod\"") != NULL);
+    CHECK(strstr(body, "\"_index\":\"logs-k8s-demo\"") != NULL);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(a);
+    free(b);
+    env_done(&e);
+}
+
+/* label_fields promotes a lifted field to the top level, where an index
+ * template can give it a type. Everything else stays under labels. */
+static void scenario_es_label_fields(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS "    label_fields: [response_code]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"served\",\"response_code\":\"503\",\"note\":\"kept\"}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "\"response_code\":\"503\"") != NULL);
+    /* Promoted means promoted, not copied: one place to query it from. */
+    CHECK(strstr(body, "\"labels.response_code\"") == NULL);
+    CHECK(strstr(body, "\"labels.note\":\"kept\"") != NULL);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* THE scenario this sink exists for. _bulk answers 200 and then refuses part
+ * of the batch with 429, which is Elasticsearch asking for less load rather
+ * than an outage. What landed is settled; what was refused is held and sent
+ * again -- alone. Retrying the whole batch would duplicate the two that
+ * succeeded, and dropping it would lose the one that was only deferred. */
+static void scenario_es_retries_only_the_rejected(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    /* Item order is request order -- the API guarantees it, and that
+     * correspondence is what lets a response settle records one at a time. */
+    it_stub_set_reply(&stub,
+                      "{\"took\":4,\"errors\":true,\"items\":["
+                      "{\"create\":{\"status\":201}},"
+                      "{\"create\":{\"status\":429,\"error\":{\"type\":"
+                      "\"es_rejected_execution_exception\"}}},"
+                      "{\"create\":{\"status\":201}}]}");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    /* Three per batch and no timeout worth waiting for, so the first request
+     * holds exactly the three documents the reply above describes. */
+    es_config(&e, port,
+              "    index: logs-k8s\n    batch_entries: 3\n    batch_timeout: 30s\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "alpha");
+    it_append_cri(log, TS, "stdout", "F", "bravo");
+    it_append_cri(log, TS, "stdout", "F", "charlie");
+
+    CHECK(it_wait_metric(e.port, "logagent_es_items_rejected_total{sink=\"es\"}", 1, 10000));
+
+    unsigned long long sent = 0, dropped = 0;
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent));
+    CHECK_U64(sent, 2);
+    /* Refused for load is not lost. That distinction is the whole reason
+     * these are two different counters. */
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    /* The server relents, and the one document it deferred goes again. */
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 15000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "bravo") != NULL);
+    CHECK(strstr(body, "alpha") == NULL);
+    CHECK(strstr(body, "charlie") == NULL);
+
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* The other half of a partial success: a document Elasticsearch will never
+ * accept. A mapping conflict is exactly as wrong next time, so retrying it
+ * would wedge the sink behind one bad line -- it is dropped, counted and
+ * named, and the rest of the batch is delivered. */
+static void scenario_es_drops_a_rejected_document(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    it_stub_set_reply(&stub,
+                      "{\"took\":4,\"errors\":true,\"items\":["
+                      "{\"create\":{\"status\":201}},"
+                      "{\"create\":{\"status\":400,\"error\":{\"type\":"
+                      "\"document_parsing_exception\"}}},"
+                      "{\"create\":{\"status\":201}}]}");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port,
+              "    index: logs-k8s\n    batch_entries: 3\n    batch_timeout: 30s\n");
+    env_start_config(&e);
+
+    write_lines(log, 3, "one of these has nowhere to go");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", 1, 10000));
+
+    unsigned long long sent = 0, rejected = 0;
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent));
+    CHECK_U64(sent, 2);
+    it_metric(e.port, "logagent_es_items_rejected_total{sink=\"es\"}", &rejected);
+    CHECK_U64(rejected, 0);
+    /* And the batch is finished with: nothing is sent a second time. */
+    CHECK_U64(it_stub_requests(&stub), 1);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A 5xx is the server having a bad day and says nothing about the batch, so
+ * the batch waits and goes again. */
+static void scenario_es_retries_5xx(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 503);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    write_lines(log, 3, "this will not land the first time");
+
+    CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 1, 10000));
+
+    unsigned long long sent = 0, dropped = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent);
+    CHECK_U64(sent, 0);
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    /* Nothing was dropped while it failed, and everything arrives once it
+     * stops failing. */
+    it_stub_respond(&stub, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 15000));
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A 4xx about the request itself will fail the same way for as long as the
+ * agent runs. The batch is dropped rather than retried for ever, and counted
+ * so that it is not a silent loss. */
+static void scenario_es_drops_4xx(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 400);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    write_lines(log, 2, "the server does not want this");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", 2, 10000));
+
+    unsigned long long sent = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent);
+    CHECK_U64(sent, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* Basic auth, from a file, because the password belongs in a Secret and not
+ * in the ConfigMap beside the routing rules. */
+static void scenario_es_basic_auth(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char pwfile[512];
+    snprintf(pwfile, sizeof(pwfile), "%s/espw", e.root);
+    FILE *f = fopen(pwfile, "w");
+    CHECK(f != NULL);
+    if (f) {
+        /* With the trailing newline a Secret mounted from YAML tends to
+         * carry, which must not become part of the password. */
+        fputs("s3cr3t\n", f);
+        fclose(f);
+    }
+
+    char extra[768];
+    snprintf(extra, sizeof(extra),
+             ES_DEFAULTS "    username: elastic\n    password_file: %s\n", pwfile);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, extra);
+    env_start_config(&e);
+
+    write_lines(log, 1, "authenticated");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+
+    char auth[256] = "";
+    CHECK(it_stub_last_header(&stub, "Authorization", auth, sizeof(auth)));
+    /* base64("elastic:s3cr3t"), which is the whole of what basic auth is. */
+    CHECK_STR(auth, "Basic ZWxhc3RpYzpzM2NyM3Q=");
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* An API key travels as Elastic already encoded it: a file read and a header,
+ * with nothing for this agent to get wrong in between. */
+static void scenario_es_api_key(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char keyfile[512];
+    snprintf(keyfile, sizeof(keyfile), "%s/eskey", e.root);
+    FILE *f = fopen(keyfile, "w");
+    CHECK(f != NULL);
+    if (f) {
+        fputs("VnVhQ2ZHY0JDZGJrUW05WEZXalI6dVAwX1JPWDN\n", f);
+        fclose(f);
+    }
+
+    char extra[768];
+    snprintf(extra, sizeof(extra), ES_DEFAULTS "    api_key_file: %s\n", keyfile);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, extra);
+    env_start_config(&e);
+
+    write_lines(log, 1, "keyed");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+
+    char auth[256] = "";
+    CHECK(it_stub_last_header(&stub, "Authorization", auth, sizeof(auth)));
+    CHECK_STR(auth, "ApiKey VnVhQ2ZHY0JDZGJrUW05WEZXalI6dVAwX1JPWDN");
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A 200 whose items cannot be lined up with the batch settles nothing. The
+ * documents go again -- which can duplicate, and is the at-least-once
+ * contract -- rather than being released on the strength of a response we
+ * could not read. */
+static void scenario_es_unreadable_response_is_not_a_verdict(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":true,\"items\":[]}");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    write_lines(log, 2, "the answer does not name these");
+
+    CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 1, 10000));
+
+    unsigned long long sent = 0, dropped = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent);
+    CHECK_U64(sent, 0);
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 15000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* NDJSON is newline-delimited, which makes the framing hostage to every byte
+ * of every log line: one unescaped newline inside a document and the server
+ * reads the rest of it as a fresh action line. So the bytes that break it are
+ * fed in on purpose -- a raw newline lifted out of a JSON payload, a control
+ * character, a quote, a backslash, and a byte that is not UTF-8 at all. */
+static void scenario_es_hostile_bytes(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, "    index: logs-k8s\n    batch_entries: 2\n    batch_timeout: 30s\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "a quote \" a backslash \\ and a bad \xff byte");
+    /* Escaped in the log line, real by the time the sink sees it: the JSON
+     * lifter decodes them, so the message genuinely contains a newline and a
+     * control character. The dotted key is the other half -- a dot in a field
+     * name is a nesting instruction to Elasticsearch, not a character. */
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"line one\\nline two\",\"a.b\":\"dotted\",\"c\":\"x\\u0001y\"}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 10000));
+
+    static char body[64 * 1024];
+    size_t      n = it_stub_last_body(&stub, body, sizeof(body));
+    CHECK(n > 0);
+
+    /* Two documents, so four lines and not one more: this is the assertion
+     * the whole case exists for. */
+    size_t newlines = 0;
+    for (size_t i = 0; i < n; i++)
+        if (body[i] == '\n')
+            newlines++;
+    CHECK_U64(newlines, 4);
+    CHECK(n > 0 && body[n - 1] == '\n');
+
+    /* The newline travelled as an escape, which is why the count above holds. */
+    CHECK(strstr(body, "line one\\nline two") != NULL);
+    CHECK(strstr(body, "\\u0001") != NULL);
+    CHECK(strstr(body, "\\\"") != NULL);
+    /* A byte that is not UTF-8 becomes the replacement character rather than
+     * being passed through: Elasticsearch rejects a document it cannot decode,
+     * and it rejects the whole request along with it. */
+    CHECK(strstr(body, "\xef\xbf\xbd") != NULL);
+    /* And the dot in the key is gone, so "a" cannot become an object here and
+     * a string somewhere else. */
+    CHECK(strstr(body, "\"labels.a_b\":\"dotted\"") != NULL);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* The request line: filter_path is what keeps a thousand-document response
+ * small enough to read, and pipeline is how a cluster runs its own enrichment
+ * over what arrives. Both are query parameters, so both are assertable. */
+static void scenario_es_request_path(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS "    pipeline: \"my enrich\"\n");
+    env_start_config(&e);
+
+    write_lines(log, 1, "piped");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+
+    char path[512] = "";
+    CHECK(it_stub_last_path(&stub, path, sizeof(path)));
+    CHECK(strncmp(path, "/_bulk?", 7) == 0);
+    /* Without this the response carries every field of every item, which is
+     * the difference between thirty bytes a document and a hundred and fifty. */
+    CHECK(strstr(path, "filter_path=took,errors,items.*.status,items.*.error.type") != NULL);
+    /* Escaped, because a pipeline name is not obliged to be URL-safe and a
+     * space would otherwise end the query. */
+    CHECK(strstr(path, "pipeline=my%20enrich") != NULL);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A placeholder whose value the agent does not have. Pods without an `app`
+ * label are ordinary, and an index name is required, so the name says so
+ * rather than the record being dropped for it. */
+static void scenario_es_index_placeholder_is_unknown(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    /* Nothing is enriching anything here, so the workload labels are absent --
+     * which is also what every record looks like before the apiserver has
+     * been heard from. */
+    es_config(&e, port, "    index: \"logs-%{app}\"\n    batch_timeout: 100ms\n");
+    env_start_config(&e);
+
+    write_lines(log, 2, "no app label anywhere");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "\"_index\":\"logs-unknown\"") != NULL);
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* An access log, in ECS's own fields. This is what makes Kibana render the
+ * line as a request rather than as prose, and it is the one place in the
+ * document where values are not strings. */
+static void scenario_es_http_request(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS "    label_fields: [response_code]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"served\",\"method\":\"GET\",\"path\":\"/healthz\","
+                  "\"protocol\":\"HTTP/1.1\",\"response_code\":\"503\","
+                  "\"bytes_received\":\"0\",\"bytes_sent\":\"1234\",\"duration_ms\":\"42\","
+                  "\"user_agent\":\"curl/8.4.0\",\"remote_addr\":\"10.244.2.7\","
+                  "\"referer\":\"http://example.test/\"}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+
+    CHECK(strstr(body, "\"http.request.method\":\"GET\"") != NULL);
+    CHECK(strstr(body, "\"url.original\":\"/healthz\"") != NULL);
+    /* ECS spells the version without the scheme an access log writes. */
+    CHECK(strstr(body, "\"http.version\":\"1.1\"") != NULL);
+    CHECK(strstr(body, "\"user_agent.original\":\"curl/8.4.0\"") != NULL);
+    CHECK(strstr(body, "\"http.request.referrer\":\"http://example.test/\"") != NULL);
+    /* It is an address, so it may be an ip. */
+    CHECK(strstr(body, "\"client.ip\":\"10.244.2.7\"") != NULL);
+
+    /* Numbers, not the text of numbers: ECS types these, and a status that
+     * arrived as a string could not answer "give me the 5xx". */
+    CHECK(strstr(body, "\"http.response.status_code\":503") != NULL);
+    CHECK(strstr(body, "\"http.request.body.bytes\":0") != NULL);
+    CHECK(strstr(body, "\"http.response.body.bytes\":1234") != NULL);
+    /* ECS measures a duration in nanoseconds; the log line said milliseconds. */
+    CHECK(strstr(body, "\"event.duration\":42000000") != NULL);
+
+    /* Said once. A field that became part of the request is not also an
+     * ordinary label. */
+    CHECK(strstr(body, "\"labels.method\"") == NULL);
+    CHECK(strstr(body, "\"labels.user_agent\"") == NULL);
+    CHECK(strstr(body, "\"labels.duration_ms\"") == NULL);
+    /* Unless it was asked for by name, which is a request to have it where it
+     * was asked for -- and does not take it out of the request. */
+    CHECK(strstr(body, "\"response_code\":\"503\"") != NULL);
+
+    /* And the message is still the message. */
+    CHECK(strstr(body, "\"message\":\"served\"") != NULL);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* The gate, from the outside. Plenty of ordinary logging carries a duration
+ * and a size; without a method or a status it is not a request, and inventing
+ * one would put prose into fields Kibana renders as a request. */
+static void scenario_es_http_request_not_invented(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"cache warmed\",\"duration\":\"1500\",\"bytes\":\"99\"}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+
+    CHECK(strstr(body, "\"http.") == NULL);
+    CHECK(strstr(body, "\"url.") == NULL);
+    CHECK(strstr(body, "\"event.duration\"") == NULL);
+    /* They are ordinary fields, which is what they were. */
+    CHECK(strstr(body, "\"labels.duration\":\"1500\"") != NULL);
+    CHECK(strstr(body, "\"labels.bytes\":\"99\"") != NULL);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* ECS types client.ip as an ip, and Elasticsearch refuses the whole document
+ * when a field typed that way is not one. What comes out of a log line is as
+ * often an address with a port on it, or a hostname, so it is checked -- and
+ * what fails goes to client.address, which is ECS's own answer for exactly
+ * this. */
+static void scenario_es_client_address(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, "    index: logs-k8s\n    batch_entries: 3\n    batch_timeout: 30s\n");
+    env_start_config(&e);
+
+    /* An address with a port, which is what a proxy tends to log. */
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"a\",\"status\":\"200\",\"remote_addr\":\"10.0.0.1:53124\"}");
+    /* A name, which nginx logs when it has been asked to resolve. */
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"b\",\"status\":\"200\",\"remote_addr\":\"gateway.internal\"}");
+    /* And one that really is an address, in the harder of the two spellings. */
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"c\",\"status\":\"200\",\"remote_addr\":\"2001:db8::1\"}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+
+    CHECK(strstr(body, "\"client.address\":\"10.0.0.1:53124\"") != NULL);
+    CHECK(strstr(body, "\"client.address\":\"gateway.internal\"") != NULL);
+    CHECK(strstr(body, "\"client.ip\":\"2001:db8::1\"") != NULL);
+    /* Neither of the first two is claimed to be an address it is not. */
+    CHECK(strstr(body, "\"client.ip\":\"10.0.0.1:53124\"") == NULL);
+    CHECK(strstr(body, "\"client.ip\":\"gateway.internal\"") == NULL);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* --------------------------------------------- elasticsearch, unreachable -- */
+
+/* Everything below is one question asked nine ways: what happens to a node's
+ * logs while Elasticsearch is not there.
+ *
+ * The answer this agent gives is always the same, and it is the reason the
+ * retry loop has no attempt limit. Failed batches are kept and re-sent for
+ * ever; the sink's queue fills; the pipeline starts refusing records; the
+ * tailer stops reading; and the kubelet's own log files -- already sized,
+ * already rotated, and not our memory -- become the buffer. Nothing is
+ * dropped, nothing is unbounded, and the checkpoint does not move past a
+ * record nobody has acknowledged, so a restart in the middle of an outage
+ * replays rather than skips.
+ *
+ * So every case here asserts the same two numbers whatever it does to the
+ * server: dropped stays zero, and everything arrives once it comes back. */
+
+/* Nothing listening at all -- the address is right and there is no server, the
+ * shape of an Elasticsearch that has not been deployed yet or a Service with
+ * no endpoints. */
+static void scenario_es_connection_refused(void)
+{
+    env e;
+    env_init(&e);
+
+    /* A port from this child's range that nothing is bound to. */
+    int port = g_next_port++;
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    write_lines(log, 4, "there is nobody there");
+
+    CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 2, 10000));
+
+    unsigned long long sent = 0, dropped = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent);
+    CHECK_U64(sent, 0);
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    /* And the agent is otherwise fine: a sink that cannot reach anything is
+     * not a reason to fail a health check, because the records are safe. */
+    int   status = 0;
+    char *resp   = it_http_raw(e.port, "GET /healthz\n\n", 14, &status);
+    CHECK_U64(status, 200);
+    free(resp);
+
+    /* Deploy it. */
+    it_stub stub;
+    es_stub_start(&stub, port, &e, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 4, 20000));
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A connection that is accepted and then closed without an answer: a node
+ * evicted mid-request, or something in the path deciding the connection has
+ * had its turn. The request never got a verdict, so it may safely go again. */
+static void scenario_es_connection_reset(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, IT_STUB_RESET);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    write_lines(log, 3, "cut off mid-sentence");
+
+    CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 1, 10000));
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    it_stub_respond(&stub, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 20000));
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A server that takes the request and never answers -- an overloaded cluster
+ * with a full write queue, which is the failure that looks least like one.
+ * The agent has to give up on its own, or the sink stops for ever on a socket
+ * nobody will ever write to. */
+static void scenario_es_request_timeout(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, IT_STUB_HANG);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS "    timeout: 500ms\n");
+    env_start_config(&e);
+
+    write_lines(log, 2, "into the void");
+
+    /* The stub holds the connection and answers nothing, and being a single
+     * forked child it will not accept a second one either -- so the proof the
+     * agent gave up on its own is the retry counter moving, not another
+     * request arriving. */
+    CHECK(it_stub_wait_requests(&stub, 1, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 1, 10000));
+
+    /* Given up on, not given up. */
+    unsigned long long dropped = 0, sent = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent);
+    CHECK_U64(dropped, 0);
+    CHECK_U64(sent, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A host that does not resolve. The name is in a ConfigMap, so this is a typo
+ * or a Service that has not been created -- and it must look like every other
+ * outage rather than like a reason to drop anything. */
+static void scenario_es_unresolvable_host(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    /* .invalid is reserved precisely so that it never resolves. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://elasticsearch.no-such-cluster.invalid:9200\"\n"
+               "    index: logs-k8s\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [es] }\n");
+    env_start_config(&e);
+
+    write_lines(log, 2, "addressed to nowhere");
+
+    CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 1, 15000));
+
+    unsigned long long dropped = 0, sent = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent);
+    CHECK_U64(dropped, 0);
+    CHECK_U64(sent, 0);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* Elasticsearch restarts underneath a working sink: some documents delivered,
+ * then the server goes away entirely, then a different process answers on the
+ * same address. Everything written during the gap arrives afterwards. */
+static void scenario_es_server_restarts(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    write_lines(log, 2, "before the restart");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 10000));
+
+    /* Gone. Killing the stub resets whatever connection the sink was holding,
+     * which is what a rolling restart looks like from this end. */
+    it_stub_stop(&stub);
+    write_lines(log, 3, "during the outage");
+
+    CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 1, 15000));
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    it_stub stub2;
+    es_stub_start(&stub2, port, &e, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 5, 25000));
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub2);
+    free(log);
+    env_done(&e);
+}
+
+/* An outage under load. Three hundred lines against a server that answers
+ * nothing: the queue fills, the pipeline refuses, the tailer stops, and what
+ * is held in memory stays bounded by the queue rather than by how much was
+ * written. Then the server comes back and all three hundred arrive. */
+static void scenario_es_backpressure(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, IT_STUB_HANG);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS "    queue_records: 16\n    batch_entries: 8\n");
+    env_start_config(&e);
+
+    write_lines(log, 300, "a line that has nowhere to go just yet");
+
+    CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1,
+                         10000));
+
+    /* The queue is bounded, so what is in memory is too: far fewer records
+     * than were written, however many are waiting on disk. */
+    unsigned long long live = 0, dropped = 0;
+    CHECK(it_metric(e.port, "logagent_records_live", &live));
+    CHECK(live <= 64);
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    it_stub_stop(&stub);
+    it_stub stub2;
+    es_stub_start(&stub2, port, &e, 200);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 300, 40000));
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub2);
+    free(log);
+    env_done(&e);
+}
+
+/* The case the whole design is for: the agent is restarted in the middle of an
+ * outage.
+ *
+ * Two documents are delivered first, so there is a real checkpoint to be
+ * wrong about. Then the server goes away, three more lines are written and
+ * acknowledged by nobody, and the agent is stopped. The checkpoint must not
+ * have moved past them -- and start_position is `end`, so if it had, those
+ * three lines would be gone for good rather than merely late. */
+static void scenario_es_restart_during_an_outage(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: end\n"
+               "sinks:\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: logs-k8s\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [es] }\n",
+               port);
+    env_start_config(&e);
+
+    write_lines(log, 2, "acknowledged before the outage");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 10000));
+
+    it_stub_stop(&stub);
+    it_append_cri(log, TS, "stdout", "F", "stranded one");
+    it_append_cri(log, TS, "stdout", "F", "stranded two");
+    it_append_cri(log, TS, "stdout", "F", "stranded three");
+    CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 1, 15000));
+
+    /* A clean stop with a batch still in hand: the drain gives up on it, and
+     * the position written is the end of what was acknowledged and not one
+     * byte further. */
+    env_stop(&e);
+
+    it_stub stub2;
+    es_stub_start(&stub2, port, &e, 200);
+    env_start_config(&e);
+
+    /* A fresh process, so the counter starts at zero: three is exactly the
+     * three that were stranded. */
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 20000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&stub2, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "stranded") != NULL);
+
+    /* And not the two that were already acknowledged: a clean shutdown
+     * checkpoints exactly, where a crash is only obliged not to lose. */
+    it_sleep_ms(500);
+    unsigned long long sent = 0, dropped = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent);
+    CHECK_U64(sent, 3);
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub2);
+    free(log);
+    env_done(&e);
+}
+
+/* An Elasticsearch nobody can reach must not take the other destination down
+ * with it. The sinks have separate queues and separate ticks; only a queue
+ * that actually fills turns into backpressure, and this stays under that. */
+static void scenario_es_outage_does_not_stall_another_sink(void)
+{
+    env e;
+    env_init(&e);
+
+    int   dead = g_next_port++; /* nothing will ever answer here */
+    char *log  = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: logs-k8s\n"
+               "    batch_timeout: 100ms\n"
+               "    queue_records: 4096\n"
+               "  - { name: out, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [es, out] }\n",
+               dead, e.out);
+    env_start_config(&e);
+
+    write_lines(log, 20, "this still gets written down");
+
+    /* The file sink delivers everything while the network one is stuck. */
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 20, 10000));
+
+    unsigned long long sent = 0, dropped = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent);
+    CHECK_U64(sent, 0);
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* A credential that is wrong, and then is not.
+ *
+ * 401 is not permanent here: the usual cause is a rotated Secret, and the file
+ * is re-read on every rejection rather than once, so the correction is picked
+ * up without a rollout. A reload that latched until the next success would
+ * mean the fix was never seen -- there is no next success. */
+static void scenario_es_credential_is_reread(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 401);
+
+    char pwfile[512];
+    snprintf(pwfile, sizeof(pwfile), "%s/espw", e.root);
+    FILE *f = fopen(pwfile, "w");
+    CHECK(f != NULL);
+    if (f) {
+        fputs("wrong\n", f);
+        fclose(f);
+    }
+
+    char extra[768];
+    snprintf(extra, sizeof(extra),
+             ES_DEFAULTS "    username: elastic\n    password_file: %s\n", pwfile);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, extra);
+    env_start_config(&e);
+
+    write_lines(log, 1, "let me in");
+
+    CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 2, 15000));
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    /* Refused, not rejected: a 401 does not throw the batch away. */
+    CHECK_U64(dropped, 0);
+
+    /* Rotate the Secret, and keep refusing: the reload happens when a
+     * rejection arrives, so the corrected value reaches the wire on the
+     * attempt after the next 401 rather than on the next attempt. */
+    f = fopen(pwfile, "w");
+    CHECK(f != NULL);
+    if (f) {
+        fputs("s3cr3t\n", f);
+        fclose(f);
+    }
+
+    /* base64("elastic:s3cr3t"). Polled rather than counted off the retry
+     * metric: what is under test is that the new value reaches the server at
+     * all, and which attempt carries it is a detail of the backoff. */
+    static const char *const ROTATED = "Basic ZWxhc3RpYzpzM2NyM3Q=";
+    char                     auth[256] = "";
+    bool                     in_use    = false;
+    for (int i = 0; i < 80 && !in_use; i++) {
+        if (it_stub_last_header(&stub, "Authorization", auth, sizeof(auth)) &&
+            strcmp(auth, ROTATED) == 0)
+            in_use = true;
+        else
+            it_sleep_ms(250);
+    }
+    CHECK(in_use);
+
+    /* And with the right credential it goes through, without the agent having
+     * been restarted at any point. */
+    it_stub_respond(&stub, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 30000));
+    CHECK(it_stub_last_header(&stub, "Authorization", auth, sizeof(auth)));
+    CHECK_STR(auth, ROTATED);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A server that refuses the body off the headers, which is what something in
+ * front of Elasticsearch does when the request is larger than it will pass.
+ * That is a fact about the request and will be just as true next time, so the
+ * batch is dropped and counted rather than retried for ever. */
+static void scenario_es_early_rejection(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, IT_STUB_EARLY);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    write_lines(log, 2, "too much, apparently");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", 2, 10000));
+
+    unsigned long long sent = 0;
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent);
+    CHECK_U64(sent, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* ------------------------------------------------------ cloud logging -- */
 
 /* Two stubs: one pretending to be the GCE metadata server, one pretending to
@@ -12029,6 +13287,38 @@ int main(int argc, char **argv)
     test_run("config check accepts a good config",
              scenario_config_check_accepts_good_config);
     test_run("loki sink delivers", scenario_loki_delivers);
+    test_run("es sink delivers", scenario_es_delivers);
+    test_run("es sink names ecs fields", scenario_es_ecs_fields);
+    test_run("es sink resolves an index template", scenario_es_index_template);
+    test_run("es sink promotes label_fields", scenario_es_label_fields);
+    test_run("es sink retries only the rejected items",
+                 scenario_es_retries_only_the_rejected);
+    test_run("es sink drops a rejected document", scenario_es_drops_a_rejected_document);
+    test_run("es sink retries a 5xx", scenario_es_retries_5xx);
+    test_run("es sink drops a 4xx", scenario_es_drops_4xx);
+    test_run("es sink sends basic auth", scenario_es_basic_auth);
+    test_run("es sink sends an api key", scenario_es_api_key);
+    test_run("es sink does not settle on an unreadable response",
+                 scenario_es_unreadable_response_is_not_a_verdict);
+    test_run("es sink retries a connection refused", scenario_es_connection_refused);
+    test_run("es sink survives a connection reset", scenario_es_connection_reset);
+    test_run("es sink request timeout is enforced", scenario_es_request_timeout);
+    test_run("es sink retries an unresolvable host", scenario_es_unresolvable_host);
+    test_run("es sink survives elasticsearch restarting", scenario_es_server_restarts);
+    test_run("es sink backpressure holds and recovers", scenario_es_backpressure);
+    test_run("es sink restart during an outage loses nothing",
+             scenario_es_restart_during_an_outage);
+    test_run("an elasticsearch outage does not stall another sink",
+             scenario_es_outage_does_not_stall_another_sink);
+    test_run("es sink re-reads a rotated credential", scenario_es_credential_is_reread);
+    test_run("es sink respects an early rejection", scenario_es_early_rejection);
+    test_run("es sink escapes hostile bytes", scenario_es_hostile_bytes);
+    test_run("es sink builds its request path", scenario_es_request_path);
+    test_run("es sink names an absent placeholder", scenario_es_index_placeholder_is_unknown);
+    test_run("es sink maps an access log to ecs http fields", scenario_es_http_request);
+    test_run("es sink does not invent an http request", scenario_es_http_request_not_invented);
+    test_run("es sink checks a client address before calling it an ip",
+             scenario_es_client_address);
     test_run("loki retries a 5xx", scenario_loki_retries_5xx);
     test_run("loki survives an interim response", scenario_loki_interim_response);
     test_run("loki respects an early rejection", scenario_loki_early_rejection);

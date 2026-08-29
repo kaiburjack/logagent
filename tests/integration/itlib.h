@@ -166,6 +166,13 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
  * cap and NUL-terminated. Returns the number of bytes written. */
 size_t it_stub_last_body(const it_stub *s, char *out, size_t cap);
 
+/* One header out of that same request, by name and case-insensitively, with
+ * the whitespace around the value trimmed. False when it was not sent. */
+bool it_stub_last_header(const it_stub *s, const char *name, char *out, size_t cap);
+
+/* And its path, query string included. False when nothing has arrived yet. */
+bool it_stub_last_path(const it_stub *s, char *out, size_t cap);
+
 /* Metadata mode: how long the access tokens it hands out claim to be good for.
  * Small values are how a refresh is tested without waiting an hour. */
 void it_stub_token_ttl(it_stub *s, int seconds);

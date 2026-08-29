@@ -183,11 +183,11 @@ run)
 check)
     # What has to be green before a milestone counts as done.
     #
-    # Built once, then run all at once. The five are independent -- separate
-    # temporary trees, separate port ranges, separate Loki namespaces -- and
-    # four of them are mostly waiting, so running them in sequence is most of
-    # a minute of an idle machine. Output is printed per check when everything
-    # is done, because five interleaved streams are unreadable.
+    # Built once, then run all at once. The seven are independent -- separate
+    # temporary trees, separate port ranges, separate namespaces and indices --
+    # and most of them are mostly waiting, so running them in sequence is most
+    # of a minute of an idle machine. Output is printed per check when
+    # everything is done, because seven interleaved streams are unreadable.
     pid_limit
     builder_exec '
         make -j8 build/logagent build/unit_tests build/itest > /tmp/build.log 2>&1 ||
@@ -198,6 +198,7 @@ check)
         sh tests/smoke.sh             > /tmp/c-smoke.log 2>&1 & p3=$!
         sh scripts/loki-check.sh      > /tmp/c-loki.log  2>&1 & p4=$!
         sh scripts/tls-check.sh       > /tmp/c-tls.log   2>&1 & p5=$!
+        sh scripts/es-check.sh        > /tmp/c-es.log    2>&1 & p7=$!
 
         # The fuzz regressions: every input that ever found something, replayed
         # once. Seconds, not minutes -- `make fuzz` is the search, this is only
@@ -205,9 +206,9 @@ check)
         make fuzz-regress             > /tmp/c-fuzz.log  2>&1 & p6=$!
 
         rc=0
-        for p in $p1 $p2 $p3 $p4 $p5 $p6; do wait $p || rc=1; done
+        for p in $p1 $p2 $p3 $p4 $p5 $p6 $p7; do wait $p || rc=1; done
         cat /tmp/c-unit.log /tmp/c-itest.log /tmp/c-smoke.log /tmp/c-loki.log \
-            /tmp/c-tls.log /tmp/c-fuzz.log
+            /tmp/c-es.log /tmp/c-tls.log /tmp/c-fuzz.log
         exit $rc'
     ;;
 sh)

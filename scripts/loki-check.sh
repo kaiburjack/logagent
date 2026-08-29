@@ -104,11 +104,15 @@ NODE_NAME=check-node "$BIN" -c "$ROOT/config.yaml" -p "$ROOT/positions" -l debug
 pid=$!
 
 # Wait for every record to be acknowledged by Loki, not merely queued.
+#
+# The label set is matched rather than spelled out: these series carry a role
+# label as well as a sink one, and a pattern that named only the sink stopped
+# matching the day the control plane gave every series a role.
 sent=0
 i=0
 while [ "$i" -lt 100 ]; do
     sent=$(curl -s "http://$ADDR/metrics" 2>/dev/null |
-        sed -n 's/^logagent_sink_sent_total{sink="loki"} \([0-9]*\)$/\1/p')
+        sed -n 's/^logagent_sink_sent_total{[^}]*sink="loki"[^}]*} \([0-9]*\)$/\1/p')
     [ -n "$sent" ] && [ "$sent" -ge 5 ] && break
     i=$((i + 1))
     sleep 0.1
@@ -121,9 +125,9 @@ if [ "$sent" != "5" ]; then
 fi
 
 pushes=$(curl -s "http://$ADDR/metrics" |
-    sed -n 's/^logagent_loki_pushes_total{sink="loki"} \([0-9]*\)$/\1/p')
+    sed -n 's/^logagent_loki_pushes_total{[^}]*sink="loki"[^}]*} \([0-9]*\)$/\1/p')
 errors=$(curl -s "http://$ADDR/metrics" |
-    sed -n 's/^logagent_sink_errors_total{sink="loki"} \([0-9]*\)$/\1/p')
+    sed -n 's/^logagent_sink_errors_total{[^}]*sink="loki"[^}]*} \([0-9]*\)$/\1/p')
 check "no push errors" "$errors" "0"
 [ -n "$pushes" ] && [ "$pushes" -ge 1 ] && echo "  ok   at least one push accepted" ||
     { echo "  FAIL no push was accepted"; fails=$((fails + 1)); }

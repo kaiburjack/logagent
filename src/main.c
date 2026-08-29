@@ -467,6 +467,8 @@ static sink *make_sink(agent *a, const sink_config *sc)
         return sink_loki_new(sc, a->loop, getenv("NODE_NAME"));
     if (strcmp(sc->type, "cloud_logging") == 0)
         return sink_gcp_new(sc, a->loop, getenv("NODE_NAME"));
+    if (strcmp(sc->type, "elasticsearch") == 0)
+        return sink_es_new(sc, a->loop, getenv("NODE_NAME"));
 
     log_error("sink %s: type \"%s\" is not implemented", sc->name, sc->type);
     return NULL;

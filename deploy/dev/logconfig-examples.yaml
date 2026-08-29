@@ -29,7 +29,7 @@ spec:
   parser:
     - mode: auto
   routes:
-    - sinks: [loki]
+    - sinks: [loki, es]
 ---
 # Namespace default for demo: istio-proxy sidecars are noisy, so only their
 # warnings and worse ship; the rest of their records are dropped. Every other
@@ -42,7 +42,7 @@ metadata:
 spec:
   routes:
     - match: {container: istio-proxy, minSeverity: warn}
-      sinks: [loki]
+      sinks: [loki, es]
     - match: {container: istio-proxy}
       action: drop
 ---
@@ -59,7 +59,7 @@ spec:
     matchLabels:
       app: logdemo
   routes:
-    - sinks: [loki]
+    - sinks: [loki, es]
 ---
 # The Boot 2.7 half of the version matrix: same parser, its own resource.
 apiVersion: logagent.dev/v1alpha1
@@ -72,7 +72,7 @@ spec:
     matchLabels:
       app: logdemo2
   routes:
-    - sinks: [loki]
+    - sinks: [loki, es]
 ---
 # And the Boot 3.5 half.
 apiVersion: logagent.dev/v1alpha1
@@ -85,4 +85,4 @@ spec:
     matchLabels:
       app: logdemo3
   routes:
-    - sinks: [loki]
+    - sinks: [loki, es]

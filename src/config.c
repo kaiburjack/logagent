@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "eswire.h"
 #include "grpc.h"
 #include "yaml.h"
 
@@ -228,8 +229,7 @@ static const struct {
     { "component", SINK_LABEL_COMPONENT },
 };
 
-/* The bit a built-in stream label goes by, or 0 for a name that is not one. */
-static uint32_t label_bit_named(const char *name)
+uint32_t sink_label_bit_named(const char *name)
 {
     for (size_t i = 0; i < LA_ARRAY_LEN(known); i++) {
         if (strcmp(known[i].name, name) == 0)
@@ -317,7 +317,7 @@ static bool bind_label_fields(binder *b, yaml_node *map, const char *path, sink_
                 return false;
             }
         }
-        if (label_bit_named(name) & s->labels) {
+        if (sink_label_bit_named(name) & s->labels) {
             berr(b, item->line,
                  "%s: \"%s\" is already a stream label of this sink; a label cannot be "
                  "named twice",
@@ -1385,6 +1385,22 @@ static bool bind_sinks(binder *b, yaml_node *root)
         if (!bind_string(b, item, "metadata_endpoint", sub, &s->metadata_endpoint))
             return false;
 
+        snprintf(sub, sizeof(sub), "%s.index", path);
+        if (!bind_string(b, item, "index", sub, &s->index))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.pipeline", path);
+        if (!bind_string(b, item, "pipeline", sub, &s->pipeline))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.username", path);
+        if (!bind_string(b, item, "username", sub, &s->username))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.password_file", path);
+        if (!bind_string(b, item, "password_file", sub, &s->password_file))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.api_key_file", path);
+        if (!bind_string(b, item, "api_key_file", sub, &s->api_key_file))
+            return false;
+
         /* Two spellings of the same API. Named rather than a bool, because
          * "transport: grpc" says which one and "grpc: true" only says that
          * something is on -- and because a third would fit here without the
@@ -1415,16 +1431,47 @@ static bool bind_sinks(binder *b, yaml_node *root)
         bool is_stdout = strcmp(s->type, "stdout") == 0;
         bool is_loki   = strcmp(s->type, "loki") == 0;
         bool is_gcp    = strcmp(s->type, "cloud_logging") == 0;
-        if (!is_stdout && !is_loki && !is_gcp) {
+        bool is_es     = strcmp(s->type, "elasticsearch") == 0;
+        if (!is_stdout && !is_loki && !is_gcp && !is_es) {
             berr(b, item->line,
-                 "%s.type \"%s\" is not implemented yet; \"stdout\", \"loki\" and "
-                 "\"cloud_logging\" are available",
+                 "%s.type \"%s\" is not implemented yet; \"stdout\", \"loki\", "
+                 "\"cloud_logging\" and \"elasticsearch\" are available",
                  path, s->type);
             return false;
         }
         if (is_loki && !s->url) {
             berr(b, item->line, "%s is a loki sink and needs a url", path);
             return false;
+        }
+        if (is_es) {
+            if (!s->url) {
+                berr(b, item->line, "%s is an elasticsearch sink and needs a url", path);
+                return false;
+            }
+            /* Compiled here, and thrown away, so that a template that cannot
+             * work is a configuration error rather than a surprise on the
+             * first record. -t reports it without a sink ever existing. */
+            es_index  ix;
+            char      why[CONFIG_ERROR_MAX];
+            if (!es_index_compile(&ix, s->index, why, sizeof(why))) {
+                berr(b, item->line, "%s.index: %s", path, why);
+                return false;
+            }
+            es_index_free(&ix);
+            /* Half a basic credential authenticates as nobody. Named here
+             * rather than discovered as a 401 in production. */
+            if ((s->username != NULL) != (s->password_file != NULL)) {
+                berr(b, item->line, "%s needs username and password_file together, or neither",
+                     path);
+                return false;
+            }
+            if (s->api_key_file && s->username) {
+                berr(b, item->line,
+                     "%s sets both api_key_file and username; a request carries one "
+                     "authorization, so choose",
+                     path);
+                return false;
+            }
         }
 #if !LOGAGENT_HAVE_TLS
         /* Caught here rather than at startup so that -t says it too: a build
@@ -2694,6 +2741,15 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
             { differs(a->cluster, b->cluster), "cluster" },
             { differs(a->location, b->location), "location" },
             { differs(a->metadata_endpoint, b->metadata_endpoint), "metadata_endpoint" },
+            { differs(a->index, b->index), "index" },
+            { differs(a->pipeline, b->pipeline), "pipeline" },
+            { differs(a->username, b->username), "username" },
+            /* The path, not the contents. A rotated Secret keeps the same file
+             * name and is picked up on the next rejection, which is the whole
+             * reason these are files -- so only pointing at a different file
+             * is a change the running sink cannot make. */
+            { differs(a->password_file, b->password_file), "password_file" },
+            { differs(a->api_key_file, b->api_key_file), "api_key_file" },
             { a->insecure != b->insecure, "insecure" },
             /* The transport decides which client the sink was built with, and
              * a sink is never rebuilt under a live batch. */

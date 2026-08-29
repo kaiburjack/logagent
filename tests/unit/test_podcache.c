@@ -392,6 +392,11 @@ static void test_metadata_bytes_are_capped(void)
     buf huge = BUF_INIT;
     for (int i = 0; i < 262144; i++)
         buf_putc(&huge, 'v');
+    /* A buf is not NUL-terminated -- that is the contract in util.h -- and the
+     * "%s" below reads until it finds one. Terminating it here rather than
+     * lengthening the value: the point of the case is a 256KB annotation, and
+     * whether it is followed by a zero byte is not part of it. */
+    buf_putc(&huge, '\0');
     buf b2 = BUF_INIT;
     buf_printf(&b2,
                "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"prod\",\"name\":\"fat\","
