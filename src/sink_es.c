@@ -44,6 +44,7 @@
 #include "eswire.h"
 #include "http.h"
 #include "httplog.h"
+#include "parse.h"
 #include "log.h"
 #include "sink.h"
 #include "workload.h"
@@ -365,22 +366,26 @@ static bool identity_memo(es_sink *es, const record *r)
      *
      * ECS has a home for exactly one: service.name is "the name of the service
      * data is collected from", which is what `app` means and what Kibana
-     * groups by. It has nothing for a release or for a component, so those go
-     * where ECS says to put a fact it has no field for.
+     * groups by. It has nothing for a release or a component. Leaving `app`
+     * renamed and its two neighbours somewhere else would mean a query moved
+     * from the Loki sink finds two of the three where it left them, so all
+     * three are written together under their own names as well.
      *
-     * That would leave `app` renamed and its two neighbours not, so it goes
-     * under labels as well. The three travel together everywhere else in this
-     * agent -- they are one table in record.c and three stream labels in the
-     * Loki sink -- and a query moved from there should find all three where it
-     * left them. Same argument as container.name above, and the same cost: a
-     * few bytes in a string that is memcpy'd rather than built. */
+     * Under kubernetes.workload and not under labels, and that is the load
+     * bearing part: `labels.` is where every field lifted out of a log line
+     * goes, so an application that logs its own "app" would collide with ours
+     * -- and Elasticsearch answers a document with a repeated field by
+     * refusing the document. A lifted key cannot contain a dot, because
+     * put_key folds one to an underscore, so a name of ours that has one
+     * cannot be reached from a log line at all. The two spaces are disjoint by
+     * construction rather than by a list somebody has to keep. */
     if (PUT_LIT(b, "service.name", src->workload[WL_APP]) != 0)
         return false;
     for (int w = 0; w < WL_COUNT; w++) {
         const char *v = src->workload[w];
         if (!v || !*v)
             continue;
-        if (buf_puts_lit(b, ",\"labels.") != 0 ||
+        if (buf_puts_lit(b, ",\"kubernetes.workload.") != 0 ||
             buf_append(b, WORKLOAD_KEYS[w], WORKLOAD_KEY_LENS[w]) != 0 ||
             buf_puts_lit(b, "\":\"") != 0 || buf_append_json_escaped(b, v, strlen(v)) != 0 ||
             buf_putc(b, '"') != 0)
@@ -536,13 +541,17 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
      * The names are the Loki sink's, so that a query written against one of
      * them reads the same against the other -- and joined_lines is the count
      * rather than a flag, because its presence already says it was joined and
-     * "how many lines" is the part somebody actually asks. */
-    if (r->truncated && put_pair(b, "labels.truncated", 16, "true", 4) != 0)
+     * "how many lines" is the part somebody actually asks.
+     *
+     * Under log., which is ECS's namespace for facts about the log record
+     * rather than about the application, and -- as with the workload names
+     * above -- out of reach of anything an application can call a field. */
+    if (r->truncated && put_pair(b, "log.truncated", 13, "true", 4) != 0)
         return -1;
-    if (r->reassembled && put_pair(b, "labels.reassembled", 18, "true", 4) != 0)
+    if (r->reassembled && put_pair(b, "log.reassembled", 15, "true", 4) != 0)
         return -1;
     if (r->joined) {
-        if (buf_puts_lit(b, ",\"labels.joined_lines\":\"") != 0 ||
+        if (buf_puts_lit(b, ",\"log.joined_lines\":\"") != 0 ||
             put_u64(b, r->line_count) != 0 || buf_putc(b, '"') != 0)
             return -1;
     }
@@ -555,6 +564,22 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
     uint64_t    consumed            = httplog_slots(r, slot);
     if (consumed && encode_http(b, slot) != 0)
         return -1;
+
+    /* Where each name this document has already used sits in the buffer, so
+     * that none of them is written twice.
+     *
+     * A log line whose JSON repeats a key -- and they do -- lifts as two
+     * fields of the same name, and two fields of the same name is a document
+     * Elasticsearch refuses whole. The first value stands and the repeat is
+     * dropped, which is what every JSON reader does with an ambiguous object
+     * and is a great deal better than losing the line.
+     *
+     * Bounded by the parser: a record carries at most PARSE_MAX_FIELDS lifted
+     * fields, so the scan below is exact rather than a first-N approximation.
+     * Offsets and not pointers, because the buffer moves when it grows. */
+    size_t   seen_at[PARSE_MAX_FIELDS];
+    uint32_t seen_len[PARSE_MAX_FIELDS];
+    unsigned nseen = 0;
 
     record_field_iter it;
     log_field         f;
@@ -572,9 +597,27 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         /* Everything not asked for by name lives under labels, which is where
          * ECS puts arbitrary key/values -- and, not coincidentally, the one
          * subtree an index template can map in a single rule. */
-        const char *prefix = promoted ? "" : "labels.";
-        if (put_lifted(b, prefix, strlen(prefix), f.key, f.key_len, f.val, vlen) != 0)
+        const char *prefix  = promoted ? "" : "labels.";
+        size_t      plen    = strlen(prefix);
+        size_t      before  = b->len;
+        if (put_lifted(b, prefix, plen, f.key, f.key_len, f.val, vlen) != 0)
             return -1;
+
+        /* The name sits between the quotes put_lifted opened with, and
+         * sanitising a key never changes its length. */
+        size_t at   = before + 2;
+        size_t nlen = plen + f.key_len;
+        bool   dup  = false;
+        for (unsigned k = 0; k < nseen && !dup; k++)
+            dup = seen_len[k] == nlen && memcmp(b->p + seen_at[k], b->p + at, nlen) == 0;
+        if (dup) {
+            b->len = before;
+            continue;
+        }
+        if (nseen < PARSE_MAX_FIELDS) {
+            seen_at[nseen]    = at;
+            seen_len[nseen++] = (uint32_t)nlen;
+        }
     }
 
     if (buf_puts_lit(b, ",\"message\":\"") != 0 ||

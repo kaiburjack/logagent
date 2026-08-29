@@ -2554,14 +2554,75 @@ static void scenario_es_record_flags(void)
     static char body[128 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
 
-    CHECK(strstr(body, "\"labels.reassembled\":\"true\"") != NULL);
-    CHECK(strstr(body, "\"labels.truncated\":\"true\"") != NULL);
+    CHECK(strstr(body, "\"log.reassembled\":\"true\"") != NULL);
+    CHECK(strstr(body, "\"log.truncated\":\"true\"") != NULL);
     /* The count, not a flag. */
-    CHECK(strstr(body, "\"labels.joined_lines\":\"4\"") != NULL);
+    CHECK(strstr(body, "\"log.joined_lines\":\"4\"") != NULL);
     CHECK(strstr(body, "\"labels.joined\"") == NULL);
+    /* And not under labels, which is where a log line's own fields go: a name
+     * of ours in that space is a name an application can collide with. */
+    CHECK(strstr(body, "\"labels.truncated\"") == NULL);
 
     /* And the reassembled entry really is both halves. */
     CHECK(strstr(body, "the first half of a line and the second") != NULL);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A log line whose JSON repeats a key, and one whose keys collide once the
+ * dots in them are folded.
+ *
+ * Both lift as two fields of the same name, and two fields of the same name is
+ * a document Elasticsearch refuses -- the whole document, not the field. The
+ * first value stands and the repeat is dropped, which is what every JSON
+ * reader does with an ambiguous object and is a great deal better than losing
+ * the line. */
+static void scenario_es_duplicate_keys(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, "    index: logs-k8s\n    batch_entries: 2\n    batch_timeout: 30s\n");
+    env_start_config(&e);
+
+    /* The same key twice, which the JSON parser keeps both of. */
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"m\",\"dup\":\"first\",\"dup\":\"second\"}");
+    /* Two keys that are different until a dot becomes an underscore. */
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"n\",\"a.b\":\"dotted\",\"a_b\":\"scored\"}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 10000));
+
+    static char body[64 * 1024];
+    size_t      n = it_stub_last_body(&stub, body, sizeof(body));
+    CHECK(n > 0);
+
+    /* One of each, and it is the first. */
+    CHECK(strstr(body, "\"labels.dup\":\"first\"") != NULL);
+    CHECK(strstr(body, "\"labels.dup\":\"second\"") == NULL);
+    CHECK(strstr(body, "\"labels.a_b\":\"dotted\"") != NULL);
+    CHECK(strstr(body, "\"labels.a_b\":\"scored\"") == NULL);
+
+    /* Counted the only way that matters: exactly one occurrence of the name in
+     * the document, which is the thing Elasticsearch was refusing over. */
+    unsigned dups = 0;
+    for (const char *p = body; (p = strstr(p, "\"labels.a_b\"")) != NULL; p++)
+        dups++;
+    CHECK_U64(dups, 1);
+
+    /* And still two documents, both delivered. */
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -13545,6 +13606,7 @@ int main(int argc, char **argv)
     test_run("es sink builds its request path", scenario_es_request_path);
     test_run("es sink names an absent placeholder", scenario_es_index_placeholder_is_unknown);
     test_run("es sink records what it had to do", scenario_es_record_flags);
+    test_run("es sink writes no name twice", scenario_es_duplicate_keys);
     test_run("es sink maps an access log to ecs http fields", scenario_es_http_request);
     test_run("es sink does not invent an http request", scenario_es_http_request_not_invented);
     test_run("es sink checks a client address before calling it an ip",

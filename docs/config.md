@@ -754,22 +754,37 @@ which Elasticsearch expands at index time.
 | `kubernetes.namespace`, `.pod.name`, `.pod.uid`, `.container.name`, `.node.name` | the path, and `$NODE_NAME` |
 | `container.name`, `host.name` | the same two facts, in ECS's own spellings |
 | `service.name` | the pod's `app` label -- the ECS field for "which software is this", and what Kibana groups by |
-| `labels.app`, `labels.instance`, `labels.component` | the three workload dimensions, under the names the rest of the agent uses |
-| `labels.truncated`, `labels.reassembled`, `labels.joined_lines` | what the agent had to do to produce the entry, and only when it did any of it |
+| `kubernetes.workload.app`, `.instance`, `.component` | the three workload dimensions, under the names the rest of the agent uses |
+| `log.truncated`, `log.reassembled`, `log.joined_lines` | what the agent had to do to produce the entry, and only when it did any of it |
 | `labels.<key>` | every field lifted out of the log line |
 | `<key>` | a field named in `label_fields`, promoted to the top level |
 
 `app` appears twice on purpose. ECS has a home for exactly one of the three
-workload dimensions -- `service.name` -- and none for a release or a component,
-so those two go under `labels`. Leaving `app` renamed while its two neighbours
-were not would mean a query moved from the Loki sink finds two of the three
-where it left them, so it is written in both places. It is the same trade as
-`container.name` beside `kubernetes.container.name` above, and the same cost: a
-few bytes in a string that is memcpy'd rather than built.
+workload dimensions -- `service.name` -- and none for a release or a component.
+Leaving `app` renamed while its two neighbours were somewhere else would mean a
+query moved from the Loki sink finds two of the three where it left them, so
+all three are written together as well. Same trade as `container.name` beside
+`kubernetes.container.name`, and the same cost: a few bytes in a string that is
+memcpy'd rather than built.
+
+**Nothing the agent writes shares a name with anything a log line can produce.**
+That is why those two rows are `kubernetes.workload.*` and `log.*` rather than
+`labels.*`: `labels.` is where every lifted field goes, and an application that
+logs its own `app` would land on top of ours. A lifted key can never contain a
+dot -- one is folded to an underscore -- so a name of the agent's that has one
+is out of reach by construction rather than by a list somebody has to keep.
 
 `joined_lines` is a count rather than a flag, and named as the Loki sink names
 it: its presence already says the entry was joined, and "out of how many lines"
 is the part somebody asks.
+
+**A repeated key is dropped, not sent twice.** Elasticsearch answers a document
+that carries the same field twice by refusing the document -- all of it, not
+the field -- and a log line whose JSON repeats a key is ambiguous rather than
+rare. Two keys that differ only by a dot (`a.b` and `a_b`) collide the same way
+once the dot is folded. In both cases the first value is sent and the repeat is
+dropped, which is what every JSON reader does with an ambiguous object and is a
+great deal better than losing the line.
 
 **Everything is a string except the fields ECS types.** Elasticsearch infers a
 field's type from the first document that carries it and holds that type for the
