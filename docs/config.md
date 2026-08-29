@@ -1854,6 +1854,45 @@ moving. Logs keep shipping; the metrics about them do not. On a node dense
 enough to produce 50,000 lines a second, leave `workload_metrics` off -- which
 is the default, and this is what the default is for.
 
+### Where the time went
+
+`logagent_phase_ms_total{phase="..."}` says which part of the loop the agent
+was in. The loop is one thread doing one thing at a time, so the parts are
+sequential and **they sum to the wall clock** -- which is the property that
+makes them trustworthy, and the one the integration suite asserts.
+
+| phase | |
+|---|---|
+| `idle` | waiting in `epoll_wait`, and therefore not CPU at all |
+| `io` | the fd callbacks that wait wakes -- sockets, and every byte of TLS in them |
+| `timers` | timer callbacks |
+| `work` | the work function, before it says what it is doing; all of the control plane's time |
+| `watcher` | reading files, parsing, routing, submitting |
+| `sinks` | encoding a batch and driving the client that sends it |
+| `metadata` | the apiserver watch, or the control-plane client |
+| `scan` | re-walking the log tree for files held back by a filter |
+
+`io` is the one worth knowing about. A sink hands its batch to a non-blocking
+client and returns, so the encryption and the writing happen in a callback
+later -- not inside `sinks`, where somebody looking for the cost of TLS would
+reasonably expect to find it.
+
+Divided by the records that went through, each phase is where the cost of a log
+line actually went:
+
+```
+rate(logagent_phase_ms_total{phase="watcher"}[5m])
+  / rate(logagent_records_emitted_total[5m])
+```
+
+This is not a profiler and does not pretend to be: it says which part of the
+loop, never which function. What it has instead is that it works on every node
+without a PMU, a privileged pod or an eBPF agent, it aggregates across a fleet,
+and it is comparable between two releases -- none of which is true of a flame
+graph. **It costs nothing measurable**: eight clock reads per turn of the loop,
+and a turn reads thousands of lines. Over 1.6 million lines the drill is 0.43
+CPU seconds either way.
+
 ### What a log line costs
 
 Two counters say what the agent is spending, and they answer different

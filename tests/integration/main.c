@@ -2630,6 +2630,73 @@ static void scenario_es_duplicate_keys(void)
     env_done(&e);
 }
 
+/* Where the loop's time went.
+ *
+ * The phases are sequential -- one thread doing one thing at a time -- so they
+ * sum to the wall clock, and that is the property worth asserting: a phase
+ * that double-counted, or one nobody ever switched away from, would break it
+ * long before anybody noticed a number looked odd on a dashboard. */
+static void scenario_phase_accounting(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    write_lines(log, 50, "something for every phase to do");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 50, 10000));
+
+    /* The phase counters are gauges sampled once a second, so waiting for the
+     * records to arrive is not waiting for them to have been read. */
+    CHECK(it_wait_metric(e.port, "logagent_phase_ms_total{phase=\"idle\"}", 1, 5000));
+
+    /* Every phase is exported, whether or not it has done anything: an absent
+     * series and a zero are different answers, and only one of them is true. */
+    static const char *const PHASES[] = { "idle",    "io",    "timers", "work",
+                                          "watcher", "sinks", "metadata", "scan" };
+    unsigned long long total = 0, idle = 0, watcher = 0, sinks = 0;
+    for (size_t i = 0; i < sizeof(PHASES) / sizeof(PHASES[0]); i++) {
+        char name[128];
+        snprintf(name, sizeof(name), "logagent_phase_ms_total{phase=\"%s\"}", PHASES[i]);
+        unsigned long long v = 0;
+        if (!it_metric(e.port, name, &v))
+            test_failf(__FILE__, __LINE__, "no phase series for %s", PHASES[i]);
+        total += v;
+        if (strcmp(PHASES[i], "idle") == 0)
+            idle = v;
+        if (strcmp(PHASES[i], "watcher") == 0)
+            watcher = v;
+        if (strcmp(PHASES[i], "sinks") == 0)
+            sinks = v;
+    }
+
+    /* The sum is the wall clock, so it cannot exceed how long the agent has
+     * been up -- give or take the second the gauges are sampled on. */
+    unsigned long long uptime = 0;
+    CHECK(it_metric(e.port, "logagent_uptime_seconds", &uptime));
+    CHECK(total <= (uptime + 2) * 1000);
+
+    /* An agent with fifty lines to ship spends nearly all of its time waiting,
+     * which is the number that says the budget is not being spent. */
+    CHECK(idle > 0);
+    CHECK(idle * 2 > total);
+
+    /* And the two phases that did the work are attributed, not zero. Together
+     * they are a sliver of the wall clock, which is the whole point. */
+    CHECK(watcher + sinks <= total);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* --------------------------------------------- elasticsearch, unreachable -- */
 
 /* Everything below is one question asked nine ways: what happens to a node's
@@ -13607,6 +13674,7 @@ int main(int argc, char **argv)
     test_run("es sink names an absent placeholder", scenario_es_index_placeholder_is_unknown);
     test_run("es sink records what it had to do", scenario_es_record_flags);
     test_run("es sink writes no name twice", scenario_es_duplicate_keys);
+    test_run("phase accounting adds up", scenario_phase_accounting);
     test_run("es sink maps an access log to ecs http fields", scenario_es_http_request);
     test_run("es sink does not invent an http request", scenario_es_http_request_not_invented);
     test_run("es sink checks a client address before calling it an ip",

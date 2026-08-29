@@ -31,6 +31,7 @@
 #include "loop.h"
 #include "memstat.h"
 #include "metrics.h"
+#include "phase.h"
 #include "pipeline.h"
 #include "record.h"
 #include "server.h"
@@ -131,6 +132,7 @@ typedef struct {
         metric *rss;
         metric *cpu_ms;
         metric *instructions;
+        metric *phase[PHASE_COUNT];
         metric *working_set;
         metric *log_suppressed;
         metric *reloads;
@@ -1078,9 +1080,12 @@ static int run_control_plane(agent *a)
 
 static bool agent_work(void *ud)
 {
-    agent *a    = ud;
-    bool   more = watcher_work(a->watcher);
+    agent *a = ud;
 
+    phase_switch(PHASE_WATCHER);
+    bool more = watcher_work(a->watcher);
+
+    phase_switch(PHASE_METADATA);
     uint64_t now = loop_now_ms(a->loop);
     /* Whichever pod-metadata client exists is driven from here rather than
      * from a timer of its own: it has to make progress even when no logs are
@@ -1108,10 +1113,14 @@ static bool agent_work(void *ud)
         if (gen != a->meta_gen_seen && now - a->meta_poke_ms >= META_POKE_MIN_MS) {
             a->meta_gen_seen = gen;
             a->meta_poke_ms  = now;
+            /* Quadratic in the number of open files, and on its own timer for
+             * that reason. Worth being able to see on its own. */
+            phase_switch(PHASE_SCAN);
             watcher_scan(a->watcher);
         }
     }
 
+    phase_switch(PHASE_SINKS);
     uint64_t live_before = record_live_count();
     for (unsigned i = 0; i < a->sink_count; i++) {
         if (sink_tick(a->sinks[i], now))
@@ -1218,6 +1227,8 @@ static void sample_gauges(void *ud)
     metric_set(a->m.uptime, (now_mono_ms() - a->start_mono_ms) / 1000u);
     metric_set(a->m.rss, read_rss_bytes());
     metric_set(a->m.cpu_ms, cpustat_cpu_ms());
+    for (int p = 0; p < PHASE_COUNT; p++)
+        metric_set(a->m.phase[p], phase_ns[p] / 1000000u);
     if (a->m.instructions) {
         uint64_t insns = 0;
         if (cpustat_instructions(&insns))
@@ -1490,6 +1501,17 @@ static void register_metrics(agent *a)
     a->m.rss = metrics_series(metrics_define("logagent_resident_memory_bytes", METRIC_GAUGE,
                                              "Resident set size in bytes.", NULL),
                               NULL);
+    metric_family *phases = metrics_define(
+        "logagent_phase_ms_total", METRIC_COUNTER,
+        "Milliseconds the event loop spent in each part of itself. The parts are "
+        "sequential -- one thread doing one thing at a time -- so these sum to the wall "
+        "clock, and `idle` is the share of it spent waiting in epoll rather than working. "
+        "Divided by the records that went through, each one is where the cost of a log line "
+        "actually went.",
+        "phase");
+    for (int p = 0; p < PHASE_COUNT; p++)
+        a->m.phase[p] = metrics_series(phases, PHASE_NAMES[p]);
+
     a->m.cpu_ms = metrics_series(
         metrics_define("logagent_cpu_ms_total", METRIC_COUNTER,
                        "Milliseconds of CPU this process has used, user and system together. "

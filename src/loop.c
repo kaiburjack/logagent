@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "log.h"
+#include "phase.h"
 #include "util.h"
 
 #define LOOP_MAX_EVENTS 64
@@ -282,13 +283,19 @@ int loop_run_once(evloop *l, int max_wait_ms)
     l->now_ms = now_mono_ms();
 
     bool work_pending = false;
-    if (l->work)
+    if (l->work) {
+        /* The work function narrows this further if it knows how to; the
+         * control plane's does not, and its time stays here. */
+        phase_switch(PHASE_WORK);
         work_pending = l->work(l->work_ud);
+    }
 
     int timeout = next_timeout_ms(l, work_pending);
     if (timeout < 0 || timeout > max_wait_ms)
         timeout = max_wait_ms;
 
+    /* Waiting, and so not CPU -- which is the point of separating it. */
+    phase_switch(PHASE_IDLE);
     int n = epoll_wait(l->epfd, events, LOOP_MAX_EVENTS, timeout);
     if (n < 0) {
         if (errno == EINTR)
@@ -307,6 +314,11 @@ int loop_run_once(evloop *l, int max_wait_ms)
      * registration's, not the new owner's. */
     l->dispatch_seq++;
 
+    /* Where a socket's work actually happens, including every byte of TLS: a
+     * sink hands its batch over and returns, and the encryption and the
+     * writing are done from here. Without this phase that cost is invisible,
+     * because it is not inside sink_tick. */
+    phase_switch(PHASE_IO);
     for (int i = 0; i < n; i++) {
         int      fd = events[i].data.fd;
         io_slot *s  = slot_for(l, fd, false);
@@ -317,6 +329,7 @@ int loop_run_once(evloop *l, int max_wait_ms)
         s->cb(s->ud, events[i].events);
     }
 
+    phase_switch(PHASE_TIMERS);
     fire_timers(l);
     return 0;
 }
