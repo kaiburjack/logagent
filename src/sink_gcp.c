@@ -538,15 +538,59 @@ static uint64_t label_field_mask(const gcp_sink *gs, const record *r)
     return mask;
 }
 
-/* The entry's labels: what is constant for the file, from the memo, plus
- * whatever this record contributes. Nothing at all if there is neither. */
+/* What the agent had to do to produce this entry, as label pairs.
+ *
+ * Only when it did any of it: these are rare, and every label on a Cloud
+ * Logging entry is billed volume on every entry that carries one. The names
+ * are the ones the Loki and Elasticsearch sinks use, so that "which of these
+ * was truncated" is the same question wherever it is asked -- and joined_lines
+ * is a count rather than a flag, because its presence already says the entry
+ * was joined and the number is the part somebody wants.
+ *
+ * One list, read by both encoders below. Two copies of it would be two
+ * products, which is the same reason http_slots and numeric_value are shared.
+ */
+#define GCP_MAX_MARKERS 3
+
+typedef struct {
+    const char *key;
+    char        val[16];
+} gcp_marker;
+
+static unsigned entry_markers(const record *r, gcp_marker *out)
+{
+    unsigned n = 0;
+    if (r->truncated) {
+        out[n].key = "truncated";
+        str_copy(out[n].val, sizeof(out[n].val), "true");
+        n++;
+    }
+    if (r->reassembled) {
+        out[n].key = "reassembled";
+        str_copy(out[n].val, sizeof(out[n].val), "true");
+        n++;
+    }
+    if (r->joined) {
+        out[n].key = "joined_lines";
+        snprintf(out[n].val, sizeof(out[n].val), "%u", r->line_count);
+        n++;
+    }
+    return n;
+}
+
+/* The entry's labels: what is constant for the file, from the memo, what the
+ * agent had to do to this record, and whatever the record contributes.
+ * Nothing at all if there is none of it. */
 static int encode_labels(gcp_sink *gs, buf *b, const record *r, uint64_t mask)
 {
     record_field_iter it;
     log_field         f;
     unsigned          idx = 0;
 
-    if (gs->lbl_memo.len == 0 && mask == 0)
+    gcp_marker mk[GCP_MAX_MARKERS];
+    unsigned   nmk = entry_markers(r, mk);
+
+    if (gs->lbl_memo.len == 0 && mask == 0 && nmk == 0)
         return 0;
 
     if (buf_puts_lit(b, ",\"labels\":{") != 0)
@@ -554,6 +598,14 @@ static int encode_labels(gcp_sink *gs, buf *b, const record *r, uint64_t mask)
     bool any = false;
     if (gs->lbl_memo.len) {
         if (buf_append(b, gs->lbl_memo.p, gs->lbl_memo.len) != 0)
+            return -1;
+        any = true;
+    }
+    for (unsigned i = 0; i < nmk; i++) {
+        if (any && buf_puts_lit(b, ",") != 0)
+            return -1;
+        if (put_json_str(b, mk[i].key, strlen(mk[i].key)) != 0 || buf_puts_lit(b, ":") != 0 ||
+            put_json_str(b, mk[i].val, strlen(mk[i].val)) != 0)
             return -1;
         any = true;
     }
@@ -937,6 +989,12 @@ static int encode_labels_pb(gcp_sink *gs, buf *b, const record *r, uint64_t mask
      * than the JSON it replaces. */
     if (gs->lbl_memo.len && buf_append(b, gs->lbl_memo.p, gs->lbl_memo.len) != 0)
         return -1;
+
+    gcp_marker mk[GCP_MAX_MARKERS];
+    unsigned   nmk = entry_markers(r, mk);
+    for (unsigned i = 0; i < nmk; i++)
+        if (pb_map_entry_str(b, PB_ENTRY_LABELS, mk[i].key, mk[i].val) != 0)
+            return -1;
 
     if (mask == 0)
         return 0;

@@ -3706,6 +3706,76 @@ static void scenario_gcp_json_and_severity(void)
     env_done(&e);
 }
 
+/* What the agent had to do to produce the entry, as labels.
+ *
+ * A stack trace that arrived as four lines, a line cut at the size cap, and an
+ * entry rebuilt from two CRI partial writes are all facts about the entry
+ * rather than about the application, and Cloud Logging's labels are where a
+ * fact about the entry goes. The names are the ones the Loki and Elasticsearch
+ * sinks use, so the question reads the same wherever it is asked. */
+static void scenario_gcp_record_markers(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_line_bytes: 1024\n"
+               "  max_record_bytes: 1024\n"
+               "parse:\n"
+               "  multiline:\n"
+               "    rules:\n"
+               "      - { match: {}, mode: java }\n"
+               "sinks:\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_entries: 3\n"
+               "    batch_timeout: 30s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [gcp] }\n",
+               g.api_port, g.meta_port);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "P", "the first half of a line ");
+    it_append_cri(log, TS, "stdout", "F", "and the second");
+
+    char big[2048];
+    memset(big, 'x', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+    it_append_cri(log, TS, "stdout", "F", big);
+
+    it_append_cri(log, TS, "stdout", "F", "java.lang.IllegalStateException: boom");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.Service.handle(Service.java:42)");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.Main.main(Main.java:7)");
+    it_append_cri(log, TS, "stdout", "F", "Caused by: java.io.IOException: nope");
+    it_append_cri(log, TS, "stdout", "F", "after the trace");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 10000));
+
+    static char body[128 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    CHECK(strstr(body, "\"reassembled\":\"true\"") != NULL);
+    CHECK(strstr(body, "\"truncated\":\"true\"") != NULL);
+    /* The count, not a flag. */
+    CHECK(strstr(body, "\"joined_lines\":\"4\"") != NULL);
+    /* And an entry that needed none of them says none of them: a label is
+     * billed volume on every entry that carries one. */
+    CHECK(strstr(body, "\"joined\":") == NULL);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 /* No credentials, no writing -- and no dropping either. The records wait, and
  * they go the moment the metadata server starts answering. This is the failure
  * that matters most: it is what happens on a cluster where Workload Identity
@@ -12411,6 +12481,82 @@ static void scenario_grpc_gcp_label_fields(void)
     env_done(&e);
 }
 
+/* The same three markers, over the transport that spells them differently.
+ *
+ * Two encoders that disagreed about what an entry says would be two products,
+ * so both read one list -- and this is the case that would notice if only one
+ * of them had been changed. */
+static void scenario_grpc_gcp_record_markers(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_line_bytes: 1024\n"
+               "  max_record_bytes: 1024\n"
+               "parse:\n"
+               "  multiline:\n"
+               "    rules:\n"
+               "      - { match: {}, mode: java }\n"
+               "sinks:\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    transport: grpc\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_entries: 3\n"
+               "    batch_timeout: 30s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [gcp] }\n",
+               gg.api_port, gg.g.meta_port);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "P", "the first half of a line ");
+    it_append_cri(log, TS, "stdout", "F", "and the second");
+
+    char big[2048];
+    memset(big, 'x', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+    it_append_cri(log, TS, "stdout", "F", big);
+
+    it_append_cri(log, TS, "stdout", "F", "java.lang.IllegalStateException: boom");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.Service.handle(Service.java:42)");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.Main.main(Main.java:7)");
+    it_append_cri(log, TS, "stdout", "F", "Caused by: java.io.IOException: nope");
+    it_append_cri(log, TS, "stdout", "F", "after the trace");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 10000));
+    CHECK(grpc_last_request(&gg.api));
+
+    /* Entry 0 was rebuilt from two CRI writes, entry 1 was cut at the cap, and
+     * entry 2 is four lines of stack trace. Read out of the labels map by
+     * name, which is field 11 of a LogEntry. */
+    pb_field entry, f;
+    CHECK(grpc_entry(0, &entry));
+    CHECK(pb_map_find(entry.data, entry.len, 11, "reassembled", &f));
+    CHECK(pb_str_is(&f, "true"));
+
+    CHECK(grpc_entry(1, &entry));
+    CHECK(pb_map_find(entry.data, entry.len, 11, "truncated", &f));
+    CHECK(pb_str_is(&f, "true"));
+
+    CHECK(grpc_entry(2, &entry));
+    CHECK(pb_map_find(entry.data, entry.len, 11, "joined_lines", &f));
+    CHECK(pb_str_is(&f, "4"));
+    /* And nothing it did not need. */
+    CHECK(!pb_map_find(entry.data, entry.len, 11, "truncated", &f));
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
 /* partialSuccess over gRPC: the call comes back INVALID_ARGUMENT with the
  * refused entries in the status details, and everything else was written. A
  * client that read only the status would throw the whole batch away. */
@@ -13543,6 +13689,7 @@ int main(int argc, char **argv)
              scenario_gcp_http_request_not_invented);
     test_run("cloud logging indexes label_fields", scenario_gcp_label_fields);
     test_run("cloud logging severity vocabulary", scenario_gcp_severity_vocabulary);
+    test_run("cloud logging records what it had to do", scenario_gcp_record_markers);
     test_run("cloud logging drops an oversized entry",
              scenario_gcp_drops_an_oversized_entry);
     test_run("cloud logging insertId survives a restart",
@@ -13566,6 +13713,8 @@ int main(int argc, char **argv)
     test_run("cloud logging over grpc numbers", scenario_grpc_gcp_numbers);
     test_run("cloud logging over grpc httpRequest", scenario_grpc_gcp_http_request);
     test_run("cloud logging over grpc label_fields", scenario_grpc_gcp_label_fields);
+    test_run("cloud logging over grpc records what it had to do",
+             scenario_grpc_gcp_record_markers);
     test_run("cloud logging over grpc hostile bytes", scenario_grpc_gcp_hostile_bytes);
     test_run("cloud logging over grpc partial success", scenario_grpc_gcp_partial_success);
     test_run("cloud logging over grpc refreshes the token", scenario_grpc_gcp_refreshes_token);

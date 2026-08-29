@@ -912,7 +912,7 @@ Each entry is written with:
 | `timestamp` | the container runtime's timestamp for the line |
 | `severity` | the derived severity, in Cloud Logging's spelling; absent when unknown |
 | `insertId` | `<node>-<inode>-<offset>` |
-| `labels` | the node, as `compute.googleapis.com/resource_name`, whichever of `app`, `instance` and `component` the pod carries, and any lifted field named in `label_fields` |
+| `labels` | the node, as `compute.googleapis.com/resource_name`, whichever of `app`, `instance` and `component` the pod carries, whatever the agent had to do to the entry (`truncated`, `reassembled`, `joined_lines`), and any lifted field named in `label_fields` |
 | `httpRequest` | an access log's method, url, protocol, status, sizes, latency, user agent, remote address and referer -- when the record is one |
 | `textPayload` or `jsonPayload` | the message, or the message plus the fields lifted from it |
 
@@ -948,6 +948,12 @@ refuses; changing it needs a restart. A build without HTTP/2 support refuses a `
 load rather than falling back to REST, for the same reason a build without TLS refuses an
 `https` url: a sink that quietly used the other transport would still be delivering, and
 impossible to notice.
+
+The three markers are only present when they apply, because a label is billed
+volume on every entry that carries one -- and `joined_lines` is a count rather
+than a flag, since its presence already says the entry was joined. They are the
+names the Loki and Elasticsearch sinks use, so "which of these was truncated"
+is one question wherever it is asked.
 
 **`label_fields` decides what is indexed.** Cloud Logging indexes `labels.*`
 by default and leaves `jsonPayload.*` to a custom index on the log bucket that
