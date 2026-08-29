@@ -231,24 +231,30 @@ data:
       subscriber_buffer: 512KB
       token_file: /etc/logagent-cp/token
 
-      # Fifteen minutes without reaching the apiserver and /healthz starts
-      # failing, so the kubelet replaces this pod.
+      # Off, and the reason is a test that said so.
       #
-      # On for this cluster because the failure it escapes is the one that
-      # actually happens here: a control plane whose network namespace stops
-      # reaching the apiserver Service while every other pod on the same node
-      # still reaches it in under a millisecond. Both of its clients time out
-      # on connect, it retries correctly for as long as you leave it, and a
-      # restart cures it every time because the replacement gets a different
-      # address. Left alone it stays that way, and the fleet enriches from a
-      # cache that stopped being true.
+      # This was set to 15m on the belief that a restart escapes the failure
+      # it is for: a control plane whose network namespace stops reaching the
+      # apiserver while every other pod on its node still does. Chaos Mesh can
+      # now inject exactly that, so the belief was checkable, and it was wrong.
       #
-      # Fifteen because the resync is ten: anything shorter replaces a replica
-      # that was about to repair itself. And it is opt-in for a reason -- when
-      # the apiserver is down for everybody this helps nothing and costs
-      # plenty, since a restarted replica has not listed, fails /readyz, and
-      # leaves the Service endpoints. A stale answer beats no answer.
-      restart_when_stale: 15m
+      # A liveness probe restarts the *container*, inside the same pod
+      # sandbox. Measured: pod logagent-control-plane-656c994779-jhcbm,
+      # ip=10.244.3.25 before and 10.244.3.25 after, and the fresh process
+      # could not list either -- k8s_lists_total stuck at 0, errors climbing,
+      # the NetworkChaos still reporting AllInjected. Only replacing the *pod*
+      # changes the address, and a probe cannot do that.
+      #
+      # Worse than useless, then: a control plane that has already synced goes
+      # on serving a stale cache and stays in the Service endpoints, which is
+      # the better of the bad answers. Killing it drops it into the startup
+      # probe's restart loop instead -- /readyz cannot pass without a first
+      # list -- so it leaves the endpoints and the fleet has nothing to
+      # subscribe to at all.
+      #
+      # Kept as a setting because the mechanism is sound for a fault a fresh
+      # process does escape. It is not this one.
+      restart_when_stale: 0
 
       # The web interface: seeing what the fleet is doing, and changing where a
       # workload's logs go without editing a ConfigMap on every node.

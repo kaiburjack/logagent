@@ -1055,13 +1055,22 @@ in agent mode — one configuration shape serves both roles, so a typo fails on 
 Past this long without reaching the apiserver, `/healthz` answers 503 and the kubelet replaces
 the pod. `/readyz` is unaffected and answers the question it always did.
 
-This exists for one failure, and it is worth naming because it decides whether you want it. A
-control plane's network namespace can stop reaching the apiserver Service while every other pod
-on the same node still reaches it in under a millisecond: both of the process's apiserver
-clients time out on connect, it retries correctly for as long as you leave it, and a restart
-cures it every time because the replacement pod gets a different address. Left alone it stays
-that way, and the fleet goes on enriching from a cache that stopped being true —
-`logagent_k8s_stale_seconds` is what shows it.
+**Not for the failure it was written for.** It was added believing it escaped this one: a
+control plane's network namespace stops reaching the apiserver Service while every other pod on
+the same node still reaches it in under a millisecond, and replacing the pod cures it. Injecting
+that fault with Chaos Mesh showed the belief was wrong. A liveness probe restarts the
+*container*, inside the same pod sandbox — same network namespace, same address — and the fresh
+process could not reach the apiserver either: `logagent_k8s_lists_total` stuck at zero, errors
+climbing, the fault still injected. Only replacing the pod changes the address, and a probe
+cannot do that.
+
+It is worse than neutral there, too. A control plane that has already synced goes on serving a
+stale cache and stays in the Service endpoints, which is the better of the two bad answers.
+Killing it drops it into the startup probe's restart loop instead — `/readyz` cannot pass
+without a first list — so it leaves the endpoints and the fleet has nothing to subscribe to.
+
+What actually shows that failure is `logagent_k8s_stale_seconds` and an alert on it; what fixes
+it is deleting the pod, which is a person's or a controller's job and not a probe's.
 
 **Off by default, and that is the careful answer rather than the timid one.** A restart only
 helps when the trouble is one pod's alone. When the apiserver is down for everybody it helps
