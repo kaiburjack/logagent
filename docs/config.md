@@ -1047,6 +1047,31 @@ carrying `source:` in front of an older binary stops log collection rather than 
 The control plane's own settings live under a top-level `control_plane:` block, which is ignored
 in agent mode — one configuration shape serves both roles, so a typo fails on both.
 
+### Asking to be restarted
+
+    control_plane:
+      restart_when_stale: 15m    # 0, the default, never fails /healthz
+
+Past this long without reaching the apiserver, `/healthz` answers 503 and the kubelet replaces
+the pod. `/readyz` is unaffected and answers the question it always did.
+
+This exists for one failure, and it is worth naming because it decides whether you want it. A
+control plane's network namespace can stop reaching the apiserver Service while every other pod
+on the same node still reaches it in under a millisecond: both of the process's apiserver
+clients time out on connect, it retries correctly for as long as you leave it, and a restart
+cures it every time because the replacement pod gets a different address. Left alone it stays
+that way, and the fleet goes on enriching from a cache that stopped being true —
+`logagent_k8s_stale_seconds` is what shows it.
+
+**Off by default, and that is the careful answer rather than the timid one.** A restart only
+helps when the trouble is one pod's alone. When the apiserver is down for everybody it helps
+nothing and costs plenty: a replica that has restarted has not listed, so it fails `/readyz`,
+leaves the Service endpoints, and takes the fleet from *enriching from a stale cache* to *no
+control plane to subscribe to at all*. A stale answer beats no answer.
+
+Set it well past `enrich.kubernetes.resync`. Anything shorter replaces a replica that was about
+to repair itself, since a resync is exactly the thing that would have.
+
 ## Overrides, and the web interface
 
 Routes and filters come from the ConfigMap, which means changing where one workload's logs go is

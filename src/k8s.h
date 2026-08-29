@@ -129,6 +129,12 @@ void k8s_free(k8s *k);
  * milliseconds until it wants to be called again. */
 uint64_t k8s_tick(k8s *k, uint64_t now_ms);
 
+/* Seconds since the apiserver last confirmed this cache: a list that
+ * completed or a watch event that applied, bookmarks included. The same
+ * number logagent_k8s_stale_seconds publishes, for a caller that has to
+ * decide something rather than draw it. */
+uint64_t k8s_stale_seconds(const k8s *k, uint64_t now_ms);
+
 /* Fills in the pod_meta view that route.c and the filters already speak.
  * Empty callbacks when this instance feeds an external sink. */
 void k8s_pod_meta(k8s *k, pod_meta *out);

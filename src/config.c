@@ -843,6 +843,8 @@ static bool bind_control_plane(binder *b, yaml_node *root)
     if (!bind_string(b, n, "listen", "control_plane.listen", &cp->listen) ||
         !bind_u32(b, n, "max_subscribers", "control_plane.max_subscribers", 1, 8192,
                   &cp->max_subscribers) ||
+        !bind_duration(b, n, "restart_when_stale", "control_plane.restart_when_stale", 0,
+                       86400000, &cp->stale_restart_ms) ||
         !bind_duration(b, n, "keepalive", "control_plane.keepalive", 1000, 600000,
                        &cp->keepalive_ms) ||
         !bind_size(b, n, "subscriber_buffer", "control_plane.subscriber_buffer", 64u << 10,

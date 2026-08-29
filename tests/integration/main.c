@@ -6013,6 +6013,80 @@ static void scenario_override_expression(void)
  * as long as the thing is wrong. This is that gauge for the apiserver side,
  * and this case is what says it moves.
  */
+/* And what restart_when_stale changes.
+ *
+ * /healthz is not /readyz: not ready takes a replica out of the Service and
+ * leaves it running, not healthy has the kubelet destroy and replace it. The
+ * one state that earns the second answer is a control plane whose network
+ * namespace can no longer reach the apiserver while every other pod on the
+ * same node still can -- watched happening, and cured by a restart every time,
+ * because the replacement gets a different address.
+ *
+ * It is off unless asked for, which the case above pins. This one pins the
+ * other half: asked for, it answers.
+ */
+static void scenario_cp_restarts_when_stale(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = g_next_port++;
+    CHECK(it_stub_start_mode(&api, api_port, e.root, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    it_proc cp;
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel, "  restart_when_stale: 4s\n");
+    CHECK(fan > 0);
+
+    int   status = 0;
+    char *health = it_http_send(tel, "GET", "/healthz", NULL, &status);
+    CHECK(health != NULL);
+    CHECK_U64((uint64_t)status, 200);
+    free(health);
+
+    /* The apiserver goes away. cp_start sets resync: 1s, so the relists start
+     * failing immediately and nothing moves the mark. */
+    it_stub_respond(&api, 500);
+    CHECK(it_wait_metric(tel, "logagent_k8s_stale_seconds", 5, 20000));
+
+    /* Past the limit, /healthz says so -- which is the kubelet's cue and
+     * nothing else. The process keeps running and keeps serving: it is being
+     * asked to be replaced, not choosing to stop. */
+    bool refused = false;
+    for (int waited = 0; waited < 15000 && !refused; waited += 250) {
+        free(it_http_send(tel, "GET", "/healthz", NULL, &status));
+        refused = status == 503;
+        if (!refused)
+            it_sleep_ms(250);
+    }
+    CHECK(refused);
+
+    /* Still answering /metrics while it says it is unhealthy: a replica the
+     * kubelet has not got round to yet is still the one the fleet is talking
+     * to, and it has a cache to serve. */
+    unsigned long long pods = 0;
+    CHECK(it_metric(tel, "logagent_cp_pods", &pods));
+    CHECK_U64(pods, 1);
+
+    /* And it heals rather than latching: an apiserver that comes back before
+     * the kubelet acts leaves a replica that is fine, not one waiting to die. */
+    it_stub_respond(&api, 200);
+    bool recovered = false;
+    for (int waited = 0; waited < 20000 && !recovered; waited += 250) {
+        free(it_http_send(tel, "GET", "/healthz", NULL, &status));
+        recovered = status == 200;
+        if (!recovered)
+            it_sleep_ms(250);
+    }
+    CHECK(recovered);
+
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
 static void scenario_k8s_staleness_is_visible(void)
 {
     env e;
@@ -6048,6 +6122,17 @@ static void scenario_k8s_staleness_is_visible(void)
     unsigned long long pods = 0;
     CHECK(it_metric(tel, "logagent_cp_pods", &pods));
     CHECK_U64(pods, 1);
+
+    /* And /healthz stays 200 through all of it, because nothing asked for
+     * anything else. Restarting a replica that is merely stale is a worse
+     * answer than a stale one -- it has not listed, so it fails /readyz, and
+     * a fleet that was enriching from an old cache is left with no control
+     * plane to subscribe to at all. */
+    int   status = 0;
+    char *health = it_http_send(tel, "GET", "/healthz", NULL, &status);
+    CHECK(health != NULL);
+    CHECK_U64((uint64_t)status, 200);
+    free(health);
 
     /* Recovery puts it back to nothing, so an alert on it clears by itself. */
     it_stub_respond(&api, 200);
@@ -12013,6 +12098,7 @@ int main(int argc, char **argv)
     test_run("override expression", scenario_override_expression);
     test_run("page reports the fleet", scenario_page_reports_the_fleet);
     test_run("k8s staleness is visible", scenario_k8s_staleness_is_visible);
+    test_run("cp restarts when stale", scenario_cp_restarts_when_stale);
     test_run("cp list paginates", scenario_cp_list_paginates);
     test_run("ui state describes the rules", scenario_cp_ui_state_describes_the_rules);
     test_run("ui validate verdicts", scenario_cp_ui_validate_verdicts);

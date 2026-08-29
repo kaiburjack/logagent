@@ -114,6 +114,17 @@ typedef struct {
     http_ready_fn ready;
     void         *ready_ud;
 
+    /* /healthz, which is a different question from /readyz and answers to a
+     * different consequence: not ready takes a pod out of the Service, not
+     * healthy has the kubelet destroy and replace it.
+     *
+     * So this is only for a process that a restart would actually fix, and
+     * saying so is the whole design: a listener that leaves it NULL answers
+     * /healthz 200 for as long as it is running, which is the right answer
+     * for anything whose trouble is somewhere else. */
+    http_ready_fn live;
+    void         *live_ud;
+
     /* Named in the startup log line, e.g. "/metrics, /healthz and /readyz". */
     const char *what;
 } http_server_config;

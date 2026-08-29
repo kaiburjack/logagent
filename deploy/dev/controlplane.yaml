@@ -231,6 +231,25 @@ data:
       subscriber_buffer: 512KB
       token_file: /etc/logagent-cp/token
 
+      # Fifteen minutes without reaching the apiserver and /healthz starts
+      # failing, so the kubelet replaces this pod.
+      #
+      # On for this cluster because the failure it escapes is the one that
+      # actually happens here: a control plane whose network namespace stops
+      # reaching the apiserver Service while every other pod on the same node
+      # still reaches it in under a millisecond. Both of its clients time out
+      # on connect, it retries correctly for as long as you leave it, and a
+      # restart cures it every time because the replacement gets a different
+      # address. Left alone it stays that way, and the fleet enriches from a
+      # cache that stopped being true.
+      #
+      # Fifteen because the resync is ten: anything shorter replaces a replica
+      # that was about to repair itself. And it is opt-in for a reason -- when
+      # the apiserver is down for everybody this helps nothing and costs
+      # plenty, since a restarted replica has not listed, fails /readyz, and
+      # leaves the Service endpoints. A stale answer beats no answer.
+      restart_when_stale: 15m
+
       # The web interface: seeing what the fleet is doing, and changing where a
       # workload's logs go without editing a ConfigMap on every node.
       #
@@ -385,6 +404,12 @@ spec:
           livenessProbe:
             httpGet: {path: /healthz, port: telemetry}
             periodSeconds: 10
+            # Six in a row, so a restart takes a minute of agreeing rather
+            # than one scrape landing badly. /healthz answers 503 only once
+            # restart_when_stale has passed, which is already fifteen minutes
+            # of not reaching the apiserver -- this is the second opinion on
+            # top of that, not the decision.
+            failureThreshold: 6
           resources:
             # 32Mi, and the arithmetic that says it is not reachable. Every
             # term is a configured maximum rather than an observation, so this

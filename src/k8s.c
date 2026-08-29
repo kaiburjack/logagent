@@ -625,6 +625,13 @@ bool k8s_absent(const k8s *k)
     return k->absent;
 }
 
+uint64_t k8s_stale_seconds(const k8s *k, uint64_t now_ms)
+{
+    if (!k || !k->last_good_ms || now_ms <= k->last_good_ms)
+        return 0;
+    return (now_ms - k->last_good_ms) / 1000u;
+}
+
 uint64_t k8s_tick(k8s *k, uint64_t now_ms)
 {
     http_tick(k->http, now_ms);
@@ -632,9 +639,7 @@ uint64_t k8s_tick(k8s *k, uint64_t now_ms)
     /* Published here rather than where it changes: what matters is how long
      * it has been, and nothing happening is exactly the case that produces no
      * event to publish from. */
-    metric_set(k->m_stale, k->last_good_ms && now_ms > k->last_good_ms
-                               ? (now_ms - k->last_good_ms) / 1000u
-                               : 0);
+    metric_set(k->m_stale, k8s_stale_seconds(k, now_ms));
 
     switch (k->state) {
     case K8S_LISTING:

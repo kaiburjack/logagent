@@ -449,7 +449,12 @@ static void handle_request(http_conn *c, size_t body_at, size_t body_len, bool *
     }
 
     if (strcmp(path, "/healthz") == 0) {
-        (void)respond_buf(&c->out, 200, "OK", "text/plain", "ok\n", 3, is_head);
+        bool live = cfg->live ? cfg->live(cfg->live_ud) : true;
+        if (live)
+            (void)respond_buf(&c->out, 200, "OK", "text/plain", "ok\n", 3, is_head);
+        else
+            (void)respond_buf(&c->out, 503, "Service Unavailable", "text/plain",
+                              "not healthy\n", 12, is_head);
         return;
     }
 

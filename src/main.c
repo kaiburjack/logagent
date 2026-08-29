@@ -834,6 +834,7 @@ static bool cp_work(void *ud)
 }
 
 static bool is_ready(void *ud);
+static bool is_live(void *ud);
 static void sample_gauges(void *ud);
 
 /* The two rules that are about which role the binary was started in rather
@@ -1021,7 +1022,15 @@ static int run_control_plane(agent *a)
     if (!(a->cps = cpserver_new(a->loop, &scfg)))
         return 1;
 
-    a->server = http_server_start(a->loop, a->cfg->telemetry.listen, is_ready, a);
+    const http_server_config tcfg = {
+        .listen   = a->cfg->telemetry.listen,
+        .ready    = is_ready,
+        .ready_ud = a,
+        .live     = is_live,
+        .live_ud  = a,
+        .what     = "/metrics, /healthz and /readyz",
+    };
+    a->server = http_server_start_cfg(a->loop, &tcfg);
     if (!a->server)
         return 1;
 
@@ -1322,6 +1331,29 @@ static void on_checkpoint_timer(void *ud)
     }
 
     watcher_checkpoint(a->watcher);
+}
+
+/* /healthz, which is not /readyz.
+ *
+ * Not ready takes a replica out of the Service and leaves it running; not
+ * healthy has the kubelet replace it. So the only thing that belongs here is
+ * a state a restart actually escapes -- and there is exactly one: a control
+ * plane whose network namespace can no longer reach the apiserver while every
+ * other pod on the same node still can. It has been watched happening: two
+ * independent clients in the process timing out on connect to the Service VIP,
+ * a fresh pod on the same node reaching it in under a millisecond, and a
+ * restart curing it every time because the new pod gets a new address.
+ *
+ * Off unless control_plane.restart_when_stale says otherwise; see the comment
+ * on the setting for why that default is the careful answer and not the timid
+ * one. */
+static bool is_live(void *ud)
+{
+    const agent *a = ud;
+    if (!a->control_plane || !a->cfg->control_plane.stale_restart_ms || !a->k8s)
+        return true;
+    uint64_t limit = a->cfg->control_plane.stale_restart_ms / 1000u;
+    return k8s_stale_seconds(a->k8s, now_mono_ms()) < limit;
 }
 
 static bool is_ready(void *ud)

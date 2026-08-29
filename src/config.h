@@ -307,6 +307,23 @@ typedef struct {
     uint64_t    subscriber_buffer;
     const char *token_file;
 
+    /* How long the apiserver may be unreachable before /healthz starts
+     * failing, so the kubelet destroys this pod and starts another.
+     *
+     * Zero -- the default -- never does that, and that is the safe answer
+     * rather than the timid one. A restart only helps when the trouble is
+     * this pod's alone: a poisoned network namespace, which a new pod IP
+     * escapes. When the apiserver is down for everybody it helps nothing and
+     * costs plenty, because a replica that restarts has not listed, so it
+     * fails /readyz, leaves the Service endpoints, and takes the fleet from
+     * "enriching from a stale cache" to "no control plane to subscribe to at
+     * all". A stale answer beats no answer.
+     *
+     * So it is opt-in, and worth opting into where the first failure is the
+     * likely one. Set it well past the resync interval: anything shorter
+     * restarts a replica that was about to repair itself. */
+    uint64_t    stale_restart_ms;
+
     /* The web interface: viewing what the fleet is doing, and editing the
      * override document. Empty disables it entirely, which is the setting to
      * reach for on a cluster where nobody should be changing logging without
