@@ -1,17 +1,48 @@
-# A local single-node Kubernetes cluster for developing logagent.
+# A local six-node Kubernetes cluster for developing logagent.
 #
 #   scripts/devpod.sh up
 #
-# The working tree is bind-mounted into the node at /work, and the builder pod
-# mounts that same path, so an edit on the workstation is visible to the next
-# compile with no copying step. __REPO__ is substituted by devpod.sh with the
-# absolute path of the checkout; kind resolves it inside the podman VM, which
-# shares the host filesystem.
+# The working tree is bind-mounted into every node at /work, and the builder
+# pod mounts that same path, so an edit on the workstation is visible to the
+# next compile with no copying step. __REPO__ is substituted by devpod.sh with
+# the absolute path of the checkout; kind resolves it inside the podman VM,
+# which shares the host filesystem.
+#
+# Every node gets the mount and not just the one the builder lands on: the
+# agent is a DaemonSet and runs the same /work/build/logagent everywhere, so a
+# node without it is a node whose agent cannot start.
+#
+# Five workers rather than one node, because the things worth testing here only
+# exist on a fleet: a DaemonSet with an agent per node, a control plane whose
+# two replicas can actually be on different machines, its fan-out addressing
+# more than one subscriber, and pods spread across nodes so that "this node's
+# slice" means something. kind fixes a cluster's nodes when it creates it --
+# there is no adding one later -- so this file is the only place it is decided.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 name: logagent
 nodes:
   - role: control-plane
+    extraMounts:
+      - hostPath: __REPO__
+        containerPath: /work
+  - role: worker
+    extraMounts:
+      - hostPath: __REPO__
+        containerPath: /work
+  - role: worker
+    extraMounts:
+      - hostPath: __REPO__
+        containerPath: /work
+  - role: worker
+    extraMounts:
+      - hostPath: __REPO__
+        containerPath: /work
+  - role: worker
+    extraMounts:
+      - hostPath: __REPO__
+        containerPath: /work
+  - role: worker
     extraMounts:
       - hostPath: __REPO__
         containerPath: /work
