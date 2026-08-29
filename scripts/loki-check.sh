@@ -86,6 +86,12 @@ YAML
     printf '%s stdout F plain line one\n' "$(ts)"
     printf '%s stdout F {"level":"error","msg":"disk full","disk":"/dev/sda","pct":97}\n' "$(ts)"
     printf '%s stderr F written to stderr\n' "$(ts)"
+    # A line whose own JSON carries names the sink also writes as identity.
+    # Applications do this constantly -- a `pod` field, a `node` field -- and
+    # structured metadata is a list of pairs that happily holds the same name
+    # twice. Which one a query sees is decided by Loki, and the assertion
+    # below is what keeps the encoder's order on the right side of it.
+    printf '%s stdout F {"msg":"impostor","pod":"not-my-pod","node":"not-my-node"}\n' "$(ts)"
 } > "$API"
 
 {
@@ -113,13 +119,13 @@ i=0
 while [ "$i" -lt 100 ]; do
     sent=$(curl -s "http://$ADDR/metrics" 2>/dev/null |
         sed -n 's/^logagent_sink_sent_total{[^}]*sink="loki"[^}]*} \([0-9]*\)$/\1/p')
-    [ -n "$sent" ] && [ "$sent" -ge 5 ] && break
+    [ -n "$sent" ] && [ "$sent" -ge 6 ] && break
     i=$((i + 1))
     sleep 0.1
 done
 
-check "records acknowledged by Loki" "$sent" "5"
-if [ "$sent" != "5" ]; then
+check "records acknowledged by Loki" "$sent" "6"
+if [ "$sent" != "6" ]; then
     echo "--- agent log ---"
     tail -30 "$ROOT/agent.log"
 fi
@@ -168,7 +174,7 @@ PY
 
 parsed=$(cat "$ROOT/parsed")
 entries=$(grep -c '^ENTRY' "$ROOT/parsed" || true)
-check "entries returned by Loki" "$entries" "5"
+check "entries returned by Loki" "$entries" "6"
 
 has "the plain line came back"      "$parsed" "plain line one"
 has "the stderr line came back"     "$parsed" "written to stderr"
@@ -181,6 +187,24 @@ has "labels carry the pod"          "$parsed" '"pod": "worker-0"'
 has "json message was lifted"       "$parsed" '"line": "disk full"'
 has "json field became metadata"    "$parsed" '"disk": "/dev/sda"'
 has "severity was derived"          "$parsed" '"severity": "ERROR"'
+
+# The identity is the agent's answer, not the workload's. A container that
+# logs a field called `pod` must not be able to rename itself, and an
+# application that merely logs a `node` field must not make its lines appear
+# to come from somewhere else. The encoder writes the identity after the
+# lifted fields for exactly this, and this is the assertion that says the
+# order still lands the right way up against a real Loki.
+has "the line arrived"              "$parsed" '"line": "impostor"'
+has "identity beats the log line"   "$parsed" '"pod": "api-0"'
+has "and so does the node"          "$parsed" '"node": "check-node"'
+if printf '%s' "$parsed" | grep -q 'not-my-pod"'; then
+    if printf '%s' "$parsed" | grep -q '"pod": "not-my-pod"'; then
+        echo "  FAIL a log line renamed its own pod"
+        fails=$((fails + 1))
+    else
+        echo "  ok   the workload's own value is kept, just not as the identity"
+    fi
+fi
 
 # The stack trace: one entry, four lines, flagged as joined.
 has "stack trace joined"            "$parsed" 'at com.example.Main.main'

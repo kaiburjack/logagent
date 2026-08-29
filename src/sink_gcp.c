@@ -561,17 +561,17 @@ static unsigned entry_markers(const record *r, gcp_marker *out)
 {
     unsigned n = 0;
     if (r->truncated) {
-        out[n].key = "truncated";
+        out[n].key = RECORD_MARK_TRUNCATED;
         str_copy(out[n].val, sizeof(out[n].val), "true");
         n++;
     }
     if (r->reassembled) {
-        out[n].key = "reassembled";
+        out[n].key = RECORD_MARK_REASSEMBLED;
         str_copy(out[n].val, sizeof(out[n].val), "true");
         n++;
     }
     if (r->joined) {
-        out[n].key = "joined_lines";
+        out[n].key = RECORD_MARK_JOINED;
         snprintf(out[n].val, sizeof(out[n].val), "%u", r->line_count);
         n++;
     }

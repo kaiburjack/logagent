@@ -642,6 +642,25 @@ Structured metadata needs schema `v13` with `allow_structured_metadata: true`.
 Against an older Loki, set `structured_metadata: false`; a 400 whose body
 mentions it will say so.
 
+#### The identity is the agent's answer
+
+Everything that is not a stream label travels as structured metadata, and so do
+the fields lifted out of the log line -- in the same list, which can hold the
+same name twice. Applications log fields called `pod`, `node` and `container`
+constantly, so this is not a corner case.
+
+**The agent's values are written last, and Loki resolves a repeat by taking the
+last one.** So a container cannot rename its own pod by logging one, and an
+application that happens to log a `node` field does not make every one of its
+lines appear to come from somewhere else. Nothing is dropped to achieve it --
+the workload's own value is still on the wire, it is simply not the one a query
+sees. `scripts/loki-check.sh` asserts it against a real server, because it rests
+on how Loki collapses a repeat rather than on anything Loki promises.
+
+The Elasticsearch sink has no equivalent exposure: lifted fields go under
+`labels.` there, and a lifted key cannot contain a dot, so it can never reach
+`kubernetes.pod.name`.
+
 ### What happens when a push fails
 
 | response | what the agent does |

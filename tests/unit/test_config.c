@@ -283,6 +283,32 @@ static void test_sink_and_route_errors(void)
     reject("sinks:\n  - { type: stdout }\n", "name and a type");
     reject("sinks:\n  - { name: a, type: stdout }\n  - { name: a, type: stdout }\n",
            "two sinks are named");
+    /* A promoted field cannot land on a label this sink already writes. The
+     * entry labels carry the workload and what the agent had to do to the
+     * entry, and label_fields promotes a lifted field in beside them: two of
+     * the same name is a duplicate JSON key one way and a protobuf map entry
+     * that silently wins the other. `app` was already refused, but only
+     * because the default `labels` contains it -- which is a rule about Loki's
+     * stream labels and would stop applying the moment somebody set `labels`. */
+    static const char *const GCP_TAKEN[] = { "app", "instance", "component",
+                                             "truncated", "reassembled", "joined_lines" };
+    for (size_t i = 0; i < sizeof(GCP_TAKEN) / sizeof(GCP_TAKEN[0]); i++) {
+        char text[512];
+        snprintf(text, sizeof(text),
+                 "sinks:\n  - { name: gcp, type: cloud_logging, labels: [namespace],"
+                 " label_fields: [%s] }\n"
+                 "routes:\n  - { match: {}, sinks: [gcp] }\n",
+                 GCP_TAKEN[i]);
+        reject(text, "already writes");
+    }
+
+    /* And an ordinary one still goes through. */
+    config *ok = load("sinks:\n  - { name: gcp, type: cloud_logging,"
+                      " label_fields: [response_code, tenant] }\n"
+                      "routes:\n  - { match: {}, sinks: [gcp] }\n");
+    CHECK(ok != NULL);
+    config_free(ok);
+
     reject("sinks:\n  - { name: a, type: kafka }\n", "not implemented");
     reject("routes: []\n", "must not be empty");
     reject("routes:\n  - match: {}\n", "must name sinks");

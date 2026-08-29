@@ -42,6 +42,19 @@ typedef enum {
 
 const char *log_severity_name(log_severity s);
 
+/* What the agent had to do to produce an entry, under the names every sink
+ * that carries them uses -- Loki's structured metadata, Cloud Logging's entry
+ * labels, and Elasticsearch's log.* -- so that "which of these was truncated"
+ * is one question wherever it is asked.
+ *
+ * Named here rather than spelled in each sink because two of them are also
+ * names a *promoted* field could be given, and the configuration binder has to
+ * know which names are already taken before any sink exists. Three copies of a
+ * string is how the binder's list and the encoder's list come to disagree. */
+#define RECORD_MARK_TRUNCATED   "truncated"
+#define RECORD_MARK_REASSEMBLED "reassembled"
+#define RECORD_MARK_JOINED      "joined_lines"
+
 /* Maps the spellings applications actually use -- "warn", "WARNING", "err",
  * "critical", "panic", syslog's 0-7, and Cloud Logging's 0/100/200/... -- onto
  * the enum. Returns false when the text means nothing recognisable, which is

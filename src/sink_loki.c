@@ -605,6 +605,30 @@ static bool encode_entry(loki_sink *ls, const record *r)
         return false;
 
     if (ls->structured_metadata) {
+        /* The log line's own fields first, and everything the agent knows
+         * after them. The order is load-bearing.
+         *
+         * Structured metadata is a list of pairs and nothing stops the same
+         * name appearing twice, which is exactly what happens when an
+         * application logs a field of its own called `pod`, `node` or
+         * `container` -- and plenty do. Loki resolves a repeat by taking the
+         * last one, so with the identity written first the application's value
+         * won: a container could rename its own pod, and an app that merely
+         * logs a `node` field silently made every one of its lines appear to
+         * come from somewhere else. The whole point of enrichment is that this
+         * field is the agent's answer and not the workload's.
+         *
+         * Written last, the agent's answer wins. Nothing is dropped to achieve
+         * it -- the application's value is still on the wire, it is simply no
+         * longer the one a query sees -- and scripts/loki-check.sh asserts it
+         * against a real server, because this rests on how Loki collapses a
+         * repeat rather than on anything it promises. */
+        record_field_iter it;
+        log_field         f;
+        for (record_fields_begin(r, &it); record_field_next(&it, &f);)
+            if (!put_metadata(ls, f.key, f.key_len, f.val, f.val_len))
+                return false;
+
         /* Every fact that is *not* a stream label goes here instead, so that
          * narrowing `labels` narrows the index rather than losing information.
          * That is what makes a small default label set safe: the pod name is
@@ -617,22 +641,16 @@ static bool encode_entry(loki_sink *ls, const record *r)
         /* Only when true, and only because they explain a surprising line:
          * a truncated message, one rebuilt from CRI partials, or a stack trace
          * joined out of forty. */
-        if (r->truncated && !put_identity_str(ls, "truncated", "true"))
+        if (r->truncated && !put_identity_str(ls, RECORD_MARK_TRUNCATED, "true"))
             return false;
-        if (r->reassembled && !put_identity_str(ls, "reassembled", "true"))
+        if (r->reassembled && !put_identity_str(ls, RECORD_MARK_REASSEMBLED, "true"))
             return false;
         if (r->joined) {
             char lines[16];
             snprintf(lines, sizeof(lines), "%u", r->line_count);
-            if (!put_identity_str(ls, "joined_lines", lines))
+            if (!put_identity_str(ls, RECORD_MARK_JOINED, lines))
                 return false;
         }
-
-        record_field_iter it;
-        log_field         f;
-        for (record_fields_begin(r, &it); record_field_next(&it, &f);)
-            if (!put_metadata(ls, f.key, f.key_len, f.val, f.val_len))
-                return false;
     }
 
     return pb_end(&ls->raw, e) == 0;

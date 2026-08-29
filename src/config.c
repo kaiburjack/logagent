@@ -1517,6 +1517,42 @@ static bool bind_sinks(binder *b, yaml_node *root)
                  "%s.transport is grpc, which this build cannot speak (build with H2=1)", path);
             return false;
         }
+        /* A promoted field cannot be given a name the Cloud Logging sink
+         * already writes into the same labels map.
+         *
+         * The entry labels hold the workload -- app, instance, component --
+         * and whatever the agent had to do to the entry, and label_fields
+         * promotes a lifted field in beside them. Two of the same name is a
+         * JSON object with a duplicate key and a protobuf map where the last
+         * one silently wins: either way the label says something other than
+         * what was configured, on a billed API, for as long as nobody
+         * notices.
+         *
+         * `app` was already refused, but only by accident -- the check above
+         * catches it because the default `labels` happens to contain it, and
+         * that check is about Loki's stream labels. instance and component
+         * were not caught at all. */
+        if (is_gcp) {
+            static const char *const TAKEN[] = {
+                RECORD_MARK_TRUNCATED, RECORD_MARK_REASSEMBLED, RECORD_MARK_JOINED,
+            };
+            for (uint32_t k = 0; k < s->label_field_count; k++) {
+                const char *bad = NULL;
+                for (unsigned d = 0; d < WL_COUNT && !bad; d++)
+                    if (strcmp(s->label_fields[k], WORKLOAD_KEYS[d]) == 0)
+                        bad = s->label_fields[k];
+                for (size_t j = 0; j < LA_ARRAY_LEN(TAKEN) && !bad; j++)
+                    if (strcmp(s->label_fields[k], TAKEN[j]) == 0)
+                        bad = s->label_fields[k];
+                if (bad) {
+                    berr(b, item->line,
+                         "%s.label_fields: \"%s\" is a label this sink already writes; two of "
+                         "the same name in one entry is one of them silently winning",
+                         path, bad);
+                    return false;
+                }
+            }
+        }
         if (is_loki && s->labels == 0) {
             berr(b, item->line,
                  "%s.labels is empty; Loki needs at least one stream label", path);
