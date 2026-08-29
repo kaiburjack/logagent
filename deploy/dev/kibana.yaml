@@ -1,0 +1,169 @@
+# Kibana for the development cluster: a UI over what the Elasticsearch sink
+# writes.
+#
+#   kubectl apply -f deploy/dev/kibana.yaml
+#   kubectl -n es-dev port-forward svc/kibana 5601:5601      # then :5601
+#
+# Or on the LAN, the way Grafana gets there:
+#
+#   NAMESPACE=es-dev SERVICE=svc/kibana PORT=5601 TARGET=5601 \
+#       sh scripts/grafana-lan.sh install
+#
+# The version tracks deploy/dev/elasticsearch.yaml exactly. Kibana refuses to
+# start against an Elasticsearch of a different minor, which is a good rule and
+# the reason these two numbers are not allowed to drift apart. The -wolfi
+# variant for the same reason it is used there: a smaller package set, not a
+# smaller image.
+#
+# There is no login. Elasticsearch beside it has security off, so Kibana has
+# nobody to authenticate against and asks for nobody -- whoever reaches port
+# 5601 can read every log the cluster has collected and delete the indices
+# holding them. That is the same grant the unauthenticated Grafana carries, in
+# a cluster that holds nothing anybody minds losing, and it is the first thing
+# to change if that stops being true.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kibana
+  namespace: es-dev
+data:
+  kibana.yml: |
+    server.host: "0.0.0.0"
+    server.name: logagent-dev
+    elasticsearch.hosts: ["http://elasticsearch.es-dev:9200"]
+
+    # Nothing here is worth reporting to anybody.
+    telemetry.enabled: false
+    telemetry.optIn: false
+
+    # These three protect saved objects that Kibana stores encrypted --
+    # alerting rules, connector credentials, reporting jobs. They are fixed
+    # rather than generated because Kibana invents a new one on every start
+    # otherwise, and anything encrypted under the old one becomes unreadable
+    # the next time the pod is replaced.
+    #
+    # They are also, therefore, key material sitting in a ConfigMap. That is
+    # the same trade deploy/dev/gcp-metadata.yaml makes and it belongs in a
+    # development cluster and nowhere else: the things they protect do not
+    # exist here, and the port in front of them has no login at all.
+    xpack.encryptedSavedObjects.encryptionKey: "dev-cluster-key-not-a-secret-01x"
+    xpack.reporting.encryptionKey: "dev-cluster-key-not-a-secret-02x"
+    xpack.security.encryptionKey: "dev-cluster-key-not-a-secret-03x"
+
+    # server.publicBaseUrl is deliberately unset. It names the address Kibana
+    # puts in the links it generates, and this one is reached through whichever
+    # port-forward happens to be running -- localhost from a laptop, a LAN
+    # address from a phone. An absent value costs a warning at startup; a wrong
+    # one costs links that go nowhere.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kibana
+  namespace: es-dev
+spec:
+  selector: {app: kibana}
+  ports:
+    - {name: http, port: 5601, targetPort: 5601}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kibana
+  namespace: es-dev
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: kibana}
+  template:
+    metadata:
+      labels: {app: kibana}
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      containers:
+        - name: kibana
+          image: docker.elastic.co/kibana/kibana-wolfi:9.5.2
+          imagePullPolicy: IfNotPresent
+          env:
+            # Node's default heap on a machine this size is most of a
+            # gigabyte and a half, which it will take if left alone. Kibana
+            # here serves one person looking at one Discover tab.
+            - {name: NODE_OPTIONS, value: "--max-old-space-size=1024"}
+            - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
+          ports:
+            - {containerPort: 5601}
+          # Kibana takes a minute or two to come up here -- it optimises its
+          # own bundles on first start -- and a liveness probe that begins
+          # before that has finished is a restart loop rather than a health
+          # check.
+          startupProbe:
+            httpGet: {path: /api/status, port: 5601}
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /api/status, port: 5601}
+            periodSeconds: 15
+            failureThreshold: 6
+          volumeMounts:
+            - {name: conf, mountPath: /usr/share/kibana/config/kibana.yml, subPath: kibana.yml}
+          resources:
+            requests: {cpu: 200m, memory: 1Gi}
+      volumes:
+        - name: conf
+          configMap: {name: kibana}
+---
+# The data view, without which Discover opens on nothing.
+#
+# Kibana cannot infer that `logs-k8s-*` is worth looking at, or which of its
+# fields is the time. This says both, once, and marks it the default so that
+# opening Discover lands on the logs rather than on a setup page.
+#
+# A Job rather than an init container, because an init container runs before
+# the thing it would be talking to. It uses the Elasticsearch image only
+# because that one has curl and is already on the node. Re-run it after
+# changing anything here:
+#
+#   kubectl -n es-dev delete job kibana-data-view
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kibana-data-view
+  namespace: es-dev
+spec:
+  backoffLimit: 20
+  template:
+    metadata:
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: put
+          image: docker.elastic.co/elasticsearch/elasticsearch-wolfi:9.5.2
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              K=http://kibana.es-dev:5601
+              # "available" and not merely answering: Kibana serves /api/status
+              # long before it will accept a saved object.
+              until curl -sf "$K/api/status" | grep -q '"level":"available"'; do
+                echo "waiting for kibana"; sleep 5
+              done
+
+              # Idempotent by id: a second run gets a 409, which is the answer
+              # we wanted and not a failure.
+              curl -sS -XPOST "$K/api/data_views/data_view" \
+                -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
+                -d '{"data_view":{"id":"logagent-logs","title":"logs-k8s-*","name":"Kubernetes logs","timeFieldName":"@timestamp"}}' \
+                | head -c 400
+              echo
+
+              curl -sS -XPOST "$K/api/data_views/default" \
+                -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
+                -d '{"data_view_id":"logagent-logs","force":true}' | head -c 200
+              echo
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}

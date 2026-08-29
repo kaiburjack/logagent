@@ -7,6 +7,13 @@
 #   sh scripts/grafana-lan.sh uninstall    take it down
 #   sh scripts/grafana-lan.sh run          hold it open in this terminal
 #
+# It is named after Grafana because that is what it was written for, but every
+# part of it is a variable: the same script puts Kibana on the same WLAN, under
+# its own launchd label, without either install disturbing the other.
+#
+#   NAMESPACE=es-dev SERVICE=svc/kibana PORT=5601 TARGET=5601 \
+#       sh scripts/grafana-lan.sh install
+#
 # The cluster is kind on a podman VM, and the only port the node publishes to
 # the host is the apiserver's -- adding another means recreating the cluster,
 # because kind fixes a node's port mappings at creation. So the hop to the LAN
@@ -49,14 +56,20 @@ TARGET=${TARGET:-3000}
 #   ADDRESS=192.168.3.22 sh scripts/grafana-lan.sh install
 ADDRESS=${ADDRESS:-0.0.0.0}
 
-LABEL=dev.logagent.grafana-lan
+# The launchd label and the log beside it are named after the service rather
+# than after Grafana, because nothing below is about Grafana: it forwards
+# whatever SERVICE names, and two of these sharing one label would be one
+# install that kept replacing itself. With the default SERVICE the name comes
+# out as it always did, so an install made before this still answers to it.
+NAME=${SERVICE#svc/}
+LABEL=dev.logagent.$NAME-lan
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-LOG=${LOG:-$HOME/Library/Logs/logagent-grafana-lan.log}
+LOG=${LOG:-$HOME/Library/Logs/logagent-$NAME-lan.log}
 LOG_MAX=${LOG_MAX:-65536}
 DOMAIN="gui/$(id -u)"
 
-say() { echo "grafana-lan: $(date '+%Y-%m-%d %H:%M:%S') $*"; }
+say() { echo "$NAME-lan: $(date '+%Y-%m-%d %H:%M:%S') $*"; }
 
 # This machine's address on the LAN, which is the one to type into the phone.
 # 0.0.0.0 is what the socket binds to and not somewhere anything can connect.

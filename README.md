@@ -246,7 +246,7 @@ tests/   unit/        parsers, ring, queue, config, routing, protobuf, snappy
          fuzz/        the parsers under a fuzzer, with a regression corpus
 docs/    config.md
 deploy/  dev/  kind.yaml, builder.yaml, loki.yaml, elasticsearch.yaml
-               prometheus.yaml, agent.yaml
+               kibana.yaml, prometheus.yaml, agent.yaml
                controlplane.yaml, crds.yaml, logconfig-examples.yaml
                grafana.yaml + dashboards/, metrics-server.yaml, istio.yaml
                probes.yaml, springapp/ + loadgen/  workloads to read the logs of

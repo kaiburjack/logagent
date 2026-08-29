@@ -848,6 +848,15 @@ and a `401` is retried rather than dropped for the same reason. A password that
 is simply wrong therefore backs the sink up rather than losing anything, and says
 so in the log every attempt or so.
 
+#### Looking at what arrived
+
+`deploy/dev/elasticsearch.yaml` and `deploy/dev/kibana.yaml` bring up a
+single-node Elasticsearch and a Kibana over it, with a data view on
+`logs-k8s-*` already made and marked default -- so Discover opens on the logs
+rather than on a setup page. Grafana has an Elasticsearch datasource pointed at
+the same indices, with `message` and `log.level` named, which is what makes its
+Explore view render them as logs rather than as rows of JSON.
+
 #### OpenSearch
 
 OpenSearch speaks the same `_bulk` and the same `filter_path`, so this sink
