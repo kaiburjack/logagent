@@ -116,4 +116,26 @@ bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verd
  * way to state the table in one place and check every row of it. */
 es_item es_item_verdict(int status);
 
+/* ----------------------------------------------------- reserved fields -- */
+
+/* Whether a name is one the document encoder writes itself.
+ *
+ * `label_fields` promotes a lifted field to the top level under its own name,
+ * and the encoder writes names there too. A collision is not a cosmetic
+ * problem: two fields of the same name is a document Elasticsearch refuses
+ * whole, and a refusal for a reason that will be just as true next time is a
+ * drop -- so `label_fields: [message]` would silently lose every record the
+ * sink ever handled. The ECS parents are here for the same reason one step
+ * removed: a top-level string called `log` conflicts with the object
+ * `log.level` implies, which is a mapping error rather than a duplicate but
+ * costs the document either way.
+ *
+ * Lifted fields that are *not* promoted cannot collide with any of this --
+ * they live under `labels.` and a lifted key cannot contain a dot -- so this
+ * is only about the promoted ones. Kept beside the wire format rather than in
+ * the sink, because the configuration binder has to ask before a sink exists.
+ * The list is the one src/sink_es.c writes; adding a field there means adding
+ * it here. */
+bool es_field_reserved(const char *name);
+
 #endif /* LOGAGENT_ESWIRE_H */

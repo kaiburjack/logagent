@@ -178,40 +178,50 @@ static bool read_secret(const char *path, char *dst, size_t cap)
  * the ones that quote a server's response back. */
 static bool load_credential(es_sink *es)
 {
-    es->have_auth = false;
+    /* Built to one side and only committed once it is whole.
+     *
+     * This runs again on every rejection, and the file it reads is a Secret --
+     * which Kubernetes updates by swapping the `..data` symlink underneath it,
+     * so a read that catches the swap fails for a moment through no fault of
+     * anybody's. Clearing the credential on that would turn one unlucky read
+     * into a sink sending no Authorization header at all, whose next rejection
+     * is therefore certain, and whose log would advise setting the username it
+     * already has. What could not be re-read is left as it was. */
+    char next[sizeof(es->auth)];
 
     if (es->api_key_file) {
         char key[1536];
         if (!read_secret(es->api_key_file, key, sizeof(key))) {
-            log_warn("sink %s: could not read the api key from %s", es->base.name,
-                     es->api_key_file);
+            log_warn("sink %s: could not read the api key from %s; keeping the one in hand",
+                     es->base.name, es->api_key_file);
             return false;
         }
-        snprintf(es->auth, sizeof(es->auth), "ApiKey %s", key);
-        es->have_auth = true;
-        return true;
-    }
-
-    if (es->username && es->password_file) {
+        snprintf(next, sizeof(next), "ApiKey %s", key);
+    } else if (es->username && es->password_file) {
         char pass[512];
         if (!read_secret(es->password_file, pass, sizeof(pass))) {
-            log_warn("sink %s: could not read the password from %s", es->base.name,
-                     es->password_file);
+            log_warn("sink %s: could not read the password from %s; keeping the one in hand",
+                     es->base.name, es->password_file);
             return false;
         }
-        char   pair[832];
-        int    n = snprintf(pair, sizeof(pair), "%s:%s", es->username, pass);
-        char   b64[1152];
+        char pair[832];
+        int  n = snprintf(pair, sizeof(pair), "%s:%s", es->username, pass);
+        char b64[1152];
         if (n <= 0 || (size_t)n >= sizeof(pair) ||
             base64_encode(b64, sizeof(b64), pair, (size_t)n) < 0) {
             log_warn("sink %s: the basic credential does not fit", es->base.name);
             return false;
         }
-        snprintf(es->auth, sizeof(es->auth), "Basic %s", b64);
-        es->have_auth = true;
+        snprintf(next, sizeof(next), "Basic %s", b64);
+    } else {
+        /* None configured, which is a choice and not a fault. */
+        es->have_auth = false;
         return true;
     }
-    return true; /* no credential configured, which is a choice and not a fault */
+
+    memcpy(es->auth, next, sizeof(es->auth));
+    es->have_auth = true;
+    return true;
 }
 
 /* --------------------------------------------------------------- encoder -- */
@@ -883,17 +893,24 @@ static void es_done(void *ud, const http_response *r)
             log_info("sink %s: recovered after %u attempt(s), %u document(s) delivered",
                      es->base.name, es->attempt, out.accepted);
 
-        /* Dropping the last reference is what acknowledges each record to its
-         * source file, which is what lets the checkpoint move. */
-        batch_settled(es, NULL);
-
         /* Room for twice the batch just sent, and the rest handed back: a
          * following batch of about the same size finds its capacity already
          * there, while a one-off spike -- a backlog drained at startup -- decays
          * over the next few requests instead of pinning the memory for the
          * life of the process. Safe on this path and no other, because http
-         * clears its borrow of the body before calling back. */
+         * clears its borrow of the body before calling back.
+         *
+         * Measured *before* the batch is settled, because settling resets the
+         * buffer. Read after, it is always zero, and buf_shrink of a
+         * zero-length buffer with a keep of zero frees it outright -- so the
+         * line that was meant to keep room for the next batch was freeing the
+         * buffer on every single request and paying to grow it back. */
         size_t keep_bytes = 2 * es->body.len;
+
+        /* Dropping the last reference is what acknowledges each record to its
+         * source file, which is what lets the checkpoint move. */
+        batch_settled(es, NULL);
+
         buf_reset(&es->body);
         buf_shrink(&es->body, keep_bytes);
 
@@ -1115,11 +1132,22 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
         return NULL;
 
     es->loop = l;
-    if (sc->pipeline)
-        snprintf(es->path, sizeof(es->path), "%s/_bulk?" ES_FILTER_PATH "&pipeline=%s", upath,
-                 pipeline);
-    else
-        snprintf(es->path, sizeof(es->path), "%s/_bulk?" ES_FILTER_PATH, upath);
+    /* Checked, not assumed to fit: a url with a long proxy prefix and a long
+     * pipeline name together overrun this, and snprintf truncates in silence.
+     * What gets truncated is the query string -- so either filter_path is cut
+     * and every response comes back in a shape es_bulk_read cannot settle, or
+     * the pipeline name is cut and every document is refused by a pipeline
+     * that does not exist. Both look like the sink is broken and neither says
+     * why. */
+    int plen_out = sc->pipeline
+                       ? snprintf(es->path, sizeof(es->path),
+                                  "%s/_bulk?" ES_FILTER_PATH "&pipeline=%s", upath, pipeline)
+                       : snprintf(es->path, sizeof(es->path), "%s/_bulk?" ES_FILTER_PATH, upath);
+    if (plen_out < 0 || (size_t)plen_out >= sizeof(es->path)) {
+        log_error("sink %s: the url path and pipeline name do not fit in %zu bytes", sc->name,
+                  sizeof(es->path));
+        goto fail;
+    }
     str_copy(es->node, sizeof(es->node), node ? node : "");
 
     char why[CONFIG_ERROR_MAX];

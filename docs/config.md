@@ -760,6 +760,15 @@ which Elasticsearch expands at index time.
 | `labels.<key>` | every field lifted out of the log line |
 | `<key>` | a field named in `label_fields`, promoted to the top level |
 
+**A promoted field cannot be given a name this sink already writes.** `message`,
+`stream`, and the ECS parents (`log`, `http`, `url`, `client`, `kubernetes`,
+`container`, `host`, `service`, `event`, `user_agent`, `labels`) are refused in
+the configuration, because a document with the same field twice is one
+Elasticsearch refuses whole -- and refuses the same way every time, which by
+this sink's own rules is a drop rather than a retry. `label_fields: [message]`
+would have lost every record the sink ever handled. Names that merely resemble
+them -- `logger`, `messages` -- are fine; the check is exact.
+
 `app` appears twice on purpose. ECS has a home for exactly one of the three
 workload dimensions -- `service.name` -- and none for a release or a component.
 Leaving `app` renamed while its two neighbours were somewhere else would mean a
@@ -873,7 +882,10 @@ or, for an API key, which is what Elastic recommends over the `elastic` user:
 
 Files rather than values, so the credential arrives from a Secret and never sits
 in the ConfigMap beside the routing rules. **The file is re-read whenever the
-server rejects it**, so rotating a Secret is a Secret update and not a rollout --
+server rejects it**, and a read that fails leaves the credential in hand alone:
+Kubernetes swaps a Secret by moving a symlink, so a read can catch it mid-swap
+and that is not a reason to start sending nothing. Rotating a Secret is a Secret
+update and not a rollout --
 and a `401` is retried rather than dropped for the same reason. A password that
 is simply wrong therefore backs the sink up rather than losing anything, and says
 so in the log every attempt or so.

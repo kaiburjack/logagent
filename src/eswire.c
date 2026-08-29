@@ -315,3 +315,18 @@ done:
         memset(out, 0, sizeof(*out));
     return ok;
 }
+
+bool es_field_reserved(const char *name)
+{
+    static const char *const RESERVED[] = {
+        /* written at the top level, verbatim */
+        "stream", "message",
+        /* ECS parents the encoder writes children of */
+        "log", "kubernetes", "container", "host", "service", "labels", "http", "url",
+        "user_agent", "event", "client",
+    };
+    for (size_t i = 0; i < LA_ARRAY_LEN(RESERVED); i++)
+        if (strcmp(name, RESERVED[i]) == 0)
+            return true;
+    return false;
+}

@@ -786,6 +786,14 @@ static void loki_done(void *ud, const http_response *r)
 
         /* Dropping the last reference is what acknowledges each record to its
          * source file, which is what lets the checkpoint move. */
+        /* Both lengths are read before the release below, because releasing
+         * the batch resets both buffers. Read after, they are zero -- and a
+         * buf_shrink of an empty buffer with a keep of zero frees it outright,
+         * so the two lines meant to keep room for the next push were instead
+         * freeing both buffers on every push and paying to grow them back. */
+        size_t raw_keep    = 2 * ls->raw.len;
+        size_t packed_keep = 2 * ls->packed.len;
+
         batch_release(ls);
 
         /* These two are the largest allocations the agent makes, and left to
@@ -804,8 +812,6 @@ static void loki_done(void *ud, const http_response *r)
          * buffer freed underneath a retry would be sending freed memory. Here
          * the exchange is over -- http clears its borrow of the body before
          * calling this back -- so both buffers are ours again. */
-        size_t raw_keep    = 2 * ls->raw.len;
-        size_t packed_keep = 2 * ls->packed.len;
         buf_reset(&ls->raw);
         buf_reset(&ls->packed);
         buf_shrink(&ls->raw, raw_keep);

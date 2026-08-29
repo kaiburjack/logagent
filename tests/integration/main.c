@@ -2707,6 +2707,82 @@ static void scenario_phase_accounting(void)
     env_done(&e);
 }
 
+/* A credential file that cannot be read is not a reason to stop sending one.
+ *
+ * The file is a Secret, and Kubernetes updates one by swapping the `..data`
+ * symlink underneath it -- so a read that catches the swap fails for a moment
+ * through nobody's fault. Since the re-read runs on every rejection, treating
+ * that as "no credential" would turn one unlucky moment into a sink sending no
+ * Authorization header at all, whose next rejection is then certain. */
+static void scenario_es_credential_survives_an_unreadable_file(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char pwfile[512];
+    snprintf(pwfile, sizeof(pwfile), "%s/espw", e.root);
+    FILE *f = fopen(pwfile, "w");
+    CHECK(f != NULL);
+    if (f) {
+        fputs("s3cr3t\n", f);
+        fclose(f);
+    }
+
+    char extra[768];
+    snprintf(extra, sizeof(extra),
+             ES_DEFAULTS "    username: elastic\n    password_file: %s\n", pwfile);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, extra);
+    env_start_config(&e);
+
+    write_lines(log, 1, "with a credential");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+
+    static const char *const AUTH = "Basic ZWxhc3RpYzpzM2NyM3Q=";
+    char                     seen[256] = "";
+    CHECK(it_stub_last_header(&stub, "Authorization", seen, sizeof(seen)));
+    CHECK_STR(seen, AUTH);
+
+    /* The file goes away, and the server starts refusing -- which is what
+     * makes the sink re-read it. */
+    CHECK(unlink(pwfile) == 0);
+    it_stub_respond(&stub, 401);
+    write_lines(log, 1, "while the secret is being swapped");
+
+    CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 2, 15000));
+
+    /* Still sending the credential it had, not nothing. */
+    seen[0] = '\0';
+    CHECK(it_stub_last_header(&stub, "Authorization", seen, sizeof(seen)));
+    CHECK_STR(seen, AUTH);
+
+    /* And nothing was thrown away over it. */
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    /* The swap finishes; the sink was never in a state it could not recover
+     * from. */
+    f = fopen(pwfile, "w");
+    CHECK(f != NULL);
+    if (f) {
+        fputs("s3cr3t\n", f);
+        fclose(f);
+    }
+    it_stub_respond(&stub, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 20000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* --------------------------------------------- elasticsearch, unreachable -- */
 
 /* Everything below is one question asked nine ways: what happens to a node's
@@ -13678,6 +13754,8 @@ int main(int argc, char **argv)
     test_run("an elasticsearch outage does not stall another sink",
              scenario_es_outage_does_not_stall_another_sink);
     test_run("es sink re-reads a rotated credential", scenario_es_credential_is_reread);
+    test_run("es sink keeps a credential it cannot re-read",
+             scenario_es_credential_survives_an_unreadable_file);
     test_run("es sink respects an early rejection", scenario_es_early_rejection);
     test_run("es sink escapes hostile bytes", scenario_es_hostile_bytes);
     test_run("es sink builds its request path", scenario_es_request_path);

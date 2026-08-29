@@ -1471,6 +1471,16 @@ static bool bind_sinks(binder *b, yaml_node *root)
                      path);
                 return false;
             }
+            for (uint32_t k = 0; k < s->label_field_count; k++) {
+                if (!es_field_reserved(s->label_fields[k]))
+                    continue;
+                berr(b, item->line,
+                     "%s.label_fields: \"%s\" is a name this sink already writes; promoting a "
+                     "field to it makes a document Elasticsearch refuses, and a refusal it "
+                     "will repeat is a document lost",
+                     path, s->label_fields[k]);
+                return false;
+            }
             if (s->api_key_file && s->username) {
                 berr(b, item->line,
                      "%s sets both api_key_file and username; a request carries one "

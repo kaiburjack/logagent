@@ -517,6 +517,40 @@ static void test_elasticsearch_sink(void)
            " index: logs, api_key_file: /k, username: elastic, password_file: /p }\n"
            "routes:\n  - { match: {}, sinks: [es] }\n",
            "choose");
+
+    /* Promoting a field to a name the encoder already writes makes a document
+     * with the same field twice, which Elasticsearch refuses -- and refuses
+     * the same way every time, so it is not a retry, it is every record from
+     * that sink lost. Caught in the file rather than in production. */
+    static const char *const TAKEN[] = { "message", "stream", "log", "http", "labels",
+                                         "kubernetes", "service", "client" };
+    for (size_t i = 0; i < sizeof(TAKEN) / sizeof(TAKEN[0]); i++) {
+        char text[512];
+        snprintf(text, sizeof(text),
+                 "sinks:\n  - { name: es, type: elasticsearch, url: \"http://es:9200\","
+                 " index: logs, label_fields: [%s] }\n"
+                 "routes:\n  - { match: {}, sinks: [es] }\n",
+                 TAKEN[i]);
+        reject(text, "already writes");
+    }
+
+    /* A name that merely looks like one of them is fine: the check is exact,
+     * because `logger` and `messages` are ordinary fields somebody logs. */
+    config *fine = load("sinks:\n  - { name: es, type: elasticsearch,"
+                        " url: \"http://es:9200\", index: logs,"
+                        " label_fields: [logger, messages] }\n"
+                        "routes:\n  - { match: {}, sinks: [es] }\n");
+    CHECK(fine != NULL);
+    config_free(fine);
+
+    /* And the same names are unremarkable on the sinks that do not write
+     * them, so this is a rule about one encoder and not about the setting. */
+    config *loki = load("sinks:\n  - { name: loki, type: loki,"
+                        " url: \"http://loki:3100/loki/api/v1/push\","
+                        " label_fields: [message] }\n"
+                        "routes:\n  - { match: {}, sinks: [loki] }\n");
+    CHECK(loki != NULL);
+    config_free(loki);
 }
 
 /* Indexing a value that came out of the log line rather than out of the path.
