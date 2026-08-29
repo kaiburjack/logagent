@@ -824,6 +824,20 @@ static void test_reload_rules(void)
         config_free(unrouted);
     }
 
+    /* The drain deadline is read when the shutdown starts, off whichever
+     * configuration is current by then, so a reload applies it. Pinned because
+     * the documented lists claim to be exhaustive: a setting that is on
+     * neither is one the agent accepts and ignores. */
+    config *patient = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
+                           "shutdown: { drain_timeout: 30s }\n");
+    CHECK(patient != NULL);
+    if (patient) {
+        err[0] = '\0';
+        CHECK(config_reload_ok(base, patient, err, sizeof(err)));
+        CHECK(patient->shutdown.drain_timeout_ms == 30000);
+        config_free(patient);
+    }
+
     config *extra_sink = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
                               "sinks:\n  - { name: a, type: stdout }\n"
                               "  - { name: b, type: stdout }\n"

@@ -7850,6 +7850,14 @@ static void scenario_cp_ui_state_describes_the_rules(void)
     if (page) {
         CHECK(strstr(page, " 200 ") != NULL);
         CHECK(strstr(page, "<") != NULL);
+        /* Its escaper is used in attribute position -- the datalist options and
+         * the sink checkboxes are `value='...'` -- and a sink name is whatever
+         * a subscriber's query string said it was. textContent -> innerHTML is
+         * the text-node serialisation and leaves quotes alone, so the escaper
+         * has to take them itself or such a name closes the attribute and
+         * everything after it is markup. */
+        CHECK(strstr(page, "&#39;") != NULL);
+        CHECK(strstr(page, "&quot;") != NULL);
         free(page);
     }
 

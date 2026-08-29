@@ -662,6 +662,33 @@ static void test_url_unescape_rejects(void)
     CHECK_STR(dst, "a b");
 }
 
+/* A refusal leaves nothing behind. The callers pass a buffer and ignore the
+ * answer, and one of them -- the subscriber table's sinks field -- is a slot
+ * that outlives its occupant: a half-decoded value would be this agent's
+ * prefix followed by the previous agent's tail, and nothing would say so. */
+static void test_url_unescape_empties_on_refusal(void)
+{
+    char dst[64];
+
+    str_copy(dst, sizeof(dst), "an-earlier-agents-sinks");
+    CHECK(!url_unescape(dst, sizeof(dst), "loki,%zz", 8));
+    CHECK_STR(dst, "");
+
+    str_copy(dst, sizeof(dst), "an-earlier-agents-sinks");
+    CHECK(!url_unescape(dst, sizeof(dst), "loki,%", 6));
+    CHECK_STR(dst, "");
+
+    /* Including the one that refuses because the value does not fit. */
+    char small[4];
+    str_copy(small, sizeof(small), "abc");
+    CHECK(!url_unescape(small, sizeof(small), "abcdef", 6));
+    CHECK_STR(small, "");
+
+    /* A zero-length buffer has nowhere to put even that, and must not be
+     * written to at all. */
+    CHECK(!url_unescape(dst, 0, "a", 1));
+}
+
 static void test_url_query_get(void)
 {
     static const char Q[] = "node=kind-worker&sinks=loki%2Cgcp&empty=";
@@ -812,5 +839,6 @@ void suite_util(void)
     test_run("utf8_cut", test_utf8_cut);
     test_run("url/roundtrip", test_url_roundtrip);
     test_run("url/unescape-rejects", test_url_unescape_rejects);
+    test_run("url/unescape-empties-on-refusal", test_url_unescape_empties_on_refusal);
     test_run("url/query-get", test_url_query_get);
 }

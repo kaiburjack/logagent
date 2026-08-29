@@ -55,11 +55,11 @@ bool url_unescape(char *dst, size_t cap, const char *src, size_t src_len)
         unsigned char c = (unsigned char)src[i];
         if (c == '%') {
             if (i + 2 >= src_len)
-                return false;
+                goto refuse;
             int hi = hex_digit((unsigned char)src[i + 1]);
             int lo = hex_digit((unsigned char)src[i + 2]);
             if (hi < 0 || lo < 0)
-                return false;
+                goto refuse;
             c = (unsigned char)((hi << 4) | lo);
             i += 2;
         } else if (c == '+') {
@@ -67,13 +67,22 @@ bool url_unescape(char *dst, size_t cap, const char *src, size_t src_len)
             c = ' ';
         }
         if (n + 1 >= cap)
-            return false;
+            goto refuse;
         dst[n++] = (char)c;
     }
     if (n >= cap)
-        return false;
+        goto refuse;
     dst[n] = '\0';
     return true;
+
+    /* Empty rather than half-decoded. Every caller reads the buffer whether
+     * this said yes or no, and a part-written one does not merely hold a
+     * truncated value: in a slot that is reused -- a subscriber table's -- the
+     * bytes past the prefix this call wrote are the previous occupant's. */
+refuse:
+    if (cap)
+        dst[0] = '\0';
+    return false;
 }
 
 bool url_query_get(const char *query, size_t query_len, const char *name, char *dst, size_t cap)

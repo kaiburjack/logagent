@@ -1978,7 +1978,10 @@ that executed no instructions, and a dashboard would believe it.
 
 Set `telemetry.instructions: false` to stop it being asked for. That is for a
 node whose policy would rather `perf_event_open` were not attempted; where it
-simply does not work, leaving it on costs one syscall and one log line.
+simply does not work, leaving it on costs one syscall and one log line. It is
+asked once, at startup, and the metric exists or does not from what the kernel
+said then — so a reload that changes it is refused by name rather than leaving
+a series nothing ever writes to.
 
 ## Reload
 
@@ -1998,7 +2001,7 @@ is refused whole, naming the setting:
 
 `input.pods_dir` · `input.read_chunk` · `input.max_line_bytes` · `input.max_record_bytes` ·
 `input.inflight_per_file` · `input.skip_unrouted` · `checkpoint.path` · `telemetry.listen` ·
-`shutdown.drain_timeout`, and the whole of each sink — every one of its settings, from `type`,
+`telemetry.instructions`, and the whole of each sink — every one of its settings, from `type`,
 `url`, `labels` and `label_fields` through `tenant`, `insecure`, `batch_bytes`, `batch_entries`
 and the rest; the `buffer.*` sizes seed a sink's queue, so they are refused the same way
 
@@ -2018,8 +2021,8 @@ longer applies. Everything else in the file applies in
 place: routes, filters, parsing, multiline, redaction and the log level, and
 also `input.collect_self`, `input.scan_interval`, `input.rotated_linger`,
 `input.max_open_files`, `input.iteration_budget`, `input.start_position`, `checkpoint.interval`,
-and the three parts of `enrich` that are not about the watch — `sink_annotation`, `workload`
-and `workload_metrics`.
+`shutdown.drain_timeout`, and the three parts of `enrich` that are not about the watch —
+`sink_annotation`, `workload` and `workload_metrics`.
 
 There is no third category. A setting that is neither refused by name nor applied would be a
 setting the agent accepts and ignores, which is the failure mode that costs an afternoon.
