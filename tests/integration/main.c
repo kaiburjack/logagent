@@ -5981,6 +5981,68 @@ static void scenario_override_expression(void)
 /* The state document is the operator's whole view: the override text, each
  * rule described back in words, the cluster totals and the LogConfig list.
  * Every one of those sections has to be present and carry what was saved. */
+/* The control plane's LIST has to paginate, and the reason is not tidiness.
+ *
+ * resourceVersion=0 is served from the apiserver's watch cache, and that path
+ * ignores `limit` and returns no continue token: it answers with the whole
+ * collection. For one node's slice that is exactly what is wanted. For the
+ * whole cluster it is a single response holding every pod there is -- at the
+ * 11 KB of JSON a pod actually weighs, twelve thousand pods is 133 MB, which
+ * is past max_response_bytes and would be refused outright.
+ *
+ * So the control plane asks for a consistent read instead and walks pages.
+ * The stub answers the two the way an apiserver does, which is what lets this
+ * tell the difference: if the control plane went back to the cache path it
+ * would be handed the one-pod body below and would never ask for a second
+ * page, and would end up knowing about one pod instead of two.
+ */
+static void scenario_cp_list_paginates(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = g_next_port++;
+    CHECK(it_stub_start_mode(&api, api_port, e.root, 200, IT_STUB_APISERVER));
+
+    /* Page one, and a token that says there is more. */
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\","
+                     "\"continue\":\"page-two-please\"},\"items\":[{"
+                     "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
+                     "\"name\":\"api-0\",\"resourceVersion\":\"9\"},"
+                     "\"spec\":{\"nodeName\":\"node-a\"}}]}");
+
+    /* Page two, and the end of it. */
+    it_stub_set_pods_next(&api,
+                          "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},"
+                          "\"items\":[{"
+                          "\"metadata\":{\"uid\":\"" UID_B "\",\"namespace\":\"prod\","
+                          "\"name\":\"api-1\",\"resourceVersion\":\"9\"},"
+                          "\"spec\":{\"nodeName\":\"node-b\"}}]}");
+
+    /* What the cache path would have answered: one pod and no way to ask for
+     * more, which is the shape that makes a cluster-wide list unbounded. */
+    it_stub_set_pods_cached(&api,
+                            "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},"
+                            "\"items\":[{"
+                            "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
+                            "\"name\":\"api-0\",\"resourceVersion\":\"9\"},"
+                            "\"spec\":{\"nodeName\":\"node-a\"}}]}");
+
+    it_proc cp;
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel, "");
+    CHECK(fan > 0);
+
+    /* Both pages, or the second one never happened. */
+    CHECK(it_wait_metric(tel, "logagent_cp_pods", 2, 10000));
+
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
 static void scenario_cp_ui_state_describes_the_rules(void)
 {
     env e;
@@ -11888,6 +11950,7 @@ int main(int argc, char **argv)
     test_run("override priority places the rule", scenario_override_priority_places_the_rule);
     test_run("override expression", scenario_override_expression);
     test_run("page reports the fleet", scenario_page_reports_the_fleet);
+    test_run("cp list paginates", scenario_cp_list_paginates);
     test_run("ui state describes the rules", scenario_cp_ui_state_describes_the_rules);
     test_run("ui validate verdicts", scenario_cp_ui_validate_verdicts);
     test_run("ui explains a pod", scenario_cp_ui_explains_a_pod);

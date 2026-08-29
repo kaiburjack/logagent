@@ -27,7 +27,13 @@
 /* One page of a list. A node's worth of pods arrives in a single page and the
  * pagination never engages; a cluster's does not, and 16 MB of response is
  * about 25 nodes' worth before the cap below refuses it outright. */
-#define K8S_LIST_PAGE 500u
+/* Pods per LIST page. The page is what the parse peaks at -- a pod is about
+ * 11 KB of JSON and something like four times that as a value tree -- so this
+ * is the knob that decides the control plane's high-water mark, and it is set
+ * for the memory rather than for the round trips. A hundred is about 4 MB of
+ * arena per page; a cluster of twelve thousand pods walks a hundred and
+ * twenty pages once at startup and again every resync. */
+#define K8S_LIST_PAGE 100u
 
 /* The ceiling on one page, not on a cluster. Kept generous because a list
  * served from the apiserver's watch cache -- which is what resourceVersion=0
@@ -363,21 +369,33 @@ static void start_list(k8s *k, uint64_t now_ms)
      * three times its 2048-byte cap -- snprintf would otherwise truncate a
      * long token into a corrupt query. */
     char path[8192];
-    /* resourceVersion=0 matters more than it looks. Without it the apiserver
-     * treats the LIST as a consistent read: it goes to etcd and range-scans
-     * every pod in the cluster, then applies the field selector server-side --
-     * so each agent's "just my node" list costs a full-cluster etcd read, at
-     * startup and again on every resync. With it the list is served from the
-     * apiserver's own watch cache, which is indexed by spec.nodeName, and
-     * costs etcd nothing.
+    /* Where the first page is read from, which the two roles answer
+     * differently because `limit` and the watch cache cannot both be had.
      *
-     * The cache may be slightly behind, which is the whole trade. It is safe
-     * here because the watch that follows resumes from the resourceVersion
-     * this list returned, so nothing between the two is missed.
+     * resourceVersion=0 asks for the apiserver's own watch cache. Without it
+     * the LIST is a consistent read: etcd range-scans the pods and the field
+     * selector is applied server-side, so an agent's "just my node" list
+     * costs a full-cluster etcd read at startup and on every resync. The
+     * cache is indexed by spec.nodeName and costs etcd nothing, and being
+     * slightly behind is safe because the watch that follows resumes from the
+     * resourceVersion this list returned.
      *
-     * A continue request carries neither: the token encodes the position *and*
-     * the resourceVersion of the snapshot being walked, and sending our own
-     * alongside it is an error. */
+     * But the cache path ignores `limit` and returns no continue token: it
+     * answers with the whole collection, every time. Measured against
+     * v1.36.1, ?limit=2&resourceVersion=0 returns all 56 pods in this cluster
+     * and ?limit=2 alone returns 2 and a token.
+     *
+     * For one node that is what we want -- thirty pods, one request, no etcd.
+     * For the whole cluster it is the difference between a bounded list and
+     * an unbounded one: at 11 KB of JSON per pod, twelve thousand pods is a
+     * 133 MB response, which is over max_response_bytes and would be refused,
+     * and if it were not the parse would be half a gigabyte of arena. So the
+     * control plane pays for the consistent read and gets pagination in
+     * exchange, and its peak is K8S_LIST_PAGE pods rather than the cluster.
+     *
+     * A continue request carries neither: the token encodes the position
+     * *and* the resourceVersion of the snapshot being walked, and sending our
+     * own alongside it is an error. */
     int n = snprintf(path, sizeof(path), "%s?limit=%u", k->path, K8S_LIST_PAGE);
     if (!k->all_nodes)
         n += snprintf(path + n, sizeof(path) - (size_t)n, "&fieldSelector=spec.nodeName=%s",
@@ -389,7 +407,7 @@ static void start_list(k8s *k, uint64_t now_ms)
             return;
         }
         snprintf(path + n, sizeof(path) - (size_t)n, "&continue=%s", esc);
-    } else {
+    } else if (!k->all_nodes) {
         snprintf(path + n, sizeof(path) - (size_t)n, "&resourceVersion=0");
     }
 

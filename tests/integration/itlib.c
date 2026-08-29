@@ -1533,8 +1533,30 @@ static void stub_serve(it_stub *s, int lfd)
                     continue;
                 }
 
-                size_t plen =
-                    stub_read_file(s, is_watch ? "watch" : "pods", payload, sizeof(payload));
+                /* Which page, the way the apiserver decides it.
+                 *
+                 * resourceVersion=0 is served from its watch cache, and that
+                 * path ignores `limit` and returns no continue token -- the
+                 * whole collection, every time. A consistent read honours
+                 * both. A test that could not tell those apart could not tell
+                 * whether the control plane is paginating at all, which is
+                 * the only thing standing between it and a hundred-megabyte
+                 * response on a large cluster.
+                 *
+                 * Each falls back to "pods" when the case has not set it, so
+                 * a scenario that does not care about paging sets one body
+                 * and sees it whatever is asked for. */
+                const char *which = "pods";
+                if (is_watch)
+                    which = "watch";
+                else if (strstr(req.path, "resourceVersion=0"))
+                    which = "podsrv0";
+                else if (strstr(req.path, "continue="))
+                    which = "pods2";
+
+                size_t plen = stub_read_file(s, which, payload, sizeof(payload));
+                if (!is_watch && plen == 0 && strcmp(which, "pods") != 0)
+                    plen = stub_read_file(s, "pods", payload, sizeof(payload));
                 if (!is_watch && plen == 0)
                     plen = (size_t)snprintf(
                         payload, sizeof(payload),
@@ -1801,6 +1823,16 @@ size_t it_stub_configmap(const it_stub *s, char *out, size_t cap)
 void it_stub_set_reply(const it_stub *s, const char *json)
 {
     stub_write_file(s, "reply", json);
+}
+
+void it_stub_set_pods_next(const it_stub *s, const char *json)
+{
+    stub_write_file(s, "pods2", json);
+}
+
+void it_stub_set_pods_cached(const it_stub *s, const char *json)
+{
+    stub_write_file(s, "podsrv0", json);
 }
 
 void it_stub_set_pods(const it_stub *s, const char *json)

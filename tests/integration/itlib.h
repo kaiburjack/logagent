@@ -180,6 +180,14 @@ void it_stub_set_reply(const it_stub *s, const char *json);
 
 void it_stub_set_pods(const it_stub *s, const char *json);
 
+/* The pages either side of the one above, for a case that cares which path a
+ * LIST took. `next` answers a request carrying a continue token; `cached`
+ * answers one carrying resourceVersion=0, which a real apiserver serves from
+ * its watch cache whole, ignoring `limit`. Both fall back to it_stub_set_pods
+ * when unset. */
+void it_stub_set_pods_next(const it_stub *s, const char *json);
+void it_stub_set_pods_cached(const it_stub *s, const char *json);
+
 /* Seeds the one ConfigMap the stub apiserver serves, as the `data` entry
  * `overrides.yaml`. NULL means the object does not exist, which is what the
  * control plane has to treat as "nothing is overridden" rather than as an
