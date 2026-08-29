@@ -51,7 +51,13 @@ spec:
       containers:
         - name: varnish
           image: docker.io/library/varnish:6.0
-          imagePullPolicy: Never
+          # IfNotPresent and not Never: both use the local copy when it is
+          # there, and only one of them can recover when it is not. Never is
+          # right for a localhost/ image that exists nowhere else and where a
+          # missing import should fail loudly; this one is on Docker Hub, so
+          # refusing to fetch it only turns a reschedule onto a node that has
+          # not seen it into a pod that never starts.
+          imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
           # A demo cache, not a production one: varnishd's default two pools
@@ -69,7 +75,7 @@ spec:
             requests: {cpu: 50m, memory: 128Mi}
         - name: ncsa
           image: docker.io/library/varnish:6.0
-          imagePullPolicy: Never
+          imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
           command: ["sh", "-c"]
@@ -131,7 +137,7 @@ spec:
       containers:
         - name: varnish
           image: docker.io/library/varnish:7
-          imagePullPolicy: Never
+          imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
           # A demo cache, not a production one: varnishd's default two pools
@@ -149,7 +155,7 @@ spec:
             requests: {cpu: 50m, memory: 128Mi}
         - name: ncsa
           image: docker.io/library/varnish:7
-          imagePullPolicy: Never
+          imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
           command: ["sh", "-c"]
@@ -211,7 +217,7 @@ spec:
       containers:
         - name: varnish
           image: docker.io/library/varnish:8
-          imagePullPolicy: Never
+          imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
           # A demo cache, not a production one: varnishd's default two pools
@@ -229,7 +235,7 @@ spec:
             requests: {cpu: 50m, memory: 128Mi}
         - name: ncsa
           image: docker.io/library/varnish:8
-          imagePullPolicy: Never
+          imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
           command: ["sh", "-c"]
@@ -291,7 +297,7 @@ spec:
       containers:
         - name: varnish
           image: docker.io/library/varnish:9
-          imagePullPolicy: Never
+          imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
           # A demo cache, not a production one: varnishd's default two pools
@@ -309,7 +315,7 @@ spec:
             requests: {cpu: 50m, memory: 128Mi}
         - name: ncsa
           image: docker.io/library/varnish:9
-          imagePullPolicy: Never
+          imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: Europe/Berlin}
           command: ["sh", "-c"]

@@ -95,7 +95,13 @@ spec:
       containers:
         - name: nginx
           image: docker.io/library/nginx:alpine
-          imagePullPolicy: Never
+          # IfNotPresent and not Never: both use the local copy when it is
+          # there, and only one of them can recover when it is not. Never is
+          # right for a localhost/ image that exists nowhere else and where a
+          # missing import should fail loudly; this one is on Docker Hub, so
+          # refusing to fetch it only turns a reschedule onto a node that has
+          # not seen it into a pod that never starts.
+          imagePullPolicy: IfNotPresent
           env:
             - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
           ports:
