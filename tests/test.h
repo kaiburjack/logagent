@@ -15,6 +15,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "util.h"
+
 extern unsigned test_checks;
 extern unsigned test_failures;
 
@@ -70,5 +72,10 @@ void test_failf(const char *file, int line, const char *fmt, ...);
             test_failf(__FILE__, __LINE__, "%s: got \"%.*s\" (%zu), want \"%s\"",      \
                        #ptr, (int)la_l_, (const char *)(ptr), la_l_, la_e_);           \
     } while (0)
+
+/* Undoes what src/snappy.c did, decoded from the format description rather
+ * than from that encoder. Returns false on anything malformed, including a
+ * body whose declared length does not match what came out. */
+bool snappy_ref_uncompress(const char *in, size_t n, buf *out);
 
 #endif /* LOGAGENT_TEST_H */

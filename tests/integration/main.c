@@ -10135,6 +10135,167 @@ out:
  * taking every well-labelled record beside it. One record that cannot be
  * labelled should cost one record. Here the sink indexes only `app`, and
  * nothing has told the agent what the application is. */
+/* Every structured-metadata key of every Loki push, read back off the wire.
+ *
+ * Loki validates these as label names and refuses the whole push if one is
+ * malformed -- so a key that reaches it unfolded does not lose one record, it
+ * wedges a batch that will fail the same way for as long as it is retried. A
+ * key that is already a label name is sent from the record's own bytes and one
+ * that is not is folded into a copy, and the two paths have to agree about
+ * which is which; that is what this walks.
+ */
+static bool loki_metadata_keys(const char *body, size_t len, buf *keys)
+{
+    buf plain = BUF_INIT;
+    if (!snappy_ref_uncompress(body, len, &plain)) {
+        buf_free(&plain);
+        return false;
+    }
+
+    /* PushRequest{streams=1} / StreamAdapter{entries=2} /
+     * EntryAdapter{structuredMetadata=3} / LabelPairAdapter{name=1}. */
+    pb_reader top;
+    pb_read_init(&top, plain.p, plain.len);
+    pb_field f;
+    while (pb_read(&top, &f)) {
+        if (f.field != 1 || f.wire != PB_WIRE_LEN)
+            continue;
+        pb_reader stream;
+        pb_read_init(&stream, f.data, f.len);
+        pb_field sf;
+        while (pb_read(&stream, &sf)) {
+            if (sf.field != 2 || sf.wire != PB_WIRE_LEN)
+                continue;
+            pb_reader entry;
+            pb_read_init(&entry, sf.data, sf.len);
+            pb_field ef;
+            while (pb_read(&entry, &ef)) {
+                if (ef.field != 3 || ef.wire != PB_WIRE_LEN)
+                    continue;
+                pb_reader pair;
+                pb_read_init(&pair, ef.data, ef.len);
+                pb_field pf;
+                while (pb_read(&pair, &pf)) {
+                    if (pf.field != 1 || pf.wire != PB_WIRE_LEN)
+                        continue;
+                    buf_append(keys, pf.data, pf.len);
+                    buf_putc(keys, '\n');
+                }
+                if (!pb_read_ok(&pair))
+                    goto bad;
+            }
+            if (!pb_read_ok(&entry))
+                goto bad;
+        }
+        if (!pb_read_ok(&stream))
+            goto bad;
+    }
+    if (!pb_read_ok(&top))
+        goto bad;
+    buf_free(&plain);
+    return true;
+bad:
+    buf_free(&plain);
+    return false;
+}
+
+/* True when keys -- newline separated, as loki_metadata_keys writes them --
+ * holds want as a whole line. */
+static bool has_key(const buf *keys, const char *want)
+{
+    size_t wl = strlen(want);
+    for (size_t i = 0; i < keys->len;) {
+        size_t j = i;
+        while (j < keys->len && keys->p[j] != '\n')
+            j++;
+        if (j - i == wl && memcmp(keys->p + i, want, wl) == 0)
+            return true;
+        i = j + 1;
+    }
+    return false;
+}
+
+static void scenario_loki_structured_metadata_keys(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    /* One line carrying every shape a lifted key can have: already a label
+     * name, punctuation in the middle, a leading digit -- legal anywhere else
+     * in a name but not at the front -- and the two lengths that straddle the
+     * folding buffer, 127 bytes fitting whole and 128 losing its last byte.
+     * "level" and "msg" are deliberately not among them: those are consumed
+     * as the severity and the message and never become metadata. */
+    char k127[128], k128[129];
+    memset(k127, 'k', 127);
+    k127[127] = '\0';
+    memset(k128, 'j', 128);
+    k128[128] = '\0';
+
+    char line[512];
+    int  n = snprintf(line, sizeof(line),
+                      "{\"level\":\"info\",\"msg\":\"keys\",\"response_code\":200,"
+                      "\"resp-code\":1,\"9lives\":2,\"a b\":3,\"%s\":4,\"%s\":5}",
+                      k127, k128);
+    CHECK(n > 0 && (size_t)n < sizeof(line));
+    it_append_cri(log, TS, "stdout", "F", line);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1, 5000));
+
+    char   body[65536];
+    size_t blen = it_stub_last_body(&stub, body, sizeof(body));
+    CHECK(blen > 0);
+
+    buf keys = BUF_INIT;
+    CHECK(loki_metadata_keys(body, blen, &keys));
+
+    /* Untouched, and so written straight from the record's own bytes. */
+    CHECK(has_key(&keys, "response_code"));
+    CHECK(has_key(&keys, "severity")); /* the agent's own, never folded */
+
+    /* Folded: the hyphen and the space become underscores, and a leading
+     * digit does too because a label name may not start with one. */
+    CHECK(has_key(&keys, "resp_code"));
+    CHECK(has_key(&keys, "_lives"));
+    CHECK(has_key(&keys, "a_b"));
+    CHECK(!has_key(&keys, "resp-code"));
+    CHECK(!has_key(&keys, "9lives"));
+
+    /* 127 bytes is the longest key that survives whole. 128 is one past, and
+     * comes out a byte shorter -- every one of its bytes is legal, so length
+     * alone is what sends it down the folding path. */
+    char want128[128];
+    memset(want128, 'j', 127);
+    want128[127] = '\0';
+    CHECK(has_key(&keys, k127));
+    CHECK(has_key(&keys, want128));
+    CHECK(!has_key(&keys, k128));
+
+    /* Nothing malformed got through: every key is a label name. */
+    for (size_t i = 0; i < keys.len; i++) {
+        char c = keys.p[i];
+        if (c == '\n')
+            continue;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+                  (c >= '0' && c <= '9');
+        CHECK(ok);
+    }
+
+    buf_free(&keys);
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_loki_unlabellable_record(void)
 {
     env e;
@@ -11613,6 +11774,7 @@ int main(int argc, char **argv)
     test_run("backpressure does not recount", scenario_backpressure_does_not_recount);
     test_run("one read, many lines", scenario_one_read_many_lines);
     test_run("loki drops an unlabellable record", scenario_loki_unlabellable_record);
+    test_run("loki structured metadata keys", scenario_loki_structured_metadata_keys);
     test_run("stdout sink flush failure", scenario_stdout_sink_flush_failure);
     test_run("reload off flushes an open group", scenario_reload_off_flushes_an_open_group);
     test_run("truncation", scenario_truncation);

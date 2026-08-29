@@ -88,14 +88,31 @@ int pb_end(buf *b, size_t marker);
 int pb_begin_big(buf *b, uint32_t field, size_t *marker);
 int pb_end_big(buf *b, size_t marker);
 
-/* Bytes a varint will occupy. Exposed for size estimation. */
-size_t pb_varint_size(uint64_t v);
+/* Bytes a varint will occupy, and the same value written at p -- which must
+ * have room for it -- returning how many bytes it wrote. The writer is for
+ * callers that size a whole message ahead and then lay it down with one
+ * reserve and straight-line stores, instead of a framed append per field.
+ *
+ * Both are inline around a one-byte test. Nearly every varint the agent
+ * writes is a length or a small field number under 128, and out of line that
+ * case was a call and a return around a single store. The wide arm stays in
+ * proto.c, where it belongs and where it is not in anybody's way. */
+size_t pb_varint_size_wide(uint64_t v);
+size_t pb_varint_put_wide(char *p, uint64_t v);
 
-/* Writes v at p -- which must have room for pb_varint_size(v) bytes -- and
- * returns how many bytes it wrote. For callers that size a whole message
- * ahead and then lay it down with one reserve and straight-line stores,
- * instead of a framed append per field. */
-size_t pb_varint_put(char *p, uint64_t v);
+static inline size_t pb_varint_size(uint64_t v)
+{
+    return v < 0x80 ? 1 : pb_varint_size_wide(v);
+}
+
+static inline size_t pb_varint_put(char *p, uint64_t v)
+{
+    if (v < 0x80) {
+        *p = (char)v;
+        return 1;
+    }
+    return pb_varint_put_wide(p, v);
+}
 
 /* ------------------------------------------------------------- reading -- */
 

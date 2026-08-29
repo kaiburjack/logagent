@@ -30,8 +30,21 @@
 # Anything proposed here should have to show one of the two on this drill: less
 # RSS at the same CPU, or less CPU at the same RSS.
 #
-# Where the time actually goes, from callgrind self costs: JSON parsing ~17%,
-# building the Loki payload ~10%, memcpy 4%, snappy 4%.
+# Where the time actually goes on the JSON corpus, from callgrind self costs:
+# JSON parsing ~21% (the value walk and the string scan in roughly equal
+# halves), snappy 7%, lifting fields out of the parsed object 6%, memcpy 5%,
+# the arena 3%, memchr 3%. Each of those is one number from
+#
+#   PROF='valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out' sh scripts/allocdrill.sh
+#   callgrind_annotate /tmp/cg.out
+#
+# and the whole-program total on that line is the referee for anything that
+# claims to make the agent cheaper. Instructions, not seconds: this machine
+# runs a dev cluster beside the drill and CPU time moves several percent
+# between runs, which is more than most changes are worth. Set BIN to compare
+# a variant build against the default one -- and build the variant with
+# CFLAGS='-O3 -g' if the annotation matters, because LTO merges functions and
+# then the attribution is fiction.
 set -e
 ulimit -n 4096 2>/dev/null || true
 R=/tmp/allocdrill
@@ -40,6 +53,9 @@ LINES=${LINES:-4000} # lines per container
 FORMAT=${FORMAT:-json} # json | logfmt | spring -- which parser the corpus exercises
 SINK=${SINK:-loki}     # loki | gcp -- which encoder the delivery path exercises
 STUB_PORT=${STUB_PORT:-19701}
+# Overridable so a variant build can be measured against the default one --
+# a -O2 or a no-LTO binary, say, whose callgrind attribution is readable.
+BIN=${BIN:-./build/logagent}
 
 rm -rf $R; mkdir -p $R/pods
 i=0
@@ -128,7 +144,7 @@ if [ "$SINK" = gcp ]; then
   done
 fi
 
-$PROF ./build/logagent -c $R/config.yaml -p $R/positions -a 127.0.0.1:19621 -l warn \
+$PROF $BIN -c $R/config.yaml -p $R/positions -a 127.0.0.1:19621 -l warn \
     >/dev/null 2>$R/err &
 PID=$!
 

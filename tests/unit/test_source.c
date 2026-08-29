@@ -1,3 +1,5 @@
+#include <ctype.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "record.h"
@@ -637,6 +639,88 @@ static void test_severity_names_and_numbers(void)
     CHECK(!log_severity_parse("12a", 3, &v));
 }
 
+/* Every word in the table, in both cases, plus the shapes that must not
+ * match. The lookup is indexed by folded first letter, so a word reached
+ * through the wrong run would be silently unrecognised -- and an
+ * unrecognised severity is not an error anywhere, it is just a record that
+ * arrives at the sink with no level on it. Only walking the whole vocabulary
+ * catches that. */
+static void test_severity_vocabulary(void)
+{
+    static const struct {
+        const char  *word;
+        log_severity sev;
+    } WORDS[] = {
+        { "trace", LOG_SEV_TRACE },     { "finest", LOG_SEV_TRACE },
+        { "verbose", LOG_SEV_TRACE },   { "debug", LOG_SEV_DEBUG },
+        { "fine", LOG_SEV_DEBUG },      { "dbg", LOG_SEV_DEBUG },
+        { "info", LOG_SEV_INFO },       { "information", LOG_SEV_INFO },
+        { "informational", LOG_SEV_INFO }, { "log", LOG_SEV_INFO },
+        { "notice", LOG_SEV_NOTICE },   { "warn", LOG_SEV_WARN },
+        { "warning", LOG_SEV_WARN },    { "error", LOG_SEV_ERROR },
+        { "err", LOG_SEV_ERROR },       { "eror", LOG_SEV_ERROR },
+        { "severe", LOG_SEV_ERROR },    { "fatal", LOG_SEV_FATAL },
+        { "critical", LOG_SEV_FATAL },  { "crit", LOG_SEV_FATAL },
+        { "alert", LOG_SEV_FATAL },     { "emerg", LOG_SEV_FATAL },
+        { "emergency", LOG_SEV_FATAL }, { "panic", LOG_SEV_FATAL },
+    };
+
+    for (size_t i = 0; i < sizeof(WORDS) / sizeof(WORDS[0]); i++) {
+        const char *w = WORDS[i].word;
+        size_t      n = strlen(w);
+        log_severity v;
+
+        CHECK(log_severity_parse(w, n, &v) && v == WORDS[i].sev);
+
+        /* Upper case, which is how most of these are actually written. */
+        char up[32];
+        CHECK(n < sizeof(up));
+        for (size_t j = 0; j < n; j++)
+            up[j] = (char)toupper((unsigned char)w[j]);
+        CHECK(log_severity_parse(up, n, &v) && v == WORDS[i].sev);
+
+        /* Surrounding blanks are trimmed, and a trailing slog offset keeps
+         * the word's own level. */
+        char pad[40];
+        int  m = snprintf(pad, sizeof(pad), "  %s\t", w);
+        CHECK(m > 0 && (size_t)m < sizeof(pad));
+        CHECK(log_severity_parse(pad, (size_t)m, &v) && v == WORDS[i].sev);
+
+        m = snprintf(pad, sizeof(pad), "%s+3", w);
+        CHECK(m > 0 && (size_t)m < sizeof(pad));
+        CHECK(log_severity_parse(pad, (size_t)m, &v) && v == WORDS[i].sev);
+
+        /* The word with something stuck to it is not the word; it would
+         * match if the length were not part of the comparison. */
+        char longer[40];
+        m = snprintf(longer, sizeof(longer), "%sx", w);
+        CHECK(m > 0 && (size_t)m < sizeof(longer));
+        CHECK(!log_severity_parse(longer, (size_t)m, &v));
+    }
+
+    log_severity v;
+    CHECK(!log_severity_parse("", 0, &v));
+    CHECK(!log_severity_parse("   ", 3, &v));
+    CHECK(!log_severity_parse("nope", 4, &v));
+    CHECK(!log_severity_parse("_info", 5, &v)); /* the run for '_' is empty */
+    CHECK(!log_severity_parse("zebra", 5, &v)); /* so is the one for 'z' */
+    /* "error" and "emerg" share a first letter and a length; only the
+     * compare separates them. */
+    CHECK(log_severity_parse("error", 5, &v) && v == LOG_SEV_ERROR);
+    CHECK(log_severity_parse("emerg", 5, &v) && v == LOG_SEV_FATAL);
+
+    /* Words that are prefixes of other words, where the length is the only
+     * thing that keeps them apart -- and where getting it wrong would be
+     * quiet, because both answers are a severity. */
+    CHECK(log_severity_parse("fine", 4, &v) && v == LOG_SEV_DEBUG);
+    CHECK(log_severity_parse("finest", 6, &v) && v == LOG_SEV_TRACE);
+    CHECK(log_severity_parse("err", 3, &v) && v == LOG_SEV_ERROR);
+    CHECK(log_severity_parse("crit", 4, &v) && v == LOG_SEV_FATAL);
+    CHECK(log_severity_parse("critical", 8, &v) && v == LOG_SEV_FATAL);
+    CHECK(log_severity_parse("warn", 4, &v) && v == LOG_SEV_WARN);
+    CHECK(log_severity_parse("warning", 7, &v) && v == LOG_SEV_WARN);
+}
+
 void suite_source(void)
 {
     test_run("source/parse-path", test_parse_path);
@@ -659,4 +743,5 @@ void suite_source(void)
     test_run("record/keeps-its-own-offset", test_record_keeps_its_own_offset);
     test_run("record/field-blob-round-trip", test_record_field_blob_round_trip);
     test_run("record/severity-names-numbers", test_severity_names_and_numbers);
+    test_run("record/severity-vocabulary", test_severity_vocabulary);
 }

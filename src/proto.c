@@ -2,7 +2,9 @@
 
 #include <string.h>
 
-size_t pb_varint_size(uint64_t v)
+/* Both wide arms are entered only with v >= 0x80; the inline callers in
+ * proto.h have already dealt with everything smaller. */
+size_t pb_varint_size_wide(uint64_t v)
 {
     size_t n = 1;
     while (v >= 0x80) {
@@ -12,7 +14,7 @@ size_t pb_varint_size(uint64_t v)
     return n;
 }
 
-size_t pb_varint_put(char *p, uint64_t v)
+size_t pb_varint_put_wide(char *p, uint64_t v)
 {
     char *at = p;
     while (v >= 0x80) {

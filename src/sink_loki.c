@@ -414,16 +414,45 @@ static void batch_release(loki_sink *ls)
  * push if one is malformed. A JSON payload can contain any key at all, so they
  * are folded into the permitted alphabet here rather than being allowed to
  * poison a batch that would then fail permanently, over and over. */
+/* What a label name may hold, by byte: 1 anywhere, 2 anywhere but the first
+ * position, 0 never. Written out rather than computed from four range
+ * compares, because this is read for every byte of every structured-metadata
+ * key of every record, and a load beats six branches. */
+static const unsigned char LABEL_BYTE[256] = {
+    ['0'] = 2, ['1'] = 2, ['2'] = 2, ['3'] = 2, ['4'] = 2, ['5'] = 2, ['6'] = 2,
+    ['7'] = 2, ['8'] = 2, ['9'] = 2,
+    ['A'] = 1, ['B'] = 1, ['C'] = 1, ['D'] = 1, ['E'] = 1, ['F'] = 1, ['G'] = 1,
+    ['H'] = 1, ['I'] = 1, ['J'] = 1, ['K'] = 1, ['L'] = 1, ['M'] = 1, ['N'] = 1,
+    ['O'] = 1, ['P'] = 1, ['Q'] = 1, ['R'] = 1, ['S'] = 1, ['T'] = 1, ['U'] = 1,
+    ['V'] = 1, ['W'] = 1, ['X'] = 1, ['Y'] = 1, ['Z'] = 1, ['_'] = 1,
+    ['a'] = 1, ['b'] = 1, ['c'] = 1, ['d'] = 1, ['e'] = 1, ['f'] = 1, ['g'] = 1,
+    ['h'] = 1, ['i'] = 1, ['j'] = 1, ['k'] = 1, ['l'] = 1, ['m'] = 1, ['n'] = 1,
+    ['o'] = 1, ['p'] = 1, ['q'] = 1, ['r'] = 1, ['s'] = 1, ['t'] = 1, ['u'] = 1,
+    ['v'] = 1, ['w'] = 1, ['x'] = 1, ['y'] = 1, ['z'] = 1,
+};
+
 static size_t sanitize_key(const char *k, size_t len, char *out, size_t cap)
 {
     size_t n = 0;
     for (size_t i = 0; i < len && n + 1 < cap; i++) {
-        char ch = k[i];
-        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' ||
-                  (n > 0 && ch >= '0' && ch <= '9');
-        out[n++] = ok ? ch : '_';
+        unsigned char cls = LABEL_BYTE[(unsigned char)k[i]];
+        out[n] = (cls == 1 || (cls == 2 && n > 0)) ? k[i] : '_';
+        n++;
     }
     return n;
+}
+
+/* Whether k is already a label name, and so needs no copy at all. A digit
+ * disqualifies only the first byte, which is settled before the loop so the
+ * loop tests one thing. */
+static bool key_is_label(const char *k, size_t len)
+{
+    if (len == 0 || LABEL_BYTE[(unsigned char)k[0]] != 1)
+        return false;
+    for (size_t i = 1; i < len; i++)
+        if (LABEL_BYTE[(unsigned char)k[i]] == 0)
+            return false;
+    return true;
 }
 
 /* Writes one pair with the key exactly as given. Only for keys the agent
@@ -463,7 +492,15 @@ static bool put_metadata_raw(loki_sink *ls, const char *key, size_t key_len, con
 static bool put_metadata(loki_sink *ls, const char *key, size_t key_len, const char *val,
                          size_t val_len)
 {
-    char   safe[128];
+    char safe[128];
+    /* A lifted key nearly always is a label name already -- "level", "msg",
+     * "response_code" -- and then the pair is written from the record's own
+     * bytes and the buffer below is never touched. The length bound is what
+     * sanitize_key would have copied without truncating, so the two paths
+     * agree on every key either of them accepts. */
+    if (key_len < sizeof(safe) && key_is_label(key, key_len))
+        return put_metadata_raw(ls, key, key_len, val, val_len);
+
     size_t safe_len = sanitize_key(key, key_len, safe, sizeof(safe));
     if (safe_len == 0)
         return true;

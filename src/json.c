@@ -124,6 +124,67 @@ static size_t utf8_encode(uint32_t cp, char *out)
  * the arena. The scan happens twice -- once to size the copy, once to fill it
  * -- which costs a second pass but keeps the allocation exact, and exactness is
  * what makes an arena that is reset per line stay small. */
+/* Eight bytes of a string span at a time.
+ *
+ * A JSON string ends at one of three classes of byte -- the closing quote, a
+ * backslash, or a control character -- and the byte loop below tests all
+ * three per byte. These test a whole word for all three at once, in the usual
+ * way: a lane whose value is what we are hunting borrows into its own high
+ * bit, and nothing else does.
+ *
+ * The one wrinkle is that a borrow can cross into the next lane, so a lane
+ * can light up because the lane *below* it matched. That can only ever add a
+ * bit above a real one, never below, so the lowest set lane is always a true
+ * match -- which is the only thing read out of the mask. */
+#define SWAR_ONES  0x0101010101010101ull
+#define SWAR_HIGHS 0x8080808080808080ull
+
+static inline uint64_t swar_has_byte(uint64_t v, unsigned char c)
+{
+    uint64_t x = v ^ (SWAR_ONES * c);
+    return (x - SWAR_ONES) & ~x & SWAR_HIGHS;
+}
+
+static inline uint64_t swar_has_less(uint64_t v, unsigned char n)
+{
+    return (v - SWAR_ONES * n) & ~v & SWAR_HIGHS;
+}
+
+/* Which byte of the word ended the span. Only meaningful for a non-zero mask. */
+static inline size_t swar_first(uint64_t mask)
+{
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return (size_t)(__builtin_clzll(mask) >> 3);
+#else
+    return (size_t)(__builtin_ctzll(mask) >> 3);
+#endif
+}
+
+/* Where the span starting at s[from] ends: the first quote, backslash or
+ * control byte at or after it, or stop when the window holds none of them.
+ * Words while there is a word left, then single bytes for the tail that
+ * cannot fill one -- and the word that finds something has already said
+ * where, so nothing is walked twice. */
+static size_t span_scan(const char *s, size_t from, size_t stop)
+{
+    while (stop - from >= sizeof(uint64_t)) {
+        uint64_t v;
+        memcpy(&v, s + from, sizeof(v));
+        uint64_t m = swar_has_byte(v, '"') | swar_has_byte(v, '\\') | swar_has_less(v, 0x20);
+        if (m)
+            return from + swar_first(m);
+        from += sizeof(uint64_t);
+    }
+    while (from < stop) {
+        unsigned char c = (unsigned char)s[from];
+        if (c == '"' || c == '\\' || c < 0x20)
+            break;
+        from++;
+    }
+    return from;
+}
+
 static bool parse_string(jparser *p, const char **out, size_t *out_len)
 {
     if (p->i >= p->len || p->s[p->i] != '"')
@@ -132,29 +193,27 @@ static bool parse_string(jparser *p, const char **out, size_t *out_len)
 
     /* Two regimes, decided by where the string ends. A short string -- every
      * key, "info", most values -- closes within a couple of dozen bytes,
-     * where memchr's setup costs more than the walk it replaces: the plain
-     * window below resolves it. A long one -- a stack trace shipped as a
-     * JSON string -- is worth two memchr sweeps and a one-compare range
+     * where memchr's setup costs more than the walk it replaces: the window
+     * below resolves it, a word at a time, falling to single bytes only for
+     * the tail that will not fill one. A long one -- a stack trace shipped
+     * as a JSON string -- is worth two memchr sweeps and a one-compare range
      * check instead of a byte-state machine. Either way a clean string is
      * borrowed and nothing is copied; anything carrying a backslash falls
      * through to the decoding walk, which then always copies, because every
      * escape consumes at least two input bytes and produces at most one
      * code point. */
-    size_t probe = start;
-    size_t pstop = p->len < start + 24 ? p->len : start + 24;
-    while (probe < pstop) {
-        unsigned char c = (unsigned char)p->s[probe];
-        if (c == '"' || c == '\\' || c < 0x20)
-            break;
-        probe++;
-    }
+    /* pstop is bounded by p->len, so the wide loads inside span_scan never
+     * reach a byte a plain walk would not have. */
+    const bool windowed = start + 24 < p->len;
+    size_t     pstop    = windowed ? start + 24 : p->len;
+    size_t     probe    = span_scan(p->s, start, pstop);
     if (probe < pstop && p->s[probe] == '"') { /* short and clean: borrow */
         p->i     = probe + 1;
         *out     = p->s + start;
         *out_len = probe - start;
         return true;
     }
-    if (probe == pstop && pstop < p->len) {
+    if (probe == pstop && windowed) {
         /* Long: the window held no quote, escape or control byte; hunt the
          * quote from here with memchr. A backslash before it would be the
          * only thing able to escape it, so a second memchr settles that. */

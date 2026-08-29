@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <string.h>
 
 #include "json.h"
@@ -98,6 +99,83 @@ static void test_string_escapes(void)
     }
 }
 
+/* The span scan reads eight bytes at a time, so where a string ends relative
+ * to a word boundary decides which arm of it answers: inside a word, exactly
+ * on one, or past the twenty-four byte window into the memchr path. Every
+ * length from nothing to well past that boundary is walked here, with each of
+ * the three bytes that can end a span placed at each position in turn.
+ *
+ * A scan that stopped one byte early or late, or that read a lane's flag from
+ * the wrong neighbour, would show up as a string of the wrong length rather
+ * than as a parse failure -- which is to say, silently. */
+static void test_string_span_boundaries(void)
+{
+    char doc[128], body[64];
+
+    for (size_t n = 0; n <= 40; n++) {
+        for (size_t i = 0; i < n; i++)
+            body[i] = (char)('a' + (i % 26));
+        body[n] = '\0';
+
+        /* Clean: the whole run, then the closing quote. */
+        CHECK((size_t)snprintf(doc, sizeof(doc), "\"%s\"", body) < sizeof(doc));
+        json_value *v = parse(doc);
+        CHECK(v != NULL && v->kind == JSON_STRING);
+        if (v && v->kind == JSON_STRING)
+            CHECK_MEM(v->u.str.s, v->u.str.len, body);
+
+        /* An escape at each position: everything before it is borrowed, the
+         * rest is decoded, and the two halves must join up. */
+        for (size_t at = 0; at < n; at++) {
+            char want[64];
+            memcpy(want, body, n);
+            want[at] = '\t';
+            want[n]  = '\0';
+
+            char esc[80];
+            size_t w = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (i == at) {
+                    esc[w++] = '\\';
+                    esc[w++] = 't';
+                } else {
+                    esc[w++] = body[i];
+                }
+            }
+            esc[w] = '\0';
+            CHECK((size_t)snprintf(doc, sizeof(doc), "\"%s\"", esc) < sizeof(doc));
+            v = parse(doc);
+            CHECK(v != NULL && v->kind == JSON_STRING);
+            if (v && v->kind == JSON_STRING)
+                CHECK_MEM(v->u.str.s, v->u.str.len, want);
+        }
+
+        /* A raw control byte at each position is not legal JSON, wherever in
+         * the word it falls. */
+        for (size_t at = 0; at < n; at++) {
+            char raw[64];
+            memcpy(raw, body, n);
+            raw[at] = '\x01';
+            CHECK((size_t)snprintf(doc, sizeof(doc), "\"%.*s\"", (int)n, raw) < sizeof(doc));
+            CHECK(parse(doc) == NULL);
+        }
+
+        /* Unterminated, at every length: the scan must run out rather than
+         * walk off the end. */
+        CHECK((size_t)snprintf(doc, sizeof(doc), "\"%s", body) < sizeof(doc));
+        CHECK(parse(doc) == NULL);
+    }
+
+    /* A high byte is not a control byte, and must not end a span -- the
+     * lane test for "less than 0x20" is the one that could get this wrong. */
+    check_str(parse("\"caf\xC3\xA9 au lait, twenty-eight bytes\""),
+              "caf\xC3\xA9 au lait, twenty-eight bytes");
+
+    /* A quote immediately after a backslash-escaped backslash: the escape is
+     * consumed, so the quote that follows really does close the string. */
+    check_str(parse("\"ends with a backslash\\\\\""), "ends with a backslash\\");
+}
+
 static void test_rejections(void)
 {
     static const char *const BAD[] = {
@@ -162,6 +240,7 @@ void suite_json(void)
     test_run("json/large-integers", test_large_integers);
     test_run("json/objects-and-arrays", test_objects_and_arrays);
     test_run("json/string-escapes", test_string_escapes);
+    test_run("json/string-span-boundaries", test_string_span_boundaries);
     test_run("json/rejections", test_rejections);
     test_run("json/object-only", test_parse_object_only);
     test_run("json/depth-limit", test_depth_limit);

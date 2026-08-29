@@ -142,12 +142,11 @@ const char *log_severity_name(log_severity s)
     return "DEFAULT";
 }
 
+/* Compares len bytes case-insensitively against want, whose length the caller
+ * has already established. */
 static bool ieq(const char *s, size_t len, const char *want)
 {
-    size_t n = strlen(want);
-    if (len != n)
-        return false;
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < len; i++) {
         char c = s[i];
         if (c >= 'A' && c <= 'Z')
             c = (char)(c - 'A' + 'a');
@@ -159,23 +158,51 @@ static bool ieq(const char *s, size_t len, const char *want)
 
 bool log_severity_parse(const char *s, size_t len, log_severity *out)
 {
+    /* Grouped by first letter, which is what SEV_BY_FIRST indexes. Every
+     * severity field of every record comes through here, and a linear walk of
+     * twenty-four entries -- each one a pointer chased to read its first
+     * character, and a strlen to compare against -- was near the top of the
+     * profile for what is one word of input. Order inside a run does not
+     * matter: the length settles all but "error" and "emerg", and the compare
+     * settles those. */
     static const struct {
         const char  *name; /* must be lower case */
+        uint8_t      len;
         log_severity sev;
     } NAMES[] = {
-        { "trace", LOG_SEV_TRACE },     { "finest", LOG_SEV_TRACE },
-        { "verbose", LOG_SEV_TRACE },   { "debug", LOG_SEV_DEBUG },
-        { "fine", LOG_SEV_DEBUG },      { "dbg", LOG_SEV_DEBUG },
-        { "info", LOG_SEV_INFO },       { "information", LOG_SEV_INFO },
-        { "log", LOG_SEV_INFO },
-        { "informational", LOG_SEV_INFO }, { "notice", LOG_SEV_NOTICE },
-        { "warn", LOG_SEV_WARN },       { "warning", LOG_SEV_WARN },
-        { "error", LOG_SEV_ERROR },     { "err", LOG_SEV_ERROR },
-        { "eror", LOG_SEV_ERROR },      { "severe", LOG_SEV_ERROR },
-        { "fatal", LOG_SEV_FATAL },     { "critical", LOG_SEV_FATAL },
-        { "crit", LOG_SEV_FATAL },      { "alert", LOG_SEV_FATAL },
-        { "emerg", LOG_SEV_FATAL },     { "emergency", LOG_SEV_FATAL },
-        { "panic", LOG_SEV_FATAL },
+        /* a */ { "alert", 5, LOG_SEV_FATAL },
+        /* c */ { "critical", 8, LOG_SEV_FATAL },     { "crit", 4, LOG_SEV_FATAL },
+        /* d */ { "debug", 5, LOG_SEV_DEBUG },        { "dbg", 3, LOG_SEV_DEBUG },
+        /* e */ { "error", 5, LOG_SEV_ERROR },        { "err", 3, LOG_SEV_ERROR },
+                { "eror", 4, LOG_SEV_ERROR },         { "emerg", 5, LOG_SEV_FATAL },
+                { "emergency", 9, LOG_SEV_FATAL },
+        /* f */ { "fatal", 5, LOG_SEV_FATAL },        { "fine", 4, LOG_SEV_DEBUG },
+                { "finest", 6, LOG_SEV_TRACE },
+        /* i */ { "info", 4, LOG_SEV_INFO },          { "information", 11, LOG_SEV_INFO },
+                { "informational", 13, LOG_SEV_INFO },
+        /* l */ { "log", 3, LOG_SEV_INFO },
+        /* n */ { "notice", 6, LOG_SEV_NOTICE },
+        /* p */ { "panic", 5, LOG_SEV_FATAL },
+        /* s */ { "severe", 6, LOG_SEV_ERROR },
+        /* t */ { "trace", 5, LOG_SEV_TRACE },
+        /* v */ { "verbose", 7, LOG_SEV_TRACE },
+        /* w */ { "warn", 4, LOG_SEV_WARN },          { "warning", 7, LOG_SEV_WARN },
+    };
+
+    /* First letter -> the run of NAMES that can match it. Only the lower case
+     * half is filled because the letter is folded before the lookup; every
+     * other byte lands on a zero-length run and matches nothing, which is the
+     * answer for a value that is not a severity word at all.
+     *
+     * test_record.c walks NAMES and asserts this agrees with it, so the two
+     * cannot drift apart unnoticed. */
+    static const struct {
+        uint8_t at, n;
+    } SEV_BY_FIRST[256] = {
+        ['a'] = { 0, 1 },  ['c'] = { 1, 2 },  ['d'] = { 3, 2 },  ['e'] = { 5, 5 },
+        ['f'] = { 10, 3 }, ['i'] = { 13, 3 }, ['l'] = { 16, 1 }, ['n'] = { 17, 1 },
+        ['p'] = { 18, 1 }, ['s'] = { 19, 1 }, ['t'] = { 20, 1 }, ['v'] = { 21, 1 },
+        ['w'] = { 22, 2 },
     };
 
     while (len && (*s == ' ' || *s == '\t')) {
@@ -187,10 +214,11 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
     if (!len)
         return false;
 
-    /* The table is lower case, so one compare gates the scan. */
-    char c0 = (char)(*s | 0x20);
-    for (size_t i = 0; i < LA_ARRAY_LEN(NAMES); i++) {
-        if (NAMES[i].name[0] == c0 && ieq(s, len, NAMES[i].name)) {
+    /* The table is lower case, so folding the first byte and indexing by it
+     * narrows twenty-four candidates to at most five. */
+    unsigned char c0 = (unsigned char)(*s | 0x20);
+    for (size_t i = SEV_BY_FIRST[c0].at, e = i + SEV_BY_FIRST[c0].n; i < e; i++) {
+        if (NAMES[i].len == len && ieq(s, len, NAMES[i].name)) {
             *out = NAMES[i].sev;
             return true;
         }
@@ -202,7 +230,7 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
         if (s[i] != '+' && s[i] != '-')
             continue;
         for (size_t j = 0; j < LA_ARRAY_LEN(NAMES); j++) {
-            if (ieq(s, i, NAMES[j].name)) {
+            if (NAMES[j].len == i && ieq(s, i, NAMES[j].name)) {
                 *out = NAMES[j].sev;
                 return true;
             }
