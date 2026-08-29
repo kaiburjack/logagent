@@ -916,6 +916,12 @@ static bool bind_telemetry(binder *b, yaml_node *root)
     if (!bind_string(b, n, "listen", "telemetry.listen", &b->c->telemetry.listen))
         return false;
 
+    if (!bind_bool(b, n, "instructions", "telemetry.instructions",
+
+                   &b->c->telemetry.instructions))
+
+        return false;
+
     yaml_node *lvl = yaml_map_get(n, "log_level");
     if (lvl) {
         const char *s;
@@ -1776,6 +1782,7 @@ config *config_defaults(void)
 
     c->telemetry.listen = "0.0.0.0:9550";
     c->telemetry.level  = LOG_INFO;
+    c->telemetry.instructions = true;
 
     parse_config_defaults(&c->json);
 
@@ -2622,6 +2629,11 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
         { differs(cur->input.pods_dir, next->input.pods_dir), "input.pods_dir" },
         { differs(cur->checkpoint.path, next->checkpoint.path), "checkpoint.path" },
         { differs(cur->telemetry.listen, next->telemetry.listen), "telemetry.listen" },
+        /* The counter is opened once and the metric is defined from whether
+         * that worked, so turning it on later would leave a series nothing
+         * ever writes to. */
+        { cur->telemetry.instructions != next->telemetry.instructions,
+          "telemetry.instructions" },
         { cur->input.read_chunk != next->input.read_chunk, "input.read_chunk" },
         { cur->input.max_line_bytes != next->input.max_line_bytes, "input.max_line_bytes" },
         { cur->input.max_record_bytes != next->input.max_record_bytes,

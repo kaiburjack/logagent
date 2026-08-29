@@ -669,6 +669,45 @@ static void test_elasticsearch_reload_rules(void)
     config_free(base);
 }
 
+/* The instruction counter is asked for in the configuration, because asking
+ * for it means a perf_event_open, and a node whose policy would rather that
+ * syscall were not attempted should be able to say so. */
+static void test_telemetry_instructions(void)
+{
+    /* On unless said otherwise: where it works it is the best efficiency
+     * number the agent has, and where it does not it costs one syscall. */
+    config *c = load("telemetry: {}\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK(c->telemetry.instructions);
+        config_free(c);
+    }
+
+    c = load("telemetry: { instructions: false }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK(!c->telemetry.instructions);
+        config_free(c);
+    }
+
+    reject("telemetry: { instructions: maybe }\n", "instructions");
+
+    /* Opened once, at startup, and the metric is defined from whether that
+     * worked -- so turning it on later would leave a series nothing writes. */
+    config *base = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n");
+    config *off  = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
+                        "telemetry: { instructions: false }\n");
+    CHECK(base != NULL);
+    CHECK(off != NULL);
+    if (base && off) {
+        char err[CONFIG_ERROR_MAX] = "";
+        CHECK(!config_reload_ok(base, off, err, sizeof(err)));
+        CHECK(strstr(err, "telemetry.instructions") != NULL);
+    }
+    config_free(base);
+    config_free(off);
+}
+
 /* What can and cannot change under a running agent. */
 static void test_reload_rules(void)
 {
@@ -1336,6 +1375,7 @@ void suite_config(void)
     test_run("config/cloud-logging-sink", test_cloud_logging_sink);
     test_run("config/elasticsearch-sink", test_elasticsearch_sink);
     test_run("config/elasticsearch-reload-rules", test_elasticsearch_reload_rules);
+    test_run("config/telemetry-instructions", test_telemetry_instructions);
     test_run("config/scope-errors", test_scope_errors);
     test_run("config/multiline-pattern-errors", test_multiline_pattern_errors);
     test_run("config/workload-labels", test_workload_labels);

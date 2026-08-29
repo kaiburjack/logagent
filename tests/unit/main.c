@@ -29,6 +29,7 @@ int main(void)
         { "checkpoint", suite_checkpoint },
         { "es", suite_es },
         { "httplog", suite_httplog },
+        { "cpustat", suite_cpustat },
     };
 
     for (size_t i = 0; i < sizeof(suites) / sizeof(suites[0]); i++) {

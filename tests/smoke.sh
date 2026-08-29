@@ -78,6 +78,7 @@ contains "metrics content type" "$(curl -sI "http://$ADDR/metrics")" "text/plain
 contains "build_info" "$metrics" "logagent_build_info{"
 contains "uptime" "$metrics" "logagent_uptime_seconds "
 contains "rss" "$metrics" "logagent_resident_memory_bytes{"
+contains "cpu" "$metrics" "logagent_cpu_ms_total{"
 contains "start_time" "$metrics" "logagent_start_time_seconds "
 
 # RSS should be a plausible number, not zero: this is the budget we design to.

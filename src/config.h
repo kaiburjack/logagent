@@ -213,6 +213,16 @@ typedef struct {
 typedef struct {
     const char *listen;
     log_level   level;
+    /* Whether to count instructions retired, which means asking the kernel for
+     * a performance counter with perf_event_open.
+     *
+     * On by default because where it works it is the best efficiency number
+     * the agent has -- instructions do not move when the clock speed does --
+     * and where it does not, it costs one syscall at startup and one log line.
+     * Off is for a node whose policy would rather the syscall were not
+     * attempted at all, which is a real want and not one worth arguing with.
+     */
+    bool instructions;
 } telemetry_config;
 
 typedef struct {

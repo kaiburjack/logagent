@@ -24,6 +24,7 @@
 #include "cpserver.h"
 #include "cpui.h"
 #include "config.h"
+#include "cpustat.h"
 #include "k8s.h"
 #include "lcstore.h"
 #include "log.h"
@@ -128,6 +129,8 @@ typedef struct {
     struct {
         metric *uptime;
         metric *rss;
+        metric *cpu_ms;
+        metric *instructions;
         metric *working_set;
         metric *log_suppressed;
         metric *reloads;
@@ -1214,6 +1217,12 @@ static void sample_gauges(void *ud)
      * difference then wraps to about 584 years of uptime. */
     metric_set(a->m.uptime, (now_mono_ms() - a->start_mono_ms) / 1000u);
     metric_set(a->m.rss, read_rss_bytes());
+    metric_set(a->m.cpu_ms, cpustat_cpu_ms());
+    if (a->m.instructions) {
+        uint64_t insns = 0;
+        if (cpustat_instructions(&insns))
+            metric_set(a->m.instructions, insns);
+    }
     metric_set(a->m.working_set, read_working_set_bytes());
     metric_set(a->m.log_suppressed, log_suppressed_count());
     metric_set(a->m.live_bytes, record_live_bytes());
@@ -1440,6 +1449,34 @@ static int setup_signals(agent *a)
     return loop_add_fd(a->loop, a->sigfd, EPOLLIN, on_signal, a);
 }
 
+/* The instruction counter, and the metric that exists only if it does.
+ *
+ * Apart from register_metrics because it has to run after the configuration is
+ * loaded -- the configuration says whether to ask the kernel for the counter
+ * at all -- and register_metrics runs before there is one. Reading a->cfg
+ * there is reading a null pointer, which is exactly what it did once. */
+static void register_instruction_metric(agent *a)
+{
+    cpustat_init(a->cfg->telemetry.instructions);
+
+    /* Defined only when there is a counter to read: one pinned at zero reads
+     * as an agent that executed no instructions, and a dashboard would believe
+     * it. Absent is the honest answer, and the reason cpustat_init says once
+     * in the log why it is absent. */
+    uint64_t insns = 0;
+    if (!cpustat_instructions(&insns))
+        return;
+    a->m.instructions = metrics_series(
+        metrics_define("logagent_instructions_total", METRIC_COUNTER,
+                       "Instructions this process has retired, from the CPU's own performance "
+                       "counter. Unlike CPU time this does not move when the clock speed does, "
+                       "which is what makes two measurements of the same work comparable -- it "
+                       "is the number the profiling drills compare. Absent where the machine "
+                       "exposes no performance counters, or the sandbox forbids reading them.",
+                       NULL),
+        NULL);
+}
+
 static void register_metrics(agent *a)
 {
     metric_family *build =
@@ -1453,6 +1490,14 @@ static void register_metrics(agent *a)
     a->m.rss = metrics_series(metrics_define("logagent_resident_memory_bytes", METRIC_GAUGE,
                                              "Resident set size in bytes.", NULL),
                               NULL);
+    a->m.cpu_ms = metrics_series(
+        metrics_define("logagent_cpu_ms_total", METRIC_COUNTER,
+                       "Milliseconds of CPU this process has used, user and system together. "
+                       "Divided by the records that went through it, this is what a log line "
+                       "costs.",
+                       NULL),
+        NULL);
+
     a->m.working_set = metrics_series(
         metrics_define("logagent_cgroup_working_set_bytes", METRIC_GAUGE,
                        "What the kubelet charges this container: cgroup memory usage minus "
@@ -1779,6 +1824,9 @@ int main(int argc, char **argv)
     }
     apply_overrides(a.cfg, &a.ov);
     log_set_level(a.cfg->telemetry.level);
+    /* After the level, so that whatever it says about the counter is said at
+     * the level the operator asked for. */
+    register_instruction_metric(&a);
 
     if (a.control_plane) {
         rc = run_control_plane(&a);
@@ -1979,6 +2027,7 @@ out:
         close(a.sigfd);
     }
     loop_free(a.loop);
+    cpustat_free();
     config_free(a.cfg);
     metrics_reset();
     log_shutdown();

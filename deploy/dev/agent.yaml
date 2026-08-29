@@ -255,6 +255,18 @@ data:
 
     telemetry:
       listen: 0.0.0.0:9550
+      # Left on, and it does not work here -- which is worth writing down
+      # rather than rediscovering. The counter comes from the CPU through
+      # perf_event_open, and containerd's default seccomp profile blocks that
+      # syscall: the agent logs "no counter (Operation not permitted)" once at
+      # startup and logagent_instructions_total is simply not defined. On a
+      # virtual machine that exposes no PMU the answer is ENOENT instead, which
+      # is what the builder pod gets.
+      #
+      # It costs one syscall and one log line to leave on, and it is the best
+      # efficiency number the agent has anywhere it does work. Set it false on
+      # a node whose policy would rather the syscall were not attempted.
+      instructions: true
       # info, not debug. debug names every read and every push, which is fine
       # at a handful of lines a second and is a second workload at fifty
       # thousand -- the agent would spend real CPU

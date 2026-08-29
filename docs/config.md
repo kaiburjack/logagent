@@ -111,6 +111,7 @@ routes:
 telemetry:
   listen: 0.0.0.0:9550
   log_level: info
+  instructions: true          # count instructions retired, where the CPU lets us
 ```
 
 ## The YAML subset
@@ -1852,6 +1853,50 @@ When the table fills, the agent says so once and the affected counters stop
 moving. Logs keep shipping; the metrics about them do not. On a node dense
 enough to produce 50,000 lines a second, leave `workload_metrics` off -- which
 is the default, and this is what the default is for.
+
+### What a log line costs
+
+Two counters say what the agent is spending, and they answer different
+questions.
+
+| metric | |
+|---|---|
+| `logagent_cpu_ms_total` | milliseconds of CPU, user and system together |
+| `logagent_instructions_total` | instructions retired, from the CPU's own performance counter |
+
+Divided by the records that went through, either one is the cost of a log
+line -- which is the number that says whether a change was worth making:
+
+```
+rate(logagent_cpu_ms_total[5m]) / rate(logagent_records_emitted_total[5m])
+```
+
+The container runtime already reports CPU for the whole container. These are
+the process, on the same page as the record counters they have to be divided
+by, and without a second scrape target to join against.
+
+**Instructions are the one that survives being compared.** CPU time moves when
+the machine's clock speed does -- a busy neighbour, a thermal cap, a different
+instance type -- so two measurements of the same work disagree for reasons that
+have nothing to do with the work. Instructions do not. That is why the
+profiling drills count them under callgrind, and this is the same measurement
+on a running agent without the fifty-times slowdown.
+
+**It is usually absent, and that is not a fault.** The counter comes from the
+CPU itself through `perf_event_open`, and two ordinary things refuse it:
+
+| what the kernel says | what it means |
+|---|---|
+| `ENOENT` | the machine has no performance counters to read, which is most virtual ones |
+| `EPERM` | the sandbox will not allow the syscall, which is the container default |
+
+Either way the agent says so once, at startup, naming the reason -- and the
+metric is not defined at all. A counter pinned at zero would read as an agent
+that executed no instructions, and a dashboard would believe it.
+
+Set `telemetry.instructions: false` to stop it being asked for. That is for a
+node whose policy would rather `perf_event_open` were not attempted; where it
+simply does not work, leaving it on costs one syscall and one log line.
 
 ## Reload
 
