@@ -14,10 +14,14 @@
 # in a Secret this pod mounts. Refreshing the Secret is enough -- nginx reads
 # the file per request, so no restart is involved.
 #
+# Google's token lasts about an hour, and `install` keeps it replaced: a
+# launchd agent on the workstation, every 25 minutes, because gcloud's
+# credentials live there and not in here.
+#
 # The token in that Secret is a live Google credential. This manifest belongs
 # in a development cluster and nowhere else.
 #
-#   sh scripts/gcp-token.sh                       # mint, and refresh later
+#   sh scripts/gcp-token.sh install               # mint, and keep minting
 #   kubectl apply -f deploy/dev/gcp-metadata.yaml
 apiVersion: v1
 kind: ConfigMap
