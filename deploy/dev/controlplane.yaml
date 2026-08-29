@@ -231,40 +231,41 @@ data:
       subscriber_buffer: 512KB
       token_file: /etc/logagent-cp/token
 
-      # Off, for one reason that is measured and one that is not.
+      # Off, and now for a reason that was traced rather than guessed.
       #
-      # The measured one: a liveness probe restarts the *container*, inside
-      # the same pod sandbox, on the same address -- pod
-      # logagent-control-plane-656c994779-jhcbm, ip=10.244.3.25 before and
-      # after. So whatever it escapes, it does not escape anything living in
-      # the pod's network namespace. Only replacing the pod changes the
-      # address, and a probe cannot do that.
+      # The failure it was written for is not the agent's. Captured on the
+      # node while it was happening, for a control plane that had been stale
+      # for fourteen minutes:
       #
-      # The one that is not: whether the failure this was written for lives
-      # there. A Chaos Mesh partition does, by construction, so watching a
-      # container restart fail to escape one proves nothing about the real
-      # thing -- and the obvious explanation for the real thing does not hold
-      # up either, because conntrack keys on the source port and every retry
-      # gets a fresh one. The mechanism is unknown.
+      #   pod eth0 tx     == host veth rx, exactly -- every packet leaves
+      #   conntrack       SYN_RECV, DNAT and masquerade both applied
+      #   node eth0       10.89.0.4:39618 > 10.89.0.7:6443  [S]
+      #                   10.89.0.7:6443 > 10.89.0.4:39618  [S.]   <- it answers
+      #                   10.89.0.4:39618 > 10.89.0.7:6443  [S]    <- and again
       #
-      # What settles it is one command, the next time it happens, from inside
-      # the failing pod rather than beside it:
+      # The apiserver replies with SYN-ACK, the SYN-ACK reaches the node, and
+      # it never reaches the pod: conntrack stays in SYN_RECV and the client
+      # retransmits into silence. Not the KUBE-FORWARD INVALID drop, whose
+      # counter stays at zero. A node-level NAT fault in kind on podman, and
+      # nothing this agent does or can undo.
       #
-      #   kubectl -n logagent-dev exec <cp-pod> -- \
-      #       wget -qO- --no-check-certificate https://10.96.0.1:443/version
+      # Meanwhile flows that already existed keep working perfectly -- the
+      # same capture shows the ConfigMap pollers exchanging data every five
+      # seconds on the same veth. Old flows fine, new flows dead.
       #
-      # Succeeds: the namespace is fine and the fault is the process's, which
-      # a container restart would cure. Fails: the namespace is not, and it
-      # would not. Testing from a *different* pod on the same node, which is
-      # what was done at the time, only says the node is fine.
+      # Which is why a probe cannot fix it. A liveness probe restarts the
+      # container inside the same sandbox, on the same address, so the next
+      # connection is masqueraded the same way and meets the same wall --
+      # measured too, ip=10.244.3.25 before and after, still unable to list.
+      # Only deleting the pod helps, because a new address gets new mappings.
       #
-      # And a reason to stay off whatever that says: a control plane that has
-      # already synced goes on serving a stale cache and stays in the Service
-      # endpoints, which is the better of two bad answers. Killing it drops it
-      # into the startup probe's restart loop -- /readyz cannot pass without a
-      # first list -- so it leaves the endpoints and the fleet has nothing to
-      # subscribe to. That loop is not hypothetical; the pod above hit it four
-      # times while the fault was injected.
+      # And killing it makes things worse: a control plane that has already
+      # synced serves a stale cache and stays in the Service endpoints, which
+      # is the better of two bad answers, while a restarted one cannot pass
+      # /readyz without a first list and leaves the endpoints entirely.
+      #
+      # logagent_k8s_stale_seconds is what makes this visible; deleting the
+      # pod is what ends it; and neither is a probe's job.
       restart_when_stale: 0
 
       # The web interface: seeing what the fleet is doing, and changing where a
