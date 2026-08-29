@@ -15,18 +15,16 @@
 # into the Secret. Everything this script says out loud is metadata about it.
 #
 # It is declared to the agent as good for half an hour, which is well inside
-# the hour Google actually gives it -- so the agent refetches at the 24 minute
-# mark and always gets a live token, whether or not this has been re-run.
-# Nothing needs a restart, because nginx reads the file per request and the
-# kubelet refreshes the mount on its own.
+# the hour Google actually gives it. Nothing needs a restart, because nginx
+# reads the file per request and the kubelet refreshes the mount on its own.
 #
 # `install` puts that on a timer. Google's token lasts about an hour and this
 # is the only thing that can mint one -- gcloud's credentials live on this
 # workstation and not in the cluster -- so the timer runs here, as a launchd
-# agent, every 25 minutes. The alternative would be a CronJob inside the
-# cluster, which would need a service account key in a Secret: a credential
-# with no expiry at all, standing in for one that expires hourly. That is a
-# worse thing to leave lying around than the problem it solves.
+# agent. The alternative would be a CronJob inside the cluster, which would
+# need a service account key in a Secret: a credential with no expiry at all,
+# standing in for one that expires hourly. That is a worse thing to leave
+# lying around than the problem it solves.
 #
 # The one failure it cannot work around is gcloud's own session expiring.
 # There is nothing to do about that but say so, which it does in the log and
@@ -38,10 +36,21 @@ NAMESPACE=${NAMESPACE:-logagent-dev}
 CONTEXT=${CONTEXT:-kind-logagent}
 LIFETIME=${LIFETIME:-1800}
 
-# 25 minutes: the Secret then holds a token with at least half of Google's hour
-# still on it, which covers a slept laptop, the kubelet's own mount refresh,
-# and a run that fails outright.
-INTERVAL=${INTERVAL:-1500}
+# Two minutes, and the reason is gcloud's cache. `gcloud auth
+# print-access-token` hands back the token it already has and mints a new one
+# only once that has expired -- so however often this runs, the Secret holds a
+# token that will die at some point before the next run, and every hour there
+# is a window where what the stub serves is dead and what gcloud would give is
+# not. The agent parks its batch and retries rather than dropping anything, so
+# the cost of that window is delivery stopping, and its length is this
+# interval plus the kubelet's mount refresh. At 25 minutes that was a quarter
+# of an hour of silence; at two it is about three minutes, for a quarter of a
+# second of CPU each time.
+#
+# Which is also why a run that finds the token unchanged writes nothing: the
+# Secret is only touched when there is something new in it, so the kubelet
+# remounts once an hour rather than thirty times.
+INTERVAL=${INTERVAL:-120}
 
 LABEL=dev.logagent.gcp-token
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -62,7 +71,7 @@ notify_reauth() {
         >/dev/null 2>&1 || true
 }
 
-# Two lines every 25 minutes is 4 MB a year. Trimmed in place rather than
+# A line every two minutes is a few MB a year. Trimmed in place rather than
 # rotated, because launchd holds this file open in append mode and a rename
 # would leave it writing to something nobody can find.
 trim_log() {
@@ -98,6 +107,15 @@ token = open(sys.argv[1]).read().strip()
 json.dump({"access_token": token, "expires_in": int(sys.argv[3]), "token_type": "Bearer"},
           open(sys.argv[2], "w"))
 PY
+
+    # Compared rather than applied blind, so the log says which of the two
+    # actually happened and the mount is left alone when there is nothing new.
+    if kubectl --context "$CONTEXT" get secret gcp-token --namespace "$NAMESPACE" \
+           -o jsonpath='{.data.token\.json}' 2>/dev/null | base64 -d > "$tmp/have.json" 2>/dev/null &&
+       cmp -s "$tmp/have.json" "$tmp/token.json"; then
+        say "$NAMESPACE/gcp-token already holds gcloud's current token"
+        return 0
+    fi
 
     kubectl --context "$CONTEXT" create secret generic gcp-token \
         --namespace "$NAMESPACE" \
