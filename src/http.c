@@ -398,9 +398,17 @@ static bool drain_to_caller(http_client *hc)
         return true;
 
     /* The callback may start another request -- it is allowed to give up on
-     * this one -- so the buffer is trimmed before the call, not after. */
-    hc->in.len = hc->head_end;
-    return hc->on_chunk(hc->ud, hc->in.p + hc->head_end, have);
+     * this one -- so the buffer is trimmed before the call, not after. Its
+     * capacity has to wait until after, because the bytes being handed over
+     * are still in it, and then only if this is still the same request: a
+     * callback that started another one has already given hc->in to it. */
+    uint32_t seq = hc->seq;
+    hc->in.len   = hc->head_end;
+    if (!hc->on_chunk(hc->ud, hc->in.p + hc->head_end, have))
+        return false;
+    if (hc->seq == seq && hc->phase == HP_RECEIVING)
+        buf_compact(&hc->in, HTTP_KEEP_BYTES);
+    return true;
 }
 
 /* Decides whether the response is complete, and completes it if so. */
@@ -445,6 +453,20 @@ static void try_complete(http_client *hc, bool at_eof)
                 hc->in.len    = hc->head_end + keep;
                 hc->chunk_pos = hc->head_end;
             }
+
+            /* And give back the capacity as well as the length.
+             *
+             * The idle trim in http_tick() cannot reach a stream: a watch
+             * never becomes idle, and the request before it on this
+             * connection does not either, because its completion callback
+             * starts the watch from inside itself. So on the control plane,
+             * where a cluster-wide pod list runs on the same client the watch
+             * then takes over, both of these were left holding what the
+             * largest page of that list needed -- about a megabyte each, for
+             * the life of the process, to carry watch events of a few
+             * kilobytes. */
+            buf_compact(&hc->in, HTTP_KEEP_BYTES);
+            buf_shrink(&hc->out_body, HTTP_KEEP_BYTES);
 
             if (complete)
                 finish_ok(hc);

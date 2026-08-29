@@ -482,6 +482,57 @@ static void test_buf_shrink(void)
     buf_free(&b);
 }
 
+/* buf_compact is for the buffer buf_shrink cannot touch: one that always has
+ * something in it. A watch's receive buffer holds the tail of a partial event
+ * for ever, so its length is never zero -- and if one earlier response on that
+ * connection was a megabyte, that is what it goes on holding. */
+static void test_buf_compact(void)
+{
+    buf b = BUF_INIT;
+
+    char big[256 * 1024];
+    memset(big, 'x', sizeof(big));
+    CHECK_U64(buf_append(&b, big, sizeof(big)), 0);
+    size_t grown = b.cap;
+    CHECK(grown >= sizeof(big));
+
+    /* The contents survive, and are still the contents. */
+    b.len = 100;
+    buf_compact(&b, 1024);
+    CHECK_U64(b.len, 100);
+    CHECK(b.cap >= 1024 && b.cap < grown);
+    CHECK(b.p != NULL);
+    for (size_t i = 0; i < b.len; i++)
+        CHECK(b.p[i] == 'x');
+
+    /* Never below what is in it, whatever the keep says. */
+    CHECK_U64(buf_append(&b, big, 8192), 0);
+    size_t held = b.len;
+    buf_compact(&b, 16);
+    CHECK_U64(b.len, held);
+    CHECK(b.cap >= held);
+
+    /* Within a factor of two of its contents is not worth a realloc, so a
+     * stream that compacts on every event pays for it once and not per event. */
+    buf_reset(&b);
+    CHECK_U64(buf_append(&b, big, 4096), 0);
+    buf_compact(&b, 4096);
+    size_t settled = b.cap;
+    buf_compact(&b, 4096);
+    CHECK_U64(b.cap, settled);
+    buf_compact(&b, 4096);
+    CHECK_U64(b.cap, settled);
+
+    /* An empty buffer that never grew is left alone rather than given a
+     * pointer it did not ask for. */
+    buf empty = BUF_INIT;
+    buf_compact(&empty, 4096);
+    CHECK_U64(empty.cap, 0);
+    CHECK(empty.p == NULL);
+
+    buf_free(&b);
+}
+
 /* The Loki sink's batch buffers use buf_shrink with a keep of twice the batch
  * it just sent, which is what stops one large batch pinning memory for the life
  * of the process. Measured before the fix: 4 MB of address space each and
@@ -709,6 +760,7 @@ void suite_util(void)
     test_run("parse_duration", test_parse_duration);
     test_run("str_copy", test_str_copy);
     test_run("buf/shrink", test_buf_shrink);
+    test_run("buf/compact", test_buf_compact);
     test_run("buf/shrink-decays-after-spike", test_buf_shrink_decays_after_spike);
     test_run("utf8_cut", test_utf8_cut);
     test_run("url/roundtrip", test_url_roundtrip);

@@ -115,6 +115,15 @@ void buf_free(buf *b);
  * but a buffer that had to hold one pathological line should not hold that
  * much for the rest of the process. A no-op unless the buffer is empty. */
 void buf_shrink(buf *b, size_t keep);
+
+/* The same idea for a buffer that is never empty. A stream's receive buffer
+ * always holds the tail of a message that has not arrived in full, so
+ * buf_shrink can never touch it -- and if one earlier message on that
+ * connection was megabytes, the capacity it needed stays for the life of the
+ * process. This reallocates down to what is in it, or `keep`, whichever is
+ * larger, and only when the capacity is more than twice that: a buffer within
+ * a factor of two of its contents is not worth a realloc. */
+void buf_compact(buf *b, size_t keep);
 /* Drops the first n bytes, shifting the remainder down. */
 void buf_consume(buf *b, size_t n);
 

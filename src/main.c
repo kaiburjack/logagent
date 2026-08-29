@@ -216,6 +216,7 @@ static config *load_config(const char *path, bool explicit_path, bool *out_from_
 }
 
 static void on_checkpoint_timer(void *ud);
+static void on_cp_housekeeping(void *ud);
 
 static void watcher_config_from(const agent *a, const config *cfg, watcher_config *out)
 {
@@ -1046,6 +1047,9 @@ static int run_control_plane(agent *a)
         return 1;
     sample_gauges(a);
 
+    if (!loop_timer_add(a->loop, 60000, 60000, on_cp_housekeeping, a))
+        return 1;
+
     a->tick_bound = loop_timer_new(a->loop, NULL, NULL);
     loop_set_work(a->loop, cp_work, a);
     log_info("logagent %s control plane started", LOGAGENT_VERSION);
@@ -1247,6 +1251,27 @@ static void sample_gauges(void *ud)
             malloc_trim(0);
         }
     }
+#endif
+}
+
+/* The control plane's share of what on_checkpoint_timer() does for the agent.
+ *
+ * It has no checkpoint and no files, so it never had that timer -- and so it
+ * never trimmed, which is the whole reason this exists. Its allocation shape
+ * makes that expensive: every resync parses a cluster-wide pod list into an
+ * arena, which is megabytes of 64 KB blocks, all of them under the mmap
+ * threshold and so all of them from the brk heap. arena_free() hands them back
+ * to malloc and malloc keeps the pages, so the resting footprint was the high
+ * water mark of the largest list it had ever parsed.
+ *
+ * A minute, matching the agent, and for the same reason: it walks the free
+ * chunks, and there is nothing to gain from doing it more often than the thing
+ * that produces the garbage. */
+static void on_cp_housekeeping(void *ud)
+{
+    (void)ud;
+#if defined(__GLIBC__)
+    malloc_trim(0);
 #endif
 }
 

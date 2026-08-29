@@ -448,6 +448,21 @@ void buf_shrink(buf *b, size_t keep)
         buf_free(b);
 }
 
+void buf_compact(buf *b, size_t keep)
+{
+    size_t want = b->len > keep ? b->len : keep;
+    if (b->cap <= want * 2)
+        return;
+    /* A realloc that shrinks can still fail, and glibc's may return a
+     * different block; either way the buffer is intact and the only thing
+     * lost is the saving. */
+    char *p = realloc(b->p, want);
+    if (!p)
+        return;
+    b->p   = p;
+    b->cap = want;
+}
+
 void buf_free(buf *b)
 {
     free(b->p);
