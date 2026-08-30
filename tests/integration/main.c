@@ -2019,7 +2019,8 @@ static void scenario_es_label_fields(void)
     env_start_config(&e);
 
     it_append_cri(log, TS, "stdout", "F",
-                  "{\"msg\":\"served\",\"response_code\":\"503\",\"note\":\"kept\"}");
+                  "{\"msg\":\"served\",\"response_code\":\"503\",\"note\":\"kept\","
+                  "\"absent\":null}");
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
 
@@ -2029,6 +2030,13 @@ static void scenario_es_label_fields(void)
     /* Promoted means promoted, not copied: one place to query it from. */
     CHECK(strstr(body, "\"labels.response_code\"") == NULL);
     CHECK(strstr(body, "\"labels.note\":\"kept\"") != NULL);
+
+    /* A null the line stated is stated back, not spelled out as text. A
+     * document can hold one, and Elasticsearch infers no mapping from it --
+     * so this does not weaken the everything-is-a-string rule that exists to
+     * stop the first document fixing a name's type. */
+    CHECK(strstr(body, "\"labels.absent\":null") != NULL);
+    CHECK(strstr(body, "\"labels.absent\":\"null\"") == NULL);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -12290,7 +12298,8 @@ static void scenario_loki_structured_metadata_keys(void)
     char line[512];
     int  n = snprintf(line, sizeof(line),
                       "{\"level\":\"info\",\"msg\":\"keys\",\"response_code\":200,"
-                      "\"resp-code\":1,\"9lives\":2,\"a b\":3,\"%s\":4,\"%s\":5}",
+                      "\"resp-code\":1,\"9lives\":2,\"a b\":3,\"absent\":null,"
+                      "\"%s\":4,\"%s\":5}",
                       k127, k128);
     CHECK(n > 0 && (size_t)n < sizeof(line));
     it_append_cri(log, TS, "stdout", "F", line);
@@ -12315,6 +12324,12 @@ static void scenario_loki_structured_metadata_keys(void)
     CHECK(has_key(&keys, "a_b"));
     CHECK(!has_key(&keys, "resp-code"));
     CHECK(!has_key(&keys, "9lives"));
+
+    /* A null is left out rather than sent as the text of one. Structured
+     * metadata is a string map, so "null" there would be a real, queryable
+     * value -- the same reason this sink leaves an unknown label out instead
+     * of sending it empty. */
+    CHECK(!has_key(&keys, "absent"));
 
     /* 127 bytes is the longest key that survives whole. 128 is one past, and
      * comes out a byte shorter -- every one of its bytes is legal, so length

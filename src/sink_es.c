@@ -289,8 +289,21 @@ static int put_lifted(buf *b, const char *prefix, size_t plen, const char *key, 
                       const char *val, size_t vlen)
 {
     if (buf_puts_lit(b, ",\"") != 0 || buf_append(b, prefix, plen) != 0 ||
-        put_key(b, key, klen) != 0 || buf_puts_lit(b, "\":\"") != 0 ||
-        buf_append_json_escaped(b, val, vlen) != 0)
+        put_key(b, key, klen) != 0 || buf_puts_lit(b, "\":") != 0)
+        return -1;
+
+    /* null, not the text of it. This is a document rather than a string map,
+     * so the value the line stated can be stated back.
+     *
+     * It does not weaken the everything-is-a-string rule above it, which
+     * exists because the first document carrying a name fixes that name's type
+     * for the life of the index. A null fixes nothing: Elasticsearch does not
+     * infer a mapping from it and does not index it, so a field that is null
+     * today and a string tomorrow is the string. */
+    if (log_field_is_null(val, vlen))
+        return buf_puts_lit(b, "null");
+
+    if (buf_putc(b, '"') != 0 || buf_append_json_escaped(b, val, vlen) != 0)
         return -1;
     return buf_putc(b, '"');
 }

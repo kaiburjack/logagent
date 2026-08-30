@@ -526,7 +526,7 @@ static bool numeric_value(const char *s, uint32_t n)
 static int put_field_value(buf *b, const char *v, uint32_t n)
 {
     if ((n == 4 && memcmp(v, "true", 4) == 0) || (n == 5 && memcmp(v, "false", 5) == 0) ||
-        (n == 4 && memcmp(v, "null", 4) == 0) || numeric_value(v, n))
+        log_field_is_null(v, n) || numeric_value(v, n))
         return buf_append(b, v, n);
     return put_json_str(b, v, n);
 }
@@ -967,7 +967,7 @@ static int encode_value_pb(buf *b, uint32_t field, const char *v, uint32_t n)
     if (pb_begin(b, field, &m) != 0)
         return -1;
 
-    if (n == 4 && memcmp(v, "null", 4) == 0) {
+    if (log_field_is_null(v, n)) {
         /* Same reasoning as the JSON path: null is a value the source stated,
          * not a string spelling it. */
         if (pb_uint64(b, PB_VALUE_NULL, 0) != 0)

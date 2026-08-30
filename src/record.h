@@ -20,6 +20,7 @@
 #define LOGAGENT_RECORD_H
 
 #include <stdbool.h>
+#include <string.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -63,6 +64,21 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out);
 
 /* A key/value pair lifted out of a structured log line. Both sides carry an
  * explicit length: a JSON string can legitimately contain a NUL. */
+/* Whether a lifted value is the JSON null the source line stated.
+ *
+ * The field store keeps text and not types: a null is lifted as these four
+ * bytes exactly as a boolean is lifted as "true". Sinks that can say null say
+ * it; sinks whose values are strings by protocol leave the field out instead,
+ * because a value nobody has is not the text "null" -- it is nothing.
+ *
+ * A string whose text is exactly "null" is caught by this too. Once lifted the
+ * two are the same four bytes, which is the same trade the numeric recogniser
+ * already makes and is worth making the same way in one place. */
+static inline bool log_field_is_null(const char *val, size_t val_len)
+{
+    return val_len == 4 && memcmp(val, "null", 4) == 0;
+}
+
 typedef struct {
     const char *key;
     uint32_t    key_len;

@@ -278,6 +278,13 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
                 memcmp(lf.key, ls->label_fields[f], lf.key_len) != 0)
                 continue;
 
+            /* A null is a value the line did not have, and this file already
+             * refuses to invent one: an empty label is left out three lines
+             * above for exactly this reason. Sending the text "null" would
+             * make a stream out of it and put it in the index. */
+            if (log_field_is_null(lf.val, lf.val_len))
+                continue;
+
             /* Cut on a code-point boundary, not a byte one. A plain memcpy
              * at 127 bytes can sever a multi-byte character, and half a code
              * point in a stream label is a label Loki may reject -- taking the
@@ -626,7 +633,10 @@ static bool encode_entry(loki_sink *ls, const record *r)
         record_field_iter it;
         log_field         f;
         for (record_fields_begin(r, &it); record_field_next(&it, &f);)
-            if (!put_metadata(ls, f.key, f.key_len, f.val, f.val_len))
+            /* Structured metadata is a string map like the labels above, so a
+             * null has nowhere to go but into text. Left out instead. */
+            if (!log_field_is_null(f.val, f.val_len) &&
+                !put_metadata(ls, f.key, f.key_len, f.val, f.val_len))
                 return false;
 
         /* Every fact that is *not* a stream label goes here instead, so that
