@@ -287,17 +287,18 @@ data:
       # workload's logs go without editing a ConfigMap on every node.
       #
       # Nothing authenticates it. Reaching this port is authority to change
-      # what the whole cluster collects, and what stands in front of it is the
-      # NetworkPolicy at the bottom of this file and, in practice, kubectl
-      # port-forward:
+      # what the whole cluster collects, and what stands in front of it on a
+      # real cluster is deploy/dev/controlplane-networkpolicy.yaml. In this kind
+      # cluster that policy is deliberately not applied -- kindnet's enforcement
+      # of it takes out the control plane's own egress, and that file says how
+      # it was measured -- so here the only thing between the pod network and
+      # the fleet's logging is kubectl port-forward:
       #
       #   kubectl -n logagent-dev port-forward svc/logagent-control-plane 9552
       #
-      # In this kind cluster the NetworkPolicy is documentation -- kindnet does
-      # not implement it -- so here that is the only thing between the pod
-      # network and the fleet's logging. Removing this block turns the listener
-      # off entirely, which is the setting for a cluster where changes should
-      # only ever arrive by a reviewed ConfigMap.
+      # Removing this block turns the listener off entirely, which is the
+      # setting for a cluster where changes should only ever arrive by a
+      # reviewed ConfigMap.
       ui:
         listen: 0.0.0.0:9552
 
@@ -495,40 +496,3 @@ spec:
   minAvailable: 1
   selector:
     matchLabels: {app: logagent-control-plane}
----
-# The only access control there is, since there is no TLS here.
-#
-# Worth knowing before relying on it: this kind cluster runs kindnet, which
-# does not implement NetworkPolicy at all. Applied here the policy is
-# documentation and nothing else -- it takes effect only on a cluster whose CNI
-# enforces it (Calico, Cilium, GKE Dataplane V2). The decision to run the
-# fan-out without TLS rests on that enforcement being real in production.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: logagent-control-plane
-  namespace: logagent-dev
-spec:
-  podSelector:
-    matchLabels: {app: logagent-control-plane}
-  policyTypes: [Ingress]
-  ingress:
-    # The fan-out: agents only.
-    - from:
-        - namespaceSelector: {}
-          podSelector:
-            matchLabels: {app: logagent}
-      ports:
-        - {protocol: TCP, port: 9551}
-    # Metrics: anything that scrapes. Narrow this to the Prometheus pod on a
-    # cluster where that is known.
-    - ports:
-        - {protocol: TCP, port: 9550}
-    # The web interface: nothing in the cluster. Reaching it is authority to
-    # change what every node collects, and no workload here has any business
-    # doing that -- an operator gets to it with `kubectl port-forward`, which
-    # goes through the apiserver and the kubelet rather than over the pod
-    # network, and is therefore not ingress at all.
-    #
-    # An empty `from` would mean *everything*; the way to allow nothing is to
-    # name the port with no peers at all, which is what this is.
