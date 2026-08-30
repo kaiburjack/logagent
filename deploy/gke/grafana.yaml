@@ -140,11 +140,9 @@ spec:
           readinessProbe:
             httpGet: {path: /api/health, port: http}
           resources:
-            # 50m rather than the development cluster's 100m: the node is a
-            # single e2-medium and most of its 940m is already requested. The
-            # memory request is unchanged -- Grafana was OOM-killed at 256Mi
-            # while rendering, and the request is what the scheduler reserves.
-            requests: {cpu: "50m", memory: "512Mi"}
+            # Raised from 256Mi: Grafana was OOM-killed at the old limit while
+            # rendering, and the request is what the scheduler reserves for it.
+            requests: {cpu: "100m", memory: "512Mi"}
             # No memory limit on purpose. A limit is a kill switch, not a
             # budget: the kernel OOM-kills the container the moment it is
             # crossed, with no warning and no chance to shed load. The request
@@ -173,9 +171,24 @@ spec:
 # reboot, an image pull, an edit to this file -- starts again from nothing, and
 # every edited dashboard goes blank back to that moment.
 #
-# No storageClassName, so this takes the cluster's default -- standard-rwo, a
-# real balanced persistent disk. It is billed for as long as it exists:
-# deleting the namespace does not reclaim it, deleting the claim does.
+# dynamic-rwo rather than the cluster default: the nodes are N4, and third-
+# generation machine families take Hyperdisk and not Persistent Disk, so the
+# pd-balanced that standard-rwo provisions cannot attach to them at all. GKE
+# ships dynamic-rwo carrying both types and choosing by machine family, which
+# is also what keeps this working if the pool ever moves back to E2. See the
+# longer note in deploy/gke/prometheus.yaml.
+#
+# 4Gi, where the development cluster asks for 1Gi, because hyperdisk-balanced
+# has a four gigabyte floor and refuses anything smaller:
+#
+#   Disk size cannot be smaller than 4 GB for disk type hyperdisk-balanced
+#
+# The claim stays Pending forever when that happens -- the provisioner calls it
+# an "infeasible error" and backs off, so nothing about the pod says what is
+# wrong; the reason is only on the PersistentVolumeClaim's events.
+#
+# It is billed for as long as it exists: deleting the namespace does not
+# reclaim it, deleting the claim does.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -183,6 +196,7 @@ metadata:
   namespace: monitoring
 spec:
   accessModes: [ReadWriteOnce]
+  storageClassName: dynamic-rwo
   resources:
     requests:
-      storage: 1Gi
+      storage: 4Gi

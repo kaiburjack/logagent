@@ -75,6 +75,17 @@ typedef struct {
     size_t      msg_len;
 
     uint32_t  field_count;
+    /* Which key fingerprints the fields above already hold: the gate on the
+     * duplicate scan in text.c's add_field(), so a line with no repeat -- every
+     * ordinary line -- pays a hash and a bit test instead of walking what it
+     * has collected so far.
+     *
+     * It is cleared when field_count is seen at zero rather than trusted to be
+     * reset alongside it, because the text parsers share one parsed_line and
+     * text_detect() runs several of them over it in turn. Set-only, so it can
+     * over-approximate but never miss: a stale bit costs the scan it was there
+     * to avoid, and a missing one would cost a rejected batch. */
+    uint64_t  key_bloom;
     /* Kept last, and deliberately outside parsed_line_reset()'s memset:
      * entries are written before field_count admits them, so the two
      * kilobytes here never need zeroing -- which was the single largest

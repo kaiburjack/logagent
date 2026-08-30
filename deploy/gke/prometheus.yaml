@@ -18,12 +18,14 @@
 # the scrape configuration and the alert rules are the same file, deliberately,
 # because a rule that fires here should be the one that was tested there.
 #
-#   1. The CPU request, 100m -> 50m. The node is a single e2-medium with 940m
-#      allocatable, most of which the system components and istiod have already
-#      asked for. 50m is a request, not a ceiling; the limit below is untouched.
+#   1. The storage class. The nodes are N4, which takes Hyperdisk and not
+#      Persistent Disk, so the claim names dynamic-rwo instead of the cluster
+#      default -- see the note above it.
 #   2. This comment.
-#   3. The storage note at the bottom: GKE provisions a real persistent disk
-#      through standard-rwo, where kind used a directory on the node.
+#
+# The CPU request is the dev cluster's 100m again. It was briefly halved while
+# the pool was a single e2-medium with 940m allocatable; an n4-standard-4 has
+# 3920m and does not need the help.
 ---
 apiVersion: v1
 kind: Namespace
@@ -285,7 +287,7 @@ spec:
           readinessProbe:
             httpGet: {path: /-/ready, port: http}
           resources:
-            requests: {cpu: "50m", memory: "256Mi"}
+            requests: {cpu: "100m", memory: "256Mi"}
             # No memory limit on purpose. A limit is a kill switch, not a
             # budget: the kernel OOM-kills the container the moment it is
             # crossed, with no warning and no chance to shed load. This
@@ -307,13 +309,25 @@ spec:
 # reboot, an image pull, an edit to this file -- starts again from nothing, and
 # every dashboard goes blank back to that moment.
 #
-# No storageClassName, so this takes the cluster's default -- standard-rwo,
-# a real balanced persistent disk through the PD CSI driver. It outlives the
-# node entirely, and it is billed for as long as it exists: deleting the
-# namespace does not reclaim it, deleting the claim does.
+# dynamic-rwo rather than the cluster default, and that is not a preference.
+# The nodes are N4, and third-generation machine families do not take Persistent
+# Disk at all -- only Hyperdisk. standard-rwo provisions pd-balanced, which
+# cannot attach to these nodes: the pod would sit in ContainerCreating with an
+# attach error and no amount of waiting would fix it.
 #
-# 6Gi against a 4GB retention cap, which is what actually terminates retention
-# here long before the 15 days do.
+# dynamic-rwo is what GKE ships for exactly this. It carries both types and
+# picks by machine family, with use-allowed-disk-topology so the scheduler
+# only places the pod where the disk it chose can actually attach:
+#
+#   hyperdisk-type: hyperdisk-balanced
+#   pd-type:        pd-balanced
+#
+# So this claim keeps working if the pool ever moves back to E2, which a
+# hard-coded hyperdisk-balanced class would not.
+#
+# It is billed for as long as it exists: deleting the namespace does not
+# reclaim it, deleting the claim does. 6Gi against a 4GB retention cap, which
+# is what actually terminates retention here long before the 15 days do.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -321,6 +335,7 @@ metadata:
   namespace: monitoring
 spec:
   accessModes: [ReadWriteOnce]
+  storageClassName: dynamic-rwo
   resources:
     requests:
       storage: 6Gi

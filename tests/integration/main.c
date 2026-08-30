@@ -236,6 +236,20 @@ static size_t count_message(const it_lines *l, const char *msg)
     return n;
 }
 
+/* Occurrences of `needle` in `hay`, for assertions about a request body where
+ * the question is how many times something appears rather than whether it
+ * does at all. Overlaps are not counted; nothing here has any. */
+static size_t count_substr(const char *hay, const char *needle)
+{
+    size_t n   = 0;
+    size_t len = strlen(needle);
+    if (len == 0)
+        return 0;
+    for (const char *p = strstr(hay, needle); p; p = strstr(p + len, needle))
+        n++;
+    return n;
+}
+
 static void append_numbered(const char *path, const char *prefix, int from, int to)
 {
     for (int i = from; i <= to; i++) {
@@ -3636,6 +3650,77 @@ static void scenario_gcp_numeric_payload_fields(void)
 
     /* The server took it, which is the part a hand-built JSON number can get
      * wrong in a way no assertion above would notice. */
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* A line that says the same key twice.
+ *
+ * A logged command line is the ordinary case: `--source=a --source=b` is two
+ * perfectly good logfmt pairs with one key. The payload Cloud Logging wants is
+ * a protobuf Struct, whose fields are a map, and its parser refuses a repeated
+ * key with 400 "Repeated map key" -- failing the whole request rather than the
+ * entry that caused it, and permanently, since 400 is not retried. One such
+ * line takes an entire batch with it.
+ *
+ * The first field wins, which is the rule the JSON lifter has always applied;
+ * this pins that the text parser now applies it too. */
+static void scenario_gcp_duplicate_payload_keys(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    /* Its own configuration rather than gcp_config's, for the one thing that
+     * block cannot carry: a parse section, since the text parser is off by
+     * default and logfmt is the format that produces the repeat. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  text:\n"
+               "    default: logfmt\n"
+               "sinks:\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [gcp] }\n",
+               g.api_port, g.meta_port);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "msg=starting --source=a keep=x --source=b trip=1 trip=2 trip=3");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    /* Once each, whatever the line said. Repeated in a Struct is what the API
+     * refuses, so this is the assertion the whole change exists for. */
+    CHECK_U64(count_substr(body, "\"--source\":"), 1);
+    CHECK_U64(count_substr(body, "\"trip\":"), 1);
+
+    /* And it is the first one that survived. */
+    CHECK(strstr(body, "\"--source\":\"a\"") != NULL);
+    CHECK(strstr(body, "\"--source\":\"b\"") == NULL);
+    CHECK(strstr(body, "\"trip\":1") != NULL);
+
+    /* The field that was not repeated is untouched. */
+    CHECK(strstr(body, "\"keep\":\"x\"") != NULL);
+
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
     CHECK_U64(dropped, 0);
@@ -14038,6 +14123,7 @@ int main(int argc, char **argv)
     test_run("cloud logging timestamps across seconds", scenario_gcp_timestamps_across_seconds);
     test_run("cloud logging sends numbers as numbers",
              scenario_gcp_numeric_payload_fields);
+    test_run("cloud logging duplicate payload keys", scenario_gcp_duplicate_payload_keys);
     test_run("cloud logging labels stay strings", scenario_gcp_labels_stay_strings);
     test_run("cloud logging waits for credentials", scenario_gcp_waits_for_credentials);
     test_run("cloud logging refreshes its token", scenario_gcp_refreshes_token);

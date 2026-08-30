@@ -99,6 +99,37 @@ static void test_logfmt(void)
     CHECK_U64(pl.field_count, 0);
 }
 
+/* A repeated key is one field, and it is the first one.
+ *
+ * A logged command line is where this comes from -- `--source=a --source=b` is
+ * two well-formed logfmt pairs sharing a key. It matters beyond tidiness: a
+ * sink that maps fields onto a keyed namespace refuses the repeat, and Cloud
+ * Logging refuses the whole request rather than the entry, permanently. The
+ * JSON lifter has always collapsed these; this is the text side agreeing. */
+static void test_logfmt_repeated_key(void)
+{
+    parsed_line pl = run(TEXT_LOGFMT,
+                         "msg=start --source=a keep=x --source=b trip=1 trip=2 trip=3");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "--source", "a"));
+    CHECK(field_is(&pl, "trip", "1"));
+    CHECK(field_is(&pl, "keep", "x"));
+
+    /* Two fields, not five: one --source, one trip, one keep -- and msg is the
+     * message rather than a field. */
+    CHECK_U64(pl.field_count, 3);
+
+    /* Keys that merely share a fingerprint are not collapsed. The gate is a
+     * length and two end bytes, so these three collide on it and must still
+     * survive the exact comparison behind it. */
+    pl = run(TEXT_LOGFMT, "aXc=1 aYc=2 aZc=3");
+    CHECK(pl.matched);
+    CHECK_U64(pl.field_count, 3);
+    CHECK(field_is(&pl, "aXc", "1"));
+    CHECK(field_is(&pl, "aYc", "2"));
+    CHECK(field_is(&pl, "aZc", "3"));
+}
+
 /* A line copied out of the Grafana running in the development cluster. Its
  * timestamp key is "t", its level is a pair, and everything else is context --
  * which is exactly the shape a viewer needs to be told about. */
@@ -1716,6 +1747,7 @@ void suite_text(void)
     test_run("text/spring-rejects-other-shapes", test_spring_rejects_other_shapes);
     test_run("text/spring-decline-leaves-no-trace", test_spring_decline_leaves_no_trace);
     test_run("text/logfmt", test_logfmt);
+    test_run("text/logfmt-repeated-key", test_logfmt_repeated_key);
     test_run("text/long-field-cut-on-boundary", test_long_field_is_cut_on_a_boundary);
     test_run("text/logfmt-grafana", test_logfmt_grafana);
     test_run("text/istio-operational", test_istio_operational_line);
