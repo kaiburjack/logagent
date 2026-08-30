@@ -254,7 +254,9 @@ static bool line_is_json_object(const char *s, size_t n)
     size_t b = n;
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r'))
         b--;
-    return b - a >= 2 && s[b - 1] == '}';
+    /* No length test: s[a] is already known to be '{', so a single-character
+     * run compares that same byte against '}' and fails on its own. */
+    return s[b - 1] == '}';
 }
 
 multiline_action multiline_classify(const multiline_rule *r, const char *first, size_t first_len,
