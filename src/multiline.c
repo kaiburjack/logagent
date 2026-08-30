@@ -238,10 +238,47 @@ static bool brace_close(const char *s, size_t n)
 
 /* ------------------------------------------------------------------ api -- */
 
+/* A complete JSON object on one line: opens with `{` and closes with `}`.
+ *
+ * Both ends are required, and that is the whole precision of it. A logger
+ * emits its object compact, on a single line; a pretty-printed one puts the
+ * brace alone and its fields underneath, and that really is several lines
+ * which should still join as they did. Only the compact form is claimed. */
+static bool line_is_json_object(const char *s, size_t n)
+{
+    size_t a = 0;
+    while (a < n && (s[a] == ' ' || s[a] == '\t'))
+        a++;
+    if (a >= n || s[a] != '{')
+        return false; /* the common case leaves after one comparison */
+    size_t b = n;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r'))
+        b--;
+    return b - a >= 2 && s[b - 1] == '}';
+}
+
 multiline_action multiline_classify(const multiline_rule *r, const char *first, size_t first_len,
                                     const char *line, size_t len)
 {
     if (!r || r->mode == ML_NONE || !first)
+        return ML_START;
+
+    /* A line that is a whole JSON object stands alone, whatever the mode would
+     * otherwise make of it.
+     *
+     * This is what a stream of mixed shapes does to auto. An Envoy sidecar
+     * writes timestamp-led operational lines and JSON access logs down one
+     * stream; auto locks on the first timestamp it sees, and every access log
+     * line after it -- opening with `{` rather than a date -- reads as a
+     * continuation. Nineteen of them arrived welded into a single record that
+     * was no longer JSON, so nothing was lifted from it and it had no
+     * severity. The alternative was naming the container in a rule, which
+     * works and is one more thing to know.
+     *
+     * ML_PATTERN is left alone. A start or continuation expression is the one
+     * case where somebody has said exactly what they meant, and a guess that
+     * overrides it is worse than no guess. */
+    if (r->mode != ML_PATTERN && line_is_json_object(line, len))
         return ML_START;
 
     switch (r->mode) {

@@ -1,37 +1,134 @@
-# Istio on the GKE cluster, configured the way the routing example in
-# docs/config.md assumes: access logs on stdout, where the kubelet writes them
-# and logagent reads them.
+# Istio on the GKE cluster: access logs as JSON, on stdout, where the kubelet
+# writes them and logagent reads them.
 #
 #   istioctl install -y -f deploy/gke/istio.yaml
 #   kubectl label namespace <ns> istio-injection=enabled
-#   kubectl -n <ns> rollout restart deploy/<workload>
 #
-# The access log is left in Istio's own text format on purpose. It would be
-# less work for the agent as JSON, but reconfiguring every mesh to suit the log
-# agent is the wrong way round -- so logagent parses what Envoy writes by
-# default instead, with parse.text.rules pointing the "istio" parser at the
-# sidecar. That parser also handles the sidecar's own operational lines, which
-# are tab-separated and were never JSON in any configuration.
+# ACCESSLOGENCODING IS THE LINE THAT MATTERS. It defaults to TEXT, and with
+# TEXT the format below is emitted *literally* -- every newline in it included.
+# A pretty-printed JSON template then arrives as eighty-nine separate log
+# lines per request, one per key, with a closing brace on its own line:
 #
-# WHY THE RESOURCE BLOCK. This differs from deploy/dev/istio.yaml in one place
-# and only one: istiod's request. The default is 500m CPU and 2Gi of memory,
-# sized for a mesh with real traffic in it. The kb-test node is a single
-# e2-medium -- 940m allocatable CPU and 2.7Gi of memory, of which the system
-# components already ask for 720m and 1.3Gi. There is about 220m left, so an
-# istiod asking for 500m does not get scheduled at all: it sits Pending with
-# "Insufficient cpu" and the mesh never comes up.
+#   "access_control_max_age": "-",
+#   "zdf_app_id": "-",
+#   }
 #
-# 10m and 64Mi is what a control plane with no workloads in the mesh actually
-# uses. It is a request, not a limit, so istiod is free to burst above it when
-# a sidecar does connect -- what the number buys is a pod that schedules, and
-# what it costs is that under real mesh load this node would be the wrong place
-# to be running one anyway.
+# Which is what this cluster was doing. Every one of those lines is a record
+# logagent reads, parses and ships, so a single request became sixty-odd billed
+# Cloud Logging entries instead of one -- measured at 1927 lines a second from
+# ten requests a second. With JSON the format is parsed rather than printed and
+# one compact object comes out per request.
+#
+# The format is carried here rather than left in the cluster's ConfigMap so
+# that `istioctl install` cannot quietly replace it with the default. It has
+# eighty-nine fields, which is why deploy/gke/agent.yaml raises
+# parse.json.max_fields to 128: the default of 32 would lift the first
+# thirty-two and silently leave the rest, and the sinks' field mask was 64 bits
+# wide until the ceiling moved.
+#
+# istiod's resources differ from deploy/dev/istio.yaml for the reason that file
+# does not have to think about: the default request is 500m CPU and 2Gi, and on
+# a node this size that does not schedule at all.
 apiVersion: install.istio.io/v1alpha1
 kind: IstioOperator
 spec:
   profile: minimal
   meshConfig:
     accessLogFile: /dev/stdout
+    # Without this the block below is a text template, not a JSON one.
+    accessLogEncoding: JSON
+    accessLogFormat: |
+      {
+      "authority": "%REQ(:AUTHORITY)%",
+      "bytes_received": "%BYTES_RECEIVED%",
+      "bytes_sent": "%BYTES_SENT%",
+      "downstream_local_address": "%DOWNSTREAM_LOCAL_ADDRESS%",
+      "downstream_peer_cert_v_end": "%DOWNSTREAM_PEER_CERT_V_END%",
+      "downstream_peer_cert_v_start": "%DOWNSTREAM_PEER_CERT_V_START%",
+      "downstream_remote_address": "%DOWNSTREAM_REMOTE_ADDRESS%",
+      "downstream_tls_cipher": "%DOWNSTREAM_TLS_CIPHER%",
+      "downstream_tls_version": "%DOWNSTREAM_TLS_VERSION%",
+      "x_envoy_external_address": "%REQ(X-ENVOY-EXTERNAL-ADDRESS)%",
+      "duration": "%DURATION%",
+      "hostname": "%HOSTNAME%",
+      "istio_policy_status": "%DYNAMIC_METADATA(istio.mixer:status)%",
+      "method": "%REQ(:METHOD)%",
+      "path": "%REQ(:PATH)%",
+      "orig_path": "%REQ(X-ENVOY-ORIGINAL-PATH)%",
+      "protocol": "%PROTOCOL%",
+      "upstream_protocol": "%UPSTREAM_PROTOCOL%",
+      "request_duration": "%REQUEST_DURATION%",
+      "request_id": "%REQ(X-REQUEST-ID)%",
+      "requested_server_name": "%REQUESTED_SERVER_NAME%",
+      "status": "%RESPONSE_CODE%",
+      "status_details": "%RESPONSE_CODE_DETAILS%",
+      "response_duration": "%RESPONSE_DURATION%",
+      "response_tx_duration": "%RESPONSE_TX_DURATION%",
+      "response_flags": "%RESPONSE_FLAGS%",
+      "route_name": "%ROUTE_NAME%",
+      "start_time": "%START_TIME%",
+      "upstream_cluster": "%UPSTREAM_CLUSTER%",
+      "upstream_host": "%UPSTREAM_HOST%",
+      "upstream_local_address": "%UPSTREAM_LOCAL_ADDRESS%",
+      "upstream_service_time": "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%",
+      "upstream_transport_failure_reason": "%UPSTREAM_TRANSPORT_FAILURE_REASON%",
+      "upstream_request_attempt_count": "%UPSTREAM_REQUEST_ATTEMPT_COUNT%",
+      "user_agent": "%REQ(USER-AGENT)%",
+      "x_forwarded_for": "%REQ(X-FORWARDED-FOR)%",
+      "x_forwarded_host": "%REQ(X-FORWARDED-HOST)%",
+      "x_forwarded_proto": "%REQ(X-FORWARDED-PROTO)%",
+      "x_forwarded_port": "%REQ(X-FORWARDED-PORT)%",
+      "x_b3_traceid": "%REQ(X-B3-TRACEID)%",
+      "x_b3_spanid": "%REQ(X-B3-SPANID)%",
+      "x_b3_sampled": "%REQ(X-B3-SAMPLED)%",
+      "x_b3_parentspanid": "%REQ(X-B3-PARENTSPANID)%",
+      "traceparent": "%REQ(TRACEPARENT)%",
+      "tracestate": "%REQ(TRACESTATE)%",
+      "request_cache_control": "%REQ(CACHE-CONTROL)%",
+      "response_cache_control": "%RESP(CACHE-CONTROL)%",
+      "etag": "%RESP(ETAG)%",
+      "expires": "%RESP(EXPIRES)%",
+      "age": "%RESP(AGE)%",
+      "if_match": "%REQ(IF-MATCH)%",
+      "if_none_match": "%REQ(IF-NONE-MATCH)%",
+      "if_modified_since": "%REQ(IF-MODIFIED-SINCE)%",
+      "if_unmodified_since": "%REQ(IF-UNMODIFIED-SINCE)%",
+      "if_range": "%REQ(IF-RANGE)%",
+      "vary": "%RESP(VARY)%",
+      "date": "%RESP(DATE)%",
+      "last_modified": "%RESP(LAST-MODIFIED)%",
+      "x_varnish": "%RESP(X-VARNISH)%",
+      "x_cache": "%RESP(X-CACHE)%",
+      "cache_status": "%RESP(CACHE-STATUS)%",
+      "is_lighthouse": "%REQ(IS-LIGHTHOUSE)%",
+      "referer": "%REQ(REFERER)%",
+      "accept_encoding": "%REQ(ACCEPT-ENCODING)%",
+      "content_encoding": "%RESP(CONTENT-ENCODING)%",
+      "response_content_length": "%RESP(CONTENT-LENGTH)%",
+      "request_content_length": "%REQ(CONTENT-LENGTH)%",
+      "content_type": "%RESP(CONTENT-TYPE)%",
+      "transfer_encoding": "%RESP(TRANSFER-ENCODING)%",
+      "x_robots_tag": "%RESP(X-ROBOTS-TAG)%",
+      "range": "%REQ(RANGE)%",
+      "accept_ranges": "%RESP(ACCEPT-RANGES)%",
+      "content_range": "%RESP(CONTENT-RANGE)%",
+      "origin": "%REQ(ORIGIN)%",
+      "access_control_request_headers": "%REQ(ACCESS-CONTROL-REQUEST-HEADERS)%",
+      "access_control_request_method": "%REQ(ACCESS-CONTROL-REQUEST-METHOD)%",
+      "access_control_allow_origin": "%RESP(ACCESS-CONTROL-ALLOW-ORIGIN)%",
+      "access_control_allow_methods": "%RESP(ACCESS-CONTROL-ALLOW-METHODS)%",
+      "access_control_allow_headers": "%RESP(ACCESS-CONTROL-ALLOW-HEADERS)%",
+      "access_control_max_age": "%RESP(ACCESS-CONTROL-MAX-AGE)%",
+      "x_request_hash": "%REQ(X-REQUEST-HASH)%",
+      "x_onex": "%REQ(X-ONEX)%",
+      "via": "%RESP(VIA)%",
+      "request_connection": "%REQ(CONNECTION)%",
+      "response_connection": "%RESP(CONNECTION)%",
+      "location": "%RESP(LOCATION)%",
+      "rsc": "%REQ(RSC)%",
+      "zdf_app_id": "%REQ(ZDF-APP-ID)%",
+      "connection_termination_details": "%CONNECTION_TERMINATION_DETAILS%"
+      }
   components:
     pilot:
       k8s:

@@ -409,8 +409,47 @@ static void test_node_mode(void)
     CHECK(!multiline_node_evidence("at the end of the day", 21));
 }
 
+/* A JSON object on one line is a record, not a continuation.
+ *
+ * The stream that forces this is an Envoy sidecar's: timestamp-led operational
+ * lines and JSON access logs down one pipe. auto locks on the first timestamp,
+ * and without this every access log line after it -- opening with `{` -- reads
+ * as a continuation of whatever came before. Nineteen at a time, in the wild.
+ *
+ * Pretty-printed JSON is deliberately not claimed: its brace is alone on the
+ * line and its fields really are separate lines. */
+static void test_json_line_is_never_a_continuation(void)
+{
+    multiline_rule ts = { .mode = ML_TIMESTAMP };
+    const char    *head = "2026-08-30T17:22:02.029875Z\tinfo\tEnvoy proxy is ready";
+    size_t         hlen = strlen(head);
+
+    /* The compact object a logger writes: its own record. */
+    const char *acc = "{\"method\":\"GET\",\"path\":\"/ok\",\"status\":200}";
+    CHECK(multiline_classify(&ts, head, hlen, acc, strlen(acc)) == ML_START);
+
+    /* Leading and trailing whitespace do not hide it. */
+    const char *pad = "  {\"a\":1}  ";
+    CHECK(multiline_classify(&ts, head, hlen, pad, strlen(pad)) == ML_START);
+
+    /* A pretty-printed object's opening brace is not a whole object, so the
+     * mode still decides -- and ML_TIMESTAMP calls an undated line a
+     * continuation, which for those lines is right. */
+    const char *open = "{";
+    CHECK(multiline_classify(&ts, head, hlen, open, 1) == ML_CONTINUE);
+    const char *field = "  \"method\": \"GET\",";
+    CHECK(multiline_classify(&ts, head, hlen, field, strlen(field)) == ML_CONTINUE);
+
+    /* And an ordinary undated line is still a continuation: the guard claims
+     * JSON objects and nothing else. */
+    const char *plain = "    at com.example.Thing.run(Thing.java:42)";
+    CHECK(multiline_classify(&ts, head, hlen, plain, strlen(plain)) == ML_CONTINUE);
+
+}
+
 void suite_multiline(void)
 {
+    test_run("multiline/json-line-never-continues", test_json_line_is_never_a_continuation);
     test_run("multiline/node-mode", test_node_mode);
     test_run("multiline/none", test_none_never_joins);
     test_run("multiline/indented", test_indented);

@@ -1,0 +1,233 @@
+# The demo workloads on GKE: a Spring Boot service, a gateway in front of it,
+# and a load generator keeping traffic flowing so the dashboard has something
+# to show.
+#
+#   kubectl apply -f deploy/gke/demo.yaml
+#
+# These are deploy/dev/springapp/{logdemo,gateway}.yaml and
+# deploy/dev/loadgen/loadgen.yaml, which explain what each part is for and why.
+# Only three things differ here, and all three are consequences of this being a
+# real cluster rather than kind.
+#
+# 1. THE IMAGES ARE PULLED, NOT SIDELOADED. The development manifests carry
+#    `localhost/...:dev` and `imagePullPolicy: Never`, because there they are
+#    imported into the node with `ctr images import`. Here they come from the
+#    registry, built by Cloud Build:
+#
+#      gcloud builds submit deploy/dev/springapp --region=global \
+#        --config=<cloudbuild.yaml> \
+#        --substitutions=_IMAGE=<registry>/logdemo:<tag>
+#
+#    Cloud Build is native amd64, so the Spring Boot image takes about a
+#    minute where emulating the Maven build locally takes most of an hour.
+#
+# 2. THE LOAD RATE IS 10 REQUESTS A SECOND, NOT 4000. This is the one number
+#    that must not be copied across, and the reason is billing rather than
+#    capacity -- the node would carry 4000/s without noticing.
+#
+#    Every request through the gateway crosses two sidecars in each direction,
+#    so it writes about four access log lines, and on this cluster every line
+#    logagent reads is written to Cloud Logging, which is charged by the byte
+#    ingested. At the development cluster's 4000/s that is on the order of
+#    16,000 lines a second -- roughly 8 MB/s, 28 GB an hour -- which passes the
+#    50 GiB monthly free allowance before lunch and is billed at about half a
+#    dollar a gigabyte after it.
+#
+#    At 10/s it is around forty lines a second, a gigabyte or two a day, which
+#    stays inside the free allowance and is still enough for every rate on the
+#    dashboard to be non-zero and for the istio parser to have real work. Raise
+#    `-q` when you want a throughput measurement rather than a live picture,
+#    and put it back afterwards.
+#
+# 3. THE NAMESPACE IS LABELLED FOR SIDECAR INJECTION HERE. In the development
+#    cluster that is a separate step in the istio.yaml header; a manifest that
+#    depends on it is a better place for it than a comment somebody has to
+#    remember, and it is what makes the gateway worth deploying at all.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+  labels:
+    # Without this the sidecars do not exist, and neither do the access logs
+    # that are the whole point of putting a gateway in front of logdemo.
+    istio-injection: enabled
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logdemo
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: logdemo
+  template:
+    metadata:
+      labels:
+        app: logdemo
+      annotations:
+        logagent.dev/note: "stock spring boot, default logging"
+    spec:
+      containers:
+        - name: logdemo
+          image: europe-west3-docker.pkg.dev/the-project-shared/images/logdemo:9d50e97
+          env:
+            - {name: TZ, value: Europe/Berlin}
+          ports:
+            - {name: http, containerPort: 8080}
+          startupProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 1
+            failureThreshold: 120
+          resources:
+            requests: {cpu: "100m", memory: "384Mi"}
+            # No memory limit: a JVM sizes its heap from what it can see,
+            # and a container limit turns a GC pause into a kill.
+            limits: {cpu: "2"}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: logdemo
+  namespace: demo
+spec:
+  selector:
+    app: logdemo
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# A second instance of the same image, in front of the first. A cluster where
+# nothing calls anything produces only inbound access logs; the half that
+# carries the upstream's identity, its response code and the time it took only
+# exists when one service calls another.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+        tier: edge
+      annotations:
+        logagent.dev/note: "forwards to logdemo, so the mesh has east-west traffic"
+    spec:
+      containers:
+        - name: gateway
+          image: europe-west3-docker.pkg.dev/the-project-shared/images/logdemo:9d50e97
+          env:
+            # Through the Service name, so the request goes out through this
+            # pod's sidecar and in through logdemo's -- which is the entire
+            # point. Naming the pod IP would skip the mesh.
+            - {name: LOGDEMO_UPSTREAM, value: "http://logdemo:8080"}
+            - {name: TZ, value: Europe/Berlin}
+            - {name: SPRING_APPLICATION_NAME, value: "gateway"}
+          ports:
+            - {name: http, containerPort: 8080}
+          startupProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 1
+            failureThreshold: 120
+          resources:
+            requests: {cpu: "100m", memory: "384Mi"}
+            limits: {cpu: "2"}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: demo
+spec:
+  selector:
+    app: gateway
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# The URL mix, as a file oha reads: mostly successes, with a 404 and a 500 so
+# the routing rules have all three response classes to sort. Most of it goes
+# through the gateway, because a request that crosses two services writes four
+# access log lines instead of one; two entries hit logdemo directly so the
+# single-hop shape does not disappear from the data.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loadgen-urls
+  namespace: demo
+data:
+  urls: |
+    http://gateway:8080/gw/ok
+    http://gateway:8080/gw/ok
+    http://gateway:8080/gw/ok
+    http://gateway:8080/gw/ok
+    http://gateway:8080/gw/ok
+    http://gateway:8080/gw/missing
+    http://gateway:8080/gw/boom
+    http://gateway:8080/chain
+    http://logdemo:8080/ok
+    http://logdemo:8080/boom
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loadgen
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: loadgen
+  template:
+    metadata:
+      labels:
+        app: loadgen
+      annotations:
+        # No sidecar on the load generator. It has nothing to gain from one --
+        # the access log under test is the inbound one, written by the sidecar
+        # in front of logdemo -- and one more Envoy is one more thing writing
+        # logs that are not the point.
+        sidecar.istio.io/inject: "false"
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: oha
+          image: europe-west3-docker.pkg.dev/the-project-shared/images/oha:9d50e97
+          # Alpine carries no tzdata; musl reads the POSIX form directly.
+          env:
+            - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
+          startupProbe:
+            exec: {command: ["true"]}
+            periodSeconds: 1
+            failureThreshold: 60
+          args:
+            # 10, not the development cluster's 4000. See the header: every
+            # line this produces is billed Cloud Logging ingestion, and the
+            # limit here is the bill rather than the node.
+            - -q
+            - "10"
+            - -c
+            - "10"
+            # oha runs for a duration and stops; this is longer than the
+            # cluster will live, and the Deployment restarts it if it does not.
+            - -z
+            - "1000h"
+            - --no-tui
+            - --urls-from-file
+            - /etc/loadgen/urls
+          volumeMounts:
+            - {name: urls, mountPath: /etc/loadgen, readOnly: true}
+          resources:
+            requests: {cpu: "50m", memory: "32Mi"}
+            # CPU is capped so a load generator cannot take the node from the
+            # things it exists to put load on.
+            limits: {cpu: "1"}
+      volumes:
+        - name: urls
+          configMap: {name: loadgen-urls}

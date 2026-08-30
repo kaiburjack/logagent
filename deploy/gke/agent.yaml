@@ -136,10 +136,28 @@ data:
         # cost is linear in the fields a line actually has, not in this number.
         max_fields: 128
       text:
-        default: logfmt
+        # auto, not a fixed mode. This cluster carries Spring Boot, Envoy's
+        # own operational lines, klog from every GKE component and whatever
+        # else lands on it, and a single default parses one of them. With
+        # `logfmt` here almost nothing matched: of forty-five lines a second
+        # read, three parsed, and ninety-seven per cent of records reached
+        # Cloud Logging with no severity at all -- the level a viewer filters
+        # and colours by. auto probes per stream and remembers what won, so a
+        # stable container costs one probe a line.
+        default: auto
       multiline:
+        # Each stream shows its own evidence -- a Spring line leads with its
+        # timestamp, a V8 stack opens with an Error, a Go dump with panic: --
+        # and auto locks each to the joining it asked for.
         default: auto
         flush_timeout: 1s
+        # No per-container rules. A sidecar's stream mixes timestamp-led
+        # operational lines with JSON access logs, which used to need one --
+        # auto locked onto the timestamp and read every `{`-led access log line
+        # as a continuation, welding nineteen at a time into a record that was
+        # no longer JSON. multiline_classify now treats a line that is a whole
+        # JSON object as its own record whatever the mode, so the stream sorts
+        # itself out and there is nothing here to keep in step with reality.
     redact:
       keys: [password, passwd, secret, token, api_key, apikey, access_key, secret_key, private_key, authorization, credential, cookie, session]
       shapes: [bearer, jwt, aws_key, gcp_key, pem]

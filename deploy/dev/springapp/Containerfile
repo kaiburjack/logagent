@@ -5,7 +5,18 @@
 #
 # Nothing is tuned: no logback.xml, no JSON encoder, no pattern override. What
 # comes out is Spring Boot's default console format, stack traces and all.
-FROM docker.io/library/maven:3-eclipse-temurin-21 AS build
+#
+# The build stage is pinned to the *build* machine's architecture and the
+# runtime stage to the target's, which matters only when the two differ:
+#
+#   podman build --platform linux/amd64 -t <ref> deploy/dev/springapp
+#
+# from an arm64 workstation. A jar is bytecode and runs anywhere, so there is
+# nothing to gain from compiling it under emulation and a great deal to lose --
+# Maven resolving a Spring Boot dependency tree through qemu is the difference
+# between a minute and most of an hour. Same-architecture builds are unchanged:
+# BUILDPLATFORM is then the platform already in force.
+FROM --platform=$BUILDPLATFORM docker.io/library/maven:3-eclipse-temurin-21 AS build
 WORKDIR /src
 COPY pom.xml .
 COPY src ./src
