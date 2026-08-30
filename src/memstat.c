@@ -31,6 +31,26 @@ static uint64_t g_callocs;
 static uint64_t g_reallocs;
 static uint64_t g_frees;
 
+/* How deep we are inside our own wrappers.
+ *
+ * A libc is free to build one allocator call out of another, and on a static
+ * link that inner call is a symbol reference like any other -- so --wrap
+ * catches it too and the same block is counted twice. musl's calloc is
+ * literally malloc plus a memset: one calloc(1, 2072) arrived here as a
+ * malloc(2072) and a calloc(1, 2072) returning the same pointer, against a
+ * single free. Every calloc, strdup and getaddrinfo the agent made added one
+ * to a difference that never came back down -- which is what had
+ * logagent_alloc_blocks_live at 141,000 while resident memory sat flat.
+ *
+ * So only the outermost entry counts. What an allocation is built out of is
+ * the libc's business; the number wanted here is how many blocks the agent
+ * asked for. Dynamically linked the inner call never reaches us and the depth
+ * is always zero, so this changes nothing there.
+ *
+ * Not atomic, for the reason the counters above are not: one event loop, one
+ * thread. */
+static unsigned g_depth;
+
 /* NOLINTBEGIN(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,misc-use-internal-linkage)
  *
  * These names are not ours to choose. `--wrap=malloc` makes the linker rewrite
@@ -50,14 +70,22 @@ void  __wrap_free(void *p);
 
 void *__wrap_malloc(size_t n)
 {
-    g_mallocs++;
-    return __real_malloc(n);
+    bool outer = g_depth++ == 0;
+    void *p    = __real_malloc(n);
+    g_depth--;
+    if (outer)
+        g_mallocs++;
+    return p;
 }
 
 void *__wrap_calloc(size_t n, size_t size)
 {
-    g_callocs++;
-    return __real_calloc(n, size);
+    bool  outer = g_depth++ == 0;
+    void *p     = __real_calloc(n, size);
+    g_depth--;
+    if (outer)
+        g_callocs++;
+    return p;
 }
 
 void *__wrap_realloc(void *p, size_t n)
@@ -68,13 +96,18 @@ void *__wrap_realloc(void *p, size_t n)
      * exists, which creates nothing and destroys nothing -- so counting it as
      * an allocation makes the live-block count climb by one per resize and
      * report a leak the process does not have. */
+    bool  outer = g_depth++ == 0;
+    void *q     = __real_realloc(p, n);
+    g_depth--;
+    if (!outer)
+        return q; /* a resize libc built out of malloc and free is still one */
     if (!p)
         g_mallocs++;
     else if (n == 0)
         g_frees++;
     else
         g_reallocs++;
-    return __real_realloc(p, n);
+    return q;
 }
 
 void __wrap_free(void *p)
@@ -82,9 +115,11 @@ void __wrap_free(void *p)
     /* free(NULL) is a no-op the standard guarantees, and counting it would
      * make the allocation/free difference look wrong wherever the code frees
      * unconditionally -- which is most places, deliberately. */
-    if (p)
+    bool outer = g_depth++ == 0;
+    if (outer && p)
         g_frees++;
     __real_free(p);
+    g_depth--;
 }
 
 /* strdup is wrapped as well as malloc because glibc's own strdup calls malloc
@@ -99,14 +134,22 @@ char *__wrap_strndup(const char *s, size_t n);
 
 char *__wrap_strdup(const char *s)
 {
-    g_mallocs++;
-    return __real_strdup(s);
+    bool  outer = g_depth++ == 0;
+    char *p     = __real_strdup(s);
+    g_depth--;
+    if (outer)
+        g_mallocs++;
+    return p;
 }
 
 char *__wrap_strndup(const char *s, size_t n)
 {
-    g_mallocs++;
-    return __real_strndup(s, n);
+    bool  outer = g_depth++ == 0;
+    char *p     = __real_strndup(s, n);
+    g_depth--;
+    if (outer)
+        g_mallocs++;
+    return p;
 }
 /* NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,misc-use-internal-linkage) */
 
