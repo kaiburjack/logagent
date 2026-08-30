@@ -8,7 +8,7 @@
  *
  * The input is a run of NUL-separated tokens, taken as alternating keys and
  * values, which is exactly the shape a parser hands over. More than
- * sixty-four of them is deliberately reachable: the mask is sixty-four bits
+ * PARSE_MAX_FIELDS of them is deliberately reachable: the mask is that wide
  * wide and a field past that has to stay an ordinary field rather than
  * wrapping onto somebody else's bit.
  */
@@ -79,7 +79,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         return 0;
 
     httplog_val slot[HTTPLOG_COUNT] = { 0 };
-    uint64_t    mask                = httplog_slots(r, slot);
+    field_mask  mask                = httplog_slots(r, slot);
 
     /* The record's own field storage, which is the only place a slot may
      * point: the fields it was built from are this input's bytes and are gone
@@ -103,19 +103,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     /* Nothing taken and nothing claimed have to agree in both directions:
      * a mask naming fields nobody read would have a sink drop them from the
      * document and put them nowhere else. */
-    FUZZ_ASSERT((mask == 0) == (taken == 0), "the mask and the slots disagree");
+    FUZZ_ASSERT(field_mask_any(mask) == (taken != 0), "the mask and the slots disagree");
     for (uint32_t i = 0; i < 64; i++) {
-        if (mask & (1ull << i))
+        if (field_mask_get(mask, i))
             FUZZ_ASSERT(i < n, "the mask names a field the record does not have");
     }
 
     /* Same record, same answer: the decision is a property of the fields and
      * not of anything left over from the call before. */
     httplog_val again[HTTPLOG_COUNT] = { 0 };
-    FUZZ_ASSERT(httplog_slots(r, again) == mask, "two different answers about one record");
+    FUZZ_ASSERT(field_mask_eq(httplog_slots(r, again), mask),
+                "two different answers about one record");
     FUZZ_ASSERT(memcmp(again, slot, sizeof(slot)) == 0, "two different slot sets");
 
-    sink_u64(mask);
+    for (size_t w = 0; w < sizeof(mask.w) / sizeof(mask.w[0]); w++)
+        sink_u64(mask.w[w]);
     record_release(r);
     return 0;
 }

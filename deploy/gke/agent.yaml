@@ -130,6 +130,11 @@ data:
     parse:
       json:
         enabled: true
+        # Envoy's JSON access log is written by whoever runs the mesh, and a
+        # customised field set past the default 32 would have the rest of each
+        # line silently not lifted. 128 is the hard ceiling in parse.h; the
+        # cost is linear in the fields a line actually has, not in this number.
+        max_fields: 128
       text:
         default: logfmt
       multiline:

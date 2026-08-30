@@ -43,6 +43,14 @@ static record *rec_with(const log_field *fields, uint32_t n)
 
 #define F(k, v) { (k), (uint32_t)(sizeof(k) - 1), (v), (uint32_t)(sizeof(v) - 1) }
 
+/* The mask's first word. Every assertion below is about fields near the front
+ * of a record, which is where an access log's are, so one word says all of it
+ * and the checks stay readable as numbers. */
+static uint64_t low64(field_mask m)
+{
+    return m.w[0];
+}
+
 static void check_slot(const httplog_val *slot, int which, const char *want)
 {
     if (!want) {
@@ -73,11 +81,11 @@ static void test_recognises_an_access_log(void)
         return;
 
     httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
-    uint64_t    consumed            = httplog_slots(r, slot);
+    field_mask  consumed            = httplog_slots(r, slot);
 
     /* Every one of them was taken, so none of them is also an ordinary
      * field: the mask is what stops a document saying everything twice. */
-    CHECK_U64(consumed, 0x3ff);
+    CHECK_U64(low64(consumed), 0x3ff);
 
     check_slot(slot, HTTPLOG_METHOD, "GET");
     check_slot(slot, HTTPLOG_URL, "/healthz");
@@ -109,7 +117,7 @@ static void test_the_gate(void)
     if (!r)
         return;
     httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
-    CHECK_U64(httplog_slots(r, slot), 0);
+    CHECK(!field_mask_any(httplog_slots(r, slot)));
     /* And nothing is left behind. All three of those names are in the table
      * and all three fill a slot on the way through, so a caller reading the
      * slots before the mask would find a request where there is none. */
@@ -123,7 +131,7 @@ static void test_the_gate(void)
     CHECK(r != NULL);
     if (r) {
         httplog_val s2[HTTPLOG_COUNT] = { { NULL, 0 } };
-        CHECK(httplog_slots(r, s2) != 0);
+        CHECK(field_mask_any(httplog_slots(r, s2)));
         check_slot(s2, HTTPLOG_STATUS, "200");
         record_release(r);
     }
@@ -133,7 +141,7 @@ static void test_the_gate(void)
     CHECK(r != NULL);
     if (r) {
         httplog_val s3[HTTPLOG_COUNT] = { { NULL, 0 } };
-        CHECK(httplog_slots(r, s3) != 0);
+        CHECK(field_mask_any(httplog_slots(r, s3)));
         check_slot(s3, HTTPLOG_METHOD, "POST");
         record_release(r);
     }
@@ -157,7 +165,7 @@ static void test_values_are_checked(void)
 
     httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
     /* Nothing believable, so not a request at all. */
-    CHECK_U64(httplog_slots(r, slot), 0);
+    CHECK(!field_mask_any(httplog_slots(r, slot)));
     check_slot(slot, HTTPLOG_METHOD, NULL);
     check_slot(slot, HTTPLOG_STATUS, NULL);
     check_slot(slot, HTTPLOG_RESP_SIZE, NULL);
@@ -173,8 +181,8 @@ static void test_values_are_checked(void)
     CHECK(r != NULL);
     if (r) {
         httplog_val s2[HTTPLOG_COUNT] = { { NULL, 0 } };
-        uint64_t    consumed          = httplog_slots(r, s2);
-        CHECK_U64(consumed, 1); /* only the status */
+        field_mask  consumed          = httplog_slots(r, s2);
+        CHECK_U64(low64(consumed), 1); /* only the status */
         check_slot(s2, HTTPLOG_RESP_SIZE, NULL);
         check_slot(s2, HTTPLOG_LATENCY_MS, NULL);
         record_release(r);
@@ -194,10 +202,10 @@ static void test_first_spelling_wins(void)
     if (!r)
         return;
     httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
-    uint64_t    consumed            = httplog_slots(r, slot);
+    field_mask  consumed            = httplog_slots(r, slot);
     check_slot(slot, HTTPLOG_RESP_SIZE, "10");
     /* And the one that lost is not consumed, so it survives as a field. */
-    CHECK_U64(consumed & 4u, 0);
+    CHECK_U64(low64(consumed) & 4u, 0);
     record_release(r);
 }
 
@@ -210,7 +218,7 @@ static void test_empty_and_absent(void)
     CHECK(r != NULL);
     if (r) {
         httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
-        CHECK(httplog_slots(r, slot) != 0);
+        CHECK(field_mask_any(httplog_slots(r, slot)));
         check_slot(slot, HTTPLOG_METHOD, NULL);
         record_release(r);
     }
@@ -219,26 +227,34 @@ static void test_empty_and_absent(void)
     CHECK(r != NULL);
     if (r) {
         httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
-        CHECK_U64(httplog_slots(r, slot), 0);
+        CHECK(!field_mask_any(httplog_slots(r, slot)));
         record_release(r);
     }
 }
 
-/* The mask describes sixty-four fields. Past that a field is not consumed --
- * which is the safe direction: it stays an ordinary field rather than being
- * silently dropped from both places. */
+/* The mask describes every field a line can carry -- PARSE_MAX_FIELDS of them
+ * -- so one at index 68 is consumed like any other. It was not while the mask
+ * was a single word, and that is what this case used to assert.
+ *
+ * Past the ceiling a field is still not consumed, which is the safe direction:
+ * it stays an ordinary field rather than being dropped from both places. Only
+ * a record built by hand reaches there -- the lifters stop at the ceiling --
+ * but the sinks read whatever the record holds, so the boundary is theirs to
+ * honour rather than to assume. */
 static void test_beyond_the_mask(void)
 {
-    log_field many[70];
-    char      keys[70][8];
-    for (int i = 0; i < 70; i++) {
+    enum { N = PARSE_MAX_FIELDS + 6 };
+    log_field many[N];
+    char      keys[N][8];
+    for (int i = 0; i < N; i++) {
         snprintf(keys[i], sizeof(keys[i]), "k%d", i);
         many[i].key     = keys[i];
         many[i].key_len = (uint32_t)strlen(keys[i]);
         many[i].val     = "v";
         many[i].val_len = 1;
     }
-    /* One recognisable field, right at the front, and one past the mask. */
+    /* A status at the front, a method at 68 -- which one word could not
+     * describe -- and a url past the ceiling, which nothing can. */
     many[0].key     = "status";
     many[0].key_len = 6;
     many[0].val     = "200";
@@ -247,17 +263,27 @@ static void test_beyond_the_mask(void)
     many[68].key_len = 6;
     many[68].val     = "GET";
     many[68].val_len = 3;
+    many[N - 1].key     = "url";
+    many[N - 1].key_len = 3;
+    many[N - 1].val     = "/x";
+    many[N - 1].val_len = 2;
 
-    record *r = rec_with(many, 70);
+    record *r = rec_with(many, N);
     CHECK(r != NULL);
     if (!r)
         return;
     httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
-    uint64_t    consumed            = httplog_slots(r, slot);
-    CHECK_U64(consumed, 1);
+    field_mask  consumed            = httplog_slots(r, slot);
+
+    /* Both of the first two, and the mask says so at both indices. */
     check_slot(slot, HTTPLOG_STATUS, "200");
-    /* The method past the mask was never looked at. */
-    check_slot(slot, HTTPLOG_METHOD, NULL);
+    check_slot(slot, HTTPLOG_METHOD, "GET");
+    CHECK(field_mask_get(consumed, 0));
+    CHECK(field_mask_get(consumed, 68));
+
+    /* The url past the ceiling was never looked at, and is not claimed. */
+    check_slot(slot, HTTPLOG_URL, NULL);
+    CHECK(!field_mask_get(consumed, N - 1));
     record_release(r);
 }
 

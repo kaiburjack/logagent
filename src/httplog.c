@@ -81,17 +81,17 @@ static bool looks_like_method(const char *s, uint32_t n)
  * indices it took, so the payload below can leave them out rather than say
  * everything twice. Zero means this is not an HTTP record and nothing was
  * taken. */
-uint64_t httplog_slots(const record *r, httplog_val *slot)
+field_mask httplog_slots(const record *r, httplog_val *slot)
 {
     record_field_iter it;
     log_field         f;
-    uint64_t          consumed = 0;
+    field_mask        consumed = { { 0 } };
     unsigned          idx      = 0;
 
     http_fields_index();
 
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
-        if (idx >= 64)
+        if (idx >= PARSE_MAX_FIELDS)
             break; /* the mask cannot describe it, so it stays a field */
 
         /* One lookup rejects a key that cannot be any of them, and narrows the
@@ -124,7 +124,7 @@ uint64_t httplog_slots(const record *r, httplog_val *slot)
 
             slot[s].v   = f.val;
             slot[s].len = f.val_len;
-            consumed |= UINT64_C(1) << idx;
+            field_mask_set(&consumed, idx);
             break;
         }
     }
@@ -138,7 +138,7 @@ uint64_t httplog_slots(const record *r, httplog_val *slot)
      * from having to know that it must. */
     if (!slot[HTTPLOG_METHOD].v && !slot[HTTPLOG_STATUS].v) {
         memset(slot, 0, HTTPLOG_COUNT * sizeof(*slot));
-        return 0;
+        return (field_mask){ { 0 } };
     }
     return consumed;
 }

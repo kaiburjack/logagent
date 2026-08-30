@@ -19,6 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "parse.h"
 #include "record.h"
 
 enum {
@@ -46,16 +47,16 @@ typedef struct {
  * took, so a caller can leave them out of wherever it puts the rest rather
  * than saying everything twice.
  *
- * Zero means this record is not a request and nothing was taken. Only the
- * first sixty-four fields can be described by the mask, and a field past that
- * stays an ordinary field.
+ * An empty mask means this record is not a request and nothing was taken.
+ * The mask is sized from PARSE_MAX_FIELDS, so every field a line can carry
+ * can be described by it.
  *
  * Every value is checked before it is believed: a status is three digits
  * beginning 1 to 5, a size and a latency are digits, a method is a short run
  * of capitals. The whole mapping is then gated on a method or a status being
  * present, which is what keeps an application's own `duration=` out of a
  * latency it never meant. */
-uint64_t httplog_slots(const record *r, httplog_val *slot);
+field_mask httplog_slots(const record *r, httplog_val *slot);
 
 /* Digits to a number, for the slots httplog_slots has already checked are
  * digits. Anything else reads as zero. */

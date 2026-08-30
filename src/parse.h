@@ -30,8 +30,64 @@
 #define PARSE_MAX_KEYS 16
 /* Hard ceiling on fields lifted from one line, independent of configuration:
  * label cardinality is what kills a log backend, and one badly-behaved service
- * should not be able to do it. */
-#define PARSE_MAX_FIELDS 64
+ * should not be able to do it.
+ *
+ * 128 because an Envoy access log configured as JSON is written by whoever
+ * runs the mesh, and thirty to sixty operators is an ordinary set once tracing
+ * and mesh identity are in it. The cost is linear -- see bench_text's
+ * json-envoy case -- and parse.json.max_fields is what an operator actually
+ * turns up; this is only the point past which no configuration can go. */
+#define PARSE_MAX_FIELDS 128
+
+/* A set of lifted-field indices: which ones an httpRequest already carries,
+ * which ones were promoted to labels, and so on.
+ *
+ * This was a bare uint64_t while the ceiling was 64, with the shifting written
+ * out at each of its dozen uses. At 128 that is quietly wrong rather than
+ * merely cramped -- every one of those sites tested `idx < 64` and treated
+ * anything above it as unconsumed, so a field in the second half would have
+ * been written into a payload that already carried it and could never be
+ * chosen as a label. Naming the type is what stops the two drifting again:
+ * the width comes from the ceiling rather than from a literal. */
+typedef struct {
+    uint64_t w[(PARSE_MAX_FIELDS + 63) / 64];
+} field_mask;
+
+static inline bool field_mask_get(field_mask m, unsigned i)
+{
+    return i < PARSE_MAX_FIELDS && (m.w[i >> 6] >> (i & 63)) & 1u;
+}
+
+static inline void field_mask_set(field_mask *m, unsigned i)
+{
+    if (i < PARSE_MAX_FIELDS)
+        m->w[i >> 6] |= UINT64_C(1) << (i & 63);
+}
+
+/* Whether anything at all is in it, which is how the callers ask "was this
+ * record a request?" without a second return value. */
+static inline bool field_mask_any(field_mask m)
+{
+    uint64_t any = 0;
+    for (size_t i = 0; i < sizeof(m.w) / sizeof(m.w[0]); i++)
+        any |= m.w[i];
+    return any != 0;
+}
+
+static inline bool field_mask_eq(field_mask a, field_mask b)
+{
+    for (size_t i = 0; i < sizeof(a.w) / sizeof(a.w[0]); i++)
+        if (a.w[i] != b.w[i])
+            return false;
+    return true;
+}
+
+static inline field_mask field_mask_or(field_mask a, field_mask b)
+{
+    for (size_t i = 0; i < sizeof(a.w) / sizeof(a.w[0]); i++)
+        a.w[i] |= b.w[i];
+    return a;
+}
 
 typedef struct {
     bool enabled;
@@ -87,9 +143,10 @@ typedef struct {
      * to avoid, and a missing one would cost a rejected batch. */
     uint64_t  key_bloom;
     /* Kept last, and deliberately outside parsed_line_reset()'s memset:
-     * entries are written before field_count admits them, so the two
+     * entries are written before field_count admits them, so the four
      * kilobytes here never need zeroing -- which was the single largest
-     * per-line cost in the parse path. */
+     * per-line cost in the parse path, and is four rather than two only
+     * because it is never touched. */
     log_field fields[PARSE_MAX_FIELDS];
 } parsed_line;
 

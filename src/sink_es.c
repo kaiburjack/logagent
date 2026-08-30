@@ -571,8 +571,8 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
      * labels -- with one exception below, which is a field the operator asked
      * for by name and is entitled to have where they asked for it. */
     httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
-    uint64_t    consumed            = httplog_slots(r, slot);
-    if (consumed && encode_http(b, slot) != 0)
+    field_mask  consumed            = httplog_slots(r, slot);
+    if (field_mask_any(consumed) && encode_http(b, slot) != 0)
         return -1;
 
     /* Where each name this document has already used sits in the buffer, so
@@ -599,9 +599,8 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         if (f.key_len == 0)
             continue;
         bool promoted = is_promoted(es, f.key, f.key_len);
-        /* Already said, in ECS's own words. Only the first sixty-four fields
-         * fit the mask, and one past that was never consumed anyway. */
-        if (!promoted && idx < 64 && (consumed & (UINT64_C(1) << idx)))
+        /* Already said, in ECS's own words. */
+        if (!promoted && field_mask_get(consumed, idx))
             continue;
         size_t vlen = utf8_cut(f.val, f.val_len, ES_FIELD_MAX);
         /* Everything not asked for by name lives under labels, which is where

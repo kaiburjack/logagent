@@ -518,25 +518,25 @@ static int put_field_value(buf *b, const char *v, uint32_t n)
 /* Which of the record's fields the operator asked to have indexed. Returns a
  * mask of their indices, so the payload can leave them out the same way it
  * leaves out what httpRequest already carries. */
-static uint64_t label_field_mask(const gcp_sink *gs, const record *r)
+static field_mask label_field_mask(const gcp_sink *gs, const record *r)
 {
     record_field_iter it;
     log_field         f;
-    uint64_t          mask = 0;
+    field_mask        mask = { { 0 } };
     unsigned          idx  = 0;
 
     if (gs->label_field_count == 0)
-        return 0;
+        return mask;
 
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
-        if (idx >= 64)
+        if (idx >= PARSE_MAX_FIELDS)
             break;
         if (f.val_len == 0)
             continue; /* an empty label says nothing and costs an index entry */
         for (uint32_t k = 0; k < gs->label_field_count; k++) {
             size_t n = gs->label_field_lens[k];
             if (f.key_len == n && memcmp(f.key, gs->label_fields[k], n) == 0) {
-                mask |= UINT64_C(1) << idx;
+                field_mask_set(&mask, idx);
                 break;
             }
         }
@@ -587,7 +587,7 @@ static unsigned entry_markers(const record *r, gcp_marker *out)
 /* The entry's labels: what is constant for the file, from the memo, what the
  * agent had to do to this record, and whatever the record contributes.
  * Nothing at all if there is none of it. */
-static int encode_labels(gcp_sink *gs, buf *b, const record *r, uint64_t mask)
+static int encode_labels(gcp_sink *gs, buf *b, const record *r, field_mask mask)
 {
     record_field_iter it;
     log_field         f;
@@ -596,7 +596,7 @@ static int encode_labels(gcp_sink *gs, buf *b, const record *r, uint64_t mask)
     gcp_marker mk[GCP_MAX_MARKERS];
     unsigned   nmk = entry_markers(r, mk);
 
-    if (gs->lbl_memo.len == 0 && mask == 0 && nmk == 0)
+    if (gs->lbl_memo.len == 0 && !field_mask_any(mask) && nmk == 0)
         return 0;
 
     if (buf_puts_lit(b, ",\"labels\":{") != 0)
@@ -616,7 +616,7 @@ static int encode_labels(gcp_sink *gs, buf *b, const record *r, uint64_t mask)
         any = true;
     }
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
-        if (idx >= 64 || !(mask >> idx & 1))
+        if (!field_mask_get(mask, idx))
             continue;
         if (any && buf_puts_lit(b, ",") != 0)
             return -1;
@@ -635,7 +635,7 @@ static int encode_labels(gcp_sink *gs, buf *b, const record *r, uint64_t mask)
  * `consumed` names the fields httpRequest already carries. They are left out
  * rather than repeated: the raw line is still the message, so nothing is
  * lost, and an access log entry is not paid for twice on a billed API. */
-static int encode_payload(buf *b, const record *r, uint64_t consumed)
+static int encode_payload(buf *b, const record *r, field_mask consumed)
 {
     record_field_iter it;
     log_field         f;
@@ -643,7 +643,7 @@ static int encode_payload(buf *b, const record *r, uint64_t consumed)
     bool              left = false;
 
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
-        if (idx < 64 && (consumed >> idx & 1))
+        if (field_mask_get(consumed, idx))
             continue;
         left = true;
         break;
@@ -662,7 +662,7 @@ static int encode_payload(buf *b, const record *r, uint64_t consumed)
 
     idx = 0;
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
-        if (idx < 64 && (consumed >> idx & 1))
+        if (field_mask_get(consumed, idx))
             continue;
         /* The message was lifted into r->msg already; a field of the same name
          * would silently replace it, since a later key wins in JSON. */
@@ -984,7 +984,7 @@ static int encode_struct_field_pb(buf *b, const char *k, uint32_t klen, const ch
     return pb_end(b, m);
 }
 
-static int encode_labels_pb(gcp_sink *gs, buf *b, const record *r, uint64_t mask)
+static int encode_labels_pb(gcp_sink *gs, buf *b, const record *r, field_mask mask)
 {
     record_field_iter it;
     log_field         f;
@@ -1002,10 +1002,10 @@ static int encode_labels_pb(gcp_sink *gs, buf *b, const record *r, uint64_t mask
         if (pb_map_entry_str(b, PB_ENTRY_LABELS, mk[i].key, mk[i].val) != 0)
             return -1;
 
-    if (mask == 0)
+    if (!field_mask_any(mask))
         return 0;
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
-        if (idx >= 64 || !(mask >> idx & 1))
+        if (!field_mask_get(mask, idx))
             continue;
         if (pb_map_entry(b, PB_ENTRY_LABELS, f.key, f.key_len, f.val, f.val_len) != 0)
             return -1;
@@ -1013,7 +1013,7 @@ static int encode_labels_pb(gcp_sink *gs, buf *b, const record *r, uint64_t mask
     return 0;
 }
 
-static int encode_payload_pb(buf *b, const record *r, uint64_t consumed)
+static int encode_payload_pb(buf *b, const record *r, field_mask consumed)
 {
     record_field_iter it;
     log_field         f;
@@ -1021,7 +1021,7 @@ static int encode_payload_pb(buf *b, const record *r, uint64_t consumed)
     bool              left = false;
 
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
-        if (idx < 64 && (consumed >> idx & 1))
+        if (field_mask_get(consumed, idx))
             continue;
         left = true;
         break;
@@ -1040,7 +1040,7 @@ static int encode_payload_pb(buf *b, const record *r, uint64_t consumed)
 
     idx = 0;
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
-        if (idx < 64 && (consumed >> idx & 1))
+        if (field_mask_get(consumed, idx))
             continue;
         /* Same reason as the JSON path: a map with the key twice is a map
          * whose value depends on which one the server keeps. */
@@ -1085,15 +1085,15 @@ static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r)
         return -1;
 
     httplog_val   slot[HTTPLOG_COUNT] = { { 0 } };
-    uint64_t consumed       = httplog_slots(r, slot);
-    if (consumed && encode_http_request_pb(b, slot) != 0)
+    field_mask consumed = httplog_slots(r, slot);
+    if (field_mask_any(consumed) && encode_http_request_pb(b, slot) != 0)
         return -1;
 
-    uint64_t labelled = label_field_mask(gs, r);
+    field_mask labelled = label_field_mask(gs, r);
     if (encode_labels_pb(gs, b, r, labelled) != 0)
         return -1;
 
-    if (encode_payload_pb(b, r, consumed | labelled) != 0)
+    if (encode_payload_pb(b, r, field_mask_or(consumed, labelled)) != 0)
         return -1;
     return pb_end_big(b, m);
 }
@@ -1214,19 +1214,19 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
     /* An access log says what it is: give Cloud Logging the request rather
      * than a bag of strings that happen to describe one. */
     httplog_val   slot[HTTPLOG_COUNT] = { { 0 } };
-    uint64_t consumed       = httplog_slots(r, slot);
-    if (consumed && (buf_puts_lit(b, ",") != 0 || encode_http_request(b, slot) != 0))
+    field_mask consumed = httplog_slots(r, slot);
+    if (field_mask_any(consumed) && (buf_puts_lit(b, ",") != 0 || encode_http_request(b, slot) != 0))
         return -1;
 
     /* A field named in label_fields is indexed rather than merely present.
      * It may also be part of the request above -- asking for response_code
      * as a label and having it as httpRequest.status are both true, and
      * neither is the other's answer. */
-    uint64_t labelled = label_field_mask(gs, r);
+    field_mask labelled = label_field_mask(gs, r);
     if (encode_labels(gs, b, r, labelled) != 0)
         return -1;
 
-    if (buf_puts_lit(b, ",") != 0 || encode_payload(b, r, consumed | labelled) != 0)
+    if (buf_puts_lit(b, ",") != 0 || encode_payload(b, r, field_mask_or(consumed, labelled)) != 0)
         return -1;
     return buf_puts_lit(b, "}");
 }

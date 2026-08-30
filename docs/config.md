@@ -1694,6 +1694,21 @@ hundreds. Anything else leaves the severity unset rather than guessing `INFO`.
 A line that is not JSON passes through untouched, and that path stays cheap — one character
 decides it before the parser is entered.
 
+**`max_fields` is 32 by default and cannot exceed 128.** Anything past it is not lifted, and
+it is not lifted *silently* — a wide line still ships, with its message intact, carrying only
+the first `max_fields` of its keys. That default suits an application line; an Envoy access log
+configured as JSON is written by whoever runs the mesh and routinely carries thirty to sixty
+keys once tracing and mesh identity are in it, so a mesh cluster wants this raised.
+
+The cost is linear in the keys a line actually has rather than in the setting, so raising the
+ceiling on a fleet whose lines are narrow costs nothing. `bench_text`'s `json-envoy` case is
+the measurement: a thirty-two key access log parses in about 640 ns against 74 ns for a
+two-key application line, and it is the key count that decides it — quadrupling the *bytes* of
+a line at the same key count adds about a tenth of a nanosecond each.
+
+128 is also the width of the mask the sinks use to say which fields an `httpRequest` already
+carries and which were promoted to labels, so a field at any position can be described by it.
+
 ### Multiline
 
 A stack trace is one event that the runtime happened to write as forty lines. Shipping it as
