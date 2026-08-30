@@ -1598,10 +1598,25 @@ static void register_metrics(agent *a)
      * this between them: they are folded independently, so a query subtracting
      * one from the other is wrong for as long as it takes the other to reach
      * the same fold. */
-    a->m.alloc_live = metrics_series(
-        metrics_define("logagent_alloc_blocks_live", METRIC_GAUGE,
-                       "Allocations made and not yet freed, as a count of blocks.", NULL),
-        NULL);
+    /* The family is defined either way, so a dashboard referring to it is not
+     * broken by a build that cannot answer; the series is only created when
+     * the answer would mean something. A family with no series is not
+     * rendered, which is the difference between "nothing to say" and a
+     * confident zero.
+     *
+     * See memstat_live_reliable(): the counters come from --wrap, and on a
+     * static link libc's own frees can go unseen while its allocations are
+     * counted. The gauge then climbs for ever against flat memory, which is a
+     * worse thing to publish than nothing at all. */
+    metric_family *live = metrics_define(
+        "logagent_alloc_blocks_live", METRIC_GAUGE,
+        "Allocations made and not yet freed, as a count of blocks.", NULL);
+    a->m.alloc_live = memstat_live_reliable() ? metrics_series(live, NULL) : NULL;
+    if (memstat_counting() && !memstat_live_reliable())
+        log_warn("this build cannot see every free -- one half of a libc pair goes "
+                 "through the allocation wrappers and the other does not, so "
+                 "logagent_alloc_blocks_live would only climb; it is not reported. "
+                 "logagent_alloc_calls_total is unaffected");
 
     if (!memstat_counting()) {
         /* The wrappers are a link-time arrangement, so a build that dropped

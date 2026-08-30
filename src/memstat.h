@@ -64,6 +64,27 @@ uint64_t memstat_live_blocks(void);
  * would otherwise read as an agent that never allocates anything. */
 bool memstat_counting(void);
 
+/* Whether allocate-minus-free is a count of the blocks held right now, or only
+ * the two counters separately are meaningful.
+ *
+ * --wrap rewrites references the linker resolves, which is not the same set on
+ * every build. Dynamically linked, libc's own malloc and free calls stay inside
+ * libc and neither is seen: a pair it makes is invisible, and the difference
+ * stays true. Statically linked, libc's objects are linked like ours -- and if
+ * only one half of a pair resolves through the wrappers, every such pair adds
+ * one to a difference that never comes back down.
+ *
+ * That is not hypothetical. The shipping image is static musl, where the agent
+ * gained one phantom block per opendir() in the file-tree scan: about seven a
+ * second on a busy node, a hundred and forty thousand over an afternoon, while
+ * resident memory sat flat at four megabytes.
+ *
+ * So this asks rather than assumes. It runs one allocate-and-free through a
+ * libc call the agent does not make itself and reports whether both halves were
+ * counted -- the same question, answered by the linker that actually linked
+ * this binary. */
+bool memstat_live_reliable(void);
+
 /* glibc's view of the heap, in bytes. All zero where mallinfo2 is not
  * available. */
 typedef struct {

@@ -1,6 +1,8 @@
 /* memstat.c -- see memstat.h. */
 #include "memstat.h"
 
+#include <dirent.h>
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -126,6 +128,34 @@ uint64_t memstat_live_blocks(void)
     return made > g_frees ? made - g_frees : 0;
 }
 
+bool memstat_live_reliable(void)
+{
+    /* Asked once and remembered: it is a property of the link, which does not
+     * change while the process runs. */
+    static int answer = -1;
+    if (answer >= 0)
+        return answer == 1;
+
+    uint64_t made_before  = g_mallocs + g_callocs;
+    uint64_t freed_before = g_frees;
+
+    /* opendir allocates and closedir releases, both inside libc, and the agent
+     * never calls either through anything but the watcher's scan -- which is
+     * exactly where the phantom blocks came from. Any libc pair would do; this
+     * one is the pair that was wrong. */
+    DIR *d = opendir("/");
+    if (d)
+        closedir(d);
+
+    uint64_t made  = (g_mallocs + g_callocs) - made_before;
+    uint64_t freed = g_frees - freed_before;
+
+    /* Equal is the answer either way round: both halves counted, or neither.
+     * Only a pair seen half-way through is a difference that drifts. */
+    answer = made == freed ? 1 : 0;
+    return answer == 1;
+}
+
 bool memstat_counting(void)
 {
     return true;
@@ -141,6 +171,11 @@ void memstat_read(memstat_counts *out)
 uint64_t memstat_live_blocks(void)
 {
     return 0;
+}
+
+bool memstat_live_reliable(void)
+{
+    return false; /* nothing is counted at all, so nothing can be trusted */
 }
 
 bool memstat_counting(void)
