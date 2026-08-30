@@ -89,6 +89,10 @@
 #define PB_MAP_VALUE 2
 
 #define PB_STRUCT_FIELDS 1
+/* google.protobuf.Value's arms. null_value is first and carries the single
+ * NullValue enumerator, whose value is zero -- so an explicit null is a
+ * varint field set to 0 rather than an absent one. */
+#define PB_VALUE_NULL    1
 #define PB_VALUE_NUMBER  2
 #define PB_VALUE_STRING  3
 #define PB_VALUE_BOOL    4
@@ -507,10 +511,22 @@ static bool numeric_value(const char *s, uint32_t n)
 /* A lifted value as JSON: a number or a boolean when it plainly is one, and
  * a string otherwise. Only payload values get this -- labels are a map of
  * strings by definition, and the message is always text. */
+/* `null` belongs with `true` and `false` rather than with the strings.
+ *
+ * A JSON null is lifted as the four bytes "null", the same way a boolean is
+ * lifted as "true" -- the field store keeps text and not types. Both are then
+ * recognised back on the way out, and null was the one that was not, so a
+ * field the source said was null arrived quoted: "accept_ranges":"null",
+ * which is a string that happens to spell it. An Envoy access log is mostly
+ * absent headers, so most of its fields were arriving that way.
+ *
+ * The same trade as the numbers above and made for the same reason: a string
+ * whose text is exactly "null" becomes a null, which is what any other reader
+ * of that line would also conclude. */
 static int put_field_value(buf *b, const char *v, uint32_t n)
 {
     if ((n == 4 && memcmp(v, "true", 4) == 0) || (n == 5 && memcmp(v, "false", 5) == 0) ||
-        numeric_value(v, n))
+        (n == 4 && memcmp(v, "null", 4) == 0) || numeric_value(v, n))
         return buf_append(b, v, n);
     return put_json_str(b, v, n);
 }
@@ -951,7 +967,12 @@ static int encode_value_pb(buf *b, uint32_t field, const char *v, uint32_t n)
     if (pb_begin(b, field, &m) != 0)
         return -1;
 
-    if (n == 4 && memcmp(v, "true", 4) == 0) {
+    if (n == 4 && memcmp(v, "null", 4) == 0) {
+        /* Same reasoning as the JSON path: null is a value the source stated,
+         * not a string spelling it. */
+        if (pb_uint64(b, PB_VALUE_NULL, 0) != 0)
+            return -1;
+    } else if (n == 4 && memcmp(v, "true", 4) == 0) {
         if (pb_uint64(b, PB_VALUE_BOOL, 1) != 0)
             return -1;
     } else if (n == 5 && memcmp(v, "false", 5) == 0) {

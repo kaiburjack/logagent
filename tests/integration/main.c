@@ -3623,9 +3623,10 @@ static void scenario_gcp_numeric_payload_fields(void)
 
     it_append_cri(log, TS, "stdout", "F",
                   "{\"msg\":\"m\",\"code\":503,\"took\":31.25,\"below\":-2,\"zero\":0,"
-                  "\"ok\":true,\"off\":false,"
+                  "\"ok\":true,\"off\":false,\"absent\":null,"
                   "\"order\":\"007\",\"trace\":\"12345678901234567890\","
-                  "\"dur\":\"31.2ms\",\"sci\":\"1e5\",\"ver\":\"1.2.3\"}");
+                  "\"dur\":\"31.2ms\",\"sci\":\"1e5\",\"ver\":\"1.2.3\","
+                  "\"spelled\":\"null\"}");
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
 
@@ -3639,6 +3640,16 @@ static void scenario_gcp_numeric_payload_fields(void)
     CHECK(strstr(body, "\"zero\":0") != NULL);
     CHECK(strstr(body, "\"ok\":true") != NULL);
     CHECK(strstr(body, "\"off\":false") != NULL);
+
+    /* null is a value the line stated, not a string spelling it. An Envoy
+     * access log is mostly absent headers, so this is most of one. */
+    CHECK(strstr(body, "\"absent\":null") != NULL);
+    CHECK(strstr(body, "\"absent\":\"null\"") == NULL);
+
+    /* And the same trade as the numbers: a string whose text is exactly
+     * "null" is indistinguishable once lifted, so it becomes one too. Said
+     * out loud here rather than discovered. */
+    CHECK(strstr(body, "\"spelled\":null") != NULL);
 
     /* Left alone, each for its own reason: a leading zero is an identifier,
      * twenty digits do not survive a double, and a unit is not a number. */
@@ -12771,7 +12782,7 @@ static void scenario_grpc_gcp_numbers(void)
 
     it_append_cri(log, TS, "stdout", "F",
                   "{\"msg\":\"m\",\"free_pct\":7,\"healthy\":true,\"node_id\":\"007\","
-                  "\"ratio\":0.25}");
+                  "\"ratio\":0.25,\"absent\":null}");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
 
     CHECK(grpc_last_request(&gg.api));
@@ -12793,6 +12804,13 @@ static void scenario_grpc_gcp_numbers(void)
     CHECK(pb_map_find(payload.data, payload.len, 1, "healthy", &v));
     CHECK(pb_first(v.data, v.len, 4, &kind)); /* bool_value */
     CHECK_U64(kind.varint, 1);
+
+    /* A Struct carries null in an arm of its own -- null_value, field 1,
+     * holding the single NullValue enumerator, which is zero. Not a string
+     * that spells it, which is what an absent Envoy header used to become. */
+    CHECK(pb_map_find(payload.data, payload.len, 1, "absent", &v));
+    CHECK(pb_first(v.data, v.len, 1, &kind)); /* null_value */
+    CHECK_U64(kind.varint, 0);
 
     /* A leading zero is an identifier, not a number. */
     CHECK(pb_map_find(payload.data, payload.len, 1, "node_id", &v));
