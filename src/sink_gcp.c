@@ -236,6 +236,12 @@ typedef struct {
      * configured, so this is the same lever the Loki sink's label_fields
      * is, aimed at the same problem. */
     char    *label_fields[SINK_MAX_LABEL_FIELDS];
+    /* Measured once here rather than on every comparison. label_field_mask()
+     * runs the list against every field of every record, so a strlen() inside
+     * it measures a constant that cannot change a hundred thousand times a
+     * second -- the reason WORKLOAD_KEY_LENS exists, and what the
+     * Elasticsearch sink already does with label_field_lens. */
+    size_t   label_field_lens[SINK_MAX_LABEL_FIELDS];
     uint32_t label_field_count;
 
     metric *m_writes;
@@ -528,7 +534,7 @@ static uint64_t label_field_mask(const gcp_sink *gs, const record *r)
         if (f.val_len == 0)
             continue; /* an empty label says nothing and costs an index entry */
         for (uint32_t k = 0; k < gs->label_field_count; k++) {
-            size_t n = strlen(gs->label_fields[k]);
+            size_t n = gs->label_field_lens[k];
             if (f.key_len == n && memcmp(f.key, gs->label_fields[k], n) == 0) {
                 mask |= UINT64_C(1) << idx;
                 break;
@@ -1941,6 +1947,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
     for (uint32_t i = 0; i < sc->label_field_count; i++) {
         if (!(gs->label_fields[gs->label_field_count] = strdup(sc->label_fields[i])))
             goto fail;
+        gs->label_field_lens[gs->label_field_count] = strlen(sc->label_fields[i]);
         gs->label_field_count++;
     }
 
