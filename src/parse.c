@@ -28,6 +28,7 @@ static const char *const TIME[] = { "time", "ts", "timestamp", "@timestamp", "t"
         cfg->message_keys[cfg->message_key_count++] = MSG[i];
 
     cfg->lift_fields     = true;
+    cfg->lift_nulls      = false;
     cfg->max_fields      = 32;
     cfg->max_field_bytes = 1024;
     cfg->max_line_bytes  = 64u * 1024u;
@@ -272,6 +273,13 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
         if (!lift || out->field_count >= max)
             continue;
         if (m->key_len == 0 || m->key_len > MAX_KEY_BYTES)
+            continue;
+        /* A null is the line saying it has nothing here, and by default that
+         * is not worth a field. Decided here rather than in the sinks because
+         * this is the one place the *type* is still known: further down a null
+         * and the string "null" are the same four bytes, and a sink guessing
+         * between them has to guess wrong for one of the two. */
+        if (m->value->kind == JSON_NULL && !cfg->lift_nulls)
             continue;
         /* Any key that is a candidate for one of the three roles is consumed,
          * even when it was not usable (wrong type, unparseable value), so a

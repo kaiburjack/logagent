@@ -1063,6 +1063,7 @@ static bool bind_parse(binder *b, yaml_node *root)
         json_parse_config *jc = &b->c->json;
         if (!bind_bool(b, j, "enabled", "parse.json.enabled", &jc->enabled) ||
             !bind_bool(b, j, "lift_fields", "parse.json.lift_fields", &jc->lift_fields) ||
+            !bind_bool(b, j, "lift_nulls", "parse.json.lift_nulls", &jc->lift_nulls) ||
             !bind_u32(b, j, "max_fields", "parse.json.max_fields", 0, PARSE_MAX_FIELDS,
                       &jc->max_fields) ||
             !bind_size(b, j, "max_field_bytes", "parse.json.max_field_bytes", 16, 1u << 20,
@@ -1564,6 +1565,13 @@ static bool bind_sinks(binder *b, yaml_node *root)
         }
         b->c->sink_count++;
     }
+
+    /* One question answered in one place. parse.json.lift_nulls decides
+     * whether a null becomes a field at all; a sink that renders a lifted
+     * "null" as a null has to agree with that decision, or it invents one for
+     * every string that happens to spell it. */
+    for (uint32_t k = 0; k < b->c->sink_count; k++)
+        b->c->sinks[k].lift_nulls = b->c->json.lift_nulls;
     return true;
 }
 

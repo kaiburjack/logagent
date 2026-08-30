@@ -82,6 +82,11 @@ typedef struct {
     uint32_t label_mask;
     char    *label_fields[SINK_MAX_LABEL_FIELDS]; /* owned; see sink_loki_new */
     uint32_t label_field_count;
+    /* parse.json.lift_nulls. Loki's values are strings by protocol, so a
+     * null cannot be sent at all -- when they are lifted, the field is
+     * left out. When they are not, the four bytes can only be a genuine
+     * string and are kept. */
+    bool     lift_nulls;
     bool     unlabellable_warned; /* the "labels do not fit" warning is once */
     bool     structured_metadata;
     uint32_t batch_entries;
@@ -282,7 +287,7 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
              * refuses to invent one: an empty label is left out three lines
              * above for exactly this reason. Sending the text "null" would
              * make a stream out of it and put it in the index. */
-            if (log_field_is_null(lf.val, lf.val_len))
+            if (ls->lift_nulls && log_field_is_null(lf.val, lf.val_len))
                 continue;
 
             /* Cut on a code-point boundary, not a byte one. A plain memcpy
@@ -635,7 +640,7 @@ static bool encode_entry(loki_sink *ls, const record *r)
         for (record_fields_begin(r, &it); record_field_next(&it, &f);)
             /* Structured metadata is a string map like the labels above, so a
              * null has nowhere to go but into text. Left out instead. */
-            if (!log_field_is_null(f.val, f.val_len) &&
+            if (!(ls->lift_nulls && log_field_is_null(f.val, f.val_len)) &&
                 !put_metadata(ls, f.key, f.key_len, f.val, f.val_len))
                 return false;
 
@@ -1079,6 +1084,8 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     ls->timer = loop_timer_new(l, NULL, NULL);
     if (!ls->timer)
         goto fail;
+
+    ls->lift_nulls = sc->lift_nulls;
 
     if (!sink_init(&ls->base, sc->name, &LOKI_VTABLE, sc->queue_records, sc->queue_bytes))
         goto fail;

@@ -2031,12 +2031,9 @@ static void scenario_es_label_fields(void)
     CHECK(strstr(body, "\"labels.response_code\"") == NULL);
     CHECK(strstr(body, "\"labels.note\":\"kept\"") != NULL);
 
-    /* A null the line stated is stated back, not spelled out as text. A
-     * document can hold one, and Elasticsearch infers no mapping from it --
-     * so this does not weaken the everything-is-a-string rule that exists to
-     * stop the first document fixing a name's type. */
-    CHECK(strstr(body, "\"labels.absent\":null") != NULL);
-    CHECK(strstr(body, "\"labels.absent\":\"null\"") == NULL);
+    /* Not lifted at all by default, so the document does not carry the name.
+     * On a real access log that is fifty-three of eighty-nine fields. */
+    CHECK(strstr(body, "\"labels.absent\"") == NULL);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -3649,15 +3646,14 @@ static void scenario_gcp_numeric_payload_fields(void)
     CHECK(strstr(body, "\"ok\":true") != NULL);
     CHECK(strstr(body, "\"off\":false") != NULL);
 
-    /* null is a value the line stated, not a string spelling it. An Envoy
-     * access log is mostly absent headers, so this is most of one. */
-    CHECK(strstr(body, "\"absent\":null") != NULL);
-    CHECK(strstr(body, "\"absent\":\"null\"") == NULL);
+    /* A null is not lifted at all by default -- parse.json.lift_nulls is off,
+     * because a line saying it has nothing costs the same to carry as one
+     * saying something. So the key is absent, not null and not "null". */
+    CHECK(strstr(body, "\"absent\"") == NULL);
 
-    /* And the same trade as the numbers: a string whose text is exactly
-     * "null" is indistinguishable once lifted, so it becomes one too. Said
-     * out loud here rather than discovered. */
-    CHECK(strstr(body, "\"spelled\":null") != NULL);
+    /* A string that merely spells it is a string and survives, because the
+     * decision is made at the lift where the type is still known. */
+    CHECK(strstr(body, "\"spelled\":\"null\"") != NULL);
 
     /* Left alone, each for its own reason: a leading zero is an identifier,
      * twenty digits do not survive a double, and a unit is not a number. */
@@ -3739,6 +3735,66 @@ static void scenario_gcp_duplicate_payload_keys(void)
 
     /* The field that was not repeated is untouched. */
     CHECK(strstr(body, "\"keep\":\"x\"") != NULL);
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* parse.json.lift_nulls, turned on.
+ *
+ * Off -- the default, asserted in "sends numbers as numbers" above -- a null is
+ * never lifted, so no sink sees one and half of an Envoy access log's bytes do
+ * not exist. On, it is lifted as the four characters "null" and the sink says
+ * what it can of it: a Struct holds a real null, so Cloud Logging gets one.
+ *
+ * The flag reaches the sink rather than being re-derived there, because only
+ * the lift knows the difference between a null and a string that spells one.
+ * With it off, those four bytes can only be a string -- which is why the
+ * `spelled` field below stays quoted in the default case and this one. */
+static void scenario_gcp_lift_nulls(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json:\n"
+               "    lift_nulls: true\n"
+               "sinks:\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [gcp] }\n",
+               g.api_port, g.meta_port);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"m\",\"absent\":null,\"kept\":\"x\"}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    /* Present, and a null rather than the text of one. */
+    CHECK(strstr(body, "\"absent\":null") != NULL);
+    CHECK(strstr(body, "\"absent\":\"null\"") == NULL);
+    CHECK(strstr(body, "\"kept\":\"x\"") != NULL);
 
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
@@ -12820,12 +12876,8 @@ static void scenario_grpc_gcp_numbers(void)
     CHECK(pb_first(v.data, v.len, 4, &kind)); /* bool_value */
     CHECK_U64(kind.varint, 1);
 
-    /* A Struct carries null in an arm of its own -- null_value, field 1,
-     * holding the single NullValue enumerator, which is zero. Not a string
-     * that spells it, which is what an absent Envoy header used to become. */
-    CHECK(pb_map_find(payload.data, payload.len, 1, "absent", &v));
-    CHECK(pb_first(v.data, v.len, 1, &kind)); /* null_value */
-    CHECK_U64(kind.varint, 0);
+    /* Not lifted at all: parse.json.lift_nulls is off by default. */
+    CHECK(!pb_map_find(payload.data, payload.len, 1, "absent", &v));
 
     /* A leading zero is an identifier, not a number. */
     CHECK(pb_map_find(payload.data, payload.len, 1, "node_id", &v));
@@ -14157,6 +14209,7 @@ int main(int argc, char **argv)
     test_run("cloud logging sends numbers as numbers",
              scenario_gcp_numeric_payload_fields);
     test_run("cloud logging duplicate payload keys", scenario_gcp_duplicate_payload_keys);
+    test_run("cloud logging lift_nulls", scenario_gcp_lift_nulls);
     test_run("cloud logging labels stay strings", scenario_gcp_labels_stay_strings);
     test_run("cloud logging waits for credentials", scenario_gcp_waits_for_credentials);
     test_run("cloud logging refreshes its token", scenario_gcp_refreshes_token);

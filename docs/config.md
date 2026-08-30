@@ -61,6 +61,7 @@ parse:
     severity_keys: [level, severity, lvl]
     time_keys: [time, ts, timestamp, "@timestamp", t]
     message_keys: [msg, message, log]
+    lift_nulls: false          # a member whose value is null becomes no field
     max_fields: 32
     max_field_bytes: 1KB
   text:
@@ -1693,6 +1694,24 @@ hundreds. Anything else leaves the severity unset rather than guessing `INFO`.
 
 A line that is not JSON passes through untouched, and that path stays cheap — one character
 decides it before the parser is entered.
+
+**A null is not a field.** `lift_nulls` is off, so a member whose value is
+`null` is dropped at the lift rather than carried as an empty one. It is not a
+rare shape: an Envoy access log names every header it might have seen, and on a
+line measured from a live mesh fifty-three of its eighty-nine fields were null
+— half the bytes of every entry, on sinks billed by the byte.
+
+Turn it on when something downstream reads these entries with a fixed schema
+and needs the shape of one not to vary with which headers a request carried.
+Each sink then says what it can: Cloud Logging and Elasticsearch a real `null`,
+Loki nothing at all, because its label and metadata values are strings by
+protocol and the only null it could send is the text of one.
+
+The decision is made at the lift, which is the last place the *type* is known —
+further down, a null and the string `"null"` are the same four bytes. That is
+also why the setting travels to the sinks rather than being guessed there: with
+it off, four bytes spelling `null` can only be a string a service logged, and
+rendering that as a null would invent something the line never said.
 
 **`max_fields` is 32 by default and cannot exceed 128.** Anything past it is not lifted, and
 it is not lifted *silently* — a wide line still ships, with its message intact, carrying only

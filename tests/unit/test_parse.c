@@ -203,15 +203,50 @@ static void test_field_lifting(void)
     CHECK(run("{\"msg\":\"hi\",\"user\":\"ada\",\"count\":42,\"ok\":true,\"nil\":null,"
               "\"nested\":{\"a\":1},\"list\":[1,2]}",
               &pl));
-    CHECK_U64(pl.field_count, 6);
+    /* Five, not six: `nil` is null and lift_nulls is off by default. */
+    CHECK_U64(pl.field_count, 5);
 
     check_field(&pl, "user", "ada");
     check_field(&pl, "count", "42");
     check_field(&pl, "ok", "true");
-    check_field(&pl, "nil", "null");
+    CHECK(field(&pl, "nil") == NULL);
     /* Objects and arrays are rendered back to compact JSON. */
     check_field(&pl, "nested", "{\"a\":1}");
     check_field(&pl, "list", "[1,2]");
+}
+
+/* parse.json.lift_nulls, both ways.
+ *
+ * A null is the line saying it has nothing there, and by default that is not
+ * worth a field -- on a measured Envoy access log fifty-three of eighty-nine
+ * fields were null, half the bytes of every entry. Turned on, the null is
+ * lifted as the four characters "null" for the sinks to render.
+ *
+ * The decision is here rather than in a sink because this is the last place
+ * the type is known: further down, a null and the string "null" are the same
+ * four bytes. So a string that spells it is lifted either way. */
+static void test_lift_nulls(void)
+{
+    setup();
+    parsed_line pl;
+    const char *doc = "{\"msg\":\"hi\",\"a\":null,\"b\":1,\"c\":\"null\"}";
+
+    /* Off, which is the default. */
+    CHECK(run(doc, &pl));
+    CHECK_U64(pl.field_count, 2);
+    CHECK(field(&pl, "a") == NULL);
+    check_field(&pl, "b", "1");
+    /* The string that spells it is a string, and survives. */
+    check_field(&pl, "c", "null");
+
+    /* On. */
+    g_cfg.lift_nulls = true;
+    CHECK(run(doc, &pl));
+    CHECK_U64(pl.field_count, 3);
+    check_field(&pl, "a", "null");
+    check_field(&pl, "b", "1");
+    check_field(&pl, "c", "null");
+    g_cfg.lift_nulls = false;
 }
 
 /* One field per name: the first wins, the same answer routing gives, and a
@@ -370,6 +405,7 @@ void suite_parse(void)
     test_run("parse/numeric-timestamp-overflow", test_numeric_timestamp_overflow);
     test_run("parse/severity-spellings", test_severity_spellings);
     test_run("parse/field-lifting", test_field_lifting);
+    test_run("parse/lift-nulls", test_lift_nulls);
     test_run("parse/duplicate-keys-lift-once", test_duplicate_keys_lift_once);
     test_run("parse/field-limits", test_field_limits);
     test_run("parse/disabled", test_disabled_and_oversized);

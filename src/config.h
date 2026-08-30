@@ -116,6 +116,16 @@ typedef struct {
     const char *username;      /* HTTP basic, with password_file */
     const char *password_file;
     const char *api_key_file;  /* Authorization: ApiKey, instead of basic */
+    /* Copied from parse.json.lift_nulls when the configuration is loaded, so a
+     * sink knows whether a lifted "null" is a null the line stated or a string
+     * that spells one.
+     *
+     * It has to be a copy rather than a lookup because it is the same question
+     * in both places and only the lift knows the answer: with lifting off, a
+     * JSON null never becomes a field at all, so the only four bytes spelling
+     * "null" that can reach a sink are a genuine string -- and rendering that
+     * as a null would be inventing something the line did not say. */
+    bool        lift_nulls;
 } sink_config;
 
 typedef struct {

@@ -99,6 +99,8 @@ typedef struct {
 
     char    *label_fields[SINK_MAX_LABEL_FIELDS]; /* owned; see sink_es_new */
     size_t   label_field_lens[SINK_MAX_LABEL_FIELDS];
+    /* parse.json.lift_nulls; see the note in sink_gcp.c. */
+    bool     lift_nulls;
     uint32_t label_field_count;
     uint32_t batch_entries;
     uint64_t batch_bytes;
@@ -286,7 +288,7 @@ static int put_pair(buf *b, const char *key, size_t klen, const char *val, size_
 /* And one whose name an application chose: `prefix` is the ECS parent it goes
  * under, or nothing when the sink was told to promote it. */
 static int put_lifted(buf *b, const char *prefix, size_t plen, const char *key, size_t klen,
-                      const char *val, size_t vlen)
+                      const char *val, size_t vlen, bool lift_nulls)
 {
     if (buf_puts_lit(b, ",\"") != 0 || buf_append(b, prefix, plen) != 0 ||
         put_key(b, key, klen) != 0 || buf_puts_lit(b, "\":") != 0)
@@ -300,7 +302,7 @@ static int put_lifted(buf *b, const char *prefix, size_t plen, const char *key, 
      * for the life of the index. A null fixes nothing: Elasticsearch does not
      * infer a mapping from it and does not index it, so a field that is null
      * today and a string tomorrow is the string. */
-    if (log_field_is_null(val, vlen))
+    if (lift_nulls && log_field_is_null(val, vlen))
         return buf_puts_lit(b, "null");
 
     if (buf_putc(b, '"') != 0 || buf_append_json_escaped(b, val, vlen) != 0)
@@ -622,7 +624,7 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         const char *prefix  = promoted ? "" : "labels.";
         size_t      plen    = strlen(prefix);
         size_t      before  = b->len;
-        if (put_lifted(b, prefix, plen, f.key, f.key_len, f.val, vlen) != 0)
+        if (put_lifted(b, prefix, plen, f.key, f.key_len, f.val, vlen, es->lift_nulls) != 0)
             return -1;
 
         /* The name sits between the quotes put_lifted opened with, and
@@ -1214,6 +1216,8 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
     es->timer = loop_timer_new(l, NULL, NULL);
     if (!es->timer)
         goto fail;
+
+    es->lift_nulls = sc->lift_nulls;
 
     if (!sink_init(&es->base, sc->name, &ES_VTABLE, sc->queue_records, sc->queue_bytes))
         goto fail;

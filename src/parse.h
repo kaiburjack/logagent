@@ -103,6 +103,20 @@ typedef struct {
     /* Whether the remaining top-level members become record fields. Keys
      * consumed as message, time or severity are never lifted again. */
     bool     lift_fields;
+    /* Whether a member whose value is JSON null becomes a field.
+     *
+     * Off, because a null is the source saying it has nothing, and carrying
+     * that costs the same as carrying something. It is not a rare shape: an
+     * Envoy access log names every header it might have seen, and on a
+     * measured line fifty-three of eighty-nine fields were null -- half the
+     * bytes of every entry, on sinks billed by the byte.
+     *
+     * On, a null is lifted as the four characters "null" and each sink says
+     * what it can of it: Cloud Logging and Elasticsearch a real null, Loki
+     * nothing, because its values are strings by protocol. Turn it on when
+     * something downstream reads these entries with a fixed schema and needs
+     * the shape of one not to vary with which headers a request carried. */
+    bool     lift_nulls;
     uint32_t max_fields;
     size_t   max_field_bytes; /* longer values are cut, with a "..." marker */
     size_t   max_line_bytes;  /* longer lines are not even offered to the parser */

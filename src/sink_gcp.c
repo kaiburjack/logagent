@@ -251,6 +251,10 @@ typedef struct {
     metric *m_writes;
     metric *m_retries;
     metric *m_bytes;
+    /* parse.json.lift_nulls. A lifted "null" is a null the line stated
+     * only when nulls are lifted at all; otherwise it is a string that
+     * spells one, and rendering it as a null would invent it. */
+    bool    lift_nulls;
 } gcp_sink;
 
 static bool is_grpc(const gcp_sink *gs)
@@ -523,10 +527,10 @@ static bool numeric_value(const char *s, uint32_t n)
  * The same trade as the numbers above and made for the same reason: a string
  * whose text is exactly "null" becomes a null, which is what any other reader
  * of that line would also conclude. */
-static int put_field_value(buf *b, const char *v, uint32_t n)
+static int put_field_value(buf *b, const char *v, uint32_t n, bool lift_nulls)
 {
     if ((n == 4 && memcmp(v, "true", 4) == 0) || (n == 5 && memcmp(v, "false", 5) == 0) ||
-        log_field_is_null(v, n) || numeric_value(v, n))
+        (lift_nulls && log_field_is_null(v, n)) || numeric_value(v, n))
         return buf_append(b, v, n);
     return put_json_str(b, v, n);
 }
@@ -651,7 +655,7 @@ static int encode_labels(gcp_sink *gs, buf *b, const record *r, field_mask mask)
  * `consumed` names the fields httpRequest already carries. They are left out
  * rather than repeated: the raw line is still the message, so nothing is
  * lost, and an access log entry is not paid for twice on a billed API. */
-static int encode_payload(buf *b, const record *r, field_mask consumed)
+static int encode_payload(buf *b, const record *r, field_mask consumed, bool lift_nulls)
 {
     record_field_iter it;
     log_field         f;
@@ -686,7 +690,8 @@ static int encode_payload(buf *b, const record *r, field_mask consumed)
             continue;
         if (buf_puts_lit(b, ",") != 0 || put_json_str(b, f.key, f.key_len) != 0)
             return -1;
-        if (buf_puts_lit(b, ":") != 0 || put_field_value(b, f.val, f.val_len) != 0)
+        if (buf_puts_lit(b, ":") != 0 ||
+            put_field_value(b, f.val, f.val_len, lift_nulls) != 0)
             return -1;
     }
     return buf_puts_lit(b, "}");
@@ -961,13 +966,13 @@ static int encode_http_request_pb(buf *b, const httplog_val *slot)
  * set, and it is set even when it holds the type's default -- a oneof member
  * is written whenever it is the one selected, which is how `false` and `0`
  * survive a round trip that would otherwise drop them. */
-static int encode_value_pb(buf *b, uint32_t field, const char *v, uint32_t n)
+static int encode_value_pb(buf *b, uint32_t field, const char *v, uint32_t n, bool lift_nulls)
 {
     size_t m;
     if (pb_begin(b, field, &m) != 0)
         return -1;
 
-    if (log_field_is_null(v, n)) {
+    if (lift_nulls && log_field_is_null(v, n)) {
         /* Same reasoning as the JSON path: null is a value the source stated,
          * not a string spelling it. */
         if (pb_uint64(b, PB_VALUE_NULL, 0) != 0)
@@ -993,14 +998,15 @@ static int encode_value_pb(buf *b, uint32_t field, const char *v, uint32_t n)
 }
 
 /* One entry of Struct's map<string, Value>. */
-static int encode_struct_field_pb(buf *b, const char *k, uint32_t klen, const char *v, uint32_t n)
+static int encode_struct_field_pb(buf *b, const char *k, uint32_t klen, const char *v,
+                                 uint32_t n, bool lift_nulls)
 {
     size_t m;
     if (pb_begin(b, PB_STRUCT_FIELDS, &m) != 0)
         return -1;
     if (put_text_pb(b, PB_MAP_KEY, k, klen) != 0)
         return -1;
-    if (encode_value_pb(b, PB_MAP_VALUE, v, n) != 0)
+    if (encode_value_pb(b, PB_MAP_VALUE, v, n, lift_nulls) != 0)
         return -1;
     return pb_end(b, m);
 }
@@ -1034,7 +1040,7 @@ static int encode_labels_pb(gcp_sink *gs, buf *b, const record *r, field_mask ma
     return 0;
 }
 
-static int encode_payload_pb(buf *b, const record *r, field_mask consumed)
+static int encode_payload_pb(buf *b, const record *r, field_mask consumed, bool lift_nulls)
 {
     record_field_iter it;
     log_field         f;
@@ -1056,7 +1062,7 @@ static int encode_payload_pb(buf *b, const record *r, field_mask consumed)
     size_t m;
     if (pb_begin_big(b, PB_ENTRY_JSON_PAYLOAD, &m) != 0)
         return -1;
-    if (encode_struct_field_pb(b, "message", 7, r->msg, (uint32_t)r->msg_len) != 0)
+    if (encode_struct_field_pb(b, "message", 7, r->msg, (uint32_t)r->msg_len, lift_nulls) != 0)
         return -1;
 
     idx = 0;
@@ -1067,7 +1073,7 @@ static int encode_payload_pb(buf *b, const record *r, field_mask consumed)
          * whose value depends on which one the server keeps. */
         if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
             continue;
-        if (encode_struct_field_pb(b, f.key, f.key_len, f.val, f.val_len) != 0)
+        if (encode_struct_field_pb(b, f.key, f.key_len, f.val, f.val_len, lift_nulls) != 0)
             return -1;
     }
     return pb_end_big(b, m);
@@ -1114,7 +1120,7 @@ static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r)
     if (encode_labels_pb(gs, b, r, labelled) != 0)
         return -1;
 
-    if (encode_payload_pb(b, r, field_mask_or(consumed, labelled)) != 0)
+    if (encode_payload_pb(b, r, field_mask_or(consumed, labelled), gs->lift_nulls) != 0)
         return -1;
     return pb_end_big(b, m);
 }
@@ -1247,7 +1253,8 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
     if (encode_labels(gs, b, r, labelled) != 0)
         return -1;
 
-    if (buf_puts_lit(b, ",") != 0 || encode_payload(b, r, field_mask_or(consumed, labelled)) != 0)
+    if (buf_puts_lit(b, ",") != 0 ||
+        encode_payload(b, r, field_mask_or(consumed, labelled), gs->lift_nulls) != 0)
         return -1;
     return buf_puts_lit(b, "}");
 }
@@ -2024,6 +2031,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
     if (!sink_init(&gs->base, sc->name, &GCP_VTABLE, sc->queue_records, sc->queue_bytes))
         goto fail;
 
+    gs->lift_nulls = sc->lift_nulls;
     gs->m_writes = metrics_series(
         metrics_define("logagent_gcp_writes_total", METRIC_COUNTER,
                        "entries:write requests Cloud Logging accepted.", "sink"),
