@@ -2551,7 +2551,7 @@
     {
       "type": "timeseries",
       "title": "File problems",
-      "description": "The first three should be flat at zero, and none is worse than the others -- they get categorical colours rather than one being singled out in red. \"Could not watch\" means inotify ran out, which on a busy node is fs.inotify.max_user_watches.\n\nThe last two are not faults. A rule change that begins excluding a container, or that leaves nothing it produces routable, stops the file being read -- which is the rule working. They are here because the moment it happens is what somebody needs to see when a container's logs stop, and a rate that is zero except for one spike names the edit that did it.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "The first three should be flat at zero, and none is worse than the others -- they get categorical colours rather than one being singled out in red. \"Could not watch\" means inotify ran out, which on a busy node is fs.inotify.max_user_watches.\n\nThe last two are not faults. A rule change that begins excluding a container, or that leaves nothing it produces routable, stops the file being read -- which is the rule working. They are here because the moment it happens is what somebody needs to see when a container's logs stop, and a rate that is zero except for one spike names the edit that did it.\n\n\"Truncated under us\" and \"shorter than its position\" are the same event seen from either side of a restart: a file that lost bytes it had already given us. The second one is the node losing writes -- an unclean shutdown, most often -- and not the agent losing records, which is why it sits beside a drop rate that stays flat.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2625,6 +2625,15 @@
           },
           "expr": "sum(rate(logagent_file_truncations_total{node=~\"$node\"}[$__rate_interval]))",
           "legendFormat": "truncated under us"
+        },
+        {
+          "refId": "H",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_file_shrinks_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "shorter than its position"
         }
       ],
       "fieldConfig": {

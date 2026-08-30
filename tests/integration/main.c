@@ -671,6 +671,115 @@ out:
     env_done(&e);
 }
 
+/* A machine that goes down uncleanly comes back with the tail of a log file
+ * missing: the kubelet's appends were still in the page cache, where the
+ * position taken from them was fsynced and renamed into place. So the file
+ * ends up behind its own position.
+ *
+ * Everything below that position has been delivered -- an offset is only
+ * written once every sink has acknowledged it -- so the whole of what survived
+ * is already out, and reading it again ships all of it a second time. */
+static void scenario_lost_tail_is_not_replayed(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+
+    env_start(&e, "end");
+    append_numbered(p, "pre", 1, 10);
+    if (!expect_lines(&e, 10, 8000))
+        goto out;
+    env_stop(&e); /* the position now names the end of the file */
+
+    size_t whole = it_file_size(p);
+    CHECK(whole > 40);
+    /* Mid-line on purpose: what a lost write leaves behind is a byte count,
+     * not a whole number of records. */
+    CHECK(it_truncate(p, (off_t)(whole - 40)) == 0);
+
+    env_start(&e, "end");
+    append_numbered(p, "post", 1, 5);
+
+    if (expect_lines(&e, 15, 8000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 15);
+        /* Once each, not twice. */
+        for (int i = 1; i <= 10; i++) {
+            char msg[32];
+            snprintf(msg, sizeof(msg), "pre-%d", i);
+            CHECK_U64(count_message(&l, msg), 1);
+        }
+        CHECK(has_message(&l, "post-1"));
+        CHECK(has_message(&l, "post-5"));
+        it_free_lines(&l);
+    }
+
+    /* Counted, and said out loud: a node that loses writes is worth knowing
+     * about even when nothing is owed to a sink because of it. */
+    unsigned long long shrinks = 0;
+    CHECK(it_metric(e.port, "logagent_file_shrinks_total", &shrinks));
+    CHECK_U64(shrinks, 1);
+
+    it_lines log  = it_read_lines(e.errlog);
+    bool     said = false;
+    for (size_t i = 0; i < log.count; i++)
+        if (strstr(log.line[i], "past its end") && strstr(log.line[i], "app/0.log"))
+            said = true;
+    CHECK(said);
+    it_free_lines(&log);
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+/* The price of the rule above, pinned rather than discovered. A log truncated
+ * in place under a running agent starts over -- scenario_truncation. One
+ * truncated while the agent is down looks exactly like one that lost its tail,
+ * and is resumed at the end of what is there, so whatever was written between
+ * the truncation and the first scan is never read.
+ *
+ * That is the half of the trade worth taking: it is bounded by one file's
+ * length, where a replay is bounded by nothing and lands on every sink. */
+static void scenario_truncated_while_down_resumes_at_the_end(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+
+    env_start(&e, "end");
+    append_numbered(p, "pre", 1, 10);
+    if (!expect_lines(&e, 10, 8000))
+        goto out;
+    env_stop(&e);
+
+    CHECK(it_truncate(p, 0) == 0);
+    append_numbered(p, "missed", 1, 3); /* written while nothing was watching */
+
+    env_start(&e, "end");
+    append_numbered(p, "after", 1, 4);
+
+    if (expect_lines(&e, 14, 8000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 14);
+        CHECK_U64(count_message(&l, "pre-1"), 1);
+        CHECK_U64(count_message(&l, "pre-10"), 1);
+        CHECK(!has_message(&l, "missed-1"));
+        CHECK(!has_message(&l, "missed-3"));
+        CHECK(has_message(&l, "after-1"));
+        CHECK(has_message(&l, "after-4"));
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
 static void scenario_malformed_lines_still_ship(void)
 {
     env e;
@@ -13699,6 +13808,9 @@ int main(int argc, char **argv)
     test_run("unlinked file is drained", scenario_unlinked_file_is_drained);
     test_run("clean restart resumes exactly", scenario_clean_restart_resumes_exactly);
     test_run("crash restart loses nothing", scenario_crash_restart_loses_nothing);
+    test_run("lost tail is not replayed", scenario_lost_tail_is_not_replayed);
+    test_run("truncated while down resumes at the end",
+             scenario_truncated_while_down_resumes_at_the_end);
     test_run("malformed lines still ship", scenario_malformed_lines_still_ship);
     test_run("binary and UTF-8 payloads", scenario_binary_and_utf8_payloads);
     test_run("overlong line is cut", scenario_overlong_line_is_cut);

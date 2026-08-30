@@ -1747,6 +1747,47 @@ line to read — so it is left alone by default. Two independent guards:
   device and inode against every candidate. This one needs no configuration and catches a sink
   pointed into the log tree however the redirection was set up.
 
+## Restarts
+
+`checkpoint.path` holds one line per file: the device and inode that identify it, the offset
+reached in it, and the path it was last seen at. An offset is only written once every sink has
+acknowledged the records below it, so everything a position covers has been delivered.
+
+Coming back up, each file the scan finds is measured against what the position file says about
+its inode:
+
+| the file is | read from |
+|---|---|
+| longer than its position | the position — the ordinary case; the lines written while the agent was down are collected |
+| exactly at its position | its end, and nothing is replayed |
+| **shorter** than its position | **its end** — the position outlived the bytes it describes |
+| named by no position, on a node whose position file exists | byte zero, whichever way `start_position` is set: a new container, or one being read when the agent was killed |
+| named by no position, on a node with no position file at all | `start_position` decides — `end` leaves the backlog already on the node alone, `beginning` reads it |
+
+The third row is what an unclean shutdown leaves behind. The position file is fsynced and
+renamed into place; the kubelet's appends to a container log are neither, so a machine that
+loses power comes back with the log *behind* the offset taken from it. Everything that survived
+in the file has already been delivered, so reading it again ships all of it a second time — and
+a replay is not merely duplication. Loki refuses entries older than `reject_old_samples_max_age`
+with HTTP 400, so replaying a file that spans hours arrives as a batch of rejections and a drop
+count, not as duplicates.
+
+`logagent_file_shrinks_total` counts it, and every such file says so at `warn`:
+
+    checkpoint for /var/log/pods/… is 4096 byte(s) past its end: that much was delivered
+    and is no longer in the file, resuming at 8473742
+
+A rising count is the node losing writes, not the agent losing records.
+
+**The cost is on the other side of the same rule.** A log truncated in place *while the agent is
+running* is noticed as it happens and read again from the start — `logagent_file_truncations_total`.
+One truncated in place while the agent is *down* cannot be told apart from one that lost its
+tail, and is resumed at the end of what is there: whatever was written between the truncation
+and the first scan is not collected. That loss is bounded by one file's length, where a replay
+is bounded by nothing and lands on every sink at once. The kubelet does not truncate container
+logs in place — it rotates by rename, and a renamed file keeps every byte it had — so on the
+files this agent reads the case does not arise.
+
 ## Backpressure
 
 Nothing in the agent grows without a bound, and the way that is enforced is

@@ -1,0 +1,528 @@
+/* Where a file starts being read from, driven through a real watcher over a
+ * real tree.
+ *
+ * The interesting half is the disagreement: a recorded position that is not
+ * inside the file it names. A position is only written once every sink has
+ * acknowledged it, so everything below it has been delivered -- which is what
+ * makes "the file is shorter than its position" answerable at all. The cases
+ * below pin each answer, and the two that bracket the rule -- an in-place
+ * truncation under a running agent, which does start over, and a first run
+ * with no position file at all -- live in test_tailer.c and here respectively.
+ */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "checkpoint.h"
+#include "loop.h"
+#include "metrics.h"
+#include "source.h"
+#include "test.h"
+#include "watcher.h"
+
+#define TS  "2026-08-21T09:00:00.000000000Z"
+#define UID "11111111-2222-3333-4444-555555555555"
+
+enum { SINK_MAX = 128, SINK_MSG = 256 };
+
+typedef struct {
+    char root[64];
+    char pods[128];
+    char positions[128];
+    char log[320];
+
+    evloop     *loop;
+    checkpoint *cp;
+    watcher    *w;
+
+    char msg[SINK_MAX][SINK_MSG];
+    int  n;
+} env;
+
+static bool collect(void *ud, const entry *e)
+{
+    env *v = ud;
+    if (v->n >= SINK_MAX)
+        return false;
+    size_t l = e->msg_len < SINK_MSG - 1 ? e->msg_len : SINK_MSG - 1;
+    memcpy(v->msg[v->n], e->msg, l);
+    v->msg[v->n][l] = '\0';
+    v->n++;
+    return true;
+}
+
+/* ------------------------------------------------------------- fixture -- */
+
+static void rmtree(const char *path)
+{
+    DIR *d = opendir(path);
+    if (d) {
+        const struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                continue;
+            char child[512];
+            if (snprintf(child, sizeof(child), "%s/%s", path, de->d_name) >= (int)sizeof(child))
+                continue;
+            rmtree(child);
+        }
+        closedir(d);
+        rmdir(path);
+        return;
+    }
+    unlink(path);
+}
+
+/* The tree the watcher expects: <pods>/<ns>_<pod>_<uid>/<container>/0.log. */
+static void make_log(const env *v, const char *container, char *out, size_t cap)
+{
+    char dir[288];
+    snprintf(dir, sizeof(dir), "%s/default_web-1_" UID, v->pods);
+    CHECK(mkdir(dir, 0755) == 0 || errno == EEXIST);
+    snprintf(dir, sizeof(dir), "%s/default_web-1_" UID "/%s", v->pods, container);
+    CHECK(mkdir(dir, 0755) == 0 || errno == EEXIST);
+    snprintf(out, cap, "%s/0.log", dir);
+}
+
+static void env_init(env *v)
+{
+    memset(v, 0, sizeof(*v));
+    str_copy(v->root, sizeof(v->root), "/tmp/logagent-test-watcher-XXXXXX");
+    CHECK(mkdtemp(v->root) != NULL);
+    snprintf(v->pods, sizeof(v->pods), "%s/pods", v->root);
+    CHECK(mkdir(v->pods, 0755) == 0);
+    snprintf(v->positions, sizeof(v->positions), "%s/positions", v->root);
+    v->loop = loop_new();
+    CHECK(v->loop != NULL);
+    make_log(v, "app", v->log, sizeof(v->log));
+}
+
+/* Appends `count` CRI lines reading "<prefix>-<n>". Returns the file's size
+ * afterwards, which is what a position is expressed in. */
+static uint64_t append_lines(const char *path, const char *prefix, int from, int to)
+{
+    FILE *f = fopen(path, "ae");
+    CHECK(f != NULL);
+    if (f) {
+        for (int i = from; i <= to; i++)
+            fprintf(f, TS " stdout F %s-%d\n", prefix, i);
+        fclose(f);
+    }
+    struct stat st;
+    CHECK(stat(path, &st) == 0);
+    return (uint64_t)st.st_size;
+}
+
+/* Writes a position file by hand: it is the only way to express a position
+ * that disagrees with the file, which is the whole subject here. */
+static void record_position(const env *v, const char *log, uint64_t offset)
+{
+    struct stat st;
+    CHECK(stat(log, &st) == 0);
+
+    struct stat pos;
+    bool        fresh = stat(v->positions, &pos) != 0 || pos.st_size == 0;
+
+    FILE *f = fopen(v->positions, "ae");
+    CHECK(f != NULL);
+    if (!f)
+        return;
+    if (fresh)
+        fprintf(f, "logagent-positions 1\n");
+    fprintf(f, "%llu %llu %llu %s\n", (unsigned long long)st.st_dev,
+            (unsigned long long)st.st_ino, (unsigned long long)offset, log);
+    fclose(f);
+}
+
+/* A position file with nothing in it about this node's files: enough to say
+ * "this node has been collected before", which is the thing start_position
+ * turns on. */
+static void record_nothing(const env *v)
+{
+    FILE *f = fopen(v->positions, "we");
+    CHECK(f != NULL);
+    if (f) {
+        fprintf(f, "logagent-positions 1\n");
+        fclose(f);
+    }
+}
+
+static void env_open(env *v, bool start_at_end)
+{
+    v->cp = checkpoint_open(v->positions);
+    CHECK(v->cp != NULL);
+
+    watcher_config cfg = {
+        .pods_dir          = v->pods,
+        .start_at_end      = start_at_end,
+        .max_open_files    = 32,
+        .inflight_per_file = 64,
+        .scan_interval_ms  = 60000,
+        .read_chunk        = 4096,
+        .max_line_bytes    = 8192,
+        .max_record_bytes  = 16384,
+        .iteration_budget  = 1u << 20,
+        .rotated_linger_ms = 60000,
+    };
+    v->w = watcher_new(v->loop, &cfg, v->cp, collect, v);
+    CHECK(v->w != NULL);
+}
+
+/* One turn of what the agent does: let inotify report whatever was written,
+ * then read until nothing is left. The loop wait is what makes an append
+ * after the watcher started visible, exactly as it is in the agent. */
+static void pump(env *v)
+{
+    for (int round = 0; round < 8; round++) {
+        loop_run_once(v->loop, 10);
+        while (watcher_work(v->w))
+            ;
+    }
+}
+
+static void env_done(env *v)
+{
+    watcher_free(v->w);
+    checkpoint_close(v->cp);
+    loop_free(v->loop);
+    rmtree(v->root);
+}
+
+static int count_message(const env *v, const char *msg)
+{
+    int n = 0;
+    for (int i = 0; i < v->n; i++)
+        if (strcmp(v->msg[i], msg) == 0)
+            n++;
+    return n;
+}
+
+static bool has_message(const env *v, const char *msg)
+{
+    return count_message(v, msg) > 0;
+}
+
+/* The shrink counter, read out of the rendered exposition rather than looked
+ * up: looking a family up is what creates it, and one created from here would
+ * carry this file's help text into the agent's /metrics. Reading what is
+ * exported also says the counter reaches an operator at all, which is the only
+ * form of it anybody sees. Taken as a delta -- the registry is global and
+ * outlives a case. */
+static uint64_t shrinks(void)
+{
+    static const char name[] = "logagent_file_shrinks_total";
+    const size_t      n      = sizeof(name) - 1;
+
+    buf out = BUF_INIT;
+    if (metrics_render(&out) != 0 || buf_putc(&out, '\0') != 0) {
+        buf_free(&out);
+        CHECK(false);
+        return 0;
+    }
+
+    uint64_t v = 0;
+    for (const char *p = out.p; p && *p;) {
+        const char *eol = strchr(p, '\n');
+        /* The HELP and TYPE lines carry the name too and start with '#', so
+         * matching at the start of the line is enough to skip them. */
+        if (eol && strncmp(p, name, n) == 0 && (p[n] == ' ' || p[n] == '{')) {
+            const char *val = eol;
+            while (val > p && val[-1] != ' ')
+                val--;
+            v += strtoull(val, NULL, 10);
+        }
+        p = eol ? eol + 1 : NULL;
+    }
+    buf_free(&out);
+    return v;
+}
+
+/* ---------------------------------------------------- agreeing positions -- */
+
+static void test_position_inside_the_file_reads_the_rest(void)
+{
+    env v;
+    env_init(&v);
+
+    uint64_t after_four = append_lines(v.log, "old", 1, 4);
+    append_lines(v.log, "old", 5, 10);
+    record_position(&v, v.log, after_four);
+
+    env_open(&v, true);
+    pump(&v);
+
+    /* Six lines are past the position and none of the first four are. */
+    CHECK_U64((uint64_t)v.n, 6);
+    CHECK(!has_message(&v, "old-4"));
+    CHECK(has_message(&v, "old-5"));
+    CHECK(has_message(&v, "old-10"));
+
+    env_done(&v);
+}
+
+static void test_position_at_the_end_replays_nothing(void)
+{
+    env v;
+    env_init(&v);
+
+    uint64_t size = append_lines(v.log, "old", 1, 10);
+    record_position(&v, v.log, size);
+
+    env_open(&v, true);
+    pump(&v);
+
+    CHECK_U64((uint64_t)v.n, 0);
+
+    /* And what is written next still arrives: resuming at the end is a
+     * starting point, not a decision to stop reading. */
+    append_lines(v.log, "fresh", 1, 2);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK(has_message(&v, "fresh-1"));
+
+    env_done(&v);
+}
+
+/* --------------------------------------------------- disagreeing positions -- */
+
+static void test_position_past_the_end_replays_nothing(void)
+{
+    env v;
+    env_init(&v);
+
+    uint64_t size = append_lines(v.log, "old", 1, 10);
+    /* What an unclean shutdown leaves behind: the position outlived the bytes
+     * it describes, because it was fsynced and they were not. All ten lines
+     * were delivered before the position was written, so none of them is owed
+     * to anybody. */
+    record_position(&v, v.log, size + 4096);
+
+    env_open(&v, true);
+    pump(&v);
+
+    CHECK_U64((uint64_t)v.n, 0);
+    CHECK(!has_message(&v, "old-1"));
+    CHECK(!has_message(&v, "old-10"));
+
+    env_done(&v);
+}
+
+static void test_position_past_the_end_still_reads_what_comes_next(void)
+{
+    env v;
+    env_init(&v);
+
+    uint64_t size = append_lines(v.log, "old", 1, 10);
+    record_position(&v, v.log, size + 4096);
+
+    env_open(&v, true);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+
+    append_lines(v.log, "fresh", 1, 3);
+    pump(&v);
+
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK_U64((uint64_t)count_message(&v, "fresh-1"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "fresh-3"), 1);
+    CHECK(!has_message(&v, "old-10"));
+
+    env_done(&v);
+}
+
+static void test_a_file_shrunk_to_nothing_replays_nothing(void)
+{
+    env v;
+    env_init(&v);
+
+    uint64_t size = append_lines(v.log, "old", 1, 10);
+    record_position(&v, v.log, size);
+    CHECK(truncate(v.log, 0) == 0);
+
+    env_open(&v, true);
+    pump(&v);
+
+    /* Zero is both the end of what survived and the start of the file, so the
+     * two readings agree here and there is nothing to get wrong. */
+    CHECK_U64((uint64_t)v.n, 0);
+
+    append_lines(v.log, "fresh", 1, 2);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK(has_message(&v, "fresh-2"));
+
+    env_done(&v);
+}
+
+static void test_a_shrink_is_counted(void)
+{
+    env v;
+    env_init(&v);
+
+    uint64_t size  = append_lines(v.log, "old", 1, 10);
+    uint64_t before = shrinks();
+    record_position(&v, v.log, size + 1);
+
+    env_open(&v, true);
+    pump(&v);
+
+    CHECK_U64(shrinks() - before, 1);
+    env_done(&v);
+}
+
+static void test_an_agreeing_position_is_not_counted(void)
+{
+    env v;
+    env_init(&v);
+
+    uint64_t size   = append_lines(v.log, "old", 1, 10);
+    uint64_t before = shrinks();
+    record_position(&v, v.log, size);
+
+    env_open(&v, true);
+    pump(&v);
+
+    CHECK_U64(shrinks() - before, 0);
+    env_done(&v);
+}
+
+/* A shrink is noticed once. The position written after it is the end of what
+ * survived, so a second restart on the same tree has nothing to decide -- and
+ * the first restart's answer does not have to be reached twice to hold. */
+static void test_the_resumed_position_is_written_back(void)
+{
+    env v;
+    env_init(&v);
+
+    uint64_t size = append_lines(v.log, "old", 1, 10);
+    record_position(&v, v.log, size + 4096);
+
+    env_open(&v, true);
+    pump(&v);
+    watcher_checkpoint(v.w);
+
+    uint64_t first = shrinks();
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+
+    env_open(&v, true);
+    pump(&v);
+
+    CHECK_U64((uint64_t)v.n, 0);
+    CHECK_U64(shrinks() - first, 0); /* the position and the file now agree */
+
+    env_done(&v);
+}
+
+/* The shrunken file must not drag its neighbours back to the start with it:
+ * the decision is per source, and a scan settles several at once. */
+static void test_a_shrink_leaves_other_files_alone(void)
+{
+    env v;
+    env_init(&v);
+
+    char other[320];
+    make_log(&v, "sidecar", other, sizeof(other));
+
+    uint64_t shrunk_size = append_lines(v.log, "old", 1, 10);
+    record_position(&v, v.log, shrunk_size + 4096);
+
+    uint64_t after_two = append_lines(other, "side", 1, 2);
+    append_lines(other, "side", 3, 5);
+    record_position(&v, other, after_two);
+
+    env_open(&v, true);
+    pump(&v);
+
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(has_message(&v, "side-3"));
+    CHECK(has_message(&v, "side-5"));
+    CHECK(!has_message(&v, "side-2"));
+    CHECK(!has_message(&v, "old-1"));
+
+    env_done(&v);
+}
+
+/* ------------------------------------------------------- no position at all -- */
+
+/* An inode nobody has a position for, on a node that has been collected
+ * before, is either a new container or one we were reading when we were
+ * killed. Both are read from the start -- the opposite trade to the shrink
+ * above, and for the opposite reason: nothing here says these bytes went
+ * anywhere. */
+static void test_unknown_inode_after_a_crash_reads_from_zero(void)
+{
+    env v;
+    env_init(&v);
+
+    append_lines(v.log, "old", 1, 10);
+    record_nothing(&v);
+
+    env_open(&v, true); /* start_at_end, and it does not apply */
+    pump(&v);
+
+    CHECK_U64((uint64_t)v.n, 10);
+    CHECK(has_message(&v, "old-1"));
+    CHECK(has_message(&v, "old-10"));
+
+    env_done(&v);
+}
+
+static void test_first_run_at_end_skips_the_backlog(void)
+{
+    env v;
+    env_init(&v);
+
+    append_lines(v.log, "old", 1, 10);
+    /* No position file: nothing has ever collected here, so the backlog on the
+     * node is not this agent's to deliver. */
+
+    env_open(&v, true);
+    pump(&v);
+
+    CHECK_U64((uint64_t)v.n, 0);
+
+    append_lines(v.log, "fresh", 1, 2);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+
+    env_done(&v);
+}
+
+static void test_first_run_at_beginning_reads_everything(void)
+{
+    env v;
+    env_init(&v);
+
+    append_lines(v.log, "old", 1, 10);
+
+    env_open(&v, false);
+    pump(&v);
+
+    CHECK_U64((uint64_t)v.n, 10);
+    CHECK(has_message(&v, "old-1"));
+
+    env_done(&v);
+}
+
+void suite_watcher(void)
+{
+    test_run("watcher/position-inside-reads-the-rest", test_position_inside_the_file_reads_the_rest);
+    test_run("watcher/position-at-the-end-replays-nothing", test_position_at_the_end_replays_nothing);
+    test_run("watcher/past-the-end-replays-nothing", test_position_past_the_end_replays_nothing);
+    test_run("watcher/past-the-end-reads-what-comes-next",
+             test_position_past_the_end_still_reads_what_comes_next);
+    test_run("watcher/shrunk-to-nothing-replays-nothing", test_a_file_shrunk_to_nothing_replays_nothing);
+    test_run("watcher/shrink-is-counted", test_a_shrink_is_counted);
+    test_run("watcher/agreement-is-not-counted", test_an_agreeing_position_is_not_counted);
+    test_run("watcher/resumed-position-written-back", test_the_resumed_position_is_written_back);
+    test_run("watcher/shrink-leaves-others-alone", test_a_shrink_leaves_other_files_alone);
+    test_run("watcher/unknown-inode-after-a-crash", test_unknown_inode_after_a_crash_reads_from_zero);
+    test_run("watcher/first-run-at-end", test_first_run_at_end_skips_the_backlog);
+    test_run("watcher/first-run-at-beginning", test_first_run_at_beginning_reads_everything);
+}

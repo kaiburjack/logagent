@@ -13,6 +13,7 @@ int main(void)
     } suites[] = {
         { "util", suite_util },     { "metrics", suite_metrics }, { "cri", suite_cri },
         { "source", suite_source }, { "tailer", suite_tailer },
+        { "watcher", suite_watcher },
         { "queue", suite_queue },
         { "yaml", suite_yaml },     { "json", suite_json },
         { "multiline", suite_multiline },

@@ -131,6 +131,7 @@ struct watcher {
         metric *limit_hits;
         metric *filtered;
         metric *deferred;
+        metric *shrinks;
         metric *retired_by_filter;
     metric *retired_unrouted;
     metric *retired_collect;
@@ -328,9 +329,36 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, const char *pa
     uint64_t offset;
     if (checkpoint_lookup(w->cp, st->st_dev, st->st_ino, &offset)) {
         if (offset > (uint64_t)st->st_size) {
-            /* The file shrank while we were not running. */
-            log_info("checkpoint for %s is past end of file, restarting from 0", path);
-            return 0;
+            /* Shorter than the position taken from it, and it shrank while
+             * nothing was watching: a file truncated under a running agent is
+             * noticed by the tailer's handle_eof(), which does start it over.
+             * Only a restart arrives here.
+             *
+             * The kubelet never truncates a container log in place -- it
+             * rotates by rename, and the renamed file keeps every byte it had
+             * -- so at this inode a shorter file is one whose tail never
+             * reached the disk. The position did: it is fsynced and renamed
+             * into place, which the appends it describes are not, so a machine
+             * that goes down uncleanly comes back with the file behind the
+             * offset taken from it.
+             *
+             * Nothing below that offset is owed to anybody. An offset is only
+             * written once every sink has acknowledged it, so the whole of
+             * what survived has already been delivered, and resuming at its
+             * end loses none of it. Starting over sends all of it again.
+             *
+             * Something that does truncate a log in place while the agent is
+             * down is read from here rather than from zero, and whatever it
+             * wrote between the truncation and this scan is missed. That is
+             * the half of the trade worth taking: it is bounded by one file's
+             * length, where a replay is bounded by nothing and lands on every
+             * sink at once. */
+            log_warn("checkpoint for %s is %llu byte(s) past its end: that much was delivered "
+                     "and is no longer in the file, resuming at %llu",
+                     path, (unsigned long long)(offset - (uint64_t)st->st_size),
+                     (unsigned long long)st->st_size);
+            metric_inc(w->m.shrinks);
+            return (uint64_t)st->st_size;
         }
         return offset;
     }
@@ -1066,6 +1094,11 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
         metrics_define("logagent_files_deferred", METRIC_GAUGE,
                        "Files waiting on pod metadata before a filter can decide about them.",
                        NULL),
+        NULL);
+    w->m.shrinks = metrics_series(
+        metrics_define("logagent_file_shrinks_total", METRIC_COUNTER,
+                       "Files that came back from a restart shorter than the position recorded "
+                       "from them, so the bytes now missing had already been delivered.", NULL),
         NULL);
     w->m.unrouted = metrics_series(
         metrics_define("logagent_files_unrouted", METRIC_GAUGE,
