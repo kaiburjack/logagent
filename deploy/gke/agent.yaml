@@ -207,7 +207,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: logagent
-          image: europe-west3-docker.pkg.dev/the-project-shared/images/logagent:0.1.0-dev-6662542-glibc
+          image: europe-west3-docker.pkg.dev/the-project-shared/images/logagent:0.1.0-dev-f8ffeb2
           args: ["-c", "/etc/logagent/config.yaml"]
           securityContext:
             allowPrivilegeEscalation: false
