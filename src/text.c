@@ -14,16 +14,6 @@ typedef struct {
     size_t      len;
 } token;
 
-/* A key's fingerprint: its length and its two end bytes, which is enough to
- * tell apart the keys one line carries -- and all a collision costs is the
- * scan that would have run unconditionally without this. */
-static inline uint64_t key_bloom_bit(const char *key, size_t key_len)
-{
-    unsigned h = (unsigned)key_len * 31u + (unsigned)(unsigned char)key[0] * 7u +
-                 (unsigned)(unsigned char)key[key_len - 1];
-    return UINT64_C(1) << (h & 63u);
-}
-
 static bool add_field(arena *scratch, parsed_line *out, const json_parse_config *cfg,
                       const char *key, size_t key_len, const char *val, size_t val_len)
 {

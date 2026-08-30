@@ -95,6 +95,17 @@ typedef struct {
 
 /* Empties a parsed_line the cheap way: everything but the fields array,
  * which is only ever read up to field_count. */
+/* A key's fingerprint: its length and its two end bytes, which is enough to
+ * tell apart the keys one line carries -- and all a collision costs is the
+ * scan that would have run unconditionally without it. Shared by both lifters
+ * so that one parsed_line's bloom means the same thing whichever filled it. */
+static inline uint64_t key_bloom_bit(const char *key, size_t key_len)
+{
+    unsigned h = (unsigned)key_len * 31u + (unsigned)(unsigned char)key[0] * 7u +
+                 (unsigned)(unsigned char)key[key_len - 1];
+    return UINT64_C(1) << (h & 63u);
+}
+
 static inline void parsed_line_reset(parsed_line *out)
 {
     memset(out, 0, offsetof(parsed_line, fields));

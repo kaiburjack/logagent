@@ -281,13 +281,22 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
 
         /* One field per name. Routing already reads the first, and a sink
          * that maps fields onto a keyed namespace would have a whole batch
-         * refused over a repeat. */
-        bool repeat = false;
-        for (uint32_t d = 0; d < out->field_count && !repeat; d++)
-            repeat = out->fields[d].key_len == m->key_len &&
-                     memcmp(out->fields[d].key, m->key, m->key_len) == 0;
-        if (repeat)
-            continue;
+         * refused over a repeat.
+         *
+         * Gated on the same fingerprint bloom the text parsers use, and for
+         * the same reason: a repeated key is rare, so the scan behind it is
+         * nearly always wasted, and a document with many keys pays it once per
+         * key it adds. */
+        const uint64_t bit = key_bloom_bit(m->key, m->key_len);
+        if (out->key_bloom & bit) {
+            bool repeat = false;
+            for (uint32_t d = 0; d < out->field_count && !repeat; d++)
+                repeat = out->fields[d].key_len == m->key_len &&
+                         memcmp(out->fields[d].key, m->key, m->key_len) == 0;
+            if (repeat)
+                continue;
+        }
+        out->key_bloom |= bit;
 
         log_field *f = &out->fields[out->field_count];
         f->key       = m->key;
