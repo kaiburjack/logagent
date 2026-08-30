@@ -1,0 +1,215 @@
+# The agent on GKE, collecting every workload's logs into Cloud Logging.
+#
+# This is the deployment for a cluster whose own logging is set to
+# SYSTEM_COMPONENTS: GKE collects its own components and nothing else, so
+# workload logs have no collector at all and this is what fills that place.
+# On a cluster where GKE's logging covers workloads too, the two would both
+# deliver and Cloud Logging would be billed for each line twice.
+#
+#   kubectl apply -f deploy/gke/agent.yaml
+#
+# THREE THINGS TO CHANGE FOR ANOTHER CLUSTER, none of them in the config file.
+#
+# 1. The image. The tag below names a build of this repository; there is no
+#    `latest` on purpose, so a rollout is always a deliberate change of digest.
+#
+#      make static-amd64                          # or the multi-arch `static`
+#      podman build --platform linux/amd64 -t <ref> -f Containerfile .
+#      podman push <ref>
+#
+# 2. The permission. The sink asks the GKE metadata server for a token as the
+#    workload identity of the service account below -- there is no Google
+#    service account in between and no key anywhere, which is why this file
+#    holds no credential of any kind. Grant it directly:
+#
+#      gcloud projects add-iam-policy-binding <PROJECT_ID> \
+#        --role=roles/logging.logWriter \
+#        --member="principal://iam.googleapis.com/projects/<PROJECT_NUMBER>\
+#      /locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog\
+#      /subject/ns/logagent/sa/logagent"
+#
+#    That needs Workload Identity on the cluster and GKE_METADATA on the node
+#    pool. Without the binding the agent starts, reads and enriches normally,
+#    and every write is refused -- which is visible as logagent_sink_dropped_total
+#    climbing against a flat logagent_sink_sent_total, not as a crash.
+#
+# 3. The pull. The nodes' service account needs roles/artifactregistry.reader
+#    on whichever project holds the image, if it is not the cluster's own.
+#
+# Proven against kb-test in europe-west3 (the-project-test-372213): entries
+# arrive as k8s_container with the right namespace, pod and container, a
+# severity derived from the line, and insertId <node>-<inode>-<offset>, which
+# is what makes the at-least-once delivery safe to retry.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: logagent
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: logagent
+  namespace: logagent
+---
+# Pod metadata: the namespace, pod and container in every entry's `resource`
+# come from the log file's path, but the workload labels an entry is filtered
+# by come from the pod itself. Read-only, pods only, and nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: logagent-pods
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: logagent-pods
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: logagent-pods
+subjects:
+  - kind: ServiceAccount
+    name: logagent
+    namespace: logagent
+---
+# system-node-critical is refused outside kube-system unless the namespace has
+# a quota whose scope selector admits it -- that guard is the whole reason the
+# priority class is not simply available everywhere. A log agent wants it: when
+# a node is under pressure, the collector that would record why is the last
+# thing that should be evicted.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: logagent-critical-pods
+  namespace: logagent
+spec:
+  hard:
+    pods: "4"
+  scopeSelector:
+    matchExpressions:
+      - operator: In
+        scopeName: PriorityClass
+        values: [system-node-critical]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logagent
+  namespace: logagent
+data:
+  config.yaml: |
+    input:
+      pods_dir: /var/log/pods
+      # A first deployment starts at the end of what is already on the node.
+      # `beginning` here would replay the node's whole rotation window into
+      # Cloud Logging, billed, on the first start.
+      start_position: end
+    checkpoint:
+      path: /var/lib/logagent/positions
+      interval: 5s
+    enrich:
+      kubernetes:
+        enabled: true
+        resync: 10m
+    parse:
+      json:
+        enabled: true
+      text:
+        default: logfmt
+      multiline:
+        default: auto
+        flush_timeout: 1s
+    redact:
+      keys: [password, passwd, secret, token, api_key, apikey, access_key, secret_key, private_key, authorization, credential, cookie, session]
+      shapes: [bearer, jwt, aws_key, gcp_key, pem]
+    sinks:
+      # That is the whole configuration on GKE: there is one Cloud Logging, and
+      # the project, cluster and location come from the metadata server.
+      - name: gcp
+        type: cloud_logging
+    routes:
+      - { match: {}, sinks: [gcp] }
+    telemetry:
+      listen: 0.0.0.0:9550
+      log_level: info
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: logagent
+  namespace: logagent
+spec:
+  selector:
+    matchLabels:
+      app: logagent
+  template:
+    metadata:
+      labels:
+        app: logagent
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9550"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: logagent
+      # On, unlike the dev cluster's: this agent reads the apiserver itself
+      # rather than a control plane, so it needs its own token.
+      automountServiceAccountToken: true
+      # A log agent belongs on every node, including any that are tainted.
+      tolerations:
+        - {operator: Exists}
+      priorityClassName: system-node-critical
+      # Root, because the runtime writes /var/log/pods as root with 0640 and
+      # the reader must be the owner. That is the whole requirement, so
+      # everything else is off.
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: logagent
+          image: europe-west3-docker.pkg.dev/the-project-shared/images/logagent:0.1.0-dev-2fcc3ef
+          args: ["-c", "/etc/logagent/config.yaml"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          env:
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          ports:
+            - {name: telemetry, containerPort: 9550}
+          startupProbe:
+            httpGet: {path: /readyz, port: telemetry}
+            periodSeconds: 1
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /readyz, port: telemetry}
+          livenessProbe:
+            httpGet: {path: /healthz, port: telemetry}
+          resources:
+            requests: {cpu: "25m", memory: "48Mi"}
+            # No memory limit: the agent is budgeted at 32 MB, and a limit
+            # would kill the node's log collection mid-batch rather than
+            # show the regression.
+            limits: {cpu: "1"}
+          volumeMounts:
+            - {name: varlog, mountPath: /var/log, readOnly: true}
+            - {name: positions, mountPath: /var/lib/logagent}
+            - {name: config, mountPath: /etc/logagent, readOnly: true}
+      volumes:
+        - name: varlog
+          hostPath: {path: /var/log, type: Directory}
+        - name: positions
+          hostPath: {path: /var/lib/logagent, type: DirectoryOrCreate}
+        - name: config
+          configMap: {name: logagent}

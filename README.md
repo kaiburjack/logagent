@@ -252,6 +252,7 @@ deploy/  dev/  kind.yaml, builder.yaml, loki.yaml, elasticsearch.yaml
                crds.yaml, logconfig-examples.yaml
                grafana.yaml + dashboards/, metrics-server.yaml, istio.yaml
                probes.yaml, springapp/ + loadgen/  workloads to read the logs of
+         gke/  agent.yaml                          the DaemonSet on a real cluster
 scripts/ devpod.sh, repro.sh, mkcacerts.sh, soak.sh
          loki-check.sh, es-check.sh, tls-check.sh, springboot-check.sh
          kibana-load.sh, grafana-lan.sh, gcp-token.sh
