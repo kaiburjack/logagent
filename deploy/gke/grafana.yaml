@@ -1,0 +1,188 @@
+# Grafana for the GKE cluster, reading the Prometheus beside it.
+#
+# Dashboards are provisioned from deploy/dev/dashboards/, which is the source of
+# truth for them -- they are in git, they come back with the cluster, and they do
+# not depend on anyone having clicked Save. Apply both:
+#
+#   kubectl create configmap grafana-dashboards -n monitoring \
+#       --from-file=deploy/dev/dashboards/ --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl apply -f deploy/gke/grafana.yaml
+#
+#   kubectl -n monitoring port-forward svc/grafana 3000:3000
+#   open http://localhost:3000
+#
+# THIS IS NOT deploy/dev/grafana.yaml WITH THE NAMESPACE CHANGED. That manifest
+# runs with anonymous access enabled and the Admin role attached to it, and says
+# of itself that it has no business anywhere a person could reach it. Here:
+#
+#   - anonymous access is off and basic auth is on, so there is a login;
+#   - the admin password comes from the `grafana-admin` Secret, which is not in
+#     this file and not in git. Create it before applying:
+#
+#       kubectl create secret generic grafana-admin -n monitoring \
+#           --from-literal=password="$(openssl rand -base64 24)"
+#
+#     and read it back when you need it:
+#
+#       kubectl get secret grafana-admin -n monitoring \
+#           -o jsonpath='{.data.password}' | base64 -d
+#
+#   - sign-up is off, so the admin account is the only way in;
+#   - the Service is a ClusterIP and there is no Ingress or LoadBalancer. The
+#     access path is `kubectl port-forward`, which goes through the apiserver
+#     and the kubelet rather than over the network, so reaching Grafana requires
+#     cluster credentials rather than merely being able to route to it.
+#
+# One datasource, not three: there is no Loki and no Elasticsearch on this
+# cluster -- the agent's only sink here is Cloud Logging, and the logagent
+# dashboard is Prometheus-only, so nothing is lost.
+#
+# allowUiUpdates is on, so a dashboard can still be edited in the browser; that
+# edit lands in Grafana's database, which is a volume. To keep it, export the
+# JSON back into deploy/dev/dashboards/.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: monitoring
+data:
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        uid: prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus.monitoring:9090
+        isDefault: true
+        jsonData:
+          # Must match Prometheus's scrape_interval: it is the floor Grafana
+          # uses for $__rate_interval and for a panel's minimum step. Left at
+          # 15s it would quietly smooth every panel back to 15s no matter how
+          # often the data actually arrived.
+          timeInterval: 5s
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: monitoring
+spec:
+  selector:
+    app: grafana
+  ports:
+    - {name: http, port: 3000, targetPort: http}
+---
+# Tells Grafana to read dashboards out of a directory rather than expecting
+# somebody to import them by hand.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-provider
+  namespace: monitoring
+data:
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: files
+        orgId: 1
+        type: file
+        disableDeletion: false
+        allowUiUpdates: true
+        updateIntervalSeconds: 30
+        options:
+          path: /etc/grafana/dashboards
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: monitoring
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grafana
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      securityContext:
+        runAsUser: 472
+        runAsGroup: 472
+        fsGroup: 472
+      containers:
+        - name: grafana
+          image: grafana/grafana:latest
+          env:
+            # There is a login here, unlike the development cluster's.
+            - {name: GF_AUTH_ANONYMOUS_ENABLED, value: "false"}
+            - {name: GF_AUTH_BASIC_ENABLED, value: "true"}
+            - {name: GF_USERS_ALLOW_SIGN_UP, value: "false"}
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: grafana-admin, key: password}
+            - {name: GF_ANALYTICS_REPORTING_ENABLED, value: "false"}
+            - {name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false"}
+            - {name: GF_USERS_DEFAULT_THEME, value: dark}
+            - {name: GF_USERS_DEFAULT_TIMEZONE, value: Europe/Berlin}
+            - {name: TZ, value: Europe/Berlin}
+          ports:
+            - {name: http, containerPort: 3000}
+          startupProbe:
+            httpGet: {path: /api/health, port: http}
+            periodSeconds: 1
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /api/health, port: http}
+          resources:
+            # 50m rather than the development cluster's 100m: the node is a
+            # single e2-medium and most of its 940m is already requested. The
+            # memory request is unchanged -- Grafana was OOM-killed at 256Mi
+            # while rendering, and the request is what the scheduler reserves.
+            requests: {cpu: "50m", memory: "512Mi"}
+            # No memory limit on purpose. A limit is a kill switch, not a
+            # budget: the kernel OOM-kills the container the moment it is
+            # crossed, with no warning and no chance to shed load. The request
+            # is what the scheduler needs, and a process that grows
+            # unexpectedly is better observed than executed.
+            limits: {cpu: "1"}
+          volumeMounts:
+            - {name: datasources, mountPath: /etc/grafana/provisioning/datasources}
+            - {name: dashboard-provider, mountPath: /etc/grafana/provisioning/dashboards}
+            - {name: dashboards, mountPath: /etc/grafana/dashboards}
+            - {name: data, mountPath: /var/lib/grafana}
+      volumes:
+        - name: datasources
+          configMap: {name: grafana-datasources}
+        - name: dashboard-provider
+          configMap: {name: grafana-dashboard-provider}
+        # Generated from deploy/dev/dashboards/; see the header. Optional so
+        # that Grafana still starts on a cluster where it has not been created.
+        - name: dashboards
+          configMap: {name: grafana-dashboards, optional: true}
+        - name: data
+          persistentVolumeClaim: {claimName: grafana-data}
+---
+# Survives the pod, and survives the node it was running on. An emptyDir does
+# neither: it belongs to the pod, so anything that replaces the pod -- a node
+# reboot, an image pull, an edit to this file -- starts again from nothing, and
+# every edited dashboard goes blank back to that moment.
+#
+# No storageClassName, so this takes the cluster's default -- standard-rwo, a
+# real balanced persistent disk. It is billed for as long as it exists:
+# deleting the namespace does not reclaim it, deleting the claim does.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: grafana-data
+  namespace: monitoring
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi

@@ -112,6 +112,18 @@ data:
       path: /var/lib/logagent/positions
       interval: 5s
     enrich:
+      # What makes the Grafana dashboard's per-workload panels and its App and
+      # Container filters have anything in them: without this the counters
+      # carry only the node and the pod they came from.
+      #
+      # It costs 17 series per container against a table of 4096 -- about 240
+      # containers, and series are never retired, so that is 240 ever seen
+      # rather than 240 at once. This cluster is one node running about twenty
+      # containers, so the ceiling is years away; on a node dense enough to
+      # produce fifty thousand lines a second, turn it off again. When the
+      # table does fill, the agent says so once and those counters stop moving
+      # while the logs carry on shipping.
+      workload_metrics: true
       kubernetes:
         enabled: true
         resync: 10m

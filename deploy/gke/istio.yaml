@@ -1,0 +1,41 @@
+# Istio on the GKE cluster, configured the way the routing example in
+# docs/config.md assumes: access logs on stdout, where the kubelet writes them
+# and logagent reads them.
+#
+#   istioctl install -y -f deploy/gke/istio.yaml
+#   kubectl label namespace <ns> istio-injection=enabled
+#   kubectl -n <ns> rollout restart deploy/<workload>
+#
+# The access log is left in Istio's own text format on purpose. It would be
+# less work for the agent as JSON, but reconfiguring every mesh to suit the log
+# agent is the wrong way round -- so logagent parses what Envoy writes by
+# default instead, with parse.text.rules pointing the "istio" parser at the
+# sidecar. That parser also handles the sidecar's own operational lines, which
+# are tab-separated and were never JSON in any configuration.
+#
+# WHY THE RESOURCE BLOCK. This differs from deploy/dev/istio.yaml in one place
+# and only one: istiod's request. The default is 500m CPU and 2Gi of memory,
+# sized for a mesh with real traffic in it. The kb-test node is a single
+# e2-medium -- 940m allocatable CPU and 2.7Gi of memory, of which the system
+# components already ask for 720m and 1.3Gi. There is about 220m left, so an
+# istiod asking for 500m does not get scheduled at all: it sits Pending with
+# "Insufficient cpu" and the mesh never comes up.
+#
+# 10m and 64Mi is what a control plane with no workloads in the mesh actually
+# uses. It is a request, not a limit, so istiod is free to burst above it when
+# a sidecar does connect -- what the number buys is a pod that schedules, and
+# what it costs is that under real mesh load this node would be the wrong place
+# to be running one anyway.
+apiVersion: install.istio.io/v1alpha1
+kind: IstioOperator
+spec:
+  profile: minimal
+  meshConfig:
+    accessLogFile: /dev/stdout
+  components:
+    pilot:
+      k8s:
+        resources:
+          requests:
+            cpu: 10m
+            memory: 64Mi

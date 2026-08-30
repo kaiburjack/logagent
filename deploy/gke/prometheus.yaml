@@ -1,0 +1,326 @@
+# A single Prometheus for the GKE cluster: what the agent says about itself,
+# and the alert rules that watch for the failures a counter cannot describe.
+#
+#   kubectl apply -f deploy/gke/prometheus.yaml
+#   kubectl -n monitoring port-forward svc/prometheus 9090:9090
+#   open http://localhost:9090/targets
+#
+# Discovery is by pod annotation -- prometheus.io/scrape, /port, /path -- which
+# is the convention logagent's own DaemonSet carries, so nothing here knows
+# anything specific about the agent.
+#
+# It is not exposed. The Service is a ClusterIP and there is no Ingress: this
+# has no authentication of any kind, and reaching it is reading every metric
+# the cluster produces. `kubectl port-forward` goes through the apiserver and
+# the kubelet rather than over the network, so it is the access path.
+#
+# THREE THINGS DIFFER FROM deploy/dev/prometheus.yaml, and nothing else does --
+# the scrape configuration and the alert rules are the same file, deliberately,
+# because a rule that fires here should be the one that was tested there.
+#
+#   1. The CPU request, 100m -> 50m. The node is a single e2-medium with 940m
+#      allocatable, most of which the system components and istiod have already
+#      asked for. 50m is a request, not a ceiling; the limit below is untouched.
+#   2. This comment.
+#   3. The storage note at the bottom: GKE provisions a real persistent disk
+#      through standard-rwo, where kind used a directory on the node.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: monitoring
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus
+rules:
+  - apiGroups: [""]
+    resources: [nodes, nodes/metrics, nodes/proxy, services, endpoints, pods]
+    verbs: [get, list, watch]
+  - nonResourceURLs: ["/metrics"]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: monitoring
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus
+  namespace: monitoring
+data:
+  logagent.rules.yml: |
+    # What a counter cannot tell you.
+    #
+    # These all watch the same shape of failure: a cache the agents enrich
+    # from that has quietly stopped being true. logagent_k8s_errors_total says
+    # a request failed, which is normal and self-healing; only elapsed time
+    # says the answer has been wrong for half an hour, which is not.
+    #
+    # It happened. A control plane lost the apiserver, retried correctly for
+    # thirty minutes -- twenty-six attempts, each a fresh connection timing out
+    # -- and logged one line about it, because the log is deliberately loud the
+    # first time and quiet after. Its pod cache stayed frozen at the snapshot
+    # from before, six agents went on enriching from it, and every pod created
+    # in that window reached the sinks with no labels at all.
+    groups:
+      - name: logagent-enrichment
+        rules:
+          # Five minutes. The watch asks for bookmarks and the apiserver sends
+          # about one a minute whether or not pods change, and each one moves
+          # this back to zero -- so a healthy watch sits near zero even on a
+          # cluster where nothing is happening, and five minutes is five missed
+          # bookmarks rather than a quiet afternoon. It is also inside the ten
+          # minute resync that would repair the cache by itself, so a firing
+          # rule means the repair is not happening either.
+          #
+          # `for` covers the restart: a process that has just started has a
+          # staleness of zero, so there is nothing to suppress there, but a
+          # scrape landing mid-relist should not page anyone.
+          - alert: LogagentEnrichmentStale
+            expr: logagent_k8s_stale_seconds > 300
+            for: 1m
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} has not heard from the apiserver in {{ $value | humanizeDuration }}"
+              description: >-
+                Its pod cache is frozen at whatever it last knew. Records still ship --
+                the paths give namespace, pod and container -- but every label-derived
+                field is stale, and pods created since are enriched with nothing at all.
+                Check the pod's log for "listing pods" and whether it can reach the
+                apiserver Service.
+
+          - alert: LogagentLogConfigStale
+            expr: logagent_cp_logconfig_stale_seconds > 300
+            for: 1m
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} has not heard from the apiserver about LogConfigs in {{ $value | humanizeDuration }}"
+              description: >-
+                The compiled rule document the fleet routes by is frozen. A LogConfig
+                edited since has not reached any agent, so what the cluster collects is
+                what it collected before the change.
+
+          # The other hop. An agent that has lost its control plane keeps the
+          # slice it was last given, which goes stale the same way and for the
+          # same reasons -- and this gauge already existed, which is where the
+          # one above came from.
+          - alert: LogagentControlPlaneStale
+            expr: logagent_cp_client_stale_seconds > 300
+            for: 1m
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} has not heard from the control plane in {{ $value | humanizeDuration }}"
+              description: >-
+                This agent's pod metadata is frozen. Check whether the control plane is
+                up and whether this node can reach it.
+
+  prometheus.yml: |
+    global:
+      # 5s. This is a development cluster with one node and a handful of
+      # targets, where the point of the metrics is watching a change land --
+      # and at 15s a burst that lasts twenty seconds is three points.
+      #
+      # It costs three times the samples. The 4GB cap below, not the 15d, is
+      # what will end up terminating retention at this rate.
+      scrape_interval: 5s
+      evaluation_interval: 5s
+
+    # Alerting rules live beside this file in the same ConfigMap, so they
+    # arrive at /etc/prometheus with it and need no second volume.
+    #
+    # There is no Alertmanager in this cluster: a firing rule shows up at
+    # /alerts and notifies nobody. That is deliberate rather than unfinished --
+    # the rule is the artefact worth having, and it is what would be shipped to
+    # a cluster that does have somewhere to send it.
+    rule_files:
+      - logagent.rules.yml
+
+    scrape_configs:
+      # Prometheus itself. Its storage is a real volume now and its sample rate
+      # tripled, so how fast the database is growing is a question somebody
+      # will want answered before the disk answers it for them.
+      - job_name: prometheus
+        static_configs:
+          - targets: [localhost:9090]
+
+      # Per-container CPU and memory, from each kubelet's cAdvisor. Scraped
+      # through the apiserver proxy rather than the kubelet directly, so that
+      # one RBAC rule covers it and no kubelet certificate has to be trusted.
+      - job_name: kubernetes-cadvisor
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        authorization:
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        kubernetes_sd_configs:
+          - role: node
+        relabel_configs:
+          - action: labelmap
+            regex: __meta_kubernetes_node_label_(.+)
+          - target_label: __address__
+            replacement: kubernetes.default.svc:443
+          - source_labels: [__meta_kubernetes_node_name]
+            regex: (.+)
+            target_label: __metrics_path__
+            replacement: /api/v1/nodes/$1/proxy/metrics/cadvisor
+
+      # Node-level CPU and memory, from the kubelet's own summary metrics.
+      - job_name: kubernetes-kubelet
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        authorization:
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        kubernetes_sd_configs:
+          - role: node
+        relabel_configs:
+          - action: labelmap
+            regex: __meta_kubernetes_node_label_(.+)
+          - target_label: __address__
+            replacement: kubernetes.default.svc:443
+          - source_labels: [__meta_kubernetes_node_name]
+            regex: (.+)
+            target_label: __metrics_path__
+            replacement: /api/v1/nodes/$1/proxy/metrics/resource
+
+      - job_name: kubernetes-pods
+        kubernetes_sd_configs:
+          - role: pod
+        relabel_configs:
+          # Only pods that ask to be scraped.
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+            action: replace
+            target_label: __metrics_path__
+            regex: (.+)
+          # Rewrite the address to the annotated port.
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_namespace]
+            action: replace
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            action: replace
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_node_name]
+            action: replace
+            target_label: node
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: monitoring
+spec:
+  selector:
+    app: prometheus
+  ports:
+    - {name: http, port: 9090, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: monitoring
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      serviceAccountName: prometheus
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+      containers:
+        - name: prometheus
+          image: prom/prometheus:latest
+          env:
+            - {name: TZ, value: Europe/Berlin}
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            # Two hours was all an emptyDir could usefully hold. With a
+            # volume behind it the useful question is how far back you want to
+            # look, bounded by size so it cannot fill the node.
+            - --storage.tsdb.retention.time=15d
+            - --storage.tsdb.retention.size=4GB
+            - --web.enable-lifecycle
+          ports:
+            - {name: http, containerPort: 9090}
+          startupProbe:
+            httpGet: {path: /-/ready, port: http}
+            periodSeconds: 1
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /-/ready, port: http}
+          resources:
+            requests: {cpu: "50m", memory: "256Mi"}
+            # No memory limit on purpose. A limit is a kill switch, not a
+            # budget: the kernel OOM-kills the container the moment it is
+            # crossed, with no warning and no chance to shed load. This
+            # machine has headroom, the request is what the scheduler
+            # needs, and a process that grows unexpectedly is better
+            # observed than executed.
+            limits: {cpu: "2"}
+          volumeMounts:
+            - {name: config, mountPath: /etc/prometheus}
+            - {name: data, mountPath: /prometheus}
+      volumes:
+        - name: config
+          configMap: {name: prometheus}
+        - name: data
+          persistentVolumeClaim: {claimName: prometheus-data}
+---
+# Survives the pod, and survives the node restarting under it. An emptyDir does
+# neither: it belongs to the pod, so anything that replaces the pod -- a node
+# reboot, an image pull, an edit to this file -- starts again from nothing, and
+# every dashboard goes blank back to that moment.
+#
+# No storageClassName, so this takes the cluster's default -- standard-rwo,
+# a real balanced persistent disk through the PD CSI driver. It outlives the
+# node entirely, and it is billed for as long as it exists: deleting the
+# namespace does not reclaim it, deleting the claim does.
+#
+# 6Gi against a 4GB retention cap, which is what actually terminates retention
+# here long before the 15 days do.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prometheus-data
+  namespace: monitoring
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 6Gi
