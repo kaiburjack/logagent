@@ -10,7 +10,20 @@ typedef struct {
     size_t      len;
     size_t      i;
     bool        failed;
+    /* Storage the next value_new() takes instead of allocating its own, so an
+     * object's member and that member's value come out of one arena_alloc
+     * rather than two. Set immediately before the parse_value() that should
+     * use it and cleared by whoever set it, so it can never be inherited by a
+     * recursive call that did not ask for it. */
+    json_value *pending;
 } jparser;
+
+/* A member and its value, adjacent, which is the whole point: the two are
+ * always allocated together and always live and die together. */
+typedef struct {
+    json_member m;
+    json_value  v;
+} member_slot;
 
 static json_value *parse_value(jparser *p, int depth);
 
@@ -21,7 +34,11 @@ static json_value *value_new(jparser *p, json_kind kind)
      * aggregate kinds start their arm empty here because their parsers
      * append into it; every scalar parser writes its arm whole before the
      * node is returned to anybody. */
-    json_value *v = arena_alloc(p->a, sizeof(*v));
+    json_value *v = p->pending;
+    if (v)
+        p->pending = NULL;
+    else
+        v = arena_alloc(p->a, sizeof(*v));
     if (!v) {
         p->failed = true;
         return NULL;
@@ -514,15 +531,23 @@ static json_value *parse_object(jparser *p, int depth)
             return NULL;
         p->i++;
 
-        json_value *val = parse_value(p, depth + 1);
-        if (!val)
-            return NULL;
-
-        json_member *m = arena_alloc(p->a, sizeof(*m));
-        if (!m) {
+        member_slot *slot = arena_alloc(p->a, sizeof(*slot));
+        if (!slot) {
             p->failed = true;
             return NULL;
         }
+
+        /* Offered to the value about to be parsed. A scalar takes it; a nested
+         * object or array takes it too, for its own node, and allocates its
+         * children as it goes. Cleared here either way -- an arm that failed
+         * before value_new() must not leave it for somebody else. */
+        p->pending        = &slot->v;
+        json_value *val   = parse_value(p, depth + 1);
+        p->pending        = NULL;
+        if (!val)
+            return NULL;
+
+        json_member *m = &slot->m;
         m->key     = key;
         m->key_len = key_len;
         m->value   = val;
