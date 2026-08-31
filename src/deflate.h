@@ -6,12 +6,14 @@
  *
  * WHY THIS EXISTS AT ALL, when src/snappy.c is already here. The OTLP sink
  * sends protobuf that repeats every attribute key on every record, and what
- * that costs is measurable: 647 bytes a record raw, 30 gzipped. Snappy on the
- * same bytes manages about a quarter of what gzip does -- its matches are
- * byte-aligned copies with no entropy coding behind them, which is exactly the
- * redundancy this payload is made of. And snappy is not an option regardless:
- * an OTLP receiver accepts gzip, the specification names no other, and Loki's
- * OTLP endpoint answers 400 to a snappy body.
+ * that costs is measurable: 647 bytes a record raw against 30 gzipped when
+ * batches are full, and 450 against 147 on a quiet node whose batches close on
+ * the timer with seven records in them. Snappy on the same bytes manages about
+ * a quarter of what gzip does -- its matches are byte-aligned copies with no
+ * entropy coding behind them, which is exactly the redundancy this payload is
+ * made of. And snappy is not an option regardless: an OTLP receiver accepts
+ * gzip, the specification names no other, and Loki's OTLP endpoint answers 400
+ * to a snappy body.
  *
  * WHY FIXED HUFFMAN AND NOT DYNAMIC. Dynamic blocks carry their own code
  * tables, which is another three hundred lines to build, length-limit and

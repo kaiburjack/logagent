@@ -244,15 +244,19 @@ data:
       # collector to talk to and so the fleet exercises the sink continuously
       # rather than only when a check runs.
       #
-      # Uncompressed on purpose, and only here. gzip is the default and is
-      # right everywhere a request crosses a network -- 647 bytes a record
-      # against 30, measured. Inside one kind node it buys nothing and costs
-      # the deflate pass, and turning it off is also the only way this cluster
-      # exercises the path where it is off.
+      # gzip, which is the default and is spelled out because this sink was
+      # briefly configured the other way. An OTLP request repeats every
+      # attribute key on every record, so it is bulky raw and compresses
+      # extremely well: on this cluster's own traffic, 450 bytes a record
+      # becomes a fraction of that.
+      #
+      # The uncompressed path is still covered -- scripts/otel-check.sh runs
+      # both and asserts the ratio between them -- so having the fleet
+      # exercise it too bought nothing that a check does not.
       - name: otlp
         type: otlp
         url: http://otelcol.otel-dev:4318
-        compression: none
+        compression: gzip
         batch_entries: 1000
         batch_bytes: 4MB
         batch_timeout: 500ms

@@ -1169,9 +1169,10 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
     os->loop     = l;
     os->use_grpc = sc->grpc;
     /* On unless it was turned off. An OTLP request repeats every attribute key
-     * on every record, and the measured cost of not compressing it is more
-     * than an order of magnitude -- 647 bytes a record against about 31. A
-     * default that has to be discovered is a default that is wrong. */
+     * on every record, and not compressing it costs between three times and
+     * twenty -- the spread is how full the batches are, not how good the
+     * compressor is; see docs/config.md. A default that has to be discovered
+     * is a default that is wrong. */
     os->gzip             = sc->compression != SINK_COMPRESS_NONE;
     if (os->gzip && !(os->gz = gzip_new()))
         goto fail;

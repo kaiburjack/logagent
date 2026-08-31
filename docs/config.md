@@ -1226,8 +1226,14 @@ would turn "send less" into "lose the record".
     compression: gzip     # the default
 ```
 
-On by default, and the difference is not marginal. Measured against the
-development cluster on twenty thousand Envoy-shaped JSON lines:
+On by default, because an OTLP request repeats every attribute key on every
+record -- which makes it bulky raw and extremely compressible.
+
+How much it saves depends almost entirely on **how full the batches are**, and
+the two measurements below are far apart for that reason alone. Both are real;
+neither is the number to quote on its own.
+
+Twenty thousand Envoy-shaped JSON lines, arriving fast enough to fill batches:
 
 | | bytes/record |
 |---|---|
@@ -1235,10 +1241,24 @@ development cluster on twenty thousand Envoy-shaped JSON lines:
 | OTLP, uncompressed | 647 |
 | OTLP + gzip | 30 |
 
-An OTLP request repeats every attribute key on every record, which makes it
-bulky raw and extremely compressible. For comparison the Loki sink, whose
-format writes labels once per stream and is already dense, manages 56 bytes a
-record with snappy.
+The development cluster's own mixed traffic -- nginx, varnish, Java stack
+traces, Istio access logs across several namespaces -- on nodes quiet enough
+that `batch_timeout` closes a batch after about seven records:
+
+| | bytes/record |
+|---|---|
+| OTLP, uncompressed | 450 |
+| OTLP + gzip | 147 |
+
+Twenty-one times against three. Seven records is very little for deflate to
+work with: the gzip wrapper alone is eighteen bytes, and the match finder has
+almost no history behind it before the member ends. A busy node sits nearer the
+first table than the second, because its batches fill rather than time out --
+so if the ratio matters more than delivery latency, `batch_timeout` is the
+setting to reach for, not this one.
+
+For comparison the Loki sink, whose format writes labels once per stream and is
+already dense, manages 56 bytes a record with snappy on the first workload.
 
 It has to be gzip: an OTLP receiver accepts it, the specification names no
 other, and Loki's OTLP endpoint answers 400 to a snappy body. `compression:
