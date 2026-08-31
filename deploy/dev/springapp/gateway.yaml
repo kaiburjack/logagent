@@ -48,6 +48,16 @@ spec:
             # point. Naming the pod IP would skip the mesh.
             - {name: LOGDEMO_UPSTREAM, value: "http://logdemo:8080"}
             - {name: TZ, value: Europe/Berlin}
+            # Keep connections alive rather than closing them under load.
+            # Tomcat's default is to close a connection after 100 requests and
+            # after 20s idle; at a few hundred requests a second through the
+            # mesh that churns sockets fast enough for the caller's sidecar to
+            # run its ephemeral ports into TIME_WAIT and start answering
+            # "Cannot assign requested address". Unlimited requests per
+            # connection, and long enough idle that a pool survives a lull.
+            - {name: SERVER_TOMCAT_MAX_KEEP_ALIVE_REQUESTS, value: "-1"}
+            - {name: SERVER_TOMCAT_KEEP_ALIVE_TIMEOUT, value: "300000"}
+            - {name: SERVER_TOMCAT_CONNECTION_TIMEOUT, value: "60000"}
             # Spring relaxed binding maps LOGDEMO_UPSTREAM onto this, but
             # saying it outright means the manifest and the code use the same
             # name.

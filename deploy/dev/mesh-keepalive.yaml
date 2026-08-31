@@ -1,0 +1,59 @@
+# Connection reuse for everything in the demo namespace.
+#
+# Under load the gateway's sidecar started answering
+#
+#   503 URX,UF upstream_reset_before_response_started{
+#     immediate_connect_error: Cannot_assign_requested_address}
+#
+# which is EADDRNOTAVAIL: it had run out of ephemeral source ports opening
+# connections to logdemo. A netns has about twenty-eight thousand of them and
+# a closed one sits in TIME_WAIT for sixty seconds, so roughly four hundred
+# and seventy new connections a second is the ceiling -- and the load generator
+# was asking for five hundred requests a second. One connection per request and
+# the arithmetic runs out.
+#
+# The fix is on both sides of that hop and neither of them is the agent's:
+#
+#   - Tomcat, in the deployment manifests, told to stop closing a connection
+#     after a hundred requests. That is the server end deciding to hang up.
+#   - Envoy, here, told to hold its upstream pool open and to keep the sockets
+#     in it alive rather than letting an idle one go and dialling again.
+#
+# Applied namespace-wide rather than per service, because every workload in
+# here is either making or receiving that kind of traffic.
+#
+#   kubectl apply -f deploy/dev/mesh-keepalive.yaml
+#
+# This is a development cluster running a deliberately silly request rate at a
+# single node. The numbers below are sized for that and are not advice for a
+# real deployment, where the interesting question is usually the opposite one:
+# how few connections a service should accept.
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: demo-keepalive
+  namespace: demo
+spec:
+  # Every service in the namespace, including the gateway calling logdemo,
+  # which is the hop that was failing.
+  host: "*.demo.svc.cluster.local"
+  trafficPolicy:
+    connectionPool:
+      tcp:
+        # Well above what the load needs, so the pool is bounded by the
+        # workload rather than by this number.
+        maxConnections: 1024
+        # Keep the sockets in the pool from being reaped as idle, and notice
+        # a peer that has gone away rather than discovering it on a request.
+        tcpKeepalive:
+          time: 60s
+          interval: 10s
+          probes: 3
+      http:
+        # 0 is unlimited: a pooled connection carries requests until something
+        # closes it, which is the whole point here.
+        maxRequestsPerConnection: 0
+        http1MaxPendingRequests: 1024
+        # Long enough that a pause in the load does not empty the pool and
+        # make the next burst dial everything again.
+        idleTimeout: 300s
