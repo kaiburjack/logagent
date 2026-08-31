@@ -28,6 +28,14 @@ struct grpc_client {
 
     grpc_done_fn done;
     void        *ud;
+
+    /* What the caller says its messages are already compressed with, or empty
+     * for the identity encoding every call used before this existed. */
+    char encoding[32];
+
+    /* Borrowed; see grpc_set_metadata(). */
+    const grpc_md *md;
+    size_t         md_count;
 };
 
 /* ------------------------------------------------------------- decoding -- */
@@ -277,6 +285,20 @@ void grpc_free(grpc_client *gc)
     free(gc);
 }
 
+void grpc_set_metadata(grpc_client *gc, const grpc_md *md, size_t count)
+{
+    gc->md       = md;
+    gc->md_count = count > GRPC_MAX_METADATA ? GRPC_MAX_METADATA : count;
+}
+
+void grpc_set_encoding(grpc_client *gc, const char *enc)
+{
+    if (!enc || strcmp(enc, "identity") == 0)
+        gc->encoding[0] = '\0';
+    else
+        str_copy(gc->encoding, sizeof(gc->encoding), enc);
+}
+
 uint64_t grpc_tick(grpc_client *gc, uint64_t now_ms)
 {
     return h2_tick(gc->h2, now_ms);
@@ -290,13 +312,20 @@ bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const ch
     if (msg_len > 0xffffffffu)
         return false;
 
-    gc->prefix[0] = 0; /* not compressed */
+    /* The frame's first byte says whether this message is compressed and the
+     * header below says with what. Both come from the caller's declaration,
+     * because the caller is the one holding the buffer and the one that
+     * compressed it. */
+    gc->prefix[0] = gc->encoding[0] ? 1 : 0;
     gc->prefix[1] = (char)((msg_len >> 24) & 0xff);
     gc->prefix[2] = (char)((msg_len >> 16) & 0xff);
     gc->prefix[3] = (char)((msg_len >> 8) & 0xff);
     gc->prefix[4] = (char)(msg_len & 0xff);
 
-    h2_header hdrs[8];
+    /* method, path, content-type, te, grpc-accept-encoding, user-agent, and
+     * optionally authorization and grpc-encoding -- then whatever metadata the
+     * caller added. */
+    h2_header hdrs[8 + GRPC_MAX_METADATA];
     uint32_t  nh = 0;
 
     hdrs[nh++] = (h2_header){ ":method", "POST" };
@@ -316,6 +345,10 @@ bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const ch
      * compressor for a saving that TLS record compression does not give and
      * that the batch's own encoding already got most of. */
     hdrs[nh++] = (h2_header){ "grpc-accept-encoding", "identity" };
+    if (gc->encoding[0])
+        hdrs[nh++] = (h2_header){ "grpc-encoding", gc->encoding };
+    for (size_t i = 0; i < gc->md_count; i++)
+        hdrs[nh++] = (h2_header){ gc->md[i].name, gc->md[i].value };
     hdrs[nh++] = (h2_header){ "user-agent", "logagent/" LOGAGENT_VERSION " grpc-c/0" };
 
     if (bearer) {

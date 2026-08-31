@@ -604,6 +604,14 @@ bench-redact: tests/bench/bench_redact.c src/redact.c src/util.c
 # build's own objects, so run it from a plain build, not an ASAN one.
 # Built from sources, like bench-redact above and for the same reason: a
 # sanitised build directory must not be able to hand it instrumented objects.
+# The compressor the OTLP sink puts in front of every request. Built from
+# sources for the same reason as the two above: it is measured on its own, not
+# as part of a build that happens to have it.
+bench-gzip: tests/bench/bench_gzip.c src/deflate.c src/util.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) -O3 $(WARNINGS) -o $(BUILD)/bench_gzip $^
+	$(BUILD)/bench_gzip
+
 bench-proto: tests/bench/bench_proto.c src/proto.c src/util.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -O3 $(WARNINGS) -o $(BUILD)/bench_proto $^

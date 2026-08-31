@@ -239,8 +239,29 @@ data:
         batch_entries: 200
         batch_timeout: 2s
 
+      # OpenTelemetry, to the collector in deploy/dev/otelcol.yaml, which
+      # forwards to the same Loki. Here so that scripts/otel-check.sh has a
+      # collector to talk to and so the fleet exercises the sink continuously
+      # rather than only when a check runs.
+      #
+      # Uncompressed on purpose, and only here. gzip is the default and is
+      # right everywhere a request crosses a network -- 647 bytes a record
+      # against 30, measured. Inside one kind node it buys nothing and costs
+      # the deflate pass, and turning it off is also the only way this cluster
+      # exercises the path where it is off.
+      - name: otlp
+        type: otlp
+        url: http://otelcol.otel-dev:4318
+        compression: none
+        batch_entries: 1000
+        batch_bytes: 4MB
+        batch_timeout: 500ms
+        # A fact the cluster cannot tell the agent.
+        resource_attributes:
+          deployment.environment: dev
+
     # Only the probes namespace goes to Cloud Logging, and it goes to all
-    # three. Two lines a second with a level on each is enough to prove
+    # four. Two lines a second with a level on each is enough to prove
     # severity mapping, jsonPayload and insertId, where routing the whole
     # cluster there would be six thousand a second into a billed API for no
     # more information.
@@ -250,8 +271,8 @@ data:
     # is what a full node's throughput does to a single node's write queue --
     # which is exactly the 429 the sink settles document by document.
     routes:
-      - { match: { namespace: probes }, sinks: [loki, gcp, es] }
-      - { match: {}, sinks: [loki, es] }
+      - { match: { namespace: probes }, sinks: [loki, gcp, es, otlp] }
+      - { match: {}, sinks: [loki, es, otlp] }
 
     telemetry:
       listen: 0.0.0.0:9550

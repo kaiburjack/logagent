@@ -118,4 +118,8 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node);
  * leaves those fields out. */
 sink *sink_es_new(const sink_config *sc, evloop *l, const char *node);
 
+/* node becomes the k8s.node.name resource attribute on every record. An empty
+ * or missing one simply leaves it out. */
+sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node);
+
 #endif /* LOGAGENT_SINK_H */

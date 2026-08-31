@@ -19,7 +19,8 @@ int main(void)
         { "multiline", suite_multiline },
         { "parse", suite_parse },   { "route", suite_route },
         { "config", suite_config },   { "proto", suite_proto },
-        { "snappy", suite_snappy }, { "text", suite_text },
+        { "snappy", suite_snappy },
+        { "deflate", suite_deflate }, { "text", suite_text },
         { "podcache", suite_podcache },
         { "overlay", suite_overlay },
         { "logconfig", suite_logconfig },
@@ -29,6 +30,7 @@ int main(void)
         { "redact", suite_redact },
         { "checkpoint", suite_checkpoint },
         { "es", suite_es },
+        { "otlp", suite_otlp },
         { "httplog", suite_httplog },
         { "cpustat", suite_cpustat },
     };

@@ -78,4 +78,13 @@ void test_failf(const char *file, int line, const char *fmt, ...);
  * body whose declared length does not match what came out. */
 bool snappy_ref_uncompress(const char *in, size_t n, buf *out);
 
+/* The same for src/deflate.c: a gzip member taken apart according to RFC 1952
+ * and RFC 1951, not according to the encoder that wrote it. Handles the fixed
+ * and stored block types, which are the two that encoder emits, and refuses a
+ * dynamic one rather than pretending to read it.
+ *
+ * The CRC and the length in the trailer are both checked, so a stream that
+ * inflates to the wrong bytes fails here rather than somewhere quieter. */
+bool gzip_ref_uncompress(const char *in, size_t n, buf *out);
+
 #endif /* LOGAGENT_TEST_H */

@@ -1,0 +1,64 @@
+/* deflate.h -- just enough DEFLATE to gzip a request body.
+ *
+ * One direction only, and one block type: fixed-Huffman DEFLATE (RFC 1951
+ * section 3.2.6) inside a gzip wrapper (RFC 1952). Nothing here decompresses,
+ * because nothing the agent receives is compressed.
+ *
+ * WHY THIS EXISTS AT ALL, when src/snappy.c is already here. The OTLP sink
+ * sends protobuf that repeats every attribute key on every record, and what
+ * that costs is measurable: 647 bytes a record raw, 30 gzipped. Snappy on the
+ * same bytes manages about a quarter of what gzip does -- its matches are
+ * byte-aligned copies with no entropy coding behind them, which is exactly the
+ * redundancy this payload is made of. And snappy is not an option regardless:
+ * an OTLP receiver accepts gzip, the specification names no other, and Loki's
+ * OTLP endpoint answers 400 to a snappy body.
+ *
+ * WHY FIXED HUFFMAN AND NOT DYNAMIC. Dynamic blocks carry their own code
+ * tables, which is another three hundred lines to build, length-limit and
+ * emit, for something in the range of ten to twenty-five per cent. Fixed
+ * blocks need no tables at all: the codes are in the RFC. That is the trade
+ * taken here, and it is a trade rather than a shortcut because the number it
+ * is measured against is snappy's, not zlib's.
+ *
+ * The output is a complete gzip member, so it is what `Content-Encoding: gzip`
+ * means and what `gunzip` reads.
+ */
+#ifndef LOGAGENT_DEFLATE_H
+#define LOGAGENT_DEFLATE_H
+
+#include <stddef.h>
+
+#include "util.h"
+
+/* The match finder's tables, which are the whole of a compressor's state.
+ *
+ * They are a hundred and twenty-eight kilobytes and they are the reason this
+ * is a handle rather than a bare function like snappy's: built per call they
+ * were an allocation, a free and a clear of all of it on every batch, which on
+ * a small export was measurable against the compression itself. One per sink,
+ * made once.
+ *
+ * Not thread-safe, and it does not need to be: a sink is driven from one event
+ * loop and compresses one batch at a time. */
+typedef struct gzip_ctx gzip_ctx;
+
+gzip_ctx *gzip_new(void);
+void      gzip_free(gzip_ctx *ctx);
+
+/* An upper bound on what gzip_compress() appends for `n` bytes of input.
+ *
+ * Fixed-Huffman codes every byte in eight or nine bits, so the stream can grow
+ * -- a run of bytes above 143 costs nine bits each. The bound is that worst
+ * case plus the gzip header, the trailer and the block header. */
+size_t gzip_max_compressed_len(size_t n);
+
+/* Appends one complete gzip member covering `in`. Returns 0, or -1 if the
+ * buffer could not grow. An empty input is legal and produces a valid empty
+ * member, which is what a receiver expects for an empty body rather than no
+ * body at all.
+ *
+ * Calls are independent: nothing of one input is used to compress the next,
+ * so every member stands alone and can be decompressed alone. */
+int gzip_compress(gzip_ctx *ctx, buf *out, const char *in, size_t n);
+
+#endif /* LOGAGENT_DEFLATE_H */

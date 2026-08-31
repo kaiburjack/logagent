@@ -1,0 +1,1302 @@
+/* sink_otlp.c -- OpenTelemetry logs, over OTLP/HTTP or OTLP/gRPC.
+ *
+ *   records --> group by source --> ResourceLogs --> protobuf --> http or grpc
+ *                     |                  |
+ *                     |                  +-- Resource: k8s.*, service.*
+ *                     +-- one group per (file, workload generation)
+ *
+ * One sink, many destinations. OTLP is what a collector speaks and what every
+ * vendor behind one accepts, so this is the sink that reaches Grafana Cloud,
+ * Honeycomb, Datadog, Splunk and the rest without one of them being named
+ * anywhere in this file.
+ *
+ * TWO TRANSPORTS, ONE MESSAGE. OTLP/HTTP posts an ExportLogsServiceRequest to
+ * /v1/logs as application/x-protobuf; OTLP/gRPC sends the identical bytes to
+ * LogsService/Export. So the encoder is written once and only the send and
+ * the answer differ. HTTP is the default because it is the one every build
+ * can speak: gRPC needs nghttp2, and config.c refuses `transport: grpc`
+ * without it rather than quietly downgrading.
+ *
+ * WHAT MAKES THIS SINK DIFFERENT from the other three:
+ *
+ * 1. The request is *grouped*. ResourceLogs carries one Resource and the
+ *    records that share it, so a batch spanning two containers is two groups
+ *    -- and the pod identity is written once per group rather than once per
+ *    record. That is the Loki sink's problem exactly, and this is the Loki
+ *    sink's answer: recs[] in arrival order, next[] threading each group, and
+ *    the group resolved *before* the record leaves the queue.
+ *
+ * 2. Nothing is settled per record. A partial success names how many records
+ *    were refused and never which, and the specification says not to retry it
+ *    -- so a batch is delivered, dropped, or tried again whole. That is
+ *    Loki's shape, not the Elasticsearch sink's.
+ *
+ * 3. The request has a hard ceiling. A collector's OTLP receiver takes 4 MiB
+ *    by default, and it is *its* setting, not ours. So admission stops on an
+ *    estimate of the encoded size rather than on the record footprint alone,
+ *    which is what keeps a request under a limit we cannot see.
+ *
+ * Everything else -- the state machine, the backoff, the flush, the ownership
+ * rules -- is the Loki sink's shape, deliberately.
+ */
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cri.h"
+#include "deflate.h"
+#include "grpc.h"
+#include "http.h"
+#include "log.h"
+#include "loop.h"
+#include "metrics.h"
+#include "otlpwire.h"
+#include "proto.h"
+#include "record.h"
+#include "sink.h"
+#include "source.h"
+#include "util.h"
+#include "workload.h"
+
+/* Groups held in one batch. Beyond this the batch goes early rather than
+ * growing: a group costs its whole Resource block on the wire, and a node
+ * rarely has more than a few dozen live containers. */
+#define OTLP_MAX_GROUPS 64
+
+/* The receiver's limit is 4 MiB by default and belongs to the receiver, so
+ * this sits under it with room for the estimate below to be wrong. A record
+ * whose own estimate passes OTLP_MAX_RECORD can never fit in any batch and is
+ * dropped on its own rather than wedging the queue behind it. */
+#define OTLP_MAX_REQUEST (3u * 1024 * 1024)
+#define OTLP_MAX_RECORD  (1u * 1024 * 1024)
+
+/* A response is a count and a sentence. Anything larger is a receiver that has
+ * misunderstood us, and reading it would not help. */
+#define OTLP_MAX_RESPONSE (64u * 1024)
+
+#define OTLP_BACKOFF_BASE   500u
+#define OTLP_BACKOFF_MAX    30000u
+#define OTLP_COMPLAIN_EVERY 10
+
+/* An attribute value past this is cut on a UTF-8 boundary. Same reasoning as
+ * the Elasticsearch sink's: a runaway field should cost its own value and not
+ * the batch it travels in. */
+#define OTLP_ATTR_MAX 1024
+
+/* Resource attributes, from the OpenTelemetry semantic conventions. Every one
+ * of these is Stable in the registry -- deliberately, because a sink that
+ * emitted a name still under development would have to be changed under the
+ * dashboards built on it. */
+#define A_K8S_NAMESPACE "k8s.namespace.name"
+#define A_K8S_POD       "k8s.pod.name"
+#define A_K8S_POD_UID   "k8s.pod.uid"
+#define A_K8S_CONTAINER "k8s.container.name"
+#define A_K8S_NODE      "k8s.node.name"
+#define A_K8S_CLUSTER   "k8s.cluster.name"
+#define A_SERVICE_NAME  "service.name"
+#define A_SERVICE_NS    "service.namespace"
+#define A_SERVICE_INST  "service.instance.id"
+
+/* Record attributes. log.file.path and log.iostream are *record* attributes
+ * and not resource ones -- the conventions say so, and they are right: two
+ * streams of one container share a Resource and differ by these. */
+#define A_LOG_FILE    "log.file.path"
+#define A_LOG_STREAM  "log.iostream"
+#define A_LOG_RECORD_ "log.record."
+
+/* The names a lifted field is read as a trace or span id under. Both spellings
+ * because Istio writes one and the W3C header writes the other. */
+static const char *const TRACE_KEYS[] = { "trace_id", "traceId" };
+static const char *const SPAN_KEYS[]  = { "span_id", "spanId" };
+
+typedef enum {
+    OTLP_IDLE = 0, /* accumulating */
+    OTLP_INFLIGHT, /* an export is waiting for its verdict */
+    OTLP_BACKOFF,  /* an export failed; the same payload goes again later */
+} otlp_state;
+
+typedef struct {
+    /* What makes two records share a Resource. The inode catches a source
+     * struct reused at the same address for a different file; the generation
+     * catches a pod relabelled under a running batch, which changes
+     * service.name and so must start a new group. */
+    const source *src;
+    ino_t         ino;
+    uint32_t      wgen;
+    int           head, tail; /* indices into recs[], linked through next[] */
+} otlp_group;
+
+typedef struct {
+    sink         base;
+    evloop      *loop;
+    http_client *http;
+    grpc_client *grpc;
+
+    char  path[512]; /* /v1/logs, or the gRPC method */
+    char  node[256];
+    char *cluster;
+    bool  use_grpc;
+
+    /* Headers, owned: these point into the configuration's YAML arena, and a
+     * reload frees that arena underneath a sink that is never rebuilt. */
+    char    *header_names[SINK_MAX_HEADERS];
+    char    *header_values[SINK_MAX_HEADERS];
+    uint32_t header_count;
+    char    *header_file;
+    /* Read from header_file, one "Name: value" line each. Kept apart from the
+     * literals above so a re-read replaces only what came from the Secret. */
+    char    *secret_names[SINK_MAX_HEADERS];
+    char    *secret_values[SINK_MAX_HEADERS];
+    uint32_t secret_count;
+    bool     secret_complained;
+
+    /* The literal headers and the Secret's, as one borrowed list for the gRPC
+     * client. Rebuilt whenever either half changes, because grpc_set_metadata
+     * keeps the pointer rather than a copy. */
+    grpc_md  grpc_meta[2 * SINK_MAX_HEADERS];
+    uint32_t grpc_meta_count;
+
+    char    *attr_names[SINK_MAX_RESOURCE_ATTRS];
+    char    *attr_values[SINK_MAX_RESOURCE_ATTRS];
+    uint32_t attr_count;
+
+    sink_body_mode body_mode;
+    bool           lift_nulls;
+    uint32_t       batch_entries;
+    uint64_t       batch_bytes;
+    uint64_t       batch_timeout_ms;
+
+    otlp_state state;
+
+    record   **recs;
+    int       *next;
+    uint32_t   rec_count;
+    uint64_t   rec_bytes;
+    /* What the encoded request is expected to weigh. Admission stops on this
+     * rather than on rec_bytes, because the receiver's limit is on the wire
+     * and rec_bytes is not. */
+    uint64_t   est_bytes;
+    uint64_t   first_added_ms;
+    otlp_group groups[OTLP_MAX_GROUPS];
+    uint32_t   group_count;
+    bool       groups_full;
+    bool       flush_now;
+    bool       oversized_warned;
+
+    /* The InstrumentationScope block, built once: it is the same bytes in
+     * every group of every batch for the life of the process. */
+    buf scope;
+    /* Working memory, reused across groups within a batch: the encoded
+     * records of the group being written, and the group's Resource. */
+    buf run;
+    buf resource;
+    /* An attribute's key and value, when either had to be repaired before it
+     * could go into a proto3 string. Two buffers because one attribute can
+     * need both at once, and the second would otherwise overwrite the first. */
+    buf fixup_key;
+    buf fixup_val;
+
+    /* The encoded request, and its gzipped form. Both are kept across a retry
+     * because the retry path re-sends the same bytes rather than encoding
+     * again -- a buffer freed underneath one would be sending freed memory. */
+    buf body;
+    buf packed;
+    bool gzip;
+    /* The compressor's match tables, made once. See deflate.h: they are a
+     * hundred and twenty-eight kilobytes and rebuilding them per batch was
+     * measurable against the compression itself. */
+    gzip_ctx *gz;
+
+    uint32_t    attempt;
+    uint64_t    sent_at;
+    uint64_t    next_try_ms;
+    uint64_t    batch_started_ms;
+    loop_timer *timer;
+
+    metric *m_exports;
+    metric *m_retries;
+    metric *m_bytes;
+    metric *m_rejected;
+} otlp_sink;
+
+/* ------------------------------------------------------------ credential -- */
+
+static const char *or_empty(const char *s)
+{
+    return s ? s : "";
+}
+
+static void free_headers(char **names, char **values, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        free(names[i]);
+        free(values[i]);
+    }
+}
+
+/* Defined with the rest of the transport plumbing; declared here because a
+ * re-read of the Secret has to tell the gRPC client about it. */
+static void refresh_grpc_metadata(otlp_sink *os);
+
+/* The headers that came from a Secret, re-read.
+ *
+ * One "Name: value" per line, which is what a header is written as everywhere
+ * else, so a Secret holding them reads as a header block and not as a format
+ * this file invented. Blank lines and lines beginning with '#' are skipped.
+ *
+ * A read that fails keeps the headers already in hand rather than clearing
+ * them: a mounted Secret is a symlink swap, and a read racing one must not
+ * turn an authenticated sink into an unauthenticated one for as long as the
+ * next rejection takes. Nothing in here is ever logged -- the file's *name*
+ * is, because that is what an operator has to go and look at.
+ *
+ * Returns false when nothing could be read; the caller decides whether that
+ * matters yet. */
+static bool load_headers(otlp_sink *os)
+{
+    if (!os->header_file)
+        return true;
+
+    FILE *f = fopen(os->header_file, "re");
+    if (!f) {
+        if (!os->secret_complained) {
+            os->secret_complained = true;
+            log_warn("sink %s: could not read headers from %s; keeping the ones in hand",
+                     os->base.name, os->header_file);
+        }
+        return false;
+    }
+
+    char    *names[SINK_MAX_HEADERS]  = { 0 };
+    char    *values[SINK_MAX_HEADERS] = { 0 };
+    uint32_t count                    = 0;
+    char     line[2048];
+    bool     ok = true;
+
+    while (count < SINK_MAX_HEADERS && fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+            line[--n] = '\0';
+        if (n == 0 || line[0] == '#')
+            continue;
+
+        char *colon = strchr(line, ':');
+        if (!colon) {
+            log_warn("sink %s: %s has a line that is not \"Name: value\"; skipping it",
+                     os->base.name, os->header_file);
+            continue;
+        }
+        *colon = '\0';
+        char *v = colon + 1;
+        while (*v == ' ' || *v == '\t')
+            v++;
+
+        if (!(names[count] = strdup(line)) || !(values[count] = strdup(v))) {
+            ok = false;
+            break;
+        }
+        count++;
+    }
+
+    /* A header past the limit would otherwise be a credential that is simply
+     * not sent, which looks exactly like one that is wrong. Say so. */
+    if (ok && count == SINK_MAX_HEADERS && fgets(line, sizeof(line), f))
+        log_warn("sink %s: %s has more than %d headers; the rest are not being sent",
+                 os->base.name, os->header_file, SINK_MAX_HEADERS);
+    fclose(f);
+
+    /* Built whole and swapped in, so a failure part-way leaves the previous
+     * set intact rather than half of a new one. */
+    if (!ok || count == 0) {
+        free_headers(names, values, SINK_MAX_HEADERS);
+        if (!os->secret_complained) {
+            os->secret_complained = true;
+            log_warn("sink %s: %s yielded no headers; keeping the ones in hand", os->base.name,
+                     os->header_file);
+        }
+        return false;
+    }
+
+    free_headers(os->secret_names, os->secret_values, os->secret_count);
+    memset(os->secret_names, 0, sizeof(os->secret_names));
+    memset(os->secret_values, 0, sizeof(os->secret_values));
+    for (uint32_t i = 0; i < count; i++) {
+        os->secret_names[i]  = names[i];
+        os->secret_values[i] = values[i];
+    }
+    os->secret_count      = count;
+    os->secret_complained = false;
+    refresh_grpc_metadata(os);
+    return true;
+}
+
+/* Hands the gRPC client the headers the HTTP path puts on every request.
+ *
+ * gRPC metadata is HTTP/2 headers, so there is no reason for the two
+ * transports to differ here -- and every reason not to, since a sink that
+ * ignored `headers` on one of them would send a vendor no credential and get
+ * a 401 back from a configuration that looks right. */
+static void refresh_grpc_metadata(otlp_sink *os)
+{
+    if (!os->grpc)
+        return;
+
+    os->grpc_meta_count = 0;
+    for (uint32_t i = 0; i < os->header_count; i++) {
+        os->grpc_meta[os->grpc_meta_count].name  = os->header_names[i];
+        os->grpc_meta[os->grpc_meta_count].value = os->header_values[i];
+        os->grpc_meta_count++;
+    }
+    for (uint32_t i = 0; i < os->secret_count; i++) {
+        os->grpc_meta[os->grpc_meta_count].name  = os->secret_names[i];
+        os->grpc_meta[os->grpc_meta_count].value = os->secret_values[i];
+        os->grpc_meta_count++;
+    }
+    grpc_set_metadata(os->grpc, os->grpc_meta, os->grpc_meta_count);
+}
+
+/* --------------------------------------------------------------- encoder -- */
+
+/* Whether a run of bytes can go into a proto3 string as it stands.
+ *
+ * It has to be asked, and it has to be asked about every field: one invalid
+ * byte in one line makes a strict parser reject the entire request, so a
+ * single bad log line would take a thousand good ones with it. */
+static bool text_is_utf8(const char *s, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    size_t               i = 0;
+
+    while (i < n && p[i] < 0x80)
+        i++;
+    while (i < n) {
+        size_t seq = utf8_seq_len(p + i, n - i);
+        if (seq == 0)
+            return false;
+        i += seq;
+    }
+    return true;
+}
+
+/* The same bytes with every invalid sequence replaced by U+FFFD. Only reached
+ * for a line that needs it, which is why the check above is separate. */
+static bool text_repair(buf *out, const char *s, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)s;
+
+    buf_reset(out);
+    for (size_t k = 0; k < n;) {
+        if (p[k] < 0x80) {
+            size_t run = k;
+            while (run < n && p[run] < 0x80)
+                run++;
+            if (buf_append(out, p + k, run - k) != 0)
+                return false;
+            k = run;
+            continue;
+        }
+        size_t seq = utf8_seq_len(p + k, n - k);
+        if (seq == 0) {
+            if (buf_append(out, "\xEF\xBF\xBD", 3) != 0)
+                return false;
+            k++;
+            continue;
+        }
+        if (buf_append(out, p + k, seq) != 0)
+            return false;
+        k += seq;
+    }
+    return true;
+}
+
+/* One attribute, with both halves made safe for a proto3 string first. */
+static int put_attr(otlp_sink *os, buf *b, uint32_t field, const char *key, size_t klen,
+                    const char *val, size_t vlen)
+{
+    if (vlen > OTLP_ATTR_MAX)
+        vlen = utf8_cut(val, vlen, OTLP_ATTR_MAX);
+    if (klen > OTLP_ATTR_MAX)
+        klen = utf8_cut(key, klen, OTLP_ATTR_MAX);
+
+    /* Both halves are repaired, into buffers of their own, because both land
+     * in proto3 `string` fields and one bad byte in either makes a strict
+     * parser reject the whole request.
+     *
+     * The key gets a buffer rather than being dropped for the reason the rest
+     * of this agent drops nothing quietly: a lifted key comes from a log line,
+     * a log line can hold any byte, and an attribute that vanished is one
+     * nobody will go looking for. It arrives with the bad bytes marked
+     * instead. */
+    if (!text_is_utf8(val, vlen)) {
+        if (!text_repair(&os->fixup_val, val, vlen))
+            return -1;
+        val  = os->fixup_val.p;
+        vlen = os->fixup_val.len;
+    }
+    if (!text_is_utf8(key, klen)) {
+        if (!text_repair(&os->fixup_key, key, klen))
+            return -1;
+        key  = os->fixup_key.p;
+        klen = os->fixup_key.len;
+    }
+    return otlp_put_kv(b, field, key, klen, val, vlen);
+}
+
+/* Shorthand for an attribute whose key is a literal and whose value is a C
+ * string. Empty values are left out: an absent attribute and one set to ""
+ * are different claims, and "" is almost never the one meant. */
+#define PUT_LIT(os, b, field, key, val)                                                        \
+    (((val) && *(val)) ? put_attr((os), (b), (field), "" key, sizeof(key) - 1, (val),           \
+                                  strlen(val))                                                 \
+                       : 0)
+
+/* The Resource for one group: everything true of the file rather than of the
+ * line. Built once per group per batch -- there are at most a few dozen groups
+ * against a thousand records, so this is already the memo it needs to be. */
+static bool build_resource(otlp_sink *os, const record *r)
+{
+    const source *src = r->src;
+    buf          *b   = &os->resource;
+    const uint32_t F  = OTLP_F_RESOURCE_ATTRIBUTES;
+
+    buf_reset(b);
+
+    if (PUT_LIT(os, b, F, A_K8S_NAMESPACE, src->pod.namespace_) != 0 ||
+        PUT_LIT(os, b, F, A_K8S_POD, src->pod.pod) != 0 ||
+        PUT_LIT(os, b, F, A_K8S_POD_UID, src->pod.pod_uid) != 0 ||
+        PUT_LIT(os, b, F, A_K8S_CONTAINER, src->pod.container) != 0 ||
+        PUT_LIT(os, b, F, A_K8S_NODE, os->node) != 0 ||
+        PUT_LIT(os, b, F, A_K8S_CLUSTER, os->cluster) != 0)
+        return false;
+
+    /* service.name is what an OTLP backend indexes by, and a record without
+     * one lands under "unknown_service" wherever it goes. The app label is
+     * the right answer when there is one; the container name is the closest
+     * thing to it when there is not, and is always present. */
+    const char *service = src->workload[WL_APP];
+    if (!service || !*service)
+        service = src->pod.container;
+    if (PUT_LIT(os, b, F, A_SERVICE_NAME, service) != 0 ||
+        PUT_LIT(os, b, F, A_SERVICE_NS, src->pod.namespace_) != 0 ||
+        PUT_LIT(os, b, F, A_SERVICE_INST, src->workload[WL_INSTANCE]) != 0)
+        return false;
+
+    /* The remaining two workload dimensions travel under their own names --
+     * app is already service.name, and instance is service.instance.id. */
+    if (PUT_LIT(os, b, F, "k8s.workload.component", src->workload[WL_COMPONENT]) != 0)
+        return false;
+
+    for (uint32_t i = 0; i < os->attr_count; i++) {
+        if (put_attr(os, b, F, os->attr_names[i], strlen(os->attr_names[i]), os->attr_values[i],
+                     strlen(os->attr_values[i])) != 0)
+            return false;
+    }
+    return true;
+}
+
+/* Whether a lifted field is one of the names a trace or span id goes by. */
+static bool name_in(const char *const *names, size_t count, const char *key, size_t klen)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (strlen(names[i]) == klen && memcmp(names[i], key, klen) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool put_marks(otlp_sink *os, buf *b, const record *r)
+{
+    const uint32_t F = OTLP_F_ATTRIBUTES;
+
+    if (r->truncated && put_attr(os, b, F, A_LOG_RECORD_ RECORD_MARK_TRUNCATED,
+                                 sizeof(A_LOG_RECORD_ RECORD_MARK_TRUNCATED) - 1, "true", 4) != 0)
+        return false;
+    if (r->reassembled &&
+        put_attr(os, b, F, A_LOG_RECORD_ RECORD_MARK_REASSEMBLED,
+                 sizeof(A_LOG_RECORD_ RECORD_MARK_REASSEMBLED) - 1, "true", 4) != 0)
+        return false;
+    if (r->line_count > 1) {
+        char n[24];
+        int  len = snprintf(n, sizeof(n), "%u", r->line_count);
+        if (len > 0 && put_attr(os, b, F, A_LOG_RECORD_ RECORD_MARK_JOINED,
+                                sizeof(A_LOG_RECORD_ RECORD_MARK_JOINED) - 1, n,
+                                (size_t)len) != 0)
+            return false;
+    }
+    return true;
+}
+
+/* One LogRecord, appended to `b` as an OTLP_F_LOG_RECORDS field.
+ *
+ * pb_begin_big is right here and nowhere else in this file: a record is a few
+ * hundred bytes to a few kilobytes, so two length bytes covers almost all of
+ * them and the rare long one costs one memmove of itself. What it must not be
+ * used for is the groups above it, whose bodies are the whole batch. */
+static bool encode_record(otlp_sink *os, buf *b, const record *r)
+{
+    size_t m;
+    if (pb_begin_big(b, OTLP_F_LOG_RECORDS, &m) != 0)
+        return false;
+
+    if (pb_fixed64(b, OTLP_F_TIME_UNIX_NANO, r->ts_ns) != 0)
+        return false;
+    if (r->severity != LOG_SEV_UNKNOWN) {
+        if (pb_uint64(b, OTLP_F_SEVERITY_NUMBER, otlp_severity_number(r->severity)) != 0)
+            return false;
+        if (pb_string(b, OTLP_F_SEVERITY_TEXT, log_severity_name(r->severity)) != 0)
+            return false;
+    }
+
+    /* The body. `line` is always the record's text; `message` sends it only
+     * when a parser named one, so an access log lifted entirely into fields
+     * does not also travel as the text of those same fields. */
+    /* `message` drops the body only when keeping it would say the same thing
+     * twice: a line whose fields were lifted and whose message no parser
+     * named *is* those fields written out again.
+     *
+     * A line nobody parsed is the other case entirely -- its text is the only
+     * thing it has -- and an earlier version of this dropped that too, which
+     * turned "send less" into "lose the record". A record with no fields keeps
+     * its body whatever the mode. */
+    bool redundant = r->field_count > 0 && !r->msg_parsed;
+    bool want_body = os->body_mode == SINK_BODY_LINE ||
+                     (os->body_mode == SINK_BODY_MESSAGE && !redundant);
+    if (want_body && r->msg_len) {
+        const char *msg  = r->msg;
+        size_t      mlen = r->msg_len;
+        if (!text_is_utf8(msg, mlen)) {
+            if (!text_repair(&os->fixup_val, msg, mlen))
+                return false;
+            msg  = os->fixup_val.p;
+            mlen = os->fixup_val.len;
+        }
+        if (otlp_put_any_string(b, OTLP_F_BODY, msg, mlen) != 0)
+            return false;
+    }
+
+    if (!put_marks(os, b, r))
+        return false;
+    if (put_attr(os, b, OTLP_F_ATTRIBUTES, A_LOG_STREAM, sizeof(A_LOG_STREAM) - 1,
+                 log_stream_name(r->stream), strlen(log_stream_name(r->stream))) != 0)
+        return false;
+    if (PUT_LIT(os, b, OTLP_F_ATTRIBUTES, A_LOG_FILE, r->src->path) != 0)
+        return false;
+
+    uint8_t trace[OTLP_TRACE_ID_LEN], span[OTLP_SPAN_ID_LEN];
+    bool    have_trace = false, have_span = false;
+
+    record_field_iter it;
+    log_field         f;
+    record_fields_begin(r, &it);
+    while (record_field_next(&it, &f)) {
+        if (f.key_len == 0)
+            continue;
+        /* A null the line stated is an absent attribute, not the four letters
+         * of one. With lifting off it can only be a genuine string. */
+        if (os->lift_nulls && log_field_is_null(f.val, f.val_len))
+            continue;
+
+        /* A trace id belongs in the typed field, which is what makes a log
+         * line clickable from a trace. One that is not a trace id -- wrong
+         * length, not hex, all zeroes -- stays an ordinary attribute rather
+         * than being dropped or written as a broken link. */
+        if (!have_trace && name_in(TRACE_KEYS, LA_ARRAY_LEN(TRACE_KEYS), f.key, f.key_len) &&
+            otlp_hex_id(f.val, f.val_len, trace, sizeof(trace))) {
+            have_trace = true;
+            continue;
+        }
+        if (!have_span && name_in(SPAN_KEYS, LA_ARRAY_LEN(SPAN_KEYS), f.key, f.key_len) &&
+            otlp_hex_id(f.val, f.val_len, span, sizeof(span))) {
+            have_span = true;
+            continue;
+        }
+
+        if (put_attr(os, b, OTLP_F_ATTRIBUTES, f.key, f.key_len, f.val, f.val_len) != 0)
+            return false;
+    }
+
+    if (have_trace && pb_bytes(b, OTLP_F_TRACE_ID, trace, sizeof(trace)) != 0)
+        return false;
+    if (have_span && pb_bytes(b, OTLP_F_SPAN_ID, span, sizeof(span)) != 0)
+        return false;
+
+    return pb_end_big(b, m) == 0;
+}
+
+static bool encode_batch(otlp_sink *os)
+{
+    buf_reset(&os->body);
+
+    for (uint32_t gi = 0; gi < os->group_count; gi++) {
+        otlp_group *g = &os->groups[gi];
+        if (g->head < 0)
+            continue;
+
+        if (!build_resource(os, os->recs[g->head]))
+            return false;
+
+        buf_reset(&os->run);
+        for (int i = g->head; i >= 0; i = os->next[i]) {
+            if (!encode_record(os, &os->run, os->recs[i]))
+                return false;
+        }
+
+        if (otlp_put_group(&os->body, os->scope.p, os->scope.len, os->resource.p,
+                           os->resource.len, os->run.p, os->run.len) != 0)
+            return false;
+    }
+
+    /* Compressed once, here, rather than in send_batch: a retry re-sends the
+     * same bytes without re-encoding, and compressing on every attempt would
+     * pay for the same result each time an outage lasted. */
+    if (os->gzip) {
+        buf_reset(&os->packed);
+        if (gzip_compress(os->gz, &os->packed, os->body.p, os->body.len) != 0)
+            return false;
+    }
+    return true;
+}
+
+/* ----------------------------------------------------------------- batch -- */
+
+#define GROUP_BATCH_FULL (-1)
+
+/* Which group a record belongs to, or GROUP_BATCH_FULL when this batch has no
+ * room for another. There is no third answer: unlike a Loki stream label, a
+ * Resource has no size limit and no requirement to be non-empty, so there is
+ * no record this sink cannot place. */
+static int group_index_for(otlp_sink *os, const record *r)
+{
+    for (uint32_t i = 0; i < os->group_count; i++) {
+        if (os->groups[i].src == r->src && os->groups[i].ino == r->src->ino &&
+            os->groups[i].wgen == r->src->workload_gen)
+            return (int)i;
+    }
+    if (os->group_count == OTLP_MAX_GROUPS) {
+        os->groups_full = true;
+        return GROUP_BATCH_FULL;
+    }
+    otlp_group *g = &os->groups[os->group_count];
+    g->src        = r->src;
+    g->ino        = r->src->ino;
+    g->wgen       = r->src->workload_gen;
+    g->head = g->tail = -1;
+    return (int)os->group_count++;
+}
+
+static void batch_append(otlp_sink *os, record *r, int gi)
+{
+    otlp_group *g = &os->groups[gi];
+    uint32_t    i = os->rec_count++;
+
+    os->recs[i] = r;
+    os->next[i] = -1;
+    if (g->tail < 0)
+        g->head = (int)i;
+    else
+        os->next[g->tail] = (int)i;
+    g->tail = (int)i;
+}
+
+/* What this record is expected to weigh once encoded.
+ *
+ * Deliberately generous. Under-estimating means a request over the receiver's
+ * limit, which is refused whole; over-estimating means a slightly smaller
+ * batch, which costs nothing but a round trip. The field term is the per-
+ * attribute framing -- four nested messages and their lengths. */
+static uint64_t record_estimate(const record *r)
+{
+    return record_footprint(r) + (uint64_t)r->field_count * 24 + 256;
+}
+
+static void batch_release(otlp_sink *os)
+{
+    for (uint32_t i = 0; i < os->rec_count; i++)
+        record_release(os->recs[i]);
+    os->rec_count   = 0;
+    os->rec_bytes   = 0;
+    os->est_bytes   = 0;
+    os->group_count = 0;
+    os->groups_full = false;
+    buf_reset(&os->body);
+    buf_reset(&os->packed);
+}
+
+/* ------------------------------------------------------------------ send -- */
+
+/* The timer has no callback; its only job is to give the event loop a deadline
+ * so a batch waiting on its timeout is not slept through. */
+static void arm_timer(otlp_sink *os, uint64_t delay_ms)
+{
+    loop_timer_set(os->loop, os->timer, delay_ms);
+}
+
+static void otlp_http_done(void *ud, const http_response *r);
+static void otlp_grpc_done(void *ud, const grpc_response *r);
+
+static void send_batch(otlp_sink *os, uint64_t now_ms)
+{
+    os->state   = OTLP_INFLIGHT;
+    os->sent_at = now_ms;
+    const char *wire     = os->gzip ? os->packed.p : os->body.p;
+    size_t      wire_len = os->gzip ? os->packed.len : os->body.len;
+    log_debug("sink %s: exporting %u record(s) in %u group(s), %zu byte(s)%s", os->base.name,
+              os->rec_count, os->group_count, wire_len,
+              os->gzip ? " gzipped" : "");
+    /* Wake while the request is outstanding so the transport's tick can
+     * enforce its own deadline against a server that never answers. */
+    arm_timer(os, 1000);
+
+    if (os->use_grpc) {
+        if (!grpc_call(os->grpc, os->path, NULL, wire, wire_len, otlp_grpc_done, os)) {
+            log_warn("sink %s: could not start the export", os->base.name);
+            grpc_response failed = { .ok = false, .error = "the call could not be started" };
+            otlp_grpc_done(os, &failed);
+        }
+        return;
+    }
+
+    http_header hdrs[3 + 2 * SINK_MAX_HEADERS];
+    size_t      nh = 0;
+
+    hdrs[nh++] = (http_header){ "Content-Type", "application/x-protobuf" };
+    if (os->gzip)
+        hdrs[nh++] = (http_header){ "Content-Encoding", "gzip" };
+    for (uint32_t i = 0; i < os->header_count; i++)
+        hdrs[nh++] = (http_header){ os->header_names[i], os->header_values[i] };
+    for (uint32_t i = 0; i < os->secret_count; i++)
+        hdrs[nh++] = (http_header){ os->secret_names[i], os->secret_values[i] };
+
+    if (!http_request(os->http, "POST", os->path, hdrs, nh, wire, wire_len, otlp_http_done,
+                      os)) {
+        log_warn("sink %s: could not start the export", os->base.name);
+        http_response failed = { .ok = false, .error = "the request could not be started" };
+        otlp_http_done(os, &failed);
+    }
+}
+
+static void schedule_retry(otlp_sink *os, uint64_t now_ms, uint64_t retry_after_ms)
+{
+    os->attempt++;
+    metric_inc(os->m_retries);
+
+    uint64_t delay = retry_after_ms;
+    if (delay == 0) {
+        unsigned shift = os->attempt - 1 > 6 ? 6 : os->attempt - 1;
+        delay          = (uint64_t)OTLP_BACKOFF_BASE << shift;
+        if (delay > OTLP_BACKOFF_MAX)
+            delay = OTLP_BACKOFF_MAX;
+        /* Jitter, so a cluster of agents does not come back at one instant and
+         * knock over a collector that is only just recovering. */
+        uint64_t spread = delay / 2;
+        delay           = delay - spread / 2 + (now_ms % (spread + 1));
+    }
+
+    os->state       = OTLP_BACKOFF;
+    os->next_try_ms = now_ms + delay;
+    arm_timer(os, delay);
+
+    if (os->attempt == 1 || os->attempt % OTLP_COMPLAIN_EVERY == 0)
+        log_warn("sink %s: attempt %u for %u record(s) failed, retrying in %" PRIu64
+                 "ms (stuck for %" PRIu64 "s)",
+                 os->base.name, os->attempt, os->rec_count, delay,
+                 (now_ms - os->batch_started_ms) / 1000);
+}
+
+/* -------------------------------------------------------------- response -- */
+
+/* Splits the batch between delivered and refused, from whatever the receiver
+ * said about it, and settles the whole thing either way.
+ *
+ * A partial success is final: the specification says not to retry one, and the
+ * response names a count and never which records it counted -- so there is
+ * nothing to hold back even if retrying were allowed. The refused records are
+ * counted as dropped, not sent, because a sink whose own metrics claim a
+ * delivery that did not happen is worse than one that reports a loss. */
+static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
+{
+    otlp_result res;
+
+    if (!otlp_response_read(body, body_len, &res)) {
+        /* The status already said the receiver took it. An unreadable body
+         * only means we cannot tell whether part of it was refused, and
+         * sending it again would duplicate what the receiver has. */
+        metric_inc(os->base.m.errors);
+        log_warn("sink %s: could not read the export response for %u record(s) (%zu byte(s)); "
+                 "counting them as delivered",
+                 os->base.name, os->rec_count, body_len);
+        metric_add(os->base.m.sent, os->rec_count);
+        return;
+    }
+
+    uint64_t rejected = res.rejected;
+    if (rejected > os->rec_count) {
+        /* More than were sent. Nothing to do but believe the smaller number:
+         * the batch is the only thing whose size we actually know. */
+        log_warn("sink %s: the receiver refused %" PRIu64 " record(s) out of %u sent",
+                 os->base.name, rejected, os->rec_count);
+        rejected = os->rec_count;
+    }
+
+    metric_add(os->base.m.sent, os->rec_count - (uint32_t)rejected);
+    if (rejected) {
+        metric_add(os->base.m.dropped, (uint32_t)rejected);
+        metric_add(os->m_rejected, (uint32_t)rejected);
+        log_warn("sink %s: the receiver accepted the request and refused %" PRIu64
+                 " of %u record(s)%s%s",
+                 os->base.name, rejected, os->rec_count, res.message[0] ? ": " : "",
+                 res.message);
+    } else if (res.message[0]) {
+        /* A message with nothing refused is a warning about the batch, which
+         * is worth saying once rather than every second. */
+        log_debug("sink %s: the receiver accepted %u record(s) with a note: %s", os->base.name,
+                  os->rec_count, res.message);
+    }
+}
+
+static void batch_delivered(otlp_sink *os, uint64_t now_ms)
+{
+    metric_inc(os->m_exports);
+    metric_add(os->m_bytes, os->gzip ? os->packed.len : os->body.len);
+    if (os->attempt)
+        log_info("sink %s: recovered after %u attempt(s), %u record(s) delivered",
+                 os->base.name, os->attempt, os->rec_count);
+
+    /* Read before the release, which resets the buffer: read after, it is
+     * zero, and buf_shrink with a keep of zero frees outright. */
+    size_t keep        = 2 * os->body.len;
+    size_t packed_keep = 2 * os->packed.len;
+
+    batch_release(os);
+    buf_shrink(&os->body, keep);
+    buf_shrink(&os->packed, packed_keep);
+
+    os->state   = OTLP_IDLE;
+    os->attempt = 0;
+    (void)now_ms;
+}
+
+static void batch_refused(otlp_sink *os, const char *why)
+{
+    log_error("sink %s: the receiver refused %u record(s): %s", os->base.name, os->rec_count,
+              why);
+    metric_add(os->base.m.dropped, os->rec_count);
+    batch_release(os);
+    os->state   = OTLP_IDLE;
+    os->attempt = 0;
+}
+
+static void otlp_http_done(void *ud, const http_response *r)
+{
+    otlp_sink *os  = ud;
+    uint64_t   now = now_mono_ms();
+
+    /* Any 2xx, not just the 200 the specification requires.
+     *
+     * Loki's own OTLP endpoint answers 204 No Content, and it is not wrong to
+     * -- there is nothing to send back. Insisting on 200 counted a delivered
+     * batch as refused and dropped it, which is the worst of both: the records
+     * were in Loki and the agent said they were lost. A 2xx with no body
+     * simply has no partial_success to read, which is the same as one that
+     * reports nothing refused. */
+    if (r->ok && r->status >= 200 && r->status < 300) {
+        log_debug("sink %s: the receiver took %u record(s) after %llums", os->base.name,
+                  os->rec_count, (unsigned long long)(now - os->sent_at));
+        settle_batch(os, r->body, r->body_len);
+        batch_delivered(os, now);
+        return;
+    }
+
+    metric_inc(os->base.m.errors);
+
+    /* The specification calls 401 and 403 permanent, and for a request that
+     * is wrong it is right. A rotated Secret is not that: the headers on disk
+     * are already the new ones and the next attempt would carry them. Re-read
+     * and retry rather than drop -- a deliberate departure, and the same trade
+     * the Elasticsearch sink makes, because logs dropped over a credential
+     * that has already been fixed do not come back. */
+    if (r->ok && (r->status == 401 || r->status == 403) && os->header_file) {
+        log_warn("sink %s: the receiver refused our credentials (HTTP %d); re-reading %s",
+                 os->base.name, r->status, os->header_file);
+        (void)load_headers(os);
+        schedule_retry(os, now, r->retry_after_ms);
+        return;
+    }
+
+    if (r->ok && !otlp_http_retryable(r->status)) {
+        /* The specification names four retryable codes and calls everything
+         * else permanent -- 400 in particular means the request will not
+         * become parseable by being sent again. */
+        char why[512];
+        int  n = (int)(r->body_len > 300 ? 300 : r->body_len);
+        snprintf(why, sizeof(why), "HTTP %d: %.*s", r->status, n, r->body ? r->body : "");
+        batch_refused(os, why);
+        return;
+    }
+
+    if (!r->ok)
+        log_debug("sink %s: export failed: %s", os->base.name, r->error);
+    else
+        log_debug("sink %s: export got HTTP %d", os->base.name, r->status);
+
+    schedule_retry(os, now, r->retry_after_ms);
+}
+
+static void otlp_grpc_done(void *ud, const grpc_response *r)
+{
+    otlp_sink *os  = ud;
+    uint64_t   now = now_mono_ms();
+
+    if (r->ok && r->code == GRPC_OK) {
+        log_debug("sink %s: the receiver took %u record(s) after %llums", os->base.name,
+                  os->rec_count, (unsigned long long)(now - os->sent_at));
+        settle_batch(os, r->body, r->body_len);
+        batch_delivered(os, now);
+        return;
+    }
+
+    metric_inc(os->base.m.errors);
+
+    /* Same reasoning as the HTTP path above. */
+    if (r->ok && grpc_code_is_auth(r->code) && os->header_file) {
+        log_warn("sink %s: the receiver refused our credentials (%s); re-reading %s",
+                 os->base.name, grpc_code_name(r->code), os->header_file);
+        (void)load_headers(os);
+        schedule_retry(os, now, r->retry_after_ms);
+        return;
+    }
+
+    if (r->ok && !otlp_grpc_retryable(r->code, r->retry_after_ms != 0)) {
+        char why[512];
+        snprintf(why, sizeof(why), "%s: %s", grpc_code_name(r->code), or_empty(r->message));
+        batch_refused(os, why);
+        return;
+    }
+
+    if (!r->ok)
+        log_debug("sink %s: export failed: %s", os->base.name, r->error);
+    else
+        log_debug("sink %s: export got %s", os->base.name, grpc_code_name(r->code));
+
+    schedule_retry(os, now, r->retry_after_ms);
+}
+
+/* ------------------------------------------------------------------ tick -- */
+
+static bool otlp_tick(sink *s, uint64_t now_ms)
+{
+    otlp_sink *os = (otlp_sink *)s;
+
+    if (os->use_grpc)
+        grpc_tick(os->grpc, now_ms);
+    else
+        http_tick(os->http, now_ms);
+
+    if (os->state == OTLP_INFLIGHT) {
+        arm_timer(os, 1000);
+        return false;
+    }
+    if (os->state == OTLP_BACKOFF) {
+        if (now_ms < os->next_try_ms)
+            return false;
+        send_batch(os, now_ms);
+        return false;
+    }
+
+    while (os->rec_count < os->batch_entries && os->rec_bytes < os->batch_bytes) {
+        record *r = rqueue_peek(&s->q);
+        if (!r)
+            break;
+
+        uint64_t est = record_estimate(r);
+        if (est > OTLP_MAX_RECORD) {
+            /* No batch can carry it, so leaving it at the head of the queue
+             * stops the sink for good: the queue fills, the tailer is refused,
+             * and because the record is never acknowledged the checkpoint
+             * never advances -- a restart reads the same line and wedges
+             * again. Drop it, count it, and say so once. */
+            record *bad = rqueue_pop(&s->q);
+            if (!os->oversized_warned) {
+                os->oversized_warned = true;
+                char who[SOURCE_DESCRIBE_MAX];
+                log_warn("sink %s: dropping record(s) from %s that no export can carry; "
+                         "the limit is %u bytes",
+                         s->name, source_describe(bad->src, who, sizeof who), OTLP_MAX_RECORD);
+            }
+            metric_inc(s->m.dropped);
+            record_release(bad);
+            continue;
+        }
+        /* The request has a ceiling the receiver owns, so stop before it
+         * rather than finding out from a rejection. Resolved before the pop,
+         * so a record that does not fit stays in the queue for the next
+         * batch. */
+        if (os->rec_count && os->est_bytes + est > OTLP_MAX_REQUEST)
+            break;
+
+        int gi = group_index_for(os, r);
+        if (gi == GROUP_BATCH_FULL)
+            break;
+
+        if (os->rec_count == 0)
+            os->first_added_ms = now_ms;
+        os->rec_bytes += record_footprint(r);
+        os->est_bytes += est;
+        batch_append(os, rqueue_pop(&s->q), gi);
+    }
+
+    if (os->rec_count == 0) {
+        os->flush_now = false;
+        return false;
+    }
+
+    bool full = os->rec_count >= os->batch_entries || os->rec_bytes >= os->batch_bytes ||
+                os->est_bytes >= OTLP_MAX_REQUEST || os->groups_full || os->flush_now;
+    if (!full && now_ms - os->first_added_ms < os->batch_timeout_ms) {
+        arm_timer(os, os->batch_timeout_ms - (now_ms - os->first_added_ms));
+        return false;
+    }
+
+    if (!encode_batch(os)) {
+        log_error("sink %s: could not encode %u record(s); dropping them", s->name,
+                  os->rec_count);
+        metric_inc(s->m.errors);
+        metric_add(s->m.dropped, os->rec_count);
+        batch_release(os);
+        return false;
+    }
+
+    os->attempt          = 0;
+    os->batch_started_ms = now_ms;
+    os->flush_now        = false;
+    send_batch(os, now_ms);
+    return false;
+}
+
+/* ------------------------------------------------------------- lifecycle -- */
+
+static void otlp_destroy(sink *s)
+{
+    otlp_sink *os = (otlp_sink *)s;
+
+    if (os->rec_count)
+        log_warn("sink %s: abandoning %u record(s) that were in flight", s->name, os->rec_count);
+    batch_release(os);
+
+    if (os->timer)
+        loop_timer_cancel(os->loop, os->timer);
+    http_free(os->http);
+    grpc_free(os->grpc);
+    free(os->recs);
+    free(os->next);
+    free(os->cluster);
+    free(os->header_file);
+    free_headers(os->header_names, os->header_values, os->header_count);
+    free_headers(os->secret_names, os->secret_values, os->secret_count);
+    free_headers(os->attr_names, os->attr_values, os->attr_count);
+    buf_free(&os->scope);
+    buf_free(&os->run);
+    buf_free(&os->resource);
+    buf_free(&os->fixup_key);
+    buf_free(&os->fixup_val);
+    buf_free(&os->body);
+    buf_free(&os->packed);
+    gzip_free(os->gz);
+    free(os);
+}
+
+static void otlp_flush(sink *s)
+{
+    ((otlp_sink *)s)->flush_now = true;
+}
+
+/* Not quiet until the batch in hand has been acknowledged: those records have
+ * left the queue but their offsets have not been checkpointed. */
+static bool otlp_quiet(const sink *s)
+{
+    return ((const otlp_sink *)s)->rec_count == 0;
+}
+
+static const sink_vtable OTLP_VTABLE = {
+    .type    = "otlp",
+    .tick    = otlp_tick,
+    .destroy = otlp_destroy,
+    .quiet   = otlp_quiet,
+    .flush   = otlp_flush,
+};
+
+/* The gRPC method, which is a path like any other on the wire. */
+#define OTLP_GRPC_METHOD "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
+
+static bool dup_pairs(char **names, char **values, uint32_t *count, const sink_kv *src,
+                      uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        names[i]  = strdup(src[i].name);
+        values[i] = strdup(src[i].value);
+        /* Counted before the check, not after: a pair whose name was
+         * allocated and whose value was not is still a pair the caller has to
+         * free, and a count that stopped short of it would leak the half that
+         * did succeed. free_headers takes NULL. */
+        (*count)++;
+        if (!names[i] || !values[i])
+            return false;
+    }
+    return true;
+}
+
+sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
+{
+    char     host[256], path[512];
+    bool     tls  = false;
+    uint16_t port = 0;
+
+    if (!http_parse_url(sc->url, &tls, host, sizeof(host), &port, path, sizeof(path))) {
+        log_error("sink %s: \"%s\" is not a usable url; expected http://host:port/path",
+                  sc->name, sc->url ? sc->url : "");
+        return NULL;
+    }
+    if (tls && !conn_tls_available()) {
+        log_error("sink %s: %s needs TLS, which this build does not have", sc->name, sc->url);
+        return NULL;
+    }
+
+    otlp_sink *os = calloc(1, sizeof(*os));
+    if (!os)
+        return NULL;
+
+    os->loop     = l;
+    os->use_grpc = sc->grpc;
+    /* On unless it was turned off. An OTLP request repeats every attribute key
+     * on every record, and the measured cost of not compressing it is more
+     * than an order of magnitude -- 647 bytes a record against about 31. A
+     * default that has to be discovered is a default that is wrong. */
+    os->gzip             = sc->compression != SINK_COMPRESS_NONE;
+    if (os->gzip && !(os->gz = gzip_new()))
+        goto fail;
+    os->body_mode        = sc->body_mode;
+    os->lift_nulls       = sc->lift_nulls;
+    os->batch_entries    = sc->batch_entries;
+    os->batch_bytes      = sc->batch_bytes;
+    os->batch_timeout_ms = sc->batch_timeout_ms;
+    str_copy(os->node, sizeof(os->node), node ? node : "");
+
+    /* The default OTLP/HTTP path, when the url named only the endpoint. Both
+     * spellings are common in the wild -- ".../v1/logs" written out, and the
+     * bare "host:4318" a collector's own documentation gives. */
+    if (os->use_grpc)
+        str_copy(os->path, sizeof(os->path), OTLP_GRPC_METHOD);
+    else if (strcmp(path, "/") == 0)
+        str_copy(os->path, sizeof(os->path), "/v1/logs");
+    else
+        str_copy(os->path, sizeof(os->path), path);
+
+    if (sc->cluster && !(os->cluster = strdup(sc->cluster)))
+        goto fail;
+    if (sc->header_file && !(os->header_file = strdup(sc->header_file)))
+        goto fail;
+    if (!dup_pairs(os->header_names, os->header_values, &os->header_count, sc->headers,
+                   sc->header_count))
+        goto fail;
+    if (!dup_pairs(os->attr_names, os->attr_values, &os->attr_count, sc->resource_attributes,
+                   sc->resource_attr_count))
+        goto fail;
+
+    os->recs = calloc(sc->batch_entries, sizeof(*os->recs));
+    os->next = calloc(sc->batch_entries, sizeof(*os->next));
+    if (!os->recs || !os->next)
+        goto fail;
+
+    if (otlp_put_scope(&os->scope, "logagent", LOGAGENT_VERSION) != 0)
+        goto fail;
+
+    if (os->use_grpc) {
+        grpc_config gcfg = {
+            .host               = host,
+            .port               = port,
+            .tls                = tls,
+            .ca_file            = sc->ca_file,
+            .insecure           = sc->insecure,
+            .connect_timeout_ms = 10000,
+            .request_timeout_ms = (uint32_t)sc->timeout_ms,
+            .max_response_bytes = OTLP_MAX_RESPONSE,
+        };
+        os->grpc = grpc_new(l, &gcfg);
+        if (!os->grpc) {
+            log_error("sink %s: this build cannot speak gRPC", sc->name);
+            goto fail;
+        }
+        /* gRPC carries the same gzip, but says so in its own frame rather than
+         * in a Content-Encoding header. The message is compressed here either
+         * way; this only tells the client to declare it. */
+        if (os->gzip)
+            grpc_set_encoding(os->grpc, "gzip");
+    } else {
+        http_config hcfg = {
+            .host               = host,
+            .port               = port,
+            .tls                = tls,
+            .ca_file            = sc->ca_file,
+            .insecure           = sc->insecure,
+            .connect_timeout_ms = 10000,
+            .request_timeout_ms = (uint32_t)sc->timeout_ms,
+            .max_response_bytes = OTLP_MAX_RESPONSE,
+        };
+        os->http = http_new(l, &hcfg);
+        if (!os->http)
+            goto fail;
+    }
+
+    os->timer = loop_timer_new(l, NULL, NULL);
+    if (!os->timer)
+        goto fail;
+
+    if (!sink_init(&os->base, sc->name, &OTLP_VTABLE, sc->queue_records, sc->queue_bytes))
+        goto fail;
+
+    /* After sink_init, which is what gives the warnings inside a name. A file
+     * that is not there yet is not fatal: the Secret may still be mounting,
+     * and the first rejection re-reads it. */
+    (void)load_headers(os);
+    refresh_grpc_metadata(os);
+
+    os->m_exports = metrics_series(
+        metrics_define("logagent_otlp_exports_total", METRIC_COUNTER,
+                       "Export requests the receiver accepted.", "sink"),
+        os->base.name);
+    os->m_retries = metrics_series(
+        metrics_define("logagent_otlp_retries_total", METRIC_COUNTER,
+                       "Export attempts that will be tried again.", "sink"),
+        os->base.name);
+    os->m_bytes = metrics_series(
+        metrics_define("logagent_otlp_sent_bytes_total", METRIC_COUNTER,
+                       "Request bytes the receiver accepted.", "sink"),
+        os->base.name);
+    os->m_rejected = metrics_series(
+        metrics_define("logagent_otlp_records_rejected_total", METRIC_COUNTER,
+                       "Records the receiver accepted a request for and then refused.", "sink"),
+        os->base.name);
+
+    log_info("sink %s: exporting to %s over OTLP/%s%s%s", sc->name, sc->url,
+             os->use_grpc ? "gRPC" : "HTTP", os->gzip ? ", gzipped" : "",
+             tls ? "" : " (plain HTTP)");
+    return &os->base;
+
+fail:
+    if (os->timer)
+        loop_timer_cancel(l, os->timer);
+    http_free(os->http);
+    grpc_free(os->grpc);
+    free(os->recs);
+    free(os->next);
+    free(os->cluster);
+    free(os->header_file);
+    free_headers(os->header_names, os->header_values, os->header_count);
+    free_headers(os->secret_names, os->secret_values, os->secret_count);
+    free_headers(os->attr_names, os->attr_values, os->attr_count);
+    buf_free(&os->scope);
+    gzip_free(os->gz);
+    free(os);
+    return NULL;
+}

@@ -1060,7 +1060,41 @@ typedef struct {
     bool     overflow; /* more arrived than there was room for */
     size_t   seen;     /* bytes of DATA, including the five-byte prefix */
     bool     answered;
+    /* The request headers, in the same "Name: value" shape the HTTP stub
+     * captures, so it_stub_last_header() reads either mode. HPACK means they
+     * arrive decoded one at a time rather than as a block to save whole. */
+    char     hdrs[4096];
+    size_t   hdrs_len;
+    /* The first byte of the five-byte frame prefix: whether gRPC says this
+     * message is compressed. Stripped from the body, so a scenario that wants
+     * it has to be given it. */
+    unsigned char flag;
+    bool          have_flag;
 } grpc_conn;
+
+static int grpc_on_header(nghttp2_session *sess, const nghttp2_frame *frame,
+                          const uint8_t *name, size_t namelen, const uint8_t *value,
+                          size_t valuelen, uint8_t flags, void *ud)
+{
+    (void)sess;
+    (void)frame;
+    (void)flags;
+    grpc_conn *gc = ud;
+
+    size_t need = namelen + 2 + valuelen + 2;
+    if (gc->hdrs_len + need >= sizeof(gc->hdrs))
+        return 0; /* a header block past the capture is not a test failure */
+    memcpy(gc->hdrs + gc->hdrs_len, name, namelen);
+    gc->hdrs_len += namelen;
+    gc->hdrs[gc->hdrs_len++] = ':';
+    gc->hdrs[gc->hdrs_len++] = ' ';
+    memcpy(gc->hdrs + gc->hdrs_len, value, valuelen);
+    gc->hdrs_len += valuelen;
+    gc->hdrs[gc->hdrs_len++] = '\r';
+    gc->hdrs[gc->hdrs_len++] = '\n';
+    gc->hdrs[gc->hdrs_len]   = '\0';
+    return 0;
+}
 
 /* How the parent tells the child what to answer: "<grpc-status> <trailers
  * only>", written by it_stub_grpc_reply and re-read per request so a scenario
@@ -1153,6 +1187,18 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     stub_note(gc->s, (unsigned long long)(gc->seen >= 5 ? gc->seen - 5 : 0),
               http == 0 ? 200 : http);
     stub_save_body(gc->s, gc->msg, gc->len);
+    /* The compressed flag joins the headers rather than getting a file of its
+     * own: it is one more thing the request said about itself, and a scenario
+     * asking about it is asking the same kind of question. */
+    if (gc->have_flag && gc->hdrs_len + 32 < sizeof(gc->hdrs))
+        gc->hdrs_len += (size_t)snprintf(gc->hdrs + gc->hdrs_len,
+                                         sizeof(gc->hdrs) - gc->hdrs_len,
+                                         "x-grpc-compressed-flag: %u\r\n", gc->flag);
+    stub_write_file(gc->s, "headers", gc->hdrs);
+    /* Cleared here rather than when the next request's HEADERS frame lands,
+     * because by then its own headers have already been captured. */
+    gc->hdrs_len = 0;
+    gc->hdrs[0]  = '\0';
 
     char http_status[8];
     snprintf(http_status, sizeof(http_status), "%d", http == 0 ? 200 : http);
@@ -1219,6 +1265,10 @@ static int grpc_on_data(nghttp2_session *sess, uint8_t flags, int32_t stream_id,
      * protobuf message, the way it asserts on JSON in the HTTP stub. */
     size_t skip = 0;
     if (gc->seen < 5) {
+        if (gc->seen == 0 && len > 0) {
+            gc->flag      = data[0];
+            gc->have_flag = true;
+        }
         skip = 5 - gc->seen;
         if (skip > len)
             skip = len;
@@ -1249,6 +1299,12 @@ static int grpc_on_frame_recv(nghttp2_session *sess, const nghttp2_frame *frame,
         gc->seen      = 0;
         gc->overflow  = false;
         gc->answered  = false;
+        gc->have_flag = false;
+        /* The headers are deliberately NOT cleared here. nghttp2 delivers each
+         * one to on_header as it is decoded, which is *before* this fires for
+         * the frame they came in -- so clearing here would throw away exactly
+         * what was just captured. They are cleared once they have been
+         * written out, at the end of grpc_answer(). */
     }
 
     if ((frame->hd.type == NGHTTP2_DATA || frame->hd.type == NGHTTP2_HEADERS) &&
@@ -1266,6 +1322,7 @@ static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
         return;
     nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, grpc_on_data);
     nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, grpc_on_frame_recv);
+    nghttp2_session_callbacks_set_on_header_callback(cbs, grpc_on_header);
 
     grpc_conn gc = { .s = s, .stream_id = -1, .msg = body, .cap = bodycap };
 

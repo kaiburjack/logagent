@@ -107,6 +107,16 @@ typedef struct {
     bool       truncated;   /* the entry hit the size cap and was cut */
     bool       reassembled; /* rebuilt from CRI partial lines */
     bool       joined;      /* several physical lines joined into one entry */
+    /* A parser named this message, rather than the whole line standing in for
+     * one. Both are text and msg cannot tell them apart, but they are
+     * different things to a sink: when a parser lifted thirty fields and named
+     * no message, the message *is* those fields written out again, and sending
+     * both sends the line twice.
+     *
+     * Note that this is not "a parser matched". A JSON object with no message
+     * key is matched, lifted, and still has the whole line as its message --
+     * which is precisely the case worth telling apart. */
+    bool       msg_parsed;
     char       msg[];
 } record;
 
@@ -122,6 +132,7 @@ typedef struct {
     bool         truncated;
     bool         reassembled;
     bool         joined;
+    bool         msg_parsed;
     uint32_t     line_count;
 
     const log_field *fields;

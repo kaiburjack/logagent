@@ -1539,6 +1539,17 @@ static void write_lines(const char *log, int n, const char *msg)
         it_append_cri(log, TS, "stdout", "F", msg);
 }
 
+/* A file the way a mounted Secret arrives: written whole, replaced in place. */
+static void write_secret(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL);
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
 /* The happy path through the real sink: records leave the queue, get batched,
  * encoded, posted, and are only counted as sent once the server has said so. */
 static void scenario_loki_delivers(void)
@@ -12729,6 +12740,804 @@ static void grpc_gcp_config(env *e, const grpc_gcp *gg, const char *extra)
                gg->api_port, gg->g.meta_port, extra);
 }
 
+/* ------------------------------------------------------------ otlp sink -- */
+
+/* An ExportLogsServiceRequest, taken apart far enough to assert on. The field
+ * numbers are otlpwire.h's, restated rather than included, because a test that
+ * reads the same constants the encoder wrote is a test of neither. */
+#define OT_RESOURCE_LOGS 1
+#define OT_RESOURCE      1
+#define OT_SCOPE_LOGS    2
+#define OT_RES_ATTRS     1
+#define OT_SCOPE         1
+#define OT_LOG_RECORDS   2
+#define OT_TIME          1
+#define OT_SEVNUM        2
+#define OT_SEVTEXT       3
+#define OT_BODY          5
+#define OT_ATTRS         6
+#define OT_TRACE_ID      9
+#define OT_SPAN_ID       10
+#define OT_KEY           1
+#define OT_VALUE         2
+#define OT_STRING_VALUE  1
+
+/* An attribute's string value, by key, out of a run of KeyValue fields. */
+static bool ot_attr(const void *data, size_t len, uint32_t field, const char *key,
+                    pb_field *out)
+{
+    pb_reader r;
+    pb_field  kv;
+    pb_read_init(&r, data, len);
+    while (pb_read(&r, &kv)) {
+        if (kv.field != field || kv.wire != PB_WIRE_LEN)
+            continue;
+        pb_field k, v, sv;
+        if (!pb_first(kv.data, kv.len, OT_KEY, &k) || !pb_str_is(&k, key))
+            continue;
+        if (!pb_first(kv.data, kv.len, OT_VALUE, &v))
+            return false;
+        if (!pb_first(v.data, v.len, OT_STRING_VALUE, &sv))
+            return false;
+        *out = sv;
+        return true;
+    }
+    return false;
+}
+
+/* Group `n` of the captured request, and its Resource and ScopeLogs. */
+static bool ot_group(unsigned n, pb_field *resource, pb_field *scope_logs)
+{
+    pb_reader r;
+    pb_field  g;
+    unsigned  seen = 0;
+    pb_read_init(&r, g_pb_body, g_pb_len);
+    while (pb_read(&r, &g)) {
+        if (g.field != OT_RESOURCE_LOGS || g.wire != PB_WIRE_LEN)
+            continue;
+        if (seen++ != n)
+            continue;
+        return pb_first(g.data, g.len, OT_RESOURCE, resource) &&
+               pb_first(g.data, g.len, OT_SCOPE_LOGS, scope_logs);
+    }
+    return false;
+}
+
+static unsigned ot_group_count(void)
+{
+    pb_reader r;
+    pb_field  g;
+    unsigned  n = 0;
+    pb_read_init(&r, g_pb_body, g_pb_len);
+    while (pb_read(&r, &g))
+        if (g.field == OT_RESOURCE_LOGS)
+            n++;
+    return n;
+}
+
+static bool ot_record(const pb_field *scope_logs, unsigned n, pb_field *out)
+{
+    pb_reader r;
+    pb_field  rec;
+    unsigned  seen = 0;
+    pb_read_init(&r, scope_logs->data, scope_logs->len);
+    while (pb_read(&r, &rec)) {
+        if (rec.field != OT_LOG_RECORDS || rec.wire != PB_WIRE_LEN)
+            continue;
+        if (seen++ == n) {
+            *out = rec;
+            return true;
+        }
+    }
+    return false;
+}
+
+static unsigned ot_record_count(const pb_field *scope_logs)
+{
+    pb_reader r;
+    pb_field  rec;
+    unsigned  n = 0;
+    pb_read_init(&r, scope_logs->data, scope_logs->len);
+    while (pb_read(&r, &rec))
+        if (rec.field == OT_LOG_RECORDS)
+            n++;
+    return n;
+}
+
+/* The captured request, ungzipped when the sink gzipped it. Every scenario
+ * goes through here so that "what was on the wire" and "what it meant" stay
+ * one question. */
+static bool ot_last_request(const it_stub *api, bool expect_gzip)
+{
+    static char raw[256 * 1024];
+    size_t      n = it_stub_last_body(api, raw, sizeof(raw));
+    if (n == 0)
+        return false;
+
+    bool looks_gzipped = n > 2 && (unsigned char)raw[0] == 0x1f && (unsigned char)raw[1] == 0x8b;
+    if (expect_gzip != looks_gzipped) {
+        test_failf(__FILE__, __LINE__, "expected the body %s be gzipped; it %s",
+                   expect_gzip ? "to" : "not to", looks_gzipped ? "was" : "was not");
+        return false;
+    }
+    if (!looks_gzipped) {
+        memcpy(g_pb_body, raw, n);
+        g_pb_len = n;
+        return true;
+    }
+
+    buf out = BUF_INIT;
+    if (!gzip_ref_uncompress(raw, n, &out)) {
+        test_failf(__FILE__, __LINE__, "the captured body is not a readable gzip member");
+        buf_free(&out);
+        return false;
+    }
+    if (out.len > sizeof(g_pb_body)) {
+        buf_free(&out);
+        return false;
+    }
+    memcpy(g_pb_body, out.p, out.len);
+    g_pb_len = out.len;
+    buf_free(&out);
+    return true;
+}
+
+/* The batching lives in `extra` rather than here, for the reason es_config
+ * gives: a YAML map cannot carry the same key twice, and the cases below
+ * disagree about how long a batch should wait. OTLP_DEFAULTS is what a case
+ * says when it has no opinion. */
+#define OTLP_DEFAULTS "    batch_timeout: 100ms\n"
+
+static void otlp_config(env *e, int stub_port, const char *extra)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: otlp\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "%s"
+               "routes:\n"
+               "  - { match: {}, sinks: [otlp] }\n",
+               stub_port, extra);
+}
+
+/* The happy path over OTLP/HTTP, and the shape of the message: one group for
+ * one file, the semantic-convention names where they belong, and the body. */
+static void scenario_otlp_delivers(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, OTLP_DEFAULTS "    compression: none\n");
+    env_start_config(&e);
+
+    write_lines(log, 3, "hello otlp");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
+
+    char ctype[64];
+    CHECK(it_stub_last_header(&stub, "Content-Type", ctype, sizeof(ctype)));
+    CHECK_STR(ctype, "application/x-protobuf");
+    char enc[64];
+    CHECK(!it_stub_last_header(&stub, "Content-Encoding", enc, sizeof(enc)));
+
+    char path[128];
+    CHECK(it_stub_last_path(&stub, path, sizeof(path)));
+    CHECK_STR(path, "/v1/logs");
+
+    CHECK(ot_last_request(&stub, false));
+    CHECK_U64(ot_group_count(), 1);
+
+    pb_field resource, scope_logs, f;
+    CHECK(ot_group(0, &resource, &scope_logs));
+    CHECK_U64(ot_record_count(&scope_logs), 3);
+
+    /* Resource: what is true of the file, written once for all three. */
+    CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.namespace.name", &f));
+    CHECK(pb_str_is(&f, "prod"));
+    CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.pod.name", &f));
+    CHECK(pb_str_is(&f, "api-0"));
+    CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.pod.uid", &f));
+    CHECK(pb_str_is(&f, UID_A));
+    CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.container.name", &f));
+    CHECK(pb_str_is(&f, "app"));
+    /* service.name falls back to the container when no app label resolved,
+     * because a record without one lands under "unknown_service". */
+    CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "service.name", &f));
+    CHECK(pb_str_is(&f, "app"));
+
+    /* The scope names the agent that produced the records. */
+    pb_field scope;
+    CHECK(pb_first(scope_logs.data, scope_logs.len, OT_SCOPE, &scope));
+    CHECK(pb_first(scope.data, scope.len, 1, &f));
+    CHECK(pb_str_is(&f, "logagent"));
+
+    pb_field rec;
+    CHECK(ot_record(&scope_logs, 0, &rec));
+    CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
+    pb_field sv;
+    CHECK(pb_first(f.data, f.len, OT_STRING_VALUE, &sv));
+    CHECK(pb_str_is(&sv, "hello otlp"));
+
+    /* log.iostream and log.file.path are record attributes and not resource
+     * ones -- two streams of one container share a Resource. */
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "log.iostream", &f));
+    CHECK(pb_str_is(&f, "stdout"));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "log.file.path", &f));
+    CHECK(!ot_attr(resource.data, resource.len, OT_RES_ATTRS, "log.iostream", &f));
+
+    /* A timestamp is a fixed64 of nanoseconds, not a string. */
+    CHECK(pb_first(rec.data, rec.len, OT_TIME, &f));
+    CHECK(f.wire == PB_WIRE_I64);
+    CHECK(f.varint > 0);
+
+    /* An unparsed line has no severity, and OTLP says so with UNSPECIFIED
+     * rather than with a level nobody chose -- so the field is absent. */
+    CHECK(!pb_first(rec.data, rec.len, OT_SEVNUM, &f));
+    CHECK(!pb_first(rec.data, rec.len, OT_SEVTEXT, &f));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+/* Two files in one batch are two ResourceLogs, not two copies of everything:
+ * that grouping is the whole reason this sink holds a per-group linked list. */
+static void scenario_otlp_groups_by_source(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+
+    char *a = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *b = it_make_container_dir(e.root, "demo", "web-0", UID_B, "web", "0.log");
+    otlp_config(&e, port, "    batch_timeout: 1s\n    compression: none\n");
+    env_start_config(&e);
+
+    write_lines(a, 2, "from api");
+    write_lines(b, 2, "from web");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 4, 10000));
+
+    CHECK(ot_last_request(&stub, false));
+    /* Both files in one request means two groups; four would mean the records
+     * interleaved and each started its own. */
+    CHECK_U64(ot_group_count(), 2);
+
+    unsigned total = 0;
+    for (unsigned g = 0; g < ot_group_count(); g++) {
+        pb_field resource, scope_logs;
+        CHECK(ot_group(g, &resource, &scope_logs));
+        total += ot_record_count(&scope_logs);
+    }
+    CHECK_U64(total, 4);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(a);
+    free(b);
+}
+
+/* gzip on the wire, and the same message underneath it. */
+static void scenario_otlp_gzip(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, OTLP_DEFAULTS); /* gzip is the default */
+    env_start_config(&e);
+
+    write_lines(log, 5, "compress me");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 5, 10000));
+
+    char enc[64];
+    CHECK(it_stub_last_header(&stub, "Content-Encoding", enc, sizeof(enc)));
+    CHECK_STR(enc, "gzip");
+
+    /* Inflated with the reference decoder, then read as protobuf: the sink is
+     * only correct if both halves are. */
+    CHECK(ot_last_request(&stub, true));
+    pb_field resource, scope_logs, f;
+    CHECK(ot_group(0, &resource, &scope_logs));
+    CHECK_U64(ot_record_count(&scope_logs), 5);
+    CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.pod.name", &f));
+    CHECK(pb_str_is(&f, "api-0"));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+/* A lifted trace id becomes the typed field, which is what makes a log line
+ * clickable from a trace. One that is not a trace id stays an attribute. */
+static void scenario_otlp_trace_ids(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    if (!it_stub_start(&stub, port, dir, 200)) {
+        test_failf(__FILE__, __LINE__, "stub would not start on port %d (dir %s): %s", port,
+                   dir, strerror(errno));
+        env_stop(&e);
+        return;
+    }
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, "    batch_timeout: 1s\n    compression: none\n");
+    env_start_config(&e);
+
+    static const char LINES[] =
+        "2026-01-01T00:00:00.000000000Z stdout F "
+        "{\"message\":\"good\",\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\","
+        "\"span_id\":\"00f067aa0ba902b7\"}\n"
+        "2026-01-01T00:00:01.000000000Z stdout F "
+        "{\"message\":\"short\",\"trace_id\":\"4bf92f\"}\n"
+        "2026-01-01T00:00:02.000000000Z stdout F "
+        "{\"message\":\"zeroes\",\"trace_id\":\"00000000000000000000000000000000\"}\n";
+    it_append(log, LINES, sizeof(LINES) - 1);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
+
+    pb_field resource, scope_logs, rec, f;
+    if (!ot_last_request(&stub, false) || !ot_group(0, &resource, &scope_logs)) {
+        test_failf(__FILE__, __LINE__, "no request to read");
+        env_stop(&e);
+        it_stub_stop(&stub);
+        free(log);
+        return;
+    }
+
+    CHECK_U64(ot_record_count(&scope_logs), 3);
+
+    /* The good one: sixteen bytes and eight bytes, in the typed fields, and
+     * gone from the attributes. */
+    CHECK(ot_record(&scope_logs, 0, &rec));
+    /* No level in these lines, so still nothing claimed about severity. */
+    CHECK(!pb_first(rec.data, rec.len, OT_SEVNUM, &f));
+    CHECK(pb_first(rec.data, rec.len, OT_TRACE_ID, &f));
+    CHECK_U64(f.len, 16);
+    CHECK(((const unsigned char *)f.data)[0] == 0x4b);
+    CHECK(pb_first(rec.data, rec.len, OT_SPAN_ID, &f));
+    CHECK_U64(f.len, 8);
+    CHECK(!ot_attr(rec.data, rec.len, OT_ATTRS, "trace_id", &f));
+
+    /* Too short to be one: kept as an attribute rather than dropped or sent
+     * as a broken link. */
+    CHECK(ot_record(&scope_logs, 1, &rec));
+    CHECK(!pb_first(rec.data, rec.len, OT_TRACE_ID, &f));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "trace_id", &f));
+    CHECK(pb_str_is(&f, "4bf92f"));
+
+    /* All zeroes means "unset" in OTLP, so it is not an id either. */
+    CHECK(ot_record(&scope_logs, 2, &rec));
+    CHECK(!pb_first(rec.data, rec.len, OT_TRACE_ID, &f));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "trace_id", &f));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+/* body: message sends the text only when a parser named one, so a line lifted
+ * entirely into fields does not travel twice. */
+static void scenario_otlp_body_message(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, "    batch_timeout: 1s\n    compression: none\n    body: message\n");
+    env_start_config(&e);
+
+    static const char LINES[] =
+        "2026-01-01T00:00:00.000000000Z stdout F {\"message\":\"named\",\"a\":\"1\"}\n"
+        "2026-01-01T00:00:01.000000000Z stdout F {\"status\":\"200\",\"method\":\"GET\"}\n"
+        "2026-01-01T00:00:02.000000000Z stdout F not json at all\n";
+    it_append(log, LINES, sizeof(LINES) - 1);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
+
+    pb_field resource, scope_logs, rec, f, sv;
+    if (!ot_last_request(&stub, false) || !ot_group(0, &resource, &scope_logs)) {
+        test_failf(__FILE__, __LINE__, "no request to read");
+        env_stop(&e);
+        it_stub_stop(&stub);
+        free(log);
+        return;
+    }
+
+    /* All three in one request, or the indices below mean nothing. */
+    CHECK_U64(ot_record_count(&scope_logs), 3);
+
+    /* A parser named this one. */
+    CHECK(ot_record(&scope_logs, 0, &rec));
+    CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
+    CHECK(pb_first(f.data, f.len, OT_STRING_VALUE, &sv));
+    CHECK(pb_str_is(&sv, "named"));
+
+    /* This one lifted into fields and named no message, so the body is left
+     * out rather than repeating them. */
+    CHECK(ot_record(&scope_logs, 1, &rec));
+    CHECK(!pb_first(rec.data, rec.len, OT_BODY, &f));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "status", &f));
+    CHECK(pb_str_is(&f, "200"));
+
+    /* Nothing recognised this one, so its text is the only thing it has and
+     * it still arrives. Dropping it here would turn "send less" into "lose
+     * the record", which is the difference between this and body: none. */
+    CHECK(ot_record(&scope_logs, 2, &rec));
+    CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
+    CHECK(pb_first(f.data, f.len, OT_STRING_VALUE, &sv));
+    CHECK(pb_str_is(&sv, "not json at all"));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+/* A partial success is final: the refused records are counted as dropped and
+ * the request is not sent again. */
+static void scenario_otlp_partial_success(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+
+    /* ExportLogsServiceResponse{ partial_success{ rejected=2, msg } }, by
+     * hand: 0a LEN 08 02 12 LEN "..." */
+    static const char MSG[] = "two were refused";
+    char              reply[64];
+    size_t            n     = 0;
+    reply[n++]              = 0x0a;
+    reply[n++]              = (char)(2 + 2 + sizeof(MSG) - 1);
+    reply[n++]              = 0x08;
+    reply[n++]              = 0x02;
+    reply[n++]              = 0x12;
+    reply[n++]              = (char)(sizeof(MSG) - 1);
+    memcpy(reply + n, MSG, sizeof(MSG) - 1);
+    n += sizeof(MSG) - 1;
+    reply[n] = '\0'; /* no NUL appears in the bytes above, so this is a string */
+    it_stub_set_reply(&stub, reply);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, "    batch_timeout: 1s\n    compression: none\n");
+    env_start_config(&e);
+
+    write_lines(log, 5, "partly refused");
+
+    /* Three of five delivered, two dropped, and no second attempt: the
+     * specification says a partial success must not be retried. */
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", 2, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_otlp_records_rejected_total{sink=\"otlp\"}", 2,
+                         10000));
+    unsigned long long retries = 1;
+    CHECK(it_metric(e.port, "logagent_otlp_retries_total{sink=\"otlp\"}", &retries));
+    CHECK_U64(retries, 0);
+    CHECK_U64(it_stub_requests(&stub), 1);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+/* The OTLP specification names four retryable codes and calls the rest
+ * permanent -- 400 in particular, which will not become parseable. */
+static void scenario_otlp_status_policy(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 400));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, OTLP_DEFAULTS "    compression: none\n");
+    env_start_config(&e);
+
+    write_lines(log, 2, "refused");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", 2, 10000));
+    unsigned long long retries = 1;
+    CHECK(it_metric(e.port, "logagent_otlp_retries_total{sink=\"otlp\"}", &retries));
+    CHECK_U64(retries, 0);
+
+    /* 503 is one of the four, so the same records are tried again and land.
+     * The wait is on the stub's request count rather than on the retry
+     * counter: how many attempts fit before the status changes is a race, and
+     * what matters is that the records survived it. */
+    unsigned before = it_stub_requests(&stub);
+    it_stub_respond(&stub, 503);
+    write_lines(log, 2, "later");
+    CHECK(it_stub_wait_requests(&stub, before + 2, 15000));
+    it_stub_respond(&stub, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 20000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", 2, 5000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+/* Headers from the ConfigMap and from a Secret both reach the wire, and the
+ * Secret is re-read when the receiver refuses the credential. */
+static void scenario_otlp_headers(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512], secret[600];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+
+    snprintf(secret, sizeof(secret), "%s/otlp-headers", e.root);
+    write_secret(secret, "x-honeycomb-team: hcaik_first\n# a comment\n\n");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  extra[900];
+    snprintf(extra, sizeof(extra),
+             OTLP_DEFAULTS
+             "    compression: none\n"
+             "    header_file: %s\n"
+             "    headers:\n"
+             "      x-scope-orgid: tenant-a\n",
+             secret);
+    otlp_config(&e, port, extra);
+    env_start_config(&e);
+
+    write_lines(log, 1, "with headers");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 1, 10000));
+
+    char v[128];
+    CHECK(it_stub_last_header(&stub, "x-scope-orgid", v, sizeof(v)));
+    CHECK_STR(v, "tenant-a");
+    CHECK(it_stub_last_header(&stub, "x-honeycomb-team", v, sizeof(v)));
+    CHECK_STR(v, "hcaik_first");
+
+    /* Rotate the Secret and refuse once: the sink re-reads rather than
+     * dropping, because the credential on disk is already the new one. */
+    write_secret(secret, "x-honeycomb-team: hcaik_second\n");
+    unsigned before = it_stub_requests(&stub);
+    it_stub_respond(&stub, 401);
+    write_lines(log, 1, "after rotation");
+    CHECK(it_stub_wait_requests(&stub, before + 2, 15000));
+    it_stub_respond(&stub, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 20000));
+    CHECK(it_stub_last_header(&stub, "x-honeycomb-team", v, sizeof(v)));
+    CHECK_STR(v, "hcaik_second");
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+#if LOGAGENT_HAVE_H2
+/* The same message over OTLP/gRPC, gzipped -- which gRPC declares in its own
+ * frame rather than in a Content-Encoding header. Both halves are asserted:
+ * the header the server routes on, and the flag byte in the five-byte prefix
+ * that tells it the message is compressed. */
+static void scenario_otlp_grpc_gzip(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
+    it_stub_grpc_reply(&stub, 0, NULL, 0);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n");
+    env_start_config(&e);
+
+    write_lines(log, 4, "over grpc");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 4, 15000));
+
+    char v[128];
+    CHECK(it_stub_last_header(&stub, "grpc-encoding", v, sizeof(v)));
+    CHECK_STR(v, "gzip");
+    CHECK(it_stub_last_header(&stub, ":path", v, sizeof(v)));
+    CHECK_STR(v, "/opentelemetry.proto.collector.logs.v1.LogsService/Export");
+    CHECK(it_stub_last_header(&stub, "content-type", v, sizeof(v)));
+    CHECK_STR(v, "application/grpc");
+    /* The frame's first byte has to agree with the header, or a receiver reads
+     * a gzip member as protobuf. */
+    CHECK(it_stub_last_header(&stub, "x-grpc-compressed-flag", v, sizeof(v)));
+    CHECK_STR(v, "1");
+
+    CHECK(ot_last_request(&stub, true));
+    pb_field resource, scope_logs, f;
+    CHECK(ot_group(0, &resource, &scope_logs));
+    CHECK_U64(ot_record_count(&scope_logs), 4);
+    CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.pod.name", &f));
+    CHECK(pb_str_is(&f, "api-0"));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+/* And uncompressed over gRPC, so the flag and the header are proved to follow
+ * the setting rather than being always on. */
+static void scenario_otlp_grpc_plain(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
+    it_stub_grpc_reply(&stub, 0, NULL, 0);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n    compression: none\n");
+    env_start_config(&e);
+
+    write_lines(log, 2, "plain grpc");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 15000));
+
+    char v[128];
+    CHECK(!it_stub_last_header(&stub, "grpc-encoding", v, sizeof(v)));
+    CHECK(it_stub_last_header(&stub, "x-grpc-compressed-flag", v, sizeof(v)));
+    CHECK_STR(v, "0");
+
+    CHECK(ot_last_request(&stub, false));
+    pb_field resource, scope_logs;
+    CHECK(ot_group(0, &resource, &scope_logs));
+    CHECK_U64(ot_record_count(&scope_logs), 2);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+/* Headers reach the wire over gRPC too.
+ *
+ * gRPC metadata is HTTP/2 headers and nothing more, so a sink that sent them
+ * on one transport and not the other would hand a vendor no credential at all
+ * -- from a configuration that reads correctly and a 401 that names nothing.
+ * That is what this asserts, and it is what an earlier version got wrong. */
+static void scenario_otlp_grpc_headers(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512], secret[600];
+    snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
+    it_stub_grpc_reply(&stub, 0, NULL, 0);
+
+    snprintf(secret, sizeof(secret), "%s/otlp-grpc-headers", e.root);
+    write_secret(secret, "x-honeycomb-team: hcaik_grpc_first\n");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  extra[900];
+    snprintf(extra, sizeof(extra),
+             OTLP_DEFAULTS
+             "    transport: grpc\n"
+             "    header_file: %s\n"
+             "    headers:\n"
+             "      x-scope-orgid: tenant-grpc\n",
+             secret);
+    otlp_config(&e, port, extra);
+    env_start_config(&e);
+
+    write_lines(log, 1, "grpc with headers");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 1, 15000));
+
+    char v[128];
+    CHECK(it_stub_last_header(&stub, "x-scope-orgid", v, sizeof(v)));
+    CHECK_STR(v, "tenant-grpc");
+    CHECK(it_stub_last_header(&stub, "x-honeycomb-team", v, sizeof(v)));
+    CHECK_STR(v, "hcaik_grpc_first");
+
+    /* A rotated Secret reaches the next call: the client borrows the list
+     * rather than copying it, so re-reading is all it takes. */
+    write_secret(secret, "x-honeycomb-team: hcaik_grpc_second\n");
+    unsigned before = it_stub_requests(&stub);
+    it_stub_grpc_reply(&stub, 16, NULL, 0); /* UNAUTHENTICATED */
+    write_lines(log, 1, "after rotation");
+    CHECK(it_stub_wait_requests(&stub, before + 2, 20000));
+    it_stub_grpc_reply(&stub, 0, NULL, 0);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 25000));
+    CHECK(it_stub_last_header(&stub, "x-honeycomb-team", v, sizeof(v)));
+    CHECK_STR(v, "hcaik_grpc_second");
+
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+/* A gRPC status the specification does not list is permanent, and one it does
+ * is tried again. This is the set otlp_grpc_retryable() answers, checked where
+ * it actually decides something. */
+static void scenario_otlp_grpc_status_policy(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
+
+    /* INVALID_ARGUMENT: not on OTLP's list, so the batch is dropped. */
+    it_stub_grpc_reply(&stub, 3, NULL, 0);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n");
+    env_start_config(&e);
+
+    write_lines(log, 2, "refused");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", 2, 15000));
+    unsigned long long retries = 1;
+    CHECK(it_metric(e.port, "logagent_otlp_retries_total{sink=\"otlp\"}", &retries));
+    CHECK_U64(retries, 0);
+
+    /* UNAVAILABLE is on it, so the same records come back. */
+    unsigned before = it_stub_requests(&stub);
+    it_stub_grpc_reply(&stub, 14, NULL, 0);
+    write_lines(log, 2, "later");
+    CHECK(it_stub_wait_requests(&stub, before + 2, 20000));
+    it_stub_grpc_reply(&stub, 0, NULL, 0);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 25000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+#endif /* LOGAGENT_HAVE_H2 */
+
 /* The whole shape of one write, in protobuf: the request says
  * partial_success, and every entry carries the identity Cloud Logging needs to
  * file it -- which is the same list the REST scenario asserts, differently
@@ -14020,6 +14829,14 @@ int main(int argc, char **argv)
     test_run("config check accepts a good config",
              scenario_config_check_accepts_good_config);
     test_run("loki sink delivers", scenario_loki_delivers);
+    test_run("otlp sink delivers", scenario_otlp_delivers);
+    test_run("otlp sink groups by source", scenario_otlp_groups_by_source);
+    test_run("otlp sink gzips", scenario_otlp_gzip);
+    test_run("otlp sink promotes trace ids", scenario_otlp_trace_ids);
+    test_run("otlp sink body message", scenario_otlp_body_message);
+    test_run("otlp sink partial success", scenario_otlp_partial_success);
+    test_run("otlp sink status policy", scenario_otlp_status_policy);
+    test_run("otlp sink headers", scenario_otlp_headers);
     test_run("es sink delivers", scenario_es_delivers);
     test_run("es sink names ecs fields", scenario_es_ecs_fields);
     test_run("es sink resolves an index template", scenario_es_index_template);
@@ -14218,6 +15035,10 @@ int main(int argc, char **argv)
     test_run("cloud logging retries a 401", scenario_gcp_retries_401);
     test_run("cloud logging config overrides metadata", scenario_gcp_config_overrides_metadata);
 #if LOGAGENT_HAVE_H2
+    test_run("otlp over grpc gzipped", scenario_otlp_grpc_gzip);
+    test_run("otlp over grpc plain", scenario_otlp_grpc_plain);
+    test_run("otlp over grpc headers", scenario_otlp_grpc_headers);
+    test_run("otlp over grpc status policy", scenario_otlp_grpc_status_policy);
     test_run("cloud logging over grpc delivers", scenario_grpc_gcp_delivers);
     test_run("cloud logging over grpc severity", scenario_grpc_gcp_severity);
     test_run("cloud logging over grpc numbers", scenario_grpc_gcp_numbers);

@@ -47,6 +47,7 @@ record *record_new(const record_spec *spec)
     r->truncated   = spec->truncated;
     r->reassembled = spec->reassembled;
     r->joined      = spec->joined;
+    r->msg_parsed  = spec->msg_parsed;
 
     if (spec->msg_len)
         memcpy(r->msg, spec->msg, spec->msg_len);

@@ -60,9 +60,51 @@ uint32_t sink_label_bit_named(const char *name);
  * More than that and the answer is a query, not an index. */
 #define SINK_MAX_LABEL_FIELDS 4
 
+/* A header a request carries, or an attribute every record carries. Both are
+ * arbitrary name/value pairs an operator supplies, so they are one type.
+ *
+ * The caps are small because these are hand-written: the vendor header an
+ * endpoint wants plus the tenancy header a gateway in front of it wants, and
+ * a handful of facts about the deployment. Anything longer is a sign that
+ * something which should come from the cluster is being typed in instead. */
+#define SINK_MAX_HEADERS         8
+#define SINK_MAX_RESOURCE_ATTRS 16
+
 typedef struct {
     const char *name;
-    const char *type; /* "stdout", "loki", "cloud_logging" or "elasticsearch" */
+    const char *value;
+} sink_kv;
+
+/* What an OTLP LogRecord carries as its body.
+ *
+ * LINE is what the other sinks do and the default. MESSAGE sends it only when
+ * a parser named one, so a line lifted entirely into fields travels once
+ * instead of twice -- worth about half the bytes on an access log with thirty
+ * fields, and nothing at all on a line nobody parsed, which still arrives
+ * whole. NONE is for a pipeline that reads only the attributes. */
+typedef enum {
+    SINK_BODY_LINE = 0,
+    SINK_BODY_MESSAGE,
+    SINK_BODY_NONE,
+} sink_body_mode;
+
+/* What a request body is compressed with.
+ *
+ * OTLP repeats every attribute key on every record, so this is worth more here
+ * than anywhere else in the tree: measured on a real export, gzip takes 647
+ * bytes a record down to about 31. Named rather than a bool because there is
+ * an obvious third one -- zstd, which some receivers take -- and adding it
+ * should not rename the key. */
+typedef enum {
+    SINK_COMPRESS_DEFAULT = 0, /* whatever the sink and transport prefer */
+    SINK_COMPRESS_NONE,
+    SINK_COMPRESS_GZIP,
+} sink_compression;
+
+typedef struct {
+    const char *name;
+    /* "stdout", "loki", "cloud_logging", "elasticsearch" or "otlp" */
+    const char *type;
     const char *path; /* stdout sink: "-" for standard output, or a file */
     const char *url;
 
@@ -116,6 +158,29 @@ typedef struct {
     const char *username;      /* HTTP basic, with password_file */
     const char *password_file;
     const char *api_key_file;  /* Authorization: ApiKey, instead of basic */
+
+    /* OpenTelemetry. `url` is the collector or vendor endpoint and is the one
+     * required setting; `transport` chooses between OTLP/HTTP and OTLP/gRPC,
+     * which carry the identical message.
+     *
+     * Authentication is two keys because OTLP has no one header for it: every
+     * backend names its own -- x-honeycomb-team, dd-api-key, api-key,
+     * authorization -- so `headers` takes whatever this one wants. It holds
+     * literals from the ConfigMap, for the ones that are routing rather than
+     * secret (a tenant id, say); `header_file` names a file of "Name: value"
+     * lines from a Secret, for the ones that are. Splitting them is what keeps
+     * an API key out of a ConfigMap without giving up on reaching the vendor
+     * that wants it. */
+    sink_kv     headers[SINK_MAX_HEADERS];
+    uint32_t    header_count;
+    const char *header_file;
+    /* Attributes added to every record's Resource, for facts the cluster
+     * cannot tell the agent -- which environment this is, which region. */
+    sink_kv          resource_attributes[SINK_MAX_RESOURCE_ATTRS];
+    uint32_t         resource_attr_count;
+    sink_body_mode   body_mode;
+    sink_compression compression;
+
     /* Copied from parse.json.lift_nulls when the configuration is loaded, so a
      * sink knows whether a lifted "null" is a null the line stated or a string
      * that spells one.

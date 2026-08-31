@@ -482,7 +482,8 @@ static void test_cloud_logging_sink(void)
     config_free(c);
 
     reject("sinks:\n  - { name: a, type: kafka }\n",
-           "\"stdout\", \"loki\", \"cloud_logging\" and \"elasticsearch\" are available");
+           "\"stdout\", \"loki\", \"cloud_logging\", \"elasticsearch\" and \"otlp\" are "
+           "available");
 }
 
 /* An Elasticsearch sink needs somewhere to send and something to call the
@@ -1427,6 +1428,212 @@ static void test_reload_refuses_transport(void)
     config_free(b);
 }
 
+/* An OTLP sink needs a url and nothing else. What is worth checking is the two
+ * settings no other sink has: an arbitrary map of headers -- the first
+ * configuration in the agent whose keys are not known before the file is read
+ * -- and which of three things the record's body should be. */
+static void test_otlp_sink(void)
+{
+    config *c = load("sinks:\n"
+                     "  - name: otlp\n"
+                     "    type: otlp\n"
+                     "    url: \"http://collector:4318\"\n"
+                     "routes:\n  - { match: {}, sinks: [otlp] }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK_STR(c->sinks[0].type, "otlp");
+        CHECK(!c->sinks[0].grpc); /* http, the transport every build can speak */
+        CHECK_U64(c->sinks[0].body_mode, SINK_BODY_LINE);
+        CHECK_U64(c->sinks[0].header_count, 0);
+        CHECK_U64(c->sinks[0].resource_attr_count, 0);
+        config_free(c);
+    }
+
+    c = load("sinks:\n"
+             "  - name: otlp\n"
+             "    type: otlp\n"
+             "    url: \"http://collector:4317\"\n"
+             "    transport: grpc\n"
+             "    body: message\n"
+             "    header_file: /run/otlp/headers\n"
+             "    headers:\n"
+             "      x-scope-orgid: tenant-a\n"
+             "      x-custom: \"a value with spaces\"\n"
+             "    resource_attributes:\n"
+             "      deployment.environment: prod\n"
+             "      cloud.region: europe-west3\n"
+             "routes:\n  - { match: {}, sinks: [otlp] }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK(c->sinks[0].grpc);
+        CHECK_U64(c->sinks[0].body_mode, SINK_BODY_MESSAGE);
+        CHECK_STR(c->sinks[0].header_file, "/run/otlp/headers");
+        CHECK_U64(c->sinks[0].header_count, 2);
+        CHECK_STR(c->sinks[0].headers[0].name, "x-scope-orgid");
+        CHECK_STR(c->sinks[0].headers[0].value, "tenant-a");
+        CHECK_STR(c->sinks[0].headers[1].name, "x-custom");
+        CHECK_STR(c->sinks[0].headers[1].value, "a value with spaces");
+        CHECK_U64(c->sinks[0].resource_attr_count, 2);
+        CHECK_STR(c->sinks[0].resource_attributes[0].name, "deployment.environment");
+        CHECK_STR(c->sinks[0].resource_attributes[0].value, "prod");
+        CHECK_STR(c->sinks[0].resource_attributes[1].name, "cloud.region");
+        config_free(c);
+    }
+
+    /* Spelled out, and the same as the default. */
+    c = load("sinks:\n"
+             "  - { name: o, type: otlp, url: \"http://c:4318\", transport: http, body: none }\n"
+             "routes:\n  - { match: {}, sinks: [o] }\n");
+    CHECK(c != NULL);
+    if (c) {
+        CHECK(!c->sinks[0].grpc);
+        CHECK_U64(c->sinks[0].body_mode, SINK_BODY_NONE);
+        config_free(c);
+    }
+
+    reject("sinks:\n  - { name: o, type: otlp }\n"
+           "routes:\n  - { match: {}, sinks: [o] }\n",
+           "needs a url");
+    reject("sinks:\n  - { name: o, type: otlp, url: \"http://c:4318\", body: raw }\n"
+           "routes:\n  - { match: {}, sinks: [o] }\n",
+           "\"line\", \"message\" and \"none\" are");
+
+    /* The other spelling is per type: Cloud Logging's alternative to gRPC is a
+     * REST transcoding and OTLP's is its own HTTP binding, so the message has
+     * to name the right one or it sends people to the wrong key. */
+    reject("sinks:\n  - { name: o, type: otlp, url: \"http://c:4318\", transport: rest }\n"
+           "routes:\n  - { match: {}, sinks: [o] }\n",
+           "\"http\" and \"grpc\" are");
+}
+
+/* A header name or value carrying a newline splits one request into two.
+ * http.c refuses it again when the request is built; refusing it here is what
+ * makes `logagent -t` say so before anything is deployed. */
+static void test_otlp_header_hygiene(void)
+{
+    static const char *const HEAD = "sinks:\n"
+                                    "  - name: o\n"
+                                    "    type: otlp\n"
+                                    "    url: \"http://c:4318\"\n"
+                                    "    headers:\n";
+    static const char *const TAIL = "routes:\n  - { match: {}, sinks: [o] }\n";
+
+    char text[1024];
+
+    snprintf(text, sizeof(text), "%s      \"x-bad\": \"a\\nb\"\n%s", HEAD, TAIL);
+    reject(text, "newline");
+
+    snprintf(text, sizeof(text), "%s      \"x-bad\": \"a\\rb\"\n%s", HEAD, TAIL);
+    reject(text, "carriage return");
+
+    /* A space is not in the token set, and neither is a colon -- which would
+     * be read as the end of the name by anything parsing the header back. */
+    snprintf(text, sizeof(text), "%s      \"bad name\": v\n%s", HEAD, TAIL);
+    reject(text, "header name");
+
+    snprintf(text, sizeof(text), "%s      \"x-bad:\": v\n%s", HEAD, TAIL);
+    reject(text, "header name");
+
+    /* A tab is field content in RFC 9110 and is left alone. */
+    snprintf(text, sizeof(text), "%s      x-ok: \"a\\tb\"\n%s", HEAD, TAIL);
+    config *c = load(text);
+    CHECK(c != NULL);
+    if (c) {
+        CHECK_STR(c->sinks[0].headers[0].value, "a\tb");
+        config_free(c);
+    }
+
+    /* A map is a map, not a list, and a value is a value. */
+    reject("sinks:\n  - { name: o, type: otlp, url: \"http://c:4318\", headers: [a, b] }\n"
+           "routes:\n  - { match: {}, sinks: [o] }\n",
+           "headers must be a map");
+    reject("sinks:\n"
+           "  - name: o\n    type: otlp\n    url: \"http://c:4318\"\n"
+           "    headers:\n      x-nested:\n        a: b\n"
+           "routes:\n  - { match: {}, sinks: [o] }\n",
+           "must be a value");
+
+    /* The cap is what stops a map that should have been a Secret. */
+    snprintf(text, sizeof(text),
+             "%s      a1: v\n      a2: v\n      a3: v\n      a4: v\n"
+             "      a5: v\n      a6: v\n      a7: v\n      a8: v\n      a9: v\n%s",
+             HEAD, TAIL);
+    reject(text, "at most 8");
+}
+
+/* Every OTLP setting is startup-only, for the reason every other sink's are:
+ * the sink is built once, around a client and a batch, and is never rebuilt
+ * under a request already in flight. */
+static void test_otlp_reload_rules(void)
+{
+    static const char *const BASE = "input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
+                                    "sinks:\n"
+                                    "  - name: otlp\n"
+                                    "    type: otlp\n"
+                                    "    url: \"http://c:4318\"\n"
+                                    "    body: line\n"
+                                    "    header_file: /run/a\n"
+                                    "    headers:\n"
+                                    "      x-scope-orgid: tenant-a\n"
+                                    "    resource_attributes:\n"
+                                    "      deployment.environment: prod\n"
+                                    "routes:\n  - { match: {}, sinks: [otlp] }\n";
+
+    config *base = load(BASE);
+    CHECK(base != NULL);
+    if (!base)
+        return;
+
+    const struct {
+        const char *what;
+        const char *from;
+        const char *to;
+    } CHANGES[] = {
+        { "url", "url: \"http://c:4318\"\n", "url: \"http://d:4318\"\n" },
+        { "body", "body: line\n", "body: none\n" },
+        { "header_file", "header_file: /run/a\n", "header_file: /run/b\n" },
+        { "headers", "x-scope-orgid: tenant-a\n", "x-scope-orgid: tenant-b\n" },
+        { "resource_attributes", "deployment.environment: prod\n",
+          "deployment.environment: staging\n" },
+    };
+
+    char err[CONFIG_ERROR_MAX];
+    for (size_t i = 0; i < sizeof(CHANGES) / sizeof(CHANGES[0]); i++) {
+        char text[1024];
+        str_copy(text, sizeof(text), BASE);
+        char *at = strstr(text, CHANGES[i].from);
+        CHECK(at != NULL);
+        if (!at)
+            continue;
+        char tail[1024];
+        str_copy(tail, sizeof(tail), at + strlen(CHANGES[i].from));
+        snprintf(at, sizeof(text) - (size_t)(at - text), "%s%s", CHANGES[i].to, tail);
+
+        config *next = load(text);
+        CHECK(next != NULL);
+        if (!next)
+            continue;
+        err[0] = '\0';
+        if (config_reload_ok(base, next, err, sizeof(err)))
+            test_failf(__FILE__, __LINE__, "changing %s was allowed", CHANGES[i].what);
+        else if (!strstr(err, CHANGES[i].what))
+            test_failf(__FILE__, __LINE__, "\"%s\" does not name %s", err, CHANGES[i].what);
+        config_free(next);
+    }
+
+    /* Adding a header is a change too -- the count moves, not a value -- and
+     * an untouched file still reloads, so the refusals above are about the
+     * change rather than about the sink type. */
+    config *identical = load(BASE);
+    CHECK(identical != NULL);
+    if (identical) {
+        err[0] = '\0';
+        CHECK(config_reload_ok(base, identical, err, sizeof(err)));
+        config_free(identical);
+    }
+    config_free(base);
+}
+
 void suite_config(void)
 {
     test_run("config/defaults", test_defaults);
@@ -1449,6 +1656,9 @@ void suite_config(void)
     test_run("config/cloud-logging-sink", test_cloud_logging_sink);
     test_run("config/elasticsearch-sink", test_elasticsearch_sink);
     test_run("config/elasticsearch-reload-rules", test_elasticsearch_reload_rules);
+    test_run("config/otlp-sink", test_otlp_sink);
+    test_run("config/otlp-header-hygiene", test_otlp_header_hygiene);
+    test_run("config/otlp-reload-rules", test_otlp_reload_rules);
     test_run("config/telemetry-instructions", test_telemetry_instructions);
     test_run("config/scope-errors", test_scope_errors);
     test_run("config/multiline-pattern-errors", test_multiline_pattern_errors);

@@ -215,6 +215,83 @@ static bool bind_string_list(binder *b, yaml_node *map, const char *key, const c
     return true;
 }
 
+/* A map of names to values the binder does not know ahead of time -- request
+ * headers, resource attributes. Every other binder in this file asks for keys
+ * by name; this one has to ask for whatever is there.
+ *
+ * yaml_map_get() is still what fetches each value, and not because iterating
+ * would be harder: it is the call that marks a pair used. An unbound key
+ * anywhere in the tree fails the whole configuration (find_unused), so a map
+ * read by walking the pairs directly would be a map that reads correctly and
+ * then refuses the file it came from. */
+static bool bind_kv_map(binder *b, yaml_node *map, const char *key, const char *path,
+                        sink_kv *out, uint32_t *out_count, uint32_t cap)
+{
+    yaml_node *n = yaml_map_get(map, key);
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, path))
+        return false;
+    if (n->u.map.count > cap) {
+        berr(b, n->line, "%s takes at most %u entries", path, cap);
+        return false;
+    }
+
+    *out_count = 0;
+    for (const yaml_pair *e = n->u.map.first; e; e = e->next) {
+        if (!e->key[0]) {
+            berr(b, e->line, "%s has an entry with no name", path);
+            return false;
+        }
+        yaml_node *v = yaml_map_get(n, e->key);
+        if (!v || v->kind != YAML_SCALAR) {
+            berr(b, e->line, "%s.%s must be a value", path, e->key);
+            return false;
+        }
+        out[*out_count].name  = e->key;
+        out[*out_count].value = v->u.scalar.s;
+        (*out_count)++;
+    }
+    return true;
+}
+
+/* Why a header will not do, or NULL if it will.
+ *
+ * A name is RFC 9110's token and a value is visible bytes: what both of them
+ * exclude, and the reason this is checked at all, is a carriage return or a
+ * newline. One of those in a name or a value ends the header and starts
+ * whatever follows it as another one -- request splitting, written into a
+ * ConfigMap. http.c refuses them again when the request is built; refusing
+ * them here is what makes `logagent -t` say so before anything is deployed. */
+static const char *header_name_fault(const char *name)
+{
+    if (!name || !*name)
+        return "a header needs a name";
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        bool ok = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                  (*p >= '0' && *p <= '9') || strchr("!#$%&'*+-.^_`|~", *p) != NULL;
+        if (!ok)
+            return "a header name holds only letters, digits and !#$%&'*+-.^_`|~";
+    }
+    return NULL;
+}
+
+static const char *header_value_fault(const char *value)
+{
+    if (!value)
+        return "a header needs a value";
+    for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
+        if (*p == '\r' || *p == '\n')
+            return "a header value cannot carry a carriage return or a newline";
+        /* A tab is field content in RFC 9110 and travels; everything else
+         * below a space is not, and would be discarded or rewritten by
+         * something between here and the server. */
+        if (*p < 0x20 && *p != '\t')
+            return "a header value cannot carry a control character";
+    }
+    return NULL;
+}
+
 /* Stream labels, by name. Rejecting an unknown name matters more here than
  * elsewhere: "containers" instead of "container" would otherwise silently
  * merge every container in a pod into one stream. */
@@ -1406,20 +1483,74 @@ static bool bind_sinks(binder *b, yaml_node *root)
         if (!bind_string(b, item, "api_key_file", sub, &s->api_key_file))
             return false;
 
+        snprintf(sub, sizeof(sub), "%s.headers", path);
+        if (!bind_kv_map(b, item, "headers", sub, s->headers, &s->header_count,
+                         SINK_MAX_HEADERS))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.header_file", path);
+        if (!bind_string(b, item, "header_file", sub, &s->header_file))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.resource_attributes", path);
+        if (!bind_kv_map(b, item, "resource_attributes", sub, s->resource_attributes,
+                         &s->resource_attr_count, SINK_MAX_RESOURCE_ATTRS))
+            return false;
+
+        snprintf(sub, sizeof(sub), "%s.body", path);
+        const char *body = NULL;
+        if (!bind_string(b, item, "body", sub, &body))
+            return false;
+        if (body) {
+            if (strcmp(body, "line") == 0) {
+                s->body_mode = SINK_BODY_LINE;
+            } else if (strcmp(body, "message") == 0) {
+                s->body_mode = SINK_BODY_MESSAGE;
+            } else if (strcmp(body, "none") == 0) {
+                s->body_mode = SINK_BODY_NONE;
+            } else {
+                berr(b, item->line,
+                     "%s.body \"%s\" is not known; \"line\", \"message\" and \"none\" are", path,
+                     body);
+                return false;
+            }
+        }
+
+        snprintf(sub, sizeof(sub), "%s.compression", path);
+        const char *compression = NULL;
+        if (!bind_string(b, item, "compression", sub, &compression))
+            return false;
+        if (compression) {
+            if (strcmp(compression, "gzip") == 0) {
+                s->compression = SINK_COMPRESS_GZIP;
+            } else if (strcmp(compression, "none") == 0) {
+                s->compression = SINK_COMPRESS_NONE;
+            } else {
+                berr(b, item->line,
+                     "%s.compression \"%s\" is not known; \"gzip\" and \"none\" are", path,
+                     compression);
+                return false;
+            }
+        }
+
         /* Two spellings of the same API. Named rather than a bool, because
          * "transport: grpc" says which one and "grpc: true" only says that
          * something is on -- and because a third would fit here without the
-         * key having to be renamed. */
+         * key having to be renamed.
+         *
+         * The other spelling depends on the type, and the type is bound above
+         * this: Cloud Logging's alternative to gRPC is a REST transcoding and
+         * OTLP's is its own HTTP binding, so calling either of them by the
+         * other's name would be wrong in the file and wrong in the error. */
         snprintf(sub, sizeof(sub), "%s.transport", path);
         const char *transport = NULL;
         if (!bind_string(b, item, "transport", sub, &transport))
             return false;
         if (transport) {
+            const char *other = s->type && strcmp(s->type, "otlp") == 0 ? "http" : "rest";
             if (strcmp(transport, "grpc") == 0) {
                 s->grpc = true;
-            } else if (strcmp(transport, "rest") != 0) {
-                berr(b, item->line, "%s.transport \"%s\" is not known; \"rest\" and \"grpc\" are",
-                     path, transport);
+            } else if (strcmp(transport, other) != 0) {
+                berr(b, item->line, "%s.transport \"%s\" is not known; \"%s\" and \"grpc\" are",
+                     path, transport, other);
                 return false;
             }
         }
@@ -1437,10 +1568,11 @@ static bool bind_sinks(binder *b, yaml_node *root)
         bool is_loki   = strcmp(s->type, "loki") == 0;
         bool is_gcp    = strcmp(s->type, "cloud_logging") == 0;
         bool is_es     = strcmp(s->type, "elasticsearch") == 0;
-        if (!is_stdout && !is_loki && !is_gcp && !is_es) {
+        bool is_otlp   = strcmp(s->type, "otlp") == 0;
+        if (!is_stdout && !is_loki && !is_gcp && !is_es && !is_otlp) {
             berr(b, item->line,
                  "%s.type \"%s\" is not implemented yet; \"stdout\", \"loki\", "
-                 "\"cloud_logging\" and \"elasticsearch\" are available",
+                 "\"cloud_logging\", \"elasticsearch\" and \"otlp\" are available",
                  path, s->type);
             return false;
         }
@@ -1486,6 +1618,26 @@ static bool bind_sinks(binder *b, yaml_node *root)
                      "authorization, so choose",
                      path);
                 return false;
+            }
+        }
+        if (is_otlp) {
+            if (!s->url) {
+                berr(b, item->line, "%s is an otlp sink and needs a url", path);
+                return false;
+            }
+            /* A header name is an HTTP token, and the one byte that matters is
+             * a newline: a name or value carrying CR or LF splits one request
+             * into two, which is header injection written into a ConfigMap.
+             * http.c refuses it again at send time; refusing it here is what
+             * makes -t say so before anything is deployed. */
+            for (uint32_t k = 0; k < s->header_count; k++) {
+                const char *bad = header_name_fault(s->headers[k].name);
+                if (!bad)
+                    bad = header_value_fault(s->headers[k].value);
+                if (bad) {
+                    berr(b, item->line, "%s.headers.%s: %s", path, s->headers[k].name, bad);
+                    return false;
+                }
             }
         }
 #if !LOGAGENT_HAVE_TLS
@@ -2672,6 +2824,21 @@ static bool label_fields_differ(const sink_config *a, const sink_config *b)
     return false;
 }
 
+/* Order counts as a difference. Two maps holding the same pairs in a different
+ * order are the same configuration, but telling that apart costs a sort, and
+ * the answer either way is "restart to change this" -- so the cheap comparison
+ * is the one that can only ever refuse a reload that was already refusable. */
+static bool kv_map_differs(const sink_kv *a, uint32_t an, const sink_kv *b, uint32_t bn)
+{
+    if (an != bn)
+        return true;
+    for (uint32_t i = 0; i < an; i++) {
+        if (differs(a[i].name, b[i].name) || differs(a[i].value, b[i].value))
+            return true;
+    }
+    return false;
+}
+
 bool config_reload_ok(const config *cur, const config *next, char *err, size_t errcap)
 {
     struct {
@@ -2814,6 +2981,15 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
              * is a change the running sink cannot make. */
             { differs(a->password_file, b->password_file), "password_file" },
             { differs(a->api_key_file, b->api_key_file), "api_key_file" },
+            /* Same reasoning as password_file: the path, not the contents. */
+            { differs(a->header_file, b->header_file), "header_file" },
+            { kv_map_differs(a->headers, a->header_count, b->headers, b->header_count),
+              "headers" },
+            { kv_map_differs(a->resource_attributes, a->resource_attr_count,
+                             b->resource_attributes, b->resource_attr_count),
+              "resource_attributes" },
+            { a->body_mode != b->body_mode, "body" },
+            { a->compression != b->compression, "compression" },
             { a->insecure != b->insecure, "insecure" },
             /* The transport decides which client the sink was built with, and
              * a sink is never rebuilt under a live batch. */

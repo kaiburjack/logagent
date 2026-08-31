@@ -542,13 +542,13 @@ of into memory -- see [Backpressure](#backpressure).
 | setting | applies to | meaning |
 |---|---|---|
 | `name` | all | how routes refer to it |
-| `type` | all | `stdout`, `loki`, `cloud_logging` or `elasticsearch` |
+| `type` | all | `stdout`, `loki`, `cloud_logging`, `elasticsearch` or `otlp` |
 | `queue_records`, `queue_bytes` | all | the bound on what may wait |
 | `batch_bytes`, `batch_entries`, `batch_timeout` | the network sinks | when a batch goes |
 | `timeout` | the network sinks | how long to wait for a verdict |
 | `ca_file`, `insecure` | the network sinks | TLS trust |
 | `path` | stdout | `-` for standard output, or a file |
-| `url` | loki, elasticsearch | the push endpoint, or the Elasticsearch base URL |
+| `url` | loki, elasticsearch, otlp | the push endpoint, the Elasticsearch base URL, or the OTLP endpoint |
 | `tenant` | loki | sent as `X-Scope-OrgID` |
 | `labels` | loki | which facts become stream labels |
 | `label_fields` | loki, cloud_logging, elasticsearch | lifted fields to promote to a field of their own |
@@ -557,10 +557,16 @@ of into memory -- see [Backpressure](#backpressure).
 | `sink_annotation` | (enrich) | the pod annotation that overrides sink selection |
 | `metadata_endpoint` | cloud_logging | where the metadata server is, for testing |
 | `transport` | cloud_logging | `rest` (default) or `grpc` |
+| `transport` | otlp | `http` (default) or `grpc` |
 | `index` | elasticsearch | the index name, with placeholders |
 | `pipeline` | elasticsearch | an ingest pipeline to run server-side |
 | `username`, `password_file` | elasticsearch | HTTP basic auth |
 | `api_key_file` | elasticsearch | `Authorization: ApiKey`, instead of basic |
+| `headers` | otlp | request headers, from the ConfigMap |
+| `header_file` | otlp | request headers, from a Secret |
+| `resource_attributes` | otlp | attributes added to every record's Resource |
+| `body` | otlp | `line` (default), `message` or `none` |
+| `compression` | otlp | `gzip` (default) or `none` |
 
 ### Loki
 
@@ -1099,6 +1105,230 @@ sink at a local stub.
 **A note on cost.** If this sink is enabled on GKE, turn off the managed
 logging agent for workloads (`--logging=SYSTEM`), or every line is ingested and
 billed twice.
+
+### OpenTelemetry
+
+```yaml
+sinks:
+  - name: otlp
+    type: otlp
+    url: http://otelcol.observability:4318
+```
+
+That is the whole configuration for a collector in the same cluster. The path
+defaults to `/v1/logs`, the transport to OTLP/HTTP, and the body is gzipped.
+
+This is the sink with the widest reach, and that is the reason to choose it:
+OTLP is what a collector speaks and what every vendor behind one accepts, so
+one sink is Grafana Cloud, Honeycomb, Datadog, Splunk, New Relic, Elastic or
+ClickHouse depending only on where you point it.
+
+#### Two transports, one message
+
+`transport: http` posts an `ExportLogsServiceRequest` to `/v1/logs` as
+`application/x-protobuf`. `transport: grpc` sends the identical bytes to
+`LogsService/Export`. Nothing about the message differs — only the envelope.
+
+```yaml
+    url: http://otelcol.observability:4317
+    transport: grpc
+```
+
+HTTP is the default because it is the transport every build can speak. gRPC
+needs the HTTP/2 support that `H2=1` compiles in; without it `transport: grpc`
+is refused at load rather than quietly downgraded, because a sink that used the
+other transport would still be delivering and would be impossible to notice.
+
+Collectors listen on 4317 for gRPC and 4318 for HTTP by convention. If the URL
+names a path, it is used as given; if it names only a host and port, `/v1/logs`
+is appended.
+
+#### What a record becomes
+
+A request is grouped: `ResourceLogs` carries one `Resource` and the records
+that share it, so a batch spanning two containers is two groups and the pod
+identity is written once per group rather than once per record.
+
+The `Resource` — what is true of the file:
+
+| attribute | from |
+|---|---|
+| `k8s.namespace.name`, `k8s.pod.name`, `k8s.pod.uid`, `k8s.container.name` | the log file's path |
+| `k8s.node.name` | `$NODE_NAME` |
+| `k8s.cluster.name` | the `cluster` setting, when given |
+| `service.name` | the pod's `app` label, falling back to the container name |
+| `service.namespace`, `service.instance.id` | the namespace and the `instance` label |
+| `k8s.workload.component` | the pod's `component` label |
+| whatever `resource_attributes` lists | you |
+
+The `LogRecord` — what is true of the line:
+
+| field or attribute | from |
+|---|---|
+| `time_unix_nano` | the record's timestamp, unrounded |
+| `severity_number`, `severity_text` | the severity, when one was determined |
+| `body` | the message; see `body:` below |
+| `log.iostream`, `log.file.path` | `stdout`/`stderr`, and the file |
+| `log.record.truncated`, `.reassembled`, `.joined_lines` | what the agent had to do to the entry |
+| `trace_id`, `span_id` | promoted out of the lifted fields; see below |
+| every other lifted field | as a string attribute |
+
+`log.iostream` and `log.file.path` are *record* attributes and not resource
+ones. The semantic conventions say so and they are right: two streams of one
+container share a `Resource` and differ by exactly these.
+
+Every attribute value is a string. A lifted field arrives at a sink as text —
+the parser records a key and a value and no type — so emitting `int_value` for
+something that looks like a number would be the sink guessing.
+
+The severity mapping is the specification's own, which is why `NOTICE` is
+`INFO2` rather than something invented:
+
+```
+UNKNOWN 0 · TRACE 1 · DEBUG 5 · INFO 9 · NOTICE 10 · WARN 13 · ERROR 17 · FATAL 21
+```
+
+#### Trace correlation
+
+A lifted field called `trace_id` or `traceId` becomes `LogRecord.trace_id`, and
+`span_id` or `spanId` becomes `LogRecord.span_id`. That is what makes a log
+line clickable from a trace in Grafana Tempo, Jaeger or Honeycomb, and it is
+the strongest single reason to ship OTLP rather than JSON.
+
+A value that is not one — the wrong length, not hex, or all zeroes, which OTLP
+defines as *unset* — stays an ordinary string attribute. It is neither dropped
+nor written as a link to a trace that does not exist.
+
+#### `body`: what to do about a line that repeats itself
+
+```yaml
+    body: message
+```
+
+An access log lifted into thirty fields has a problem: it has no `message` key,
+so the whole line stands in for one, and the record then carries the same text
+twice — once as the body and once as thirty attributes.
+
+| value | meaning |
+|---|---|
+| `line` | the record's text, always. The default, and what the other sinks do. |
+| `message` | the text, unless it would repeat the attributes |
+| `none` | no body at all |
+
+`message` is careful about the case that matters: it drops the body only when
+fields were lifted *and* no parser named a message. A line nobody recognised
+keeps its text, because that text is the only thing it has — dropping it there
+would turn "send less" into "lose the record".
+
+#### Compression
+
+```yaml
+    compression: gzip     # the default
+```
+
+On by default, and the difference is not marginal. Measured against the
+development cluster on twenty thousand Envoy-shaped JSON lines:
+
+| | bytes/record |
+|---|---|
+| raw input | 564 |
+| OTLP, uncompressed | 647 |
+| OTLP + gzip | 30 |
+
+An OTLP request repeats every attribute key on every record, which makes it
+bulky raw and extremely compressible. For comparison the Loki sink, whose
+format writes labels once per stream and is already dense, manages 56 bytes a
+record with snappy.
+
+It has to be gzip: an OTLP receiver accepts it, the specification names no
+other, and Loki's OTLP endpoint answers 400 to a snappy body. `compression:
+none` turns it off, which is worth doing only when something between here and
+the receiver is already compressing.
+
+#### Credentials
+
+OTLP has no header of its own for authentication — every backend names one.
+So there are two settings, and which to use depends on whether the value is a
+secret:
+
+```yaml
+    headers:
+      x-scope-orgid: tenant-a          # in the ConfigMap
+    header_file: /etc/otlp/headers     # from a Secret
+```
+
+`headers` holds literals and belongs in the ConfigMap beside the routing rules.
+`header_file` names a file of `Name: value` lines, one per header, mounted from
+a Secret — which is where an API key belongs:
+
+```
+x-honeycomb-team: hcaik_01j...
+```
+
+Blank lines and lines beginning with `#` are ignored. The file is re-read when
+the receiver refuses the credential, so rotating one is a Secret update and not
+a rollout. Both sets are sent on either transport; over gRPC they are metadata,
+which is the same thing on the wire.
+
+Nothing from either is ever logged. The file's *name* is, because that is what
+an operator has to go and look at.
+
+#### What happens when an export fails
+
+The specification names four retryable HTTP statuses — 429, 502, 503 and 504 —
+and calls everything else permanent, 400 in particular, on the grounds that a
+request the receiver could not parse will not become parseable by being sent
+again. A permanent refusal drops the batch, counts it, and logs what the
+receiver said.
+
+Over gRPC the retryable set is `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`,
+`OUT_OF_RANGE`, `UNAVAILABLE`, `DATA_LOSS`, and `RESOURCE_EXHAUSTED` only when
+the server attached a retry delay — without one that code means the request was
+too large, which the same bytes cannot fix. This is deliberately *not* the set
+the Cloud Logging sink uses; the two APIs disagree about several codes and
+each is right about its own.
+
+`401` and `403` are the one departure from the specification's list. It calls
+them permanent, and for a request that is genuinely wrong it is right — but a
+rotated Secret is not that, and the headers on disk are already the new ones.
+The sink re-reads and retries rather than dropping, which is the same trade the
+Elasticsearch sink makes: logs dropped over a credential that has already been
+fixed do not come back.
+
+#### A partial success is final
+
+A receiver may take the request and refuse some of the records in it. It says
+*how many* and never *which*, and the specification is explicit that a partial
+success must not be retried — so those records are gone.
+
+They are counted as dropped, never as sent, and
+`logagent_otlp_records_rejected_total` counts them separately. A rising
+rejection rate is the receiver telling you it will not take what it is being
+given; the message it gave is in the agent's log.
+
+#### Sending straight to Loki
+
+Loki 3 accepts OTLP natively, so the collector is optional:
+
+```yaml
+    url: http://loki.loki-dev:3100/otlp/v1/logs
+```
+
+Worth knowing before doing it: Loki promotes OTLP resource attributes to
+*labels*, including `k8s.pod.name` and `k8s.pod.uid`. That is the per-deploy
+stream cardinality the native Loki sink's `labels` setting exists to avoid — a
+new stream per rollout, forever. A collector in between can drop or demote
+attributes before Loki sees them; going direct, Loki's own `otlp_config` is the
+only place to do it. For Loki and nothing else, the `loki` sink is the better
+choice.
+
+#### Which keys do not apply
+
+`labels`, `label_fields`, `tenant`, `structured_metadata`, `index` and the
+Elasticsearch credentials are accepted on any sink — the configuration binder
+is type-blind — and this sink ignores all of them. OTLP has no index and no
+distinction between an indexed field and an unindexed one: every lifted field
+is already an attribute.
 
 ## Routing
 

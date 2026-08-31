@@ -934,9 +934,24 @@ bool pipeline_emit(void *ud, const entry *e)
     if (pl.severity == LOG_SEV_UNKNOWN && pl.field_count)
         (void)parse_severity_from_fields(pl.fields, pl.field_count, &pl.severity);
 
-    /* Nothing recognised it: the line is the message, which is what a log line
-     * is when nobody can say more about it. */
+    /* Whether a parser named a message of its own, or the whole line is
+     * standing in for one.
+     *
+     * Compared rather than flagged, and deliberately: parse.c sets the message
+     * to the line the moment it recognises a JSON object, "so that an object
+     * with no message key at all still has one", and most of the text parsers
+     * do the same when they have nothing better. So `pl.msg != NULL` answers
+     * "did a parser match", which is a different question. "Did anyone name a
+     * message" is exactly "is the message something other than the line", and
+     * that is one comparison rather than a flag twenty call sites have to
+     * remember to set.
+     *
+     * A sink needs the answer because a message that *is* the line, on a line
+     * whose fields were lifted, says everything the attributes already say. */
+    bool msg_parsed = pl.msg && !(pl.msg == e->msg && pl.msg_len == e->msg_len);
     if (!pl.msg) {
+        /* Nothing recognised it: the line is the message, which is what a log
+         * line is when nobody can say more about it. */
         pl.msg     = e->msg;
         pl.msg_len = e->msg_len;
     }
@@ -1051,6 +1066,7 @@ bool pipeline_emit(void *ud, const entry *e)
         .truncated   = e->truncated,
         .reassembled = e->reassembled,
         .joined      = e->joined,
+        .msg_parsed  = msg_parsed,
         .line_count  = e->line_count,
         .fields      = pl.fields,
         .field_count = pl.field_count,

@@ -26,8 +26,15 @@
 typedef struct grpc_client grpc_client;
 
 /* The status codes this agent distinguishes, from the canonical list. The
- * others exist and arrive as numbers; nothing here needs to name them. */
+ * others exist and arrive as numbers; nothing here needs to name them.
+ *
+ * Named here and not in the file that cares, because what is retryable is not
+ * one answer: grpc_code_retryable() below is Cloud Logging's set, and OTLP
+ * names a different one in its own specification (see otlpwire.h). Two sinks
+ * disagreeing about a code is fine; two files disagreeing about its number
+ * would not be. */
 #define GRPC_OK                  0
+#define GRPC_CANCELLED           1
 #define GRPC_UNKNOWN             2
 #define GRPC_INVALID_ARGUMENT    3
 #define GRPC_DEADLINE_EXCEEDED   4
@@ -35,10 +42,12 @@ typedef struct grpc_client grpc_client;
 #define GRPC_PERMISSION_DENIED   7
 #define GRPC_RESOURCE_EXHAUSTED  8
 #define GRPC_FAILED_PRECONDITION 9
+#define GRPC_ABORTED             10
 #define GRPC_OUT_OF_RANGE        11
 #define GRPC_UNIMPLEMENTED       12
 #define GRPC_INTERNAL            13
 #define GRPC_UNAVAILABLE         14
+#define GRPC_DATA_LOSS           15
 #define GRPC_UNAUTHENTICATED     16
 
 typedef struct {
@@ -95,6 +104,34 @@ void         grpc_free(grpc_client *gc);
  * False means the call was not started and `done` will not be called. */
 bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const char *msg,
                size_t msg_len, grpc_done_fn done, void *ud);
+
+/* Extra request metadata, sent on every call.
+ *
+ * gRPC metadata is HTTP/2 headers and nothing more, so this is how a caller
+ * gets a vendor's API key onto the wire -- the one thing a bearer token in
+ * grpc_call() cannot express, because every backend names its own header.
+ *
+ * Borrowed, not copied: the array and the strings in it must outlive the
+ * client, which is what lets a caller re-read a rotated Secret and have the
+ * next call carry the new value with nothing else to do. */
+#define GRPC_MAX_METADATA 16
+
+typedef struct {
+    const char *name;
+    const char *value;
+} grpc_md;
+
+void grpc_set_metadata(grpc_client *gc, const grpc_md *md, size_t count);
+
+/* Declares that the messages this client sends are already compressed with
+ * `enc` -- which becomes the grpc-encoding header and sets the compressed flag
+ * in every message's five-byte frame.
+ *
+ * It only *says so*. The caller compresses, because the caller is the one
+ * holding the buffer and gRPC's framing has no more to do with it than a
+ * Content-Encoding header does. NULL, or "identity", goes back to sending
+ * messages as they are, which is the default and what Cloud Logging uses. */
+void grpc_set_encoding(grpc_client *gc, const char *enc);
 
 /* Drives deadlines and the connection; returns milliseconds until it wants to
  * be called again. Must be called, or a silent server hangs the call. */

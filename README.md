@@ -1,8 +1,8 @@
 # logagent
 
 A lightweight, Kubernetes-native log agent in C. It runs as a DaemonSet on GKE, tails the
-container log files the kubelet writes, and ships them to Grafana Loki, Elasticsearch and/or
-Google Cloud Logging.
+container log files the kubelet writes, and ships them to Grafana Loki, Elasticsearch,
+Google Cloud Logging and/or anything that speaks OpenTelemetry.
 
 It exists because the usual agents bring a runtime, a plugin system and a dependency tree far
 larger than the job needs. logagent is one statically linked binary — **975 KB**, of which 536 KB
@@ -22,6 +22,7 @@ designed to hold ~32 MB RSS while moving ~10 MB/s per node.
 | M5.1 | control-plane web interface: routing overrides pushed to the fleet | ✅ done |
 | M6 | image, manifests, soak and perf against the budget | |
 | M7 | Elasticsearch sink: ECS documents, `_bulk`, per-document settling | ✅ done |
+| M8 | OTLP sink: resource grouping, both transports, gzip | ✅ done |
 
 What works end to end today: the agent discovers every container log file under
 `/var/log/pods`, applies include/exclude filters, tails what is left, parses the CRI format,
@@ -54,10 +55,15 @@ watcher ──> tailer ──> pipeline ──> queue ──> sink_loki ──> 
   │           │           │            │          │                       │
   │           │           │            │          ├─ ECS fields, NDJSON   │
   │           │           │            │          └─ settle each document │
-  │           │           │            └──────> sink_gcp  ──> http ───────┘
-  │           │           │                       │
-  │           │           │                       ├─ one JSON entry per record
-  │           │           │                       └─ gcemeta: facts + oauth token
+  │           │           │            ├──────> sink_gcp  ──> http ───────┤
+  │           │           │            │          │                       │
+  │           │           │            │          ├─ one JSON entry each  │
+  │           │           │            │          └─ gcemeta: oauth token │
+  │           │           │            └──────> sink_otlp ──> http ───────┘
+  │           │           │                       │           or grpc
+  │           │           │                       ├─ group by resource
+  │           │           │                       ├─ protobuf, then gzip
+  │           │           │                       └─ semconv attribute names
   │           │           ├─ parse    JSON → timestamp, severity, fields
   │           │           └─ route    ordered rules, first match wins
   │           ├─ cri      CRI P/F tags → one entry per application write
@@ -161,7 +167,7 @@ builder pod and a disposable Loki in it, and compiles there:
 ```sh
 scripts/devpod.sh up             # cluster + builder + Loki, idempotent
 scripts/devpod.sh run make test
-scripts/devpod.sh check          # unit, integration, smoke, loki-check, tls-check
+scripts/devpod.sh check          # unit, integration, smoke, loki/es/otel/tls-check
 scripts/devpod.sh down
 ```
 
@@ -238,7 +244,8 @@ src/     loop, util, log, metrics, server      the runtime
          lcstore                               LogConfig resources, compiled
          cpui                                  the web interface
          sink_stdout, sink_loki, sink_gcp,     the destinations
-         sink_es, eswire, httplog
+         sink_es, eswire, httplog,
+         sink_otlp, otlpwire, deflate
          checkpoint, memstat, cpustat, phase   remembering, and accounting
 third_party/ mbedtls/ + logagent_mbedtls_config.h
 tests/   unit/        parsers, ring, queue, config, routing, protobuf, snappy
@@ -246,6 +253,7 @@ tests/   unit/        parsers, ring, queue, config, routing, protobuf, snappy
          fuzz/        the parsers under a fuzzer, with a regression corpus
 docs/    config.md
 deploy/  dev/  kind.yaml, builder.yaml, loki.yaml, elasticsearch.yaml
+               otelcol.yaml
                kibana.yaml + kibana-dashboards.ndjson, prometheus.yaml
                agent.yaml
                controlplane.yaml + controlplane-networkpolicy.yaml (not applied)
@@ -255,7 +263,8 @@ deploy/  dev/  kind.yaml, builder.yaml, loki.yaml, elasticsearch.yaml
          gke/  agent.yaml                          the DaemonSet on a real cluster
                istio.yaml, prometheus.yaml, grafana.yaml
 scripts/ devpod.sh, repro.sh, mkcacerts.sh, soak.sh
-         loki-check.sh, es-check.sh, tls-check.sh, springboot-check.sh
+         loki-check.sh, es-check.sh, otel-check.sh, tls-check.sh
+         springboot-check.sh
          kibana-load.sh, grafana-lan.sh, gcp-token.sh
          memdrill.sh, allocdrill.sh, leakdrill.sh, churndrill.sh
 ```

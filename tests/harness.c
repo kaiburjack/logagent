@@ -346,3 +346,175 @@ bool snappy_ref_uncompress(const char *in, size_t n, buf *out)
 
     return out->len == ulen;
 }
+
+/* ------------------------------------------------------------ gzip, read --
+ *
+ * RFC 1952 for the wrapper and RFC 1951 for the stream, written from those and
+ * not from src/deflate.c. An encoder checked only against its own decoder
+ * proves the two agree; it does not prove either of them is right.
+ */
+
+typedef struct {
+    const unsigned char *p;
+    size_t               n;
+    size_t               pos;  /* byte offset */
+    unsigned             bit;  /* bit offset within that byte, from the low end */
+    bool                 bad;
+} bitr;
+
+/* DEFLATE fills bytes from the least significant bit up. */
+static unsigned br_bit(bitr *r)
+{
+    if (r->pos >= r->n) {
+        r->bad = true;
+        return 0;
+    }
+    unsigned v = (r->p[r->pos] >> r->bit) & 1u;
+    if (++r->bit == 8) {
+        r->bit = 0;
+        r->pos++;
+    }
+    return v;
+}
+
+static unsigned br_bits(bitr *r, unsigned count)
+{
+    unsigned v = 0;
+    for (unsigned i = 0; i < count; i++)
+        v |= br_bit(r) << i;
+    return v;
+}
+
+/* A Huffman code is stored most significant bit first, which is the one place
+ * the stream reads the other way round. */
+static unsigned br_code(bitr *r, unsigned count)
+{
+    unsigned v = 0;
+    for (unsigned i = 0; i < count; i++)
+        v = (v << 1) | br_bit(r);
+    return v;
+}
+
+static const uint16_t REF_LEN_BASE[29]  = { 3,  4,  5,  6,  7,  8,  9,  10,  11,  13,
+                                            15, 17, 19, 23, 27, 31, 35, 43,  51,  59,
+                                            67, 83, 99, 115, 131, 163, 195, 227, 258 };
+static const uint8_t  REF_LEN_EXTRA[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+                                            2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+static const uint16_t REF_DIST_BASE[30] = { 1,    2,    3,    4,    5,    7,     9,     13,
+                                            17,   25,   33,   49,   65,   97,    129,   193,
+                                            257,  385,  513,  769,  1025, 1537,  2049,  3073,
+                                            4097, 6145, 8193, 12289, 16385, 24577 };
+static const uint8_t  REF_DIST_EXTRA[30] = { 0, 0, 0,  0,  1,  1,  2,  2,  3,  3,
+                                             4, 4, 5,  5,  6,  6,  7,  7,  8,  8,
+                                             9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+
+/* The fixed literal/length alphabet of RFC 1951 section 3.2.6, read by its
+ * code ranges rather than by a built table -- that is what the RFC states, and
+ * restating it is the point of this decoder existing. */
+static int ref_fixed_symbol(bitr *r)
+{
+    unsigned v = br_code(r, 7);
+    if (v <= 0x17)
+        return (int)(256 + v);
+
+    v = (v << 1) | br_bit(r); /* eight bits now */
+    if (v >= 0x30 && v <= 0xBF)
+        return (int)(v - 0x30);
+    if (v >= 0xC0 && v <= 0xC7)
+        return (int)(280 + (v - 0xC0));
+
+    v = (v << 1) | br_bit(r); /* nine */
+    if (v >= 0x190 && v <= 0x1FF)
+        return (int)(144 + (v - 0x190));
+    return -1;
+}
+
+static uint32_t ref_crc32(const unsigned char *p, size_t n)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++)
+            c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+bool gzip_ref_uncompress(const char *in, size_t n, buf *out)
+{
+    const unsigned char *p = (const unsigned char *)in;
+
+    if (n < 18) /* a header and a trailer, with nothing between them */
+        return false;
+    if (p[0] != 0x1f || p[1] != 0x8b || p[2] != 8)
+        return false;
+    if (p[3] != 0) /* no FLG bits are emitted, so none are accepted */
+        return false;
+
+    bitr r = { .p = p, .n = n - 8, .pos = 10, .bit = 0, .bad = false };
+
+    for (;;) {
+        unsigned final = br_bit(&r);
+        unsigned type  = br_bits(&r, 2);
+        if (r.bad)
+            return false;
+
+        if (type == 0) {
+            if (r.bit)
+                r.pos++;
+            r.bit = 0;
+            if (r.pos + 4 > r.n)
+                return false;
+            unsigned len  = (unsigned)r.p[r.pos] | ((unsigned)r.p[r.pos + 1] << 8);
+            unsigned nlen = (unsigned)r.p[r.pos + 2] | ((unsigned)r.p[r.pos + 3] << 8);
+            if ((len ^ 0xffffu) != nlen)
+                return false;
+            r.pos += 4;
+            if (r.pos + len > r.n)
+                return false;
+            if (buf_append(out, r.p + r.pos, len) != 0)
+                return false;
+            r.pos += len;
+        } else if (type == 1) {
+            for (;;) {
+                int sym = ref_fixed_symbol(&r);
+                if (sym < 0 || r.bad)
+                    return false;
+                if (sym == 256)
+                    break;
+                if (sym < 256) {
+                    if (buf_putc(out, (char)sym) != 0)
+                        return false;
+                    continue;
+                }
+                unsigned ls = (unsigned)sym - 257;
+                if (ls >= 29)
+                    return false;
+                unsigned len = REF_LEN_BASE[ls] + br_bits(&r, REF_LEN_EXTRA[ls]);
+
+                unsigned ds = br_code(&r, 5);
+                if (ds >= 30 || r.bad)
+                    return false;
+                unsigned dist = REF_DIST_BASE[ds] + br_bits(&r, REF_DIST_EXTRA[ds]);
+                if (r.bad || dist == 0 || dist > out->len)
+                    return false;
+                for (unsigned i = 0; i < len; i++)
+                    if (buf_putc(out, out->p[out->len - dist]) != 0)
+                        return false;
+            }
+        } else {
+            return false; /* dynamic, or the reserved type */
+        }
+        if (final)
+            break;
+    }
+
+    uint32_t crc = (uint32_t)p[n - 8] | ((uint32_t)p[n - 7] << 8) | ((uint32_t)p[n - 6] << 16) |
+                   ((uint32_t)p[n - 5] << 24);
+    uint32_t isize = (uint32_t)p[n - 4] | ((uint32_t)p[n - 3] << 8) |
+                     ((uint32_t)p[n - 2] << 16) | ((uint32_t)p[n - 1] << 24);
+
+    if (isize != (uint32_t)(out->len & 0xffffffffu))
+        return false;
+    return crc == ref_crc32((const unsigned char *)out->p, out->len);
+}
