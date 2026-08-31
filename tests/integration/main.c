@@ -1879,6 +1879,68 @@ static void es_config(env *e, int stub_port, const char *extra)
                stub_port, extra);
 }
 
+/* gzip on the bulk request.
+ *
+ * Off by default on this sink -- see the note in sink_es_new -- so what is
+ * asserted is that asking for it changes the wire and nothing else: the header
+ * says gzip, the body really is a gzip member, and inflating it gives back the
+ * same NDJSON the uncompressed path would have sent. */
+static void scenario_es_gzip(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS "    compression: gzip\n");
+    env_start_config(&e);
+
+    write_lines(log, 5, "compress this document");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 5, 10000));
+
+    char enc[64];
+    CHECK(it_stub_last_header(&stub, "Content-Encoding", enc, sizeof(enc)));
+    CHECK_STR(enc, "gzip");
+    char ctype[64];
+    CHECK(it_stub_last_header(&stub, "Content-Type", ctype, sizeof(ctype)));
+    CHECK_STR(ctype, "application/x-ndjson");
+
+    static char raw[256 * 1024];
+    size_t      n = it_stub_last_body(&stub, raw, sizeof(raw));
+    CHECK(n > 0);
+    CHECK(n > 2 && (unsigned char)raw[0] == 0x1f && (unsigned char)raw[1] == 0x8b);
+
+    /* Inflated with the decoder written from the RFC, then read as the NDJSON
+     * it has to be: the sink is only right if both halves are. */
+    buf out = BUF_INIT;
+    CHECK(gzip_ref_uncompress(raw, n, &out));
+    if (out.len) {
+        CHECK(buf_putc(&out, '\0') == 0);
+        CHECK(strstr(out.p, "compress this document") != NULL);
+        CHECK(strstr(out.p, "\"create\"") != NULL);
+        /* One action line and one document per record, so ten newlines. */
+        unsigned lines = 0;
+        for (size_t i = 0; i + 1 < out.len; i++)
+            if (out.p[i] == '\n')
+                lines++;
+        CHECK_U64(lines, 10);
+        /* And it really was smaller than what it stands for. */
+        CHECK(n < out.len);
+    }
+    buf_free(&out);
+
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
 /* The happy path: records leave the queue, become NDJSON, and are only counted
  * as sent once the response has said which of them landed. */
 static void scenario_es_delivers(void)
@@ -14838,6 +14900,7 @@ int main(int argc, char **argv)
     test_run("otlp sink status policy", scenario_otlp_status_policy);
     test_run("otlp sink headers", scenario_otlp_headers);
     test_run("es sink delivers", scenario_es_delivers);
+    test_run("es sink gzips", scenario_es_gzip);
     test_run("es sink names ecs fields", scenario_es_ecs_fields);
     test_run("es sink resolves an index template", scenario_es_index_template);
     test_run("es sink promotes label_fields", scenario_es_label_fields);

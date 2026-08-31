@@ -185,6 +185,12 @@ data:
       - name: es
         type: elasticsearch
         url: http://elasticsearch.es-dev:9200
+        # An ECS document repeats its field names on every one of them, which
+        # is the same redundancy an OTLP request has and compresses as hard:
+        # measured here, 1299 bytes a record becomes a fraction of that.
+        # Off by default on this sink -- a server with http.compression
+        # disabled refuses a gzipped body -- so this is where it is proven on.
+        compression: gzip
         index: "logs-k8s-%{namespace}"
         # Smaller batches than Loki's, and deliberately. A bulk response names
         # every document it refused, so the response grows with the batch --

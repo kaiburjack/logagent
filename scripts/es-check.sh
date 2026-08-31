@@ -95,6 +95,9 @@ sinks:
   - name: es
     type: elasticsearch
     url: $ES
+    # gzip against the real thing: a server with http.compression off refuses
+    # this, and a stub would accept anything.
+    compression: gzip
     index: "logs-k8s-%{namespace}"
     batch_timeout: 200ms
     label_fields: [tenant]

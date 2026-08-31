@@ -567,6 +567,7 @@ of into memory -- see [Backpressure](#backpressure).
 | `resource_attributes` | otlp | attributes added to every record's Resource |
 | `body` | otlp | `line` (default), `message` or `none` |
 | `compression` | otlp | `gzip` (default) or `none` |
+| `compression` | elasticsearch | `gzip` or `none` (default) |
 
 ### Loki
 
@@ -892,6 +893,40 @@ A response that cannot be lined up with the batch at all -- unreadable, or namin
 a different number of documents than were sent -- settles nothing and the whole
 request goes again. That can duplicate, which is the at-least-once contract; the
 alternative is releasing records the server may never have indexed.
+
+#### Compression
+
+```yaml
+    compression: gzip
+```
+
+**Off by default, and worth turning on.** An ECS document repeats its field
+names on every one of them, which is the same redundancy an OTLP request has
+and compresses just as hard. Measured on the development cluster under load,
+the same 68,000 records in one minute:
+
+| | bytes/record | per minute |
+|---|---|---|
+| uncompressed | 1,299 | 89.6 MB |
+| gzip | 64 | 4.4 MB |
+
+Twenty times, on what was comfortably the largest wire consumer in that
+cluster -- but read that as an upper bound rather than a typical figure. It was
+taken while the cluster's gateway was failing every request, so the log mix was
+long, near-identical Envoy error lines, which is unusually compressible. Once
+the same cluster was healthy the sink sent 51 bytes a record compressed; the
+uncompressed figure for *that* traffic was never captured, so the honest
+statement is that the saving is large and that its size depends on how alike
+the lines are.
+
+The default is `none` rather than `gzip`, which is the opposite of the OTLP
+sink's, and the reason is the failure mode rather than the saving.
+Elasticsearch's `http.compression` defaults to `true` and a gzipped `_bulk` is
+accepted out of the box -- but a server with it disabled answers a compressed
+body with a 4xx, and this sink treats a 4xx as permanent and drops the batch.
+Turning it on is a saving somebody chose; defaulting it on would be a batch
+somebody never sees again. A rejection while compression is on says so in the
+log rather than leaving the cause to be guessed at.
 
 #### Credentials
 

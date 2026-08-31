@@ -41,6 +41,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "deflate.h"
 #include "eswire.h"
 #include "http.h"
 #include "httplog.h"
@@ -141,7 +142,13 @@ typedef struct {
     uint32_t      id_wgen;
     log_stream    id_stream;
 
-    buf body; /* the NDJSON; borrowed by http while in flight */
+    buf body;
+    /* The same bytes gzipped, when the sink was told to. Separate from `body`
+     * because a retry re-encodes rather than re-sending, so both are rebuilt
+     * together and neither outlives the other. */
+    buf       packed;
+    bool      gzip;
+    gzip_ctx *gz; /* the NDJSON; borrowed by http while in flight */
 
     uint32_t    attempt;
     uint64_t    sent_at;
@@ -729,6 +736,7 @@ static void batch_release(es_sink *es)
     es->rec_bytes = 0;
     es->id_src    = NULL;
     buf_reset(&es->body);
+    buf_reset(&es->packed);
 }
 
 /* Settles the records this request covered -- the encoded prefix -- and moves
@@ -758,6 +766,7 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
     for (uint32_t i = 0; i < es->rec_count; i++)
         es->rec_bytes += record_footprint(es->recs[i]);
     buf_reset(&es->body);
+    buf_reset(&es->packed);
 }
 
 /* ------------------------------------------------------------------ send -- */
@@ -774,23 +783,27 @@ static void es_done(void *ud, const http_response *r);
 
 static void send_batch(es_sink *es, uint64_t now_ms)
 {
-    http_header hdrs[2];
+    http_header hdrs[3];
     size_t      nh = 0;
 
     hdrs[nh++] = (http_header){ "Content-Type", "application/x-ndjson" };
+    if (es->gzip)
+        hdrs[nh++] = (http_header){ "Content-Encoding", "gzip" };
     if (es->have_auth)
         hdrs[nh++] = (http_header){ "Authorization", es->auth };
 
+    const char *wire     = es->gzip ? es->packed.p : es->body.p;
+    size_t      wire_len = es->gzip ? es->packed.len : es->body.len;
+
     es->state   = ES_INFLIGHT;
     es->sent_at = now_ms;
-    log_debug("sink %s: bulk of %u document(s), %zu byte(s)", es->base.name, es->enc_count,
-              es->body.len);
+    log_debug("sink %s: bulk of %u document(s), %zu byte(s)%s", es->base.name, es->enc_count,
+              wire_len, es->gzip ? " gzipped" : "");
     /* Wake while the request is outstanding so http_tick can enforce its own
      * deadline even against a server that never says anything at all. */
     arm_timer(es, 1000);
 
-    if (!http_request(es->http, "POST", es->path, hdrs, nh, es->body.p, es->body.len, es_done,
-                      es)) {
+    if (!http_request(es->http, "POST", es->path, hdrs, nh, wire, wire_len, es_done, es)) {
         log_warn("sink %s: could not start the bulk request", es->base.name);
         http_response failed = { .ok = false, .error = "the request could not be started" };
         es_done(es, &failed);
@@ -833,6 +846,12 @@ static void schedule_retry(es_sink *es, uint64_t now_ms, uint64_t retry_after_ms
  * landed. */
 static const char *rejection_hint(const es_sink *es, const http_response *r)
 {
+    /* Compression is the newest thing that can make a request unacceptable,
+     * and the server's own message for it is not obviously about that. */
+    if (es->gzip && (r->status == 400 || r->status == 406 || r->status == 415))
+        return " (this sink is sending Content-Encoding: gzip; a server with"
+               " http.compression disabled refuses it -- set compression: none)";
+
     if (r->status == 413)
         return " (lower this sink's batch_bytes)";
     if (r->status == 401 || r->status == 403)
@@ -873,7 +892,7 @@ static void es_done(void *ud, const http_response *r)
         }
 
         metric_inc(es->m_bulks);
-        metric_add(es->m_bytes, es->body.len);
+        metric_add(es->m_bytes, es->gzip ? es->packed.len : es->body.len);
         if (out.accepted)
             metric_add(es->base.m.sent, out.accepted);
         if (out.dropped) {
@@ -919,14 +938,17 @@ static void es_done(void *ud, const http_response *r)
          * zero-length buffer with a keep of zero frees it outright -- so the
          * line that was meant to keep room for the next batch was freeing the
          * buffer on every single request and paying to grow it back. */
-        size_t keep_bytes = 2 * es->body.len;
+        size_t keep_bytes   = 2 * es->body.len;
+        size_t keep_packed  = 2 * es->packed.len;
 
         /* Dropping the last reference is what acknowledges each record to its
          * source file, which is what lets the checkpoint move. */
         batch_settled(es, NULL);
 
         buf_reset(&es->body);
+        buf_reset(&es->packed);
         buf_shrink(&es->body, keep_bytes);
+        buf_shrink(&es->packed, keep_packed);
 
         es->state   = ES_IDLE;
         es->attempt = 0;
@@ -1052,6 +1074,21 @@ static bool es_tick(sink *s, uint64_t now_ms)
         es->state = ES_IDLE;
         return false;
     }
+    /* Compressed here rather than in send_batch, because this is the one place
+     * every send passes through -- a retry arrives back at this encode rather
+     * than re-sending what it had. */
+    if (es->gzip) {
+        buf_reset(&es->packed);
+        if (gzip_compress(es->gz, &es->packed, es->body.p, es->body.len) != 0) {
+            log_error("sink %s: could not compress %u document(s); dropping them", s->name,
+                      es->enc_count);
+            metric_inc(s->m.errors);
+            metric_add(s->m.dropped, es->rec_count);
+            batch_release(es);
+            es->state = ES_IDLE;
+            return false;
+        }
+    }
 
     /* Cleared where the flush it asked for actually happens. Clearing it only
      * on the queue-empty path above left it set for ever on a sink whose queue
@@ -1086,6 +1123,8 @@ static void es_destroy(sink *s)
     for (uint32_t i = 0; i < es->label_field_count; i++)
         free(es->label_fields[i]);
     buf_free(&es->body);
+    buf_free(&es->packed);
+    gzip_free(es->gz);
     buf_free(&es->id_memo);
     free(es);
 }
@@ -1218,6 +1257,15 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
         goto fail;
 
     es->lift_nulls = sc->lift_nulls;
+    /* Off unless asked for, unlike the OTLP sink where gzip is the default.
+     * This sink already had a wire format when compression arrived, and a
+     * server with http.compression turned off answers a gzipped body with a
+     * 4xx -- which this sink treats as permanent and drops. Opting in is the
+     * difference between a saving somebody chose and a batch nobody sees
+     * again. */
+    es->gzip = sc->compression == SINK_COMPRESS_GZIP;
+    if (es->gzip && !(es->gz = gzip_new()))
+        goto fail;
 
     if (!sink_init(&es->base, sc->name, &ES_VTABLE, sc->queue_records, sc->queue_bytes))
         goto fail;
