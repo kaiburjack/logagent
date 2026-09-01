@@ -136,6 +136,16 @@ static uint32_t round_up_pow2(uint32_t v)
     return v + 1;
 }
 
+static uint32_t g_serial;
+
+/* Never zero, so a memo that starts empty cannot match a real source. */
+static uint32_t next_serial(void)
+{
+    if (g_serial == UINT32_MAX)
+        g_serial = 0;
+    return ++g_serial;
+}
+
 source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap)
 {
     /* The path rides in the struct's own block: it is set once here and
@@ -161,11 +171,12 @@ source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap)
         log_warn("source: cannot derive pod identity from %s", path);
     }
 
-    src->dev  = dev;
-    src->ino  = ino;
-    src->fd   = -1;
-    src->wd   = -1;
-    src->refs = 1;
+    src->dev    = dev;
+    src->ino    = ino;
+    src->fd     = -1;
+    src->wd     = -1;
+    src->refs   = 1;
+    src->serial = next_serial();
     return src;
 }
 
@@ -292,6 +303,8 @@ bool source_set_workload(source *src, workload_dim dim, const char *value)
     char **slot = &src->workload[dim];
 
     if (!value) {
+        if (*slot)
+            src->serial = next_serial(); /* what this file encodes to has changed */
         free(*slot);
         *slot = nullptr;
         return true;
@@ -303,7 +316,8 @@ bool source_set_workload(source *src, workload_dim dim, const char *value)
     if (!copy)
         return false;
     free(*slot);
-    *slot = copy;
+    *slot       = copy;
+    src->serial = next_serial();
     return true;
 }
 

@@ -110,14 +110,14 @@ static metric *tm(tailer *t, source *src, unsigned which)
 
     source_resolve_workload(src, &t->meta, t->workload, t->workload_cfg_gen);
 
-    if (t->memo_src != src || t->memo_ino != src->ino || t->memo_gen != src->workload_gen) {
+    if (t->memo_src != src || t->memo_ino != src->ino || t->memo_gen != src->serial) {
         const char *values[SOURCE_LABEL_COUNT];
         source_label_values(src, values);
         for (unsigned i = 0; i < TM_COUNT; i++)
             t->memo[i] = metrics_seriesv(t->fam[i], values, SOURCE_LABEL_COUNT);
         t->memo_src = src;
         t->memo_ino = src->ino;
-        t->memo_gen = src->workload_gen;
+        t->memo_gen = src->serial;
     }
     return t->memo[which];
 }
@@ -298,10 +298,14 @@ static bool deliver(tailer *t, source *src, entry *e)
     if (mode == ML_AUTO) {
         uint8_t *lock = &src->ml_auto[e->stream == LOG_STREAM_STDERR ? 1 : 0];
         if (*lock == 0 && !e->malformed) {
-            if (multiline_leads_timestamp(e->msg, e->msg_len))
-                *lock = 1;
-            else if (multiline_node_evidence(e->msg, e->msg_len))
+            /* Node's evidence first: a pino head opens with a bracketed
+             * clock, which the timestamp test also takes, and the lock that
+             * follows decides whether the Error line and the frames after
+             * it are a record of their own or the tail of the line before. */
+            if (multiline_node_evidence(e->msg, e->msg_len))
                 *lock = 2;
+            else if (multiline_leads_timestamp(e->msg, e->msg_len))
+                *lock = 1;
             else if (multiline_klog_evidence(e->msg, e->msg_len))
                 *lock = 3;
             else if (multiline_go_evidence(e->msg, e->msg_len))
@@ -743,9 +747,14 @@ bool tailer_flush(tailer *t, source *src)
             .truncated   = true,
             .reassembled = true,
         };
-        if (!deliver(t, src, &e))
+        /* Closed before the emit, as handle_line does: the entry carries the
+         * fragment, so its own start must not bound what its acknowledgement
+         * may settle. */
+        src->partial_active[pi] = false;
+        if (!deliver(t, src, &e)) {
+            src->partial_active[pi] = true;
             return false;
-        src->partial_active[pi]    = false;
+        }
         src->partial_truncated[pi] = false;
         buf_reset(&src->partial[pi]);
         buf_shrink(&src->partial[pi], 2 * e.msg_len);

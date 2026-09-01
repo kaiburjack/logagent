@@ -486,7 +486,9 @@ cpstore *cpstore_new(evloop *l, const cpstore_config *cfg)
             memcpy(hostbuf, cfg->endpoint, n);
             hostbuf[n] = '\0';
             host       = hostbuf;
-            port       = (uint16_t)strtoul(colon + 1, nullptr, 10);
+            if (!parse_port(colon + 1, &port))
+                log_warn("\"%s\" is not host:port with a port in 1-65535; using port %u",
+                         cfg->endpoint, (unsigned)port);
         } else {
             host = cfg->endpoint;
         }
@@ -496,7 +498,9 @@ cpstore *cpstore_new(evloop *l, const cpstore_config *cfg)
         if (env_host && *env_host)
             host = env_host;
         if (env_port && *env_port)
-            port = (uint16_t)strtoul(env_port, nullptr, 10);
+            if (!parse_port(env_port, &port))
+                log_warn("KUBERNETES_SERVICE_PORT \"%s\" is not a port; using %u", env_port,
+                         (unsigned)port);
     }
     str_copy(s->host, sizeof(s->host), host);
     s->port = port;

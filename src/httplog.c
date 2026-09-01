@@ -58,7 +58,10 @@ static void http_fields_index(void)
 
 static bool all_digits(const char *s, uint32_t n)
 {
-    if (n == 0 || n > 19)
+    /* Eighteen digits: every such number fits the int64 the sinks write
+     * these into, where a nineteenth can put it past INT64_MAX and have the
+     * whole record refused for one field. Beyond that it is text. */
+    if (n == 0 || n > 18)
         return false;
     for (uint32_t i = 0; i < n; i++)
         if (s[i] < '0' || s[i] > '9')

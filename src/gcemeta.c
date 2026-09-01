@@ -198,8 +198,25 @@ static bool parse_token(gcemeta *g, const char *body, size_t len, uint64_t now_m
      * replaced rather than trusted: the cost of refreshing too often is one
      * request an hour, and the cost of trusting a wrong one is silent 401s. */
     int64_t secs = GM_DEFAULT_LIFETIME_S;
-    if (exp && exp->kind == JSON_NUMBER && exp->u.num.is_int)
+    if (exp && exp->kind == JSON_NUMBER && exp->u.num.is_int) {
         secs = exp->u.num.i;
+    } else if (exp && exp->kind == JSON_NUMBER) {
+        double d = json_number_double(exp);
+        secs     = d > 0 && d < (double)GM_MAX_LIFETIME_S ? (int64_t)d : 0;
+    } else if (exp && exp->kind == JSON_STRING) {
+        /* A proxy or a stub that quotes it. The digits are the number; a
+         * lifetime spelled any other way is not trusted. */
+        jstr    js  = jstr_of(exp);
+        int64_t num = 0;
+        secs        = 0;
+        for (size_t i = 0; i < js.len && js.s[i] >= '0' && js.s[i] <= '9'; i++) {
+            num = num * 10 + (js.s[i] - '0');
+            if (num > GM_MAX_LIFETIME_S)
+                break;
+            if (i + 1 == js.len)
+                secs = num;
+        }
+    }
     if (secs <= 0 || secs > GM_MAX_LIFETIME_S)
         secs = GM_DEFAULT_LIFETIME_S;
 
@@ -298,7 +315,9 @@ gcemeta *gcemeta_new(evloop *l, const char *endpoint)
                 n = sizeof(g->host) - 1;
             memcpy(g->host, endpoint, n);
             g->host[n] = '\0';
-            g->port    = (uint16_t)strtoul(colon + 1, nullptr, 10);
+            if (!parse_port(colon + 1, &g->port))
+                log_warn("metadata: \"%s\" is not a port; using %u", colon + 1,
+                         (unsigned)g->port);
         } else {
             snprintf(g->host, sizeof(g->host), "%s", endpoint);
         }

@@ -212,6 +212,54 @@ static void test_istio_message_excludes_trailing_pairs(void)
  * gives the message no way to escape a tab, so anything a workload logs through
  * it can contain one -- and everything past the fourth tab-separated chunk used
  * to be dropped from the message entirely rather than kept. */
+/* A tab that ends the line is not a chunk: the message stays the message
+ * rather than being filed as the scope of an empty one. */
+static void test_istio_trailing_tab(void)
+{
+    parsed_line pl = run(TEXT_ISTIO, "2026-08-22T13:20:12.346879Z\tinfo\tconnected to upstream\t");
+    CHECK(pl.matched);
+    size_t n = 0;
+    CHECK(field(&pl, "scope", &n) == nullptr);
+    CHECK(pl.msg_len == strlen("connected to upstream"));
+    CHECK(memcmp(pl.msg, "connected to upstream", pl.msg_len) == 0);
+}
+
+/* Envoy's shape or nothing. A hand-rolled "[<clock>] message" prefix is
+ * common, and read as an access log its words become response codes and
+ * byte counts. */
+static void test_envoy_needs_a_request_and_a_status(void)
+{
+    parsed_line pl = run(TEXT_ISTIO, "[2026-08-24T10:00:00Z] Starting server on port 8080");
+    CHECK(!pl.matched);
+    size_t n = 0;
+    CHECK(field(&pl, "response_code", &n) == nullptr);
+
+    pl = run(TEXT_ISTIO, "[2026-08-24T10:00:00.000Z] INFO: worker 3 ready after 12 ms");
+    CHECK(!pl.matched);
+
+    /* And a TCP line, whose request is "- - -", lifts no method, path or
+     * protocol for it. */
+    pl = run(TEXT_ISTIO,
+             "[2026-08-24T10:00:00.000Z] \"- - -\" 0 UF,URX via_upstream - \"-\" 0 0 5 - \"-\" "
+             "\"-\" \"-\" \"-\" \"10.0.0.1:443\" outbound|443||svc 10.1.1.1:5000 10.0.0.2:443 "
+             "10.0.0.3:50000 - -");
+    CHECK(pl.matched);
+    CHECK(field(&pl, "method", &n) == nullptr);
+    CHECK(field(&pl, "path", &n) == nullptr);
+    CHECK(field(&pl, "protocol", &n) == nullptr);
+    CHECK(field_is(&pl, "response_code", "0"));
+}
+
+/* A status is three digits: "2000" is something else, and the line is not an
+ * access log. */
+static void test_nginx_status_is_three_digits(void)
+{
+    parsed_line pl = run(TEXT_NGINX,
+                         "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000] \"GET / HTTP/1.1\" 2000 5 "
+                         "\"-\" \"Wget\" \"-\"");
+    CHECK(!pl.matched);
+}
+
 static void test_istio_tabs_inside_the_message(void)
 {
     parsed_line pl = run(TEXT_ISTIO,
@@ -1775,6 +1823,9 @@ void suite_text(void)
     test_run("text/access-field-export", test_access_log_field_export);
     test_run("text/istio-both-formats", test_istio_mode_handles_both);
     test_run("text/rejects-other-shapes", test_rejects_other_shapes);
+    test_run("text/istio-trailing-tab", test_istio_trailing_tab);
+    test_run("text/envoy-needs-request-and-status", test_envoy_needs_a_request_and_a_status);
+    test_run("text/nginx-status-three-digits", test_nginx_status_is_three_digits);
     test_run("text/mode-names", test_mode_names);
 
     if (g_scratch_ready) {

@@ -27,6 +27,53 @@ static void reject(const char *text, const char *hint)
         test_failf(__FILE__, __LINE__, "error \"%s\" does not mention \"%s\"", g_err, hint);
 }
 
+/* Settings the runtime cannot act on the way they read: a sink the pod
+ * annotation could never name, a backoff that runs backwards, a keepalive the
+ * agents give up on before it fires, a tenant that is two headers. */
+static void test_settings_the_runtime_cannot_honour(void)
+{
+    reject("sinks:\n  - {name: none, type: stdout}\nroutes:\n  - {match: {}, sinks: [none]}\n",
+           "none");
+    reject("sinks:\n  - {name: \"a,b\", type: stdout}\nroutes:\n  - {match: {}, sinks: [\"a,b\"]}\n",
+           "commas");
+    reject("enrich:\n  kubernetes:\n    enabled: true\n    source: control_plane\n"
+           "    control_plane:\n      endpoint: \"cp:9551\"\n      reconnect_min: 45s\n"
+           "      reconnect_max: 1s\n",
+           "reconnect_min");
+    reject("control_plane:\n  keepalive: 2m\n", "keepalive");
+    reject("sinks:\n  - {name: l, type: loki, url: \"http://loki:3100/loki/api/v1/push\", "
+           "tenant: \"a\\r\\nb\"}\nroutes:\n  - {match: {}, sinks: [l]}\n",
+           "tenant");
+
+    /* An empty page address is the page turned off, as documented. */
+    config *c = load("control_plane:\n  ui: {listen: \"\"}\n");
+    CHECK(c != nullptr);
+    config_free(c);
+
+    /* JSON parsing reaches as far as a line may be. */
+    c = load("input: { max_line_bytes: 512KB, max_record_bytes: 1MB }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK_U64(c->json.max_line_bytes, 512u * 1024u);
+        config_free(c);
+    }
+
+    /* lift_nulls is baked into every sink at construction, so a reload that
+     * flips it is refused by name rather than half applied. */
+    config *base = load("parse: { json: { lift_nulls: false } }\n"
+                        "sinks:\n  - {name: out, type: stdout}\nroutes:\n  - {match: {}, sinks: [out]}\n");
+    config *next = load("parse: { json: { lift_nulls: true } }\n"
+                        "sinks:\n  - {name: out, type: stdout}\nroutes:\n  - {match: {}, sinks: [out]}\n");
+    CHECK(base != nullptr && next != nullptr);
+    if (base && next) {
+        char err[CONFIG_ERROR_MAX] = { 0 };
+        CHECK(!config_reload_ok(base, next, err, sizeof(err)));
+        CHECK(strstr(err, "parse.json.lift_nulls") != nullptr);
+    }
+    config_free(base);
+    config_free(next);
+}
+
 /* Routes take a message glob; anything that decides about a whole file
  * refuses it, expression form included. */
 static void test_message_condition_binding(void)
@@ -1674,4 +1721,5 @@ void suite_config(void)
     test_run("config/redact-section", test_redact_section);
     test_run("config/redact-errors", test_redact_errors);
     test_run("config/redact-reload-is-live", test_redact_reload_is_live);
+    test_run("config/settings-the-runtime-cannot-honour", test_settings_the_runtime_cannot_honour);
 }

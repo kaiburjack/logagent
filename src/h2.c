@@ -379,9 +379,17 @@ static bool pump_send(h2_client *hc, uint32_t seq)
                 finish_error(hc, "http/2: %s", nghttp2_strerror((int)n));
                 return false;
             }
-            /* Serialising our own RST_STREAM closes the stream from inside
-             * this call, and the block just handed back may belong to a
-             * session the verdict tore down. */
+            /* Taken before settling: nghttp2 counts the block as sent, and
+             * a done callback that starts the next request from inside the
+             * settle would otherwise leave it -- a PING or SETTINGS
+             * acknowledgement, a WINDOW_UPDATE -- unwritten for good. A
+             * nested pump finds out_sent short of out_len and writes it
+             * first. Serialising our own RST_STREAM closes the stream from
+             * inside this call, and the block may then belong to a session
+             * the verdict tore down, which h2_disconnect() forgets. */
+            hc->out      = data;
+            hc->out_len  = (size_t)n;
+            hc->out_sent = 0;
             if (settle_if_closed(hc) && (hc->seq != seq || !hc->sess))
                 return false;
             if (n == 0) {

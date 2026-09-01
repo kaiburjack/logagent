@@ -145,7 +145,7 @@ typedef struct {
     buf           id_memo;
     const source *id_src;
     ino_t         id_ino;
-    uint32_t      id_wgen;
+    uint32_t      id_serial;
     log_stream    id_stream;
 
     buf body;
@@ -178,9 +178,12 @@ static bool read_secret(const char *path, char *dst, size_t cap)
     FILE *f = fopen(path, "re");
     if (!f)
         return false;
-    size_t n = fread(dst, 1, cap - 1, f);
-    dst[n]   = '\0';
+    size_t n    = fread(dst, 1, cap - 1, f);
+    bool   more = n == cap - 1 && fgetc(f) != EOF;
+    dst[n]      = '\0';
     fclose(f);
+    if (more)
+        return false; /* cut short it is a wrong credential, not a shorter one */
     /* The first line, and only that. A second line would ride into the
      * Authorization header, where http.c refuses it as header injection --
      * leaving the sink retrying a request it can never start. */
@@ -370,7 +373,7 @@ static bool identity_memo(es_sink *es, const record *r)
 {
     const source *src = r->src;
     if (es->id_src == src && es->id_ino == src->ino && es->id_stream == r->stream &&
-        es->id_wgen == src->workload_gen)
+        es->id_serial == src->serial)
         return true;
 
     /* Poisoned before it is rebuilt, so that a failure part-way through
@@ -437,7 +440,7 @@ static bool identity_memo(es_sink *es, const record *r)
     es->id_src    = src;
     es->id_ino    = src->ino;
     es->id_stream = r->stream;
-    es->id_wgen   = src->workload_gen;
+    es->id_serial = src->serial;
     return true;
 }
 

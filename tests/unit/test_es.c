@@ -422,6 +422,20 @@ static void test_bulk_borrowed_body(void)
     CHECK_U64(out.accepted, 2);
 }
 
+/* Every name Elasticsearch keeps for itself begins with an underscore: a
+ * document carrying one as a field is refused whole, so a promoted field
+ * may not take such a name. */
+static void test_metadata_names_are_reserved(void)
+{
+    CHECK(es_field_reserved("_id"));
+    CHECK(es_field_reserved("_index"));
+    CHECK(es_field_reserved("_routing"));
+    CHECK(es_field_reserved("_source"));
+    CHECK(es_field_reserved("message"));
+    CHECK(!es_field_reserved("id"));
+    CHECK(!es_field_reserved("tenant"));
+}
+
 void suite_es(void)
 {
     test_run("es/index-constant", test_constant);
@@ -440,4 +454,5 @@ void suite_es(void)
     test_run("es/bulk-absurd-status", test_bulk_absurd_status);
     test_run("es/bulk-verdicts-are-exhaustive", test_bulk_verdicts_are_exhaustive);
     test_run("es/bulk-borrowed-body", test_bulk_borrowed_body);
+    test_run("es/metadata-names-are-reserved", test_metadata_names_are_reserved);
 }

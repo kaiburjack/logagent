@@ -9,6 +9,24 @@
 
 /* ------------------------------------------------------------------ url -- */
 
+bool parse_port(const char *s, uint16_t *out)
+{
+    if (!s || *s < '0' || *s > '9')
+        return false;
+    unsigned v = 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9')
+            return false;
+        v = v * 10 + (unsigned)(*s - '0');
+        if (v > 65535)
+            return false;
+    }
+    if (v == 0)
+        return false;
+    *out = (uint16_t)v;
+    return true;
+}
+
 bool url_escape_query(char *dst, size_t cap, const char *src)
 {
     static const char HEX[] = "0123456789ABCDEF";

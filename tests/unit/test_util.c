@@ -658,6 +658,26 @@ static void test_url_roundtrip(void)
     }
 }
 
+/* A port is digits only, 1..65535; anything strtoul would have folded into
+ * some other port is refused. */
+static void test_parse_port(void)
+{
+    uint16_t p = 0;
+    CHECK(parse_port("80", &p));
+    CHECK_U64(p, 80);
+    CHECK(parse_port("65535", &p));
+    CHECK_U64(p, 65535);
+    CHECK(parse_port("007", &p));
+    CHECK_U64(p, 7);
+    CHECK(!parse_port("0", &p));
+    CHECK(!parse_port("65536", &p));
+    CHECK(!parse_port("70000", &p));
+    CHECK(!parse_port("8a", &p));
+    CHECK(!parse_port("", &p));
+    CHECK(!parse_port(" 80", &p));
+    CHECK(!parse_port(nullptr, &p));
+}
+
 static void test_url_unescape_rejects(void)
 {
     char dst[64];
@@ -852,6 +872,7 @@ void suite_util(void)
     test_run("utf8_cut", test_utf8_cut);
     test_run("url/roundtrip", test_url_roundtrip);
     test_run("url/unescape-rejects", test_url_unescape_rejects);
+    test_run("util/parse-port", test_parse_port);
     test_run("url/unescape-empties-on-refusal", test_url_unescape_empties_on_refusal);
     test_run("url/query-get", test_url_query_get);
 }

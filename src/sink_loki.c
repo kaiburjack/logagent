@@ -123,12 +123,12 @@ typedef struct {
     buf sev_memo[LOG_SEV_FATAL + 1];
     const source *id_src;
     ino_t         id_ino;
-    uint32_t      id_wgen;
+    uint32_t      id_serial;
     log_stream    id_stream;
     /* The version of the source's workload strings the memo was taken at.
      * build_labels() reads them, and they change under a running batch when
      * the pod cache learns something. */
-    uint32_t      memo_workload_gen;
+    uint32_t      memo_serial;
     int           memo_idx;
 
     buf raw;    /* the protobuf */
@@ -353,7 +353,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
      * container differ by their status code, and reusing the previous stream
      * would file one under the other. */
     if (ls->label_field_count == 0 && ls->memo_src == r->src && ls->memo_stream == r->stream &&
-        ls->memo_workload_gen == r->src->workload_gen && ls->memo_idx >= 0 &&
+        ls->memo_serial == r->src->serial && ls->memo_idx >= 0 &&
         (uint32_t)ls->memo_idx < ls->stream_count)
         return ls->memo_idx;
 
@@ -366,7 +366,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
         if (ls->streams[i].labels_len == len && memcmp(ls->streams[i].labels, labels, len) == 0) {
             ls->memo_src           = r->src;
             ls->memo_stream        = r->stream;
-            ls->memo_workload_gen  = r->src->workload_gen;
+            ls->memo_serial        = r->src->serial;
             ls->memo_idx           = (int)i;
             return (int)i;
         }
@@ -384,7 +384,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
 
     ls->memo_src          = r->src;
     ls->memo_stream       = r->stream;
-    ls->memo_workload_gen = r->src->workload_gen;
+    ls->memo_serial       = r->src->serial;
     ls->memo_idx          = (int)ls->stream_count;
     return (int)ls->stream_count++;
 }
@@ -575,7 +575,7 @@ static bool identity_metadata(loki_sink *ls, const record *r)
     };
 
     if (ls->id_src != r->src || ls->id_ino != r->src->ino ||
-        ls->id_wgen != r->src->workload_gen || ls->id_stream != r->stream) {
+        ls->id_serial != r->src->serial || ls->id_stream != r->stream) {
         ls->id_src      = nullptr; /* poisoned until the build below succeeds */
         ls->id_memo.len = 0;
         for (size_t i = 0; i < LA_ARRAY_LEN(FACTS); i++) {
@@ -589,7 +589,7 @@ static bool identity_metadata(loki_sink *ls, const record *r)
         }
         ls->id_src    = r->src;
         ls->id_ino    = r->src->ino;
-        ls->id_wgen   = r->src->workload_gen;
+        ls->id_serial = r->src->serial;
         ls->id_stream = r->stream;
     }
     return buf_append(&ls->raw, ls->id_memo.p, ls->id_memo.len) == 0;
@@ -869,8 +869,12 @@ static void loki_done(void *ud, const http_response *r)
                      r->status != 408;
     if (permanent) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
-        log_error("sink %s: Loki rejected %u record(s) with HTTP %d%s: %.*s", ls->base.name,
-                  ls->rec_count, r->status, rejection_hint(ls, r), n, r->body);
+        /* "Some or all": Loki drops the entries it objects to -- too old,
+         * too far behind, too large -- ingests the rest, and still answers
+         * 400, so the count here is what was refused a second try, not what
+         * was lost. */
+        log_error("sink %s: Loki refused some or all of %u record(s) with HTTP %d%s: %.*s",
+                  ls->base.name, ls->rec_count, r->status, rejection_hint(ls, r), n, r->body);
         metric_add(ls->base.m.dropped, ls->rec_count);
         batch_release(ls);
         ls->state   = LOKI_IDLE;
@@ -1036,6 +1040,12 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
         log_error("sink %s: \"%s\" is not a usable url; expected http://host:port/path",
                   sc->name, sc->url ? sc->url : "");
         return nullptr;
+    }
+    /* A URL that names the host alone means the push path: posting to "/"
+     * is a 404 that this sink treats as permanent, on every batch. */
+    if (strcmp(path, "/") == 0) {
+        str_copy(path, sizeof(path), "/loki/api/v1/push");
+        log_info("sink %s: no path in the url; using %s", sc->name, path);
     }
     if (tls && !conn_tls_available()) {
         log_error("sink %s: %s needs TLS, which this build does not have", sc->name, sc->url);

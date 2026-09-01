@@ -396,11 +396,11 @@ static metric *pm(pipeline *p, const source *src, unsigned which)
     if (!p->workload_labels)
         return p->memo[which];
 
-    if (p->memo_src != src || p->memo_ino != src->ino || p->memo_gen != src->workload_gen) {
+    if (p->memo_src != src || p->memo_ino != src->ino || p->memo_gen != src->serial) {
         resolve(p, src);
         p->memo_src = src;
         p->memo_ino = src->ino;
-        p->memo_gen = src->workload_gen;
+        p->memo_gen = src->serial;
     }
     return p->memo[which];
 }
@@ -410,11 +410,11 @@ static metric *pm(pipeline *p, const source *src, unsigned which)
 static metric *pml(pipeline *p, const source *src, unsigned which, log_severity sev)
 {
     if (p->workload_labels &&
-        (p->memo_src != src || p->memo_ino != src->ino || p->memo_gen != src->workload_gen)) {
+        (p->memo_src != src || p->memo_ino != src->ino || p->memo_gen != src->serial)) {
         resolve(p, src);
         p->memo_src = src;
         p->memo_ino = src->ino;
-        p->memo_gen = src->workload_gen;
+        p->memo_gen = src->serial;
     }
 
     metric **slot = &p->memo_lvl[which][sev];
@@ -624,6 +624,10 @@ bool pipeline_set_overlay(pipeline *p, const route_table *overlay)
 
 bool pipeline_set_logconfig(pipeline *p, const config_logconfig *doc)
 {
+    const config_logconfig *prev      = p->lc;
+    bool                    prev_ml   = p->lc_ml_needs_meta;
+    bool                    prev_text = p->lc_text_needs_meta;
+
     p->lc = doc;
 
     uint32_t                  n  = 0;
@@ -643,7 +647,18 @@ bool pipeline_set_logconfig(pipeline *p, const config_logconfig *doc)
      * watches did (the needs-meta flags gate the meta generation). */
     p->tmemo_src = nullptr;
 
-    return rebuild_merged(p);
+    if (rebuild_merged(p))
+        return true;
+
+    /* Whole or not at all. With the routes unbuildable, leaving the collect,
+     * multiline and text sections pointing at the new document would put
+     * three quarters of it in force and report none of it. The previous
+     * document comes back, and the caller keeps owning it. */
+    p->lc                = prev;
+    p->lc_ml_needs_meta  = prev_ml;
+    p->lc_text_needs_meta = prev_text;
+    (void)rebuild_merged(p);
+    return false;
 }
 
 void pipeline_set_self(pipeline *p, const char *namespace_, const char *pod)

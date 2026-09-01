@@ -309,10 +309,12 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms)
 
     cc->state = CP_STREAMING;
     metric_inc(cc->m_connects);
+    /* Set before the call: a request that fails inside it -- a name that
+     * does not resolve -- completes synchronously through on_done, which
+     * clears the gauge, and setting it afterwards would undo that. */
+    metric_set(cc->m_connected, 1);
     if (!http_request_stream(cc->http, "GET", path, hdrs, nh, nullptr, 0, on_chunk, on_done, cc))
         fail(cc, now_ms, "could not start the subscription");
-    else
-        metric_set(cc->m_connected, 1);
 }
 
 /* -------------------------------------------------------------------- api -- */
@@ -396,7 +398,10 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
             n = sizeof(cc->host) - 1;
         memcpy(cc->host, cfg->endpoint, n);
         cc->host[n] = '\0';
-        port        = (uint16_t)strtoul(colon + 1, nullptr, 10);
+        if (!parse_port(colon + 1, &port))
+            log_warn("control plane: \"%s\" is not host:port with a port in 1-65535; using "
+                     "port %u",
+                     cfg->endpoint, (unsigned)port);
     } else {
         str_copy(cc->host, sizeof(cc->host), cfg->endpoint);
     }

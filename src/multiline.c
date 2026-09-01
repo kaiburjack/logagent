@@ -114,10 +114,18 @@ static bool python_exception_line(const char *s, size_t n)
 {
     if (n == 0 || s[0] < 'A' || s[0] > 'Z')
         return false;
+    /* A lowercase letter somewhere in the name is what tells ValueError from
+     * "INFO:" and "WARNING:", the way logging.basicConfig and uvicorn open
+     * every line: exception classes are CamelCase, levels are capitals. */
+    bool   lower = false;
     size_t i = 0, stop = n < 64 ? n : 64;
     while (i < stop && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
-                        (s[i] >= '0' && s[i] <= '9') || s[i] == '_' || s[i] == '.'))
+                        (s[i] >= '0' && s[i] <= '9') || s[i] == '_' || s[i] == '.')) {
+        lower |= s[i] >= 'a' && s[i] <= 'z';
         i++;
+    }
+    if (!lower)
+        return false;
     if (i == n)
         return true; /* bare, like KeyboardInterrupt */
     if (i == stop)

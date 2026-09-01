@@ -225,6 +225,47 @@ static void test_safe_end_stops_at_an_open_fragment(void)
     tailer_free(&t);
 }
 
+/* A fragment flushed from a file that is going away carries itself: what its
+ * acknowledgement may settle is its own end, not its own start. */
+static void test_flushed_fragment_settles_itself(void)
+{
+    tailer   t;
+    uint64_t seen[4] = { 0 };
+    CHECK(tailer_init(&t, 4096, 256, 512, capture_safe_end, seen));
+    source *src  = feed(&t, TS " stdout P head-only \n");
+    src->retired = true;
+    CHECK(tailer_flush(&t, src));
+    CHECK(seen[2] > 0);
+    CHECK_U64(seen[0], seen[2]);
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* A pino head opens with a bracketed clock, which the timestamp test also
+ * takes; the lock that follows decides whether an Error line and its frames
+ * are a record of their own (Node) or the tail of the line before
+ * (timestamp). Node's evidence is weighed first. */
+static void test_auto_pino_head_locks_node(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    source *src = feed(&t, TS " stdout F [20:18:42.698] INFO (1): order accepted\n" TS
+                           " stdout F Error: reservation failed\n" TS
+                           " stdout F     at u (/app/route.js:1:618)\n" TS
+                           " stdout F [20:18:43.001] INFO (1): next order\n");
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[0], "[20:18:42.698] INFO (1): order accepted");
+    CHECK_STR(s.msg[1], "Error: reservation failed\n    at u (/app/route.js:1:618)");
+    CHECK(s.joined[1]);
+    CHECK_STR(s.msg[2], "[20:18:43.001] INFO (1): next order");
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* A P fragment the reader had to cut at max_line_bytes leaves bytes missing
  * from the middle of the record; the flag must survive to the emit even
  * though the F line itself is whole. */
@@ -639,6 +680,8 @@ void suite_tailer(void)
     test_run("tailer/flush-both-partials", test_flush_emits_each_streams_partial);
     test_run("tailer/flush-keeps-live-partials", test_flush_keeps_a_live_files_partials);
     test_run("tailer/safe-end-stops-at-a-fragment", test_safe_end_stops_at_an_open_fragment);
+    test_run("tailer/flushed-fragment-settles-itself", test_flushed_fragment_settles_itself);
+    test_run("tailer/auto-pino-head-locks-node", test_auto_pino_head_locks_node);
     test_run("tailer/cut-fragment-flagged", test_cut_fragment_marks_the_record);
     test_run("tailer/malformed-never-locks", test_malformed_line_never_locks_auto);
     test_run("tailer/auto-node-and-klog", test_auto_locks_node_and_klog);

@@ -246,8 +246,11 @@ static bool read_token(k8s *k)
     if (!f)
         return false;
     size_t n    = fread(k->token, 1, sizeof(k->token) - 1, f);
+    bool   more = n == sizeof(k->token) - 1 && fgetc(f) != EOF;
     k->token[n] = '\0';
     fclose(f);
+    if (more)
+        return false; /* cut short it is a wrong token, not a shorter one */
     /* The first line only: anything after a line break would ride into the
      * Authorization header, which http.c refuses as header injection. */
     for (n = 0; n + 1 < sizeof(k->token) && k->token[n] != '\0' && k->token[n] != '\r' &&
@@ -728,7 +731,9 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
             memcpy(hostbuf, cfg->endpoint, n);
             hostbuf[n] = '\0';
             host       = hostbuf;
-            port       = (uint16_t)strtoul(colon + 1, nullptr, 10);
+            if (!parse_port(colon + 1, &port))
+                log_warn("\"%s\" is not host:port with a port in 1-65535; using port %u",
+                         cfg->endpoint, (unsigned)port);
         } else {
             host = cfg->endpoint;
         }
@@ -738,7 +743,9 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
         if (env_host && *env_host)
             host = env_host;
         if (env_port && *env_port)
-            port = (uint16_t)strtoul(env_port, nullptr, 10);
+            if (!parse_port(env_port, &port))
+                log_warn("KUBERNETES_SERVICE_PORT \"%s\" is not a port; using %u", env_port,
+                         (unsigned)port);
     }
     str_copy(k->host, sizeof(k->host), host);
     k->port = port;

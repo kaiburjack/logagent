@@ -279,6 +279,12 @@ static void test_rejections(void)
     reject("a: 1\n---\nb: 2\n", 2);              /* second document */
     reject("a: [1, 2] trailing\n", 1);           /* text after a flow value */
     reject("a:\n  - x\n  y: 1\n", 3);            /* map entry inside a sequence */
+    /* Anchors, aliases and tags: read as text they would be a URL of "*loki"
+     * that -t accepts and the sink refuses to start with. */
+    reject("a: *loki\n", 1);
+    reject("a: &loki http://x\n", 1);
+    reject("a: !!int 5\n", 1);
+    reject("a: [*x]\n", 1);
 }
 
 /* A NUL in the document. Found by fuzzing, and refused rather than parsed,

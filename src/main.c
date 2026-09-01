@@ -271,7 +271,22 @@ static void reload_config(agent *a)
      * is nullptr. SIGHUP is delivered in both modes, so this is reachable with
      * one signal. */
     if (a->control_plane) {
-        log_info("control plane: nothing here is reloadable; ignoring");
+        /* The log level is the one setting that touches nothing this mode
+         * lacks, and it is the one an operator reaches for on a control
+         * plane that is misbehaving. */
+        config *cp_next = config_load(a->config_path, nullptr, 0);
+        if (cp_next) {
+            if (cp_next->telemetry.level != a->cfg->telemetry.level) {
+                log_set_level(cp_next->telemetry.level);
+                a->cfg->telemetry.level = cp_next->telemetry.level;
+                log_info("control plane: log level applied; nothing else here is reloadable");
+            } else {
+                log_info("control plane: nothing here is reloadable; ignoring");
+            }
+            config_free(cp_next);
+        } else {
+            log_info("control plane: nothing here is reloadable; ignoring");
+        }
         return;
     }
 
@@ -344,12 +359,13 @@ static void reload_config(agent *a)
         size_t            len  = config_logconfig_document_len(a->logconfig);
         const char       *text = config_logconfig_document(a->logconfig);
         config_logconfig *rebound = config_logconfig_parse(next, text, len, lerr, sizeof(lerr));
-        if (rebound) {
-            if (!pipeline_set_logconfig(a->pipe, rebound)) {
-                metric_inc(a->m.logconfig_errors);
-                for (int i = 0; i < 4; i++)
-                    metric_set(a->m.logconfig_rules[i], 0);
-            }
+        if (rebound && !pipeline_set_logconfig(a->pipe, rebound)) {
+            /* The pipeline kept the previous document, so this one goes. */
+            log_error("the LogConfig document could not be put in force under the reloaded "
+                      "configuration; keeping the previous one");
+            metric_inc(a->m.logconfig_errors);
+            config_logconfig_free(rebound);
+        } else if (rebound) {
             config_logconfig_free(a->logconfig);
             a->logconfig = rebound;
         } else {
@@ -366,6 +382,10 @@ static void reload_config(agent *a)
         watcher_reconfigure(a->watcher, &wcfg);
         watcher_set_pod_meta(a->watcher, &a->meta, next->enrich.workload,
                              next->generation);
+        /* A changed filter or route table can flip whether a live file is
+         * worth reading; without this the flip waits for the next periodic
+         * scan. */
+        watcher_scan(a->watcher);
     }
     if (next->checkpoint.interval_ms != old_cp_ms && a->checkpoint_timer) {
         loop_timer_cancel(a->loop, a->checkpoint_timer);
@@ -650,6 +670,11 @@ static void overlay_apply(agent *a, const char *text, size_t len, bool remember)
     else
         log_info("overrides: none; routing is the configured table alone");
 
+    /* An override can stop a file from being worth reading, or make it worth
+     * reading again; the scan is what acts on that. */
+    if (a->watcher)
+        watcher_scan(a->watcher);
+
     if (remember)
         overlay_remember(a, text, len);
 }
@@ -717,17 +742,18 @@ static void logconfig_apply(agent *a, const char *text, size_t len, bool remembe
     }
 
     /* New table in force before the old document is released, exactly as the
-     * overlay does it: the order is the invariant. */
-    bool merged = pipeline_set_logconfig(a->pipe, next);
-    config_logconfig_free(a->logconfig);
-    a->logconfig = next;
-
-    if (!merged) {
+     * overlay does it: the order is the invariant. A document that cannot be
+     * put in force leaves the previous one where it is, in the pipeline and
+     * here, so the gauges still describe what runs. */
+    if (!pipeline_set_logconfig(a->pipe, next)) {
+        log_error("app config: the LogConfig document could not be put in force; keeping "
+                  "the previous one");
         metric_inc(a->m.logconfig_errors);
-        for (int i = 0; i < 4; i++)
-            metric_set(a->m.logconfig_rules[i], 0);
+        config_logconfig_free(next);
         return;
     }
+    config_logconfig_free(a->logconfig);
+    a->logconfig = next;
 
     uint32_t n = 0;
     metric_set(a->m.logconfig_rules[0], config_logconfig_routes(next)->count);
@@ -804,9 +830,16 @@ static bool read_secret(const char *path, char *out, size_t cap)
         log_error("cannot read %s: %s", path, strerror(errno));
         return false;
     }
-    size_t n = fread(out, 1, cap - 1, f);
+    size_t n    = fread(out, 1, cap - 1, f);
+    bool   more = n == cap - 1 && fgetc(f) != EOF;
     fclose(f);
     out[n] = '\0';
+    if (more) {
+        /* Sent cut short it is a wrong credential whose rejection advises
+         * checking one that is right. */
+        log_error("%s is longer than the %zu bytes a secret may be", path, cap - 1);
+        return false;
+    }
     while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r'))
         out[--n] = '\0';
     if (n == 0) {

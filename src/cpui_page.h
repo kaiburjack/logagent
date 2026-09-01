@@ -546,7 +546,7 @@ static const char CPUI_PAGE[] =
     "      say($('docmsg'),'ok',r.body.detail||'saved and pushed');\n"
     "      return load();}\n"
     "    say($('docmsg'),'bad',r.body.error||('refused with '+r.status));meta();\n"
-    "  });\n"
+    "  }).catch(function(e){say($('docmsg'),'bad',String(e));meta();});\n"
     "});\n"
 
     "function q(k,v){return v?(k+': '+yamlScalar(v)):null}\n"
@@ -671,7 +671,7 @@ static const char CPUI_PAGE[] =
     "// and never on the poll. Both buttons post the document as edited: the answer is\n"
     "// about what saving would do, which is the only moment it is worth having.\n"
     "function explain(qs,then,msg){\n"
-    "  fetch('/api/explain'+qs,{method:'POST',body:$('doc').value}).then(function(r){\n"
+    "  fetch('api/explain'+qs,{method:'POST',body:$('doc').value}).then(function(r){\n"
     "    return r.json().then(function(j){return {ok:r.ok,j:j}})}).then(function(x){\n"
     "      if(!x.ok){say(msg,'bad',x.j.error||'could not explain');return}\n"
     "      hide(msg);then(x.j);\n"

@@ -343,6 +343,11 @@ static yaml_node *flow_plain(flow *f)
         fail(f->p, f->line, "empty value in a flow collection");
         return nullptr;
     }
+    if (f->s[start] == '&' || f->s[start] == '*' || f->s[start] == '!') {
+        fail(f->p, f->line,
+             "anchors, aliases and tags are not supported; quote the value if it is literal");
+        return nullptr;
+    }
     char *s = arena_strndup(f->p->a, f->s + start, end - start);
     if (!s) {
         fail(f->p, f->line, "out of memory");
@@ -513,6 +518,13 @@ static yaml_node *parse_inline(yparser *p, const char *s, size_t len, int line, 
         size_t end = f.len;
         while (end > f.i && is_space(f.s[end - 1]))
             end--;
+        /* Read as text these would be a URL of "*loki" that -t accepts and
+         * the sink refuses to start with. */
+        if (end > f.i && (f.s[f.i] == '&' || f.s[f.i] == '*' || f.s[f.i] == '!')) {
+            fail(p, line,
+                 "anchors, aliases and tags are not supported; quote the value if it is literal");
+            return nullptr;
+        }
         char *v = arena_strndup(p->a, f.s + f.i, end - f.i);
         if (!v) {
             fail(p, line, "out of memory");

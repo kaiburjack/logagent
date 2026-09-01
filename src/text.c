@@ -420,6 +420,10 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
     }
     if (n == 0)
         return false;
+    /* A tab that ends the line leaves an empty last chunk, which is not a
+     * message: without this the real message is filed as the scope. */
+    if (n > 1 && chunk[n - 1].len == 0)
+        n--;
 
     /* A trailing chunk of pairs is context, not part of the message. */
     if (n > 1 && looks_like_pairs(chunk[n - 1].s, chunk[n - 1].len)) {
@@ -770,6 +774,14 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
 
     if (n < 3)
         return false;
+    /* Envoy's shape or nothing: a quoted request line and a numeric status.
+     * A hand-rolled "[<clock>] message" prefix is common, and read as an
+     * access log its words become response codes and byte counts. */
+    if (tok[1].s == line || tok[1].s[-1] != '"' || tok[2].len == 0)
+        return false;
+    for (size_t k = 0; k < tok[2].len; k++)
+        if (tok[2].s[k] < '0' || tok[2].s[k] > '9')
+            return false;
     out->ts_ns  = ts_ns;
     out->has_ts = true;
 
@@ -783,12 +795,18 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
         size_t      after_len  = req_len - method_len - 1;
         const char *sp2        = memchr(after, ' ', after_len);
         const envoy_field *rf = ENVOY_REQUEST_FIELDS;
-        add_field(scratch, out, cfg, rf[0].name, rf[0].len, req, method_len);
+        /* "-" is Envoy's placeholder here as everywhere else: a TCP line
+         * writes "- - -" for the request it never saw. */
+        if (!(method_len == 1 && req[0] == '-'))
+            add_field(scratch, out, cfg, rf[0].name, rf[0].len, req, method_len);
         if (sp2) {
-            add_field(scratch, out, cfg, rf[1].name, rf[1].len, after, (size_t)(sp2 - after));
-            add_field(scratch, out, cfg, rf[2].name, rf[2].len, sp2 + 1,
-                      after_len - (size_t)(sp2 - after) - 1);
-        } else {
+            size_t path_len = (size_t)(sp2 - after);
+            size_t proto_len = after_len - path_len - 1;
+            if (!(path_len == 1 && after[0] == '-'))
+                add_field(scratch, out, cfg, rf[1].name, rf[1].len, after, path_len);
+            if (!(proto_len == 1 && sp2[1] == '-'))
+                add_field(scratch, out, cfg, rf[2].name, rf[2].len, sp2 + 1, proto_len);
+        } else if (!(after_len == 1 && after[0] == '-')) {
             add_field(scratch, out, cfg, rf[1].name, rf[1].len, after, after_len);
         }
     }
@@ -969,8 +987,8 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
     while (i < len && line[i] >= '0' && line[i] <= '9')
         i++;
     size_t st_len = i - st;
-    if (st_len < 3 || i >= len || line[i] != ' ')
-        return false;
+    if (st_len != 3 || i >= len || line[i] != ' ')
+        return false; /* a status is three digits; "2000" is something else */
     i++;
     size_t by = i;
     while (i < len && ((line[i] >= '0' && line[i] <= '9') || line[i] == '-'))

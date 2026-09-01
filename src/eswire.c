@@ -325,6 +325,11 @@ bool es_field_reserved(const char *name)
         "log", "kubernetes", "container", "host", "service", "labels", "http", "url",
         "user_agent", "event", "client",
     };
+    /* Every name Elasticsearch keeps for itself begins this way: _id,
+     * _index, _routing, _source and their kin, which a document may not
+     * carry as fields. */
+    if (name[0] == '_')
+        return true;
     for (size_t i = 0; i < LA_ARRAY_LEN(RESERVED); i++)
         if (strcmp(name, RESERVED[i]) == 0)
             return true;

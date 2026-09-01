@@ -608,11 +608,16 @@ static void put_lc_item(void *ud, const lcstore_item *it)
 
 static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscriber *subs,
                        uint32_t nsubs, uint64_t now, const config *sinkcfg,
-                       const config_overlay *ov)
+                       const config_overlay *ov, const char *parse_err)
 {
     size_t      olen  = 0;
     const char *otext = ui->store ? cpstore_text(ui->store, &olen) : "";
     const char *oerr  = ui->store ? cpstore_error(ui->store) : "no override store is configured";
+    /* A stored document the known sinks no longer parse -- one renamed in
+     * the agents' ConfigMap -- is an error the page has to show: the agents
+     * may still be applying it, and "0 rules" would say otherwise. */
+    if (!oerr && parse_err && *parse_err)
+        oerr = parse_err;
 
     /* The rule count is what the document actually parses to, not what it
      * looks like. Sink names are left unresolved -- the control plane does not
@@ -731,7 +736,8 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
         if (ui->agent_cfg && ui->agent_parse_err[0])
             ok = ok && put_json_string(b, ui->agent_parse_err, strlen(ui->agent_parse_err));
         else if (!ui->agent_cfg)
-            ok = ok && put_json_string(b, "control_plane.agent_config is not set", 36);
+            ok = ok && put_json_string(b, "control_plane.agent_config is not set",
+                                       sizeof("control_plane.agent_config is not set") - 1);
         else
             TRY(buf_puts(b, "null"));
 
@@ -884,14 +890,14 @@ static bool build_state(cpui *ui, buf *b)
 
     size_t          olen  = 0;
     const char     *otext = ui->store ? cpstore_text(ui->store, &olen) : "";
-    config_overlay *ov    = nullptr;
-    if (olen) {
-        char err[CONFIG_ERROR_MAX];
+    config_overlay *ov                    = nullptr;
+    char            err[CONFIG_ERROR_MAX] = { 0 };
+    if (olen)
         ov = config_overlay_parse(sinkcfg, otext, olen, err, sizeof(err));
-    }
 
     uint64_t now = now_mono_ms();
-    bool     ok  = emit_state(ui, b, pickers(ui, now), subs, nsubs, now, sinkcfg, ov);
+    bool     ok  = emit_state(ui, b, pickers(ui, now), subs, nsubs, now, sinkcfg, ov,
+                              olen && !ov ? err : nullptr);
 
     config_overlay_free(ov);
     config_free(sinkcfg);
@@ -987,7 +993,11 @@ static bool document_ok(cpui *ui, const char *text, size_t len, char *err, size_
         buf    esc = BUF_INIT;
         int    rc  = buf_append_json_escaped(&esc, text, len);
         size_t frame = esc.len + 128; /* framing around the text is small */
-        size_t cap   = cpserver_max_stream_bytes(ui->fanout);
+        /* Half the buffer, not all of it: on a fresh subscription this frame
+         * is queued behind the response head and beside the LogConfig frame
+         * and the node's pod snapshot, and the cap is measured against what
+         * has not drained yet. */
+        size_t cap = cpserver_max_stream_bytes(ui->fanout) / 2;
         buf_free(&esc);
         if (rc != 0) {
             snprintf(err, errcap, "out of memory sizing the document");
@@ -1553,8 +1563,9 @@ static http_route_result on_overrides(void *ud, const http_request *r, http_conn
      * on_saved, so the connection has to stay open and out of the request
      * deadline's way until then -- which is what a stream is, even though only
      * one short document will ever go down it. */
-    log_info("web: %s is saving %zu byte(s) of overrides (%u rule(s))", r->peer, r->body_len,
-             rules);
+    if (ui->waiting == c)
+        log_info("web: %s is saving %zu byte(s) of overrides (%u rule(s))", r->peer,
+                 r->body_len, rules);
     return HTTP_ROUTE_STREAM;
 }
 

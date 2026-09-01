@@ -1607,7 +1607,7 @@ in agent mode — one configuration shape serves both roles, so a typo fails on 
       listen: 0.0.0.0:9551        # where agents subscribe; this is the default
       token_file: /etc/logagent-cp/token
       max_subscribers: 256        # slots; 1-8192
-      keepalive: 20s              # 1s-10m
+      keepalive: 20s              # 1s-1m; an agent gives up on 90s of silence
       subscriber_buffer: 1MB      # per subscriber; 64KB-64MB
 
 `token_file` holds the bearer token an agent must present. Without it the endpoint accepts
@@ -2411,7 +2411,8 @@ none of it can be rebuilt underneath work that is already in flight. A reload th
 is refused whole, naming the setting:
 
 `input.pods_dir` · `input.read_chunk` · `input.max_line_bytes` · `input.max_record_bytes` ·
-`input.inflight_per_file` · `input.skip_unrouted` · `checkpoint.path` · `telemetry.listen` ·
+`input.inflight_per_file` · `input.skip_unrouted` · `parse.json.lift_nulls` · `checkpoint.path` ·
+`telemetry.listen` ·
 `telemetry.instructions`, and the whole of each sink — every one of its settings, from `type`,
 `url`, `labels` and `label_fields` through `tenant`, `insecure`, `batch_bytes`, `batch_entries`
 and the rest; the `buffer.*` sizes seed a sink's queue, so they are refused the same way

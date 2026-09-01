@@ -236,7 +236,7 @@ typedef struct {
 
     const source    *id_src;
     ino_t            id_ino;
-    uint32_t         id_wgen;
+    uint32_t         id_serial;
     log_stream       id_stream;
     const gce_facts *id_facts;
 
@@ -1003,6 +1003,26 @@ static int encode_value_pb(buf *b, uint32_t field, const char *v, uint32_t n, bo
 }
 
 /* One entry of Struct's map<string, Value>. */
+/* One entry whose value is text whatever it spells: the message. A message
+ * reading "200" or "null" is those characters, and the REST encoder writes
+ * it so; a value that went through encode_value_pb would arrive typed on
+ * one transport and not the other. */
+static int encode_text_field_pb(buf *b, const char *k, uint32_t klen, const char *v, uint32_t n)
+{
+    size_t m, val;
+    if (pb_begin(b, PB_STRUCT_FIELDS, &m) != 0)
+        return -1;
+    if (put_text_pb(b, PB_MAP_KEY, k, klen) != 0)
+        return -1;
+    if (pb_begin(b, PB_MAP_VALUE, &val) != 0)
+        return -1;
+    if (put_text_pb(b, PB_VALUE_STRING, v, n) != 0)
+        return -1;
+    if (pb_end(b, val) != 0)
+        return -1;
+    return pb_end(b, m);
+}
+
 static int encode_struct_field_pb(buf *b, const char *k, uint32_t klen, const char *v,
                                  uint32_t n, bool lift_nulls)
 {
@@ -1067,7 +1087,7 @@ static int encode_payload_pb(buf *b, const record *r, field_mask consumed, bool 
     size_t m;
     if (pb_begin_big(b, PB_ENTRY_JSON_PAYLOAD, &m) != 0)
         return -1;
-    if (encode_struct_field_pb(b, "message", 7, r->msg, (uint32_t)r->msg_len, lift_nulls) != 0)
+    if (encode_text_field_pb(b, "message", 7, r->msg, (uint32_t)r->msg_len) != 0)
         return -1;
 
     idx = 0;
@@ -1140,7 +1160,7 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
     const gce_facts *f = gcemeta_facts(gs->meta);
 
     if (gs->id_src != r->src || gs->id_ino != r->src->ino ||
-        gs->id_wgen != r->src->workload_gen || gs->id_stream != r->stream ||
+        gs->id_serial != r->src->serial || gs->id_stream != r->stream ||
         gs->id_facts != f) {
         gs->id_src      = nullptr; /* poisoned until the build below succeeds */
         gs->id_memo.len = 0;
@@ -1214,7 +1234,7 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
 
         gs->id_src    = r->src;
         gs->id_ino    = r->src->ino;
-        gs->id_wgen   = r->src->workload_gen;
+        gs->id_serial = r->src->serial;
         gs->id_stream = r->stream;
         gs->id_facts  = f;
     }
@@ -1420,7 +1440,17 @@ static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
         return;
     }
 
-    snprintf(gs->auth, sizeof(gs->auth), "Bearer %s", token);
+    int an = snprintf(gs->auth, sizeof(gs->auth), "Bearer %s", token);
+    if (an < 0 || (size_t)an >= sizeof(gs->auth)) {
+        /* Sent cut short it would be refused as a wrong token, and the log
+         * would advise checking a credential that is right. */
+        log_error("sink %s: the access token (%zu bytes) does not fit the Authorization "
+                  "header (%zu)",
+                  gs->base.name, strlen(token), sizeof(gs->auth) - sizeof("Bearer "));
+        http_response failed = { .ok = false, .error = "the access token does not fit" };
+        gcp_done(gs, &failed);
+        return;
+    }
 
     http_header hdrs[2] = {
         { "Content-Type", "application/json; charset=utf-8" },
@@ -1569,13 +1599,43 @@ static void gcp_done(void *ud, const http_response *r)
      * for. Cloud Logging has just told us this token is not accepted, and it
      * is cached until its own expiry, so without this every retry re-sends the
      * rejected one and the sink fails for the rest of the token's lifetime. */
-    if (r->ok && (r->status == 401 || r->status == 403))
+    if (r->ok && (r->status == 401 || r->status == 403)) {
+        /* Once per batch, at a level an operator sees: the hint names the
+         * missing role, and a retry loop that only ever says so at debug
+         * looks like a hang. */
+        if (gs->attempt == 0)
+            log_warn("sink %s: Cloud Logging refused the credential with HTTP %d%s; fetching "
+                     "a fresh token and retrying",
+                     gs->base.name, r->status, rejection_hint(gs, r));
         gcemeta_invalidate_token(gs->meta, gs->token_serial);
+    }
 
     bool permanent = r->ok && r->status >= 400 && r->status < 500 && r->status != 429 &&
                      r->status != 408 && r->status != 401 && r->status != 403;
 
     if (permanent) {
+        /* With partialSuccess the API writes what it can and answers with
+         * the status of one entry it would not take, listing the rest under
+         * error.details[].logEntryErrors. That is a delivery of everything
+         * not listed, and is counted as one; only a body naming no entry is
+         * the whole batch refused. */
+        uint32_t refused = 0;
+        if (r->status == 400 && r->body_len > 2 && body_mentions(r, "logEntryErrors"))
+            refused = partial_failures(r);
+        if (refused && refused < gs->enc_count) {
+            log_warn("sink %s: Cloud Logging wrote the batch but refused %u of %u entr(ies): "
+                     "%.*s",
+                     gs->base.name, refused, gs->enc_count,
+                     (int)(r->body_len > 400 ? 400 : r->body_len), r->body);
+            metric_add(gs->base.m.sent, gs->enc_count - refused);
+            metric_add(gs->base.m.dropped, refused);
+            metric_inc(gs->m_writes);
+            metric_add(gs->m_bytes, gs->body.len);
+            batch_settled(gs);
+            gs->state   = GCP_IDLE;
+            gs->attempt = 0;
+            return;
+        }
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         log_error("sink %s: Cloud Logging rejected %u entr(ies) with HTTP %d%s: %.*s",
                   gs->base.name, gs->enc_count, r->status, rejection_hint(gs, r), n, r->body);

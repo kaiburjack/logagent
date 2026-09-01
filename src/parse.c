@@ -261,7 +261,9 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
 
         if (tr < ts_rank) {
             uint64_t ns;
-            if (ts_from_value(m->value, &ns)) {
+            /* Zero is an unset field, not the first instant of 1970: the
+             * runtime's own stamp is the one the destination will accept. */
+            if (ts_from_value(m->value, &ns) && ns != 0) {
                 ts_rank     = tr;
                 out->ts_ns  = ns;
                 out->has_ts = true;

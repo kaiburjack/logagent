@@ -854,14 +854,27 @@ static bool bind_cp_client(binder *b, yaml_node *k, enrich_config *en)
     if (!want_kind(b, n, YAML_MAP, "enrich.kubernetes.control_plane"))
         return false;
 
-    return bind_string(b, n, "endpoint", "enrich.kubernetes.control_plane.endpoint",
-                       &en->control_plane.endpoint) &&
-           bind_string(b, n, "token_file", "enrich.kubernetes.control_plane.token_file",
-                       &en->control_plane.token_file) &&
-           bind_duration(b, n, "reconnect_min", "enrich.kubernetes.control_plane.reconnect_min",
-                         50, 60000, &en->control_plane.reconnect_min_ms) &&
-           bind_duration(b, n, "reconnect_max", "enrich.kubernetes.control_plane.reconnect_max",
-                         1000, 600000, &en->control_plane.reconnect_max_ms);
+    if (!bind_string(b, n, "endpoint", "enrich.kubernetes.control_plane.endpoint",
+                     &en->control_plane.endpoint) ||
+        !bind_string(b, n, "token_file", "enrich.kubernetes.control_plane.token_file",
+                     &en->control_plane.token_file) ||
+        !bind_duration(b, n, "reconnect_min", "enrich.kubernetes.control_plane.reconnect_min",
+                       50, 60000, &en->control_plane.reconnect_min_ms) ||
+        !bind_duration(b, n, "reconnect_max", "enrich.kubernetes.control_plane.reconnect_max",
+                       1000, 600000, &en->control_plane.reconnect_max_ms))
+        return false;
+    /* The backoff doubles from the one and stops at the other; with the two
+     * the wrong way round the first wait is the long one and every later
+     * wait the short one, and the documented curve never happens. */
+    if (en->control_plane.reconnect_min_ms > en->control_plane.reconnect_max_ms) {
+        berr(b, n->line,
+             "enrich.kubernetes.control_plane.reconnect_min (%llums) must not exceed "
+             "reconnect_max (%llums)",
+             (unsigned long long)en->control_plane.reconnect_min_ms,
+             (unsigned long long)en->control_plane.reconnect_max_ms);
+        return false;
+    }
+    return true;
 }
 
 static bool bind_enrich(binder *b, yaml_node *root)
@@ -922,7 +935,10 @@ static bool bind_control_plane(binder *b, yaml_node *root)
                   &cp->max_subscribers) ||
         !bind_duration(b, n, "restart_when_stale", "control_plane.restart_when_stale", 0,
                        86400000, &cp->stale_restart_ms) ||
-        !bind_duration(b, n, "keepalive", "control_plane.keepalive", 1000, 600000,
+        /* At most a minute: an agent gives up on a subscription that has
+         * been silent for ninety seconds, and a keepalive slower than that
+         * is every agent resubscribing on a quiet cluster. */
+        !bind_duration(b, n, "keepalive", "control_plane.keepalive", 1000, 60000,
                        &cp->keepalive_ms) ||
         !bind_size(b, n, "subscriber_buffer", "control_plane.subscriber_buffer", 64u << 10,
                    64u << 20, &cp->subscriber_buffer) ||
@@ -933,7 +949,8 @@ static bool bind_control_plane(binder *b, yaml_node *root)
     if (ui) {
         if (!want_kind(b, ui, YAML_MAP, "control_plane.ui"))
             return false;
-        if (!bind_string(b, ui, "listen", "control_plane.ui.listen", &cp->ui.listen))
+        if (!bind_string_allow_empty(b, ui, "listen", "control_plane.ui.listen",
+                                     &cp->ui.listen))
             return false;
     }
 
@@ -1436,6 +1453,15 @@ static bool bind_sinks(binder *b, yaml_node *root)
         snprintf(sub, sizeof(sub), "%s.tenant", path);
         if (!bind_string(b, item, "tenant", sub, &s->tenant))
             return false;
+        if (s->tenant) {
+            /* It becomes a header value; a line break in it is a second
+             * header, which http.c refuses at send time -- for ever. */
+            const char *bad = header_value_fault(s->tenant);
+            if (bad) {
+                berr(b, item->line, "%s: %s", sub, bad);
+                return false;
+            }
+        }
         snprintf(sub, sizeof(sub), "%s.ca_file", path);
         if (!bind_string(b, item, "ca_file", sub, &s->ca_file))
             return false;
@@ -1562,6 +1588,15 @@ static bool bind_sinks(binder *b, yaml_node *root)
         if (strlen(s->name) >= CONFIG_NAME_MAX) {
             berr(b, item->line, "%s.name must be shorter than %d characters", path,
                  CONFIG_NAME_MAX);
+            return false;
+        }
+        /* The pod annotation names sinks by these, separated by commas or
+         * spaces, and reads "none" as nowhere: a sink so named or so spelled
+         * could not be asked for. */
+        if (strcmp(s->name, "none") == 0 || strpbrk(s->name, ", \t")) {
+            berr(b, item->line, "%s.name \"%s\" cannot be named by the sink annotation: "
+                                "\"none\", commas and spaces are reserved",
+                 path, s->name);
             return false;
         }
         bool is_stdout = strcmp(s->type, "stdout") == 0;
@@ -1802,7 +1837,13 @@ static bool bind_route_list(binder *b, yaml_node *n, const char *what, route_sou
                     return false;
             }
             snprintf(sub, sizeof(sub), "%s.priority", path);
-            if (!bind_u32(b, item, "priority", sub, 0, UINT32_MAX, &rules[i].priority))
+            /* A compiled rule sits between the overrides, which default to
+             * zero, and the configured table, which starts at the first
+             * step: a document claiming either band is not one the control
+             * plane compiled. */
+            if (!bind_u32(b, item, "priority", sub, src == ROUTE_FROM_LOGCONFIG ? 1 : 0,
+                          src == ROUTE_FROM_LOGCONFIG ? ROUTE_PRIORITY_STEP - 1 : UINT32_MAX,
+                          &rules[i].priority))
                 return false;
         }
 
@@ -2072,6 +2113,11 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
               bind_control_plane(&b, root) &&
               bind_parse(&b, root) && bind_redact(&b, root) &&
               bind_sinks(&b, root) && bind_routes(&b, root);
+    /* JSON parsing reaches as far as a line may be: a separate, smaller cap
+     * here would ship a long JSON event as a plain message with none of its
+     * fields, and nothing in the file would say why. */
+    if (ok)
+        c->json.max_line_bytes = c->input.max_line_bytes;
 
     const char *unknown_key = nullptr;
     int         unknown_line = 0;
@@ -2863,6 +2909,10 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
          * wiring, like the listener socket: watcher_reconfigure applies
          * neither, so a flipped value here would be accepted and ignored. */
         { cur->input.skip_unrouted != next->input.skip_unrouted, "input.skip_unrouted" },
+        /* Every sink copies this at construction, because it decides how a
+         * lifted value spelling null is written; the parser reads it live.
+         * The two must agree, so a change is a restart. */
+        { cur->json.lift_nulls != next->json.lift_nulls, "parse.json.lift_nulls" },
 
         /* The apiserver watch is built once, at startup, from all of these --
          * there is no k8s_reconfigure -- so a reload that changed one would be

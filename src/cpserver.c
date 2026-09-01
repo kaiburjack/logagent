@@ -159,6 +159,11 @@ static void drop(subscriber *s, const char *why)
 static bool send_to(subscriber *s, const char *p, size_t n)
 {
     if (!http_stream_write(s->conn, p, n)) {
+        /* A write the socket refused has closed the connection already, and
+         * with the slot cleared drop() counts nothing: count it here, so the
+         * peer that went away mid-frame shows up where the slow ones do. */
+        if (!s->in_use)
+            metric_inc(s->cp->m_drops);
         drop(s, "too far behind, or gone");
         return false;
     }
@@ -303,6 +308,8 @@ static bool header_value(const http_request *r, const char *name, const char **o
         size_t      l   = len;
         while (l && (p[l - 1] == '\r'))
             l--;
+        if (l == 0)
+            break; /* the blank line: what follows is the body, not a header */
 
         if (l > nlen && p[nlen] == ':' && strncasecmp(p, name, nlen) == 0) {
             const char *v = p + nlen + 1;
@@ -405,7 +412,9 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
                  "refusing rather than answering with an empty node",
                  r->peer);
         (void)http_respond(c, 409, "Conflict", "text/plain",
-                           "no pod holds this address, so its node is unknown\n", 49, false);
+                           "no pod holds this address, so its node is unknown\n",
+                           sizeof("no pod holds this address, so its node is unknown\n") - 1,
+                           false);
         return HTTP_ROUTE_DONE;
     }
 
@@ -643,6 +652,11 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     if (cp->logconfigs)
         lcstore_set_observer(cp->logconfigs, on_logconfig_change, cp);
     cp->keepalive = loop_timer_add(loop, cp->keepalive_ms, cp->keepalive_ms, keepalive_tick, cp);
+    if (!cp->keepalive) {
+        log_error("control plane: no timer slot for the keepalive; not serving");
+        cpserver_free(cp);
+        return nullptr;
+    }
     return cp;
 }
 

@@ -157,8 +157,9 @@ static void test_values_are_checked(void)
         F("bytes_sent", "1.5k"),     /* not digits */
         F("duration_ms", "31.2"),    /* not a whole number of them */
         F("response_code", "700"),   /* no such class of status */
+        F("bytes_in", "9999999999999999999"), /* past the int64 a sink writes it into */
     };
-    record *r = rec_with(bad, 5);
+    record *r = rec_with(bad, 6);
     CHECK(r != nullptr);
     if (!r)
         return;

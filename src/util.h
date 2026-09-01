@@ -139,6 +139,10 @@ void buf_consume(buf *b, size_t n);
  * next page is refused. */
 [[nodiscard]] bool url_escape_query(char *dst, size_t cap, const char *src);
 
+/* A TCP port as text: digits only, 1..65535. False for anything else, which
+ * strtoul would have folded into some other port. */
+[[nodiscard]] bool parse_port(const char *s, uint16_t *out);
+
 /* The inverse, over a borrowed and unterminated span -- which is what a query
  * string is once it has been split on '&' and '='. Writes a NUL-terminated
  * result and returns false if it does not fit, or if an escape is malformed.

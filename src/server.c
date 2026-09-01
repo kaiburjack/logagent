@@ -207,6 +207,8 @@ static int respond_buf(buf *out, int status, const char *reason, const char *con
 int http_respond(http_conn *c, int status, const char *reason, const char *content_type,
                  const char *body, size_t body_len, bool head_only)
 {
+    if (!c->in_use)
+        return -1; /* closed by the handler itself; a reply would leak into the slot */
     return respond_buf(&c->out, status, reason, content_type, body, body_len, head_only);
 }
 
@@ -372,11 +374,14 @@ static void handle_request(http_conn *c, size_t body_at, size_t body_len, bool *
     const char               *req = c->in.p;
     size_t                    len = c->in.len;
 
-    const char *line_end = memchr(req, '\r', len);
-    if (!line_end)
-        line_end = memchr(req, '\n', len); /* the printf|nc shape has no CR */
+    /* The newline ends the line; a CR before it is stripped. Looking for the
+     * CR first found one in a later header of a request whose own line ended
+     * bare, and read two lines as the request line. */
+    const char *line_end = memchr(req, '\n', len);
     if (!line_end)
         line_end = req + len;
+    if (line_end > req && line_end[-1] == '\r')
+        line_end--;
 
     const char *sp1 = memchr(req, ' ', (size_t)(line_end - req));
     if (!sp1) {
@@ -588,11 +593,13 @@ static void conn_event(void *ud, uint32_t events)
      * and a diagnostic that only works from a real client is half a
      * diagnostic. */
     size_t      body_at = 0;
-    const char *end     = memmem(c->in.p, c->in.len, "\r\n\r\n", 4);
+    const char *crlf    = memmem(c->in.p, c->in.len, "\r\n\r\n", 4);
+    const char *lf      = memmem(c->in.p, c->in.len, "\n\n", 2);
+    /* Whichever comes first: a bare-LF head whose body happens to contain
+     * CRLFCRLF ends at its own blank line, not inside the body. */
+    const char *end = crlf && (!lf || crlf < lf) ? crlf : lf;
     if (end) {
-        body_at = (size_t)(end - c->in.p) + 4;
-    } else if ((end = memmem(c->in.p, c->in.len, "\n\n", 2)) != nullptr) {
-        body_at = (size_t)(end - c->in.p) + 2;
+        body_at = (size_t)(end - c->in.p) + (end == crlf ? 4 : 2);
     } else if (c->in.len <= HTTP_MAX_REQUEST) {
         return; /* headers are not complete yet */
     }
@@ -826,6 +833,14 @@ http_server *http_server_start_cfg(evloop *loop, const http_server_config *cfg)
     }
 
     srv->reaper = loop_timer_add(loop, HTTP_REAP_MS, HTTP_REAP_MS, reap_idle, srv);
+    if (!srv->reaper) {
+        /* Without it no deadline is enforced, no stalled stream is dropped,
+         * and a listener paused on EMFILE never resumes: not a server. */
+        log_error("cannot serve %s on %s: no timer slot for the reaper",
+                  cfg->what ? cfg->what : "HTTP", cfg->listen);
+        http_server_stop(srv);
+        return nullptr;
+    }
     log_info("serving %s on %s", cfg->what ? cfg->what : "HTTP", cfg->listen);
     return srv;
 }

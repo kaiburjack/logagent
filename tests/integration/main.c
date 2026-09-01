@@ -4270,6 +4270,40 @@ static void scenario_gcp_partial_success_counts_refusals(void)
     env_done(&e);
 }
 
+/* The same report with the status the API actually sends it under: a
+ * partial failure comes back as one refused entry's status, 400, and lists
+ * the rest as written. That is two delivered and two lost, not four lost. */
+static void scenario_gcp_partial_success_under_a_400(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 400);
+    it_stub_set_reply(&g.api,
+                      "{\"error\":{\"code\":3,\"message\":\"some entries could not be written\","
+                      "\"details\":[{\"@type\":\"type.googleapis.com/"
+                      "google.logging.v2.WriteLogEntriesPartialErrors\","
+                      "\"logEntryErrors\":{\"1\":{\"code\":3,\"message\":\"too large\"},"
+                      "\"2\":{\"code\":3,\"message\":\"bad ts\"}}}]}}");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    write_lines(log, 4, "two of these will be refused");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 2, 10000));
+    unsigned long long sent = 0;
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
+    CHECK_U64(sent, 2);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_gcp_json_and_severity(void)
 {
     env e;
@@ -7554,6 +7588,40 @@ static void scenario_ui_refuses_an_endless_header_block(void)
     int   status = 0;
     char *resp   = it_http_raw(ce.ui, req, n, &status);
     CHECK_U64(status, 431);
+    free(resp);
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* The listener's framing of a request that mixes line endings. The request
+ * line ends at its own newline, not at the first carriage return anywhere;
+ * and a bare-LF head ends at its own blank line, not at a CRLFCRLF inside the
+ * body -- which would have the server wait for bytes that never come. */
+static void scenario_listener_frames_mixed_line_endings(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    /* A bare-LF request line followed by CRLF headers. */
+    const char *mixed  = "GET /healthz\nHost: 127.0.0.1\r\n\r\n";
+    int         status = 0;
+    char       *resp   = it_http_raw(ce.tel, mixed, strlen(mixed), &status);
+    CHECK_U64(status, 200);
+    free(resp);
+
+    /* A bare-LF head whose body contains CRLFCRLF: a verdict, not a wait. */
+    const char *lf = "PUT /api/overrides HTTP/1.1\nHost: 127.0.0.1\nContent-Length: 20\n\n"
+                     "abcdefgh\r\n\r\nxxxxxxxx";
+    status = 0;
+    resp   = it_http_raw(ce.ui, lf, strlen(lf), &status);
+    CHECK(status == 400 || status == 200);
     free(resp);
 
     cp_env_stop(&ce);
@@ -15289,6 +15357,7 @@ int main(int argc, char **argv)
     test_run("override save survives a deleted configmap",
              scenario_override_save_survives_a_deleted_configmap);
     test_run("ui refuses an endless header block", scenario_ui_refuses_an_endless_header_block);
+    test_run("listener frames mixed line endings", scenario_listener_frames_mixed_line_endings);
     test_run("override conflict is reported", scenario_override_conflict_is_reported);
     test_run("agent remembers overrides across a restart",
              scenario_agent_remembers_overrides_across_a_restart);
@@ -15366,6 +15435,7 @@ int main(int argc, char **argv)
     test_run("cloud logging delivers", scenario_gcp_delivers);
     test_run("cloud logging partial success counts refusals",
              scenario_gcp_partial_success_counts_refusals);
+    test_run("gcp partial success under a 400", scenario_gcp_partial_success_under_a_400);
     test_run("cloud logging lifts json and maps severity", scenario_gcp_json_and_severity);
     test_run("cloud logging maps an access log to httpRequest", scenario_gcp_http_request);
     test_run("cloud logging does not invent an httpRequest",

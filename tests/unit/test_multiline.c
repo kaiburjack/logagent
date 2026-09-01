@@ -180,6 +180,24 @@ static void test_python_chained_traceback(void)
 }
 
 /* A parse error in the executed file prints no Traceback header at all. */
+/* The lines logging.basicConfig and uvicorn write open with a level in
+ * capitals and a colon, which is not an exception line: the traceback ends
+ * at ValueError, and each of them is a record of its own. */
+static void test_python_levels_are_not_exceptions(void)
+{
+    static const char *const LINES[] = {
+        "Traceback (most recent call last):",
+        "  File \"app.py\", line 3, in <module>",
+        "    raise ValueError(\"boom\")",
+        "ValueError: boom",
+        "INFO:root:request handled",
+        "WARNING:root:slow",
+        "INFO:     Started server process [1]",
+    };
+    multiline_rule r = { .mode = ML_PYTHON };
+    CHECK_SHAPE(&r, LINES, "[+++[[[");
+}
+
 static void test_python_syntax_error_block(void)
 {
     static const char *const LINES[] = {
@@ -456,6 +474,7 @@ void suite_multiline(void)
     test_run("multiline/java", test_java_stack_trace);
     test_run("multiline/python-chained", test_python_chained_traceback);
     test_run("multiline/python-syntax-error", test_python_syntax_error_block);
+    test_run("multiline/python-levels-not-exceptions", test_python_levels_are_not_exceptions);
     test_run("multiline/go-recovered-panic", test_go_recovered_panic);
     test_run("multiline/go-sigquit", test_go_sigquit_dump);
     test_run("multiline/java-timestamped", test_java_stack_trace_with_timestamps);

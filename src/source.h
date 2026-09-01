@@ -99,6 +99,13 @@ struct source {
      * been released, so records can safely hold a raw pointer. */
     uint32_t refs;
 
+    /* Process-unique, and moved on every change to the workload strings
+     * below. The memos that cache what a source encodes to -- a Loki stream,
+     * an identity prefix, a metric series -- key on this rather than on the
+     * source's address, which the allocator reuses, or its inode, which the
+     * filesystem reuses. */
+    uint32_t serial;
+
     /* identity */
     char        *path;
     dev_t        dev;

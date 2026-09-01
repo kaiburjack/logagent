@@ -83,6 +83,37 @@ static void test_ring_in_order(void)
     source_release(s);
 }
 
+/* The serial is what the memos key on: unique per source, so a freed
+ * source's address and inode coming back do not bring its identity with
+ * them, and moved whenever the workload strings change, so a relabelled pod
+ * or a reload of enrich.workload reaches records already flowing. */
+static void test_serial_moves_with_the_workload(void)
+{
+    source *a = make_source(8);
+    source *b = make_source(8);
+    CHECK(a->serial != 0);
+    CHECK(b->serial != 0);
+    CHECK(a->serial != b->serial);
+
+    uint32_t was = a->serial;
+    CHECK(source_set_workload(a, WL_APP, "checkout"));
+    CHECK(a->serial != was);
+    was = a->serial;
+    CHECK(source_set_workload(a, WL_APP, "checkout")); /* the same value: unchanged */
+    CHECK_U64(a->serial, was);
+    CHECK(source_set_workload(a, WL_APP, "payments"));
+    CHECK(a->serial != was);
+    was = a->serial;
+    CHECK(source_set_workload(a, WL_APP, nullptr)); /* cleared: changed */
+    CHECK(a->serial != was);
+    was = a->serial;
+    CHECK(source_set_workload(a, WL_APP, nullptr)); /* still nothing: unchanged */
+    CHECK_U64(a->serial, was);
+
+    source_release(a);
+    source_release(b);
+}
+
 static void test_ring_out_of_order(void)
 {
     source  *s = make_source(8);
@@ -727,6 +758,7 @@ void suite_source(void)
     test_run("source/parse-path-rejects", test_parse_path_rejects);
     test_run("source/ring-in-order", test_ring_in_order);
     test_run("source/ring-out-of-order", test_ring_out_of_order);
+    test_run("source/serial-moves-with-the-workload", test_serial_moves_with_the_workload);
     test_run("source/ring-full-backpressure", test_ring_full_is_backpressure);
     test_run("source/ring-wraps", test_ring_wraps);
     test_run("source/ring-decays-after-a-burst", test_ring_decays_after_a_burst);
