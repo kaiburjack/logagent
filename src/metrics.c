@@ -5,13 +5,13 @@
 
 #include "log.h"
 
-#define METRICS_MAX_FAMILIES 128
+static constexpr int METRICS_MAX_FAMILIES = 128;
 
 /* Enough for the fixed metric set several times over, which is what the
  * workload dimension needs: a node running fifty containers multiplies a dozen
  * families by fifty. Past this the affected counters stop moving rather than
  * the agent stopping, and it says so. */
-#define METRICS_MAX_SERIES 4096
+static constexpr int METRICS_MAX_SERIES = 4096;
 
 static metric_family g_families[METRICS_MAX_FAMILIES];
 static size_t        g_family_count;
@@ -27,8 +27,8 @@ static bool          g_intern_full_reported;
  * whole population; the alternative is one heap block per label per series,
  * which on a busy node is a large share of everything the agent keeps live
  * at rest. */
-#define INTERN_MAX  4096 /* distinct values; matches the series table's scale */
-#define INTERN_SLAB 4096 /* bytes per slab; label values are pod-name sized */
+static constexpr int INTERN_MAX  = 4096; /* distinct values; matches the series table's scale */
+static constexpr int INTERN_SLAB = 4096; /* bytes per slab; label values are pod-name sized */
 
 static const char *g_interned[INTERN_MAX];
 static size_t      g_interned_count;
@@ -44,13 +44,13 @@ static const char *intern(const char *s)
     }
     size_t n = strlen(s) + 1;
     if (n > INTERN_SLAB)
-        return NULL; /* longer than a slab has no business being a label */
+        return nullptr; /* longer than a slab has no business being a label */
     if (g_intern_slab_count == 0 || g_intern_slab_used + n > INTERN_SLAB) {
         if (g_intern_slab_count == sizeof(g_intern_slabs) / sizeof(g_intern_slabs[0]))
-            return NULL;
+            return nullptr;
         char *slab = malloc(INTERN_SLAB);
         if (!slab)
-            return NULL;
+            return nullptr;
         g_intern_slabs[g_intern_slab_count++] = slab;
         g_intern_slab_used                    = 0;
     }
@@ -67,7 +67,7 @@ static const char *intern(const char *s)
 metric_family *metrics_define(const char *name, metric_kind kind, const char *help,
                               const char *label_key)
 {
-    return metrics_definev(name, kind, help, label_key ? &label_key : NULL, label_key ? 1 : 0);
+    return metrics_definev(name, kind, help, label_key ? &label_key : nullptr, label_key ? 1 : 0);
 }
 
 metric_family *metrics_definev(const char *name, metric_kind kind, const char *help,
@@ -79,7 +79,7 @@ metric_family *metrics_definev(const char *name, metric_kind kind, const char *h
     }
     if (g_family_count == METRICS_MAX_FAMILIES) {
         log_error("metrics: family table full, dropping %s", name);
-        return NULL;
+        return nullptr;
     }
     if (label_count > METRIC_MAX_LABELS)
         label_count = METRIC_MAX_LABELS;
@@ -89,7 +89,7 @@ metric_family *metrics_definev(const char *name, metric_kind kind, const char *h
     f->help          = help;
     f->kind          = kind;
     f->label_count   = label_count;
-    f->series        = NULL;
+    f->series        = nullptr;
     for (unsigned i = 0; i < label_count; i++)
         f->label_keys[i] = label_keys[i];
     return f;
@@ -97,7 +97,7 @@ metric_family *metrics_definev(const char *name, metric_kind kind, const char *h
 
 static bool same_label(const char *a, const char *b)
 {
-    if (a == NULL || b == NULL)
+    if (a == nullptr || b == nullptr)
         return a == b;
     return strcmp(a, b) == 0;
 }
@@ -111,11 +111,11 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
                         unsigned label_count)
 {
     if (!family)
-        return NULL;
+        return nullptr;
     if (label_count > METRIC_MAX_LABELS)
         label_count = METRIC_MAX_LABELS;
 
-    const char *want[METRIC_MAX_LABELS] = { NULL };
+    const char *want[METRIC_MAX_LABELS] = { nullptr };
     for (unsigned i = 0; i < label_count; i++)
         want[i] = label_values[i];
 
@@ -137,7 +137,7 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
                       "containers than the table holds.",
                       METRICS_MAX_SERIES, family->name);
         }
-        return NULL;
+        return nullptr;
     }
 
     metric *m = &g_series[g_series_count];
@@ -160,7 +160,7 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
                           family->name);
             }
             memset(m, 0, sizeof(*m));
-            return NULL;
+            return nullptr;
         }
     }
 
@@ -173,7 +173,7 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
     metric **tail = &family->series;
     while (*tail)
         tail = &(*tail)->next;
-    m->next = NULL;
+    m->next = nullptr;
     *tail   = m;
     return m;
 }
@@ -196,7 +196,7 @@ static int append_escaped(buf *out, const char *s, bool escape_quote)
                     return -1;
                 break;
             }
-            LA_FALLTHROUGH;
+            [[fallthrough]];
         default:
             if (buf_putc(out, *p) != 0)
                 return -1;
@@ -211,7 +211,7 @@ static const char *g_global_value;
 void metrics_global_label(const char *key, const char *value)
 {
     g_global_key   = key;
-    g_global_value = key ? value : NULL;
+    g_global_value = key ? value : nullptr;
 }
 
 static int render_labels(buf *out, const metric_family *f, const metric *m)
@@ -288,6 +288,6 @@ void metrics_reset(void)
     g_family_count         = 0;
     g_series_full_reported = false;
     g_intern_full_reported = false;
-    g_global_key           = NULL;
-    g_global_value         = NULL;
+    g_global_key           = nullptr;
+    g_global_value         = nullptr;
 }

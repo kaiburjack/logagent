@@ -28,10 +28,10 @@
 /* Wire types. The two the encoder mostly writes, plus the fixed-width pair,
  * which appear because google.protobuf.Struct holds every number as a double
  * and because a reader has to recognise what it is asked to skip. */
-#define PB_WIRE_VARINT 0
-#define PB_WIRE_I64    1
-#define PB_WIRE_LEN    2
-#define PB_WIRE_I32    5
+static constexpr int PB_WIRE_VARINT = 0;
+static constexpr int PB_WIRE_I64    = 1;
+static constexpr int PB_WIRE_LEN    = 2;
+static constexpr int PB_WIRE_I32    = 5;
 
 /* Every function returns 0 on success and -1 if the buffer could not grow. */
 

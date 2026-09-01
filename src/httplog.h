@@ -15,7 +15,6 @@
 #ifndef LOGAGENT_HTTPLOG_H
 #define LOGAGENT_HTTPLOG_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 

@@ -47,7 +47,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     const char *msg     = subj;
     size_t      msg_len = len;
-    uint32_t    masked  = redact_apply(&r, fuzz_scratch(), &out, &msg, &msg_len, NULL, 0);
+    uint32_t    masked  = redact_apply(&r, fuzz_scratch(), &out, &msg, &msg_len, nullptr, 0);
     FUZZ_ASSERT(masked == n, "apply and scan disagree");
     if (masked == 0) {
         FUZZ_ASSERT(msg == subj && msg_len == len, "a clean subject moved");
@@ -64,7 +64,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             return 0;
         const char *again     = hold.p;
         size_t      again_len = hold.len;
-        uint32_t    m2 = redact_apply(&r, fuzz_scratch(), &out, &again, &again_len, NULL, 0);
+        uint32_t    m2 = redact_apply(&r, fuzz_scratch(), &out, &again, &again_len, nullptr, 0);
         FUZZ_ASSERT(again_len <= hold.len + (size_t)m2 * REDACT_MASK_LEN, "second pass over bound");
         sink_bytes(again, again_len);
     }

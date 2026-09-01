@@ -15,7 +15,7 @@ static uint64_t g_live_count;
 
 /* Two lengths, then the two strings. Written and read with memcpy so the blob
  * needs no alignment of its own. */
-#define FIELD_HEADER (2 * sizeof(uint32_t))
+static constexpr size_t FIELD_HEADER = 2 * sizeof(uint32_t);
 
 size_t record_footprint(const record *r)
 {
@@ -30,7 +30,7 @@ record *record_new(const record_spec *spec)
 
     record *r = malloc(sizeof(*r) + spec->msg_len + blob);
     if (!r)
-        return NULL;
+        return nullptr;
 
     r->refs        = 1;
     r->msg_len     = (uint32_t)spec->msg_len;

@@ -43,7 +43,6 @@
 #ifndef LOGAGENT_CPSERVER_H
 #define LOGAGENT_CPSERVER_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -64,7 +63,7 @@ typedef struct {
      * replica is. */
     k8s *watch;
 
-    /* The override document, fanned out alongside the pods. May be NULL,
+    /* The override document, fanned out alongside the pods. May be nullptr,
      * which means this control plane pushes no overrides -- and says so, on
      * every subscription, rather than staying silent: an agent that kept
      * applying what it had persisted from a control plane that has since
@@ -72,7 +71,7 @@ typedef struct {
     cpstore *overrides;
 
     /* The compiled LogConfig document, pushed exactly like the overrides:
-     * whole, to everyone, and first thing on a new subscription. NULL means
+     * whole, to everyone, and first thing on a new subscription. nullptr means
      * the resources are not watched. */
     lcstore *logconfigs;
 
@@ -81,7 +80,7 @@ typedef struct {
     size_t   max_stream_bytes;
 
     /* Shared secret the agent presents as `Authorization: Bearer ...`.
-     * NULL or empty turns the check off, which is for tests. */
+     * nullptr or empty turns the check off, which is for tests. */
     const char *token;
 } cpserver_config;
 

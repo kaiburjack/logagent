@@ -22,7 +22,6 @@
 #ifndef LOGAGENT_LCSTORE_H
 #define LOGAGENT_LCSTORE_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "cpstore.h"
@@ -33,19 +32,19 @@
 /* The tier bands. Below the configured table's 100-per-position numbering,
  * above the override document's default of zero: an operator's override
  * outranks a LogConfig unless it explicitly asks to sit behind one. */
-#define LC_BAND_APP     40u
-#define LC_BAND_NS      60u
-#define LC_BAND_CLUSTER 80u
+static constexpr unsigned LC_BAND_APP     = 40u;
+static constexpr unsigned LC_BAND_NS      = 60u;
+static constexpr unsigned LC_BAND_CLUSTER = 80u;
 
 /* Ceilings on the compiled document, all below the agent's
  * CONFIG_LOGCONFIG_* limits so a document this store emits is never refused
  * for size. At a ceiling, whole resources are skipped -- the overflowing one
  * and everything after it in canonical order, each told so in its status --
  * rather than truncating a resource half-way. */
-#define LC_MAX_CRS       1024u
-#define LC_MAX_ROUTES    512u
-#define LC_MAX_SECTION   512u
-#define LC_DOC_MAX_BYTES (256u * 1024u)
+static constexpr unsigned LC_MAX_CRS       = 1024u;
+static constexpr unsigned LC_MAX_ROUTES    = 512u;
+static constexpr unsigned LC_MAX_SECTION   = 512u;
+static constexpr unsigned LC_DOC_MAX_BYTES = 256u * 1024u;
 
 typedef struct lcstore lcstore;
 
@@ -57,13 +56,13 @@ typedef struct {
     /* The DaemonSet's ConfigMap, polled read-only elsewhere; borrowed here as
      * the evidence for sink names. A resource naming a sink the agents do not
      * have is rejected with the name in its status -- the agents would refuse
-     * the whole document otherwise. NULL, or an unparsable ConfigMap, skips
+     * the whole document otherwise. nullptr, or an unparsable ConfigMap, skips
      * the check and leaves the agents' refusal as the backstop. */
     cpstore *agent_config;
 
     /* The status writer's connection to the apiserver. Same defaults as
      * every other client: in-cluster endpoint, projected token re-read per
-     * request. status_updates false -- or a NULL loop, which is the unit
+     * request. status_updates false -- or a nullptr loop, which is the unit
      * tests' position -- disables writing entirely. */
     bool        status_updates;
     const char *endpoint;

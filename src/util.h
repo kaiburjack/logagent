@@ -8,30 +8,32 @@
 
 #include <errno.h>
 #include <stdarg.h>
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h> /* ssize_t */
 
-#if defined(__GNUC__)
-#  define LA_PRINTF(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
+/* printf format checking, which C23 has no standard spelling for: there is no
+ * [[format]], so this is a vendor attribute and stays one. The bracket syntax
+ * is still what it is written in, because that is the form needing no #if
+ * around it -- a C23 compiler that does not recognise the gnu:: namespace is
+ * required to ignore the attribute, where __attribute__ is a syntax error
+ * anywhere but GCC and clang.
+ *
+ * In front of the declaration, never after it. Trailing, clang reads the
+ * attribute as appertaining to the function *type* rather than the function,
+ * cannot apply gnu::format to a type, and drops it -- so the format checking
+ * stops happening. GCC honours both positions, which is exactly what makes
+ * the trailing form look fine right up until clang is the compiler.
+ *
+ * The standard attributes need no macro at all and are written at the site:
+ * [[nodiscard]] on everything below whose answer is the whole point of the
+ * call, [[fallthrough]] on a case that means to fall through. */
+#define LA_PRINTF(fmt_idx, arg_idx) [[gnu::format(printf, fmt_idx, arg_idx)]]
 /* The va_list form. An argument index of zero means "this is a printf format
  * string, but there are no varargs here to check it against" -- which both
  * checks the callers and tells the compiler the format reaching vsnprintf
  * inside is a format, not an attacker-supplied string. */
-#  define LA_VPRINTF(fmt_idx)         __attribute__((format(printf, fmt_idx, 0)))
-#  define LA_UNUSED                   __attribute__((unused))
-/* A "fall through" comment is enough for GCC and invisible to clang, which
- * then reports every deliberate fallthrough as a suspected bug. The attribute
- * satisfies both, so a case that means to fall through says so in a way every
- * compiler reads. */
-#  define LA_FALLTHROUGH              __attribute__((fallthrough))
-#else
-#  define LA_PRINTF(fmt_idx, arg_idx)
-#  define LA_VPRINTF(fmt_idx)
-#  define LA_UNUSED
-#  define LA_FALLTHROUGH              do {} while (0)
-#endif
+#define LA_VPRINTF(fmt_idx)         [[gnu::format(printf, fmt_idx, 0)]]
 
 #define LA_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 #define LA_MIN(a, b)    ((a) < (b) ? (a) : (b))
@@ -51,13 +53,13 @@ typedef struct {
     size_t       total;      /* bytes obtained from malloc */
 } arena;
 
-#define ARENA_DEFAULT_BLOCK (64u * 1024u)
+static constexpr unsigned ARENA_DEFAULT_BLOCK = 64u * 1024u;
 
 void  arena_init(arena *a, size_t block_size);
-void *arena_alloc(arena *a, size_t n);  /* 16-byte aligned; NULL on OOM */
-void *arena_calloc(arena *a, size_t n);
-char *arena_strdup(arena *a, const char *s);
-char *arena_strndup(arena *a, const char *s, size_t n);
+[[nodiscard]] void *arena_alloc(arena *a, size_t n);  /* 16-byte aligned; nullptr on OOM */
+[[nodiscard]] void *arena_calloc(arena *a, size_t n);
+[[nodiscard]] char *arena_strdup(arena *a, const char *s);
+[[nodiscard]] char *arena_strndup(arena *a, const char *s, size_t n);
 void  arena_reset(arena *a); /* recycle: keeps one block, frees the rest */
 void  arena_free(arena *a);
 size_t arena_bytes(const arena *a);
@@ -73,39 +75,39 @@ typedef struct {
     size_t cap;
 } buf;
 
-#define BUF_INIT ((buf){ NULL, 0, 0 })
+#define BUF_INIT ((buf){ nullptr, 0, 0 })
 
 /* Grows the buffer so that `extra` more bytes fit. The check is inline and
  * the growth is not: every append in the agent goes through here, and on the
  * hot path the answer is almost always "there is already room", which is a
  * subtraction and a branch rather than a call. */
-int buf_grow(buf *b, size_t extra);
+[[nodiscard]] int buf_grow(buf *b, size_t extra);
 
-static inline int buf_reserve(buf *b, size_t extra)
+[[nodiscard]] static inline int buf_reserve(buf *b, size_t extra)
 {
     return b->cap - b->len >= extra ? 0 : buf_grow(b, extra);
 }
-int  buf_append(buf *b, const void *data, size_t n);
-int  buf_puts(buf *b, const char *s);
+[[nodiscard]] int buf_append(buf *b, const void *data, size_t n);
+[[nodiscard]] int buf_puts(buf *b, const char *s);
 /* buf_puts for a string literal, whose length the compiler already knows. The
  * JSON and Cloud Logging writers are made of these, and measuring a constant
  * per call was showing up as strlen in the profile. The `"" s` is what makes
  * anything other than a literal a compile error. */
 #define buf_puts_lit(b, s) buf_append((b), "" s, sizeof(s) - 1)
-int  buf_putc(buf *b, char c);
-int  buf_printf(buf *b, const char *fmt, ...) LA_PRINTF(2, 3);
-int  buf_vprintf(buf *b, const char *fmt, va_list ap) LA_VPRINTF(2);
+[[nodiscard]] int buf_putc(buf *b, char c);
+[[nodiscard]] LA_PRINTF(2, 3) int buf_printf(buf *b, const char *fmt, ...);
+[[nodiscard]] LA_VPRINTF(2) int buf_vprintf(buf *b, const char *fmt, va_list ap);
 /* Appends s as the *contents* of a JSON string (no surrounding quotes),
  * escaping per RFC 8259. Invalid UTF-8 bytes become U+FFFD. */
-int  buf_append_json_escaped(buf *b, const char *s, size_t n);
+[[nodiscard]] int buf_append_json_escaped(buf *b, const char *s, size_t n);
 /* Cuts `len` bytes down to at most `cap`, on a UTF-8 boundary, so a sink never
  * has to deal with half a code point. Returns the length to use. */
-size_t utf8_cut(const char *s, size_t len, size_t cap);
+[[nodiscard]] size_t utf8_cut(const char *s, size_t len, size_t cap);
 
 /* The byte length of the UTF-8 sequence starting at p, or 0 when it is not
  * a valid sequence (bad lead, truncated, overlong, surrogate, past the
  * plane ceiling). */
-size_t utf8_seq_len(const unsigned char *p, size_t avail);
+[[nodiscard]] size_t utf8_seq_len(const unsigned char *p, size_t avail);
 
 void buf_reset(buf *b); /* keeps capacity */
 void buf_free(buf *b);
@@ -135,7 +137,7 @@ void buf_consume(buf *b, size_t n);
  * contains '+', '/' and '=' -- and in a query string a literal '+' means a
  * space, so passing one through unencoded silently corrupts the token and the
  * next page is refused. */
-bool url_escape_query(char *dst, size_t cap, const char *src);
+[[nodiscard]] bool url_escape_query(char *dst, size_t cap, const char *src);
 
 /* The inverse, over a borrowed and unterminated span -- which is what a query
  * string is once it has been split on '&' and '='. Writes a NUL-terminated
@@ -144,11 +146,12 @@ bool url_escape_query(char *dst, size_t cap, const char *src);
  * A bad escape is a refusal rather than a pass-through: the callers here use
  * the result to decide something, and "%zz" quietly becoming "%zz" is how a
  * value that was rejected on one side arrives intact on the other. */
-bool url_unescape(char *dst, size_t cap, const char *src, size_t src_len);
+[[nodiscard]] bool url_unescape(char *dst, size_t cap, const char *src, size_t src_len);
 
 /* Finds one parameter in a borrowed query string ("a=1&b=2"), unescaped.
  * False when it is absent, malformed, or does not fit. */
-bool url_query_get(const char *query, size_t query_len, const char *name, char *dst, size_t cap);
+[[nodiscard]] bool url_query_get(const char *query, size_t query_len, const char *name,
+                                 char *dst, size_t cap);
 
 /* Decodes base64 into `dst`, returning the number of bytes written, or -1 if
  * the input is not base64 or the result does not fit.
@@ -161,7 +164,7 @@ bool url_query_get(const char *query, size_t query_len, const char *name, char *
  * one and something else in the other.
  *
  * Whitespace is not skipped. This decodes a header value, not a PEM file. */
-ssize_t base64_decode(void *dst, size_t cap, const char *src, size_t src_len);
+[[nodiscard]] ssize_t base64_decode(void *dst, size_t cap, const char *src, size_t src_len);
 
 /* Encodes `len` bytes into `dst` as padded base64, NUL-terminates it, and
  * returns the number of digits written -- or -1 if the result does not fit.
@@ -172,7 +175,7 @@ ssize_t base64_decode(void *dst, size_t cap, const char *src, size_t src_len);
  * understand. The decoder above is deliberately the more forgiving of the
  * two, because it reads what other people wrote and this writes what they
  * read. */
-ssize_t base64_encode(char *dst, size_t cap, const void *src, size_t len);
+[[nodiscard]] ssize_t base64_encode(char *dst, size_t cap, const void *src, size_t len);
 
 /* Spreads a repeating delay over [0.75x, 1.25x).
  *

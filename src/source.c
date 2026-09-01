@@ -28,10 +28,10 @@ void pod_identity_free(pod_identity *id)
      * on. Everything else builds identities out of borrowed strings and
      * never frees them. */
     free(id->namespace_);
-    id->namespace_ = NULL;
-    id->pod        = NULL;
-    id->pod_uid    = NULL;
-    id->container  = NULL;
+    id->namespace_ = nullptr;
+    id->pod        = nullptr;
+    id->pod_uid    = nullptr;
+    id->container  = nullptr;
 }
 
 bool source_parse_path(const char *path, pod_identity *out)
@@ -143,7 +143,7 @@ source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap)
     size_t  path_n = strlen(path) + 1;
     source *src    = calloc(1, sizeof(*src) + path_n);
     if (!src)
-        return NULL;
+        return nullptr;
     src->path = (char *)(src + 1);
     memcpy(src->path, path, path_n);
 
@@ -152,7 +152,7 @@ source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap)
     src->ring     = calloc(src->ring_cap, sizeof(*src->ring));
     if (!src->ring) {
         free(src);
-        return NULL;
+        return nullptr;
     }
 
     if (!source_parse_path(path, &src->pod)) {
@@ -293,7 +293,7 @@ bool source_set_workload(source *src, workload_dim dim, const char *value)
 
     if (!value) {
         free(*slot);
-        *slot = NULL;
+        *slot = nullptr;
         return true;
     }
     if (*slot && strcmp(*slot, value) == 0)
@@ -324,7 +324,7 @@ void source_resolve_workload(source *src, const struct pod_meta *meta,
 
     /* "The cache cannot answer" is not "the pod carries no such label". A pod
      * that has been deleted -- a rollout, an eviction, a cache that has been
-     * trimmed -- returns NULL for every name, and overwriting a resolved
+     * trimmed -- returns nullptr for every name, and overwriting a resolved
      * identity with that would strip the labels from records this file has
      * already produced and that are still queued: a record holds a pointer to
      * its source, not a copy of what it was called. A log file belongs to one
@@ -338,7 +338,7 @@ void source_resolve_workload(source *src, const struct pod_meta *meta,
 
     for (unsigned d = 0; d < WL_COUNT; d++) {
         const label_fallbacks *f = &fallbacks[d];
-        const char            *v = NULL;
+        const char            *v = nullptr;
 
         /* First label this pod actually carries. A label present but empty
          * counts as carried: a workload that set app="" said something, even

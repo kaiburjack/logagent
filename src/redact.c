@@ -168,7 +168,7 @@ static bool lit_ci(const char *s, size_t len, size_t i, const char *lit, size_t 
  * short (base64 of the shortest real user:pass is already 16). A pair whose
  * *key* names a secret is masked by the key detector regardless of length,
  * where the context is evidence enough. */
-#define BEARER_MIN_TOKEN 16
+static constexpr int BEARER_MIN_TOKEN = 16;
 
 static bool scan_bearer(const char *s, size_t len, size_t i, size_t *tok_start, size_t *end)
 {
@@ -548,7 +548,7 @@ static const char *rebuild_arena(arena *a, const char *s, size_t len, const reda
         need = need - (sp[i].end - sp[i].start) + REDACT_MASK_LEN;
     char *dst = arena_alloc(a, need);
     if (!dst)
-        return NULL;
+        return nullptr;
     size_t o = 0, at = 0;
     for (uint32_t i = 0; i < n; i++) {
         memcpy(dst + o, s + at, sp[i].start - at);

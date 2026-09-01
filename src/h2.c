@@ -14,7 +14,7 @@
 
 #include "conn.h"
 
-#define H2_ERR_MAX          256
+static constexpr int H2_ERR_MAX = 256;
 /* Long enough for conn's own host ceiling plus ":65535". conn keeps that
  * ceiling to itself, so this is a separate number that has to be at least as
  * large -- an authority is only ever built from a host conn already accepted. */
@@ -27,11 +27,11 @@
 #define H2_DEFAULT_MAX_RESP (256u * 1024u)
 /* Buffers are trimmed back to this while idle, so a single large batch does
  * not keep its working set for the life of the process. */
-#define H2_KEEP_BYTES (16u * 1024u)
+static constexpr unsigned H2_KEEP_BYTES = 16u * 1024u;
 
 /* Offered by ALPN and required. Static, because mbedTLS keeps the array by
  * pointer for the life of the TLS configuration -- conn_config says so. */
-static const char *const H2_ALPN[] = { "h2", NULL };
+static const char *const H2_ALPN[] = { "h2", nullptr };
 
 /* A header held as offsets rather than pointers: the text they name lives in a
  * buf that moves as it grows, and a pointer taken before the next append would
@@ -127,7 +127,7 @@ static void finish(h2_client *hc, bool ok, const char *error)
 
     hc->phase     = HP_IDLE;
     hc->stream_id = -1;
-    hc->done      = NULL;
+    hc->done      = nullptr;
     hc->body_segs = 0;
     hc->body_len  = 0;
 
@@ -146,7 +146,7 @@ static void finish(h2_client *hc, bool ok, const char *error)
         done(ud, &r);
 }
 
-static void finish_error(h2_client *hc, const char *fmt, ...) LA_PRINTF(2, 3);
+LA_PRINTF(2, 3) static void finish_error(h2_client *hc, const char *fmt, ...);
 
 static void finish_error(h2_client *hc, const char *fmt, ...)
 {
@@ -288,7 +288,7 @@ static nghttp2_ssize body_read(nghttp2_session *s, int32_t stream_id, uint8_t *o
 
 static bool session_start(h2_client *hc)
 {
-    nghttp2_session_callbacks *cbs = NULL;
+    nghttp2_session_callbacks *cbs = nullptr;
     if (nghttp2_session_callbacks_new(&cbs) != 0) {
         finish_error(hc, "http/2: out of memory");
         return false;
@@ -300,7 +300,7 @@ static bool session_start(h2_client *hc)
     int rv = nghttp2_session_client_new(&hc->sess, cbs, hc);
     nghttp2_session_callbacks_del(cbs);
     if (rv != 0) {
-        hc->sess = NULL;
+        hc->sess = nullptr;
         finish_error(hc, "http/2: %s", nghttp2_strerror(rv));
         return false;
     }
@@ -327,7 +327,7 @@ static void session_stop(h2_client *hc)
 {
     if (hc->sess) {
         nghttp2_session_del(hc->sess);
-        hc->sess = NULL;
+        hc->sess = nullptr;
     }
 }
 
@@ -341,14 +341,14 @@ static bool pump_send(h2_client *hc, uint32_t seq)
         /* Only ask for the next block once this one is gone: asking earlier
          * would invalidate the bytes a blocked write is still pointing at. */
         if (hc->out_sent == hc->out_len) {
-            const uint8_t *data = NULL;
+            const uint8_t *data = nullptr;
             nghttp2_ssize  n    = nghttp2_session_mem_send2(hc->sess, &data);
             if (n < 0) {
                 finish_error(hc, "http/2: %s", nghttp2_strerror((int)n));
                 return false;
             }
             if (n == 0) {
-                hc->out      = NULL;
+                hc->out      = nullptr;
                 hc->out_len  = 0;
                 hc->out_sent = 0;
                 conn_want_write(hc->c, false);
@@ -428,8 +428,8 @@ static bool submit(h2_client *hc)
 
     hc->body_seg = 0;
     hc->body_off = 0;
-    int32_t sid  = nghttp2_submit_request2(hc->sess, NULL, nva, hc->req_hdr_count,
-                                           hc->body_len ? &prd : NULL, hc);
+    int32_t sid  = nghttp2_submit_request2(hc->sess, nullptr, nva, hc->req_hdr_count,
+                                           hc->body_len ? &prd : nullptr, hc);
     if (sid < 0) {
         finish_error(hc, "http/2 submit: %s", nghttp2_strerror(sid));
         return false;
@@ -472,7 +472,7 @@ h2_client *h2_new(evloop *l, const h2_config *cfg)
 {
     h2_client *hc = calloc(1, sizeof(*hc));
     if (!hc)
-        return NULL;
+        return nullptr;
 
     hc->loop               = l;
     hc->stream_id          = -1;
@@ -502,13 +502,13 @@ h2_client *h2_new(evloop *l, const h2_config *cfg)
         .ca_file            = cfg->ca_file,
         .ca_pem             = cfg->ca_pem,
         .insecure           = cfg->insecure,
-        .alpn               = cfg->tls ? H2_ALPN : NULL,
+        .alpn               = cfg->tls ? H2_ALPN : nullptr,
         .connect_timeout_ms = cfg->connect_timeout_ms,
     };
     hc->c = conn_new(l, &cc, on_conn_event, hc);
     if (!hc->c) {
         free(hc);
-        return NULL;
+        return nullptr;
     }
     return hc;
 }
@@ -530,7 +530,7 @@ void h2_disconnect(h2_client *hc)
     /* Order matters: the pending block belongs to the session, so it stops
      * being a valid pointer the moment the session is gone. */
     session_stop(hc);
-    hc->out      = NULL;
+    hc->out      = nullptr;
     hc->out_len  = 0;
     hc->out_sent = 0;
     conn_close(hc->c);
@@ -662,7 +662,7 @@ uint64_t h2_tick(h2_client *hc, uint64_t now_ms)
 
 const char *h2_header_last(const h2_response *r, const char *name)
 {
-    const char *found = NULL;
+    const char *found = nullptr;
     for (uint32_t i = 0; i < r->header_count; i++)
         if (strcmp(r->headers[i].name, name) == 0)
             found = r->headers[i].value;
@@ -680,7 +680,7 @@ h2_client *h2_new(evloop *l, const h2_config *cfg)
 {
     (void)l;
     (void)cfg;
-    return NULL;
+    return nullptr;
 }
 
 void h2_free(h2_client *hc)
@@ -717,7 +717,7 @@ const char *h2_header_last(const h2_response *r, const char *name)
 {
     (void)r;
     (void)name;
-    return NULL;
+    return nullptr;
 }
 
 #endif /* LOGAGENT_HAVE_H2 */

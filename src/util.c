@@ -135,7 +135,7 @@ uint64_t jitter_ms(uint64_t ms)
 
 /* ---------------------------------------------------------------- arena -- */
 
-#define ARENA_ALIGN 16u
+static constexpr unsigned ARENA_ALIGN = 16u;
 
 struct arena_block {
     arena_block *next;
@@ -149,7 +149,7 @@ struct arena_block {
 
 void arena_init(arena *a, size_t block_size)
 {
-    a->head       = NULL;
+    a->head       = nullptr;
     a->block_size = block_size ? block_size : ARENA_DEFAULT_BLOCK;
     a->total      = 0;
 }
@@ -158,8 +158,8 @@ static arena_block *arena_new_block(arena *a, size_t cap)
 {
     arena_block *b = malloc(sizeof(*b) + cap);
     if (!b)
-        return NULL;
-    b->next = NULL;
+        return nullptr;
+    b->next = nullptr;
     b->cap  = cap;
     b->used = 0;
     a->total += sizeof(*b) + cap;
@@ -172,7 +172,7 @@ void *arena_alloc(arena *a, size_t n)
         n = 1;
     size_t need = (n + (ARENA_ALIGN - 1)) & ~(size_t)(ARENA_ALIGN - 1);
     if (need < n) /* rounding overflowed */
-        return NULL;
+        return nullptr;
 
     arena_block *b = a->head;
     if (b && b->cap - b->used >= need) {
@@ -186,7 +186,7 @@ void *arena_alloc(arena *a, size_t n)
     if (need > a->block_size / 2) {
         arena_block *big = arena_new_block(a, need);
         if (!big)
-            return NULL;
+            return nullptr;
         big->used = need;
         if (b) {
             big->next = b->next;
@@ -199,7 +199,7 @@ void *arena_alloc(arena *a, size_t n)
 
     arena_block *nb = arena_new_block(a, a->block_size);
     if (!nb)
-        return NULL;
+        return nullptr;
     nb->next = a->head;
     a->head  = nb;
     nb->used = need;
@@ -218,7 +218,7 @@ char *arena_strndup(arena *a, const char *s, size_t n)
 {
     char *p = arena_alloc(a, n + 1);
     if (!p)
-        return NULL;
+        return nullptr;
     if (n)
         memcpy(p, s, n);
     p[n] = '\0';
@@ -243,7 +243,7 @@ void arena_reset(arena *a)
         free(n);
         n = next;
     }
-    b->next = NULL;
+    b->next = nullptr;
     b->used = 0;
 }
 
@@ -254,7 +254,7 @@ void arena_free(arena *a)
         free(b);
         b = next;
     }
-    a->head  = NULL;
+    a->head  = nullptr;
     a->total = 0;
 }
 
@@ -312,7 +312,7 @@ int buf_vprintf(buf *b, const char *fmt, va_list ap)
 {
     va_list ap2;
     va_copy(ap2, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap2);
+    int n = vsnprintf(nullptr, 0, fmt, ap2);
     va_end(ap2);
     if (n < 0)
         return -1;
@@ -475,7 +475,7 @@ void buf_compact(buf *b, size_t keep)
 void buf_free(buf *b)
 {
     free(b->p);
-    b->p   = NULL;
+    b->p   = nullptr;
     b->len = 0;
     b->cap = 0;
 }
@@ -771,7 +771,7 @@ size_t rfc3339_format_local(uint64_t ns, char *out, size_t cap)
 /* --------------------------------------------------------------- string -- */
 
 /* Returns the position just past the ']' of the bracket expression that starts
- * at p, or NULL if there is no closing bracket -- in which case the '[' is
+ * at p, or nullptr if there is no closing bracket -- in which case the '[' is
  * matched literally, which is what shells do and what keeps a typo in a config
  * pattern from silently matching everything. */
 static const char *class_end(const char *p)
@@ -786,7 +786,7 @@ static const char *class_end(const char *p)
             q++;
         q++;
     }
-    return *q == ']' ? q + 1 : NULL;
+    return *q == ']' ? q + 1 : nullptr;
 }
 
 static bool class_match(const char *p, unsigned char c)
@@ -822,7 +822,7 @@ static bool class_match(const char *p, unsigned char c)
 
 bool glob_match_n(const char *pattern, const char *s, size_t n)
 {
-    const char *star  = NULL; /* pattern position just after the last '*' */
+    const char *star  = nullptr; /* pattern position just after the last '*' */
     size_t      retry = 0;    /* subject position that '*' last consumed up to */
     size_t      i     = 0;
 
@@ -834,13 +834,13 @@ bool glob_match_n(const char *pattern, const char *s, size_t n)
         }
 
         unsigned char c    = (unsigned char)s[i];
-        const char   *next = NULL;
+        const char   *next = nullptr;
         bool          hit  = false;
 
         if (*pattern == '?') {
             hit  = true;
             next = pattern + 1;
-        } else if (*pattern == '[' && (next = class_end(pattern)) != NULL) {
+        } else if (*pattern == '[' && (next = class_end(pattern)) != nullptr) {
             hit = class_match(pattern, c);
         } else if (*pattern == '\\' && pattern[1]) {
             hit  = (unsigned char)pattern[1] == c;

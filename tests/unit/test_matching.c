@@ -41,14 +41,14 @@ static const char *fake_label(void *ud, const pod_identity *id, const char *key)
 {
     fake_cache *c = ud;
     (void)id;
-    return (c->label_key && strcmp(c->label_key, key) == 0) ? c->label_value : NULL;
+    return (c->label_key && strcmp(c->label_key, key) == 0) ? c->label_value : nullptr;
 }
 
 static const char *fake_annotation(void *ud, const pod_identity *id, const char *key)
 {
     fake_cache *c = ud;
     (void)id;
-    return (c->ann_key && strcmp(c->ann_key, key) == 0) ? c->ann_value : NULL;
+    return (c->ann_key && strcmp(c->ann_key, key) == 0) ? c->ann_value : nullptr;
 }
 
 static pod_meta meta_for(fake_cache *c)
@@ -106,7 +106,7 @@ static void test_fixed_and_expression_both_hold(void)
     CHECK(!match_rule_matches(&m, &in, &meta));
 
     /* No expression at all leaves the fixed conditions deciding alone. */
-    m.where = NULL;
+    m.where = nullptr;
     CHECK(match_rule_matches(&m, &in, &meta));
 }
 
@@ -239,7 +239,7 @@ static route_rule cfg_rule(uint32_t pos, const char *ns, bool drop)
  * the merged order rather than surprising somebody later. */
 static void test_merge_can_place_a_rule_out_of_reach(void)
 {
-    route_rule  base[] = { cfg_rule(0, "prod", false), cfg_rule(1, NULL, false) };
+    route_rule  base[] = { cfg_rule(0, "prod", false), cfg_rule(1, nullptr, false) };
     route_table cfg    = { base, 2 };
 
     route_rule  after[] = { { .match = { .namespace_ = "prod" }, .drop = true,
@@ -254,8 +254,8 @@ static void test_merge_can_place_a_rule_out_of_reach(void)
     /* The catch-all at 200 is reached first, so the override at 999 never is.
      * Legal, and the reason the interface shows the merged order. */
     route_input in = { .id = &ID };
-    const route_rule *hit = route_lookup(&(route_table){ out, n }, &in, NULL);
-    CHECK(hit != NULL);
+    const route_rule *hit = route_lookup(&(route_table){ out, n }, &in, nullptr);
+    CHECK(hit != nullptr);
     if (hit)
         CHECK(!hit->drop);
 }
@@ -280,7 +280,7 @@ static bool rig_up(rig *r, const char *yaml, fake_cache *cache)
         config_free(r->cfg);
         return false;
     }
-    pipeline_configure(r->pipe, r->cfg, NULL, 0);
+    pipeline_configure(r->pipe, r->cfg, nullptr, 0);
     if (cache) {
         pod_meta m = meta_for(cache);
         pipeline_set_pod_meta(r->pipe, &m);
@@ -316,40 +316,40 @@ static void test_proof_needs_a_certain_drop(void)
     CHECK(nowhere("routes:\n"
                   "  - { match: {container: app}, action: drop }\n"
                   "  - { match: {}, sinks: [out] }\n",
-                  NULL, NULL));
+                  nullptr, nullptr));
 
     /* The same rule about a different container decides nothing here. */
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: sidecar}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
-                   NULL, NULL));
+                   nullptr, nullptr));
 
     /* A rule that only discards *some* records is not a proof: the rest ship. */
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: app, min_severity: error}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
-                   NULL, NULL));
+                   nullptr, nullptr));
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: app, stream: stderr}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
-                   NULL, NULL));
+                   nullptr, nullptr));
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: app, field: \"code=5*\"}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
-                   NULL, NULL));
+                   nullptr, nullptr));
 
     /* A deliverable rule *before* the drop settles it the other way, whatever
      * follows. */
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: app}, sinks: [out] }\n"
                    "  - { match: {container: app}, action: drop }\n",
-                   NULL, NULL));
+                   nullptr, nullptr));
 
     /* Globs count as certainty when they match. */
     CHECK(nowhere("routes:\n"
                   "  - { match: {pod: \"api-*\"}, action: drop }\n"
                   "  - { match: {}, sinks: [out] }\n",
-                  NULL, NULL));
+                  nullptr, nullptr));
 }
 
 /* The bug this file exists for. A rule whose expression is about a record must
@@ -361,32 +361,32 @@ static void test_proof_never_judges_a_record_scoped_expression(void)
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: app, where: \"severity >= error\"}, sinks: [out] }\n"
                    "  - { match: {container: app}, action: drop }\n",
-                   NULL, NULL));
+                   nullptr, nullptr));
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: app, where: \"response_code >= 500\"}, sinks: [out] }\n"
                    "  - { match: {container: app}, action: drop }\n",
-                   NULL, NULL));
+                   nullptr, nullptr));
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: app, where: \"stream = stderr\"}, sinks: [out] }\n"
                    "  - { match: {container: app}, action: drop }\n",
-                   NULL, NULL));
+                   nullptr, nullptr));
 
     /* Nor may a record-scoped expression make a *drop* rule look certain. */
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: app, where: \"severity >= trace\"}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
-                   NULL, NULL));
+                   nullptr, nullptr));
 
     /* A file-scoped expression, on the other hand, is decidable from the pod
      * alone and is allowed to prove the case. */
     CHECK(nowhere("routes:\n"
                   "  - { match: {where: \"container = app\"}, action: drop }\n"
                   "  - { match: {}, sinks: [out] }\n",
-                  NULL, NULL));
+                  nullptr, nullptr));
     CHECK(!nowhere("routes:\n"
                    "  - { match: {where: \"container = sidecar\"}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
-                   NULL, NULL));
+                   nullptr, nullptr));
 }
 
 /* Anything the pod cache cannot answer counts as "could apply", in both
@@ -400,27 +400,27 @@ static void test_proof_is_conservative_about_unknown_metadata(void)
     CHECK(!nowhere("routes:\n"
                    "  - { match: {label: \"tier=debug\"}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
-                   &unknown, NULL));
+                   &unknown, nullptr));
 
     /* And a deliverable rule that might apply keeps the file being read even
      * behind a certain drop. */
     CHECK(!nowhere("routes:\n"
                    "  - { match: {label: \"tier=debug\"}, sinks: [out] }\n"
                    "  - { match: {container: app}, action: drop }\n",
-                   &unknown, NULL));
+                   &unknown, nullptr));
 
     /* Once the cache answers, the same configurations decide. */
     fake_cache known = { .label_key = "tier", .label_value = "debug", .known = true };
     CHECK(nowhere("routes:\n"
                   "  - { match: {label: \"tier=debug\"}, action: drop }\n"
                   "  - { match: {}, sinks: [out] }\n",
-                  &known, NULL));
+                  &known, nullptr));
 
     fake_cache other = { .label_key = "tier", .label_value = "prod", .known = true };
     CHECK(!nowhere("routes:\n"
                    "  - { match: {label: \"tier=debug\"}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
-                   &other, NULL));
+                   &other, nullptr));
 }
 
 /* Falling off the end of the table is deliberately not a proof. Those records
@@ -430,10 +430,10 @@ static void test_no_matching_route_is_not_a_proof(void)
 {
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: sidecar}, sinks: [out] }\n",
-                   NULL, NULL));
+                   nullptr, nullptr));
     CHECK(!nowhere("routes:\n"
                    "  - { match: {namespace: other}, action: drop }\n",
-                   NULL, NULL));
+                   nullptr, nullptr));
 }
 
 /* A pod that asked to ship nowhere settles it without the table being
@@ -444,26 +444,26 @@ static void test_proof_follows_the_sink_annotation(void)
     fake_cache none = { .ann_key = "logagent.dev/sinks", .ann_value = "none", .known = true };
     CHECK(nowhere("routes:\n"
                   "  - { match: {}, sinks: [out] }\n",
-                  &none, NULL));
+                  &none, nullptr));
 
     fake_cache named = { .ann_key = "logagent.dev/sinks", .ann_value = "out", .known = true };
     CHECK(!nowhere("routes:\n"
                    "  - { match: {container: app}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
-                   &named, NULL));
+                   &named, nullptr));
 
     /* A name that is not a configured sink resolves to nothing, which is what
      * the routing path does with it too. */
     fake_cache bogus = { .ann_key = "logagent.dev/sinks", .ann_value = "nowhere", .known = true };
     CHECK(nowhere("routes:\n"
                   "  - { match: {}, sinks: [out] }\n",
-                  &bogus, NULL));
+                  &bogus, nullptr));
 
     /* An unknown pod cannot be asked, so the table decides as usual. */
     fake_cache unknown = { .ann_key = "logagent.dev/sinks", .ann_value = "none", .known = false };
     CHECK(!nowhere("routes:\n"
                    "  - { match: {}, sinks: [out] }\n",
-                   &unknown, NULL));
+                   &unknown, nullptr));
 }
 
 /* An override changes the answer, which is the point: pushing a drop rule from
@@ -474,20 +474,20 @@ static void test_proof_sees_overrides(void)
     snprintf(yaml, sizeof(yaml), "%sroutes:\n  - { match: {}, sinks: [out] }\n", SINKS);
 
     rig r;
-    if (!rig_up(&r, yaml, NULL))
+    if (!rig_up(&r, yaml, nullptr))
         return;
     CHECK(!pipeline_routes_nowhere(r.pipe, &ID));
 
     char            err[CONFIG_ERROR_MAX] = { 0 };
     static const char DOC[] = "overrides:\n  - match: {container: app}\n    action: drop\n";
     config_overlay *o = config_overlay_parse(r.cfg, DOC, sizeof(DOC) - 1, err, sizeof(err));
-    CHECK(o != NULL);
+    CHECK(o != nullptr);
     if (o) {
         CHECK(pipeline_set_overlay(r.pipe, config_overlay_routes(o)));
         CHECK(pipeline_routes_nowhere(r.pipe, &ID));
 
         /* And clearing it puts the file back. */
-        CHECK(pipeline_set_overlay(r.pipe, NULL));
+        CHECK(pipeline_set_overlay(r.pipe, nullptr));
         CHECK(!pipeline_routes_nowhere(r.pipe, &ID));
         config_overlay_free(o);
     }
@@ -507,7 +507,7 @@ static void test_proof_respects_priority(void)
              SINKS);
 
     rig r;
-    if (!rig_up(&r, yaml, NULL))
+    if (!rig_up(&r, yaml, nullptr))
         return;
 
     char err[CONFIG_ERROR_MAX] = { 0 };
@@ -516,7 +516,7 @@ static void test_proof_respects_priority(void)
         "overrides:\n  - match: {container: app}\n    priority: 150\n    action: drop\n";
     config_overlay *late = config_overlay_parse(r.cfg, BEHIND, sizeof(BEHIND) - 1, err,
                                                 sizeof(err));
-    CHECK(late != NULL);
+    CHECK(late != nullptr);
     if (late) {
         CHECK(pipeline_set_overlay(r.pipe, config_overlay_routes(late)));
         CHECK(!pipeline_routes_nowhere(r.pipe, &ID));
@@ -527,7 +527,7 @@ static void test_proof_respects_priority(void)
     static const char FRONT[] = "overrides:\n  - match: {container: app}\n    action: drop\n";
     config_overlay *early = config_overlay_parse(r.cfg, FRONT, sizeof(FRONT) - 1, err,
                                                  sizeof(err));
-    CHECK(early != NULL);
+    CHECK(early != nullptr);
     if (early) {
         CHECK(pipeline_set_overlay(r.pipe, config_overlay_routes(early)));
         CHECK(pipeline_routes_nowhere(r.pipe, &ID));
@@ -549,7 +549,7 @@ static void test_text_for_meta_honors_labels(void)
                               "routes:\n  - { match: {}, sinks: [stdout] }\n";
     char    err[CONFIG_ERROR_MAX] = { 0 };
     config *c = config_parse(YAML, strlen(YAML), err, sizeof(err));
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (!c)
         return;
 

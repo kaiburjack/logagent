@@ -24,7 +24,7 @@ static const expr *ex(const char *text)
 static void bad(const char *text, const char *hint)
 {
     const expr *e = ex(text);
-    CHECK(e == NULL);
+    CHECK(e == nullptr);
     if (e)
         return;
     CHECK(g_err[0] != '\0');
@@ -50,7 +50,7 @@ static const char *fake_label(void *ud, const pod_identity *id, const char *key)
 {
     fake_cache *c = ud;
     (void)id;
-    return (c->label_key && strcmp(c->label_key, key) == 0) ? c->label_value : NULL;
+    return (c->label_key && strcmp(c->label_key, key) == 0) ? c->label_value : nullptr;
 }
 
 static pod_meta meta_for(fake_cache *c)
@@ -90,7 +90,7 @@ static void yes(const char *text, log_severity sev)
         test_failf(__FILE__, __LINE__, "\"%s\" did not parse: %s", text, g_err);
         return;
     }
-    if (expr_eval(e, &in, NULL) != MATCH_YES)
+    if (expr_eval(e, &in, nullptr) != MATCH_YES)
         test_failf(__FILE__, __LINE__, "\"%s\" should hold", text);
 }
 
@@ -102,7 +102,7 @@ static void no(const char *text, log_severity sev)
         test_failf(__FILE__, __LINE__, "\"%s\" did not parse: %s", text, g_err);
         return;
     }
-    if (expr_eval(e, &in, NULL) != MATCH_NO)
+    if (expr_eval(e, &in, nullptr) != MATCH_NO)
         test_failf(__FILE__, __LINE__, "\"%s\" should not hold", text);
 }
 
@@ -233,14 +233,14 @@ static void test_operator_chains_are_bounded(void)
     size_t at = (size_t)snprintf(text, sizeof(text), "namespace = a");
     for (int i = 0; i < 300 && at + 20 < sizeof(text); i++)
         at += (size_t)snprintf(text + at, sizeof(text) - at, " && namespace = a");
-    CHECK(ex(text) == NULL);
-    CHECK(strstr(g_err, "terms") != NULL);
+    CHECK(ex(text) == nullptr);
+    CHECK(strstr(g_err, "terms") != nullptr);
 
     /* A chain a person might actually write still parses. */
     at = (size_t)snprintf(text, sizeof(text), "namespace = a");
     for (int i = 0; i < 40; i++)
         at += (size_t)snprintf(text + at, sizeof(text) - at, " && namespace = a");
-    CHECK(ex(text) != NULL);
+    CHECK(ex(text) != nullptr);
 }
 
 /* The msg accessor reads the record's message; without a record in hand the
@@ -248,19 +248,19 @@ static void test_operator_chains_are_bounded(void)
 static void test_message_accessor(void)
 {
     const expr *e = ex("msg = \"*connection refused*\"");
-    CHECK(e != NULL);
+    CHECK(e != nullptr);
     if (!e)
         return;
     route_input hit  = { .msg = "dial tcp: connection refused by peer", .msg_len = 36 };
     route_input miss = { .msg = "ready", .msg_len = 5 };
     route_input none = { 0 };
-    CHECK(expr_eval(e, &hit, NULL) == MATCH_YES);
-    CHECK(expr_eval(e, &miss, NULL) == MATCH_NO);
-    CHECK(expr_eval(e, &none, NULL) == MATCH_UNKNOWN);
+    CHECK(expr_eval(e, &hit, nullptr) == MATCH_YES);
+    CHECK(expr_eval(e, &miss, nullptr) == MATCH_NO);
+    CHECK(expr_eval(e, &none, nullptr) == MATCH_UNKNOWN);
 
     /* "message" spells the same accessor; a bare one is a rule that is true
      * of every record, which is never what was meant. */
-    CHECK(ex("message = \"*x*\"") != NULL);
+    CHECK(ex("message = \"*x*\"") != nullptr);
     bad("msg", "always present");
 }
 
@@ -268,7 +268,7 @@ static void test_text_is_kept(void)
 {
     const char *T = "severity >= warn || response_code >= 500";
     const expr *e = ex(T);
-    CHECK(e != NULL);
+    CHECK(e != nullptr);
     if (e)
         CHECK_STR(expr_text(e), T);
 }
@@ -401,8 +401,8 @@ static void test_three_valued_table(void)
 
     /* With no cache at all -- the state before the first pod list -- every
      * metadata term is undecidable rather than false. */
-    CHECK(expr_eval(U, i, NULL) == MATCH_UNKNOWN);
-    CHECK(expr_eval(T, i, NULL) == MATCH_YES);
+    CHECK(expr_eval(U, i, nullptr) == MATCH_UNKNOWN);
+    CHECK(expr_eval(T, i, nullptr) == MATCH_YES);
 }
 
 /* Absence, which the fixed conditions already treat carefully and which the

@@ -24,7 +24,7 @@
 void it_sleep_ms(int ms)
 {
     struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L };
-    nanosleep(&ts, NULL);
+    nanosleep(&ts, nullptr);
 }
 
 /* Waiting for something to grow.
@@ -121,11 +121,11 @@ char *it_tmpdir(void)
 
     char *tmpl = malloc(strlen(base) + 32);
     if (!tmpl)
-        return NULL;
+        return nullptr;
     sprintf(tmpl, "%s/logagent-it-XXXXXX", base);
     if (!mkdtemp(tmpl)) {
         free(tmpl);
-        return NULL;
+        return nullptr;
     }
     return tmpl;
 }
@@ -158,7 +158,7 @@ void it_rmtree(const char *path)
     }
 
     const struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
+    while ((de = readdir(d)) != nullptr) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
             continue;
         char child[PATH_MAX];
@@ -181,16 +181,16 @@ char *it_make_container_dir(const char *root, const char *ns, const char *pod, c
     char dir[PATH_MAX];
     if (snprintf(dir, sizeof(dir), "%s/pods/%s_%s_%s/%s", root, ns, pod, uid, container) >=
         (int)sizeof(dir))
-        return NULL;
+        return nullptr;
     if (it_mkdirs(dir) != 0)
-        return NULL;
+        return nullptr;
 
     char *path = malloc(PATH_MAX);
     if (!path)
-        return NULL;
+        return nullptr;
     if (snprintf(path, PATH_MAX, "%s/%s", dir, filename) >= PATH_MAX) {
         free(path);
-        return NULL;
+        return nullptr;
     }
     return path;
 }
@@ -246,7 +246,7 @@ int it_append_cri(const char *path, const char *ts, const char *stream, const ch
 
 int it_spawn(it_proc *p, char *const argv[], const char *stderr_path)
 {
-    p->stderr_path = stderr_path ? strdup(stderr_path) : NULL;
+    p->stderr_path = stderr_path ? strdup(stderr_path) : nullptr;
 
     pid_t pid = fork();
     if (pid < 0)
@@ -284,7 +284,7 @@ int it_wait(it_proc *p, int timeout_ms)
         if (rc == p->pid) {
             p->pid = 0;
             free(p->stderr_path);
-            p->stderr_path = NULL;
+            p->stderr_path = nullptr;
             if (WIFEXITED(status))
                 return WEXITSTATUS(status);
             return 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
@@ -307,7 +307,7 @@ void it_kill(it_proc *p)
     waitpid(p->pid, &status, 0);
     p->pid = 0;
     free(p->stderr_path);
-    p->stderr_path = NULL;
+    p->stderr_path = nullptr;
 }
 
 /* --------------------------------------------------------------- output -- */
@@ -330,7 +330,7 @@ size_t it_count_lines(const char *path)
 
 it_lines it_read_lines(const char *path)
 {
-    it_lines out = { NULL, 0 };
+    it_lines out = { nullptr, 0 };
     FILE    *f   = fopen(path, "re");
     if (!f)
         return out;
@@ -342,7 +342,7 @@ it_lines it_read_lines(const char *path)
         return out;
     }
 
-    char  *line = NULL;
+    char  *line = nullptr;
     size_t n    = 0;
     while (getline(&line, &n, f) > 0) {
         size_t len = strlen(line);
@@ -369,7 +369,7 @@ void it_free_lines(it_lines *l)
     for (size_t i = 0; i < l->count; i++)
         free(l->line[i]);
     free(l->line);
-    l->line  = NULL;
+    l->line  = nullptr;
     l->count = 0;
 }
 
@@ -409,17 +409,17 @@ char *it_json_str(const char *line, const char *key)
 {
     char pattern[64];
     if (snprintf(pattern, sizeof(pattern), "\"%s\":\"", key) >= (int)sizeof(pattern))
-        return NULL;
+        return nullptr;
 
     const char *start = strstr(line, pattern);
     if (!start)
-        return NULL;
+        return nullptr;
     start += strlen(pattern);
 
     size_t cap = strlen(start) + 1;
     char  *out = malloc(cap);
     if (!out)
-        return NULL;
+        return nullptr;
 
     size_t o = 0;
     for (const char *p = start; *p; p++) {
@@ -459,7 +459,7 @@ bool it_json_true(const char *line, const char *key)
     char pattern[64];
     if (snprintf(pattern, sizeof(pattern), "\"%s\":true", key) >= (int)sizeof(pattern))
         return false;
-    return strstr(line, pattern) != NULL;
+    return strstr(line, pattern) != nullptr;
 }
 
 
@@ -471,7 +471,7 @@ static char *http_get(int port, const char *path)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
-        return NULL;
+        return nullptr;
 
     struct sockaddr_in addr = { 0 };
     addr.sin_family         = AF_INET;
@@ -479,21 +479,21 @@ static char *http_get(int port, const char *path)
     addr.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
-        return NULL;
+        return nullptr;
     }
 
     char req[256];
     int  n = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\n\r\n", path);
     if (write(fd, req, (size_t)n) != n) {
         close(fd);
-        return NULL;
+        return nullptr;
     }
 
     size_t cap = 65536, len = 0;
     char  *buf = malloc(cap);
     if (!buf) {
         close(fd);
-        return NULL;
+        return nullptr;
     }
     for (;;) {
         if (len + 4096 > cap) {
@@ -502,7 +502,7 @@ static char *http_get(int port, const char *path)
             if (!bigger) {
                 free(buf);
                 close(fd);
-                return NULL;
+                return nullptr;
             }
             buf = bigger;
         }
@@ -528,7 +528,7 @@ char *it_http_raw(int port, const char *request, size_t len, int *out_status)
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
-        return NULL;
+        return nullptr;
 
     struct sockaddr_in addr = { 0 };
     addr.sin_family         = AF_INET;
@@ -536,18 +536,18 @@ char *it_http_raw(int port, const char *request, size_t len, int *out_status)
     addr.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
-        return NULL;
+        return nullptr;
     }
     if (write(fd, request, len) != (ssize_t)len) {
         close(fd);
-        return NULL;
+        return nullptr;
     }
 
     size_t cap = 65536, have = 0;
     char  *buf = malloc(cap);
     if (!buf) {
         close(fd);
-        return NULL;
+        return nullptr;
     }
     for (;;) {
         if (have + 4096 > cap) {
@@ -556,7 +556,7 @@ char *it_http_raw(int port, const char *request, size_t len, int *out_status)
             if (!bigger) {
                 free(buf);
                 close(fd);
-                return NULL;
+                return nullptr;
             }
             buf = bigger;
         }
@@ -581,7 +581,7 @@ char *it_http_send(int port, const char *method, const char *path, const char *b
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
-        return NULL;
+        return nullptr;
 
     struct sockaddr_in addr = { 0 };
     addr.sin_family         = AF_INET;
@@ -589,7 +589,7 @@ char *it_http_send(int port, const char *method, const char *path, const char *b
     addr.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
-        return NULL;
+        return nullptr;
     }
 
     size_t blen = body ? strlen(body) : 0;
@@ -600,14 +600,14 @@ char *it_http_send(int port, const char *method, const char *path, const char *b
                         method, path, blen);
     if (write(fd, head, (size_t)n) != n || (blen && write(fd, body, blen) != (ssize_t)blen)) {
         close(fd);
-        return NULL;
+        return nullptr;
     }
 
     size_t cap = 65536, len = 0;
     char  *buf = malloc(cap);
     if (!buf) {
         close(fd);
-        return NULL;
+        return nullptr;
     }
     for (;;) {
         if (len + 4096 > cap) {
@@ -616,7 +616,7 @@ char *it_http_send(int port, const char *method, const char *path, const char *b
             if (!bigger) {
                 free(buf);
                 close(fd);
-                return NULL;
+                return nullptr;
             }
             buf = bigger;
         }
@@ -672,7 +672,7 @@ bool it_metric(int port, const char *name, unsigned long long *out)
             *nl = '\0';
 
         if (strncmp(line, name, flen) == 0 && (line[flen] == ' ' || line[flen] == '{')) {
-            const char *val = NULL;
+            const char *val = nullptr;
             if (line[flen] == ' ') {
                 if (!brace)
                     val = line + flen + 1;
@@ -685,7 +685,7 @@ bool it_metric(int port, const char *name, unsigned long long *out)
                         const char *q = brace + 1;
                         while (ok && *q && *q != '}') {
                             const char *end = strchr(q, '"');
-                            end             = end ? strchr(end + 1, '"') : NULL;
+                            end             = end ? strchr(end + 1, '"') : nullptr;
                             if (!end) {
                                 ok = false;
                                 break;
@@ -703,11 +703,11 @@ bool it_metric(int port, const char *name, unsigned long long *out)
                 }
             }
             if (val) {
-                sum += strtoull(val, NULL, 10);
+                sum += strtoull(val, nullptr, 10);
                 found = true;
             }
         }
-        line = nl ? nl + 1 : NULL;
+        line = nl ? nl + 1 : nullptr;
     }
     if (found)
         *out = sum;
@@ -826,7 +826,7 @@ static unsigned long stub_read_u64(const it_stub *s, const char *what)
     char buf[64];
     if (!stub_read_file(s, what, buf, sizeof(buf)))
         return 1;
-    return strtoul(buf, NULL, 10);
+    return strtoul(buf, nullptr, 10);
 }
 
 static void stub_write_u64(const it_stub *s, const char *what, unsigned long v)
@@ -843,7 +843,7 @@ static unsigned long stub_read_count(const it_stub *s, const char *what)
     char buf[64];
     if (!stub_read_file(s, what, buf, sizeof(buf)))
         return 0;
-    return strtoul(buf, NULL, 10);
+    return strtoul(buf, nullptr, 10);
 }
 
 static void stub_append_file(const it_stub *s, const char *what, const char *text)
@@ -951,11 +951,11 @@ static bool stub_read_request(int fd, stub_req *req, char *bodybuf, size_t bodyc
 
     /* The metadata server refuses to answer without this header, and so does
      * the stub: forgetting it is exactly the bug worth catching. */
-    req->metadata_flavor = strcasestr(head, "metadata-flavor: google") != NULL;
+    req->metadata_flavor = strcasestr(head, "metadata-flavor: google") != nullptr;
 
     const char *cl = strcasestr(head, "content-length:");
     if (cl)
-        req->body_len = strtol(cl + 15, NULL, 10);
+        req->body_len = strtol(cl + 15, nullptr, 10);
 
     size_t have = len - end;
     if (have > (size_t)req->body_len)
@@ -1217,7 +1217,7 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
      * alone. Sending one here would test the wrong path. */
     if (http != 0 && http != 200) {
         const nghttp2_nv nva[] = { GRPC_NV(":status", http_status) };
-        nghttp2_submit_response2(sess, stream_id, nva, 1, NULL);
+        nghttp2_submit_response2(sess, stream_id, nva, 1, nullptr);
         return;
     }
 
@@ -1230,7 +1230,7 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         size_t n = 3;
         if (details[0])
             nva[n++] = (nghttp2_nv)GRPC_NV("grpc-status-details-bin", details);
-        nghttp2_submit_response2(sess, stream_id, nva, n, NULL);
+        nghttp2_submit_response2(sess, stream_id, nva, n, nullptr);
         return;
     }
 
@@ -1238,7 +1238,7 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         GRPC_NV(":status", "200"),
         GRPC_NV("content-type", "application/grpc"),
     };
-    const nghttp2_data_provider2 prd = { .source = { .ptr = NULL },
+    const nghttp2_data_provider2 prd = { .source = { .ptr = nullptr },
                                          .read_callback = grpc_body_read };
     nghttp2_submit_response2(sess, stream_id, head, 2, &prd);
 
@@ -1317,7 +1317,7 @@ static int grpc_on_frame_recv(nghttp2_session *sess, const nghttp2_frame *frame,
 /* Serves one gRPC call on `fd`, then returns. */
 static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
 {
-    nghttp2_session_callbacks *cbs = NULL;
+    nghttp2_session_callbacks *cbs = nullptr;
     if (nghttp2_session_callbacks_new(&cbs) != 0)
         return;
     nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, grpc_on_data);
@@ -1326,7 +1326,7 @@ static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
 
     grpc_conn gc = { .s = s, .stream_id = -1, .msg = body, .cap = bodycap };
 
-    nghttp2_session *sess = NULL;
+    nghttp2_session *sess = nullptr;
     if (nghttp2_session_server_new(&sess, cbs, &gc) != 0) {
         nghttp2_session_callbacks_del(cbs);
         return;
@@ -1341,7 +1341,7 @@ static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
     for (;;) {
         /* Everything nghttp2 wants to say, said. */
         for (;;) {
-            const uint8_t *out = NULL;
+            const uint8_t *out = nullptr;
             nghttp2_ssize  n   = nghttp2_session_mem_send2(sess, &out);
             if (n <= 0)
                 break;
@@ -1382,7 +1382,7 @@ static void stub_serve(it_stub *s, int lfd)
     unsigned    watches = 0;
 
     for (;;) {
-        int fd = accept(lfd, NULL, NULL);
+        int fd = accept(lfd, nullptr, nullptr);
         if (fd < 0) {
             if (errno == EINTR)
                 continue;
@@ -1556,7 +1556,7 @@ static void stub_serve(it_stub *s, int lfd)
                     continue;
                 }
 
-                bool is_watch = strstr(req.path, "watch=1") != NULL;
+                bool is_watch = strstr(req.path, "watch=1") != nullptr;
                 if (is_watch) {
                     /* Consumed on delivery: the client rewatches within
                      * 250ms of this stream closing, and an event replayed
@@ -1611,7 +1611,7 @@ static void stub_serve(it_stub *s, int lfd)
 
             if (s->mode == IT_STUB_APISERVER) {
                 static char payload[256 * 1024];
-                bool        is_watch = strstr(req.path, "watch=1") != NULL;
+                bool        is_watch = strstr(req.path, "watch=1") != nullptr;
 
                 if (status != 200) {
                     int plen = snprintf(payload, sizeof(payload), "stub says %d", status);
@@ -1885,7 +1885,7 @@ bool it_stub_last_header(const it_stub *s, const char *name, char *out, size_t c
             out[vlen] = '\0';
             return true;
         }
-        line = eol ? eol + 2 : NULL;
+        line = eol ? eol + 2 : nullptr;
     }
     return false;
 }
@@ -2104,6 +2104,6 @@ void it_stub_stop(it_stub *s)
     if (s->pid <= 0)
         return;
     kill(s->pid, SIGKILL);
-    waitpid(s->pid, NULL, 0);
+    waitpid(s->pid, nullptr, 0);
     s->pid = 0;
 }

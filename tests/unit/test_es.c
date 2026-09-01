@@ -17,7 +17,7 @@
 static void values_clear(const char *v[ES_INDEX_VALUES])
 {
     for (size_t i = 0; i < ES_INDEX_VALUES; i++)
-        v[i] = NULL;
+        v[i] = nullptr;
 }
 
 #define V_NAMESPACE 0
@@ -103,7 +103,7 @@ static void test_folds_a_hostile_value(void)
 
     /* An absent value is a word, not a hole: a pod without an `app` label is
      * ordinary, and dropping its logs over one is not a trade worth making. */
-    v[V_APP] = NULL;
+    v[V_APP] = nullptr;
     CHECK(es_index_render(&ix, v, out, sizeof(out)) > 0);
     CHECK_STR(out, "logs-unknown");
     v[V_APP] = "";
@@ -184,7 +184,7 @@ static void test_rejects(void)
         /* Every refusal says why, because this one is read in a config file. */
         CHECK(err[0] != '\0');
     }
-    CHECK(!es_index_compile(&ix, NULL, err, sizeof(err)));
+    CHECK(!es_index_compile(&ix, nullptr, err, sizeof(err)));
 }
 
 /* The name of every label `labels:` accepts also works in an index template.

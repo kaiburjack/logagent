@@ -47,10 +47,10 @@
 
 /* A ConfigMap update arrives as a burst of inotify events; wait for it to
  * settle before reading the file, or we would read it mid-swap. */
-#define RELOAD_DEBOUNCE_MS 500u
+static constexpr unsigned RELOAD_DEBOUNCE_MS = 500u;
 
 /* A floor under how often pod metadata arriving may trigger a rescan. */
-#define META_POKE_MIN_MS 1000u
+static constexpr unsigned META_POKE_MIN_MS = 1000u;
 
 /* Settings the command line can override. They are re-applied after every
  * reload, so a flag always wins over the file -- which is what someone
@@ -239,9 +239,9 @@ static void watcher_config_from(const agent *a, const config *cfg, watcher_confi
         .workload_metrics  = cfg->enrich.workload_metrics,
         .accept            = pipeline_accept_file,
         .accept_ud         = a->pipe,
-        /* Off is a real setting, and a NULL callback is the whole of it: the
+        /* Off is a real setting, and a nullptr callback is the whole of it: the
          * watcher needs no flag to go with it. */
-        .routes_nowhere    = cfg->input.skip_unrouted ? pipeline_routes_nowhere : NULL,
+        .routes_nowhere    = cfg->input.skip_unrouted ? pipeline_routes_nowhere : nullptr,
         .routes_nowhere_ud = a->pipe,
         .self_fds          = { STDOUT_FILENO, STDERR_FILENO },
         .self_fd_count     = 2,
@@ -268,7 +268,7 @@ static void reload_config(agent *a)
      *
      * Saying so and stopping is also the only safe thing: everything below
      * reconfigures parts this mode never built, starting with a pipeline that
-     * is NULL. SIGHUP is delivered in both modes, so this is reachable with
+     * is nullptr. SIGHUP is delivered in both modes, so this is reachable with
      * one signal. */
     if (a->control_plane) {
         log_info("control plane: nothing here is reloadable; ignoring");
@@ -382,7 +382,7 @@ static void reload_config(agent *a)
 static void on_reload_timer(void *ud)
 {
     agent *a        = ud;
-    a->reload_timer = NULL; /* one-shot: the loop has already cancelled it */
+    a->reload_timer = nullptr; /* one-shot: the loop has already cancelled it */
     reload_config(a);
 }
 
@@ -478,7 +478,7 @@ static sink *make_sink(agent *a, const sink_config *sc)
         return sink_otlp_new(sc, a->loop, getenv("NODE_NAME"));
 
     log_error("sink %s: type \"%s\" is not implemented", sc->name, sc->type);
-    return NULL;
+    return nullptr;
 }
 
 static bool build_sinks(agent *a)
@@ -977,8 +977,8 @@ static int run_control_plane(agent *a)
 
         a->m_lc_available = metrics_series(
             metrics_define("logagent_cp_logconfig_available", METRIC_GAUGE,
-                           "Whether the LogConfig CRD is installed and readable.", NULL),
-            NULL);
+                           "Whether the LogConfig CRD is installed and readable.", nullptr),
+            nullptr);
         k8s_config lck = {
             .all_nodes  = true,
             .endpoint   = a->cfg->enrich.endpoint,
@@ -992,20 +992,20 @@ static int run_control_plane(agent *a)
             .sink       = lcstore_sink(a->lc),
             .m_lists    = metrics_series(
                 metrics_define("logagent_cp_logconfig_lists_total", METRIC_COUNTER,
-                                  "LogConfig LIST requests that succeeded.", NULL), NULL),
+                                  "LogConfig LIST requests that succeeded.", nullptr), nullptr),
             .m_watches = metrics_series(
                 metrics_define("logagent_cp_logconfig_watches_total", METRIC_COUNTER,
-                               "LogConfig WATCH requests started.", NULL), NULL),
+                               "LogConfig WATCH requests started.", nullptr), nullptr),
             .m_events = metrics_series(
                 metrics_define("logagent_cp_logconfig_events_total", METRIC_COUNTER,
-                               "LogConfig watch events received.", NULL), NULL),
+                               "LogConfig watch events received.", nullptr), nullptr),
             .m_errors = metrics_series(
                 metrics_define("logagent_cp_logconfig_errors_total", METRIC_COUNTER,
-                               "Failed LogConfig apiserver requests.", NULL), NULL),
+                               "Failed LogConfig apiserver requests.", nullptr), nullptr),
             .m_stale = metrics_series(
                 metrics_define("logagent_cp_logconfig_stale_seconds", METRIC_GAUGE,
                                "Seconds since the apiserver last confirmed the LogConfigs.",
-                               NULL), NULL),
+                               nullptr), nullptr),
             /* LogConfigs are small; a response nearing this is not a list of
              * them, it is a problem. */
             .max_response_bytes = 8u * 1024u * 1024u,
@@ -1026,7 +1026,7 @@ static int run_control_plane(agent *a)
         .max_subscribers  = a->cfg->control_plane.max_subscribers,
         .keepalive_ms     = a->cfg->control_plane.keepalive_ms,
         .max_stream_bytes = (size_t)a->cfg->control_plane.subscriber_buffer,
-        .token            = token[0] ? token : NULL,
+        .token            = token[0] ? token : nullptr,
     };
     if (!(a->cps = cpserver_new(a->loop, &scfg)))
         return 1;
@@ -1072,7 +1072,7 @@ static int run_control_plane(agent *a)
     if (!loop_timer_add(a->loop, 60000, 60000, on_cp_housekeeping, a))
         return 1;
 
-    a->tick_bound = loop_timer_new(a->loop, NULL, NULL);
+    a->tick_bound = loop_timer_new(a->loop, nullptr, nullptr);
     loop_set_work(a->loop, cp_work, a);
     log_info("logagent %s control plane started", LOGAGENT_VERSION);
     int rc = loop_run(a->loop) == 0 ? 0 : 1;
@@ -1166,7 +1166,7 @@ static uint64_t read_rss_bytes(void)
     const char *p = strchr(tmp, ' ');
     if (!p)
         return 0;
-    unsigned long long pages = strtoull(p + 1, NULL, 10);
+    unsigned long long pages = strtoull(p + 1, nullptr, 10);
     long               page  = sysconf(_SC_PAGESIZE);
     if (page <= 0)
         return 0;
@@ -1200,7 +1200,7 @@ static uint64_t read_working_set_bytes(void)
 
     if (read_small("/sys/fs/cgroup/memory.current", tmp, sizeof(tmp)) < 0)
         return 0;
-    uint64_t current = strtoull(tmp, NULL, 10);
+    uint64_t current = strtoull(tmp, nullptr, 10);
 
     if (read_small("/sys/fs/cgroup/memory.stat", tmp, sizeof(tmp)) < 0)
         return 0;
@@ -1209,7 +1209,7 @@ static uint64_t read_working_set_bytes(void)
     const char       *p             = tmp;
     while (p) {
         if (strncmp(p, KEY, sizeof(KEY) - 1) == 0) {
-            inactive_file = strtoull(p + sizeof(KEY) - 1, NULL, 10);
+            inactive_file = strtoull(p + sizeof(KEY) - 1, nullptr, 10);
             break;
         }
         p = strchr(p, '\n');
@@ -1449,7 +1449,7 @@ static int setup_signals(agent *a)
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGINT);
     sigaddset(&mask, SIGHUP);
-    if (sigprocmask(SIG_BLOCK, &mask, NULL) != 0) {
+    if (sigprocmask(SIG_BLOCK, &mask, nullptr) != 0) {
         log_error("sigprocmask failed: %s", strerror(errno));
         return -1;
     }
@@ -1486,8 +1486,8 @@ static void register_instruction_metric(agent *a)
                        "which is what makes two measurements of the same work comparable -- it "
                        "is the number the profiling drills compare. Absent where the machine "
                        "exposes no performance counters, or the sandbox forbids reading them.",
-                       NULL),
-        NULL);
+                       nullptr),
+        nullptr);
 }
 
 static void register_metrics(agent *a)
@@ -1498,11 +1498,11 @@ static void register_metrics(agent *a)
     metric_set(metrics_series(build, LOGAGENT_VERSION), 1);
 
     a->m.uptime = metrics_series(
-        metrics_define("logagent_uptime_seconds", METRIC_GAUGE, "Seconds since start.", NULL),
-        NULL);
+        metrics_define("logagent_uptime_seconds", METRIC_GAUGE, "Seconds since start.", nullptr),
+        nullptr);
     a->m.rss = metrics_series(metrics_define("logagent_resident_memory_bytes", METRIC_GAUGE,
-                                             "Resident set size in bytes.", NULL),
-                              NULL);
+                                             "Resident set size in bytes.", nullptr),
+                              nullptr);
     metric_family *phases = metrics_define(
         "logagent_phase_ms_total", METRIC_COUNTER,
         "Milliseconds the event loop spent in each part of itself. The parts are "
@@ -1519,20 +1519,20 @@ static void register_metrics(agent *a)
                        "Milliseconds of CPU this process has used, user and system together. "
                        "Divided by the records that went through it, this is what a log line "
                        "costs.",
-                       NULL),
-        NULL);
+                       nullptr),
+        nullptr);
 
     a->m.working_set = metrics_series(
         metrics_define("logagent_cgroup_working_set_bytes", METRIC_GAUGE,
                        "What the kubelet charges this container: cgroup memory usage minus "
                        "reclaimable file pages, the number kubectl top and the OOM killer "
                        "see. Zero where cgroup v2 accounting is not visible.",
-                       NULL),
-        NULL);
+                       nullptr),
+        nullptr);
     a->m.log_suppressed = metrics_series(
         metrics_define("logagent_log_suppressed_total", METRIC_COUNTER,
-                       "Agent log messages dropped by the internal rate limiter.", NULL),
-        NULL);
+                       "Agent log messages dropped by the internal rate limiter.", nullptr),
+        nullptr);
 
     metric_family *reloads =
         metrics_define("logagent_config_reloads_total", METRIC_COUNTER,
@@ -1544,30 +1544,30 @@ static void register_metrics(agent *a)
      * distributes the pushed documents rather than applying them -- its own
      * side of that story is the cp_* families. A family left unregistered is
      * not rendered at all, where a zero for ever from the wrong role reads
-     * as an agent that lost its work. The metric helpers take NULL as a
+     * as an agent that lost its work. The metric helpers take nullptr as a
      * no-op, so the shared sampling below needs no second opinion. */
     if (!a->control_plane) {
         a->m.live_bytes = metrics_series(
             metrics_define("logagent_records_live_bytes", METRIC_GAUGE,
-                           "Bytes held by records that have not been released.", NULL),
-            NULL);
+                           "Bytes held by records that have not been released.", nullptr),
+            nullptr);
         a->m.live_records = metrics_series(
             metrics_define("logagent_records_live", METRIC_GAUGE,
-                           "Records that have not been released.", NULL),
-            NULL);
+                           "Records that have not been released.", nullptr),
+            nullptr);
         a->m.overlay_rules = metrics_series(
             metrics_define("logagent_overlay_rules", METRIC_GAUGE,
                            "Routing rules pushed from the control plane and currently applied.",
-                           NULL),
-            NULL);
+                           nullptr),
+            nullptr);
         /* An agent running rules older than the fleet's is invisible from the
          * control plane, which only knows what it sent. This is where that
          * shows up: a document refused here is a node that kept the previous
          * one. */
         a->m.overlay_errors = metrics_series(
             metrics_define("logagent_overlay_errors_total", METRIC_COUNTER,
-                           "Override documents this agent could not apply.", NULL),
-            NULL);
+                           "Override documents this agent could not apply.", nullptr),
+            nullptr);
 
         /* The LogConfig document's twin set. Per section, because "the
          * routing rules are in force but the collect rules are not" is a
@@ -1582,8 +1582,8 @@ static void register_metrics(agent *a)
         a->m.logconfig_rules[3] = metrics_series(lcr, "text");
         a->m.logconfig_errors   = metrics_series(
             metrics_define("logagent_logconfig_errors_total", METRIC_COUNTER,
-                           "LogConfig documents this agent could not apply.", NULL),
-            NULL);
+                           "LogConfig documents this agent could not apply.", nullptr),
+            nullptr);
     }
 
     /* What the allocator is doing, which resident size only shows the
@@ -1612,8 +1612,8 @@ static void register_metrics(agent *a)
      * worse thing to publish than nothing at all. */
     metric_family *live = metrics_define(
         "logagent_alloc_blocks_live", METRIC_GAUGE,
-        "Allocations made and not yet freed, as a count of blocks.", NULL);
-    a->m.alloc_live = memstat_live_reliable() ? metrics_series(live, NULL) : NULL;
+        "Allocations made and not yet freed, as a count of blocks.", nullptr);
+    a->m.alloc_live = memstat_live_reliable() ? metrics_series(live, nullptr) : nullptr;
     if (memstat_counting() && !memstat_live_reliable())
         log_warn("this build cannot see every free -- one half of a libc pair goes "
                  "through the allocation wrappers and the other does not, so "
@@ -1638,8 +1638,8 @@ static void register_metrics(agent *a)
     a->m.heap_releasable = metrics_series(heap, "releasable");
 
     metric *start = metrics_series(metrics_define("logagent_start_time_seconds", METRIC_GAUGE,
-                                                  "Unix start time of the process.", NULL),
-                                   NULL);
+                                                  "Unix start time of the process.", nullptr),
+                                   nullptr);
     metric_set(start, a->start_real_ns / 1000000000u);
 }
 
@@ -1651,7 +1651,7 @@ static void drain(agent *a, uint64_t deadline)
      * and is picked up from the checkpoint next time. What is drained is what
      * has already left the files, because those records are the ones whose
      * offsets would otherwise be replayed. */
-    loop_set_work(a->loop, NULL, NULL);
+    loop_set_work(a->loop, nullptr, nullptr);
 
     /* A batching sink is waiting for its batch to fill or its timeout to
      * expire, and neither is going to happen: nothing more will be read. Left
@@ -1758,10 +1758,10 @@ int main(int argc, char **argv)
      * short form because every sensible letter is taken and -C reads as a typo
      * for -c, which would silently start the wrong role. */
     static const struct option LONG_OPTS[] = {
-        { "control-plane", no_argument, NULL, 1000 },
+        { "control-plane", no_argument, nullptr, 1000 },
         { 0, 0, 0, 0 },
     };
-    while ((opt = getopt_long(argc, argv, "c:td:p:o:b:a:l:Vh", LONG_OPTS, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:td:p:o:b:a:l:Vh", LONG_OPTS, nullptr)) != -1) {
         switch (opt) {
         case 'c':
             a.config_path   = optarg;
@@ -1933,7 +1933,7 @@ int main(int argc, char **argv)
             cpclient_config ccfg = {
                 .endpoint           = a.cfg->enrich.control_plane.endpoint,
                 .node               = getenv("NODE_NAME"),
-                .token              = token[0] ? token : NULL,
+                .token              = token[0] ? token : nullptr,
                 .sinks              = sinks,
                 .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
                 .max_pods           = a.cfg->enrich.max_pods,
@@ -2024,7 +2024,7 @@ int main(int argc, char **argv)
     if (!a.checkpoint_timer)
         goto out;
 
-    a.tick_bound = loop_timer_new(a.loop, NULL, NULL);
+    a.tick_bound = loop_timer_new(a.loop, nullptr, nullptr);
     loop_set_work(a.loop, agent_work, &a);
     sample_gauges(&a);
 

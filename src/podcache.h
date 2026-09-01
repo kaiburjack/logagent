@@ -51,7 +51,6 @@
 #ifndef LOGAGENT_PODCACHE_H
 #define LOGAGENT_PODCACHE_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "json.h"
@@ -59,7 +58,7 @@
 #include "route.h"
 #include "source.h"
 
-#define PODCACHE_UID_MAX 40
+static constexpr int PODCACHE_UID_MAX = 40;
 
 typedef struct pod_entry {
     struct pod_entry *next;         /* chain in the by-uid table */
@@ -189,10 +188,10 @@ void podcache_set_observer(podcache *pc, podcache_observer_fn fn, void *ud);
 
 
 /* The pods scheduled to one node, as a chain walked through next_by_node.
- * NULL when the node has none, or when this cache does not track nodes. */
+ * nullptr when the node has none, or when this cache does not track nodes. */
 const pod_entry *podcache_node_first(const podcache *pc, const char *node);
 
-/* Which node a pod IP belongs to, or NULL if no pod holds that address. This
+/* Which node a pod IP belongs to, or nullptr if no pod holds that address. This
  * is how a subscriber's node is established from its connection rather than
  * from anything it claims. */
 const char *podcache_node_of_ip(const podcache *pc, const char *ip);

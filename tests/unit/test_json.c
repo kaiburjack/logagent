@@ -15,7 +15,7 @@ static json_value *parse(const char *text)
 
 static void check_str(const json_value *v, const char *want)
 {
-    CHECK(v != NULL && v->kind == JSON_STRING);
+    CHECK(v != nullptr && v->kind == JSON_STRING);
     if (v && v->kind == JSON_STRING)
         CHECK_MEM(v->u.str.s, v->u.str.len, want);
 }
@@ -46,7 +46,7 @@ static void test_scalars(void)
 static void test_large_integers(void)
 {
     json_value *n = parse("1755763200123456789");
-    CHECK(n != NULL && n->kind == JSON_NUMBER);
+    CHECK(n != nullptr && n->kind == JSON_NUMBER);
     if (!n || n->kind != JSON_NUMBER)
         return;
     CHECK(n->u.num.is_int);
@@ -57,7 +57,7 @@ static void test_large_integers(void)
 static void test_objects_and_arrays(void)
 {
     json_value *v = parse("{\"a\":1,\"b\":[true,null,\"x\"],\"c\":{\"d\":\"e\"}}");
-    CHECK(v != NULL && v->kind == JSON_OBJECT);
+    CHECK(v != nullptr && v->kind == JSON_OBJECT);
     if (!v || v->kind != JSON_OBJECT)
         return;
     CHECK_U64(v->u.obj.count, 3);
@@ -73,7 +73,7 @@ static void test_objects_and_arrays(void)
 
     const json_value *obj = json_object_get(v, "c");
     check_str(json_object_get(obj, "d"), "e");
-    CHECK(json_object_get(v, "nope") == NULL);
+    CHECK(json_object_get(v, "nope") == nullptr);
 
     /* Members keep document order, which is what the field lifter relies on. */
     CHECK_MEM(v->u.obj.first->key, v->u.obj.first->key_len, "a");
@@ -92,7 +92,7 @@ static void test_string_escapes(void)
 
     /* An escaped NUL is legal JSON and must survive with its length intact. */
     json_value *v = parse("\"a\\u0000b\"");
-    CHECK(v != NULL && v->kind == JSON_STRING);
+    CHECK(v != nullptr && v->kind == JSON_STRING);
     if (v && v->kind == JSON_STRING) {
         CHECK_U64(v->u.str.len, 3);
         CHECK(memcmp(v->u.str.s, "a\0b", 3) == 0);
@@ -120,7 +120,7 @@ static void test_string_span_boundaries(void)
         /* Clean: the whole run, then the closing quote. */
         CHECK((size_t)snprintf(doc, sizeof(doc), "\"%s\"", body) < sizeof(doc));
         json_value *v = parse(doc);
-        CHECK(v != NULL && v->kind == JSON_STRING);
+        CHECK(v != nullptr && v->kind == JSON_STRING);
         if (v && v->kind == JSON_STRING)
             CHECK_MEM(v->u.str.s, v->u.str.len, body);
 
@@ -145,7 +145,7 @@ static void test_string_span_boundaries(void)
             esc[w] = '\0';
             CHECK((size_t)snprintf(doc, sizeof(doc), "\"%s\"", esc) < sizeof(doc));
             v = parse(doc);
-            CHECK(v != NULL && v->kind == JSON_STRING);
+            CHECK(v != nullptr && v->kind == JSON_STRING);
             if (v && v->kind == JSON_STRING)
                 CHECK_MEM(v->u.str.s, v->u.str.len, want);
         }
@@ -157,13 +157,13 @@ static void test_string_span_boundaries(void)
             memcpy(raw, body, n);
             raw[at] = '\x01';
             CHECK((size_t)snprintf(doc, sizeof(doc), "\"%.*s\"", (int)n, raw) < sizeof(doc));
-            CHECK(parse(doc) == NULL);
+            CHECK(parse(doc) == nullptr);
         }
 
         /* Unterminated, at every length: the scan must run out rather than
          * walk off the end. */
         CHECK((size_t)snprintf(doc, sizeof(doc), "\"%s", body) < sizeof(doc));
-        CHECK(parse(doc) == NULL);
+        CHECK(parse(doc) == nullptr);
     }
 
     /* A high byte is not a control byte, and must not end a span -- the
@@ -186,30 +186,30 @@ static void test_rejections(void)
     };
 
     for (size_t i = 0; i < sizeof(BAD) / sizeof(BAD[0]); i++)
-        CHECK(parse(BAD[i]) == NULL);
+        CHECK(parse(BAD[i]) == nullptr);
 }
 
 /* Log lines are overwhelmingly not JSON; that has to be cheap and correct. */
 static void test_parse_object_only(void)
 {
     arena_reset(&g_arena);
-    CHECK(json_parse_object(&g_arena, "hello world", 11) == NULL);
-    CHECK(json_parse_object(&g_arena, "[1,2]", 5) == NULL);
-    CHECK(json_parse_object(&g_arena, "\"a\"", 3) == NULL);
-    CHECK(json_parse_object(&g_arena, "  {\"a\":1}", 9) != NULL);
-    CHECK(json_parse_object(&g_arena, "", 0) == NULL);
+    CHECK(json_parse_object(&g_arena, "hello world", 11) == nullptr);
+    CHECK(json_parse_object(&g_arena, "[1,2]", 5) == nullptr);
+    CHECK(json_parse_object(&g_arena, "\"a\"", 3) == nullptr);
+    CHECK(json_parse_object(&g_arena, "  {\"a\":1}", 9) != nullptr);
+    CHECK(json_parse_object(&g_arena, "", 0) == nullptr);
 }
 
 static void test_depth_limit(void)
 {
     buf b = BUF_INIT;
     for (int i = 0; i < 200; i++)
-        buf_putc(&b, '[');
+        MUST_OK(buf_putc(&b, '['));
     for (int i = 0; i < 200; i++)
-        buf_putc(&b, ']');
+        MUST_OK(buf_putc(&b, ']'));
 
     arena_reset(&g_arena);
-    CHECK(json_parse(&g_arena, b.p, b.len) == NULL);
+    CHECK(json_parse(&g_arena, b.p, b.len) == nullptr);
     buf_free(&b);
 }
 

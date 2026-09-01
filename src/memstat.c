@@ -91,8 +91,8 @@ void *__wrap_calloc(size_t n, size_t size)
 void *__wrap_realloc(void *p, size_t n)
 {
     /* Three functions wearing one name, and they have to be counted as the
-     * three they are. realloc(NULL, n) allocates. realloc(p, 0) frees, on
-     * glibc, and returns NULL. Everything else resizes a block that already
+     * three they are. realloc(nullptr, n) allocates. realloc(p, 0) frees, on
+     * glibc, and returns nullptr. Everything else resizes a block that already
      * exists, which creates nothing and destroys nothing -- so counting it as
      * an allocation makes the live-block count climb by one per resize and
      * report a leak the process does not have. */
@@ -112,7 +112,7 @@ void *__wrap_realloc(void *p, size_t n)
 
 void __wrap_free(void *p)
 {
-    /* free(NULL) is a no-op the standard guarantees, and counting it would
+    /* free(nullptr) is a no-op the standard guarantees, and counting it would
      * make the allocation/free difference look wrong wherever the code frees
      * unconditionally -- which is most places, deliberately. */
     bool outer = g_depth++ == 0;

@@ -16,10 +16,10 @@
  * connection is normal -- a node whose pods are not changing produces nothing
  * -- so the keepalive is the only thing that distinguishes quiet from wedged,
  * and this deadline is what acts on the difference. */
-#define CP_IDLE_MS 90000u
+static constexpr unsigned CP_IDLE_MS = 90000u;
 
 /* One frame is a pod's metadata. Anything approaching this is not that. */
-#define CP_MAX_FRAME (1u << 20)
+static constexpr unsigned CP_MAX_FRAME = 1u << 20;
 
 typedef enum {
     CP_START = 0,
@@ -70,7 +70,7 @@ struct cpclient {
 
 static void start_subscribe(cpclient *cc, uint64_t now_ms);
 
-static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...) LA_PRINTF(3, 4);
+LA_PRINTF(3, 4) static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...);
 
 static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...)
 {
@@ -167,7 +167,7 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
         uint64_t below = UINT64_MAX;
         char     rv[24];
         if (jstr_copy(rv, sizeof(rv), jstr_of(json_object_get(ev, "resourceVersion")))) {
-            char *end = NULL;
+            char *end = nullptr;
             uint64_t v = strtoull(rv, &end, 10);
             if (end && *end == '\0' && v > 0)
                 below = v;
@@ -296,7 +296,7 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms)
 
     cc->state = CP_STREAMING;
     metric_inc(cc->m_connects);
-    if (!http_request_stream(cc->http, "GET", path, hdrs, nh, NULL, 0, on_chunk, on_done, cc))
+    if (!http_request_stream(cc->http, "GET", path, hdrs, nh, nullptr, 0, on_chunk, on_done, cc))
         fail(cc, now_ms, "could not start the subscription");
     else
         metric_set(cc->m_connected, 1);
@@ -342,16 +342,16 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
     if (!cfg->node || !*cfg->node) {
         log_error("a control-plane subscription needs $NODE_NAME to know whose pods to ask "
                   "for; set it from the Downward API or turn enrich.kubernetes off");
-        return NULL;
+        return nullptr;
     }
     if (!cfg->endpoint || !*cfg->endpoint) {
         log_error("enrich.kubernetes.control_plane.endpoint is not set");
-        return NULL;
+        return nullptr;
     }
 
     cpclient *cc = calloc(1, sizeof(*cc));
     if (!cc)
-        return NULL;
+        return nullptr;
 
     cc->loop = l;
     /* From birth, not from the first frame. Left at zero, an agent that has
@@ -383,36 +383,36 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
             n = sizeof(cc->host) - 1;
         memcpy(cc->host, cfg->endpoint, n);
         cc->host[n] = '\0';
-        port        = (uint16_t)strtoul(colon + 1, NULL, 10);
+        port        = (uint16_t)strtoul(colon + 1, nullptr, 10);
     } else {
         str_copy(cc->host, sizeof(cc->host), cfg->endpoint);
     }
 
     cc->m_connects = metrics_series(
         metrics_define("logagent_cp_client_connects_total", METRIC_COUNTER,
-                       "Subscriptions started.", NULL), NULL);
+                       "Subscriptions started.", nullptr), nullptr);
     cc->m_failures = metrics_series(
         metrics_define("logagent_cp_client_failures_total", METRIC_COUNTER,
-                       "Subscriptions that ended without being replaced.", NULL), NULL);
+                       "Subscriptions that ended without being replaced.", nullptr), nullptr);
     cc->m_events = metrics_series(
         metrics_define("logagent_cp_client_events_total", METRIC_COUNTER,
-                       "Frames received from the control plane.", NULL), NULL);
+                       "Frames received from the control plane.", nullptr), nullptr);
     cc->m_connected = metrics_series(
         metrics_define("logagent_cp_client_connected", METRIC_GAUGE,
-                       "Whether a subscription is currently open.", NULL), NULL);
+                       "Whether a subscription is currently open.", nullptr), nullptr);
     cc->m_synced = metrics_series(
         metrics_define("logagent_cp_client_synced", METRIC_GAUGE,
-                       "Whether a complete snapshot has ever been received.", NULL), NULL);
+                       "Whether a complete snapshot has ever been received.", nullptr), nullptr);
     /* The one to alert on. Serving stale metadata for ever while looking
      * perfectly healthy is the failure this architecture introduces, and it is
      * invisible without this. */
     cc->m_stale = metrics_series(
         metrics_define("logagent_cp_client_stale_seconds", METRIC_GAUGE,
-                       "Seconds since anything was last heard from the control plane.", NULL),
-        NULL);
+                       "Seconds since anything was last heard from the control plane.", nullptr),
+        nullptr);
     cc->m_pods = metrics_series(
-        metrics_define("logagent_k8s_pods", METRIC_GAUGE, "Pods on this node in the cache.", NULL),
-        NULL);
+        metrics_define("logagent_k8s_pods", METRIC_GAUGE, "Pods on this node in the cache.", nullptr),
+        nullptr);
 
     podcache_config pcfg = {
         .max_labels_per_pod = cfg->max_labels_per_pod,
@@ -442,7 +442,7 @@ fail:
     podcache_free(cc->cache);
     arena_free(&cc->events);
     free(cc);
-    return NULL;
+    return nullptr;
 }
 
 void cpclient_free(cpclient *cc)

@@ -31,7 +31,6 @@
 #ifndef LOGAGENT_JSON_H
 #define LOGAGENT_JSON_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h> /* memcpy/memcmp, for the jstr helpers at the foot of this file */
@@ -100,14 +99,14 @@ struct json_value {
  * Only meaningful for a JSON_NUMBER; returns 0 for anything else. */
 double json_number_double(const json_value *v);
 
-#define JSON_MAX_DEPTH 64
+static constexpr int JSON_MAX_DEPTH = 64;
 
-/* Parses one complete value. Returns NULL on any malformed input, including
+/* Parses one complete value. Returns nullptr on any malformed input, including
  * trailing bytes after the value. Nothing is allocated outside `a`. */
 json_value *json_parse(arena *a, const char *text, size_t len);
 
 /* Convenience for the overwhelmingly common case: a log line is only
- * interesting when it is a JSON *object*. Returns NULL otherwise. */
+ * interesting when it is a JSON *object*. Returns nullptr otherwise. */
 json_value *json_parse_object(arena *a, const char *text, size_t len);
 
 const json_value *json_object_get(const json_value *v, const char *key);
@@ -136,7 +135,7 @@ static inline jstr jstr_of(const json_value *v)
 {
     if (v && v->kind == JSON_STRING)
         return (jstr){ v->u.str.s, v->u.str.len };
-    return (jstr){ NULL, 0 };
+    return (jstr){ nullptr, 0 };
 }
 
 /* Copies into a fixed buffer and terminates it. False when there is nothing
@@ -158,17 +157,17 @@ static inline bool jstr_eq(jstr s, const char *lit, size_t lit_len)
 
 #define JSTR_IS(s, lit) jstr_eq((s), "" lit, sizeof(lit) - 1)
 
-/* Whether a borrowed string equals a C string. NULL matches only NULL. */
+/* Whether a borrowed string equals a C string. nullptr matches only nullptr. */
 static inline bool jstr_same(jstr s, const char *c)
 {
     if (!c)
-        return s.s == NULL;
+        return s.s == nullptr;
     if (!s.s)
         return false;
     return strlen(c) == s.len && memcmp(c, s.s, s.len) == 0;
 }
 
-/* A heap copy, terminated, or NULL for an absent string. */
+/* A heap copy, terminated, or nullptr for an absent string. */
 char *jstr_dup(jstr s);
 
 #endif /* LOGAGENT_JSON_H */

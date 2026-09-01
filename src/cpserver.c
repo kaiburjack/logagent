@@ -409,7 +409,7 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
         return HTTP_ROUTE_DONE;
     }
 
-    subscriber *s = NULL;
+    subscriber *s = nullptr;
     for (uint32_t i = 0; i < cp->sub_cap; i++) {
         if (!cp->subs[i].in_use) {
             s = &cp->subs[i];
@@ -572,7 +572,7 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
 {
     cpserver *cp = calloc(1, sizeof(*cp));
     if (!cp)
-        return NULL;
+        return nullptr;
 
     cp->loop         = loop;
     cp->watch        = cfg->watch;
@@ -597,28 +597,28 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     cp->subs = calloc(cp->sub_cap, sizeof(*cp->subs));
     if (!cp->subs) {
         free(cp);
-        return NULL;
+        return nullptr;
     }
 
     cp->m_subscribers = metrics_series(
         metrics_define("logagent_cp_subscribers", METRIC_GAUGE, "Agents currently subscribed.",
-                       NULL),
-        NULL);
+                       nullptr),
+        nullptr);
     cp->m_connects_ok = metrics_series(
         metrics_define("logagent_cp_connects_total", METRIC_COUNTER,
-                       "Subscriptions accepted.", NULL), NULL);
+                       "Subscriptions accepted.", nullptr), nullptr);
     cp->m_connects_denied = metrics_series(
         metrics_define("logagent_cp_connects_denied_total", METRIC_COUNTER,
-                       "Subscriptions refused.", NULL), NULL);
+                       "Subscriptions refused.", nullptr), nullptr);
     cp->m_drops = metrics_series(
         metrics_define("logagent_cp_subscriber_drops_total", METRIC_COUNTER,
-                       "Subscribers dropped after being accepted.", NULL), NULL);
+                       "Subscribers dropped after being accepted.", nullptr), nullptr);
     cp->m_events = metrics_series(
         metrics_define("logagent_cp_events_total", METRIC_COUNTER,
-                       "Pod changes seen, before fan-out.", NULL), NULL);
+                       "Pod changes seen, before fan-out.", nullptr), nullptr);
     cp->m_bytes = metrics_series(
         metrics_define("logagent_cp_sent_bytes_total", METRIC_COUNTER,
-                       "Bytes written to subscribers.", NULL), NULL);
+                       "Bytes written to subscribers.", nullptr), nullptr);
 
     cp->route = (http_route){ .path = CP_ROUTE, .fn = on_subscribe, .ud = cp };
 
@@ -634,7 +634,7 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     if (!cp->http) {
         free(cp->subs);
         free(cp);
-        return NULL;
+        return nullptr;
     }
 
     podcache_set_observer(cp->cache, on_change, cp);
@@ -650,11 +650,11 @@ void cpserver_free(cpserver *cp)
 {
     if (!cp)
         return;
-    podcache_set_observer(cp->cache, NULL, NULL);
+    podcache_set_observer(cp->cache, nullptr, nullptr);
     if (cp->overrides)
-        cpstore_set_observer(cp->overrides, NULL, NULL);
+        cpstore_set_observer(cp->overrides, nullptr, nullptr);
     if (cp->logconfigs)
-        lcstore_set_observer(cp->logconfigs, NULL, NULL);
+        lcstore_set_observer(cp->logconfigs, nullptr, nullptr);
     if (cp->keepalive)
         loop_timer_cancel(cp->loop, cp->keepalive);
     http_server_stop(cp->http);

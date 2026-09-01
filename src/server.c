@@ -15,9 +15,9 @@
 #include "metrics.h"
 #include "util.h"
 
-#define HTTP_DEFAULT_CONNS   16
-#define HTTP_MAX_REQUEST     8192
-#define HTTP_DEFAULT_IDLE_MS 10000
+static constexpr int HTTP_DEFAULT_CONNS   = 16;
+static constexpr int HTTP_MAX_REQUEST     = 8192;
+static constexpr int HTTP_DEFAULT_IDLE_MS = 10000;
 /* The whole of one request, however busy it looks. The idle deadline alone can
  * be pushed out for ever by a peer that sends a byte every few seconds, and the
  * listener is unauthenticated: sixteen such peers take every slot, and then
@@ -26,10 +26,10 @@
  *
  * A streaming connection is exempt -- being held open is the entire point of
  * one -- and is bounded by the stall deadline instead. */
-#define HTTP_DEFAULT_REQUEST_MS 30000
-#define HTTP_DEFAULT_STALL_MS   60000
-#define HTTP_DEFAULT_STREAM_MAX (1u << 20)
-#define HTTP_REAP_MS            5000
+static constexpr int HTTP_DEFAULT_REQUEST_MS      = 30000;
+static constexpr int HTTP_DEFAULT_STALL_MS        = 60000;
+static constexpr unsigned HTTP_DEFAULT_STREAM_MAX = 1u << 20;
+static constexpr int HTTP_REAP_MS                 = 5000;
 
 struct http_conn {
     http_server *srv;
@@ -68,7 +68,7 @@ struct http_server {
 static int listen_socket(const char *addr)
 {
     char host[128];
-    const char *port = NULL;
+    const char *port = nullptr;
 
     if (addr[0] == '[') { /* [::1]:9550 */
         const char *end = strstr(addr, "]:");
@@ -111,8 +111,8 @@ static int listen_socket(const char *addr)
          * block the one thread the whole agent runs on. */
         .ai_flags = AI_PASSIVE | AI_NUMERICHOST | AI_NUMERICSERV,
     };
-    struct addrinfo *res = NULL;
-    int rc = getaddrinfo(host[0] ? host : NULL, port, &hints, &res);
+    struct addrinfo *res = nullptr;
+    int rc = getaddrinfo(host[0] ? host : nullptr, port, &hints, &res);
     if (rc != 0) {
         log_error("server: cannot resolve listen address %s: %s", addr, gai_strerror(rc));
         return -1;
@@ -153,8 +153,8 @@ static void conn_close(http_conn *c)
      * this connection again, and it will often be detaching a subscriber. */
     void (*on_close)(void *) = c->on_close;
     void *ud                 = c->on_close_ud;
-    c->on_close              = NULL;
-    c->on_close_ud           = NULL;
+    c->on_close              = nullptr;
+    c->on_close_ud           = nullptr;
 
     loop_del_fd(c->srv->loop, c->fd);
     close(c->fd);
@@ -400,7 +400,7 @@ static void handle_request(http_conn *c, size_t body_at, size_t body_len, bool *
     const char *sp2        = memchr(path_start, ' ', (size_t)(line_end - path_start));
     const char *path_end   = sp2 ? sp2 : line_end;
 
-    const char *query     = NULL;
+    const char *query     = nullptr;
     size_t      query_len = 0;
     const char *q         = memchr(path_start, '?', (size_t)(path_end - path_start));
     if (q) {
@@ -474,7 +474,7 @@ static void handle_request(http_conn *c, size_t body_at, size_t body_len, bool *
 
         /* The header block, for a handler that needs one -- an Authorization
          * line, in practice. Borrowed, unterminated, gone when we return. */
-        const char *hdrs     = NULL;
+        const char *hdrs     = nullptr;
         size_t      hdrs_len = 0;
         const char *eol      = memchr(c->in.p, '\n', c->in.len);
         if (eol) {
@@ -598,7 +598,7 @@ static void conn_event(void *ud, uint32_t events)
     const char *end     = memmem(c->in.p, c->in.len, "\r\n\r\n", 4);
     if (end) {
         body_at = (size_t)(end - c->in.p) + 4;
-    } else if ((end = memmem(c->in.p, c->in.len, "\n\n", 2)) != NULL) {
+    } else if ((end = memmem(c->in.p, c->in.len, "\n\n", 2)) != nullptr) {
         body_at = (size_t)(end - c->in.p) + 2;
     } else {
         return; /* headers are not complete yet */
@@ -695,7 +695,7 @@ static void on_accept(void *ud, uint32_t events)
             return;
         }
 
-        http_conn *c = NULL;
+        http_conn *c = nullptr;
         for (uint32_t i = 0; i < srv->conn_cap; i++) {
             if (!srv->conns[i].in_use) {
                 c = &srv->conns[i];
@@ -715,7 +715,7 @@ static void on_accept(void *ud, uint32_t events)
         c->out       = (buf)BUF_INIT;
         c->sent      = 0;
         c->streaming = false;
-        c->on_close  = NULL;
+        c->on_close  = nullptr;
         c->stall_since_ms   = 0;
         c->deadline_ms      = loop_now_ms(srv->loop) + srv->cfg.idle_ms;
         c->hard_deadline_ms = loop_now_ms(srv->loop) + srv->cfg.request_ms;
@@ -784,7 +784,7 @@ http_server *http_server_start_cfg(evloop *loop, const http_server_config *cfg)
 {
     http_server *srv = calloc(1, sizeof(*srv));
     if (!srv)
-        return NULL;
+        return nullptr;
 
     srv->loop = loop;
     srv->cfg  = *cfg;
@@ -803,21 +803,21 @@ http_server *http_server_start_cfg(evloop *loop, const http_server_config *cfg)
     srv->conns    = calloc(srv->conn_cap, sizeof(*srv->conns));
     if (!srv->conns) {
         free(srv);
-        return NULL;
+        return nullptr;
     }
 
     srv->listen_fd = listen_socket(cfg->listen);
     if (srv->listen_fd < 0) {
         free(srv->conns);
         free(srv);
-        return NULL;
+        return nullptr;
     }
 
     if (loop_add_fd(loop, srv->listen_fd, EPOLLIN, on_accept, srv) != 0) {
         close(srv->listen_fd);
         free(srv->conns);
         free(srv);
-        return NULL;
+        return nullptr;
     }
 
     srv->reaper = loop_timer_add(loop, HTTP_REAP_MS, HTTP_REAP_MS, reap_idle, srv);

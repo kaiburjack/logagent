@@ -31,7 +31,7 @@ struct pipeline {
     sink        **sinks;
     unsigned      sink_count;
 
-    /* Rules pushed from the control plane. Borrowed, and NULL is the ordinary
+    /* Rules pushed from the control plane. Borrowed, and nullptr is the ordinary
      * state -- nothing has been overridden. The overlay is the operators'
      * override document; the logconfig table is compiled from the LogConfig
      * resources. Two slots because they are two documents with independent
@@ -119,7 +119,7 @@ struct pipeline {
     const redact_rule *rmemo_rule;
 };
 
-/* The "reason" a slot counts, or NULL for a family that has no such label. */
+/* The "reason" a slot counts, or nullptr for a family that has no such label. */
 static const char *reason_of(unsigned which)
 {
     switch (which) {
@@ -128,7 +128,7 @@ static const char *reason_of(unsigned which)
     case PM_DROPPED_OOM:      return "out_of_memory";
     case PM_BP_SINK:          return "sink_queue_full";
     case PM_BP_INFLIGHT:      return "inflight_full";
-    default:                  return NULL;
+    default:                  return nullptr;
     }
 }
 
@@ -165,7 +165,7 @@ static void resolve(pipeline *p, const source *src)
          * hand. Resolving them here would misalign the value list against a
          * key list that has "level" in the middle of it. */
         if (leveled(i)) {
-            p->memo[i] = NULL;
+            p->memo[i] = nullptr;
             continue;
         }
         const char *reason = reason_of(i);
@@ -186,9 +186,9 @@ static void resolve(pipeline *p, const source *src)
 static void set_workload_labels(pipeline *p, bool on)
 {
     p->workload_labels = on;
-    p->memo_src        = NULL;
+    p->memo_src        = nullptr;
     if (!on)
-        resolve(p, NULL);
+        resolve(p, nullptr);
 }
 
 /* First decisive match over a pushed decision list, with collect_check's
@@ -288,7 +288,7 @@ static const redact_rule *redact_for(pipeline *p, const source *src)
  * legitimate thing for a workload to ask for and is why the annotation being
  * present is tracked separately from what it resolved to.
  *
- * `src` is only for the diagnostic and may be NULL: the same value has to be
+ * `src` is only for the diagnostic and may be nullptr: the same value has to be
  * read by the analysis that decides whether a file is worth opening, which
  * runs before any source exists. Reading it twice in two places is how the two
  * would eventually disagree -- and disagreeing here means declining to read a
@@ -439,7 +439,7 @@ pipeline *pipeline_new(void)
 {
     pipeline *p = calloc(1, sizeof(*p));
     if (!p)
-        return NULL;
+        return nullptr;
 
     /* One block is enough for any log line worth parsing; the arena grows if a
      * document needs more and keeps that block for the next one. */
@@ -453,7 +453,7 @@ pipeline *pipeline_new(void)
     for (unsigned i = 0; i < SOURCE_LABEL_COUNT; i++)
         RW[1 + i] = SOURCE_LABEL_KEYS[i];
     /* The record counters carry the severity too. It sits ahead of the
-     * workload labels because a family renders a series' trailing NULL labels
+     * workload labels because a family renders a series' trailing nullptr labels
      * as absent -- which is how these stay usable with workload_metrics off,
      * where the workload values are the NULLs. */
     static const char *LW[2 + SOURCE_LABEL_COUNT];
@@ -492,8 +492,8 @@ pipeline *pipeline_new(void)
     /* This one is about the agent rather than about a workload. */
     p->self_skipped = metrics_series(
         metrics_define("logagent_self_logs_skipped_total", METRIC_COUNTER,
-                       "Times the agent declined to collect its own container log.", NULL),
-        NULL);
+                       "Times the agent declined to collect its own container log.", nullptr),
+        nullptr);
 
     /* What separates a control plane that reports what the fleet is doing
      * from one that hopes. An overlay can be accepted, held and displayed by
@@ -504,12 +504,12 @@ pipeline *pipeline_new(void)
     p->overlay_matched = metrics_series(
         metrics_define("logagent_overlay_matched_total", METRIC_COUNTER,
                        "Records routed by a rule pushed from the control plane rather than by "
-                       "the configured table.", NULL),
-        NULL);
+                       "the configured table.", nullptr),
+        nullptr);
     p->logconfig_matched = metrics_series(
         metrics_define("logagent_logconfig_matched_total", METRIC_COUNTER,
-                       "Records routed by a rule compiled from a LogConfig resource.", NULL),
-        NULL);
+                       "Records routed by a rule compiled from a LogConfig resource.", nullptr),
+        nullptr);
     /* Should sit at zero: deferral at open answers the metadata question
      * before the first line needs it. Movement here means the window was
      * pierced -- a pod left the cache under a live file, say -- and the
@@ -517,8 +517,8 @@ pipeline *pipeline_new(void)
     p->lc_unresolved = metrics_series(
         metrics_define("logagent_logconfig_unresolved_total", METRIC_COUNTER,
                        "Multiline or text resolutions that fell back because pod metadata "
-                       "was unavailable.", NULL),
-        NULL);
+                       "was unavailable.", nullptr),
+        nullptr);
 
     metric_family *dropped = metrics_definev("logagent_records_dropped_total", METRIC_COUNTER,
                                              "Records discarded before delivery.", RLW,
@@ -588,7 +588,7 @@ static bool rebuild_merged(pipeline *p)
         /* Nothing to merge. Borrowing the configured table costs no allocation
          * and cannot fail, which matters because this is also the fallback
          * below. */
-        p->merged = p->cfg ? p->cfg->routes : (route_table){ NULL, 0 };
+        p->merged = p->cfg ? p->cfg->routes : (route_table){ nullptr, 0 };
         return true;
     }
 
@@ -598,17 +598,17 @@ static bool rebuild_merged(pipeline *p)
             log_error("route: cannot build the merged rule table (%u rules); routing by the "
                       "configured table alone until this changes",
                       want);
-            p->merged = p->cfg ? p->cfg->routes : (route_table){ NULL, 0 };
+            p->merged = p->cfg ? p->cfg->routes : (route_table){ nullptr, 0 };
             return false;
         }
         p->merge_buf = grown;
         p->merge_cap = want;
     }
 
-    const route_table *const tables[] = { p->cfg ? &p->cfg->routes : NULL, lct, p->overlay };
+    const route_table *const tables[] = { p->cfg ? &p->cfg->routes : nullptr, lct, p->overlay };
     uint32_t n = 0;
     if (!route_merge_n(tables, 3, p->merge_buf, p->merge_cap, &n)) {
-        p->merged = p->cfg ? p->cfg->routes : (route_table){ NULL, 0 };
+        p->merged = p->cfg ? p->cfg->routes : (route_table){ nullptr, 0 };
         return false;
     }
     p->merged.rules = p->merge_buf;
@@ -641,7 +641,7 @@ bool pipeline_set_logconfig(pipeline *p, const config_logconfig *doc)
 
     /* Force both memos: the lists changed even if no generation the memo
      * watches did (the needs-meta flags gate the meta generation). */
-    p->tmemo_src = NULL;
+    p->tmemo_src = nullptr;
 
     return rebuild_merged(p);
 }
@@ -684,7 +684,7 @@ bool pipeline_routes_nowhere(void *ud, const pod_identity *id)
     if (key && *key && p->meta.annotation && p->meta.known && p->meta.known(p->meta.ud, id)) {
         const char *value = p->meta.annotation(p->meta.ud, id, key);
         if (value)
-            return sink_mask_of(p, value, NULL, key) == 0;
+            return sink_mask_of(p, value, nullptr, key) == 0;
     }
 
     for (uint32_t i = 0; i < p->merged.count; i++) {
@@ -792,7 +792,7 @@ bool pipeline_needs_pod_metadata(const pipeline *p)
  * metadata would quietly collect nothing at all -- so say so, loudly, once. */
 bool pipeline_has_pod_metadata(const pipeline *p)
 {
-    return p->meta.known != NULL;
+    return p->meta.known != nullptr;
 }
 
 const multiline_rule *pipeline_multiline(void *ud, source *src)
@@ -940,7 +940,7 @@ bool pipeline_emit(void *ud, const entry *e)
      * Compared rather than flagged, and deliberately: parse.c sets the message
      * to the line the moment it recognises a JSON object, "so that an object
      * with no message key at all still has one", and most of the text parsers
-     * do the same when they have nothing better. So `pl.msg != NULL` answers
+     * do the same when they have nothing better. So `pl.msg != nullptr` answers
      * "did a parser match", which is a different question. "Did anyone name a
      * message" is exactly "is the message something other than the line", and
      * that is one comparison rather than a flag twenty call sites have to
@@ -979,7 +979,7 @@ bool pipeline_emit(void *ud, const entry *e)
         .field_count = pl.field_count,
         /* The parsed message, the whole line when nothing recognised it, or
          * the empty string for a record that truly has none (an empty line
-         * joined alone): never NULL, because NULL is how a file-scoped check
+         * joined alone): never nullptr, because nullptr is how a file-scoped check
          * -- one with no record at all -- is told apart from a record whose
          * message is empty. */
         .msg         = pl.msg ? pl.msg : (e->msg ? e->msg : ""),

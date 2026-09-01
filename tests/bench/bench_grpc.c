@@ -116,7 +116,7 @@ int main(void)
         fprintf(stderr, "bench: could not start the stub\n");
         return 1;
     }
-    it_stub_grpc_reply(&stub, 0, NULL, 0);
+    it_stub_grpc_reply(&stub, 0, nullptr, 0);
 
     /* One body, encoded once: what is being measured is what happens to it
      * afterwards. */
@@ -147,7 +147,7 @@ int main(void)
     for (int i = 0; i < CALLS; i++) {
         g_done = false;
         if (!grpc_call(gc, "/google.logging.v2.LoggingServiceV2/WriteLogEntries", "a-token",
-                       body.p, body.len, on_done, NULL)) {
+                       body.p, body.len, on_done, nullptr)) {
             fprintf(stderr, "bench: call %d refused\n", i);
             return 1;
         }

@@ -16,7 +16,7 @@
 
 /* How many records one tick will write before returning to the event loop, so
  * a large backlog cannot starve the sockets and timers. */
-#define STDOUT_SINK_BATCH 1000
+static constexpr int STDOUT_SINK_BATCH = 1000;
 
 typedef struct {
     sink  base;
@@ -175,7 +175,7 @@ sink *sink_stdout_new(const char *name, const char *path, uint32_t cap, uint64_t
 {
     stdout_sink *ss = calloc(1, sizeof(*ss));
     if (!ss)
-        return NULL;
+        return nullptr;
 
     if (!path || strcmp(path, "-") == 0 || strcmp(path, "stdout") == 0) {
         ss->out      = stdout;
@@ -185,7 +185,7 @@ sink *sink_stdout_new(const char *name, const char *path, uint32_t cap, uint64_t
         if (!ss->out) {
             log_error("sink %s: cannot open %s: %s", name, path, strerror(errno));
             free(ss);
-            return NULL;
+            return nullptr;
         }
         ss->own_file = true;
     }
@@ -194,7 +194,7 @@ sink *sink_stdout_new(const char *name, const char *path, uint32_t cap, uint64_t
         if (ss->own_file)
             fclose(ss->out);
         free(ss);
-        return NULL;
+        return nullptr;
     }
     return &ss->base;
 }

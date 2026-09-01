@@ -7,15 +7,21 @@
  * choice on our part -- it is what makes every back-reference offset fit in
  * sixteen bits, so the four-byte-offset copy form can never occur and is not
  * implemented below. */
-#define SN_BLOCK_LOG 16u
-#define SN_BLOCK     (1u << SN_BLOCK_LOG)
+static constexpr unsigned SN_BLOCK_LOG = 16u;
+static constexpr unsigned SN_BLOCK     = 1u << SN_BLOCK_LOG;
+/* The paragraph above is a claim about the emitter, so let the build hold it:
+ * past sixteen bits an offset needs the four-byte copy form, and the encoder
+ * below would silently emit a two-byte one for a distance that does not fit. */
+static_assert(SN_BLOCK_LOG <= 16u,
+              "a block over 64 KB needs the four-byte-offset copy form, which "
+              "this encoder does not implement");
 
-#define SN_MAX_HASH_BITS 14u
-#define SN_MIN_HASH_BITS 8u
+static constexpr unsigned SN_MAX_HASH_BITS = 14u;
+static constexpr unsigned SN_MIN_HASH_BITS = 8u;
 
 /* Bytes of lookahead the matcher assumes it can read past the current
  * position without checking. Below this, a block is emitted as one literal. */
-#define SN_INPUT_MARGIN 15u
+static constexpr unsigned SN_INPUT_MARGIN = 15u;
 
 size_t snappy_max_compressed_len(size_t n)
 {

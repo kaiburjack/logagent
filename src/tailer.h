@@ -26,7 +26,6 @@
 #ifndef LOGAGENT_TAILER_H
 #define LOGAGENT_TAILER_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -55,7 +54,7 @@ typedef struct {
 typedef bool (*tailer_emit_fn)(void *ud, const entry *e);
 
 /* Supplies the multiline rule for a file. Called once per line, so the
- * implementation is expected to cache; returning NULL means "no joining". */
+ * implementation is expected to cache; returning nullptr means "no joining". */
 typedef const multiline_rule *(*tailer_rule_fn)(void *ud, source *src);
 
 /* Everything the tailer counts is about one container's log, so every family

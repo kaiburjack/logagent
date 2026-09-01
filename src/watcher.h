@@ -14,7 +14,6 @@
 #ifndef LOGAGENT_WATCHER_H
 #define LOGAGENT_WATCHER_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "checkpoint.h"
@@ -52,7 +51,7 @@ typedef struct {
 
     /* Whether a discovered file should be tracked at all. Applied before the
      * file is opened, so an excluded container costs nothing: no descriptor,
-     * no inotify watch, no reads. NULL accepts everything.
+     * no inotify watch, no reads. nullptr accepts everything.
      *
      * FILTER_UNKNOWN means the answer depends on pod metadata that has not
      * arrived: the file is set aside, along with the offset it would have
@@ -64,7 +63,7 @@ typedef struct {
      * case reading it is work with no possible output. Separate from `accept`
      * on purpose: they are the same decision to the tailer and completely
      * different answers to whoever is asking why a file is not being read, so
-     * they get their own counter and their own log line. NULL disables it,
+     * they get their own counter and their own log line. nullptr disables it,
      * which is what input.skip_unrouted false does.
      *
      * Consulted with `accept`, and re-asked on every scan -- a rule can start

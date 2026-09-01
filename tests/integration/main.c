@@ -78,7 +78,7 @@ static void env_init(env *e)
 
 /* Writes a configuration file. Scenarios build one with printf because every
  * path in it is a temporary directory decided at run time. */
-static void env_config(env *e, const char *fmt, ...) LA_PRINTF(2, 3);
+LA_PRINTF(2, 3) static void env_config(env *e, const char *fmt, ...);
 
 static void env_config(env *e, const char *fmt, ...)
 {
@@ -114,7 +114,7 @@ static void env_start_config(env *e)
     char *const argv[] = {
         (char *)g_binary, (char *)"-c", e->config,     (char *)"-d", e->pods,
         (char *)"-p",     e->positions, (char *)"-a",  e->addr,      (char *)"-l",
-        (char *)"warn",   NULL,
+        (char *)"warn",   nullptr,
     };
     if (it_spawn(&e->proc, argv, e->errlog) != 0) {
         test_failf(__FILE__, __LINE__, "cannot start %s", g_binary);
@@ -132,7 +132,7 @@ static void env_start(env *e, const char *begin)
     char *const argv[] = {
         (char *)g_binary, (char *)"-d", e->pods,  (char *)"-p", e->positions,
         (char *)"-o",     e->out,       (char *)"-b", (char *)begin, (char *)"-a",
-        e->addr,          (char *)"-l", (char *)"warn", NULL,
+        e->addr,          (char *)"-l", (char *)"warn", nullptr,
     };
     if (it_spawn(&e->proc, argv, e->errlog) != 0) {
         test_failf(__FILE__, __LINE__, "cannot start %s", g_binary);
@@ -846,8 +846,8 @@ static void scenario_binary_and_utf8_payloads(void)
 
         /* Invalid UTF-8 must not produce an unparseable output line. */
         char *m2 = it_json_str(l.line[2], "message");
-        CHECK(m2 && strstr(m2, "\xEF\xBF\xBD") != NULL);
-        CHECK(m2 && strstr(m2, "bytes") != NULL);
+        CHECK(m2 && strstr(m2, "\xEF\xBF\xBD") != nullptr);
+        CHECK(m2 && strstr(m2, "bytes") != nullptr);
         free(m2);
         it_free_lines(&l);
     }
@@ -867,7 +867,7 @@ static void scenario_overlong_line_is_cut(void)
     /* Longer than the 256 KiB line cap, with no newline until the very end. */
     size_t big_len = 300u * 1024u;
     char  *big     = malloc(big_len);
-    CHECK(big != NULL);
+    CHECK(big != nullptr);
     if (big) {
         memset(big, 'A', big_len);
         it_append(p, TS " stdout F ", strlen(TS " stdout F "));
@@ -887,7 +887,7 @@ static void scenario_overlong_line_is_cut(void)
         char *m0 = it_json_str(l.line[0], "message");
         CHECK(m0 && strlen(m0) < 300u * 1024u); /* it really was cut */
         CHECK(m0 && strlen(m0) > 200u * 1024u);
-        CHECK(m0 && strstr(m0, "TAIL") == NULL); /* the tail was discarded */
+        CHECK(m0 && strstr(m0, "TAIL") == nullptr); /* the tail was discarded */
         free(m0);
 
         char *m1 = it_json_str(l.line[1], "message");
@@ -962,7 +962,7 @@ static size_t count_container(const it_lines *l, const char *name)
     return n;
 }
 
-/* The first output line whose message equals `msg`, or NULL. */
+/* The first output line whose message equals `msg`, or nullptr. */
 static const char *find_message(const it_lines *l, const char *msg)
 {
     for (size_t i = 0; i < l->count; i++) {
@@ -972,7 +972,7 @@ static const char *find_message(const it_lines *l, const char *msg)
         if (hit)
             return l->line[i];
     }
-    return NULL;
+    return nullptr;
 }
 
 static void scenario_config_file_routes(void)
@@ -1099,17 +1099,17 @@ static void scenario_multiline_java(void)
         const char *joined = find_message(
             &l, "java.lang.RuntimeException: boom\n\tat com.example.A.run(A.java:12)\n\tat "
                 "com.example.B.go(B.java:44)");
-        CHECK(joined != NULL);
+        CHECK(joined != nullptr);
         if (joined) {
             CHECK(it_json_true(joined, "joined"));
             char *n = it_json_str(joined, "lines");
             /* "lines" is a number, so it is not a JSON string; look for it raw. */
             free(n);
-            CHECK(strstr(joined, "\"lines\":3") != NULL);
+            CHECK(strstr(joined, "\"lines\":3") != nullptr);
         }
 
         const char *single = find_message(&l, "after the trace");
-        CHECK(single != NULL);
+        CHECK(single != nullptr);
         if (single)
             CHECK(!it_json_true(single, "joined"));
 
@@ -1224,28 +1224,28 @@ static void scenario_json_lifting(void)
         CHECK_U64(l.count, 2);
 
         const char *rec = find_message(&l, "disk full");
-        CHECK(rec != NULL);
+        CHECK(rec != nullptr);
         if (rec) {
             char *sev = it_json_str(rec, "severity");
             CHECK_STR(sev, "ERROR");
             free(sev);
 
             char *ts = it_json_str(rec, "ts");
-            CHECK(ts != NULL);
+            CHECK(ts != nullptr);
             if (ts)
                 CHECK(strncmp(ts, "2026-08-21T10:11:12", 19) == 0);
             free(ts);
 
-            CHECK(strstr(rec, "\"disk\":\"/dev/sda\"") != NULL);
-            CHECK(strstr(rec, "\"pct\":\"97\"") != NULL);
+            CHECK(strstr(rec, "\"disk\":\"/dev/sda\"") != nullptr);
+            CHECK(strstr(rec, "\"pct\":\"97\"") != nullptr);
         }
 
         /* A line that is not JSON keeps its text, its CRI timestamp, and has
          * no severity at all -- guessing one would be worse than none. */
         const char *plain = find_message(&l, "not json at all");
-        CHECK(plain != NULL);
+        CHECK(plain != nullptr);
         if (plain) {
-            CHECK(strstr(plain, "\"severity\"") == NULL);
+            CHECK(strstr(plain, "\"severity\"") == nullptr);
             char *ts = it_json_str(plain, "ts");
             if (ts)
                 CHECK(strncmp(ts, "2026-08-21T09:00:00", 19) == 0);
@@ -1416,7 +1416,7 @@ static void scenario_bad_config_refuses_to_start(void)
     snprintf(e.addr, sizeof(e.addr), "127.0.0.1:%d", e.port);
     char *const argv[] = {
         (char *)g_binary, (char *)"-c", e.config, (char *)"-d", e.pods,
-        (char *)"-p",     e.positions,  (char *)"-a", e.addr,  NULL,
+        (char *)"-p",     e.positions,  (char *)"-a", e.addr,  nullptr,
     };
     CHECK(it_spawn(&e.proc, argv, e.errlog) == 0);
     CHECK(it_wait(&e.proc, 5000) == 1);
@@ -1430,7 +1430,7 @@ static void scenario_bad_config_refuses_to_start(void)
     it_free_lines(&l);
 
     /* And the same file fails the -t check with a non-zero status. */
-    char *const check_argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config, NULL };
+    char *const check_argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config, nullptr };
     it_proc     checker;
     CHECK(it_spawn(&checker, check_argv, e.errlog) == 0);
     CHECK(it_wait(&checker, 5000) == 1);
@@ -1498,7 +1498,7 @@ static void scenario_config_check_accepts_good_config(void)
                "  - { match: {}, sinks: [file] }\n",
                e.out);
 
-    char *const argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config, NULL };
+    char *const argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config, nullptr };
     it_proc     checker;
     CHECK(it_spawn(&checker, argv, e.errlog) == 0);
     CHECK(it_wait(&checker, 5000) == 0);
@@ -1543,7 +1543,7 @@ static void write_lines(const char *log, int n, const char *msg)
 static void write_secret(const char *path, const char *text)
 {
     FILE *f = fopen(path, "w");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (f) {
         fputs(text, f);
         fclose(f);
@@ -1919,8 +1919,8 @@ static void scenario_es_gzip(void)
     CHECK(gzip_ref_uncompress(raw, n, &out));
     if (out.len) {
         CHECK(buf_putc(&out, '\0') == 0);
-        CHECK(strstr(out.p, "compress this document") != NULL);
-        CHECK(strstr(out.p, "\"create\"") != NULL);
+        CHECK(strstr(out.p, "compress this document") != nullptr);
+        CHECK(strstr(out.p, "\"create\"") != nullptr);
         /* One action line and one document per record, so ten newlines. */
         unsigned lines = 0;
         for (size_t i = 0; i + 1 < out.len; i++)
@@ -1974,8 +1974,8 @@ static void scenario_es_delivers(void)
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
     /* create, not index: it is the only action a data stream takes, and on a
      * plain index with no _id the two do the same thing. */
-    CHECK(strstr(body, "{\"create\":{\"_index\":\"logs-k8s\"}}\n") != NULL);
-    CHECK(strstr(body, "\"message\":\"hello from the es sink\"") != NULL);
+    CHECK(strstr(body, "{\"create\":{\"_index\":\"logs-k8s\"}}\n") != nullptr);
+    CHECK(strstr(body, "\"message\":\"hello from the es sink\"") != nullptr);
 
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
@@ -2011,24 +2011,24 @@ static void scenario_es_ecs_fields(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
 
-    CHECK(strstr(body, "\"@timestamp\":\"2026-") != NULL);
+    CHECK(strstr(body, "\"@timestamp\":\"2026-") != nullptr);
     /* "warn" is what the application wrote; ECS spells the level in lower
      * case and calls that one warning. */
-    CHECK(strstr(body, "\"log.level\":\"warning\"") != NULL);
-    CHECK(strstr(body, "\"stream\":\"stderr\"") != NULL);
-    CHECK(strstr(body, "\"kubernetes.namespace\":\"prod\"") != NULL);
-    CHECK(strstr(body, "\"kubernetes.pod.name\":\"api-0\"") != NULL);
-    CHECK(strstr(body, "\"kubernetes.container.name\":\"app\"") != NULL);
+    CHECK(strstr(body, "\"log.level\":\"warning\"") != nullptr);
+    CHECK(strstr(body, "\"stream\":\"stderr\"") != nullptr);
+    CHECK(strstr(body, "\"kubernetes.namespace\":\"prod\"") != nullptr);
+    CHECK(strstr(body, "\"kubernetes.pod.name\":\"api-0\"") != nullptr);
+    CHECK(strstr(body, "\"kubernetes.container.name\":\"app\"") != nullptr);
     /* Both spellings of the container, because generic dashboards read the
      * short one and the Kubernetes ones read the other. */
-    CHECK(strstr(body, "\"container.name\":\"app\"") != NULL);
-    CHECK(strstr(body, "\"message\":\"disk filling up\"") != NULL);
+    CHECK(strstr(body, "\"container.name\":\"app\"") != nullptr);
+    CHECK(strstr(body, "\"message\":\"disk filling up\"") != nullptr);
 
     /* A lifted field nobody asked for by name goes under labels, and goes as
      * a string: the first document to carry a field decides its mapping for
      * the life of the index, and a number that arrives as text later is a
      * mapper_parsing_exception rather than a coercion. */
-    CHECK(strstr(body, "\"labels.free_pct\":\"7\"") != NULL);
+    CHECK(strstr(body, "\"labels.free_pct\":\"7\"") != nullptr);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -2066,8 +2066,8 @@ static void scenario_es_index_template(void)
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
-    CHECK(strstr(body, "\"_index\":\"logs-k8s-prod\"") != NULL);
-    CHECK(strstr(body, "\"_index\":\"logs-k8s-demo\"") != NULL);
+    CHECK(strstr(body, "\"_index\":\"logs-k8s-prod\"") != nullptr);
+    CHECK(strstr(body, "\"_index\":\"logs-k8s-demo\"") != nullptr);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -2099,14 +2099,14 @@ static void scenario_es_label_fields(void)
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
-    CHECK(strstr(body, "\"response_code\":\"503\"") != NULL);
+    CHECK(strstr(body, "\"response_code\":\"503\"") != nullptr);
     /* Promoted means promoted, not copied: one place to query it from. */
-    CHECK(strstr(body, "\"labels.response_code\"") == NULL);
-    CHECK(strstr(body, "\"labels.note\":\"kept\"") != NULL);
+    CHECK(strstr(body, "\"labels.response_code\"") == nullptr);
+    CHECK(strstr(body, "\"labels.note\":\"kept\"") != nullptr);
 
     /* Not lifted at all by default, so the document does not carry the name.
      * On a real access log that is fifty-three of eighty-nine fields. */
-    CHECK(strstr(body, "\"labels.absent\"") == NULL);
+    CHECK(strstr(body, "\"labels.absent\"") == nullptr);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -2164,9 +2164,9 @@ static void scenario_es_retries_only_the_rejected(void)
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
-    CHECK(strstr(body, "bravo") != NULL);
-    CHECK(strstr(body, "alpha") == NULL);
-    CHECK(strstr(body, "charlie") == NULL);
+    CHECK(strstr(body, "bravo") != nullptr);
+    CHECK(strstr(body, "alpha") == nullptr);
+    CHECK(strstr(body, "charlie") == nullptr);
 
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
     CHECK_U64(dropped, 0);
@@ -2311,7 +2311,7 @@ static void scenario_es_basic_auth(void)
     char pwfile[512];
     snprintf(pwfile, sizeof(pwfile), "%s/espw", e.root);
     FILE *f = fopen(pwfile, "w");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (f) {
         /* With the trailing newline a Secret mounted from YAML tends to
          * carry, which must not become part of the password. */
@@ -2356,7 +2356,7 @@ static void scenario_es_api_key(void)
     char keyfile[512];
     snprintf(keyfile, sizeof(keyfile), "%s/eskey", e.root);
     FILE *f = fopen(keyfile, "w");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (f) {
         fputs("VnVhQ2ZHY0JDZGJrUW05WEZXalI6dVAwX1JPWDN\n", f);
         fclose(f);
@@ -2462,16 +2462,16 @@ static void scenario_es_hostile_bytes(void)
     CHECK(n > 0 && body[n - 1] == '\n');
 
     /* The newline travelled as an escape, which is why the count above holds. */
-    CHECK(strstr(body, "line one\\nline two") != NULL);
-    CHECK(strstr(body, "\\u0001") != NULL);
-    CHECK(strstr(body, "\\\"") != NULL);
+    CHECK(strstr(body, "line one\\nline two") != nullptr);
+    CHECK(strstr(body, "\\u0001") != nullptr);
+    CHECK(strstr(body, "\\\"") != nullptr);
     /* A byte that is not UTF-8 becomes the replacement character rather than
      * being passed through: Elasticsearch rejects a document it cannot decode,
      * and it rejects the whole request along with it. */
-    CHECK(strstr(body, "\xef\xbf\xbd") != NULL);
+    CHECK(strstr(body, "\xef\xbf\xbd") != nullptr);
     /* And the dot in the key is gone, so "a" cannot become an object here and
      * a string somewhere else. */
-    CHECK(strstr(body, "\"labels.a_b\":\"dotted\"") != NULL);
+    CHECK(strstr(body, "\"labels.a_b\":\"dotted\"") != nullptr);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -2503,10 +2503,10 @@ static void scenario_es_request_path(void)
     CHECK(strncmp(path, "/_bulk?", 7) == 0);
     /* Without this the response carries every field of every item, which is
      * the difference between thirty bytes a document and a hundred and fifty. */
-    CHECK(strstr(path, "filter_path=took,errors,items.*.status,items.*.error.type") != NULL);
+    CHECK(strstr(path, "filter_path=took,errors,items.*.status,items.*.error.type") != nullptr);
     /* Escaped, because a pipeline name is not obliged to be URL-safe and a
      * space would otherwise end the query. */
-    CHECK(strstr(path, "pipeline=my%20enrich") != NULL);
+    CHECK(strstr(path, "pipeline=my%20enrich") != nullptr);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -2538,7 +2538,7 @@ static void scenario_es_index_placeholder_is_unknown(void)
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
-    CHECK(strstr(body, "\"_index\":\"logs-unknown\"") != NULL);
+    CHECK(strstr(body, "\"_index\":\"logs-unknown\"") != nullptr);
 
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
@@ -2578,34 +2578,34 @@ static void scenario_es_http_request(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
 
-    CHECK(strstr(body, "\"http.request.method\":\"GET\"") != NULL);
-    CHECK(strstr(body, "\"url.original\":\"/healthz\"") != NULL);
+    CHECK(strstr(body, "\"http.request.method\":\"GET\"") != nullptr);
+    CHECK(strstr(body, "\"url.original\":\"/healthz\"") != nullptr);
     /* ECS spells the version without the scheme an access log writes. */
-    CHECK(strstr(body, "\"http.version\":\"1.1\"") != NULL);
-    CHECK(strstr(body, "\"user_agent.original\":\"curl/8.4.0\"") != NULL);
-    CHECK(strstr(body, "\"http.request.referrer\":\"http://example.test/\"") != NULL);
+    CHECK(strstr(body, "\"http.version\":\"1.1\"") != nullptr);
+    CHECK(strstr(body, "\"user_agent.original\":\"curl/8.4.0\"") != nullptr);
+    CHECK(strstr(body, "\"http.request.referrer\":\"http://example.test/\"") != nullptr);
     /* It is an address, so it may be an ip. */
-    CHECK(strstr(body, "\"client.ip\":\"10.244.2.7\"") != NULL);
+    CHECK(strstr(body, "\"client.ip\":\"10.244.2.7\"") != nullptr);
 
     /* Numbers, not the text of numbers: ECS types these, and a status that
      * arrived as a string could not answer "give me the 5xx". */
-    CHECK(strstr(body, "\"http.response.status_code\":503") != NULL);
-    CHECK(strstr(body, "\"http.request.body.bytes\":0") != NULL);
-    CHECK(strstr(body, "\"http.response.body.bytes\":1234") != NULL);
+    CHECK(strstr(body, "\"http.response.status_code\":503") != nullptr);
+    CHECK(strstr(body, "\"http.request.body.bytes\":0") != nullptr);
+    CHECK(strstr(body, "\"http.response.body.bytes\":1234") != nullptr);
     /* ECS measures a duration in nanoseconds; the log line said milliseconds. */
-    CHECK(strstr(body, "\"event.duration\":42000000") != NULL);
+    CHECK(strstr(body, "\"event.duration\":42000000") != nullptr);
 
     /* Said once. A field that became part of the request is not also an
      * ordinary label. */
-    CHECK(strstr(body, "\"labels.method\"") == NULL);
-    CHECK(strstr(body, "\"labels.user_agent\"") == NULL);
-    CHECK(strstr(body, "\"labels.duration_ms\"") == NULL);
+    CHECK(strstr(body, "\"labels.method\"") == nullptr);
+    CHECK(strstr(body, "\"labels.user_agent\"") == nullptr);
+    CHECK(strstr(body, "\"labels.duration_ms\"") == nullptr);
     /* Unless it was asked for by name, which is a request to have it where it
      * was asked for -- and does not take it out of the request. */
-    CHECK(strstr(body, "\"response_code\":\"503\"") != NULL);
+    CHECK(strstr(body, "\"response_code\":\"503\"") != nullptr);
 
     /* And the message is still the message. */
-    CHECK(strstr(body, "\"message\":\"served\"") != NULL);
+    CHECK(strstr(body, "\"message\":\"served\"") != nullptr);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -2637,12 +2637,12 @@ static void scenario_es_http_request_not_invented(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
 
-    CHECK(strstr(body, "\"http.") == NULL);
-    CHECK(strstr(body, "\"url.") == NULL);
-    CHECK(strstr(body, "\"event.duration\"") == NULL);
+    CHECK(strstr(body, "\"http.") == nullptr);
+    CHECK(strstr(body, "\"url.") == nullptr);
+    CHECK(strstr(body, "\"event.duration\"") == nullptr);
     /* They are ordinary fields, which is what they were. */
-    CHECK(strstr(body, "\"labels.duration\":\"1500\"") != NULL);
-    CHECK(strstr(body, "\"labels.bytes\":\"99\"") != NULL);
+    CHECK(strstr(body, "\"labels.duration\":\"1500\"") != nullptr);
+    CHECK(strstr(body, "\"labels.bytes\":\"99\"") != nullptr);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -2683,12 +2683,12 @@ static void scenario_es_client_address(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
 
-    CHECK(strstr(body, "\"client.address\":\"10.0.0.1:53124\"") != NULL);
-    CHECK(strstr(body, "\"client.address\":\"gateway.internal\"") != NULL);
-    CHECK(strstr(body, "\"client.ip\":\"2001:db8::1\"") != NULL);
+    CHECK(strstr(body, "\"client.address\":\"10.0.0.1:53124\"") != nullptr);
+    CHECK(strstr(body, "\"client.address\":\"gateway.internal\"") != nullptr);
+    CHECK(strstr(body, "\"client.ip\":\"2001:db8::1\"") != nullptr);
     /* Neither of the first two is claimed to be an address it is not. */
-    CHECK(strstr(body, "\"client.ip\":\"10.0.0.1:53124\"") == NULL);
-    CHECK(strstr(body, "\"client.ip\":\"gateway.internal\"") == NULL);
+    CHECK(strstr(body, "\"client.ip\":\"10.0.0.1:53124\"") == nullptr);
+    CHECK(strstr(body, "\"client.ip\":\"gateway.internal\"") == nullptr);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -2764,17 +2764,17 @@ static void scenario_es_record_flags(void)
     static char body[128 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
 
-    CHECK(strstr(body, "\"log.reassembled\":\"true\"") != NULL);
-    CHECK(strstr(body, "\"log.truncated\":\"true\"") != NULL);
+    CHECK(strstr(body, "\"log.reassembled\":\"true\"") != nullptr);
+    CHECK(strstr(body, "\"log.truncated\":\"true\"") != nullptr);
     /* The count, not a flag. */
-    CHECK(strstr(body, "\"log.joined_lines\":\"4\"") != NULL);
-    CHECK(strstr(body, "\"labels.joined\"") == NULL);
+    CHECK(strstr(body, "\"log.joined_lines\":\"4\"") != nullptr);
+    CHECK(strstr(body, "\"labels.joined\"") == nullptr);
     /* And not under labels, which is where a log line's own fields go: a name
      * of ours in that space is a name an application can collide with. */
-    CHECK(strstr(body, "\"labels.truncated\"") == NULL);
+    CHECK(strstr(body, "\"labels.truncated\"") == nullptr);
 
     /* And the reassembled entry really is both halves. */
-    CHECK(strstr(body, "the first half of a line and the second") != NULL);
+    CHECK(strstr(body, "the first half of a line and the second") != nullptr);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -2817,15 +2817,15 @@ static void scenario_es_duplicate_keys(void)
     CHECK(n > 0);
 
     /* One of each, and it is the first. */
-    CHECK(strstr(body, "\"labels.dup\":\"first\"") != NULL);
-    CHECK(strstr(body, "\"labels.dup\":\"second\"") == NULL);
-    CHECK(strstr(body, "\"labels.a_b\":\"dotted\"") != NULL);
-    CHECK(strstr(body, "\"labels.a_b\":\"scored\"") == NULL);
+    CHECK(strstr(body, "\"labels.dup\":\"first\"") != nullptr);
+    CHECK(strstr(body, "\"labels.dup\":\"second\"") == nullptr);
+    CHECK(strstr(body, "\"labels.a_b\":\"dotted\"") != nullptr);
+    CHECK(strstr(body, "\"labels.a_b\":\"scored\"") == nullptr);
 
     /* Counted the only way that matters: exactly one occurrence of the name in
      * the document, which is the thing Elasticsearch was refusing over. */
     unsigned dups = 0;
-    for (const char *p = body; (p = strstr(p, "\"labels.a_b\"")) != NULL; p++)
+    for (const char *p = body; (p = strstr(p, "\"labels.a_b\"")) != nullptr; p++)
         dups++;
     CHECK_U64(dups, 1);
 
@@ -2927,7 +2927,7 @@ static void scenario_es_credential_survives_an_unreadable_file(void)
     char pwfile[512];
     snprintf(pwfile, sizeof(pwfile), "%s/espw", e.root);
     FILE *f = fopen(pwfile, "w");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (f) {
         fputs("s3cr3t\n", f);
         fclose(f);
@@ -2970,7 +2970,7 @@ static void scenario_es_credential_survives_an_unreadable_file(void)
     /* The swap finishes; the sink was never in a state it could not recover
      * from. */
     f = fopen(pwfile, "w");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (f) {
         fputs("s3cr3t\n", f);
         fclose(f);
@@ -3299,7 +3299,7 @@ static void scenario_es_restart_during_an_outage(void)
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub2, body, sizeof(body)) > 0);
-    CHECK(strstr(body, "stranded") != NULL);
+    CHECK(strstr(body, "stranded") != nullptr);
 
     /* And not the two that were already acknowledged: a clean shutdown
      * checkpoints exactly, where a crash is only obliged not to lose. */
@@ -3377,7 +3377,7 @@ static void scenario_es_credential_is_reread(void)
     char pwfile[512];
     snprintf(pwfile, sizeof(pwfile), "%s/espw", e.root);
     FILE *f = fopen(pwfile, "w");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (f) {
         fputs("wrong\n", f);
         fclose(f);
@@ -3403,7 +3403,7 @@ static void scenario_es_credential_is_reread(void)
      * rejection arrives, so the corrected value reaches the wire on the
      * attempt after the next 401 rather than on the next attempt. */
     f = fopen(pwfile, "w");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (f) {
         fputs("s3cr3t\n", f);
         fclose(f);
@@ -3543,22 +3543,22 @@ static void scenario_gcp_delivers(void)
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
     /* The request envelope. */
-    CHECK(strstr(body, "\"partialSuccess\":true") != NULL);
-    CHECK(strstr(body, "\"entries\":[") != NULL);
+    CHECK(strstr(body, "\"partialSuccess\":true") != nullptr);
+    CHECK(strstr(body, "\"entries\":[") != nullptr);
 
     /* Identity: the project comes from the metadata server, the rest of the
      * resource from the log file's own path. */
-    CHECK(strstr(body, "\"logName\":\"projects/it-project/logs/stdout\"") != NULL);
-    CHECK(strstr(body, "\"type\":\"k8s_container\"") != NULL);
-    CHECK(strstr(body, "\"project_id\":\"it-project\"") != NULL);
-    CHECK(strstr(body, "\"cluster_name\":\"it-cluster\"") != NULL);
-    CHECK(strstr(body, "\"location\":\"europe-west3\"") != NULL);
-    CHECK(strstr(body, "\"namespace_name\":\"prod\"") != NULL);
-    CHECK(strstr(body, "\"pod_name\":\"api-0\"") != NULL);
-    CHECK(strstr(body, "\"container_name\":\"app\"") != NULL);
+    CHECK(strstr(body, "\"logName\":\"projects/it-project/logs/stdout\"") != nullptr);
+    CHECK(strstr(body, "\"type\":\"k8s_container\"") != nullptr);
+    CHECK(strstr(body, "\"project_id\":\"it-project\"") != nullptr);
+    CHECK(strstr(body, "\"cluster_name\":\"it-cluster\"") != nullptr);
+    CHECK(strstr(body, "\"location\":\"europe-west3\"") != nullptr);
+    CHECK(strstr(body, "\"namespace_name\":\"prod\"") != nullptr);
+    CHECK(strstr(body, "\"pod_name\":\"api-0\"") != nullptr);
+    CHECK(strstr(body, "\"container_name\":\"app\"") != nullptr);
 
-    CHECK(strstr(body, "\"insertId\":") != NULL);
-    CHECK(strstr(body, "\"textPayload\":\"hello from the cloud logging sink\"") != NULL);
+    CHECK(strstr(body, "\"insertId\":") != nullptr);
+    CHECK(strstr(body, "\"textPayload\":\"hello from the cloud logging sink\"") != nullptr);
 
     /* And it got there having asked for a token exactly once: the facts and
      * the credential are fetched, not fetched per batch. */
@@ -3603,31 +3603,31 @@ static void scenario_gcp_http_request(void)
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
     /* The request, in Cloud Logging's own shape. */
-    CHECK(strstr(body, "\"httpRequest\":{") != NULL);
-    CHECK(strstr(body, "\"requestMethod\":\"GET\"") != NULL);
-    CHECK(strstr(body, "\"requestUrl\":\"/boom\"") != NULL);
-    CHECK(strstr(body, "\"protocol\":\"HTTP/1.1\"") != NULL);
-    CHECK(strstr(body, "\"userAgent\":\"curl/8.14.1\"") != NULL);
+    CHECK(strstr(body, "\"httpRequest\":{") != nullptr);
+    CHECK(strstr(body, "\"requestMethod\":\"GET\"") != nullptr);
+    CHECK(strstr(body, "\"requestUrl\":\"/boom\"") != nullptr);
+    CHECK(strstr(body, "\"protocol\":\"HTTP/1.1\"") != nullptr);
+    CHECK(strstr(body, "\"userAgent\":\"curl/8.14.1\"") != nullptr);
     /* A bare number, because status is an int32. */
-    CHECK(strstr(body, "\"status\":503") != NULL);
+    CHECK(strstr(body, "\"status\":503") != nullptr);
     /* Sizes are int64, which proto3 JSON writes as strings. */
-    CHECK(strstr(body, "\"requestSize\":\"12\"") != NULL);
-    CHECK(strstr(body, "\"responseSize\":\"34\"") != NULL);
+    CHECK(strstr(body, "\"requestSize\":\"12\"") != nullptr);
+    CHECK(strstr(body, "\"responseSize\":\"34\"") != nullptr);
     /* Envoy's milliseconds, as the Duration the API asks for. */
-    CHECK(strstr(body, "\"latency\":\"0.147s\"") != NULL);
+    CHECK(strstr(body, "\"latency\":\"0.147s\"") != nullptr);
 
     /* Mapped fields left the payload; the ones with no home in httpRequest
      * stayed, and the message is still the whole line. */
-    CHECK(strstr(body, "\"response_code\"") == NULL);
-    CHECK(strstr(body, "\"user_agent\"") == NULL);
-    CHECK(strstr(body, "\"response_flags\":\"UF\"") != NULL);
-    CHECK(strstr(body, "\"message\":\"[2026-08-22T13:21:06.564Z] ") != NULL);
+    CHECK(strstr(body, "\"response_code\"") == nullptr);
+    CHECK(strstr(body, "\"user_agent\"") == nullptr);
+    CHECK(strstr(body, "\"response_flags\":\"UF\"") != nullptr);
+    CHECK(strstr(body, "\"message\":\"[2026-08-22T13:21:06.564Z] ") != nullptr);
 
     /* The node, under the name a managed cluster uses for it. */
-    CHECK(strstr(body, "\"compute.googleapis.com/resource_name\":\"it-node\"") != NULL);
+    CHECK(strstr(body, "\"compute.googleapis.com/resource_name\":\"it-node\"") != nullptr);
 
     /* A 5xx access log is an error, which is severity rather than payload. */
-    CHECK(strstr(body, "\"severity\":\"ERROR\"") != NULL);
+    CHECK(strstr(body, "\"severity\":\"ERROR\"") != nullptr);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -3662,19 +3662,19 @@ static void scenario_gcp_label_fields(void)
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
     /* Indexed, beside the labels the file already contributes. */
-    CHECK(strstr(body, "\"response_code\":\"503\"") != NULL);
-    CHECK(strstr(body, "\"tenant\":\"acme\"") != NULL);
-    CHECK(strstr(body, "\"compute.googleapis.com/resource_name\":\"it-node\"") != NULL);
+    CHECK(strstr(body, "\"response_code\":\"503\"") != nullptr);
+    CHECK(strstr(body, "\"tenant\":\"acme\"") != nullptr);
+    CHECK(strstr(body, "\"compute.googleapis.com/resource_name\":\"it-node\"") != nullptr);
 
     /* A status is still a status: the same field is the request's, as a
      * number, and the severity that follows from it. */
-    CHECK(strstr(body, "\"status\":503") != NULL);
-    CHECK(strstr(body, "\"severity\":\"ERROR\"") != NULL);
+    CHECK(strstr(body, "\"status\":503") != nullptr);
+    CHECK(strstr(body, "\"severity\":\"ERROR\"") != nullptr);
 
     /* What was not asked for stays an ordinary payload field, and the
      * promoted ones are not repeated there. */
-    CHECK(strstr(body, "\"note\":\"kept\"") != NULL);
-    CHECK(strstr(body, "\"jsonPayload\":{\"message\":\"served\"") != NULL);
+    CHECK(strstr(body, "\"note\":\"kept\"") != nullptr);
+    CHECK(strstr(body, "\"jsonPayload\":{\"message\":\"served\"") != nullptr);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -3712,29 +3712,29 @@ static void scenario_gcp_numeric_payload_fields(void)
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
     /* Compared, not matched. */
-    CHECK(strstr(body, "\"code\":503") != NULL);
-    CHECK(strstr(body, "\"took\":31.25") != NULL);
-    CHECK(strstr(body, "\"below\":-2") != NULL);
-    CHECK(strstr(body, "\"zero\":0") != NULL);
-    CHECK(strstr(body, "\"ok\":true") != NULL);
-    CHECK(strstr(body, "\"off\":false") != NULL);
+    CHECK(strstr(body, "\"code\":503") != nullptr);
+    CHECK(strstr(body, "\"took\":31.25") != nullptr);
+    CHECK(strstr(body, "\"below\":-2") != nullptr);
+    CHECK(strstr(body, "\"zero\":0") != nullptr);
+    CHECK(strstr(body, "\"ok\":true") != nullptr);
+    CHECK(strstr(body, "\"off\":false") != nullptr);
 
     /* A null is not lifted at all by default -- parse.json.lift_nulls is off,
      * because a line saying it has nothing costs the same to carry as one
      * saying something. So the key is absent, not null and not "null". */
-    CHECK(strstr(body, "\"absent\"") == NULL);
+    CHECK(strstr(body, "\"absent\"") == nullptr);
 
     /* A string that merely spells it is a string and survives, because the
      * decision is made at the lift where the type is still known. */
-    CHECK(strstr(body, "\"spelled\":\"null\"") != NULL);
+    CHECK(strstr(body, "\"spelled\":\"null\"") != nullptr);
 
     /* Left alone, each for its own reason: a leading zero is an identifier,
      * twenty digits do not survive a double, and a unit is not a number. */
-    CHECK(strstr(body, "\"order\":\"007\"") != NULL);
-    CHECK(strstr(body, "\"trace\":\"12345678901234567890\"") != NULL);
-    CHECK(strstr(body, "\"dur\":\"31.2ms\"") != NULL);
-    CHECK(strstr(body, "\"sci\":\"1e5\"") != NULL);
-    CHECK(strstr(body, "\"ver\":\"1.2.3\"") != NULL);
+    CHECK(strstr(body, "\"order\":\"007\"") != nullptr);
+    CHECK(strstr(body, "\"trace\":\"12345678901234567890\"") != nullptr);
+    CHECK(strstr(body, "\"dur\":\"31.2ms\"") != nullptr);
+    CHECK(strstr(body, "\"sci\":\"1e5\"") != nullptr);
+    CHECK(strstr(body, "\"ver\":\"1.2.3\"") != nullptr);
 
     /* The server took it, which is the part a hand-built JSON number can get
      * wrong in a way no assertion above would notice. */
@@ -3802,12 +3802,12 @@ static void scenario_gcp_duplicate_payload_keys(void)
     CHECK_U64(count_substr(body, "\"trip\":"), 1);
 
     /* And it is the first one that survived. */
-    CHECK(strstr(body, "\"--source\":\"a\"") != NULL);
-    CHECK(strstr(body, "\"--source\":\"b\"") == NULL);
-    CHECK(strstr(body, "\"trip\":1") != NULL);
+    CHECK(strstr(body, "\"--source\":\"a\"") != nullptr);
+    CHECK(strstr(body, "\"--source\":\"b\"") == nullptr);
+    CHECK(strstr(body, "\"trip\":1") != nullptr);
 
     /* The field that was not repeated is untouched. */
-    CHECK(strstr(body, "\"keep\":\"x\"") != NULL);
+    CHECK(strstr(body, "\"keep\":\"x\"") != nullptr);
 
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
@@ -3865,9 +3865,9 @@ static void scenario_gcp_lift_nulls(void)
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
     /* Present, and a null rather than the text of one. */
-    CHECK(strstr(body, "\"absent\":null") != NULL);
-    CHECK(strstr(body, "\"absent\":\"null\"") == NULL);
-    CHECK(strstr(body, "\"kept\":\"x\"") != NULL);
+    CHECK(strstr(body, "\"absent\":null") != nullptr);
+    CHECK(strstr(body, "\"absent\":\"null\"") == nullptr);
+    CHECK(strstr(body, "\"kept\":\"x\"") != nullptr);
 
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
@@ -3901,9 +3901,9 @@ static void scenario_gcp_labels_stay_strings(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    CHECK(strstr(body, "\"code\":\"503\"") != NULL);  /* the label, quoted */
-    CHECK(strstr(body, "\"code\":503") == NULL);      /* and nowhere bare */
-    CHECK(strstr(body, "\"other\":7") != NULL);       /* the payload, bare */
+    CHECK(strstr(body, "\"code\":\"503\"") != nullptr);  /* the label, quoted */
+    CHECK(strstr(body, "\"code\":503") == nullptr);      /* and nowhere bare */
+    CHECK(strstr(body, "\"other\":7") != nullptr);       /* the payload, bare */
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -3937,14 +3937,14 @@ static void scenario_gcp_severity_vocabulary(void)
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
     /* TRACE has no Cloud Logging spelling; DEBUG is the floor. */
-    CHECK(strstr(body, "\"severity\":\"DEBUG\"") != NULL);
-    CHECK(strstr(body, "\"severity\":\"TRACE\"") == NULL);
+    CHECK(strstr(body, "\"severity\":\"DEBUG\"") != nullptr);
+    CHECK(strstr(body, "\"severity\":\"TRACE\"") == nullptr);
 
     /* Exactly one entry carries a severity: the prose line carries none. */
     const char *at = strstr(body, "\"severity\":");
-    CHECK(at != NULL);
-    CHECK(at && strstr(at + 1, "\"severity\":") == NULL);
-    CHECK(strstr(body, "just prose, no level anywhere") != NULL);
+    CHECK(at != nullptr);
+    CHECK(at && strstr(at + 1, "\"severity\":") == nullptr);
+    CHECK(strstr(body, "just prose, no level anywhere") != nullptr);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -3987,8 +3987,8 @@ static void scenario_gcp_drops_an_oversized_entry(void)
 
     static char body[512 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
-    CHECK(strstr(body, "before the big one") != NULL);
-    CHECK(strstr(body, "after the big one") != NULL);
+    CHECK(strstr(body, "before the big one") != nullptr);
+    CHECK(strstr(body, "after the big one") != nullptr);
 
     /* And the agent said which one it was, rather than letting the API say
      * it for the whole batch. */
@@ -4029,13 +4029,13 @@ static void scenario_gcp_insert_id_survives_a_restart(void)
     static char first[64 * 1024];
     CHECK(it_stub_last_body(&g.api, first, sizeof(first)) > 0);
     char *id_at = strstr(first, "\"insertId\":\"");
-    CHECK(id_at != NULL);
+    CHECK(id_at != nullptr);
     char id[192];
     id[0] = '\0';
     if (id_at) {
         id_at += strlen("\"insertId\":\"");
         char *end = strchr(id_at, '"');
-        CHECK(end != NULL);
+        CHECK(end != nullptr);
         if (end && (size_t)(end - id_at) < sizeof(id)) {
             memcpy(id, id_at, (size_t)(end - id_at));
             id[end - id_at] = '\0';
@@ -4053,9 +4053,9 @@ static void scenario_gcp_insert_id_survives_a_restart(void)
 
     static char second[64 * 1024];
     CHECK(it_stub_last_body(&g.api, second, sizeof(second)) > 0);
-    CHECK(strstr(second, "replay me") != NULL);
+    CHECK(strstr(second, "replay me") != nullptr);
     if (id[0])
-        CHECK(strstr(second, id) != NULL);
+        CHECK(strstr(second, id) != nullptr);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -4089,15 +4089,15 @@ static void scenario_gcp_label_fields_absent_and_empty(void)
     /* Neither entry's labels gained a tenant: the object closes on the node
      * label, which is all the file itself contributed. */
     CHECK(strstr(body, "\"labels\":{\"compute.googleapis.com/resource_name\":\"it-node\"}") !=
-          NULL);
+          nullptr);
     CHECK(strstr(body, "\"labels\":{\"compute.googleapis.com/resource_name\":\"it-node\","
-                       "\"tenant\"") == NULL);
+                       "\"tenant\"") == nullptr);
 
     /* The empty one is still a field, because a payload records what the
      * application wrote. Only the index is spared it. */
-    CHECK(strstr(body, "\"tenant\":\"\"") != NULL);
-    CHECK(strstr(body, "no tenant here") != NULL);
-    CHECK(strstr(body, "empty tenant") != NULL);
+    CHECK(strstr(body, "\"tenant\":\"\"") != nullptr);
+    CHECK(strstr(body, "no tenant here") != nullptr);
+    CHECK(strstr(body, "empty tenant") != nullptr);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -4130,10 +4130,10 @@ static void scenario_gcp_escapes_hostile_bytes(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    CHECK(strstr(body, "say \\\"hi\\\" \\\\ here\\t") != NULL);
+    CHECK(strstr(body, "say \\\"hi\\\" \\\\ here\\t") != nullptr);
     /* The undecodable byte became the replacement character rather than
      * travelling as itself. */
-    CHECK(strstr(body, "\xEF\xBF\xBD") != NULL);
+    CHECK(strstr(body, "\xEF\xBF\xBD") != nullptr);
 
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
@@ -4169,9 +4169,9 @@ static void scenario_gcp_http_request_not_invented(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    CHECK(strstr(body, "\"httpRequest\"") == NULL);
-    CHECK(strstr(body, "\"duration\":\"31.2ms\"") != NULL);
-    CHECK(strstr(body, "\"user_agent\":\"internal\"") != NULL);
+    CHECK(strstr(body, "\"httpRequest\"") == nullptr);
+    CHECK(strstr(body, "\"duration\":\"31.2ms\"") != nullptr);
+    CHECK(strstr(body, "\"user_agent\":\"internal\"") != nullptr);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -4247,14 +4247,14 @@ static void scenario_gcp_json_and_severity(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    CHECK(strstr(body, "\"logName\":\"projects/it-project/logs/stderr\"") != NULL);
+    CHECK(strstr(body, "\"logName\":\"projects/it-project/logs/stderr\"") != nullptr);
     /* "warn" is what the application wrote; WARNING is what the API calls it. */
-    CHECK(strstr(body, "\"severity\":\"WARNING\"") != NULL);
-    CHECK(strstr(body, "\"jsonPayload\":{\"message\":\"disk filling up\"") != NULL);
+    CHECK(strstr(body, "\"severity\":\"WARNING\"") != nullptr);
+    CHECK(strstr(body, "\"jsonPayload\":{\"message\":\"disk filling up\"") != nullptr);
     /* A number, not the text of one: the application wrote 7 and a filter
      * asking for less than ten has to be able to find it. */
-    CHECK(strstr(body, "\"free_pct\":7") != NULL);
-    CHECK(strstr(body, "\"textPayload\"") == NULL);
+    CHECK(strstr(body, "\"free_pct\":7") != nullptr);
+    CHECK(strstr(body, "\"textPayload\"") == nullptr);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -4318,13 +4318,13 @@ static void scenario_gcp_record_markers(void)
     static char body[128 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    CHECK(strstr(body, "\"reassembled\":\"true\"") != NULL);
-    CHECK(strstr(body, "\"truncated\":\"true\"") != NULL);
+    CHECK(strstr(body, "\"reassembled\":\"true\"") != nullptr);
+    CHECK(strstr(body, "\"truncated\":\"true\"") != nullptr);
     /* The count, not a flag. */
-    CHECK(strstr(body, "\"joined_lines\":\"4\"") != NULL);
+    CHECK(strstr(body, "\"joined_lines\":\"4\"") != nullptr);
     /* And an entry that needed none of them says none of them: a label is
      * billed volume on every entry that carries one. */
-    CHECK(strstr(body, "\"joined\":") == NULL);
+    CHECK(strstr(body, "\"joined\":") == nullptr);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -4527,10 +4527,10 @@ static void scenario_gcp_config_overrides_metadata(void)
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
-    CHECK(strstr(body, "\"logName\":\"projects/my-project/logs/stdout\"") != NULL);
-    CHECK(strstr(body, "\"cluster_name\":\"my-cluster\"") != NULL);
-    CHECK(strstr(body, "\"location\":\"us-central1\"") != NULL);
-    CHECK(strstr(body, "it-project") == NULL);
+    CHECK(strstr(body, "\"logName\":\"projects/my-project/logs/stdout\"") != nullptr);
+    CHECK(strstr(body, "\"cluster_name\":\"my-cluster\"") != nullptr);
+    CHECK(strstr(body, "\"location\":\"us-central1\"") != nullptr);
+    CHECK(strstr(body, "it-project") == nullptr);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -4579,7 +4579,7 @@ static void scenario_json_lift_fields_off(void)
          * is also close enough to what everything else expects. */
         CHECK_STR(sev ? sev : "", "ERROR");
         CHECK_STR(msg ? msg : "", "boom");
-        CHECK(strstr(l.line[0], "request_id") == NULL);
+        CHECK(strstr(l.line[0], "request_id") == nullptr);
         free(sev);
         free(msg);
         it_free_lines(&l);
@@ -4660,7 +4660,7 @@ static void scenario_json_field_caps(void)
 
         it_lines l = it_read_lines(e.out);
         /* And nothing long enough to have been kept whole. */
-        CHECK(strstr(l.line[0], "0123456789abcdef0123456789abcdef") == NULL);
+        CHECK(strstr(l.line[0], "0123456789abcdef0123456789abcdef") == nullptr);
         it_free_lines(&l);
     }
 
@@ -4732,7 +4732,7 @@ static void scenario_json_severity_spellings(void)
                 CHECK_STR(s ? s : "", "CRITICAL");
             /* A word nobody uses means "no severity", not "info". */
             if (m && strcmp(m, "e") == 0)
-                CHECK(s == NULL);
+                CHECK(s == nullptr);
             free(m);
             free(s);
         }
@@ -6072,22 +6072,22 @@ static void scenario_health_endpoints(void)
     env_start_config(&e);
 
     char *healthz = it_http_get(e.port, "/healthz");
-    CHECK(healthz != NULL);
+    CHECK(healthz != nullptr);
     if (healthz)
-        CHECK(strstr(healthz, "200") != NULL);
+        CHECK(strstr(healthz, "200") != nullptr);
     free(healthz);
 
     char *readyz = it_http_get(e.port, "/readyz");
-    CHECK(readyz != NULL);
+    CHECK(readyz != nullptr);
     if (readyz)
-        CHECK(strstr(readyz, "200") != NULL);
+        CHECK(strstr(readyz, "200") != nullptr);
     free(readyz);
 
     /* Something that does not exist is a 404, not a crash and not a 200. */
     char *nope = it_http_get(e.port, "/nope");
-    CHECK(nope != NULL);
+    CHECK(nope != nullptr);
     if (nope)
-        CHECK(strstr(nope, "404") != NULL);
+        CHECK(strstr(nope, "404") != nullptr);
     free(nope);
 
     env_stop(&e);
@@ -6799,7 +6799,7 @@ static void scenario_k8s_unavailable_degrades(void)
     CHECK(l.count > 0);
     if (l.count) {
         char *app = it_json_str(l.line[0], "app");
-        CHECK(app == NULL); /* not "unknown", not empty: simply absent */
+        CHECK(app == nullptr); /* not "unknown", not empty: simply absent */
         free(app);
     }
     it_free_lines(&l);
@@ -7124,7 +7124,7 @@ static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/cp.yaml", e->root);
     FILE *f = fopen(path, "we");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (!f)
         return -1;
     /* Sinks and routes are ignored in this mode -- it never reads a log -- but
@@ -7156,7 +7156,7 @@ static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
     char *const argv[] = {
         (char *)g_binary, (char *)"--control-plane", (char *)"-c", path,
         (char *)"-a",     addr,                      (char *)"-l", (char *)"warn",
-        NULL,
+        nullptr,
     };
     if (it_spawn(proc, argv, e->errlog) != 0) {
         test_failf(__FILE__, __LINE__, "cannot start the control plane");
@@ -7246,7 +7246,7 @@ static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, co
 
 static bool cp_env_start(env *e, cp_env *ce, const char *seed_overrides, const char *poll)
 {
-    return cp_env_start_full(e, ce, seed_overrides, poll, NULL);
+    return cp_env_start_full(e, ce, seed_overrides, poll, nullptr);
 }
 
 static void cp_env_stop(cp_env *ce)
@@ -7389,7 +7389,7 @@ static void scenario_override_saved_through_the_page(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce, NULL, "1s")) {
+    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
         env_done(&e);
         return;
     }
@@ -7419,7 +7419,7 @@ static void scenario_override_saved_through_the_page(void)
     /* Stored. The page's view and the cluster's state are the same object. */
     char held[4096] = { 0 };
     it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "noisy-0") != NULL);
+    CHECK(strstr(held, "noisy-0") != nullptr);
 
     /* And pushed, without the agent reconnecting. */
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
@@ -7465,13 +7465,13 @@ static void scenario_override_refuses_a_catchall(void)
                                 "    action: drop\n",
                                 &status);
     CHECK_U64(status, 400);
-    CHECK(resp && strstr(resp, "shadow") != NULL);
+    CHECK(resp && strstr(resp, "shadow") != nullptr);
     free(resp);
 
     /* Refused means unchanged, not partly applied. */
     char held[4096] = { 0 };
     it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "noisy-0") != NULL);
+    CHECK(strstr(held, "noisy-0") != nullptr);
 
     /* Nonsense is refused the same way, and says where. */
     resp = it_http_send(ce.ui, "PUT", "/api/overrides", "overrides: [oops\n", &status);
@@ -7523,14 +7523,14 @@ static void scenario_override_conflict_is_reported(void)
                                 "    action: drop\n",
                                 &status);
     CHECK_U64(status, 409);
-    CHECK(resp && strstr(resp, "somebody else") != NULL);
+    CHECK(resp && strstr(resp, "somebody else") != nullptr);
     free(resp);
 
     /* The other writer's document is still the one that stands. */
     char held[4096] = { 0 };
     it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "other-0") != NULL);
-    CHECK(strstr(held, "mine-0") == NULL);
+    CHECK(strstr(held, "other-0") != nullptr);
+    CHECK(strstr(held, "mine-0") == nullptr);
 
     cp_env_stop(&ce);
     env_done(&e);
@@ -7619,7 +7619,7 @@ static void scenario_agent_keeps_rules_it_can_still_run(void)
                                 "    sinks: [nowhere]\n",
                                 &status);
     CHECK_U64(status, 400);
-    CHECK(resp && strstr(resp, "not configured") != NULL);
+    CHECK(resp && strstr(resp, "not configured") != nullptr);
     free(resp);
 
     /* So the document that reaches a node and cannot be run there arrives the
@@ -7773,7 +7773,7 @@ static void scenario_override_refuses_a_bad_length(void)
     /* Refused means the rule that was there is still there. */
     char held[4096] = { 0 };
     it_stub_configmap(&ce.api, held, sizeof(held));
-    CHECK(strstr(held, "noisy-0") != NULL);
+    CHECK(strstr(held, "noisy-0") != nullptr);
 
     cp_env_stop(&ce);
     env_done(&e);
@@ -7798,7 +7798,7 @@ static void scenario_override_priority_places_the_rule(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce, NULL, "1s")) {
+    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
         env_done(&e);
         return;
     }
@@ -7888,7 +7888,7 @@ static void scenario_override_expression(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce, NULL, "1s")) {
+    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
         env_done(&e);
         return;
     }
@@ -7934,7 +7934,7 @@ static void scenario_override_expression(void)
                         "    action: drop\n",
                         &status);
     CHECK_U64(status, 400);
-    CHECK(resp && strstr(resp, "not a severity") != NULL);
+    CHECK(resp && strstr(resp, "not a severity") != nullptr);
     free(resp);
 
     env_stop(&e);
@@ -8008,8 +8008,8 @@ static void scenario_cp_restarts_when_stale(void)
     CHECK(fan > 0);
 
     int   status = 0;
-    char *health = it_http_send(tel, "GET", "/healthz", NULL, &status);
-    CHECK(health != NULL);
+    char *health = it_http_send(tel, "GET", "/healthz", nullptr, &status);
+    CHECK(health != nullptr);
     CHECK_U64((uint64_t)status, 200);
     free(health);
 
@@ -8023,7 +8023,7 @@ static void scenario_cp_restarts_when_stale(void)
      * asked to be replaced, not choosing to stop. */
     bool refused = false;
     for (int waited = 0; waited < 15000 && !refused; waited += 250) {
-        free(it_http_send(tel, "GET", "/healthz", NULL, &status));
+        free(it_http_send(tel, "GET", "/healthz", nullptr, &status));
         refused = status == 503;
         if (!refused)
             it_sleep_ms(250);
@@ -8042,7 +8042,7 @@ static void scenario_cp_restarts_when_stale(void)
     it_stub_respond(&api, 200);
     bool recovered = false;
     for (int waited = 0; waited < 20000 && !recovered; waited += 250) {
-        free(it_http_send(tel, "GET", "/healthz", NULL, &status));
+        free(it_http_send(tel, "GET", "/healthz", nullptr, &status));
         recovered = status == 200;
         if (!recovered)
             it_sleep_ms(250);
@@ -8096,8 +8096,8 @@ static void scenario_k8s_staleness_is_visible(void)
      * a fleet that was enriching from an old cache is left with no control
      * plane to subscribe to at all. */
     int   status = 0;
-    char *health = it_http_send(tel, "GET", "/healthz", NULL, &status);
-    CHECK(health != NULL);
+    char *health = it_http_send(tel, "GET", "/healthz", nullptr, &status);
+    CHECK(health != nullptr);
     CHECK_U64((uint64_t)status, 200);
     free(health);
 
@@ -8175,38 +8175,38 @@ static void scenario_cp_ui_state_describes_the_rules(void)
     }
 
     char *body = it_http_get(ce.ui, "/api/state");
-    CHECK(body != NULL);
+    CHECK(body != nullptr);
     if (body) {
-        CHECK(strstr(body, " 200 ") != NULL);
-        CHECK(strstr(body, "\"overrides\":{\"text\":") != NULL);
-        CHECK(strstr(body, "\"rules\":[") != NULL);
-        CHECK(strstr(body, "noisy-0") != NULL);
-        CHECK(strstr(body, "*heartbeat*") != NULL);
-        CHECK(strstr(body, "\"cluster\":{\"pods\":") != NULL);
+        CHECK(strstr(body, " 200 ") != nullptr);
+        CHECK(strstr(body, "\"overrides\":{\"text\":") != nullptr);
+        CHECK(strstr(body, "\"rules\":[") != nullptr);
+        CHECK(strstr(body, "noisy-0") != nullptr);
+        CHECK(strstr(body, "*heartbeat*") != nullptr);
+        CHECK(strstr(body, "\"cluster\":{\"pods\":") != nullptr);
         free(body);
     }
 
     /* The page itself, so a browser gets something rather than a 404. */
     char *page = it_http_get(ce.ui, "/");
-    CHECK(page != NULL);
+    CHECK(page != nullptr);
     if (page) {
-        CHECK(strstr(page, " 200 ") != NULL);
-        CHECK(strstr(page, "<") != NULL);
+        CHECK(strstr(page, " 200 ") != nullptr);
+        CHECK(strstr(page, "<") != nullptr);
         /* Its escaper is used in attribute position -- the datalist options and
          * the sink checkboxes are `value='...'` -- and a sink name is whatever
          * a subscriber's query string said it was. textContent -> innerHTML is
          * the text-node serialisation and leaves quotes alone, so the escaper
          * has to take them itself or such a name closes the attribute and
          * everything after it is markup. */
-        CHECK(strstr(page, "&#39;") != NULL);
-        CHECK(strstr(page, "&quot;") != NULL);
+        CHECK(strstr(page, "&#39;") != nullptr);
+        CHECK(strstr(page, "&quot;") != nullptr);
         free(page);
     }
 
     char *missing = it_http_get(ce.ui, "/api/nope");
-    CHECK(missing != NULL);
+    CHECK(missing != nullptr);
     if (missing) {
-        CHECK(strstr(missing, " 404 ") != NULL);
+        CHECK(strstr(missing, " 404 ") != nullptr);
         free(missing);
     }
 
@@ -8222,7 +8222,7 @@ static void scenario_cp_ui_validate_verdicts(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce, NULL, "1s")) {
+    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
         env_done(&e);
         return;
     }
@@ -8231,25 +8231,25 @@ static void scenario_cp_ui_validate_verdicts(void)
     char *good   = it_http_send(ce.ui, "POST", "/api/validate",
                                 "overrides:\n  - match: {pod: api-0}\n    action: drop\n",
                                 &status);
-    CHECK(good != NULL);
+    CHECK(good != nullptr);
     CHECK_U64((uint64_t)status, 200);
     if (good) {
-        CHECK(strstr(good, "rule(s)") != NULL);
+        CHECK(strstr(good, "rule(s)") != nullptr);
         free(good);
     }
 
     char *bad = it_http_send(ce.ui, "POST", "/api/validate",
                              "overrides:\n  - match: {pod: api-0}\n    action: explode\n",
                              &status);
-    CHECK(bad != NULL);
+    CHECK(bad != nullptr);
     CHECK_U64((uint64_t)status, 400);
     if (bad) {
-        CHECK(strstr(bad, "error") != NULL);
+        CHECK(strstr(bad, "error") != nullptr);
         free(bad);
     }
 
-    char *wrong_verb = it_http_send(ce.ui, "GET", "/api/overrides", NULL, &status);
-    CHECK(wrong_verb != NULL);
+    char *wrong_verb = it_http_send(ce.ui, "GET", "/api/overrides", nullptr, &status);
+    CHECK(wrong_verb != nullptr);
     CHECK_U64((uint64_t)status, 405);
     free(wrong_verb);
 
@@ -8282,16 +8282,16 @@ static void scenario_cp_ui_explains_a_pod(void)
     int   status = 0;
     char *body =
         it_http_send(ce.ui, "POST", "/api/explain?ns=prod&pod=api-0&container=app", "", &status);
-    CHECK(body != NULL);
+    CHECK(body != nullptr);
     CHECK_U64((uint64_t)status, 200);
     if (body) {
-        CHECK(strstr(body, "\"tableKnown\":false") != NULL);
-        CHECK(strstr(body, "\"pods\":") != NULL);
+        CHECK(strstr(body, "\"tableKnown\":false") != nullptr);
+        CHECK(strstr(body, "\"pods\":") != nullptr);
         free(body);
     }
 
-    char *wrong_verb = it_http_send(ce.ui, "GET", "/api/explain", NULL, &status);
-    CHECK(wrong_verb != NULL);
+    char *wrong_verb = it_http_send(ce.ui, "GET", "/api/explain", nullptr, &status);
+    CHECK(wrong_verb != nullptr);
     CHECK_U64((uint64_t)status, 405);
     free(wrong_verb);
 
@@ -8305,7 +8305,7 @@ static void scenario_page_reports_the_fleet(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start(&e, &ce, NULL, "1s")) {
+    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
         env_done(&e);
         return;
     }
@@ -8317,21 +8317,21 @@ static void scenario_page_reports_the_fleet(void)
     CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
 
     char *page = it_http_get(ce.ui, "/");
-    CHECK(page && strstr(page, "logagent control plane") != NULL);
+    CHECK(page && strstr(page, "logagent control plane") != nullptr);
     /* Self-contained: a control plane may have no route off the cluster. */
-    CHECK(page && strstr(page, "http://") == NULL);
-    CHECK(page && strstr(page, "https://") == NULL);
+    CHECK(page && strstr(page, "http://") == nullptr);
+    CHECK(page && strstr(page, "https://") == nullptr);
     free(page);
 
     char *state = it_http_get(ce.ui, "/api/state");
-    CHECK(state != NULL);
+    CHECK(state != nullptr);
     if (state) {
         /* The node it learned from the connection, and the sink names the
          * agent reported -- neither of which this process is configured with. */
-        CHECK(strstr(state, "test-node") != NULL);
-        CHECK(strstr(state, "\"out\"") != NULL);
-        CHECK(strstr(state, "\"prod\"") != NULL);
-        CHECK(strstr(state, "\"app\"") != NULL); /* a label key, for the picker */
+        CHECK(strstr(state, "test-node") != nullptr);
+        CHECK(strstr(state, "\"out\"") != nullptr);
+        CHECK(strstr(state, "\"prod\"") != nullptr);
+        CHECK(strstr(state, "\"app\"") != nullptr); /* a label key, for the picker */
         free(state);
     }
 
@@ -9004,7 +9004,7 @@ static void scenario_filter_refuses_record_scope(void)
                "  - { match: {}, sinks: [out] }\n",
                e.out);
 
-    char *const argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config, NULL };
+    char *const argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config, nullptr };
     it_proc     proc   = { 0 };
     CHECK(it_spawn(&proc, argv, e.errlog) == 0);
     CHECK_U64((unsigned long long)it_wait(&proc, 5000), 1);
@@ -9407,7 +9407,7 @@ static void scenario_multiline_rule_refuses_metadata(void)
                "  - { match: {}, sinks: [out] }\n",
                e.out);
 
-    char *const argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config, NULL };
+    char *const argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config, nullptr };
     it_proc     proc   = { 0 };
     CHECK(it_spawn(&proc, argv, e.errlog) == 0);
     CHECK_U64((unsigned long long)it_wait(&proc, 5000), 1);
@@ -9952,7 +9952,7 @@ static void scenario_cp_snapshot_larger_than_the_buffer(void)
 /* SIGHUP must not be fatal to a control plane.
  *
  * The signal is handled in both roles, but a reload reconfigures parts a
- * control plane never builds -- the first of them a pipeline that is NULL. One
+ * control plane never builds -- the first of them a pipeline that is nullptr. One
  * signal, and the process is gone; and a container that dies on a signal
  * somebody sends by hand, or a config-reloader sidecar sends on a schedule,
  * takes every subscription in the cluster with it. */
@@ -9997,7 +9997,7 @@ static void scenario_logconfig_routes_by_label(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start_full(&e, &ce, NULL, "1s", LC_LIST_APP("alt"))) {
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s", LC_LIST_APP("alt"))) {
         env_done(&e);
         return;
     }
@@ -10099,7 +10099,7 @@ static void scenario_agent_remembers_logconfig_across_a_restart(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start_full(&e, &ce, NULL, "1s", LC_LIST_NS("alt"))) {
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s", LC_LIST_NS("alt"))) {
         env_done(&e);
         return;
     }
@@ -10141,7 +10141,7 @@ static void scenario_logconfig_unknown_sink_refused(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start_full(&e, &ce, NULL, "1s", LC_LIST_APP("nowhere"))) {
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s", LC_LIST_APP("nowhere"))) {
         env_done(&e);
         return;
     }
@@ -10179,7 +10179,7 @@ static void scenario_logconfig_cleared_reverts(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start_full(&e, &ce, NULL, "1s", LC_LIST_APP("alt"))) {
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s", LC_LIST_APP("alt"))) {
         env_done(&e);
         return;
     }
@@ -10230,7 +10230,7 @@ static void scenario_logconfig_collect_off_stops_reading(void)
 
     cp_env ce = { 0 };
     /* Present but empty, so the collect rule can arrive mid-run. */
-    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s",
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":[]}")) {
         env_done(&e);
@@ -10305,7 +10305,7 @@ static void scenario_logconfig_collect_on_reincludes(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s",
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
                            "{\"metadata\":{\"uid\":\"lc-on\",\"namespace\":\"prod\","
@@ -10357,7 +10357,7 @@ static void scenario_logconfig_collect_defers_on_labels(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s",
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
                            "{\"metadata\":{\"uid\":\"lc-sel\",\"namespace\":\"prod\","
@@ -10417,7 +10417,7 @@ static void scenario_logconfig_multiline_by_label(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s",
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
                            "{\"metadata\":{\"uid\":\"lc-ml\",\"namespace\":\"prod\","
@@ -10492,7 +10492,7 @@ static void scenario_logconfig_text_by_match(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s",
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
                            "{\"metadata\":{\"uid\":\"lc-tx\",\"namespace\":\"prod\","
@@ -10536,7 +10536,7 @@ static void scenario_logconfig_auto_detects_formats(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s",
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
                            "{\"metadata\":{\"uid\":\"lc-auto\",\"namespace\":\"logagent-ns\","
@@ -10592,7 +10592,7 @@ static void scenario_auto_locks_streams_apart(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s",
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
                            "{\"metadata\":{\"uid\":\"lc-auto\",\"namespace\":\"logagent-ns\","
@@ -10656,7 +10656,7 @@ static void scenario_auto_joins_node_stacks(void)
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start_full(&e, &ce, NULL, "1s",
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s",
                            "{\"kind\":\"LogConfigList\","
                            "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
                            "{\"metadata\":{\"uid\":\"lc-auto\",\"namespace\":\"logagent-ns\","
@@ -10783,9 +10783,9 @@ static void scenario_prose_between_voices_changes_nothing(void)
             char *s = it_json_str(l.line[i], "severity");
             /* The prose keeps its bytes and gains no severity... */
             if (m && strcmp(m, "   Hello!") == 0)
-                CHECK(s == NULL);
+                CHECK(s == nullptr);
             if (m && strcmp(m, "just some words again") == 0)
-                CHECK(s == NULL);
+                CHECK(s == nullptr);
             /* ...and the structured lines around it stay structured. */
             if (m && strcmp(m, "first structured") == 0)
                 CHECK_STR(s ? s : "", "INFO");
@@ -10905,7 +10905,7 @@ static void scenario_logconfig_crd_absent(void)
     env    e;
     cp_env ce;
     env_init(&e);
-    if (!cp_env_start(&e, &ce, NULL, "1s")) {
+    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
         env_done(&e);
         return;
     }
@@ -10915,7 +10915,7 @@ static void scenario_logconfig_crd_absent(void)
     bool ready = false;
     for (int i = 0; i < 80 && !ready; i++) {
         char *r = it_http_get(ce.tel, "/readyz");
-        ready   = r && strstr(r, "200") != NULL;
+        ready   = r && strstr(r, "200") != nullptr;
         free(r);
         if (!ready)
             it_sleep_ms(100);
@@ -10992,9 +10992,9 @@ static void scenario_logconfig_compiles_and_writes_status(void)
 
     char captured[8192] = { 0 };
     it_stub_logconfig_status_body(&api, captured, sizeof(captured));
-    CHECK(strstr(captured, "SelectorInControlPlaneNamespace") != NULL);
-    CHECK(strstr(captured, "\"accepted\":\"True\"") != NULL);
-    CHECK(strstr(captured, "\"tier\":\"namespace\"") != NULL);
+    CHECK(strstr(captured, "SelectorInControlPlaneNamespace") != nullptr);
+    CHECK(strstr(captured, "\"accepted\":\"True\"") != nullptr);
+    CHECK(strstr(captured, "\"tier\":\"namespace\"") != nullptr);
 
     it_kill(&cp);
     it_stub_stop(&api);
@@ -12362,8 +12362,8 @@ static bool loki_metadata_keys(const char *body, size_t len, buf *keys)
                 while (pb_read(&pair, &pf)) {
                     if (pf.field != 1 || pf.wire != PB_WIRE_LEN)
                         continue;
-                    buf_append(keys, pf.data, pf.len);
-                    buf_putc(keys, '\n');
+                    MUST_OK(buf_append(keys, pf.data, pf.len));
+                    MUST_OK(buf_putc(keys, '\n'));
                 }
                 if (!pb_read_ok(&pair))
                     goto bad;
@@ -12636,9 +12636,9 @@ static void scenario_reload_off_flushes_an_open_group(void)
         CHECK_U64(l.count, 2);
         /* The group came out whole rather than being abandoned. */
         char *first = it_json_str(l.line[0], "message");
-        CHECK(first && strstr(first, "event one") != NULL);
-        CHECK(first && strstr(first, "detail a") != NULL);
-        CHECK(first && strstr(first, "detail b") != NULL);
+        CHECK(first && strstr(first, "event one") != nullptr);
+        CHECK(first && strstr(first, "detail a") != nullptr);
+        CHECK(first && strstr(first, "detail b") != nullptr);
         free(first);
         CHECK(has_message(&l, "event two"));
         it_free_lines(&l);
@@ -12775,7 +12775,7 @@ static void grpc_gcp_start(grpc_gcp *gg, env *e)
     CHECK(it_stub_start_mode(&gg->g.meta, gg->g.meta_port, gg->g.meta_dir, 200,
                              IT_STUB_METADATA));
     CHECK(it_stub_start_mode(&gg->api, gg->api_port, gg->api_dir, 200, IT_STUB_GRPC));
-    it_stub_grpc_reply(&gg->api, 0, NULL, 0);
+    it_stub_grpc_reply(&gg->api, 0, nullptr, 0);
 }
 
 static void grpc_gcp_stop(grpc_gcp *gg)
@@ -13427,7 +13427,7 @@ static void scenario_otlp_grpc_gzip(void)
     snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
-    it_stub_grpc_reply(&stub, 0, NULL, 0);
+    it_stub_grpc_reply(&stub, 0, nullptr, 0);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n");
@@ -13472,7 +13472,7 @@ static void scenario_otlp_grpc_plain(void)
     snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
-    it_stub_grpc_reply(&stub, 0, NULL, 0);
+    it_stub_grpc_reply(&stub, 0, nullptr, 0);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n    compression: none\n");
@@ -13512,7 +13512,7 @@ static void scenario_otlp_grpc_headers(void)
     snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
-    it_stub_grpc_reply(&stub, 0, NULL, 0);
+    it_stub_grpc_reply(&stub, 0, nullptr, 0);
 
     snprintf(secret, sizeof(secret), "%s/otlp-grpc-headers", e.root);
     write_secret(secret, "x-honeycomb-team: hcaik_grpc_first\n");
@@ -13542,10 +13542,10 @@ static void scenario_otlp_grpc_headers(void)
      * rather than copying it, so re-reading is all it takes. */
     write_secret(secret, "x-honeycomb-team: hcaik_grpc_second\n");
     unsigned before = it_stub_requests(&stub);
-    it_stub_grpc_reply(&stub, 16, NULL, 0); /* UNAUTHENTICATED */
+    it_stub_grpc_reply(&stub, 16, nullptr, 0); /* UNAUTHENTICATED */
     write_lines(log, 1, "after rotation");
     CHECK(it_stub_wait_requests(&stub, before + 2, 20000));
-    it_stub_grpc_reply(&stub, 0, NULL, 0);
+    it_stub_grpc_reply(&stub, 0, nullptr, 0);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 25000));
     CHECK(it_stub_last_header(&stub, "x-honeycomb-team", v, sizeof(v)));
     CHECK_STR(v, "hcaik_grpc_second");
@@ -13574,7 +13574,7 @@ static void scenario_otlp_grpc_status_policy(void)
     CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
 
     /* INVALID_ARGUMENT: not on OTLP's list, so the batch is dropped. */
-    it_stub_grpc_reply(&stub, 3, NULL, 0);
+    it_stub_grpc_reply(&stub, 3, nullptr, 0);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n");
@@ -13588,10 +13588,10 @@ static void scenario_otlp_grpc_status_policy(void)
 
     /* UNAVAILABLE is on it, so the same records come back. */
     unsigned before = it_stub_requests(&stub);
-    it_stub_grpc_reply(&stub, 14, NULL, 0);
+    it_stub_grpc_reply(&stub, 14, nullptr, 0);
     write_lines(log, 2, "later");
     CHECK(it_stub_wait_requests(&stub, before + 2, 20000));
-    it_stub_grpc_reply(&stub, 0, NULL, 0);
+    it_stub_grpc_reply(&stub, 0, nullptr, 0);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 25000));
 
     env_stop(&e);
@@ -13985,7 +13985,7 @@ static void scenario_grpc_gcp_refreshes_token(void)
     grpc_gcp gg;
     grpc_gcp_start(&gg, &e);
 
-    it_stub_grpc_reply(&gg.api, GRPC_UNAUTHENTICATED, NULL, 0);
+    it_stub_grpc_reply(&gg.api, GRPC_UNAUTHENTICATED, nullptr, 0);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     grpc_gcp_config(&e, &gg, "");
@@ -14002,7 +14002,7 @@ static void scenario_grpc_gcp_refreshes_token(void)
      * without that every retry re-sends the one the server just refused. */
     CHECK(it_stub_tokens_issued(&gg.g.meta) >= 2);
 
-    it_stub_grpc_reply(&gg.api, 0, NULL, 0);
+    it_stub_grpc_reply(&gg.api, 0, nullptr, 0);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 20000));
 
     env_stop(&e);
@@ -14022,7 +14022,7 @@ static void scenario_grpc_gcp_drops_and_retries(void)
     grpc_gcp_start(&gg, &e);
 
     /* NOT_FOUND: the project does not exist. Nothing about resending helps. */
-    it_stub_grpc_reply(&gg.api, GRPC_NOT_FOUND, NULL, 0);
+    it_stub_grpc_reply(&gg.api, GRPC_NOT_FOUND, nullptr, 0);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     grpc_gcp_config(&e, &gg, "");
@@ -14035,11 +14035,11 @@ static void scenario_grpc_gcp_drops_and_retries(void)
 
     /* UNAVAILABLE is the other half: held, retried, and delivered when the
      * server comes back. */
-    it_stub_grpc_reply(&gg.api, GRPC_UNAVAILABLE, NULL, 0);
+    it_stub_grpc_reply(&gg.api, GRPC_UNAVAILABLE, nullptr, 0);
     write_lines(log, 2, "come back later");
     CHECK(it_wait_metric(e.port, "logagent_gcp_retries_total{sink=\"gcp\"}", 1, 10000));
 
-    it_stub_grpc_reply(&gg.api, 0, NULL, 0);
+    it_stub_grpc_reply(&gg.api, 0, nullptr, 0);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 20000));
 
     env_stop(&e);
@@ -14377,10 +14377,10 @@ static void scenario_gcp_timestamps_across_seconds(void)
 
     /* Each one exact, including the nine digits: a fraction written into a
      * remembered second is the one thing this could get subtly wrong. */
-    CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:00.000000001Z\"") != NULL);
-    CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:00.999999999Z\"") != NULL);
-    CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:01.500000000Z\"") != NULL);
-    CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:00.250000000Z\"") != NULL);
+    CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:00.000000001Z\"") != nullptr);
+    CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:00.999999999Z\"") != nullptr);
+    CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:01.500000000Z\"") != nullptr);
+    CHECK(strstr(body, "\"timestamp\":\"2026-08-21T09:00:00.250000000Z\"") != nullptr);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -14466,7 +14466,7 @@ static bool grpc_env_start(grpc_env *g, env *e)
         return false;
 
     g->loop = loop_new();
-    CHECK(g->loop != NULL);
+    CHECK(g->loop != nullptr);
     if (!g->loop)
         return false;
 
@@ -14478,8 +14478,8 @@ static bool grpc_env_start(grpc_env *g, env *e)
         .request_timeout_ms = 6000,
     };
     g->gc = grpc_new(g->loop, &cfg);
-    CHECK(g->gc != NULL);
-    return g->gc != NULL;
+    CHECK(g->gc != nullptr);
+    return g->gc != nullptr;
 }
 
 static void grpc_env_stop(grpc_env *g)
@@ -14499,7 +14499,7 @@ static void scenario_grpc_round_trip(void)
     if (!grpc_env_start(&g, &e))
         goto out;
 
-    it_stub_grpc_reply(&g.stub, 0, NULL, 0);
+    it_stub_grpc_reply(&g.stub, 0, nullptr, 0);
 
     char   msg[64];
     size_t n = grpc_test_message(msg, sizeof(msg), "hello grpc");
@@ -14562,7 +14562,7 @@ static void scenario_grpc_status_with_details(void)
     char        msg[64];
     size_t      n   = grpc_test_message(msg, sizeof(msg), "entries");
     grpc_result res = { 0 };
-    CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &res));
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
     CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
 
     /* A refused call still reached a verdict: ok is about the transport. */
@@ -14589,12 +14589,12 @@ static void scenario_grpc_trailers_only(void)
         goto out;
 
     it_stub_grpc_trailers_only(&g.stub, true);
-    it_stub_grpc_reply(&g.stub, GRPC_UNAUTHENTICATED, NULL, 0);
+    it_stub_grpc_reply(&g.stub, GRPC_UNAUTHENTICATED, nullptr, 0);
 
     char        msg[64];
     size_t      n   = grpc_test_message(msg, sizeof(msg), "no token");
     grpc_result res = { 0 };
-    CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &res));
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
     CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
 
     CHECK(res.ok);
@@ -14635,7 +14635,7 @@ static void scenario_grpc_http_status_is_translated(void)
         char        msg[64];
         size_t      n   = grpc_test_message(msg, sizeof(msg), "proxied");
         grpc_result res = { 0 };
-        CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &res));
+        CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
         CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
         CHECK(res.ok);
         CHECK_U64(res.code, CASES[i].want);
@@ -14662,7 +14662,7 @@ static void scenario_grpc_reset_is_not_a_verdict(void)
     char        msg[64];
     size_t      n   = grpc_test_message(msg, sizeof(msg), "dropped");
     grpc_result res = { 0 };
-    CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &res));
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
     CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
 
     CHECK(!res.ok);
@@ -14672,7 +14672,7 @@ static void scenario_grpc_reset_is_not_a_verdict(void)
     it_stub_respond(&g.stub, 200);
     it_stub_grpc_reply(&g.stub, 0, NULL, 0);
     grpc_result again = { 0 };
-    CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &again));
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &again));
     CHECK(grpc_pump(g.loop, g.gc, &again, 8000));
     CHECK(again.ok);
     CHECK_U64(again.code, GRPC_OK);
@@ -14703,17 +14703,17 @@ static void scenario_grpc_times_out(void)
         .request_timeout_ms = 700,
     };
     g.gc = grpc_new(g.loop, &cfg);
-    CHECK(g.gc != NULL);
+    CHECK(g.gc != nullptr);
     if (!g.gc)
         goto stop;
 
     char        msg[64];
     size_t      n   = grpc_test_message(msg, sizeof(msg), "silence");
     grpc_result res = { 0 };
-    CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &res));
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
     CHECK(grpc_pump(g.loop, g.gc, &res, 6000));
     CHECK(!res.ok);
-    CHECK(strstr(res.error, "no response") != NULL);
+    CHECK(strstr(res.error, "no response") != nullptr);
 
 stop:
     grpc_env_stop(&g);
@@ -14734,7 +14734,7 @@ static void scenario_grpc_large_body(void)
     if (!grpc_env_start(&g, &e))
         goto out;
 
-    it_stub_grpc_reply(&g.stub, 0, NULL, 0);
+    it_stub_grpc_reply(&g.stub, 0, nullptr, 0);
 
     /* Past the 16 KB default frame size and past the 64 KB default connection
      * window, several times over -- which is what makes the flow control and
@@ -14746,7 +14746,7 @@ static void scenario_grpc_large_body(void)
     CHECK(big.len > 300u * 1024u);
 
     grpc_result res = { 0 };
-    CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, big.p, big.len, grpc_capture, &res));
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, big.p, big.len, grpc_capture, &res));
     CHECK(grpc_pump(g.loop, g.gc, &res, 15000));
     CHECK(res.ok);
     CHECK_U64(res.code, GRPC_OK);
@@ -14772,14 +14772,14 @@ static void scenario_grpc_reuses_the_connection(void)
     if (!grpc_env_start(&g, &e))
         goto out;
 
-    it_stub_grpc_reply(&g.stub, 0, NULL, 0);
+    it_stub_grpc_reply(&g.stub, 0, nullptr, 0);
 
     char   msg[64];
     size_t n = grpc_test_message(msg, sizeof(msg), "again");
 
     for (int i = 0; i < 3; i++) {
         grpc_result res = { 0 };
-        CHECK(grpc_call(g.gc, "/test.Service/Method", NULL, msg, n, grpc_capture, &res));
+        CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
         CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
         CHECK(res.ok);
         CHECK_U64(res.code, GRPC_OK);
@@ -14820,7 +14820,7 @@ int main(int argc, char **argv)
     unsigned    jobs    = 48;
     const char *jobs_env = getenv("LOGAGENT_ITEST_JOBS");
     if (jobs_env && *jobs_env)
-        jobs = (unsigned)strtoul(jobs_env, NULL, 10);
+        jobs = (unsigned)strtoul(jobs_env, nullptr, 10);
     test_set_jobs(jobs);
     test_set_child_init(seed_ports);
 

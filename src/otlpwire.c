@@ -183,7 +183,7 @@ static char *put_header(char *p, uint32_t field, size_t body)
     return p;
 }
 
-/* memcpy(p, NULL, 0) is undefined, and an empty run reaches here routinely --
+/* memcpy(p, nullptr, 0) is undefined, and an empty run reaches here routinely --
  * a group whose resource resolved to nothing, a scope with no version. */
 static char *put_run(char *p, const char *src, size_t len)
 {

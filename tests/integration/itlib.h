@@ -9,7 +9,6 @@
 #ifndef LOGAGENT_ITLIB_H
 #define LOGAGENT_ITLIB_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <sys/types.h>
 
@@ -31,7 +30,7 @@ int    it_append(const char *path, const void *data, size_t len);
 int    it_truncate(const char *path, off_t len);
 size_t it_file_size(const char *path);
 
-/* Appends one CRI-formatted line. ts may be NULL for a generated timestamp. */
+/* Appends one CRI-formatted line. ts may be nullptr for a generated timestamp. */
 int it_append_cri(const char *path, const char *ts, const char *stream, const char *tag,
                   const char *msg);
 
@@ -42,7 +41,7 @@ typedef struct {
     char *stderr_path;
 } it_proc;
 
-/* argv must be NULL-terminated. stderr goes to stderr_path for diagnosis. */
+/* argv must be nullptr-terminated. stderr goes to stderr_path for diagnosis. */
 int  it_spawn(it_proc *p, char *const argv[], const char *stderr_path);
 int  it_signal(const it_proc *p, int sig);
 /* Waits for exit; returns the exit code, or -1 on timeout. */
@@ -92,7 +91,7 @@ bool it_wait_metric(int port, const char *name, unsigned long long want, int tim
 bool it_wait_metric_below(int port, const char *name, unsigned long long want, int timeout_ms);
 
 /* One GET against the telemetry server. Returns the whole response including
- * its status line, or NULL if the connection failed; caller frees. */
+ * its status line, or nullptr if the connection failed; caller frees. */
 char *it_http_get(int port, const char *path);
 
 /* A request that carries a body, which is what the web interface's save path
@@ -201,7 +200,7 @@ void it_stub_set_pods_next(const it_stub *s, const char *json);
 void it_stub_set_pods_cached(const it_stub *s, const char *json);
 
 /* Seeds the one ConfigMap the stub apiserver serves, as the `data` entry
- * `overrides.yaml`. NULL means the object does not exist, which is what the
+ * `overrides.yaml`. nullptr means the object does not exist, which is what the
  * control plane has to treat as "nothing is overridden" rather than as an
  * error.
  *
@@ -233,7 +232,7 @@ size_t   it_stub_logconfig_status_body(const it_stub *s, char *out, size_t cap);
 /* gRPC mode: the status to answer with, and an optional google.rpc.Status to
  * attach as grpc-status-details-bin -- which is how Cloud Logging reports the
  * individual entries it refused, and the only way to reach that path from a
- * test. Pass NULL details to send none.
+ * test. Pass nullptr details to send none.
  *
  * This is the gRPC status, not the HTTP one. it_stub_respond still sets the
  * HTTP status, and setting it to anything but 200 in this mode is how the

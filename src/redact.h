@@ -26,7 +26,6 @@
 #ifndef LOGAGENT_REDACT_H
 #define LOGAGENT_REDACT_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -34,18 +33,18 @@
 #include "util.h"
 
 #define REDACT_MASK     "[REDACTED]"
-#define REDACT_MASK_LEN (sizeof(REDACT_MASK) - 1)
+static constexpr size_t REDACT_MASK_LEN = sizeof(REDACT_MASK) - 1;
 
-#define REDACT_MAX_KEYS    16 /* the same ceiling json parsing gives its key lists */
-#define REDACT_MAX_KEY_LEN 64 /* a longer token is a payload, not a key */
-#define REDACT_MAX_SPANS   64 /* per scanned text; overflow masks to the end */
+static constexpr int REDACT_MAX_KEYS    = 16; /* the same ceiling json parsing gives its key lists */
+static constexpr int REDACT_MAX_KEY_LEN = 64; /* a longer token is a payload, not a key */
+static constexpr int REDACT_MAX_SPANS   = 64; /* per scanned text; overflow masks to the end */
 
 /* Shape detectors, as bits so a rule is two words and an override is a copy. */
-#define REDACT_SHAPE_BEARER  (1u << 0) /* "Bearer <token>" and "Basic <token>" */
-#define REDACT_SHAPE_JWT     (1u << 1) /* eyJ... . eyJ... [. signature] */
-#define REDACT_SHAPE_AWS_KEY (1u << 2) /* AKIA + 16 of [A-Z0-9], word-bounded */
-#define REDACT_SHAPE_PEM     (1u << 3) /* -----BEGIN ... PRIVATE KEY----- block */
-#define REDACT_SHAPE_GCP_KEY (1u << 4) /* AIza API key, ya29. token, GOOG1 HMAC id */
+static constexpr unsigned REDACT_SHAPE_BEARER  = 1u << 0; /* "Bearer <token>" and "Basic <token>" */
+static constexpr unsigned REDACT_SHAPE_JWT     = 1u << 1; /* eyJ... . eyJ... [. signature] */
+static constexpr unsigned REDACT_SHAPE_AWS_KEY = 1u << 2; /* AKIA + 16 of [A-Z0-9], word-bounded */
+static constexpr unsigned REDACT_SHAPE_PEM     = 1u << 3; /* -----BEGIN ... PRIVATE KEY----- block */
+static constexpr unsigned REDACT_SHAPE_GCP_KEY = 1u << 4; /* AIza API key, ya29. token, GOOG1 HMAC id */
 
 typedef struct {
     /* NUL-terminated, in any case the operator wrote them; 2..64 bytes of

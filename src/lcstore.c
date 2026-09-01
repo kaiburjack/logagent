@@ -21,20 +21,20 @@
 #define LC_TOKEN   LC_SA_DIR "/token"
 
 #define LC_DEFAULT_HOST "kubernetes.default.svc"
-#define LC_DEFAULT_PORT 443
+static constexpr int LC_DEFAULT_PORT = 443;
 
-#define LC_BUCKETS 256u
+static constexpr unsigned LC_BUCKETS = 256u;
 
 /* A watch burst -- one kubectl apply of a directory -- becomes one compile
  * and one push, not one per resource. */
-#define LC_COMPILE_DEBOUNCE_MS 100u
+static constexpr unsigned LC_COMPILE_DEBOUNCE_MS = 100u;
 
 /* The status writer's pacing: one patch in flight, a floor between writes,
  * and a per-resource backoff for one the apiserver keeps refusing. */
-#define LC_WRITE_SPACING_MS   250u
-#define LC_WRITE_BACKOFF_MS   5000u
-#define LC_WRITE_BACKOFF_MAX  60000u
-#define LC_WRITE_TIMEOUT_MS   15000u
+static constexpr unsigned LC_WRITE_SPACING_MS  = 250u;
+static constexpr unsigned LC_WRITE_BACKOFF_MS  = 5000u;
+static constexpr unsigned LC_WRITE_BACKOFF_MAX = 60000u;
+static constexpr unsigned LC_WRITE_TIMEOUT_MS  = 15000u;
 
 typedef struct lc_entry {
     struct lc_entry *next;
@@ -83,7 +83,7 @@ typedef struct lc_entry {
 } lc_entry;
 
 struct lcstore {
-    evloop *loop; /* NULL: no status writer (the unit tests' position) */
+    evloop *loop; /* nullptr: no status writer (the unit tests' position) */
 
     char     cp_ns[256];
     bool     status_updates;
@@ -137,7 +137,7 @@ struct lcstore {
 
 /* ------------------------------------------------------------- verdicts -- */
 
-static void entry_reject(lc_entry *e, const char *reason, const char *fmt, ...) LA_PRINTF(3, 4);
+LA_PRINTF(3, 4) static void entry_reject(lc_entry *e, const char *reason, const char *fmt, ...);
 
 static void entry_reject(lc_entry *e, const char *reason, const char *fmt, ...)
 {
@@ -148,7 +148,7 @@ static void entry_reject(lc_entry *e, const char *reason, const char *fmt, ...)
     vsnprintf(e->message, sizeof(e->message), fmt, ap);
     va_end(ap);
     /* A rejected resource contributes nothing, whatever was built so far. */
-    e->frag_routes = e->frag_collect = e->frag_multiline = e->frag_text = NULL;
+    e->frag_routes = e->frag_collect = e->frag_multiline = e->frag_text = nullptr;
     e->n_routes = e->n_collect = e->n_multiline = e->n_text = 0;
     e->n_sinks  = 0;
 }
@@ -265,10 +265,10 @@ static char *astrndup(lc_entry *e, jstr s)
 
 static char *frag_take(lc_entry *e, const buf *b)
 {
-    /* An empty fragment stays NULL, so the compiler can tell "this section
+    /* An empty fragment stays nullptr, so the compiler can tell "this section
      * has nothing" from "this section has an empty string". */
     if (b->len == 0)
-        return NULL;
+        return nullptr;
     return arena_strndup(&e->a, b->p, b->len);
 }
 
@@ -282,17 +282,17 @@ static char *selector_where(lc_entry *e, const json_value *ml)
 
     for (const json_member *m = ml->u.obj.first; m; m = m->next) {
         if (n >= 8)
-            return NULL; /* the CRD schema caps at 8; belt and braces */
+            return nullptr; /* the CRD schema caps at 8; belt and braces */
         if (!m->value || m->value->kind != JSON_STRING)
-            return NULL;
+            return nullptr;
         keys[n] = (jstr){ m->key, m->key_len };
         vals[n] = jstr_of(m->value);
         if (!valid_label_key(keys[n]) || !valid_label_value(vals[n]))
-            return NULL;
+            return nullptr;
         n++;
     }
     if (n == 0)
-        return NULL;
+        return nullptr;
 
     for (uint32_t i = 1; i < n; i++) { /* insertion sort, n <= 8 */
         jstr k = keys[i], v = vals[i];
@@ -316,7 +316,7 @@ static char *selector_where(lc_entry *e, const json_value *ml)
             buf_append(&b, keys[i].s, keys[i].len) != 0 || buf_puts(&b, "] == \"") != 0 ||
             buf_append(&b, vals[i].s, vals[i].len) != 0 || buf_putc(&b, '"') != 0) {
             buf_free(&b);
-            return NULL;
+            return nullptr;
         }
     }
     char *out = arena_strndup(&e->a, b.p, b.len);
@@ -337,7 +337,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
     const json_value *ml       = json_object_get(selector, "matchLabels");
     bool              cp_ns    = strcmp(e->ns, s->cp_ns) == 0;
 
-    e->has_selector = selector != NULL;
+    e->has_selector = selector != nullptr;
     if (e->has_selector && cp_ns) {
         /* Whether a platform-wide application rule should beat or lose to
          * the team's own is a precedence nobody has decided. Refusing it is
@@ -350,7 +350,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
     e->band = e->has_selector ? LC_BAND_APP : (cp_ns ? LC_BAND_CLUSTER : LC_BAND_NS);
     e->tier = e->has_selector ? "application" : (cp_ns ? "cluster" : "namespace");
 
-    char *where = NULL;
+    char *where = nullptr;
     if (e->has_selector) {
         if (!ml || ml->kind != JSON_OBJECT || !(where = selector_where(e, ml))) {
             entry_reject(e, "InvalidSelector",
@@ -372,14 +372,14 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
             const json_value *sinks = json_object_get(r, "sinks");
             const json_value *act   = json_object_get(r, "action");
 
-            if ((sinks == NULL) == (act == NULL)) {
+            if ((sinks == nullptr) == (act == nullptr)) {
                 entry_reject(e, "InvalidRoute",
                              "routes[%u] must name sinks or say action: drop, not both and "
                              "not neither", i);
                 break;
             }
 
-            const char *container = NULL, *stream = NULL, *minsev = NULL, *message = NULL;
+            const char *container = nullptr, *stream = nullptr, *minsev = nullptr, *message = nullptr;
             jstr        js;
             js = jstr_of(json_object_get(match, "message"));
             if (js.s) {
@@ -440,7 +440,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                         break;
                     }
                     char *name = astrndup(e, js);
-                    if (!name || (e->sinks == NULL &&
+                    if (!name || (e->sinks == nullptr &&
                                   !(e->sinks = arena_calloc(&e->a, 256 * sizeof(char *))))) {
                         rc = -1;
                         break;
@@ -481,7 +481,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
         }
         const json_value *dflt = json_object_get(collect, "default");
         if (e->accepted && dflt && dflt->kind == JSON_BOOL) {
-            rc |= put_head(&b, e, false, NULL, NULL, NULL, where, NULL);
+            rc |= put_head(&b, e, false, nullptr, nullptr, nullptr, where, nullptr);
             rc |= buf_printf(&b, "    collect: %s\n", dflt->u.b ? "true" : "false");
             e->n_collect++;
         }
@@ -499,7 +499,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
 
             jstr           mode = jstr_of(json_object_get(r, "mode"));
             multiline_mode mm;
-            char          *ms = mode.s ? astrndup(e, mode) : NULL;
+            char          *ms = mode.s ? astrndup(e, mode) : nullptr;
             if (!ms || !multiline_mode_from_name(ms, &mm)) {
                 entry_reject(e, "InvalidValue", "multiline[%u].mode", i);
                 break;
@@ -523,7 +523,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                 break;
             }
 
-            const char *container = NULL;
+            const char *container = nullptr;
             jstr        js        = jstr_of(json_object_get(r, "container"));
             if (js.s) {
                 if (!safe_scalar(js)) {
@@ -533,7 +533,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                 container = astrndup(e, js);
             }
 
-            rc |= put_head(&b, e, false, container, NULL, NULL, where, NULL);
+            rc |= put_head(&b, e, false, container, nullptr, nullptr, where, nullptr);
             rc |= buf_printf(&b, "    mode: %s\n", ms);
             if (start.s) {
                 rc |= buf_puts(&b, "    start: ");
@@ -561,12 +561,12 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
 
             jstr      mode = jstr_of(json_object_get(r, "mode"));
             text_mode tm;
-            char     *ms = mode.s ? astrndup(e, mode) : NULL;
+            char     *ms = mode.s ? astrndup(e, mode) : nullptr;
             if (!ms || !text_mode_from_name(ms, &tm)) {
                 entry_reject(e, "InvalidValue", "parser[%u].mode", i);
                 break;
             }
-            const char *container = NULL;
+            const char *container = nullptr;
             jstr        js        = jstr_of(json_object_get(r, "container"));
             if (js.s) {
                 if (!safe_scalar(js)) {
@@ -575,7 +575,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                 }
                 container = astrndup(e, js);
             }
-            rc |= put_head(&b, e, false, container, NULL, NULL, where, NULL);
+            rc |= put_head(&b, e, false, container, nullptr, nullptr, where, nullptr);
             rc |= buf_printf(&b, "    mode: %s\n", ms);
             e->n_text++;
         }
@@ -604,13 +604,13 @@ static lc_entry *entry_find(lcstore *s, const char *uid)
     for (lc_entry *e = s->buckets[uid_hash(uid) & (LC_BUCKETS - 1)]; e; e = e->next)
         if (strcmp(e->uid, uid) == 0)
             return e;
-    return NULL;
+    return nullptr;
 }
 
 static void entry_free(lcstore *s, lc_entry *e)
 {
     if (s->inflight == e)
-        s->inflight = NULL;
+        s->inflight = nullptr;
     arena_free(&e->a);
     free(e);
 }
@@ -683,7 +683,7 @@ static bool sink_put(void *ud, const json_value *obj)
     {
         char rvs[32];
         if (jstr_copy(rvs, sizeof(rvs), jstr_of(json_object_get(meta, "resourceVersion"))))
-            rv = strtoull(rvs, NULL, 10);
+            rv = strtoull(rvs, nullptr, 10);
     }
     const json_value *g   = json_object_get(meta, "generation");
     int64_t           gen = g && g->kind == JSON_NUMBER && g->u.num.is_int ? g->u.num.i : 0;
@@ -722,9 +722,9 @@ static bool sink_put(void *ud, const json_value *obj)
 
     e->gen = gen;
     arena_reset(&e->a);
-    e->frag_routes = e->frag_collect = e->frag_multiline = e->frag_text = NULL;
+    e->frag_routes = e->frag_collect = e->frag_multiline = e->frag_text = nullptr;
     e->n_routes = e->n_collect = e->n_multiline = e->n_text = 0;
-    e->sinks   = NULL;
+    e->sinks   = nullptr;
     e->n_sinks = 0;
     e->ns      = arena_strdup(&e->a, ns);
     e->name    = arena_strdup(&e->a, name);
@@ -794,26 +794,26 @@ static void sink_set_synced(void *ud)
 static const config *agent_cfg(lcstore *s)
 {
     if (!s->agent_cfg_store || !cpstore_ready(s->agent_cfg_store))
-        return NULL;
+        return nullptr;
     uint32_t g = cpstore_generation(s->agent_cfg_store);
     if (s->agent_parsed_gen == g)
-        return s->agent_parse_failed ? NULL : s->agent_parsed;
+        return s->agent_parse_failed ? nullptr : s->agent_parsed;
 
     config_free(s->agent_parsed);
-    s->agent_parsed       = NULL;
+    s->agent_parsed       = nullptr;
     s->agent_parsed_gen   = g;
     s->agent_parse_failed = true;
 
     size_t      len  = 0;
     const char *text = cpstore_text(s->agent_cfg_store, &len);
     if (!len)
-        return NULL;
+        return nullptr;
     char err[256];
     s->agent_parsed = config_parse(text, len, err, sizeof(err));
     if (!s->agent_parsed) {
         log_debug("logconfigs: the agents' ConfigMap does not parse here (%s); "
                   "sink names go unchecked", err);
-        return NULL;
+        return nullptr;
     }
     s->agent_parse_failed = false;
     return s->agent_parsed;
@@ -839,7 +839,7 @@ static int entry_cmp(const void *pa, const void *pb)
 
 static void compile(lcstore *s)
 {
-    lc_entry *list[LC_MAX_CRS] = { NULL };
+    lc_entry *list[LC_MAX_CRS] = { nullptr };
     uint32_t  n = 0;
     for (uint32_t i = 0; i < LC_BUCKETS; i++)
         for (lc_entry *e = s->buckets[i]; e; e = e->next)
@@ -862,7 +862,7 @@ static void compile(lcstore *s)
 
     /* One selector-less resource per namespace. The list is sorted, so the
      * lexicographically-first name wins on every replica and every restart. */
-    const char *dflt_ns = NULL;
+    const char *dflt_ns = nullptr;
     unsigned    dflt_band = 0;
     for (uint32_t i = 0; i < n; i++) {
         lc_entry *e = list[i];
@@ -957,7 +957,7 @@ static void compile(lcstore *s)
     /* Through the agents' own parser before anything believes it: a compiler
      * bug is a loud error here, not a refused document on every node. */
     char              err[256] = { 0 };
-    config_logconfig *parsed = config_logconfig_parse(NULL, out.p ? out.p : "", out.len, err,
+    config_logconfig *parsed = config_logconfig_parse(nullptr, out.p ? out.p : "", out.len, err,
                                                       sizeof(err));
     if (!parsed) {
         log_error("logconfigs: the compiled document does not parse (%s); "
@@ -1033,7 +1033,7 @@ static void patch_done(void *ud, const http_response *r)
     s->next_write_ms = now_mono_ms() + LC_WRITE_SPACING_MS;
 
     lc_entry *e = s->inflight;
-    s->inflight = NULL;
+    s->inflight = nullptr;
     if (!e)
         return; /* deleted while the patch was in flight */
 
@@ -1112,7 +1112,7 @@ static void start_patch(lcstore *s, lc_entry *e)
     if (!http_request(s->http, "PATCH", s->patch_path, hdrs, nh, s->patch.p, s->patch.len,
                       patch_done, s)) {
         s->writing     = false;
-        s->inflight    = NULL;
+        s->inflight    = nullptr;
         e->st_retry_ms = now_mono_ms() + LC_WRITE_BACKOFF_MS;
     }
 }
@@ -1187,7 +1187,7 @@ const route_table *lcstore_routes(const lcstore *s)
 void lcstore_walk(const lcstore *s, void (*fn)(void *ud, const lcstore_item *it), void *ud)
 {
     /* Sorted, so the interface lists resources in the order they apply. */
-    lc_entry *list[LC_MAX_CRS] = { NULL };
+    lc_entry *list[LC_MAX_CRS] = { nullptr };
     uint32_t  n = 0;
     for (uint32_t i = 0; i < LC_BUCKETS; i++)
         for (lc_entry *e = s->buckets[i]; e; e = e->next)
@@ -1232,12 +1232,12 @@ lcstore *lcstore_new(evloop *l, const lcstore_config *cfg)
     if (!cfg->cp_namespace || !*cfg->cp_namespace) {
         log_error("the LogConfig store needs its own namespace to know which resources are "
                   "cluster defaults; set $POD_NAMESPACE from the Downward API");
-        return NULL;
+        return nullptr;
     }
 
     lcstore *s = calloc(1, sizeof(*s));
     if (!s)
-        return NULL;
+        return nullptr;
 
     s->loop            = l;
     s->status_updates  = cfg->status_updates;
@@ -1259,30 +1259,30 @@ lcstore *lcstore_new(evloop *l, const lcstore_config *cfg)
     };
 
     /* Every parse of the empty document agrees the empty document is fine;
-     * holding it from the start keeps lcstore_routes from ever being NULL
+     * holding it from the start keeps lcstore_routes from ever being nullptr
      * while something borrows it. */
     char err[128];
-    s->parsed = config_logconfig_parse(NULL, "", 0, err, sizeof(err));
+    s->parsed = config_logconfig_parse(nullptr, "", 0, err, sizeof(err));
     if (!s->parsed)
         goto fail;
 
     s->m_objects = metrics_series(
         metrics_define("logagent_cp_logconfigs", METRIC_GAUGE,
-                       "LogConfig resources in the cluster.", NULL), NULL);
+                       "LogConfig resources in the cluster.", nullptr), nullptr);
     s->m_rejected = metrics_series(
         metrics_define("logagent_cp_logconfigs_rejected", METRIC_GAUGE,
                        "LogConfig resources not in force, with the reason in their status.",
-                       NULL), NULL);
+                       nullptr), nullptr);
     s->m_generation = metrics_series(
         metrics_define("logagent_cp_logconfig_generation", METRIC_GAUGE,
-                       "Increments each time the compiled LogConfig document changes.", NULL),
-        NULL);
+                       "Increments each time the compiled LogConfig document changes.", nullptr),
+        nullptr);
     s->m_status_writes = metrics_series(
         metrics_define("logagent_cp_logconfig_status_writes_total", METRIC_COUNTER,
-                       "LogConfig status writes that succeeded.", NULL), NULL);
+                       "LogConfig status writes that succeeded.", nullptr), nullptr);
     s->m_status_errors = metrics_series(
         metrics_define("logagent_cp_logconfig_status_errors_total", METRIC_COUNTER,
-                       "LogConfig status writes the apiserver refused.", NULL), NULL);
+                       "LogConfig status writes the apiserver refused.", nullptr), nullptr);
 
     if (!l || !cfg->status_updates)
         return s; /* store and compiler only; nothing to write with */
@@ -1299,7 +1299,7 @@ lcstore *lcstore_new(evloop *l, const lcstore_config *cfg)
             memcpy(hostbuf, cfg->endpoint, hn);
             hostbuf[hn] = '\0';
             host        = hostbuf;
-            port        = (uint16_t)strtoul(colon + 1, NULL, 10);
+            port        = (uint16_t)strtoul(colon + 1, nullptr, 10);
         } else {
             host = cfg->endpoint;
         }
@@ -1309,7 +1309,7 @@ lcstore *lcstore_new(evloop *l, const lcstore_config *cfg)
         if (env_host && *env_host)
             host = env_host;
         if (env_port && *env_port)
-            port = (uint16_t)strtoul(env_port, NULL, 10);
+            port = (uint16_t)strtoul(env_port, nullptr, 10);
     }
     str_copy(s->host, sizeof(s->host), host);
     s->port = port;
@@ -1340,7 +1340,7 @@ lcstore *lcstore_new(evloop *l, const lcstore_config *cfg)
 
 fail:
     lcstore_free(s);
-    return NULL;
+    return nullptr;
 }
 
 void lcstore_free(lcstore *s)

@@ -14,10 +14,10 @@
  *                                app="checkout"}
  *      logagent_records_dropped_total{reason="routing_rule",namespace="prod",...}
  *
- * A series may leave later values NULL, and those labels are then not
+ * A series may leave later values nullptr, and those labels are then not
  * rendered. That is how the workload dimension stays off until it is asked
  * for: the same call site produces an unlabelled series when the values are
- * NULL and a labelled one when they are not.
+ * nullptr and a labelled one when they are not.
  *
  * Resolving a series is a scan of the family's series list, so callers on the
  * hot path resolve once per *file* and remember the answer -- see the memos in
@@ -30,7 +30,7 @@
 
 #include "util.h"
 
-#define METRIC_MAX_LABELS 6
+static constexpr int METRIC_MAX_LABELS = 6;
 
 typedef enum {
     METRIC_COUNTER,
@@ -56,7 +56,7 @@ struct metric_family {
     metric     *series;
 };
 
-/* Registers a family with no labels (NULL) or one. Returns NULL only if the
+/* Registers a family with no labels (nullptr) or one. Returns nullptr only if the
  * static table is exhausted, which is a programming error rather than a
  * runtime condition. */
 metric_family *metrics_define(const char *name, metric_kind kind, const char *help,
@@ -67,12 +67,12 @@ metric_family *metrics_define(const char *name, metric_kind kind, const char *he
 metric_family *metrics_definev(const char *name, metric_kind kind, const char *help,
                                const char *const *label_keys, unsigned label_count);
 
-/* Returns the series for a label value, creating it on first use. Pass NULL
- * for an unlabelled family. Returns NULL if the table is full; every mutator
- * tolerates a NULL metric so callers need not check. */
+/* Returns the series for a label value, creating it on first use. Pass nullptr
+ * for an unlabelled family. Returns nullptr if the table is full; every mutator
+ * tolerates a nullptr metric so callers need not check. */
 metric *metrics_series(metric_family *family, const char *label_value);
 
-/* The series for a tuple of label values; any of them may be NULL. */
+/* The series for a tuple of label values; any of them may be nullptr. */
 metric *metrics_seriesv(metric_family *family, const char *const *label_values,
                         unsigned label_count);
 
@@ -92,7 +92,7 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
  *
  * The counters themselves stay full-width uint64 internally. This is a
  * property of the exposition, not of the accounting. */
-#define METRIC_COUNTER_WRAP (UINT64_C(1) << 52)
+static constexpr uint64_t METRIC_COUNTER_WRAP = UINT64_C(1) << 52;
 
 static inline void metric_add(metric *m, uint64_t delta)
 {
@@ -130,7 +130,7 @@ static inline uint64_t metric_get(const metric *m)
  * telling their series apart by pod-name pattern is how a control-plane
  * reading gets mistaken for an agent's. Set once at start-up, before
  * anything renders; the pointers are borrowed and must outlive the registry.
- * A NULL key clears it, which the tests use. */
+ * A nullptr key clears it, which the tests use. */
 void metrics_global_label(const char *key, const char *value);
 
 int metrics_render(buf *out);

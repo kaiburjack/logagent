@@ -110,7 +110,7 @@ const char *grpc_code_name(int code)
     case GRPC_UNAUTHENTICATED:     return "UNAUTHENTICATED";
     default:                       break;
     }
-    /* Not a code this build knows. Returned rather than NULL so a log line
+    /* Not a code this build knows. Returned rather than nullptr so a log line
      * still says something specific, and static because the caller prints it
      * before doing anything else. */
     static char other[16];
@@ -150,7 +150,7 @@ static void on_h2_done(void *ud, const h2_response *hr)
 
     grpc_done_fn done = gc->done;
     void        *cbud = gc->ud;
-    gc->done          = NULL;
+    gc->done          = nullptr;
 
     grpc_response r = { .message = "", .body = "", .body_len = 0 };
 
@@ -252,11 +252,11 @@ bool grpc_available(void)
 grpc_client *grpc_new(evloop *l, const grpc_config *cfg)
 {
     if (!h2_available())
-        return NULL;
+        return nullptr;
 
     grpc_client *gc = calloc(1, sizeof(*gc));
     if (!gc)
-        return NULL;
+        return nullptr;
 
     const h2_config hc = {
         .host               = cfg->host,
@@ -272,7 +272,7 @@ grpc_client *grpc_new(evloop *l, const grpc_config *cfg)
     gc->h2 = h2_new(l, &hc);
     if (!gc->h2) {
         free(gc);
-        return NULL;
+        return nullptr;
     }
     return gc;
 }
@@ -367,7 +367,7 @@ bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const ch
     gc->message[0]  = '\0';
 
     if (!h2_request(gc->h2, hdrs, nh, body, msg_len ? 2 : 1, on_h2_done, gc)) {
-        gc->done = NULL;
+        gc->done = nullptr;
         return false;
     }
     return true;

@@ -10,12 +10,20 @@
  * this file the measurements argue against.
  *
  * These three are #ifndef so that `make bench-gzip` can be rebuilt over them
- * without editing anything -- see the sweep the comments above refer to. */
+ * without editing anything -- see the sweep the comments above refer to. That
+ * is also why they, alone in this file, are macros rather than constexpr: a
+ * -D on the command line can override a macro and cannot touch an object. */
 #ifndef DF_WINDOW
 #define DF_WINDOW  32768u
 #endif
-#define DF_MIN_MATCH 3u
-#define DF_MAX_MATCH 258u
+/* Overridable from the command line, so the two things the match search takes
+ * for granted are checked rather than trusted: it masks positions with
+ * DF_WINDOW - 1, which is only the window's low bits if the window is a power
+ * of two, and DEFLATE itself has no way to name a distance beyond 32 KB. */
+static_assert((DF_WINDOW & (DF_WINDOW - 1u)) == 0u && DF_WINDOW <= 32768u,
+              "DF_WINDOW must be a power of two and at most 32 KB");
+static constexpr unsigned DF_MIN_MATCH = 3u;
+static constexpr unsigned DF_MAX_MATCH = 258u;
 
 /* The hash is over three bytes -- the shortest match worth naming -- folded
  * into the table's index width.
@@ -32,8 +40,8 @@
 #ifndef DF_HASH_BITS
 #define DF_HASH_BITS 13u
 #endif
-#define DF_HASH_SIZE (1u << DF_HASH_BITS)
-#define DF_HASH_MASK (DF_HASH_SIZE - 1u)
+static constexpr unsigned DF_HASH_SIZE = 1u << DF_HASH_BITS;
+static constexpr unsigned DF_HASH_MASK = DF_HASH_SIZE - 1u;
 
 /* How far down a chain to look, and a length good enough to stop looking.
  *
@@ -327,12 +335,12 @@ gzip_ctx *gzip_new(void)
 {
     gzip_ctx *ctx = malloc(sizeof(*ctx));
     if (!ctx)
-        return NULL;
+        return nullptr;
     ctx->head = malloc(DF_HASH_SIZE * sizeof(*ctx->head));
     ctx->prev = malloc(DF_WINDOW * sizeof(*ctx->prev));
     if (!ctx->head || !ctx->prev) {
         gzip_free(ctx);
-        return NULL;
+        return nullptr;
     }
     memset(ctx->head, 0xff, DF_HASH_SIZE * sizeof(*ctx->head));
     return ctx;

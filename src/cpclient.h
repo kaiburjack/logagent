@@ -37,7 +37,6 @@
 #ifndef LOGAGENT_CPCLIENT_H
 #define LOGAGENT_CPCLIENT_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "loop.h"

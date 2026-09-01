@@ -63,7 +63,7 @@ static void rmtree(const char *path)
     DIR *d = opendir(path);
     if (d) {
         const struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
+        while ((de = readdir(d)) != nullptr) {
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
                 continue;
             char child[512];
@@ -93,12 +93,12 @@ static void env_init(env *v)
 {
     memset(v, 0, sizeof(*v));
     str_copy(v->root, sizeof(v->root), "/tmp/logagent-test-watcher-XXXXXX");
-    CHECK(mkdtemp(v->root) != NULL);
+    CHECK(mkdtemp(v->root) != nullptr);
     snprintf(v->pods, sizeof(v->pods), "%s/pods", v->root);
     CHECK(mkdir(v->pods, 0755) == 0);
     snprintf(v->positions, sizeof(v->positions), "%s/positions", v->root);
     v->loop = loop_new();
-    CHECK(v->loop != NULL);
+    CHECK(v->loop != nullptr);
     make_log(v, "app", v->log, sizeof(v->log));
 }
 
@@ -107,7 +107,7 @@ static void env_init(env *v)
 static uint64_t append_lines(const char *path, const char *prefix, int from, int to)
 {
     FILE *f = fopen(path, "ae");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (f) {
         for (int i = from; i <= to; i++)
             fprintf(f, TS " stdout F %s-%d\n", prefix, i);
@@ -129,7 +129,7 @@ static void record_position(const env *v, const char *log, uint64_t offset)
     bool        fresh = stat(v->positions, &pos) != 0 || pos.st_size == 0;
 
     FILE *f = fopen(v->positions, "ae");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (!f)
         return;
     if (fresh)
@@ -145,7 +145,7 @@ static void record_position(const env *v, const char *log, uint64_t offset)
 static void record_nothing(const env *v)
 {
     FILE *f = fopen(v->positions, "we");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (f) {
         fprintf(f, "logagent-positions 1\n");
         fclose(f);
@@ -155,7 +155,7 @@ static void record_nothing(const env *v)
 static void env_open(env *v, bool start_at_end)
 {
     v->cp = checkpoint_open(v->positions);
-    CHECK(v->cp != NULL);
+    CHECK(v->cp != nullptr);
 
     watcher_config cfg = {
         .pods_dir          = v->pods,
@@ -170,7 +170,7 @@ static void env_open(env *v, bool start_at_end)
         .rotated_linger_ms = 60000,
     };
     v->w = watcher_new(v->loop, &cfg, v->cp, collect, v);
-    CHECK(v->w != NULL);
+    CHECK(v->w != nullptr);
 }
 
 /* One turn of what the agent does: let inotify report whatever was written,
@@ -234,9 +234,9 @@ static uint64_t shrinks(void)
             const char *val = eol;
             while (val > p && val[-1] != ' ')
                 val--;
-            v += strtoull(val, NULL, 10);
+            v += strtoull(val, nullptr, 10);
         }
-        p = eol ? eol + 1 : NULL;
+        p = eol ? eol + 1 : nullptr;
     }
     buf_free(&out);
     return v;

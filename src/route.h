@@ -35,7 +35,6 @@
 #ifndef LOGAGENT_ROUTE_H
 #define LOGAGENT_ROUTE_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "cri.h"
@@ -46,10 +45,10 @@
 /* Sinks are addressed by bit position in the configured order. Eight is well
  * past what a node needs: each one is an independent queue and an independent
  * copy of every record routed to it. */
-#define ROUTE_MAX_SINKS 8u
+static constexpr unsigned ROUTE_MAX_SINKS = 8u;
 
 /* The pod cache, filled from the apiserver watch. All three callbacks may be
- * NULL, which is the state before that watch exists: then nothing is known,
+ * nullptr, which is the state before that watch exists: then nothing is known,
  * every metadata condition is undecidable, and the rules above apply. */
 typedef struct pod_meta {
     /* Whether this pod is in the cache at all. This is what separates "the pod
@@ -65,8 +64,8 @@ typedef struct pod_meta {
     void *ud;
 } pod_meta;
 
-/* One "key", "key=glob" or "key!=glob" condition. `key` NULL means the
- * condition is not present at all; `value` NULL means the test is for
+/* One "key", "key=glob" or "key!=glob" condition. `key` nullptr means the
+ * condition is not present at all; `value` nullptr means the test is for
  * presence rather than for a value. */
 typedef struct {
     const char *key;
@@ -75,7 +74,7 @@ typedef struct {
 } kv_condition;
 
 typedef struct {
-    /* NULL means "do not care". All present conditions must hold. */
+    /* nullptr means "do not care". All present conditions must hold. */
     const char *namespace_;
     const char *pod;
     const char *container;
@@ -97,7 +96,7 @@ typedef struct {
 
     log_severity min_severity; /* LOG_SEV_UNKNOWN disables the test */
 
-    /* An expression that must hold as well, or NULL.
+    /* An expression that must hold as well, or nullptr.
      *
      * The fixed conditions above are an AND of tests, which is what almost
      * every rule wants and is why they are staying. What they cannot say is
@@ -118,8 +117,8 @@ typedef struct {
     const log_field *fields;
     uint32_t         field_count;
     /* The record's message: what a parser extracted, or the whole line when
-     * nothing did. Non-NULL for every real record (the empty string when it
-     * has no message); NULL only where no record exists at all -- a
+     * nothing did. Non-nullptr for every real record (the empty string when it
+     * has no message); nullptr only where no record exists at all -- a
      * file-scoped check -- which is exactly where message conditions are
      * refused, and how the expression evaluator tells the two apart. */
     const char *msg;
@@ -142,7 +141,7 @@ typedef enum {
  * resource, so it is released with that arena and never on its own. */
 typedef struct expr expr;
 
-/* NULL on a malformed expression, with a message naming the offset. */
+/* nullptr on a malformed expression, with a message naming the offset. */
 expr *expr_parse(arena *a, const char *text, size_t len, char *err, size_t errcap);
 
 /* Three-valued, like match_rule_check: unknown propagates rather than being
@@ -286,7 +285,7 @@ collect_verdict collect_check(const collect_rule *rules, uint32_t count, const p
  * hundred is arbitrary and generous: it is room for ninety-nine overrides
  * between any two configured rules, which is more than anyone will use and
  * costs nothing to leave. */
-#define ROUTE_PRIORITY_STEP 100u
+static constexpr unsigned ROUTE_PRIORITY_STEP = 100u;
 
 /* Which document a rule came from. Order matters: at equal priority a rule
  * from a higher-numbered source is evaluated first, which is how "an operator's
@@ -323,7 +322,7 @@ typedef struct {
     route_source source;
 
     /* For a LogConfig rule, the "namespace/name" of the custom resource it was
-     * compiled from; NULL for the other sources. Borrowed from the producing
+     * compiled from; nullptr for the other sources. Borrowed from the producing
      * document, like every other string on the rule. */
     const char *origin;
 } route_rule;
@@ -333,7 +332,7 @@ typedef struct {
     uint32_t    count;
 } route_table;
 
-/* The first matching rule, or NULL when nothing matches. A table with no
+/* The first matching rule, or nullptr when nothing matches. A table with no
  * catch-all can therefore refuse an entry, which is counted as a drop.
  *
  * The table is expected to be in evaluation order already: this walks it from
@@ -344,7 +343,7 @@ const route_rule *route_lookup(const route_table *t, const route_input *in,
 
 /* Merges any number of tables into one priority order, writing at most `cap`
  * rules into `out` and returning how many were written -- or false if they do
- * not fit. A NULL table is an empty one.
+ * not fit. A nullptr table is an empty one.
  *
  * Stable, and a tie goes to the higher-ranked source: an override at the same
  * priority as a configured rule is evaluated immediately before it, which is

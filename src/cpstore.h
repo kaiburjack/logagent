@@ -34,7 +34,6 @@
 #ifndef LOGAGENT_CPSTORE_H
 #define LOGAGENT_CPSTORE_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -69,7 +68,7 @@ void     cpstore_free(cpstore *s);
 uint64_t cpstore_tick(cpstore *s, uint64_t now_ms);
 
 /* The document as it currently stands. Borrowed, and invalidated by the next
- * adoption -- copy it if it has to outlive the call. Never NULL: a store that
+ * adoption -- copy it if it has to outlive the call. Never nullptr: a store that
  * has read nothing yet holds the empty document, which is a valid overlay
  * meaning "nothing is overridden". */
 const char *cpstore_text(const cpstore *s, size_t *len);
@@ -85,7 +84,7 @@ uint32_t cpstore_generation(const cpstore *s);
  * must not report readiness on the strength of it. */
 bool cpstore_ready(const cpstore *s);
 
-/* The last read or write error, or NULL. For the web interface to show:
+/* The last read or write error, or nullptr. For the web interface to show:
  * "saving does nothing and nobody knows why" is the failure this prevents. */
 const char *cpstore_error(const cpstore *s);
 

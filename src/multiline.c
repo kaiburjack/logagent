@@ -165,7 +165,7 @@ static bool go_frame_func(const char *s, size_t n)
     char c = s[0];
     if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'))
         return false;
-    return memchr(s, '(', n) != NULL;
+    return memchr(s, '(', n) != nullptr;
 }
 
 static multiline_action classify_go(const char *first, size_t first_len, const char *line,
@@ -199,7 +199,7 @@ static multiline_action classify_go(const char *first, size_t first_len, const c
     /* net/http recovers a panic and reports it after its own log line --
      * "http: panic serving 127.0.0.1:52134: boom" -- so the head is no dump
      * header, but the column-zero frame functions below still belong to it. */
-    if (go_frame_func(line, len) && memmem(first, first_len, "panic", 5) != NULL)
+    if (go_frame_func(line, len) && memmem(first, first_len, "panic", 5) != nullptr)
         return ML_CONTINUE;
     return ML_START;
 }

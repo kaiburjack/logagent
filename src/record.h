@@ -19,7 +19,6 @@
 #ifndef LOGAGENT_RECORD_H
 #define LOGAGENT_RECORD_H
 
-#include <stdbool.h>
 #include <string.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -29,8 +28,15 @@
 
 /* Ordered least to most severe, so a minimum-severity filter is a comparison.
  * The names are the ones Cloud Logging uses, which is also close enough to
- * what Loki and everyone else expect. */
-typedef enum {
+ * what Loki and everyone else expect.
+ *
+ * A byte wide, together with log_stream, because both are fields of `record`
+ * below and that struct is the one the agent holds most of: two int-sized
+ * enums for ten values between them cost eight bytes of every record in the
+ * queue once the padding either side is counted. Eight values here and two
+ * there, and nothing serialises either as a fixed width -- the sinks all
+ * write the name, not the number. */
+typedef enum : uint8_t {
     LOG_SEV_UNKNOWN = 0,
     LOG_SEV_TRACE,
     LOG_SEV_DEBUG,
@@ -139,7 +145,7 @@ typedef struct {
     uint32_t         field_count;
 } record_spec;
 
-/* Takes a reference on spec->src. Returns NULL if allocation fails. */
+/* Takes a reference on spec->src. Returns nullptr if allocation fails. */
 record *record_new(const record_spec *spec);
 
 void record_ref(record *r);

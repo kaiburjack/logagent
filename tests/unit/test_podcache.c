@@ -18,18 +18,18 @@ static json_value *pod(arena *a, const char *uid, const char *ns, const char *na
                        const char *labels, const char *node, const char *ip)
 {
     buf b = BUF_INIT;
-    buf_printf(&b, "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"%s\",\"name\":\"%s\"", uid, ns,
-               name);
+    MUST_OK(buf_printf(&b, "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"%s\",\"name\":\"%s\"", uid,
+                       ns, name));
     if (rv)
-        buf_printf(&b, ",\"resourceVersion\":\"%s\"", rv);
+        MUST_OK(buf_printf(&b, ",\"resourceVersion\":\"%s\"", rv));
     if (labels)
-        buf_printf(&b, ",\"labels\":%s", labels);
-    buf_puts(&b, "}");
+        MUST_OK(buf_printf(&b, ",\"labels\":%s", labels));
+    MUST_OK(buf_puts(&b, "}"));
     if (node)
-        buf_printf(&b, ",\"spec\":{\"nodeName\":\"%s\"}", node);
+        MUST_OK(buf_printf(&b, ",\"spec\":{\"nodeName\":\"%s\"}", node));
     if (ip)
-        buf_printf(&b, ",\"status\":{\"podIP\":\"%s\"}", ip);
-    buf_puts(&b, "}");
+        MUST_OK(buf_printf(&b, ",\"status\":{\"podIP\":\"%s\"}", ip));
+    MUST_OK(buf_puts(&b, "}"));
 
     /* The parser borrows from its input, so the text has to outlive the value
      * -- put it in the same arena. */
@@ -64,7 +64,7 @@ static void test_not_yet_is_not_no(void)
     arena a;
     arena_init(&a, 8192);
     podcache *pc = fresh(false);
-    CHECK(pc != NULL);
+    CHECK(pc != nullptr);
     if (!pc)
         return;
 
@@ -72,8 +72,8 @@ static void test_not_yet_is_not_no(void)
     podcache_pod_meta(pc, &m);
     pod_identity id = id_of("prod", "api-0", UUID_A);
 
-    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", "{\"app\":\"checkout\"}", NULL,
-                               NULL)));
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", "{\"app\":\"checkout\"}", nullptr,
+                               nullptr)));
 
     /* In the cache, but nothing has said the picture is complete. */
     CHECK(!m.known(m.ud, &id));
@@ -81,7 +81,7 @@ static void test_not_yet_is_not_no(void)
     podcache_set_synced(pc, true);
     CHECK(m.known(m.ud, &id));
     CHECK_STR(m.label(m.ud, &id, "app"), "checkout");
-    CHECK(m.label(m.ud, &id, "absent") == NULL);
+    CHECK(m.label(m.ud, &id, "absent") == nullptr);
 
     podcache_free(pc);
     arena_free(&a);
@@ -96,7 +96,7 @@ static void test_embedded_nul_cannot_shift_the_blob(void)
     arena a;
     arena_init(&a, 8192);
     podcache *pc = fresh(false);
-    CHECK(pc != NULL);
+    CHECK(pc != nullptr);
     if (!pc)
         return;
 
@@ -105,7 +105,7 @@ static void test_embedded_nul_cannot_shift_the_blob(void)
     pod_identity id = id_of("prod", "api-0", UUID_A);
 
     CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1",
-                               "{\"a\":\"x\\u0000y\",\"b\":\"ok\"}", NULL, NULL)));
+                               "{\"a\":\"x\\u0000y\",\"b\":\"ok\"}", nullptr, nullptr)));
     podcache_set_synced(pc, true);
 
     CHECK_STR(m.label(m.ud, &id, "b"), "ok");
@@ -124,24 +124,24 @@ static void test_generation_moves_only_on_change(void)
     arena a;
     arena_init(&a, 8192);
     podcache *pc = fresh(false);
-    CHECK(pc != NULL);
+    CHECK(pc != nullptr);
     if (!pc)
         return;
     pod_meta m;
     podcache_pod_meta(pc, &m);
 
-    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", "{\"app\":\"checkout\"}", NULL,
-                               NULL)));
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", "{\"app\":\"checkout\"}", nullptr,
+                               nullptr)));
     uint32_t g1 = m.generation(m.ud);
 
     /* The same pod again, newer resourceVersion, nothing we store different. */
-    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "2", "{\"app\":\"checkout\"}", NULL,
-                               NULL)));
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "2", "{\"app\":\"checkout\"}", nullptr,
+                               nullptr)));
     CHECK_U64(m.generation(m.ud), g1);
 
     /* A label actually changes. */
-    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "3", "{\"app\":\"basket\"}", NULL,
-                               NULL)));
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "3", "{\"app\":\"basket\"}", nullptr,
+                               nullptr)));
     CHECK(m.generation(m.ud) != g1);
 
     podcache_free(pc);
@@ -157,7 +157,7 @@ static void test_older_update_is_ignored(void)
     arena a;
     arena_init(&a, 8192);
     podcache *pc = fresh(false);
-    CHECK(pc != NULL);
+    CHECK(pc != nullptr);
     if (!pc)
         return;
     podcache_set_synced(pc, true);
@@ -165,19 +165,19 @@ static void test_older_update_is_ignored(void)
     podcache_pod_meta(pc, &m);
     pod_identity id = id_of("prod", "api-0", UUID_A);
 
-    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "100", "{\"app\":\"basket\"}", NULL,
-                               NULL)));
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "100", "{\"app\":\"basket\"}", nullptr,
+                               nullptr)));
     CHECK_STR(m.label(m.ud, &id, "app"), "basket");
 
     /* From a replica that is behind. Accepted as a call -- it is evidence the
      * pod exists -- but it must not rewrite anything. */
-    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "90", "{\"app\":\"checkout\"}", NULL,
-                               NULL)));
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "90", "{\"app\":\"checkout\"}", nullptr,
+                               nullptr)));
     CHECK_STR(m.label(m.ud, &id, "app"), "basket");
 
     /* Newer is applied. */
-    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "110", "{\"app\":\"checkout\"}", NULL,
-                               NULL)));
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "110", "{\"app\":\"checkout\"}", nullptr,
+                               nullptr)));
     CHECK_STR(m.label(m.ud, &id, "app"), "checkout");
 
     podcache_free(pc);
@@ -192,15 +192,15 @@ static void test_sweep_keeps_what_the_snapshot_could_not_know(void)
     arena a;
     arena_init(&a, 8192);
     podcache *pc = fresh(false);
-    CHECK(pc != NULL);
+    CHECK(pc != nullptr);
     if (!pc)
         return;
     podcache_set_synced(pc, true);
     pod_meta m;
     podcache_pod_meta(pc, &m);
 
-    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "old", "50", NULL, NULL, NULL)));
-    CHECK(podcache_put(pc, pod(&a, HASH_A, "prod", "new", "150", NULL, NULL, NULL)));
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "old", "50", nullptr, nullptr, nullptr)));
+    CHECK(podcache_put(pc, pod(&a, HASH_A, "prod", "new", "150", nullptr, nullptr, nullptr)));
     CHECK_U64(podcache_count(pc), 2);
 
     /* A snapshot that mentions neither, from a source that had read as far as
@@ -231,7 +231,7 @@ static void test_static_pod_falls_back_to_name(void)
     arena a;
     arena_init(&a, 8192);
     podcache *pc = fresh(false);
-    CHECK(pc != NULL);
+    CHECK(pc != nullptr);
     if (!pc)
         return;
     podcache_set_synced(pc, true);
@@ -241,7 +241,7 @@ static void test_static_pod_falls_back_to_name(void)
     /* The apiserver gave the mirror pod a UID of its own, which the directory
      * knows nothing about. */
     CHECK(podcache_put(pc, pod(&a, UUID_A, "kube-system", "etcd-node1", "1",
-                               "{\"component\":\"etcd\"}", NULL, NULL)));
+                               "{\"component\":\"etcd\"}", nullptr, nullptr)));
 
     pod_identity by_hash = id_of("kube-system", "etcd-node1", HASH_A);
     CHECK(m.known(m.ud, &by_hash));
@@ -268,23 +268,23 @@ static void test_node_and_address_indexes(void)
     arena a;
     arena_init(&a, 8192);
     podcache *pc = fresh(true);
-    CHECK(pc != NULL);
+    CHECK(pc != nullptr);
     if (!pc)
         return;
 
-    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", NULL, "node-a", "10.0.0.1")));
-    CHECK(podcache_put(pc, pod(&a, HASH_A, "prod", "api-1", "2", NULL, "node-b", "10.0.0.2")));
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", nullptr, "node-a", "10.0.0.1")));
+    CHECK(podcache_put(pc, pod(&a, HASH_A, "prod", "api-1", "2", nullptr, "node-b", "10.0.0.2")));
 
     CHECK_STR(podcache_node_of_ip(pc, "10.0.0.1"), "node-a");
     CHECK_STR(podcache_node_of_ip(pc, "10.0.0.2"), "node-b");
-    CHECK(podcache_node_of_ip(pc, "10.0.0.9") == NULL);
+    CHECK(podcache_node_of_ip(pc, "10.0.0.9") == nullptr);
 
     unsigned on_a = 0;
     for (const pod_entry *e = podcache_node_first(pc, "node-a"); e; e = e->next_by_node)
         if (e->node && strcmp(e->node, "node-a") == 0)
             on_a++;
     CHECK_U64(on_a, 1);
-    CHECK(podcache_node_first(pc, "node-none") == NULL);
+    CHECK(podcache_node_first(pc, "node-none") == nullptr);
 
     podcache_free(pc);
     arena_free(&a);
@@ -296,12 +296,12 @@ static void test_node_index_is_off_by_default(void)
     arena a;
     arena_init(&a, 8192);
     podcache *pc = fresh(false);
-    CHECK(pc != NULL);
+    CHECK(pc != nullptr);
     if (!pc)
         return;
-    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", NULL, "node-a", "10.0.0.1")));
-    CHECK(podcache_node_of_ip(pc, "10.0.0.1") == NULL);
-    CHECK(podcache_node_first(pc, "node-a") == NULL);
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "api-0", "1", nullptr, "node-a", "10.0.0.1")));
+    CHECK(podcache_node_of_ip(pc, "10.0.0.1") == nullptr);
+    CHECK(podcache_node_first(pc, "node-a") == nullptr);
     podcache_free(pc);
     arena_free(&a);
 }
@@ -314,17 +314,17 @@ static void test_full_cache_refuses_new_pods(void)
     arena_init(&a, 1 << 16);
     podcache_config cfg = { .max_labels_per_pod = 8, .max_pods = 2 };
     podcache       *pc  = podcache_new(&cfg);
-    CHECK(pc != NULL);
+    CHECK(pc != nullptr);
     if (!pc)
         return;
 
-    CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "1", NULL, NULL, NULL)));
-    CHECK(podcache_put(pc, pod(&a, "uid-2", "prod", "b", "1", NULL, NULL, NULL)));
-    CHECK(!podcache_put(pc, pod(&a, "uid-3", "prod", "c", "1", NULL, NULL, NULL)));
+    CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "1", nullptr, nullptr, nullptr)));
+    CHECK(podcache_put(pc, pod(&a, "uid-2", "prod", "b", "1", nullptr, nullptr, nullptr)));
+    CHECK(!podcache_put(pc, pod(&a, "uid-3", "prod", "c", "1", nullptr, nullptr, nullptr)));
     CHECK_U64(podcache_count(pc), 2);
 
     /* But one already there is not refused. */
-    CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "2", "{\"app\":\"x\"}", NULL, NULL)));
+    CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "2", "{\"app\":\"x\"}", nullptr, nullptr)));
     CHECK_U64(podcache_count(pc), 2);
 
     podcache_free(pc);
@@ -348,7 +348,7 @@ static void test_metadata_bytes_are_capped(void)
      * bytes being tested and not the count. */
     podcache_config cfg = { .max_labels_per_pod = 256, .max_pods = 16, .track_node = true };
     podcache       *pc  = podcache_new(&cfg);
-    CHECK(pc != NULL);
+    CHECK(pc != nullptr);
     if (!pc)
         return;
 
@@ -358,22 +358,22 @@ static void test_metadata_bytes_are_capped(void)
     /* Many pairs, each unremarkable, 25 KB in total. */
     buf ann = BUF_INIT;
     for (int i = 0; i < 250; i++)
-        buf_printf(&ann, "%s\"k%03d\":\"%058d\"", i ? "," : "", i, i);
+        MUST_OK(buf_printf(&ann, "%s\"k%03d\":\"%058d\"", i ? "," : "", i, i));
 
     buf b = BUF_INIT;
-    buf_printf(&b,
-               "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"prod\",\"name\":\"many\","
-               "\"resourceVersion\":\"1\",\"annotations\":{%s}},"
-               "\"spec\":{\"nodeName\":\"node-a\"}}",
-               UUID_A, ann.p);
+    MUST_OK(buf_printf(&b,
+                       "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"prod\",\"name\":\"many\","
+                       "\"resourceVersion\":\"1\",\"annotations\":{%s}},"
+                       "\"spec\":{\"nodeName\":\"node-a\"}}",
+                       UUID_A, ann.p));
     char *text = arena_calloc(&a, b.len);
     memcpy(text, b.p, b.len);
     json_value *v = json_parse_object(&a, text, b.len);
-    CHECK(v != NULL);
+    CHECK(v != nullptr);
     CHECK(podcache_put(pc, v));
 
     const pod_entry *e = podcache_node_first(pc, "node-a");
-    CHECK(e != NULL);
+    CHECK(e != nullptr);
     if (e) {
         size_t      bytes = 0;
         const char *pp    = e->annotations;
@@ -391,26 +391,26 @@ static void test_metadata_bytes_are_capped(void)
      * rather than growing to fit it, so the pod costs nothing extra at all. */
     buf huge = BUF_INIT;
     for (int i = 0; i < 262144; i++)
-        buf_putc(&huge, 'v');
+        MUST_OK(buf_putc(&huge, 'v'));
     /* A buf is not NUL-terminated -- that is the contract in util.h -- and the
      * "%s" below reads until it finds one. Terminating it here rather than
      * lengthening the value: the point of the case is a 256KB annotation, and
      * whether it is followed by a zero byte is not part of it. */
-    buf_putc(&huge, '\0');
+    MUST_OK(buf_putc(&huge, '\0'));
     buf b2 = BUF_INIT;
-    buf_printf(&b2,
-               "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"prod\",\"name\":\"fat\","
-               "\"resourceVersion\":\"1\",\"annotations\":{\"b\":\"%s\"}},"
-               "\"spec\":{\"nodeName\":\"node-b\"}}",
-               HASH_A, huge.p);
+    MUST_OK(buf_printf(&b2,
+                       "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"prod\",\"name\":\"fat\","
+                       "\"resourceVersion\":\"1\",\"annotations\":{\"b\":\"%s\"}},"
+                       "\"spec\":{\"nodeName\":\"node-b\"}}",
+                       HASH_A, huge.p));
     char *t2 = arena_calloc(&a, b2.len);
     memcpy(t2, b2.p, b2.len);
     json_value *v2 = json_parse_object(&a, t2, b2.len);
-    CHECK(v2 != NULL);
+    CHECK(v2 != nullptr);
     CHECK(podcache_put(pc, v2));
 
     const pod_entry *e2 = podcache_node_first(pc, "node-b");
-    CHECK(e2 != NULL);
+    CHECK(e2 != nullptr);
     if (e2) {
         size_t      bytes = 0;
         const char *pp    = e2->annotations;

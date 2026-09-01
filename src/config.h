@@ -16,7 +16,6 @@
 #ifndef LOGAGENT_CONFIG_H
 #define LOGAGENT_CONFIG_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -29,9 +28,9 @@
 #include "text.h"
 #include "util.h"
 
-#define CONFIG_ERROR_MAX 256
-#define CONFIG_MAX_SINKS ROUTE_MAX_SINKS
-#define CONFIG_NAME_MAX  32
+static constexpr int      CONFIG_ERROR_MAX = 256;
+static constexpr unsigned CONFIG_MAX_SINKS = ROUTE_MAX_SINKS;
+static constexpr int      CONFIG_NAME_MAX  = 32;
 
 /* Which path-derived facts become Loki stream labels.
  *
@@ -40,15 +39,15 @@
  * the one place in the configuration where a careless value costs real money
  * on the server. Anything genuinely high-cardinality belongs in structured
  * metadata, which is where the lifted JSON fields already go. */
-#define SINK_LABEL_NAMESPACE (1u << 0)
-#define SINK_LABEL_POD       (1u << 1)
-#define SINK_LABEL_CONTAINER (1u << 2)
-#define SINK_LABEL_NODE      (1u << 3)
-#define SINK_LABEL_STREAM    (1u << 4)
-#define SINK_LABEL_POD_UID   (1u << 5)
-#define SINK_LABEL_APP       (1u << 6)
-#define SINK_LABEL_INSTANCE  (1u << 7)
-#define SINK_LABEL_COMPONENT (1u << 8)
+static constexpr unsigned SINK_LABEL_NAMESPACE = 1u << 0;
+static constexpr unsigned SINK_LABEL_POD       = 1u << 1;
+static constexpr unsigned SINK_LABEL_CONTAINER = 1u << 2;
+static constexpr unsigned SINK_LABEL_NODE      = 1u << 3;
+static constexpr unsigned SINK_LABEL_STREAM    = 1u << 4;
+static constexpr unsigned SINK_LABEL_POD_UID   = 1u << 5;
+static constexpr unsigned SINK_LABEL_APP       = 1u << 6;
+static constexpr unsigned SINK_LABEL_INSTANCE  = 1u << 7;
+static constexpr unsigned SINK_LABEL_COMPONENT = 1u << 8;
 
 /* The bit a name in that vocabulary goes by, or 0 for a name that is not one
  * of them. Public because an Elasticsearch index template is built from the
@@ -58,7 +57,7 @@ uint32_t sink_label_bit_named(const char *name);
 
 /* Enough to index a status code and a route, which is what people ask for.
  * More than that and the answer is a query, not an index. */
-#define SINK_MAX_LABEL_FIELDS 4
+static constexpr int SINK_MAX_LABEL_FIELDS = 4;
 
 /* A header a request carries, or an attribute every record carries. Both are
  * arbitrary name/value pairs an operator supplies, so they are one type.
@@ -67,8 +66,8 @@ uint32_t sink_label_bit_named(const char *name);
  * endpoint wants plus the tenancy header a gateway in front of it wants, and
  * a handful of facts about the deployment. Anything longer is a sign that
  * something which should come from the cluster is being typed in instead. */
-#define SINK_MAX_HEADERS         8
-#define SINK_MAX_RESOURCE_ATTRS 16
+static constexpr int SINK_MAX_HEADERS        = 8;
+static constexpr int SINK_MAX_RESOURCE_ATTRS = 16;
 
 typedef struct {
     const char *name;
@@ -502,7 +501,7 @@ typedef struct config {
  * also the base every loaded file is applied on top of. */
 config *config_defaults(void);
 
-/* Reads and validates `path`. On failure returns NULL and writes a one-line
+/* Reads and validates `path`. On failure returns nullptr and writes a one-line
  * message -- including the line number where possible -- into err. */
 config *config_load(const char *path, char *err, size_t errcap);
 
@@ -556,7 +555,7 @@ int config_sink_index(const config *c, const char *name);
  * previously applied overlay stays in force. An overlay does not borrow
  * anything from `base` and may outlive it.
  *
- * A NULL `base` checks the document's shape and leaves sink names unresolved.
+ * A nullptr `base` checks the document's shape and leaves sink names unresolved.
  * That is for the control plane, which validates what an operator typed
  * without itself having the agents' sinks -- the resulting route table is for
  * inspection only and must never be routed with.
@@ -573,8 +572,8 @@ int config_sink_index(const config *c, const char *name);
  * stream buffer, alongside that node's pod snapshot. Both are far above any
  * plausible set of overrides -- 256 rules is more than a cluster has
  * workloads -- so hitting either means something is generating them. */
-#define CONFIG_OVERLAY_MAX_RULES 256u
-#define CONFIG_OVERLAY_MAX_BYTES (256u * 1024u)
+static constexpr unsigned CONFIG_OVERLAY_MAX_RULES = 256u;
+static constexpr unsigned CONFIG_OVERLAY_MAX_BYTES = 256u * 1024u;
 
 typedef struct config_overlay config_overlay;
 
@@ -627,7 +626,7 @@ uint32_t           config_overlay_rule_count(const config_overlay *o);
  * reason the empty overlay is.
  *
  * Everything else follows the overlay's rules: all-or-nothing refusal, sink
- * names resolved against `base` (NULL checks shape only, for the control
+ * names resolved against `base` (nullptr checks shape only, for the control
  * plane validating its own output), nothing borrowed from `base`, and no
  * rule may match everything -- the compiler spells a deliberate cluster-wide
  * rule `namespace: "*"`.
@@ -635,9 +634,9 @@ uint32_t           config_overlay_rule_count(const config_overlay *o);
  * The ceilings are above the overlay's because this document aggregates a
  * whole cluster's resources, and below what one NDJSON frame and a
  * subscriber's stream buffer can carry alongside a pod snapshot. */
-#define CONFIG_LOGCONFIG_MAX_BYTES  (512u * 1024u)
-#define CONFIG_LOGCONFIG_MAX_ROUTES 1024u
-#define CONFIG_LOGCONFIG_MAX_RULES  1024u /* per non-route section */
+static constexpr unsigned CONFIG_LOGCONFIG_MAX_BYTES  = 512u * 1024u;
+static constexpr unsigned CONFIG_LOGCONFIG_MAX_ROUTES = 1024u;
+static constexpr unsigned CONFIG_LOGCONFIG_MAX_RULES  = 1024u; /* per non-route section */
 
 typedef struct config_logconfig config_logconfig;
 
@@ -658,12 +657,12 @@ uint32_t config_logconfig_rule_count(const config_logconfig *d);
 /* The multiline rule that applies to a file, by its path-derived identity. */
 const multiline_rule *config_multiline_for(const config *c, const pod_identity *id);
 
-/* The ConfigMap's explicitly configured multiline rule for a file, or NULL:
+/* The ConfigMap's explicitly configured multiline rule for a file, or nullptr:
  * rules only, never the default. What a LogConfig's `auto` yields to. */
 const multiline_rule *config_multiline_rule_for(const config *c, const pod_identity *id);
 
 /* The redact rule for a file, by its path-derived identity: the first
- * matching rule, else the default. Never NULL. */
+ * matching rule, else the default. Never nullptr. */
 const redact_rule *config_redact_for(const config *c, const pod_identity *id);
 
 /* The text parser for a file, honoring label and annotation conditions

@@ -61,7 +61,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             FUZZ_ASSERT(verdict[i] <= ES_ITEM_DROP, "a verdict outside the vocabulary");
         /* first_type is a C string in a fixed buffer whatever the server
          * called its error, including when it called it nothing. */
-        FUZZ_ASSERT(memchr(out.first_type, 0, sizeof(out.first_type)) != NULL,
+        FUZZ_ASSERT(memchr(out.first_type, 0, sizeof(out.first_type)) != nullptr,
                     "the error type was not terminated");
     } else {
         /* A refusal settles nothing at all: a caller that ignored the return

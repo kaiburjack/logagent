@@ -17,13 +17,13 @@ static void test_arena_basic(void)
 
     char *p1 = arena_alloc(&a, 10);
     char *p2 = arena_alloc(&a, 10);
-    CHECK(p1 != NULL && p2 != NULL);
+    CHECK(p1 != nullptr && p2 != nullptr);
     CHECK(p2 >= p1 + 10);
     CHECK_U64((uintptr_t)p1 % 16, 0); /* 16-byte alignment */
     CHECK_U64((uintptr_t)p2 % 16, 0);
 
     char *z = arena_calloc(&a, 32);
-    CHECK(z != NULL);
+    CHECK(z != nullptr);
     for (int i = 0; i < 32; i++)
         CHECK_U64((unsigned char)z[i], 0);
 
@@ -45,15 +45,15 @@ static void test_arena_large_alloc(void)
     /* A small allocation, then one far larger than a block: the big one must
      * get its own block without discarding the room left in the current one. */
     char *small = arena_alloc(&a, 16);
-    CHECK(small != NULL);
+    CHECK(small != nullptr);
     memset(small, 'x', 16);
 
     char *big = arena_alloc(&a, 100000);
-    CHECK(big != NULL);
+    CHECK(big != nullptr);
     memset(big, 'y', 100000);
 
     char *after = arena_alloc(&a, 16);
-    CHECK(after != NULL);
+    CHECK(after != nullptr);
     /* The follow-up allocation should still come from the original block. */
     CHECK(after >= small && after < small + 1024);
 
@@ -68,14 +68,14 @@ static void test_arena_reset(void)
     arena a;
     arena_init(&a, 256);
     for (int i = 0; i < 100; i++)
-        CHECK(arena_alloc(&a, 200) != NULL);
+        CHECK(arena_alloc(&a, 200) != nullptr);
 
     size_t grown = arena_bytes(&a);
     CHECK(grown > 256 * 10);
 
     arena_reset(&a);
     CHECK(arena_bytes(&a) < grown);
-    CHECK(arena_alloc(&a, 16) != NULL); /* still usable */
+    CHECK(arena_alloc(&a, 16) != nullptr); /* still usable */
     arena_free(&a);
 }
 
@@ -97,7 +97,7 @@ static void test_buf_basic(void)
     CHECK_U64(b.len, 0);
     CHECK(b.cap > 0); /* reset keeps capacity */
     buf_free(&b);
-    CHECK(b.p == NULL);
+    CHECK(b.p == nullptr);
     CHECK_U64(b.cap, 0);
 }
 
@@ -268,7 +268,7 @@ static void test_rfc3339_format(void)
 static void test_rfc3339_format_local(void)
 {
     const char *had = getenv("TZ");
-    char       *old = had ? strdup(had) : NULL;
+    char       *old = had ? strdup(had) : nullptr;
     char        out[40];
 
     setenv("TZ", "Europe/Berlin", 1);
@@ -469,7 +469,7 @@ static void test_buf_shrink(void)
     /* Empty, and far above the working set. */
     buf_shrink(&b, 1024);
     CHECK_U64(b.cap, 0);
-    CHECK(b.p == NULL);
+    CHECK(b.p == nullptr);
 
     /* A buffer already inside the keep is left alone. Shrinking one on every
      * pass would reintroduce exactly the reallocation buf_reset avoids. */
@@ -501,7 +501,7 @@ static void test_buf_compact(void)
     buf_compact(&b, 1024);
     CHECK_U64(b.len, 100);
     CHECK(b.cap >= 1024 && b.cap < grown);
-    CHECK(b.p != NULL);
+    CHECK(b.p != nullptr);
     for (size_t i = 0; i < b.len; i++)
         CHECK(b.p[i] == 'x');
 

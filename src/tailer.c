@@ -61,8 +61,8 @@ static void workload_clear(tailer *t)
     for (unsigned d = 0; d < WL_COUNT; d++) {
         for (uint32_t i = 0; i < t->workload[d].count; i++) {
             free(t->workload_names[d][i]);
-            t->workload_names[d][i] = NULL;
-            t->workload[d].labels[i] = NULL;
+            t->workload_names[d][i] = nullptr;
+            t->workload[d].labels[i] = nullptr;
         }
         t->workload[d].count = 0;
     }
@@ -86,15 +86,15 @@ void tailer_set_pod_meta(tailer *t, const pod_meta *meta,
             t->workload[d].count++;
         }
     }
-    t->memo_src = NULL;
+    t->memo_src = nullptr;
 }
 
 void tailer_set_workload_labels(tailer *t, bool on)
 {
     t->workload_labels = on;
-    t->memo_src        = NULL;
+    t->memo_src        = nullptr;
     for (unsigned i = 0; i < TM_COUNT; i++)
-        t->memo[i] = on ? NULL : metrics_series(t->fam[i], NULL);
+        t->memo[i] = on ? nullptr : metrics_series(t->fam[i], nullptr);
 }
 
 /* The series for one of this tailer's families, for the file `src` belongs to.
@@ -132,7 +132,7 @@ void tailer_free(tailer *t)
 {
     workload_clear(t);
     free(t->chunk);
-    t->chunk = NULL;
+    t->chunk = nullptr;
 }
 
 bool tailer_has_buffered(const source *src)
@@ -169,7 +169,7 @@ static bool emit_entry(tailer *t, entry *e)
 
 static const multiline_rule *rule_for(tailer *t, source *src)
 {
-    return t->rule ? t->rule(t->rule_ud, src) : NULL;
+    return t->rule ? t->rule(t->rule_ud, src) : nullptr;
 }
 
 /* Emits the open group. On refusal the group is left exactly as it was, so the
@@ -332,7 +332,7 @@ static bool deliver(tailer *t, source *src, entry *e)
         use      = &eff;
     }
     multiline_action act =
-        multiline_classify(use, src->join_active ? src->joined.p : NULL, src->join_first_len,
+        multiline_classify(use, src->join_active ? src->joined.p : nullptr, src->join_first_len,
                            e->msg, e->msg_len);
 
     if (act == ML_START) {

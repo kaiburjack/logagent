@@ -20,7 +20,6 @@
 #ifndef LOGAGENT_CHECKPOINT_H
 #define LOGAGENT_CHECKPOINT_H
 
-#include <stdbool.h>
 #include <stdint.h>
 #include <sys/types.h>
 

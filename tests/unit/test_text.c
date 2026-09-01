@@ -21,7 +21,7 @@ static json_parse_config limits(void)
     return c;
 }
 
-/* The value of one lifted field, or NULL. */
+/* The value of one lifted field, or nullptr. */
 static const char *field(const parsed_line *pl, const char *key, size_t *len)
 {
     size_t klen = strlen(key);
@@ -32,7 +32,7 @@ static const char *field(const parsed_line *pl, const char *key, size_t *len)
         }
     }
     *len = 0;
-    return NULL;
+    return nullptr;
 }
 
 static bool field_is(const parsed_line *pl, const char *key, const char *want)
@@ -90,7 +90,7 @@ static void test_logfmt(void)
     CHECK(pl.msg_len == strlen("all good now"));
     CHECK(memcmp(pl.msg, "all good now", pl.msg_len) == 0);
     size_t len;
-    CHECK(field(&pl, "msg", &len) == NULL);
+    CHECK(field(&pl, "msg", &len) == nullptr);
 
     /* A line with no pairs in it is not logfmt, and saying so leaves it to
      * travel as an ordinary message rather than as an empty parse. */
@@ -152,9 +152,9 @@ static void test_logfmt_grafana(void)
 
     /* And the three that became the record are not also fields. */
     size_t len;
-    CHECK(field(&pl, "t", &len) == NULL);
-    CHECK(field(&pl, "level", &len) == NULL);
-    CHECK(field(&pl, "msg", &len) == NULL);
+    CHECK(field(&pl, "t", &len) == nullptr);
+    CHECK(field(&pl, "level", &len) == nullptr);
+    CHECK(field(&pl, "msg", &len) == nullptr);
 }
 
 /* -------------------------------------------------------------- istio -- */
@@ -313,7 +313,7 @@ static void test_go_std_console(void)
     CHECK(pl.matched);
     size_t      flen;
     const char *fv = field(&pl, "caller", &flen);
-    CHECK(fv == NULL);
+    CHECK(fv == nullptr);
     CHECK(msg_is(&pl, "http://x.com/a:8080 down"));
 
     /* The istio sidecar's stderr voice -- the line whose haproxy claim once
@@ -532,7 +532,7 @@ static void test_envoy_access_log(void)
 
     /* Envoy writes "-" where it has no value, which is not a value. */
     size_t len;
-    CHECK(field(&pl, "response_flags", &len) == NULL);
+    CHECK(field(&pl, "response_flags", &len) == nullptr);
 }
 
 /* The severity an access log does not carry. Without this a 500 arrives with
@@ -669,7 +669,7 @@ static void test_long_field_is_cut_on_a_boundary(void)
 
     size_t      len = 0;
     const char *v   = field(&pl, "detail", &len);
-    CHECK(v != NULL);
+    CHECK(v != nullptr);
     if (v) {
         CHECK(len <= cfg.max_field_bytes);
         CHECK(len > CUT_MARKER_LEN);
@@ -723,7 +723,7 @@ static void test_spring_single_bracket(void)
     CHECK(field_is(&pl, "thread", "nio-8080-exec-1"));
     CHECK(field_is(&pl, "logger", "c.e.demo.Handler"));
     size_t len;
-    CHECK(field(&pl, "application", &len) == NULL);
+    CHECK(field(&pl, "application", &len) == nullptr);
     CHECK(pl.msg_len == 4 && memcmp(pl.msg, "boom", 4) == 0);
 }
 
@@ -1141,7 +1141,7 @@ static void test_zerolog_console(void)
     /* A message opening with a colon-word is not a caller; it keeps its head. */
     pl = run(TEXT_ZEROLOG, "2024-04-09T06:49:32Z INF error: > threshold exceeded");
     CHECK(pl.matched);
-    CHECK(field(&pl, "caller", &(size_t){0}) == NULL);
+    CHECK(field(&pl, "caller", &(size_t){0}) == nullptr);
     CHECK(pl.msg_len > 6 && memcmp(pl.msg, "error:", 6) == 0);
 
     /* A four-letter token is somebody else's level. */
@@ -1257,13 +1257,13 @@ static void test_haproxy_console(void)
              "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 400 4 - - ---- "
              "1/1/0/0/0 0/0 \"<garbage>\"");
     CHECK(pl.matched);
-    CHECK(field(&pl, "method", &(size_t){0}) == NULL);
+    CHECK(field(&pl, "method", &(size_t){0}) == nullptr);
 
     /* The ingress controller's caller must be shaped like one; a message
      * that opens with a URL keeps its head. */
     pl = run(TEXT_HAPROXY, "2024/07/26 20:23:24 INFO  http://x is down");
     CHECK(pl.matched);
-    CHECK(field(&pl, "caller", &(size_t){0}) == NULL);
+    CHECK(field(&pl, "caller", &(size_t){0}) == nullptr);
     CHECK(pl.msg_len > 8 && memcmp(pl.msg, "http://x", 8) == 0);
 }
 
@@ -1487,7 +1487,7 @@ static void test_istio_tab_chunk_stays(void)
     parsed_line pl =
         run(TEXT_ISTIO, "2026-08-22T13:10:33.737257Z\tinfo\tads\tpart-a\tpart-b\tpart-c\tid=2");
     CHECK(pl.matched);
-    CHECK(memmem(pl.msg, pl.msg_len, "part-c", 6) != NULL);
+    CHECK(memmem(pl.msg, pl.msg_len, "part-c", 6) != nullptr);
 }
 
 /* morgan writes "-" for a response with no Content-Length; a placeholder is

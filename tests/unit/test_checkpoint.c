@@ -47,7 +47,7 @@ static void scratch_done(const char *path)
 static source *src_at(const char *path, dev_t dev, ino_t ino, uint64_t safe)
 {
     source *s = source_new(path, dev, ino, 8);
-    CHECK(s != NULL);
+    CHECK(s != nullptr);
     if (s)
         s->safe_offset = safe;
     return s;
@@ -69,7 +69,7 @@ static char *slurp(const char *path)
     FILE *f = fopen(path, "re");
     if (!f) {
         test_failf(__FILE__, __LINE__, "cannot read %s", path);
-        return NULL;
+        return nullptr;
     }
     static char text[8192];
     size_t      n = fread(text, 1, sizeof(text) - 1, f);
@@ -97,7 +97,7 @@ static void test_roundtrip(void)
     scratch_path(path, sizeof(path));
 
     checkpoint *cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     /* Nothing on disk: this node has never been collected. */
@@ -109,7 +109,7 @@ static void test_roundtrip(void)
     checkpoint_close(cp);
 
     cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     CHECK(checkpoint_existed(cp));
@@ -135,14 +135,14 @@ static void test_empty_file_is_written(void)
     scratch_path(path, sizeof(path));
 
     checkpoint *cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
 
     cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     CHECK(checkpoint_existed(cp));
@@ -158,7 +158,7 @@ static void test_skip_survives_a_reload(void)
     scratch_path(path, sizeof(path));
 
     checkpoint *cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     checkpoint_skip(cp, 64, 100, PATH_A);
@@ -172,7 +172,7 @@ static void test_skip_survives_a_reload(void)
 
     /* And after a restart, which is the whole reason it is written down. */
     cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     CHECK(!checkpoint_lookup(cp, 64, 100, &off));
@@ -189,7 +189,7 @@ static void test_skip_replaces_a_position(void)
     scratch_path(path, sizeof(path));
 
     checkpoint *cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     update_at(cp, PATH_A, 64, 100, 900);
@@ -199,7 +199,7 @@ static void test_skip_replaces_a_position(void)
     checkpoint_close(cp);
 
     cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     uint64_t off = 0;
@@ -223,7 +223,7 @@ static void test_skip_is_matched_on_the_path(void)
     scratch_path(path, sizeof(path));
 
     checkpoint *cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     checkpoint_skip(cp, 64, 100, PATH_A);
@@ -231,12 +231,12 @@ static void test_skip_is_matched_on_the_path(void)
     checkpoint_close(cp);
 
     cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
     CHECK(!checkpoint_skipped(cp, 64, 100, PATH_B));
-    CHECK(!checkpoint_skipped(cp, 64, 100, NULL));
+    CHECK(!checkpoint_skipped(cp, 64, 100, nullptr));
     /* Right name, wrong file. */
     CHECK(!checkpoint_skipped(cp, 64, 101, PATH_A));
     CHECK(!checkpoint_skipped(cp, 65, 100, PATH_A));
@@ -252,7 +252,7 @@ static void test_skip_follows_a_rename(void)
     scratch_path(path, sizeof(path));
 
     checkpoint *cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     checkpoint_skip(cp, 64, 100, PATH_A);
@@ -275,7 +275,7 @@ static void test_skip_is_idempotent(void)
     scratch_path(path, sizeof(path));
 
     checkpoint *cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     for (int i = 0; i < 5; i++)
@@ -285,7 +285,7 @@ static void test_skip_is_idempotent(void)
     checkpoint_close(cp);
 
     cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
@@ -301,7 +301,7 @@ static void test_update_clears_a_mark(void)
     scratch_path(path, sizeof(path));
 
     checkpoint *cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     checkpoint_skip(cp, 64, 100, PATH_A);
@@ -322,7 +322,7 @@ static void test_update_clears_a_mark(void)
     checkpoint_close(cp);
 
     cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     CHECK(checkpoint_lookup(cp, 64, 100, &off));
@@ -344,7 +344,7 @@ static void test_mark_is_spelled_with_a_word(void)
     scratch_path(path, sizeof(path));
 
     checkpoint *cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     update_at(cp, PATH_B, 64, 101, 42);
@@ -353,16 +353,16 @@ static void test_mark_is_spelled_with_a_word(void)
     checkpoint_close(cp);
 
     const char *text = slurp(path);
-    CHECK(text != NULL);
+    CHECK(text != nullptr);
     if (text) {
-        CHECK(strstr(text, "skip 64 100 " PATH_A "\n") != NULL);
-        CHECK(strstr(text, "64 101 42 " PATH_B "\n") != NULL);
+        CHECK(strstr(text, "skip 64 100 " PATH_A "\n") != nullptr);
+        CHECK(strstr(text, "64 101 42 " PATH_B "\n") != nullptr);
         /* The magic is unchanged: a file with no marks in it is byte for byte
          * what the previous version wrote. */
         CHECK(strncmp(text, "logagent-positions 1\n", 21) == 0);
         CHECK_U64(line_count(text), 3);
     }
-    checkpoint_close(NULL); /* a no-op, and proof it is one */
+    checkpoint_close(nullptr); /* a no-op, and proof it is one */
     scratch_done(path);
 }
 
@@ -373,7 +373,7 @@ static void test_reads_a_file_without_marks(void)
     scratch_path(path, sizeof(path));
 
     FILE *f = fopen(path, "we");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (f) {
         fprintf(f, "logagent-positions 1\n");
         fprintf(f, "64 100 4096 %s\n", PATH_A);
@@ -381,7 +381,7 @@ static void test_reads_a_file_without_marks(void)
     }
 
     checkpoint *cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     uint64_t off = 0;
@@ -400,7 +400,7 @@ static void test_malformed_marks_are_skipped(void)
     scratch_path(path, sizeof(path));
 
     FILE *f = fopen(path, "we");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (f) {
         fprintf(f, "logagent-positions 1\n");
         fprintf(f, "skip\n");             /* nothing at all */
@@ -414,7 +414,7 @@ static void test_malformed_marks_are_skipped(void)
     }
 
     checkpoint *cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
@@ -456,7 +456,7 @@ static void test_gc_collects_marks(void)
     }
 
     checkpoint *cp = checkpoint_open(path);
-    CHECK(cp != NULL);
+    CHECK(cp != nullptr);
     if (!cp)
         return;
     checkpoint_skip(cp, st_k.st_dev, st_k.st_ino, kept);

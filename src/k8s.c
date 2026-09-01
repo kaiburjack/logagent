@@ -19,10 +19,10 @@
 #define K8S_TOKEN    K8S_SA_DIR "/token"
 
 #define K8S_DEFAULT_HOST "kubernetes.default.svc"
-#define K8S_DEFAULT_PORT 443
+static constexpr int K8S_DEFAULT_PORT = 443;
 
-#define K8S_BACKOFF_BASE 1000u
-#define K8S_BACKOFF_MAX  60000u
+static constexpr unsigned K8S_BACKOFF_BASE = 1000u;
+static constexpr unsigned K8S_BACKOFF_MAX  = 60000u;
 
 /* One page of a list. A node's worth of pods arrives in a single page and the
  * pagination never engages; a cluster's does not, and 16 MB of response is
@@ -33,7 +33,7 @@
  * for the memory rather than for the round trips. A hundred is about 4 MB of
  * arena per page; a cluster of twelve thousand pods walks a hundred and
  * twenty pages once at startup and again every resync. */
-#define K8S_LIST_PAGE 100u
+static constexpr unsigned K8S_LIST_PAGE = 100u;
 
 /* The ceiling on one response, and so on the two buffers that hold it: what
  * arrives and what chunked framing decodes it into.
@@ -50,7 +50,7 @@
  * list was one unpaginated response and had to be able to hold a cluster --
  * which is the thing that could not work, rather than the reason for a
  * ceiling this high. */
-#define K8S_MAX_LIST_BYTES (8u * 1024 * 1024)
+static constexpr unsigned K8S_MAX_LIST_BYTES = 8u * 1024 * 1024;
 
 /* And the tighter one a paginated list can afford, which is the control
  * plane's. Its page is K8S_LIST_PAGE pods and nothing else, so two megabytes
@@ -60,23 +60,23 @@
  * times, so the whole apiserver connection costs six times this and no more.
  * A cluster whose pods are fat enough to hit it wants a smaller page, and the
  * refusal says which resource ran out. */
-#define K8S_MAX_PAGE_BYTES (2u * 1024 * 1024)
+static constexpr unsigned K8S_MAX_PAGE_BYTES = 2u * 1024 * 1024;
 
 /* A watch is silent between events. What has to be noticed is a connection
  * that has stopped saying anything at all, and the apiserver's bookmarks make
  * that detectable: with allowWatchBookmarks it speaks up regularly. */
-#define K8S_WATCH_IDLE_MS 300000u
+static constexpr unsigned K8S_WATCH_IDLE_MS = 300000u;
 
 /* A floor under how often a watch may be re-established. An apiserver that
  * closes watches as fast as they are opened -- a misconfigured proxy in front
  * of it, say -- would otherwise turn "reconnect immediately" into a connect
  * storm aimed at the control plane. */
-#define K8S_REWATCH_MIN_MS 250u
+static constexpr unsigned K8S_REWATCH_MIN_MS = 250u;
 
 /* How often to look again for a resource whose API answered 404 or 403.
  * Installing a CRD is a rare, human-paced event; five minutes is prompt
  * enough and costs one request. */
-#define K8S_ABSENT_RECHECK_MS (5u * 60u * 1000u)
+static constexpr unsigned K8S_ABSENT_RECHECK_MS = 5u * 60u * 1000u;
 
 typedef enum {
     K8S_START = 0, /* nothing yet: LIST */
@@ -133,7 +133,7 @@ struct k8s {
      * state machine; the sink owns everything that is remembered. For pods
      * that is the podcache below and `sink` is filled with its adapters; a
      * second instance watching something else hands in its own sink and
-     * `cache` stays NULL. */
+     * `cache` stays nullptr. */
     podcache       *cache;
     k8s_object_sink sink;
 
@@ -157,7 +157,7 @@ struct k8s {
 
 /* ------------------------------------------------------------- plumbing -- */
 
-static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...) LA_PRINTF(3, 4);
+LA_PRINTF(3, 4) static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...);
 
 static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...)
 {
@@ -446,7 +446,7 @@ static void start_list(k8s *k, uint64_t now_ms)
     size_t      nh = auth_headers(k, hdrs, LA_ARRAY_LEN(hdrs));
 
     k->state = K8S_LISTING;
-    if (!http_request(k->http, "GET", path, hdrs, nh, NULL, 0, list_done, k))
+    if (!http_request(k->http, "GET", path, hdrs, nh, nullptr, 0, list_done, k))
         fail(k, now_ms, "could not start listing %s", k->what);
 }
 
@@ -591,7 +591,7 @@ static void start_watch(k8s *k, uint64_t now_ms)
     buf_reset(&k->stream);
     k->state = K8S_WATCHING;
     metric_inc(k->m_watches);
-    if (!http_request_stream(k->http, "GET", path, hdrs, nh, NULL, 0, watch_chunk, watch_done, k))
+    if (!http_request_stream(k->http, "GET", path, hdrs, nh, nullptr, 0, watch_chunk, watch_done, k))
         fail(k, now_ms, "could not start watching %s", k->what);
 }
 
@@ -681,18 +681,18 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
     if (!cfg->all_nodes && (!cfg->node || !*cfg->node)) {
         log_error("kubernetes enrichment needs $NODE_NAME to know whose pods to watch; "
                   "set it from the Downward API or turn enrich.kubernetes off");
-        return NULL;
+        return nullptr;
     }
     /* Half a resource description is a bug at the call site, not a default. */
     if (cfg->sink && (!cfg->path || !cfg->what || !cfg->m_lists || !cfg->m_watches ||
                       !cfg->m_events || !cfg->m_errors || !cfg->m_stale)) {
         log_error("kubernetes: an external sink needs path, what and its own metrics");
-        return NULL;
+        return nullptr;
     }
 
     k8s *k = calloc(1, sizeof(*k));
     if (!k)
-        return NULL;
+        return nullptr;
 
     k->loop      = l;
     k->resync_ms = cfg->resync_ms;
@@ -723,7 +723,7 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
             memcpy(hostbuf, cfg->endpoint, n);
             hostbuf[n] = '\0';
             host       = hostbuf;
-            port       = (uint16_t)strtoul(colon + 1, NULL, 10);
+            port       = (uint16_t)strtoul(colon + 1, nullptr, 10);
         } else {
             host = cfg->endpoint;
         }
@@ -733,7 +733,7 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
         if (env_host && *env_host)
             host = env_host;
         if (env_port && *env_port)
-            port = (uint16_t)strtoul(env_port, NULL, 10);
+            port = (uint16_t)strtoul(env_port, nullptr, 10);
     }
     str_copy(k->host, sizeof(k->host), host);
     k->port = port;
@@ -774,23 +774,23 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
     } else {
         k->m_lists = metrics_series(
             metrics_define("logagent_k8s_lists_total", METRIC_COUNTER,
-                           "Pod LIST requests that succeeded.", NULL), NULL);
+                           "Pod LIST requests that succeeded.", nullptr), nullptr);
         k->m_watches = metrics_series(
             metrics_define("logagent_k8s_watches_total", METRIC_COUNTER,
-                           "Pod WATCH requests started.", NULL), NULL);
+                           "Pod WATCH requests started.", nullptr), nullptr);
         k->m_events = metrics_series(
             metrics_define("logagent_k8s_events_total", METRIC_COUNTER,
-                           "Watch events received.", NULL), NULL);
+                           "Watch events received.", nullptr), nullptr);
         k->m_errors = metrics_series(
             metrics_define("logagent_k8s_errors_total", METRIC_COUNTER,
-                           "Failed apiserver requests.", NULL), NULL);
+                           "Failed apiserver requests.", nullptr), nullptr);
         /* One name for both roles, unlike the pods gauge below: how long the
          * apiserver has been unreachable is the same quantity whoever is
          * asking, and the role label already says who. */
         k->m_stale = metrics_series(
             metrics_define("logagent_k8s_stale_seconds", METRIC_GAUGE,
-                           "Seconds since the apiserver last confirmed the cache.", NULL),
-            NULL);
+                           "Seconds since the apiserver last confirmed the cache.", nullptr),
+            nullptr);
         /* A cluster's worth of pods and a node's worth are different
          * quantities, and a dashboard that adds them together is worse than
          * one that shows neither. So they get different names rather than the
@@ -798,12 +798,12 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
         k->m_pods = k->all_nodes
                         ? metrics_series(metrics_define("logagent_cp_pods", METRIC_GAUGE,
                                                         "Pods in the cluster, in the cache.",
-                                                        NULL),
-                                         NULL)
+                                                        nullptr),
+                                         nullptr)
                         : metrics_series(metrics_define("logagent_k8s_pods", METRIC_GAUGE,
                                                         "Pods on this node in the cache.",
-                                                        NULL),
-                                         NULL);
+                                                        nullptr),
+                                         nullptr);
 
         podcache_config pcfg = {
             .max_labels_per_pod = cfg->max_labels_per_pod,
@@ -846,7 +846,7 @@ fail:
     free(k->token_file);
     arena_free(&k->events);
     free(k);
-    return NULL;
+    return nullptr;
 }
 
 void k8s_free(k8s *k)

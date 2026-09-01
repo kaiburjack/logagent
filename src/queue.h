@@ -11,7 +11,6 @@
 #ifndef LOGAGENT_QUEUE_H
 #define LOGAGENT_QUEUE_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "record.h"
@@ -29,7 +28,7 @@ bool rqueue_init(rqueue *q, uint32_t cap, uint64_t max_bytes);
 void rqueue_free(rqueue *q); /* releases every record still held */
 
 bool    rqueue_push(rqueue *q, record *r); /* false when full: no ref taken */
-record *rqueue_pop(rqueue *q);             /* NULL when empty */
+record *rqueue_pop(rqueue *q);             /* nullptr when empty */
 record *rqueue_peek(const rqueue *q);
 
 uint32_t rqueue_len(const rqueue *q);

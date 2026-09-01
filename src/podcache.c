@@ -10,7 +10,7 @@
 /* Per pod. Both are bounded because a pod's annotations are user input and
  * some controllers write large ones -- last-applied-configuration in
  * particular, which is the whole manifest. */
-#define PODCACHE_MAX_META_BYTES 4096
+static constexpr int PODCACHE_MAX_META_BYTES = 4096;
 
 struct podcache {
     uint32_t max_labels;
@@ -24,7 +24,7 @@ struct podcache {
      * directory is named with the kubelet's manifest hash rather than the
      * mirror pod's UID, so the by-uid table alone cannot find one. */
     pod_entry **name_buckets;
-    /* And again by node and by pod IP, for a control plane. NULL otherwise. */
+    /* And again by node and by pod IP, for a control plane. nullptr otherwise. */
     pod_entry **node_buckets;
     pod_entry **ip_buckets;
 
@@ -71,7 +71,7 @@ static pod_entry *cache_find(const podcache *pc, const char *uid)
     for (pod_entry *e = pc->buckets[fnv(uid) & pc->mask]; e; e = e->next)
         if (strcmp(e->uid, uid) == 0)
             return e;
-    return NULL;
+    return nullptr;
 }
 
 static pod_entry *cache_find_by_name(const podcache *pc, const char *ns, const char *name)
@@ -80,7 +80,7 @@ static pod_entry *cache_find_by_name(const podcache *pc, const char *ns, const c
         if (e->namespace_ && e->name && strcmp(e->namespace_, ns) == 0 &&
             strcmp(e->name, name) == 0)
             return e;
-    return NULL;
+    return nullptr;
 }
 
 /* Whether a log directory's UID field is an apiserver UID rather than a
@@ -116,7 +116,7 @@ static bool looks_like_uuid(const char *s)
  * within a namespace at any one moment, which is all this needs. */
 static const pod_entry *pod_lookup(const podcache *pc, const pod_identity *id)
 {
-    const pod_entry *e = id->pod_uid ? cache_find(pc, id->pod_uid) : NULL;
+    const pod_entry *e = id->pod_uid ? cache_find(pc, id->pod_uid) : nullptr;
     if (e || !id->namespace_ || !id->pod)
         return e;
 
@@ -127,7 +127,7 @@ static const pod_entry *pod_lookup(const podcache *pc, const pod_identity *id)
      * whatever pod holds the name now would attribute one workload's logs to
      * another, and a StatefulSet reuses names on every rollout. */
     if (id->pod_uid && looks_like_uuid(id->pod_uid))
-        return NULL;
+        return nullptr;
 
     return cache_find_by_name(pc, id->namespace_, id->pod);
 }
@@ -148,7 +148,7 @@ static void unlink_by_name(podcache *pc, pod_entry *e)
     for (pod_entry *cur = *pp; cur; pp = &cur->next_by_name, cur = *pp) {
         if (cur == e) {
             *pp             = e->next_by_name;
-            e->next_by_name = NULL;
+            e->next_by_name = nullptr;
             return;
         }
     }
@@ -162,7 +162,7 @@ static void unlink_by_node(podcache *pc, pod_entry *e)
     for (pod_entry *cur = *pp; cur; pp = &cur->next_by_node, cur = *pp) {
         if (cur == e) {
             *pp             = e->next_by_node;
-            e->next_by_node = NULL;
+            e->next_by_node = nullptr;
             return;
         }
     }
@@ -176,7 +176,7 @@ static void unlink_by_ip(podcache *pc, pod_entry *e)
     for (pod_entry *cur = *pp; cur; pp = &cur->next_by_ip, cur = *pp) {
         if (cur == e) {
             *pp           = e->next_by_ip;
-            e->next_by_ip = NULL;
+            e->next_by_ip = nullptr;
             return;
         }
     }
@@ -234,7 +234,7 @@ static const char *blob_get(const char *blob, uint32_t count, const char *key)
         if (strcmp(k_, key) == 0)
             return v;
     }
-    return NULL;
+    return nullptr;
 }
 
 bool podcache_blob_next(const char **p, uint32_t *left, const char **key, const char **val)
@@ -268,13 +268,13 @@ static bool blob_same(const char *a, uint32_t ac, const char *b, uint32_t bc)
 }
 
 /* Flattens a JSON object of strings into "key\0value\0...", stopping at the
- * configured count or byte ceiling. Returns NULL when there is nothing to
+ * configured count or byte ceiling. Returns nullptr when there is nothing to
  * store, which is the common case for annotations. */
 static char *flatten(const json_value *obj, uint32_t max_count, uint32_t *out_count)
 {
     *out_count = 0;
     if (!obj || obj->kind != JSON_OBJECT || obj->u.obj.count == 0)
-        return NULL;
+        return nullptr;
 
     buf b = BUF_INIT;
     for (const json_member *m = obj->u.obj.first; m; m = m->next) {
@@ -299,14 +299,14 @@ static char *flatten(const json_value *obj, uint32_t max_count, uint32_t *out_co
             buf_append(&b, "", 1) != 0) {
             buf_free(&b);
             *out_count = 0;
-            return NULL;
+            return nullptr;
         }
         (*out_count)++;
     }
 
     if (*out_count == 0) {
         buf_free(&b);
-        return NULL;
+        return nullptr;
     }
     return b.p; /* ownership moves to the caller */
 }
@@ -321,7 +321,7 @@ static char *flatten_names(const json_value *pod, uint32_t max_count, uint32_t *
 
     *out_count = 0;
     if (!spec)
-        return NULL;
+        return nullptr;
 
     buf b = BUF_INIT;
     for (size_t l = 0; l < LA_ARRAY_LEN(LISTS); l++) {
@@ -340,7 +340,7 @@ static char *flatten_names(const json_value *pod, uint32_t max_count, uint32_t *
                 buf_append(&b, "", 1) != 0) {
                 buf_free(&b);
                 *out_count = 0;
-                return NULL;
+                return nullptr;
             }
             (*out_count)++;
         }
@@ -348,7 +348,7 @@ static char *flatten_names(const json_value *pod, uint32_t max_count, uint32_t *
 
     if (*out_count == 0) {
         buf_free(&b);
-        return NULL;
+        return nullptr;
     }
     return b.p;
 }
@@ -363,7 +363,7 @@ static uint64_t rv_of(const json_value *meta)
     for (const char *p = s; *p; p++)
         if (!isdigit((unsigned char)*p))
             return 0; /* opaque to us; the ordering check sits this one out */
-    return strtoull(s, NULL, 10);
+    return strtoull(s, nullptr, 10);
 }
 
 bool podcache_put(podcache *pc, const json_value *pod)
@@ -398,8 +398,8 @@ bool podcache_put(podcache *pc, const json_value *pod)
 
     jstr ns   = jstr_of(json_object_get(meta, "namespace"));
     jstr nm   = jstr_of(json_object_get(meta, "name"));
-    jstr node = { NULL, 0 };
-    jstr ip   = { NULL, 0 };
+    jstr node = { nullptr, 0 };
+    jstr ip   = { nullptr, 0 };
     if (pc->track_node) {
         node = jstr_of(json_object_get(json_object_get(pod, "spec"), "nodeName"));
         ip   = jstr_of(json_object_get(json_object_get(pod, "status"), "podIP"));
@@ -408,7 +408,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
     uint32_t label_count = 0, ann_count = 0, ctr_count = 0;
     char    *labels = flatten(json_object_get(meta, "labels"), pc->max_labels, &label_count);
     char    *anns   = flatten(json_object_get(meta, "annotations"), pc->max_labels, &ann_count);
-    char    *ctrs   = pc->track_node ? flatten_names(pod, pc->max_labels, &ctr_count) : NULL;
+    char    *ctrs   = pc->track_node ? flatten_names(pod, pc->max_labels, &ctr_count) : nullptr;
 
     if (e && jstr_same(ns, e->namespace_) && jstr_same(nm, e->name) &&
         jstr_same(node, e->node) && jstr_same(ip, e->pod_ip) &&
@@ -440,7 +440,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
     /* Copied, not borrowed: the entry's own node string is freed a few lines
      * below and the observer is told after that. */
     char  prev_node_buf[256];
-    char *prev_node = NULL;
+    char *prev_node = nullptr;
     if (e && e->node) {
         str_copy(prev_node_buf, sizeof(prev_node_buf), e->node);
         prev_node = prev_node_buf;
@@ -561,21 +561,21 @@ static bool meta_known(void *ud, const pod_identity *id)
     podcache *pc = ud;
     if (!pc->synced)
         return false;
-    return pod_lookup(pc, id) != NULL;
+    return pod_lookup(pc, id) != nullptr;
 }
 
 static const char *meta_label(void *ud, const pod_identity *id, const char *key)
 {
     podcache        *pc = ud;
     const pod_entry *e  = pod_lookup(pc, id);
-    return e ? blob_get(e->labels, e->label_count, key) : NULL;
+    return e ? blob_get(e->labels, e->label_count, key) : nullptr;
 }
 
 static const char *meta_annotation(void *ud, const pod_identity *id, const char *key)
 {
     podcache        *pc = ud;
     const pod_entry *e  = pod_lookup(pc, id);
-    return e ? blob_get(e->annotations, e->ann_count, key) : NULL;
+    return e ? blob_get(e->annotations, e->ann_count, key) : nullptr;
 }
 
 static uint32_t meta_generation(void *ud)
@@ -626,21 +626,21 @@ uint32_t podcache_count(const podcache *pc)
 const pod_entry *podcache_node_first(const podcache *pc, const char *node)
 {
     if (!pc->node_buckets || !node || !*node)
-        return NULL;
+        return nullptr;
     for (const pod_entry *e = pc->node_buckets[fnv(node) & pc->mask]; e; e = e->next_by_node)
         if (e->node && strcmp(e->node, node) == 0)
             return e;
-    return NULL;
+    return nullptr;
 }
 
 const char *podcache_node_of_ip(const podcache *pc, const char *ip)
 {
     if (!pc->ip_buckets || !ip || !*ip)
-        return NULL;
+        return nullptr;
     for (const pod_entry *e = pc->ip_buckets[fnv(ip) & pc->mask]; e; e = e->next_by_ip)
         if (e->pod_ip && strcmp(e->pod_ip, ip) == 0)
             return e->node;
-    return NULL;
+    return nullptr;
 }
 
 /* --------------------------------------------------------------- lifetime -- */
@@ -649,7 +649,7 @@ podcache *podcache_new(const podcache_config *cfg)
 {
     podcache *pc = calloc(1, sizeof(*pc));
     if (!pc)
-        return NULL;
+        return nullptr;
 
     pc->max_labels = cfg->max_labels_per_pod ? cfg->max_labels_per_pod : 32;
     pc->max_pods   = cfg->max_pods ? cfg->max_pods : 512;
@@ -680,7 +680,7 @@ podcache *podcache_new(const podcache_config *cfg)
 
 fail:
     podcache_free(pc);
-    return NULL;
+    return nullptr;
 }
 
 void podcache_free(podcache *pc)

@@ -12,7 +12,7 @@
 #include "util.h"
 
 #define CPSTORE_DEFAULT_HOST "kubernetes.default.svc"
-#define CPSTORE_DEFAULT_PORT 443
+static constexpr int CPSTORE_DEFAULT_PORT = 443;
 #define CPSTORE_CA_FILE      "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 #define CPSTORE_TOKEN        "/var/run/secrets/kubernetes.io/serviceaccount/token"
 
@@ -20,11 +20,11 @@
  * far below that by CONFIG_OVERLAY_MAX_BYTES. The slack is for the rest of the
  * object -- other keys, annotations, managed fields -- which we do not read
  * but do have to receive, and must preserve on the way back out. */
-#define CPSTORE_MAX_BYTES (2u * 1024u * 1024u)
+static constexpr unsigned CPSTORE_MAX_BYTES = 2u * 1024u * 1024u;
 
 /* Long enough for a slow apiserver, short enough that a wedged write does not
  * leave the page saying "saving" for ever. */
-#define CPSTORE_TIMEOUT_MS 15000
+static constexpr int CPSTORE_TIMEOUT_MS = 15000;
 
 typedef enum {
     CPS_IDLE,
@@ -122,7 +122,7 @@ static size_t auth_headers(cpstore *s, http_header *hdrs, size_t cap, bool with_
 
 /* ---------------------------------------------------------------- state -- */
 
-static void note_error(cpstore *s, const char *fmt, ...) LA_PRINTF(2, 3);
+LA_PRINTF(2, 3) static void note_error(cpstore *s, const char *fmt, ...);
 
 static void note_error(cpstore *s, const char *fmt, ...)
 {
@@ -158,7 +158,7 @@ static void adopt(cpstore *s, const char *body, size_t len)
      * otherwise simply adopted: the cost of being wrong here is re-adopting a
      * document we already have, and the cost of not comparing at all is a
      * write racing its own poll and flapping the fleet between two versions. */
-    char    *end_new = NULL, *end_old = NULL;
+    char    *end_new = nullptr, *end_old = nullptr;
     uint64_t v_new = strtoull(rv, &end_new, 10);
     uint64_t v_old = s->rv[0] ? strtoull(s->rv, &end_old, 10) : 0;
     if (end_new && *end_new == '\0' && end_old && *end_old == '\0' && s->rv[0] && v_new < v_old) {
@@ -166,7 +166,7 @@ static void adopt(cpstore *s, const char *body, size_t len)
         return;
     }
 
-    jstr        text = { NULL, 0 };
+    jstr        text = { nullptr, 0 };
     const json_value *data = json_object_get(o, "data");
     if (data)
         text = jstr_of(json_object_get(data, s->key));
@@ -246,7 +246,7 @@ static void start_read(cpstore *s, uint64_t now_ms)
 
     s->state        = CPS_READING;
     s->next_poll_ms = now_ms + s->poll_ms;
-    if (!http_request(s->http, "GET", s->item_path, hdrs, nh, NULL, 0, read_done, s)) {
+    if (!http_request(s->http, "GET", s->item_path, hdrs, nh, nullptr, 0, read_done, s)) {
         s->state = CPS_IDLE;
         note_error(s, "could not start the override read");
     }
@@ -258,8 +258,8 @@ static void finish_write(cpstore *s, bool ok, const char *err)
 {
     cpstore_done_fn done = s->put_done;
     void           *ud   = s->put_ud;
-    s->put_done          = NULL;
-    s->put_ud            = NULL;
+    s->put_done          = nullptr;
+    s->put_ud            = nullptr;
     s->state             = CPS_IDLE;
     /* Freed rather than kept: a write is rare and the document is large next
      * to everything else this holds. */
@@ -299,7 +299,7 @@ static void write_done(void *ud, const http_response *r)
      * through exactly the same path -- and the replica that made the change
      * sees it immediately rather than on its next poll. */
     adopt(s, r->body, r->body_len);
-    finish_write(s, true, NULL);
+    finish_write(s, true, nullptr);
 }
 
 bool cpstore_put(cpstore *s, const char *text, size_t len, cpstore_done_fn done, void *ud,
@@ -361,8 +361,8 @@ bool cpstore_put(cpstore *s, const char *text, size_t len, cpstore_done_fn done,
     if (!http_request(s->http, s->put_creates ? "POST" : "PUT",
                       s->put_creates ? s->collection_path : s->item_path, hdrs, nh, s->put_body.p,
                       s->put_body.len, write_done, s)) {
-        s->put_done = NULL;
-        s->put_ud   = NULL;
+        s->put_done = nullptr;
+        s->put_ud   = nullptr;
         s->state    = CPS_IDLE;
         buf_free(&s->put_body);
         if (errcap)
@@ -403,7 +403,7 @@ bool cpstore_ready(const cpstore *s)
 
 const char *cpstore_error(const cpstore *s)
 {
-    return s->err[0] ? s->err : NULL;
+    return s->err[0] ? s->err : nullptr;
 }
 
 uint32_t cpstore_generation(const cpstore *s)
@@ -438,16 +438,16 @@ cpstore *cpstore_new(evloop *l, const cpstore_config *cfg)
 {
     if (!cfg->namespace_ || !*cfg->namespace_) {
         log_error("the override store needs a namespace; set $POD_NAMESPACE from the Downward API");
-        return NULL;
+        return nullptr;
     }
     if (!cfg->name || !*cfg->name || !cfg->key || !*cfg->key) {
         log_error("the override store needs a ConfigMap name and key");
-        return NULL;
+        return nullptr;
     }
 
     cpstore *s = calloc(1, sizeof(*s));
     if (!s)
-        return NULL;
+        return nullptr;
 
     s->loop      = l;
     s->insecure  = cfg->insecure;
@@ -479,7 +479,7 @@ cpstore *cpstore_new(evloop *l, const cpstore_config *cfg)
             memcpy(hostbuf, cfg->endpoint, n);
             hostbuf[n] = '\0';
             host       = hostbuf;
-            port       = (uint16_t)strtoul(colon + 1, NULL, 10);
+            port       = (uint16_t)strtoul(colon + 1, nullptr, 10);
         } else {
             host = cfg->endpoint;
         }
@@ -489,7 +489,7 @@ cpstore *cpstore_new(evloop *l, const cpstore_config *cfg)
         if (env_host && *env_host)
             host = env_host;
         if (env_port && *env_port)
-            port = (uint16_t)strtoul(env_port, NULL, 10);
+            port = (uint16_t)strtoul(env_port, nullptr, 10);
     }
     str_copy(s->host, sizeof(s->host), host);
     s->port = port;
@@ -518,19 +518,19 @@ cpstore *cpstore_new(evloop *l, const cpstore_config *cfg)
 
     s->m_reads = metrics_series(
         metrics_define("logagent_cp_override_reads_total", METRIC_COUNTER,
-                       "Override ConfigMap reads that succeeded.", NULL), NULL);
+                       "Override ConfigMap reads that succeeded.", nullptr), nullptr);
     s->m_writes = metrics_series(
         metrics_define("logagent_cp_override_writes_total", METRIC_COUNTER,
-                       "Override ConfigMap writes that succeeded.", NULL), NULL);
+                       "Override ConfigMap writes that succeeded.", nullptr), nullptr);
     s->m_conflicts = metrics_series(
         metrics_define("logagent_cp_override_conflicts_total", METRIC_COUNTER,
-                       "Override writes refused because somebody else wrote first.", NULL), NULL);
+                       "Override writes refused because somebody else wrote first.", nullptr), nullptr);
     s->m_errors = metrics_series(
         metrics_define("logagent_cp_override_errors_total", METRIC_COUNTER,
-                       "Failed override reads and writes.", NULL), NULL);
+                       "Failed override reads and writes.", nullptr), nullptr);
     s->m_generation = metrics_series(
         metrics_define("logagent_cp_override_generation", METRIC_GAUGE,
-                       "Increments each time the override document changes.", NULL), NULL);
+                       "Increments each time the override document changes.", nullptr), nullptr);
 
     log_info("overrides: %s/%s key %s via %s://%s:%u", s->ns, s->name, s->key,
              s->plaintext ? "http" : "https", s->host, (unsigned)s->port);
@@ -543,7 +543,7 @@ fail:
     arena_free(&s->scratch);
     buf_free(&s->text);
     free(s);
-    return NULL;
+    return nullptr;
 }
 
 void cpstore_free(cpstore *s)

@@ -17,7 +17,7 @@ static config *load(const char *text)
 static void reject(const char *text, const char *hint)
 {
     config *c = load(text);
-    CHECK(c == NULL);
+    CHECK(c == nullptr);
     if (c) {
         config_free(c);
         return;
@@ -34,7 +34,7 @@ static void test_message_condition_binding(void)
     config *c = load("routes:\n"
                      "  - { match: { message: \"*heartbeat*\" }, action: drop }\n"
                      "  - { match: {}, sinks: [stdout] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK_STR(c->routes.rules[0].match.message, "*heartbeat*");
         config_free(c);
@@ -47,7 +47,7 @@ static void test_message_condition_binding(void)
 static void test_defaults(void)
 {
     config *c = config_defaults();
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (!c)
         return;
 
@@ -77,7 +77,7 @@ static void test_defaults(void)
 static void test_empty_document(void)
 {
     config *c = load("# nothing here\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK_STR(c->input.pods_dir, "/var/log/pods");
         config_free(c);
@@ -92,7 +92,7 @@ static void test_partial_override(void)
                      "  read_chunk: 8KB\n"
                      "checkpoint: { path: /tmp/pos, interval: 1s }\n"
                      "telemetry: { listen: \"127.0.0.1:0\", log_level: debug }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (!c)
         return;
 
@@ -125,7 +125,7 @@ static void test_sinks_and_routes(void)
                      "    sinks: [primary, secondary]\n"
                      "  - match: {}\n"
                      "    sinks: [primary]\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (!c)
         return;
 
@@ -143,7 +143,7 @@ static void test_sinks_and_routes(void)
     CHECK(c->routes.rules[1].match.stream == LOG_STREAM_STDERR);
     CHECK_U64(c->routes.rules[2].sinks, 0x1);
     /* An empty match block matches everything. */
-    CHECK(c->routes.rules[2].match.namespace_ == NULL);
+    CHECK(c->routes.rules[2].match.namespace_ == nullptr);
 
     config_free(c);
 }
@@ -157,7 +157,7 @@ static void test_filters(void)
                      "  exclude:\n"
                      "    - { container: istio-proxy }\n"
                      "    - { annotation: \"logagent.dev/exclude\" }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (!c)
         return;
 
@@ -170,7 +170,7 @@ static void test_filters(void)
     CHECK_STR(f->include[1].label.key, "logging");
     CHECK_STR(f->include[1].label.value, "enabled");
     CHECK_STR(f->exclude[1].annotation.key, "logagent.dev/exclude");
-    CHECK(f->exclude[1].annotation.value == NULL);
+    CHECK(f->exclude[1].annotation.value == nullptr);
 
     CHECK(filter_needs_meta(f));
     config_free(c);
@@ -191,7 +191,7 @@ static void test_multiline(void)
                      "        mode: pattern\n"
                      "        start: \"[0-9][0-9][0-9][0-9]-*\"\n"
                      "        max_lines: 10\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (!c)
         return;
 
@@ -232,7 +232,7 @@ static void test_json_parse_section(void)
                      "    max_fields: 8\n"
                      "    max_field_bytes: 256\n"
                      "    lift_fields: false\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (!c)
         return;
 
@@ -306,7 +306,7 @@ static void test_sink_and_route_errors(void)
     config *ok = load("sinks:\n  - { name: gcp, type: cloud_logging,"
                       " label_fields: [response_code, tenant] }\n"
                       "routes:\n  - { match: {}, sinks: [gcp] }\n");
-    CHECK(ok != NULL);
+    CHECK(ok != nullptr);
     config_free(ok);
 
     reject("sinks:\n  - { name: a, type: kafka }\n", "not implemented");
@@ -370,7 +370,7 @@ static void test_text_parsing_section(void)
                      "  text:\n"
                      "    default: logfmt\n"
                      "routes:\n  - { match: {}, sinks: [stdout] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK(c->text.dflt == TEXT_LOGFMT);
         config_free(c);
@@ -386,7 +386,7 @@ static void test_text_parsing_section(void)
              "    rules:\n"
              "      - { match: { container: istio-proxy }, mode: istio }\n"
              "routes:\n  - { match: {}, sinks: [stdout] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK_U64(c->text.rule_count, 1);
         pod_identity proxy = { .namespace_ = (char *)"prod", .pod = (char *)"p",
@@ -424,7 +424,7 @@ static void test_auto_yields_to_configured_rules(void)
                      "    rules:\n"
                      "      - { match: { container: crashy }, mode: go }\n"
                      "routes:\n  - { match: {}, sinks: [stdout] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (!c)
         return;
 
@@ -438,15 +438,15 @@ static void test_auto_yields_to_configured_rules(void)
                             .container = (char *)"crashy" };
 
     text_mode m;
-    CHECK(config_text_rule_for_meta(c, &proxy, NULL, &m) && m == TEXT_ISTIO);
+    CHECK(config_text_rule_for_meta(c, &proxy, nullptr, &m) && m == TEXT_ISTIO);
     /* No rule names this container: the default is not consulted. */
-    CHECK(!config_text_rule_for_meta(c, &plain, NULL, &m));
+    CHECK(!config_text_rule_for_meta(c, &plain, nullptr, &m));
     /* The first decisive rule says auto, which is no explicit claim. */
-    CHECK(!config_text_rule_for_meta(c, &probe, NULL, &m));
+    CHECK(!config_text_rule_for_meta(c, &probe, nullptr, &m));
 
     const multiline_rule *r = config_multiline_rule_for(c, &crashy);
-    CHECK(r != NULL && r->mode == ML_GO);
-    CHECK(config_multiline_rule_for(c, &plain) == NULL);
+    CHECK(r != nullptr && r->mode == ML_GO);
+    CHECK(config_multiline_rule_for(c, &plain) == nullptr);
 
     config_free(c);
 }
@@ -459,8 +459,8 @@ static void test_cloud_logging_sink(void)
                      "routes:\n  - { match: {}, sinks: [gcp] }\n");
     CHECK_U64(c->sink_count, 1);
     CHECK_STR(c->sinks[0].type, "cloud_logging");
-    CHECK(c->sinks[0].url == NULL);
-    CHECK(c->sinks[0].project == NULL);
+    CHECK(c->sinks[0].url == nullptr);
+    CHECK(c->sinks[0].project == nullptr);
     config_free(c);
 
     c = load("sinks:\n"
@@ -567,7 +567,7 @@ static void test_elasticsearch_sink(void)
                         " url: \"http://es:9200\", index: logs,"
                         " label_fields: [logger, messages] }\n"
                         "routes:\n  - { match: {}, sinks: [es] }\n");
-    CHECK(fine != NULL);
+    CHECK(fine != nullptr);
     config_free(fine);
 
     /* And the same names are unremarkable on the sinks that do not write
@@ -576,7 +576,7 @@ static void test_elasticsearch_sink(void)
                         " url: \"http://loki:3100/loki/api/v1/push\","
                         " label_fields: [message] }\n"
                         "routes:\n  - { match: {}, sinks: [loki] }\n");
-    CHECK(loki != NULL);
+    CHECK(loki != nullptr);
     config_free(loki);
 }
 
@@ -592,7 +592,7 @@ static void test_loki_label_fields(void)
                      "    labels: [app, container]\n"
                      "    label_fields: [response_code]\n"
                      "routes:\n  - { match: {}, sinks: [loki] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK_U64(c->sinks[0].label_field_count, 1);
         CHECK_STR(c->sinks[0].label_fields[0], "response_code");
@@ -652,7 +652,7 @@ static void test_elasticsearch_reload_rules(void)
         "routes:\n  - { match: {}, sinks: [es] }\n";
 
     config *base = load(BASE);
-    CHECK(base != NULL);
+    CHECK(base != nullptr);
     if (!base)
         return;
 
@@ -676,7 +676,7 @@ static void test_elasticsearch_reload_rules(void)
         char text[1024];
         str_copy(text, sizeof(text), BASE);
         char *at = strstr(text, CHANGES[i].from);
-        CHECK(at != NULL);
+        CHECK(at != nullptr);
         if (!at)
             continue;
         char tail[1024];
@@ -684,7 +684,7 @@ static void test_elasticsearch_reload_rules(void)
         snprintf(at, sizeof(text) - (size_t)(at - text), "%s%s", CHANGES[i].to, tail);
 
         config *next = load(text);
-        CHECK(next != NULL);
+        CHECK(next != nullptr);
         if (!next)
             continue;
         err[0] = '\0';
@@ -705,12 +705,12 @@ static void test_elasticsearch_reload_rules(void)
                            "sinks:\n  - { name: es, type: elasticsearch,"
                            " url: \"http://es:9200\", index: logs, api_key_file: /run/k2 }\n"
                            "routes:\n  - { match: {}, sinks: [es] }\n");
-    CHECK(keyed != NULL);
-    CHECK(rekeyed != NULL);
+    CHECK(keyed != nullptr);
+    CHECK(rekeyed != nullptr);
     if (keyed && rekeyed) {
         err[0] = '\0';
         CHECK(!config_reload_ok(keyed, rekeyed, err, sizeof(err)));
-        CHECK(strstr(err, "api_key_file") != NULL);
+        CHECK(strstr(err, "api_key_file") != nullptr);
         /* And an unchanged one reloads, so the refusals above are about the
          * change and not about the sink type. */
         config *identical = load(
@@ -719,7 +719,7 @@ static void test_elasticsearch_reload_rules(void)
             " url: \"http://es:9200\", index: logs, api_key_file: /run/k1 }\n"
             "routes:\n  - { match: {}, action: drop }\n"
             "  - { match: {}, sinks: [es] }\n");
-        CHECK(identical != NULL);
+        CHECK(identical != nullptr);
         if (identical) {
             CHECK(config_reload_ok(keyed, identical, err, sizeof(err)));
             config_free(identical);
@@ -738,14 +738,14 @@ static void test_telemetry_instructions(void)
     /* On unless said otherwise: where it works it is the best efficiency
      * number the agent has, and where it does not it costs one syscall. */
     config *c = load("telemetry: {}\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK(c->telemetry.instructions);
         config_free(c);
     }
 
     c = load("telemetry: { instructions: false }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK(!c->telemetry.instructions);
         config_free(c);
@@ -758,12 +758,12 @@ static void test_telemetry_instructions(void)
     config *base = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n");
     config *off  = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
                         "telemetry: { instructions: false }\n");
-    CHECK(base != NULL);
-    CHECK(off != NULL);
+    CHECK(base != nullptr);
+    CHECK(off != nullptr);
     if (base && off) {
         char err[CONFIG_ERROR_MAX] = "";
         CHECK(!config_reload_ok(base, off, err, sizeof(err)));
-        CHECK(strstr(err, "telemetry.instructions") != NULL);
+        CHECK(strstr(err, "telemetry.instructions") != nullptr);
     }
     config_free(base);
     config_free(off);
@@ -773,14 +773,14 @@ static void test_telemetry_instructions(void)
 static void test_reload_rules(void)
 {
     config *base = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n");
-    CHECK(base != NULL);
+    CHECK(base != nullptr);
     if (!base)
         return;
 
     char    err[CONFIG_ERROR_MAX];
     config *same = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
                         "routes:\n  - { match: {}, action: drop }\n");
-    CHECK(same != NULL);
+    CHECK(same != nullptr);
     if (same) {
         /* Routes are exactly the kind of thing a reload is for. */
         CHECK(config_reload_ok(base, same, err, sizeof(err)));
@@ -791,16 +791,16 @@ static void test_reload_rules(void)
     }
 
     config *moved = load("input: { pods_dir: /b }\ncheckpoint: { path: /p }\n");
-    CHECK(moved != NULL);
+    CHECK(moved != nullptr);
     if (moved) {
         err[0] = '\0';
         CHECK(!config_reload_ok(base, moved, err, sizeof(err)));
-        CHECK(strstr(err, "pods_dir") != NULL);
+        CHECK(strstr(err, "pods_dir") != nullptr);
         config_free(moved);
     }
 
     config *repositioned = load("input: { pods_dir: /a }\ncheckpoint: { path: /q }\n");
-    CHECK(repositioned != NULL);
+    CHECK(repositioned != nullptr);
     if (repositioned) {
         CHECK(!config_reload_ok(base, repositioned, err, sizeof(err)));
         config_free(repositioned);
@@ -808,7 +808,7 @@ static void test_reload_rules(void)
 
     config *resized = load("input: { pods_dir: /a, read_chunk: 128KB }\n"
                            "checkpoint: { path: /p }\n");
-    CHECK(resized != NULL);
+    CHECK(resized != nullptr);
     if (resized) {
         CHECK(!config_reload_ok(base, resized, err, sizeof(err)));
         config_free(resized);
@@ -817,11 +817,11 @@ static void test_reload_rules(void)
     /* The unrouted-file policy is wired into the watcher once, at startup. */
     config *unrouted = load("input: { pods_dir: /a, skip_unrouted: false }\n"
                             "checkpoint: { path: /p }\n");
-    CHECK(unrouted != NULL);
+    CHECK(unrouted != nullptr);
     if (unrouted) {
         err[0] = '\0';
         CHECK(!config_reload_ok(base, unrouted, err, sizeof(err)));
-        CHECK(strstr(err, "skip_unrouted") != NULL);
+        CHECK(strstr(err, "skip_unrouted") != nullptr);
         config_free(unrouted);
     }
 
@@ -831,7 +831,7 @@ static void test_reload_rules(void)
      * neither is one the agent accepts and ignores. */
     config *patient = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
                            "shutdown: { drain_timeout: 30s }\n");
-    CHECK(patient != NULL);
+    CHECK(patient != nullptr);
     if (patient) {
         err[0] = '\0';
         CHECK(config_reload_ok(base, patient, err, sizeof(err)));
@@ -843,11 +843,11 @@ static void test_reload_rules(void)
                               "sinks:\n  - { name: a, type: stdout }\n"
                               "  - { name: b, type: stdout }\n"
                               "routes:\n  - { match: {}, sinks: [a, b] }\n");
-    CHECK(extra_sink != NULL);
+    CHECK(extra_sink != nullptr);
     if (extra_sink) {
         err[0] = '\0';
         CHECK(!config_reload_ok(base, extra_sink, err, sizeof(err)));
-        CHECK(strstr(err, "sinks") != NULL);
+        CHECK(strstr(err, "sinks") != nullptr);
         config_free(extra_sink);
     }
 
@@ -863,7 +863,7 @@ static void test_reload_rules(void)
 static void test_workload_labels(void)
 {
     config *c = config_defaults();
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         const label_fallbacks *app = &c->enrich.workload[WL_APP];
 
@@ -906,7 +906,7 @@ static void test_workload_labels(void)
     /* app_label is the older spelling of workload.app and still works: it was
      * the only dimension there was. */
     c = load("enrich:\n  app_label: service\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK_U64(c->enrich.workload[WL_APP].count, 1);
         CHECK_STR(c->enrich.workload[WL_APP].labels[0], "service");
@@ -919,7 +919,7 @@ static void test_workload_labels(void)
              "    app: [mine, app.kubernetes.io/name, app]\n"
              "    instance: release\n"
              "    component: [part, app.kubernetes.io/component]\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK_U64(c->enrich.workload[WL_APP].count, 3);
         CHECK_STR(c->enrich.workload[WL_APP].labels[0], "mine");
@@ -970,7 +970,7 @@ static void test_documented_example(void)
         "  - { match: {}, sinks: [dev] }\n"
         "telemetry: { listen: \"0.0.0.0:9550\", log_level: info }\n");
 
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (!c) {
         test_failf(__FILE__, __LINE__, "documented example failed: %s", g_err);
         return;
@@ -989,7 +989,7 @@ static void test_documented_example(void)
 static void test_empty_sink_annotation(void)
 {
     config *c = load("enrich: { sink_annotation: \"\" }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK_STR(c->enrich.sink_annotation, "");
         config_free(c);
@@ -998,9 +998,9 @@ static void test_empty_sink_annotation(void)
     /* The default is a real annotation name, so an empty one is a change and
      * not merely the same thing spelled differently. */
     c = config_defaults();
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
-        CHECK(c->enrich.sink_annotation != NULL && c->enrich.sink_annotation[0] != '\0');
+        CHECK(c->enrich.sink_annotation != nullptr && c->enrich.sink_annotation[0] != '\0');
         config_free(c);
     }
 
@@ -1039,7 +1039,7 @@ static void test_duplicate_label_names(void)
                      "    labels: [container]\n"
                      "    label_fields: [app, instance]\n"
                      "routes:\n  - { match: {}, sinks: [l] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK_U64(c->sinks[0].label_field_count, 2);
         config_free(c);
@@ -1093,7 +1093,7 @@ static config *load_k8s(const k8s_vars *v)
 static void reload_of(const config *base, const k8s_vars *v, bool want_ok, const char *names)
 {
     config *next = load_k8s(v);
-    CHECK(next != NULL);
+    CHECK(next != nullptr);
     if (!next)
         return;
 
@@ -1116,12 +1116,12 @@ static void reload_of(const config *base, const k8s_vars *v, bool want_ok, const
 static void test_reload_refuses_kubernetes(void)
 {
     config *base = load_k8s(&K8S_DEFAULTS);
-    CHECK(base != NULL);
+    CHECK(base != nullptr);
     if (!base)
         return;
 
     /* An identical document reloads, or the refusals below prove nothing. */
-    reload_of(base, &K8S_DEFAULTS, true, NULL);
+    reload_of(base, &K8S_DEFAULTS, true, nullptr);
 
     k8s_vars v;
 
@@ -1155,7 +1155,7 @@ static void test_reload_refuses_kubernetes(void)
         char a[512], b[512];
         snprintf(a, sizeof(a), WITH_LC, "true", "10m", "true");
         config *lc_base = load(a);
-        CHECK(lc_base != NULL);
+        CHECK(lc_base != nullptr);
         if (lc_base) {
             const struct { const char *en, *re, *st, *hint; } cases[] = {
                 { "false", "10m", "true", "control_plane.logconfigs.enabled" },
@@ -1165,7 +1165,7 @@ static void test_reload_refuses_kubernetes(void)
             for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
                 snprintf(b, sizeof(b), WITH_LC, cases[i].en, cases[i].re, cases[i].st);
                 config *next = load(b);
-                CHECK(next != NULL);
+                CHECK(next != nullptr);
                 if (!next)
                     continue;
                 char rerr[CONFIG_ERROR_MAX] = { 0 };
@@ -1183,11 +1183,11 @@ static void test_reload_refuses_kubernetes(void)
      * are still allowed through. Refusing everything would be a correct-looking
      * test of a useless behaviour. */
     v = K8S_DEFAULTS; v.annotation = "other.io/sinks";
-    reload_of(base, &v, true, NULL);
+    reload_of(base, &v, true, nullptr);
     v = K8S_DEFAULTS; v.workload_metrics = "true";
-    reload_of(base, &v, true, NULL);
+    reload_of(base, &v, true, nullptr);
     v = K8S_DEFAULTS; v.app_label = "k8s-app";
-    reload_of(base, &v, true, NULL);
+    reload_of(base, &v, true, nullptr);
 
     config_free(base);
 }
@@ -1205,7 +1205,7 @@ static void test_text_rules_honor_labels(void)
                      "    rules:\n"
                      "      - { match: { label: \"format=logfmt\" }, mode: logfmt }\n"
                      "routes:\n  - { match: {}, sinks: [stdout] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (!c)
         return;
 
@@ -1213,14 +1213,14 @@ static void test_text_rules_honor_labels(void)
                         .container = (char *)"app" };
 
     /* No cache at all: unanswerable, so the rule does not apply. */
-    CHECK(config_text_for_meta(c, &id, NULL) == TEXT_NONE);
+    CHECK(config_text_for_meta(c, &id, nullptr) == TEXT_NONE);
 
     /* And the pipeline can see both halves of why: the rules read metadata,
      * and for this container the answer is not in yet -- which is what makes
      * the accept-time deferral hold the file instead of locking the default
      * parser in. */
     CHECK(config_text_needs_meta(c));
-    CHECK(config_text_undecided(c, &id, NULL));
+    CHECK(config_text_undecided(c, &id, nullptr));
 
     /* Path-scoped rules need none of that. */
     config *plain = load("parse:\n"
@@ -1228,10 +1228,10 @@ static void test_text_rules_honor_labels(void)
                          "    rules:\n"
                          "      - { match: { container: app }, mode: logfmt }\n"
                          "routes:\n  - { match: {}, sinks: [stdout] }\n");
-    CHECK(plain != NULL);
+    CHECK(plain != nullptr);
     if (plain) {
         CHECK(!config_text_needs_meta(plain));
-        CHECK(!config_text_undecided(plain, &id, NULL));
+        CHECK(!config_text_undecided(plain, &id, nullptr));
         config_free(plain);
     }
 
@@ -1253,7 +1253,7 @@ static void test_gcp_label_fields(void)
                      "    project: my-project\n"
                      "    label_fields: [response_code, tenant]\n"
                      "routes:\n  - { match: {}, sinks: [gcp] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK_U64(c->sinks[0].label_field_count, 2);
         CHECK_STR(c->sinks[0].label_fields[0], "response_code");
@@ -1287,7 +1287,7 @@ static void test_redact_section(void)
                      "      shapes: []\n"
                      "    - match: { container: gateway }\n"
                      "      shapes: [bearer, jwt, aws_key, pem]\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (!c)
         return;
 
@@ -1319,7 +1319,7 @@ static void test_redact_section(void)
 
     /* An absent section is masking off, which is the built-in default. */
     config *off = load("input: { pods_dir: /a }\n");
-    CHECK(off != NULL);
+    CHECK(off != nullptr);
     if (off) {
         CHECK(!redact_rule_active(&off->redact.dflt));
         CHECK_U64(off->redact.rule_count, 0);
@@ -1342,11 +1342,11 @@ static void test_redact_errors(void)
 static void test_redact_reload_is_live(void)
 {
     config *base = load("input: { pods_dir: /a }\n");
-    CHECK(base != NULL);
+    CHECK(base != nullptr);
     if (!base)
         return;
     config *masked = load("input: { pods_dir: /a }\nredact: { keys: [password] }\n");
-    CHECK(masked != NULL);
+    CHECK(masked != nullptr);
     if (masked) {
         /* Turning masking on is exactly the kind of change that must not
          * wait for a restart. */
@@ -1367,7 +1367,7 @@ static void test_gcp_transport(void)
                      "    type: cloud_logging\n"
                      "    transport: grpc\n"
                      "routes:\n  - { match: {}, sinks: [gcp] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK(c->sinks[0].grpc);
         config_free(c);
@@ -1378,7 +1378,7 @@ static void test_gcp_transport(void)
     c = load("sinks:\n"
              "  - { name: gcp, type: cloud_logging, transport: rest }\n"
              "routes:\n  - { match: {}, sinks: [gcp] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK(!c->sinks[0].grpc);
         config_free(c);
@@ -1387,7 +1387,7 @@ static void test_gcp_transport(void)
     c = load("sinks:\n"
              "  - { name: gcp, type: cloud_logging }\n"
              "routes:\n  - { match: {}, sinks: [gcp] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK(!c->sinks[0].grpc);
         config_free(c);
@@ -1418,11 +1418,11 @@ static void test_reload_refuses_transport(void)
 
     config *a = load(before);
     config *b = load(after);
-    CHECK(a != NULL && b != NULL);
+    CHECK(a != nullptr && b != nullptr);
     if (a && b) {
         char err[256] = { 0 };
         CHECK(!config_reload_ok(a, b, err, sizeof(err)));
-        CHECK(strstr(err, "transport") != NULL);
+        CHECK(strstr(err, "transport") != nullptr);
     }
     config_free(a);
     config_free(b);
@@ -1439,7 +1439,7 @@ static void test_otlp_sink(void)
                      "    type: otlp\n"
                      "    url: \"http://collector:4318\"\n"
                      "routes:\n  - { match: {}, sinks: [otlp] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK_STR(c->sinks[0].type, "otlp");
         CHECK(!c->sinks[0].grpc); /* http, the transport every build can speak */
@@ -1463,7 +1463,7 @@ static void test_otlp_sink(void)
              "      deployment.environment: prod\n"
              "      cloud.region: europe-west3\n"
              "routes:\n  - { match: {}, sinks: [otlp] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK(c->sinks[0].grpc);
         CHECK_U64(c->sinks[0].body_mode, SINK_BODY_MESSAGE);
@@ -1484,7 +1484,7 @@ static void test_otlp_sink(void)
     c = load("sinks:\n"
              "  - { name: o, type: otlp, url: \"http://c:4318\", transport: http, body: none }\n"
              "routes:\n  - { match: {}, sinks: [o] }\n");
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK(!c->sinks[0].grpc);
         CHECK_U64(c->sinks[0].body_mode, SINK_BODY_NONE);
@@ -1537,7 +1537,7 @@ static void test_otlp_header_hygiene(void)
     /* A tab is field content in RFC 9110 and is left alone. */
     snprintf(text, sizeof(text), "%s      x-ok: \"a\\tb\"\n%s", HEAD, TAIL);
     config *c = load(text);
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK_STR(c->sinks[0].headers[0].value, "a\tb");
         config_free(c);
@@ -1580,7 +1580,7 @@ static void test_otlp_reload_rules(void)
                                     "routes:\n  - { match: {}, sinks: [otlp] }\n";
 
     config *base = load(BASE);
-    CHECK(base != NULL);
+    CHECK(base != nullptr);
     if (!base)
         return;
 
@@ -1602,7 +1602,7 @@ static void test_otlp_reload_rules(void)
         char text[1024];
         str_copy(text, sizeof(text), BASE);
         char *at = strstr(text, CHANGES[i].from);
-        CHECK(at != NULL);
+        CHECK(at != nullptr);
         if (!at)
             continue;
         char tail[1024];
@@ -1610,7 +1610,7 @@ static void test_otlp_reload_rules(void)
         snprintf(at, sizeof(text) - (size_t)(at - text), "%s%s", CHANGES[i].to, tail);
 
         config *next = load(text);
-        CHECK(next != NULL);
+        CHECK(next != nullptr);
         if (!next)
             continue;
         err[0] = '\0';
@@ -1625,7 +1625,7 @@ static void test_otlp_reload_rules(void)
      * an untouched file still reloads, so the refusals above are about the
      * change rather than about the sink type. */
     config *identical = load(BASE);
-    CHECK(identical != NULL);
+    CHECK(identical != nullptr);
     if (identical) {
         err[0] = '\0';
         CHECK(config_reload_ok(base, identical, err, sizeof(err)));

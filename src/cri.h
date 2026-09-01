@@ -17,11 +17,12 @@
 #ifndef LOGAGENT_CRI_H
 #define LOGAGENT_CRI_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-typedef enum {
+/* A byte wide: this sits in `record`, whose size is the agent's memory
+ * budget in miniature. See log_severity in record.h. */
+typedef enum : uint8_t {
     LOG_STREAM_STDOUT = 0,
     LOG_STREAM_STDERR = 1,
 } log_stream;

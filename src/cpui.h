@@ -44,7 +44,7 @@ typedef struct {
     k8s      *watch;
     cpserver *fanout;
     cpstore  *store;
-    /* The DaemonSet's ConfigMap, read-only. May be NULL, in which case the
+    /* The DaemonSet's ConfigMap, read-only. May be nullptr, in which case the
      * page shows overrides without the rules they sit among -- usable, but it
      * asks the operator to hold the configured order in their head, which is
      * the thing priorities exist to stop. */
@@ -52,7 +52,7 @@ typedef struct {
 
     /* The LogConfig store, read-only: the page lists each resource with its
      * verdict and folds the compiled routes into the one evaluation order.
-     * NULL when the resources are not watched. Editing happens with kubectl
+     * nullptr when the resources are not watched. Editing happens with kubectl
      * by design -- the resources belong to the teams, not to this page. */
     lcstore *logconfigs;
 

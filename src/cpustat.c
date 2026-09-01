@@ -7,6 +7,10 @@
 
 #include "log.h"
 
+/* C23 makes __has_include mandatory, so the outer defined() test is not there
+ * for the compiler any more -- it is there for cppcheck, whose preprocessor
+ * cannot evaluate __has_include and reports the whole directive as an error
+ * the moment it has to try. The short-circuit keeps it out of that. */
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<linux/perf_event.h>) && __has_include(<sys/syscall.h>)
 #define LOGAGENT_HAVE_PERF 1

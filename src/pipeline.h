@@ -20,7 +20,6 @@
 #ifndef LOGAGENT_PIPELINE_H
 #define LOGAGENT_PIPELINE_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "config.h"
@@ -38,7 +37,7 @@ void      pipeline_free(pipeline *p);
 void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned sink_count);
 
 /* Points the pipeline at routing rules pushed from the control plane, and
- * rebuilds the order the two tables are evaluated in. Borrowed, and NULL
+ * rebuilds the order the two tables are evaluated in. Borrowed, and nullptr
  * clears it.
  *
  * False means the merged table could not be built, in which case routing
@@ -52,7 +51,7 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
 bool pipeline_set_overlay(pipeline *p, const route_table *overlay);
 
 /* The compiled LogConfig document, with exactly pipeline_set_overlay's
- * contract: borrowed, NULL clears, false means the merged route table could
+ * contract: borrowed, nullptr clears, false means the merged route table could
  * not be built and routing runs on the configured table alone -- report that
  * as a refusal. The whole document rather than its route table, because the
  * collect, multiline and text sections are applied from here too. */
@@ -107,7 +106,7 @@ bool pipeline_has_pod_metadata(const pipeline *p);
 
 /* Tells the pipeline which pod it is running in, so it can leave its own
  * container log alone. Both come from the Downward API (POD_NAMESPACE and
- * POD_NAME); either may be NULL outside Kubernetes, in which case only the
+ * POD_NAME); either may be nullptr outside Kubernetes, in which case only the
  * file-descriptor guard in the watcher applies. */
 void pipeline_set_self(pipeline *p, const char *namespace_, const char *pod);
 

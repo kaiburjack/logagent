@@ -313,14 +313,14 @@ static void test_read_skips_unknown(void)
     pb_string(&g_b, 2, "skip me");
     pb_uint64(&g_b, 3, 1);
     pb_tag(&g_b, 4, PB_WIRE_I32);
-    buf_append(&g_b, "\x01\x02\x03\x04", 4);
+    MUST_OK(buf_append(&g_b, "\x01\x02\x03\x04", 4));
     pb_string(&g_b, 5, "wanted");
 
     pb_reader r;
     pb_field  f;
     pb_read_init(&r, g_b.p, g_b.len);
 
-    const char *found = NULL;
+    const char *found = nullptr;
     size_t      flen  = 0;
     while (pb_read(&r, &f)) {
         if (f.field == 5 && f.wire == PB_WIRE_LEN) {
@@ -329,7 +329,7 @@ static void test_read_skips_unknown(void)
         }
     }
     CHECK(pb_read_ok(&r));
-    CHECK(found != NULL);
+    CHECK(found != nullptr);
     if (found)
         CHECK_MEM(found, flen, "wanted");
 }

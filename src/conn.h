@@ -32,7 +32,6 @@
 #ifndef LOGAGENT_CONN_H
 #define LOGAGENT_CONN_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -50,9 +49,9 @@ typedef enum {
 } conn_state;
 
 /* Returns from conn_read() and conn_write(). Positive is a byte count. */
-#define CONN_AGAIN (-1) /* nothing moved; wait for the next event */
-#define CONN_EOF   (-2) /* peer closed cleanly (read only) */
-#define CONN_ERROR (-3) /* connection is dead; state is CONN_FAILED */
+static constexpr int CONN_AGAIN = -1; /* nothing moved; wait for the next event */
+static constexpr int CONN_EOF   = -2; /* peer closed cleanly (read only) */
+static constexpr int CONN_ERROR = -3; /* connection is dead; state is CONN_FAILED */
 
 typedef struct {
     const char *host;
@@ -65,8 +64,8 @@ typedef struct {
     const char *ca_pem; /* in-memory PEM, NUL-terminated */
     bool        insecure;
 
-    /* Protocols to offer by ALPN, NULL-terminated and in preference order, or
-     * NULL to offer none. mbedTLS keeps the array by pointer for the life of
+    /* Protocols to offer by ALPN, nullptr-terminated and in preference order, or
+     * nullptr to offer none. mbedTLS keeps the array by pointer for the life of
      * the configuration, so it has to outlive the conn -- a static list in the
      * caller, never a local.
      *

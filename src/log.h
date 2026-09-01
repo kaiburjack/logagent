@@ -8,7 +8,6 @@
 #ifndef LOGAGENT_LOG_H
 #define LOGAGENT_LOG_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "util.h"
@@ -25,7 +24,7 @@ log_level log_get_level(void);
 bool      log_level_from_name(const char *name, log_level *out);
 const char *log_level_name(log_level level);
 
-void log_msg(log_level level, const char *fmt, ...) LA_PRINTF(2, 3);
+LA_PRINTF(2, 3) void log_msg(log_level level, const char *fmt, ...);
 
 /* Messages dropped by the rate limiter since start. Exposed as a metric by
  * main so that a suppressed flood is still visible from outside. */

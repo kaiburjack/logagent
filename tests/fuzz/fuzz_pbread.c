@@ -30,7 +30,7 @@ static void walk(const void *data, size_t len, unsigned depth)
 
         /* Whatever it says, it must point inside what we handed it. */
         if (f.wire == PB_WIRE_LEN) {
-            FUZZ_ASSERT(f.data != NULL, "a length-delimited field with no data");
+            FUZZ_ASSERT(f.data != nullptr, "a length-delimited field with no data");
             FUZZ_ASSERT((const uint8_t *)f.data >= (const uint8_t *)data,
                         "a field pointing before the message");
             FUZZ_ASSERT((const uint8_t *)f.data + f.len <= (const uint8_t *)data + len,
@@ -39,7 +39,7 @@ static void walk(const void *data, size_t len, unsigned depth)
             if (depth < 8)
                 walk(f.data, f.len, depth + 1);
         } else {
-            FUZZ_ASSERT(f.data == NULL, "a scalar field carrying a pointer");
+            FUZZ_ASSERT(f.data == nullptr, "a scalar field carrying a pointer");
             FUZZ_ASSERT(f.len == 0, "a scalar field carrying a length");
         }
 

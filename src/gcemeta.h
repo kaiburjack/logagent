@@ -17,19 +17,18 @@
  *
  * Everything here is non-blocking and driven from the event loop, one request
  * at a time, in the same style as the sinks. A failure never blocks the agent:
- * the sink that needs a token asks for one, gets NULL, and holds its batch.
+ * the sink that needs a token asks for one, gets nullptr, and holds its batch.
  */
 #ifndef LOGAGENT_GCEMETA_H
 #define LOGAGENT_GCEMETA_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "loop.h"
 
 typedef struct gcemeta gcemeta;
 
-/* What the metadata server knows about this node. Any of these can be NULL:
+/* What the metadata server knows about this node. Any of these can be nullptr:
  * cluster_name and cluster_location are GKE-specific attributes that a plain
  * Compute Engine instance does not have. */
 typedef struct {
@@ -40,7 +39,7 @@ typedef struct {
     const char *zone; /* short form -- "europe-west3-a", not the full path */
 } gce_facts;
 
-/* `endpoint` is "host:port" and exists so tests can point this at a stub; NULL
+/* `endpoint` is "host:port" and exists so tests can point this at a stub; nullptr
  * means metadata.google.internal:80. */
 gcemeta *gcemeta_new(evloop *l, const char *endpoint);
 void     gcemeta_free(gcemeta *g);
@@ -49,10 +48,10 @@ void     gcemeta_free(gcemeta *g);
  * after which it wants to be called again. */
 uint64_t gcemeta_tick(gcemeta *g, uint64_t now_ms);
 
-/* The facts, or NULL until they have all been fetched. */
+/* The facts, or nullptr until they have all been fetched. */
 const gce_facts *gcemeta_facts(const gcemeta *g);
 
-/* A currently valid access token, or NULL when there is not one right now --
+/* A currently valid access token, or nullptr when there is not one right now --
  * still starting up, or the refresh failed and is backing off. Callers try
  * again later; nobody waits. */
 const char *gcemeta_token(const gcemeta *g);
@@ -70,7 +69,7 @@ uint64_t gcemeta_token_serial(const gcemeta *g);
  * the agent keeps failing. Does nothing if the token has already moved on. */
 void gcemeta_invalidate_token(gcemeta *g, uint64_t serial);
 
-/* The last thing that went wrong, or NULL. Cleared by a success. */
+/* The last thing that went wrong, or nullptr. Cleared by a success. */
 const char *gcemeta_error(const gcemeta *g);
 
 #endif /* LOGAGENT_GCEMETA_H */

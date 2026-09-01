@@ -6,10 +6,10 @@
 #include <unistd.h>
 
 /* Sustained rate and burst allowance for the agent's own logging. */
-#define LOG_RATE_PER_SEC 100u
-#define LOG_BURST        200u
+static constexpr unsigned LOG_RATE_PER_SEC = 100u;
+static constexpr unsigned LOG_BURST        = 200u;
 /* A single line never grows past this; anything longer is truncated. */
-#define LOG_LINE_MAX     8192u
+static constexpr unsigned LOG_LINE_MAX = 8192u;
 
 static struct {
     log_level level;
@@ -24,7 +24,7 @@ static struct {
     .last_refill_ms = 0,
     .suppressed     = 0,
     .suppressed_total = 0,
-    .line           = { NULL, 0, 0 },
+    .line           = { nullptr, 0, 0 },
 };
 
 void log_set_level(log_level level)

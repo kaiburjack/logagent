@@ -6,7 +6,7 @@
 
 /* Applied to keys as well as values: a key long enough to matter is not a key,
  * it is a payload someone put in the wrong place. */
-#define MAX_KEY_BYTES 128
+static constexpr int MAX_KEY_BYTES = 128;
 /* Appended to a value that had to be cut, so a reader can tell. */
 
 void parse_config_defaults(json_parse_config *cfg)
@@ -185,7 +185,7 @@ static const char *scalar_text(const json_value *v, size_t *out_len)
         *out_len = 4;
         return "null";
     default:
-        return NULL; /* objects and arrays have to be rendered */
+        return nullptr; /* objects and arrays have to be rendered */
     }
 }
 
@@ -211,7 +211,7 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
     out->msg     = line;
     out->msg_len = len;
 
-    const json_member *msg_member = NULL;
+    const json_member *msg_member = nullptr;
     uint32_t           msg_rank = UINT32_MAX, ts_rank = UINT32_MAX, sev_rank = UINT32_MAX;
 
     /* One walk, not two. The roles and the lifted fields were resolved in
@@ -344,7 +344,7 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
             refs[ref_count].field = out->field_count;
             refs[ref_count].off   = off;
             ref_count++;
-            f->val     = NULL; /* patched below, once the buffer stops moving */
+            f->val     = nullptr; /* patched below, once the buffer stops moving */
             f->val_len = (uint32_t)n;
         }
         out->field_count++;

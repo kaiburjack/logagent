@@ -142,9 +142,13 @@ choice and never waits — see [docs/config.md](docs/config.md#metadata-that-is-
 
 ## Building
 
-The only hard dependency is a C11 compiler. mbedTLS is vendored in `third_party/`, built by the
-Makefile from `third_party/logagent_mbedtls_config.h` — which is written as a diff against
-mbedTLS's own defaults, so upgrading means replacing the tree and nothing else.
+The only hard dependency is a C23 compiler. The floor is GCC 14 — Alpine 3.21's, which is what
+`Containerfile` builds the release image with; the development builder (GCC 16), the analyzers
+(clang 22) and the `make static` cross-build (zig's clang) are all further ahead.
+
+mbedTLS is vendored in `third_party/` and built at C11, the standard upstream writes against.
+The Makefile builds it from `third_party/logagent_mbedtls_config.h` — which is written as a
+diff against mbedTLS's own defaults, so upgrading means replacing the tree and nothing else.
 
 ```sh
 make                 # build/logagent

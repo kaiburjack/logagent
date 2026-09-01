@@ -19,16 +19,16 @@
  * CONFIG_OVERLAY_MAX_BYTES and this only has to be at least that; being larger
  * means an oversized document is refused with a message about overrides rather
  * than a bare 413 about bytes. */
-#define CPUI_MAX_BODY (CONFIG_OVERLAY_MAX_BYTES + 8192u)
+static constexpr unsigned CPUI_MAX_BODY = CONFIG_OVERLAY_MAX_BYTES + 8192u;
 
 /* Enough for anybody with the page open. Each one is a short-lived request;
  * there is nothing long-held here. */
-#define CPUI_MAX_CONNS 32
+static constexpr int CPUI_MAX_CONNS = 32;
 
 /* What the pickers offer. Past this the lists are cut and the page says so --
  * a cluster with three thousand namespaces would otherwise turn every poll
  * into a payload nobody reads. */
-#define CPUI_MAX_NAMES 200
+static constexpr int CPUI_MAX_NAMES = 200;
 
 /* The distinct namespaces and label keys in the cluster, for the pickers.
  * Linear in the number of pods and linear again in the number of distinct
@@ -48,8 +48,8 @@ typedef struct {
  * picker showing sixteen of four thousand hashes is not a choice, it is a
  * random sample presented as one. Hitting the cap also stops the scanning for
  * that key, so the high-cardinality labels are the cheap ones. */
-#define CPUI_MAX_VALUE_KEYS 64
-#define CPUI_MAX_VALUES     24
+static constexpr int CPUI_MAX_VALUE_KEYS = 64;
+static constexpr int CPUI_MAX_VALUES     = 24;
 
 typedef struct {
     char    *key;
@@ -162,7 +162,7 @@ static void name_set_free(name_set *s)
     s->count = 0;
 }
 
-/* The values seen for one label key, or NULL if that key is not being
+/* The values seen for one label key, or nullptr if that key is not being
  * collected -- either it arrived after the key table filled, or it has more
  * values than are worth offering. */
 static value_set *value_slot(survey *s, const char *key)
@@ -172,10 +172,10 @@ static value_set *value_slot(survey *s, const char *key)
             return &s->label_values[i];
     }
     if (s->value_key_count >= CPUI_MAX_VALUE_KEYS)
-        return NULL;
+        return nullptr;
     char *copy = strdup(key);
     if (!copy)
-        return NULL;
+        return nullptr;
     value_set *v = &s->label_values[s->value_key_count++];
     v->key       = copy;
     v->count     = 0;
@@ -236,7 +236,7 @@ static const char *label_of(const pod_entry *e, const char *want)
         if (strcmp(k, want) == 0)
             return v;
     }
-    return NULL;
+    return nullptr;
 }
 
 /* Where `-<tail>` starts at the end of `name`, or 0 for no match. */
@@ -436,23 +436,23 @@ static void describe_action(const config *cfg, const route_rule *r, char *out, s
 static const config *agent_config(cpui *ui)
 {
     if (!ui->agent_cfg)
-        return NULL;
+        return nullptr;
 
     uint32_t gen = cpstore_generation(ui->agent_cfg);
     if (ui->agent_parsed && ui->agent_parsed_gen == gen)
         return ui->agent_parsed;
     if (!ui->agent_parsed && ui->agent_parsed_gen == gen && ui->agent_parse_err[0])
-        return NULL; /* the same document, and it did not parse last time either */
+        return nullptr; /* the same document, and it did not parse last time either */
 
     size_t      len  = 0;
     const char *text = cpstore_text(ui->agent_cfg, &len);
 
     config_free(ui->agent_parsed);
-    ui->agent_parsed        = NULL;
+    ui->agent_parsed        = nullptr;
     ui->agent_parse_err[0]  = '\0';
     ui->agent_parsed_gen    = gen;
     if (!len)
-        return NULL;
+        return nullptr;
 
     ui->agent_parsed = config_parse(text, len, ui->agent_parse_err, sizeof(ui->agent_parse_err));
     return ui->agent_parsed;
@@ -467,7 +467,7 @@ static const config *agent_config(cpui *ui)
  * nodes attached to *this* replica. Their union is what can be checked without
  * refusing a name that some agent really does have.
  *
- * NULL when there is no evidence at all, which is what tells the caller to
+ * nullptr when there is no evidence at all, which is what tells the caller to
  * check the shape and leave the names alone. Released with config_free. */
 static config *known_sinks(cpui *ui, const cpserver_subscriber *subs, uint32_t nsubs)
 {
@@ -495,7 +495,7 @@ static config *known_sinks(cpui *ui, const cpserver_subscriber *subs, uint32_t n
     }
 
     config *out = set.count ? config_for_sink_names((const char *const *)set.names, set.count)
-                            : NULL;
+                            : nullptr;
     name_set_free(&set);
     return out;
 }
@@ -616,7 +616,7 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
 
     /* The rule count is what the document actually parses to, not what it
      * looks like. Sink names are left unresolved -- the control plane does not
-     * have the agents' configuration -- which is exactly what the NULL base
+     * have the agents' configuration -- which is exactly what the nullptr base
      * means. */
     uint32_t rules = ov ? config_overlay_rule_count(ov) : 0;
 
@@ -857,7 +857,7 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
 /* How long a picker list may be out of date. A namespace that appeared a few
  * seconds ago not being offered yet is nothing; walking a cluster's worth of
  * pods for every open tab every five seconds is real. */
-#define CPUI_SURVEY_MS 15000
+static constexpr int CPUI_SURVEY_MS = 15000;
 
 static const survey *pickers(cpui *ui, uint64_t now)
 {
@@ -884,7 +884,7 @@ static bool build_state(cpui *ui, buf *b)
 
     size_t          olen  = 0;
     const char     *otext = ui->store ? cpstore_text(ui->store, &olen) : "";
-    config_overlay *ov    = NULL;
+    config_overlay *ov    = nullptr;
     if (olen) {
         char err[CONFIG_ERROR_MAX];
         ov = config_overlay_parse(sinkcfg, otext, olen, err, sizeof(err));
@@ -1003,7 +1003,7 @@ static bool document_ok(cpui *ui, const char *text, size_t len, char *err, size_
     cpserver_subscriber subs[512];
     uint32_t nsubs = ui->fanout ? cpserver_subscribers(ui->fanout, subs, LA_ARRAY_LEN(subs)) : 0;
     config  *sinkcfg = known_sinks(ui, subs, nsubs);
-    *sinks_checked   = sinkcfg != NULL;
+    *sinks_checked   = sinkcfg != nullptr;
 
     config_overlay *o = config_overlay_parse(sinkcfg, text, len, err, errcap);
     config_free(sinkcfg);
@@ -1021,12 +1021,12 @@ static bool document_ok(cpui *ui, const char *text, size_t len, char *err, size_
  * keeps going; only the naming stops. Twenty is enough to recognise what was
  * matched and few enough that a rule matching a whole cluster does not produce
  * a response nobody can read. */
-#define EXPLAIN_SAMPLE 20
+static constexpr int EXPLAIN_SAMPLE = 20;
 
 /* How far the walk is reported. A merged table can hold hundreds of rules and
  * the interesting part is the end of the walk, not the middle, so the rules
  * that were ruled out are counted rather than listed past this. */
-#define EXPLAIN_TRAIL 12
+static constexpr int EXPLAIN_TRAIL = 12;
 
 typedef struct {
     char namespace_[128];
@@ -1094,17 +1094,17 @@ static void ref_of(container_ref *out, const pod_entry *e, const char *container
     str_copy(out->container, sizeof(out->container), container);
 }
 
-/* The annotation the pod carries naming its own sinks, or NULL. Checked before
+/* The annotation the pod carries naming its own sinks, or nullptr. Checked before
  * the table because the pipeline checks it before the table: a pod that named
  * its destinations never reaches a routing rule, and an explanation that walks
  * the table anyway would be describing a decision nobody makes. */
 static const char *sink_annotation_of(const explain *x, const pod_identity *id)
 {
     if (!x->agent || !x->meta || !x->meta->annotation || !x->meta->known)
-        return NULL;
+        return nullptr;
     const char *key = x->agent->enrich.sink_annotation;
     if (!key || !*key || !x->meta->known(x->meta->ud, id))
-        return NULL;
+        return nullptr;
     return x->meta->annotation(x->meta->ud, id, key);
 }
 
@@ -1242,16 +1242,16 @@ static http_route_result on_validate(void *ud, const http_request *r, http_conn 
 static void on_waiter_closed(void *ud)
 {
     cpui *ui = ud;
-    ui->waiting = NULL;
+    ui->waiting = nullptr;
 }
 
 static void on_saved(void *ud, bool ok, const char *err)
 {
     cpui      *ui = ud;
     http_conn *c  = ui->waiting;
-    ui->waiting   = NULL;
+    ui->waiting   = nullptr;
     if (c)
-        http_conn_on_close(c, NULL, NULL);
+        http_conn_on_close(c, nullptr, nullptr);
 
     if (ok)
         metric_inc(ui->m_saves);
@@ -1347,7 +1347,7 @@ static http_route_result on_explain(void *ud, const http_request *r, http_conn *
      * own table was validated with none, so its masks describe nothing, and
      * an explanation that says "nowhere" about a rule that routes somewhere
      * is confident and wrong. */
-    config_logconfig *lcdoc = NULL;
+    config_logconfig *lcdoc = nullptr;
     if (ui->logconfigs) {
         size_t      lclen  = 0;
         const char *lctext = lcstore_text(ui->logconfigs, &lclen);
@@ -1359,9 +1359,9 @@ static http_route_result on_explain(void *ud, const http_request *r, http_conn *
     uint32_t           n_lc  = lct ? lct->count : 0;
     uint32_t           n_ov  = x.overlay ? x.overlay->count : 0;
     route_rule *merged = (n_cfg + n_lc + n_ov) ? calloc(n_cfg + n_lc + n_ov, sizeof(*merged))
-                                               : NULL;
+                                               : nullptr;
     uint32_t    merged_count = 0;
-    const route_table *const tables[] = { x.agent ? &x.agent->routes : NULL, lct, x.overlay };
+    const route_table *const tables[] = { x.agent ? &x.agent->routes : nullptr, lct, x.overlay };
     if (merged && route_merge_n(tables, 3, merged, n_cfg + n_lc + n_ov, &merged_count)) {
         x.merged       = merged;
         x.merged_count = merged_count;
@@ -1373,7 +1373,7 @@ static http_route_result on_explain(void *ud, const http_request *r, http_conn *
         x.merged_count = x.overlay->count;
     }
 
-    rule_reach *reach = NULL;
+    rule_reach *reach = nullptr;
     uint32_t    nrules = x.overlay ? x.overlay->count : 0;
     if (nrules) {
         reach = calloc(nrules, sizeof(*reach));
@@ -1539,8 +1539,8 @@ static http_route_result on_overrides(void *ud, const http_request *r, http_conn
         /* Only if it is still ours: cpstore_put can complete synchronously, in
          * which case on_saved has already answered and released it. */
         if (ui->waiting == c) {
-            ui->waiting = NULL;
-            http_conn_on_close(c, NULL, NULL);
+            ui->waiting = nullptr;
+            http_conn_on_close(c, nullptr, nullptr);
         }
         metric_inc(ui->m_rejects);
         reply_late(c, 503, "Service Unavailable", "error", err);
@@ -1561,11 +1561,11 @@ static http_route_result on_overrides(void *ud, const http_request *r, http_conn
 cpui *cpui_new(evloop *loop, const cpui_config *cfg)
 {
     if (!cfg->listen || !*cfg->listen)
-        return NULL;
+        return nullptr;
 
     cpui *ui = calloc(1, sizeof(*ui));
     if (!ui)
-        return NULL;
+        return nullptr;
 
     ui->loop     = loop;
     ui->watch    = cfg->watch;
@@ -1594,18 +1594,18 @@ cpui *cpui_new(evloop *loop, const cpui_config *cfg)
     ui->http = http_server_start_cfg(loop, &scfg);
     if (!ui->http) {
         free(ui);
-        return NULL;
+        return nullptr;
     }
 
     ui->m_views = metrics_series(
         metrics_define("logagent_cp_ui_views_total", METRIC_COUNTER, "Web interface page loads.",
-                       NULL), NULL);
+                       nullptr), nullptr);
     ui->m_saves = metrics_series(
         metrics_define("logagent_cp_ui_saves_total", METRIC_COUNTER,
-                       "Override documents saved through the web interface.", NULL), NULL);
+                       "Override documents saved through the web interface.", nullptr), nullptr);
     ui->m_rejects = metrics_series(
         metrics_define("logagent_cp_ui_rejects_total", METRIC_COUNTER,
-                       "Override documents the web interface refused.", NULL), NULL);
+                       "Override documents the web interface refused.", nullptr), nullptr);
 
     log_warn("the web interface on %s is unauthenticated: anything that can reach it can change "
              "what the whole fleet collects", cfg->listen);

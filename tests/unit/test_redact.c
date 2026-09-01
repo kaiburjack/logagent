@@ -49,7 +49,7 @@ static bool contains(const char *hay, size_t hay_len, const char *needle)
     do {                                                                                       \
         const char *msg_ = (in);                                                               \
         size_t      len_ = strlen(in);                                                         \
-        uint32_t    n_   = redact_apply((rule), scratch(), &g_out, &msg_, &len_, NULL, 0);     \
+        uint32_t    n_   = redact_apply((rule), scratch(), &g_out, &msg_, &len_, nullptr, 0);     \
         CHECK_U64(n_, (want_n));                                                               \
         CHECK_MEM(msg_, len_, (want));                                                         \
     } while (0)
@@ -60,7 +60,7 @@ static void test_clean_line_untouched(void)
     const char *in  = "GET /healthz 200 3ms user=bob region=eu";
     const char *msg = in;
     size_t      len = strlen(in);
-    uint32_t    n   = redact_apply(&r, scratch(), &g_out, &msg, &len, NULL, 0);
+    uint32_t    n   = redact_apply(&r, scratch(), &g_out, &msg, &len, nullptr, 0);
     CHECK_U64(n, 0);
     CHECK(msg == in); /* not merely equal: untouched */
     CHECK_U64(len, strlen(in));
@@ -226,10 +226,10 @@ static void test_span_overflow_fails_closed(void)
     redact_rule r  = std_rule();
     buf         in = BUF_INIT;
     for (int i = 0; i < 70; i++)
-        buf_puts(&in, "password=verysecret ");
+        MUST_OK(buf_puts(&in, "password=verysecret "));
     const char *msg = in.p;
     size_t      len = in.len;
-    uint32_t    n   = redact_apply(&r, scratch(), &g_out, &msg, &len, NULL, 0);
+    uint32_t    n   = redact_apply(&r, scratch(), &g_out, &msg, &len, nullptr, 0);
     CHECK_U64(n, REDACT_MAX_SPANS);
     /* More hits than the table holds: everything past the last slot is
      * masked wholesale, scanned or not. */

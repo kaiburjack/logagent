@@ -16,13 +16,13 @@ static char *render(void)
 {
     buf_reset(&g_rendered);
     if (metrics_render(&g_rendered) != 0 || buf_putc(&g_rendered, '\0') != 0)
-        return NULL;
+        return nullptr;
     return g_rendered.p;
 }
 
 static bool contains(const char *haystack, const char *needle)
 {
-    return haystack && strstr(haystack, needle) != NULL;
+    return haystack && strstr(haystack, needle) != nullptr;
 }
 
 static void test_counter_unlabelled(void)
@@ -30,9 +30,9 @@ static void test_counter_unlabelled(void)
     metrics_reset();
 
     metric_family *f = metrics_define("logagent_test_total", METRIC_COUNTER, "A test counter.",
-                                      NULL);
-    metric        *m = metrics_series(f, NULL);
-    CHECK(f != NULL && m != NULL);
+                                      nullptr);
+    metric        *m = metrics_series(f, nullptr);
+    CHECK(f != nullptr && m != nullptr);
 
     metric_inc(m);
     metric_add(m, 41);
@@ -54,7 +54,7 @@ static void test_labelled_series(void)
                                       "Records sent per sink.", "sink");
     metric *loki = metrics_series(f, "loki");
     metric *gcp  = metrics_series(f, "gcp");
-    CHECK(loki != NULL && gcp != NULL);
+    CHECK(loki != nullptr && gcp != nullptr);
     CHECK(loki != gcp);
 
     /* Asking again for the same label must return the same series, not a new
@@ -79,13 +79,13 @@ static void test_define_is_idempotent(void)
 {
     metrics_reset();
 
-    metric_family *f1 = metrics_define("logagent_dup", METRIC_GAUGE, "help", NULL);
-    metric_family *f2 = metrics_define("logagent_dup", METRIC_GAUGE, "help", NULL);
+    metric_family *f1 = metrics_define("logagent_dup", METRIC_GAUGE, "help", nullptr);
+    metric_family *f2 = metrics_define("logagent_dup", METRIC_GAUGE, "help", nullptr);
     CHECK(f1 == f2);
 
-    metric *m = metrics_series(f1, NULL);
+    metric *m = metrics_series(f1, nullptr);
     metric_set(m, 7);
-    CHECK_U64(metric_get(metrics_series(f2, NULL)), 7);
+    CHECK_U64(metric_get(metrics_series(f2, nullptr)), 7);
 
     metrics_reset();
 }
@@ -95,8 +95,8 @@ static void test_gauge_semantics(void)
     metrics_reset();
 
     metric *g = metrics_series(metrics_define("logagent_queue_bytes", METRIC_GAUGE,
-                                              "Queued bytes.", NULL),
-                               NULL);
+                                              "Queued bytes.", nullptr),
+                               nullptr);
     metric_set(g, 100);
     metric_sub(g, 30);
     CHECK_U64(metric_get(g), 70);
@@ -114,13 +114,13 @@ static void test_gauge_semantics(void)
 
 static void test_null_metric_is_safe(void)
 {
-    /* metrics_series() returns NULL when the table is full. Every mutator has
-     * to tolerate that so no call site needs a NULL check on a hot path. */
-    metric_inc(NULL);
-    metric_add(NULL, 5);
-    metric_set(NULL, 5);
-    metric_sub(NULL, 5);
-    CHECK_U64(metric_get(NULL), 0);
+    /* metrics_series() returns nullptr when the table is full. Every mutator has
+     * to tolerate that so no call site needs a nullptr check on a hot path. */
+    metric_inc(nullptr);
+    metric_add(nullptr, 5);
+    metric_set(nullptr, 5);
+    metric_sub(nullptr, 5);
+    CHECK_U64(metric_get(nullptr), 0);
 }
 
 static void test_label_escaping(void)
@@ -144,7 +144,7 @@ static void test_empty_family_is_omitted(void)
 {
     metrics_reset();
 
-    metrics_define("logagent_never_used", METRIC_COUNTER, "No series.", NULL);
+    metrics_define("logagent_never_used", METRIC_COUNTER, "No series.", nullptr);
     const char *text = render();
     CHECK(!contains(text, "logagent_never_used"));
 
@@ -159,10 +159,10 @@ static void test_empty_family_is_omitted(void)
 static void test_counter_folds_for_float64(void)
 {
     metric *c = metrics_series(
-        metrics_define("test_fold_total", METRIC_COUNTER, "help", NULL), NULL);
+        metrics_define("test_fold_total", METRIC_COUNTER, "help", nullptr), nullptr);
     metric *g = metrics_series(
-        metrics_define("test_fold_gauge", METRIC_GAUGE, "help", NULL), NULL);
-    CHECK(c != NULL && g != NULL);
+        metrics_define("test_fold_gauge", METRIC_GAUGE, "help", nullptr), nullptr);
+    CHECK(c != nullptr && g != nullptr);
     if (!c || !g)
         return;
 
@@ -198,8 +198,8 @@ static void test_global_label(void)
     metrics_reset();
 
     metrics_global_label("role", "agent");
-    metric_family *plain = metrics_define("logagent_test_plain", METRIC_GAUGE, "Plain.", NULL);
-    metric_set(metrics_series(plain, NULL), 7);
+    metric_family *plain = metrics_define("logagent_test_plain", METRIC_GAUGE, "Plain.", nullptr);
+    metric_set(metrics_series(plain, nullptr), 7);
     metric_family *lab =
         metrics_define("logagent_test_labelled", METRIC_GAUGE, "Labelled.", "state");
     metric_set(metrics_series(lab, "free"), 9);
@@ -214,8 +214,8 @@ static void test_global_label(void)
 
     /* Cleared with the registry, so no other suite inherits it. */
     metrics_reset();
-    metric_family *after = metrics_define("logagent_test_after", METRIC_GAUGE, "After.", NULL);
-    metric_set(metrics_series(after, NULL), 1);
+    metric_family *after = metrics_define("logagent_test_after", METRIC_GAUGE, "After.", nullptr);
+    metric_set(metrics_series(after, nullptr), 1);
     CHECK(contains(render(), "\nlogagent_test_after 1\n"));
 
     metrics_reset();

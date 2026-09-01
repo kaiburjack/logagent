@@ -39,24 +39,24 @@
 /* Distinct label sets held in one batch. Beyond this the batch is flushed
  * early rather than grown: more streams per push is not free on the server,
  * and a node rarely has more than a few dozen live containers. */
-#define LOKI_MAX_STREAMS  64
-#define LOKI_LABELS_MAX   512
-#define LOKI_BACKOFF_BASE 500u
-#define LOKI_BACKOFF_MAX  30000u
-#define LOKI_COMPLAIN_EVERY 10
+static constexpr int LOKI_MAX_STREAMS       = 64;
+static constexpr int LOKI_LABELS_MAX        = 512;
+static constexpr unsigned LOKI_BACKOFF_BASE = 500u;
+static constexpr unsigned LOKI_BACKOFF_MAX  = 30000u;
+static constexpr int LOKI_COMPLAIN_EVERY    = 10;
 
 /* Loki's protobuf, from grafana/loki pkg/push/push.proto. The unit test in
  * tests/unit/test_proto.c pins these numbers to a byte-for-byte golden. */
-#define PB_PUSH_STREAMS      1
-#define PB_STREAM_LABELS     1
-#define PB_STREAM_ENTRIES    2
-#define PB_ENTRY_TIMESTAMP   1
-#define PB_ENTRY_LINE        2
-#define PB_ENTRY_METADATA    3
-#define PB_LABELPAIR_NAME    1
-#define PB_LABELPAIR_VALUE   2
-#define PB_TIMESTAMP_SECONDS 1
-#define PB_TIMESTAMP_NANOS   2
+static constexpr int PB_PUSH_STREAMS      = 1;
+static constexpr int PB_STREAM_LABELS     = 1;
+static constexpr int PB_STREAM_ENTRIES    = 2;
+static constexpr int PB_ENTRY_TIMESTAMP   = 1;
+static constexpr int PB_ENTRY_LINE        = 2;
+static constexpr int PB_ENTRY_METADATA    = 3;
+static constexpr int PB_LABELPAIR_NAME    = 1;
+static constexpr int PB_LABELPAIR_VALUE   = 2;
+static constexpr int PB_TIMESTAMP_SECONDS = 1;
+static constexpr int PB_TIMESTAMP_NANOS   = 2;
 
 typedef enum {
     LOKI_IDLE = 0, /* accumulating */
@@ -150,7 +150,7 @@ typedef struct {
 static int append_escaped(char *out, size_t cap, size_t at, const char *v, size_t len)
 {
     for (size_t i = 0; i < len; i++) {
-        const char *esc = NULL;
+        const char *esc = nullptr;
         switch (v[i]) {
         case '"':  esc = "\\\""; break;
         case '\\': esc = "\\\\"; break;
@@ -343,8 +343,8 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
 /* stream_index_for() failures. The difference matters: one clears when the
  * batch goes out, the other never clears, and treating the second as the first
  * is an infinite retry on the record at the head of the queue. */
-#define STREAM_BATCH_FULL   (-1) /* no room for another stream in this batch */
-#define STREAM_UNLABELLABLE (-2) /* this record's labels do not fit, ever */
+static constexpr int STREAM_BATCH_FULL   = -1; /* no room for another stream in this batch */
+static constexpr int STREAM_UNLABELLABLE = -2; /* this record's labels do not fit, ever */
 
 static int stream_index_for(loki_sink *ls, const record *r)
 {
@@ -414,7 +414,7 @@ static void batch_release(loki_sink *ls)
     ls->rec_bytes    = 0;
     ls->stream_count = 0;
     ls->streams_full = false;
-    ls->memo_src     = NULL;
+    ls->memo_src     = nullptr;
     ls->memo_idx     = -1;
     buf_reset(&ls->raw);
     buf_reset(&ls->packed);
@@ -565,13 +565,13 @@ static bool identity_metadata(loki_sink *ls, const record *r)
           r->src->workload[WL_INSTANCE] },
         { SINK_LABEL_COMPONENT, WORKLOAD_KEYS[WL_COMPONENT], WORKLOAD_KEY_LENS[WL_COMPONENT],
           r->src->workload[WL_COMPONENT] },
-        { SINK_LABEL_NODE, "node", sizeof("node") - 1, ls->node[0] ? ls->node : NULL },
+        { SINK_LABEL_NODE, "node", sizeof("node") - 1, ls->node[0] ? ls->node : nullptr },
         { SINK_LABEL_STREAM, "stream", sizeof("stream") - 1, log_stream_name(r->stream) },
     };
 
     if (ls->id_src != r->src || ls->id_ino != r->src->ino ||
         ls->id_wgen != r->src->workload_gen || ls->id_stream != r->stream) {
-        ls->id_src      = NULL; /* poisoned until the build below succeeds */
+        ls->id_src      = nullptr; /* poisoned until the build below succeeds */
         ls->id_memo.len = 0;
         for (size_t i = 0; i < LA_ARRAY_LEN(FACTS); i++) {
             if (ls->label_mask & FACTS[i].bit)
@@ -1030,16 +1030,16 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     if (!http_parse_url(sc->url, &tls, host, sizeof(host), &port, path, sizeof(path))) {
         log_error("sink %s: \"%s\" is not a usable url; expected http://host:port/path",
                   sc->name, sc->url ? sc->url : "");
-        return NULL;
+        return nullptr;
     }
     if (tls && !conn_tls_available()) {
         log_error("sink %s: %s needs TLS, which this build does not have", sc->name, sc->url);
-        return NULL;
+        return nullptr;
     }
 
     loki_sink *ls = calloc(1, sizeof(*ls));
     if (!ls)
-        return NULL;
+        return nullptr;
 
     ls->loop       = l;
     ls->label_mask = sc->labels;
@@ -1081,7 +1081,7 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     if (!ls->http)
         goto fail;
 
-    ls->timer = loop_timer_new(l, NULL, NULL);
+    ls->timer = loop_timer_new(l, nullptr, nullptr);
     if (!ls->timer)
         goto fail;
 
@@ -1113,5 +1113,5 @@ fail:
     for (uint32_t i = 0; i < ls->label_field_count; i++)
         free(ls->label_fields[i]);
     free(ls);
-    return NULL;
+    return nullptr;
 }

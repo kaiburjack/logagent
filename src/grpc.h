@@ -17,7 +17,6 @@
 #ifndef LOGAGENT_GRPC_H
 #define LOGAGENT_GRPC_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -33,22 +32,22 @@ typedef struct grpc_client grpc_client;
  * names a different one in its own specification (see otlpwire.h). Two sinks
  * disagreeing about a code is fine; two files disagreeing about its number
  * would not be. */
-#define GRPC_OK                  0
-#define GRPC_CANCELLED           1
-#define GRPC_UNKNOWN             2
-#define GRPC_INVALID_ARGUMENT    3
-#define GRPC_DEADLINE_EXCEEDED   4
-#define GRPC_NOT_FOUND           5
-#define GRPC_PERMISSION_DENIED   7
-#define GRPC_RESOURCE_EXHAUSTED  8
-#define GRPC_FAILED_PRECONDITION 9
-#define GRPC_ABORTED             10
-#define GRPC_OUT_OF_RANGE        11
-#define GRPC_UNIMPLEMENTED       12
-#define GRPC_INTERNAL            13
-#define GRPC_UNAVAILABLE         14
-#define GRPC_DATA_LOSS           15
-#define GRPC_UNAUTHENTICATED     16
+static constexpr int GRPC_OK                  = 0;
+static constexpr int GRPC_CANCELLED           = 1;
+static constexpr int GRPC_UNKNOWN             = 2;
+static constexpr int GRPC_INVALID_ARGUMENT    = 3;
+static constexpr int GRPC_DEADLINE_EXCEEDED   = 4;
+static constexpr int GRPC_NOT_FOUND           = 5;
+static constexpr int GRPC_PERMISSION_DENIED   = 7;
+static constexpr int GRPC_RESOURCE_EXHAUSTED  = 8;
+static constexpr int GRPC_FAILED_PRECONDITION = 9;
+static constexpr int GRPC_ABORTED             = 10;
+static constexpr int GRPC_OUT_OF_RANGE        = 11;
+static constexpr int GRPC_UNIMPLEMENTED       = 12;
+static constexpr int GRPC_INTERNAL            = 13;
+static constexpr int GRPC_UNAVAILABLE         = 14;
+static constexpr int GRPC_DATA_LOSS           = 15;
+static constexpr int GRPC_UNAUTHENTICATED     = 16;
 
 typedef struct {
     const char *host;
@@ -80,13 +79,15 @@ typedef struct {
 
     /* google.rpc.Status from grpc-status-details-bin, base64-decoded and
      * otherwise untouched: it is protobuf, and reading it is the caller's
-     * business. NULL when the server sent none. */
+     * business. nullptr when the server sent none. */
     const void *details;
     size_t      details_len;
 
-    /* From grpc-retry-pushback-ms: how long the server asks us to wait. 0 when
-     * it did not say. A server that knows when to come back knows better than
-     * a backoff curve, which is the same reasoning as Retry-After. */
+    /* How long the server asks us to wait, from grpc-retry-pushback-ms or,
+     * failing that, a google.rpc.RetryInfo among the status details. 0 when
+     * it did not say; never more than an hour, whatever it said. A server
+     * that knows when to come back knows better than a backoff curve, which
+     * is the same reasoning as Retry-After. */
     uint64_t retry_after_ms;
 
     const char *error; /* why ok is false */
@@ -98,7 +99,7 @@ grpc_client *grpc_new(evloop *l, const grpc_config *cfg);
 void         grpc_free(grpc_client *gc);
 
 /* One unary call. `method` is the full path, "/package.Service/Method".
- * `bearer` is the OAuth token, without the "Bearer " prefix, or NULL.
+ * `bearer` is the OAuth token, without the "Bearer " prefix, or nullptr.
  * `msg` is the encoded request message, borrowed until `done` fires.
  *
  * False means the call was not started and `done` will not be called. */
@@ -114,7 +115,7 @@ bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const ch
  * Borrowed, not copied: the array and the strings in it must outlive the
  * client, which is what lets a caller re-read a rotated Secret and have the
  * next call carry the new value with nothing else to do. */
-#define GRPC_MAX_METADATA 16
+static constexpr int GRPC_MAX_METADATA = 16;
 
 typedef struct {
     const char *name;
@@ -129,7 +130,7 @@ void grpc_set_metadata(grpc_client *gc, const grpc_md *md, size_t count);
  *
  * It only *says so*. The caller compresses, because the caller is the one
  * holding the buffer and gRPC's framing has no more to do with it than a
- * Content-Encoding header does. NULL, or "identity", goes back to sending
+ * Content-Encoding header does. nullptr, or "identity", goes back to sending
  * messages as they are, which is the default and what Cloud Logging uses. */
 void grpc_set_encoding(grpc_client *gc, const char *enc);
 
@@ -138,7 +139,7 @@ void grpc_set_encoding(grpc_client *gc, const char *enc);
 uint64_t grpc_tick(grpc_client *gc, uint64_t now_ms);
 
 /* The canonical name of a status code, for a log line. Unknown codes come back
- * as "CODE_<n>" rather than NULL. */
+ * as "CODE_<n>" rather than nullptr. */
 const char *grpc_code_name(int code);
 
 /* Whether the call may be tried again as it stands. Codes that mean "the
@@ -150,7 +151,7 @@ bool grpc_code_retryable(int code);
  * worth fetching before the retry. */
 bool grpc_code_is_auth(int code);
 
-/* False in a build without nghttp2, where grpc_new() returns NULL. */
+/* False in a build without nghttp2, where grpc_new() returns nullptr. */
 bool grpc_available(void);
 
 #endif /* LOGAGENT_GRPC_H */

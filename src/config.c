@@ -14,7 +14,7 @@
 #include "yaml.h"
 
 /* A configuration file that does not fit in this is not a configuration file. */
-#define CONFIG_MAX_FILE (1u << 20)
+static constexpr unsigned CONFIG_MAX_FILE = 1u << 20;
 
 /* --------------------------------------------------------------- binder -- */
 
@@ -31,7 +31,7 @@ typedef struct {
     bool    sinks_unknown;
 } binder;
 
-static void berr(binder *b, int line, const char *fmt, ...) LA_PRINTF(3, 4);
+LA_PRINTF(3, 4) static void berr(binder *b, int line, const char *fmt, ...);
 
 static void berr(binder *b, int line, const char *fmt, ...)
 {
@@ -255,7 +255,7 @@ static bool bind_kv_map(binder *b, yaml_node *map, const char *key, const char *
     return true;
 }
 
-/* Why a header will not do, or NULL if it will.
+/* Why a header will not do, or nullptr if it will.
  *
  * A name is RFC 9110's token and a value is visible bytes: what both of them
  * exclude, and the reason this is checked at all, is a carriage return or a
@@ -269,11 +269,11 @@ static const char *header_name_fault(const char *name)
         return "a header needs a name";
     for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
         bool ok = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-                  (*p >= '0' && *p <= '9') || strchr("!#$%&'*+-.^_`|~", *p) != NULL;
+                  (*p >= '0' && *p <= '9') || strchr("!#$%&'*+-.^_`|~", *p) != nullptr;
         if (!ok)
             return "a header name holds only letters, digits and !#$%&'*+-.^_`|~";
     }
-    return NULL;
+    return nullptr;
 }
 
 static const char *header_value_fault(const char *value)
@@ -289,7 +289,7 @@ static const char *header_value_fault(const char *value)
         if (*p < 0x20 && *p != '\t')
             return "a header value cannot carry a control character";
     }
-    return NULL;
+    return nullptr;
 }
 
 /* Stream labels, by name. Rejecting an unknown name matters more here than
@@ -464,7 +464,7 @@ static bool bind_condition(binder *b, yaml_node *map, const char *key, const cha
             return false;
         }
         out->key   = s;
-        out->value = NULL;
+        out->value = nullptr;
         return true;
     }
     if (end == s) {
@@ -1496,7 +1496,7 @@ static bool bind_sinks(binder *b, yaml_node *root)
             return false;
 
         snprintf(sub, sizeof(sub), "%s.body", path);
-        const char *body = NULL;
+        const char *body = nullptr;
         if (!bind_string(b, item, "body", sub, &body))
             return false;
         if (body) {
@@ -1515,7 +1515,7 @@ static bool bind_sinks(binder *b, yaml_node *root)
         }
 
         snprintf(sub, sizeof(sub), "%s.compression", path);
-        const char *compression = NULL;
+        const char *compression = nullptr;
         if (!bind_string(b, item, "compression", sub, &compression))
             return false;
         if (compression) {
@@ -1541,7 +1541,7 @@ static bool bind_sinks(binder *b, yaml_node *root)
          * OTLP's is its own HTTP binding, so calling either of them by the
          * other's name would be wrong in the file and wrong in the error. */
         snprintf(sub, sizeof(sub), "%s.transport", path);
-        const char *transport = NULL;
+        const char *transport = nullptr;
         if (!bind_string(b, item, "transport", sub, &transport))
             return false;
         if (transport) {
@@ -1597,7 +1597,7 @@ static bool bind_sinks(binder *b, yaml_node *root)
             es_index_free(&ix);
             /* Half a basic credential authenticates as nobody. Named here
              * rather than discovered as a 401 in production. */
-            if ((s->username != NULL) != (s->password_file != NULL)) {
+            if ((s->username != nullptr) != (s->password_file != nullptr)) {
                 berr(b, item->line, "%s needs username and password_file together, or neither",
                      path);
                 return false;
@@ -1688,7 +1688,7 @@ static bool bind_sinks(binder *b, yaml_node *root)
                 RECORD_MARK_TRUNCATED, RECORD_MARK_REASSEMBLED, RECORD_MARK_JOINED,
             };
             for (uint32_t k = 0; k < s->label_field_count; k++) {
-                const char *bad = NULL;
+                const char *bad = nullptr;
                 for (unsigned d = 0; d < WL_COUNT && !bad; d++)
                     if (strcmp(s->label_fields[k], WORKLOAD_KEYS[d]) == 0)
                         bad = s->label_fields[k];
@@ -1754,7 +1754,7 @@ static bool bind_route_list(binder *b, yaml_node *n, const char *what, route_sou
     if (!want_kind(b, n, YAML_SEQ, what))
         return false;
 
-    out->rules = NULL;
+    out->rules = nullptr;
     out->count = 0;
     if (n->u.seq.count == 0)
         return true; /* legal or not is the caller's question, not this one's */
@@ -1775,7 +1775,7 @@ static bool bind_route_list(binder *b, yaml_node *n, const char *what, route_sou
         char sub[80];
         rules[i].line   = item->line;
         rules[i].source = src;
-        rules[i].origin = NULL;
+        rules[i].origin = nullptr;
 
         /* A configured rule is numbered by where it is written: the file's
          * order is the evaluation order, and nobody has to maintain numbers by
@@ -1903,7 +1903,7 @@ config *config_defaults(void)
 {
     config *c = calloc(1, sizeof(*c));
     if (!c)
-        return NULL;
+        return nullptr;
     arena_init(&c->arena, 16u * 1024u);
     c->generation = next_generation();
 
@@ -2024,7 +2024,7 @@ config *config_defaults(void)
     route_rule *r = arena_calloc(&c->arena, sizeof(*r));
     if (!r) {
         config_free(c);
-        return NULL;
+        return nullptr;
     }
     r->sinks         = 1u;
     r->priority      = ROUTE_PRIORITY_STEP;
@@ -2041,7 +2041,7 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
     if (!c) {
         if (errcap)
             snprintf(err, errcap, "out of memory");
-        return NULL;
+        return nullptr;
     }
 
     yaml_error yerr;
@@ -2054,13 +2054,13 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
                 snprintf(err, errcap, "%s", yerr.msg);
         }
         config_free(c);
-        return NULL;
+        return nullptr;
     }
     if (root->kind != YAML_MAP) {
         if (errcap)
             snprintf(err, errcap, "the document must be a map of settings");
         config_free(c);
-        return NULL;
+        return nullptr;
     }
 
     binder b = { .c = c, .err = err, .errcap = errcap };
@@ -2073,7 +2073,7 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
               bind_parse(&b, root) && bind_redact(&b, root) &&
               bind_sinks(&b, root) && bind_routes(&b, root);
 
-    const char *unknown_key = NULL;
+    const char *unknown_key = nullptr;
     int         unknown_line = 0;
     if (ok && find_unused(root, &unknown_key, &unknown_line)) {
         berr(&b, unknown_line, "unknown setting \"%s\"", unknown_key);
@@ -2082,7 +2082,7 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
 
     if (!ok || b.failed) {
         config_free(c);
-        return NULL;
+        return nullptr;
     }
     return c;
 }
@@ -2140,7 +2140,7 @@ config *config_load(const char *path, char *err, size_t errcap)
     buf text = BUF_INIT;
     if (read_file(path, &text, err, errcap) != 0) {
         buf_free(&text);
-        return NULL;
+        return nullptr;
     }
     config *c = config_parse(text.p ? text.p : "", text.len, err, errcap);
     buf_free(&text);
@@ -2192,14 +2192,14 @@ config *config_for_sink_names(const char *const *names, uint32_t count)
 {
     config *c = calloc(1, sizeof(*c));
     if (!c)
-        return NULL;
+        return nullptr;
     arena_init(&c->arena, 4u * 1024u);
     c->generation = next_generation();
     for (uint32_t i = 0; i < count && i < CONFIG_MAX_SINKS; i++) {
         c->sinks[i].name = arena_strdup(&c->arena, names[i]);
         if (!c->sinks[i].name) {
             config_free(c);
-            return NULL;
+            return nullptr;
         }
         c->sink_count++;
     }
@@ -2209,25 +2209,25 @@ config *config_for_sink_names(const char *const *names, uint32_t count)
 config_overlay *config_overlay_parse(const config *base, const char *text, size_t len, char *err,
                                      size_t errcap)
 {
-    /* A NULL base means "check the shape, not the sink names". The control
+    /* A nullptr base means "check the shape, not the sink names". The control
      * plane validating what somebody typed is in exactly that position: it
      * knows the rules language but not what sinks the agents were configured
      * with, and the alternative -- refusing every named sink -- would make the
      * page unable to save anything at all. */
-    const bool sinks_unknown = (base == NULL);
+    const bool sinks_unknown = (base == nullptr);
 
     if (len > CONFIG_OVERLAY_MAX_BYTES) {
         if (errcap)
             snprintf(err, errcap, "the override document is %zu bytes; the limit is %u", len,
                      CONFIG_OVERLAY_MAX_BYTES);
-        return NULL;
+        return nullptr;
     }
 
     config_overlay *o = calloc(1, sizeof(*o));
     if (!o) {
         if (errcap)
             snprintf(err, errcap, "out of memory");
-        return NULL;
+        return nullptr;
     }
 
     o->shim = calloc(1, sizeof(*o->shim));
@@ -2236,7 +2236,7 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
         config_overlay_free(o);
         if (errcap)
             snprintf(err, errcap, "out of memory");
-        return NULL;
+        return nullptr;
     }
     arena_init(&o->shim->arena, 8u * 1024u);
     o->shim->generation = next_generation();
@@ -2255,7 +2255,7 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
             config_overlay_free(o);
             if (errcap)
                 snprintf(err, errcap, "out of memory");
-            return NULL;
+            return nullptr;
         }
         o->shim->sink_count++;
     }
@@ -2276,13 +2276,13 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
                 snprintf(err, errcap, "%s", yerr.msg);
         }
         config_overlay_free(o);
-        return NULL;
+        return nullptr;
     }
     if (root->kind != YAML_MAP) {
         if (errcap)
             snprintf(err, errcap, "an override document must be a map with an \"overrides\" key");
         config_overlay_free(o);
-        return NULL;
+        return nullptr;
     }
 
     /* The rules are spelled exactly like the file's, so this is the mistake
@@ -2294,7 +2294,7 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
                      "an override document names its rules \"overrides\", not \"routes\": they "
                      "are consulted before the configured routes rather than replacing them");
         config_overlay_free(o);
-        return NULL;
+        return nullptr;
     }
 
     binder     b  = { .c = o->shim, .err = err, .errcap = errcap,
@@ -2312,7 +2312,7 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
         }
     }
 
-    const char *unknown_key  = NULL;
+    const char *unknown_key  = nullptr;
     int         unknown_line = 0;
     if (ok && find_unused(root, &unknown_key, &unknown_line)) {
         berr(&b, unknown_line, "unknown setting \"%s\"", unknown_key);
@@ -2321,7 +2321,7 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
 
     if (!ok || b.failed) {
         config_overlay_free(o);
-        return NULL;
+        return nullptr;
     }
 
     o->rule_count = o->shim->routes.count;
@@ -2339,7 +2339,7 @@ void config_overlay_free(config_overlay *o)
 
 const route_table *config_overlay_routes(const config_overlay *o)
 {
-    return o ? &o->shim->routes : NULL;
+    return o ? &o->shim->routes : nullptr;
 }
 
 const char *config_overlay_text(const config_overlay *o)
@@ -2476,7 +2476,7 @@ static bool bind_lc_multiline(binder *b, yaml_node *n, config_logconfig *d)
         ov[i].rule = multiline_rule_defaults();
         if (!bind_multiline_rule(b, item, path, &ov[i].rule))
             return false;
-        const char *origin = NULL;
+        const char *origin = nullptr;
         snprintf(sub, sizeof(sub), "%s.origin", path);
         if (!bind_string(b, item, "origin", sub, &origin))
             return false;
@@ -2524,7 +2524,7 @@ static bool bind_lc_text(binder *b, yaml_node *n, config_logconfig *d)
                  path);
             return false;
         }
-        const char *origin = NULL;
+        const char *origin = nullptr;
         snprintf(sub, sizeof(sub), "%s.origin", path);
         if (!bind_string(b, item, "origin", sub, &origin))
             return false;
@@ -2537,20 +2537,20 @@ static bool bind_lc_text(binder *b, yaml_node *n, config_logconfig *d)
 config_logconfig *config_logconfig_parse(const config *base, const char *text, size_t len,
                                          char *err, size_t errcap)
 {
-    const bool sinks_unknown = (base == NULL);
+    const bool sinks_unknown = (base == nullptr);
 
     if (len > CONFIG_LOGCONFIG_MAX_BYTES) {
         if (errcap)
             snprintf(err, errcap, "the LogConfig document is %zu bytes; the limit is %u", len,
                      CONFIG_LOGCONFIG_MAX_BYTES);
-        return NULL;
+        return nullptr;
     }
 
     config_logconfig *d = calloc(1, sizeof(*d));
     if (!d) {
         if (errcap)
             snprintf(err, errcap, "out of memory");
-        return NULL;
+        return nullptr;
     }
     d->shim = calloc(1, sizeof(*d->shim));
     d->doc  = malloc(len + 1);
@@ -2558,7 +2558,7 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
         config_logconfig_free(d);
         if (errcap)
             snprintf(err, errcap, "out of memory");
-        return NULL;
+        return nullptr;
     }
     arena_init(&d->shim->arena, 8u * 1024u);
     d->shim->generation = next_generation();
@@ -2574,7 +2574,7 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
             config_logconfig_free(d);
             if (errcap)
                 snprintf(err, errcap, "out of memory");
-            return NULL;
+            return nullptr;
         }
         d->shim->sink_count++;
     }
@@ -2594,13 +2594,13 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
                 snprintf(err, errcap, "%s", yerr.msg);
         }
         config_logconfig_free(d);
-        return NULL;
+        return nullptr;
     }
     if (root->kind != YAML_MAP) {
         if (errcap)
             snprintf(err, errcap, "a LogConfig document must be a map with a \"version\" key");
         config_logconfig_free(d);
-        return NULL;
+        return nullptr;
     }
 
     binder b = { .c = d->shim, .err = err, .errcap = errcap, .sinks_unknown = sinks_unknown };
@@ -2621,7 +2621,7 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
     bool ok = !b.failed;
 
     yaml_node *n;
-    if (ok && (n = yaml_map_get(root, "routes")) != NULL) {
+    if (ok && (n = yaml_map_get(root, "routes")) != nullptr) {
         if (n->kind == YAML_SEQ && n->u.seq.count > CONFIG_LOGCONFIG_MAX_ROUTES) {
             berr(&b, n->line, "%u routes; the limit is %u, because every record is tested "
                               "against them",
@@ -2631,14 +2631,14 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
             ok = bind_route_list(&b, n, "routes", ROUTE_FROM_LOGCONFIG, &d->shim->routes);
         }
     }
-    if (ok && (n = yaml_map_get(root, "collect")) != NULL)
+    if (ok && (n = yaml_map_get(root, "collect")) != nullptr)
         ok = bind_lc_collect(&b, n, d);
-    if (ok && (n = yaml_map_get(root, "multiline")) != NULL)
+    if (ok && (n = yaml_map_get(root, "multiline")) != nullptr)
         ok = bind_lc_multiline(&b, n, d);
-    if (ok && (n = yaml_map_get(root, "text")) != NULL)
+    if (ok && (n = yaml_map_get(root, "text")) != nullptr)
         ok = bind_lc_text(&b, n, d);
 
-    const char *unknown_key  = NULL;
+    const char *unknown_key  = nullptr;
     int         unknown_line = 0;
     if (ok && find_unused(root, &unknown_key, &unknown_line)) {
         berr(&b, unknown_line, "unknown setting \"%s\"", unknown_key);
@@ -2647,7 +2647,7 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
 
     if (!ok || b.failed) {
         config_logconfig_free(d);
-        return NULL;
+        return nullptr;
     }
 
     d->rule_count =
@@ -2666,25 +2666,25 @@ void config_logconfig_free(config_logconfig *d)
 
 const route_table *config_logconfig_routes(const config_logconfig *d)
 {
-    return d ? &d->shim->routes : NULL;
+    return d ? &d->shim->routes : nullptr;
 }
 
 const collect_rule *config_logconfig_collect(const config_logconfig *d, uint32_t *count)
 {
     *count = d ? d->collect_count : 0;
-    return d ? d->collect : NULL;
+    return d ? d->collect : nullptr;
 }
 
 const multiline_override *config_logconfig_multiline(const config_logconfig *d, uint32_t *count)
 {
     *count = d ? d->multiline_count : 0;
-    return d ? d->multiline : NULL;
+    return d ? d->multiline : nullptr;
 }
 
 const text_override *config_logconfig_text(const config_logconfig *d, uint32_t *count)
 {
     *count = d ? d->text_count : 0;
-    return d ? d->text : NULL;
+    return d ? d->text : nullptr;
 }
 
 const char *config_logconfig_document(const config_logconfig *d)
@@ -2786,11 +2786,11 @@ const multiline_rule *config_multiline_rule_for(const config *c, const pod_ident
     for (uint32_t i = 0; i < c->multiline.rule_count; i++) {
         if (match_rule_matches_path(&c->multiline.rules[i].match, id)) {
             if (c->multiline.rules[i].rule.mode == ML_AUTO)
-                return NULL;
+                return nullptr;
             return &c->multiline.rules[i].rule;
         }
     }
-    return NULL;
+    return nullptr;
 }
 
 const redact_rule *config_redact_for(const config *c, const pod_identity *id)

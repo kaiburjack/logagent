@@ -21,7 +21,6 @@
 #ifndef LOGAGENT_SERVER_H
 #define LOGAGENT_SERVER_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -31,7 +30,7 @@ typedef struct http_server http_server;
 typedef struct http_conn   http_conn;
 
 /* Reports whether the agent is ready to serve traffic (config parsed, sinks
- * usable). May be NULL, in which case /readyz always answers 200. */
+ * usable). May be nullptr, in which case /readyz always answers 200. */
 typedef bool (*http_ready_fn)(void *ud);
 
 /* One request: a line, its headers, and -- only on a listener that asked for
@@ -119,7 +118,7 @@ typedef struct {
      * healthy has the kubelet destroy and replace it.
      *
      * So this is only for a process that a restart would actually fix, and
-     * saying so is the whole design: a listener that leaves it NULL answers
+     * saying so is the whole design: a listener that leaves it nullptr answers
      * /healthz 200 for as long as it is running, which is the right answer
      * for anything whose trouble is somewhere else. */
     http_ready_fn live;

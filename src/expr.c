@@ -56,13 +56,13 @@
  * only bounds nesting; the node budget is what bounds a flat a&&a&&a...
  * chain, whose left-leaning tree the evaluator and the tree walkers recurse
  * to its full height. */
-#define EXPR_MAX_DEPTH 32
-#define EXPR_MAX_NODES 512
+static constexpr int EXPR_MAX_DEPTH = 32;
+static constexpr int EXPR_MAX_NODES = 512;
 
 /* Longer than this and a value is not a number, whatever else it is. Bounds
  * the stack copy that ordering comparisons need, because a lifted field is not
  * NUL-terminated. */
-#define EXPR_NUM_MAX 40
+static constexpr int EXPR_NUM_MAX = 40;
 
 typedef enum {
     EX_OR,
@@ -148,7 +148,7 @@ typedef struct {
     bool   failed;
 } lexer;
 
-static void lex_fail(lexer *lx, const char *fmt, ...) LA_PRINTF(2, 3);
+LA_PRINTF(2, 3) static void lex_fail(lexer *lx, const char *fmt, ...);
 
 static void lex_fail(lexer *lx, const char *fmt, ...)
 {
@@ -185,7 +185,7 @@ static char *lex_quoted(lexer *lx, char quote)
         lx->i++;
     if (lx->i >= lx->len) {
         lex_fail(lx, "unterminated %c quote", quote);
-        return NULL;
+        return nullptr;
     }
     char *out = arena_strndup(lx->a, lx->s + start, lx->i - start);
     lx->i++; /* past the closing quote */
@@ -196,7 +196,7 @@ static char *lex_quoted(lexer *lx, char quote)
 
 static void lex_next(lexer *lx)
 {
-    lx->text = NULL;
+    lx->text = nullptr;
 
     while (lx->i < lx->len && (lx->s[lx->i] == ' ' || lx->s[lx->i] == '\t' || lx->s[lx->i] == '\n'))
         lx->i++;
@@ -301,7 +301,7 @@ static struct expr *node(parser *p, expr_kind kind)
 {
     if (++p->nodes > EXPR_MAX_NODES) {
         lex_fail(p->lx, "more than %d terms", EXPR_MAX_NODES);
-        return NULL;
+        return nullptr;
     }
     struct expr *e = arena_calloc(p->a, sizeof(*e));
     if (!e)
@@ -338,7 +338,7 @@ static bool split_accessor(char *ident, accessor *acc, const char **key)
     for (size_t i = 0; i < LA_ARRAY_LEN(PLAIN); i++) {
         if (strcmp(ident, PLAIN[i].name) == 0) {
             *acc = PLAIN[i].acc;
-            *key = NULL;
+            *key = nullptr;
             return true;
         }
     }
@@ -395,10 +395,10 @@ static struct expr *parse_primary(parser *p, int depth)
         lex_next(lx);
         struct expr *inner = parse_or(p, depth + 1);
         if (!inner)
-            return NULL;
+            return nullptr;
         if (lx->kind != T_RPAREN) {
             lex_fail(lx, "expected \")\"");
-            return NULL;
+            return nullptr;
         }
         lex_next(lx);
         return inner;
@@ -406,16 +406,16 @@ static struct expr *parse_primary(parser *p, int depth)
 
     if (lx->kind != T_IDENT && lx->kind != T_STRING) {
         lex_fail(lx, "expected a name");
-        return NULL;
+        return nullptr;
     }
 
     char        *ident = lx->text;
     struct expr *e     = node(p, EX_TEST);
     if (!e)
-        return NULL;
+        return nullptr;
     if (!split_accessor(ident, &e->u.test.acc, &e->u.test.key)) {
         lex_fail(lx, "\"%s\" does not name anything", ident);
-        return NULL;
+        return nullptr;
     }
     lex_next(lx);
 
@@ -427,7 +427,7 @@ static struct expr *parse_primary(parser *p, int depth)
              * that is true of every record -- which is never what was meant
              * and is invisible once it is running. */
             lex_fail(lx, "\"%s\" is always present; compare it to something", ident);
-            return NULL;
+            return nullptr;
         }
         return e;
     }
@@ -436,7 +436,7 @@ static struct expr *parse_primary(parser *p, int depth)
     lex_next(lx);
     if (lx->kind != T_IDENT && lx->kind != T_STRING) {
         lex_fail(lx, "expected a value to compare with");
-        return NULL;
+        return nullptr;
     }
     e->u.test.lit = lx->text;
     lex_next(lx);
@@ -449,7 +449,7 @@ static struct expr *parse_primary(parser *p, int depth)
      * never fire. Said here, where the line number is still known. */
     if (e->u.test.acc == ACC_SEVERITY && !e->u.test.lit_sev_ok) {
         lex_fail(lx, "\"%s\" is not a severity", e->u.test.lit);
-        return NULL;
+        return nullptr;
     }
     return e;
 }
@@ -458,16 +458,16 @@ static struct expr *parse_not(parser *p, int depth)
 {
     if (depth > EXPR_MAX_DEPTH) {
         lex_fail(p->lx, "nested deeper than %d", EXPR_MAX_DEPTH);
-        return NULL;
+        return nullptr;
     }
     if (p->lx->kind == T_NOT) {
         lex_next(p->lx);
         struct expr *inner = parse_not(p, depth + 1);
         if (!inner)
-            return NULL;
+            return nullptr;
         struct expr *e = node(p, EX_NOT);
         if (!e)
-            return NULL;
+            return nullptr;
         e->u.un = inner;
         return e;
     }
@@ -481,10 +481,10 @@ static struct expr *parse_and(parser *p, int depth)
         lex_next(p->lx);
         struct expr *r = parse_not(p, depth);
         if (!r)
-            return NULL;
+            return nullptr;
         struct expr *e = node(p, EX_AND);
         if (!e)
-            return NULL;
+            return nullptr;
         e->u.bin.l = l;
         e->u.bin.r = r;
         l          = e;
@@ -499,10 +499,10 @@ static struct expr *parse_or(parser *p, int depth)
         lex_next(p->lx);
         struct expr *r = parse_and(p, depth);
         if (!r)
-            return NULL;
+            return nullptr;
         struct expr *e = node(p, EX_OR);
         if (!e)
-            return NULL;
+            return nullptr;
         e->u.bin.l = l;
         e->u.bin.r = r;
         l          = e;
@@ -522,23 +522,23 @@ expr *expr_parse(arena *a, const char *text, size_t len, char *err, size_t errca
     if (lx.kind == T_END && !lx.failed) {
         if (errcap)
             snprintf(err, errcap, "the expression is empty");
-        return NULL;
+        return nullptr;
     }
 
     struct expr *e = parse_or(&p, 0);
     if (!e || lx.failed)
-        return NULL;
+        return nullptr;
     if (lx.kind != T_END) {
         if (errcap)
             snprintf(err, errcap, "unexpected input at offset %zu", lx.i);
-        return NULL;
+        return nullptr;
     }
 
     e->text = arena_strndup(a, text, len);
     if (!e->text) {
         if (errcap)
             snprintf(err, errcap, "out of memory");
-        return NULL;
+        return nullptr;
     }
     return e;
 }
@@ -685,12 +685,12 @@ static bool absent_satisfies(const struct expr *e)
 
 static match_result eval_test(const struct expr *e, const route_input *in, const pod_meta *meta)
 {
-    const char *v = NULL;
+    const char *v = nullptr;
 
     switch (e->u.test.acc) {
-    case ACC_NAMESPACE: v = in->id ? in->id->namespace_ : NULL; break;
-    case ACC_POD:       v = in->id ? in->id->pod : NULL; break;
-    case ACC_CONTAINER: v = in->id ? in->id->container : NULL; break;
+    case ACC_NAMESPACE: v = in->id ? in->id->namespace_ : nullptr; break;
+    case ACC_POD:       v = in->id ? in->id->pod : nullptr; break;
+    case ACC_CONTAINER: v = in->id ? in->id->container : nullptr; break;
     case ACC_STREAM:    v = log_stream_name(in->stream); break;
 
     case ACC_SEVERITY:

@@ -9,7 +9,6 @@
 #ifndef LOGAGENT_SINK_H
 #define LOGAGENT_SINK_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "config.h"
@@ -18,7 +17,7 @@
 #include "queue.h"
 #include "record.h"
 
-#define SINK_NAME_MAX 32
+static constexpr int SINK_NAME_MAX = 32;
 
 typedef struct sink sink;
 

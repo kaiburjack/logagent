@@ -51,32 +51,38 @@
 #include "workload.h"
 #include "util.h"
 
-#define ES_BACKOFF_BASE     500u
-#define ES_BACKOFF_MAX      30000u
-#define ES_COMPLAIN_EVERY   10
+static constexpr unsigned ES_BACKOFF_BASE = 500u;
+static constexpr unsigned ES_BACKOFF_MAX  = 30000u;
+static constexpr int ES_COMPLAIN_EVERY    = 10;
 
 /* Elasticsearch's http.max_content_length defaults to 100MB. A third of it
  * leaves room for a proxy with a smaller idea of the same limit, and the
  * ceiling below leaves room for one more document after the last one that
  * fitted -- judged on the encoded body, because raw bytes say little about
  * escaped size. */
-#define ES_MAX_REQUEST      (32u * 1024 * 1024)
-#define ES_MAX_DOC          (1u * 1024 * 1024)
-#define ES_SOFT_CEILING     (ES_MAX_REQUEST - ES_MAX_DOC - 64u * 1024)
+static constexpr unsigned ES_MAX_REQUEST = 32u * 1024 * 1024;
+static constexpr unsigned ES_MAX_DOC     = 1u * 1024 * 1024;
+static constexpr unsigned ES_SOFT_CEILING = ES_MAX_REQUEST - ES_MAX_DOC - 64u * 1024;
+/* Unsigned, and therefore worth stating: a request cap set below the document
+ * cap does not go negative, it goes to four billion, and the size test that
+ * closes a batch then never fires at all. */
+static_assert(ES_MAX_REQUEST > ES_MAX_DOC + 64u * 1024,
+              "ES_SOFT_CEILING would wrap: the request cap must exceed the "
+              "document cap plus its margin");
 
 /* A lifted field's value, cut to this on a UTF-8 boundary. Elasticsearch
  * refuses a keyword longer than 32766 bytes outright, and an index template
  * that sets ignore_above stops indexing well before that, so a value past this
  * length was not going to be searchable whatever we did. The whole line is
  * still in `message`, which is text and has no such limit. */
-#define ES_FIELD_MAX        1024
+static constexpr int ES_FIELD_MAX = 1024;
 
 /* The response is asked for by filter_path, so its size is bounded by the
  * batch: status is a number and error.type is a short token, about eighty
  * bytes per item at worst. Eight megabytes is therefore room for a hundred
  * thousand rejected documents, which no batch has. That bound matters -- a
  * response too large to read is a response we cannot settle records from. */
-#define ES_MAX_RESPONSE     (8u * 1024 * 1024)
+static constexpr unsigned ES_MAX_RESPONSE = 8u * 1024 * 1024;
 
 /* error.reason is deliberately not asked for. It restates the type at
  * unbounded length -- a mapper_parsing_exception quotes the document -- and
@@ -245,7 +251,7 @@ static const char *or_empty(const char *s)
  * FATAL, WARNING for what most of them call WARN. An unknown severity is left
  * out rather than guessed at: "info" is a claim, and absence is not. */
 static const char *const SEV_ECS[LOG_SEV_FATAL + 1] = {
-    [LOG_SEV_UNKNOWN] = NULL,     [LOG_SEV_TRACE] = "trace",
+    [LOG_SEV_UNKNOWN] = nullptr,     [LOG_SEV_TRACE] = "trace",
     [LOG_SEV_DEBUG] = "debug",    [LOG_SEV_INFO] = "info",
     [LOG_SEV_NOTICE] = "notice",  [LOG_SEV_WARN] = "warning",
     [LOG_SEV_ERROR] = "error",    [LOG_SEV_FATAL] = "critical",
@@ -334,7 +340,7 @@ static bool is_promoted(const es_sink *es, const char *key, size_t klen)
 /* The index this record's document goes to. */
 static size_t index_for(const es_sink *es, const record *r, char *dst, size_t cap)
 {
-    const char *v[ES_INDEX_VALUES] = { NULL };
+    const char *v[ES_INDEX_VALUES] = { nullptr };
     v[0] = r->src->pod.namespace_;
     v[1] = r->src->pod.pod;
     v[2] = r->src->pod.container;
@@ -365,7 +371,7 @@ static bool identity_memo(es_sink *es, const record *r)
 
     /* Poisoned before it is rebuilt, so that a failure part-way through
      * cannot leave half a memo looking valid. */
-    es->id_src = NULL;
+    es->id_src = nullptr;
     buf_reset(&es->id_memo);
     buf *b = &es->id_memo;
 
@@ -592,7 +598,7 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
      * says which fields went there, so they are not also repeated under
      * labels -- with one exception below, which is a field the operator asked
      * for by name and is entitled to have where they asked for it. */
-    httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
+    httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
     field_mask  consumed            = httplog_slots(r, slot);
     if (field_mask_any(consumed) && encode_http(b, slot) != 0)
         return -1;
@@ -734,7 +740,7 @@ static void batch_release(es_sink *es)
     es->rec_count = 0;
     es->enc_count = 0;
     es->rec_bytes = 0;
-    es->id_src    = NULL;
+    es->id_src    = nullptr;
     buf_reset(&es->body);
     buf_reset(&es->packed);
 }
@@ -742,7 +748,7 @@ static void batch_release(es_sink *es)
 /* Settles the records this request covered -- the encoded prefix -- and moves
  * the carry up to lead the next one.
  *
- * `verdict` is the whole point of this sink: NULL means every encoded document
+ * `verdict` is the whole point of this sink: nullptr means every encoded document
  * is finished with, one way or the other, and otherwise a document the server
  * refused for a reason that will not still be true later is held rather than
  * released and goes again. Either way every live record ends up in exactly one
@@ -762,7 +768,7 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
     es->rec_count = kept + carry;
     es->enc_count = 0;
     es->rec_bytes = 0;
-    es->id_src    = NULL;
+    es->id_src    = nullptr;
     for (uint32_t i = 0; i < es->rec_count; i++)
         es->rec_bytes += record_footprint(es->recs[i]);
     buf_reset(&es->body);
@@ -943,7 +949,7 @@ static void es_done(void *ud, const http_response *r)
 
         /* Dropping the last reference is what acknowledges each record to its
          * source file, which is what lets the checkpoint move. */
-        batch_settled(es, NULL);
+        batch_settled(es, nullptr);
 
         buf_reset(&es->body);
         buf_reset(&es->packed);
@@ -991,7 +997,7 @@ static void es_done(void *ud, const http_response *r)
         log_error("sink %s: Elasticsearch rejected %u document(s) with HTTP %d%s: %.*s",
                   es->base.name, es->enc_count, r->status, rejection_hint(es, r), n, r->body);
         metric_add(es->base.m.dropped, es->enc_count);
-        batch_settled(es, NULL);
+        batch_settled(es, nullptr);
         es->state   = ES_IDLE;
         es->attempt = 0;
         return;
@@ -1158,11 +1164,11 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
     if (!http_parse_url(sc->url, &tls, host, sizeof(host), &port, upath, sizeof(upath))) {
         log_error("sink %s: \"%s\" is not a usable url; expected http://host:9200", sc->name,
                   sc->url ? sc->url : "");
-        return NULL;
+        return nullptr;
     }
     if (tls && !conn_tls_available()) {
         log_error("sink %s: %s needs TLS, which this build does not have", sc->name, sc->url);
-        return NULL;
+        return nullptr;
     }
 
     /* Whatever the url said, plus /_bulk. A trailing slash is dropped so that
@@ -1177,12 +1183,12 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
     char pipeline[256] = "";
     if (sc->pipeline && !url_escape_query(pipeline, sizeof(pipeline), sc->pipeline)) {
         log_error("sink %s: the pipeline name does not fit in a query string", sc->name);
-        return NULL;
+        return nullptr;
     }
 
     es_sink *es = calloc(1, sizeof(*es));
     if (!es)
-        return NULL;
+        return nullptr;
 
     es->loop = l;
     /* Checked, not assumed to fit: a url with a long proxy prefix and a long
@@ -1252,7 +1258,7 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
     if (!es->http)
         goto fail;
 
-    es->timer = loop_timer_new(l, NULL, NULL);
+    es->timer = loop_timer_new(l, nullptr, nullptr);
     if (!es->timer)
         goto fail;
 
@@ -1306,5 +1312,5 @@ fail:
     for (uint32_t i = 0; i < es->label_field_count; i++)
         free(es->label_fields[i]);
     free(es);
-    return NULL;
+    return nullptr;
 }

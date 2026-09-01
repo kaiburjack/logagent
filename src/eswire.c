@@ -158,7 +158,7 @@ fail:
 void es_index_free(es_index *ix)
 {
     free(ix->text);
-    ix->text  = NULL;
+    ix->text  = nullptr;
     ix->count = 0;
 }
 
@@ -300,7 +300,7 @@ bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verd
         if (!out->first_status) {
             out->first_status      = status;
             const json_value *err  = json_object_get(op, "error");
-            const json_value *type = err ? json_object_get(err, "type") : NULL;
+            const json_value *type = err ? json_object_get(err, "type") : nullptr;
             if (!jstr_copy(out->first_type, sizeof(out->first_type), jstr_of(type)))
                 str_copy(out->first_type, sizeof(out->first_type), "no type given");
         }

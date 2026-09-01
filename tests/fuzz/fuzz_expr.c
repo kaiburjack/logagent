@@ -34,7 +34,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     /* What was written, kept verbatim for the diagnostic and the page. */
     const char *t = expr_text(e);
-    FUZZ_ASSERT(t != NULL, "a parsed expression with no text");
+    FUZZ_ASSERT(t != nullptr, "a parsed expression with no text");
     sink_bytes(t, strlen(t));
     sink_bool(expr_is_file_scoped(e));
     sink_bool(expr_needs_meta(e));
@@ -53,15 +53,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         .msg     = (const char *)rest,
         .msg_len = rlen,
     };
-    match_result r = expr_eval(e, &in, NULL);
+    match_result r = expr_eval(e, &in, nullptr);
     FUZZ_ASSERT(r == MATCH_NO || r == MATCH_YES || r == MATCH_UNKNOWN, "not a verdict");
     sink_u64((uint64_t)r);
 
     /* And the other caller: a filter, deciding about a file, with no record in
-     * existence at all. NULL msg is how the evaluator is told which one it is
+     * existence at all. nullptr msg is how the evaluator is told which one it is
      * being asked, so both shapes belong here. */
     route_input file_only = { .id = &id };
-    r                     = expr_eval(e, &file_only, NULL);
+    r                     = expr_eval(e, &file_only, nullptr);
     FUZZ_ASSERT(r == MATCH_NO || r == MATCH_YES || r == MATCH_UNKNOWN, "not a verdict");
     sink_u64((uint64_t)r);
     return 0;

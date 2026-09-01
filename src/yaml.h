@@ -23,7 +23,6 @@
 #ifndef LOGAGENT_YAML_H
 #define LOGAGENT_YAML_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -68,15 +67,15 @@ struct yaml_node {
     } u;
 };
 
-#define YAML_ERROR_MAX 192
+static constexpr int YAML_ERROR_MAX = 192;
 
 typedef struct {
     char msg[YAML_ERROR_MAX];
     int  line; /* 1-based; 0 when the problem is not tied to a line */
 } yaml_error;
 
-/* Parses a whole document. Returns NULL and fills err on failure. An empty or
- * comment-only document yields an empty map rather than NULL, so callers can
+/* Parses a whole document. Returns nullptr and fills err on failure. An empty or
+ * comment-only document yields an empty map rather than nullptr, so callers can
  * treat "no config" and "empty config" identically. */
 yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err);
 

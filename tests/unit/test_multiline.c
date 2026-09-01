@@ -12,7 +12,7 @@
 static void classify_all(const multiline_rule *r, const char *const *lines, size_t count,
                          char *out)
 {
-    const char *first     = NULL;
+    const char *first     = nullptr;
     size_t      first_len = 0;
 
     for (size_t i = 0; i < count; i++) {
@@ -29,7 +29,7 @@ static void classify_all(const multiline_rule *r, const char *const *lines, size
             break;
         case ML_END:
             out[i]    = ']';
-            first     = NULL; /* the group closed; the next line starts one */
+            first     = nullptr; /* the group closed; the next line starts one */
             first_len = 0;
             break;
         }
@@ -322,7 +322,7 @@ static void test_no_open_group_always_starts(void)
     multiline_rule r = { .mode = ML_JAVA };
     /* Even a line that looks like a continuation opens a record when nothing
      * is being assembled: a file cannot begin in the middle of a stack trace. */
-    CHECK(multiline_classify(&r, NULL, 0, "\tat com.example.A", 17) == ML_START);
+    CHECK(multiline_classify(&r, nullptr, 0, "\tat com.example.A", 17) == ML_START);
 }
 
 static void test_mode_names(void)
@@ -339,7 +339,7 @@ static void test_mode_names(void)
 
     multiline_rule off = { .mode = ML_NONE };
     multiline_rule on  = { .mode = ML_INDENTED };
-    CHECK(!multiline_active(NULL));
+    CHECK(!multiline_active(nullptr));
     CHECK(!multiline_active(&off));
     CHECK(multiline_active(&on));
 }
@@ -355,7 +355,7 @@ static void test_node_mode(void)
     const char *frame = "    at u (.next/server/app/api/boom/route.js:1:618)";
     const char *prose = "handled hello 1 for customer cust-1";
 
-    CHECK(multiline_classify(&r, NULL, 0, head, strlen(head)) == ML_START);
+    CHECK(multiline_classify(&r, nullptr, 0, head, strlen(head)) == ML_START);
     CHECK(multiline_classify(&r, head, strlen(head), frame, strlen(frame)) == ML_CONTINUE);
     CHECK(multiline_classify(&r, head, strlen(head), prose, strlen(prose)) == ML_START);
 

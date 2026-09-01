@@ -13,7 +13,6 @@
 #ifndef LOGAGENT_LOOP_H
 #define LOGAGENT_LOOP_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 typedef struct evloop     evloop;
@@ -46,7 +45,7 @@ void        loop_timer_cancel(evloop *l, loop_timer *t);
  * cancelling a one-shot handle that may already have fired and had its slot
  * handed to somebody else.
  *
- * The callback may be NULL, which is useful on its own: an armed timer with
+ * The callback may be nullptr, which is useful on its own: an armed timer with
  * nothing to run still stops the loop from sleeping past the deadline, which
  * is all a component needs when its work happens in a tick function. */
 loop_timer *loop_timer_new(evloop *l, loop_timer_fn cb, void *ud);

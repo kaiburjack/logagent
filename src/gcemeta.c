@@ -21,24 +21,24 @@
  * off the host, and TLS to 169.254.169.254 would be a certificate nobody can
  * issue. */
 #define GM_HOST "metadata.google.internal"
-#define GM_PORT 80
+static constexpr int GM_PORT = 80;
 
-#define GM_CONNECT_TIMEOUT_MS 2000
-#define GM_REQUEST_TIMEOUT_MS 5000
-#define GM_MAX_RESPONSE       16384
+static constexpr int GM_CONNECT_TIMEOUT_MS = 2000;
+static constexpr int GM_REQUEST_TIMEOUT_MS = 5000;
+static constexpr int GM_MAX_RESPONSE       = 16384;
 
-#define GM_BACKOFF_BASE 500u
-#define GM_BACKOFF_MAX  60000u
+static constexpr unsigned GM_BACKOFF_BASE = 500u;
+static constexpr unsigned GM_BACKOFF_MAX  = 60000u;
 
 /* How much of a token's lifetime to use before replacing it. The remaining
  * fifth is the margin for a metadata server that is briefly unavailable: at an
  * hourly expiry that is twelve minutes of retries before anything is at risk. */
-#define GM_REFRESH_FRACTION 80
+static constexpr int GM_REFRESH_FRACTION = 80;
 
 /* A token without an expiry, or with an absurd one, is treated as good for
  * this long rather than trusted or discarded. */
-#define GM_DEFAULT_LIFETIME_S 3600
-#define GM_MAX_LIFETIME_S     (24 * 3600)
+static constexpr int GM_DEFAULT_LIFETIME_S = 3600;
+static constexpr int GM_MAX_LIFETIME_S     = 24 * 3600;
 
 typedef struct {
     const char *path;
@@ -94,7 +94,7 @@ struct gcemeta {
     bool have_err;
 };
 
-static void fail(gcemeta *g, uint64_t now_ms, const char *fmt, ...) LA_PRINTF(3, 4);
+LA_PRINTF(3, 4) static void fail(gcemeta *g, uint64_t now_ms, const char *fmt, ...);
 
 static void fail(gcemeta *g, uint64_t now_ms, const char *fmt, ...)
 {
@@ -142,7 +142,7 @@ static void publish_facts(gcemeta *g)
     g->facts.cluster_name     = g->raw[GM_CLUSTER];
     g->facts.cluster_location = g->raw[GM_LOCATION];
     g->facts.instance_name    = g->raw[GM_INSTANCE];
-    g->facts.zone             = g->raw[GM_ZONE] ? zone_tail(g->raw[GM_ZONE]) : NULL;
+    g->facts.zone             = g->raw[GM_ZONE] ? zone_tail(g->raw[GM_ZONE]) : nullptr;
     g->facts_done             = true;
 
     log_info("gce metadata: project %s, cluster %s, location %s, node %s",
@@ -161,7 +161,7 @@ static char *trimmed_copy(const char *s, size_t len)
         len--;
     char *out = malloc(len + 1);
     if (!out)
-        return NULL;
+        return nullptr;
     memcpy(out, s, len);
     out[len] = '\0';
     return out;
@@ -275,7 +275,7 @@ static void start(gcemeta *g, uint64_t now_ms)
     http_header hdrs[1] = { { "Metadata-Flavor", "Google" } };
 
     g->state = GM_INFLIGHT;
-    if (!http_request(g->http, "GET", path, hdrs, 1, NULL, 0, done, g)) {
+    if (!http_request(g->http, "GET", path, hdrs, 1, nullptr, 0, done, g)) {
         g->state = token_request ? GM_WANT_TOKEN : GM_WANT_FACTS;
         fail(g, now_ms, "could not start a request for %s", path);
     }
@@ -285,7 +285,7 @@ gcemeta *gcemeta_new(evloop *l, const char *endpoint)
 {
     gcemeta *g = calloc(1, sizeof(*g));
     if (!g)
-        return NULL;
+        return nullptr;
 
     snprintf(g->host, sizeof(g->host), "%s", GM_HOST);
     g->port = GM_PORT;
@@ -298,7 +298,7 @@ gcemeta *gcemeta_new(evloop *l, const char *endpoint)
                 n = sizeof(g->host) - 1;
             memcpy(g->host, endpoint, n);
             g->host[n] = '\0';
-            g->port    = (uint16_t)strtoul(colon + 1, NULL, 10);
+            g->port    = (uint16_t)strtoul(colon + 1, nullptr, 10);
         } else {
             snprintf(g->host, sizeof(g->host), "%s", endpoint);
         }
@@ -315,7 +315,7 @@ gcemeta *gcemeta_new(evloop *l, const char *endpoint)
     g->http = http_new(l, &hc);
     if (!g->http) {
         free(g);
-        return NULL;
+        return nullptr;
     }
 
     g->state = GM_WANT_FACTS;
@@ -343,7 +343,7 @@ uint64_t gcemeta_tick(gcemeta *g, uint64_t now_ms)
     if (g->token && now_ms >= g->token_expires_ms) {
         log_warn("gce metadata: the access token expired before it could be replaced");
         free(g->token);
-        g->token = NULL;
+        g->token = nullptr;
     }
 
     if (g->state == GM_INFLIGHT)
@@ -367,7 +367,7 @@ uint64_t gcemeta_tick(gcemeta *g, uint64_t now_ms)
 
 const gce_facts *gcemeta_facts(const gcemeta *g)
 {
-    return g->facts_done ? &g->facts : NULL;
+    return g->facts_done ? &g->facts : nullptr;
 }
 
 const char *gcemeta_token(const gcemeta *g)
@@ -387,7 +387,7 @@ void gcemeta_invalidate_token(gcemeta *g, uint64_t serial)
 
     log_info("gce metadata: the access token was rejected; fetching another");
     free(g->token);
-    g->token            = NULL;
+    g->token            = nullptr;
     g->token_expires_ms = 0;
     g->token_refresh_ms = 0;
     /* Clear the backoff as well: this is not the metadata server failing. */
@@ -396,5 +396,5 @@ void gcemeta_invalidate_token(gcemeta *g, uint64_t serial)
 
 const char *gcemeta_error(const gcemeta *g)
 {
-    return g->have_err ? g->err : NULL;
+    return g->have_err ? g->err : nullptr;
 }

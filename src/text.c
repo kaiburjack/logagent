@@ -101,14 +101,14 @@ static bool key_char(char c)
  * rather than treated as an error: a logfmt line is usually a sentence with
  * some pairs at the end. */
 /* A quoted Go value with its escapes resolved, in the scratch arena, which
- * lives as long as the parse. NULL on allocation failure, in which case the
+ * lives as long as the parse. nullptr on allocation failure, in which case the
  * caller keeps the raw bytes: escaped is still readable. Only the escapes
  * Go's quoting writes are decoded; anything else keeps its backslash. */
 static const char *logfmt_unescape(arena *scratch, const char *s, size_t *len)
 {
     char *dst = arena_alloc(scratch, *len);
     if (!dst)
-        return NULL;
+        return nullptr;
     size_t o = 0;
     for (size_t i = 0; i < *len;) {
         if (s[i] != '\\' || i + 1 >= *len) {
@@ -227,7 +227,7 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
 
     /* Tracked locally rather than through out->msg, so that this does not
      * depend on what a parser that ran earlier left behind. */
-    const char *msg     = NULL;
+    const char *msg     = nullptr;
     size_t      msg_len = 0;
 
     for (size_t i = 0; i < len;) {
@@ -409,7 +409,7 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
          * the message entirely -- which is what happens to any istio line
          * whose message contains a tab of its own. */
         bool        last = n + 1 == LA_ARRAY_LEN(chunk);
-        const char *tab  = last ? NULL : memchr(body + i, '\t', body_len - i);
+        const char *tab  = last ? nullptr : memchr(body + i, '\t', body_len - i);
         size_t      end  = tab ? (size_t)(tab - body) : body_len;
         chunk[n].s      = body + i;
         chunk[n].len    = end - i;
@@ -595,7 +595,7 @@ static bool parse_go_std_line(arena *scratch, const json_parse_config *cfg, cons
  * [bracketed], "quoted", and bare. Splitting on that alone gets every field
  * without knowing what any of them mean. */
 
-#define ENVOY_MAX_TOKENS 32
+static constexpr int ENVOY_MAX_TOKENS = 32;
 
 static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap)
 {
@@ -638,7 +638,7 @@ static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap)
     return n;
 }
 
-/* The field at each position, in Istio's default access log format. NULL means
+/* The field at each position, in Istio's default access log format. nullptr means
  * "present but not worth lifting" -- the addresses and the request id are
  * mostly noise, and every lifted field costs bytes on every line. */
 /* The three lifted out of the request line, which is one token rather than
@@ -652,7 +652,7 @@ typedef struct {
 } envoy_field;
 
 #define EF(s) { s, sizeof(s) - 1 }
-#define EF_SKIP { NULL, 0 }
+#define EF_SKIP { nullptr, 0 }
 
 static const envoy_field ENVOY_REQUEST_FIELDS[] = { EF("method"), EF("path"), EF("protocol") };
 
@@ -979,7 +979,7 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
     if (by_len == 0)
         return false;
 
-    token ref = { NULL, 0 }, ua = { NULL, 0 };
+    token ref = { nullptr, 0 }, ua = { nullptr, 0 };
     if (i < len && line[i] == ' ') {
         i++;
         if (ngx_quoted(line, len, &i, &ref) && i < len && line[i] == ' ') {
@@ -1000,7 +1000,7 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
         while (i < len && line[i] >= '0' && line[i] <= '9')
             i++;
         size_t rc_len = i - rc;
-        token  router = { NULL, 0 }, svc = { NULL, 0 };
+        token  router = { nullptr, 0 }, svc = { nullptr, 0 };
         bool   ok     = rc_len > 0 && i < len && line[i] == ' ';
         if (ok) {
             i++;
@@ -1409,7 +1409,7 @@ static bool parse_varnish_line(arena *scratch, const json_parse_config *cfg, con
 
     /* "Child (27) said Warning: ..." -- the relayed line's own level wins. */
     if (msg_len > 7 && memcmp(msg, "Child (", 7) == 0) {
-        const char *said = NULL;
+        const char *said = nullptr;
         for (size_t i = 7; i + 7 < msg_len; i++) {
             if (memcmp(msg + i, ") said ", 7) == 0) {
                 said = msg + i + 7;
@@ -1506,7 +1506,7 @@ static bool parse_nextjs_line(arena *scratch, const json_parse_config *cfg, cons
  * and ingress-controller parsers demand before lifting one. */
 static bool caller_shaped(const char *s, size_t n)
 {
-    const char *colon = NULL;
+    const char *colon = nullptr;
     for (size_t k = 0; k < n; k++)
         if (s[k] == ':')
             colon = s + k;
@@ -1536,7 +1536,7 @@ static const char *strip_ansi(arena *scratch, const char *s, size_t *len)
 {
     char *dst = arena_alloc(scratch, *len);
     if (!dst)
-        return NULL;
+        return nullptr;
     size_t o = 0;
     for (size_t i = 0; i < *len;) {
         if (s[i] == 0x1b && i + 1 < *len && s[i + 1] == '[') {
@@ -1853,7 +1853,7 @@ static bool node_pino_pretty(arena *scratch, const json_parse_config *cfg, const
     /* (pid), (name/pid), (pid on hostname) -- kept whole as one field, and
      * held in locals until the colon settles the line: a decline must leave
      * `out` untouched, or the phantom field rides whatever parses it next. */
-    const char *proc     = NULL;
+    const char *proc     = nullptr;
     size_t      proc_len = 0;
     if (i < len && line[i] == '(') {
         const char *rparen = memchr(line + i, ')', len - i);
@@ -1975,11 +1975,11 @@ static bool node_probe_plain(arena *scratch, const json_parse_config *cfg, const
 }
 
 /* NestJS, morgan and winston's cli format all color even piped; the escapes
- * go before anything else. NULL when there were none to strip. */
+ * go before anything else. nullptr when there were none to strip. */
 static const char *node_plain(arena *scratch, const char *line, size_t *len)
 {
     if (!memchr(line, 0x1b, *len < 8 ? *len : 8))
-        return NULL;
+        return nullptr;
     return strip_ansi(scratch, line, len);
 }
 
@@ -2254,7 +2254,7 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
     while (i < len && line[i] != ' ')
         i++;
     size_t      be_len = i - be;
-    const char *slash  = be_len ? memchr(line + be, '/', be_len) : NULL;
+    const char *slash  = be_len ? memchr(line + be, '/', be_len) : nullptr;
     if (!slash || i >= len)
         return false;
     i++;
@@ -2667,7 +2667,7 @@ static bool klog_header(const char *line, size_t len, log_severity *sev, size_t 
 static void klog_quoted_pairs(arena *scratch, parsed_line *out, const json_parse_config *cfg,
                               const char *s, size_t n)
 {
-    const char *msg     = NULL;
+    const char *msg     = nullptr;
     size_t      msg_len = 0;
 
     for (size_t i = 0; i < n;) {

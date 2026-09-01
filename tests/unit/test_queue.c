@@ -13,7 +13,7 @@ static record *make_record(const char *msg, size_t len, uint64_t end_offset)
 {
     uint64_t seq;
     if (!source_track(g_src, end_offset, &seq))
-        return NULL;
+        return nullptr;
     record_spec spec = { .src = g_src, .seq = seq, .ts_ns = 1, .msg = msg, .msg_len = len };
     return record_new(&spec);
 }
@@ -26,7 +26,7 @@ static void setup(void)
 static void teardown(void)
 {
     source_release(g_src);
-    g_src = NULL;
+    g_src = nullptr;
 }
 
 static void test_fifo_order(void)
@@ -47,13 +47,13 @@ static void test_fifo_order(void)
 
     for (int i = 0; i < 5; i++) {
         record *r = rqueue_pop(&q);
-        CHECK(r != NULL);
+        CHECK(r != nullptr);
         CHECK_U64((unsigned char)r->msg[0], (unsigned char)('a' + i));
         record_release(r);
     }
     CHECK(rqueue_empty(&q));
-    CHECK(rqueue_pop(&q) == NULL);
-    CHECK(rqueue_peek(&q) == NULL);
+    CHECK(rqueue_pop(&q) == nullptr);
+    CHECK(rqueue_peek(&q) == nullptr);
 
     rqueue_free(&q);
     teardown();
@@ -140,7 +140,7 @@ static void test_wraps_around(void)
     for (int i = 0; i < 50; i++) {
         CHECK(rqueue_push(&q, make_record("z", 1, (uint64_t)(i + 1))));
         record *r = rqueue_pop(&q);
-        CHECK(r != NULL);
+        CHECK(r != nullptr);
         record_release(r);
     }
     CHECK(rqueue_empty(&q));

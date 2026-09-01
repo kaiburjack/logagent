@@ -10,8 +10,8 @@
 #include "phase.h"
 #include "util.h"
 
-#define LOOP_MAX_EVENTS 64
-#define LOOP_MAX_TIMERS 64
+static constexpr int LOOP_MAX_EVENTS = 64;
+static constexpr int LOOP_MAX_TIMERS = 64;
 
 typedef struct {
     loop_io_fn cb;
@@ -47,12 +47,12 @@ evloop *loop_new(void)
 {
     evloop *l = calloc(1, sizeof(*l));
     if (!l)
-        return NULL;
+        return nullptr;
     l->epfd = epoll_create1(EPOLL_CLOEXEC);
     if (l->epfd < 0) {
         log_error("epoll_create1 failed: %s", strerror(errno));
         free(l);
-        return NULL;
+        return nullptr;
     }
     l->now_ms = now_mono_ms();
     return l;
@@ -73,17 +73,17 @@ void loop_free(evloop *l)
 static io_slot *slot_for(evloop *l, int fd, bool grow)
 {
     if (fd < 0)
-        return NULL;
+        return nullptr;
     size_t idx = (size_t)fd;
     if (idx >= l->slot_count) {
         if (!grow)
-            return NULL;
+            return nullptr;
         size_t want = l->slot_count ? l->slot_count : 64;
         while (want <= idx)
             want *= 2;
         io_slot *s = realloc(l->slots, want * sizeof(*s));
         if (!s)
-            return NULL;
+            return nullptr;
         memset(s + l->slot_count, 0, (want - l->slot_count) * sizeof(*s));
         l->slots      = s;
         l->slot_count = want;
@@ -136,10 +136,10 @@ int loop_del_fd(evloop *l, int fd)
      * fd may already be sitting in the batch being dispatched, and dispatch
      * re-checks the slot precisely so a stale callback is never invoked. */
     s->active = false;
-    s->cb     = NULL;
-    s->ud     = NULL;
+    s->cb     = nullptr;
+    s->ud     = nullptr;
     s->events = 0;
-    if (epoll_ctl(l->epfd, EPOLL_CTL_DEL, fd, NULL) != 0 && errno != EBADF && errno != ENOENT) {
+    if (epoll_ctl(l->epfd, EPOLL_CTL_DEL, fd, nullptr) != 0 && errno != EBADF && errno != ENOENT) {
         log_error("epoll_ctl(DEL, %d) failed: %s", fd, strerror(errno));
         return -1;
     }
@@ -157,7 +157,7 @@ static loop_timer *timer_claim(evloop *l)
         return t;
     }
     log_error("loop: timer table full (%d), timer not registered", LOOP_MAX_TIMERS);
-    return NULL;
+    return nullptr;
 }
 
 loop_timer *loop_timer_add(evloop *l, uint64_t delay_ms, uint64_t repeat_ms, loop_timer_fn cb,
@@ -165,7 +165,7 @@ loop_timer *loop_timer_add(evloop *l, uint64_t delay_ms, uint64_t repeat_ms, loo
 {
     loop_timer *t = timer_claim(l);
     if (!t)
-        return NULL;
+        return nullptr;
     t->cb          = cb;
     t->ud          = ud;
     t->deadline_ms = l->now_ms + delay_ms;
@@ -178,7 +178,7 @@ loop_timer *loop_timer_new(evloop *l, loop_timer_fn cb, void *ud)
 {
     loop_timer *t = timer_claim(l);
     if (!t)
-        return NULL;
+        return nullptr;
     t->cb     = cb;
     t->ud     = ud;
     t->manual = true;

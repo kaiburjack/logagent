@@ -8,10 +8,10 @@
 #include "log.h"
 #include "util.h"
 
-#define HTTP_MAX_HEAD_BYTES  (64u * 1024u)
-#define HTTP_DEFAULT_MAX_RESP (256u * 1024u)
-#define HTTP_DEFAULT_TIMEOUT 30000u
-#define HTTP_READ_CHUNK      8192u
+static constexpr unsigned HTTP_MAX_HEAD_BYTES   = 64u * 1024u;
+static constexpr unsigned HTTP_DEFAULT_MAX_RESP = 256u * 1024u;
+static constexpr unsigned HTTP_DEFAULT_TIMEOUT  = 30000u;
+static constexpr unsigned HTTP_READ_CHUNK       = 8192u;
 
 /* What the per-request buffers are allowed to keep between exchanges.
  *
@@ -24,7 +24,7 @@
  *
  * Big enough that ordinary traffic never reallocates, small enough that one
  * large response does not become a permanent cost. */
-#define HTTP_KEEP_BYTES      (64u * 1024u)
+static constexpr unsigned HTTP_KEEP_BYTES = 64u * 1024u;
 
 typedef enum {
     HP_IDLE = 0,
@@ -91,10 +91,10 @@ static void try_recv(http_client *hc);
 static void reset_request(http_client *hc)
 {
     hc->phase    = HP_IDLE;
-    hc->done     = NULL;
-    hc->ud       = NULL;
-    hc->on_chunk = NULL;
-    hc->body     = NULL;
+    hc->done     = nullptr;
+    hc->ud       = nullptr;
+    hc->on_chunk = nullptr;
+    hc->body     = nullptr;
     hc->body_len = 0;
     hc->sent     = 0;
     if (hc->c)
@@ -731,7 +731,7 @@ http_client *http_new(evloop *l, const http_config *cfg)
 {
     http_client *hc = calloc(1, sizeof(*hc));
     if (!hc)
-        return NULL;
+        return nullptr;
 
     hc->loop = l;
     str_copy(hc->host, sizeof(hc->host), cfg->host ? cfg->host : "");
@@ -753,7 +753,7 @@ http_client *http_new(evloop *l, const http_config *cfg)
     hc->c = conn_new(l, &cc, on_conn_event, hc);
     if (!hc->c) {
         free(hc);
-        return NULL;
+        return nullptr;
     }
     return hc;
 }
@@ -957,7 +957,7 @@ bool http_request(http_client *hc, const char *method, const char *path,
                   const http_header *headers, size_t header_count, const void *body,
                   size_t body_len, http_done_fn done, void *ud)
 {
-    return request(hc, method, path, headers, header_count, body, body_len, NULL, done, ud);
+    return request(hc, method, path, headers, header_count, body, body_len, nullptr, done, ud);
 }
 
 bool http_request_stream(http_client *hc, const char *method, const char *path,

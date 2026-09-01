@@ -50,7 +50,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         /* A refusal always says why: this string is printed into a
          * configuration error and read by a person. */
         FUZZ_ASSERT(err[0] != '\0', "a template was refused without a reason");
-        FUZZ_ASSERT(memchr(err, 0, sizeof(err)) != NULL, "the reason was not terminated");
+        FUZZ_ASSERT(memchr(err, 0, sizeof(err)) != nullptr, "the reason was not terminated");
         sink_bytes(err, sizeof(err));
         return 0;
     }

@@ -20,7 +20,7 @@
 static lcstore *store_new(void)
 {
     lcstore_config cfg = { .cp_namespace = CP_NS };
-    lcstore       *s   = lcstore_new(NULL, &cfg);
+    lcstore       *s   = lcstore_new(nullptr, &cfg);
     if (!s)
         test_failf(__FILE__, __LINE__, "lcstore_new failed");
     return s;
@@ -113,17 +113,17 @@ static void test_three_tiers_compile_in_order(void)
     /* The selector became the expression the agents evaluate. */
     size_t      len  = 0;
     const char *text = lcstore_text(s, &len);
-    CHECK(strstr(text, "where: 'label[app] == \"checkout\"'") != NULL);
-    CHECK(strstr(text, "collect:") != NULL);
-    CHECK(strstr(text, "multiline:") != NULL);
-    CHECK(strstr(text, "text:") != NULL);
-    CHECK(strstr(text, "mode: istio") != NULL);
+    CHECK(strstr(text, "where: 'label[app] == \"checkout\"'") != nullptr);
+    CHECK(strstr(text, "collect:") != nullptr);
+    CHECK(strstr(text, "multiline:") != nullptr);
+    CHECK(strstr(text, "text:") != nullptr);
+    CHECK(strstr(text, "mode: istio") != nullptr);
 
     /* And the whole thing satisfies the parser the agents run, with the
      * sinks unresolved exactly as the control plane must check it. */
     char              err[256] = { 0 };
-    config_logconfig *d        = config_logconfig_parse(NULL, text, len, err, sizeof(err));
-    CHECK(d != NULL);
+    config_logconfig *d        = config_logconfig_parse(nullptr, text, len, err, sizeof(err));
+    CHECK(d != nullptr);
     if (!d)
         test_failf(__FILE__, __LINE__, "round trip failed: %s", err);
     config_logconfig_free(d);
@@ -173,10 +173,10 @@ static void test_selector_keys_are_sorted_and_bracketed(void)
 
     /* Sorted by key, bracket form always: dots and slashes in a label key
      * must not depend on the expression lexer's word rules. */
-    const char *text = lcstore_text(s, NULL);
+    const char *text = lcstore_text(s, nullptr);
     CHECK(strstr(text,
                  "where: 'label[app] == \"web\" && "
-                 "label[app.kubernetes.io/part-of] == \"shop\"'") != NULL);
+                 "label[app.kubernetes.io/part-of] == \"shop\"'") != nullptr);
 
     lcstore_free(s);
 }
@@ -200,8 +200,8 @@ static void test_one_broken_resource_stays_one(void)
     CHECK_U64(lcstore_rejected(s), 1);
     /* The valid resource is in force regardless. */
     CHECK_U64(lcstore_routes(s)->count, 1);
-    CHECK(strstr(lcstore_text(s, NULL), "payments/default") != NULL);
-    CHECK(strstr(lcstore_text(s, NULL), "sneaky") == NULL);
+    CHECK(strstr(lcstore_text(s, nullptr), "payments/default") != nullptr);
+    CHECK(strstr(lcstore_text(s, nullptr), "sneaky") == nullptr);
 
     lcstore_free(s);
 }
@@ -303,7 +303,7 @@ static void test_deletion_recompiles_to_less(void)
     lcstore_tick(s, 20000);
     CHECK_U64(lcstore_count(s), 1);
     CHECK_U64(lcstore_routes(s)->count, 1);
-    CHECK(strstr(lcstore_text(s, NULL), "payments") == NULL);
+    CHECK(strstr(lcstore_text(s, nullptr), "payments") == nullptr);
 
     /* And deleting the last one compiles the empty document -- a state that
      * must be pushable, because silence cannot revoke anything. */
@@ -325,7 +325,7 @@ static void test_empty_cluster_is_ready_and_empty(void)
         return;
 
     /* The CRD-absent path: an adopted empty LIST. */
-    list_and_compile(s, NULL, 0);
+    list_and_compile(s, nullptr, 0);
     CHECK(lcstore_ready(s));
     size_t len = 99;
     lcstore_text(s, &len);
@@ -367,7 +367,7 @@ static void test_no_compile_during_a_relist(void)
     lcstore_tick(s, 30000);
     lcstore_tick(s, 40000);
     CHECK(lcstore_generation(s) != gen);
-    CHECK(strstr(lcstore_text(s, NULL), "payments/checkout") != NULL);
+    CHECK(strstr(lcstore_text(s, nullptr), "payments/checkout") != nullptr);
 
     lcstore_free(s);
 }
@@ -387,9 +387,9 @@ static void test_message_glob_rides_the_route(void)
     list_and_compile(s, docs, 1);
 
     CHECK_U64(lcstore_rejected(s), 0);
-    CHECK(strstr(lcstore_text(s, NULL), "message: \"*ping ok*\"") != NULL);
+    CHECK(strstr(lcstore_text(s, nullptr), "message: \"*ping ok*\"") != nullptr);
     CHECK_U64(lcstore_routes(s)->count, 1);
-    CHECK(lcstore_routes(s)->rules[0].match.message != NULL);
+    CHECK(lcstore_routes(s)->rules[0].match.message != nullptr);
 
     lcstore_free(s);
 
@@ -404,7 +404,7 @@ static void test_message_glob_rides_the_route(void)
     const char *docs2[] = { evil };
     list_and_compile(s, docs2, 1);
     CHECK_U64(lcstore_rejected(s), 1);
-    CHECK(strstr(lcstore_text(s, NULL), "beep") == NULL);
+    CHECK(strstr(lcstore_text(s, nullptr), "beep") == nullptr);
 
     lcstore_free(s);
 }
@@ -427,7 +427,7 @@ static void test_injection_cannot_escape_the_quotes(void)
     list_and_compile(s, docs, 2);
 
     CHECK_U64(lcstore_rejected(s), 1);
-    CHECK(strstr(lcstore_text(s, NULL), "evil") == NULL);
+    CHECK(strstr(lcstore_text(s, nullptr), "evil") == nullptr);
     CHECK_U64(lcstore_routes(s)->count, 1);
 
     lcstore_free(s);

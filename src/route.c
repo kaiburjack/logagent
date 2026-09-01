@@ -6,18 +6,18 @@
 
 #include "util.h"
 
-/* A NULL subject cannot match a pattern: a path we failed to parse must not
+/* A nullptr subject cannot match a pattern: a path we failed to parse must not
  * quietly satisfy "namespace: prod-*". */
 static bool field_matches(const char *pattern, const char *value)
 {
     if (!pattern)
         return true;
-    return value != NULL && glob_match(pattern, value);
+    return value != nullptr && glob_match(pattern, value);
 }
 
 bool match_rule_needs_meta(const match_rule *m)
 {
-    return m->label.key != NULL || m->annotation.key != NULL || expr_needs_meta(m->where);
+    return m->label.key != nullptr || m->annotation.key != nullptr || expr_needs_meta(m->where);
 }
 
 bool match_rule_is_file_scoped(const match_rule *m)
@@ -25,8 +25,8 @@ bool match_rule_is_file_scoped(const match_rule *m)
     /* A field or message condition reads the log line, and a filter runs
      * before any line has been read -- so a rule carrying one cannot decide
      * about a file. */
-    return !m->has_stream && m->min_severity == LOG_SEV_UNKNOWN && m->field.key == NULL &&
-           m->message == NULL && expr_is_file_scoped(m->where);
+    return !m->has_stream && m->min_severity == LOG_SEV_UNKNOWN && m->field.key == nullptr &&
+           m->message == nullptr && expr_is_file_scoped(m->where);
 }
 
 match_applies match_rule_applies(const match_rule *m, const pod_identity *id,
@@ -67,7 +67,7 @@ bool match_rule_matches_path(const match_rule *m, const pod_identity *id)
            field_matches(m->container, id->container);
 }
 
-/* One label or annotation condition. `get` is NULL when that kind of metadata
+/* One label or annotation condition. `get` is nullptr when that kind of metadata
  * is not available at all. */
 /* Whether a value satisfies one condition, once the value is in hand. A
  * negated condition is satisfied by a value that does not match -- and, when
@@ -116,7 +116,7 @@ static bool field_condition(const kv_condition *c, const log_field *fields, uint
          * cut at it. */
         return condition_holds_n(c, fields[i].val, fields[i].val_len);
     }
-    return condition_holds(c, NULL);
+    return condition_holds(c, nullptr);
 }
 
 /* Everything a match block says about a pod, leaving the expression to the
@@ -267,7 +267,7 @@ const route_rule *route_lookup(const route_table *t, const route_input *in,
         if (match_rule_matches(&t->rules[i].match, in, meta))
             return &t->rules[i];
     }
-    return NULL;
+    return nullptr;
 }
 
 /* Whether `a` must be evaluated after `b`. The tie-break is the whole reason

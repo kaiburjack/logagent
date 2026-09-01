@@ -235,7 +235,7 @@ static void test_record_release_acks(void)
                          .msg     = "hello",
                          .msg_len = 5 };
     record *r = record_new(&spec);
-    CHECK(r != NULL);
+    CHECK(r != nullptr);
     CHECK_MEM(r->msg, r->msg_len, "hello");
     CHECK(r->stream == LOG_STREAM_STDERR);
     CHECK_U64(record_live_count(), 1);
@@ -260,7 +260,7 @@ static void test_record_keeps_source_alive(void)
     CHECK(source_track(s, 10, &seq));
     record_spec spec = { .src = s, .seq = seq, .ts_ns = 1, .msg = "x", .msg_len = 1 };
     record     *r    = record_new(&spec);
-    CHECK(r != NULL);
+    CHECK(r != nullptr);
 
     /* The watcher lets go while a record is still queued. The record must
      * still be able to reach the source to acknowledge it. */
@@ -279,7 +279,7 @@ static void test_record_accounting(void)
     CHECK(source_track(s, 10, &seq));
     record_spec spec = { .src = s, .seq = seq, .ts_ns = 1, .msg = "0123456789", .msg_len = 10 };
     record     *r    = record_new(&spec);
-    CHECK(r != NULL);
+    CHECK(r != nullptr);
     CHECK_U64(record_live_bytes(), sizeof(record) + 10);
     CHECK_U64(record_footprint(r), sizeof(record) + 10);
 
@@ -314,7 +314,7 @@ static const char *fake_label(void *ud, const pod_identity *id, const char *key)
         if (strcmp(f->keys[i], key) == 0)
             return f->vals[i];
     }
-    return NULL;
+    return nullptr;
 }
 
 static uint32_t fake_generation(void *ud)
@@ -326,20 +326,20 @@ static uint32_t fake_generation(void *ud)
  * application, so that a configuration change is visible in the result. */
 static const label_fallbacks FB_APP[WL_COUNT] = {
     { { "app" }, 1 },
-    { { NULL }, 0 },
-    { { NULL }, 0 },
+    { { nullptr }, 0 },
+    { { nullptr }, 0 },
 };
 static const label_fallbacks FB_K8S_APP[WL_COUNT] = {
     { { "k8s-app" }, 1 },
-    { { NULL }, 0 },
-    { { NULL }, 0 },
+    { { nullptr }, 0 },
+    { { nullptr }, 0 },
 };
 
 /* A pod the cache cannot answer for must not overwrite an identity it has
  * already given.
  *
  * A rollout, an eviction or a trimmed cache all end with every label lookup
- * returning NULL for a pod that still has an open log file. Reading that as
+ * returning nullptr for a pod that still has an open log file. Reading that as
  * "the pod carries no such label" strips the labels off records this file has
  * already produced and that are still queued -- a record holds a pointer to
  * its source, not a copy of what it was called. A log file belongs to one pod
@@ -360,10 +360,10 @@ static void test_workload_survives_a_deleted_pod(void)
     source_resolve_workload(s, &m, FB_APP, 1);
     CHECK_STR(s->workload[WL_APP], "checkout");
 
-    /* The pod object is gone: the cache answers NULL for everything, and its
+    /* The pod object is gone: the cache answers nullptr for everything, and its
      * generation has moved because something changed. */
     f.known      = false;
-    f.vals[0]    = NULL;
+    f.vals[0]    = nullptr;
     f.generation = 2;
     source_resolve_workload(s, &m, FB_APP, 1);
     CHECK_STR(s->workload[WL_APP], "checkout");
@@ -374,7 +374,7 @@ static void test_workload_survives_a_deleted_pod(void)
     f.known      = true;
     f.generation = 3;
     source_resolve_workload(s, &m, FB_APP, 1);
-    CHECK(s->workload[WL_APP] == NULL);
+    CHECK(s->workload[WL_APP] == nullptr);
 
     source_release(s);
 }
@@ -506,7 +506,7 @@ static void test_seek_makes_offsets_distinguishable(void)
                          .msg        = "before",
                          .msg_len    = 6 };
     record     *before = record_new(&spec);
-    CHECK(before != NULL);
+    CHECK(before != nullptr);
     if (!before) {
         source_release(s);
         return;
@@ -523,7 +523,7 @@ static void test_seek_makes_offsets_distinguishable(void)
                           .msg        = "after",
                           .msg_len    = 5 };
     record     *after = record_new(&spec2);
-    CHECK(after != NULL);
+    CHECK(after != nullptr);
     if (after) {
         CHECK_U64(after->end_offset, before->end_offset);
         CHECK(after->seek_gen != before->seek_gen);
@@ -549,8 +549,8 @@ static void test_record_keeps_its_own_offset(void)
                        .msg_len = 1 };
     record     *ra = record_new(&sa);
     record     *rb = record_new(&sb);
-    CHECK(ra != NULL);
-    CHECK(rb != NULL);
+    CHECK(ra != nullptr);
+    CHECK(rb != nullptr);
 
     if (ra && rb) {
         /* The truncation both records are now on the wrong side of. */
@@ -586,7 +586,7 @@ static void test_record_field_blob_round_trip(void)
                                  .msg = "hello", .msg_len = 5,    .fields = in,
                                  .field_count = 3 };
     record     *r            = record_new(&spec);
-    CHECK(r != NULL);
+    CHECK(r != nullptr);
     CHECK(record_live_count() == count_before + 1);
     CHECK(record_live_bytes() > bytes_before);
 

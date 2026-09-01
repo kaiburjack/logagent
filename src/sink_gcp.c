@@ -50,8 +50,8 @@
 #define GCP_PATH     "/v2/entries:write"
 #define GCP_URL      "https://" GCP_HOST GCP_PATH
 
-#define GCP_BACKOFF_BASE 500u
-#define GCP_BACKOFF_MAX  60000u
+static constexpr unsigned GCP_BACKOFF_BASE = 500u;
+static constexpr unsigned GCP_BACKOFF_MAX  = 60000u;
 
 /* The gRPC endpoint. The same service, the same project, the same entries --
  * the difference is entirely in how they are spelled on the wire. */
@@ -65,67 +65,72 @@
  * google/logging/v2/logging.proto, google/logging/v2/log_entry.proto,
  * google/logging/type/http_request.proto, google/api/monitored_resource.proto,
  * google/protobuf/{timestamp,duration,struct}.proto. */
-#define PB_WRITE_ENTRIES         4
-#define PB_WRITE_PARTIAL_SUCCESS 5
+static constexpr int PB_WRITE_ENTRIES         = 4;
+static constexpr int PB_WRITE_PARTIAL_SUCCESS = 5;
 
-#define PB_ENTRY_INSERT_ID    4
-#define PB_ENTRY_TEXT_PAYLOAD 3
-#define PB_ENTRY_JSON_PAYLOAD 6
-#define PB_ENTRY_HTTP_REQUEST 7
-#define PB_ENTRY_RESOURCE     8
-#define PB_ENTRY_TIMESTAMP    9
-#define PB_ENTRY_SEVERITY     10
-#define PB_ENTRY_LABELS       11
-#define PB_ENTRY_LOG_NAME     12
+static constexpr int PB_ENTRY_INSERT_ID    = 4;
+static constexpr int PB_ENTRY_TEXT_PAYLOAD = 3;
+static constexpr int PB_ENTRY_JSON_PAYLOAD = 6;
+static constexpr int PB_ENTRY_HTTP_REQUEST = 7;
+static constexpr int PB_ENTRY_RESOURCE     = 8;
+static constexpr int PB_ENTRY_TIMESTAMP    = 9;
+static constexpr int PB_ENTRY_SEVERITY     = 10;
+static constexpr int PB_ENTRY_LABELS       = 11;
+static constexpr int PB_ENTRY_LOG_NAME     = 12;
 
-#define PB_RESOURCE_TYPE   1
-#define PB_RESOURCE_LABELS 2
+static constexpr int PB_RESOURCE_TYPE   = 1;
+static constexpr int PB_RESOURCE_LABELS = 2;
 
 /* Both Timestamp and Duration, which have the same shape. */
-#define PB_TIME_SECONDS 1
-#define PB_TIME_NANOS   2
+static constexpr int PB_TIME_SECONDS = 1;
+static constexpr int PB_TIME_NANOS   = 2;
 
-#define PB_MAP_KEY   1
-#define PB_MAP_VALUE 2
+static constexpr int PB_MAP_KEY   = 1;
+static constexpr int PB_MAP_VALUE = 2;
 
-#define PB_STRUCT_FIELDS 1
+static constexpr int PB_STRUCT_FIELDS = 1;
 /* google.protobuf.Value's arms. null_value is first and carries the single
  * NullValue enumerator, whose value is zero -- so an explicit null is a
  * varint field set to 0 rather than an absent one. */
-#define PB_VALUE_NULL    1
-#define PB_VALUE_NUMBER  2
-#define PB_VALUE_STRING  3
-#define PB_VALUE_BOOL    4
+static constexpr int PB_VALUE_NULL   = 1;
+static constexpr int PB_VALUE_NUMBER = 2;
+static constexpr int PB_VALUE_STRING = 3;
+static constexpr int PB_VALUE_BOOL   = 4;
 
-#define PB_HTTPLOG_METHOD    1
-#define PB_HTTPLOG_URL       2
-#define PB_HTTPLOG_REQ_SIZE  3
-#define PB_HTTPLOG_STATUS    4
-#define PB_HTTPLOG_RESP_SIZE 5
-#define PB_HTTPLOG_UA        6
-#define PB_HTTPLOG_REMOTE_IP 7
-#define PB_HTTPLOG_REFERER   8
-#define PB_HR_LATENCY   14
-#define PB_HTTPLOG_PROTOCOL  15
+static constexpr int PB_HTTPLOG_METHOD    = 1;
+static constexpr int PB_HTTPLOG_URL       = 2;
+static constexpr int PB_HTTPLOG_REQ_SIZE  = 3;
+static constexpr int PB_HTTPLOG_STATUS    = 4;
+static constexpr int PB_HTTPLOG_RESP_SIZE = 5;
+static constexpr int PB_HTTPLOG_UA        = 6;
+static constexpr int PB_HTTPLOG_REMOTE_IP = 7;
+static constexpr int PB_HTTPLOG_REFERER   = 8;
+static constexpr int PB_HR_LATENCY        = 14;
+static constexpr int PB_HTTPLOG_PROTOCOL  = 15;
 
 /* The API's own ceilings, from the Cloud Logging quota documentation: 10 MB
  * per request and 1000 entries. The configured batch limits are clamped to
  * something below both, because a request that exceeds them is rejected whole
  * and there is nothing useful to do about it at that point. */
-#define GCP_MAX_ENTRIES     1000
-#define GCP_MAX_REQUEST     (9u * 1024 * 1024)
+static constexpr int GCP_MAX_ENTRIES      = 1000;
+static constexpr unsigned GCP_MAX_REQUEST = 9u * 1024 * 1024;
 
 /* Entries above 256 KB are rejected by the server. Ours cannot normally get
  * there -- input.max_record_bytes defaults to the same figure -- but JSON
  * escaping can double a line of control characters, so it is checked. */
-#define GCP_MAX_ENTRY       (256u * 1024)
+static constexpr unsigned GCP_MAX_ENTRY = 256u * 1024;
 
 /* Encoding stops adding entries once the body reaches this, so a batch can
  * never encode past the request ceiling: what can still follow is one entry
  * (capped at GCP_MAX_ENTRY) plus separators. */
-#define GCP_SOFT_CEILING    (GCP_MAX_REQUEST - GCP_MAX_ENTRY - 64u * 1024)
+static constexpr unsigned GCP_SOFT_CEILING = GCP_MAX_REQUEST - GCP_MAX_ENTRY - 64u * 1024;
+/* See the ES sink: unsigned, so an entry cap that outgrows the request cap
+ * wraps the ceiling rather than going negative, and the batch stops closing. */
+static_assert(GCP_MAX_REQUEST > GCP_MAX_ENTRY + 64u * 1024,
+              "GCP_SOFT_CEILING would wrap: the request cap must exceed the "
+              "entry cap plus its margin");
 
-#define GCP_TOKEN_WAIT_MS   250
+static constexpr int GCP_TOKEN_WAIT_MS = 250;
 
 typedef enum {
     GCP_IDLE = 0,
@@ -150,7 +155,7 @@ typedef struct {
     sink         base;
     evloop      *loop;
     gcp_transport transport;
-    /* Exactly one of these is non-NULL, decided at construction and never
+    /* Exactly one of these is non-nullptr, decided at construction and never
      * changed: `transport` is on the list of settings a reload refuses. */
     http_client *http;
     grpc_client *grpc;
@@ -277,7 +282,7 @@ static const char *project_of(const gcp_sink *gs)
     const gce_facts *f = gcemeta_facts(gs->meta);
     if (gs->cfg_project)
         return gs->cfg_project;
-    return f ? f->project_id : NULL;
+    return f ? f->project_id : nullptr;
 }
 
 static const char *cluster_of(const gcp_sink *gs)
@@ -285,7 +290,7 @@ static const char *cluster_of(const gcp_sink *gs)
     const gce_facts *f = gcemeta_facts(gs->meta);
     if (gs->cfg_cluster)
         return gs->cfg_cluster;
-    return f ? f->cluster_name : NULL;
+    return f ? f->cluster_name : nullptr;
 }
 
 /* Cloud Logging's k8s_container resource calls this "location", and it is the
@@ -299,7 +304,7 @@ static const char *location_of(const gcp_sink *gs)
         return gs->cfg_location;
     if (f && f->cluster_location)
         return f->cluster_location;
-    return f ? f->zone : NULL;
+    return f ? f->zone : nullptr;
 }
 
 static const char *node_of(const gcp_sink *gs)
@@ -319,7 +324,7 @@ static const char *node_of(const gcp_sink *gs)
 static const char *gcp_severity(log_severity s)
 {
     if (s == LOG_SEV_UNKNOWN)
-        return NULL;
+        return nullptr;
     if (s == LOG_SEV_TRACE)
         return "DEBUG";
     return log_severity_name(s);
@@ -576,7 +581,7 @@ static field_mask label_field_mask(const gcp_sink *gs, const record *r)
  * One list, read by both encoders below. Two copies of it would be two
  * products, which is the same reason httplog_slots and numeric_value are shared.
  */
-#define GCP_MAX_MARKERS 3
+static constexpr int GCP_MAX_MARKERS = 3;
 
 typedef struct {
     const char *key;
@@ -743,7 +748,7 @@ static size_t build_insert_id(gcp_sink *gs, char *id, size_t cap, const record *
 /* An RFC 3339 stamp, with everything above the fractional second remembered.
  * Writes exactly 30 bytes: nineteen of date and time, a dot, nine digits and
  * a Z. */
-#define GCP_TS_LEN 30
+static constexpr int GCP_TS_LEN = 30;
 
 static size_t format_ts(gcp_sink *gs, uint64_t ns, char *out, size_t cap)
 {
@@ -989,7 +994,7 @@ static int encode_value_pb(buf *b, uint32_t field, const char *v, uint32_t n, bo
         char tmp[32];
         memcpy(tmp, v, n);
         tmp[n] = '\0';
-        if (pb_double(b, PB_VALUE_NUMBER, strtod(tmp, NULL)) != 0)
+        if (pb_double(b, PB_VALUE_NUMBER, strtod(tmp, nullptr)) != 0)
             return -1;
     } else if (put_text_pb(b, PB_VALUE_STRING, v, n) != 0) {
         return -1;
@@ -1137,7 +1142,7 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
     if (gs->id_src != r->src || gs->id_ino != r->src->ino ||
         gs->id_wgen != r->src->workload_gen || gs->id_stream != r->stream ||
         gs->id_facts != f) {
-        gs->id_src      = NULL; /* poisoned until the build below succeeds */
+        gs->id_src      = nullptr; /* poisoned until the build below succeeds */
         gs->id_memo.len = 0;
 
         /* One log per stream, which is what makes "show me stderr" a query
@@ -1609,10 +1614,10 @@ static void want_wake(uint64_t *wake, uint64_t delay_ms)
  * the identity, and a server is free to use another host. */
 #define GCP_PARTIAL_TYPE "/google.logging.v2.WriteLogEntriesPartialErrors"
 
-#define PB_STATUS_DETAILS 3
-#define PB_ANY_TYPE_URL   1
-#define PB_ANY_VALUE      2
-#define PB_PARTIAL_ERRORS 1
+static constexpr int PB_STATUS_DETAILS = 3;
+static constexpr int PB_ANY_TYPE_URL   = 1;
+static constexpr int PB_ANY_VALUE      = 2;
+static constexpr int PB_PARTIAL_ERRORS = 1;
 
 static bool type_url_is(const void *p, size_t n, const char *suffix)
 {
@@ -1929,16 +1934,16 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
     const char *url = sc->url && *sc->url ? sc->url : GCP_URL;
     if (!http_parse_url(url, &tls, host, sizeof(host), &port, path, sizeof(path))) {
         log_error("sink %s: \"%s\" is not a usable url", sc->name, url);
-        return NULL;
+        return nullptr;
     }
     if (tls && !conn_tls_available()) {
         log_error("sink %s: %s needs TLS, which this build does not have", sc->name, url);
-        return NULL;
+        return nullptr;
     }
 
     gcp_sink *gs = calloc(1, sizeof(*gs));
     if (!gs)
-        return NULL;
+        return nullptr;
 
 
     gs->loop             = l;
@@ -1989,7 +1994,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
             .port               = port,
             .tls                = tls,
             .ca_file            = sc->ca_file,
-            .ca_pem             = sc->ca_file ? NULL : LOGAGENT_GOOGLE_CA_PEM,
+            .ca_pem             = sc->ca_file ? nullptr : LOGAGENT_GOOGLE_CA_PEM,
             .insecure           = sc->insecure,
             .connect_timeout_ms = 10000,
             .request_timeout_ms = (uint32_t)sc->timeout_ms,
@@ -2008,7 +2013,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
             .ca_file            = sc->ca_file,
             /* No ca_file means the anchors compiled into the binary: there is
              * no /etc/ssl in a FROM scratch image to fall back on. */
-            .ca_pem             = sc->ca_file ? NULL : LOGAGENT_GOOGLE_CA_PEM,
+            .ca_pem             = sc->ca_file ? nullptr : LOGAGENT_GOOGLE_CA_PEM,
             .insecure           = sc->insecure,
             .connect_timeout_ms = 10000,
             .request_timeout_ms = (uint32_t)sc->timeout_ms,
@@ -2024,7 +2029,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
         goto fail;
     gs->own_meta = true;
 
-    gs->timer = loop_timer_new(l, NULL, NULL);
+    gs->timer = loop_timer_new(l, nullptr, nullptr);
     if (!gs->timer)
         goto fail;
 
@@ -2062,5 +2067,5 @@ fail:
     for (uint32_t i = 0; i < gs->label_field_count; i++)
         free(gs->label_fields[i]);
     free(gs);
-    return NULL;
+    return nullptr;
 }

@@ -202,7 +202,7 @@ void test_run(const char *name, void (*fn)(void))
      * freopen below flushes it -- into the child's own output file, once per
      * child, which is how every finished case ends up printed again by
      * whoever forks next. */
-    fflush(NULL);
+    fflush(nullptr);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -215,7 +215,7 @@ void test_run(const char *name, void (*fn)(void))
         FILE *out = freopen(slot->path, "w", stdout);
         if (out)
             dup2(fileno(stdout), fileno(stderr));
-        setvbuf(stdout, NULL, _IOLBF, 0);
+        setvbuf(stdout, nullptr, _IOLBF, 0);
 
         test_checks   = 0;
         test_failures = 0;
@@ -225,7 +225,7 @@ void test_run(const char *name, void (*fn)(void))
         run_inline(name, fn);
 
         printf("#counts %u %u\n", test_checks, test_failures);
-        fflush(NULL);
+        fflush(nullptr);
         /* _exit, never exit: the child must not run atexit handlers that
          * belong to the parent's view of the world. */
         _exit(test_failures ? 1 : 0);

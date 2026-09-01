@@ -31,7 +31,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     bool ok = otlp_response_read(data, size, &out);
 
     /* Terminated, always and on both paths: the caller passes it to a "%s". */
-    FUZZ_ASSERT(memchr(out.message, '\0', sizeof(out.message)) != NULL,
+    FUZZ_ASSERT(memchr(out.message, '\0', sizeof(out.message)) != nullptr,
                 "the message is not terminated");
 
     /* Nothing a server sends may end a log line or move a cursor. */

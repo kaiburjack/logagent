@@ -62,27 +62,27 @@
 /* Groups held in one batch. Beyond this the batch goes early rather than
  * growing: a group costs its whole Resource block on the wire, and a node
  * rarely has more than a few dozen live containers. */
-#define OTLP_MAX_GROUPS 64
+static constexpr int OTLP_MAX_GROUPS = 64;
 
 /* The receiver's limit is 4 MiB by default and belongs to the receiver, so
  * this sits under it with room for the estimate below to be wrong. A record
  * whose own estimate passes OTLP_MAX_RECORD can never fit in any batch and is
  * dropped on its own rather than wedging the queue behind it. */
-#define OTLP_MAX_REQUEST (3u * 1024 * 1024)
-#define OTLP_MAX_RECORD  (1u * 1024 * 1024)
+static constexpr unsigned OTLP_MAX_REQUEST = 3u * 1024 * 1024;
+static constexpr unsigned OTLP_MAX_RECORD  = 1u * 1024 * 1024;
 
 /* A response is a count and a sentence. Anything larger is a receiver that has
  * misunderstood us, and reading it would not help. */
-#define OTLP_MAX_RESPONSE (64u * 1024)
+static constexpr unsigned OTLP_MAX_RESPONSE = 64u * 1024;
 
-#define OTLP_BACKOFF_BASE   500u
-#define OTLP_BACKOFF_MAX    30000u
-#define OTLP_COMPLAIN_EVERY 10
+static constexpr unsigned OTLP_BACKOFF_BASE = 500u;
+static constexpr unsigned OTLP_BACKOFF_MAX  = 30000u;
+static constexpr int OTLP_COMPLAIN_EVERY    = 10;
 
 /* An attribute value past this is cut on a UTF-8 boundary. Same reasoning as
  * the Elasticsearch sink's: a runaway field should cost its own value and not
  * the batch it travels in. */
-#define OTLP_ATTR_MAX 1024
+static constexpr int OTLP_ATTR_MAX = 1024;
 
 /* Resource attributes, from the OpenTelemetry semantic conventions. Every one
  * of these is Stable in the registry -- deliberately, because a sink that
@@ -660,7 +660,7 @@ static bool encode_batch(otlp_sink *os)
 
 /* ----------------------------------------------------------------- batch -- */
 
-#define GROUP_BATCH_FULL (-1)
+static constexpr int GROUP_BATCH_FULL = -1;
 
 /* Which group a record belongs to, or GROUP_BATCH_FULL when this batch has no
  * room for another. There is no third answer: unlike a Loki stream label, a
@@ -749,7 +749,7 @@ static void send_batch(otlp_sink *os, uint64_t now_ms)
     arm_timer(os, 1000);
 
     if (os->use_grpc) {
-        if (!grpc_call(os->grpc, os->path, NULL, wire, wire_len, otlp_grpc_done, os)) {
+        if (!grpc_call(os->grpc, os->path, nullptr, wire, wire_len, otlp_grpc_done, os)) {
             log_warn("sink %s: could not start the export", os->base.name);
             grpc_response failed = { .ok = false, .error = "the call could not be started" };
             otlp_grpc_done(os, &failed);
@@ -1138,7 +1138,7 @@ static bool dup_pairs(char **names, char **values, uint32_t *count, const sink_k
         /* Counted before the check, not after: a pair whose name was
          * allocated and whose value was not is still a pair the caller has to
          * free, and a count that stopped short of it would leak the half that
-         * did succeed. free_headers takes NULL. */
+         * did succeed. free_headers takes nullptr. */
         (*count)++;
         if (!names[i] || !values[i])
             return false;
@@ -1155,16 +1155,16 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
     if (!http_parse_url(sc->url, &tls, host, sizeof(host), &port, path, sizeof(path))) {
         log_error("sink %s: \"%s\" is not a usable url; expected http://host:port/path",
                   sc->name, sc->url ? sc->url : "");
-        return NULL;
+        return nullptr;
     }
     if (tls && !conn_tls_available()) {
         log_error("sink %s: %s needs TLS, which this build does not have", sc->name, sc->url);
-        return NULL;
+        return nullptr;
     }
 
     otlp_sink *os = calloc(1, sizeof(*os));
     if (!os)
-        return NULL;
+        return nullptr;
 
     os->loop     = l;
     os->use_grpc = sc->grpc;
@@ -1249,7 +1249,7 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
             goto fail;
     }
 
-    os->timer = loop_timer_new(l, NULL, NULL);
+    os->timer = loop_timer_new(l, nullptr, nullptr);
     if (!os->timer)
         goto fail;
 
@@ -1299,5 +1299,5 @@ fail:
     buf_free(&os->scope);
     gzip_free(os->gz);
     free(os);
-    return NULL;
+    return nullptr;
 }

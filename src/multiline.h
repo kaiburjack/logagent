@@ -19,7 +19,6 @@
 #ifndef LOGAGENT_MULTILINE_H
 #define LOGAGENT_MULTILINE_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -70,7 +69,7 @@ typedef enum {
 } multiline_action;
 
 /* Classifies one line against the group currently being assembled. `first` is
- * that group's opening line, or NULL when nothing is open -- in which case the
+ * that group's opening line, or nullptr when nothing is open -- in which case the
  * answer is always ML_START. */
 multiline_action multiline_classify(const multiline_rule *r, const char *first, size_t first_len,
                                     const char *line, size_t len);

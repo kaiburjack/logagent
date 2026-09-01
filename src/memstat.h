@@ -28,7 +28,6 @@
 #ifndef LOGAGENT_MEMSTAT_H
 #define LOGAGENT_MEMSTAT_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 /* Call counts since the process started. Free-running and never reset:
@@ -38,13 +37,13 @@ typedef struct {
     uint64_t mallocs;  /* malloc + strdup + strndup */
     uint64_t callocs;
     /* Only the calls that resized a block that already existed. A realloc of
-     * NULL is a malloc and is counted as one; a realloc to zero frees and is
+     * nullptr is a malloc and is counted as one; a realloc to zero frees and is
      * counted as a free. That split is what makes `mallocs + callocs - frees`
      * the number of blocks currently held: a resize creates nothing, and
      * counting it as an allocation made a process that leaks nothing look like
      * one that leaks steadily. */
     uint64_t reallocs;
-    uint64_t frees; /* free() of a non-NULL pointer, and realloc(p, 0) */
+    uint64_t frees; /* free() of a non-nullptr pointer, and realloc(p, 0) */
 } memstat_counts;
 
 void memstat_read(memstat_counts *out);

@@ -19,7 +19,6 @@
 #ifndef LOGAGENT_OTLPWIRE_H
 #define LOGAGENT_OTLPWIRE_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -35,47 +34,47 @@
  * would be the sink guessing. The recent string_value_strindex (8),
  * KeyValue.key_strindex (3) and Resource.entity_refs (3) are experimental and
  * deliberately absent. */
-#define OTLP_F_RESOURCE_LOGS 1 /* ExportLogsServiceRequest */
+static constexpr int OTLP_F_RESOURCE_LOGS = 1; /* ExportLogsServiceRequest */
 
-#define OTLP_F_RESOURCE   1 /* ResourceLogs */
-#define OTLP_F_SCOPE_LOGS 2
+static constexpr int OTLP_F_RESOURCE   = 1; /* ResourceLogs */
+static constexpr int OTLP_F_SCOPE_LOGS = 2;
 
-#define OTLP_F_RESOURCE_ATTRIBUTES 1 /* Resource */
+static constexpr int OTLP_F_RESOURCE_ATTRIBUTES = 1; /* Resource */
 
-#define OTLP_F_SCOPE       1 /* ScopeLogs */
-#define OTLP_F_LOG_RECORDS 2
+static constexpr int OTLP_F_SCOPE       = 1; /* ScopeLogs */
+static constexpr int OTLP_F_LOG_RECORDS = 2;
 
-#define OTLP_F_SCOPE_NAME    1 /* InstrumentationScope */
-#define OTLP_F_SCOPE_VERSION 2
+static constexpr int OTLP_F_SCOPE_NAME    = 1; /* InstrumentationScope */
+static constexpr int OTLP_F_SCOPE_VERSION = 2;
 
-#define OTLP_F_TIME_UNIX_NANO  1 /* LogRecord */
-#define OTLP_F_SEVERITY_NUMBER 2
-#define OTLP_F_SEVERITY_TEXT   3
-#define OTLP_F_BODY            5
-#define OTLP_F_ATTRIBUTES      6
-#define OTLP_F_FLAGS           8
-#define OTLP_F_TRACE_ID        9
-#define OTLP_F_SPAN_ID         10
+static constexpr int OTLP_F_TIME_UNIX_NANO  = 1; /* LogRecord */
+static constexpr int OTLP_F_SEVERITY_NUMBER = 2;
+static constexpr int OTLP_F_SEVERITY_TEXT   = 3;
+static constexpr int OTLP_F_BODY            = 5;
+static constexpr int OTLP_F_ATTRIBUTES      = 6;
+static constexpr int OTLP_F_FLAGS           = 8;
+static constexpr int OTLP_F_TRACE_ID        = 9;
+static constexpr int OTLP_F_SPAN_ID         = 10;
 
-#define OTLP_F_STRING_VALUE 1 /* AnyValue */
+static constexpr int OTLP_F_STRING_VALUE = 1; /* AnyValue */
 
-#define OTLP_F_KEY   1 /* KeyValue */
-#define OTLP_F_VALUE 2
+static constexpr int OTLP_F_KEY   = 1; /* KeyValue */
+static constexpr int OTLP_F_VALUE = 2;
 
 /* SeverityNumber, from opentelemetry/proto/logs/v1/logs.proto. Only the values
  * this agent emits are named; the scale has twenty-four. */
-#define OTLP_SEVERITY_UNSPECIFIED 0
-#define OTLP_SEVERITY_TRACE       1
-#define OTLP_SEVERITY_DEBUG       5
-#define OTLP_SEVERITY_INFO        9
-#define OTLP_SEVERITY_INFO2       10
-#define OTLP_SEVERITY_WARN        13
-#define OTLP_SEVERITY_ERROR       17
-#define OTLP_SEVERITY_FATAL       21
+static constexpr int OTLP_SEVERITY_UNSPECIFIED = 0;
+static constexpr int OTLP_SEVERITY_TRACE       = 1;
+static constexpr int OTLP_SEVERITY_DEBUG       = 5;
+static constexpr int OTLP_SEVERITY_INFO        = 9;
+static constexpr int OTLP_SEVERITY_INFO2       = 10;
+static constexpr int OTLP_SEVERITY_WARN        = 13;
+static constexpr int OTLP_SEVERITY_ERROR       = 17;
+static constexpr int OTLP_SEVERITY_FATAL       = 21;
 
 /* A LogRecord's trace_id and span_id are fixed-width `bytes`, not strings. */
-#define OTLP_TRACE_ID_LEN 16
-#define OTLP_SPAN_ID_LEN  8
+static constexpr int OTLP_TRACE_ID_LEN = 16;
+static constexpr int OTLP_SPAN_ID_LEN  = 8;
 
 /* The SeverityNumber a record travels as.
  *
@@ -134,10 +133,10 @@ bool otlp_hex_id(const char *s, size_t len, uint8_t *out, size_t want);
  * specification is explicit that a partial success must not be retried, so
  * the refused records are dropped and counted rather than sent again.
  */
-#define OTLP_F_PARTIAL_SUCCESS 1 /* ExportLogsServiceResponse */
+static constexpr int OTLP_F_PARTIAL_SUCCESS = 1; /* ExportLogsServiceResponse */
 
-#define OTLP_F_REJECTED_RECORDS 1 /* ExportLogsPartialSuccess */
-#define OTLP_F_ERROR_MESSAGE    2
+static constexpr int OTLP_F_REJECTED_RECORDS = 1; /* ExportLogsPartialSuccess */
+static constexpr int OTLP_F_ERROR_MESSAGE    = 2;
 
 typedef struct {
     uint64_t rejected;

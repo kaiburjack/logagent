@@ -17,7 +17,7 @@ static yaml_node *parse(const char *text)
 static void reject(const char *text, int want_line)
 {
     yaml_node *n = parse(text);
-    CHECK(n == NULL);
+    CHECK(n == nullptr);
     if (n)
         return;
     CHECK(g_err.msg[0] != '\0');
@@ -28,7 +28,7 @@ static void reject(const char *text, int want_line)
 static const char *scalar_of(yaml_node *map, const char *key)
 {
     yaml_node  *n = yaml_map_get(map, key);
-    const char *s = NULL;
+    const char *s = nullptr;
     if (n)
         yaml_as_string(n, &s);
     return s;
@@ -37,7 +37,7 @@ static const char *scalar_of(yaml_node *map, const char *key)
 static void test_flat_map(void)
 {
     yaml_node *n = parse("a: 1\nb: two\nc: three words here\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (!n)
         return;
     CHECK(n->kind == YAML_MAP);
@@ -46,7 +46,7 @@ static void test_flat_map(void)
     CHECK_STR(scalar_of(n, "b"), "two");
     /* A plain scalar owns the rest of its line, spaces and all. */
     CHECK_STR(scalar_of(n, "c"), "three words here");
-    CHECK(yaml_map_get(n, "missing") == NULL);
+    CHECK(yaml_map_get(n, "missing") == nullptr);
 }
 
 static void test_nested_map(void)
@@ -56,7 +56,7 @@ static void test_nested_map(void)
                          "  nested:\n"
                          "    deep: yes\n"
                          "other: 1\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (!n)
         return;
 
@@ -75,7 +75,7 @@ static void test_nested_map(void)
 static void test_block_sequence(void)
 {
     yaml_node *n = parse("keys:\n  - one\n  - two\n  - three\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (!n)
         return;
 
@@ -97,7 +97,7 @@ static void test_sequence_of_maps(void)
                          "    type: loki\n"
                          "  - name: gcp\n"
                          "    type: cloud_logging\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (!n)
         return;
 
@@ -120,7 +120,7 @@ static void test_nested_block_in_sequence(void)
                          "      namespace: kube-system\n"
                          "    sinks:\n"
                          "      - loki\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (!n)
         return;
 
@@ -146,7 +146,7 @@ static void test_flow_collections(void)
                          "empty_map: {}\n"
                          "empty_seq: []\n"
                          "nested: { a: [1, 2], b: { c: d } }\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (!n)
         return;
 
@@ -183,7 +183,7 @@ static void test_quoting_and_comments(void)
                          "\n"
                          "   # indented comment on its own line\n"
                          "after: 1\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (!n)
         return;
 
@@ -203,7 +203,7 @@ static void test_conversions(void)
 {
     yaml_node *n = parse("t: true\nf: no\nnum: 1_000\nsize: 64KB\ndur: 250ms\nbad: hello\n"
                          "und: _\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (!n)
         return;
 
@@ -229,11 +229,11 @@ static void test_conversions(void)
 static void test_unused_keys(void)
 {
     yaml_node *n = parse("known: 1\ntypo: 2\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (!n)
         return;
 
-    const char *key  = NULL;
+    const char *key  = nullptr;
     int         line = 0;
 
     /* Before anything is read, the first key is unused. */
@@ -252,15 +252,15 @@ static void test_unused_keys(void)
 static void test_empty_documents(void)
 {
     yaml_node *n = parse("");
-    CHECK(n != NULL && n->kind == YAML_MAP && n->u.map.count == 0);
+    CHECK(n != nullptr && n->kind == YAML_MAP && n->u.map.count == 0);
 
     n = parse("# only a comment\n\n   \n");
-    CHECK(n != NULL && n->kind == YAML_MAP && n->u.map.count == 0);
+    CHECK(n != nullptr && n->kind == YAML_MAP && n->u.map.count == 0);
 
     /* A leading document marker is tolerated even though multiple documents
      * are not. */
     n = parse("---\na: 1\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (n)
         CHECK_STR(scalar_of(n, "a"), "1");
 }
@@ -291,15 +291,15 @@ static void test_nul_byte(void)
     static const char doc[] = "a: 1\nb\0hidden: 2\n";
 
     arena_reset(&g_arena);
-    CHECK(yaml_parse(&g_arena, doc, sizeof(doc) - 1, &g_err) == NULL);
-    CHECK(strstr(g_err.msg, "NUL") != NULL);
+    CHECK(yaml_parse(&g_arena, doc, sizeof(doc) - 1, &g_err) == nullptr);
+    CHECK(strstr(g_err.msg, "NUL") != nullptr);
     CHECK_U64((uint64_t)g_err.line, 2);
 
     /* A NUL as the very last byte counts too: a document is its length, not
      * the string a reader might mistake it for. */
     static const char tail[] = "a: 1\n\0";
     arena_reset(&g_arena);
-    CHECK(yaml_parse(&g_arena, tail, sizeof(tail) - 1, &g_err) == NULL);
+    CHECK(yaml_parse(&g_arena, tail, sizeof(tail) - 1, &g_err) == nullptr);
 }
 
 /* A pattern that reaches deep enough to hit the nesting cap must be refused
@@ -308,18 +308,18 @@ static void test_depth_limit(void)
 {
     buf b = BUF_INIT;
     for (int i = 0; i < 60; i++)
-        buf_puts(&b, "[");
-    buf_puts(&b, "x");
+        MUST_OK(buf_puts(&b, "["));
+    MUST_OK(buf_puts(&b, "x"));
     for (int i = 0; i < 60; i++)
-        buf_puts(&b, "]");
+        MUST_OK(buf_puts(&b, "]"));
 
     buf doc = BUF_INIT;
-    buf_puts(&doc, "a: ");
-    buf_append(&doc, b.p, b.len);
-    buf_putc(&doc, '\n');
+    MUST_OK(buf_puts(&doc, "a: "));
+    MUST_OK(buf_append(&doc, b.p, b.len));
+    MUST_OK(buf_putc(&doc, '\n'));
 
     arena_reset(&g_arena);
-    CHECK(yaml_parse(&g_arena, doc.p, doc.len, &g_err) == NULL);
+    CHECK(yaml_parse(&g_arena, doc.p, doc.len, &g_err) == nullptr);
 
     buf_free(&b);
     buf_free(&doc);
@@ -335,10 +335,10 @@ static void test_depth_limit(void)
 static void test_byte_order_mark(void)
 {
     yaml_node *n = parse("\xEF\xBB\xBF" "input:\n  pods_dir: /a\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (n) {
         yaml_node *in = yaml_map_get(n, "input");
-        CHECK(in != NULL);
+        CHECK(in != nullptr);
         if (in)
             CHECK_STR(scalar_of(in, "pods_dir"), "/a");
     }
@@ -347,23 +347,23 @@ static void test_byte_order_mark(void)
      * content, and stripping a second would corrupt a value that legitimately
      * begins with U+FEFF. */
     n = parse("a: \xEF\xBB\xBF" "b\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (n)
         CHECK_STR(scalar_of(n, "a"), "\xEF\xBB\xBF" "b");
 
     n = parse("\xEF\xBB\xBF" "\xEF\xBB\xBF" "a: 1\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (n)
         CHECK_STR(scalar_of(n, "\xEF\xBB\xBF" "a"), "1");
 
     /* A document that is nothing but a BOM is an empty document, not a parse
      * error and not a one-key map named "". */
     n = parse("\xEF\xBB\xBF");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
 
     /* And a truncated one is left alone rather than half-eaten. */
     n = parse("\xEF\xBB" "a: 1\n");
-    CHECK(n != NULL);
+    CHECK(n != nullptr);
     if (n)
         CHECK_STR(scalar_of(n, "\xEF\xBB" "a"), "1");
 }

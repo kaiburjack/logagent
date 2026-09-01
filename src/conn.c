@@ -29,9 +29,9 @@
 #  include <mbedtls/x509_crt.h>
 #endif
 
-#define CONN_HOST_MAX       256
-#define CONN_ERR_MAX        192
-#define CONN_DEFAULT_TIMEOUT 10000u
+static constexpr int CONN_HOST_MAX             = 256;
+static constexpr int CONN_ERR_MAX              = 192;
+static constexpr unsigned CONN_DEFAULT_TIMEOUT = 10000u;
 
 /* ------------------------------------------------------------------ DNS --
  *
@@ -46,9 +46,9 @@
  * resolver in the design notes is worth writing.
  */
 
-#define DNS_CACHE_SIZE 8
-#define DNS_TTL_MS     60000u
-#define DNS_SLOW_MS    250u
+static constexpr int DNS_CACHE_SIZE   = 8;
+static constexpr unsigned DNS_TTL_MS  = 60000u;
+static constexpr unsigned DNS_SLOW_MS = 250u;
 
 typedef struct {
     char                    host[CONN_HOST_MAX];
@@ -81,8 +81,8 @@ static void dns_metrics_init(void)
     g_dns_metrics.block_ms =
         metrics_series(metrics_define("logagent_dns_block_ms_total", METRIC_COUNTER,
                                       "Milliseconds the event loop spent inside getaddrinfo.",
-                                      NULL),
-                       NULL);
+                                      nullptr),
+                       nullptr);
 }
 
 static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage *out,
@@ -111,7 +111,7 @@ static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage 
         .ai_protocol = IPPROTO_TCP,
         .ai_flags    = AI_ADDRCONFIG,
     };
-    struct addrinfo *res = NULL;
+    struct addrinfo *res = nullptr;
 
     uint64_t started = now_mono_ms();
     int      rc      = getaddrinfo(host, portstr, &hints, &res);
@@ -184,7 +184,7 @@ struct conn {
 #endif
 };
 
-static void fail(conn *c, const char *fmt, ...) LA_PRINTF(2, 3);
+LA_PRINTF(2, 3) static void fail(conn *c, const char *fmt, ...);
 
 static void fail(conn *c, const char *fmt, ...)
 {
@@ -344,7 +344,7 @@ static bool tls_start(conn *c)
             return false;
         }
         mbedtls_ssl_conf_authmode(&c->ssl_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-        mbedtls_ssl_conf_ca_chain(&c->ssl_conf, &c->ca, NULL);
+        mbedtls_ssl_conf_ca_chain(&c->ssl_conf, &c->ca, nullptr);
     }
 
     mbedtls_ssl_conf_rng(&c->ssl_conf, mbedtls_ctr_drbg_random, &g_drbg);
@@ -368,7 +368,7 @@ static bool tls_start(conn *c)
         fail(c, "TLS hostname: %s", tls_strerror(ret));
         return false;
     }
-    mbedtls_ssl_set_bio(&c->ssl, c, bio_send, bio_recv, NULL);
+    mbedtls_ssl_set_bio(&c->ssl, c, bio_send, bio_recv, nullptr);
     return true;
 }
 
@@ -475,7 +475,7 @@ conn *conn_new(evloop *l, const conn_config *cfg, conn_event_fn cb, void *ud)
 {
     conn *c = calloc(1, sizeof(*c));
     if (!c)
-        return NULL;
+        return nullptr;
 
     c->loop  = l;
     c->cb    = cb;
@@ -500,7 +500,7 @@ conn *conn_new(evloop *l, const conn_config *cfg, conn_event_fn cb, void *ud)
 oom:
     free(c->ca_file);
     free(c);
-    return NULL;
+    return nullptr;
 }
 
 void conn_free(conn *c)
@@ -530,7 +530,7 @@ void conn_close(conn *c)
     c->want_write    = false;
     c->io_want_read  = false;
     c->io_want_write = false;
-    c->pending_ptr   = NULL;
+    c->pending_ptr   = nullptr;
     c->pending_len   = 0;
 }
 
@@ -719,7 +719,7 @@ ssize_t conn_write(conn *c, const void *p, size_t n)
     if (c->tls) {
         int ret = mbedtls_ssl_write(&c->ssl, p, n);
         if (ret > 0) {
-            c->pending_ptr   = NULL;
+            c->pending_ptr   = nullptr;
             c->io_want_read  = false;
             c->io_want_write = false;
             return ret;
@@ -739,7 +739,7 @@ ssize_t conn_write(conn *c, const void *p, size_t n)
 
     ssize_t r = send(c->fd, p, n, MSG_NOSIGNAL);
     if (r > 0) {
-        c->pending_ptr = NULL;
+        c->pending_ptr = nullptr;
         return r;
     }
     if (r < 0 && (errno_would_block(errno) || errno == EINTR)) {

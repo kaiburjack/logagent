@@ -30,7 +30,6 @@
 #ifndef LOGAGENT_H2_H
 #define LOGAGENT_H2_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -117,12 +116,12 @@ uint64_t h2_tick(h2_client *hc, uint64_t now_ms);
 /* Drops the connection without calling `done`. */
 void h2_disconnect(h2_client *hc);
 
-/* The last value for `name`, or NULL. Last rather than first because a trailer
+/* The last value for `name`, or nullptr. Last rather than first because a trailer
  * is allowed to restate a header and the trailer is the one that decided. */
 const char *h2_header_last(const h2_response *r, const char *name);
 
 /* Whether this build can speak HTTP/2 at all. False in a build without
- * nghttp2, where h2_new() returns NULL. */
+ * nghttp2, where h2_new() returns nullptr. */
 bool h2_available(void);
 
 #endif /* LOGAGENT_H2_H */

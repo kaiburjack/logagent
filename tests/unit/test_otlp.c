@@ -164,7 +164,7 @@ static void test_hex_id_rejects(void)
     CHECK(!otlp_hex_id("4bf92f3577b34da6a3ce929d0e0e47360", 33, id, OTLP_TRACE_ID_LEN));
     CHECK(!otlp_hex_id("00f067aa0ba902b", 15, id, OTLP_SPAN_ID_LEN));
     CHECK(!otlp_hex_id("", 0, id, OTLP_TRACE_ID_LEN));
-    CHECK(!otlp_hex_id(NULL, 32, id, OTLP_TRACE_ID_LEN));
+    CHECK(!otlp_hex_id(nullptr, 32, id, OTLP_TRACE_ID_LEN));
 
     /* A span id where a trace id was wanted: right hex, wrong width. */
     CHECK(!otlp_hex_id("00f067aa0ba902b7", 16, id, OTLP_TRACE_ID_LEN));
@@ -224,12 +224,12 @@ static void test_response(void)
     buf         b = BUF_INIT;
 
     /* The ordinary answer, and the one a 204 gives: no body at all. */
-    CHECK(otlp_response_read(NULL, 0, &res));
+    CHECK(otlp_response_read(nullptr, 0, &res));
     CHECK_U64(res.rejected, 0);
     CHECK_STR(res.message, "");
 
     /* A response present but empty says the same thing. */
-    put_response(&b, false, false, 0, NULL);
+    put_response(&b, false, false, 0, nullptr);
     CHECK(otlp_response_read(b.p, b.len, &res));
     CHECK_U64(res.rejected, 0);
 
@@ -246,7 +246,7 @@ static void test_response(void)
     CHECK_STR(res.message, "17 log records were rejected");
 
     /* A count with no message, and a message with no count. */
-    put_response(&b, true, true, 3, NULL);
+    put_response(&b, true, true, 3, nullptr);
     CHECK(otlp_response_read(b.p, b.len, &res));
     CHECK_U64(res.rejected, 3);
     CHECK_STR(res.message, "");
@@ -548,7 +548,7 @@ static void test_group_past_the_varint_boundary(void)
         CHECK_U64(otlp_put_kv(&resource, OTLP_F_RESOURCE_ATTRIBUTES, "a", 1, "b", 1), 0);
 
         char *payload = malloc(SIZES[c]);
-        CHECK(payload != NULL);
+        CHECK(payload != nullptr);
         if (!payload)
             return;
         memset(payload, 'z', SIZES[c]);
@@ -594,7 +594,7 @@ static void test_group_past_the_varint_boundary(void)
 static void test_group_empty_runs(void)
 {
     buf out = BUF_INIT;
-    CHECK_U64(otlp_put_group(&out, NULL, 0, NULL, 0, NULL, 0), 0);
+    CHECK_U64(otlp_put_group(&out, nullptr, 0, nullptr, 0, nullptr, 0), 0);
 
     struct walked w;
     CHECK(walk_request(out.p, out.len, &w));
@@ -623,7 +623,7 @@ static void test_scope(void)
     CHECK_U64(otlp_put_scope(&b, "logagent", ""), 0);
     CHECK_U64(b.len, 10);
     buf_reset(&b);
-    CHECK_U64(otlp_put_scope(&b, "logagent", NULL), 0);
+    CHECK_U64(otlp_put_scope(&b, "logagent", nullptr), 0);
     CHECK_U64(b.len, 10);
 
     buf_free(&b);

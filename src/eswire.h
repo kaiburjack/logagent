@@ -23,23 +23,22 @@
 #ifndef LOGAGENT_ESWIRE_H
 #define LOGAGENT_ESWIRE_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include "config.h"
 
 /* Elasticsearch refuses an index name longer than 255 bytes. */
-#define ES_INDEX_MAX 256
+static constexpr int ES_INDEX_MAX = 256;
 
 /* Placeholders in one template. Eight is far past useful: every one of them
  * multiplies the number of indices, and the number of shards with it. */
-#define ES_INDEX_SEGMENTS 8
+static constexpr int ES_INDEX_SEGMENTS = 8;
 
 /* One placeholder per bit of SINK_LABEL_*, addressed by the bit's position so
  * that the vocabulary is defined in exactly one place -- config.h -- and this
  * file cannot drift from it. */
-#define ES_INDEX_VALUES 9
+static constexpr int ES_INDEX_VALUES = 9;
 
 typedef struct {
     /* A literal run, and then the value that follows it. `value` indexes the
@@ -70,7 +69,7 @@ bool es_index_compile(es_index *ix, const char *tmpl, char *err, size_t errcap);
 void es_index_free(es_index *ix);
 
 /* Renders into `dst`, returning the length. `values` is indexed by a
- * SINK_LABEL_* bit's position and any entry may be NULL or empty.
+ * SINK_LABEL_* bit's position and any entry may be nullptr or empty.
  *
  * Substituted values are folded into what Elasticsearch accepts in an index
  * name -- lowercase, and anything outside [a-z0-9._-] becomes '-' -- because

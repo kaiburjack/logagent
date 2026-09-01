@@ -27,7 +27,6 @@
 #ifndef LOGAGENT_K8S_H
 #define LOGAGENT_K8S_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "loop.h"
@@ -74,11 +73,11 @@ typedef struct {
      * to paginate. */
     bool all_nodes;
 
-    /* "host:port". NULL means $KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT,
+    /* "host:port". nullptr means $KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT,
      * and failing that kubernetes.default.svc:443. */
     const char *endpoint;
 
-    /* NULL means the projected service-account paths, which is what a pod
+    /* nullptr means the projected service-account paths, which is what a pod
      * always has. A token is re-read on every connection because projected
      * tokens are rotated under the pod. */
     const char *ca_file;
@@ -90,7 +89,7 @@ typedef struct {
     uint32_t max_labels_per_pod; /* beyond this the rest are dropped */
     uint32_t max_pods;
 
-    /* The resource being watched. NULL means pods: path "/api/v1/pods",
+    /* The resource being watched. nullptr means pods: path "/api/v1/pods",
      * described as "pods" in every log line, remembered in an internal
      * podcache, counted under the logagent_k8s_* metric names. A second
      * instance watching something else must fill all four of the fields
@@ -140,7 +139,7 @@ uint64_t k8s_stale_seconds(const k8s *k, uint64_t now_ms);
 void k8s_pod_meta(k8s *k, pod_meta *out);
 
 /* The cache this client fills. The control plane needs it to serve snapshots
- * and to be told about changes; nothing else should reach in here. NULL when
+ * and to be told about changes; nothing else should reach in here. nullptr when
  * the instance feeds an external sink. */
 podcache *k8s_podcache(k8s *k);
 

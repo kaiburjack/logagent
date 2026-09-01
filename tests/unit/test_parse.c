@@ -20,13 +20,13 @@ static const log_field *field(const parsed_line *pl, const char *key)
         if (pl->fields[i].key_len == n && memcmp(pl->fields[i].key, key, n) == 0)
             return &pl->fields[i];
     }
-    return NULL;
+    return nullptr;
 }
 
 static void check_field(const parsed_line *pl, const char *key, const char *want)
 {
     const log_field *f = field(pl, key);
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (f)
         CHECK_MEM(f->val, f->val_len, want);
 }
@@ -45,7 +45,7 @@ static void test_plain_line_untouched(void)
     /* Nothing at all, message included: a parser that declined the line must
      * not leave anything behind for the next one to mistake for its own work.
      * The caller supplies the line as the message; see pipeline.c. */
-    CHECK(pl.msg == NULL);
+    CHECK(pl.msg == nullptr);
     CHECK_U64(pl.msg_len, 0);
     CHECK(!pl.has_ts);
     CHECK(pl.severity == LOG_SEV_UNKNOWN);
@@ -61,7 +61,7 @@ static void test_not_an_object(void)
     /* Malformed JSON that starts with '{' is declined like anything else, and
      * the caller ships it verbatim. */
     CHECK(!run("{broken", &pl));
-    CHECK(pl.msg == NULL);
+    CHECK(pl.msg == nullptr);
 }
 
 static void test_lifts_message_severity_time(void)
@@ -209,7 +209,7 @@ static void test_field_lifting(void)
     check_field(&pl, "user", "ada");
     check_field(&pl, "count", "42");
     check_field(&pl, "ok", "true");
-    CHECK(field(&pl, "nil") == NULL);
+    CHECK(field(&pl, "nil") == nullptr);
     /* Objects and arrays are rendered back to compact JSON. */
     check_field(&pl, "nested", "{\"a\":1}");
     check_field(&pl, "list", "[1,2]");
@@ -234,7 +234,7 @@ static void test_lift_nulls(void)
     /* Off, which is the default. */
     CHECK(run(doc, &pl));
     CHECK_U64(pl.field_count, 2);
-    CHECK(field(&pl, "a") == NULL);
+    CHECK(field(&pl, "a") == nullptr);
     check_field(&pl, "b", "1");
     /* The string that spells it is a string, and survives. */
     check_field(&pl, "c", "null");
@@ -270,7 +270,7 @@ static void test_field_limits(void)
     CHECK_U64(pl.field_count, 2);
     check_field(&pl, "a", "1");
     check_field(&pl, "b", "2");
-    CHECK(field(&pl, "c") == NULL);
+    CHECK(field(&pl, "c") == nullptr);
 
     setup();
     g_cfg.max_field_bytes = 8;
@@ -283,7 +283,7 @@ static void test_field_limits(void)
     g_cfg.max_field_bytes = 6;
     CHECK(run("{\"k\":\"a\\u00e9\\u00e9\\u00e9\"}", &pl));
     const log_field *f = field(&pl, "k");
-    CHECK(f != NULL);
+    CHECK(f != nullptr);
     if (f) {
         CHECK_MEM(f->val, f->val_len, "a\xC3\xA9...");
     }
@@ -296,7 +296,7 @@ static void test_disabled_and_oversized(void)
     parsed_line pl;
     CHECK(!run("{\"msg\":\"hi\"}", &pl));
     CHECK(!pl.matched);
-    CHECK(pl.msg == NULL);
+    CHECK(pl.msg == nullptr);
 
     setup();
     g_cfg.max_line_bytes = 4;
@@ -320,7 +320,7 @@ static void test_wrong_typed_keys(void)
     CHECK(run("{\"msg\":{\"a\":1},\"x\":1}", &pl));
     CHECK_MEM(pl.msg, pl.msg_len, "{\"msg\":{\"a\":1},\"x\":1}");
     /* Still consumed, so it does not turn up twice. */
-    CHECK(field(&pl, "msg") == NULL);
+    CHECK(field(&pl, "msg") == nullptr);
     check_field(&pl, "x", "1");
 }
 

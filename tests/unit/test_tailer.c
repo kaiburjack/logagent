@@ -78,7 +78,7 @@ static source *feed_file(tailer *t, const char *content, char *path_out)
     source *src = source_new("/var/log/pods/default_web-1_11111111-2222-3333-4444-555555555555/"
                              "app/0.log",
                              1, 2, 8);
-    CHECK(src != NULL);
+    CHECK(src != nullptr);
     src->fd = open(path, O_RDONLY);
     CHECK(src->fd >= 0);
     if (path_out)
@@ -93,7 +93,7 @@ static source *feed_file(tailer *t, const char *content, char *path_out)
 /* Writes `content` to a scratch file and pumps it dry through `t`. */
 static source *feed(tailer *t, const char *content)
 {
-    return feed_file(t, content, NULL);
+    return feed_file(t, content, nullptr);
 }
 
 static void tailer_for(tailer *t, sink *s, const multiline_rule *r)
@@ -110,7 +110,7 @@ static void test_partial_reassembles_across_reads(void)
 {
     tailer t;
     sink   s;
-    tailer_for(&t, &s, NULL);
+    tailer_for(&t, &s, nullptr);
     source *src = feed(&t, TS " stdout P part-one \n" TS " stdout P part-two \n" TS
                            " stdout F part-three\n" TS " stdout F separate\n");
     CHECK_U64((uint64_t)s.n, 2);
@@ -129,7 +129,7 @@ static void test_partial_streams_stay_apart(void)
 {
     tailer t;
     sink   s;
-    tailer_for(&t, &s, NULL);
+    tailer_for(&t, &s, nullptr);
     source *src = feed(&t, TS " stdout P big-head \n" TS " stderr F interloper\n" TS
                            " stdout F big-tail\n");
     CHECK_U64((uint64_t)s.n, 2);
@@ -149,7 +149,7 @@ static void test_flush_emits_each_streams_partial(void)
 {
     tailer t;
     sink   s;
-    tailer_for(&t, &s, NULL);
+    tailer_for(&t, &s, nullptr);
     source *src = feed(&t, TS " stdout P out-half \n" TS " stderr P err-half \n");
     CHECK_U64((uint64_t)s.n, 0);
     CHECK(tailer_has_buffered(src));
@@ -384,7 +384,7 @@ static void test_refused_line_arrives_exactly_once(void)
 {
     tailer t;
     sink   s;
-    tailer_for(&t, &s, NULL);
+    tailer_for(&t, &s, nullptr);
     s.refuse    = 1;
     source *src = feed(&t, TS " stdout F only line\n");
     pump_dry(&t, src); /* the retry, now accepted */
@@ -422,7 +422,7 @@ static void test_refused_partial_close_not_doubled(void)
 {
     tailer t;
     sink   s;
-    tailer_for(&t, &s, NULL);
+    tailer_for(&t, &s, nullptr);
     s.refuse    = 1;
     source *src = feed(&t, TS " stdout P big-head \n" TS " stdout F big-tail\n");
     pump_dry(&t, src);
@@ -551,7 +551,7 @@ static void test_shrunken_file_restarts(void)
     tailer t;
     sink   s;
     char   path[64];
-    tailer_for(&t, &s, NULL);
+    tailer_for(&t, &s, nullptr);
     source *src = feed_file(&t, TS " stdout F before one\n" TS " stdout F before two\n", path);
     CHECK_U64((uint64_t)s.n, 2);
 

@@ -36,22 +36,22 @@ static json_value *value_new(jparser *p, json_kind kind)
      * node is returned to anybody. */
     json_value *v = p->pending;
     if (v)
-        p->pending = NULL;
+        p->pending = nullptr;
     else
         v = arena_alloc(p->a, sizeof(*v));
     if (!v) {
         p->failed = true;
-        return NULL;
+        return nullptr;
     }
     v->kind = kind;
     switch (kind) {
     case JSON_OBJECT:
-        v->u.obj.first = NULL;
-        v->u.obj.last  = NULL;
+        v->u.obj.first = nullptr;
+        v->u.obj.last  = nullptr;
         v->u.obj.count = 0;
         break;
     case JSON_ARRAY:
-        v->u.arr.items = NULL;
+        v->u.arr.items = nullptr;
         v->u.arr.count = 0;
         v->u.arr.cap   = 0;
         break;
@@ -153,8 +153,8 @@ static size_t utf8_encode(uint32_t cp, char *out)
  * can light up because the lane *below* it matched. That can only ever add a
  * bit above a real one, never below, so the lowest set lane is always a true
  * match -- which is the only thing read out of the mask. */
-#define SWAR_ONES  0x0101010101010101ull
-#define SWAR_HIGHS 0x8080808080808080ull
+static constexpr unsigned long long SWAR_ONES  = 0x0101010101010101ull;
+static constexpr unsigned long long SWAR_HIGHS = 0x8080808080808080ull;
 
 static inline uint64_t swar_has_byte(uint64_t v, unsigned char c)
 {
@@ -401,7 +401,7 @@ static json_value *parse_number(jparser *p)
         p->i++;
 
     if (p->i >= p->len || p->s[p->i] < '0' || p->s[p->i] > '9')
-        return NULL;
+        return nullptr;
     if (p->s[p->i] == '0')
         p->i++;
     else
@@ -413,7 +413,7 @@ static json_value *parse_number(jparser *p)
         is_int = false;
         p->i++;
         if (p->i >= p->len || p->s[p->i] < '0' || p->s[p->i] > '9')
-            return NULL;
+            return nullptr;
         while (p->i < p->len && p->s[p->i] >= '0' && p->s[p->i] <= '9')
             p->i++;
     }
@@ -423,7 +423,7 @@ static json_value *parse_number(jparser *p)
         if (p->i < p->len && (p->s[p->i] == '+' || p->s[p->i] == '-'))
             p->i++;
         if (p->i >= p->len || p->s[p->i] < '0' || p->s[p->i] > '9')
-            return NULL;
+            return nullptr;
         while (p->i < p->len && p->s[p->i] >= '0' && p->s[p->i] <= '9')
             p->i++;
     }
@@ -433,7 +433,7 @@ static json_value *parse_number(jparser *p)
 
     json_value *v = value_new(p, JSON_NUMBER);
     if (!v)
-        return NULL;
+        return nullptr;
     v->u.num.raw     = raw;
     v->u.num.raw_len = n;
     /* Written on every path: the node is no longer zeroed at birth, so a
@@ -455,7 +455,7 @@ double json_number_double(const json_value *v)
     size_t n = v->u.num.raw_len < sizeof(text) - 1 ? v->u.num.raw_len : sizeof(text) - 1;
     memcpy(text, v->u.num.raw, n);
     text[n] = '\0';
-    return strtod(text, NULL);
+    return strtod(text, nullptr);
 }
 
 /* --------------------------------------------------------------- values -- */
@@ -464,7 +464,7 @@ static json_value *parse_array(jparser *p, int depth)
 {
     json_value *v = value_new(p, JSON_ARRAY);
     if (!v)
-        return NULL;
+        return nullptr;
     p->i++; /* '[' */
 
     skip_ws(p);
@@ -476,14 +476,14 @@ static json_value *parse_array(jparser *p, int depth)
     for (;;) {
         json_value *item = parse_value(p, depth + 1);
         if (!item)
-            return NULL;
+            return nullptr;
 
         if (v->u.arr.count == v->u.arr.cap) {
             uint32_t     cap = v->u.arr.cap ? v->u.arr.cap * 2 : 8;
             json_value **arr = arena_alloc(p->a, (size_t)cap * sizeof(*arr));
             if (!arr) {
                 p->failed = true;
-                return NULL;
+                return nullptr;
             }
             if (v->u.arr.count)
                 memcpy(arr, v->u.arr.items, v->u.arr.count * sizeof(*arr));
@@ -502,7 +502,7 @@ static json_value *parse_array(jparser *p, int depth)
             p->i++;
             return v;
         }
-        return NULL;
+        return nullptr;
     }
 }
 
@@ -510,7 +510,7 @@ static json_value *parse_object(jparser *p, int depth)
 {
     json_value *v = value_new(p, JSON_OBJECT);
     if (!v)
-        return NULL;
+        return nullptr;
     p->i++; /* '{' */
 
     skip_ws(p);
@@ -524,17 +524,17 @@ static json_value *parse_object(jparser *p, int depth)
         const char *key;
         size_t      key_len;
         if (!parse_string(p, &key, &key_len))
-            return NULL;
+            return nullptr;
 
         skip_ws(p);
         if (p->i >= p->len || p->s[p->i] != ':')
-            return NULL;
+            return nullptr;
         p->i++;
 
         member_slot *slot = arena_alloc(p->a, sizeof(*slot));
         if (!slot) {
             p->failed = true;
-            return NULL;
+            return nullptr;
         }
 
         /* Offered to the value about to be parsed. A scalar takes it; a nested
@@ -543,15 +543,15 @@ static json_value *parse_object(jparser *p, int depth)
          * before value_new() must not leave it for somebody else. */
         p->pending        = &slot->v;
         json_value *val   = parse_value(p, depth + 1);
-        p->pending        = NULL;
+        p->pending        = nullptr;
         if (!val)
-            return NULL;
+            return nullptr;
 
         json_member *m = &slot->m;
         m->key     = key;
         m->key_len = key_len;
         m->value   = val;
-        m->next    = NULL;
+        m->next    = nullptr;
         if (v->u.obj.last)
             v->u.obj.last->next = m;
         else
@@ -568,7 +568,7 @@ static json_value *parse_object(jparser *p, int depth)
             p->i++;
             return v;
         }
-        return NULL;
+        return nullptr;
     }
 }
 
@@ -576,11 +576,11 @@ static json_value *parse_value(jparser *p, int depth)
 {
     if (depth > JSON_MAX_DEPTH) {
         p->failed = true;
-        return NULL;
+        return nullptr;
     }
     skip_ws(p);
     if (p->i >= p->len)
-        return NULL;
+        return nullptr;
 
     switch (p->s[p->i]) {
     case '{':
@@ -591,17 +591,17 @@ static json_value *parse_value(jparser *p, int depth)
         const char *s;
         size_t      n;
         if (!parse_string(p, &s, &n))
-            return NULL;
+            return nullptr;
         json_value *v = value_new(p, JSON_STRING);
         if (!v)
-            return NULL;
+            return nullptr;
         v->u.str.s   = s;
         v->u.str.len = n;
         return v;
     }
     case 't':
         if (!literal(p, "true", 4))
-            return NULL;
+            return nullptr;
         {
             json_value *v = value_new(p, JSON_BOOL);
             if (v)
@@ -610,7 +610,7 @@ static json_value *parse_value(jparser *p, int depth)
         }
     case 'f':
         if (!literal(p, "false", 5))
-            return NULL;
+            return nullptr;
         {
             json_value *v = value_new(p, JSON_BOOL);
             if (v)
@@ -618,7 +618,7 @@ static json_value *parse_value(jparser *p, int depth)
             return v;
         }
     case 'n':
-        return literal(p, "null", 4) ? value_new(p, JSON_NULL) : NULL;
+        return literal(p, "null", 4) ? value_new(p, JSON_NULL) : nullptr;
     default:
         return parse_number(p);
     }
@@ -630,9 +630,9 @@ json_value *json_parse(arena *a, const char *text, size_t len)
 
     json_value *v = parse_value(&p, 0);
     if (!v)
-        return NULL;
+        return nullptr;
     skip_ws(&p);
-    return p.i == p.len ? v : NULL; /* trailing bytes mean it was not JSON */
+    return p.i == p.len ? v : nullptr; /* trailing bytes mean it was not JSON */
 }
 
 json_value *json_parse_object(arena *a, const char *text, size_t len)
@@ -643,22 +643,22 @@ json_value *json_parse_object(arena *a, const char *text, size_t len)
     while (i < len && (text[i] == ' ' || text[i] == '\t'))
         i++;
     if (i >= len || text[i] != '{')
-        return NULL;
+        return nullptr;
 
     json_value *v = json_parse(a, text, len);
-    return (v && v->kind == JSON_OBJECT) ? v : NULL;
+    return (v && v->kind == JSON_OBJECT) ? v : nullptr;
 }
 
 const json_value *json_object_get(const json_value *v, const char *key)
 {
     if (!v || v->kind != JSON_OBJECT)
-        return NULL;
+        return nullptr;
     size_t n = strlen(key);
     for (const json_member *m = v->u.obj.first; m; m = m->next) {
         if (m->key_len == n && memcmp(m->key, key, n) == 0)
             return m->value;
     }
-    return NULL;
+    return nullptr;
 }
 
 /* ---------------------------------------------------------------- writer -- */
@@ -715,10 +715,10 @@ int json_write(buf *b, const json_value *v)
 char *jstr_dup(jstr s)
 {
     if (!s.s)
-        return NULL;
+        return nullptr;
     char *p = malloc(s.len + 1);
     if (!p)
-        return NULL;
+        return nullptr;
     memcpy(p, s.s, s.len);
     p[s.len] = '\0';
     return p;

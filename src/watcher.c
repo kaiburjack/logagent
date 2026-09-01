@@ -17,15 +17,16 @@
 #include "util.h"
 
 /* Structural changes anywhere in the tree trigger a rescan. */
-#define DIR_WATCH_MASK (IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM | IN_DELETE_SELF | IN_MOVE_SELF)
+static constexpr uint32_t DIR_WATCH_MASK =
+    IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM | IN_DELETE_SELF | IN_MOVE_SELF;
 /* A tracked file only needs to say "there are new bytes". */
-#define FILE_WATCH_MASK (IN_MODIFY)
+static constexpr uint32_t FILE_WATCH_MASK = IN_MODIFY;
 
 /* How often the loop is woken to look for multiline groups whose flush timeout
  * has passed, and for retired files whose last entry could not be handed over
  * straight away. Four wake-ups a second on an idle node costs nothing and puts
  * a bound on how long a finished stack trace can sit unshipped. */
-#define WATCHER_TICK_MS 250
+static constexpr int WATCHER_TICK_MS = 250;
 
 typedef enum {
     WATCH_NONE = 0,
@@ -205,7 +206,7 @@ static deferred *deferred_find(watcher *w, dev_t dev, ino_t ino, const char *pat
         if (d->dev == dev && d->ino == ino && d->path && strcmp(d->path, path) == 0)
             return &w->deferred_files[i];
     }
-    return NULL;
+    return nullptr;
 }
 
 static bool deferred_add(watcher *w, dev_t dev, ino_t ino, const char *path, uint64_t offset,
@@ -273,7 +274,7 @@ static void deferred_sweep(watcher *w)
  * when no path agrees, which is what inode reuse looks like. */
 static source *find_source(watcher *w, dev_t dev, ino_t ino, const char *path)
 {
-    source *numeric = NULL;
+    source *numeric = nullptr;
     for (uint32_t i = 0; i < w->count; i++) {
         source *s = w->sources[i];
         if (s->dev != dev || s->ino != ino)
@@ -401,7 +402,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
      * attribute the lines to the wrong workload. The path is the other half of
      * the identity. */
     if (existing && existing->path && strcmp(existing->path, path) != 0)
-        existing = NULL;
+        existing = nullptr;
 
     if (existing) {
         existing->seen = true;
@@ -603,10 +604,10 @@ static void scan_container_dir(watcher *w, const char *dir)
     if (!d)
         return;
 
-    add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, NULL);
+    add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
 
     const struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
+    while ((de = readdir(d)) != nullptr) {
         if (de->d_name[0] == '.' || !is_current_log(de->d_name))
             continue;
 
@@ -628,10 +629,10 @@ static void scan_pod_dir(watcher *w, const char *dir)
     if (!d)
         return;
 
-    add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, NULL);
+    add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
 
     const struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
+    while ((de = readdir(d)) != nullptr) {
         if (de->d_name[0] == '.')
             continue;
         char path[PATH_MAX];
@@ -658,9 +659,9 @@ void watcher_scan(watcher *w)
     if (!d) {
         log_warn("watcher: cannot open %s: %s", w->cfg.pods_dir, strerror(errno));
     } else {
-        add_watch(w, w->cfg.pods_dir, DIR_WATCH_MASK, WATCH_DIR, NULL);
+        add_watch(w, w->cfg.pods_dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
         const struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
+        while ((de = readdir(d)) != nullptr) {
             if (de->d_name[0] == '.')
                 continue;
             char path[PATH_MAX];
@@ -1010,7 +1011,7 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
 {
     watcher *w = calloc(1, sizeof(*w));
     if (!w)
-        return NULL;
+        return nullptr;
 
     w->loop = loop;
     w->cfg  = *cfg;
@@ -1019,7 +1020,7 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     w->pods_dir = strdup(cfg->pods_dir);
     if (!w->pods_dir) {
         free(w);
-        return NULL;
+        return nullptr;
     }
     w->cfg.pods_dir = w->pods_dir;
 
@@ -1038,7 +1039,7 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     if (!tailer_init(&w->t, cfg->read_chunk, cfg->max_line_bytes, cfg->max_record_bytes, emit,
                      emit_ud)) {
         free(w);
-        return NULL;
+        return nullptr;
     }
     tailer_set_workload_labels(&w->t, cfg->workload_metrics);
 
@@ -1047,82 +1048,82 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
         log_error("inotify_init1 failed: %s", strerror(errno));
         tailer_free(&w->t);
         free(w);
-        return NULL;
+        return nullptr;
     }
     if (loop_add_fd(loop, w->inotify_fd, EPOLLIN, on_inotify, w) != 0) {
         close(w->inotify_fd);
         tailer_free(&w->t);
         free(w);
-        return NULL;
+        return nullptr;
     }
 
     w->m.files_open = metrics_series(
-        metrics_define("logagent_files_open", METRIC_GAUGE, "Log files currently tracked.", NULL),
-        NULL);
+        metrics_define("logagent_files_open", METRIC_GAUGE, "Log files currently tracked.", nullptr),
+        nullptr);
     w->m.files_discovered =
         metrics_series(metrics_define("logagent_files_discovered_total", METRIC_COUNTER,
-                                      "Log files picked up since start.", NULL),
-                       NULL);
+                                      "Log files picked up since start.", nullptr),
+                       nullptr);
     w->m.files_retired =
         metrics_series(metrics_define("logagent_files_retired_total", METRIC_COUNTER,
-                                      "Log files finished with and closed.", NULL),
-                       NULL);
+                                      "Log files finished with and closed.", nullptr),
+                       nullptr);
     w->m.scans = metrics_series(
-        metrics_define("logagent_scans_total", METRIC_COUNTER, "Full tree rescans.", NULL), NULL);
+        metrics_define("logagent_scans_total", METRIC_COUNTER, "Full tree rescans.", nullptr), nullptr);
     w->m.inotify_events =
         metrics_series(metrics_define("logagent_inotify_events_total", METRIC_COUNTER,
-                                      "inotify events processed.", NULL),
-                       NULL);
+                                      "inotify events processed.", nullptr),
+                       nullptr);
     w->m.open_errors = metrics_series(
         metrics_define("logagent_file_open_errors_total", METRIC_COUNTER,
-                       "Log files that could not be opened.", NULL),
-        NULL);
+                       "Log files that could not be opened.", nullptr),
+        nullptr);
     w->m.watch_errors = metrics_series(
         metrics_define("logagent_watch_errors_total", METRIC_COUNTER,
-                       "inotify watches that could not be established.", NULL),
-        NULL);
+                       "inotify watches that could not be established.", nullptr),
+        nullptr);
     w->m.limit_hits = metrics_series(
         metrics_define("logagent_file_limit_hits_total", METRIC_COUNTER,
-                       "Files skipped because the open-file limit was reached.", NULL),
-        NULL);
+                       "Files skipped because the open-file limit was reached.", nullptr),
+        nullptr);
 
     w->m.filtered = metrics_series(
         metrics_define("logagent_files_filtered", METRIC_GAUGE,
-                       "Files not opened because input.include/exclude ruled them out.", NULL),
-        NULL);
+                       "Files not opened because input.include/exclude ruled them out.", nullptr),
+        nullptr);
     w->m.deferred = metrics_series(
         metrics_define("logagent_files_deferred", METRIC_GAUGE,
                        "Files waiting on pod metadata before a filter can decide about them.",
-                       NULL),
-        NULL);
+                       nullptr),
+        nullptr);
     w->m.shrinks = metrics_series(
         metrics_define("logagent_file_shrinks_total", METRIC_COUNTER,
                        "Files that came back from a restart shorter than the position recorded "
-                       "from them, so the bytes now missing had already been delivered.", NULL),
-        NULL);
+                       "from them, so the bytes now missing had already been delivered.", nullptr),
+        nullptr);
     w->m.unrouted = metrics_series(
         metrics_define("logagent_files_unrouted", METRIC_GAUGE,
                        "Files not read because the rules discard every record they could "
-                       "produce.", NULL),
-        NULL);
+                       "produce.", nullptr),
+        nullptr);
     w->m.retired_unrouted = metrics_series(
         metrics_define("logagent_files_retired_unrouted_total", METRIC_COUNTER,
                        "Files stopped after a rule change left nothing they produce routable.",
-                       NULL),
-        NULL);
+                       nullptr),
+        nullptr);
     w->m.retired_by_filter = metrics_series(
         metrics_define("logagent_files_retired_by_filter_total", METRIC_COUNTER,
                        "Files that stopped being tailed because a filter began to exclude them.",
-                       NULL),
-        NULL);
+                       nullptr),
+        nullptr);
     w->m.collect_off = metrics_series(
         metrics_define("logagent_files_collect_off", METRIC_GAUGE,
-                       "Files not read because a pushed collect rule turns them off.", NULL),
-        NULL);
+                       "Files not read because a pushed collect rule turns them off.", nullptr),
+        nullptr);
     w->m.retired_collect = metrics_series(
         metrics_define("logagent_files_retired_collect_total", METRIC_COUNTER,
-                       "Files stopped because a pushed collect rule turned them off.", NULL),
-        NULL);
+                       "Files stopped because a pushed collect rule turned them off.", nullptr),
+        nullptr);
 
     watcher_scan(w);
     w->scan_timer =

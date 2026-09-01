@@ -34,7 +34,7 @@ void rqueue_free(rqueue *q)
     for (record *r = rqueue_pop(q); r; r = rqueue_pop(q))
         record_release(r);
     free(q->items);
-    q->items = NULL;
+    q->items = nullptr;
     q->cap   = 0;
 }
 
@@ -71,9 +71,9 @@ bool rqueue_push(rqueue *q, record *r)
 record *rqueue_pop(rqueue *q)
 {
     if (rqueue_empty(q))
-        return NULL;
+        return nullptr;
     record *r = q->items[q->head];
-    q->items[q->head] = NULL;
+    q->items[q->head] = nullptr;
     q->head           = (q->head + 1) & (q->cap - 1);
     q->bytes -= record_footprint(r);
     return r;
@@ -81,5 +81,5 @@ record *rqueue_pop(rqueue *q)
 
 record *rqueue_peek(const rqueue *q)
 {
-    return rqueue_empty(q) ? NULL : q->items[q->head];
+    return rqueue_empty(q) ? nullptr : q->items[q->head];
 }

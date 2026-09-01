@@ -47,7 +47,7 @@ static config_overlay *parse(const config *base, const char *text)
 static void reject(const config *base, const char *text, const char *hint)
 {
     config_overlay *o = parse(base, text);
-    CHECK(o == NULL);
+    CHECK(o == nullptr);
     if (o) {
         config_overlay_free(o);
         return;
@@ -71,7 +71,7 @@ static void test_empty_is_the_cleared_overlay(void)
     const char *blank[] = { "", "\n", "   \n\t\n", "overrides: []\n" };
     for (size_t i = 0; i < sizeof(blank) / sizeof(blank[0]); i++) {
         config_overlay *o = parse(base, blank[i]);
-        CHECK(o != NULL);
+        CHECK(o != nullptr);
         if (!o) {
             test_failf(__FILE__, __LINE__, "blank[%zu] was refused: %s", i, g_err);
             continue;
@@ -95,7 +95,7 @@ static void test_rules_are_bound_like_routes(void)
                               "    action: drop\n"
                               "  - match: {label: \"tier=debug\", min_severity: error}\n"
                               "    sinks: [loki]\n");
-    CHECK(o != NULL);
+    CHECK(o != nullptr);
     if (!o) {
         test_failf(__FILE__, __LINE__, "refused: %s", g_err);
         config_free(base);
@@ -120,7 +120,7 @@ static void test_rules_are_bound_like_routes(void)
     /* The text is kept verbatim: it is what the web interface shows back and
      * what the agent writes to disk, and re-serialising it from the parsed
      * rules would quietly rewrite what somebody typed. */
-    CHECK(strstr(config_overlay_text(o), "istio-proxy") != NULL);
+    CHECK(strstr(config_overlay_text(o), "istio-proxy") != nullptr);
     CHECK_U64(config_overlay_text_len(o), strlen(config_overlay_text(o)));
     CHECK(config_overlay_generation(o) != 0);
 
@@ -154,7 +154,7 @@ static void test_a_rule_must_not_match_everything(void)
                               "overrides:\n"
                               "  - match: {namespace: \"*\"}\n"
                               "    action: drop\n");
-    CHECK(o != NULL);
+    CHECK(o != nullptr);
     if (o)
         config_overlay_free(o);
 
@@ -195,7 +195,7 @@ static void test_an_overlay_outlives_the_configuration(void)
                               "overrides:\n"
                               "  - match: {namespace: payments}\n"
                               "    sinks: [loki]\n");
-    CHECK(o != NULL);
+    CHECK(o != nullptr);
     if (!o) {
         config_free(base);
         return;
@@ -212,7 +212,7 @@ static void test_an_overlay_outlives_the_configuration(void)
         CHECK_STR(t->rules[0].match.namespace_, "payments");
         CHECK_U64(t->rules[0].sinks, 1u);
     }
-    CHECK(strstr(config_overlay_text(o), "payments") != NULL);
+    CHECK(strstr(config_overlay_text(o), "payments") != nullptr);
     config_overlay_free(o);
 }
 
@@ -380,7 +380,7 @@ static void test_merge_ranks_three_sources(void)
 static void test_default_catchall_sits_behind_the_bands(void)
 {
     config *c = config_defaults();
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (!c)
         return;
 
@@ -412,7 +412,7 @@ static void test_merge_refuses_what_does_not_fit(void)
     CHECK_U64(n, 99); /* untouched */
 
     /* And a merge with nothing to merge is still a merge. */
-    CHECK(route_merge(&cfg, NULL, out, 1, &n));
+    CHECK(route_merge(&cfg, nullptr, out, 1, &n));
     CHECK_U64(n, 1);
 }
 
@@ -429,7 +429,7 @@ static void test_priority_is_bound_from_the_document(void)
                               "    action: drop\n"
                               "  - match: {namespace: b}\n"
                               "    action: drop\n");
-    CHECK(o != NULL);
+    CHECK(o != nullptr);
     if (!o) {
         test_failf(__FILE__, __LINE__, "refused: %s", g_err);
         config_free(base);
@@ -449,7 +449,7 @@ static void test_priority_is_bound_from_the_document(void)
      * told otherwise: two orderings for one list is one too many. */
     char    err[CONFIG_ERROR_MAX] = { 0 };
     config *c = config_parse(BASE, strlen(BASE), err, sizeof(err));
-    CHECK(c != NULL);
+    CHECK(c != nullptr);
     if (c) {
         CHECK_U64(c->routes.count, 1);
         CHECK_U64(c->routes.rules[0].priority, ROUTE_PRIORITY_STEP);
@@ -461,7 +461,7 @@ static void test_priority_is_bound_from_the_document(void)
         "sinks:\n  - {name: out, type: stdout}\n"
         "routes:\n  - {match: {}, sinks: [out], priority: 5}\n";
     c = config_parse(NUMBERED, sizeof(NUMBERED) - 1, err, sizeof(err));
-    CHECK(c == NULL);
+    CHECK(c == nullptr);
     if (c)
         config_free(c);
     else if (!strstr(err, "priority"))

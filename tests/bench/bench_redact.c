@@ -44,13 +44,13 @@ static void bench(const char *name, const redact_rule *r, const char *line)
     /* Warm up, and learn whether this line masks. */
     const char *msg     = line;
     size_t      msg_len = len;
-    uint32_t    masked  = redact_apply(r, &scratch, &out, &msg, &msg_len, NULL, 0);
+    uint32_t    masked  = redact_apply(r, &scratch, &out, &msg, &msg_len, nullptr, 0);
 
     uint64_t t0 = now_ns();
     for (unsigned i = 0; i < iter; i++) {
         msg     = line;
         msg_len = len;
-        g_sink ^= redact_apply(r, &scratch, &out, &msg, &msg_len, NULL, 0);
+        g_sink ^= redact_apply(r, &scratch, &out, &msg, &msg_len, nullptr, 0);
         arena_reset(&scratch);
     }
     uint64_t dt = now_ns() - t0;

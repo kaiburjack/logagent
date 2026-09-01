@@ -19,7 +19,7 @@
  * agent reading this file counts the line as malformed and says so, where a
  * huge offset would look like a position and be acted on as one. */
 #define CHECKPOINT_SKIP     "skip "
-#define CHECKPOINT_SKIP_LEN (sizeof(CHECKPOINT_SKIP) - 1)
+static constexpr size_t CHECKPOINT_SKIP_LEN = sizeof(CHECKPOINT_SKIP) - 1;
 
 typedef struct {
     dev_t    dev;
@@ -44,7 +44,7 @@ static cp_entry *find(const checkpoint *cp, dev_t dev, ino_t ino)
         if (cp->entries[i].dev == dev && cp->entries[i].ino == ino)
             return &cp->entries[i];
     }
-    return NULL;
+    return nullptr;
 }
 
 static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t offset, const char *path,
@@ -54,7 +54,7 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t offset, c
         uint32_t  cap = cp->cap ? cp->cap * 2 : 64;
         cp_entry *e   = realloc(cp->entries, (size_t)cap * sizeof(*e));
         if (!e)
-            return NULL;
+            return nullptr;
         cp->entries = e;
         cp->cap     = cap;
     }
@@ -65,7 +65,7 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t offset, c
     e->skip     = skip;
     e->path     = strdup(path);
     if (!e->path)
-        return NULL;
+        return nullptr;
     cp->count++;
     return e;
 }
@@ -137,11 +137,11 @@ checkpoint *checkpoint_open(const char *path)
 {
     checkpoint *cp = calloc(1, sizeof(*cp));
     if (!cp)
-        return NULL;
+        return nullptr;
     cp->path = strdup(path);
     if (!cp->path) {
         free(cp);
-        return NULL;
+        return nullptr;
     }
     load(cp);
     return cp;

@@ -45,7 +45,7 @@ static config_logconfig *parse(const config *base, const char *text)
 static void reject(const config *base, const char *text, const char *hint)
 {
     config_logconfig *d = parse(base, text);
-    CHECK(d == NULL);
+    CHECK(d == nullptr);
     if (d) {
         config_logconfig_free(d);
         return;
@@ -68,7 +68,7 @@ static void test_empty_is_the_cleared_document(void)
     const char *blank[] = { "", "\n", "   \n\t\n" };
     for (size_t i = 0; i < sizeof(blank) / sizeof(blank[0]); i++) {
         config_logconfig *d = parse(base, blank[i]);
-        CHECK(d != NULL);
+        CHECK(d != nullptr);
         if (!d) {
             test_failf(__FILE__, __LINE__, "blank[%zu] was refused: %s", i, g_err);
             continue;
@@ -130,7 +130,7 @@ static void test_all_four_sections_bind(void)
                                 "  - origin: payments/checkout\n"
                                 "    match: {namespace: payments, container: gw}\n"
                                 "    mode: istio\n");
-    CHECK(d != NULL);
+    CHECK(d != nullptr);
     if (!d) {
         test_failf(__FILE__, __LINE__, "refused: %s", g_err);
         config_free(base);
@@ -144,7 +144,7 @@ static void test_all_four_sections_bind(void)
         CHECK_STR(t->rules[0].origin, "payments/checkout");
         CHECK_U64(t->rules[0].priority, 40);
         CHECK_U64(t->rules[0].sinks, 1u); /* loki is sink 0 in the base */
-        CHECK(t->rules[0].match.where != NULL);
+        CHECK(t->rules[0].match.where != nullptr);
         CHECK_STR(t->rules[1].match.namespace_, "*");
         CHECK_U64(t->rules[1].priority, 80);
     }
@@ -254,7 +254,7 @@ static void test_collect_is_strict(void)
                                 "collect:\n"
                                 "  - match: {label: noisy=true}\n"
                                 "    collect: false\n");
-    CHECK(d != NULL);
+    CHECK(d != nullptr);
     if (!d)
         test_failf(__FILE__, __LINE__, "refused: %s", g_err);
     config_logconfig_free(d);
@@ -275,7 +275,7 @@ static void test_multiline_may_name_labels_but_not_records(void)
                                 "multiline:\n"
                                 "  - match: {label: app=checkout}\n"
                                 "    mode: python\n");
-    CHECK(d != NULL);
+    CHECK(d != nullptr);
     if (!d)
         test_failf(__FILE__, __LINE__, "refused: %s", g_err);
     config_logconfig_free(d);
@@ -363,7 +363,7 @@ static void test_the_document_outlives_the_configuration(void)
                                 "    priority: 60\n"
                                 "    match: {namespace: payments}\n"
                                 "    sinks: [loki]\n");
-    CHECK(d != NULL);
+    CHECK(d != nullptr);
     if (!d) {
         config_free(base);
         return;
@@ -380,23 +380,23 @@ static void test_the_document_outlives_the_configuration(void)
         CHECK_STR(t->rules[0].origin, "a/b");
         CHECK_U64(t->rules[0].sinks, 1u);
     }
-    CHECK(strstr(config_logconfig_document(d), "payments") != NULL);
+    CHECK(strstr(config_logconfig_document(d), "payments") != nullptr);
     config_logconfig_free(d);
 }
 
 static void test_shape_check_without_a_base(void)
 {
     /* The control plane validating its own compiled output has no agent
-     * configuration; a NULL base takes sink names on trust, like the
+     * configuration; a nullptr base takes sink names on trust, like the
      * overlay's. */
-    config_logconfig *d = parse(NULL,
+    config_logconfig *d = parse(nullptr,
                                 "version: 1\n"
                                 "routes:\n"
                                 "  - origin: a/b\n"
                                 "    priority: 40\n"
                                 "    match: {namespace: a}\n"
                                 "    sinks: [whatever]\n");
-    CHECK(d != NULL);
+    CHECK(d != nullptr);
     if (!d) {
         test_failf(__FILE__, __LINE__, "refused: %s", g_err);
         return;
@@ -427,13 +427,13 @@ static void test_collect_check_first_match_wins(void)
     pod_identity id = id_of("payments", "p", "istio-proxy");
 
     /* The first rule decides; the second never speaks. */
-    CHECK(collect_check(rules, 2, &id, NULL) == COLLECT_SKIP);
+    CHECK(collect_check(rules, 2, &id, nullptr) == COLLECT_SKIP);
 
     id = id_of("payments", "p", "app");
-    CHECK(collect_check(rules, 2, &id, NULL) == COLLECT_READ);
+    CHECK(collect_check(rules, 2, &id, nullptr) == COLLECT_READ);
 
     id = id_of("other", "p", "app");
-    CHECK(collect_check(rules, 2, &id, NULL) == COLLECT_DEFAULT);
+    CHECK(collect_check(rules, 2, &id, nullptr) == COLLECT_DEFAULT);
 }
 
 static void test_collect_check_unknown_poisons(void)
@@ -448,15 +448,15 @@ static void test_collect_check_unknown_poisons(void)
     rules[1].collect          = true;
 
     pod_identity id = id_of("payments", "p", "c");
-    CHECK(collect_check(rules, 2, &id, NULL) == COLLECT_UNKNOWN);
+    CHECK(collect_check(rules, 2, &id, nullptr) == COLLECT_UNKNOWN);
 
     /* Swapped, the decisive rule is first and the pending one is shadowed. */
     collect_rule swapped[2] = { rules[1], rules[0] };
-    CHECK(collect_check(swapped, 2, &id, NULL) == COLLECT_READ);
+    CHECK(collect_check(swapped, 2, &id, nullptr) == COLLECT_READ);
 
     /* Undecidable with nothing decisive after it: still unknown. */
     id = id_of("other", "p", "c");
-    CHECK(collect_check(rules, 2, &id, NULL) == COLLECT_UNKNOWN);
+    CHECK(collect_check(rules, 2, &id, nullptr) == COLLECT_UNKNOWN);
 }
 
 void suite_logconfig(void)

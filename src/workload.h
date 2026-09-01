@@ -36,7 +36,7 @@ extern const size_t WORKLOAD_KEY_LENS[WL_COUNT];
 
 /* Enough for the conventions plus whatever a cluster invented for itself.
  * Past that, the pods are not going to agree anyway. */
-#define WORKLOAD_MAX_LABELS 8
+static constexpr int WORKLOAD_MAX_LABELS = 8;
 
 /* The pod labels to try for one dimension, in order. First one the pod
  * actually carries wins. */

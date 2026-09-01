@@ -9,7 +9,6 @@
 #define LOGAGENT_TEST_H
 
 #include <inttypes.h>
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,7 +21,7 @@ extern unsigned test_failures;
 
 void test_run(const char *name, void (*fn)(void));
 
-/* Runs only the cases whose name contains `substring`. NULL runs everything. */
+/* Runs only the cases whose name contains `substring`. nullptr runs everything. */
 void test_filter(const char *substring);
 
 /* Runs up to `jobs` cases at once, each in a child process, with output kept
@@ -35,6 +34,21 @@ void test_set_jobs(unsigned jobs);
 void test_set_child_init(void (*fn)(unsigned index));
 int  test_report(void);
 void test_failf(const char *file, int line, const char *fmt, ...);
+
+/* Fixture building, where a failed append is not the thing under test.
+ *
+ * The buf mutators are [[nodiscard]], so that no error path in the agent can
+ * quietly skip one -- which leaves a test that builds its input with them
+ * owing an answer too. This is that answer: say so once, with the line that
+ * did it, and let the case go on to fail on the input it did not get. Not
+ * CHECK, because these appear in loops that run hundreds of times and a check
+ * counted per byte appended tells nobody anything.
+ */
+#define MUST_OK(expr)                                                   \
+    do {                                                                \
+        if ((expr) != 0)                                                \
+            test_failf(__FILE__, __LINE__, "%s failed", #expr);         \
+    } while (0)
 
 #define CHECK(cond)                                             \
     do {                                                        \

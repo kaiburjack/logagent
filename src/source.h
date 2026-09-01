@@ -27,7 +27,6 @@
 #ifndef LOGAGENT_SOURCE_H
 #define LOGAGENT_SOURCE_H
 
-#include <stdbool.h>
 #include <stdint.h>
 #include <sys/types.h>
 
@@ -49,7 +48,7 @@ typedef struct {
 
 /* Enough for "namespace/pod/container" at the Kubernetes name limits, and for
  * the path we fall back to when the layout did not parse. */
-#define SOURCE_DESCRIBE_MAX 320
+static constexpr int SOURCE_DESCRIBE_MAX = 320;
 
 /* The labels that identify the workload a log file belongs to, for the metrics
  * that are about one container's log. Three come from the path and one from
@@ -66,7 +65,7 @@ typedef struct {
  * cardinality for the life of the process -- and instance and component are
  * exactly the dimensions that a rollout churns. They travel on records, where
  * they cost nothing, and stay off the metrics unless somebody asks. */
-#define SOURCE_LABEL_COUNT 4
+static constexpr int SOURCE_LABEL_COUNT = 4;
 
 extern const char *const SOURCE_LABEL_KEYS[SOURCE_LABEL_COUNT];
 
@@ -111,7 +110,7 @@ struct source {
      * first pod label that enrich.workload lists and the pod carries.
      *
      * Resolved from the pod cache rather than from the path, so every entry is
-     * NULL until the apiserver has been heard from -- and stays NULL for a pod
+     * nullptr until the apiserver has been heard from -- and stays nullptr for a pod
      * that carries none of the labels for that dimension. Kept here rather
      * than on each record because it is three strings per file, not per
      * line. */
@@ -240,7 +239,7 @@ void pod_identity_free(pod_identity *id);
  * lines a second never grows it -- a loop iteration puts a couple of dozen in
  * flight -- and small enough that a node full of quiet containers spends
  * kilobytes rather than megabytes on rings nothing will fill. */
-#define SOURCE_RING_MIN 64u
+static constexpr unsigned SOURCE_RING_MIN = 64u;
 
 /* ring_cap is rounded up to a power of two and bounds how many records may be
  * in flight from this file before it must stop being read. */
@@ -252,7 +251,7 @@ void    source_release(source *src);
  * is the signal to stop reading this file until acknowledgements catch up. */
 bool source_track(source *src, uint64_t end_offset, uint64_t *out_seq);
 
-/* Replaces the resolved application name. Copies; NULL clears it. */
+/* Replaces the resolved application name. Copies; nullptr clears it. */
 bool source_set_workload(source *src, workload_dim dim, const char *value);
 
 /* Resolves the application name from the pod cache, if it has moved on since

@@ -73,7 +73,7 @@ static void test_literal_length_forms(void)
 {
     static const size_t sizes[] = { 59, 60, 61, 255, 256, 257, 65535, 65536, 70000 };
     char               *data    = malloc(70000);
-    CHECK(data != NULL);
+    CHECK(data != nullptr);
     if (!data)
         return;
 
@@ -118,11 +118,11 @@ static void test_log_lines(void)
 {
     buf lines = BUF_INIT;
     for (int i = 0; i < 400; i++)
-        buf_printf(&lines,
-                   "{\"ts\":\"2026-08-21T09:%02d:%02d.123456789Z\",\"level\":\"info\","
-                   "\"msg\":\"request served\",\"path\":\"/api/v1/items\",\"status\":200,"
-                   "\"latency_ms\":%d}\n",
-                   i / 60, i % 60, i % 97);
+        MUST_OK(buf_printf(&lines,
+                           "{\"ts\":\"2026-08-21T09:%02d:%02d.123456789Z\",\"level\":\"info\","
+                           "\"msg\":\"request served\",\"path\":\"/api/v1/items\","
+                           "\"status\":200,\"latency_ms\":%d}\n",
+                           i / 60, i % 60, i % 97));
 
     round_trip("log lines", lines.p, lines.len);
 
@@ -140,7 +140,7 @@ static void test_multiple_blocks(void)
 {
     size_t n    = 200 * 1024;
     char  *data = malloc(n);
-    CHECK(data != NULL);
+    CHECK(data != nullptr);
     if (!data)
         return;
 

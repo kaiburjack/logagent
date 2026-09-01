@@ -31,7 +31,7 @@ static const char *fake_label(void *ud, const pod_identity *id, const char *key)
 {
     fake_cache *c = ud;
     (void)id;
-    return (c->label_key && strcmp(c->label_key, key) == 0) ? c->label_value : NULL;
+    return (c->label_key && strcmp(c->label_key, key) == 0) ? c->label_value : nullptr;
 }
 
 static const char *fake_annotation(void *ud, const pod_identity *id, const char *key)
@@ -39,7 +39,7 @@ static const char *fake_annotation(void *ud, const pod_identity *id, const char 
     fake_cache *c = ud;
     (void)id;
     return (c->annotation_key && strcmp(c->annotation_key, key) == 0) ? c->annotation_value
-                                                                     : NULL;
+                                                                     : nullptr;
 }
 
 static pod_meta meta_for(fake_cache *c)
@@ -59,8 +59,8 @@ static void test_empty_rule_matches_everything(void)
 {
     match_rule m = { 0 };
     CHECK(match_rule_matches_path(&m, &ID));
-    CHECK(match_rule_check(&m, &ID, NULL) == MATCH_YES);
-    CHECK(match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_UNKNOWN }, NULL));
+    CHECK(match_rule_check(&m, &ID, nullptr) == MATCH_YES);
+    CHECK(match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_UNKNOWN }, nullptr));
     CHECK(match_rule_is_file_scoped(&m));
     CHECK(!match_rule_needs_meta(&m));
 }
@@ -72,33 +72,33 @@ static void test_message_condition(void)
     match_rule  m    = { .message = "*timeout*" };
     route_input hit  = { .id = &ID, .msg = "upstream timeout after 3 retries", .msg_len = 32 };
     route_input miss = { .id = &ID, .msg = "connection established", .msg_len = 22 };
-    CHECK(match_rule_matches(&m, &hit, NULL));
-    CHECK(!match_rule_matches(&m, &miss, NULL));
+    CHECK(match_rule_matches(&m, &hit, nullptr));
+    CHECK(!match_rule_matches(&m, &miss, nullptr));
 
     /* Globs are anchored: a bare word must be the whole message. */
     m = (match_rule){ .message = "timeout" };
-    CHECK(!match_rule_matches(&m, &hit, NULL));
+    CHECK(!match_rule_matches(&m, &hit, nullptr));
     route_input exact = { .id = &ID, .msg = "timeout", .msg_len = 7 };
-    CHECK(match_rule_matches(&m, &exact, NULL));
+    CHECK(match_rule_matches(&m, &exact, nullptr));
 
     m = (match_rule){ .message = "*timeout*" };
     CHECK(!match_rule_is_file_scoped(&m));
-    CHECK(match_rule_applies(&m, &ID, NULL) == APPLIES_MAYBE);
-    CHECK(match_rule_check(&m, &ID, NULL) == MATCH_UNKNOWN);
+    CHECK(match_rule_applies(&m, &ID, nullptr) == APPLIES_MAYBE);
+    CHECK(match_rule_check(&m, &ID, nullptr) == MATCH_UNKNOWN);
 
     /* The pod narrowing gates the glob: a rule for another namespace never
      * reads this record's body. */
     m = (match_rule){ .namespace_ = "other", .message = "*timeout*" };
     route_input other = { .id = &ID, .msg = "upstream timeout", .msg_len = 16 };
-    CHECK(!match_rule_matches(&m, &other, NULL));
+    CHECK(!match_rule_matches(&m, &other, nullptr));
 
     /* An empty message is a real record's message, not "no record": it must
      * not match a contains-glob, and must match a catch-all. */
     route_input empty = { .id = &ID, .msg = "", .msg_len = 0 };
     m = (match_rule){ .message = "*x*" };
-    CHECK(!match_rule_matches(&m, &empty, NULL));
+    CHECK(!match_rule_matches(&m, &empty, nullptr));
     m = (match_rule){ .message = "*" };
-    CHECK(match_rule_matches(&m, &empty, NULL));
+    CHECK(match_rule_matches(&m, &empty, nullptr));
 }
 
 static void test_path_globs(void)
@@ -134,16 +134,16 @@ static void test_stream_and_severity(void)
 {
     match_rule m = { .has_stream = true, .stream = LOG_STREAM_STDERR };
     CHECK(!match_rule_is_file_scoped(&m));
-    CHECK(match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDERR, .severity = LOG_SEV_UNKNOWN }, NULL));
-    CHECK(!match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_UNKNOWN }, NULL));
+    CHECK(match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDERR, .severity = LOG_SEV_UNKNOWN }, nullptr));
+    CHECK(!match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_UNKNOWN }, nullptr));
 
     m = (match_rule){ .min_severity = LOG_SEV_WARN };
     CHECK(!match_rule_is_file_scoped(&m));
-    CHECK(match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_ERROR }, NULL));
-    CHECK(match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_WARN }, NULL));
-    CHECK(!match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, NULL));
+    CHECK(match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_ERROR }, nullptr));
+    CHECK(match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_WARN }, nullptr));
+    CHECK(!match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, nullptr));
     /* An entry with no severity at all is below any threshold. */
-    CHECK(!match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_UNKNOWN }, NULL));
+    CHECK(!match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_UNKNOWN }, nullptr));
 }
 
 /* ------------------------------------------------------- metadata rules -- */
@@ -177,11 +177,11 @@ static void test_metadata_three_valued(void)
     CHECK(match_rule_check(&presence, &ID, &m) == MATCH_UNKNOWN);
 
     /* No cache at all -- the state before the apiserver watch exists. */
-    CHECK(match_rule_check(&presence, &ID, NULL) == MATCH_UNKNOWN);
+    CHECK(match_rule_check(&presence, &ID, nullptr) == MATCH_UNKNOWN);
 
     /* A path condition that fails is decided without ever asking the cache. */
     match_rule mismatched = { .namespace_ = "dev-*", .label.key = "app" };
-    CHECK(match_rule_check(&mismatched, &ID, NULL) == MATCH_NO);
+    CHECK(match_rule_check(&mismatched, &ID, nullptr) == MATCH_NO);
 }
 
 /* Routing cannot wait for enrichment, so undecidable counts as "no match" and
@@ -189,7 +189,7 @@ static void test_metadata_three_valued(void)
 static void test_routing_never_waits(void)
 {
     match_rule m = { .label = { .key = "app" } };
-    CHECK(!match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, NULL));
+    CHECK(!match_rule_matches(&m, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, nullptr));
 }
 
 static void test_annotations(void)
@@ -219,21 +219,21 @@ static void test_filter_paths(void)
     match_rule exclude[] = { { .container = "istio-proxy" } };
 
     filter_set f = { .include = include, .include_count = 1 };
-    CHECK(filter_check(&f, &ID, NULL) == FILTER_ACCEPT);
+    CHECK(filter_check(&f, &ID, nullptr) == FILTER_ACCEPT);
 
     include[0].namespace_ = "dev-*";
-    CHECK(filter_check(&f, &ID, NULL) == FILTER_REJECT);
+    CHECK(filter_check(&f, &ID, nullptr) == FILTER_REJECT);
 
     /* No include list means everything, minus the exclusions. */
     f = (filter_set){ .exclude = exclude, .exclude_count = 1 };
-    CHECK(filter_check(&f, &ID, NULL) == FILTER_ACCEPT);
+    CHECK(filter_check(&f, &ID, nullptr) == FILTER_ACCEPT);
 
     exclude[0].container = "app";
-    CHECK(filter_check(&f, &ID, NULL) == FILTER_REJECT);
+    CHECK(filter_check(&f, &ID, nullptr) == FILTER_REJECT);
 
     /* An empty set accepts everything. */
     f = (filter_set){ 0 };
-    CHECK(filter_check(&f, &ID, NULL) == FILTER_ACCEPT);
+    CHECK(filter_check(&f, &ID, nullptr) == FILTER_ACCEPT);
 }
 
 static void test_filter_exclude_wins(void)
@@ -243,7 +243,7 @@ static void test_filter_exclude_wins(void)
     filter_set f         = {
                 .include = include, .include_count = 1, .exclude = exclude, .exclude_count = 1
     };
-    CHECK(filter_check(&f, &ID, NULL) == FILTER_REJECT);
+    CHECK(filter_check(&f, &ID, nullptr) == FILTER_REJECT);
 }
 
 static void test_filter_defers_on_unknown_metadata(void)
@@ -316,19 +316,19 @@ static void test_first_match_wins(void)
     };
     route_table t = { .rules = rules, .count = 3 };
 
-    const route_rule *r = route_lookup(&t, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, NULL);
+    const route_rule *r = route_lookup(&t, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, nullptr);
     CHECK(r == &rules[1]);
     CHECK_U64(r->sinks, 3);
 
     pod_identity other = { .namespace_ = (char *)"kube-system",
                            .pod        = (char *)"kube-dns",
                            .container  = (char *)"dns" };
-    CHECK(route_lookup(&t, &(route_input){ .id = &other, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, NULL) == &rules[0]);
+    CHECK(route_lookup(&t, &(route_input){ .id = &other, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, nullptr) == &rules[0]);
 
     pod_identity third = { .namespace_ = (char *)"default",
                            .pod        = (char *)"x",
                            .container  = (char *)"c" };
-    CHECK(route_lookup(&t, &(route_input){ .id = &third, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, NULL) == &rules[2]);
+    CHECK(route_lookup(&t, &(route_input){ .id = &third, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, nullptr) == &rules[2]);
 }
 
 static void test_drop_and_no_match(void)
@@ -339,7 +339,7 @@ static void test_drop_and_no_match(void)
     };
     route_table t = { .rules = rules, .count = 2 };
 
-    const route_rule *r = route_lookup(&t, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, NULL);
+    const route_rule *r = route_lookup(&t, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, nullptr);
     CHECK(r == &rules[0]);
     CHECK(r->drop);
 
@@ -347,7 +347,7 @@ static void test_drop_and_no_match(void)
     route_table only_kube = { .rules = &rules[1], .count = 1 };
     pod_identity dev      = { .namespace_ = (char *)"dev", .pod = (char *)"p",
                               .container = (char *)"c" };
-    CHECK(route_lookup(&only_kube, &(route_input){ .id = &dev, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, NULL) == NULL);
+    CHECK(route_lookup(&only_kube, &(route_input){ .id = &dev, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, nullptr) == nullptr);
 }
 
 static void test_severity_routing(void)
@@ -358,8 +358,8 @@ static void test_severity_routing(void)
     };
     route_table t = { .rules = rules, .count = 2 };
 
-    CHECK(route_lookup(&t, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_ERROR }, NULL) == &rules[0]);
-    CHECK(route_lookup(&t, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, NULL) == &rules[1]);
+    CHECK(route_lookup(&t, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_ERROR }, nullptr) == &rules[0]);
+    CHECK(route_lookup(&t, &(route_input){ .id = &ID, .stream = LOG_STREAM_STDOUT, .severity = LOG_SEV_INFO }, nullptr) == &rules[1]);
 }
 
 /* ------------------------------------------------------ conditions in full -- */
@@ -419,26 +419,26 @@ static void test_field_condition_forms(void)
     route_input in = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, f, 2);
 
     match_rule m = { .field = { .key = "response_code" } };
-    CHECK(match_rule_matches(&m, &in, NULL));
+    CHECK(match_rule_matches(&m, &in, nullptr));
     m = (match_rule){ .field = { .key = "absent" } };
-    CHECK(!match_rule_matches(&m, &in, NULL));
+    CHECK(!match_rule_matches(&m, &in, nullptr));
 
     m = (match_rule){ .field = { .key = "response_code", .value = "5*" } };
-    CHECK(match_rule_matches(&m, &in, NULL));
+    CHECK(match_rule_matches(&m, &in, nullptr));
     m = (match_rule){ .field = { .key = "response_code", .value = "2*" } };
-    CHECK(!match_rule_matches(&m, &in, NULL));
+    CHECK(!match_rule_matches(&m, &in, nullptr));
 
     m = (match_rule){ .field = { .key = "response_code", .value = "2*", .negated = true } };
-    CHECK(match_rule_matches(&m, &in, NULL));
+    CHECK(match_rule_matches(&m, &in, nullptr));
     m = (match_rule){ .field = { .key = "absent", .value = "2*", .negated = true } };
-    CHECK(match_rule_matches(&m, &in, NULL));
+    CHECK(match_rule_matches(&m, &in, nullptr));
 
     /* A record with no fields at all is the ordinary case for plain text. */
-    route_input bare = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, NULL, 0);
+    route_input bare = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, nullptr, 0);
     m = (match_rule){ .field = { .key = "response_code", .value = "5*" } };
-    CHECK(!match_rule_matches(&m, &bare, NULL));
+    CHECK(!match_rule_matches(&m, &bare, nullptr));
     m = (match_rule){ .field = { .key = "response_code", .value = "5*", .negated = true } };
-    CHECK(match_rule_matches(&m, &bare, NULL));
+    CHECK(match_rule_matches(&m, &bare, nullptr));
 }
 
 /* A field value is matched against its own length. Copying it into a fixed
@@ -455,7 +455,7 @@ static void test_field_values_are_not_truncated(void)
     route_input in  = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, f, 1);
 
     match_rule m = { .field = { .key = "msg", .value = "*needle" } };
-    CHECK(match_rule_matches(&m, &in, NULL));
+    CHECK(match_rule_matches(&m, &in, nullptr));
 
     /* And a NUL inside the value does not end it. */
     static const char withnul[] = "before\0after";
@@ -463,17 +463,17 @@ static void test_field_values_are_not_truncated(void)
                           .val_len = sizeof(withnul) - 1 } };
     route_input jn  = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, g, 1);
     m = (match_rule){ .field = { .key = "msg", .value = "*after" } };
-    CHECK(match_rule_matches(&m, &jn, NULL));
+    CHECK(match_rule_matches(&m, &jn, nullptr));
 
     /* A key is compared by length too, so one key is not a prefix of another. */
     log_field   h[] = { { .key = "code", .key_len = 4, .val = "1", .val_len = 1 } };
     route_input kn  = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, h, 1);
     m = (match_rule){ .field = { .key = "cod" } };
-    CHECK(!match_rule_matches(&m, &kn, NULL));
+    CHECK(!match_rule_matches(&m, &kn, nullptr));
     m = (match_rule){ .field = { .key = "codes" } };
-    CHECK(!match_rule_matches(&m, &kn, NULL));
+    CHECK(!match_rule_matches(&m, &kn, nullptr));
     m = (match_rule){ .field = { .key = "code" } };
-    CHECK(match_rule_matches(&m, &kn, NULL));
+    CHECK(match_rule_matches(&m, &kn, nullptr));
 }
 
 /* A pattern is anchored at both ends: it describes the whole value, not a
@@ -553,15 +553,15 @@ static void test_severity_thresholds(void)
     for (size_t t = 0; t < LA_ARRAY_LEN(SCALE); t++) {
         match_rule m = { .min_severity = SCALE[t] };
         for (size_t v = 0; v < LA_ARRAY_LEN(SCALE); v++) {
-            route_input in = rec(LOG_STREAM_STDOUT, SCALE[v], NULL, 0);
+            route_input in = rec(LOG_STREAM_STDOUT, SCALE[v], nullptr, 0);
             bool        want = v >= t;
-            if (match_rule_matches(&m, &in, NULL) != want)
+            if (match_rule_matches(&m, &in, nullptr) != want)
                 test_failf(__FILE__, __LINE__, "min_severity %s against %s: want %d",
                            log_severity_name(SCALE[t]), log_severity_name(SCALE[v]), want);
         }
         /* And an unparsed severity is below every threshold. */
-        route_input none = rec(LOG_STREAM_STDOUT, LOG_SEV_UNKNOWN, NULL, 0);
-        CHECK(!match_rule_matches(&m, &none, NULL));
+        route_input none = rec(LOG_STREAM_STDOUT, LOG_SEV_UNKNOWN, nullptr, 0);
+        CHECK(!match_rule_matches(&m, &none, nullptr));
     }
 }
 
@@ -575,24 +575,24 @@ static void test_filter_set_shapes(void)
 
     /* Neither list: everything. */
     filter_set none = { 0 };
-    CHECK(filter_check(&none, &ID, NULL) == FILTER_ACCEPT);
+    CHECK(filter_check(&none, &ID, nullptr) == FILTER_ACCEPT);
 
     /* Include only: an opt-in list. */
     filter_set inc = { .include = &app, .include_count = 1 };
-    CHECK(filter_check(&inc, &ID, NULL) == FILTER_ACCEPT);
+    CHECK(filter_check(&inc, &ID, nullptr) == FILTER_ACCEPT);
     filter_set inc2 = { .include = &sidecar, .include_count = 1 };
-    CHECK(filter_check(&inc2, &ID, NULL) == FILTER_REJECT);
+    CHECK(filter_check(&inc2, &ID, nullptr) == FILTER_REJECT);
 
     /* Exclude only: an opt-out list. */
     filter_set exc = { .exclude = &app, .exclude_count = 1 };
-    CHECK(filter_check(&exc, &ID, NULL) == FILTER_REJECT);
+    CHECK(filter_check(&exc, &ID, nullptr) == FILTER_REJECT);
     filter_set exc2 = { .exclude = &sidecar, .exclude_count = 1 };
-    CHECK(filter_check(&exc2, &ID, NULL) == FILTER_ACCEPT);
+    CHECK(filter_check(&exc2, &ID, nullptr) == FILTER_ACCEPT);
 
     /* Both, with exclusion winning over a matching include. */
     filter_set both = { .include = &app, .include_count = 1, .exclude = &app,
                         .exclude_count = 1 };
-    CHECK(filter_check(&both, &ID, NULL) == FILTER_REJECT);
+    CHECK(filter_check(&both, &ID, nullptr) == FILTER_REJECT);
 }
 
 /* Several rules in a list: any include accepting is enough, any exclude
@@ -602,16 +602,16 @@ static void test_filter_lists_are_disjunctions(void)
     match_rule includes[] = { { .container = "sidecar" }, { .container = "app" },
                              { .container = "other" } };
     filter_set inc        = { .include = includes, .include_count = 3 };
-    CHECK(filter_check(&inc, &ID, NULL) == FILTER_ACCEPT);
+    CHECK(filter_check(&inc, &ID, nullptr) == FILTER_ACCEPT);
 
     includes[1].container = "nothing";
-    CHECK(filter_check(&inc, &ID, NULL) == FILTER_REJECT);
+    CHECK(filter_check(&inc, &ID, nullptr) == FILTER_REJECT);
 
     match_rule excludes[] = { { .container = "sidecar" }, { .container = "app" } };
     filter_set exc        = { .exclude = excludes, .exclude_count = 2 };
-    CHECK(filter_check(&exc, &ID, NULL) == FILTER_REJECT);
+    CHECK(filter_check(&exc, &ID, nullptr) == FILTER_REJECT);
     excludes[1].container = "nothing";
-    CHECK(filter_check(&exc, &ID, NULL) == FILTER_ACCEPT);
+    CHECK(filter_check(&exc, &ID, nullptr) == FILTER_ACCEPT);
 }
 
 /* Undecidable rules mixed with decided ones, which is the arithmetic that
@@ -658,25 +658,25 @@ static void test_filter_three_valued_arithmetic(void)
 
 static void test_route_table_edges(void)
 {
-    route_input in = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, NULL, 0);
+    route_input in = rec(LOG_STREAM_STDOUT, LOG_SEV_INFO, nullptr, 0);
 
     /* An empty table refuses everything, which the caller counts as a drop. */
-    route_table empty = { NULL, 0 };
-    CHECK(route_lookup(&empty, &in, NULL) == NULL);
+    route_table empty = { nullptr, 0 };
+    CHECK(route_lookup(&empty, &in, nullptr) == nullptr);
 
     /* A table of nothing but drops still answers -- with the drop. */
     route_rule  drops[] = { { .match = { .container = "app" }, .drop = true } };
     route_table dt      = { drops, 1 };
-    const route_rule *r = route_lookup(&dt, &in, NULL);
-    CHECK(r != NULL);
+    const route_rule *r = route_lookup(&dt, &in, nullptr);
+    CHECK(r != nullptr);
     if (r)
         CHECK(r->drop);
 
     /* A rule naming several sinks hands back the whole mask. */
     route_rule  fan[] = { { .match = { 0 }, .sinks = 0x5u } };
     route_table ft    = { fan, 1 };
-    r = route_lookup(&ft, &in, NULL);
-    CHECK(r != NULL);
+    r = route_lookup(&ft, &in, nullptr);
+    CHECK(r != nullptr);
     if (r)
         CHECK_U64(r->sinks, 0x5u);
 
@@ -685,8 +685,8 @@ static void test_route_table_edges(void)
     route_rule  order[] = { { .match = { 0 }, .sinks = 1u },
                             { .match = { .container = "app" }, .sinks = 2u } };
     route_table ot      = { order, 2 };
-    r = route_lookup(&ot, &in, NULL);
-    CHECK(r != NULL);
+    r = route_lookup(&ot, &in, nullptr);
+    CHECK(r != nullptr);
     if (r)
         CHECK_U64(r->sinks, 1u);
 }

@@ -34,7 +34,6 @@
 #ifndef LOGAGENT_CPUSTAT_H
 #define LOGAGENT_CPUSTAT_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 /* Opens the instruction counter, if it was asked for and can be had. Says once

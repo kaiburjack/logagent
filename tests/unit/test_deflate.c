@@ -97,7 +97,7 @@ static void test_runs(void)
 {
     /* A run longer than the longest match, so it has to be several. */
     char *run = malloc(100000);
-    CHECK(run != NULL);
+    CHECK(run != nullptr);
     if (!run)
         return;
     memset(run, 'x', 100000);
@@ -119,7 +119,7 @@ static void test_incompressible(void)
     /* Bytes with no structure: every one is a literal, and the stream grows.
      * The stated bound has to hold here or the caller's reserve is wrong. */
     char *noise = malloc(65536);
-    CHECK(noise != NULL);
+    CHECK(noise != nullptr);
     if (!noise)
         return;
     uint32_t s = 12345;
@@ -137,7 +137,7 @@ static void test_past_the_window(void)
 {
     size_t n   = 200000;
     char  *big = malloc(n);
-    CHECK(big != NULL);
+    CHECK(big != nullptr);
     if (!big)
         return;
 
@@ -200,7 +200,7 @@ static void test_all_match_lengths(void)
 static void test_odd_sizes(void)
 {
     char *src = malloc(70000);
-    CHECK(src != NULL);
+    CHECK(src != nullptr);
     if (!src)
         return;
     for (size_t i = 0; i < 70000; i++)
@@ -215,7 +215,7 @@ static void test_odd_sizes(void)
 void suite_deflate(void)
 {
     g_ctx = gzip_new();
-    CHECK(g_ctx != NULL);
+    CHECK(g_ctx != nullptr);
     if (!g_ctx)
         return;
     test_run("deflate/short-inputs", test_short_inputs);
@@ -227,5 +227,5 @@ void suite_deflate(void)
     test_run("deflate/all-match-lengths", test_all_match_lengths);
     test_run("deflate/odd-sizes", test_odd_sizes);
     gzip_free(g_ctx);
-    g_ctx = NULL;
+    g_ctx = nullptr;
 }

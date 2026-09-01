@@ -6,7 +6,7 @@
 
 /* Deep enough for any configuration a human writes, shallow enough that a
  * malformed file cannot exhaust the stack through the flow parser. */
-#define YAML_MAX_DEPTH 32
+static constexpr int YAML_MAX_DEPTH = 32;
 
 /* A physical line, reduced to indentation plus content with comments and
  * trailing space already removed. Sequence entries are rewritten in place --
@@ -30,7 +30,7 @@ typedef struct {
 
 /* ------------------------------------------------------------- helpers -- */
 
-static void fail(yparser *p, int line, const char *fmt, ...) LA_PRINTF(3, 4);
+LA_PRINTF(3, 4) static void fail(yparser *p, int line, const char *fmt, ...);
 
 static void fail(yparser *p, int line, const char *fmt, ...)
 {
@@ -55,7 +55,7 @@ static yaml_node *node_new(yparser *p, yaml_kind kind, int line)
     yaml_node *n = arena_calloc(p->a, sizeof(*n));
     if (!n) {
         fail(p, line, "out of memory");
-        return NULL;
+        return nullptr;
     }
     n->kind = kind;
     n->line = line;
@@ -66,7 +66,7 @@ static yaml_node *scalar_new(yparser *p, const char *s, size_t len, bool quoted,
 {
     yaml_node *n = node_new(p, YAML_SCALAR, line);
     if (!n)
-        return NULL;
+        return nullptr;
     n->u.scalar.s      = s;
     n->u.scalar.len    = len;
     n->u.scalar.quoted = quoted;
@@ -247,7 +247,7 @@ static yaml_node *flow_dquote(flow *f)
             char *out = arena_alloc(p->a, n + 1);
             if (!out) {
                 fail(p, f->line, "out of memory");
-                return NULL;
+                return nullptr;
             }
             size_t w = 0;
             for (size_t j = start; j < k; j++) {
@@ -274,10 +274,10 @@ static yaml_node *flow_dquote(flow *f)
                      * Found by fuzzing, which reached it through the escape
                      * after the literal byte was closed off. */
                     fail(p, f->line, "\"\\0\" is not usable here: a scalar cannot contain a NUL");
-                    return NULL;
+                    return nullptr;
                 default:
                     fail(p, f->line, "unknown escape \"\\%c\" in a quoted scalar", e);
-                    return NULL;
+                    return nullptr;
                 }
             }
             out[w] = '\0';
@@ -288,7 +288,7 @@ static yaml_node *flow_dquote(flow *f)
         }
     }
     fail(p, f->line, "unterminated double-quoted scalar");
-    return NULL;
+    return nullptr;
 }
 
 /* Single quotes are literal apart from '' meaning one quote. */
@@ -311,7 +311,7 @@ static yaml_node *flow_squote(flow *f)
         char *out = arena_alloc(p->a, n + 1);
         if (!out) {
             fail(p, f->line, "out of memory");
-            return NULL;
+            return nullptr;
         }
         size_t w = 0;
         for (size_t j = start; j < k; j++) {
@@ -324,7 +324,7 @@ static yaml_node *flow_squote(flow *f)
         return scalar_new(p, out, w, true, f->line);
     }
     fail(p, f->line, "unterminated single-quoted scalar");
-    return NULL;
+    return nullptr;
 }
 
 static yaml_node *flow_plain(flow *f)
@@ -341,19 +341,19 @@ static yaml_node *flow_plain(flow *f)
         end--;
     if (end == start) {
         fail(f->p, f->line, "empty value in a flow collection");
-        return NULL;
+        return nullptr;
     }
     char *s = arena_strndup(f->p->a, f->s + start, end - start);
     if (!s) {
         fail(f->p, f->line, "out of memory");
-        return NULL;
+        return nullptr;
     }
     return scalar_new(f->p, s, end - start, false, f->line);
 }
 
 static const char *flow_key(flow *f)
 {
-    yaml_node *n = NULL;
+    yaml_node *n = nullptr;
     flow_skip_space(f);
     if (f->i < f->len && f->s[f->i] == '"')
         n = flow_dquote(f);
@@ -368,23 +368,23 @@ static const char *flow_key(flow *f)
             end--;
         if (end == start) {
             fail(f->p, f->line, "empty key in a flow map");
-            return NULL;
+            return nullptr;
         }
         char *s = arena_strndup(f->p->a, f->s + start, end - start);
         if (!s) {
             fail(f->p, f->line, "out of memory");
-            return NULL;
+            return nullptr;
         }
         return s;
     }
-    return n ? n->u.scalar.s : NULL;
+    return n ? n->u.scalar.s : nullptr;
 }
 
 static yaml_node *flow_map(flow *f, int depth)
 {
     yaml_node *m = node_new(f->p, YAML_MAP, f->line);
     if (!m)
-        return NULL;
+        return nullptr;
     f->i++; /* past '{' */
 
     flow_skip_space(f);
@@ -396,20 +396,20 @@ static yaml_node *flow_map(flow *f, int depth)
     for (;;) {
         const char *key = flow_key(f);
         if (!key)
-            return NULL;
+            return nullptr;
         flow_skip_space(f);
         if (f->i >= f->len || f->s[f->i] != ':') {
             fail(f->p, f->line, "expected ':' after \"%s\" in a flow map", key);
-            return NULL;
+            return nullptr;
         }
         f->i++;
         flow_skip_space(f);
 
         yaml_node *v = flow_value(f, depth + 1);
         if (!v)
-            return NULL;
+            return nullptr;
         if (!map_put(f->p, m, key, v, f->line))
-            return NULL;
+            return nullptr;
 
         flow_skip_space(f);
         if (f->i < f->len && f->s[f->i] == ',') {
@@ -427,7 +427,7 @@ static yaml_node *flow_map(flow *f, int depth)
             return m;
         }
         fail(f->p, f->line, "expected ',' or '}' in a flow map");
-        return NULL;
+        return nullptr;
     }
 }
 
@@ -435,7 +435,7 @@ static yaml_node *flow_seq(flow *f, int depth)
 {
     yaml_node *s = node_new(f->p, YAML_SEQ, f->line);
     if (!s)
-        return NULL;
+        return nullptr;
     f->i++; /* past '[' */
 
     flow_skip_space(f);
@@ -447,9 +447,9 @@ static yaml_node *flow_seq(flow *f, int depth)
     for (;;) {
         yaml_node *v = flow_value(f, depth + 1);
         if (!v)
-            return NULL;
+            return nullptr;
         if (!seq_push(f->p, s, v, f->line))
-            return NULL;
+            return nullptr;
 
         flow_skip_space(f);
         if (f->i < f->len && f->s[f->i] == ',') {
@@ -466,7 +466,7 @@ static yaml_node *flow_seq(flow *f, int depth)
             return s;
         }
         fail(f->p, f->line, "expected ',' or ']' in a flow sequence");
-        return NULL;
+        return nullptr;
     }
 }
 
@@ -474,12 +474,12 @@ static yaml_node *flow_value(flow *f, int depth)
 {
     if (depth > YAML_MAX_DEPTH) {
         fail(f->p, f->line, "nesting deeper than %d levels", YAML_MAX_DEPTH);
-        return NULL;
+        return nullptr;
     }
     flow_skip_space(f);
     if (f->i >= f->len) {
         fail(f->p, f->line, "value expected");
-        return NULL;
+        return nullptr;
     }
     switch (f->s[f->i]) {
     case '{': return flow_map(f, depth);
@@ -498,10 +498,10 @@ static yaml_node *parse_inline(yparser *p, const char *s, size_t len, int line, 
     flow_skip_space(&f);
     if (f.i >= f.len) {
         fail(p, line, "value expected");
-        return NULL;
+        return nullptr;
     }
 
-    yaml_node *n = NULL;
+    yaml_node *n = nullptr;
     switch (f.s[f.i]) {
     case '{': n = flow_map(&f, depth); break;
     case '[': n = flow_seq(&f, depth); break;
@@ -516,18 +516,18 @@ static yaml_node *parse_inline(yparser *p, const char *s, size_t len, int line, 
         char *v = arena_strndup(p->a, f.s + f.i, end - f.i);
         if (!v) {
             fail(p, line, "out of memory");
-            return NULL;
+            return nullptr;
         }
         return scalar_new(p, v, end - f.i, false, line);
     }
     }
     if (!n)
-        return NULL;
+        return nullptr;
 
     flow_skip_space(&f);
     if (f.i != f.len) {
         fail(p, line, "trailing text after a value");
-        return NULL;
+        return nullptr;
     }
     return n;
 }
@@ -600,7 +600,7 @@ static yaml_node *parse_map(yparser *p, int indent, int depth)
 {
     yaml_node *m = node_new(p, YAML_MAP, p->lines[p->pos].line);
     if (!m)
-        return NULL;
+        return nullptr;
 
     while (p->pos < p->count) {
         yline *l = &p->lines[p->pos];
@@ -609,17 +609,17 @@ static yaml_node *parse_map(yparser *p, int indent, int depth)
         if (l->indent > indent) {
             fail(p, l->line, "unexpected indentation (expected %d spaces, found %d)", indent,
                  l->indent);
-            return NULL;
+            return nullptr;
         }
         if (is_seq_line(l)) {
             fail(p, l->line, "sequence entry where a \"key: value\" was expected");
-            return NULL;
+            return nullptr;
         }
 
         size_t colon = key_colon(l->text, l->len);
         if (colon == SIZE_MAX) {
             fail(p, l->line, "expected \"key: value\"");
-            return NULL;
+            return nullptr;
         }
 
         size_t key_end = colon;
@@ -627,7 +627,7 @@ static yaml_node *parse_map(yparser *p, int indent, int depth)
             key_end--;
         if (key_end == 0) {
             fail(p, l->line, "empty key");
-            return NULL;
+            return nullptr;
         }
 
         const char *kstart = l->text;
@@ -640,7 +640,7 @@ static yaml_node *parse_map(yparser *p, int indent, int depth)
         char *key = arena_strndup(p->a, kstart, klen);
         if (!key) {
             fail(p, l->line, "out of memory");
-            return NULL;
+            return nullptr;
         }
 
         const char *rest     = l->text + colon + 1;
@@ -654,7 +654,7 @@ static yaml_node *parse_map(yparser *p, int indent, int depth)
 
         yaml_node *v = parse_value_after(p, rest, rest_len, line, indent, depth);
         if (!v || !map_put(p, m, key, v, line))
-            return NULL;
+            return nullptr;
     }
     return m;
 }
@@ -663,7 +663,7 @@ static yaml_node *parse_seq(yparser *p, int indent, int depth)
 {
     yaml_node *s = node_new(p, YAML_SEQ, p->lines[p->pos].line);
     if (!s)
-        return NULL;
+        return nullptr;
 
     while (p->pos < p->count) {
         yline *l = &p->lines[p->pos];
@@ -672,7 +672,7 @@ static yaml_node *parse_seq(yparser *p, int indent, int depth)
         if (l->indent > indent) {
             fail(p, l->line, "unexpected indentation (expected %d spaces, found %d)", indent,
                  l->indent);
-            return NULL;
+            return nullptr;
         }
         if (!is_seq_line(l))
             break;
@@ -688,9 +688,9 @@ static yaml_node *parse_seq(yparser *p, int indent, int depth)
         if (off >= l->len) {
             /* A bare "-": the item is whatever is indented beneath it. */
             p->pos++;
-            yaml_node *item = parse_value_after(p, NULL, 0, line, indent, depth);
+            yaml_node *item = parse_value_after(p, nullptr, 0, line, indent, depth);
             if (!item || !seq_push(p, s, item, line))
-                return NULL;
+                return nullptr;
             continue;
         }
 
@@ -710,7 +710,7 @@ static yaml_node *parse_seq(yparser *p, int indent, int depth)
             item = parse_inline(p, rest, rest_len, line, depth);
         }
         if (!item || !seq_push(p, s, item, line))
-            return NULL;
+            return nullptr;
     }
     return s;
 }
@@ -720,7 +720,7 @@ static yaml_node *parse_block(yparser *p, int indent, int depth)
     if (depth > YAML_MAX_DEPTH) {
         fail(p, p->pos < p->count ? p->lines[p->pos].line : 0, "nesting deeper than %d levels",
              YAML_MAX_DEPTH);
-        return NULL;
+        return nullptr;
     }
     if (p->pos >= p->count)
         return node_new(p, YAML_MAP, 0);
@@ -767,16 +767,16 @@ yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
                 line++;
         snprintf(err->msg, sizeof(err->msg), "the document contains a NUL byte");
         err->line = line;
-        return NULL;
+        return nullptr;
     }
 
     yparser p = { .a = a, .err = err };
     if (!split_lines(&p, text, len))
-        return NULL;
+        return nullptr;
 
     if (p.count == 0) {
         yaml_node *empty = node_new(&p, YAML_MAP, 0);
-        return p.failed ? NULL : empty;
+        return p.failed ? nullptr : empty;
     }
 
     /* A leading "---" is common enough in Kubernetes manifests to accept, even
@@ -786,13 +786,13 @@ yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
 
     if (p.pos >= p.count) {
         yaml_node *empty = node_new(&p, YAML_MAP, 0);
-        return p.failed ? NULL : empty;
+        return p.failed ? nullptr : empty;
     }
 
     int        indent = p.lines[p.pos].indent;
     yaml_node *root   = parse_block(&p, indent, 0);
     if (p.failed)
-        return NULL;
+        return nullptr;
 
     if (p.pos != p.count) {
         const yline *l = &p.lines[p.pos];
@@ -800,7 +800,7 @@ yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
             fail(&p, l->line, "multiple documents are not supported");
         else
             fail(&p, l->line, "unexpected content");
-        return NULL;
+        return nullptr;
     }
     return root;
 }
@@ -810,14 +810,14 @@ yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
 yaml_node *yaml_map_get(yaml_node *n, const char *key)
 {
     if (!n || n->kind != YAML_MAP)
-        return NULL;
+        return nullptr;
     for (yaml_pair *e = n->u.map.first; e; e = e->next) {
         if (strcmp(e->key, key) == 0) {
             e->used = true;
             return e->value;
         }
     }
-    return NULL;
+    return nullptr;
 }
 
 bool yaml_unused_key(const yaml_node *n, const char **out_key, int *out_line)

@@ -18,7 +18,6 @@
 #ifndef LOGAGENT_PARSE_H
 #define LOGAGENT_PARSE_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
 #include <stdint.h>
@@ -27,7 +26,7 @@
 #include "util.h"
 
 /* Plenty for the key lists a configuration realistically names. */
-#define PARSE_MAX_KEYS 16
+static constexpr int PARSE_MAX_KEYS = 16;
 /* Hard ceiling on fields lifted from one line, independent of configuration:
  * label cardinality is what kills a log backend, and one badly-behaved service
  * should not be able to do it.
@@ -37,7 +36,7 @@
  * and mesh identity are in it. The cost is linear -- see bench_text's
  * json-envoy case -- and parse.json.max_fields is what an operator actually
  * turns up; this is only the point past which no configuration can go. */
-#define PARSE_MAX_FIELDS 128
+static constexpr int PARSE_MAX_FIELDS = 128;
 
 /* A set of lifted-field indices: which ones an httpRequest already carries,
  * which ones were promoted to labels, and so on.
@@ -126,7 +125,7 @@ typedef struct {
  * truncated field from one that happened to be that length. Both parsing
  * paths use it: a value is cut on a code-point boundary and then marked. */
 #define CUT_MARKER     "..."
-#define CUT_MARKER_LEN 3
+static constexpr int CUT_MARKER_LEN = 3;
 
 typedef struct {
     /* A structured parser recognised the line: parse_line() when it was a JSON

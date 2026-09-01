@@ -20,11 +20,11 @@ static record *rec_with(const log_field *fields, uint32_t n)
 {
     source *s = source_new(POD_PATH, 1, 2, 8);
     if (!s)
-        return NULL;
+        return nullptr;
     uint64_t seq = 0;
     if (!source_track(s, 1, &seq)) {
         source_release(s);
-        return NULL;
+        return nullptr;
     }
     record_spec spec = {
         .src         = s,
@@ -76,11 +76,11 @@ static void test_recognises_an_access_log(void)
         F("remote_addr", "10.244.2.7"), F("referer", "http://example.test/"),
     };
     record *r = rec_with(fields, 10);
-    CHECK(r != NULL);
+    CHECK(r != nullptr);
     if (!r)
         return;
 
-    httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
+    httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
     field_mask  consumed            = httplog_slots(r, slot);
 
     /* Every one of them was taken, so none of them is also an ordinary
@@ -113,24 +113,24 @@ static void test_the_gate(void)
         F("duration", "1500"), F("bytes", "99"), F("user_agent", "not really"),
     };
     record *r = rec_with(ordinary, 3);
-    CHECK(r != NULL);
+    CHECK(r != nullptr);
     if (!r)
         return;
-    httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
+    httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
     CHECK(!field_mask_any(httplog_slots(r, slot)));
     /* And nothing is left behind. All three of those names are in the table
      * and all three fill a slot on the way through, so a caller reading the
      * slots before the mask would find a request where there is none. */
     for (int i = 0; i < HTTPLOG_COUNT; i++)
-        check_slot(slot, i, NULL);
+        check_slot(slot, i, nullptr);
     record_release(r);
 
     /* A status alone is enough, and so is a method alone. */
     const log_field just_status[] = { F("status", "200") };
     r                             = rec_with(just_status, 1);
-    CHECK(r != NULL);
+    CHECK(r != nullptr);
     if (r) {
-        httplog_val s2[HTTPLOG_COUNT] = { { NULL, 0 } };
+        httplog_val s2[HTTPLOG_COUNT] = { { nullptr, 0 } };
         CHECK(field_mask_any(httplog_slots(r, s2)));
         check_slot(s2, HTTPLOG_STATUS, "200");
         record_release(r);
@@ -138,9 +138,9 @@ static void test_the_gate(void)
 
     const log_field just_method[] = { F("method", "POST") };
     r                             = rec_with(just_method, 1);
-    CHECK(r != NULL);
+    CHECK(r != nullptr);
     if (r) {
-        httplog_val s3[HTTPLOG_COUNT] = { { NULL, 0 } };
+        httplog_val s3[HTTPLOG_COUNT] = { { nullptr, 0 } };
         CHECK(field_mask_any(httplog_slots(r, s3)));
         check_slot(s3, HTTPLOG_METHOD, "POST");
         record_release(r);
@@ -159,17 +159,17 @@ static void test_values_are_checked(void)
         F("response_code", "700"),   /* no such class of status */
     };
     record *r = rec_with(bad, 5);
-    CHECK(r != NULL);
+    CHECK(r != nullptr);
     if (!r)
         return;
 
-    httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
+    httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
     /* Nothing believable, so not a request at all. */
     CHECK(!field_mask_any(httplog_slots(r, slot)));
-    check_slot(slot, HTTPLOG_METHOD, NULL);
-    check_slot(slot, HTTPLOG_STATUS, NULL);
-    check_slot(slot, HTTPLOG_RESP_SIZE, NULL);
-    check_slot(slot, HTTPLOG_LATENCY_MS, NULL);
+    check_slot(slot, HTTPLOG_METHOD, nullptr);
+    check_slot(slot, HTTPLOG_STATUS, nullptr);
+    check_slot(slot, HTTPLOG_RESP_SIZE, nullptr);
+    check_slot(slot, HTTPLOG_LATENCY_MS, nullptr);
     record_release(r);
 
     /* And a believable status rescues the record without rescuing the fields
@@ -178,13 +178,13 @@ static void test_values_are_checked(void)
         F("status", "200"), F("bytes_sent", "1.5k"), F("duration", "31.2"),
     };
     r = rec_with(mixed, 3);
-    CHECK(r != NULL);
+    CHECK(r != nullptr);
     if (r) {
-        httplog_val s2[HTTPLOG_COUNT] = { { NULL, 0 } };
+        httplog_val s2[HTTPLOG_COUNT] = { { nullptr, 0 } };
         field_mask  consumed          = httplog_slots(r, s2);
         CHECK_U64(low64(consumed), 1); /* only the status */
-        check_slot(s2, HTTPLOG_RESP_SIZE, NULL);
-        check_slot(s2, HTTPLOG_LATENCY_MS, NULL);
+        check_slot(s2, HTTPLOG_RESP_SIZE, nullptr);
+        check_slot(s2, HTTPLOG_LATENCY_MS, nullptr);
         record_release(r);
     }
 }
@@ -198,10 +198,10 @@ static void test_first_spelling_wins(void)
         F("method", "GET"), F("bytes_sent", "10"), F("bytes", "20"),
     };
     record *r = rec_with(both, 3);
-    CHECK(r != NULL);
+    CHECK(r != nullptr);
     if (!r)
         return;
-    httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
+    httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
     field_mask  consumed            = httplog_slots(r, slot);
     check_slot(slot, HTTPLOG_RESP_SIZE, "10");
     /* And the one that lost is not consumed, so it survives as a field. */
@@ -215,18 +215,18 @@ static void test_empty_and_absent(void)
 {
     const log_field empty[] = { F("method", ""), F("status", "200") };
     record         *r       = rec_with(empty, 2);
-    CHECK(r != NULL);
+    CHECK(r != nullptr);
     if (r) {
-        httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
+        httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
         CHECK(field_mask_any(httplog_slots(r, slot)));
-        check_slot(slot, HTTPLOG_METHOD, NULL);
+        check_slot(slot, HTTPLOG_METHOD, nullptr);
         record_release(r);
     }
 
-    r = rec_with(NULL, 0);
-    CHECK(r != NULL);
+    r = rec_with(nullptr, 0);
+    CHECK(r != nullptr);
     if (r) {
-        httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
+        httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
         CHECK(!field_mask_any(httplog_slots(r, slot)));
         record_release(r);
     }
@@ -269,10 +269,10 @@ static void test_beyond_the_mask(void)
     many[N - 1].val_len = 2;
 
     record *r = rec_with(many, N);
-    CHECK(r != NULL);
+    CHECK(r != nullptr);
     if (!r)
         return;
-    httplog_val slot[HTTPLOG_COUNT] = { { NULL, 0 } };
+    httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
     field_mask  consumed            = httplog_slots(r, slot);
 
     /* Both of the first two, and the mask says so at both indices. */
@@ -282,7 +282,7 @@ static void test_beyond_the_mask(void)
     CHECK(field_mask_get(consumed, 68));
 
     /* The url past the ceiling was never looked at, and is not claimed. */
-    check_slot(slot, HTTPLOG_URL, NULL);
+    check_slot(slot, HTTPLOG_URL, nullptr);
     CHECK(!field_mask_get(consumed, N - 1));
     record_release(r);
 }

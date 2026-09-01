@@ -45,6 +45,14 @@ unusedFunction:src/snappy.c
 # functions that had no callers left anywhere.
 unusedFunction:src/tailer.c
 
+# A protobuf tag is (field << 3) | wire_type, and PB_WIRE_VARINT is zero
+# because the protobuf spec says varint is wire type 0. Writing the term is
+# what makes the line say which wire type it means, so the redundancy is the
+# point. cppcheck says nothing about the same expression built from a macro --
+# it declines to reason about macro-derived values -- and these constants are
+# constexpr, whose value it can see.
+badBitmaskCheck:src/sink_loki.c
+
 # Where const belongs on a local, mostly. Real, and not worth a diff that
 # touches every function in the tree to settle.
 constParameterCallback
