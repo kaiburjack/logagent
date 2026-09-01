@@ -64,6 +64,7 @@ struct http_client {
     int          status;
     body_framing framing;
     size_t       content_length;
+    size_t       streamed; /* body bytes handed to on_chunk so far */
     bool         close_after;
     uint64_t     retry_after_ms;
     buf          out_body;
@@ -375,6 +376,14 @@ static bool decode_chunked(http_client *hc, bool *complete)
             }
         }
 
+        /* Against the cap before any arithmetic on it: a size near 2^64
+         * wraps both sums below, and would slip past the cap into an
+         * allocation failure reported as running out of memory. */
+        if (hc->out_body.len > hc->max_response_bytes ||
+            size > hc->max_response_bytes - hc->out_body.len) {
+            str_copy(hc->err, sizeof(hc->err), "response body too large");
+            return false;
+        }
         if (data + size + 2 > n)
             return true; /* need more */
         if (hc->out_body.len + size > hc->max_response_bytes) {
@@ -404,6 +413,7 @@ static bool drain_to_caller(http_client *hc)
      * callback that started another one has already given hc->in to it. */
     uint32_t seq = hc->seq;
     hc->in.len   = hc->head_end;
+    hc->streamed += have;
     if (!hc->on_chunk(hc->ud, hc->in.p + hc->head_end, have))
         return false;
     if (hc->seq == seq && hc->phase == HP_RECEIVING)
@@ -482,6 +492,17 @@ static void try_complete(http_client *hc, bool at_eof)
         }
         if (hc->seq != seq || hc->phase != HP_RECEIVING)
             return;
+        /* A framed body is complete when the framing says so, whether or not
+         * the connection goes on. A watch the apiserver refuses -- 401 with an
+         * expired token, 403 from a role that may list but not watch -- comes
+         * back with a Content-Length on a keep-alive connection, and waiting
+         * for the close here would turn that verdict into an idle timeout
+         * five minutes later, reported as one. */
+        if (hc->framing == BODY_NONE ||
+            (hc->framing == BODY_LENGTH && hc->streamed >= hc->content_length)) {
+            finish_ok(hc);
+            return;
+        }
         if (at_eof)
             finish_ok(hc);
         return;
@@ -810,6 +831,7 @@ static bool request(http_client *hc, const char *method, const char *path,
     hc->close_after    = false;
     hc->retry_after_ms = 0;
     hc->chunk_pos      = 0;
+    hc->streamed       = 0;
     hc->err[0]         = '\0';
 
     if (buf_printf(&hc->head, "%s %s HTTP/1.1\r\n", method, path) != 0 ||

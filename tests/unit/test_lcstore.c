@@ -253,6 +253,106 @@ static void test_duplicate_default_loses_deterministically(void)
     lcstore_free(s);
 }
 
+/* A resource demoted by the compile pass -- the duplicate default here --
+ * keeps what was parsed from it, so that when the demotion no longer applies
+ * it comes back whole. Discarding the compiled rules with the verdict would
+ * bring it back Accepted in its status and absent from the document. */
+static void test_a_demoted_resource_returns_whole(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    const char *first =
+        "{\"metadata\":{\"uid\":\"u-a\",\"namespace\":\"payments\",\"name\":\"default\","
+        "\"resourceVersion\":\"1\",\"generation\":1},"
+        "\"spec\":{\"routes\":[{\"sinks\":[\"loki\"]}]}}";
+    const char *later =
+        "{\"metadata\":{\"uid\":\"u-b\",\"namespace\":\"payments\",\"name\":\"zz-later\","
+        "\"resourceVersion\":\"2\",\"generation\":1},"
+        "\"spec\":{\"routes\":[{\"action\":\"drop\"}],"
+        "\"collect\":{\"default\":true,\"exclude\":[\"sidecar\"]}}}";
+    const char *docs[] = { later, first };
+    list_and_compile(s, docs, 2);
+    CHECK_U64(lcstore_rejected(s), 1);
+    CHECK_U64(lcstore_routes(s)->count, 1);
+    CHECK(strstr(lcstore_text(s, nullptr), "sidecar") == nullptr);
+
+    /* The winner is deleted: the loser is the namespace default now, its
+     * routes and its collect rule with it. */
+    lcstore_sink(s)->remove(lcstore_sink(s)->ud, "u-a");
+    lcstore_tick(s, 10000);
+    lcstore_tick(s, 20000);
+    CHECK_U64(lcstore_count(s), 1);
+    CHECK_U64(lcstore_rejected(s), 0);
+    const route_table *t = lcstore_routes(s);
+    CHECK_U64(t->count, 1);
+    if (t->count == 1) {
+        CHECK(t->rules[0].drop);
+        CHECK_STR(t->rules[0].origin, "payments/zz-later");
+    }
+    CHECK(strstr(lcstore_text(s, nullptr), "sidecar") != nullptr);
+
+    lcstore_free(s);
+}
+
+struct first_reason {
+    char reason[64];
+};
+
+static void collect_first_reason(void *ud, const lcstore_item *it)
+{
+    struct first_reason *v = ud;
+    if (!it->accepted && !v->reason[0])
+        str_copy(v->reason, sizeof(v->reason), it->reason);
+}
+
+/* The sink names a resource is checked against are every name its routes
+ * use, once each. A resource can name one sink hundreds of times; one naming
+ * more distinct sinks than the list holds is refused rather than checked
+ * against part of itself, because a name the check never saw would go into
+ * the document and every agent refuses a document naming a sink it lacks. */
+static void test_sink_names_are_listed_once(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    buf b = BUF_INIT;
+    MUST_OK(buf_puts(&b, "{\"metadata\":{\"uid\":\"u-many\",\"namespace\":\"payments\","
+                         "\"name\":\"many\",\"resourceVersion\":\"1\",\"generation\":1},"
+                         "\"spec\":{\"routes\":["));
+    for (int i = 0; i < 300; i++)
+        MUST_OK(buf_printf(&b, "%s{\"match\":{\"container\":\"c%d\"},\"sinks\":[\"loki\"]}",
+                           i ? "," : "", i));
+    MUST_OK(buf_puts(&b, "]}}"));
+    MUST_OK(buf_putc(&b, '\0'));
+    const char *docs[] = { b.p };
+    list_and_compile(s, docs, 1);
+    CHECK_U64(lcstore_rejected(s), 0);
+    CHECK_U64(lcstore_routes(s)->count, 300);
+    buf_free(&b);
+
+    buf too = BUF_INIT;
+    MUST_OK(buf_puts(&too, "{\"metadata\":{\"uid\":\"u-wide\",\"namespace\":\"payments\","
+                           "\"name\":\"wide\",\"resourceVersion\":\"2\",\"generation\":1},"
+                           "\"spec\":{\"routes\":["));
+    for (int i = 0; i < 257; i++)
+        MUST_OK(buf_printf(&too, "%s{\"match\":{\"container\":\"c%d\"},\"sinks\":[\"s%d\"]}",
+                           i ? "," : "", i, i));
+    MUST_OK(buf_puts(&too, "]}}"));
+    MUST_OK(buf_putc(&too, '\0'));
+    const char *wide[] = { too.p };
+    list_and_compile(s, wide, 1);
+    CHECK_U64(lcstore_rejected(s), 1);
+    struct first_reason v = { 0 };
+    lcstore_walk(s, collect_first_reason, &v);
+    CHECK_STR(v.reason, "InvalidRoute");
+    buf_free(&too);
+
+    lcstore_free(s);
+}
+
 static void test_status_echo_does_not_recompile(void)
 {
     lcstore *s = store_new();
@@ -443,6 +543,8 @@ void suite_lcstore(void)
     test_run("lcstore/duplicate-default-loses-deterministically",
              test_duplicate_default_loses_deterministically);
     test_run("lcstore/status-echo-does-not-recompile", test_status_echo_does_not_recompile);
+    test_run("lcstore/demoted-resource-returns-whole", test_a_demoted_resource_returns_whole);
+    test_run("lcstore/sink-names-listed-once", test_sink_names_are_listed_once);
     test_run("lcstore/deletion-recompiles-to-less", test_deletion_recompiles_to_less);
     test_run("lcstore/empty-cluster-is-ready-and-empty", test_empty_cluster_is_ready_and_empty);
     test_run("lcstore/injection-cannot-escape-the-quotes", test_injection_cannot_escape_the_quotes);

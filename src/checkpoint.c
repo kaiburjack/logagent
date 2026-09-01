@@ -158,13 +158,27 @@ void checkpoint_close(checkpoint *cp)
     free(cp);
 }
 
-bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t *out_offset)
+bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, const char *path,
+                       uint64_t *out_offset)
 {
     const cp_entry *e = find(cp, dev, ino);
     if (!e || e->skip)
         return false;
+    if (!e->path || !path || strcmp(e->path, path) != 0)
+        return false; /* the number is reused, at another name: not this file */
     *out_offset = e->offset;
     return true;
+}
+
+void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino)
+{
+    cp_entry *e = find(cp, dev, ino);
+    if (!e)
+        return;
+    free(e->path);
+    *e = cp->entries[cp->count - 1];
+    cp->count--;
+    cp->dirty = true;
 }
 
 void checkpoint_update(checkpoint *cp, const source *src)

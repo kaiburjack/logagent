@@ -528,7 +528,20 @@ static void test_buf_compact(void)
     buf empty = BUF_INIT;
     buf_compact(&empty, 4096);
     CHECK_U64(empty.cap, 0);
-    CHECK(empty.p == NULL);
+    CHECK(empty.p == nullptr);
+
+    /* Nothing to keep at all is released outright, never realloc'd to zero
+     * -- which frees the block and hands back nullptr, leaving a pointer to
+     * freed memory behind with its old capacity. */
+    buf zero = BUF_INIT;
+    CHECK_U64(buf_append(&zero, big, 4096), 0);
+    buf_reset(&zero);
+    buf_compact(&zero, 0);
+    CHECK(zero.p == nullptr);
+    CHECK_U64(zero.cap, 0);
+    CHECK_U64(buf_append(&zero, "x", 1), 0); /* and still a buffer */
+    CHECK_U64(zero.len, 1);
+    buf_free(&zero);
 
     buf_free(&b);
 }

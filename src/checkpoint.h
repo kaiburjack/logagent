@@ -31,9 +31,20 @@ typedef struct checkpoint checkpoint;
 checkpoint *checkpoint_open(const char *path);
 void        checkpoint_close(checkpoint *cp);
 
-/* Offset previously recorded for this inode, if any. A skip mark is not a
- * position and does not answer here; ask checkpoint_skipped() for that. */
-bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t *out_offset);
+/* Offset previously recorded for this inode at this path, if any. A skip mark
+ * is not a position and does not answer here; ask checkpoint_skipped() for
+ * that. The path is part of the question because the inode number alone is
+ * not an identity across a deletion: the filesystem hands a freed number to
+ * the next file it creates, and a position recorded for the file that had it
+ * before means nothing to the one that has it now. */
+bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, const char *path,
+                       uint64_t *out_offset);
+
+/* Drops whatever is recorded for this inode. For a file that has been
+ * rotated away or deleted: its name is never opened again, so the position
+ * has no consumer -- and left in the table it would answer for the next file
+ * to be given the inode number, at the same path the next 0.log. */
+void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino);
 
 /* Copies a source's current safe offset into the in-memory table. A skip mark
  * for the same inode is replaced: the file is being read again, so the mark has

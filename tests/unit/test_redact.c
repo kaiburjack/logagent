@@ -54,6 +54,19 @@ static bool contains(const char *hay, size_t hay_len, const char *needle)
         CHECK_MEM(msg_, len_, (want));                                                         \
     } while (0)
 
+/* A scan given no room for spans writes none. The overflow path extends the
+ * last span to the end of the line, and with a capacity of zero there is no
+ * last span -- the slot before the table is somebody else's memory. */
+static void test_scan_with_no_room(void)
+{
+    redact_rule r    = std_rule();
+    const char *line = "password=hunter2 token=abc";
+    redact_span spans[1] = { { 0xdead, 0xbeef } };
+    CHECK_U64(redact_scan(&r, line, strlen(line), spans, 0), 0);
+    CHECK_U64(spans[0].start, 0xdead);
+    CHECK_U64(spans[0].end, 0xbeef);
+}
+
 static void test_clean_line_untouched(void)
 {
     redact_rule r   = std_rule();
@@ -246,6 +259,7 @@ static void test_utf8_value_whole(void)
 void suite_redact(void)
 {
     test_run("redact/clean_line_untouched", test_clean_line_untouched);
+    test_run("redact/scan_with_no_room", test_scan_with_no_room);
     test_run("redact/logfmt_password", test_logfmt_password);
     test_run("redact/quoted_value_with_escapes", test_quoted_value_with_escapes);
     test_run("redact/colon_form", test_colon_form);

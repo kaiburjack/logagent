@@ -2383,6 +2383,49 @@ static void scenario_es_api_key(void)
     env_done(&e);
 }
 
+/* An api key file with more than one line -- a comment after it, a stray
+ * second line -- yields its first line and nothing else. A value carrying a
+ * line break is refused by the HTTP layer as header injection, and the sink
+ * would then retry, for ever, a request it can never start. */
+static void scenario_es_api_key_is_one_line(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+
+    char keyfile[512];
+    snprintf(keyfile, sizeof(keyfile), "%s/eskey", e.root);
+    FILE *f = fopen(keyfile, "w");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs("VnVhQ2ZHY0JDZGJrUW05WEZXalI6dVAwX1JPWDN\r\n# rotated 2026-08-21\n", f);
+        fclose(f);
+    }
+
+    char extra[768];
+    snprintf(extra, sizeof(extra), ES_DEFAULTS "    api_key_file: %s\n", keyfile);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, extra);
+    env_start_config(&e);
+
+    write_lines(log, 1, "keyed");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+
+    char auth[256] = "";
+    CHECK(it_stub_last_header(&stub, "Authorization", auth, sizeof(auth)));
+    CHECK_STR(auth, "ApiKey VnVhQ2ZHY0JDZGJrUW05WEZXalI6dVAwX1JPWDN");
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A 200 whose items cannot be lined up with the batch settles nothing. The
  * documents go again -- which can duplicate, and is the at-least-once
  * contract -- rather than being released on the strength of a response we
@@ -7441,6 +7484,82 @@ static void scenario_override_saved_through_the_page(void)
     env_done(&e);
 }
 
+/* A ConfigMap deleted by hand while the page holds an empty document. The
+ * store learns of the deletion from its poll -- a 404 -- and has to forget
+ * the version it held with the text, or every later save is a PUT to an
+ * object that is not there, refused with a 404, for ever. */
+static void scenario_override_save_survives_a_deleted_configmap(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: noisy-0}\n"
+                      "    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    /* Clear everything: the store now holds a version and no text. */
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides", "", &status);
+    CHECK_U64(status, 200);
+    free(resp);
+
+    /* Somebody tidies up. The next poll answers 404. */
+    it_stub_set_configmap(&ce.api, nullptr);
+    usleep(2500 * 1000);
+
+    /* And the next save creates the object again rather than updating one
+     * that is not there. */
+    resp = it_http_send(ce.ui, "PUT", "/api/overrides",
+                        "overrides:\n"
+                        "  - match: {pod: noisy-0}\n"
+                        "    action: drop\n",
+                        &status);
+    CHECK_U64(status, 200);
+    free(resp);
+    char held[4096] = { 0 };
+    it_stub_configmap(&ce.api, held, sizeof(held));
+    CHECK(strstr(held, "noisy-0") != nullptr);
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* The header block has a cap of its own on a listener that takes bodies. A
+ * peer that never sends the blank line is refused at that cap, not held for
+ * the body budget's worth of header bytes until the idle deadline. */
+static void scenario_ui_refuses_an_endless_header_block(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    static char req[16 * 1024];
+    size_t n = (size_t)snprintf(req, sizeof(req), "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ");
+    memset(req + n, 'x', 9000);
+    n += 9000;
+    memcpy(req + n, "\r\n", 2); /* and no blank line: the headers never end */
+    n += 2;
+
+    int   status = 0;
+    char *resp   = it_http_raw(ce.ui, req, n, &status);
+    CHECK_U64(status, 431);
+    free(resp);
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* A document that would shadow every configured route is refused before it is
  * stored, so the ConfigMap only ever holds something the fleet can run. */
 static void scenario_override_refuses_a_catchall(void)
@@ -9946,6 +10065,53 @@ static void scenario_cp_snapshot_larger_than_the_buffer(void)
     unsetenv("NODE_NAME");
     it_kill(&cp);
     it_stub_stop(&api);
+    env_done(&e);
+}
+
+/* A subscription the control plane accepts and then ends before SYNCED is
+ * not a clean close, and is counted as the failure it is. Treated as clean, it
+ * would be resubscribed at the floor for ever, with nothing counted and
+ * nothing said above debug. A plain HTTP stub is that control plane: it answers 200
+ * with something that is not a snapshot, and closes. */
+static void scenario_cp_client_counts_a_stream_without_a_snapshot(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/cpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 200ms\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "      reconnect_min: 100ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_failures_total", 2, 8000));
+    unsigned long long synced = 1;
+    CHECK(it_metric(e.port, "logagent_cp_client_synced", &synced));
+    CHECK_U64(synced, 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&stub);
     env_done(&e);
 }
 
@@ -14670,7 +14836,130 @@ static void scenario_grpc_reset_is_not_a_verdict(void)
 
     /* And the client recovers: the next call opens a fresh connection. */
     it_stub_respond(&g.stub, 200);
-    it_stub_grpc_reply(&g.stub, 0, NULL, 0);
+    it_stub_grpc_reply(&g.stub, 0, nullptr, 0);
+    grpc_result again = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &again));
+    CHECK(grpc_pump(g.loop, g.gc, &again, 8000));
+    CHECK(again.ok);
+    CHECK_U64(again.code, GRPC_OK);
+
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
+/* RESOURCE_EXHAUSTED with google.rpc.RetryInfo attached is the server saying
+ * when to come back -- and for OTLP the difference between a batch retried
+ * and a batch dropped for good. It arrives as retry_after_ms, the way a
+ * pushback trailer does. */
+static void scenario_grpc_retry_info_is_a_delay(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    /* Status{code, message, details: [Any{RetryInfo{retry_delay: 5.5s}}]} */
+    buf detail = BUF_INIT;
+    pb_int32(&detail, 1, GRPC_RESOURCE_EXHAUSTED);
+    pb_string(&detail, 2, "slow down");
+    size_t any;
+    pb_begin(&detail, 3, &any);
+    pb_string(&detail, 1, "type.googleapis.com/google.rpc.RetryInfo");
+    size_t val;
+    pb_begin(&detail, 2, &val);
+    size_t dur;
+    pb_begin(&detail, 1, &dur);
+    pb_int32(&detail, 1, 5);         /* seconds */
+    pb_int32(&detail, 2, 500000000); /* nanos */
+    pb_end(&detail, dur);
+    pb_end(&detail, val);
+    pb_end(&detail, any);
+    it_stub_grpc_reply(&g.stub, GRPC_RESOURCE_EXHAUSTED, detail.p, detail.len);
+
+    char        msg[64];
+    size_t      n   = grpc_test_message(msg, sizeof(msg), "too many");
+    grpc_result res = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
+    CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
+    CHECK(res.ok);
+    CHECK_U64(res.code, GRPC_RESOURCE_EXHAUSTED);
+    CHECK_U64(res.retry_after_ms, 5500);
+
+    /* Without it, the same status says nothing about waiting. */
+    it_stub_grpc_reply(&g.stub, GRPC_RESOURCE_EXHAUSTED, nullptr, 0);
+    grpc_result bare = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &bare));
+    CHECK(grpc_pump(g.loop, g.gc, &bare, 8000));
+    CHECK(bare.ok);
+    CHECK_U64(bare.retry_after_ms, 0);
+
+    buf_free(&detail);
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
+/* grpc-retry-pushback-ms is taken at its word up to an hour, the ceiling
+ * Retry-After already has. Past that it is a number nobody meant, and one
+ * near 2^64 would wrap the sinks' deadline arithmetic into an immediate
+ * retry. */
+static void scenario_grpc_pushback_is_capped(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    it_stub_grpc_reply(&g.stub, GRPC_UNAVAILABLE, nullptr, 0);
+    it_stub_grpc_pushback(&g.stub, "250");
+
+    char        msg[64];
+    size_t      n   = grpc_test_message(msg, sizeof(msg), "later");
+    grpc_result res = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
+    CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
+    CHECK(res.ok);
+    CHECK_U64(res.code, GRPC_UNAVAILABLE);
+    CHECK_U64(res.retry_after_ms, 250);
+
+    it_stub_grpc_pushback(&g.stub, "10000000000000"); /* three centuries */
+    grpc_result far = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &far));
+    CHECK(grpc_pump(g.loop, g.gc, &far, 8000));
+    CHECK(far.ok);
+    CHECK_U64(far.retry_after_ms, 3600u * 1000u);
+
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
+/* A stream the server refuses with RST_STREAM ends inside the client's own
+ * receive callback, with nothing decided: a verdict of "not decided", the
+ * connection dropped, and the next call going through on a fresh one. */
+static void scenario_grpc_refused_stream_is_survived(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    it_stub_grpc_reset_stream(&g.stub, true);
+
+    char        msg[64];
+    size_t      n   = grpc_test_message(msg, sizeof(msg), "refused");
+    grpc_result res = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
+    CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
+    CHECK(!res.ok);
+    CHECK(strstr(res.error, "REFUSED_STREAM") != nullptr);
+
+    it_stub_grpc_reset_stream(&g.stub, false);
+    it_stub_grpc_reply(&g.stub, 0, nullptr, 0);
     grpc_result again = { 0 };
     CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &again));
     CHECK(grpc_pump(g.loop, g.gc, &again, 8000));
@@ -14911,6 +15200,7 @@ int main(int argc, char **argv)
     test_run("es sink drops a 4xx", scenario_es_drops_4xx);
     test_run("es sink sends basic auth", scenario_es_basic_auth);
     test_run("es sink sends an api key", scenario_es_api_key);
+    test_run("es api key is one line", scenario_es_api_key_is_one_line);
     test_run("es sink does not settle on an unreadable response",
                  scenario_es_unreadable_response_is_not_a_verdict);
     test_run("es sink retries a connection refused", scenario_es_connection_refused);
@@ -14996,6 +15286,9 @@ int main(int argc, char **argv)
     test_run("route by message", scenario_route_by_message);
     test_run("override saved through the page", scenario_override_saved_through_the_page);
     test_run("override refuses a catch-all", scenario_override_refuses_a_catchall);
+    test_run("override save survives a deleted configmap",
+             scenario_override_save_survives_a_deleted_configmap);
+    test_run("ui refuses an endless header block", scenario_ui_refuses_an_endless_header_block);
     test_run("override conflict is reported", scenario_override_conflict_is_reported);
     test_run("agent remembers overrides across a restart",
              scenario_agent_remembers_overrides_across_a_restart);
@@ -15039,6 +15332,8 @@ int main(int argc, char **argv)
              scenario_cp_client_staleness_counts_from_startup);
     test_run("control plane snapshot larger than the buffer",
              scenario_cp_snapshot_larger_than_the_buffer);
+    test_run("control plane client counts a stream without a snapshot",
+             scenario_cp_client_counts_a_stream_without_a_snapshot);
     test_run("metadata arrival wakes deferred files",
              scenario_metadata_arrival_wakes_deferred_files);
     test_run("deferred file that shrank starts over",
@@ -15119,6 +15414,9 @@ int main(int argc, char **argv)
     test_run("grpc trailers only", scenario_grpc_trailers_only);
     test_run("grpc http status is translated", scenario_grpc_http_status_is_translated);
     test_run("grpc reset is not a verdict", scenario_grpc_reset_is_not_a_verdict);
+    test_run("grpc RetryInfo is a delay", scenario_grpc_retry_info_is_a_delay);
+    test_run("grpc pushback is capped", scenario_grpc_pushback_is_capped);
+    test_run("grpc refused stream is survived", scenario_grpc_refused_stream_is_survived);
     test_run("grpc times out", scenario_grpc_times_out);
     test_run("grpc large body", scenario_grpc_large_body);
     test_run("grpc reuses the connection", scenario_grpc_reuses_the_connection);

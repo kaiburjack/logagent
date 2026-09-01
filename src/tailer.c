@@ -151,6 +151,19 @@ static bool emit_entry(tailer *t, entry *e)
     if (e->line_count == 0)
         e->line_count = 1;
 
+    /* What the checkpoint may advance to on this entry's acknowledgement. A
+     * fragment on the other stream that opened before this entry ended is
+     * still in a buffer here, consumed from the file and shipped by nothing;
+     * an acknowledgement of this entry must not carry the position past its
+     * first byte, or a restart in between resumes after it and the record it
+     * belonged to arrives without its head. Multiline groups are closed on a
+     * stream switch and never have this problem; partials are held across
+     * one, because that is how the runtime interleaves them. */
+    e->safe_end = e->end_offset;
+    for (int pi = 0; pi < 2; pi++)
+        if (e->src->partial_active[pi] && e->src->partial_start[pi] < e->safe_end)
+            e->safe_end = e->src->partial_start[pi];
+
     /* Counted after the pipeline has taken it, not before. A refused entry is
      * presented again byte for byte, so counting on the way in turned a moment
      * of backpressure into a counter that climbed for as long as it lasted --
@@ -468,6 +481,9 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
             src->partial_active[pi]    = true;
             src->partial_ts_ns[pi]     = cl.ts_ns;
             src->partial_truncated[pi] = false;
+            /* A whole line ends with its newline; a cut one ends where the
+             * cut was made, so end_offset is len past its start exactly. */
+            src->partial_start[pi] = end_offset - len - (cut ? 0 : 1);
             buf_reset(&src->partial[pi]);
         }
         /* A fragment the caller cut short leaves bytes missing from the
@@ -495,12 +511,16 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
         e.truncated   = src->partial_truncated[pi] || cut;
         e.reassembled = true;
 
+        /* Closed before the emit rather than after: this entry carries the
+         * fragment, so its start must not hold the checkpoint back -- only
+         * another stream's open fragment does. Reopened if refused. */
+        src->partial_active[pi] = false;
         if (!deliver(t, src, &e)) {
+            src->partial_active[pi]    = true;
             src->partial[pi].len       = saved_len;
             src->partial_truncated[pi] = saved_truncated;
             return false;
         }
-        src->partial_active[pi]    = false;
         src->partial_truncated[pi] = false;
         buf_reset(&src->partial[pi]);
         buf_shrink(&src->partial[pi], 2 * e.msg_len);
@@ -701,6 +721,13 @@ bool tailer_flush(tailer *t, source *src)
     for (int pi = 0; pi < 2; pi++) {
         if (!src->partial_active[pi] || src->partial[pi].len == 0)
             continue;
+        /* On a live source at shutdown the fragments stay where the residue
+         * does: no acknowledgement has carried the position past their first
+         * byte (see emit_entry), so a restart re-reads the record whole.
+         * Emitting them here would ship a truncated head now and the closing
+         * fragment as a second record after the restart. */
+        if (src->fd >= 0 && !src->retired && !src->excluded)
+            break;
         /* The file is going away with an unterminated entry in it. Emitting
          * what we have loses less than discarding it. Its bytes end where
          * `pending` begins: on a live source at shutdown the torn tail in

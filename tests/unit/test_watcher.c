@@ -473,6 +473,48 @@ static void test_unknown_inode_after_a_crash_reads_from_zero(void)
     env_done(&v);
 }
 
+/* A rotated-away file's position is dropped, not kept: its name is never
+ * opened again, and left in the table it answered for the next file the
+ * filesystem gives the inode number to -- at the same path, the next 0.log,
+ * which would then be adopted at an offset belonging to a different file,
+ * with everything below it skipped as already delivered. */
+static void test_a_rotated_files_position_is_forgotten(void)
+{
+    env v;
+    env_init(&v);
+
+    append_lines(v.log, "old", 1, 5);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 5);
+
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    watcher_checkpoint(v.w);
+    uint64_t off = 1;
+    CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, v.log, &off));
+
+    /* The kubelet rotates by rename: the next scan no longer finds the inode
+     * at its name, and the file is retired. */
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, v.log, &off));
+
+    /* Whatever inode the new 0.log gets, it is read from its first byte. */
+    append_lines(v.log, "new", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+    CHECK(has_message(&v, "new-1"));
+    CHECK(has_message(&v, "new-3"));
+
+    env_done(&v);
+}
+
 static void test_first_run_at_end_skips_the_backlog(void)
 {
     env v;
@@ -524,5 +566,7 @@ void suite_watcher(void)
     test_run("watcher/shrink-leaves-others-alone", test_a_shrink_leaves_other_files_alone);
     test_run("watcher/unknown-inode-after-a-crash", test_unknown_inode_after_a_crash_reads_from_zero);
     test_run("watcher/first-run-at-end", test_first_run_at_end_skips_the_backlog);
+    test_run("watcher/rotated-file-position-forgotten",
+             test_a_rotated_files_position_is_forgotten);
     test_run("watcher/first-run-at-beginning", test_first_run_at_beginning_reads_everything);
 }

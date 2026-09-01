@@ -153,12 +153,74 @@ static void test_flush_emits_each_streams_partial(void)
     source *src = feed(&t, TS " stdout P out-half \n" TS " stderr P err-half \n");
     CHECK_U64((uint64_t)s.n, 0);
     CHECK(tailer_has_buffered(src));
+    src->retired = true; /* the file is going away */
     CHECK(tailer_flush(&t, src));
     CHECK_U64((uint64_t)s.n, 2);
     CHECK_STR(s.msg[0], "out-half ");
     CHECK(s.stream[0] == 'o' && s.truncated[0] && s.reassembled[0]);
     CHECK_STR(s.msg[1], "err-half ");
     CHECK(s.stream[1] == 'e' && s.truncated[1] && s.reassembled[1]);
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* The same two fragments on a file that is *not* going away -- the shutdown
+ * flush over a live source -- stay where they are, like the torn residue in
+ * `pending` does. Emitted, they would ship a truncated head now and the
+ * closing fragment as a second, unmarked record after the restart; kept, the restart
+ * re-reads the record whole, because no acknowledgement can have carried the
+ * position past a fragment's first byte (see the safe_end case below). */
+static void test_flush_keeps_a_live_files_partials(void)
+{
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, nullptr);
+    source *src = feed(&t, TS " stdout P out-half \n" TS " stderr P err-half \n");
+    CHECK(tailer_has_buffered(src));
+    CHECK(tailer_flush(&t, src)); /* nothing refused... */
+    CHECK_U64((uint64_t)s.n, 0);  /* ...and nothing emitted */
+    CHECK(tailer_has_buffered(src));
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* An acknowledgement must not carry the position past an open fragment on
+ * the other stream. Here stdout's P is followed by a complete stderr line:
+ * that line's entry ends after the fragment, but what it may settle is
+ * bounded by the fragment's first byte, or a crash between its
+ * acknowledgement and stdout's F would resume after the fragment and ship
+ * the record without its head. The closing F, which carries the fragment,
+ * settles everything. */
+static bool capture_safe_end(void *ud, const entry *e)
+{
+    uint64_t *seen = ud;
+    seen[e->stream == LOG_STREAM_STDERR ? 1 : 0] = e->safe_end;
+    seen[2 + (e->stream == LOG_STREAM_STDERR ? 1 : 0)] = e->end_offset;
+    return true;
+}
+
+static void test_safe_end_stops_at_an_open_fragment(void)
+{
+    tailer   t;
+    uint64_t seen[4] = { 0 };
+    CHECK(tailer_init(&t, 4096, 256, 512, capture_safe_end, seen));
+
+    const char *head = TS " stdout P big-head \n";
+    const char *mid  = TS " stderr F interloper\n";
+    source     *src  = feed(&t, TS " stdout F before\n");
+    uint64_t    before_end = seen[2];
+    CHECK_U64(seen[0], before_end); /* nothing open: its own end */
+    source_release(src);
+
+    src = feed(&t, TS " stdout P big-head \n" TS " stderr F interloper\n" TS
+                   " stdout F big-tail\n");
+    /* The interloper ends past the fragment; what it may settle is where
+     * the fragment began, which is byte zero here. */
+    CHECK_U64(seen[3], strlen(head) + strlen(mid));
+    CHECK_U64(seen[1], 0);
+    /* The reassembled record settles through its own end. */
+    CHECK_U64(seen[0], seen[2]);
+    CHECK(seen[2] > seen[3]);
     source_release(src);
     tailer_free(&t);
 }
@@ -575,6 +637,8 @@ void suite_tailer(void)
     test_run("tailer/partial-reassembly", test_partial_reassembles_across_reads);
     test_run("tailer/partial-streams-apart", test_partial_streams_stay_apart);
     test_run("tailer/flush-both-partials", test_flush_emits_each_streams_partial);
+    test_run("tailer/flush-keeps-live-partials", test_flush_keeps_a_live_files_partials);
+    test_run("tailer/safe-end-stops-at-a-fragment", test_safe_end_stops_at_an_open_fragment);
     test_run("tailer/cut-fragment-flagged", test_cut_fragment_marks_the_record);
     test_run("tailer/malformed-never-locks", test_malformed_line_never_locks_auto);
     test_run("tailer/auto-node-and-klog", test_auto_locks_node_and_klog);

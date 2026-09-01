@@ -115,13 +115,13 @@ static void test_roundtrip(void)
     CHECK(checkpoint_existed(cp));
 
     uint64_t off = 0;
-    CHECK(checkpoint_lookup(cp, 64, 100, &off));
+    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off));
     CHECK_U64(off, 4096);
-    CHECK(checkpoint_lookup(cp, 64, 101, &off));
+    CHECK(checkpoint_lookup(cp, 64, 101, PATH_B, &off));
     CHECK_U64(off, 17);
     /* An inode nobody recorded, and the same inode on another device. */
-    CHECK(!checkpoint_lookup(cp, 64, 999, &off));
-    CHECK(!checkpoint_lookup(cp, 65, 100, &off));
+    CHECK(!checkpoint_lookup(cp, 64, 999, PATH_A, &off));
+    CHECK(!checkpoint_lookup(cp, 65, 100, PATH_A, &off));
 
     checkpoint_close(cp);
     scratch_done(path);
@@ -166,7 +166,7 @@ static void test_skip_survives_a_reload(void)
 
     /* In this process already: a mark is not a position. */
     uint64_t off = 12345;
-    CHECK(!checkpoint_lookup(cp, 64, 100, &off));
+    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_A, &off));
     CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
     checkpoint_close(cp);
 
@@ -175,7 +175,7 @@ static void test_skip_survives_a_reload(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    CHECK(!checkpoint_lookup(cp, 64, 100, &off));
+    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_A, &off));
     CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
     checkpoint_close(cp);
     scratch_done(path);
@@ -203,10 +203,10 @@ static void test_skip_replaces_a_position(void)
     if (!cp)
         return;
     uint64_t off = 0;
-    CHECK(!checkpoint_lookup(cp, 64, 100, &off));
+    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_A, &off));
     CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
     /* Its neighbour is untouched. */
-    CHECK(checkpoint_lookup(cp, 64, 101, &off));
+    CHECK(checkpoint_lookup(cp, 64, 101, PATH_B, &off));
     CHECK_U64(off, 900);
     CHECK(!checkpoint_skipped(cp, 64, 101, PATH_B));
     checkpoint_close(cp);
@@ -308,14 +308,14 @@ static void test_update_clears_a_mark(void)
     update_at(cp, PATH_A, 64, 100, 500);
 
     uint64_t off = 0;
-    CHECK(checkpoint_lookup(cp, 64, 100, &off));
+    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off));
     CHECK_U64(off, 500);
     CHECK(!checkpoint_skipped(cp, 64, 100, PATH_A));
 
     /* And a later update still moves it, which the early return in the mark
      * branch could plausibly have broken. */
     update_at(cp, PATH_A, 64, 100, 700);
-    CHECK(checkpoint_lookup(cp, 64, 100, &off));
+    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off));
     CHECK_U64(off, 700);
 
     CHECK_U64(checkpoint_flush(cp), 0);
@@ -325,7 +325,7 @@ static void test_update_clears_a_mark(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    CHECK(checkpoint_lookup(cp, 64, 100, &off));
+    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off));
     CHECK_U64(off, 700);
     CHECK(!checkpoint_skipped(cp, 64, 100, PATH_A));
     checkpoint_close(cp);
@@ -385,7 +385,7 @@ static void test_reads_a_file_without_marks(void)
     if (!cp)
         return;
     uint64_t off = 0;
-    CHECK(checkpoint_lookup(cp, 64, 100, &off));
+    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off));
     CHECK_U64(off, 4096);
     CHECK(!checkpoint_skipped(cp, 64, 100, PATH_A));
     checkpoint_close(cp);
@@ -419,7 +419,7 @@ static void test_malformed_marks_are_skipped(void)
         return;
     CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
     uint64_t off = 0;
-    CHECK(checkpoint_lookup(cp, 64, 101, &off));
+    CHECK(checkpoint_lookup(cp, 64, 101, PATH_B, &off));
     CHECK_U64(off, 42);
 
     /* Rewriting drops the noise and keeps the two real entries. */
@@ -480,6 +480,73 @@ static void test_gc_collects_marks(void)
     scratch_done(path);
 }
 
+/* An inode number is only an identity while its file exists. The position
+ * recorded for the file that had the number answers for that file at its
+ * name and for nothing else: the next file the filesystem gives the number
+ * to, at another name, starts as the unknown file it is. */
+static void test_lookup_is_matched_on_the_path(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    update_at(cp, PATH_A, 64, 100, 4096);
+
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off));
+    CHECK_U64(off, 4096);
+    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_B, &off));
+    CHECK(!checkpoint_lookup(cp, 64, 100, nullptr, &off));
+
+    /* Being read at the other name takes the entry over: one inode, one
+     * position, at the name it is now known by. */
+    update_at(cp, PATH_B, 64, 100, 7);
+    CHECK(checkpoint_lookup(cp, 64, 100, PATH_B, &off));
+    CHECK_U64(off, 7);
+    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_A, &off));
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* A rotated-away file's position is dropped, and stays dropped across a
+ * restart: its name is never opened again, and left behind it would answer
+ * for the next file to be given the inode number at that path. */
+static void test_forget_drops_a_position(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    update_at(cp, PATH_A, 64, 100, 4096);
+    update_at(cp, PATH_B, 64, 101, 17);
+    checkpoint_forget(cp, 64, 100);
+    checkpoint_forget(cp, 64, 999); /* nothing there: nothing happens */
+
+    uint64_t off = 0;
+    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_A, &off));
+    CHECK(checkpoint_lookup(cp, 64, 101, PATH_B, &off));
+    CHECK_U64(off, 17);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_A, &off));
+    CHECK(checkpoint_lookup(cp, 64, 101, PATH_B, &off));
+    CHECK_U64(off, 17);
+    CHECK_U64(line_count(slurp(path)), 2); /* magic + the one that stayed */
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
 void suite_checkpoint(void)
 {
     test_run("checkpoint/roundtrip", test_roundtrip);
@@ -494,4 +561,6 @@ void suite_checkpoint(void)
     test_run("checkpoint/reads_a_file_without_marks", test_reads_a_file_without_marks);
     test_run("checkpoint/malformed_marks_are_skipped", test_malformed_marks_are_skipped);
     test_run("checkpoint/gc_collects_marks", test_gc_collects_marks);
+    test_run("checkpoint/lookup_is_matched_on_the_path", test_lookup_is_matched_on_the_path);
+    test_run("checkpoint/forget_drops_a_position", test_forget_drops_a_position);
 }

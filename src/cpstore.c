@@ -210,10 +210,17 @@ static void read_done(void *ud, const http_response *r)
          * overridden. Saying so -- rather than staying un-ready for ever --
          * is what lets a cluster run the control plane without creating the
          * ConfigMap until somebody first uses the page. */
-        if (s->text.len || !s->ready) {
-            buf_reset(&s->text);
-            s->rv[0] = '\0';
-            s->ready = true;
+        /* The version goes whatever the text held. An empty document saved
+         * earlier leaves rv set with no text to show for it, and if a
+         * ConfigMap somebody then deletes by hand kept that version in hand,
+         * every later save would PUT to an object that is not there, be
+         * refused with a 404, and nothing on this path would ever clear it.
+         * Only the announcement is conditional. */
+        bool announce = s->text.len || !s->ready;
+        buf_reset(&s->text);
+        s->rv[0] = '\0';
+        s->ready = true;
+        if (announce) {
             s->generation++;
             metric_set(s->m_generation, s->generation);
             log_info("overrides: configmap %s/%s does not exist; nothing is overridden", s->ns,

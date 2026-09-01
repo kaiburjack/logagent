@@ -462,6 +462,13 @@ void buf_compact(buf *b, size_t keep)
     size_t want = b->len > keep ? b->len : keep;
     if (b->cap <= want * 2)
         return;
+    /* Nothing to keep at all: release rather than realloc to zero, which
+     * frees the block and hands back nullptr -- a dangling p with its old
+     * cap, and the next append writes into freed memory. */
+    if (want == 0) {
+        buf_free(b);
+        return;
+    }
     /* A realloc that shrinks can still fail, and glibc's may return a
      * different block; either way the buffer is intact and the only thing
      * lost is the saving. */

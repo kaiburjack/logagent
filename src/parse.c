@@ -194,11 +194,17 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
 {
     parsed_line_reset(out);
 
-    if (!cfg->enabled || len == 0 || len > cfg->max_line_bytes)
-        return false;
-
+    /* Reset before the early return, not after it: the text parsers and the
+     * redactor allocate from the same arena on every line whether or not
+     * this one was JSON, and this is the one reset on the emit path. A stream
+     * that declined here on every line -- JSON parsing disabled, or entries
+     * over max_line_bytes -- otherwise grows the arena for the life of the
+     * process. */
     arena_reset(scratch);
     buf_reset(rendered);
+
+    if (!cfg->enabled || len == 0 || len > cfg->max_line_bytes)
+        return false;
 
     json_value *obj = json_parse_object(scratch, line, len);
     if (!obj)

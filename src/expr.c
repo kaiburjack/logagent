@@ -44,6 +44,7 @@
  */
 #include <stdarg.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -379,9 +380,17 @@ static bool literal_number(const char *s, double *out)
 {
     if (!s || !*s)
         return false;
-    char  *end = NULL;
+    /* Only what a JSON number can be spelled with. strtod on its own also
+     * takes "nan", "inf" and hex, and a NaN compares neither below nor above
+     * anything, so `latency >= 1000` would hold of a field spelling "NaN".
+     * Those are strings, and compare as strings. */
+    for (const char *p = s; *p; p++)
+        if (!((*p >= '0' && *p <= '9') || *p == '+' || *p == '-' || *p == '.' || *p == 'e' ||
+              *p == 'E'))
+            return false;
+    char  *end = nullptr;
     double v   = strtod(s, &end);
-    if (!end || *end != '\0')
+    if (!end || *end != '\0' || !isfinite(v))
         return false;
     *out = v;
     return true;

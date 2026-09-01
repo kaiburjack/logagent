@@ -452,8 +452,9 @@ static bool match_pair(const redact_rule *r, uint32_t kmask, const char *s, size
 static bool push_span(redact_span *spans, uint32_t cap, uint32_t *n, size_t start, size_t end,
                       size_t len)
 {
-    if (*n == cap) {
-        spans[cap - 1].end = (uint32_t)len;
+    if (*n >= cap) {
+        if (cap)
+            spans[cap - 1].end = (uint32_t)len;
         return false;
     }
     spans[*n].start = (uint32_t)start;

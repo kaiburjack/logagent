@@ -181,8 +181,12 @@ static bool read_secret(const char *path, char *dst, size_t cap)
     size_t n = fread(dst, 1, cap - 1, f);
     dst[n]   = '\0';
     fclose(f);
-    while (n > 0 && (dst[n - 1] == '\n' || dst[n - 1] == '\r'))
-        dst[--n] = '\0';
+    /* The first line, and only that. A second line would ride into the
+     * Authorization header, where http.c refuses it as header injection --
+     * leaving the sink retrying a request it can never start. */
+    for (n = 0; n + 1 < cap && dst[n] != '\0' && dst[n] != '\r' && dst[n] != '\n'; n++)
+        ;
+    dst[n] = '\0';
     return n > 0;
 }
 

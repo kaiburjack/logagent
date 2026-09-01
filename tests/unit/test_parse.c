@@ -311,6 +311,34 @@ static void test_disabled_and_oversized(void)
     CHECK_U64(pl.field_count, 0);
 }
 
+/* The scratch arena is reset on every call, including the ones that decline
+ * before looking at the line. The text parsers and the redactor draw on the
+ * same arena afterwards and this is the one reset on the emit path, so a
+ * stream declined here on every line -- JSON parsing off, or entries over
+ * max_line_bytes -- would grow it for the life of the process. */
+static void test_declining_still_resets_the_scratch(void)
+{
+    setup();
+    parsed_line pl;
+    CHECK(run("{\"msg\":\"hi\"}", &pl));
+    size_t base = g_arena.total;
+    CHECK(base > 0);
+
+    /* What a later stage leaves behind: a block of its own. */
+    CHECK(arena_alloc(&g_arena, 256 * 1024) != nullptr);
+    CHECK(g_arena.total > base);
+    g_cfg.enabled = false;
+    CHECK(!run("{\"msg\":\"hi\"}", &pl));
+    CHECK_U64(g_arena.total, base);
+
+    setup();
+    CHECK(arena_alloc(&g_arena, 256 * 1024) != nullptr);
+    CHECK(g_arena.total > base);
+    g_cfg.max_line_bytes = 4;
+    CHECK(!run("{\"msg\":\"hi\"}", &pl));
+    CHECK_U64(g_arena.total, base);
+}
+
 /* The message key has to be a string. A "msg" that is an object is not a
  * message, and the line should keep its original text. */
 static void test_wrong_typed_keys(void)
@@ -409,6 +437,7 @@ void suite_parse(void)
     test_run("parse/duplicate-keys-lift-once", test_duplicate_keys_lift_once);
     test_run("parse/field-limits", test_field_limits);
     test_run("parse/disabled", test_disabled_and_oversized);
+    test_run("parse/declining-resets-the-scratch", test_declining_still_resets_the_scratch);
     test_run("parse/wrong-typed-keys", test_wrong_typed_keys);
     test_run("parse/custom-keys", test_custom_keys);
 

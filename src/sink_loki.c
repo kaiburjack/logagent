@@ -416,6 +416,11 @@ static void batch_release(loki_sink *ls)
     ls->streams_full = false;
     ls->memo_src     = nullptr;
     ls->memo_idx     = -1;
+    /* The identity memo is keyed on the source's address, and releasing the
+     * batch may free the source: the next file's source can land at the same
+     * address with the same inode number, and would inherit the old pod's
+     * identity metadata. Forget it, as the ES sink does. */
+    ls->id_src       = nullptr;
     buf_reset(&ls->raw);
     buf_reset(&ls->packed);
 }

@@ -957,7 +957,9 @@ static http_route_result on_state(void *ud, const http_request *r, http_conn *c)
     /* A cluster's namespaces and a fleet's agents make this the largest thing
      * the process renders, and it is rendered every few seconds by every open
      * tab. Keeping the capacity between requests is right; keeping a peak one
-     * is not. */
+     * is not. http_respond() has copied the bytes, and buf_shrink() only
+     * acts on an empty buffer, so the length goes first. */
+    buf_reset(&ui->out);
     buf_shrink(&ui->out, 64u * 1024u);
     return HTTP_ROUTE_DONE;
 }

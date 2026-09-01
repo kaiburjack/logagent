@@ -245,6 +245,16 @@ void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t
  * path in the client from a status that arrives after a message. */
 void it_stub_grpc_trailers_only(it_stub *s, bool yes);
 
+/* gRPC mode: a grpc-retry-pushback-ms trailer on every answer, verbatim --
+ * the text is the server's, so a scenario can send one that does not fit in
+ * any integer. Empty or nullptr sends none. */
+void it_stub_grpc_pushback(it_stub *s, const char *ms_text);
+
+/* gRPC mode: answer the stream with RST_STREAM(REFUSED_STREAM) instead of a
+ * response, which is what a server does after sending GOAWAY -- the stream
+ * ends inside the client's receive callback, with nothing decided. */
+void it_stub_grpc_reset_stream(it_stub *s, bool yes);
+
 /* Changes what the stub says to *subsequent* requests. A request already
  * being held by IT_STUB_HANG stays held. */
 void it_stub_respond(it_stub *s, int status);

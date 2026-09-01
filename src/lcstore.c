@@ -153,6 +153,24 @@ static void entry_reject(lc_entry *e, const char *reason, const char *fmt, ...)
     e->n_sinks  = 0;
 }
 
+LA_PRINTF(3, 4) static void entry_demote(lc_entry *e, const char *reason, const char *fmt, ...);
+
+/* A compile-level verdict: the resource is left out of this document, and
+ * what parse_spec() built is kept. The next compile may take it back -- the
+ * duplicate default deleted, the missing sink configured, room freed under
+ * the ceiling -- and only a change of generation rebuilds the fragments.
+ * Discarding them here, as a rejection does, would re-accept an empty
+ * resource: Accepted in its status, absent from the document. */
+static void entry_demote(lc_entry *e, const char *reason, const char *fmt, ...)
+{
+    e->accepted = false;
+    str_copy(e->reason, sizeof(e->reason), reason);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(e->message, sizeof(e->message), fmt, ap);
+    va_end(ap);
+}
+
 /* -------------------------------------------------------------- charset -- */
 
 static bool span_in(jstr s, const char *extra)
@@ -445,7 +463,22 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                         rc = -1;
                         break;
                     }
-                    if (e->n_sinks < 256)
+                    /* Every name the routes use, once. The list is what the
+                     * sink check compiles against; a name silently left off
+                     * it would go into the document unchecked, and a
+                     * document naming a sink no agent has is refused whole
+                     * by every agent -- the very failure that check exists
+                     * to prevent. So the ceiling refuses rather than
+                     * trims. */
+                    bool listed = false;
+                    for (uint32_t l = 0; l < e->n_sinks && !listed; l++)
+                        listed = strcmp(e->sinks[l], name) == 0;
+                    if (!listed && e->n_sinks >= 256) {
+                        entry_reject(e, "InvalidRoute", "routes name more than 256 distinct "
+                                                        "sinks");
+                        break;
+                    }
+                    if (!listed)
                         e->sinks[e->n_sinks++] = name;
                     if (k)
                         rc |= buf_puts(&b, ", ");
@@ -474,7 +507,15 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                     entry_reject(e, "InvalidValue", "collect.exclude[%u]", i);
                     break;
                 }
-                rc |= put_head(&b, e, false, astrndup(e, js), NULL, NULL, where, NULL);
+                /* Checked: put_head() reads a missing container as "every
+                 * container", which would turn one excluded sidecar into a
+                 * namespace that collects nothing. */
+                char *excluded = astrndup(e, js);
+                if (!excluded) {
+                    rc = -1;
+                    break;
+                }
+                rc |= put_head(&b, e, false, excluded, nullptr, nullptr, where, nullptr);
                 rc |= buf_puts(&b, "    collect: false\n");
                 e->n_collect++;
             }
@@ -531,18 +572,28 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                     break;
                 }
                 container = astrndup(e, js);
+                if (!container) {
+                    rc = -1; /* not "every container" -- see collect.exclude */
+                    break;
+                }
+            }
+            const char *start_s = start.s ? astrndup(e, start) : nullptr;
+            const char *cont_s  = cont.s ? astrndup(e, cont) : nullptr;
+            if ((start.s && !start_s) || (cont.s && !cont_s)) {
+                rc = -1;
+                break;
             }
 
             rc |= put_head(&b, e, false, container, nullptr, nullptr, where, nullptr);
             rc |= buf_printf(&b, "    mode: %s\n", ms);
-            if (start.s) {
+            if (start_s) {
                 rc |= buf_puts(&b, "    start: ");
-                rc |= put_quoted(&b, astrndup(e, start));
+                rc |= put_quoted(&b, start_s);
                 rc |= buf_putc(&b, '\n');
             }
-            if (cont.s) {
+            if (cont_s) {
                 rc |= buf_puts(&b, "    continuation: ");
-                rc |= put_quoted(&b, astrndup(e, cont));
+                rc |= put_quoted(&b, cont_s);
                 rc |= buf_putc(&b, '\n');
             }
             e->n_multiline++;
@@ -574,6 +625,10 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                     break;
                 }
                 container = astrndup(e, js);
+                if (!container) {
+                    rc = -1; /* not "every container" -- see collect.exclude */
+                    break;
+                }
             }
             rc |= put_head(&b, e, false, container, nullptr, nullptr, where, nullptr);
             rc |= buf_printf(&b, "    mode: %s\n", ms);
@@ -869,7 +924,7 @@ static void compile(lcstore *s)
         if (!e->accepted || e->has_selector)
             continue;
         if (dflt_ns && e->band == dflt_band && strcmp(e->ns, dflt_ns) == 0) {
-            entry_reject(e, "DuplicateDefault",
+            entry_demote(e, "DuplicateDefault",
                          "another selector-less LogConfig already covers this scope");
             continue;
         }
@@ -885,7 +940,7 @@ static void compile(lcstore *s)
         lc_entry *e = list[i];
         for (uint32_t k = 0; e->accepted && k < e->n_sinks; k++)
             if (config_sink_index(acfg, e->sinks[k]) < 0)
-                entry_reject(e, "UnknownSink", "no agent has a sink named \"%s\"", e->sinks[k]);
+                entry_demote(e, "UnknownSink", "no agent has a sink named \"%s\"", e->sinks[k]);
     }
 
     /* Ceilings. Whole resources, in canonical order: the same ones are
@@ -905,7 +960,7 @@ static void compile(lcstore *s)
             collect + e->n_collect > LC_MAX_SECTION || mline + e->n_multiline > LC_MAX_SECTION ||
             text + e->n_text > LC_MAX_SECTION || bytes + fb > LC_DOC_MAX_BYTES) {
             overflow = true;
-            entry_reject(e, "Overflow", "the compiled document is at its ceiling; this "
+            entry_demote(e, "Overflow", "the compiled document is at its ceiling; this "
                                         "resource and later ones are not in force");
             continue;
         }

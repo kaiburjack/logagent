@@ -35,6 +35,7 @@ typedef enum {
 } watch_kind;
 
 typedef struct {
+    int        wd;
     watch_kind kind;
     source    *src; /* WATCH_FILE: borrowed, never a reference */
 } watch_entry;
@@ -87,8 +88,13 @@ struct watcher {
     tailer         t;
 
     int          inotify_fd;
-    watch_entry *watches; /* indexed by watch descriptor */
+    watch_entry *watches; /* sorted by watch descriptor; see watch_find() */
+    size_t       watch_count;
     size_t       watch_cap;
+
+    /* A scan that could not read part of the tree. Nothing is retired on
+     * its word: a file it did not see may well still be there. */
+    bool scan_incomplete;
 
     source **sources;
     uint32_t count;
@@ -143,25 +149,65 @@ struct watcher {
 
 /* ------------------------------------------------------------- watches -- */
 
-static watch_entry *watch_slot(watcher *w, int wd, bool grow)
+/* A sorted array, searched by bisection. The kernel hands out watch
+ * descriptors cyclically for the life of the inotify instance -- every file
+ * that appears on the node gets a higher number than the last -- so a table
+ * indexed by descriptor would grow with the largest number ever issued rather
+ * than with the watches alive: a few hundred kilobytes for every day of
+ * rotations, never given back. This one is the size of what exists; an
+ * insertion or removal is one memmove over a few thousand entries, at the
+ * rate files come and go. */
+static size_t watch_lower_bound(const watcher *w, int wd)
+{
+    size_t lo = 0, hi = w->watch_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (w->watches[mid].wd < wd)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static watch_entry *watch_find(const watcher *w, int wd)
 {
     if (wd < 0)
-        return NULL;
-    size_t idx = (size_t)wd;
-    if (idx >= w->watch_cap) {
-        if (!grow)
-            return NULL;
-        size_t want = w->watch_cap ? w->watch_cap : 64;
-        while (want <= idx)
-            want *= 2;
-        watch_entry *e = realloc(w->watches, want * sizeof(*e));
+        return nullptr;
+    size_t at = watch_lower_bound(w, wd);
+    return at < w->watch_count && w->watches[at].wd == wd ? &w->watches[at] : nullptr;
+}
+
+/* The entry for wd, made if there is none. inotify_add_watch() answers with
+ * the same descriptor for an inode already watched, so this doubles as
+ * "find". */
+static watch_entry *watch_insert(watcher *w, int wd)
+{
+    if (wd < 0)
+        return nullptr;
+    size_t at = watch_lower_bound(w, wd);
+    if (at < w->watch_count && w->watches[at].wd == wd)
+        return &w->watches[at];
+    if (w->watch_count == w->watch_cap) {
+        size_t       cap = w->watch_cap ? w->watch_cap * 2 : 64;
+        watch_entry *e   = realloc(w->watches, cap * sizeof(*e));
         if (!e)
-            return NULL;
-        memset(e + w->watch_cap, 0, (want - w->watch_cap) * sizeof(*e));
+            return nullptr;
         w->watches   = e;
-        w->watch_cap = want;
+        w->watch_cap = cap;
     }
-    return &w->watches[idx];
+    memmove(&w->watches[at + 1], &w->watches[at], (w->watch_count - at) * sizeof(*w->watches));
+    w->watches[at] = (watch_entry){ .wd = wd };
+    w->watch_count++;
+    return &w->watches[at];
+}
+
+static void watch_erase(watcher *w, watch_entry *e)
+{
+    size_t at = (size_t)(e - w->watches);
+    memmove(&w->watches[at], &w->watches[at + 1],
+            (w->watch_count - at - 1) * sizeof(*w->watches));
+    w->watch_count--;
 }
 
 /* inotify_add_watch is idempotent per inode, so this doubles as "ensure". */
@@ -175,7 +221,7 @@ static int add_watch(watcher *w, const char *path, uint32_t mask, watch_kind kin
         }
         return -1;
     }
-    watch_entry *e = watch_slot(w, wd, true);
+    watch_entry *e = watch_insert(w, wd);
     if (!e) {
         inotify_rm_watch(w->inotify_fd, wd);
         return -1;
@@ -189,11 +235,9 @@ static void drop_watch(watcher *w, int wd)
 {
     if (wd < 0)
         return;
-    watch_entry *e = watch_slot(w, wd, false);
-    if (e) {
-        e->kind = WATCH_NONE;
-        e->src  = NULL;
-    }
+    watch_entry *e = watch_find(w, wd);
+    if (e)
+        watch_erase(w, e);
     inotify_rm_watch(w->inotify_fd, wd);
 }
 
@@ -328,7 +372,7 @@ static void remove_source_at(watcher *w, uint32_t idx)
 static uint64_t initial_offset(watcher *w, const struct stat *st, const char *path)
 {
     uint64_t offset;
-    if (checkpoint_lookup(w->cp, st->st_dev, st->st_ino, &offset)) {
+    if (checkpoint_lookup(w->cp, st->st_dev, st->st_ino, path, &offset)) {
         if (offset > (uint64_t)st->st_size) {
             /* Shorter than the position taken from it, and it shrank while
              * nothing was watching: a file truncated under a running agent is
@@ -408,8 +452,14 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         existing->seen = true;
         /* A retired source whose inode reappeared at a live path is simply
          * still in use (the same file was seen again after a transient miss).
-         * One retired by the input filter is not: it was stopped, not missed. */
-        if (!existing->excluded)
+         * One retired by the input filter is not: it was stopped, not missed.
+         * Nor is one that has already been closed: its reading is over and
+         * reap() is only waiting on its acknowledgements to let it go. The
+         * file at this path is then a new one that was handed the inode
+         * number -- which is only free because the old file was closed --
+         * and reviving a source that cannot read it would leave it unread.
+         * It is left to finish, and the next scan adopts the file afresh. */
+        if (!existing->excluded && existing->fd >= 0)
             existing->retired = false;
 
         /* A file with no watch is invisible to inotify, and IN_MODIFY on its
@@ -420,7 +470,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
          * underneath us. Re-arm it here, and let the scan interval be the
          * polling fallback until it takes: comparing the fresh size against
          * what has been read is exactly the question IN_MODIFY answers. */
-        if (existing->wd < 0) {
+        if (existing->wd < 0 && existing->fd >= 0) {
             existing->wd = add_watch(w, path, FILE_WATCH_MASK, WATCH_FILE, existing);
             if ((uint64_t)st->st_size > existing->read_offset) {
                 existing->maybe_more = true;
@@ -552,6 +602,17 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         return;
     }
 
+    /* A rotation between the scan's stat and this open puts the successor
+     * file behind the descriptor: a source labelled with one inode reading
+     * another, from an offset that belongs to the first -- and the next scan
+     * adopting the successor a second time. The next scan finds what is here
+     * now; this one steps back. */
+    struct stat opened;
+    if (fstat(fd, &opened) != 0 || opened.st_dev != st->st_dev || opened.st_ino != st->st_ino) {
+        close(fd);
+        return;
+    }
+
     source *src = source_new(path, st->st_dev, st->st_ino, w->cfg.inflight_per_file);
     if (!src) {
         close(fd);
@@ -598,11 +659,25 @@ static bool is_current_log(const char *name)
     return n > 4 && memcmp(name + n - 4, ".log", 4) == 0;
 }
 
+/* A directory the scan could not read for a reason other than its absence:
+ * out of descriptors, out of memory, a permission somebody changed. The files
+ * under it were not seen, which is not the same as gone. */
+static void scan_failed(watcher *w, const char *dir)
+{
+    if (!w->scan_incomplete)
+        log_warn("watcher: cannot read %s: %s; retiring nothing this scan", dir,
+                 strerror(errno));
+    w->scan_incomplete = true;
+}
+
 static void scan_container_dir(watcher *w, const char *dir)
 {
     DIR *d = opendir(dir);
-    if (!d)
+    if (!d) {
+        if (errno != ENOENT)
+            scan_failed(w, dir);
         return;
+    }
 
     add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
 
@@ -626,8 +701,11 @@ static void scan_container_dir(watcher *w, const char *dir)
 static void scan_pod_dir(watcher *w, const char *dir)
 {
     DIR *d = opendir(dir);
-    if (!d)
+    if (!d) {
+        if (errno != ENOENT)
+            scan_failed(w, dir);
         return;
+    }
 
     add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
 
@@ -654,10 +732,12 @@ void watcher_scan(watcher *w)
     w->scan_unrouted    = 0;
     w->scan_collect_off = 0;
     w->scan_deferred    = 0;
+    w->scan_incomplete  = false;
 
     DIR *d = opendir(w->cfg.pods_dir);
     if (!d) {
         log_warn("watcher: cannot open %s: %s", w->cfg.pods_dir, strerror(errno));
+        w->scan_incomplete = true;
     } else {
         add_watch(w, w->cfg.pods_dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
         const struct dirent *de;
@@ -673,8 +753,10 @@ void watcher_scan(watcher *w)
 
     /* Anything the scan did not find has been renamed or deleted. Keep reading
      * it -- the fd still refers to the original inode -- but stop expecting it
-     * to reappear. */
-    for (uint32_t i = 0; i < w->count; i++) {
+     * to reappear. Unless the scan itself fell short, in which case not being
+     * found says nothing: a whole tree retired on one failed opendir() is
+     * every file closed after the linger and reopened from its checkpoint. */
+    for (uint32_t i = 0; i < w->count && !w->scan_incomplete; i++) {
         source *src = w->sources[i];
         if (src->seen || src->retired)
             continue;
@@ -737,7 +819,10 @@ void watcher_scan(watcher *w)
         }
     }
 
-    deferred_sweep(w);
+    /* The same for a deferred file: dropping one the scan merely failed to
+     * reach loses the offset it was recorded at, and with it its place. */
+    if (!w->scan_incomplete)
+        deferred_sweep(w);
 
     w->initial_scan_done = true;
     metric_set(w->m.files_open, w->count);
@@ -775,17 +860,16 @@ static void handle_event(watcher *w, const struct inotify_event *e)
     }
 
     if (e->mask & (IN_IGNORED | IN_UNMOUNT)) {
-        watch_entry *slot = watch_slot(w, e->wd, false);
+        watch_entry *slot = watch_find(w, e->wd);
         if (slot) {
             if (slot->kind == WATCH_FILE && slot->src)
                 slot->src->wd = -1;
-            slot->kind = WATCH_NONE;
-            slot->src  = NULL;
+            watch_erase(w, slot);
         }
         return;
     }
 
-    const watch_entry *slot = watch_slot(w, e->wd, false);
+    const watch_entry *slot = watch_find(w, e->wd);
     if (!slot || slot->kind == WATCH_NONE)
         return;
 
@@ -845,6 +929,26 @@ static void on_tick_timer(void *ud)
 
 /* Retires sources that are drained, and frees the ones whose records have all
  * been acknowledged. */
+
+/* What a file's position means now, in the table the position file is written
+ * from.
+ *
+ * A rotated or deleted file's position has no consumer -- its name is never
+ * opened again -- and is dropped. Left in the table it would answer for the
+ * next file the filesystem gives the inode number to, which at the same path
+ * is the next 0.log: adopted at an offset belonging to a different file, with
+ * everything below that offset skipped as already delivered. A decided stop
+ * takes its position with it, as a skip mark. A filter exclusion keeps it,
+ * because the file is still there and a lifted filter resumes it. */
+static void checkpoint_source(watcher *w, source *src)
+{
+    if (src->forget_position)
+        checkpoint_skip(w->cp, src->dev, src->ino, src->path);
+    else if (src->retired && !src->excluded)
+        checkpoint_forget(w->cp, src->dev, src->ino);
+    else
+        checkpoint_update(w->cp, src);
+}
 static void reap(watcher *w)
 {
     uint64_t now = now_mono_ms();
@@ -895,10 +999,7 @@ static void reap(watcher *w)
              * suppressed. The next scan's suppress path marks it too, but
              * only if a scan runs while the rule is still in force -- and
              * whether one does is timing, which an invariant must not be. */
-            if (src->forget_position)
-                checkpoint_skip(w->cp, src->dev, src->ino, src->path);
-            else
-                checkpoint_update(w->cp, src);
+            checkpoint_source(w, src);
             drop_watch(w, src->wd);
             src->wd = -1;
             close(src->fd);
@@ -926,7 +1027,7 @@ static void reap(watcher *w)
                 else
                     (void)deferred_add(w, src->dev, src->ino, src->path, 0, true);
             } else {
-                checkpoint_update(w->cp, src);
+                checkpoint_source(w, src);
             }
             remove_source_at(w, i);
             continue;
@@ -1190,7 +1291,7 @@ void watcher_reconfigure(watcher *w, const watcher_config *cfg)
 void watcher_checkpoint(watcher *w)
 {
     for (uint32_t i = 0; i < w->count; i++)
-        checkpoint_update(w->cp, w->sources[i]);
+        checkpoint_source(w, w->sources[i]);
     if (checkpoint_flush(w->cp) != 0)
         log_warn("checkpoint: flush failed");
 }

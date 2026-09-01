@@ -159,6 +159,7 @@ struct source {
      * stdout, 1 for stderr. */
     buf        partial[2];
     uint64_t   partial_ts_ns[2];
+    uint64_t   partial_start[2]; /* file offset of the opening fragment */
     bool       partial_active[2];
     bool       partial_truncated[2];
 

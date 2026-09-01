@@ -248,8 +248,13 @@ static bool read_token(k8s *k)
     size_t n    = fread(k->token, 1, sizeof(k->token) - 1, f);
     k->token[n] = '\0';
     fclose(f);
-    while (n > 0 && (k->token[n - 1] == '\n' || k->token[n - 1] == '\r'))
-        k->token[--n] = '\0';
+    /* The first line only: anything after a line break would ride into the
+     * Authorization header, which http.c refuses as header injection. */
+    for (n = 0; n + 1 < sizeof(k->token) && k->token[n] != '\0' && k->token[n] != '\r' &&
+                k->token[n] != '\n';
+         n++)
+        ;
+    k->token[n] = '\0';
     return n > 0;
 }
 

@@ -40,6 +40,13 @@ typedef struct {
     source     *src;
     uint64_t    ts_ns;
     uint64_t    end_offset; /* file offset just past the last byte of the entry */
+    /* How far the checkpoint may advance once this entry is acknowledged:
+     * end_offset, unless a partial line on the other stream opened before it
+     * and is still being assembled -- those bytes have been consumed from the
+     * file and nothing has shipped them yet. Set by the tailer when it emits;
+     * the pipeline tracks this, and the record keeps end_offset as its
+     * identity. */
+    uint64_t    safe_end;
     log_stream  stream;
     const char *msg;
     size_t      msg_len;

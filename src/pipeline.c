@@ -857,7 +857,7 @@ static void stalled(const pipeline *p)
 static void settle_dropped(const entry *e)
 {
     uint64_t seq;
-    if (source_track(e->src, e->end_offset, &seq))
+    if (source_track(e->src, e->safe_end, &seq))
         source_ack(e->src, seq);
 }
 
@@ -1032,7 +1032,7 @@ bool pipeline_emit(void *ud, const entry *e)
     }
 
     uint64_t seq;
-    if (!source_track(e->src, e->end_offset, &seq)) {
+    if (!source_track(e->src, e->safe_end, &seq)) {
         metric_inc(pm(p, e->src, PM_BP_INFLIGHT));
         stalled(p);
         return false;

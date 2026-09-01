@@ -181,6 +181,8 @@ typedef struct {
     otlp_group groups[OTLP_MAX_GROUPS];
     uint32_t   group_count;
     bool       groups_full;
+    /* The request-size estimate said the next record would not fit. */
+    bool       est_full;
     bool       flush_now;
     bool       oversized_warned;
 
@@ -707,7 +709,16 @@ static void batch_append(otlp_sink *os, record *r, int gi)
  * attribute framing -- four nested messages and their lengths. */
 static uint64_t record_estimate(const record *r)
 {
-    return record_footprint(r) + (uint64_t)r->field_count * 24 + 256;
+    uint64_t est = record_footprint(r) + (uint64_t)r->field_count * 24 + 256;
+    /* Bytes that are not UTF-8 are repaired on the way out, and a repair
+     * writes three for one: a line of binary encodes to three times its
+     * footprint. An estimate that ignores that lets a batch through to the
+     * receiver's request limit, which refuses it whole -- good records and
+     * all. Attribute values are cut to OTLP_ATTR_MAX before repair, so the
+     * body is where the difference lives. */
+    if (!text_is_utf8(r->msg, r->msg_len))
+        est += 2 * (uint64_t)r->msg_len;
+    return est;
 }
 
 static void batch_release(otlp_sink *os)
@@ -719,6 +730,7 @@ static void batch_release(otlp_sink *os)
     os->est_bytes   = 0;
     os->group_count = 0;
     os->groups_full = false;
+    os->est_full    = false;
     buf_reset(&os->body);
     buf_reset(&os->packed);
 }
@@ -1032,8 +1044,12 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
          * rather than finding out from a rejection. Resolved before the pop,
          * so a record that does not fit stays in the queue for the next
          * batch. */
-        if (os->rec_count && os->est_bytes + est > OTLP_MAX_REQUEST)
+        if (os->rec_count && os->est_bytes + est > OTLP_MAX_REQUEST) {
+            /* And say so: a batch that cannot take another record has no
+             * business waiting out its timeout. */
+            os->est_full = true;
             break;
+        }
 
         int gi = group_index_for(os, r);
         if (gi == GROUP_BATCH_FULL)
@@ -1052,7 +1068,8 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
     }
 
     bool full = os->rec_count >= os->batch_entries || os->rec_bytes >= os->batch_bytes ||
-                os->est_bytes >= OTLP_MAX_REQUEST || os->groups_full || os->flush_now;
+                os->est_bytes >= OTLP_MAX_REQUEST || os->est_full || os->groups_full ||
+                os->flush_now;
     if (!full && now_ms - os->first_added_ms < os->batch_timeout_ms) {
         arm_timer(os, os->batch_timeout_ms - (now_ms - os->first_added_ms));
         return false;

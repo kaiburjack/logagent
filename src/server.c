@@ -583,13 +583,6 @@ static void conn_event(void *ud, uint32_t events)
      * merely being readable. Only that pushes the idle deadline out. */
     c->deadline_ms = loop_now_ms(c->srv->loop) + c->srv->cfg.idle_ms;
 
-    if (c->in.len > HTTP_MAX_REQUEST + c->srv->cfg.max_body_bytes) {
-        (void)respond_buf(&c->out, 431, "Request Header Fields Too Large", "text/plain",
-                          "request too large\n", 18, false);
-        conn_flush(c);
-        return;
-    }
-
     /* Where the headers end, and therefore where a body would start. The
      * bare-LF form is tolerated because things like `printf | nc` produce it
      * and a diagnostic that only works from a real client is half a
@@ -600,8 +593,20 @@ static void conn_event(void *ud, uint32_t events)
         body_at = (size_t)(end - c->in.p) + 4;
     } else if ((end = memmem(c->in.p, c->in.len, "\n\n", 2)) != nullptr) {
         body_at = (size_t)(end - c->in.p) + 2;
-    } else {
+    } else if (c->in.len <= HTTP_MAX_REQUEST) {
         return; /* headers are not complete yet */
+    }
+
+    /* The headers have a cap of their own, whether or not the blank line
+     * has arrived. Measured against the whole request budget instead, a
+     * listener that takes bodies would let a peer that never sends the blank
+     * line hold the body's worth of header bytes per connection. */
+    if (!end || body_at > HTTP_MAX_REQUEST ||
+        c->in.len > HTTP_MAX_REQUEST + c->srv->cfg.max_body_bytes) {
+        (void)respond_buf(&c->out, 431, "Request Header Fields Too Large", "text/plain",
+                          "request too large\n", 18, false);
+        conn_flush(c);
+        return;
     }
 
     /* A declared body has to be here in full before the handler runs: a

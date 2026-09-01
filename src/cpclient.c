@@ -44,6 +44,12 @@ struct cpclient {
     uint64_t min_ms;
     uint64_t max_ms;
     uint64_t last_good_ms;
+    /* Whether this connection's snapshot completed. A subscription the
+     * control plane accepts and then drops before SYNCED -- a slice that
+     * does not fit its buffer -- ends with a 200 like a clean close, and
+     * treated as one it would be resubscribed at the floor for ever, counted
+     * nowhere. */
+    bool     synced_this_conn;
 
     /* The stream, reassembled into whole lines. */
     buf   stream;
@@ -174,6 +180,7 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
         }
         uint32_t dropped = podcache_sweep(cc->cache, below);
         bool     first   = !podcache_synced(cc->cache);
+        cc->synced_this_conn = true;
         podcache_set_synced(cc->cache, true);
         metric_set(cc->m_synced, 1);
         if (first)
@@ -250,6 +257,11 @@ static void on_done(void *ud, const http_response *r)
         fail(cc, now, "subscribing: HTTP %d", r->status);
         return;
     }
+    if (!cc->synced_this_conn) {
+        fail(cc, now, "subscribing: the control plane closed the stream before completing "
+                      "the snapshot");
+        return;
+    }
 
     /* A clean end is not an error, and must not be counted as one. The
      * control plane closes every subscription on shutdown, so a rolling
@@ -293,6 +305,7 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms)
      * anything the fresh snapshot does not mention is swept when it ends. */
     podcache_mark_unseen(cc->cache);
     buf_reset(&cc->stream);
+    cc->synced_this_conn = false;
 
     cc->state = CP_STREAMING;
     metric_inc(cc->m_connects);

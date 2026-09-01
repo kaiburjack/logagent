@@ -67,6 +67,8 @@ static pod_identity ID = {
 static log_field FIELDS[] = {
     { .key = "response_code", .key_len = 13, .val = "503", .val_len = 3 },
     { .key = "msg", .key_len = 3, .val = "connection refused", .val_len = 18 },
+    { .key = "latency", .key_len = 7, .val = "NaN", .val_len = 3 },
+    { .key = "hexcode", .key_len = 7, .val = "0x1F4", .val_len = 5 },
 };
 
 static route_input input_at(log_severity sev)
@@ -76,7 +78,7 @@ static route_input input_at(log_severity sev)
         .stream      = LOG_STREAM_STDOUT,
         .severity    = sev,
         .fields      = FIELDS,
-        .field_count = 2,
+        .field_count = 4,
         .msg         = "connection refused",
         .msg_len     = 18,
     };
@@ -159,6 +161,21 @@ static void test_comparisons(void)
 
     /* Quoting, for a value the bare form cannot hold. */
     yes("msg = \"connection refused\"", LOG_SEV_INFO);
+}
+
+/* Only something spelled like a number compares as one; the rest is text.
+ * strtod on its own also takes "nan", "inf" and hex: a NaN compares neither
+ * below nor above anything, so it would satisfy every <= and >=, and "0x1F4"
+ * would compare as 500, which no JSON number spells. */
+static void test_only_numbers_compare_as_numbers(void)
+{
+    no("latency <= 1000", LOG_SEV_INFO);
+    no("latency >= 1000 && latency <= 1000", LOG_SEV_INFO);
+    yes("latency = NaN", LOG_SEV_INFO);
+    no("response_code >= nan", LOG_SEV_INFO); /* the literal, likewise */
+    no("hexcode > 499", LOG_SEV_INFO);        /* as a number it would be 500 */
+    yes("hexcode = 0x*", LOG_SEV_INFO);
+    yes("response_code > 99", LOG_SEV_INFO);  /* numbers are still numbers */
 }
 
 static void test_unknown_propagates(void)
@@ -461,6 +478,7 @@ void suite_expr(void)
     arena_init(&g_arena, 16 * 1024);
     test_run("expr/the-documented-example", test_the_documented_example);
     test_run("expr/precedence", test_precedence);
+    test_run("expr/only-numbers-compare-as-numbers", test_only_numbers_compare_as_numbers);
     test_run("expr/comparisons", test_comparisons);
     test_run("expr/unknown-propagates", test_unknown_propagates);
     test_run("expr/scope", test_scope);

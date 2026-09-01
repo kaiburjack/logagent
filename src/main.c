@@ -102,7 +102,7 @@ typedef struct {
     char              logconfig_path[512];
 
     const char *config_path;
-    char        config_name[64]; /* basename, to filter directory events */
+    char        config_name[NAME_MAX + 1]; /* basename, to filter directory events */
     bool        config_from_file;
     overrides   ov;
 

@@ -6,15 +6,31 @@
 
 #include "h2.h"
 #include "log.h"
+#include "proto.h"
 #include "util.h"
 
 /* The frame header in front of every message: one byte saying whether the
  * message is compressed, then its length as a big-endian 32-bit number. */
-#define GRPC_PREFIX_LEN 5
+static constexpr int GRPC_PREFIX_LEN = 5;
 
-#define GRPC_MSG_MAX     512  /* of grpc-message we keep */
-#define GRPC_DETAILS_MAX 8192 /* of decoded status details we keep */
-#define GRPC_AUTH_MAX    2304 /* "Bearer " plus a Google access token */
+static constexpr int GRPC_MSG_MAX     = 512; /* of grpc-message we keep */
+static constexpr int GRPC_DETAILS_MAX = 8192; /* of decoded status details we keep */
+static constexpr int GRPC_AUTH_MAX    = 2304; /* "Bearer " plus a Google access token */
+
+/* The longest a server may park us, whatever it said: the ceiling http.c puts
+ * on Retry-After. A delay past an hour is not advice, and one near 2^64 --
+ * the header is parsed to its full width -- would wrap the deadline
+ * arithmetic in the sinks into an immediate retry, a tight loop against the
+ * server that asked for patience. */
+static constexpr uint64_t GRPC_PUSHBACK_MAX_MS = 3600u * 1000u;
+
+/* google.rpc.Status, Any, RetryInfo and Duration, by field number. */
+static constexpr uint32_t PB_STATUS_DETAILS   = 3;
+static constexpr uint32_t PB_ANY_TYPE_URL     = 1;
+static constexpr uint32_t PB_ANY_VALUE        = 2;
+static constexpr uint32_t PB_RETRYINFO_DELAY  = 1;
+static constexpr uint32_t PB_DURATION_SECONDS = 1;
+static constexpr uint32_t PB_DURATION_NANOS   = 2;
 
 struct grpc_client {
     h2_client *h2;
@@ -39,6 +55,69 @@ struct grpc_client {
 };
 
 /* ------------------------------------------------------------- decoding -- */
+
+static bool type_url_is(const void *p, size_t n, const char *suffix)
+{
+    size_t w = strlen(suffix);
+    return n >= w && memcmp((const char *)p + n - w, suffix, w) == 0;
+}
+
+/* google.rpc.RetryInfo's retry_delay out of a google.rpc.Status, in
+ * milliseconds, or 0 when the status carries none.
+ *
+ * This is the other way a server says when to come back, and for OTLP it is
+ * the one that matters: the specification makes RESOURCE_EXHAUSTED retryable
+ * exactly when RetryInfo is attached, and permanent otherwise. A delay of
+ * zero is still an answer -- "now" -- so it is reported as one millisecond
+ * rather than as silence, which the sinks would read as "never". */
+static uint64_t retry_info_ms(const void *details, size_t len)
+{
+    pb_reader st;
+    pb_field  f;
+    pb_read_init(&st, details, len);
+    while (pb_read(&st, &f)) {
+        if (f.field != PB_STATUS_DETAILS || f.wire != PB_WIRE_LEN)
+            continue;
+
+        pb_reader any;
+        pb_field  af;
+        bool      is_retry = false;
+        pb_read_init(&any, f.data, f.len);
+        while (pb_read(&any, &af)) {
+            if (af.field == PB_ANY_TYPE_URL && af.wire == PB_WIRE_LEN) {
+                is_retry = type_url_is(af.data, af.len, "/google.rpc.RetryInfo");
+            } else if (af.field == PB_ANY_VALUE && af.wire == PB_WIRE_LEN && is_retry) {
+                pb_reader ri;
+                pb_field  rf;
+                pb_read_init(&ri, af.data, af.len);
+                while (pb_read(&ri, &rf)) {
+                    if (rf.field != PB_RETRYINFO_DELAY || rf.wire != PB_WIRE_LEN)
+                        continue;
+                    uint64_t  secs = 0, nanos = 0;
+                    pb_reader du;
+                    pb_field  df;
+                    pb_read_init(&du, rf.data, rf.len);
+                    while (pb_read(&du, &df)) {
+                        if (df.wire != PB_WIRE_VARINT)
+                            continue;
+                        if (df.field == PB_DURATION_SECONDS)
+                            secs = df.varint;
+                        else if (df.field == PB_DURATION_NANOS)
+                            nanos = df.varint;
+                    }
+                    /* Both are signed on the wire; a negative one arrives as
+                     * a huge unsigned value and means the same as too large:
+                     * the ceiling. */
+                    if (secs >= GRPC_PUSHBACK_MAX_MS / 1000 || nanos > 999999999u)
+                        return GRPC_PUSHBACK_MAX_MS;
+                    uint64_t ms = secs * 1000 + nanos / 1000000;
+                    return ms ? ms : 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
 
 /* grpc-message is percent-encoded, but only just: the spec escapes bytes
  * outside a small printable range, and everything else is itself. Anything
@@ -180,8 +259,11 @@ static void on_h2_done(void *ud, const h2_response *hr)
         r.message = "the server sent no grpc-status";
     } else {
         r.code = 0;
-        for (const char *p = status; *p >= '0' && *p <= '9'; p++)
+        for (const char *p = status; *p >= '0' && *p <= '9'; p++) {
             r.code = r.code * 10 + (*p - '0');
+            if (r.code > 999)
+                break; /* no such status; stop before an int overflows */
+        }
 
         const char *msg = h2_header_last(hr, "grpc-message");
         if (msg) {
@@ -202,7 +284,7 @@ static void on_h2_done(void *ud, const h2_response *hr)
             ms = ms * 10 + (uint64_t)(*p - '0');
         }
         if (ok)
-            r.retry_after_ms = ms;
+            r.retry_after_ms = ms > GRPC_PUSHBACK_MAX_MS ? GRPC_PUSHBACK_MAX_MS : ms;
     }
 
     const char *details = h2_header_last(hr, "grpc-status-details-bin");
@@ -212,6 +294,8 @@ static void on_h2_done(void *ud, const h2_response *hr)
             gc->details_len = (size_t)n;
             r.details       = gc->details;
             r.details_len   = gc->details_len;
+            if (r.retry_after_ms == 0)
+                r.retry_after_ms = retry_info_ms(r.details, r.details_len);
         } else if (n < 0) {
             /* Not fatal: the status itself is the verdict and the details are
              * an elaboration. Said at debug because a server that sends

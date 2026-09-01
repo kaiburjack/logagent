@@ -1212,6 +1212,19 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     if (raw_len)
         grpc_b64(details, sizeof(details), raw, raw_len);
 
+    /* Refused outright: the stream is reset with nothing said, which is how a
+     * server that has sent GOAWAY treats a stream it will not take. */
+    char rst[8] = "";
+    if (stub_read_file(gc->s, "rst", rst, sizeof(rst)) && rst[0] == '1') {
+        nghttp2_submit_rst_stream(sess, NGHTTP2_FLAG_NONE, stream_id, NGHTTP2_REFUSED_STREAM);
+        return;
+    }
+
+    char   pushback[64] = "";
+    size_t pn           = stub_read_file(gc->s, "pushback", pushback, sizeof(pushback));
+    while (pn > 0 && (pushback[pn - 1] == '\n' || pushback[pn - 1] == '\r'))
+        pushback[--pn] = '\0';
+
     /* A non-200 never carries a gRPC status: the call did not reach the
      * service, and the client is required to make one up from the HTTP status
      * alone. Sending one here would test the wrong path. */
@@ -1242,7 +1255,7 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
                                          .read_callback = grpc_body_read };
     nghttp2_submit_response2(sess, stream_id, head, 2, &prd);
 
-    nghttp2_nv trailers[4] = {
+    nghttp2_nv trailers[5] = {
         GRPC_NV("grpc-status", code_text),
     };
     size_t nt = 1;
@@ -1250,6 +1263,8 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-message", "the stub said so");
     if (details[0])
         trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-status-details-bin", details);
+    if (pushback[0])
+        trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-retry-pushback-ms", pushback);
     nghttp2_submit_trailer(sess, stream_id, trailers, nt);
 }
 
@@ -1484,6 +1499,19 @@ static void stub_serve(it_stub *s, int lfd)
                     if (write(fd, resp, (size_t)n) != n)
                         break;
                     if (write(fd, payload, (size_t)plen) != plen)
+                        break;
+                    continue;
+                }
+
+                /* A PUT names an object that has to exist; only a POST makes
+                 * one. Answering the PUT with a creation would hide the case
+                 * where a client keeps a version for an object somebody
+                 * deleted underneath it. */
+                if (!have && strcmp(req.method, "PUT") == 0) {
+                    n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: text/plain\r\n"
+                                 "Content-Length: 9\r\n\r\nnot found");
+                    if (write(fd, resp, (size_t)n) != n)
                         break;
                     continue;
                 }
@@ -1821,6 +1849,16 @@ void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t
         snprintf(path, sizeof(path), "%s/stub.details", s->dir);
         unlink(path);
     }
+}
+
+void it_stub_grpc_pushback(it_stub *s, const char *ms_text)
+{
+    stub_write_file(s, "pushback", ms_text ? ms_text : "");
+}
+
+void it_stub_grpc_reset_stream(it_stub *s, bool yes)
+{
+    stub_write_file(s, "rst", yes ? "1" : "0");
 }
 
 void it_stub_grpc_trailers_only(it_stub *s, bool yes)

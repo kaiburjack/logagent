@@ -18,13 +18,15 @@ static constexpr int H2_ERR_MAX = 256;
 /* Long enough for conn's own host ceiling plus ":65535". conn keeps that
  * ceiling to itself, so this is a separate number that has to be at least as
  * large -- an authority is only ever built from a host conn already accepted. */
-#define H2_AUTHORITY_MAX    288
-#define H2_MAX_HEADERS      64 /* response headers and trailers together */
-#define H2_MAX_REQ_HEADERS  24
-#define H2_MAX_BODY_SEGS    4
-#define H2_READ_CHUNK       8192
-#define H2_DEFAULT_TIMEOUT  30000
-#define H2_DEFAULT_MAX_RESP (256u * 1024u)
+static constexpr int H2_AUTHORITY_MAX         = 288;
+static constexpr int H2_MAX_HEADERS           = 64; /* response headers and trailers together */
+/* The most a request may carry: what grpc.c builds at its fullest -- eight of
+ * its own plus GRPC_MAX_METADATA -- and the two pseudo-headers added here. */
+static constexpr int H2_MAX_REQ_HEADERS       = 32;
+static constexpr int H2_MAX_BODY_SEGS         = 4;
+static constexpr int H2_READ_CHUNK            = 8192;
+static constexpr int H2_DEFAULT_TIMEOUT       = 30000;
+static constexpr unsigned H2_DEFAULT_MAX_RESP = 256u * 1024u;
 /* Buffers are trimmed back to this while idle, so a single large batch does
  * not keep its working set for the life of the process. */
 static constexpr unsigned H2_KEEP_BYTES = 16u * 1024u;
@@ -99,6 +101,10 @@ struct h2_client {
     h2_header view[H2_MAX_HEADERS];
     int       status;
     bool      overflowed;
+    /* The stream ended inside an nghttp2 callback; settled once the library
+     * call that ran it has returned -- see settle_if_closed(). */
+    bool      closed;
+    uint32_t  close_code;
 
     h2_done_fn done;
     void      *ud;
@@ -161,6 +167,41 @@ static void finish_error(h2_client *hc, const char *fmt, ...)
      * fresh one rather than inheriting this. */
     h2_disconnect(hc);
     finish(hc, false, hc->err);
+}
+
+/* The verdict a closed stream reached, delivered once nghttp2 is not on the
+ * stack. on_stream_close() only records it: it runs inside mem_recv2 or
+ * mem_send2, and the library goes on using the session after the callback
+ * returns -- closing the stream's bookkeeping, walking the stream list on a
+ * GOAWAY. Tearing the session down from in there -- which finish_error()
+ * does -- would be a use-after-free on every RST_STREAM and every GOAWAY that
+ * refuses the active stream. Deferring it also makes true what the done callback is
+ * promised: that it may start the next request, which would otherwise re-enter
+ * mem_recv2 from inside its own callback.
+ *
+ * True when a verdict was delivered; the caller re-checks seq and the session
+ * before touching either. */
+static bool settle_if_closed(h2_client *hc)
+{
+    if (!hc->closed)
+        return false;
+    hc->closed = false;
+    if (hc->phase != HP_ACTIVE)
+        return false;
+
+    if (hc->overflowed) {
+        finish_error(hc, "the response exceeded %zu bytes", hc->max_response_bytes);
+        return true;
+    }
+    if (hc->close_code != NGHTTP2_NO_ERROR) {
+        /* REFUSED_STREAM in particular means the server never looked at it --
+         * a GOAWAY landed first -- which is exactly the case the caller may
+         * safely resend, and false here is how that is said. */
+        finish_error(hc, "stream reset by %s", nghttp2_http2_strerror(hc->close_code));
+        return true;
+    }
+    finish(hc, true, nullptr);
+    return true;
 }
 
 /* ------------------------------------------------------------- callbacks -- */
@@ -236,18 +277,9 @@ static int on_stream_close(nghttp2_session *s, int32_t stream_id, uint32_t error
     if (stream_id != hc->stream_id || hc->phase != HP_ACTIVE)
         return 0;
 
-    if (hc->overflowed) {
-        finish_error(hc, "the response exceeded %zu bytes", hc->max_response_bytes);
-        return 0;
-    }
-    if (error_code != NGHTTP2_NO_ERROR) {
-        /* REFUSED_STREAM in particular means the server never looked at it --
-         * a GOAWAY landed first -- which is exactly the case the caller may
-         * safely resend, and false here is how that is said. */
-        finish_error(hc, "stream reset by %s", nghttp2_http2_strerror(error_code));
-        return 0;
-    }
-    finish(hc, true, NULL);
+    /* Recorded, not settled: the library is still using the session. */
+    hc->closed     = true;
+    hc->close_code = error_code;
     return 0;
 }
 
@@ -347,6 +379,11 @@ static bool pump_send(h2_client *hc, uint32_t seq)
                 finish_error(hc, "http/2: %s", nghttp2_strerror((int)n));
                 return false;
             }
+            /* Serialising our own RST_STREAM closes the stream from inside
+             * this call, and the block just handed back may belong to a
+             * session the verdict tore down. */
+            if (settle_if_closed(hc) && (hc->seq != seq || !hc->sess))
+                return false;
             if (n == 0) {
                 hc->out      = nullptr;
                 hc->out_len  = 0;
@@ -391,14 +428,18 @@ static bool pump_recv(h2_client *hc, uint32_t seq)
         }
 
         nghttp2_ssize rv = nghttp2_session_mem_recv2(hc->sess, chunk, (size_t)n);
-        /* mem_recv2 runs the callbacks, one of which may have completed the
-         * request and been handed a new one from inside the completion. */
-        if (hc->seq != seq || hc->phase == HP_IDLE)
-            return false;
         if (rv < 0) {
             finish_error(hc, "http/2: %s", nghttp2_strerror((int)rv));
             return false;
         }
+        /* The stream may have ended in there. Settling it may hand the done
+         * callback a new request, after which nothing here is ours. */
+        if (settle_if_closed(hc) && (hc->seq != seq || !hc->sess))
+            return false;
+        /* An idle session keeps reading: what arrived may have been a PING
+         * or a SETTINGS, whose acknowledgement pump_send() then writes. Left
+         * unread until the next request, a server that pings its idle
+         * connections and expects an answer closes them. */
     }
 }
 
@@ -574,6 +615,7 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
     hc->seq++;
     hc->status     = 0;
     hc->overflowed = false;
+    hc->closed     = false;
     hc->hdr_count  = 0;
     hc->req_hdr_count = 0;
     buf_reset(&hc->in);
