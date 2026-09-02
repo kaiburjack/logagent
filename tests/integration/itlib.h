@@ -267,6 +267,14 @@ void it_stub_grpc_reset_stream(it_stub *s, bool yes);
  * being held by IT_STUB_HANG stays held. */
 void it_stub_respond(it_stub *s, int status);
 
+/* Refuses any request whose body is larger than `bytes` with `status`, the
+ * way Loki refuses a push over its message limit: with 500 the body is
+ * Loki's own sentence naming the limit, "grpc: received message larger than
+ * max (N vs. M)"; with any other status it is the stub's usual placeholder,
+ * which names nothing. Smaller requests get the ordinary answer. Zero turns
+ * it off. */
+void it_stub_max_body(it_stub *s, unsigned long long bytes, int status);
+
 /* Requests fully received so far, and the total body bytes in them. */
 unsigned it_stub_requests(const it_stub *s);
 unsigned long long it_stub_body_bytes(const it_stub *s);

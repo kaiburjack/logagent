@@ -1462,6 +1462,23 @@ static void stub_serve(it_stub *s, int lfd)
             int status = stub_read_status(s);
             if (status == IT_STUB_SLOW)
                 status = 200; /* taken slowly, and then taken */
+
+            /* A body past what the stub was told to take, refused the way
+             * Loki refuses a push over its message limit. Read as counts,
+             * because a stub that was never told a limit has no file, and
+             * that must mean no limit rather than a limit of one byte. */
+            char          refusal[200] = "";
+            unsigned long maxbody      = stub_read_count(s, "maxbody");
+            if (maxbody && req.body_len > (long)maxbody) {
+                status = (int)stub_read_count(s, "maxstatus");
+                if (status == 500)
+                    snprintf(refusal, sizeof(refusal),
+                             "rpc error: code = ResourceExhausted desc = grpc: received message "
+                             "larger than max (%ld vs. %lu)",
+                             req.body_len, maxbody);
+                else
+                    snprintf(refusal, sizeof(refusal), "stub says %d", status);
+            }
             stub_note(s, (unsigned long long)req.body_len, status);
             stub_save_body(s, body, req.body_have);
             stub_save_headers(s, req.headers);
@@ -1761,8 +1778,11 @@ static void stub_serve(it_stub *s, int lfd)
                  * rather than producing a Content-Length that lies. */
                 char        msg[4096];
                 const char *ctype = "application/json";
-                int         mlen  = (int)stub_read_file(s, "reply", msg, sizeof(msg));
-                if (mlen <= 0) {
+                int         mlen;
+                if (refusal[0]) {
+                    mlen  = snprintf(msg, sizeof(msg), "%s", refusal);
+                    ctype = "text/plain";
+                } else if ((mlen = (int)stub_read_file(s, "reply", msg, sizeof(msg))) <= 0) {
                     mlen  = snprintf(msg, sizeof(msg), "stub says %d", status);
                     ctype = "text/plain";
                 }
@@ -1787,6 +1807,12 @@ static void stub_serve(it_stub *s, int lfd)
 bool it_stub_start(it_stub *s, int port, const char *dir, int status)
 {
     return it_stub_start_mode(s, port, dir, status, IT_STUB_HTTP);
+}
+
+void it_stub_max_body(it_stub *s, unsigned long long bytes, int status)
+{
+    stub_write_u64(s, "maxstatus", (unsigned long)status);
+    stub_write_u64(s, "maxbody", (unsigned long)bytes);
 }
 
 bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_stub_mode mode)

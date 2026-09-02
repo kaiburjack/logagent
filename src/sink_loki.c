@@ -67,6 +67,12 @@ static constexpr int LOKI_COMPLAIN_EVERY    = 10;
  * covers the line and the lifted fields with room to spare. */
 static constexpr unsigned LOKI_ENTRY_OVERHEAD = 1280;
 
+/* The floor under a ceiling Loki's answers drive down. A push under this that
+ * is still refused as too large is not too large, it is refused -- a proxy
+ * answering 413 to everything, say -- and re-cutting it would never end. It
+ * is dropped like any other 4xx instead. */
+static constexpr uint64_t LOKI_PUSH_MIN = 4096;
+
 /* Loki's protobuf, from grafana/loki pkg/push/push.proto. The unit test in
  * tests/unit/test_proto.c pins these numbers to a byte-for-byte golden. */
 static constexpr int PB_PUSH_STREAMS      = 1;
@@ -116,20 +122,34 @@ typedef struct {
     uint32_t batch_entries;
     uint64_t batch_bytes;
     uint64_t batch_timeout_ms;
-    uint64_t max_push_bytes; /* the ceiling on est_bytes below */
+    /* The ceiling on est_bytes below. It starts at the configured value and
+     * only ever moves down, when Loki refuses a push as larger than it
+     * takes; a restart puts it back. */
+    uint64_t max_push_bytes;
 
     loki_state state;
 
     /* The batch. recs[] holds one reference per record; next[] threads each
-     * stream's entries together in arrival order. */
+     * stream's entries together in arrival order. est[] is what each record
+     * was admitted at and sidx[] the stream it went to: between them a push
+     * can carry a prefix of the batch and the rest can be re-threaded to lead
+     * the next one, which is what lets a batch be cut to a ceiling that
+     * moved under it. */
     record     **recs;
     int         *next;
+    uint32_t    *est;
+    uint8_t     *sidx;
     uint32_t     rec_count;
+    /* How many leading records the push in hand covers: all of them unless
+     * the ceiling said fewer. */
+    uint32_t     send_count;
     uint64_t     rec_bytes;
     /* What the encoded push is expected to weigh. Admission stops on this
      * rather than on rec_bytes, because Loki's limit is on the wire and
-     * rec_bytes is not. */
+     * rec_bytes is not. label_bytes is the share of it that is stream label
+     * sets, which go once per push whatever prefix of the batch does. */
     uint64_t     est_bytes;
+    uint64_t     label_bytes;
     uint64_t     first_added_ms;
     loki_stream  streams[LOKI_MAX_STREAMS];
     uint32_t     stream_count;
@@ -173,7 +193,10 @@ typedef struct {
     metric *m_batches;
     metric *m_retries;
     metric *m_bytes;
+    metric *m_ceiling;
 } loki_sink;
+
+static_assert(LOKI_MAX_STREAMS <= 256, "a record's stream index is one byte");
 
 /* ---------------------------------------------------------------- labels -- */
 
@@ -413,6 +436,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
     st->head = st->tail = -1;
     /* A stream's label set is written once per push, and counts once. */
     ls->est_bytes += len + 8;
+    ls->label_bytes += len + 8;
 
     ls->memo_src          = r->src;
     ls->memo_stream       = r->stream;
@@ -421,12 +445,14 @@ static int stream_index_for(loki_sink *ls, const record *r)
     return (int)ls->stream_count++;
 }
 
-static void batch_append(loki_sink *ls, record *r, int si)
+static void batch_append(loki_sink *ls, record *r, int si, uint32_t est)
 {
     uint32_t     i  = ls->rec_count++;
     loki_stream *st = &ls->streams[si];
 
     ls->recs[i] = r;
+    ls->est[i]  = est;
+    ls->sidx[i] = (uint8_t)si;
     ls->next[i] = -1;
     if (st->tail < 0)
         st->head = (int)i;
@@ -435,6 +461,7 @@ static void batch_append(loki_sink *ls, record *r, int si)
     st->tail = (int)i;
 
     ls->rec_bytes += record_footprint(r);
+    ls->est_bytes += est;
 }
 
 static void batch_release(loki_sink *ls)
@@ -443,8 +470,10 @@ static void batch_release(loki_sink *ls)
         record_release(ls->recs[i]);
 
     ls->rec_count    = 0;
+    ls->send_count   = 0;
     ls->rec_bytes    = 0;
     ls->est_bytes    = 0;
+    ls->label_bytes  = 0;
     ls->stream_count = 0;
     ls->streams_full = false;
     ls->est_full     = false;
@@ -457,6 +486,89 @@ static void batch_release(loki_sink *ls)
     ls->id_src       = nullptr;
     buf_reset(&ls->raw);
     buf_reset(&ls->packed);
+}
+
+/* Releases the first n records -- the push just settled, one way or the other
+ * -- and re-threads what is left to lead the next one. The stream table is
+ * rebuilt from the survivors in place: a stream whose entries all went is
+ * gone rather than sent again empty, the rest keep their order, and every
+ * index into the table starts over. With n the whole batch this is
+ * batch_release. */
+static void batch_settle(loki_sink *ls, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++)
+        record_release(ls->recs[i]);
+
+    uint32_t rest = ls->rec_count - n;
+    memmove(ls->recs, ls->recs + n, rest * sizeof(*ls->recs));
+    memmove(ls->est, ls->est + n, rest * sizeof(*ls->est));
+    memmove(ls->sidx, ls->sidx + n, rest * sizeof(*ls->sidx));
+
+    bool used[LOKI_MAX_STREAMS] = { false };
+    for (uint32_t i = 0; i < rest; i++)
+        used[ls->sidx[i]] = true;
+
+    uint8_t  map[LOKI_MAX_STREAMS] = { 0 };
+    uint32_t kept                  = 0;
+    ls->label_bytes                = 0;
+    for (uint32_t s = 0; s < ls->stream_count; s++) {
+        if (!used[s])
+            continue;
+        if (kept != s)
+            ls->streams[kept] = ls->streams[s];
+        ls->streams[kept].head = ls->streams[kept].tail = -1;
+        ls->label_bytes += ls->streams[kept].labels_len + 8;
+        map[s] = (uint8_t)kept++;
+    }
+    ls->stream_count = kept;
+    ls->streams_full = kept >= LOKI_MAX_STREAMS;
+
+    /* Appended again in order, which rewrites recs[], est[] and sidx[] with
+     * what they already hold and re-threads next[] behind them. */
+    ls->rec_count = 0;
+    ls->rec_bytes = 0;
+    ls->est_bytes = ls->label_bytes;
+    for (uint32_t i = 0; i < rest; i++)
+        batch_append(ls, ls->recs[i], map[ls->sidx[i]], ls->est[i]);
+
+    ls->send_count = 0;
+    ls->est_full   = false;
+    ls->memo_src   = nullptr;
+    ls->memo_idx   = -1;
+    ls->id_src     = nullptr; /* as in batch_release: a release may free a source */
+    buf_reset(&ls->raw);
+    buf_reset(&ls->packed);
+}
+
+/* How many leading records fit under the ceiling, by their estimates. Every
+ * record of a batch admitted under the ceiling does, so this is rec_count
+ * until the ceiling moves under a batch -- Loki having said so -- and then it
+ * is the prefix that still fits. Zero means the head record cannot go alone. */
+static uint32_t fitting_prefix(const loki_sink *ls)
+{
+    uint64_t budget = ls->max_push_bytes > ls->label_bytes ? ls->max_push_bytes - ls->label_bytes
+                                                            : 0;
+    uint64_t sum = 0;
+    uint32_t n   = 0;
+    while (n < ls->rec_count && sum + ls->est[n] <= budget) {
+        sum += ls->est[n];
+        n++;
+    }
+    return n;
+}
+
+/* Drops the record at the head of the batch: no push can carry it, and
+ * holding it would hold everything behind it. Said once. */
+static void drop_head(loki_sink *ls, const char *why)
+{
+    if (!ls->oversized_warned) {
+        ls->oversized_warned = true;
+        char who[SOURCE_DESCRIBE_MAX];
+        log_warn("sink %s: dropping record(s) from %s that no push can carry; %s", ls->base.name,
+                 source_describe(ls->recs[0]->src, who, sizeof who), why);
+    }
+    metric_inc(ls->base.m.dropped);
+    batch_settle(ls, 1);
 }
 
 /* ---------------------------------------------------------------- encode -- */
@@ -710,7 +822,10 @@ static bool encode_entry(loki_sink *ls, const record *r)
     return pb_end(&ls->raw, e) == 0;
 }
 
-static bool encode_batch(loki_sink *ls)
+/* Encodes the first send_count records of the batch. A stream's entries are
+ * threaded in arrival order, so each list is walked until it reaches the
+ * cut, and a stream that starts past it is left out altogether. */
+static bool encode_push(loki_sink *ls)
 {
     buf_reset(&ls->raw);
 
@@ -718,11 +833,13 @@ static bool encode_batch(loki_sink *ls)
         loki_stream *st = &ls->streams[si];
         size_t       m;
 
+        if (st->head < 0 || (uint32_t)st->head >= ls->send_count)
+            continue;
         if (pb_begin(&ls->raw, PB_PUSH_STREAMS, &m) != 0)
             return false;
         if (pb_bytes(&ls->raw, PB_STREAM_LABELS, st->labels, st->labels_len) != 0)
             return false;
-        for (int i = st->head; i >= 0; i = ls->next[i])
+        for (int i = st->head; i >= 0 && (uint32_t)i < ls->send_count; i = ls->next[i])
             if (!encode_entry(ls, ls->recs[i]))
                 return false;
         if (pb_end(&ls->raw, m) != 0)
@@ -731,6 +848,37 @@ static bool encode_batch(loki_sink *ls)
 
     buf_reset(&ls->packed);
     return snappy_compress(&ls->packed, ls->raw.p, ls->raw.len) == 0;
+}
+
+/* Decides what the next push carries and encodes it: the longest prefix of
+ * the batch that fits under the ceiling, which is the whole batch unless the
+ * ceiling has moved under it. A head record that fits nowhere is dropped and
+ * the next considered. False when nothing is left to send, or the encoder
+ * failed and the batch went with it. */
+static bool cut_push(loki_sink *ls)
+{
+    for (;;) {
+        if (ls->rec_count == 0)
+            return false;
+        uint32_t n = fitting_prefix(ls);
+        if (n) {
+            ls->send_count = n;
+            break;
+        }
+        char why[80];
+        snprintf(why, sizeof(why), "max_push_bytes is %" PRIu64, ls->max_push_bytes);
+        drop_head(ls, why);
+    }
+
+    if (!encode_push(ls)) {
+        log_error("sink %s: could not encode %u record(s); dropping them", ls->base.name,
+                  ls->rec_count);
+        metric_inc(ls->base.m.errors);
+        metric_add(ls->base.m.dropped, ls->rec_count);
+        batch_release(ls);
+        return false;
+    }
+    return true;
 }
 
 /* ------------------------------------------------------------------ send -- */
@@ -757,9 +905,8 @@ static void send_batch(loki_sink *ls, uint64_t now_ms)
 
     ls->state    = LOKI_INFLIGHT;
     ls->sent_at  = now_ms;
-    log_debug("sink %s: pushing %u record(s) in %u stream(s), %zu byte(s) -> %zu compressed",
-              ls->base.name, ls->rec_count, ls->stream_count, (size_t)ls->rec_bytes,
-              ls->packed.len);
+    log_debug("sink %s: pushing %u of %u record(s), %zu byte(s) -> %zu compressed",
+              ls->base.name, ls->send_count, ls->rec_count, ls->raw.len, ls->packed.len);
     /* Wake up while the request is outstanding so http_tick() can enforce its
      * own deadline even if the server never says anything at all. */
     arm_timer(ls, 1000);
@@ -801,11 +948,36 @@ static void schedule_retry(loki_sink *ls, uint64_t now_ms, uint64_t retry_after_
     if (ls->attempt == 1 || ls->attempt % LOKI_COMPLAIN_EVERY == 0)
         log_warn("sink %s: attempt %u for %u record(s) failed (%s), retrying in %" PRIu64
                  "ms (stuck for %" PRIu64 "s)",
-                 ls->base.name, ls->attempt, ls->rec_count, why, delay,
+                 ls->base.name, ls->attempt, ls->send_count, why, delay,
                  (now_ms - ls->batch_started_ms) / 1000);
     else
         log_debug("sink %s: attempt %u for %u record(s) failed (%s), retrying in %" PRIu64 "ms",
-                  ls->base.name, ls->attempt, ls->rec_count, why, delay);
+                  ls->base.name, ls->attempt, ls->send_count, why, delay);
+}
+
+/* The limit out of Loki's refusal of a push larger than its message limit --
+ * "grpc: received message larger than max (5242880 vs. 4194304)", the second
+ * number -- or zero when the body does not say. */
+static uint64_t loki_limit_in(const http_response *r)
+{
+    if (!r->body || r->body_len < 3)
+        return 0;
+    const char *end = r->body + r->body_len;
+    const char *p   = memmem(r->body, r->body_len, "vs.", 3);
+    if (!p)
+        return 0;
+    p += 3;
+    while (p < end && *p == ' ')
+        p++;
+    uint64_t v   = 0;
+    bool     any = false;
+    for (; p < end && *p >= '0' && *p <= '9'; p++) {
+        if (v > (UINT64_MAX - 9) / 10)
+            return 0;
+        v   = v * 10 + (uint64_t)(*p - '0');
+        any = true;
+    }
+    return any ? v : 0;
 }
 
 /* Case-insensitive substring search over a body that is not NUL-terminated. */
@@ -854,14 +1026,14 @@ static void loki_done(void *ud, const http_response *r)
     uint64_t   now = now_mono_ms();
 
     if (r->ok && r->status >= 200 && r->status < 300) {
-        metric_add(ls->base.m.sent, ls->rec_count);
+        metric_add(ls->base.m.sent, ls->send_count);
         metric_inc(ls->m_batches);
         metric_add(ls->m_bytes, ls->packed.len);
         log_debug("sink %s: Loki took %u record(s) with HTTP %d after %llums", ls->base.name,
-                  ls->rec_count, r->status, (unsigned long long)(now - ls->sent_at));
+                  ls->send_count, r->status, (unsigned long long)(now - ls->sent_at));
         if (ls->attempt)
             log_info("sink %s: recovered after %u attempt(s), %u record(s) delivered",
-                     ls->base.name, ls->attempt, ls->rec_count);
+                     ls->base.name, ls->attempt, ls->send_count);
 
         /* Dropping the last reference is what acknowledges each record to its
          * source file, which is what lets the checkpoint move. */
@@ -873,7 +1045,9 @@ static void loki_done(void *ud, const http_response *r)
         size_t raw_keep    = 2 * ls->raw.len;
         size_t packed_keep = 2 * ls->packed.len;
 
-        batch_release(ls);
+        /* The push, which is the batch unless the ceiling cut it; what it
+         * did not cover leads the next one. */
+        batch_settle(ls, ls->send_count);
 
         /* These two are the largest allocations the agent makes, and left to
          * themselves they only grow. One unusually large batch -- a backlog
@@ -924,13 +1098,73 @@ static void loki_done(void *ud, const http_response *r)
         return;
     }
 
+    /* Loki's answer to a push larger than its message limit. The body names
+     * the limit -- the second number of "larger than max (5242880 vs.
+     * 4194304)" -- and the refused push is in hand with its size known, so
+     * the ceiling moves below both and the batch is re-cut into pushes that
+     * fit. A 413 is read the same way; its body names nothing, so the push's
+     * own size is what the ceiling moves under. Retried at once, on the
+     * ordinary backoff: this is not an outage, and the next push is a
+     * different request.
+     *
+     * Every refusal either shortens the push or drops it, which is what keeps
+     * this from going round for ever against a server that refuses whatever
+     * it is sent. A push of one record that is refused is that record
+     * refused, and it is dropped. A push the new ceiling would not shorten --
+     * already under the floor, or all label sets -- is not too large, it is
+     * refused, and falls through to be dropped like any other 4xx. */
+    bool too_large = r->ok && (r->status == 413 || body_mentions(r, "larger than max"));
+    if (too_large && ls->send_count == 1) {
+        char what[96];
+        snprintf(what, sizeof(what), "Loki refused a push of it alone with HTTP %d", r->status);
+        drop_head(ls, what);
+        ls->state   = LOKI_IDLE;
+        ls->attempt = 0;
+        return;
+    }
+    if (too_large) {
+        uint64_t limit = loki_limit_in(r);
+        uint64_t push  = ls->raw.len;
+        uint64_t was   = ls->max_push_bytes;
+        uint64_t next  = limit ? limit - limit / 4 : push / 2;
+        if (next >= push)
+            next = push - push / 4; /* below the push that was refused, whatever the body said */
+
+        uint32_t sent  = ls->send_count;
+        bool     recut = false;
+        if (next >= LOKI_PUSH_MIN) {
+            ls->max_push_bytes = next;
+            recut              = fitting_prefix(ls) < sent;
+            if (!recut)
+                ls->max_push_bytes = was;
+        }
+        if (recut) {
+            metric_set(ls->m_ceiling, next);
+            char said[80] = "";
+            if (limit)
+                snprintf(said, sizeof(said), "; it takes %" PRIu64 " bytes", limit);
+            log_warn("sink %s: Loki refused a %" PRIu64 "-byte push as larger than it accepts "
+                     "(HTTP %d%s); max_push_bytes lowered from %" PRIu64 " to %" PRIu64
+                     " and the %u record(s) re-cut to fit",
+                     ls->base.name, push, r->status, said, was, next, ls->rec_count);
+
+            if (!cut_push(ls)) {
+                ls->state   = LOKI_IDLE;
+                ls->attempt = 0;
+                return;
+            }
+            schedule_retry(ls, now, 0, why);
+            return;
+        }
+    }
+
     /* Any other 4xx means Loki understood us and said no. Sending it again
-     * would fail the same way for as long as the agent runs, so the batch is
+     * would fail the same way for as long as the agent runs, so the push is
      * dropped and counted -- loudly, with whatever the server said about why.
      * A 3xx is neither: it is about the url, not the batch, and the retry
      * line names where the server pointed. */
-    bool permanent = r->ok && r->status >= 400 && r->status < 500 && r->status != 429 &&
-                     r->status != 408;
+    bool permanent = too_large || (r->ok && r->status >= 400 && r->status < 500 &&
+                                   r->status != 429 && r->status != 408);
     if (permanent) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         /* "Some or all": Loki drops the entries it objects to -- too old,
@@ -938,9 +1172,9 @@ static void loki_done(void *ud, const http_response *r)
          * 400, so the count here is what was refused a second try, not what
          * was lost. */
         log_error("sink %s: Loki refused some or all of %u record(s) with HTTP %d%s: %.*s",
-                  ls->base.name, ls->rec_count, r->status, rejection_hint(ls, r), n, r->body);
-        metric_add(ls->base.m.dropped, ls->rec_count);
-        batch_release(ls);
+                  ls->base.name, ls->send_count, r->status, rejection_hint(ls, r), n, r->body);
+        metric_add(ls->base.m.dropped, ls->send_count);
+        batch_settle(ls, ls->send_count);
         ls->state   = LOKI_IDLE;
         ls->attempt = 0;
         return;
@@ -1030,8 +1264,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
 
         if (ls->rec_count == 0)
             ls->first_added_ms = now_ms;
-        ls->est_bytes += est;
-        batch_append(ls, rqueue_pop(&s->q), si);
+        batch_append(ls, rqueue_pop(&s->q), si, (uint32_t)est);
     }
 
     if (ls->rec_count == 0) {
@@ -1052,14 +1285,8 @@ static bool loki_tick(sink *s, uint64_t now_ms)
         return false;
     }
 
-    if (!encode_batch(ls)) {
-        log_error("sink %s: could not encode %u record(s); dropping them", s->name,
-                  ls->rec_count);
-        metric_inc(s->m.errors);
-        metric_add(s->m.dropped, ls->rec_count);
-        batch_release(ls);
+    if (!cut_push(ls))
         return false;
-    }
 
     ls->attempt          = 0;
     ls->batch_started_ms = now_ms;
@@ -1088,6 +1315,8 @@ static void loki_destroy(sink *s)
     http_free(ls->http);
     free(ls->recs);
     free(ls->next);
+    free(ls->est);
+    free(ls->sidx);
     free(ls->tenant);
     for (uint32_t i = 0; i < ls->label_field_count; i++)
         free(ls->label_fields[i]);
@@ -1176,7 +1405,9 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
 
     ls->recs = calloc(sc->batch_entries, sizeof(*ls->recs));
     ls->next = calloc(sc->batch_entries, sizeof(*ls->next));
-    if (!ls->recs || !ls->next)
+    ls->est  = calloc(sc->batch_entries, sizeof(*ls->est));
+    ls->sidx = calloc(sc->batch_entries, sizeof(*ls->sidx));
+    if (!ls->recs || !ls->next || !ls->est || !ls->sidx)
         goto fail;
 
     http_config hcfg = {
@@ -1211,6 +1442,15 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     ls->m_bytes = metrics_series(
         metrics_define("logagent_loki_sent_bytes_total", METRIC_COUNTER,
                        "Compressed bytes accepted by Loki.", "sink"), ls->base.name);
+    /* Visible because it moves on its own: a value below the configured one
+     * is Loki having refused a push, and says what Loki takes. */
+    ls->m_ceiling = metrics_series(
+        metrics_define("logagent_loki_max_push_bytes", METRIC_GAUGE,
+                       "The ceiling on an encoded push: max_push_bytes, lowered when Loki "
+                       "refuses a push as larger than it accepts.",
+                       "sink"),
+        ls->base.name);
+    metric_set(ls->m_ceiling, ls->max_push_bytes);
 
     log_info("sink %s: pushing to %s%s", sc->name, sc->url, tls ? "" : " (plain HTTP)");
     return &ls->base;
@@ -1221,6 +1461,8 @@ fail:
     http_free(ls->http);
     free(ls->recs);
     free(ls->next);
+    free(ls->est);
+    free(ls->sidx);
     free(ls->tenant);
     for (uint32_t i = 0; i < ls->label_field_count; i++)
         free(ls->label_fields[i]);

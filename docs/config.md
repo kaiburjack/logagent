@@ -554,7 +554,7 @@ of into memory -- see [Backpressure](#backpressure).
 | `path` | stdout | `-` for standard output, or a file |
 | `url` | loki, elasticsearch, otlp | the push endpoint, the Elasticsearch base URL, or the OTLP endpoint |
 | `tenant` | loki | sent as `X-Scope-OrgID` |
-| `max_push_bytes` | loki | the largest encoded push; Loki's message limit, with room to spare |
+| `max_push_bytes` | loki | where the push ceiling starts; Loki's message limit, with room to spare |
 | `labels` | loki | which facts become stream labels |
 | `label_fields` | loki, cloud_logging, elasticsearch | lifted fields to promote to a field of their own |
 | `structured_metadata` | loki | attach lifted fields and severity |
@@ -592,19 +592,35 @@ promptly.
 It also goes, whatever `batch_bytes` says, when the encoded push would reach
 `max_push_bytes`, 3 MB by default. Loki refuses a push larger than its gRPC
 message limit -- `server.grpc_server_max_recv_msg_size`, 4 MiB unless you
-raised it -- on every attempt, and a batch is never split on retry, so a push
-that could exceed it is a batch that would never land. The sink stops
-admitting records on an estimate of the encoded size instead. The estimate
-errs high, so the setting can sit at three quarters of Loki's limit:
+raised it -- on every attempt, so a push that could exceed it is a push that
+would never land. The sink stops admitting records on an estimate of the
+encoded size instead. The estimate errs high, so the setting can sit at three
+quarters of Loki's limit:
 
 ```yaml
     max_push_bytes: 12MB      # Loki runs with grpc_server_max_recv_msg_size: 16777216
 ```
 
-Raise the two together and nothing else; `batch_bytes` above the ceiling still
-bounds what is held, it just stops being what closes a batch, and the agent
-says so at startup. A single record no push could carry is dropped and
-counted, once with a line saying which container it came from.
+**The setting is where the ceiling starts, not where it is held.** When Loki
+refuses a push as larger than it accepts, its answer names the limit -- the
+second number of `larger than max (5242880 vs. 4194304)` -- and the sink reads
+it: the ceiling moves to three quarters of what Loki said, and below the push
+that was refused whatever it said, and the batch in hand is re-cut into pushes
+that fit and sent. A `413`, which names nothing, halves the ceiling from the
+push's own size until one fits. Nothing is lost either way, unless one record
+alone is more than Loki takes, which Loki's refusal of a push of that one
+record settles: it is dropped and counted, once with a line saying which
+container it came from. Every refusal either shortens the push or drops it,
+so a proxy that answers `413` to everything cannot keep the sink going round:
+a push already under 4 KB that is still refused is dropped as any other `4xx`
+is. The ceiling only ever moves down; a restart puts it back to the setting,
+and `logagent_loki_max_push_bytes` shows where it is.
+
+So a `max_push_bytes` that is too high costs one refused push and a warning,
+and one that is too low costs nothing but smaller pushes. Raise it with Loki's
+limit and nothing else; `batch_bytes` above the ceiling still bounds what is
+held, it just stops being what closes a batch, and the agent says so at
+startup.
 
 **Stream labels are the expensive part.** Every distinct combination is a
 separate stream in Loki, with its own index and its own chunks. The default is
@@ -696,10 +712,11 @@ The Elasticsearch sink has no equivalent exposure: lifted fields go under
 | response | what the agent does |
 |---|---|
 | `2xx` | the records are acknowledged, and their offsets can be checkpointed |
-| `4xx` (not 401/403/408/429) | the batch is dropped and counted, loudly, with the server's reason |
+| `4xx` (not 401/403/408/413/429) | the push is dropped and counted, loudly, with the server's reason |
 | `401`, `403` | the batch is held and retried; the log says so once, with what to check |
 | `3xx` | the batch is held and retried; the log names where the server redirected to |
-| `429`, `5xx`, no response | the same batch is retried, with backoff and jitter |
+| `413`, or any answer saying the message was larger than Loki's limit | the ceiling is lowered and the batch is re-cut into pushes that fit; see above |
+| `429`, `5xx`, no response | the same push is retried, with backoff and jitter |
 
 Retries do not give up. A batch is held until it is delivered, its queue fills,
 the pipeline starts refusing, and the tailer stops reading -- at which point

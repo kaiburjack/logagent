@@ -1562,6 +1562,27 @@ static void write_lines(const char *log, int n, const char *msg)
         it_append_cri(log, TS, "stdout", "F", msg);
 }
 
+/* n lines of `len` bytes that do not compress: each is a fresh run of a
+ * generator over the printable alphabet, so a push of them weighs on the
+ * wire about what it weighs decoded -- which is what a stub that judges a
+ * request by its Content-Length needs in order to stand in for a Loki that
+ * judges the decoded message. */
+static void write_noisy_lines(const char *log, int n, size_t len)
+{
+    static char     line[65536];
+    static uint32_t x = 0x9e3779b9u;
+    if (len >= sizeof(line))
+        len = sizeof(line) - 1;
+    for (int i = 0; i < n; i++) {
+        for (size_t k = 0; k < len; k++) {
+            x       = x * 1103515245u + 12345u;
+            line[k] = (char)('!' + (x >> 16) % 90u);
+        }
+        line[len] = '\0';
+        it_append_cri(log, TS, "stdout", "F", line);
+    }
+}
+
 /* A file the way a mounted Secret arrives: written whole, replaced in place. */
 static void write_secret(const char *path, const char *text)
 {
@@ -13225,6 +13246,156 @@ static void scenario_loki_push_ceiling_is_configurable(void)
     env_done(&e);
 }
 
+/* Loki's own refusal of a push over its message limit names the limit, and
+ * the sink reads it: the ceiling moves under it, the batch in hand is re-cut
+ * into pushes that fit, and every record lands. The configured ceiling is
+ * where it starts, not where it is held. */
+static void scenario_loki_recuts_a_push_loki_calls_too_large(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    /* A Loki taking a megabyte and a half: everything the agent is about to
+     * send in one push is three times that. */
+    it_stub_max_body(&stub, 1536 * 1024, 500);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  inflight_per_file: 4096\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 100000\n"
+               "    batch_bytes: 8MB\n"
+               "    max_push_bytes: 8MB\n"
+               "    batch_timeout: 2s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    write_noisy_lines(log, 1200, 4096);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1200, 30000));
+    CHECK(agent_logged(&e, "larger than it accepts (HTTP 500; it takes 1572864 bytes)", 5000));
+    CHECK(agent_logged(&e, "max_push_bytes lowered from 8388608 to 1179648", 5000));
+
+    unsigned long long dropped = 1, ceiling = 0;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
+    CHECK_U64(dropped, 0);
+    CHECK(it_metric(e.port, "logagent_loki_max_push_bytes{sink=\"loki\"}", &ceiling));
+    CHECK_U64(ceiling, 1179648);
+    /* One refusal, then at least four pushes under the new ceiling. */
+    CHECK(it_stub_requests(&stub) >= 5);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A 413 says a push was too large and nothing about how large is allowed, so
+ * the ceiling halves from the push's own size until one fits: two refusals
+ * here, and still nothing lost. */
+static void scenario_loki_halves_a_push_a_413_does_not_size(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    it_stub_max_body(&stub, 1536 * 1024, 413);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  inflight_per_file: 4096\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 100000\n"
+               "    batch_bytes: 8MB\n"
+               "    max_push_bytes: 8MB\n"
+               "    batch_timeout: 2s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    write_noisy_lines(log, 1200, 4096);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1200, 30000));
+    CHECK(agent_logged(&e, "larger than it accepts (HTTP 413)", 5000));
+
+    unsigned long long dropped = 1, ceiling = 8u << 20;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
+    CHECK_U64(dropped, 0);
+    CHECK(it_metric(e.port, "logagent_loki_max_push_bytes{sink=\"loki\"}", &ceiling));
+    CHECK(ceiling < 1536 * 1024);
+    /* Two refusals -- four megabytes, then two -- and the pushes that fit. */
+    CHECK(it_stub_requests(&stub) >= 6);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A record Loki will not take on its own is the one thing re-cutting cannot
+ * help, and it is dropped and counted rather than held in front of everything
+ * behind it. */
+static void scenario_loki_drops_a_record_too_large_alone(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    it_stub_max_body(&stub, 8 * 1024, 500);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    /* Sixty kilobytes that no push under eight can carry, then three lines
+     * that any push can. */
+    write_noisy_lines(log, 1, 60000);
+    write_lines(log, 3, "small enough");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 20000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", 1, 5000));
+    CHECK(agent_logged(&e, "that no push can carry", 5000));
+
+    unsigned long long depth = 1;
+    CHECK(it_metric(e.port, "logagent_sink_queue_records{sink=\"loki\"}", &depth));
+    CHECK_U64(depth, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A refused credential is held, not dropped. Loki itself has no credential
  * to refuse: a 401 is a missing tenant header, or whatever sits in front of
  * it saying no, and what fixes either is a configuration change -- after
@@ -15870,6 +16041,11 @@ int main(int argc, char **argv)
     test_run("loki drops an unlabellable record", scenario_loki_unlabellable_record);
     test_run("loki batch closes at the push ceiling", scenario_loki_batch_closes_at_the_push_ceiling);
     test_run("loki push ceiling is configurable", scenario_loki_push_ceiling_is_configurable);
+    test_run("loki re-cuts a push loki calls too large",
+             scenario_loki_recuts_a_push_loki_calls_too_large);
+    test_run("loki halves a push a 413 does not size",
+             scenario_loki_halves_a_push_a_413_does_not_size);
+    test_run("loki drops a record too large alone", scenario_loki_drops_a_record_too_large_alone);
     test_run("loki holds a 401", scenario_loki_holds_a_401);
     test_run("loki holds a redirect", scenario_loki_holds_a_redirect);
     test_run("loki structured metadata keys", scenario_loki_structured_metadata_keys);
