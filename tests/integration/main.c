@@ -13358,6 +13358,11 @@ static void scenario_loki_recuts_a_push_loki_calls_too_large(void)
     CHECK_U64(dropped, 0);
     CHECK(it_metric(e.port, "logagent_loki_max_push_bytes{sink=\"loki\"}", &ceiling));
     CHECK_U64(ceiling, 1179648);
+    /* The setting it started from stays where it was, so that a dashboard can
+     * draw the gap rather than know the number. */
+    unsigned long long configured = 0;
+    CHECK(it_metric(e.port, "logagent_loki_configured_push_bytes{sink=\"loki\"}", &configured));
+    CHECK_U64(configured, 8388608);
     /* One refusal, then at least four pushes under the new ceiling. */
     CHECK(it_stub_requests(&stub) >= 5);
 

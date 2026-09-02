@@ -613,8 +613,10 @@ record settles: it is dropped and counted, once with a line saying which
 container it came from. Every refusal either shortens the push or drops it,
 so a proxy that answers `413` to everything cannot keep the sink going round:
 a push already under 4 KB that is still refused is dropped as any other `4xx`
-is. The ceiling only ever moves down; a restart puts it back to the setting,
-and `logagent_loki_max_push_bytes` shows where it is.
+is. The ceiling only ever moves down; a restart puts it back to the setting.
+`logagent_loki_max_push_bytes` shows where it is and
+`logagent_loki_configured_push_bytes` where it started, so the gap between
+them is a query rather than a number to remember.
 
 So a `max_push_bytes` that is too high costs one refused push and a warning,
 and one that is too low costs nothing but smaller pushes. Raise it with Loki's

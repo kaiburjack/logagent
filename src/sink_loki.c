@@ -1452,6 +1452,15 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
                        "sink"),
         ls->base.name);
     metric_set(ls->m_ceiling, ls->max_push_bytes);
+    /* And the value it started from, so that "lowered" is a comparison a
+     * dashboard can make rather than a number it has to know. Set once:
+     * max_push_bytes cannot change on a reload. */
+    metric_set(metrics_series(metrics_define("logagent_loki_configured_push_bytes", METRIC_GAUGE,
+                                             "max_push_bytes as configured; the ceiling below "
+                                             "it is what Loki has been seen to accept.",
+                                             "sink"),
+                              ls->base.name),
+               ls->max_push_bytes);
 
     log_info("sink %s: pushing to %s%s", sc->name, sc->url, tls ? "" : " (plain HTTP)");
     return &ls->base;
