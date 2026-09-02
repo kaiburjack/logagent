@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <string.h>
 
 #include "parse.h"
@@ -420,6 +421,175 @@ static void test_severity_from_fields(void)
 
 #undef FLD
 
+#define GOLDEN_0 "M=1 msg=hello ts=- sev=3 fields=[response_code=200;duration=12]"
+#define GOLDEN_1 "M=1 msg=n ts=- sev=0 fields=[]"
+#define GOLDEN_2 "M=1 msg={\"time\":\"2026-08-21T00:00:00Z\",\"ts\":1700000000,\"@timestamp\":\"bad\"} ts=1787270400000000000 sev=0 fields=[]"
+#define GOLDEN_3 "M=1 msg=x ts=1700000000123000000 sev=0 fields=[]"
+#define GOLDEN_4 "M=1 msg=x ts=1700000000000000000 sev=0 fields=[]"
+#define GOLDEN_5 "M=1 msg={\"lvl\":\"warn\",\"severity\":\"error\",\"level\":30} ts=- sev=3 fields=[]"
+#define GOLDEN_6 "M=1 msg={\"a\":{\"b\":[1,2,{\"c\":null}]},\"d\":[true,false],\"e\":{}} ts=- sev=0 fields=[a={\"b\":[1,2,{\"c\":null}]};d=[true,false];e={}]"
+#define GOLDEN_7 "M=1 msg={\"k\":\"va\\x5c\"l\\x5c\\x5cue\\x5cn\",\"e\":\"\\x5cu00e9\\x5cud83d\\x5cude00\",\"bad\":\"\\x5cud800x\"} ts=- sev=0 fields=[k=va\"l\\x5cue\\x0a;e=\\xc3\\xa9\\xf0\\x9f\\x98\\x80;bad=\\xef\\xbf\\xbdx]"
+#define GOLDEN_8 "M=1 msg={\"dup\":1,\"dup\":2,\"x\":\"y\"} ts=- sev=0 fields=[dup=1;x=y]"
+#define GOLDEN_9 "M=1 msg={\"n\":null,\"m\":\"v\",\"t\":true,\"f\":false} ts=- sev=0 fields=[m=v;f=false]"
+#define GOLDEN_10 "M=1 msg={\"\":\"empty key\",\"k\":\"\"} ts=- sev=0 fields=[k=]"
+#define GOLDEN_11 "M=1 msg={\"num\":-0.5e-3,\"big\":18446744073709551616,\"neg\":-9223372036854775808,\"z\":-0} ts=- sev=0 fields=[num=-0.5e-3;big=18446744073709551616;neg=-9223372036854775808;z=-0]"
+#define GOLDEN_12 "M=1 msg={\"msg\":123,\"level\":[\"info\"]} ts=- sev=0 fields=[]"
+#define GOLDEN_13 "M=1 msg=zero ts ts=- sev=0 fields=[]"
+#define GOLDEN_14 "M=1 msg=trim ts=- sev=3 fields=[]"
+#define GOLDEN_15 "M=0 msg=- ts=- sev=0 fields=[]"
+#define GOLDEN_16 "M=0 msg=- ts=- sev=0 fields=[]"
+#define GOLDEN_17 "M=0 msg=- ts=- sev=0 fields=[]"
+#define GOLDEN_18 "M=1 msg= \\x09{\"ws\" : \"leading\" , \"n\" : 1 } ts=- sev=0 fields=[ws=leading;n=1]"
+#define GOLDEN_19 "M=1 msg=outer ts=- sev=0 fields=[nested_msg={\"msg\":\"inner\"}]"
+#define GOLDEN_20 "M=1 msg=z ts=1787266800500000000 sev=2 fields=[]"
+#define GOLDEN_21 "M=1 msg={\"t\":\"2026-08-21T00:00:00Z\",\"timestamp\":\"2026-08-22T00:00:00Z\"} ts=1787356800000000000 sev=0 fields=[]"
+#define GOLDEN_22 "M=1 msg={\"ts\":\"not a time\",\"time\":\"2026-08-21T00:00:00Z\",\"ts\":\"2026-08-23T00:00:00Z\"} ts=1787270400000000000 sev=0 fields=[]"
+#define GOLDEN_23 "M=0 msg=- ts=- sev=0 fields=[]"
+#define GOLDEN_24 "M=1 msg=utf8 \\xe2\\x9c\\x93 \\xc3\\xbc ts=- sev=3 fields=[]"
+#define GOLDEN_25 "M=1 msg={\"key with spaces\":\"v\",\"k\\x5cu0000ey\":\"nul\\x5cu0000here\"} ts=- sev=0 fields=[key with spaces=v;k\\x00ey=nul\\x00here]"
+#define GOLDEN_26 "M=1 msg=only message ts=- sev=0 fields=[]"
+#define GOLDEN_27 "M=1 msg={} ts=- sev=0 fields=[]"
+#define GOLDEN_28 "M=1 msg={\"a\":\"\\x5c/slash\\x5cb\\x5cf\\x5cr\\x5ct\",\"u\":\"\\x5cu0041\\x5cu00Ff\"} ts=- sev=0 fields=[a=/slash\\x08\\x0c\\x0d\\x09;u=A\\xc3\\xbf]"
+#define GOLDEN_29 "M=1 msg={\"x\":1e400,\"y\":9223372036854775807,\"w\":9223372036854775808} ts=- sev=0 fields=[x=1e400;y=9223372036854775807;w=9223372036854775808]"
+
+/* ---------------------------------------------------------------- golden --
+ *
+ * Every shape the lift has to get right, rendered to one line each and pinned.
+ * The expectations were produced by the tree-walking implementation before
+ * the single-pass one replaced it, so this is the differential test between
+ * the two: same lines, same bytes out, or the swap is wrong. Bytes outside
+ * printable ASCII are spelled \xNN so a NUL or a decoded escape is visible,
+ * and the rendering escapes a backslash the same way. */
+static void render_parsed(const parsed_line *pl, buf *out)
+{
+    buf_reset(out);
+    CHECK_U64(buf_printf(out, "M=%d msg=", pl->matched ? 1 : 0), 0);
+    if (pl->msg) {
+        for (size_t i = 0; i < pl->msg_len; i++) {
+            unsigned char c = (unsigned char)pl->msg[i];
+            CHECK_U64(c >= 0x20 && c < 0x7f && c != '\\' ? buf_putc(out, (char)c)
+                                                          : buf_printf(out, "\\x%02x", c),
+                      0);
+        }
+    } else {
+        CHECK_U64(buf_putc(out, '-'), 0);
+    }
+    if (pl->has_ts)
+        CHECK_U64(buf_printf(out, " ts=%llu", (unsigned long long)pl->ts_ns), 0);
+    else
+        CHECK_U64(buf_puts(out, " ts=-"), 0);
+    CHECK_U64(buf_printf(out, " sev=%d fields=[", (int)pl->severity), 0);
+    for (uint32_t i = 0; i < pl->field_count; i++) {
+        const log_field *f = &pl->fields[i];
+        if (i)
+            CHECK_U64(buf_putc(out, ';'), 0);
+        for (size_t j = 0; j < f->key_len; j++) {
+            unsigned char c = (unsigned char)f->key[j];
+            CHECK_U64(c >= 0x20 && c < 0x7f && c != '\\' && c != '=' && c != ';'
+                          ? buf_putc(out, (char)c)
+                          : buf_printf(out, "\\x%02x", c),
+                      0);
+        }
+        CHECK_U64(buf_putc(out, '='), 0);
+        for (size_t j = 0; j < f->val_len; j++) {
+            unsigned char c = (unsigned char)f->val[j];
+            CHECK_U64(c >= 0x20 && c < 0x7f && c != '\\' && c != ';' ? buf_putc(out, (char)c)
+                                                                       : buf_printf(out, "\\x%02x", c),
+                      0);
+        }
+    }
+    CHECK_U64(buf_puts(out, "]"), 0);
+}
+
+static void test_golden(void)
+{
+    static const struct {
+        const char *line;
+        const char *want;
+    } CASES[] = {
+        { "{\"level\":\"info\",\"msg\":\"hello\",\"response_code\":200,\"duration\":12}", GOLDEN_0 },
+        { "{\"message\":\"m\",\"msg\":\"n\",\"log\":\"o\"}", GOLDEN_1 },
+        { "{\"time\":\"2026-08-21T00:00:00Z\",\"ts\":1700000000,\"@timestamp\":\"bad\"}", GOLDEN_2 },
+        { "{\"ts\":1700000000123,\"msg\":\"x\"}", GOLDEN_3 },
+        { "{\"ts\":1.7e9,\"msg\":\"x\"}", GOLDEN_4 },
+        { "{\"lvl\":\"warn\",\"severity\":\"error\",\"level\":30}", GOLDEN_5 },
+        { "{\"a\":{\"b\":[1,2,{\"c\":null}]},\"d\":[true,false],\"e\":{}}", GOLDEN_6 },
+        { "{\"k\":\"va\\\"l\\\\ue\\n\",\"e\":\"\\u00e9\\ud83d\\ude00\",\"bad\":\"\\ud800x\"}", GOLDEN_7 },
+        { "{\"dup\":1,\"dup\":2,\"x\":\"y\"}", GOLDEN_8 },
+        { "{\"n\":null,\"m\":\"v\",\"t\":true,\"f\":false}", GOLDEN_9 },
+        { "{\"\":\"empty key\",\"k\":\"\"}", GOLDEN_10 },
+        { "{\"num\":-0.5e-3,\"big\":18446744073709551616,\"neg\":-9223372036854775808,\"z\":-0}", GOLDEN_11 },
+        { "{\"msg\":123,\"level\":[\"info\"]}", GOLDEN_12 },
+        { "{\"time\":0,\"msg\":\"zero ts\"}", GOLDEN_13 },
+        { "{\"level\":\" INFO \",\"msg\":\"trim\"}", GOLDEN_14 },
+        { "{\"a\":1} trailing", GOLDEN_15 },
+        { "{\"a\":1,}", GOLDEN_16 },
+        { "{\"a\":\"unterminated}", GOLDEN_17 },
+        { " \t{\"ws\" : \"leading\" , \"n\" : 1 }", GOLDEN_18 },
+        { "{\"nested_msg\":{\"msg\":\"inner\"},\"msg\":\"outer\"}", GOLDEN_19 },
+        { "{\"time\":\"2026-08-21T00:00:00.5+01:00\",\"level\":\"DEBUG\",\"msg\":\"z\"}", GOLDEN_20 },
+        { "{\"t\":\"2026-08-21T00:00:00Z\",\"timestamp\":\"2026-08-22T00:00:00Z\"}", GOLDEN_21 },
+        { "{\"ts\":\"not a time\",\"time\":\"2026-08-21T00:00:00Z\",\"ts\":\"2026-08-23T00:00:00Z\"}", GOLDEN_22 },
+        { "{\"a\":1}{\"b\":2}", GOLDEN_23 },
+        { "{\"level\":\"info\",\"msg\":\"utf8 \xe2\x9c\x93 \xc3\xbc\"}", GOLDEN_24 },
+        { "{\"key with spaces\":\"v\",\"k\\u0000ey\":\"nul\\u0000here\"}", GOLDEN_25 },
+        { "{\"message\":\"only message\"}", GOLDEN_26 },
+        { "{}", GOLDEN_27 },
+        { "{\"a\":\"\\/slash\\b\\f\\r\\t\",\"u\":\"\\u0041\\u00Ff\"}", GOLDEN_28 },
+        { "{\"x\":1e400,\"y\":9223372036854775807,\"w\":9223372036854775808}", GOLDEN_29 },
+    };
+
+    setup();
+    buf out = BUF_INIT;
+    for (size_t i = 0; i < _Countof(CASES); i++) {
+        parsed_line pl;
+        run(CASES[i].line, &pl);
+        render_parsed(&pl, &out);
+        CHECK_U64(buf_putc(&out, '\0'), 0);
+        CHECK_STR(out.p, CASES[i].want);
+    }
+
+    /* Generated shapes: a value over max_field_bytes, more members than
+     * max_fields, and nesting past the ceiling. */
+    static char big[4096];
+    size_t      n = 0;
+    n += (size_t)snprintf(big + n, sizeof(big) - n, "{\"long\":\"");
+    for (int i = 0; i < 1100; i++)
+        big[n++] = 'x';
+    n += (size_t)snprintf(big + n, sizeof(big) - n, "\",\"after\":\"ok\"}");
+    parsed_line pl;
+    CHECK(parse_line(&g_arena, &g_rendered, &g_cfg, big, n, &pl));
+    CHECK(pl.matched && pl.msg == big && pl.msg_len == n);
+    CHECK_U64(pl.field_count, 2);
+    /* Cut to max_field_bytes with the marker inside the limit: 1021 x's and
+     * the three dots. */
+    CHECK_U64(pl.fields[0].val_len, 1024);
+    CHECK_U64((unsigned char)pl.fields[0].val[1020], 'x');
+    CHECK_MEM(pl.fields[0].val + 1021, 3, "...");
+    check_field(&pl, "after", "ok");
+
+    n = 0;
+    n += (size_t)snprintf(big + n, sizeof(big) - n, "{");
+    for (int i = 0; i < 40; i++)
+        n += (size_t)snprintf(big + n, sizeof(big) - n, "%s\"k%d\":%d", i ? "," : "", i, i);
+    n += (size_t)snprintf(big + n, sizeof(big) - n, "}");
+    CHECK(parse_line(&g_arena, &g_rendered, &g_cfg, big, n, &pl));
+    CHECK_U64(pl.field_count, 32);
+    CHECK_MEM(pl.fields[31].key, pl.fields[31].key_len, "k31");
+
+    n = 0;
+    n += (size_t)snprintf(big + n, sizeof(big) - n, "{\"d\":");
+    for (int i = 0; i < 70; i++)
+        big[n++] = '[';
+    for (int i = 0; i < 70; i++)
+        big[n++] = ']';
+    big[n++] = '}';
+    CHECK(!parse_line(&g_arena, &g_rendered, &g_cfg, big, n, &pl));
+    CHECK(!pl.matched);
+
+    buf_free(&out);
+}
+
 void suite_parse(void)
 {
     arena_init(&g_arena, 16 * 1024);
@@ -440,6 +610,7 @@ void suite_parse(void)
     test_run("parse/declining-resets-the-scratch", test_declining_still_resets_the_scratch);
     test_run("parse/wrong-typed-keys", test_wrong_typed_keys);
     test_run("parse/custom-keys", test_custom_keys);
+    test_run("parse/golden", test_golden);
 
     arena_free(&g_arena);
     buf_free(&g_rendered);

@@ -111,6 +111,59 @@ json_value *json_parse_object(arena *a, const char *text, size_t len);
 
 const json_value *json_object_get(const json_value *v, const char *key);
 
+/* ------------------------------------------------------------ scanning --
+ *
+ * The log-line path does not need a tree. It walks an object's members once,
+ * lifting each as it goes, and a tree built first is a node per value and a
+ * slot per member allocated, linked, and read back in the order they were
+ * written. The scanner hands over the same members in the same order with no
+ * node at all: the key and a scalar value as spans, decoded into the arena
+ * only when an escape made that necessary, exactly as the tree's would be.
+ * A nested value is the one thing it parses as a tree -- that value alone --
+ * so a consumer that renders it sees what it always saw.
+ *
+ * Malformed input is reported where it is met, which can be after members
+ * have been handed over; the consumer discards what it lifted, and treats
+ * the line as it would have had the tree refused it. */
+typedef struct {
+    arena      *a;
+    const char *s;
+    size_t      len;
+    size_t      i;
+    bool        failed;
+    /* Storage the next value_new() takes instead of allocating its own, so an
+     * object's member and that member's value come out of one arena_alloc
+     * rather than two. Set immediately before the parse_value() that should
+     * use it and cleared by whoever set it, so it can never be inherited by a
+     * recursive call that did not ask for it. */
+    json_value *pending;
+    bool        open;  /* between the braces */
+    bool        first; /* no member handed over yet */
+} json_scan;
+
+typedef struct {
+    json_kind   kind; /* JSON_OBJECT or JSON_ARRAY: `nested` holds the value */
+    /* The text: a string decoded, a number as written, "true", "false" or
+     * "null"; nullptr for a nested value. Not terminated. */
+    const char *s;
+    size_t      len;
+    bool        b;      /* JSON_BOOL */
+    bool        is_int; /* JSON_NUMBER: no '.', 'e' or 'E', and it fit */
+    int64_t     i;      /* JSON_NUMBER, when is_int */
+    const json_value *nested;
+} json_scalar;
+
+/* Opens a scan over an object. False when the text, after leading blanks, is
+ * not an opening brace: the same cheap rejection json_parse_object makes. */
+bool json_scan_begin(json_scan *sc, arena *a, const char *text, size_t len);
+
+/* The next member: 1 with the key and value filled in; 0 at the closing brace
+ * of a well-formed object with nothing after it; -1 for malformed input. */
+int json_scan_next(json_scan *sc, const char **key, size_t *key_len, json_scalar *val);
+
+/* A number's text as a double; see json_number_double. */
+double json_number_text_double(const char *raw, size_t raw_len);
+
 /* Writes a value back out in compact form. Used to render a nested object or
  * array that was lifted out of a log line as a single field value. */
 int json_write(buf *b, const json_value *v);

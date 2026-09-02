@@ -53,6 +53,71 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         walk(obj, 0);
     }
 
+    /* The scanner is the tree's grammar without the tree, and the pipeline
+     * reads every JSON line through it. So it must agree with the tree on
+     * every input: the same members in the same order, the same keys and the
+     * same scalar bytes, and a refusal for exactly the lines the tree
+     * refuses -- found later, after members may have been handed over, but
+     * found. */
+    json_scan sc;
+    if (json_scan_begin(&sc, a, (const char *)data, size)) {
+        const json_member *m = obj ? obj->u.obj.first : nullptr;
+        for (;;) {
+            const char *key;
+            size_t      key_len;
+            json_scalar v;
+            int         rc = json_scan_next(&sc, &key, &key_len, &v);
+            if (rc < 0) {
+                FUZZ_ASSERT(obj == nullptr, "the scanner refused a line the tree took");
+                break;
+            }
+            if (rc == 0) {
+                FUZZ_ASSERT(obj != nullptr, "the scanner took a line the tree refused");
+                FUZZ_ASSERT(m == nullptr, "the scanner ended before the tree's members did");
+                break;
+            }
+            if (!obj)
+                continue; /* the refusal is still to come */
+            FUZZ_ASSERT(m != nullptr, "the scanner handed over more members than the tree");
+            FUZZ_ASSERT(m->key_len == key_len && memcmp(m->key, key, key_len) == 0,
+                        "the scanner's key differs from the tree's");
+            FUZZ_ASSERT(m->value->kind == v.kind, "the scanner's kind differs from the tree's");
+            switch (v.kind) {
+            case JSON_STRING:
+                FUZZ_ASSERT(m->value->u.str.len == v.len &&
+                                memcmp(m->value->u.str.s, v.s, v.len) == 0,
+                            "the scanner's string differs from the tree's");
+                break;
+            case JSON_NUMBER:
+                FUZZ_ASSERT(m->value->u.num.raw_len == v.len &&
+                                memcmp(m->value->u.num.raw, v.s, v.len) == 0 &&
+                                m->value->u.num.is_int == v.is_int &&
+                                (!v.is_int || m->value->u.num.i == v.i),
+                            "the scanner's number differs from the tree's");
+                break;
+            case JSON_BOOL:
+                FUZZ_ASSERT(m->value->u.b == v.b, "the scanner's bool differs from the tree's");
+                break;
+            case JSON_NULL:
+                break;
+            default: {
+                /* Nested: two trees of the same text write the same bytes. */
+                buf x = { 0 }, y = { 0 };
+                json_write(&x, m->value);
+                json_write(&y, v.nested);
+                FUZZ_ASSERT(x.len == y.len && memcmp(x.p, y.p, x.len) == 0,
+                            "the scanner's nested value differs from the tree's");
+                buf_free(&x);
+                buf_free(&y);
+                break;
+            }
+            }
+            m = m->next;
+        }
+    } else {
+        FUZZ_ASSERT(obj == nullptr, "the scanner declined a line the tree took");
+    }
+
     /* Whatever came out has to survive being written back out. */
     buf b = { 0 };
     if (obj)

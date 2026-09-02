@@ -4,19 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-    arena      *a;
-    const char *s;
-    size_t      len;
-    size_t      i;
-    bool        failed;
-    /* Storage the next value_new() takes instead of allocating its own, so an
-     * object's member and that member's value come out of one arena_alloc
-     * rather than two. Set immediately before the parse_value() that should
-     * use it and cleared by whoever set it, so it can never be inherited by a
-     * recursive call that did not ask for it. */
-    json_value *pending;
-} jparser;
+/* The parser's state is the scanner's: one struct, declared in json.h so
+ * that a scan can live on a caller's stack. */
+typedef json_scan jparser;
 
 /* A member and its value, adjacent, which is the whole point: the two are
  * always allocated together and always live and die together. */
@@ -357,14 +347,16 @@ static bool int_from_span(const char *s, size_t n, int64_t *out)
     return true;
 }
 
-static json_value *parse_number(jparser *p)
+/* The span of a number and what it denotes, without a node: the scanner's
+ * half of parse_number, which then puts the same answers in a node. */
+static bool scan_number(jparser *p, json_scalar *out)
 {
     size_t start = p->i;
     if (p->i < p->len && p->s[p->i] == '-')
         p->i++;
 
     if (p->i >= p->len || p->s[p->i] < '0' || p->s[p->i] > '9')
-        return nullptr;
+        return false;
     if (p->s[p->i] == '0')
         p->i++;
     else
@@ -376,7 +368,7 @@ static json_value *parse_number(jparser *p)
         is_int = false;
         p->i++;
         if (p->i >= p->len || p->s[p->i] < '0' || p->s[p->i] > '9')
-            return nullptr;
+            return false;
         while (p->i < p->len && p->s[p->i] >= '0' && p->s[p->i] <= '9')
             p->i++;
     }
@@ -386,39 +378,55 @@ static json_value *parse_number(jparser *p)
         if (p->i < p->len && (p->s[p->i] == '+' || p->s[p->i] == '-'))
             p->i++;
         if (p->i >= p->len || p->s[p->i] < '0' || p->s[p->i] > '9')
-            return nullptr;
+            return false;
         while (p->i < p->len && p->s[p->i] >= '0' && p->s[p->i] <= '9')
             p->i++;
     }
 
-    size_t      n   = p->i - start;
-    const char *raw = p->s + start;
+    out->kind   = JSON_NUMBER;
+    out->s      = p->s + start;
+    out->len    = p->i - start;
+    out->nested = nullptr;
+    out->i      = 0;
+    out->is_int = is_int && int_from_span(out->s, out->len, &out->i);
+    return true;
+}
 
+static json_value *parse_number(jparser *p)
+{
+    json_scalar n;
+    if (!scan_number(p, &n))
+        return nullptr;
     json_value *v = value_new(p, JSON_NUMBER);
     if (!v)
         return nullptr;
-    v->u.num.raw     = raw;
-    v->u.num.raw_len = n;
+    v->u.num.raw     = n.s;
+    v->u.num.raw_len = n.len;
     /* Written on every path: the node is no longer zeroed at birth, so a
      * float leaving is_int untouched would leave it as garbage. */
-    v->u.num.is_int = is_int && int_from_span(raw, n, &v->u.num.i);
+    v->u.num.is_int = n.is_int;
+    v->u.num.i      = n.i;
     return v;
+}
+
+double json_number_text_double(const char *raw, size_t raw_len)
+{
+    /* strtod needs a terminator and the number's text is borrowed from the
+     * input, which has none. A double's text is short; anything longer than
+     * this is not a number a log line meant, and strtod stops reading long
+     * before the end of it anyway. */
+    char   text[64];
+    size_t n = raw_len < sizeof(text) - 1 ? raw_len : sizeof(text) - 1;
+    memcpy(text, raw, n);
+    text[n] = '\0';
+    return strtod(text, nullptr);
 }
 
 double json_number_double(const json_value *v)
 {
     if (!v || v->kind != JSON_NUMBER)
         return 0.0;
-
-    /* strtod needs a terminator and the number's text is borrowed from the
-     * input, which has none. A double's text is short; anything longer than
-     * this is not a number a log line meant, and strtod stops reading long
-     * before the end of it anyway. */
-    char   text[64];
-    size_t n = v->u.num.raw_len < sizeof(text) - 1 ? v->u.num.raw_len : sizeof(text) - 1;
-    memcpy(text, v->u.num.raw, n);
-    text[n] = '\0';
-    return strtod(text, nullptr);
+    return json_number_text_double(v->u.num.raw, v->u.num.raw_len);
 }
 
 /* --------------------------------------------------------------- values -- */
@@ -610,6 +618,129 @@ json_value *json_parse_object(arena *a, const char *text, size_t len)
 
     json_value *v = json_parse(a, text, len);
     return (v && v->kind == JSON_OBJECT) ? v : nullptr;
+}
+
+/* ---------------------------------------------------------------- scan -- */
+
+/* One value as the scanner hands it over: a scalar as spans, anything nested
+ * as a tree of its own, parsed by the same code the tree parser runs. */
+static bool scan_value(jparser *p, json_scalar *out)
+{
+    skip_ws(p);
+    if (p->i >= p->len)
+        return false;
+
+    out->nested = nullptr;
+    out->b      = false;
+    out->is_int = false;
+    out->i      = 0;
+    switch (p->s[p->i]) {
+    case '{':
+    case '[': {
+        const json_value *v = parse_value(p, 1);
+        if (!v)
+            return false;
+        out->kind   = v->kind;
+        out->nested = v;
+        out->s      = nullptr;
+        out->len    = 0;
+        return true;
+    }
+    case '"':
+        out->kind = JSON_STRING;
+        return parse_string(p, &out->s, &out->len);
+    case 't':
+        if (!literal(p, "true", 4))
+            return false;
+        out->kind = JSON_BOOL;
+        out->b    = true;
+        out->s    = "true";
+        out->len  = 4;
+        return true;
+    case 'f':
+        if (!literal(p, "false", 5))
+            return false;
+        out->kind = JSON_BOOL;
+        out->s    = "false";
+        out->len  = 5;
+        return true;
+    case 'n':
+        if (!literal(p, "null", 4))
+            return false;
+        out->kind = JSON_NULL;
+        out->s    = "null";
+        out->len  = 4;
+        return true;
+    default:
+        return scan_number(p, out);
+    }
+}
+
+bool json_scan_begin(json_scan *sc, arena *a, const char *text, size_t len)
+{
+    /* Cheap rejection first, as json_parse_object makes it: the overwhelming
+     * majority of log lines are not JSON at all. */
+    size_t i = 0;
+    while (i < len && (text[i] == ' ' || text[i] == '\t'))
+        i++;
+    if (i >= len || text[i] != '{')
+        return false;
+
+    *sc = (json_scan){ .a = a, .s = text, .len = len, .i = i + 1, .open = true, .first = true };
+    return true;
+}
+
+/* The closing brace was consumed: what follows it decides, as it does for
+ * json_parse, whether this was JSON at all. */
+static int scan_finish(json_scan *sc)
+{
+    sc->open = false;
+    skip_ws(sc);
+    return sc->i == sc->len ? 0 : -1;
+}
+
+int json_scan_next(json_scan *sc, const char **key, size_t *key_len, json_scalar *val)
+{
+    if (!sc->open)
+        return -1;
+
+    /* The same grammar parse_object walks: a member, then a comma and the
+     * next or the brace and the end. */
+    skip_ws(sc);
+    if (sc->first) {
+        if (sc->i < sc->len && sc->s[sc->i] == '}') {
+            sc->i++;
+            return scan_finish(sc);
+        }
+        sc->first = false;
+    } else {
+        if (sc->i < sc->len && sc->s[sc->i] == '}') {
+            sc->i++;
+            return scan_finish(sc);
+        }
+        if (sc->i >= sc->len || sc->s[sc->i] != ',') {
+            sc->open = false;
+            return -1;
+        }
+        sc->i++;
+        skip_ws(sc);
+    }
+
+    if (!parse_string(sc, key, key_len)) {
+        sc->open = false;
+        return -1;
+    }
+    skip_ws(sc);
+    if (sc->i >= sc->len || sc->s[sc->i] != ':') {
+        sc->open = false;
+        return -1;
+    }
+    sc->i++;
+    if (!scan_value(sc, val)) {
+        sc->open = false;
+        return -1;
+    }
+    return 1;
 }
 
 const json_value *json_object_get(const json_value *v, const char *key)

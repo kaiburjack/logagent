@@ -39,12 +39,12 @@ static const char *const TIME[] = { "time", "ts", "timestamp", "@timestamp", "t"
 /* Epoch numbers arrive in whatever unit the library felt like. The magnitudes
  * do not overlap for any date this side of the year 5138, so the unit can be
  * recovered from the value. */
-static bool ts_from_number(const json_value *v, uint64_t *out_ns)
+static bool ts_from_number(const json_scalar *v, uint64_t *out_ns)
 {
-    if (v->u.num.is_int) {
-        if (v->u.num.i <= 0)
+    if (v->is_int) {
+        if (v->i <= 0)
             return false;
-        uint64_t u = (uint64_t)v->u.num.i;
+        uint64_t u = (uint64_t)v->i;
         /* Each of these multiplies can carry the value past what a uint64 of
          * nanoseconds holds -- the year 2554 -- and unsigned overflow wraps
          * silently to a date in 1970 rather than failing. The unit brackets
@@ -71,7 +71,7 @@ static bool ts_from_number(const json_value *v, uint64_t *out_ns)
         return true;
     }
 
-    double d = json_number_double(v);
+    double d = json_number_text_double(v->s, v->len);
     if (!(d > 0))
         return false;
 
@@ -101,11 +101,11 @@ static bool ts_from_number(const json_value *v, uint64_t *out_ns)
     return true;
 }
 
-static bool ts_from_value(const json_value *v, uint64_t *out_ns)
+static bool ts_from_scalar(const json_scalar *v, uint64_t *out_ns)
 {
     switch (v->kind) {
     case JSON_STRING:
-        return rfc3339_parse(v->u.str.s, v->u.str.len, out_ns);
+        return rfc3339_parse(v->s, v->len, out_ns);
     case JSON_NUMBER:
         return ts_from_number(v, out_ns);
     default:
@@ -113,13 +113,13 @@ static bool ts_from_value(const json_value *v, uint64_t *out_ns)
     }
 }
 
-static bool sev_from_value(const json_value *v, log_severity *out)
+/* A string, or a number as it was written: pino's 30 is a level too. */
+static bool sev_from_scalar(const json_scalar *v, log_severity *out)
 {
     switch (v->kind) {
     case JSON_STRING:
-        return log_severity_parse(v->u.str.s, v->u.str.len, out);
     case JSON_NUMBER:
-        return log_severity_parse(v->u.num.raw, v->u.num.raw_len, out);
+        return log_severity_parse(v->s, v->len, out);
     default:
         return false;
     }
@@ -169,26 +169,6 @@ typedef struct {
     size_t   off;
 } copied_ref;
 
-static const char *scalar_text(const json_value *v, size_t *out_len)
-{
-    switch (v->kind) {
-    case JSON_STRING:
-        *out_len = v->u.str.len;
-        return v->u.str.s;
-    case JSON_NUMBER:
-        *out_len = v->u.num.raw_len;
-        return v->u.num.raw;
-    case JSON_BOOL:
-        *out_len = v->u.b ? 4u : 5u;
-        return v->u.b ? "true" : "false";
-    case JSON_NULL:
-        *out_len = 4;
-        return "null";
-    default:
-        return nullptr; /* objects and arrays have to be rendered */
-    }
-}
-
 bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out)
 {
@@ -206,29 +186,27 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
     if (!cfg->enabled || len == 0 || len > cfg->max_line_bytes)
         return false;
 
-    json_value *obj = json_parse_object(scratch, line, len);
-    if (!obj)
+    json_scan sc;
+    if (!json_scan_begin(&sc, scratch, line, len))
         return false;
-    out->matched = true;
 
-    /* From here on the line *is* a JSON object, so a message key that turns up
-     * later replaces this. Set now so that an object with no message key at
-     * all still has one. */
-    out->msg     = line;
-    out->msg_len = len;
+    /* One pass. The members come off the scanner in document order and are
+     * ranked for the three roles and lifted as they arrive, which is what a
+     * walk over a tree did before, less the tree: a node per value and a
+     * slot per member, allocated, linked and read back in the same order.
+     * The answers are the same either way -- a member's role does not depend
+     * on what any later member turns out to be -- and the one thing that
+     * changes is what a malformed line costs: it is found where it is met,
+     * after members may have been lifted, so they are cleared on the way out
+     * and matched is set only once the scan has reached the closing brace and
+     * found nothing after it. */
+    const char *msg      = nullptr;
+    size_t      msg_len  = 0;
+    uint32_t    msg_rank = UINT32_MAX, ts_rank = UINT32_MAX, sev_rank = UINT32_MAX;
 
-    const json_member *msg_member = nullptr;
-    uint32_t           msg_rank = UINT32_MAX, ts_rank = UINT32_MAX, sev_rank = UINT32_MAX;
-
-    /* One walk, not two. The roles and the lifted fields were resolved in
-     * separate loops over the same members, so every key was measured against
-     * every candidate twice -- six list walks per member, and with the default
-     * lists that made this the largest single entry in the profile after the
-     * event loop was fixed. The answers are the same either way: a member's
-     * role does not depend on what any later member turned out to be. */
-    const bool lift  = cfg->lift_fields && cfg->max_fields != 0;
-    uint32_t   max   = cfg->max_fields < PARSE_MAX_FIELDS ? cfg->max_fields : PARSE_MAX_FIELDS;
-    size_t     cap   = cfg->max_field_bytes ? cfg->max_field_bytes : 1024;
+    bool       lifting = cfg->lift_fields && cfg->max_fields != 0;
+    uint32_t   max     = cfg->max_fields < PARSE_MAX_FIELDS ? cfg->max_fields : PARSE_MAX_FIELDS;
+    size_t     cap     = cfg->max_field_bytes ? cfg->max_field_bytes : 1024;
     copied_ref refs[PARSE_MAX_FIELDS];
     uint32_t   ref_count = 0;
 
@@ -242,28 +220,40 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
     for (uint32_t i = 0; i < cfg->severity_key_count; i++)
         smask |= 1u << ((uint8_t)cfg->severity_keys[i][0] & 31u);
 
-    for (const json_member *m = obj->u.obj.first; m; m = m->next) {
+    for (;;) {
+        const char *key;
+        size_t      key_len;
+        json_scalar v;
+        int         rc = json_scan_next(&sc, &key, &key_len, &v);
+        if (rc < 0) {
+            parsed_line_reset(out);
+            return false;
+        }
+        if (rc == 0)
+            break;
+
         uint32_t mr = UINT32_MAX, tr = UINT32_MAX, sr = UINT32_MAX;
-        if (m->key_len) {
-            uint32_t kbit = 1u << ((uint8_t)m->key[0] & 31u);
+        if (key_len) {
+            uint32_t kbit = 1u << ((uint8_t)key[0] & 31u);
             if (mmask & kbit)
-                mr = key_rank(cfg->message_keys, cfg->message_key_count, m->key, m->key_len);
+                mr = key_rank(cfg->message_keys, cfg->message_key_count, key, key_len);
             if (tmask & kbit)
-                tr = key_rank(cfg->time_keys, cfg->time_key_count, m->key, m->key_len);
+                tr = key_rank(cfg->time_keys, cfg->time_key_count, key, key_len);
             if (smask & kbit)
-                sr = key_rank(cfg->severity_keys, cfg->severity_key_count, m->key, m->key_len);
+                sr = key_rank(cfg->severity_keys, cfg->severity_key_count, key, key_len);
         }
 
-        if (mr < msg_rank && m->value->kind == JSON_STRING) {
-            msg_member = m;
-            msg_rank   = mr;
+        if (mr < msg_rank && v.kind == JSON_STRING) {
+            msg      = v.s;
+            msg_len  = v.len;
+            msg_rank = mr;
         }
 
         if (tr < ts_rank) {
             uint64_t ns;
             /* Zero is an unset field, not the first instant of 1970: the
              * runtime's own stamp is the one the destination will accept. */
-            if (ts_from_value(m->value, &ns) && ns != 0) {
+            if (ts_from_scalar(&v, &ns) && ns != 0) {
                 ts_rank     = tr;
                 out->ts_ns  = ns;
                 out->has_ts = true;
@@ -272,22 +262,22 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
 
         if (sr < sev_rank) {
             log_severity sev;
-            if (sev_from_value(m->value, &sev)) {
+            if (sev_from_scalar(&v, &sev)) {
                 sev_rank      = sr;
                 out->severity = sev;
             }
         }
 
-        if (!lift || out->field_count >= max)
+        if (!lifting || out->field_count >= max)
             continue;
-        if (m->key_len == 0 || m->key_len > MAX_KEY_BYTES)
+        if (key_len == 0 || key_len > MAX_KEY_BYTES)
             continue;
         /* A null is the line saying it has nothing here, and by default that
          * is not worth a field. Decided here rather than in the sinks because
          * this is the one place the *type* is still known: further down a null
          * and the string "null" are the same four bytes, and a sink guessing
          * between them has to guess wrong for one of the two. */
-        if (m->value->kind == JSON_NULL && !cfg->lift_nulls)
+        if (v.kind == JSON_NULL && !cfg->lift_nulls)
             continue;
         /* Any key that is a candidate for one of the three roles is consumed,
          * even when it was not usable (wrong type, unparseable value), so a
@@ -303,40 +293,40 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
          * the same reason: a repeated key is rare, so the scan behind it is
          * nearly always wasted, and a document with many keys pays it once per
          * key it adds. */
-        const uint64_t bit = key_bloom_bit(m->key, m->key_len);
+        const uint64_t bit = key_bloom_bit(key, key_len);
         if (out->key_bloom & bit) {
             bool repeat = false;
             for (uint32_t d = 0; d < out->field_count && !repeat; d++)
-                repeat = out->fields[d].key_len == m->key_len &&
-                         memcmp(out->fields[d].key, m->key, m->key_len) == 0;
+                repeat = out->fields[d].key_len == key_len &&
+                         memcmp(out->fields[d].key, key, key_len) == 0;
             if (repeat)
                 continue;
         }
         out->key_bloom |= bit;
 
         log_field *f = &out->fields[out->field_count];
-        f->key       = m->key;
-        f->key_len   = (uint32_t)m->key_len;
+        f->key       = key;
+        f->key_len   = (uint32_t)key_len;
 
-        size_t      vlen = 0;
-        const char *v    = scalar_text(m->value, &vlen);
-
-        if (v && vlen <= cap) {
+        if (v.s && v.len <= cap) {
             /* The common case: the value is already a contiguous run of bytes
              * -- borrowed from the line itself, or in the scratch arena if it
              * had escapes to decode -- so the record can copy straight from
              * it. Either way it lives until the record is built, which is the
              * same rule the text parsers beside this one have always relied
              * on: they have never copied a field value either. */
-            f->val     = v;
-            f->val_len = (uint32_t)vlen;
+            f->val     = v.s;
+            f->val_len = (uint32_t)v.len;
         } else {
             size_t off = rendered->len;
-            if (v) {
-                if (buf_append(rendered, v, vlen) != 0)
-                    break;
-            } else if (json_write(rendered, m->value) != 0) {
-                break; /* out of memory: keep the fields already collected */
+            if (v.s) {
+                if (buf_append(rendered, v.s, v.len) != 0) {
+                    lifting = false; /* out of memory: keep the fields already collected */
+                    continue;
+                }
+            } else if (json_write(rendered, v.nested) != 0) {
+                lifting = false;
+                continue;
             }
 
             size_t n = rendered->len - off;
@@ -344,8 +334,10 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
                 size_t keep = cap > CUT_MARKER_LEN ? cap - CUT_MARKER_LEN : 0;
                 n             = utf8_cut(rendered->p + off, n, keep);
                 rendered->len = off + n;
-                if (buf_append(rendered, CUT_MARKER, CUT_MARKER_LEN) != 0)
-                    break;
+                if (buf_append(rendered, CUT_MARKER, CUT_MARKER_LEN) != 0) {
+                    lifting = false;
+                    continue;
+                }
                 n += CUT_MARKER_LEN;
             }
 
@@ -358,10 +350,10 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
         out->field_count++;
     }
 
-    if (msg_member) {
-        out->msg     = msg_member->value->u.str.s;
-        out->msg_len = msg_member->value->u.str.len;
-    }
+    out->matched = true;
+    /* The line is the message until a message key said otherwise. */
+    out->msg     = msg ? msg : line;
+    out->msg_len = msg ? msg_len : len;
 
     for (uint32_t i = 0; i < ref_count; i++)
         out->fields[refs[i].field].val = rendered->p + refs[i].off;
