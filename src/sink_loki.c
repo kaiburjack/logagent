@@ -743,17 +743,40 @@ static bool identity_metadata(loki_sink *ls, const record *r)
 
 static bool encode_entry(loki_sink *ls, const record *r)
 {
-    size_t e;
-
-    if (pb_begin(&ls->raw, PB_STREAM_ENTRIES, &e) != 0)
-        return false;
-
-    /* Sized ahead like the metadata pairs: two varints whose widths are
-     * known, written with one reserve and no end-shift. */
+    /* Sized ahead like the metadata pairs: the timestamp's two varints and
+     * the line, whose widths are all known, written with one reserve and no
+     * end-shift. */
     uint64_t secs  = r->ts_ns / 1000000000u;
     uint64_t nanos = r->ts_ns % 1000000000u;
     size_t   tsb   = 1 + pb_varint_size(secs) + 1 + pb_varint_size(nanos);
-    if (buf_reserve(&ls->raw, 1 + pb_varint_size(tsb) + tsb) != 0)
+    size_t   head  = 1 + pb_varint_size(tsb) + tsb + 1 + pb_varint_size(r->msg_len) + r->msg_len;
+
+    /* The entry's length goes before its body, and a byte too few shifts the
+     * whole body along once it is written -- which, for an entry carrying
+     * metadata, was every entry. What the body will hold is bounded from
+     * below before anything is written: the timestamp and the line above, the
+     * record's own fields as pairs -- their bytes, less the two the record's
+     * own header spends over the pair framing -- and the two memos when they
+     * are the ones about to be appended. Past 127 the length takes two bytes,
+     * and pb_end_big closes or widens the gap when the guess is off, which
+     * for an entry that is what its parts add up to is never. */
+    size_t at_least = head;
+    if (ls->structured_metadata) {
+        at_least += r->blob_len - 2u * r->field_count;
+        if (ls->id_src == r->src && ls->id_ino == r->src->ino &&
+            ls->id_serial == r->src->serial && ls->id_stream == r->stream)
+            at_least += ls->id_memo.len;
+        if (r->severity != LOG_SEV_UNKNOWN)
+            at_least += ls->sev_memo[r->severity].len;
+    }
+    const bool big = at_least >= 128;
+
+    size_t e;
+    if ((big ? pb_begin_big(&ls->raw, PB_STREAM_ENTRIES, &e)
+             : pb_begin(&ls->raw, PB_STREAM_ENTRIES, &e)) != 0)
+        return false;
+
+    if (buf_reserve(&ls->raw, head) != 0)
         return false;
     char *p = ls->raw.p + ls->raw.len;
     *p++ = (char)((PB_ENTRY_TIMESTAMP << 3) | PB_WIRE_LEN);
@@ -762,10 +785,10 @@ static bool encode_entry(loki_sink *ls, const record *r)
     p += pb_varint_put(p, secs);
     *p++ = (char)((PB_TIMESTAMP_NANOS << 3) | PB_WIRE_VARINT);
     p += pb_varint_put(p, nanos);
-    ls->raw.len = (size_t)(p - ls->raw.p);
-
-    if (pb_bytes(&ls->raw, PB_ENTRY_LINE, r->msg, r->msg_len) != 0)
-        return false;
+    *p++ = (char)((PB_ENTRY_LINE << 3) | PB_WIRE_LEN);
+    p += pb_varint_put(p, r->msg_len);
+    memcpy(p, r->msg, r->msg_len);
+    ls->raw.len += head;
 
     if (ls->structured_metadata) {
         /* The log line's own fields first, and everything the agent knows
@@ -819,7 +842,7 @@ static bool encode_entry(loki_sink *ls, const record *r)
         }
     }
 
-    return pb_end(&ls->raw, e) == 0;
+    return (big ? pb_end_big(&ls->raw, e) : pb_end(&ls->raw, e)) == 0;
 }
 
 /* Encodes the first send_count records of the batch. A stream's entries are
