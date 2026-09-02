@@ -13179,6 +13179,52 @@ static void scenario_loki_batch_closes_at_the_push_ceiling(void)
     env_done(&e);
 }
 
+/* The ceiling follows Loki's own limit, which is a setting there too. Raised
+ * to match a Loki that takes larger messages, the same records go as the one
+ * push that batch_bytes and batch_entries would have made of them. */
+static void scenario_loki_push_ceiling_is_configurable(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  inflight_per_file: 4096\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 100000\n"
+               "    batch_bytes: 8MB\n"
+               "    max_push_bytes: 8MB\n"
+               "    batch_timeout: 2s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    /* The same twelve hundred lines of four kilobytes that the default
+     * ceiling splits three ways. */
+    static char line[4096];
+    memset(line, 'x', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\0';
+    write_lines(log, 1200, line);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1200, 20000));
+    CHECK_U64(it_stub_requests(&stub), 1);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A refused credential is held, not dropped. Loki itself has no credential
  * to refuse: a 401 is a missing tenant header, or whatever sits in front of
  * it saying no, and what fixes either is a configuration change -- after
@@ -15823,6 +15869,7 @@ int main(int argc, char **argv)
     test_run("one read, many lines", scenario_one_read_many_lines);
     test_run("loki drops an unlabellable record", scenario_loki_unlabellable_record);
     test_run("loki batch closes at the push ceiling", scenario_loki_batch_closes_at_the_push_ceiling);
+    test_run("loki push ceiling is configurable", scenario_loki_push_ceiling_is_configurable);
     test_run("loki holds a 401", scenario_loki_holds_a_401);
     test_run("loki holds a redirect", scenario_loki_holds_a_redirect);
     test_run("loki structured metadata keys", scenario_loki_structured_metadata_keys);

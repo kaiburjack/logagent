@@ -1399,6 +1399,9 @@ static bool bind_sinks(binder *b, yaml_node *root)
         s->batch_bytes   = 1u << 20;
         s->batch_entries = 1000;
         s->batch_timeout_ms = 1000;
+        /* Under Loki's default message limit of 4 MiB, with room for the
+         * sink's estimate of the encoded size to err high. */
+        s->max_push_bytes = 3u << 20;
         s->path          = "-";
         s->timeout_ms    = 30000;
         s->structured_metadata = true;
@@ -1450,6 +1453,13 @@ static bool bind_sinks(binder *b, yaml_node *root)
         snprintf(sub, sizeof(sub), "%s.batch_timeout", path);
         if (!bind_duration(b, item, "batch_timeout", sub, 10, 600000, &s->batch_timeout_ms))
             return false;
+        snprintf(sub, sizeof(sub), "%s.max_push_bytes", path);
+        {
+            size_t mp = (size_t)s->max_push_bytes;
+            if (!bind_size(b, item, "max_push_bytes", sub, 64u << 10, 1024u << 20, &mp))
+                return false;
+            s->max_push_bytes = mp;
+        }
         snprintf(sub, sizeof(sub), "%s.tenant", path);
         if (!bind_string(b, item, "tenant", sub, &s->tenant))
             return false;
@@ -2052,6 +2062,7 @@ config *config_defaults(void)
     c->sinks[0].batch_bytes      = 1u << 20;
     c->sinks[0].batch_entries    = 1000;
     c->sinks[0].batch_timeout_ms = 1000;
+    c->sinks[0].max_push_bytes   = 3u << 20;
     c->sinks[0].timeout_ms       = 30000;
     c->sinks[0].structured_metadata = true;
     c->sinks[0].labels = SINK_LABEL_APP | SINK_LABEL_CONTAINER;
@@ -3052,6 +3063,7 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
             { a->batch_bytes != b->batch_bytes, "batch_bytes" },
             { a->batch_entries != b->batch_entries, "batch_entries" },
             { a->batch_timeout_ms != b->batch_timeout_ms, "batch_timeout" },
+            { a->max_push_bytes != b->max_push_bytes, "max_push_bytes" },
             { a->timeout_ms != b->timeout_ms, "timeout" },
         };
         for (size_t k = 0; k < LA_ARRAY_LEN(settings); k++) {

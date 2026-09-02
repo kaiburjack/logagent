@@ -377,6 +377,14 @@ static void test_loki_sink(void)
     reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", labels: [] }\n",
            "at least one stream label");
 
+    /* The push ceiling follows Loki's own message limit, so it is a setting
+     * with bounds rather than a constant: a ceiling below one record is a sink
+     * that drops everything, and one past a gigabyte is a typo. */
+    reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", max_push_bytes: 1KB }\n",
+           "max_push_bytes");
+    reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", max_push_bytes: 2GB }\n",
+           "max_push_bytes");
+
     config *c = load("sinks:\n"
                    "  - name: loki\n"
                    "    type: loki\n"
@@ -384,6 +392,7 @@ static void test_loki_sink(void)
                    "    tenant: team-a\n"
                    "    batch_bytes: 2MB\n"
                    "    batch_timeout: 250ms\n"
+                   "    max_push_bytes: 12MB\n"
                    "    structured_metadata: false\n"
                    "    labels: [namespace, container]\n"
                    "routes:\n  - { match: {}, sinks: [loki] }\n");
@@ -392,9 +401,20 @@ static void test_loki_sink(void)
     CHECK_STR(c->sinks[0].tenant, "team-a");
     CHECK_U64(c->sinks[0].batch_bytes, 2u << 20);
     CHECK_U64(c->sinks[0].batch_timeout_ms, 250);
+    CHECK_U64(c->sinks[0].max_push_bytes, 12u << 20);
     CHECK(!c->sinks[0].structured_metadata);
     CHECK_U64(c->sinks[0].labels, SINK_LABEL_NAMESPACE | SINK_LABEL_CONTAINER);
     config_free(c);
+
+    /* Unset, it sits under Loki's default limit of 4 MiB. */
+    c = load("sinks:\n"
+             "  - { name: loki, type: loki, url: \"http://x\" }\n"
+             "routes:\n  - { match: {}, sinks: [loki] }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK_U64(c->sinks[0].max_push_bytes, 3u << 20);
+        config_free(c);
+    }
 
     /* The default label set is the one documented in docs/config.md: the two
      * facts worth indexing, with everything else travelling as structured
@@ -1475,6 +1495,29 @@ static void test_reload_refuses_transport(void)
     config_free(b);
 }
 
+/* The push ceiling is read once, when the sink is built, like every other
+ * batch setting -- so a reload that moves it is refused by name. */
+static void test_reload_refuses_max_push_bytes(void)
+{
+    const char *before = "sinks:\n"
+                         "  - { name: loki, type: loki, url: \"http://x\" }\n"
+                         "routes:\n  - { match: {}, sinks: [loki] }\n";
+    const char *after  = "sinks:\n"
+                         "  - { name: loki, type: loki, url: \"http://x\", max_push_bytes: 8MB }\n"
+                         "routes:\n  - { match: {}, sinks: [loki] }\n";
+
+    config *a = load(before);
+    config *b = load(after);
+    CHECK(a != nullptr && b != nullptr);
+    if (a && b) {
+        char err[256] = { 0 };
+        CHECK(!config_reload_ok(a, b, err, sizeof(err)));
+        CHECK(strstr(err, "max_push_bytes") != nullptr);
+    }
+    config_free(a);
+    config_free(b);
+}
+
 /* An OTLP sink needs a url and nothing else. What is worth checking is the two
  * settings no other sink has: an arbitrary map of headers -- the first
  * configuration in the agent whose keys are not known before the file is read
@@ -1718,6 +1761,7 @@ void suite_config(void)
     test_run("config/gcp-label-fields", test_gcp_label_fields);
     test_run("config/gcp-transport", test_gcp_transport);
     test_run("config/reload-refuses-transport", test_reload_refuses_transport);
+    test_run("config/reload-refuses-max-push-bytes", test_reload_refuses_max_push_bytes);
     test_run("config/redact-section", test_redact_section);
     test_run("config/redact-errors", test_redact_errors);
     test_run("config/redact-reload-is-live", test_redact_reload_is_live);

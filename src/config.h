@@ -115,6 +115,10 @@ typedef struct {
 
     /* Loki. */
     const char *tenant;  /* X-Scope-OrgID, for a multi-tenant Loki */
+    /* The largest encoded push the sink will send: Loki's
+     * server.grpc_server_max_recv_msg_size, with room for the estimate the
+     * sink admits records on to be generous. */
+    uint64_t    max_push_bytes;
     const char *ca_file; /* trust anchors for an https:// url */
     bool        insecure;
     bool        structured_metadata;

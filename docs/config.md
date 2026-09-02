@@ -554,6 +554,7 @@ of into memory -- see [Backpressure](#backpressure).
 | `path` | stdout | `-` for standard output, or a file |
 | `url` | loki, elasticsearch, otlp | the push endpoint, the Elasticsearch base URL, or the OTLP endpoint |
 | `tenant` | loki | sent as `X-Scope-OrgID` |
+| `max_push_bytes` | loki | the largest encoded push; Loki's message limit, with room to spare |
 | `labels` | loki | which facts become stream labels |
 | `label_fields` | loki, cloud_logging, elasticsearch | lifted fields to promote to a field of their own |
 | `structured_metadata` | loki | attach lifted fields and severity |
@@ -589,14 +590,21 @@ first, so a busy node batches for throughput and an idle one still ships
 promptly.
 
 It also goes, whatever `batch_bytes` says, when the encoded push would reach
-3 MiB. Loki refuses a push larger than its gRPC message limit -- 4 MiB by
-default, and its setting rather than ours -- on every attempt, and a batch is
-never split on retry, so a push that could exceed it is a batch that would
-never land. The sink stops admitting records on an estimate of the encoded
-size instead. A `batch_bytes` above the ceiling still bounds what is held; it
-just stops being what closes a batch, and the agent says so at startup. A
-single record no push could carry is dropped and counted, once with a line
-saying which container it came from.
+`max_push_bytes`, 3 MB by default. Loki refuses a push larger than its gRPC
+message limit -- `server.grpc_server_max_recv_msg_size`, 4 MiB unless you
+raised it -- on every attempt, and a batch is never split on retry, so a push
+that could exceed it is a batch that would never land. The sink stops
+admitting records on an estimate of the encoded size instead. The estimate
+errs high, so the setting can sit at three quarters of Loki's limit:
+
+```yaml
+    max_push_bytes: 12MB      # Loki runs with grpc_server_max_recv_msg_size: 16777216
+```
+
+Raise the two together and nothing else; `batch_bytes` above the ceiling still
+bounds what is held, it just stops being what closes a batch, and the agent
+says so at startup. A single record no push could carry is dropped and
+counted, once with a line saying which container it came from.
 
 **Stream labels are the expensive part.** Every distinct combination is a
 separate stream in Loki, with its own index and its own chunks. The default is
@@ -2244,9 +2252,10 @@ If your Loki is further away than 200 ms, or you want margin, `batch_entries:
 20000` doubles the ceiling for about 3 MB more. Check it against Loki's own
 `ingestion_burst_size_mb` before raising it much past that -- the agent's
 `batch_bytes` counts records as they sit in memory, and Loki counts them
-decompressed on arrival. The push itself never exceeds 3 MiB encoded whatever
-these say; see [Loki](#loki) for why, and expect a batch of large lines to
-close there rather than at `batch_entries`.
+decompressed on arrival. The push itself never exceeds `max_push_bytes`
+encoded whatever these say; see [Loki](#loki) for why, and expect a batch of
+large lines to close there rather than at `batch_entries` unless that is raised
+in step with Loki's own limit.
 
 ### Where the memory actually goes
 

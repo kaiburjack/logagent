@@ -46,17 +46,18 @@ static constexpr unsigned LOKI_BACKOFF_MAX  = 30000u;
 static constexpr int LOKI_COMPLAIN_EVERY    = 10;
 
 /* Loki refuses a push whose decoded protobuf is larger than its gRPC message
- * limit -- 4 MiB by default, server.grpc_server_max_recv_msg_size -- and it is
- * the server's setting, not ours. A push over it fails on every attempt, and
- * a batch is never split on retry, so a push over it is a batch that never
- * lands and a sink that never moves again. Admission stops on an estimate of
- * the encoded size, well under the limit, with the same reasoning as the OTLP
- * sink: the estimate errs high, a batch that goes a little early costs a round
- * trip, and a request the server refuses on size would be refused identically
- * for as long as it was sent. */
-static constexpr unsigned LOKI_MAX_REQUEST = 3u * 1024 * 1024;
-
-/* What an entry costs on the wire beyond the record's own bytes: the identity
+ * limit -- 4 MiB unless its server.grpc_server_max_recv_msg_size says
+ * otherwise -- and it is the server's setting, not ours. A push over it fails
+ * on every attempt, and a batch is never split on retry, so a push over it is
+ * a batch that never lands and a sink that never moves again. Admission
+ * therefore stops on an estimate of the encoded size at the sink's
+ * max_push_bytes, which the configuration sets in step with Loki's limit and
+ * leaves room under it, with the same reasoning as the OTLP sink: the
+ * estimate errs high, a batch that goes a little early costs a round trip,
+ * and a request the server refuses on size would be refused identically for
+ * as long as it was sent.
+ *
+ * What an entry costs on the wire beyond the record's own bytes: the identity
  * metadata that is not a stream label -- namespace, pod and UID (which share
  * one directory name), container, node and the three workload strings, each
  * bounded by what Kubernetes allows in a name -- plus the severity, the
@@ -115,6 +116,7 @@ typedef struct {
     uint32_t batch_entries;
     uint64_t batch_bytes;
     uint64_t batch_timeout_ms;
+    uint64_t max_push_bytes; /* the ceiling on est_bytes below */
 
     loki_state state;
 
@@ -974,7 +976,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
             break;
 
         uint64_t est = record_footprint(r) + LOKI_ENTRY_OVERHEAD;
-        if (est > LOKI_MAX_REQUEST) {
+        if (est > ls->max_push_bytes) {
             /* No push can carry it, so leaving it at the head of the queue
              * stops the sink for good, the same way an unlabellable record
              * below would: the queue fills, the tailer is refused, and the
@@ -983,9 +985,10 @@ static bool loki_tick(sink *s, uint64_t now_ms)
             if (!ls->oversized_warned) {
                 ls->oversized_warned = true;
                 char who[SOURCE_DESCRIBE_MAX];
-                log_warn("sink %s: dropping record(s) from %s that no push can carry; the "
-                         "limit is %u bytes",
-                         s->name, source_describe(bad->src, who, sizeof who), LOKI_MAX_REQUEST);
+                log_warn("sink %s: dropping record(s) from %s that no push can carry; "
+                         "max_push_bytes is %" PRIu64,
+                         s->name, source_describe(bad->src, who, sizeof who),
+                         ls->max_push_bytes);
             }
             metric_inc(s->m.dropped);
             record_release(bad);
@@ -995,7 +998,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
          * than learn of it from a refusal. Decided before the stream lookup
          * and the pop, so a record that does not fit stays in the queue and
          * opens no stream in a batch it will not be part of. */
-        if (ls->rec_count && ls->est_bytes + est > LOKI_MAX_REQUEST) {
+        if (ls->rec_count && ls->est_bytes + est > ls->max_push_bytes) {
             ls->est_full = true;
             break;
         }
@@ -1041,7 +1044,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
     }
 
     bool full = ls->rec_count >= ls->batch_entries || ls->rec_bytes >= ls->batch_bytes ||
-                ls->est_bytes >= LOKI_MAX_REQUEST || ls->est_full || ls->streams_full ||
+                ls->est_bytes >= ls->max_push_bytes || ls->est_full || ls->streams_full ||
                 ls->flush_now;
     if (!full && now_ms - ls->first_added_ms < ls->batch_timeout_ms) {
         /* Wait for the rest of the batch, but not indefinitely. */
@@ -1156,14 +1159,15 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     ls->batch_entries       = sc->batch_entries;
     ls->batch_bytes         = sc->batch_bytes;
     ls->batch_timeout_ms    = sc->batch_timeout_ms;
+    ls->max_push_bytes      = sc->max_push_bytes;
     ls->memo_idx            = -1;
     /* Said at startup rather than discovered from the batch sizes: the
      * setting still bounds what is held, it just stops being what closes a
      * batch. */
-    if (ls->batch_bytes > LOKI_MAX_REQUEST)
-        log_info("sink %s: batch_bytes is above the %u-byte push ceiling; batches close at "
-                 "the ceiling",
-                 sc->name, LOKI_MAX_REQUEST);
+    if (ls->batch_bytes > ls->max_push_bytes)
+        log_info("sink %s: batch_bytes is above max_push_bytes (%" PRIu64 "); batches close "
+                 "at the push ceiling",
+                 sc->name, ls->max_push_bytes);
     str_copy(ls->path, sizeof(ls->path), path);
     str_copy(ls->node, sizeof(ls->node), node ? node : "");
 
