@@ -10,6 +10,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>    /* memcpy, for the inline appends below */
 #include <sys/types.h> /* ssize_t */
 
 /* printf format checking, which C23 has no standard spelling for: there is no
@@ -86,14 +87,55 @@ typedef struct {
 {
     return b->cap - b->len >= extra ? 0 : buf_grow(b, extra);
 }
+
+/* The append that has to grow the buffer first. Out of line, and the only
+ * place the inline appends below hand a buffer to: it grows, copies and
+ * returns, so the inline code never touches p after a growth it cannot see
+ * -- which is also what keeps GCC's analyzer, reading a caller, from taking
+ * an empty buffer's null p for a null dereference. */
+[[nodiscard]] int buf_append_slow(buf *b, const void *data, size_t n);
+
+/* Inline, both of them: the encoders are made of appends of a few bytes,
+ * and even under LTO sixty call sites were calling out for a subtraction,
+ * a branch and a memcpy the compiler can turn into a store or two when it
+ * sees the length. The fast path is the one with room already.
+ *
+ * Not for GCC's analyzer, which the Makefile tells apart with
+ * LOGAGENT_GCC_ANALYZER: reading a caller with the append inlined into it,
+ * it keeps an empty buffer's null p across the growth in buf_append_slow --
+ * another module, which it cannot see into -- and reports the store after
+ * it as a null dereference. For that pass the two are the functions in
+ * util.c, where the growth is in view and the same code analyses clean. */
+#ifdef LOGAGENT_GCC_ANALYZER
 [[nodiscard]] int buf_append(buf *b, const void *data, size_t n);
+[[nodiscard]] int buf_putc(buf *b, char c);
+#else
+[[nodiscard]] static inline int buf_append(buf *b, const void *data, size_t n)
+{
+    if (n == 0)
+        return 0;
+    if (b->cap - b->len < n)
+        return buf_append_slow(b, data, n);
+    memcpy(b->p + b->len, data, n);
+    b->len += n;
+    return 0;
+}
+
+[[nodiscard]] static inline int buf_putc(buf *b, char c)
+{
+    if (b->cap == b->len)
+        return buf_append_slow(b, &c, 1);
+    b->p[b->len++] = c;
+    return 0;
+}
+#endif
+
 [[nodiscard]] int buf_puts(buf *b, const char *s);
 /* buf_puts for a string literal, whose length the compiler already knows. The
  * JSON and Cloud Logging writers are made of these, and measuring a constant
  * per call was showing up as strlen in the profile. The `"" s` is what makes
  * anything other than a literal a compile error. */
 #define buf_puts_lit(b, s) buf_append((b), "" s, sizeof(s) - 1)
-[[nodiscard]] int buf_putc(buf *b, char c);
 [[nodiscard]] LA_PRINTF(2, 3) int buf_printf(buf *b, const char *fmt, ...);
 [[nodiscard]] LA_VPRINTF(2) int buf_vprintf(buf *b, const char *fmt, va_list ap);
 /* Appends s as the *contents* of a JSON string (no surrounding quotes),

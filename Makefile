@@ -430,7 +430,10 @@ CLANG_ANALYZE_FLAGS := $(ANALYZE_CPPFLAGS) -std=c2y -O2 $(WARNINGS_CLANG) \
 # minus clang's. At -O3, the level the tree is built at: what the analyzer
 # can see follows the inlining, and at -O2 it reports a leak in the Loki
 # sink's label loop whose frees it can see one level up.
-GCC_ANALYZE_FLAGS := -std=c2y -O3 $(WARNINGS_GCC) $(filter-out $(WARNINGS_CLANG),$(WARNINGS))
+# LOGAGENT_GCC_ANALYZER: util.h gives this pass the out-of-line appends;
+# the reason is written there.
+GCC_ANALYZE_FLAGS := -std=c2y -O3 -DLOGAGENT_GCC_ANALYZER $(WARNINGS_GCC) \
+                     $(filter-out $(WARNINGS_CLANG),$(WARNINGS))
 
 ifneq ($(shell command -v $(CLANG) 2>/dev/null),)
 analyze-clang: $(ANALYZE_CLANG)

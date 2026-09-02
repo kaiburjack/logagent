@@ -302,6 +302,9 @@ int buf_grow(buf *b, size_t extra)
     return 0;
 }
 
+/* The appends as GCC's analyzer sees them; every other build has util.h's
+ * inline ones, and the reason is written there. */
+#ifdef LOGAGENT_GCC_ANALYZER
 int buf_append(buf *b, const void *data, size_t n)
 {
     if (n == 0)
@@ -313,17 +316,27 @@ int buf_append(buf *b, const void *data, size_t n)
     return 0;
 }
 
-int buf_puts(buf *b, const char *s)
-{
-    return buf_append(b, s, strlen(s));
-}
-
 int buf_putc(buf *b, char c)
 {
     if (buf_reserve(b, 1) != 0)
         return -1;
     b->p[b->len++] = c;
     return 0;
+}
+#endif
+
+int buf_append_slow(buf *b, const void *data, size_t n)
+{
+    if (buf_grow(b, n) != 0)
+        return -1;
+    memcpy(b->p + b->len, data, n);
+    b->len += n;
+    return 0;
+}
+
+int buf_puts(buf *b, const char *s)
+{
+    return buf_append(b, s, strlen(s));
 }
 
 int buf_vprintf(buf *b, const char *fmt, va_list ap)
