@@ -87,10 +87,8 @@ int  test_report(void);
                        #ptr, (int)la_l_, (const char *)(ptr), la_l_, la_e_);           \
     } while (0)
 
-/* Undoes what src/snappy.c did, decoded from the format description rather
- * than from that encoder. Returns false on anything malformed, including a
- * body whose declared length does not match what came out. */
-bool snappy_ref_uncompress(const char *in, size_t n, buf *out);
+/* The reference snappy decoder, which the compressor's fuzz target shares. */
+#include "snappy_ref.h"
 
 /* The same for src/deflate.c: a gzip member taken apart according to RFC 1952
  * and RFC 1951, not according to the encoder that wrote it. Handles the fixed

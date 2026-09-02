@@ -44,7 +44,7 @@ SRC      := $(sort $(wildcard src/*.c))
 OBJ      := $(patsubst src/%.c,$(BUILD)/%.o,$(SRC))
 OBJ_LIB  := $(filter-out $(BUILD)/main.o,$(OBJ))
 
-HARNESS_OBJ := $(BUILD)/tests/harness.o
+HARNESS_OBJ := $(BUILD)/tests/harness.o $(BUILD)/tests/snappy_ref.o
 
 # TLS comes from a vendored mbedTLS, configured by third_party/logagent_mbedtls_config.h.
 # It is built with its own flags: our warning set is tuned for code we wrote and
@@ -610,6 +610,14 @@ $(FUZZ_DIR)/%: tests/fuzz/%.c tests/fuzz/fuzz_sink.c $(FUZZ_LIB_OBJ)
 	@mkdir -p $(@D)
 	$(FUZZ_CC) $(FUZZ_CPPFLAGS) $(FUZZ_CFLAGS) $(FUZZ_SAN_BIN) -o $@ \
 	    $< tests/fuzz/fuzz_sink.c $(FUZZ_LIB_OBJ)
+
+# The compressor's target decodes what it wrote with the reference decoder
+# the test harness has, which is the one source outside the library it needs.
+$(FUZZ_DIR)/fuzz_snappy: tests/fuzz/fuzz_snappy.c tests/fuzz/fuzz_sink.c tests/snappy_ref.c \
+                         $(FUZZ_LIB_OBJ)
+	@mkdir -p $(@D)
+	$(FUZZ_CC) $(FUZZ_CPPFLAGS) $(FUZZ_CFLAGS) $(FUZZ_SAN_BIN) -Itests -o $@ \
+	    $< tests/fuzz/fuzz_sink.c tests/snappy_ref.c $(FUZZ_LIB_OBJ)
 
 # Replays the corpus and exits: no mutation, no time limit, just every input
 # ever kept run once. Cheap enough for `devpod.sh check`, which is the point --

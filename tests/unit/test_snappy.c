@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -134,6 +135,45 @@ static void test_log_lines(void)
     buf_free(&lines);
 }
 
+/* A literal of up to sixteen bytes between two matches is written as one
+ * sixteen-byte copy, reading past its end and writing past the cursor; a
+ * literal in the block's tail is not. Every literal length from one to
+ * twenty, in both places, and a literal that ends exactly on the matcher's
+ * margin, each decoded back to the byte. */
+static void test_short_literals(void)
+{
+    char data[1024];
+    for (size_t lit = 1; lit <= 20; lit++) {
+        /* Sixty repeating bytes, the literal, sixty more of the run, then a
+         * tail literal of the same length at the very end. */
+        size_t n = 0;
+        memset(data + n, 'r', 60);
+        n += 60;
+        for (size_t i = 0; i < lit; i++)
+            data[n++] = (char)('0' + (i % 10));
+        memset(data + n, 'r', 60);
+        n += 60;
+        for (size_t i = 0; i < lit; i++)
+            data[n++] = (char)('a' + (i % 26));
+        round_trip("literal between matches, and at the tail", data, n);
+
+        /* The literal ends where the matcher stops looking. */
+        round_trip("literal into the margin", data, 60 + lit + 15);
+        round_trip("literal into the margin, one short", data, 60 + lit + 14);
+    }
+
+    /* Many short literals in a row, as digits between copies of an entry. */
+    size_t n = 0;
+    for (unsigned i = 0; i < 40 && n + 24 < sizeof data; i++) {
+        memcpy(data + n, "entry-", 6);
+        n += 6;
+        n += (size_t)snprintf(data + n, sizeof data - n, "%u", i * 7919u);
+        memcpy(data + n, "-fields-", 8);
+        n += 8;
+    }
+    round_trip("digits between copies", data, n);
+}
+
 /* Input larger than one 64 KB block, so the encoder resets its table and the
  * offsets stay inside sixteen bits. */
 static void test_multiple_blocks(void)
@@ -166,5 +206,6 @@ void suite_snappy(void)
     test_run("snappy/literal-length-forms", test_literal_length_forms);
     test_run("snappy/repetitive", test_repetitive);
     test_run("snappy/log-lines", test_log_lines);
+    test_run("snappy/short-literals", test_short_literals);
     test_run("snappy/multiple-blocks", test_multiple_blocks);
 }

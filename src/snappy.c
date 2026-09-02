@@ -20,8 +20,12 @@ static constexpr unsigned SN_MAX_HASH_BITS = 14u;
 static constexpr unsigned SN_MIN_HASH_BITS = 8u;
 
 /* Bytes of lookahead the matcher assumes it can read past the current
- * position without checking. Below this, a block is emitted as one literal. */
+ * position without checking. Below this, a block is emitted as one literal.
+ * The wide literal in emit_literal reads sixteen bytes from a literal that
+ * ends at most this far before the block's end, which is what the bound on
+ * it below holds. */
 static constexpr unsigned SN_INPUT_MARGIN = 15u;
+static_assert(SN_INPUT_MARGIN >= 15u, "the wide literal reads sixteen bytes from its start");
 
 size_t snappy_max_compressed_len(size_t n)
 {
@@ -62,11 +66,24 @@ static size_t match_len(const char *a, const char *b, const char *limit)
     size_t m = 0;
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    /* Eight bytes a step. Log lines repeat long runs -- a timestamp, a level,
-     * a path prefix -- so matches are long and this was the matcher's whole
-     * cost. The XOR's lowest set bit is in the first byte that differs, which
-     * is only true little-endian; elsewhere the plain loop below runs. */
-    while (a + m + 8 <= limit) {
+    /* Sixteen bytes a step, then eight. Log lines repeat long runs -- a
+     * timestamp, a level, a path prefix, the whole of the previous entry's
+     * metadata -- so matches run to hundreds of bytes and the extension is
+     * the matcher's main cost; two words a step is one loop branch per
+     * sixteen bytes. The XOR's lowest set bit is in the first byte that
+     * differs, which is only true little-endian; elsewhere the plain loop
+     * below runs. */
+    while (a + m + 16 <= limit) {
+        uint64_t x = load64(a + m) ^ load64(b + m);
+        uint64_t y = load64(a + m + 8) ^ load64(b + m + 8);
+        if ((x | y) != 0) {
+            if (x != 0)
+                return m + (size_t)(__builtin_ctzll(x) >> 3);
+            return m + 8 + (size_t)(__builtin_ctzll(y) >> 3);
+        }
+        m += 16;
+    }
+    if (a + m + 8 <= limit) {
         uint64_t x = load64(a + m) ^ load64(b + m);
         if (x != 0)
             return m + (size_t)(__builtin_ctzll(x) >> 3);
@@ -89,10 +106,26 @@ static char *put_varint(char *op, size_t v)
 }
 
 /* Tag byte 0b......00. Lengths up to 60 ride in the tag; longer ones put
- * len-1 in one to four little-endian bytes after it. */
-static char *emit_literal(char *op, const char *lit, size_t len)
+ * len-1 in one to four little-endian bytes after it.
+ *
+ * With `wide`, a literal of up to sixteen bytes is written as one
+ * sixteen-byte copy and the cursor moved by its length: two word stores
+ * where a call to memcpy would be a call. That reads past the literal's end
+ * and writes past the cursor, so it is allowed only from the main loop,
+ * where at least SN_INPUT_MARGIN bytes of input follow the literal -- the
+ * read stays inside the block -- and the output's reservation, the worst
+ * case for all of the input plus thirty-two, is further off than sixteen
+ * bytes because those input bytes are still to be written. The block's
+ * tail, which has neither guarantee, takes the exact copy. */
+static char *emit_literal(char *op, const char *lit, size_t len, bool wide)
 {
     size_t n = len - 1;
+
+    if (wide && len <= 16) {
+        *op++ = (char)(n << 2);
+        memcpy(op, lit, 16);
+        return op + len;
+    }
 
     if (n < 60) {
         *op++ = (char)(n << 2);
@@ -178,7 +211,7 @@ static char *compress_block(char *op, const char *base, size_t n, uint16_t *tabl
                 table[h]  = (uint16_t)(ip - base);
             } while (load32(ip) != load32(candidate));
 
-            op = emit_literal(op, next_emit, (size_t)(ip - next_emit));
+            op = emit_literal(op, next_emit, (size_t)(ip - next_emit), true);
 
             /* A match. Extend it, emit it, and keep going as long as the very
              * next position also matches -- runs of repeated structure are the
@@ -205,7 +238,7 @@ static char *compress_block(char *op, const char *base, size_t n, uint16_t *tabl
 
 remainder:
     if (next_emit < ip_end)
-        op = emit_literal(op, next_emit, (size_t)(ip_end - next_emit));
+        op = emit_literal(op, next_emit, (size_t)(ip_end - next_emit), false);
     return op;
 }
 
