@@ -62,7 +62,7 @@ spec:
       #
       # clang comes from apt.llvm.org, not from Debian. The analyzers are the
       # whole reason this pod exists, every LLVM release promotes checks out of
-      # "experimental", and Debian trixie ships clang 19 against upstream's 22.
+      # "experimental", and Debian trixie ships clang 19 against upstream's 23.
       # gcc needs no such treatment: the image is gcc:16-trixie, which is
       # already the current release.
       command: ["sh", "-c"]
@@ -86,7 +86,7 @@ spec:
           # release, so this is a version to move forward deliberately rather
           # than a floating "latest" that changes what a build did between one
           # run and the next.
-          LLVM_VERSION=22
+          LLVM_VERSION=23
 
           # Retried until every tool is present, and the pod is not Ready
           # until they are. A transient apt failure at startup used to leave

@@ -41,6 +41,7 @@ Checks: >
   -bugprone-assignment-in-if-condition,
   -bugprone-multi-level-implicit-pointer-conversion,
   -bugprone-narrowing-conversions,
+  -bugprone-signed-bitwise,
   -cert-err33-c,
   -misc-include-cleaner,
   -misc-no-recursion,
@@ -112,6 +113,15 @@ Checks: >
 #
 #   bugprone-narrowing-conversions
 #       -Wconversion covers this, is on in the build, and is silent.
+#
+#   bugprone-signed-bitwise
+#       HIC++'s rule that no bitwise operator may take a signed operand,
+#       promoted from hicpp- in LLVM 23. Here it reports `1u << 3`, because
+#       an unsuffixed literal is an int, and `rc |= buf_puts(...)`, which is
+#       how a run of appends collects its return codes. Neither is a defect:
+#       or-ing two ints is defined, and the shifts that are not -- a negative
+#       operand, a count past the width -- are what the compiler's shift
+#       warnings and the fuzz build's UBSan already catch.
 #
 #   cert-err33-c
 #       "check the return value of snprintf" times ninety. The ones that

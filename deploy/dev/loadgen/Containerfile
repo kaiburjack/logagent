@@ -20,6 +20,6 @@ ARG OHA_VERSION
 RUN cargo install oha --locked --root /out ${OHA_VERSION:+--version ${OHA_VERSION}} \
     && /out/bin/oha --version
 
-FROM docker.io/library/alpine:3.21
+FROM docker.io/library/alpine:3.24
 COPY --from=build /out/bin/oha /usr/local/bin/oha
 ENTRYPOINT ["/usr/local/bin/oha"]

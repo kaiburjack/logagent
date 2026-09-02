@@ -9,6 +9,7 @@
 #include <sys/epoll.h>
 #include <sys/inotify.h>
 #include <sys/signalfd.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* Out of the sorted block above because it is not portable: glibc only,
@@ -555,7 +556,7 @@ static void document_remember(const char *path, const char *what, const char *te
     char tmp[520 + 8];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, S_IRUSR | S_IWUSR);
     if (fd < 0) {
         log_warn("%s: cannot write %s: %s", what, tmp, strerror(errno));
         return;
