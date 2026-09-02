@@ -102,11 +102,11 @@ static void test_does_not_read_past_length(void)
 {
     /* The tailer hands over a slice of a larger buffer, so the parser must
      * respect the length and never run to a NUL. */
-    const char *buf  = TS " stdout F visible" TS " stdout F hidden";
+    const char *line = TS " stdout F visible" TS " stdout F hidden";
     size_t      stop = strlen(TS " stdout F visible");
 
     cri_line c;
-    CHECK(cri_parse(buf, stop, &c));
+    CHECK(cri_parse(line, stop, &c));
     CHECK_MEM(c.msg, c.msg_len, "visible");
 }
 

@@ -11,6 +11,7 @@
 
 #include "multiline.h"
 #include "source.h"
+#include "suites.h"
 #include "tailer.h"
 #include "test.h"
 
