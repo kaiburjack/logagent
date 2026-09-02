@@ -140,11 +140,11 @@ int it_mkdirs(const char *path)
         if (*p != '/')
             continue;
         *p = '\0';
-        if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+        if (mkdir(tmp, 0o755) != 0 && errno != EEXIST)
             return -1;
         *p = '/';
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+    if (mkdir(tmp, 0o755) != 0 && errno != EEXIST)
         return -1;
     return 0;
 }
@@ -199,7 +199,7 @@ char *it_make_container_dir(const char *root, const char *ns, const char *pod, c
 
 int it_append(const char *path, const void *data, size_t len)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o644);
     if (fd < 0)
         return -1;
 
@@ -254,7 +254,7 @@ int it_spawn(it_proc *p, char *const argv[], const char *stderr_path)
 
     if (pid == 0) {
         if (stderr_path) {
-            int fd = open(stderr_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            int fd = open(stderr_path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
             if (fd >= 0) {
                 dup2(fd, STDERR_FILENO);
                 close(fd);

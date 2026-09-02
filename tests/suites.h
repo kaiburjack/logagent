@@ -33,5 +33,6 @@ void suite_matching(void);
 void suite_redact(void);
 void suite_checkpoint(void);
 void suite_sink(void);
+void suite_cacerts(void);
 
 #endif /* LOGAGENT_TEST_SUITES_H */

@@ -1223,8 +1223,9 @@ refused that way are reported and are not retried.
 `logging.googleapis.com` is HTTPS and nothing else, so the sink needs a trust
 anchor and there is no system trust store in a `FROM scratch` image. Google's
 own roots -- Google Trust Services R1 to R4 and the GlobalSign roots that
-cross-sign them -- are therefore **compiled into the binary**, generated from
-the build host's Mozilla bundle by `scripts/mkcacerts.sh`.
+cross-sign them -- are therefore **compiled into the binary**: `src/cacerts.pem`,
+written from the build host's Mozilla bundle by `scripts/mkcacerts.sh` and
+embedded as it is.
 
 `ca_file` replaces them, which is the escape hatch for a proxy that re-signs
 TLS. `insecure: true` skips verification entirely and exists for pointing the

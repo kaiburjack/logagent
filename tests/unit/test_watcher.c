@@ -119,9 +119,9 @@ static void make_log(const env *v, const char *container, char *out, size_t cap)
 {
     char dir[288];
     snprintf(dir, sizeof(dir), "%s/default_web-1_" UID, v->pods);
-    CHECK(mkdir(dir, 0755) == 0 || errno == EEXIST);
+    CHECK(mkdir(dir, 0o755) == 0 || errno == EEXIST);
     snprintf(dir, sizeof(dir), "%s/default_web-1_" UID "/%s", v->pods, container);
-    CHECK(mkdir(dir, 0755) == 0 || errno == EEXIST);
+    CHECK(mkdir(dir, 0o755) == 0 || errno == EEXIST);
     snprintf(out, cap, "%s/0.log", dir);
 }
 
@@ -131,7 +131,7 @@ static void env_init(env *v)
     str_copy(v->root, sizeof(v->root), "/tmp/logagent-test-watcher-XXXXXX");
     CHECK(mkdtemp(v->root) != nullptr);
     snprintf(v->pods, sizeof(v->pods), "%s/pods", v->root);
-    CHECK(mkdir(v->pods, 0755) == 0);
+    CHECK(mkdir(v->pods, 0o755) == 0);
     snprintf(v->positions, sizeof(v->positions), "%s/positions", v->root);
     v->loop = loop_new();
     CHECK(v->loop != nullptr);

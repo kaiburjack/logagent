@@ -50,7 +50,8 @@ RUN make -j"$(nproc)" && ./build/logagent -V
 # base rather than static: static-debian carries no libc, and this binary needs
 # one. It brings glibc, its loader and the NSS modules getaddrinfo dlopens.
 # Nothing else is needed -- the TLS trust anchors are compiled into the binary
-# (src/cacerts.c), so there is no ca-certificates to keep current either.
+# (src/cacerts.pem, embedded by src/cacerts.c), so there is no ca-certificates
+# to keep current either.
 FROM gcr.io/distroless/base-debian13
 COPY --from=build /src/build/logagent /logagent
 ENTRYPOINT ["/logagent"]

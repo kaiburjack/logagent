@@ -2,8 +2,8 @@
  *
  * The agent ships in a FROM scratch image: there is no /etc/ssl/certs to read
  * and no package manager to keep it current, so the anchors the Cloud Logging
- * sink needs are compiled in. src/cacerts.c is generated from the build host's
- * Mozilla bundle by scripts/mkcacerts.sh.
+ * sink needs are compiled in: src/cacerts.c embeds src/cacerts.pem, which
+ * scripts/mkcacerts.sh writes from the build host's Mozilla bundle.
  *
  * A sink's `ca_file` overrides this entirely, which is the escape hatch for a
  * TLS-inspecting proxy or a private endpoint.
