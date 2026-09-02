@@ -169,7 +169,7 @@ static void resolve(pipeline *p, const source *src)
             continue;
         }
         const char *reason = reason_of(i);
-        const char *values[1 + SOURCE_LABEL_COUNT];
+        const char *values[1 + SOURCE_LABEL_COUNT] = {};
         unsigned    n = 0;
 
         if (reason)

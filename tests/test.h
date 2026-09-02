@@ -33,7 +33,7 @@ void test_set_jobs(unsigned jobs);
  * integration suite uses it to give every case a port range of its own. */
 void test_set_child_init(void (*fn)(unsigned index));
 int  test_report(void);
-void test_failf(const char *file, int line, const char *fmt, ...);
+[[gnu::format(printf, 3, 4)]] void test_failf(const char *file, int line, const char *fmt, ...);
 
 /* Fixture building, where a failed append is not the thing under test.
  *

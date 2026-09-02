@@ -13,7 +13,14 @@
 #   make clean
 
 VERSION  := 0.1.0-dev
-CC       ?= cc
+# clang builds everything: the agent, the tests, the fuzzers and the release
+# binaries. GCC is in the toolchain image for one thing, its analyzer, which
+# `make analyze` runs beside clang's; see GCC below. Assigned on make's own
+# default rather than with ?=, which would see the built-in CC as already set
+# and leave it at `cc`; the environment and the command line still win.
+ifeq ($(origin CC),default)
+  CC := clang
+endif
 
 # The build directory carries the mode, because the objects in it do. Nothing
 # else in a build rule mentions ASAN, UBSAN or TLS -- they only change flags --
@@ -107,9 +114,9 @@ WARNINGS := -Wall -Wextra -Wshadow -Wstrict-prototypes -Wmissing-prototypes \
             -Wundef -Wredundant-decls -Wunused-macros -Wfloat-equal -Wstack-protector \
             -Wimplicit-fallthrough
 
-# Warnings only one of the two frontends has. clang builds the release
-# binaries, so asking it for GCC's extras produces a warning about the
-# warning and nothing else.
+# Warnings only one of the two frontends has. clang builds, so GCC's extras
+# reach only its analyzer pass; asking clang for them would produce a warning
+# about the warning and nothing else.
 #
 # -Wno-deprecated-octal-literals: C2y deprecates octal literals without the
 # 0o prefix, and under -std=c2y clang reports each one -- including every
@@ -138,6 +145,7 @@ la-newest = $(firstword $(shell ls -1 /usr/lib/llvm-*/bin/$(1) 2>/dev/null | sor
 CLANG           ?= $(call la-newest,clang)
 CLANG_TIDY      ?= $(call la-newest,clang-tidy)
 LLVM_SYMBOLIZER ?= $(call la-newest,llvm-symbolizer)
+GCC             ?= gcc
 
 IS_CLANG := $(shell $(CC) -E -dM -x c /dev/null 2>/dev/null | grep -c __clang__)
 ifeq ($(IS_CLANG),0)
@@ -148,18 +156,22 @@ endif
 
 # Link-time optimisation, spelled the way each compiler wants it. `auto` lets
 # GCC pick the parallelism; thin is the only LTO worth having from clang, which
-# is what links the release binaries.
+# is what builds everything here.
 ifeq ($(IS_CLANG),0)
   LTO := -flto=auto
 else
   LTO := -flto=thin
+  # Thin LTO hands the linker bitcode, which lld reads and GNU ld does not
+  # without a plugin the toolchain image does not build.
+  override LDFLAGS += -fuse-ld=lld
 endif
 
-# -O3 and LTO together, measured on scripts/allocdrill.sh over a fixed corpus:
-# 0.735s -> 0.690s of CPU for 1.6M lines, about 5%, with RSS unchanged and two
-# seconds more build time. Almost all of it is the LTO -- this agent is
-# thirty-odd translation units that call each other constantly, and nothing
-# could be inlined across them before.
+# -O3 and thin LTO. Measured on scripts/allocdrill.sh over 1.6M lines with
+# clang 24: -O2 and -O3 are the same to within the drill's repeatability,
+# 0.45s of CPU either way with RSS unchanged, and -O3 is one percent more
+# code. The LTO is what pays -- this agent is thirty-odd translation units
+# that call each other constantly, and nothing could be inlined across them
+# before it -- and it was worth about 5% when it came in.
 #
 # What is deliberately absent is -march. The obvious next step is not one: on
 # this workload -mcpu=native measured as no change at all, because the hot
@@ -177,10 +189,10 @@ CFLAGS   ?= -O3 -g $(LTO)
 # which still carries functions no client path calls.
 #
 # -std=c2y, and what that means here. Every compiler that reads this tree
-# comes out of one image, deploy/dev/toolchain/Containerfile: GCC's master,
-# which builds and tests it and runs -fanalyzer; LLVM's main, whose clang is
-# the other analyzer and the cross-compiler for both release binaries; and
-# cppcheck's main. Each is pinned to a commit there, so what C2y is has one
+# comes out of one image, deploy/dev/toolchain/Containerfile: LLVM's main,
+# whose clang builds and tests it, analyses it and cross-compiles both
+# release binaries; GCC's master, for its analyzer; and cppcheck's main.
+# Each is pinned to a commit there, so what C2y is has one
 # answer per pin, and moving the pins is how the floor moves. What the tree
 # uses of it: _Countof for every array length, the 0o prefix on octal, and
 # C23's #embed for the PEM bundle in src/cacerts.pem. cppcheck reads the
@@ -398,7 +410,7 @@ analyze-gcc: $(ANALYZE_GCC)
 
 $(ANALYZE_DIR)/%.gcc: src/%.c
 	@mkdir -p $(@D)
-	$(CC) $(ANALYZE_CPPFLAGS) $(CFLAGS) -MMD -MP -MF $(@:.gcc=.gcc.d) -MT $@ \
+	$(GCC) $(ANALYZE_CPPFLAGS) $(GCC_ANALYZE_FLAGS) -MMD -MP -MF $(@:.gcc=.gcc.d) -MT $@ \
 	    -fanalyzer -Werror -c -o /dev/null $<
 	@touch $@
 
@@ -412,6 +424,13 @@ $(ANALYZE_DIR)/%.gcc: src/%.c
 # says it is clean.
 CLANG_ANALYZE_FLAGS := $(ANALYZE_CPPFLAGS) -std=c2y -O2 $(WARNINGS_CLANG) \
                        $(filter-out $(WARNINGS_GCC),$(WARNINGS))
+
+# GCC's analyzer runs at the warning level GCC would build with, which, since
+# clang builds, is spelled nowhere else: the shared set plus GCC's extras,
+# minus clang's. At -O3, the level the tree is built at: what the analyzer
+# can see follows the inlining, and at -O2 it reports a leak in the Loki
+# sink's label loop whose frees it can see one level up.
+GCC_ANALYZE_FLAGS := -std=c2y -O3 $(WARNINGS_GCC) $(filter-out $(WARNINGS_CLANG),$(WARNINGS))
 
 ifneq ($(shell command -v $(CLANG) 2>/dev/null),)
 analyze-clang: $(ANALYZE_CLANG)

@@ -8,8 +8,8 @@
 # Why from source: the tree is built as C2y, and what C2y is on any given day
 # is what the compilers' development branches say it is. A release lags that
 # by months -- GCC 15 has no _Countof, clang 23 no `if` declarations -- so the
-# builder compiles with GCC's master and LLVM's main, and analyses with that
-# LLVM's clang-tidy and with cppcheck's main.
+# builder compiles with LLVM's main, and analyses with that LLVM's clang and
+# clang-tidy, with GCC's master's analyzer, and with cppcheck's main.
 #
 # Pinned to a commit each, not to a branch. "Latest" is resolved by whoever
 # edits this file, so that a build done twice is the same build; to move
@@ -98,7 +98,7 @@ RUN apk add --no-cache musl-dev gcc
 FROM docker.io/library/debian:trixie
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        binutils libc6-dev libgcc-14-dev libstdc++-14-dev make python3 curl openssl \
+        binutils libc6-dev libgcc-14-dev libstdc++-14-dev make python3 curl wget openssl \
         valgrind shellcheck gdb ca-certificates git \
         libgmp10 libmpfr6 libmpc3 libisl23 zlib1g libzstd1 \
     && rm -rf /var/lib/apt/lists/*
@@ -109,10 +109,11 @@ COPY --from=sysroot-amd64 /usr/include /opt/sysroot/x86_64-alpine-linux-musl/usr
 COPY --from=sysroot-amd64 /usr/lib /opt/sysroot/x86_64-alpine-linux-musl/usr/lib
 COPY --from=sysroot-arm64 /usr/include /opt/sysroot/aarch64-alpine-linux-musl/usr/include
 COPY --from=sysroot-arm64 /usr/lib /opt/sysroot/aarch64-alpine-linux-musl/usr/lib
-# `cc` is what the Makefile calls; it has to be this gcc and not the
-# distribution's, which is only here as clang's source of libgcc and crt files.
-RUN ln -s gcc /opt/gcc/bin/cc
-ENV PATH=/opt/gcc/bin:/opt/cppcheck/bin:/usr/lib/llvm-24/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# clang is the compiler, and `cc` is it too, for anything that asks by that
+# name. gcc is on the path for its analyzer; the distribution's gcc is not
+# installed at all, only its libgcc and crt files, which clang links against.
+RUN ln -s clang /usr/lib/llvm-24/bin/cc
+ENV PATH=/usr/lib/llvm-24/bin:/opt/gcc/bin:/opt/cppcheck/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 RUN gcc --version | head -1 && clang --version | head -1 \
     && clang-tidy --version | grep -i version && cppcheck --version \
     && printf 'int main(void){return 0;}\n' > /tmp/t.c && cc -std=c2y -o /tmp/t /tmp/t.c && /tmp/t \

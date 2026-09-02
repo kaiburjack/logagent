@@ -47,8 +47,8 @@ ARG TOOLCHAIN=localhost/logagent-toolchain:2026-09-02
 FROM $TOOLCHAIN AS build
 WORKDIR /src
 COPY . .
-# Only glibc may be needed at runtime: the base below has no libgcc_s, and a
-# compiler built from source would otherwise reach for its own.
+# Only glibc may be needed at runtime: the base below has no libgcc_s, which
+# clang would otherwise link for its builtins.
 RUN make -j"$(nproc)" LDFLAGS=-static-libgcc && ./build/logagent -V && \
     ! readelf -d ./build/logagent | grep NEEDED | grep -vE 'libc\.so|ld-linux'
 

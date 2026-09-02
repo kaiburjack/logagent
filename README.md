@@ -145,10 +145,10 @@ choice and never waits — see [docs/config.md](docs/config.md#metadata-that-is-
 ## Building
 
 The tree is C2y, and every compiler that reads it is built from source at a pinned commit by
-`deploy/dev/toolchain/Containerfile`: GCC's master builds and tests it, LLVM's main analyses it
-and cross-compiles the release binaries, and cppcheck's main reads it. That image is the
-development builder and the build stage of both `Containerfile`s, so there is no other floor to
-keep in step; moving the pins is how the floor moves.
+`deploy/dev/toolchain/Containerfile`: LLVM's main clang builds and tests it, analyses it and
+cross-compiles the release binaries; GCC's master runs its analyzer over it; cppcheck's main
+reads it. That image is the development builder and the build stage of both `Containerfile`s,
+so there is no other floor to keep in step; moving the pins is how the floor moves.
 
 mbedTLS is vendored in `third_party/` and built at C11, the standard upstream writes against.
 The Makefile builds it from `third_party/logagent_mbedtls_config.h` — which is written as a
