@@ -61,8 +61,9 @@ get() {
             c = substr($0, length(fam) + 1, 1)
             if (c != " " && c != "{") next
             if (pair != "" && index($0, pair) == 0) next
-            print $2; exit
-        }'
+            sum += $2; found = 1
+        }
+        END { if (found) print sum }'
 }
 
 peak=0

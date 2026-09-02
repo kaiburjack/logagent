@@ -567,7 +567,7 @@ static void drop_head(loki_sink *ls, const char *why)
         log_warn("sink %s: dropping record(s) from %s that no push can carry; %s", ls->base.name,
                  source_describe(ls->recs[0]->src, who, sizeof who), why);
     }
-    metric_inc(ls->base.m.dropped);
+    sink_dropped(&ls->base, SINK_DROP_TOO_LARGE, 1);
     batch_settle(ls, 1);
 }
 
@@ -874,7 +874,7 @@ static bool cut_push(loki_sink *ls)
         log_error("sink %s: could not encode %u record(s); dropping them", ls->base.name,
                   ls->rec_count);
         metric_inc(ls->base.m.errors);
-        metric_add(ls->base.m.dropped, ls->rec_count);
+        sink_dropped(&ls->base, SINK_DROP_UNENCODABLE, ls->rec_count);
         batch_release(ls);
         return false;
     }
@@ -1173,7 +1173,8 @@ static void loki_done(void *ud, const http_response *r)
          * was lost. */
         log_error("sink %s: Loki refused some or all of %u record(s) with HTTP %d%s: %.*s",
                   ls->base.name, ls->send_count, r->status, rejection_hint(ls, r), n, r->body);
-        metric_add(ls->base.m.dropped, ls->send_count);
+        sink_dropped(&ls->base, too_large ? SINK_DROP_TOO_LARGE : SINK_DROP_REJECTED,
+                     ls->send_count);
         batch_settle(ls, ls->send_count);
         ls->state   = LOKI_IDLE;
         ls->attempt = 0;
@@ -1224,7 +1225,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
                          s->name, source_describe(bad->src, who, sizeof who),
                          ls->max_push_bytes);
             }
-            metric_inc(s->m.dropped);
+            sink_dropped(s, SINK_DROP_TOO_LARGE, 1);
             record_release(bad);
             continue;
         }
@@ -1257,7 +1258,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
                          "bytes; shorten the sink's labels or label_fields",
                          s->name, source_describe(bad->src, who, sizeof who), LOKI_LABELS_MAX);
             }
-            metric_inc(s->m.dropped);
+            sink_dropped(s, SINK_DROP_LABELS_TOO_LONG, 1);
             record_release(bad);
             continue;
         }

@@ -1354,7 +1354,7 @@ static bool encode_batch(gcp_sink *gs)
                      or_empty(gs->recs[i]->src->pod.namespace_),
                      or_empty(gs->recs[i]->src->pod.pod),
                      or_empty(gs->recs[i]->src->pod.container), GCP_MAX_ENTRY);
-            metric_inc(gs->base.m.dropped);
+            sink_dropped(&gs->base, SINK_DROP_TOO_LARGE, 1);
             gs->body.len = before;
             /* Released here rather than left in the batch. Leaving it counted
              * it a second time -- as sent -- when the response came back 2xx,
@@ -1590,7 +1590,7 @@ static void gcp_done(void *ud, const http_response *r)
 
         metric_add(gs->base.m.sent, gs->enc_count - refused);
         if (refused)
-            metric_add(gs->base.m.dropped, refused);
+            sink_dropped(&gs->base, SINK_DROP_REJECTED, refused);
         metric_inc(gs->m_writes);
         metric_add(gs->m_bytes, gs->body.len);
         log_debug("sink %s: Cloud Logging took %u entr(ies) with HTTP %d after %llums",
@@ -1647,7 +1647,7 @@ static void gcp_done(void *ud, const http_response *r)
                      gs->base.name, refused, gs->enc_count,
                      (int)(r->body_len > 400 ? 400 : r->body_len), r->body);
             metric_add(gs->base.m.sent, gs->enc_count - refused);
-            metric_add(gs->base.m.dropped, refused);
+            sink_dropped(&gs->base, SINK_DROP_REJECTED, refused);
             metric_inc(gs->m_writes);
             metric_add(gs->m_bytes, gs->body.len);
             batch_settled(gs);
@@ -1658,7 +1658,7 @@ static void gcp_done(void *ud, const http_response *r)
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         log_error("sink %s: Cloud Logging rejected %u entr(ies) with HTTP %d%s: %.*s",
                   gs->base.name, gs->enc_count, r->status, rejection_hint(gs, r), n, r->body);
-        metric_add(gs->base.m.dropped, gs->enc_count);
+        sink_dropped(&gs->base, SINK_DROP_REJECTED, gs->enc_count);
         batch_settled(gs);
         gs->state   = GCP_IDLE;
         gs->attempt = 0;
@@ -1797,7 +1797,7 @@ static void grpc_done(void *ud, const grpc_response *r)
             log_warn("sink %s: Cloud Logging wrote the batch but refused %u of %u entr(ies): %s",
                      gs->base.name, refused, gs->enc_count, r->message);
             metric_add(gs->base.m.sent, gs->enc_count - refused);
-            metric_add(gs->base.m.dropped, refused);
+            sink_dropped(&gs->base, SINK_DROP_REJECTED, refused);
             metric_inc(gs->m_writes);
             metric_add(gs->m_bytes, gs->body.len);
             batch_settled(gs);
@@ -1818,7 +1818,7 @@ static void grpc_done(void *ud, const grpc_response *r)
         log_error("sink %s: Cloud Logging refused %u entr(ies) with %s: %s%s", gs->base.name,
                   gs->enc_count, grpc_code_name(r->code), r->message,
                   grpc_rejection_hint(r->code));
-        metric_add(gs->base.m.dropped, gs->enc_count);
+        sink_dropped(&gs->base, SINK_DROP_REJECTED, gs->enc_count);
         batch_settled(gs);
         gs->state   = GCP_IDLE;
         gs->attempt = 0;
@@ -1914,7 +1914,7 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
     if (!encode_batch(gs)) {
         log_error("sink %s: could not encode %u record(s); dropping them", s->name, gs->rec_count);
         metric_inc(s->m.errors);
-        metric_add(s->m.dropped, gs->rec_count);
+        sink_dropped(s, SINK_DROP_UNENCODABLE, gs->rec_count);
         batch_release(gs);
         arm_timer(gs, wake);
         return false;
@@ -1933,7 +1933,7 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
         /* Only the encoded entries were in this body; the carry it held back
          * leads the next batch rather than being dropped with a request it
          * was never part of. */
-        metric_add(s->m.dropped, gs->enc_count);
+        sink_dropped(s, SINK_DROP_TOO_LARGE, gs->enc_count);
         batch_settled(gs);
         arm_timer(gs, wake);
         return false;

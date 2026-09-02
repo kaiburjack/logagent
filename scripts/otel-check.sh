@@ -139,7 +139,8 @@ YAML
     errors=$(printf '%s' "$metrics" |
         sed -n 's/^logagent_sink_errors_total{[^}]*sink="otlp"[^}]*} \([0-9]*\)$/\1/p')
     dropped=$(printf '%s' "$metrics" |
-        sed -n 's/^logagent_sink_dropped_total{[^}]*sink="otlp"[^}]*} \([0-9]*\)$/\1/p')
+        sed -n 's/^logagent_sink_dropped_total{[^}]*sink="otlp"[^}]*} \([0-9]*\)$/\1/p' |
+    awk '{ s += $1 } END { print s + 0 }')  # one series per reason; the check wants the sum
     exports=$(printf '%s' "$metrics" |
         sed -n 's/^logagent_otlp_exports_total{[^}]*sink="otlp"[^}]*} \([0-9]*\)$/\1/p')
     bytes=$(printf '%s' "$metrics" |

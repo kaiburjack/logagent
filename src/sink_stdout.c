@@ -110,7 +110,7 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
 
         if (format_record(&ss->line, r) != 0) {
             metric_inc(s->m.errors);
-            metric_inc(s->m.dropped);
+            sink_dropped(s, SINK_DROP_UNENCODABLE, 1);
             record_release(r);
             continue;
         }
@@ -119,7 +119,7 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
              * record would stall the checkpoint forever. */
             log_warn("sink %s: write failed: %s", s->name, strerror(errno));
             metric_inc(s->m.errors);
-            metric_inc(s->m.dropped);
+            sink_dropped(s, SINK_DROP_UNWRITABLE, 1);
         } else {
             buffered++;
         }
@@ -136,7 +136,7 @@ static bool stdout_tick(sink *s, uint64_t now_ms)
             log_warn("sink %s: flush failed after %u record(s): %s", s->name, buffered,
                      strerror(errno));
             metric_inc(s->m.errors);
-            metric_add(s->m.dropped, buffered);
+            sink_dropped(s, SINK_DROP_UNWRITABLE, buffered);
             clearerr(ss->out);
         } else {
             metric_add(s->m.sent, buffered);

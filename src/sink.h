@@ -21,6 +21,30 @@ static constexpr int SINK_NAME_MAX = 32;
 
 typedef struct sink sink;
 
+/* Why a record was discarded. Every drop a sink counts names one of these,
+ * and the vocabulary is the same on every sink, so "what is being lost, and
+ * why" is one query whatever the destination. The reason is the second label
+ * on logagent_sink_dropped_total; the first is the sink. */
+typedef enum {
+    /* The destination said no, for good: a 4xx about the batch, a mapping
+     * conflict, the refusals in a partial success. The log has its words. */
+    SINK_DROP_REJECTED,
+    /* A record, or a batch, that no request can carry: past Loki's
+     * max_push_bytes, Elasticsearch's document ceiling, Cloud Logging's entry
+     * ceiling, OTLP's record ceiling. */
+    SINK_DROP_TOO_LARGE,
+    /* A Loki stream label set past the cap; shorten labels or label_fields. */
+    SINK_DROP_LABELS_TOO_LONG,
+    /* The request body could not be built -- memory, in practice. */
+    SINK_DROP_UNENCODABLE,
+    /* A local write or flush failed. */
+    SINK_DROP_UNWRITABLE,
+    /* Still queued when the sink was torn down. Not acknowledged, so not
+     * checkpointed: the next start reads these lines again. */
+    SINK_DROP_SHUTDOWN,
+    SINK_DROP_REASONS
+} sink_drop_reason;
+
 typedef struct {
     const char *type;
     /* Returns true if there is more to do right now. */
@@ -49,7 +73,8 @@ struct sink {
          * batch, after the records are gone. */
         metric *submitted[LOG_SEV_FATAL + 1];
         metric *sent;
-        metric *dropped;
+        /* One series per reason, all resolved at init; see sink_dropped(). */
+        metric *dropped[SINK_DROP_REASONS];
         metric *errors;
         metric *queue_bytes;
         metric *queue_len;
@@ -72,6 +97,10 @@ static inline bool sink_accepts(const sink *s)
 }
 
 bool sink_tick(sink *s, uint64_t now_ms);
+
+/* Counts n records discarded for the given reason. The one way a drop is
+ * counted, so that every drop carries a reason. */
+void sink_dropped(sink *s, sink_drop_reason why, uint64_t n);
 
 /* Tells a batching sink to stop waiting for its batch to fill.
  *

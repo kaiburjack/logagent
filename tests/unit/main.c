@@ -14,7 +14,7 @@ int main(void)
         { "util", suite_util },     { "metrics", suite_metrics }, { "cri", suite_cri },
         { "source", suite_source }, { "tailer", suite_tailer },
         { "watcher", suite_watcher },
-        { "queue", suite_queue },
+        { "queue", suite_queue },   { "sink", suite_sink },
         { "yaml", suite_yaml },     { "json", suite_json },
         { "multiline", suite_multiline },
         { "parse", suite_parse },   { "route", suite_route },

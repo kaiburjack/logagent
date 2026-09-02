@@ -721,7 +721,7 @@ static bool encode_batch(es_sink *es)
                      or_empty(es->recs[i]->src->pod.namespace_),
                      or_empty(es->recs[i]->src->pod.pod),
                      or_empty(es->recs[i]->src->pod.container), ES_MAX_DOC);
-            metric_inc(es->base.m.dropped);
+            sink_dropped(&es->base, SINK_DROP_TOO_LARGE, 1);
             es->body.len = before;
             record_release(es->recs[i]);
             continue;
@@ -937,7 +937,7 @@ static void es_done(void *ud, const http_response *r)
             metric_add(es->base.m.sent, out.accepted);
         if (out.dropped) {
             metric_inc(es->base.m.errors);
-            metric_add(es->base.m.dropped, out.dropped);
+            sink_dropped(&es->base, SINK_DROP_REJECTED, out.dropped);
             log_error("sink %s: Elasticsearch refused %u of %u document(s) for good, the first "
                       "with status %d (%s); they are lost",
                       es->base.name, out.dropped, encoded, out.first_status, out.first_type);
@@ -1038,7 +1038,7 @@ static void es_done(void *ud, const http_response *r)
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         log_error("sink %s: Elasticsearch rejected %u document(s) with HTTP %d%s: %.*s",
                   es->base.name, es->enc_count, r->status, rejection_hint(es, r), n, r->body);
-        metric_add(es->base.m.dropped, es->enc_count);
+        sink_dropped(&es->base, SINK_DROP_REJECTED, es->enc_count);
         batch_settled(es, nullptr);
         es->state   = ES_IDLE;
         es->attempt = 0;
@@ -1106,7 +1106,7 @@ static bool es_tick(sink *s, uint64_t now_ms)
         log_error("sink %s: could not encode %u document(s); dropping them", s->name,
                   es->rec_count);
         metric_inc(s->m.errors);
-        metric_add(s->m.dropped, es->rec_count);
+        sink_dropped(s, SINK_DROP_UNENCODABLE, es->rec_count);
         batch_release(es);
         es->state = ES_IDLE;
         return false;
@@ -1126,7 +1126,7 @@ static bool es_tick(sink *s, uint64_t now_ms)
             log_error("sink %s: could not compress %u document(s); dropping them", s->name,
                       es->enc_count);
             metric_inc(s->m.errors);
-            metric_add(s->m.dropped, es->rec_count);
+            sink_dropped(s, SINK_DROP_UNENCODABLE, es->rec_count);
             batch_release(es);
             es->state = ES_IDLE;
             return false;

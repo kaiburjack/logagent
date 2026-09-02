@@ -28,6 +28,21 @@ static const char *level_of(log_severity sev)
     return "unknown";
 }
 
+/* The drop counter's reason spellings, in enum order. */
+static const char *reason_of(sink_drop_reason why)
+{
+    switch (why) {
+    case SINK_DROP_REJECTED:        return "rejected";
+    case SINK_DROP_TOO_LARGE:       return "too_large";
+    case SINK_DROP_LABELS_TOO_LONG: return "labels_too_long";
+    case SINK_DROP_UNENCODABLE:     return "unencodable";
+    case SINK_DROP_UNWRITABLE:      return "unwritable";
+    case SINK_DROP_SHUTDOWN:        return "shutdown";
+    case SINK_DROP_REASONS:         break;
+    }
+    return "unknown";
+}
+
 bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, uint64_t max_bytes)
 {
     str_copy(s->name, sizeof(s->name), name);
@@ -41,8 +56,19 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
                           (const char *[]){ "sink", "level" }, 2);
     s->m.sent = series("logagent_sink_sent_total", METRIC_COUNTER,
                             "Records confirmed delivered by a sink.", s->name);
-    s->m.dropped   = series("logagent_sink_dropped_total", METRIC_COUNTER,
-                            "Records discarded without delivery.", s->name);
+
+    /* Every reason resolved now rather than on first use, so a sink exposes
+     * all of its zeroes from its first scrape: a rate() or increase() over a
+     * series that appears only when something is lost begins with the loss
+     * itself rather than with the rise to it. */
+    metric_family *dropped = metrics_definev("logagent_sink_dropped_total", METRIC_COUNTER,
+                                             "Records discarded without delivery.",
+                                             (const char *[]){ "sink", "reason" }, 2);
+    for (unsigned i = 0; i < SINK_DROP_REASONS; i++) {
+        const char *values[2] = { s->name, reason_of((sink_drop_reason)i) };
+        s->m.dropped[i]       = metrics_seriesv(dropped, values, 2);
+    }
+
     s->m.errors    = series("logagent_sink_errors_total", METRIC_COUNTER,
                             "Send attempts that failed.", s->name);
     s->m.queue_bytes = series("logagent_sink_queue_bytes", METRIC_GAUGE,
@@ -72,6 +98,11 @@ bool sink_submit(sink *s, record *r)
 bool sink_tick(sink *s, uint64_t now_ms)
 {
     return s->vt->tick ? s->vt->tick(s, now_ms) : false;
+}
+
+void sink_dropped(sink *s, sink_drop_reason why, uint64_t n)
+{
+    metric_add(s->m.dropped[why < SINK_DROP_REASONS ? why : SINK_DROP_REJECTED], n);
 }
 
 void sink_request_flush(sink *s)
@@ -105,7 +136,7 @@ void sink_destroy(sink *s)
     uint32_t abandoned = rqueue_len(&s->q);
     if (abandoned)
         log_warn("sink %s: discarding %u queued record(s) at shutdown", s->name, abandoned);
-    metric_add(s->m.dropped, abandoned);
+    sink_dropped(s, SINK_DROP_SHUTDOWN, abandoned);
     rqueue_free(&s->q);
     if (s->vt->destroy)
         s->vt->destroy(s);

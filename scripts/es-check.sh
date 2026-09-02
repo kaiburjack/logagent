@@ -154,7 +154,8 @@ bulks=$(curl -s "http://$ADDR/metrics" |
 errors=$(curl -s "http://$ADDR/metrics" |
     sed -n 's/^logagent_sink_errors_total{[^}]*sink="es"[^}]*} \([0-9]*\)$/\1/p')
 dropped=$(curl -s "http://$ADDR/metrics" |
-    sed -n 's/^logagent_sink_dropped_total{[^}]*sink="es"[^}]*} \([0-9]*\)$/\1/p')
+    sed -n 's/^logagent_sink_dropped_total{[^}]*sink="es"[^}]*} \([0-9]*\)$/\1/p' |
+    awk '{ s += $1 } END { print s + 0 }')  # one series per reason; the check wants the sum
 rejected=$(curl -s "http://$ADDR/metrics" |
     sed -n 's/^logagent_es_items_rejected_total{[^}]*sink="es"[^}]*} \([0-9]*\)$/\1/p')
 check "no bulk errors" "$errors" "0"

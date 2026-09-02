@@ -1822,6 +1822,8 @@ static void scenario_loki_drops_4xx(void)
 
     write_lines(log, 3, "this one is unacceptable");
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", 3, 5000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"}", 3,
+                         5000));
 
     unsigned long long sent = 0;
     it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent);
@@ -2311,6 +2313,8 @@ static void scenario_es_drops_a_rejected_document(void)
     write_lines(log, 3, "one of these has nowhere to go");
 
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", 1, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\",reason=\"rejected\"}", 1,
+                         5000));
 
     unsigned long long sent = 0, rejected = 0;
     CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent));
@@ -4265,6 +4269,8 @@ static void scenario_gcp_drops_an_oversized_entry(void)
     /* Its neighbours arrive. */
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 1, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"too_large\"}", 1,
+                         5000));
 
     static char body[512 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
@@ -4497,6 +4503,8 @@ static void scenario_gcp_partial_success_counts_refusals(void)
     /* Two delivered, two lost -- and the batch is still released, because a
      * refused entry would only be refused again. */
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 2, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"rejected\"}", 2,
+                         5000));
 
     unsigned long long sent = 0;
     CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
@@ -13176,6 +13184,9 @@ static void scenario_loki_unlabellable_record(void)
 
     /* Counted and dropped, one at a time. */
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", 3, 10000));
+    CHECK(it_wait_metric(e.port,
+                         "logagent_sink_dropped_total{sink=\"loki\",reason=\"labels_too_long\"}", 3,
+                         5000));
 
     unsigned long long sent = 0;
     it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent);
@@ -13440,6 +13451,8 @@ static void scenario_loki_drops_a_record_too_large_alone(void)
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 20000));
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", 1, 5000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\",reason=\"too_large\"}", 1,
+                         5000));
     CHECK(agent_logged(&e, "that no push can carry", 5000));
 
     unsigned long long depth = 1;
@@ -13573,6 +13586,8 @@ static void scenario_stdout_sink_flush_failure(void)
     /* Counted as dropped, and the "sent" taken back rather than left standing
      * beside it claiming the opposite. */
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"out\"}", 5, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"out\",reason=\"unwritable\"}", 5,
+                         5000));
 
     unsigned long long sent = 0;
     it_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", &sent);
@@ -14313,6 +14328,8 @@ static void scenario_otlp_partial_success(void)
     /* Three of five delivered, two dropped, and no second attempt: the
      * specification says a partial success must not be retried. */
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", 2, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\",reason=\"rejected\"}", 2,
+                         5000));
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
     CHECK(it_wait_metric(e.port, "logagent_otlp_records_rejected_total{sink=\"otlp\"}", 2,
                          10000));

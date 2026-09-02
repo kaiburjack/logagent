@@ -882,7 +882,7 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
 
     metric_add(os->base.m.sent, os->rec_count - (uint32_t)rejected);
     if (rejected) {
-        metric_add(os->base.m.dropped, (uint32_t)rejected);
+        sink_dropped(&os->base, SINK_DROP_REJECTED, rejected);
         metric_add(os->m_rejected, (uint32_t)rejected);
         log_warn("sink %s: the receiver accepted the request and refused %" PRIu64
                  " of %u record(s)%s%s",
@@ -923,7 +923,7 @@ static void batch_refused(otlp_sink *os, const char *why)
 {
     log_error("sink %s: the receiver refused %u record(s): %s", os->base.name, os->rec_count,
               why);
-    metric_add(os->base.m.dropped, os->rec_count);
+    sink_dropped(&os->base, SINK_DROP_REJECTED, os->rec_count);
     batch_release(os);
     os->state   = OTLP_IDLE;
     os->attempt = 0;
@@ -1056,7 +1056,7 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
                          "the limit is %u bytes",
                          s->name, source_describe(bad->src, who, sizeof who), OTLP_MAX_RECORD);
             }
-            metric_inc(s->m.dropped);
+            sink_dropped(s, SINK_DROP_TOO_LARGE, 1);
             record_release(bad);
             continue;
         }
@@ -1099,7 +1099,7 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
         log_error("sink %s: could not encode %u record(s); dropping them", s->name,
                   os->rec_count);
         metric_inc(s->m.errors);
-        metric_add(s->m.dropped, os->rec_count);
+        sink_dropped(s, SINK_DROP_UNENCODABLE, os->rec_count);
         batch_release(os);
         return false;
     }

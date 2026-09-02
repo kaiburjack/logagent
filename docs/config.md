@@ -743,6 +743,37 @@ counts from the last byte the server accepted, so a large batch over a slow
 link is not cut off mid-upload; a server that stops reading, or that takes
 longer than `timeout` to answer once it has everything, fails the attempt.
 
+### What a drop was
+
+`logagent_sink_dropped_total` carries a `reason` beside the sink, and the
+vocabulary is the same on every sink:
+
+| reason | what it says |
+|---|---|
+| `rejected` | the destination said no, for good: a `4xx` about the batch, a mapping conflict, the refusals in a partial success; the log has the server's words |
+| `too_large` | a record, or a batch, that no request can carry: past `max_push_bytes`, Elasticsearch's document ceiling, Cloud Logging's entry ceiling, OTLP's record ceiling |
+| `labels_too_long` | a Loki stream label set past the cap; shorten `labels` or `label_fields` |
+| `unencodable` | the request body could not be built, which is memory |
+| `unwritable` | the stdout sink's write or flush failed |
+| `shutdown` | still queued when the sink was torn down |
+
+A drop is counted only when the destination will never take the record.
+Anything recoverable -- a `429`, a `5xx`, a held `401`, a document
+Elasticsearch refused for load -- is retried and never reaches this counter;
+it is visible as `logagent_sink_errors_total` and the per-sink retry
+counters. Elasticsearch's `logagent_es_items_rejected_total` counts documents
+refused for load and sent again, which are not drops; OTLP's
+`logagent_otlp_records_rejected_total` counts what a partial success refused,
+which the specification says not to retry, so those are drops as well and
+appear here as `rejected`.
+
+`shutdown` is the one reason that is not a loss: those records were never
+acknowledged, so their offsets were never checkpointed, and the next start
+reads them again.
+
+Every series exists from the first scrape, at zero, so a `rate()` over one
+begins with the loss rather than with the climb to it.
+
 ### TLS
 
 An `https://` url brings in the vendored mbedTLS. There is no system trust
@@ -938,7 +969,7 @@ the next attempt, alone. That distinction is why there are two counters:
 | metric | |
 |---|---|
 | `logagent_es_items_rejected_total` | documents Elasticsearch asked for again |
-| `logagent_sink_dropped_total` | documents that will never be accepted |
+| `logagent_sink_dropped_total{reason="rejected"}` | documents that will never be accepted |
 
 A rising rejection rate with a flat drop rate is a cluster asking for less load
 and getting it. A rising drop rate is a mapping conflict, and the log names the
