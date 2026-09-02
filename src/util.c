@@ -400,10 +400,23 @@ int buf_append_json_escaped(buf *b, const char *s, size_t n)
          * a call and a capacity check per character, and lands near the top of
          * the profile.
          *
-         * Left as four compares rather than a lookup table: the table was
-         * measured at 0.05% on the Cloud Logging drill, because this shape
-         * is what the compiler vectorises and a gather load is not. */
+         * Words while a word is left, the way the JSON parser scans a
+         * string: a lane under 0x20, a quote, a backslash or a high bit set
+         * is a byte that needs looking at, and the lowest such lane is where
+         * the run ends. The byte loop then finishes a tail too short for a
+         * word, or re-tests the one byte a word found. */
         size_t run = i;
+        while (n - run >= sizeof(uint64_t)) {
+            uint64_t v;
+            memcpy(&v, p + run, sizeof(v));
+            uint64_t m = swar_has_less(v, 0x20) | swar_has_byte(v, '"') |
+                         swar_has_byte(v, '\\') | (v & SWAR_HIGHS);
+            if (m) {
+                run += swar_first(m);
+                break;
+            }
+            run += sizeof(uint64_t);
+        }
         while (run < n) {
             unsigned char c = p[run];
             if (c < 0x20 || c == '"' || c == '\\' || c >= 0x80)
@@ -608,17 +621,24 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
 
     /* Consecutive lines land within the same second, so the civil front of
      * the timestamp -- "2026-08-27T14:21:02" -- repeats for hundreds of lines
-     * while only the fraction moves. One memcmp against the last prefix
+     * while only the fraction moves. A compare against the last prefix
      * replaces six field parses and their validation. The memo keys on the
-     * exact bytes, holds only prefixes that passed validation, and stores
-     * wall-clock seconds with no zone applied: the zone is part of the tail
-     * and is parsed fresh every time. Single-threaded, like everything here. */
+     * digits and punctuation but not on the separator at byte 10: a text
+     * line's own timestamp writes a space where the runtime's writes a T,
+     * and the two are parsed in turn for every line of it, so keying on that
+     * byte would miss on every call. The memo holds only prefixes that passed
+     * validation, and stores wall-clock seconds with no zone applied: the
+     * zone is part of the tail and is parsed fresh every time.
+     * Single-threaded, like everything here. */
     static char    memo_prefix[19];
     static bool    memo_ok;
     static int64_t memo_wall;
 
     int64_t wall;
-    if (memo_ok && memcmp(s, memo_prefix, sizeof(memo_prefix)) == 0) {
+    if (memo_ok && (memcmp(s, memo_prefix, sizeof(memo_prefix)) == 0 ||
+                    ((s[10] == 'T' || s[10] == 't' || s[10] == ' ') &&
+                     memcmp(s, memo_prefix, 10) == 0 &&
+                     memcmp(s + 11, memo_prefix + 11, 8) == 0))) {
         wall = memo_wall;
     } else {
         if (!is_digit(s[0]) || !is_digit(s[1]) || !is_digit(s[2]) || !is_digit(s[3]))

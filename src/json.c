@@ -141,43 +141,6 @@ static size_t utf8_encode(uint32_t cp, char *out)
  * the arena. The scan happens twice -- once to size the copy, once to fill it
  * -- which costs a second pass but keeps the allocation exact, and exactness is
  * what makes an arena that is reset per line stay small. */
-/* Eight bytes of a string span at a time.
- *
- * A JSON string ends at one of three classes of byte -- the closing quote, a
- * backslash, or a control character -- and the byte loop below tests all
- * three per byte. These test a whole word for all three at once, in the usual
- * way: a lane whose value is what we are hunting borrows into its own high
- * bit, and nothing else does.
- *
- * The one wrinkle is that a borrow can cross into the next lane, so a lane
- * can light up because the lane *below* it matched. That can only ever add a
- * bit above a real one, never below, so the lowest set lane is always a true
- * match -- which is the only thing read out of the mask. */
-static constexpr unsigned long long SWAR_ONES  = 0x0101010101010101ull;
-static constexpr unsigned long long SWAR_HIGHS = 0x8080808080808080ull;
-
-static inline uint64_t swar_has_byte(uint64_t v, unsigned char c)
-{
-    uint64_t x = v ^ (SWAR_ONES * c);
-    return (x - SWAR_ONES) & ~x & SWAR_HIGHS;
-}
-
-static inline uint64_t swar_has_less(uint64_t v, unsigned char n)
-{
-    return (v - SWAR_ONES * n) & ~v & SWAR_HIGHS;
-}
-
-/* Which byte of the word ended the span. Only meaningful for a non-zero mask. */
-static inline size_t swar_first(uint64_t mask)
-{
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
-    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    return (size_t)(__builtin_clzll(mask) >> 3);
-#else
-    return (size_t)(__builtin_ctzll(mask) >> 3);
-#endif
-}
-
 /* Where the span starting at s[from] ends: the first quote, backslash or
  * control byte at or after it, or stop when the window holds none of them.
  * Words while there is a word left, then single bytes for the tail that

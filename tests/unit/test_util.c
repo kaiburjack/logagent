@@ -151,6 +151,48 @@ static void test_json_escape(void)
     check_escape("ok\xffgo", 5, "ok\xEF\xBF\xBDgo");
 }
 
+/* The escaper scans a word at a time and finishes by the byte, so a byte that
+ * needs attention must be found wherever it falls: in the first word, in a
+ * word's last lane, in the next word's first, in the tail. Every class of
+ * such byte at every offset across three words, against a reference that
+ * only ever looks at one byte. */
+static void test_json_escape_across_words(void)
+{
+    static const unsigned char SPECIAL[] = { '"', '\\', '\n', 0x01, 0x80, 0xC3 };
+    for (size_t s = 0; s < _Countof(SPECIAL); s++) {
+        for (size_t at = 0; at < 20; at++) {
+            char in[24];
+            memset(in, 'x', sizeof in);
+            in[at] = (char)SPECIAL[s];
+            if (SPECIAL[s] == 0xC3)
+                in[at + 1] = (char)0xA9; /* a whole "é": the lead byte is not an error */
+
+            buf want = BUF_INIT;
+            for (size_t i = 0; i < sizeof in; i++) {
+                unsigned char c = (unsigned char)in[i];
+                if (c == '"')
+                    CHECK_U64(buf_puts(&want, "\\\""), 0);
+                else if (c == '\\')
+                    CHECK_U64(buf_puts(&want, "\\\\"), 0);
+                else if (c == '\n')
+                    CHECK_U64(buf_puts(&want, "\\n"), 0);
+                else if (c < 0x20)
+                    CHECK_U64(buf_printf(&want, "\\u%04x", c), 0);
+                else if (c == 0x80) /* a lone continuation byte is not UTF-8 */
+                    CHECK_U64(buf_puts(&want, "\xEF\xBF\xBD"), 0);
+                else
+                    CHECK_U64(buf_putc(&want, (char)c), 0);
+            }
+
+            buf got = BUF_INIT;
+            CHECK_U64(buf_append_json_escaped(&got, in, sizeof in), 0);
+            CHECK(got.len == want.len && memcmp(got.p, want.p, got.len) == 0);
+            buf_free(&got);
+            buf_free(&want);
+        }
+    }
+}
+
 static void test_rfc3339_parse(void)
 {
     uint64_t ns = 0;
@@ -855,6 +897,7 @@ void suite_util(void)
     test_run("buf/basic", test_buf_basic);
     test_run("buf/large-printf", test_buf_large_printf);
     test_run("json/escape", test_json_escape);
+    test_run("json/escape-across-words", test_json_escape_across_words);
     test_run("rfc3339/parse", test_rfc3339_parse);
     test_run("rfc3339/reject", test_rfc3339_reject);
     test_run("rfc3339/format", test_rfc3339_format);
