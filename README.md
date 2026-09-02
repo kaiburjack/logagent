@@ -144,10 +144,11 @@ choice and never waits — see [docs/config.md](docs/config.md#metadata-that-is-
 
 ## Building
 
-The only hard dependency is a compiler that takes `-std=c2y`; what the tree uses under that
-dialect is C23. The floor is GCC 15 — Alpine 3.24's, which is what `Containerfile` builds the
-release image with; the development builder (GCC 16), the analyzers (clang 23) and the
-`make static` cross-build (zig's clang) are all further ahead.
+The tree is C2y, and every compiler that reads it is built from source at a pinned commit by
+`deploy/dev/toolchain/Containerfile`: GCC's master builds and tests it, LLVM's main analyses it
+and cross-compiles the release binaries, and cppcheck's main reads it. That image is the
+development builder and the build stage of both `Containerfile`s, so there is no other floor to
+keep in step; moving the pins is how the floor moves.
 
 mbedTLS is vendored in `third_party/` and built at C11, the standard upstream writes against.
 The Makefile builds it from `third_party/logagent_mbedtls_config.h` — which is written as a
@@ -158,12 +159,14 @@ make                 # build/logagent
 make test            # unit tests
 make itest           # integration tests: the real binary against a synthetic pod tree
 make ASAN=1 test     # AddressSanitizer + UBSan
-make static          # stripped static musl binaries for amd64 and arm64, via zig
+make static          # stripped static musl binaries for amd64 and arm64, cross-compiled
 make TLS=0           # no TLS: 438 KB, and https:// urls are refused rather than downgraded
 ```
 
-`make static` cross-compiles with `zig cc` and needs no Linux host at all — it produces the
-release artifacts from macOS or Windows just as well.
+`make static` cross-compiles both architectures with the toolchain image's clang against each
+target's Alpine sysroot, so it runs where that image runs: `scripts/devpod.sh run make static`
+in the development builder, or `podman build` with `Containerfile`, which does the same and
+puts the result in an empty image.
 
 ### Developing without a Linux machine
 

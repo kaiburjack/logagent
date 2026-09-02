@@ -11,23 +11,6 @@ kind: Namespace
 metadata:
   name: logagent-build
 ---
-# The apt cache, kept across pod restarts. The tools themselves cannot live on
-# a volume -- apt installs across /usr, /etc and /var, and mounting anything
-# over /usr would shadow the image's own compiler -- so what persists is the
-# downloaded packages and the fetched lists. A restarted pod still provisions
-# itself (see the install loop below), but from local disk in seconds rather
-# than from two networks' worth of mirrors.
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: builder-apt-cache
-  namespace: logagent-build
-spec:
-  accessModes: [ReadWriteOnce]
-  resources:
-    requests:
-      storage: 5Gi
----
 apiVersion: v1
 kind: Pod
 metadata:
@@ -48,100 +31,46 @@ metadata:
     app.kubernetes.io/part-of: logagent
     app.kubernetes.io/managed-by: devpod
 spec:
+  # The image is built from source by deploy/dev/toolchain/Containerfile --
+  # GCC's master, LLVM's main and cppcheck's main, at the commits it names --
+  # and is on no registry. It is imported into one kind node and the pod is
+  # pinned to that node: a few gigabytes of compilers on every node buys
+  # nothing. Never pulled, so that a node without the image fails plainly
+  # rather than asking a registry for a name that does not exist there.
+  nodeSelector:
+    kubernetes.io/hostname: logagent-worker5
   # Tests bind listening sockets and write into /tmp; nothing here needs the
   # host, apart from the source tree.
   containers:
     - name: builder
-      image: gcc:16-trixie
-      # `make analyze` wants a second compiler and cppcheck; `make fuzz` wants
-      # libFuzzer and the sanitiser runtimes. They are installed here rather
-      # than baked into an image because a development-only pod is not worth an
-      # artifact to build, tag and push -- but they do have to be installed,
-      # because every analyze and fuzz target skips itself when its tool is
-      # missing, and a check that quietly does nothing is worse than no check.
-      #
-      # clang comes from apt.llvm.org, not from Debian. The analyzers are the
-      # whole reason this pod exists, every LLVM release promotes checks out of
-      # "experimental", and Debian trixie ships clang 19 against upstream's 23.
-      # gcc needs no such treatment: the image is gcc:16-trixie, which is
-      # already the current release.
+      image: localhost/logagent-toolchain:2026-09-02
+      imagePullPolicy: Never
       command: ["sh", "-c"]
       args:
         - |
-          # dpkg's unpacking chatter goes to a file, not to the container log.
-          # This pod's log is read by a person wondering what state it is in,
-          # and two hundred lines of "Selecting previously unselected package"
-          # answers a question nobody asked.
-          export DEBIAN_FRONTEND=noninteractive
-          log=/tmp/tools-install.log
-
-          # The base image ships apt configured to delete downloaded packages
-          # after install (docker-clean). Here they are the point: the cache
-          # volume is what turns a re-provision into a local unpack.
-          rm -f /etc/apt/apt.conf.d/docker-clean
-          echo 'APT::Keep-Downloaded-Packages "true";' \
-              > /etc/apt/apt.conf.d/keep-cache
-
-          # LLVM_VERSION is the branch to install. apt.llvm.org keeps every
-          # release, so this is a version to move forward deliberately rather
-          # than a floating "latest" that changes what a build did between one
-          # run and the next.
-          LLVM_VERSION=23
-
-          # Retried until every tool is present, and the pod is not Ready
-          # until they are. A transient apt failure at startup used to leave
-          # the pod Running with the analyzers quietly missing, and `make
-          # analyze` skipping a tool looks exactly like the tool passing --
-          # the failure mode this pod exists to prevent. Ten minutes of
-          # retries is the readiness window below; a cluster with no network
-          # at all shows a pod that never becomes Ready, which is the honest
-          # answer.
-          attempt=0
-          until [ -f /tmp/tools-ready ]; do
-            attempt=$((attempt+1))
-            echo "builder: installing analysis tools (attempt $attempt)"
-            {
-              apt-get update -qq &&
-              apt-get install -y -qq --no-install-recommends \
-                  wget gnupg ca-certificates cppcheck shellcheck valgrind gdb &&
-              wget -qO /usr/share/keyrings/llvm.asc \
-                  https://apt.llvm.org/llvm-snapshot.gpg.key &&
-              echo "deb [signed-by=/usr/share/keyrings/llvm.asc]" \
-                   "http://apt.llvm.org/trixie/ llvm-toolchain-trixie-$LLVM_VERSION main" \
-                   > /etc/apt/sources.list.d/llvm.list &&
-              apt-get update -qq &&
-              apt-get install -y -qq --no-install-recommends \
-                  clang-$LLVM_VERSION llvm-$LLVM_VERSION clang-tidy-$LLVM_VERSION \
-                  clang-tools-$LLVM_VERSION libclang-rt-$LLVM_VERSION-dev &&
-              command -v cppcheck && command -v shellcheck && command -v valgrind &&
-              command -v clang-$LLVM_VERSION && command -v clang-tidy-$LLVM_VERSION
-            } > $log 2>&1 && touch /tmp/tools-ready || {
-              echo "builder: attempt $attempt failed (see $log); retrying in 10s"
-              sleep 10
-            }
-          done
-
-          echo "builder: gcc $(gcc -dumpfullversion), $(clang-$LLVM_VERSION --version | head -1)"
+          # Every tool is in the image and nothing is installed here. What the
+          # log says is which versions this pod is, for a person wondering.
+          echo "builder: $(gcc --version | head -1)"
+          echo "builder: $(clang --version | head -1)"
           echo "builder: $(cppcheck --version), $(shellcheck --version | grep version:)"
           echo "builder: source is bind-mounted at /work; run things with devpod.sh"
+          touch /tmp/tools-ready
           exec sleep infinity
       workingDir: /work
       volumeMounts:
         - {name: work, mountPath: /work}
-        - {name: apt-cache, mountPath: /var/cache/apt/archives, subPath: archives}
-        - {name: apt-cache, mountPath: /var/lib/apt/lists, subPath: lists}
-      # Ready means provisioned: devpod.sh waits for it before running
-      # anything, so the first `make analyze` after `devpod.sh up` cannot race
-      # the install loop above -- and cannot run against a pod whose tools
-      # never arrived. 300 x 2s is ten minutes of retries.
+      # Ready once the shell above has run: devpod.sh waits for it before
+      # running anything, and every analyze and fuzz target skips itself when
+      # its tool is missing, so a pod whose tools never arrived must not read
+      # as a pod whose checks pass.
       startupProbe:
         exec: {command: ["test", "-f", "/tmp/tools-ready"]}
         periodSeconds: 1
-        failureThreshold: 600
+        failureThreshold: 60
       readinessProbe:
         exec: {command: ["test", "-f", "/tmp/tools-ready"]}
         periodSeconds: 2
-        failureThreshold: 300
+        failureThreshold: 30
       resources:
         requests: {cpu: "1", memory: "1Gi"}
         # No memory limit: a parallel build plus four analyzers is exactly
@@ -153,6 +82,3 @@ spec:
       hostPath:
         path: /work
         type: Directory
-    - name: apt-cache
-      persistentVolumeClaim:
-        claimName: builder-apt-cache

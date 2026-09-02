@@ -1,29 +1,32 @@
 # logagent's shipping image: one static binary in an empty filesystem.
 #
-#   docker buildx build --platform linux/amd64,linux/arm64 -t logagent:0.1.0 .
-#   podman build -t localhost/logagent:dev .          # this machine only
+#   podman build --platform linux/amd64 -t logagent:0.1.0 .
+#   podman build --platform linux/arm64 -t logagent:0.1.0 .
 #
-# There is no cross-compiler here on purpose. buildx runs the build stage once
-# per target platform, natively, so the toolchain is whatever that platform's
-# Alpine ships -- and the result links against musl, which is what makes a
-# FROM scratch image possible at all.
-FROM docker.io/library/alpine:3.24 AS build
-RUN apk add --no-cache build-base
+# The binary is cross-compiled, not emulated. The build stage runs on the
+# machine's own architecture, and its clang targets whichever platform was
+# asked for against that platform's Alpine sysroot; both live in the toolchain
+# image, deploy/dev/toolchain/Containerfile, which has to have been built on
+# this machine first. The result links against musl, statically, which is what
+# makes a FROM scratch image possible at all -- and takes seconds where a
+# compile under emulation took a quarter of an hour.
+ARG TOOLCHAIN=localhost/logagent-toolchain:2026-09-02
+FROM --platform=$BUILDPLATFORM $TOOLCHAIN AS build
 WORKDIR /src
 COPY . .
+ARG TARGETARCH
 # Two things prove the binary needs nothing from a filesystem it will not
-# have: no interpreter, and no shared object to load. Alpine 3.24's GCC links
-# -static as a static-PIE -- self-relocating, so the code lands at a random
-# address -- which musl's ldd loads and reports as if it were dynamic, so ldd
-# is not the test; the program headers are.
-RUN make native-static && \
-    ./build/static/logagent -V && \
-    ! readelf -l ./build/static/logagent | grep -q INTERP && \
-    ! readelf -d ./build/static/logagent | grep -q NEEDED
+# have: no interpreter, and no shared object to load. -V runs it, under the
+# machine's emulation when the architecture is not its own.
+RUN make static-$TARGETARCH && \
+    ./build/$TARGETARCH/logagent -V && \
+    ! readelf -l ./build/$TARGETARCH/logagent | grep -q INTERP && \
+    ! readelf -d ./build/$TARGETARCH/logagent | grep -q NEEDED
 
 # Nothing else. No shell to exec into, no package manager to update, no libc
 # on the host to keep in step -- and nothing to scan for vulnerabilities but
 # the binary itself.
 FROM scratch
-COPY --from=build /src/build/static/logagent /logagent
+ARG TARGETARCH
+COPY --from=build /src/build/$TARGETARCH/logagent /logagent
 ENTRYPOINT ["/logagent"]

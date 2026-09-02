@@ -1,0 +1,123 @@
+# The development toolchain, built from source at the commits named below.
+#
+#   podman build -f deploy/dev/toolchain/Containerfile \
+#       -t localhost/logagent-toolchain:2026-09-02 deploy/dev/toolchain
+#   podman save --format docker-archive localhost/logagent-toolchain:2026-09-02 \
+#       | podman exec -i <kind node> ctr -n k8s.io images import -
+#
+# Why from source: the tree is built as C2y, and what C2y is on any given day
+# is what the compilers' development branches say it is. A release lags that
+# by months -- GCC 15 has no _Countof, clang 23 no `if` declarations -- so the
+# builder compiles with GCC's master and LLVM's main, and analyses with that
+# LLVM's clang-tidy and with cppcheck's main.
+#
+# Pinned to a commit each, not to a branch. "Latest" is resolved by whoever
+# edits this file, so that a build done twice is the same build; to move
+# forward, put the new hashes here and rebuild, and the date in the tag says
+# when. The hashes below are the branch heads of 2026-09-02.
+#
+# The result is the dev builder's image (deploy/dev/builder.yaml). It is not
+# small -- two compilers and their runtimes -- and it is on no registry: it is
+# built here, imported into the kind node, and that is where it lives.
+
+ARG GCC_COMMIT=39ba75fa8d3132416015dd29be9a4a6670af7ba9
+ARG LLVM_COMMIT=9220f2bec03d4ec74ab7af5bbae6020b017051d8
+ARG CPPCHECK_COMMIT=8357500279d680ab8a926cf300c638e7a69788ef
+
+FROM docker.io/library/debian:trixie AS base
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates git curl python3 cmake ninja-build lld \
+        flex bison texinfo libgmp-dev libmpfr-dev libmpc-dev libisl-dev \
+        zlib1g-dev libzstd-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# A shallow fetch of the one commit: the history is not needed, and GCC's is
+# large. GitHub serves a fetch by hash; gcc.gnu.org's own server does not.
+FROM base AS gcc
+ARG GCC_COMMIT
+RUN git init -q gcc && cd gcc \
+    && git remote add origin https://github.com/gcc-mirror/gcc.git \
+    && git fetch -q --depth 1 origin "$GCC_COMMIT" && git checkout -q FETCH_HEAD
+# C only, and no bootstrap: the host compiler builds it once, which is what a
+# tool rebuilt whenever the pin moves wants. No libsanitizer: the sanitizers
+# this tree runs are clang's, in the fuzz build, and it is the part of a
+# development branch most often found broken on a given day.
+RUN mkdir gcc-build && cd gcc-build \
+    && ../gcc/configure --prefix=/opt/gcc --enable-languages=c --disable-multilib \
+           --disable-bootstrap --disable-nls --disable-libsanitizer \
+           --enable-checking=release \
+    && make -j"$(nproc)" && make install-strip
+
+FROM base AS llvm
+ARG LLVM_COMMIT
+RUN git init -q llvm-project && cd llvm-project \
+    && git remote add origin https://github.com/llvm/llvm-project.git \
+    && git fetch -q --depth 1 origin "$LLVM_COMMIT" && git checkout -q FETCH_HEAD
+# clang and clang-tidy for the analyzers, lld to link with, compiler-rt for
+# the fuzz build's sanitizers and its libFuzzer. Two targets: the builder's
+# own and the other one the release image is built for.
+RUN cmake -S llvm-project/llvm -B llvm-build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/llvm \
+        -DLLVM_ENABLE_PROJECTS="clang;clang-tools-extra;lld" \
+        -DLLVM_ENABLE_RUNTIMES="compiler-rt" \
+        -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
+        -DLLVM_ENABLE_ASSERTIONS=OFF -DLLVM_USE_LINKER=lld -DLLVM_PARALLEL_LINK_JOBS=4 \
+        -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
+        -DLLVM_INCLUDE_DOCS=OFF -DCLANG_INCLUDE_TESTS=OFF \
+        -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_ZSTD=OFF \
+        -DCOMPILER_RT_BUILD_XRAY=OFF -DCOMPILER_RT_BUILD_MEMPROF=OFF \
+        -DCOMPILER_RT_BUILD_ORC=OFF -DCOMPILER_RT_BUILD_CTX_PROFILE=OFF \
+    && ninja -C llvm-build -j"$(nproc)" install
+
+FROM base AS cppcheck
+ARG CPPCHECK_COMMIT
+RUN git init -q cppcheck && cd cppcheck \
+    && git remote add origin https://github.com/danmar/cppcheck.git \
+    && git fetch -q --depth 1 origin "$CPPCHECK_COMMIT" && git checkout -q FETCH_HEAD
+RUN cmake -S cppcheck -B cppcheck-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/opt/cppcheck -DUSE_MATCHCOMPILER=ON -DHAVE_RULES=OFF \
+    && ninja -C cppcheck-build -j"$(nproc)" install
+
+# What the release binaries link against. They are static musl binaries for
+# x86_64 and aarch64, and clang cross-compiles both from this one image if it
+# has each target's libc to link against: musl's headers and libc.a, the crt
+# objects, and libgcc, which Alpine's musl-dev and gcc packages provide and
+# which are what Alpine's own GCC links the same binary against natively. So
+# the sysroot for each architecture is Alpine 3.24's own, taken from its image.
+FROM --platform=linux/amd64 docker.io/library/alpine:3.24 AS sysroot-amd64
+RUN apk add --no-cache musl-dev gcc
+FROM --platform=linux/arm64 docker.io/library/alpine:3.24 AS sysroot-arm64
+RUN apk add --no-cache musl-dev gcc
+
+# The builder itself: the three tools on a plain trixie, plus what they need
+# to run and what the Makefile and the scripts need around them. The
+# distribution's binutils, glibc headers and libgcc are the pieces both
+# compilers link against; make, python3, curl, openssl and valgrind are the
+# Makefile's and the scripts'. Nothing is installed at pod start any more.
+FROM docker.io/library/debian:trixie
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        binutils libc6-dev libgcc-14-dev libstdc++-14-dev make python3 curl openssl \
+        valgrind shellcheck gdb ca-certificates git \
+        libgmp10 libmpfr6 libmpc3 libisl23 zlib1g libzstd1 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=gcc /opt/gcc /opt/gcc
+COPY --from=llvm /opt/llvm /usr/lib/llvm-24
+COPY --from=cppcheck /opt/cppcheck /opt/cppcheck
+COPY --from=sysroot-amd64 /usr/include /opt/sysroot/x86_64-alpine-linux-musl/usr/include
+COPY --from=sysroot-amd64 /usr/lib /opt/sysroot/x86_64-alpine-linux-musl/usr/lib
+COPY --from=sysroot-arm64 /usr/include /opt/sysroot/aarch64-alpine-linux-musl/usr/include
+COPY --from=sysroot-arm64 /usr/lib /opt/sysroot/aarch64-alpine-linux-musl/usr/lib
+# `cc` is what the Makefile calls; it has to be this gcc and not the
+# distribution's, which is only here as clang's source of libgcc and crt files.
+RUN ln -s gcc /opt/gcc/bin/cc
+ENV PATH=/opt/gcc/bin:/opt/cppcheck/bin:/usr/lib/llvm-24/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUN gcc --version | head -1 && clang --version | head -1 \
+    && clang-tidy --version | grep -i version && cppcheck --version \
+    && printf 'int main(void){return 0;}\n' > /tmp/t.c && cc -std=c2y -o /tmp/t /tmp/t.c && /tmp/t \
+    && printf 'int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n){(void)d;(void)n;return 0;}\n' > /tmp/f.c \
+    && clang -std=c2y -fsanitize=fuzzer,address,undefined -o /tmp/f /tmp/f.c && /tmp/f -runs=1 >/dev/null 2>&1 \
+    && for t in x86_64 aarch64; do clang --target=$t-alpine-linux-musl --sysroot=/opt/sysroot/$t-alpine-linux-musl \
+           -static-pie -fuse-ld=lld -rtlib=libgcc --unwindlib=none -o /tmp/s-$t /tmp/t.c; done \
+    && rm -f /tmp/t /tmp/t.c /tmp/f /tmp/f.c /tmp/s-*

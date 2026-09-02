@@ -39,13 +39,18 @@
 # differently from the build it was tested as. musl is the libc that statically
 # links cleanly, which is why the scratch image uses it.
 #
-# The build stage is the image the development builder runs, so the binary here
+# The build stage is the image the development builder runs -- the toolchain
+# built by deploy/dev/toolchain/Containerfile, on trixie -- so the binary here
 # and the binary `scripts/devpod.sh run make` produces come off the same
-# toolchain and the same glibc as the runtime base below.
-FROM docker.io/library/gcc:16-trixie AS build
+# compiler and the same glibc as the runtime base below.
+ARG TOOLCHAIN=localhost/logagent-toolchain:2026-09-02
+FROM $TOOLCHAIN AS build
 WORKDIR /src
 COPY . .
-RUN make -j"$(nproc)" && ./build/logagent -V
+# Only glibc may be needed at runtime: the base below has no libgcc_s, and a
+# compiler built from source would otherwise reach for its own.
+RUN make -j"$(nproc)" LDFLAGS=-static-libgcc && ./build/logagent -V && \
+    ! readelf -d ./build/logagent | grep NEEDED | grep -vE 'libc\.so|ld-linux'
 
 # base rather than static: static-debian carries no libc, and this binary needs
 # one. It brings glibc, its loader and the NSS modules getaddrinfo dlopens.

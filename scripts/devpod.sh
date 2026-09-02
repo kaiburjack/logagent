@@ -25,8 +25,9 @@
 # several GKE clusters in its kubeconfig and a stray `kubectl apply` against one
 # of them would be somebody's afternoon.
 #
-# Release binaries need none of this: `make static` cross-builds them with zig
-# from any host.
+# Release binaries come out of the same builder: `devpod.sh run make static`
+# cross-compiles both architectures with its clang, and Containerfile builds
+# the shipping image from the same toolchain.
 set -e
 
 CLUSTER=${LOGAGENT_KIND_CLUSTER:-logagent}
