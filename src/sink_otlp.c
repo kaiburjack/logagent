@@ -150,6 +150,7 @@ typedef struct {
     char    *secret_values[SINK_MAX_HEADERS];
     uint32_t secret_count;
     bool     secret_complained;
+    bool     auth_complained; /* the credential warning is once per outage */
 
     /* The literal headers and the Secret's, as one borrowed list for the gRPC
      * client. Rebuilt whenever either half changes, because grpc_set_metadata
@@ -223,11 +224,6 @@ typedef struct {
 } otlp_sink;
 
 /* ------------------------------------------------------------ credential -- */
-
-static const char *or_empty(const char *s)
-{
-    return s ? s : "";
-}
 
 static void free_headers(char **names, char **values, uint32_t count)
 {
@@ -788,7 +784,10 @@ static void send_batch(otlp_sink *os, uint64_t now_ms)
     }
 }
 
-static void schedule_retry(otlp_sink *os, uint64_t now_ms, uint64_t retry_after_ms)
+/* `why` is what the attempt came back with, on the line an operator reads: a
+ * receiver that is down and one that is slow look the same without it. */
+static void schedule_retry(otlp_sink *os, uint64_t now_ms, uint64_t retry_after_ms,
+                           const char *why)
 {
     os->attempt++;
     metric_inc(os->m_retries);
@@ -810,10 +809,40 @@ static void schedule_retry(otlp_sink *os, uint64_t now_ms, uint64_t retry_after_
     arm_timer(os, delay);
 
     if (os->attempt == 1 || os->attempt % OTLP_COMPLAIN_EVERY == 0)
-        log_warn("sink %s: attempt %u for %u record(s) failed, retrying in %" PRIu64
+        log_warn("sink %s: attempt %u for %u record(s) failed (%s), retrying in %" PRIu64
                  "ms (stuck for %" PRIu64 "s)",
-                 os->base.name, os->attempt, os->rec_count, delay,
+                 os->base.name, os->attempt, os->rec_count, why, delay,
                  (now_ms - os->batch_started_ms) / 1000);
+    else
+        log_debug("sink %s: attempt %u for %u record(s) failed (%s), retrying in %" PRIu64 "ms",
+                  os->base.name, os->attempt, os->rec_count, why, delay);
+}
+
+/* A refused credential is held and retried, on both transports and whichever
+ * setting the headers came from. The specification calls 401 and 403
+ * permanent, and for a request that is wrong it is right -- but the request
+ * is not what is wrong here, the header is, and a header is fixed by a Secret
+ * rotation or a configuration change, after either of which these records
+ * should still be here. Dropping them would be the trade the Elasticsearch
+ * and Cloud Logging sinks refuse to make: logs lost over a credential that
+ * has since been fixed do not come back. Said once per outage; the retry line
+ * carries the status on its own schedule. */
+static void credentials_refused(otlp_sink *os, const char *what)
+{
+    if (!os->auth_complained) {
+        os->auth_complained = true;
+        if (os->header_file)
+            log_warn("sink %s: the receiver refused our credentials (%s); re-reading %s before "
+                     "every attempt until they are accepted",
+                     os->base.name, what, os->header_file);
+        else
+            log_warn("sink %s: the receiver refused our credentials (%s); holding %u record(s) "
+                     "until they are accepted -- the headers are literals in the "
+                     "configuration, so changing them is a restart",
+                     os->base.name, what, os->rec_count);
+    }
+    if (os->header_file)
+        (void)load_headers(os);
 }
 
 /* -------------------------------------------------------------- response -- */
@@ -884,8 +913,9 @@ static void batch_delivered(otlp_sink *os, uint64_t now_ms)
     buf_shrink(&os->body, keep);
     buf_shrink(&os->packed, packed_keep);
 
-    os->state   = OTLP_IDLE;
-    os->attempt = 0;
+    os->state           = OTLP_IDLE;
+    os->attempt         = 0;
+    os->auth_complained = false;
     (void)now_ms;
 }
 
@@ -922,37 +952,33 @@ static void otlp_http_done(void *ud, const http_response *r)
 
     metric_inc(os->base.m.errors);
 
-    /* The specification calls 401 and 403 permanent, and for a request that
-     * is wrong it is right. A rotated Secret is not that: the headers on disk
-     * are already the new ones and the next attempt would carry them. Re-read
-     * and retry rather than drop -- a deliberate departure, and the same trade
-     * the Elasticsearch sink makes, because logs dropped over a credential
-     * that has already been fixed do not come back. */
-    if (r->ok && (r->status == 401 || r->status == 403) && os->header_file) {
-        log_warn("sink %s: the receiver refused our credentials (HTTP %d); re-reading %s",
-                 os->base.name, r->status, os->header_file);
-        (void)load_headers(os);
-        schedule_retry(os, now, r->retry_after_ms);
+    char        reason[384];
+    const char *why = http_response_reason(r, reason, sizeof(reason));
+
+    if (r->ok && (r->status == 401 || r->status == 403)) {
+        credentials_refused(os, why);
+        schedule_retry(os, now, r->retry_after_ms, why);
         return;
     }
 
-    if (r->ok && !otlp_http_retryable(r->status)) {
+    /* A redirect is not on the specification's list either, and is not a
+     * verdict on the batch at all: it is about the url. Held like an outage,
+     * with the retry line naming where the receiver pointed. Dropped, an
+     * ingress that answers http with "go to https" would have thrown away
+     * every batch for as long as the url stayed wrong. */
+    bool redirect = r->ok && r->status >= 300 && r->status < 400;
+    if (r->ok && !redirect && !otlp_http_retryable(r->status)) {
         /* The specification names four retryable codes and calls everything
          * else permanent -- 400 in particular means the request will not
          * become parseable by being sent again. */
-        char why[512];
+        char what[512];
         int  n = (int)(r->body_len > 300 ? 300 : r->body_len);
-        snprintf(why, sizeof(why), "HTTP %d: %.*s", r->status, n, r->body ? r->body : "");
-        batch_refused(os, why);
+        snprintf(what, sizeof(what), "HTTP %d: %.*s", r->status, n, r->body ? r->body : "");
+        batch_refused(os, what);
         return;
     }
 
-    if (!r->ok)
-        log_debug("sink %s: export failed: %s", os->base.name, r->error);
-    else
-        log_debug("sink %s: export got HTTP %d", os->base.name, r->status);
-
-    schedule_retry(os, now, r->retry_after_ms);
+    schedule_retry(os, now, r->retry_after_ms, why);
 }
 
 static void otlp_grpc_done(void *ud, const grpc_response *r)
@@ -970,28 +996,22 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
 
     metric_inc(os->base.m.errors);
 
+    char        reason[384];
+    const char *why = grpc_response_reason(r, reason, sizeof(reason));
+
     /* Same reasoning as the HTTP path above. */
-    if (r->ok && grpc_code_is_auth(r->code) && os->header_file) {
-        log_warn("sink %s: the receiver refused our credentials (%s); re-reading %s",
-                 os->base.name, grpc_code_name(r->code), os->header_file);
-        (void)load_headers(os);
-        schedule_retry(os, now, r->retry_after_ms);
+    if (r->ok && grpc_code_is_auth(r->code)) {
+        credentials_refused(os, why);
+        schedule_retry(os, now, r->retry_after_ms, why);
         return;
     }
 
     if (r->ok && !otlp_grpc_retryable(r->code, r->retry_after_ms != 0)) {
-        char why[512];
-        snprintf(why, sizeof(why), "%s: %s", grpc_code_name(r->code), or_empty(r->message));
         batch_refused(os, why);
         return;
     }
 
-    if (!r->ok)
-        log_debug("sink %s: export failed: %s", os->base.name, r->error);
-    else
-        log_debug("sink %s: export got %s", os->base.name, grpc_code_name(r->code));
-
-    schedule_retry(os, now, r->retry_after_ms);
+    schedule_retry(os, now, r->retry_after_ms, why);
 }
 
 /* ------------------------------------------------------------------ tick -- */

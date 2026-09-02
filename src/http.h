@@ -40,7 +40,20 @@ typedef struct {
     /* From a Retry-After header, in milliseconds; 0 when absent. A server that
      * tells us when to come back knows better than our backoff curve. */
     uint64_t retry_after_ms;
+
+    /* The Location header, or nullptr when the response carried none. Kept for
+     * one reason: a 3xx is a statement about the url and not about the
+     * request, and the url it names is what the configuration should have
+     * said. Cut to fit a log line. */
+    const char *location;
 } http_response;
+
+/* One line saying why a request did not succeed, for the retry line a sink
+ * logs: the transport's own words when there was no verdict, the status when
+ * there was one, and for a redirect where to -- so an ingress that answers
+ * http with "go to https" is named in the log rather than counted as an
+ * outage. Returns `out`, or a string that outlives the response. */
+const char *http_response_reason(const http_response *r, char *out, size_t cap);
 
 typedef void (*http_done_fn)(void *ud, const http_response *r);
 

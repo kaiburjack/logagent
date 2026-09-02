@@ -906,7 +906,10 @@ typedef struct {
     size_t body_have; /* what fitted in the capture buffer */
 } stub_req;
 
-static bool stub_read_request(int fd, stub_req *req, char *bodybuf, size_t bodycap)
+/* `pace_us` is a pause before every body read past the first, for the slow
+ * stub: with it the upload is taken at a rate the scenario controls. */
+static bool stub_read_request(int fd, stub_req *req, char *bodybuf, size_t bodycap,
+                              unsigned pace_us)
 {
     char   head[8192];
     size_t len = 0;
@@ -967,10 +970,12 @@ static bool stub_read_request(int fd, stub_req *req, char *bodybuf, size_t bodyc
     }
 
     while (have < (size_t)req->body_len) {
-        char   chunkbuf[8192];
+        char   chunkbuf[65536];
         size_t chunk = (size_t)req->body_len - have;
         if (chunk > sizeof(chunkbuf))
             chunk = sizeof(chunkbuf);
+        if (pace_us)
+            usleep(pace_us);
         ssize_t r = read(fd, chunkbuf, chunk);
         if (r <= 0)
             return false;
@@ -992,7 +997,11 @@ static const char *stub_reason(int status)
     switch (status) {
     case 200: return "OK";
     case 204: return "No Content";
+    case 301: return "Moved Permanently";
+    case 302: return "Found";
+    case 307: return "Temporary Redirect";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 413: return "Payload Too Large";
     case 429: return "Too Many Requests";
     case 500: return "Internal Server Error";
@@ -1422,10 +1431,12 @@ static void stub_serve(it_stub *s, int lfd)
 #endif
 
         for (;;) {
+            int pre = stub_read_status(s);
+
             /* The early behavior answers from the headers alone and never
              * drains the body -- the client is still sending when the
              * verdict lands, which is the shape under test. */
-            if (stub_read_status(s) == IT_STUB_EARLY) {
+            if (pre == IT_STUB_EARLY) {
                 char   hdr[4096];
                 size_t have = 0;
                 while (have < sizeof(hdr) - 1) {
@@ -1445,10 +1456,12 @@ static void stub_serve(it_stub *s, int lfd)
             }
 
             stub_req req;
-            if (!stub_read_request(fd, &req, body, sizeof(body)))
+            if (!stub_read_request(fd, &req, body, sizeof(body), pre == IT_STUB_SLOW ? 10000 : 0))
                 break;
 
             int status = stub_read_status(s);
+            if (status == IT_STUB_SLOW)
+                status = 200; /* taken slowly, and then taken */
             stub_note(s, (unsigned long long)req.body_len, status);
             stub_save_body(s, body, req.body_have);
             stub_save_headers(s, req.headers);
@@ -1753,10 +1766,16 @@ static void stub_serve(it_stub *s, int lfd)
                     mlen  = snprintf(msg, sizeof(msg), "stub says %d", status);
                     ctype = "text/plain";
                 }
+                /* A redirect says where to, as a real one does: that is the
+                 * half of it the agent is expected to repeat in its log. */
+                char location[128] = "";
+                if (status >= 300 && status < 400)
+                    snprintf(location, sizeof(location),
+                             "Location: http://127.0.0.1:%d/elsewhere\r\n", s->port);
                 n = snprintf(resp, sizeof(resp),
-                             "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Type: %s\r\n"
+                             "HTTP/1.1 %d %s\r\nConnection: close\r\n%sContent-Type: %s\r\n"
                              "Content-Length: %d\r\n\r\n%s",
-                             status, stub_reason(status), ctype, mlen, msg);
+                             status, stub_reason(status), location, ctype, mlen, msg);
             }
             if (write(fd, resp, (size_t)n) != n)
                 break;
@@ -1797,6 +1816,13 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
         return false;
     int on = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    if (status == IT_STUB_SLOW) {
+        /* The window the accepted sockets inherit. Small, so the client is
+         * held to the pace the stub reads at rather than parking the whole
+         * upload in the kernel and returning at once. */
+        int rcv = 16 * 1024;
+        setsockopt(lfd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+    }
 
     struct sockaddr_in addr = { 0 };
     addr.sin_family         = AF_INET;

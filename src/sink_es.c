@@ -823,7 +823,10 @@ static void send_batch(es_sink *es, uint64_t now_ms)
     }
 }
 
-static void schedule_retry(es_sink *es, uint64_t now_ms, uint64_t retry_after_ms)
+/* `why` is what the attempt came back with, on the line an operator reads: a
+ * sink that is down and a sink that is slow look the same without it. */
+static void schedule_retry(es_sink *es, uint64_t now_ms, uint64_t retry_after_ms,
+                           const char *why)
 {
     es->attempt++;
     metric_inc(es->m_retries);
@@ -847,10 +850,31 @@ static void schedule_retry(es_sink *es, uint64_t now_ms, uint64_t retry_after_ms
     arm_timer(es, delay);
 
     if (es->attempt == 1 || es->attempt % ES_COMPLAIN_EVERY == 0)
-        log_warn("sink %s: attempt %u for %u document(s) failed, retrying in %" PRIu64
+        log_warn("sink %s: attempt %u for %u document(s) failed (%s), retrying in %" PRIu64
                  "ms (stuck for %" PRIu64 "s)",
-                 es->base.name, es->attempt, es->rec_count, delay,
+                 es->base.name, es->attempt, es->rec_count, why, delay,
                  (now_ms - es->batch_started_ms) / 1000);
+    else
+        log_debug("sink %s: attempt %u for %u document(s) failed (%s), retrying in %" PRIu64
+                  "ms",
+                  es->base.name, es->attempt, es->rec_count, why, delay);
+}
+
+/* The first bytes of a body, made fit for a log line. Shown when a 2xx could
+ * not be read as a bulk response, because the body is then the whole clue: a
+ * proxy's HTML error page is recognisable from its first line, and nothing
+ * else about the exchange says which of the two answered. */
+static const char *body_excerpt(const http_response *r, char *out, size_t cap)
+{
+    size_t n = r->body_len < cap - 1 ? r->body_len : cap - 1;
+    if (n == 0)
+        return "(empty)";
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)r->body[i];
+        out[i]          = (c < 0x20 || c == 0x7f) ? ' ' : (char)c;
+    }
+    out[n] = '\0';
+    return out;
 }
 
 /* Turning a status into a sentence about what to change. The body is quoted in
@@ -897,10 +921,13 @@ static void es_done(void *ud, const http_response *r)
              * on -- and filter_path bounds the response so that this stays the
              * rare case it looks like rather than a size we grew into. */
             metric_inc(es->base.m.errors);
-            log_warn("sink %s: could not read the bulk response for %u document(s) "
-                     "(HTTP %d, %zu byte(s)); sending them again",
-                     es->base.name, encoded, r->status, r->body_len);
-            schedule_retry(es, now, r->retry_after_ms);
+            char excerpt[120], why[384];
+            snprintf(why, sizeof(why),
+                     "HTTP %d, but the %zu-byte body is not a bulk response for the %u "
+                     "document(s) sent -- is something between here and Elasticsearch "
+                     "answering instead? It begins: %s",
+                     r->status, r->body_len, encoded, body_excerpt(r, excerpt, sizeof(excerpt)));
+            schedule_retry(es, now, r->retry_after_ms, why);
             return;
         }
 
@@ -928,7 +955,10 @@ static void es_done(void *ud, const http_response *r)
                      "(status %d, %s)",
                      es->base.name, out.accepted, encoded, out.retried, out.first_status,
                      out.first_type);
-            schedule_retry(es, now, r->retry_after_ms);
+            char why[160];
+            snprintf(why, sizeof(why), "Elasticsearch asked for %u document(s) again, status %d %s",
+                     out.retried, out.first_status, out.first_type);
+            schedule_retry(es, now, r->retry_after_ms, why);
             return;
         }
 
@@ -970,6 +1000,9 @@ static void es_done(void *ud, const http_response *r)
 
     metric_inc(es->base.m.errors);
 
+    char        reason[384];
+    const char *why = http_response_reason(r, reason, sizeof(reason));
+
     /* 401 and 403 are not permanent here, unlike the 4xx below. The usual
      * cause is a rotated Secret, and the file the credential came from is
      * re-read once per rejection before the retry -- so rotating one is a
@@ -989,14 +1022,16 @@ static void es_done(void *ud, const http_response *r)
          * value for as long as it ran. The read is bounded by the backoff,
          * which is where a repeated 401 ends up anyway. */
         load_credential(es);
-        schedule_retry(es, now, r->retry_after_ms);
+        schedule_retry(es, now, r->retry_after_ms, why);
         return;
     }
 
     /* A 4xx about the request itself means the server understood us and said
      * no. Sending it again would fail the same way for as long as the agent
      * runs, so the batch is dropped and counted -- loudly, with whatever the
-     * server said about why. */
+     * server said about why. A 3xx is not that: it is about the url rather
+     * than the batch, so it is held like an outage and the retry line names
+     * where the server pointed. */
     bool permanent =
         r->ok && r->status >= 400 && r->status < 500 && r->status != 429 && r->status != 408;
     if (permanent) {
@@ -1010,12 +1045,7 @@ static void es_done(void *ud, const http_response *r)
         return;
     }
 
-    if (!r->ok)
-        log_debug("sink %s: the bulk request failed: %s", es->base.name, r->error);
-    else
-        log_debug("sink %s: the bulk request got HTTP %d", es->base.name, r->status);
-
-    schedule_retry(es, now, r->retry_after_ms);
+    schedule_retry(es, now, r->retry_after_ms, why);
 }
 
 /* ------------------------------------------------------------------ tick -- */

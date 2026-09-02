@@ -293,10 +293,18 @@ static const redact_rule *redact_for(pipeline *p, const source *src)
  * runs before any source exists. Reading it twice in two places is how the two
  * would eventually disagree -- and disagreeing here means declining to read a
  * file whose records would have shipped. */
+/* `usable` says whether the value settled anything. It did when it was empty,
+ * said "none", or named at least one configured sink -- each of those is an
+ * answer, and an empty mask from any of them is a pod asking to ship nowhere.
+ * A value that named only things that do not exist is not an answer: it is a
+ * typo, and a typo must not switch off a workload's logs, so the caller
+ * routes by the table instead and the warning here says so. */
 static uint32_t sink_mask_of(const pipeline *p, const char *value, const source *src,
-                             const char *key)
+                             const char *key, bool *usable)
 {
-    uint32_t mask = 0;
+    uint32_t mask    = 0;
+    bool     named   = false; /* the value listed something */
+    bool     settled = false; /* ... and at least one of those was an answer */
     for (const char *at = value; *at;) {
         while (*at == ' ' || *at == ',')
             at++;
@@ -307,13 +315,21 @@ static uint32_t sink_mask_of(const pipeline *p, const char *value, const source 
             end++;
 
         size_t len = (size_t)(end - at);
+        named      = true;
         if (len == 4 && memcmp(at, "none", 4) == 0) {
-            at = end;
+            settled = true;
+            at      = end;
             continue;
         }
 
         char name[CONFIG_NAME_MAX];
         if (len >= sizeof(name)) {
+            if (src) {
+                char who[SOURCE_DESCRIBE_MAX];
+                log_warn("%s: annotation %s names a sink whose name is too long to be one; "
+                         "ignoring it",
+                         source_describe(src, who, sizeof who), key);
+            }
             at = end;
             continue;
         }
@@ -330,9 +346,11 @@ static uint32_t sink_mask_of(const pipeline *p, const char *value, const source 
             }
         } else {
             mask |= 1u << (unsigned)idx;
+            settled = true;
         }
         at = end;
     }
+    *usable = !named || settled;
     return mask;
 }
 
@@ -382,12 +400,21 @@ static void resolve_sink_override(pipeline *p, source *src)
     if (!value)
         return;
 
-    src->has_sink_override = true;
-    src->sink_override     = sink_mask_of(p, value, src, key);
+    bool     usable;
+    uint32_t mask = sink_mask_of(p, value, src, key, &usable);
+    char     who[SOURCE_DESCRIBE_MAX];
+    if (!usable) {
+        /* Every name was one nobody configured. The warnings above named
+         * each; this is the consequence, and the table's answer stands. */
+        log_warn("route: %s: annotation %s names no configured sink; routing by the table",
+                 source_describe(src, who, sizeof who), key);
+        return;
+    }
 
-    char who[SOURCE_DESCRIBE_MAX];
-    log_debug("route: %s: sinks overridden by %s to 0x%x",
-              source_describe(src, who, sizeof who), key, src->sink_override);
+    src->has_sink_override = true;
+    src->sink_override     = mask;
+    log_debug("route: %s: sinks overridden by %s to 0x%x", source_describe(src, who, sizeof who),
+              key, src->sink_override);
 }
 
 /* The series for one of the pipeline's families, for the record's source. */
@@ -698,8 +725,14 @@ bool pipeline_routes_nowhere(void *ud, const pod_identity *id)
     const char *key = p->cfg->enrich.sink_annotation;
     if (key && *key && p->meta.annotation && p->meta.known && p->meta.known(p->meta.ud, id)) {
         const char *value = p->meta.annotation(p->meta.ud, id, key);
-        if (value)
-            return sink_mask_of(p, value, nullptr, key) == 0;
+        if (value) {
+            /* The same reading the record path gives it: an annotation that
+             * names nothing configured is a typo, and the table decides. */
+            bool     usable;
+            uint32_t mask = sink_mask_of(p, value, nullptr, key, &usable);
+            if (usable)
+                return mask == 0;
+        }
     }
 
     for (uint32_t i = 0; i < p->merged.count; i++) {
@@ -1000,31 +1033,46 @@ bool pipeline_emit(void *ud, const entry *e)
         .msg         = pl.msg ? pl.msg : (e->msg ? e->msg : ""),
         .msg_len     = pl.msg ? pl.msg_len : e->msg_len,
     };
-    /* One table, already in priority order, first match wins. An override is
-     * not "before the configured rules" any more -- it is at whatever position
-     * it asked for -- so which document a rule came from is a property of the
-     * rule rather than of which table was consulted. */
-    const route_rule *r = route_lookup(&p->merged, &in, &p->meta);
-
-    if (!r) {
-        metric_inc(pml(p, e->src, PM_DROPPED_UNROUTED, pl.severity));
-        char who[SOURCE_DESCRIBE_MAX];
-        log_debug("route: %s: no rule matched, record dropped",
-                  source_describe(e->src, who, sizeof who));
-        settle_dropped(e);
-        return true;
+    /* The pod's own answer stands in for the table's, whatever the table
+     * would have said -- a rule that drops, a rule that delivers, or no rule
+     * at all. That is what pipeline_routes_nowhere() promises about a file
+     * whose pod named its destinations, and what the documentation promises
+     * about the annotation: it overrides whatever the table decided. A pod
+     * that named no destination is asking to be dropped, which is not the
+     * same as a routing rule dropping it -- but it is counted the same way,
+     * because from the pipeline's side the record is discarded on purpose
+     * either way.
+     *
+     * Otherwise one table, already in priority order, first match wins. An
+     * override is not "before the configured rules" any more -- it is at
+     * whatever position it asked for -- so which document a rule came from
+     * is a property of the rule rather than of which table was consulted. */
+    const route_rule *r = nullptr;
+    uint32_t          sinks;
+    if (e->src->has_sink_override) {
+        sinks = e->src->sink_override;
+    } else {
+        r = route_lookup(&p->merged, &in, &p->meta);
+        if (!r) {
+            metric_inc(pml(p, e->src, PM_DROPPED_UNROUTED, pl.severity));
+            char who[SOURCE_DESCRIBE_MAX];
+            log_debug("route: %s: no rule matched, record dropped",
+                      source_describe(e->src, who, sizeof who));
+            settle_dropped(e);
+            return true;
+        }
+        sinks = r->drop ? 0 : r->sinks;
     }
-    /* The pod's own answer wins over the routing table's. A pod that named no
-     * usable sink is asking to be dropped, which is not the same as a routing
-     * rule dropping it -- but it is counted the same way, because from the
-     * pipeline's side the record is discarded on purpose either way. */
-    uint32_t sinks = e->src->has_sink_override ? e->src->sink_override : r->sinks;
 
-    if (r->drop || sinks == 0) {
+    if (sinks == 0) {
         count_matched(p, r); /* a dropped record matched its rule, once */
         metric_inc(pml(p, e->src, PM_DROPPED_RULE, pl.severity));
         char who[SOURCE_DESCRIBE_MAX];
-        if (r->source == ROUTE_FROM_LOGCONFIG)
+        if (!r)
+            log_debug("route: %s: dropped: its %s annotation names no destination",
+                      source_describe(e->src, who, sizeof who),
+                      p->cfg->enrich.sink_annotation);
+        else if (r->source == ROUTE_FROM_LOGCONFIG)
             log_debug("route: %s: dropped by the LogConfig rule from %s",
                       source_describe(e->src, who, sizeof who),
                       r->origin ? r->origin : "an unnamed resource");

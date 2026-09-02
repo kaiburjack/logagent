@@ -45,6 +45,27 @@ static constexpr unsigned LOKI_BACKOFF_BASE = 500u;
 static constexpr unsigned LOKI_BACKOFF_MAX  = 30000u;
 static constexpr int LOKI_COMPLAIN_EVERY    = 10;
 
+/* Loki refuses a push whose decoded protobuf is larger than its gRPC message
+ * limit -- 4 MiB by default, server.grpc_server_max_recv_msg_size -- and it is
+ * the server's setting, not ours. A push over it fails on every attempt, and
+ * a batch is never split on retry, so a push over it is a batch that never
+ * lands and a sink that never moves again. Admission stops on an estimate of
+ * the encoded size, well under the limit, with the same reasoning as the OTLP
+ * sink: the estimate errs high, a batch that goes a little early costs a round
+ * trip, and a request the server refuses on size would be refused identically
+ * for as long as it was sent. */
+static constexpr unsigned LOKI_MAX_REQUEST = 3u * 1024 * 1024;
+
+/* What an entry costs on the wire beyond the record's own bytes: the identity
+ * metadata that is not a stream label -- namespace, pod and UID (which share
+ * one directory name), container, node and the three workload strings, each
+ * bounded by what Kubernetes allows in a name -- plus the severity, the
+ * marks, the timestamp and the framing of all of it. A bound rather than a
+ * measurement, so a batch of ordinary records closes a little early rather
+ * than one of long-named ones closing late. The record's footprint already
+ * covers the line and the lifted fields with room to spare. */
+static constexpr unsigned LOKI_ENTRY_OVERHEAD = 1280;
+
 /* Loki's protobuf, from grafana/loki pkg/push/push.proto. The unit test in
  * tests/unit/test_proto.c pins these numbers to a byte-for-byte golden. */
 static constexpr int PB_PUSH_STREAMS      = 1;
@@ -88,6 +109,8 @@ typedef struct {
      * string and are kept. */
     bool     lift_nulls;
     bool     unlabellable_warned; /* the "labels do not fit" warning is once */
+    bool     oversized_warned;    /* and so is "no push can carry this" */
+    bool     auth_complained;     /* the credential warning is once per outage */
     bool     structured_metadata;
     uint32_t batch_entries;
     uint64_t batch_bytes;
@@ -101,10 +124,15 @@ typedef struct {
     int         *next;
     uint32_t     rec_count;
     uint64_t     rec_bytes;
+    /* What the encoded push is expected to weigh. Admission stops on this
+     * rather than on rec_bytes, because Loki's limit is on the wire and
+     * rec_bytes is not. */
+    uint64_t     est_bytes;
     uint64_t     first_added_ms;
     loki_stream  streams[LOKI_MAX_STREAMS];
     uint32_t     stream_count;
     bool         streams_full;
+    bool         est_full;  /* the estimate said the next record would not fit */
     bool         flush_now; /* upstream is blocked on us; stop waiting */
 
     /* Records arrive in runs from the same file, so remembering the last
@@ -381,6 +409,8 @@ static int stream_index_for(loki_sink *ls, const record *r)
     memcpy(st->labels, labels, len + 1);
     st->labels_len = len;
     st->head = st->tail = -1;
+    /* A stream's label set is written once per push, and counts once. */
+    ls->est_bytes += len + 8;
 
     ls->memo_src          = r->src;
     ls->memo_stream       = r->stream;
@@ -412,8 +442,10 @@ static void batch_release(loki_sink *ls)
 
     ls->rec_count    = 0;
     ls->rec_bytes    = 0;
+    ls->est_bytes    = 0;
     ls->stream_count = 0;
     ls->streams_full = false;
+    ls->est_full     = false;
     ls->memo_src     = nullptr;
     ls->memo_idx     = -1;
     /* The identity memo is keyed on the source's address, and releasing the
@@ -738,7 +770,11 @@ static void send_batch(loki_sink *ls, uint64_t now_ms)
     }
 }
 
-static void schedule_retry(loki_sink *ls, uint64_t now_ms, uint64_t retry_after_ms)
+/* `why` is what the attempt came back with, and it goes on the line an
+ * operator reads: without it a sink that is down and a sink that is slow
+ * look the same. */
+static void schedule_retry(loki_sink *ls, uint64_t now_ms, uint64_t retry_after_ms,
+                           const char *why)
 {
     ls->attempt++;
     metric_inc(ls->m_retries);
@@ -761,10 +797,13 @@ static void schedule_retry(loki_sink *ls, uint64_t now_ms, uint64_t retry_after_
     arm_timer(ls, delay);
 
     if (ls->attempt == 1 || ls->attempt % LOKI_COMPLAIN_EVERY == 0)
-        log_warn("sink %s: attempt %u for %u record(s) failed, retrying in %" PRIu64
+        log_warn("sink %s: attempt %u for %u record(s) failed (%s), retrying in %" PRIu64
                  "ms (stuck for %" PRIu64 "s)",
-                 ls->base.name, ls->attempt, ls->rec_count, delay,
+                 ls->base.name, ls->attempt, ls->rec_count, why, delay,
                  (now_ms - ls->batch_started_ms) / 1000);
+    else
+        log_debug("sink %s: attempt %u for %u record(s) failed (%s), retrying in %" PRIu64 "ms",
+                  ls->base.name, ls->attempt, ls->rec_count, why, delay);
 }
 
 /* Case-insensitive substring search over a body that is not NUL-terminated. */
@@ -855,16 +894,39 @@ static void loki_done(void *ud, const http_response *r)
         buf_shrink(&ls->raw, raw_keep);
         buf_shrink(&ls->packed, packed_keep);
 
-        ls->state   = LOKI_IDLE;
-        ls->attempt = 0;
+        ls->state           = LOKI_IDLE;
+        ls->attempt         = 0;
+        ls->auth_complained = false;
         return;
     }
 
     metric_inc(ls->base.m.errors);
 
-    /* 4xx means Loki understood us and said no. Sending it again would fail
-     * the same way for as long as the agent runs, so the batch is dropped and
-     * counted -- loudly, with whatever the server said about why. */
+    char reason[384];
+    const char *why = http_response_reason(r, reason, sizeof(reason));
+
+    /* A refused credential is held, not dropped, as every other sink holds
+     * one. Loki itself has no credential to refuse -- the 401 is a missing
+     * tenant header, or whatever proxy sits in front saying no -- and what
+     * fixes either is a configuration change, after which these records
+     * should still be here. Once per outage at warning level, with the hint;
+     * the retry line below carries the status on its own schedule. */
+    if (r->ok && (r->status == 401 || r->status == 403)) {
+        if (!ls->auth_complained) {
+            ls->auth_complained = true;
+            log_warn("sink %s: Loki refused the request with HTTP %d%s; holding %u record(s) "
+                     "and retrying until it is accepted",
+                     ls->base.name, r->status, rejection_hint(ls, r), ls->rec_count);
+        }
+        schedule_retry(ls, now, r->retry_after_ms, why);
+        return;
+    }
+
+    /* Any other 4xx means Loki understood us and said no. Sending it again
+     * would fail the same way for as long as the agent runs, so the batch is
+     * dropped and counted -- loudly, with whatever the server said about why.
+     * A 3xx is neither: it is about the url, not the batch, and the retry
+     * line names where the server pointed. */
     bool permanent = r->ok && r->status >= 400 && r->status < 500 && r->status != 429 &&
                      r->status != 408;
     if (permanent) {
@@ -882,12 +944,7 @@ static void loki_done(void *ud, const http_response *r)
         return;
     }
 
-    if (!r->ok)
-        log_debug("sink %s: push failed: %s", ls->base.name, r->error);
-    else
-        log_debug("sink %s: push got HTTP %d", ls->base.name, r->status);
-
-    schedule_retry(ls, now, r->retry_after_ms);
+    schedule_retry(ls, now, r->retry_after_ms, why);
 }
 
 /* ------------------------------------------------------------------ tick -- */
@@ -916,6 +973,33 @@ static bool loki_tick(sink *s, uint64_t now_ms)
         if (!r)
             break;
 
+        uint64_t est = record_footprint(r) + LOKI_ENTRY_OVERHEAD;
+        if (est > LOKI_MAX_REQUEST) {
+            /* No push can carry it, so leaving it at the head of the queue
+             * stops the sink for good, the same way an unlabellable record
+             * below would: the queue fills, the tailer is refused, and the
+             * checkpoint never passes it. Drop it, count it, say so once. */
+            record *bad = rqueue_pop(&s->q);
+            if (!ls->oversized_warned) {
+                ls->oversized_warned = true;
+                char who[SOURCE_DESCRIBE_MAX];
+                log_warn("sink %s: dropping record(s) from %s that no push can carry; the "
+                         "limit is %u bytes",
+                         s->name, source_describe(bad->src, who, sizeof who), LOKI_MAX_REQUEST);
+            }
+            metric_inc(s->m.dropped);
+            record_release(bad);
+            continue;
+        }
+        /* The push has a ceiling the server owns, so stop before it rather
+         * than learn of it from a refusal. Decided before the stream lookup
+         * and the pop, so a record that does not fit stays in the queue and
+         * opens no stream in a batch it will not be part of. */
+        if (ls->rec_count && ls->est_bytes + est > LOKI_MAX_REQUEST) {
+            ls->est_full = true;
+            break;
+        }
+
         /* Resolve the stream before taking ownership: if the stream table is
          * full the record stays in the queue and goes into the next batch. */
         int si = stream_index_for(ls, r);
@@ -943,6 +1027,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
 
         if (ls->rec_count == 0)
             ls->first_added_ms = now_ms;
+        ls->est_bytes += est;
         batch_append(ls, rqueue_pop(&s->q), si);
     }
 
@@ -956,7 +1041,8 @@ static bool loki_tick(sink *s, uint64_t now_ms)
     }
 
     bool full = ls->rec_count >= ls->batch_entries || ls->rec_bytes >= ls->batch_bytes ||
-                ls->streams_full || ls->flush_now;
+                ls->est_bytes >= LOKI_MAX_REQUEST || ls->est_full || ls->streams_full ||
+                ls->flush_now;
     if (!full && now_ms - ls->first_added_ms < ls->batch_timeout_ms) {
         /* Wait for the rest of the batch, but not indefinitely. */
         arm_timer(ls, ls->batch_timeout_ms - (now_ms - ls->first_added_ms));
@@ -1071,6 +1157,13 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     ls->batch_bytes         = sc->batch_bytes;
     ls->batch_timeout_ms    = sc->batch_timeout_ms;
     ls->memo_idx            = -1;
+    /* Said at startup rather than discovered from the batch sizes: the
+     * setting still bounds what is held, it just stops being what closes a
+     * batch. */
+    if (ls->batch_bytes > LOKI_MAX_REQUEST)
+        log_info("sink %s: batch_bytes is above the %u-byte push ceiling; batches close at "
+                 "the ceiling",
+                 sc->name, LOKI_MAX_REQUEST);
     str_copy(ls->path, sizeof(ls->path), path);
     str_copy(ls->node, sizeof(ls->node), node ? node : "");
 

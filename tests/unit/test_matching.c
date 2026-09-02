@@ -452,12 +452,24 @@ static void test_proof_follows_the_sink_annotation(void)
                    "  - { match: {}, sinks: [out] }\n",
                    &named, nullptr));
 
-    /* A name that is not a configured sink resolves to nothing, which is what
-     * the routing path does with it too. */
+    /* A name that is not a configured sink is a typo, not a request to ship
+     * nowhere: the table decides, exactly as it does on the record path. With
+     * a table that delivers the file is read; with one that drops, it is
+     * not. */
     fake_cache bogus = { .ann_key = "logagent.dev/sinks", .ann_value = "nowhere", .known = true };
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   &bogus, nullptr));
     CHECK(nowhere("routes:\n"
-                  "  - { match: {}, sinks: [out] }\n",
+                  "  - { match: {}, action: drop }\n",
                   &bogus, nullptr));
+
+    /* A typo beside a real name is only a typo: the real name settles it. */
+    fake_cache mixed = { .ann_key = "logagent.dev/sinks", .ann_value = "nowhere, out",
+                         .known   = true };
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {}, action: drop }\n",
+                   &mixed, nullptr));
 
     /* An unknown pod cannot be asked, so the table decides as usual. */
     fake_cache unknown = { .ann_key = "logagent.dev/sinks", .ann_value = "none", .known = false };

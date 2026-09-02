@@ -67,6 +67,7 @@ struct http_client {
     size_t       streamed; /* body bytes handed to on_chunk so far */
     bool         close_after;
     uint64_t     retry_after_ms;
+    char         location[256];
     buf          out_body;
     size_t       chunk_pos;
 
@@ -140,8 +141,23 @@ static void finish_ok(http_client *hc)
         .body           = hc->out_body.len ? hc->out_body.p : "",
         .body_len       = hc->out_body.len,
         .retry_after_ms = hc->retry_after_ms,
+        .location       = hc->location[0] ? hc->location : nullptr,
     };
     finish(hc, &r);
+}
+
+const char *http_response_reason(const http_response *r, char *out, size_t cap)
+{
+    if (!r->ok)
+        return r->error ? r->error : "no response";
+    if (r->status >= 300 && r->status < 400) {
+        snprintf(out, cap, "HTTP %d, a redirect to %s; the url in the configuration should name "
+                 "where this server sends it",
+                 r->status, r->location ? r->location : "somewhere it did not say");
+        return out;
+    }
+    snprintf(out, cap, "HTTP %d", r->status);
+    return out;
 }
 
 /* --------------------------------------------------------------- sending -- */
@@ -182,6 +198,15 @@ static void try_send(http_client *hc)
             return;
         }
         hc->sent += (size_t)w;
+        /* The deadline counts from the last byte the server took, not from
+         * the moment the request was handed over. It is a timeout on the
+         * server's silence: a large batch over a slow link keeps going for
+         * as long as it keeps moving, and a server that stops reading, or
+         * takes longer than the timeout to answer once it has everything,
+         * still fails the attempt. Measured from the start it would be a
+         * bound on the batch size instead, and one nothing shrinks a batch
+         * to fit. */
+        hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
     }
 
     conn_want_write(hc->c, false);
@@ -291,6 +316,17 @@ static bool parse_head(http_client *hc)
              * and guessing wrong is worse than falling back to our backoff. */
             if (parse_u64(v, vlen, &num) && num <= 3600)
                 hc->retry_after_ms = num * 1000;
+        } else if (header_is(p + i, len, "location", &v, &vlen)) {
+            /* Cut rather than refused: it goes into a log line, where the
+             * first two hundred bytes of a url say everything an operator
+             * needs. Replacing the byte that ends a log line is the same
+             * rule the OTLP response reader applies to a receiver's message. */
+            size_t n = vlen < sizeof(hc->location) - 1 ? vlen : sizeof(hc->location) - 1;
+            for (size_t k = 0; k < n; k++) {
+                unsigned char c = (unsigned char)v[k];
+                hc->location[k] = (c < 0x20 || c == 0x7f) ? ' ' : (char)c;
+            }
+            hc->location[n] = '\0';
         }
 
         i = line_end;
@@ -596,6 +632,7 @@ static bool process_buffered(http_client *hc, uint32_t seq)
                 hc->content_length = 0;
                 hc->close_after    = false;
                 hc->retry_after_ms = 0;
+                hc->location[0]    = '\0';
                 hc->chunk_pos      = 0;
                 continue;
             }
@@ -830,6 +867,7 @@ static bool request(http_client *hc, const char *method, const char *path,
     hc->content_length = 0;
     hc->close_after    = false;
     hc->retry_after_ms = 0;
+    hc->location[0]    = '\0';
     hc->chunk_pos      = 0;
     hc->streamed       = 0;
     hc->err[0]         = '\0';

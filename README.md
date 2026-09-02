@@ -100,8 +100,10 @@ non-blocking connection and is told "not now" until epoll says otherwise; a TLS 
 needs to read in the middle of a write suspends itself rather than spinning. Failed batches are
 retried indefinitely with backoff, which is only safe *because* of the rule above: the queue
 fills, the pipeline refuses, the tailer stops, and the data waits on disk rather than in memory.
-The one call that can still block the loop is `getaddrinfo`, so answers are cached for a minute
-and `logagent_dns_block_ms_total` measures exactly what it costs.
+The one call that can still block the loop is `getaddrinfo`, so answers are cached for a minute,
+failures for ten seconds -- a resolver that is down is the lookup that blocks longest, and a sink
+reconnecting on its backoff must not pay it on every attempt -- and `logagent_dns_block_ms_total`
+measures exactly what it costs.
 
 **Enrichment is an enhancement, never a dependency.** Pod labels come from a LIST and then a
 WATCH against the apiserver — one connection per node, not a poll per pod — or, on a cluster

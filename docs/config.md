@@ -523,10 +523,14 @@ metadata:
     # logagent.dev/sinks: "none"   # or nowhere at all
 ```
 
-The value is a comma-separated list of sink names. `none`, an empty value, or a
-list naming nothing that exists means the records are dropped -- deliberately,
-and counted as a routing drop. A name that is not a configured sink is ignored
-with a warning that says which pod asked for it.
+The value is a comma-separated list of sink names, and it stands in for the
+table's whole verdict -- a rule that would have dropped the records, a rule
+that would have delivered them, or no matching rule at all. `none` or an empty
+value means the records are dropped -- deliberately, and counted as a routing
+drop. A name that is not a configured sink is ignored with a warning that says
+which pod asked for it; a value naming *only* such names is a typo rather than
+a request, so the table decides as if the annotation were absent, and a second
+warning says so. A misspelt annotation must not switch a workload's logs off.
 
 Set `enrich.sink_annotation` to something else to change the key, and to the
 empty string to turn the mechanism off entirely on a cluster where that
@@ -545,7 +549,7 @@ of into memory -- see [Backpressure](#backpressure).
 | `type` | all | `stdout`, `loki`, `cloud_logging`, `elasticsearch` or `otlp` |
 | `queue_records`, `queue_bytes` | all | the bound on what may wait |
 | `batch_bytes`, `batch_entries`, `batch_timeout` | the network sinks | when a batch goes |
-| `timeout` | the network sinks | how long to wait for a verdict |
+| `timeout` | the network sinks | how long the server may go quiet before the attempt fails |
 | `ca_file`, `insecure` | the network sinks | TLS trust |
 | `path` | stdout | `-` for standard output, or a file |
 | `url` | loki, elasticsearch, otlp | the push endpoint, the Elasticsearch base URL, or the OTLP endpoint |
@@ -583,6 +587,16 @@ and posted. A batch goes when it reaches `batch_entries` or `batch_bytes`, or
 when `batch_timeout` has passed since its first record -- whichever comes
 first, so a busy node batches for throughput and an idle one still ships
 promptly.
+
+It also goes, whatever `batch_bytes` says, when the encoded push would reach
+3 MiB. Loki refuses a push larger than its gRPC message limit -- 4 MiB by
+default, and its setting rather than ours -- on every attempt, and a batch is
+never split on retry, so a push that could exceed it is a batch that would
+never land. The sink stops admitting records on an estimate of the encoded
+size instead. A `batch_bytes` above the ceiling still bounds what is held; it
+just stops being what closes a batch, and the agent says so at startup. A
+single record no push could carry is dropped and counted, once with a line
+saying which container it came from.
 
 **Stream labels are the expensive part.** Every distinct combination is a
 separate stream in Loki, with its own index and its own chunks. The default is
@@ -674,7 +688,9 @@ The Elasticsearch sink has no equivalent exposure: lifted fields go under
 | response | what the agent does |
 |---|---|
 | `2xx` | the records are acknowledged, and their offsets can be checkpointed |
-| `4xx` (not 408/429) | the batch is dropped and counted, loudly, with the server's reason |
+| `4xx` (not 401/403/408/429) | the batch is dropped and counted, loudly, with the server's reason |
+| `401`, `403` | the batch is held and retried; the log says so once, with what to check |
+| `3xx` | the batch is held and retried; the log names where the server redirected to |
 | `429`, `5xx`, no response | the same batch is retried, with backoff and jitter |
 
 Retries do not give up. A batch is held until it is delivered, its queue fills,
@@ -684,9 +700,23 @@ sized and already rotated. Dropping after some number of attempts would trade a
 bounded delay for unbounded loss, which is the trade this design exists to
 avoid. `Retry-After` is honoured when the server sends one.
 
+Every sink logs its retries the same way: the first attempt and every tenth
+after it, at warning level, with the reason -- the status, the connection
+error, or for a redirect the `Location` the server answered with, which is
+what the `url` should have said. An outage therefore reads as one line every
+few minutes saying what is wrong, not as a counter climbing in silence.
+
 A `4xx` is different because it is the server saying *never*: retrying would
 fail identically for as long as the agent runs and would block everything
-behind it.
+behind it. `401` and `403` are the exception, on every sink: a credential is
+fixed by a configuration change or a Secret rotation, and the records should
+still be here after it. Loki itself has no credential to refuse -- a `401`
+from it is a missing tenant header, or whatever sits in front of it saying no.
+
+`timeout` bounds the server's silence rather than the whole exchange. It
+counts from the last byte the server accepted, so a large batch over a slow
+link is not cut off mid-upload; a server that stops reading, or that takes
+longer than `timeout` to answer once it has everything, fails the attempt.
 
 ### TLS
 
@@ -892,7 +922,10 @@ and getting it. A rising drop rate is a mapping conflict, and the log names the
 A response that cannot be lined up with the batch at all -- unreadable, or naming
 a different number of documents than were sent -- settles nothing and the whole
 request goes again. That can duplicate, which is the at-least-once contract; the
-alternative is releasing records the server may never have indexed.
+alternative is releasing records the server may never have indexed. The retry
+line quotes the first bytes of what came back, because when a `200` is not a
+bulk response the body is the whole clue: a proxy answering in Elasticsearch's
+place is recognisable from the first line of its HTML and from nothing else.
 
 #### Compression
 
@@ -1111,9 +1144,11 @@ which is what makes the sink usable from a cluster that is not GKE -- there is
 no `cluster-name` attribute to read on a plain Compute Engine instance, and
 none at all off Google's infrastructure.
 
-Failures are handled as in the table above, with one difference: **`401` and
-`403` are retried, not dropped.** A rejected token is not a malformed request:
-tokens expire and IAM bindings are edited while the agent is running.
+Failures are handled as in the table above. A `401` or `403` also discards the
+token it was about and fetches another before the retry: tokens expire and IAM
+bindings are edited while the agent is running, and a rejected token re-sent
+until its own expiry would be an hour of failing for a binding that has
+already been repaired.
 
 Requests are capped at 1000 entries and just under 10 MB, which are the API's
 own limits; `batch_entries` is clamped to the first. A single entry above
@@ -1343,12 +1378,20 @@ too large, which the same bytes cannot fix. This is deliberately *not* the set
 the Cloud Logging sink uses; the two APIs disagree about several codes and
 each is right about its own.
 
-`401` and `403` are the one departure from the specification's list. It calls
-them permanent, and for a request that is genuinely wrong it is right — but a
-rotated Secret is not that, and the headers on disk are already the new ones.
-The sink re-reads and retries rather than dropping, which is the same trade the
-Elasticsearch sink makes: logs dropped over a credential that has already been
-fixed do not come back.
+`401` and `403` are one departure from the specification's list. It calls them
+permanent, and for a request that is genuinely wrong it is right — but the
+request is not what is wrong here, the header is, and a header is fixed by a
+Secret rotation or a configuration change. The sink holds the batch and
+retries, on both transports and whichever setting the headers came from: with
+`header_file` it re-reads the file before every attempt, so the rotated value
+is picked up without a restart; with `headers` it simply waits, and says so
+once. That is the same trade the Elasticsearch and Cloud Logging sinks make:
+logs dropped over a credential that has already been fixed do not come back.
+
+A `3xx` is the other. It is not a verdict on the batch at all but on the url —
+an ingress answering `http` with "go to `https`" — so the batch is held like an
+outage and the retry line names where the receiver pointed. Over gRPC there is
+no such thing; a proxy that redirects a gRPC call has already failed it.
 
 #### A partial success is final
 
@@ -2201,7 +2244,9 @@ If your Loki is further away than 200 ms, or you want margin, `batch_entries:
 20000` doubles the ceiling for about 3 MB more. Check it against Loki's own
 `ingestion_burst_size_mb` before raising it much past that -- the agent's
 `batch_bytes` counts records as they sit in memory, and Loki counts them
-decompressed on arrival.
+decompressed on arrival. The push itself never exceeds 3 MiB encoded whatever
+these say; see [Loki](#loki) for why, and expect a batch of large lines to
+close there rather than at `batch_entries`.
 
 ### Where the memory actually goes
 

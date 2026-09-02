@@ -38,24 +38,33 @@ static constexpr unsigned CONN_DEFAULT_TIMEOUT = 10000u;
  * getaddrinfo() is the one call in the whole agent that blocks the event
  * loop, so it is worth going out of the way to make it rare: resolve only
  * when a connection is actually being established, and remember the answer
- * for a minute. A kube-dns outage then costs at most one stall per host per
- * minute rather than one per reconnect.
+ * for a minute. A failure is remembered too, for less long, because a
+ * failure is the expensive answer: a resolver that is down is a lookup that
+ * blocks for its full timeout across every search domain, and a sink
+ * reconnecting on its backoff would otherwise pay that on every attempt --
+ * with the tailer, the listener and every other sink stopped for the
+ * duration. A kube-dns outage then costs at most one stall per host per
+ * ten seconds rather than one per reconnect, and a name that starts
+ * resolving is picked up within the same ten seconds.
  *
  * logagent_dns_block_ms_total measures exactly how much the loop lost to it,
  * which is the number to look at before deciding whether the asynchronous
  * resolver in the design notes is worth writing.
  */
 
-static constexpr int DNS_CACHE_SIZE   = 8;
-static constexpr unsigned DNS_TTL_MS  = 60000u;
-static constexpr unsigned DNS_SLOW_MS = 250u;
+static constexpr int DNS_CACHE_SIZE            = 8;
+static constexpr unsigned DNS_TTL_MS           = 60000u;
+static constexpr unsigned DNS_NEGATIVE_TTL_MS  = 10000u;
+static constexpr unsigned DNS_SLOW_MS          = 250u;
 
 typedef struct {
     char                    host[CONN_HOST_MAX];
     uint16_t                port;
     struct sockaddr_storage addr;
-    socklen_t               addr_len;
+    socklen_t               addr_len; /* 0 for a remembered failure */
+    char                    err[CONN_ERR_MAX];
     uint64_t                expires_ms;
+    bool                    used;
 } dns_entry;
 
 static dns_entry g_dns[DNS_CACHE_SIZE];
@@ -65,6 +74,7 @@ static struct {
     metric *hit;
     metric *miss;
     metric *error;
+    metric *negative; /* answered from a remembered failure */
     metric *block_ms;
 } g_dns_metrics;
 
@@ -75,9 +85,10 @@ static void dns_metrics_init(void)
     metric_family *f = metrics_define("logagent_dns_lookups_total", METRIC_COUNTER,
                                       "Host lookups, by whether the cache answered them.",
                                       "result");
-    g_dns_metrics.hit   = metrics_series(f, "hit");
-    g_dns_metrics.miss  = metrics_series(f, "miss");
-    g_dns_metrics.error = metrics_series(f, "error");
+    g_dns_metrics.hit      = metrics_series(f, "hit");
+    g_dns_metrics.miss     = metrics_series(f, "miss");
+    g_dns_metrics.error    = metrics_series(f, "error");
+    g_dns_metrics.negative = metrics_series(f, "negative");
     g_dns_metrics.block_ms =
         metrics_series(metrics_define("logagent_dns_block_ms_total", METRIC_COUNTER,
                                       "Milliseconds the event loop spent inside getaddrinfo.",
@@ -93,13 +104,17 @@ static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage 
     uint64_t now = now_mono_ms();
     for (unsigned i = 0; i < DNS_CACHE_SIZE; i++) {
         dns_entry *e = &g_dns[i];
-        if (e->addr_len && e->port == port && e->expires_ms > now &&
-            strcmp(e->host, host) == 0) {
+        if (!e->used || e->port != port || e->expires_ms <= now || strcmp(e->host, host) != 0)
+            continue;
+        if (e->addr_len) {
             *out     = e->addr;
             *out_len = e->addr_len;
             metric_inc(g_dns_metrics.hit);
             return true;
         }
+        str_copy(err, errcap, e->err);
+        metric_inc(g_dns_metrics.negative);
+        return false;
     }
 
     char portstr[8];
@@ -121,11 +136,21 @@ static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage 
     if (spent >= DNS_SLOW_MS)
         log_warn("dns: resolving %s took %" PRIu64 "ms, blocking the event loop", host, spent);
 
+    dns_entry *e = &g_dns[g_dns_next++ % DNS_CACHE_SIZE];
+    str_copy(e->host, sizeof(e->host), host);
+    e->port = port;
+    e->used = true;
+
     if (rc != 0 || !res) {
         metric_inc(g_dns_metrics.error);
         snprintf(err, errcap, "cannot resolve %.128s: %s", host, gai_strerror(rc));
         if (res)
             freeaddrinfo(res);
+        /* Remembered with the words it failed with, so the next attempt
+         * inside the window is told the same thing without asking again. */
+        str_copy(e->err, sizeof(e->err), err);
+        e->addr_len   = 0;
+        e->expires_ms = now_mono_ms() + DNS_NEGATIVE_TTL_MS;
         return false;
     }
     metric_inc(g_dns_metrics.miss);
@@ -134,9 +159,6 @@ static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage 
     *out_len = res->ai_addrlen;
     freeaddrinfo(res);
 
-    dns_entry *e = &g_dns[g_dns_next++ % DNS_CACHE_SIZE];
-    str_copy(e->host, sizeof(e->host), host);
-    e->port       = port;
     e->addr       = *out;
     e->addr_len   = *out_len;
     e->expires_ms = now_mono_ms() + DNS_TTL_MS;

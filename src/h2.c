@@ -414,6 +414,11 @@ static bool pump_send(h2_client *hc, uint32_t seq)
             return false;
         }
         hc->out_sent += (size_t)w;
+        /* The deadline counts from the last byte the server took, as the
+         * HTTP/1.1 client's does: a timeout on the server's silence rather
+         * than on the whole exchange, so a large batch over a slow link is
+         * not cut off mid-upload on every attempt. */
+        hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
         if (hc->seq != seq)
             return false;
     }

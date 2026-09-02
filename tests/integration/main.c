@@ -172,6 +172,29 @@ static void show_agent_log(env *e)
     it_free_lines(&l);
 }
 
+/* Polls the agent's own log for a line containing `needle`. What a sink says
+ * about a failure is part of its contract: the assertion is that somebody
+ * reading the log at warning level -- which is the level these agents run at
+ * -- learns what happened, not merely that something did. */
+static bool agent_logged(env *e, const char *needle, int timeout_ms)
+{
+    for (int waited = 0;; waited += 100) {
+        it_lines l     = it_read_lines(e->errlog);
+        bool     found = false;
+        for (size_t i = 0; i < l.count && !found; i++)
+            found = strstr(l.line[i], needle) != nullptr;
+        it_free_lines(&l);
+        if (found)
+            return true;
+        if (waited >= timeout_ms) {
+            fprintf(stderr, "       expected the agent to log: %s\n", needle);
+            show_agent_log(e);
+            return false;
+        }
+        usleep(100 * 1000);
+    }
+}
+
 static bool expect_lines(env *e, size_t want, int timeout_ms)
 {
     if (it_wait_lines(e->out, want, timeout_ms))
@@ -2267,6 +2290,138 @@ static void scenario_es_retries_5xx(void)
     env_done(&e);
 }
 
+/* A 3xx is not a 4xx: it says nothing about the batch and everything about
+ * the url. The batch is held, and the retry line names where the server
+ * pointed. */
+static void scenario_es_holds_a_redirect(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 307);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    write_lines(log, 2, "sent to the old address");
+    CHECK(it_stub_wait_requests(&stub, 2, 15000));
+
+    char want[160];
+    snprintf(want, sizeof(want), "HTTP 307, a redirect to http://127.0.0.1:%d/elsewhere", port);
+    CHECK(agent_logged(&e, want, 5000));
+
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    it_stub_respond(&stub, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 20000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* The request timeout bounds the server's silence, not the whole exchange. A
+ * batch that takes longer than the timeout to upload -- because the link is
+ * slow, not the server -- keeps going for as long as bytes keep moving.
+ * Measured from the start of the request it was cut off mid-upload on every
+ * attempt, and a batch too large for the timeout was never delivered. */
+static void scenario_es_upload_outlasts_the_timeout(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, IT_STUB_SLOW);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    /* One batch, whole: the per-file ring is raised past the record count so
+     * the tailer is not held at 256 unacknowledged records, which would
+     * split the upload into two that each fit inside the timeout. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  inflight_per_file: 1024\n"
+               "sinks:\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: logs-k8s\n"
+               "    queue_bytes: 64MB\n"
+               "    batch_entries: 100000\n"
+               "    batch_bytes: 32MB\n"
+               "    batch_timeout: 2s\n"
+               "    timeout: 2s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [es] }\n",
+               port);
+    env_start_config(&e);
+
+    /* Four hundred lines of sixty kilobytes: twenty-four megabytes, which
+     * the stub takes at about six a second. The client's kernel swallows the
+     * first few megabytes without blocking, so this is well past that: the
+     * agent's own writes are still going three seconds in, against a
+     * two-second timeout, with never more than ten milliseconds of quiet --
+     * and once the last write lands, what the kernel still holds drains in
+     * well under the two seconds the reply then has to arrive in. */
+    static char line[60000];
+    memset(line, 'y', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\0';
+    write_lines(log, 400, line);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 400, 40000));
+    unsigned long long retries = 1;
+    CHECK(it_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", &retries));
+    CHECK_U64(retries, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A 200 whose body is not a bulk response settles nothing and the batch goes
+ * again -- and the log says what the body was, because that is the whole
+ * clue. A proxy answering in Elasticsearch's place is recognisable from the
+ * first line of what it sent back and from nothing else. */
+static void scenario_es_names_an_unreadable_response(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_set_reply(&stub, "<html><body>not elasticsearch</body></html>");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    write_lines(log, 2, "answered by something else");
+    CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 1, 10000));
+    CHECK(agent_logged(&e, "is not a bulk response", 5000));
+    CHECK(agent_logged(&e, "<html><body>not elasticsearch", 5000));
+
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    it_stub_set_reply(&stub, "{\"took\":3,\"errors\":false}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 20000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A 4xx about the request itself will fail the same way for as long as the
  * agent runs. The batch is dropped rather than retried for ever, and counted
  * so that it is not a silent loss. */
@@ -3189,6 +3344,12 @@ static void scenario_es_unresolvable_host(void)
     write_lines(log, 2, "addressed to nowhere");
 
     CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 1, 15000));
+
+    /* The attempts that follow inside the window do not ask the resolver
+     * again: a failed lookup is remembered, so a resolver that is down --
+     * the lookup that blocks the whole agent for its full timeout -- costs
+     * one stall per window rather than one per reconnect. */
+    CHECK(it_wait_metric(e.port, "logagent_dns_lookups_total{result=\"negative\"}", 1, 10000));
 
     unsigned long long dropped = 0, sent = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);
@@ -4513,6 +4674,69 @@ static void scenario_gcp_retries_5xx(void)
     unsigned long long retries = 0;
     CHECK(it_metric(e.port, "logagent_gcp_retries_total{sink=\"gcp\"}", &retries));
     CHECK(retries >= 1);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* A write that keeps failing says so, and says why, at a level an operator
+ * sees. This sink used to retry in silence: a Cloud Logging outage was a
+ * rising retry counter and nothing in the log above debug level. */
+static void scenario_gcp_says_why_it_retries(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 503);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    write_lines(log, 3, "this has to survive a 503");
+    CHECK(it_stub_wait_requests(&g.api, 2, 10000));
+    CHECK(agent_logged(&e, "sink gcp: attempt 1 for 3 entr(ies) failed (HTTP 503)", 5000));
+
+    it_stub_respond(&g.api, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 20000));
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* A redirect is held like an outage and the log names where the server
+ * pointed, as the other sinks do. */
+static void scenario_gcp_holds_a_redirect(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 301);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    write_lines(log, 2, "sent to the old address");
+    CHECK(it_stub_wait_requests(&g.api, 2, 10000));
+
+    char want[160];
+    snprintf(want, sizeof(want), "HTTP 301, a redirect to http://127.0.0.1:%d/elsewhere",
+             g.api_port);
+    CHECK(agent_logged(&e, want, 5000));
+
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    it_stub_respond(&g.api, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 20000));
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -11603,6 +11827,132 @@ static void scenario_pod_annotation_overrides_sinks(void)
     env_done(&e);
 }
 
+/* A typo in the annotation is a typo, not a request to ship nowhere. A value
+ * naming only sinks that do not exist leaves the table in charge -- and says
+ * so, because a workload whose logs quietly stopped is the failure this
+ * exists to prevent. */
+static void scenario_pod_annotation_typo_routes_by_the_table(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                     "\"items\":[{\"metadata\":{\"uid\":\"" UID_A
+                     "\",\"namespace\":\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"1\","
+                     "\"labels\":{\"app\":\"checkout\"},"
+                     "\"annotations\":{\"logagent.dev/sinks\":\"cheep\"}}}]}");
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char expensive[PATH_MAX];
+    snprintf(expensive, sizeof(expensive), "%s/expensive.ndjson", e.root);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: cheap, type: stdout, path: \"%s\" }\n"
+               "  - { name: expensive, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [cheap] }\n",
+               port, token, e.out, expensive);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    write_lines(log, 3, "where the table says");
+
+    /* The table's answer, not silence. */
+    CHECK(expect_lines(&e, 3, 8000));
+    it_wait_settled(e.out, 600, 3000);
+    CHECK_U64(it_count_lines(expensive), 0);
+    CHECK(agent_logged(&e, "names no configured sink; routing by the table", 5000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* The annotation stands in for the table's whole verdict, a drop rule
+ * included. Consulting the table first and letting its drop win would make
+ * "override whatever the table decided" true only for rules that deliver. */
+static void scenario_pod_annotation_beats_a_drop_rule(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
+                     "\"items\":[{\"metadata\":{\"uid\":\"" UID_A
+                     "\",\"namespace\":\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"1\","
+                     "\"labels\":{\"app\":\"checkout\"},"
+                     "\"annotations\":{\"logagent.dev/sinks\":\"cheap\"}}}]}");
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char expensive[PATH_MAX];
+    snprintf(expensive, sizeof(expensive), "%s/expensive.ndjson", e.root);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: cheap, type: stdout, path: \"%s\" }\n"
+               "  - { name: expensive, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {container: app}, action: drop }\n"
+               "  - { match: {}, sinks: [expensive] }\n",
+               port, token, e.out, expensive);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    write_lines(log, 3, "the pod's answer, not the table's");
+
+    CHECK(expect_lines(&e, 3, 8000));
+    it_wait_settled(e.out, 600, 3000);
+    CHECK_U64(it_count_lines(expensive), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 /* And a pod can ask for nothing at all, which is how a workload opts out
  * without anybody editing the cluster's routing table. */
 /* Setting enrich.sink_annotation to the empty string is the documented way to
@@ -12770,6 +13120,160 @@ static void scenario_loki_unlabellable_record(void)
     env_done(&e);
 }
 
+/* Loki refuses a push larger than its gRPC message limit -- 4 MiB by default
+ * -- on every attempt, and a batch is never split on retry. So the sink stops
+ * admitting records before a push could reach that size, whatever batch_bytes
+ * says: five megabytes of records under an eight-megabyte batch_bytes go as
+ * several pushes rather than as one that would never land. */
+static void scenario_loki_batch_closes_at_the_push_ceiling(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    /* The per-file ring is raised past the record count, so that nothing but
+     * the ceiling can split the batch: at its default of 256 the tailer
+     * would be held at 256 unacknowledged records and the pushes would be
+     * that size whatever the sink did. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  inflight_per_file: 4096\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 100000\n"
+               "    batch_bytes: 8MB\n"
+               "    batch_timeout: 2s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    /* Twelve hundred lines of four kilobytes: under batch_bytes, under
+     * batch_entries, and past what one push may carry. */
+    static char line[4096];
+    memset(line, 'x', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\0';
+    write_lines(log, 1200, line);
+
+    CHECK(it_stub_wait_requests(&stub, 2, 15000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1200, 20000));
+
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
+    CHECK_U64(dropped, 0);
+    /* Three pushes: the ceiling closed two of them and the timeout the tail.
+     * Without the ceiling it is one push of everything, or two if the
+     * timeout happened to land mid-read. */
+    CHECK(it_stub_requests(&stub) >= 3);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A refused credential is held, not dropped. Loki itself has no credential
+ * to refuse: a 401 is a missing tenant header, or whatever sits in front of
+ * it saying no, and what fixes either is a configuration change -- after
+ * which the records should still be here. */
+static void scenario_loki_holds_a_401(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 401));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    write_lines(log, 2, "not welcome yet");
+    CHECK(it_stub_wait_requests(&stub, 2, 15000));
+    CHECK(agent_logged(&e, "Loki refused the request with HTTP 401", 5000));
+
+    unsigned long long dropped = 1, sent = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
+    CHECK_U64(dropped, 0);
+    it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent);
+    CHECK_U64(sent, 0);
+
+    it_stub_respond(&stub, 204);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 20000));
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A redirect is about the url, not the batch. The batch is held like an
+ * outage, and the log names where the server pointed -- which is what the url
+ * in the configuration should have said, and the whole of what an operator
+ * needs to know. */
+static void scenario_loki_holds_a_redirect(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 301));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    write_lines(log, 2, "sent to the old address");
+    CHECK(it_stub_wait_requests(&stub, 2, 15000));
+
+    char want[160];
+    snprintf(want, sizeof(want), "HTTP 301, a redirect to http://127.0.0.1:%d/elsewhere", port);
+    CHECK(agent_logged(&e, want, 5000));
+
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    it_stub_respond(&stub, 204);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 20000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* An output that cannot be written must not be reported as delivered.
  *
  * fwrite only reaches stdio's buffer; fflush is the write, and its result was
@@ -13589,6 +14093,85 @@ static void scenario_otlp_status_policy(void)
     free(log);
 }
 
+/* A refused credential is held whichever setting the headers came from. With
+ * `headers` in the ConfigMap there is no file to re-read, and the batch used
+ * to be dropped on the specification's word that 401 is permanent -- so a
+ * vendor whose auth service hiccupped threw away every batch for as long as
+ * it did. The batch is right; only the header is not. */
+static void scenario_otlp_holds_a_401_with_literal_headers(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 401));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port,
+                OTLP_DEFAULTS "    compression: none\n"
+                              "    headers:\n"
+                              "      x-api-key: literal-and-wrong-for-a-moment\n");
+    env_start_config(&e);
+
+    write_lines(log, 2, "not welcome yet");
+    CHECK(it_stub_wait_requests(&stub, 2, 15000));
+    CHECK(agent_logged(&e, "refused our credentials (HTTP 401)", 5000));
+
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    it_stub_respond(&stub, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 20000));
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+/* A redirect is not on the specification's list and is not a verdict on the
+ * batch at all: an ingress that answers http with "go to https" is a url
+ * problem, and the batch waits for it to be fixed rather than being dropped.
+ * The log names where the receiver pointed. */
+static void scenario_otlp_holds_a_redirect(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 302));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, OTLP_DEFAULTS "    compression: none\n");
+    env_start_config(&e);
+
+    write_lines(log, 2, "sent to the old address");
+    CHECK(it_stub_wait_requests(&stub, 2, 15000));
+
+    char want[160];
+    snprintf(want, sizeof(want), "HTTP 302, a redirect to http://127.0.0.1:%d/elsewhere", port);
+    CHECK(agent_logged(&e, want, 5000));
+
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    it_stub_respond(&stub, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 20000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
 /* Headers from the ConfigMap and from a Secret both reach the wire, and the
  * Secret is re-read when the receiver refuses the credential. */
 static void scenario_otlp_headers(void)
@@ -13827,6 +14410,46 @@ static void scenario_otlp_grpc_status_policy(void)
     CHECK(it_stub_wait_requests(&stub, before + 2, 20000));
     it_stub_grpc_reply(&stub, 0, nullptr, 0);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 25000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+/* UNAUTHENTICATED with literal headers: held and retried, as over HTTP.
+ * There is no Secret to re-read, and that used to be the difference between
+ * holding the batch and losing it. */
+static void scenario_otlp_grpc_holds_unauthenticated_with_literal_headers(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
+    it_stub_grpc_reply(&stub, 16, nullptr, 0);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port,
+                OTLP_DEFAULTS "    transport: grpc\n"
+                              "    headers:\n"
+                              "      x-api-key: literal-and-wrong-for-a-moment\n");
+    env_start_config(&e);
+
+    write_lines(log, 2, "not welcome yet");
+    CHECK(it_stub_wait_requests(&stub, 2, 20000));
+    CHECK(agent_logged(&e, "refused our credentials (UNAUTHENTICATED", 5000));
+
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    it_stub_grpc_reply(&stub, 0, nullptr, 0);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 25000));
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
+    CHECK_U64(dropped, 0);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -15199,6 +15822,9 @@ int main(int argc, char **argv)
     test_run("backpressure does not recount", scenario_backpressure_does_not_recount);
     test_run("one read, many lines", scenario_one_read_many_lines);
     test_run("loki drops an unlabellable record", scenario_loki_unlabellable_record);
+    test_run("loki batch closes at the push ceiling", scenario_loki_batch_closes_at_the_push_ceiling);
+    test_run("loki holds a 401", scenario_loki_holds_a_401);
+    test_run("loki holds a redirect", scenario_loki_holds_a_redirect);
     test_run("loki structured metadata keys", scenario_loki_structured_metadata_keys);
     test_run("stdout sink flush failure", scenario_stdout_sink_flush_failure);
     test_run("reload off flushes an open group", scenario_reload_off_flushes_an_open_group);
@@ -15255,6 +15881,9 @@ int main(int argc, char **argv)
     test_run("otlp sink body message", scenario_otlp_body_message);
     test_run("otlp sink partial success", scenario_otlp_partial_success);
     test_run("otlp sink status policy", scenario_otlp_status_policy);
+    test_run("otlp sink holds a 401 with literal headers",
+             scenario_otlp_holds_a_401_with_literal_headers);
+    test_run("otlp sink holds a redirect", scenario_otlp_holds_a_redirect);
     test_run("otlp sink headers", scenario_otlp_headers);
     test_run("es sink delivers", scenario_es_delivers);
     test_run("es sink gzips", scenario_es_gzip);
@@ -15265,6 +15894,9 @@ int main(int argc, char **argv)
                  scenario_es_retries_only_the_rejected);
     test_run("es sink drops a rejected document", scenario_es_drops_a_rejected_document);
     test_run("es sink retries a 5xx", scenario_es_retries_5xx);
+    test_run("es sink holds a redirect", scenario_es_holds_a_redirect);
+    test_run("es sink upload outlasts the timeout", scenario_es_upload_outlasts_the_timeout);
+    test_run("es sink names an unreadable response", scenario_es_names_an_unreadable_response);
     test_run("es sink drops a 4xx", scenario_es_drops_4xx);
     test_run("es sink sends basic auth", scenario_es_basic_auth);
     test_run("es sink sends an api key", scenario_es_api_key);
@@ -15430,6 +16062,9 @@ int main(int argc, char **argv)
     test_run("route by label", scenario_route_by_label);
     test_run("full table fans correctly", scenario_full_table_fans_correctly);
     test_run("pod annotation overrides sinks", scenario_pod_annotation_overrides_sinks);
+    test_run("pod annotation typo routes by the table",
+             scenario_pod_annotation_typo_routes_by_the_table);
+    test_run("pod annotation beats a drop rule", scenario_pod_annotation_beats_a_drop_rule);
     test_run("pod annotation none drops", scenario_pod_annotation_none_drops);
     test_run("reload disables pod annotation", scenario_reload_disables_pod_annotation);
     test_run("cloud logging delivers", scenario_gcp_delivers);
@@ -15459,6 +16094,8 @@ int main(int argc, char **argv)
     test_run("cloud logging waits for credentials", scenario_gcp_waits_for_credentials);
     test_run("cloud logging refreshes its token", scenario_gcp_refreshes_token);
     test_run("cloud logging retries a 5xx", scenario_gcp_retries_5xx);
+    test_run("cloud logging says why it retries", scenario_gcp_says_why_it_retries);
+    test_run("cloud logging holds a redirect", scenario_gcp_holds_a_redirect);
     test_run("cloud logging drops a 4xx", scenario_gcp_drops_4xx);
     test_run("cloud logging retries a 401", scenario_gcp_retries_401);
     test_run("cloud logging config overrides metadata", scenario_gcp_config_overrides_metadata);
@@ -15467,6 +16104,8 @@ int main(int argc, char **argv)
     test_run("otlp over grpc plain", scenario_otlp_grpc_plain);
     test_run("otlp over grpc headers", scenario_otlp_grpc_headers);
     test_run("otlp over grpc status policy", scenario_otlp_grpc_status_policy);
+    test_run("otlp over grpc holds unauthenticated with literal headers",
+             scenario_otlp_grpc_holds_unauthenticated_with_literal_headers);
     test_run("cloud logging over grpc delivers", scenario_grpc_gcp_delivers);
     test_run("cloud logging over grpc severity", scenario_grpc_gcp_severity);
     test_run("cloud logging over grpc numbers", scenario_grpc_gcp_numbers);

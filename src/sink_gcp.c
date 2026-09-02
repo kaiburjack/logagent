@@ -52,6 +52,7 @@
 
 static constexpr unsigned GCP_BACKOFF_BASE = 500u;
 static constexpr unsigned GCP_BACKOFF_MAX  = 60000u;
+static constexpr int GCP_COMPLAIN_EVERY    = 10;
 
 /* The gRPC endpoint. The same service, the same project, the same entries --
  * the difference is entirely in how they are spelled on the wire. */
@@ -191,6 +192,7 @@ typedef struct {
     uint32_t    attempt;
     uint64_t    sent_at;
     uint64_t    next_try_ms;
+    uint64_t    batch_started_ms;
     loop_timer *timer;
 
     bool     waiting_for_token; /* so the wait is logged once, not every tick */
@@ -1465,7 +1467,12 @@ static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
     }
 }
 
-static void schedule_retry(gcp_sink *gs, uint64_t now_ms, uint64_t retry_after_ms)
+/* `why` is what the attempt came back with, on the line an operator reads:
+ * without it an outage is a rising retry counter and nothing else. The
+ * cadence is the other sinks' -- the first attempt and every tenth -- so a
+ * long outage is a line every few minutes, not a line a second. */
+static void schedule_retry(gcp_sink *gs, uint64_t now_ms, uint64_t retry_after_ms,
+                           const char *why)
 {
     gs->attempt++;
     metric_inc(gs->m_retries);
@@ -1481,6 +1488,15 @@ static void schedule_retry(gcp_sink *gs, uint64_t now_ms, uint64_t retry_after_m
     gs->state       = GCP_BACKOFF;
     gs->next_try_ms = now_ms + delay;
     arm_timer(gs, delay);
+
+    if (gs->attempt == 1 || gs->attempt % GCP_COMPLAIN_EVERY == 0)
+        log_warn("sink %s: attempt %u for %u entr(ies) failed (%s), retrying in %" PRIu64
+                 "ms (stuck for %" PRIu64 "s)",
+                 gs->base.name, gs->attempt, gs->enc_count, why, delay,
+                 (now_ms - gs->batch_started_ms) / 1000);
+    else
+        log_debug("sink %s: attempt %u for %u entr(ies) failed (%s), retrying in %" PRIu64 "ms",
+                  gs->base.name, gs->attempt, gs->enc_count, why, delay);
 }
 
 /* Cloud Logging's errors are JSON and its message says what it objected to.
@@ -1593,6 +1609,9 @@ static void gcp_done(void *ud, const http_response *r)
 
     metric_inc(gs->base.m.errors);
 
+    char        reason[384];
+    const char *why = http_response_reason(r, reason, sizeof(reason));
+
     /* 401 and 403 are not permanent the way a malformed request is: a token
      * expires, and Workload Identity bindings are edited while the agent runs.
      * They go back in the queue behind a fresh token -- which has to be asked
@@ -1646,13 +1665,9 @@ static void gcp_done(void *ud, const http_response *r)
         return;
     }
 
-    if (!r->ok)
-        log_debug("sink %s: write failed: %s", gs->base.name, r->error);
-    else
-        log_debug("sink %s: write got HTTP %d%s", gs->base.name, r->status,
-                  rejection_hint(gs, r));
-
-    schedule_retry(gs, now, r->retry_after_ms);
+    /* A 3xx lands here too: it is about the url and not the batch, and the
+     * reason names where the server pointed. */
+    schedule_retry(gs, now, r->retry_after_ms, why);
 }
 
 /* ----------------------------------------------------------------- tick -- */
@@ -1810,14 +1825,8 @@ static void grpc_done(void *ud, const grpc_response *r)
         return;
     }
 
-    if (r->ok)
-        log_debug("sink %s: Cloud Logging said %s (%s); retrying", gs->base.name,
-                  grpc_code_name(r->code), r->message);
-    else
-        log_debug("sink %s: the write did not complete (%s); retrying", gs->base.name,
-                  r->error ? r->error : "no reason given");
-
-    schedule_retry(gs, now, r->retry_after_ms);
+    char reason[384];
+    schedule_retry(gs, now, r->retry_after_ms, grpc_response_reason(r, reason, sizeof(reason)));
 }
 
 static bool gcp_tick(sink *s, uint64_t now_ms)
@@ -1930,7 +1939,8 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
         return false;
     }
 
-    gs->attempt = 0;
+    gs->attempt          = 0;
+    gs->batch_started_ms = now_ms;
     send_batch(gs, now_ms, token);
     return false;
 }

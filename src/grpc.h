@@ -95,6 +95,12 @@ typedef struct {
 
 typedef void (*grpc_done_fn)(void *ud, const grpc_response *r);
 
+/* One line saying why a call did not succeed, for the retry line a sink logs:
+ * the transport's own words when there was no verdict, the status code and
+ * the server's message when there was one. Returns `out`, or a string that
+ * outlives the response. The HTTP client offers the same for its responses. */
+const char *grpc_response_reason(const grpc_response *r, char *out, size_t cap);
+
 grpc_client *grpc_new(evloop *l, const grpc_config *cfg);
 void         grpc_free(grpc_client *gc);
 

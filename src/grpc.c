@@ -221,6 +221,15 @@ bool grpc_code_is_auth(int code)
     return code == GRPC_UNAUTHENTICATED || code == GRPC_PERMISSION_DENIED;
 }
 
+const char *grpc_response_reason(const grpc_response *r, char *out, size_t cap)
+{
+    if (!r->ok)
+        return r->error ? r->error : "no response";
+    snprintf(out, cap, "%s%s%s", grpc_code_name(r->code), r->message && r->message[0] ? ": " : "",
+             r->message ? r->message : "");
+    return out;
+}
+
 /* ------------------------------------------------------------ responses -- */
 
 static void on_h2_done(void *ud, const h2_response *hr)

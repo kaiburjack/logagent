@@ -154,6 +154,14 @@ typedef struct {
 #define IT_STUB_RESET (-1) /* close the connection without answering */
 #define IT_STUB_INTERIM (-2) /* say 100 Continue first, then answer 204 */
 #define IT_STUB_EARLY (-3) /* answer 413 off the headers, never read the body */
+/* Take the body sixty-four kilobytes every ten milliseconds behind a receive
+ * window small enough that the client has to wait for each one, then answer
+ * 200: an upload that outlasts a short request timeout while never once
+ * going quiet. Only as the status a stub is *started* with, because the
+ * window is set on the listening socket. The client's own kernel still
+ * absorbs a few megabytes before its writes block, so a body that is meant
+ * to be seen uploading slowly has to be well past that. */
+#define IT_STUB_SLOW (-4)
 
 bool it_stub_start(it_stub *s, int port, const char *dir, int status);
 
