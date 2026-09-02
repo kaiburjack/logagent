@@ -22,6 +22,7 @@
 #include "loop.h"
 #include "metrics.h"
 #include "source.h"
+#include "suites.h"
 #include "test.h"
 #include "watcher.h"
 
@@ -42,6 +43,20 @@ typedef struct {
 
     char msg[SINK_MAX][SINK_MSG];
     int  n;
+
+    /* Off, an entry is captured and never acknowledged, which leaves every
+     * position where the file was adopted -- what most of these cases want,
+     * since they are about where reading starts. On, each entry takes an
+     * in-flight slot the way the pipeline's does and is acknowledged at
+     * once, or held until ack_held() when `hold` is set: a sink that has
+     * the record but has not confirmed it yet. */
+    bool track;
+    bool hold;
+    struct {
+        source  *src;
+        uint64_t seq;
+    } held[SINK_MAX];
+    int nheld;
 } env;
 
 static bool collect(void *ud, const entry *e)
@@ -53,7 +68,28 @@ static bool collect(void *ud, const entry *e)
     memcpy(v->msg[v->n], e->msg, l);
     v->msg[v->n][l] = '\0';
     v->n++;
+
+    if (v->track) {
+        uint64_t seq;
+        if (!source_track(e->src, e->safe_end, &seq))
+            return false;
+        if (v->hold && v->nheld < SINK_MAX) {
+            v->held[v->nheld].src = e->src;
+            v->held[v->nheld].seq = seq;
+            v->nheld++;
+        } else {
+            source_ack(e->src, seq);
+        }
+    }
     return true;
+}
+
+/* The sinks catch up: everything held is acknowledged. */
+static void ack_held(env *v)
+{
+    for (int i = 0; i < v->nheld; i++)
+        source_ack(v->held[i].src, v->held[i].seq);
+    v->nheld = 0;
 }
 
 /* ------------------------------------------------------------- fixture -- */
@@ -473,17 +509,20 @@ static void test_unknown_inode_after_a_crash_reads_from_zero(void)
     env_done(&v);
 }
 
-/* A rotated-away file's position is dropped, not kept: its name is never
- * opened again, and left in the table it answered for the next file the
- * filesystem gives the inode number to -- at the same path, the next 0.log,
- * which would then be adopted at an offset belonging to a different file,
- * with everything below it skipped as already delivered. */
-static void test_a_rotated_files_position_is_forgotten(void)
+/* A rotated file's position follows the file for as long as it holds bytes
+ * no sink has acknowledged, at the last acknowledged byte, and answers for
+ * the file at its rotated name -- that is what a restart drains it from. Once
+ * everything is acknowledged the position has no consumer and goes: left in
+ * the table it would answer for the next file the filesystem gives the inode
+ * number to, at the same path the next 0.log. Kept or not, the new 0.log is
+ * another inode and is read from its first byte. */
+static void test_a_rotated_files_position_follows_the_file(void)
 {
     env v;
     env_init(&v);
+    v.track = true;
 
-    append_lines(v.log, "old", 1, 5);
+    uint64_t end = append_lines(v.log, "old", 1, 5);
     env_open(&v, false);
     pump(&v);
     CHECK_U64((uint64_t)v.n, 5);
@@ -493,24 +532,39 @@ static void test_a_rotated_files_position_is_forgotten(void)
     watcher_checkpoint(v.w);
     uint64_t off = 1;
     CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, v.log, &off));
+    CHECK_U64(off, end); /* acknowledged as it went */
 
-    /* The kubelet rotates by rename: the next scan no longer finds the inode
-     * at its name, and the file is retired. */
+    /* The kubelet rotates by rename, and the writer gets three more lines in
+     * behind the rename. A sink takes them and has not confirmed them yet. */
     char rotated[400];
     snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
     CHECK(rename(v.log, rotated) == 0);
-    watcher_scan(v.w);
-    pump(&v);
-    watcher_checkpoint(v.w);
-    CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, v.log, &off));
-
-    /* Whatever inode the new 0.log gets, it is read from its first byte. */
-    append_lines(v.log, "new", 1, 3);
+    append_lines(rotated, "late", 1, 3);
+    v.hold = true;
     watcher_scan(v.w);
     pump(&v);
     CHECK_U64((uint64_t)v.n, 8);
+    CHECK(has_message(&v, "late-3"));
+
+    watcher_checkpoint(v.w);
+    CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, rotated, &off));
+    CHECK_U64(off, end); /* kept, at the last byte a sink confirmed */
+
+    /* Whatever inode the new 0.log gets, it is read from its first byte. */
+    v.hold = false;
+    append_lines(v.log, "new", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 11);
     CHECK(has_message(&v, "new-1"));
     CHECK(has_message(&v, "new-3"));
+
+    /* The sink confirms the late lines: nothing is owed on the rotated file
+     * any more, and its position goes. */
+    ack_held(&v);
+    watcher_checkpoint(v.w);
+    CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, rotated, &off));
+    CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, v.log, &off));
 
     env_done(&v);
 }
@@ -566,7 +620,7 @@ void suite_watcher(void)
     test_run("watcher/shrink-leaves-others-alone", test_a_shrink_leaves_other_files_alone);
     test_run("watcher/unknown-inode-after-a-crash", test_unknown_inode_after_a_crash_reads_from_zero);
     test_run("watcher/first-run-at-end", test_first_run_at_end_skips_the_backlog);
-    test_run("watcher/rotated-file-position-forgotten",
-             test_a_rotated_files_position_is_forgotten);
+    test_run("watcher/rotated-file-position-follows-the-file",
+             test_a_rotated_files_position_follows_the_file);
     test_run("watcher/first-run-at-beginning", test_first_run_at_beginning_reads_everything);
 }

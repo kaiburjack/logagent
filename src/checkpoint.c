@@ -1,5 +1,6 @@
 #include "checkpoint.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -170,6 +171,39 @@ bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, const char *p
     return true;
 }
 
+/* Whether `path` is `recorded` with a rotation suffix on it: the same name up
+ * to the recorded length, then a dot. "0.log" against "0.log.20260821-120000"
+ * says yes; against "0.log2" or "10.log" it says no. */
+static bool rotated_from(const char *recorded, const char *path)
+{
+    size_t n = strlen(recorded);
+    return strncmp(recorded, path, n) == 0 && path[n] == '.';
+}
+
+bool checkpoint_lookup_rotated(const checkpoint *cp, dev_t dev, ino_t ino, const char *path,
+                               uint64_t *out_offset)
+{
+    const cp_entry *e = find(cp, dev, ino);
+    if (!e || e->skip || !e->path || !path)
+        return false;
+    if (strcmp(e->path, path) != 0 && !rotated_from(e->path, path))
+        return false;
+    *out_offset = e->offset;
+    return true;
+}
+
+bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t offset)
+{
+    cp_entry *e = find(cp, dev, ino);
+    if (!e || e->skip)
+        return false;
+    if (e->offset != offset) {
+        e->offset = offset;
+        cp->dirty = true;
+    }
+    return true;
+}
+
 void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino)
 {
     cp_entry *e = find(cp, dev, ino);
@@ -252,9 +286,51 @@ bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, const char *
     return e && e->skip && e->path && path && strcmp(e->path, path) == 0;
 }
 
+/* Where an entry's inode went when its path stopped pointing at it: the same
+ * directory, under the recorded name with a rotation suffix. The kubelet
+ * renames a log rather than copying it, so the inode is the same and the name
+ * is the old one with a timestamp on the end. Returns the new path, or
+ * nullptr when no sibling carries the inode -- the file is gone, or was
+ * replaced by a copy, which is not this file. */
+static char *rotated_name_of(const cp_entry *e)
+{
+    const char *slash = strrchr(e->path, '/');
+    if (!slash)
+        return nullptr;
+    size_t dir_len  = (size_t)(slash - e->path);
+    const char *base = slash + 1;
+    size_t base_len  = strlen(base);
+
+    char dir[PATH_MAX];
+    if (dir_len == 0 || dir_len >= sizeof(dir))
+        return nullptr;
+    memcpy(dir, e->path, dir_len);
+    dir[dir_len] = '\0';
+
+    DIR *d = opendir(dir);
+    if (!d)
+        return nullptr;
+
+    char                *found = nullptr;
+    const struct dirent *de;
+    while (!found && (de = readdir(d)) != nullptr) {
+        if (strncmp(de->d_name, base, base_len) != 0 || de->d_name[base_len] != '.')
+            continue;
+        char candidate[PATH_MAX];
+        if (snprintf(candidate, sizeof(candidate), "%s/%s", dir, de->d_name) >=
+            (int)sizeof(candidate))
+            continue;
+        struct stat st;
+        if (stat(candidate, &st) == 0 && st.st_dev == e->dev && st.st_ino == e->ino)
+            found = strdup(candidate);
+    }
+    closedir(d);
+    return found;
+}
+
 void checkpoint_gc(checkpoint *cp)
 {
-    uint32_t removed = 0;
+    uint32_t removed = 0, followed = 0;
     for (uint32_t i = 0; i < cp->count;) {
         struct stat st;
         if (stat(cp->entries[i].path, &st) == 0 && st.st_dev == cp->entries[i].dev &&
@@ -262,16 +338,32 @@ void checkpoint_gc(checkpoint *cp)
             i++;
             continue;
         }
-        /* The inode is gone or the path now points somewhere else: this
-         * position can never be useful again. */
+        /* The path points somewhere else now. A position whose inode lives on
+         * under a rotated name follows it there: that is a file the agent had
+         * not finished with when it rotated, and the position is what a
+         * restart drains it from. A skip mark does not follow -- it was about
+         * the name, and the name has moved on to a file the rules may deliver
+         * from. */
+        if (!cp->entries[i].skip) {
+            char *moved = rotated_name_of(&cp->entries[i]);
+            if (moved) {
+                free(cp->entries[i].path);
+                cp->entries[i].path = moved;
+                followed++;
+                i++;
+                continue;
+            }
+        }
+        /* The inode is gone: this position can never be useful again. */
         free(cp->entries[i].path);
         cp->entries[i] = cp->entries[cp->count - 1];
         cp->count--;
         removed++;
     }
-    if (removed) {
+    if (removed || followed) {
         cp->dirty = true;
-        log_debug("checkpoint: dropped %u stale position(s)", removed);
+        log_debug("checkpoint: dropped %u stale position(s), followed %u to a rotated name",
+                  removed, followed);
     }
 }
 

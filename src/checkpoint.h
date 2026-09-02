@@ -40,8 +40,17 @@ void        checkpoint_close(checkpoint *cp);
 bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, const char *path,
                        uint64_t *out_offset);
 
-/* Drops whatever is recorded for this inode. For a file that has been
- * rotated away or deleted: its name is never opened again, so the position
+/* The position recorded for an inode that now lives at a rotated name: the
+ * kubelet renames 0.log to 0.log.<timestamp>, so a position recorded under
+ * the first name answers for a file found under the second when the inode
+ * agrees and the recorded name is the found one's prefix at a dot. What a
+ * restart uses to pick up a file that rotated while it was down, or that it
+ * had not finished draining when it stopped. */
+bool checkpoint_lookup_rotated(const checkpoint *cp, dev_t dev, ino_t ino, const char *path,
+                               uint64_t *out_offset);
+
+/* Drops whatever is recorded for this inode. For a file that has been drained
+ * to its end, or deleted: nothing more will be read from it, so the position
  * has no consumer -- and left in the table it would answer for the next file
  * to be given the inode number, at the same path the next 0.log. */
 void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino);
@@ -50,6 +59,13 @@ void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino);
  * for the same inode is replaced: the file is being read again, so the mark has
  * already done the only thing it was for. */
 void checkpoint_update(checkpoint *cp, const source *src);
+
+/* Moves an existing entry's offset without touching its name, or does nothing
+ * and says so when there is none. For a file that has rotated away while it
+ * still holds bytes nobody has acknowledged: the source knows the file by the
+ * name it was adopted at, the table may already know it by the rotated one,
+ * and the position has to follow the file rather than the name. */
+bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t offset);
 
 /* Writes the table out if anything changed. Returns 0 on success. */
 int checkpoint_flush(checkpoint *cp);

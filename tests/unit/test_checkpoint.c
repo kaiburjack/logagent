@@ -511,9 +511,123 @@ static void test_lookup_is_matched_on_the_path(void)
     scratch_done(path);
 }
 
-/* A rotated-away file's position is dropped, and stays dropped across a
- * restart: its name is never opened again, and left behind it would answer
- * for the next file to be given the inode number at that path. */
+/* A rotated file is the same inode under the old name with a suffix -- the
+ * kubelet renames rather than copies -- and its position answers for it at
+ * that name. The position moves without the name, because the source that
+ * moves it knows the file by the name it was adopted at. */
+static void test_lookup_follows_a_rotated_name(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    update_at(cp, PATH_A, 64, 100, 4096);
+
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup_rotated(cp, 64, 100, PATH_A ".20260821-120000", &off));
+    CHECK_U64(off, 4096);
+    CHECK(checkpoint_lookup_rotated(cp, 64, 100, PATH_A, &off));
+    /* A suffix has to start at a dot, and the inode has to agree. */
+    CHECK(!checkpoint_lookup_rotated(cp, 64, 100, PATH_A "2", &off));
+    CHECK(!checkpoint_lookup_rotated(cp, 64, 101, PATH_A ".20260821-120000", &off));
+
+    CHECK(checkpoint_update_position(cp, 64, 100, 8192));
+    CHECK(checkpoint_lookup_rotated(cp, 64, 100, PATH_A ".20260821-120000", &off));
+    CHECK_U64(off, 8192);
+    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off)); /* still known by its name */
+    CHECK(!checkpoint_update_position(cp, 64, 999, 1));  /* nothing recorded: nothing moved */
+
+    /* A skip mark is not a position, at either name. */
+    checkpoint_skip(cp, 64, 100, PATH_A);
+    CHECK(!checkpoint_lookup_rotated(cp, 64, 100, PATH_A ".20260821-120000", &off));
+    CHECK(!checkpoint_update_position(cp, 64, 100, 1));
+
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* The collector follows an inode to its rotated name rather than dropping the
+ * position with the name, writes it out under the new name so a restart finds
+ * it there, and drops it once the file itself is gone. A skip mark does not
+ * follow: it was about the name, which has moved on to a file the rules may
+ * deliver from. */
+static void test_gc_follows_a_rotation(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    char dir[] = "/tmp/logagent-test-cp-dir-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    char current[600], rotated[600], marked[600], marked_rotated[600];
+    snprintf(current, sizeof(current), "%s/0.log", dir);
+    snprintf(rotated, sizeof(rotated), "%s/0.log.20260821-120000", dir);
+    snprintf(marked, sizeof(marked), "%s/1.log", dir);
+    snprintf(marked_rotated, sizeof(marked_rotated), "%s/1.log.20260821-120000", dir);
+
+    FILE *f = fopen(current, "w");
+    FILE *g = fopen(marked, "w");
+    CHECK(f != nullptr && g != nullptr);
+    if (f) {
+        fputs("some bytes\n", f);
+        fclose(f);
+    }
+    if (g)
+        fclose(g);
+    struct stat st, st_m;
+    if (stat(current, &st) != 0 || stat(marked, &st_m) != 0) {
+        test_failf(__FILE__, __LINE__, "cannot stat the scratch files");
+        return;
+    }
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    update_at(cp, current, st.st_dev, st.st_ino, 4);
+    checkpoint_skip(cp, st_m.st_dev, st_m.st_ino, marked);
+    CHECK(rename(current, rotated) == 0);
+    CHECK(rename(marked, marked_rotated) == 0);
+
+    /* Before the collector has looked, the old name answers for the rotated
+     * one on its own. */
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup_rotated(cp, st.st_dev, st.st_ino, rotated, &off));
+    CHECK_U64(off, 4);
+
+    checkpoint_gc(cp);
+    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, rotated, &off));
+    CHECK_U64(off, 4);
+    CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, current, &off));
+    CHECK(!checkpoint_skipped(cp, st_m.st_dev, st_m.st_ino, marked));
+    CHECK(!checkpoint_skipped(cp, st_m.st_dev, st_m.st_ino, marked_rotated));
+
+    /* Under the new name on disk, which is where the next start looks. */
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, rotated, &off));
+        CHECK_U64(off, 4);
+
+        /* The kubelet deletes it in the end, and the position goes with it. */
+        unlink(rotated);
+        checkpoint_gc(cp);
+        CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, rotated, &off));
+        checkpoint_close(cp);
+    }
+
+    unlink(marked_rotated);
+    rmdir(dir);
+    scratch_done(path);
+}
+
+/* A drained file's position is dropped, and stays dropped across a restart:
+ * nothing more will be read from it, and left behind it would answer for the
+ * next file to be given the inode number at that path. */
 static void test_forget_drops_a_position(void)
 {
     char path[512];
@@ -562,5 +676,7 @@ void suite_checkpoint(void)
     test_run("checkpoint/malformed_marks_are_skipped", test_malformed_marks_are_skipped);
     test_run("checkpoint/gc_collects_marks", test_gc_collects_marks);
     test_run("checkpoint/lookup_is_matched_on_the_path", test_lookup_is_matched_on_the_path);
+    test_run("checkpoint/lookup_follows_a_rotated_name", test_lookup_follows_a_rotated_name);
+    test_run("checkpoint/gc_follows_a_rotation", test_gc_follows_a_rotation);
     test_run("checkpoint/forget_drops_a_position", test_forget_drops_a_position);
 }

@@ -659,6 +659,75 @@ static bool is_current_log(const char *name)
     return n > 4 && memcmp(name + n - 4, ".log", 4) == 0;
 }
 
+/* A rotated log that is still plain text: "0.log.20260821-120000". Once the
+ * kubelet compresses one it is a different file with a different inode, and
+ * nothing the position file says can be about it. */
+static bool is_rotated_log(const char *name)
+{
+    size_t      n   = strlen(name);
+    const char *dot = strstr(name, ".log.");
+    return dot && dot[5] != '\0' && !(n > 3 && memcmp(name + n - 3, ".gz", 3) == 0);
+}
+
+/* A rotated file the position file names, with bytes past its position: one
+ * the agent was reading when it rotated and had not finished with by the time
+ * it last wrote its positions -- because it was down for the rotation, or
+ * behind on the file, or stopped with the tail still owed. It is adopted as
+ * what it is, a retired file: read from its position to its end, held for the
+ * linger, closed, and its position dropped. Nothing else about it is decided
+ * afresh -- the filters and rules said yes to it when it was 0.log, and what
+ * it holds was owed to a sink then. */
+static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
+{
+    if (find_source(w, st->st_dev, st->st_ino, nullptr))
+        return; /* being drained through the descriptor already held */
+
+    uint64_t offset;
+    if (!checkpoint_lookup_rotated(w->cp, st->st_dev, st->st_ino, path, &offset))
+        return;
+    if (offset >= (uint64_t)st->st_size)
+        return; /* nothing owed; the collector drops the position with the file */
+
+    if (w->count >= w->cfg.max_open_files) {
+        metric_inc(w->m.limit_hits);
+        return;
+    }
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno != ENOENT) {
+            log_warn("watcher: cannot open %s: %s", path, strerror(errno));
+            metric_inc(w->m.open_errors);
+        }
+        return;
+    }
+    struct stat opened;
+    if (fstat(fd, &opened) != 0 || opened.st_dev != st->st_dev || opened.st_ino != st->st_ino) {
+        close(fd);
+        return;
+    }
+
+    source *src = source_new(path, st->st_dev, st->st_ino, w->cfg.inflight_per_file);
+    if (!src) {
+        close(fd);
+        return;
+    }
+    src->fd   = fd;
+    src->seen = true;
+    source_seek(src, offset);
+    if (!push_source(w, src)) {
+        source_release(src);
+        return;
+    }
+    src->wd            = add_watch(w, path, FILE_WATCH_MASK, WATCH_FILE, src);
+    src->retired       = true;
+    src->maybe_more    = true;
+    src->idle_since_ms = now_mono_ms();
+    metric_inc(w->m.files_discovered);
+    log_info("watcher: draining %s from offset %llu: it rotated with %llu byte(s) still owed",
+             path, (unsigned long long)offset, (unsigned long long)((uint64_t)st->st_size - offset));
+}
+
 /* A directory the scan could not read for a reason other than its absence:
  * out of descriptors, out of memory, a permission somebody changed. The files
  * under it were not seen, which is not the same as gone. */
@@ -683,7 +752,10 @@ static void scan_container_dir(watcher *w, const char *dir)
 
     const struct dirent *de;
     while ((de = readdir(d)) != nullptr) {
-        if (de->d_name[0] == '.' || !is_current_log(de->d_name))
+        if (de->d_name[0] == '.')
+            continue;
+        bool current = is_current_log(de->d_name);
+        if (!current && !is_rotated_log(de->d_name))
             continue;
 
         char path[PATH_MAX];
@@ -693,7 +765,10 @@ static void scan_container_dir(watcher *w, const char *dir)
         struct stat st;
         if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
             continue;
-        adopt_file(w, path, &st);
+        if (current)
+            adopt_file(w, path, &st);
+        else
+            adopt_rotated(w, path, &st);
     }
     closedir(d);
 }
@@ -930,24 +1005,44 @@ static void on_tick_timer(void *ud)
 /* Retires sources that are drained, and frees the ones whose records have all
  * been acknowledged. */
 
+/* Whether a file still holds bytes past what every sink has acknowledged. For
+ * a rotated file that is the question of whether its position is still worth
+ * anything: a restart drains it from there, so the position is kept for as
+ * long as the answer is yes. */
+static bool has_undelivered(const source *src)
+{
+    struct stat st;
+    if (src->fd < 0 || fstat(src->fd, &st) != 0)
+        return false;
+    return (uint64_t)st.st_size > src->safe_offset;
+}
+
 /* What a file's position means now, in the table the position file is written
  * from.
  *
- * A rotated or deleted file's position has no consumer -- its name is never
- * opened again -- and is dropped. Left in the table it would answer for the
- * next file the filesystem gives the inode number to, which at the same path
- * is the next 0.log: adopted at an offset belonging to a different file, with
- * everything below that offset skipped as already delivered. A decided stop
- * takes its position with it, as a skip mark. A filter exclusion keeps it,
- * because the file is still there and a lifted filter resumes it. */
+ * A rotated file's position is kept while it still holds bytes nobody has
+ * acknowledged, and follows the file: the source knows it by the name it was
+ * adopted at, the table may already know it by the rotated one, and the
+ * offset moves without the name. That is what lets a restart pick the file up
+ * at 0.log.<timestamp> and drain what was owed from it, rather than lose the
+ * tail of every file that rotated while the agent was down or behind. Once it
+ * is drained, or deleted, the position has no consumer and is dropped: left in
+ * the table it would answer for the next file the filesystem gives the inode
+ * number to, which at the same path is the next 0.log. A decided stop takes
+ * its position with it, as a skip mark. A filter exclusion keeps it, because
+ * the file is still there and a lifted filter resumes it. */
 static void checkpoint_source(watcher *w, source *src)
 {
-    if (src->forget_position)
+    if (src->forget_position) {
         checkpoint_skip(w->cp, src->dev, src->ino, src->path);
-    else if (src->retired && !src->excluded)
-        checkpoint_forget(w->cp, src->dev, src->ino);
-    else
+    } else if (src->retired && !src->excluded) {
+        if (!has_undelivered(src))
+            checkpoint_forget(w->cp, src->dev, src->ino);
+        else if (!checkpoint_update_position(w->cp, src->dev, src->ino, src->safe_offset))
+            checkpoint_update(w->cp, src);
+    } else {
         checkpoint_update(w->cp, src);
+    }
 }
 static void reap(watcher *w)
 {

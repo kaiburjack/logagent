@@ -622,6 +622,62 @@ out:
     env_done(&e);
 }
 
+/* A file that rotates while the agent is down keeps the tail it was owed. The
+ * position follows the inode to its rotated name, the restart adopts the
+ * rotated file and drains it, and once drained the position goes -- so the
+ * restart after that replays nothing. */
+static void scenario_restart_drains_a_file_rotated_while_down(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+
+    env_start(&e, "end");
+    append_numbered(p, "pre", 1, 5);
+    if (!expect_lines(&e, 5, 8000))
+        goto out;
+    env_stop(&e); /* the position names the end of what was read */
+
+    /* While it is down: the container writes on, the kubelet rotates, and
+     * the successor file starts at the old name. */
+    append_numbered(p, "rotated", 1, 3);
+    char rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", p);
+    CHECK(rename(p, rotated) == 0);
+    append_numbered(p, "post", 1, 2);
+
+    env_start(&e, "end");
+    if (expect_lines(&e, 10, 10000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 10);
+        CHECK(has_message(&l, "rotated-1"));
+        CHECK(has_message(&l, "rotated-3"));
+        CHECK(has_message(&l, "post-1"));
+        CHECK(has_message(&l, "post-2"));
+        CHECK_U64(count_message(&l, "pre-5"), 1);
+        it_free_lines(&l);
+    }
+
+    /* Drained, closed, and its position dropped: the next restart finds
+     * nothing owed on the rotated file and resumes the successor exactly. */
+    env_stop(&e);
+    append_numbered(p, "later", 1, 1);
+    env_start(&e, "end");
+    if (expect_lines(&e, 11, 8000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 11);
+        CHECK(has_message(&l, "later-1"));
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
 static void scenario_clean_restart_resumes_exactly(void)
 {
     env e;
@@ -16030,6 +16086,8 @@ int main(int argc, char **argv)
     test_run("rotation", scenario_rotation);
     test_run("rotation late write", scenario_rotation_late_write);
     test_run("rotation without a final newline", scenario_rotation_without_a_final_newline);
+    test_run("restart drains a file rotated while down",
+             scenario_restart_drains_a_file_rotated_while_down);
     test_run("loki label set too long", scenario_loki_label_set_too_long);
     test_run("filter stops a live file", scenario_filter_stops_a_live_file);
     test_run("reload keeps borrowed config alive", scenario_reload_keeps_borrowed_config_alive);
