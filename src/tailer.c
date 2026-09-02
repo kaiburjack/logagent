@@ -10,6 +10,12 @@
 #include "phase.h"
 #include "util.h"
 
+/* How large a source's own buffer may stay once it is empty. It holds the
+ * residue of a line between reads, which is bytes; past this it held a
+ * chunk's worth while a sink was refusing, or an over-long line, and is
+ * returned rather than kept for the life of the source. */
+static constexpr size_t PENDING_KEEP = 4096;
+
 bool tailer_init(tailer *t, size_t read_chunk, size_t max_line_bytes, size_t max_record_bytes,
                  tailer_emit_fn emit, void *emit_ud)
 {
@@ -542,50 +548,55 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
     return true;
 }
 
-/* Converts buffered bytes into records. Returns false when emission was
- * refused, in which case nothing was consumed and the caller must stop. */
-static bool process_pending(tailer *t, source *src)
+/* Converts a span of bytes into records: every complete line in base[0..len),
+ * and the cut of an over-long one. `at` is the file offset of base[0], which
+ * is what the checkpoint records. Returns false when emission was refused, in
+ * which case nothing more was consumed and the caller must stop; either way
+ * *done is the offset of the first byte not consumed -- the start of a line
+ * that has not ended yet, or of the refused one, or len.
+ *
+ * A read cursor, rather than consuming each line off the front of a buffer.
+ * buf_consume memmoves everything behind what it removes, so consuming per
+ * line made one 64 KiB read of ordinary 100-byte lines do ~650 memmoves
+ * averaging 32 KiB each: quadratic in the chunk size, on the hottest loop in
+ * the agent.
+ *
+ * Nothing holds a pointer into the span across an iteration -- the emit path
+ * is synchronous and record_new copies the bytes -- which is what lets the
+ * span be the read chunk itself rather than a copy of it. */
+static bool split_lines(tailer *t, source *src, const char *base, size_t len, uint64_t at,
+                        size_t *done)
 {
-    /* A read cursor, rather than consuming each line off the front of the
-     * buffer. buf_consume memmoves everything behind what it removes, so
-     * consuming per line made one 64 KiB read of ordinary 100-byte lines do
-     * ~650 memmoves averaging 32 KiB each: quadratic in the chunk size, on the
-     * hottest loop in the agent. Compaction happens once, on the way out.
-     *
-     * Nothing holds a pointer into `pending` across an iteration -- the emit
-     * path is synchronous and record_new copies the bytes -- so the cursor is
-     * safe to leave dangling until then. */
     size_t off = 0;
     bool   ok  = true;
 
     for (;;) {
-        size_t remaining = src->pending.len - off;
+        size_t remaining = len - off;
         if (remaining == 0)
             break;
 
-        const char *base = src->pending.p + off;
-        const char *nl   = memchr(base, '\n', remaining);
+        const char *p  = base + off;
+        const char *nl = memchr(p, '\n', remaining);
         if (!nl) {
             /* No newline yet. A line longer than the cap would otherwise grow
              * the buffer without bound, so cut it here and discard the rest of
              * the line when the newline eventually shows up. */
             if (!src->skipping && remaining > t->max_line_bytes) {
-                uint64_t end_offset = src->read_offset - remaining + t->max_line_bytes;
-                if (!handle_line(t, src, base, t->max_line_bytes, end_offset, true)) {
+                if (!handle_line(t, src, p, t->max_line_bytes, at + off + t->max_line_bytes,
+                                 true)) {
                     ok = false;
                     break;
                 }
                 src->skipping = true;
-                off           = src->pending.len;
+                off           = len;
             } else if (src->skipping) {
-                off = src->pending.len;
+                off = len;
             }
             break;
         }
 
-        size_t   line_len   = (size_t)(nl - base);
-        size_t   consumed   = line_len + 1;
-        uint64_t end_offset = src->read_offset - remaining + consumed;
+        size_t line_len = (size_t)(nl - p);
+        size_t consumed = line_len + 1;
 
         if (src->skipping) {
             src->skipping = false;
@@ -593,23 +604,48 @@ static bool process_pending(tailer *t, source *src)
             continue;
         }
 
-        if (!handle_line(t, src, base, line_len, end_offset, false)) {
+        if (!handle_line(t, src, p, line_len, at + off + consumed, false)) {
             ok = false;
             break;
         }
         off += consumed;
     }
 
-    if (off > 0)
-        buf_consume(&src->pending, off);
+    *done = off;
+    return ok;
+}
 
-    /* One pathological line -- a 4 MiB JSON blob on one line -- doubles this
-     * buffer until it fits and it is never given back, on every source it
-     * happened to. The working set is one read chunk plus a residue; anything
-     * far above that was a one-off and can be returned. */
-    buf_shrink(&src->pending, 2 * t->read_chunk);
+/* Converts what the source's own buffer holds into records: a line begun in
+ * an earlier read and completed by the latest one, or what a refused line
+ * left behind. Returns false when emission was refused, in which case nothing
+ * was consumed and the caller must stop. */
+static bool process_pending(tailer *t, source *src)
+{
+    size_t done;
+    bool   ok = split_lines(t, src, src->pending.p, src->pending.len,
+                            src->read_offset - src->pending.len, &done);
+    if (done > 0)
+        buf_consume(&src->pending, done);
+
+    /* The working set is the residue of a line. A buffer that grew past that
+     * held a chunk's worth while a sink was refusing, or one pathological
+     * line -- a 4 MiB JSON blob on one line -- and is returned the moment it
+     * is empty rather than kept for the life of the source. */
+    buf_shrink(&src->pending, PENDING_KEEP);
 
     return ok;
+}
+
+/* Steps the source back over the last k bytes it read, so that the next read
+ * brings them again: what could not be taken now is treated as not yet read
+ * rather than held. */
+static void unread(source *src, size_t k)
+{
+    if (k == 0)
+        return;
+    if (lseek(src->fd, -(off_t)k, SEEK_CUR) < 0)
+        log_error("lseek rollback failed on %s: %s", src->path, strerror(errno));
+    src->read_offset -= k;
 }
 
 /* Called when read(2) reports end of file: the only place where a shrinking
@@ -675,24 +711,79 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
             return consumed;
         }
 
-        if (buf_append(&src->pending, t->chunk, (size_t)n) != 0) {
-            /* Out of memory: leave the read offset alone so these bytes are
-             * read again once there is room. */
-            log_error("out of memory buffering %s", src->path);
-            if (lseek(src->fd, -(off_t)n, SEEK_CUR) < 0)
-                log_error("lseek rollback failed on %s: %s", src->path, strerror(errno));
-            src->maybe_more = false;
-            return consumed;
+        /* The chunk's lines are split where they were read, and only what did
+         * not end in it -- the tail of a line, or a line begun in an earlier
+         * read -- passes through the source's own buffer. So what a busy file
+         * keeps between reads is the residue of a line, not a chunk: a copy
+         * of every chunk, a read chunk or two per open file, is most of what
+         * an agent would otherwise hold on a busy node. A line a sink refused
+         * waits in that buffer with the rest of its chunk, and the buffer is
+         * returned once it drains; only what the buffer cannot hold at all
+         * is unread, the descriptor and the offset stepping back over it so
+         * the next read brings it again. */
+        size_t pos = 0;
+        if (src->pending.len > 0) {
+            /* A line begun earlier: complete it in the buffer, or when this
+             * chunk has no newline either, keep gathering it there, where
+             * split_lines cuts it at max_line_bytes like any other. */
+            const char *nl = memchr(t->chunk, '\n', (size_t)n);
+            pos            = nl ? (size_t)(nl - t->chunk) + 1 : (size_t)n;
+            if (buf_append(&src->pending, t->chunk, pos) != 0) {
+                /* Out of memory: leave the read offset alone so these bytes
+                 * are read again once there is room. */
+                log_error("out of memory buffering %s", src->path);
+                if (lseek(src->fd, -(off_t)n, SEEK_CUR) < 0)
+                    log_error("lseek rollback failed on %s: %s", src->path, strerror(errno));
+                src->maybe_more = false;
+                return consumed;
+            }
         }
 
-        src->read_offset += (uint64_t)n;
-        src->eof = false;
+        uint64_t at = src->read_offset; /* of the chunk's first byte */
+        src->eof    = false;
         consumed += (size_t)n;
         metric_add(tm(t, src, TM_BYTES), (uint64_t)n);
+
+        if (pos > 0) {
+            /* The buffer ends where the completed line does, and the offsets
+             * process_pending records are taken from that end. */
+            src->read_offset = at + pos;
+            if (!process_pending(t, src)) {
+                /* Refused: the line waits in the buffer, and the rest of the
+                 * chunk joins it there. A sink that refuses is slow, and
+                 * stepping back over the rest to read it again behind that
+                 * sink doubled the reads under backpressure; the buffer is
+                 * returned once it drains. What cannot be kept is unread. */
+                src->read_offset = at + (uint64_t)n;
+                if (buf_append(&src->pending, t->chunk + pos, (size_t)n - pos) != 0) {
+                    log_error("out of memory buffering %s", src->path);
+                    unread(src, (size_t)n - pos);
+                }
+                *blocked = true;
+                return consumed;
+            }
+        }
+        src->read_offset = at + (uint64_t)n;
 
         char who[SOURCE_DESCRIBE_MAX];
         log_debug("tailer: %s: read %zd byte(s), now at offset %llu",
                   source_describe(src, who, sizeof who), n, (unsigned long long)src->read_offset);
+
+        size_t done;
+        bool   ok   = split_lines(t, src, t->chunk + pos, (size_t)n - pos, at + pos, &done);
+        size_t rest = (size_t)n - pos - done;
+        /* What did not end in the chunk, or was refused and everything after
+         * it, waits in the buffer. */
+        if (rest > 0 && buf_append(&src->pending, t->chunk + pos + done, rest) != 0) {
+            log_error("out of memory buffering %s", src->path);
+            unread(src, rest);
+            src->maybe_more = false;
+            return consumed;
+        }
+        if (!ok) {
+            *blocked = true;
+            return consumed;
+        }
     }
 }
 

@@ -28,7 +28,12 @@ static bool          g_intern_full_reported;
  * it, which for the fixed set would be a dozen label compares and on a node
  * with hundreds of containers thousands, on every switch between files. */
 static constexpr int METRICS_INDEX_SIZE = METRICS_MAX_SERIES * 2;
-static metric       *g_index[METRICS_INDEX_SIZE];
+/* A slot holds the series' number in g_series plus one, zero being empty:
+ * sixteen bits, so the index is four pages. The hash spreads series over
+ * every page of the index once there are a few hundred, and it is the pages
+ * touched that are resident. */
+static uint16_t g_index[METRICS_INDEX_SIZE];
+static_assert(METRICS_MAX_SERIES < 65535, "a series number plus one must fit the index's slot");
 
 /* FNV-1a over the family's position and each label value. A byte no value
  * carries ends each value and another stands for an absent one, so a tuple
@@ -157,7 +162,8 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
 
     uint32_t hash = series_hash(family, want);
     size_t   slot = hash & (METRICS_INDEX_SIZE - 1);
-    for (metric *m; (m = g_index[slot]) != nullptr; slot = (slot + 1) & (METRICS_INDEX_SIZE - 1)) {
+    for (uint16_t s; (s = g_index[slot]) != 0; slot = (slot + 1) & (METRICS_INDEX_SIZE - 1)) {
+        metric *m = &g_series[s - 1];
         if (m->hash != hash || m->family != family)
             continue;
         bool hit = true;
@@ -208,7 +214,7 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
     m->family     = family;
     m->value      = 0;
     m->hash       = hash;
-    g_index[slot] = m; /* the empty slot the probe above stopped on */
+    g_index[slot] = (uint16_t)(m - g_series + 1); /* the empty slot the probe above stopped on */
 
     /* Append rather than prepend so the exposition order matches the order in
      * which series appeared, which makes diffing two scrapes easier. */

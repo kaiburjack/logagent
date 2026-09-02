@@ -266,14 +266,26 @@ comma       := ,
 WRAP_SYMS   := malloc calloc realloc free strdup strndup
 WRAP_LDFLAGS := $(addprefix -Wl$(comma)--wrap=,$(WRAP_SYMS))
 # One switch for both halves, because they must agree: a link without the
-# wrap flags cannot resolve __real_malloc. WRAP=0 exists for zig's linker,
-# which refuses --wrap outright; memstat.c compiles its not-counting
-# fallback and the allocation gauges read zero rather than the build
-# failing. `override` because the static targets pass LDFLAGS on the
+# wrap flags cannot resolve __real_malloc. WRAP=0 leaves the allocator
+# unwrapped: memstat.c compiles its not-counting fallback and the allocation
+# gauges read zero. The static images count too, at a price measured on the
+# musl build as 0.7% of a Loki run's instructions -- a call layer and two
+# increments around each of the allocation and the free a line costs; a
+# byte count on top of it, through malloc_usable_size, measured 4% and is
+# not done. `override` because the static targets pass LDFLAGS on the
 # command line, which would otherwise replace rather than add.
 WRAP ?= 1
 ifeq ($(WRAP),1)
-  override CFLAGS += -DLOGAGENT_WRAP_MALLOC
+  # The compiler knows malloc, calloc, realloc and free, and among what it
+  # knows is that they touch no memory the program can see -- so a read of
+  # a counter before an allocation and one after it are the same read, and
+  # it keeps the first. With the allocator wrapped, every one of those calls
+  # writes memstat.c's counters, and the knowledge is wrong; the linker only
+  # renames the calls after the optimiser has acted on it. So they are not
+  # builtins in this build, which costs the few folds that knowledge buys
+  # and nothing the agent does.
+  override CFLAGS += -DLOGAGENT_WRAP_MALLOC -fno-builtin-malloc -fno-builtin-calloc \
+                     -fno-builtin-realloc -fno-builtin-free
   override LDFLAGS += $(WRAP_LDFLAGS)
 endif
 
@@ -739,11 +751,11 @@ RELEASE_OPT ?= -O3 $(LTO)
 # -static-pie: self-contained -- no interpreter, no shared object, which is
 # what Containerfile checks -- and the code at a random address.
 static-amd64:
-	$(MAKE) WRAP=0 BUILD=$(BUILD)/amd64 CC="$(call cross-cc,x86_64)" \
+	$(MAKE) BUILD=$(BUILD)/amd64 CC="$(call cross-cc,x86_64)" \
 	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" all
 
 static-arm64:
-	$(MAKE) WRAP=0 BUILD=$(BUILD)/arm64 CC="$(call cross-cc,aarch64)" \
+	$(MAKE) BUILD=$(BUILD)/arm64 CC="$(call cross-cc,aarch64)" \
 	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" all
 
 clean:

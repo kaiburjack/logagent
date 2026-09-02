@@ -674,8 +674,47 @@ static void test_shrunken_file_restarts(void)
     tailer_free(&t);
 }
 
+/* Lines are split from the read chunk where it was read; what a source keeps
+ * between reads is the residue of a line, not the chunk. A file that fills
+ * several chunks with whole lines therefore holds a buffer a few bytes wide,
+ * every line arrives once and in order, and a line cut by a chunk boundary
+ * arrives whole. */
+static void test_busy_file_keeps_a_residue_not_a_chunk(void)
+{
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, nullptr);
+
+    /* Sixty lines of about a hundred bytes: six read chunks of 4096, with
+     * boundaries falling inside lines. */
+    buf content = BUF_INIT;
+    for (int i = 0; i < 60; i++)
+        MUST_OK(buf_printf(&content,
+                           TS " stdout F line %02d: %s\n", i,
+                           "0123456789012345678901234567890123456789012345678901234567890"));
+    source *src = feed(&t, content.p);
+
+    CHECK_U64((uint64_t)s.n, 60);
+    for (int i = 0; i < s.n; i++) {
+        char want[16];
+        snprintf(want, sizeof want, "line %02d:", i);
+        CHECK(strncmp(s.msg[i], want, strlen(want)) == 0);
+        CHECK_U64(s.msg_len[i], 70);
+    }
+
+    /* Every line ended in a newline, so nothing is pending -- and the buffer
+     * never grew to hold a chunk on the way through. */
+    CHECK_U64(src->pending.len, 0);
+    CHECK(src->pending.cap < 1024);
+
+    buf_free(&content);
+    source_release(src);
+    tailer_free(&t);
+}
+
 void suite_tailer(void)
 {
+    test_run("tailer/busy-file-keeps-a-residue", test_busy_file_keeps_a_residue_not_a_chunk);
     test_run("tailer/partial-reassembly", test_partial_reassembles_across_reads);
     test_run("tailer/partial-streams-apart", test_partial_streams_stay_apart);
     test_run("tailer/flush-both-partials", test_flush_emits_each_streams_partial);
