@@ -590,6 +590,47 @@ static void test_golden(void)
     buf_free(&out);
 }
 
+static void test_key_candidates_by_prefix(void)
+{
+    /* A candidate is matched on its whole length and not a byte more or
+     * less, however short: the ranking looks at the first two bytes before
+     * comparing, and a one-byte candidate against a one-byte key has only
+     * the one to look at. */
+    setup();
+    g_cfg.message_keys[0]    = "m";
+    g_cfg.message_keys[1]    = "ms";
+    g_cfg.message_keys[2]    = "message";
+    g_cfg.message_key_count  = 3;
+    g_cfg.severity_keys[0]   = "l";
+    g_cfg.severity_key_count = 1;
+
+    parsed_line pl;
+    CHECK(run("{\"m\":\"one\",\"l\":\"error\"}", &pl));
+    CHECK_MEM(pl.msg, pl.msg_len, "one");
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    CHECK_U64(pl.field_count, 0);
+
+    CHECK(run("{\"ms\":\"two\"}", &pl));
+    CHECK_MEM(pl.msg, pl.msg_len, "two");
+    CHECK_U64(pl.field_count, 0);
+
+    /* Keys sharing a candidate's first bytes are fields: "mx" and "mes"
+     * beside "message", "messages" past it, "lvl" beside "l". */
+    CHECK(run("{\"mx\":\"a\",\"mes\":\"b\",\"messages\":\"c\",\"lvl\":\"d\",\"message\":\"three\"}",
+              &pl));
+    CHECK_MEM(pl.msg, pl.msg_len, "three");
+    CHECK(pl.severity == LOG_SEV_UNKNOWN);
+    check_field(&pl, "mx", "a");
+    check_field(&pl, "mes", "b");
+    check_field(&pl, "messages", "c");
+    check_field(&pl, "lvl", "d");
+    CHECK_U64(pl.field_count, 4);
+
+    /* Rank, not order: "m" outranks "message" wherever it stands. */
+    CHECK(run("{\"message\":\"later\",\"m\":\"first\"}", &pl));
+    CHECK_MEM(pl.msg, pl.msg_len, "first");
+}
+
 void suite_parse(void)
 {
     arena_init(&g_arena, 16 * 1024);
@@ -611,6 +652,7 @@ void suite_parse(void)
     test_run("parse/wrong-typed-keys", test_wrong_typed_keys);
     test_run("parse/custom-keys", test_custom_keys);
     test_run("parse/golden", test_golden);
+    test_run("parse/key-candidates-by-prefix", test_key_candidates_by_prefix);
 
     arena_free(&g_arena);
     buf_free(&g_rendered);

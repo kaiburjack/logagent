@@ -116,9 +116,54 @@ static void test_stream_names(void)
     CHECK_STR(log_stream_name(LOG_STREAM_STDERR), "stderr");
 }
 
+static void test_fast_path_lookalikes(void)
+{
+    /* The runtime's exact shape is settled at fixed offsets. These are the
+     * lines that look like it at those offsets and are not, or that are it
+     * and carry something the offsets do not see, and each must get the
+     * general parse's answer. */
+    cri_line c;
+
+    /* Three spaces after the tag: two of them are the message's. */
+    CHECK(parse(TS " stdout F   padded", &c));
+    CHECK_MEM(c.msg, c.msg_len, "  padded");
+
+    /* A thirty-byte stamp with a zone offset is still a stamp, taken with
+     * the offset applied. */
+    CHECK(parse("2026-08-21T10:00:00.1234+01:00 stdout F hi", &c));
+    CHECK_U64(c.ts_ns, TS_NS - 123456789u + 123400000u);
+    CHECK_MEM(c.msg, c.msg_len, "hi");
+
+    /* A thirty-byte stamp that is not one: refused, not read as the general
+     * shape either. */
+    CHECK(!parse("2026-08-21T09:00:00.1234567x9Z stdout F msg", &c));
+
+    /* The nanosecond stamp with an offset is thirty-five bytes, so the fixed
+     * offsets do not fit it and the general parse reads it. */
+    CHECK(parse("2026-08-21T10:00:00.123456789+01:00 stderr P hi", &c));
+    CHECK_U64(c.ts_ns, TS_NS);
+    CHECK(c.stream == LOG_STREAM_STDERR);
+    CHECK(c.partial);
+    CHECK_MEM(c.msg, c.msg_len, "hi");
+
+    /* The tag with attributes, which the fixed shape does not cover. */
+    CHECK(parse(TS " stderr P,attr body", &c));
+    CHECK(c.stream == LOG_STREAM_STDERR);
+    CHECK(c.partial);
+    CHECK_MEM(c.msg, c.msg_len, "body");
+
+    /* The fixed shape exactly, at every stream and tag. */
+    CHECK(parse(TS " stdout P x", &c) && c.stream == LOG_STREAM_STDOUT && c.partial);
+    CHECK(parse(TS " stderr F x", &c) && c.stream == LOG_STREAM_STDERR && !c.partial);
+    CHECK(parse(TS " stderr P x", &c) && c.stream == LOG_STREAM_STDERR && c.partial);
+    CHECK(!parse(TS " stdout Q x", &c));
+    CHECK(!parse(TS " STDOUT F x", &c));
+}
+
 void suite_cri(void)
 {
     test_run("cri/full-line", test_full_line);
+    test_run("cri/fast-path-lookalikes", test_fast_path_lookalikes);
     test_run("cri/stderr", test_stderr);
     test_run("cri/partial", test_partial);
     test_run("cri/empty-message", test_empty_message);

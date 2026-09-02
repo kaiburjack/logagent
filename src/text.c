@@ -1273,10 +1273,11 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         zoned  = false;
         ts_len = full;
     }
-    i = ts_len;
-
-    while (i < len && line[i] == ' ')
-        i++;
+    /* The columns Spring pads -- the level, the pid, the logger -- are skipped
+     * a word at a time, and the tokens between them found the same way: the
+     * sixteen spaces after a short logger name are two words, on every line,
+     * not sixteen byte tests. */
+    i          = swar_skip_byte(line, ts_len, len, ' ');
     size_t lvl = i;
     while (i < len && line[i] >= 'A' && line[i] <= 'Z')
         i++;
@@ -1284,8 +1285,7 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     if (i == lvl || !log_severity_parse(line + lvl, i - lvl, &sev))
         return false;
 
-    while (i < len && line[i] == ' ')
-        i++;
+    i          = swar_skip_byte(line, i, len, ' ');
     size_t pid = i;
     while (i < len && line[i] >= '0' && line[i] <= '9')
         i++;
@@ -1293,8 +1293,7 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         return false;
     size_t pid_end = i;
 
-    while (i < len && line[i] == ' ')
-        i++;
+    i = swar_skip_byte(line, i, len, ' ');
     if (i + 3 > len || memcmp(line + i, "---", 3) != 0)
         return false;
     i += 3;
@@ -1304,15 +1303,14 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     token braced[2];
     uint32_t nb = 0;
     while (nb < 2) {
-        size_t at = i;
-        while (at < len && line[at] == ' ')
-            at++;
+        size_t at = swar_skip_byte(line, i, len, ' ');
         if (at >= len || line[at] != '[')
             break;
-        const char *close = memchr(line + at, ']', len - at);
-        if (!close)
+        size_t close_at = swar_find_byte(line, at + 1, len, ']');
+        if (close_at == len)
             break;
-        const char *b = line + at + 1;
+        const char *close = line + close_at;
+        const char *b     = line + at + 1;
         size_t      n = (size_t)(close - b);
         while (n && *b == ' ') {
             b++;
@@ -1328,19 +1326,15 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     if (nb == 0)
         return false;
 
-    while (i < len && line[i] == ' ')
-        i++;
-    size_t logger = i;
-    while (i < len && line[i] != ' ')
-        i++;
+    size_t logger = swar_skip_byte(line, i, len, ' ');
+    i             = swar_find_byte(line, logger, len, ' ');
     if (i == logger)
         return false;
     size_t logger_end = i;
 
     /* The " : " between logger and message, with the logger's padding
      * already consumed above and any further padding here. */
-    while (i < len && line[i] == ' ')
-        i++;
+    i = swar_skip_byte(line, i, len, ' ');
     if (i >= len || line[i] != ':')
         return false;
     i++;

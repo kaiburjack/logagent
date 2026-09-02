@@ -193,6 +193,69 @@ static void test_json_escape_across_words(void)
     }
 }
 
+static void test_swar_helpers(void)
+{
+    /* Runs and hits at every offset of a small buffer, crossing the word
+     * boundaries, against what a byte loop answers. */
+    char s[40];
+    for (size_t run = 0; run < 24; run++) {
+        for (size_t at = 0; at + run < 32; at++) {
+            memset(s, 'x', sizeof s);
+            memset(s + at, ' ', run);
+            CHECK_U64(swar_skip_byte(s, at, 32, ' '), at + run);
+            CHECK_U64(swar_find_byte(s, 0, 32, ' '), run ? at : 32);
+            CHECK_U64(swar_find_byte(s, at + run, 32, ' '), 32);
+            CHECK_U64(swar_skip_byte(s, 32, 32, ' '), 32);
+        }
+    }
+
+    /* Exact means the lanes beside a hit stay dark: the byte above the
+     * wanted one, the byte below it, and a high byte, each next to a hit. */
+    {
+        const char    w[8] = { ' ', ' ' + 1, ' ' - 1, 'a', ' ', 0, (char)0xA0, (char)0x80 };
+        unsigned char e[8];
+        for (size_t i = 0; i < 8; i++)
+            e[i] = w[i] == ' ' ? 0x80 : 0;
+        uint64_t v, want;
+        memcpy(&v, w, 8);
+        memcpy(&want, e, 8);
+        CHECK(swar_is_byte(v, ' ') == want);
+    }
+
+    /* Eight digits fold to their number; anything that is not a digit in
+     * the word is refused, whichever lane it sits in. */
+    uint32_t n = 0;
+#if !(defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+      __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    CHECK(swar_digits8("12345678", &n) && n == 12345678u);
+    CHECK(swar_digits8("00000000", &n) && n == 0);
+    CHECK(swar_digits8("99999999", &n) && n == 99999999u);
+    CHECK(swar_digits8("00000001", &n) && n == 1);
+#endif
+    static const unsigned char BAD[] = { '/', ':', ' ', 'a', 'Z', '.', '\0', '+', '-',
+                                         0x7F, 0x80, 0xB9, 0xBA, 0xC0, 0xFF };
+    for (size_t b = 0; b < _Countof(BAD); b++) {
+        for (size_t at = 0; at < 8; at++) {
+            char d[8];
+            memcpy(d, "12345678", 8);
+            d[at] = (char)BAD[b];
+            CHECK(!swar_digits8(d, &n));
+        }
+    }
+
+    /* Every byte value alone in a word of label bytes, against the rule. */
+    for (int c = 0; c < 256; c++) {
+        char w[8];
+        memcpy(w, "aZ09__zA", 8);
+        w[3] = (char)c;
+        uint64_t v;
+        memcpy(&v, w, 8);
+        bool want = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    c == '_';
+        CHECK(swar_all_label_bytes(v) == want);
+    }
+}
+
 static void test_rfc3339_parse(void)
 {
     uint64_t ns = 0;
@@ -249,6 +312,22 @@ static void test_rfc3339_parse(void)
     CHECK(!rfc3339_parse("2026-08-21T00:00:00.", 20, &ns));
     CHECK(rfc3339_parse("2026-08-21T00:00:00.2+01:00", 27, &ns));
     CHECK_U64(ns, (T_20260821 - 3600) * 1000000000u + 200000000u);
+
+    /* The fraction's first eight digits are read as one word. A shorter
+     * fraction, and one with a byte in that word that is not a digit, go a
+     * digit at a time or are refused, with the same answers as before. */
+    CHECK(rfc3339_parse("2026-08-21T00:00:00.12345678Z", 29, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u + 123456780u);
+    CHECK(rfc3339_parse("2026-08-21T00:00:00.1234567Z", 28, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u + 123456700u);
+    CHECK(rfc3339_parse("2026-08-21T00:00:00.12345678+01:00", 34, &ns));
+    CHECK_U64(ns, (T_20260821 - 3600) * 1000000000u + 123456780u);
+    CHECK(rfc3339_parse("2026-08-21T00:00:00.000000009Z", 30, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u + 9u);
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00.1234x678Z", 29, &ns));
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00.1234\xC3" "678Z", 29, &ns));
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00.12345678", 28, &ns)); /* no zone after the word */
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00.123456789", 29, &ns));
 }
 
 static void test_rfc3339_reject(void)
@@ -898,6 +977,7 @@ void suite_util(void)
     test_run("buf/large-printf", test_buf_large_printf);
     test_run("json/escape", test_json_escape);
     test_run("json/escape-across-words", test_json_escape_across_words);
+    test_run("swar/helpers", test_swar_helpers);
     test_run("rfc3339/parse", test_rfc3339_parse);
     test_run("rfc3339/reject", test_rfc3339_reject);
     test_run("rfc3339/format", test_rfc3339_format);

@@ -648,7 +648,10 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
     static int64_t memo_wall;
 
     int64_t wall;
-    if (memo_ok && (memcmp(s, memo_prefix, sizeof(memo_prefix)) == 0 ||
+    /* Sixteen bytes and three rather than nineteen at once: a compare of a
+     * word or two the compiler turns into loads, one it cannot becomes a
+     * call to the library, and this is two calls per line of text. */
+    if (memo_ok && ((memcmp(s, memo_prefix, 16) == 0 && memcmp(s + 16, memo_prefix + 16, 3) == 0) ||
                     ((s[10] == 'T' || s[10] == 't' || s[10] == ' ') &&
                      memcmp(s, memo_prefix, 10) == 0 &&
                      memcmp(s + 11, memo_prefix + 11, 8) == 0))) {
@@ -691,7 +694,17 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
          * on every line, so it was nine integer divisions per log line. */
         static const uint32_t SCALE[9] = { 100000000u, 10000000u, 1000000u, 100000u, 10000u,
                                            1000u,      100u,      10u,      1u };
-        size_t digit = 0;
+        size_t   digit = 0;
+        uint32_t eight;
+        /* A runtime's timestamp carries nine digits, so the fraction is a
+         * word of digits and one more: the word is converted in one go and
+         * the loop takes the ninth. Anything shorter, or with a byte in the
+         * word that is not a digit, is read a digit at a time. */
+        if (len - i >= 8 && swar_digits8(s + i, &eight)) {
+            frac  = eight * 10u;
+            digit = 8;
+            i += 8;
+        }
         while (i < len && is_digit(s[i])) {
             if (digit < 9)
                 frac += (uint32_t)(s[i] - '0') * SCALE[digit];

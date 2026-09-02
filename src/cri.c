@@ -13,6 +13,35 @@ bool cri_parse(const char *line, size_t len, cri_line *out)
 {
     const char *end = line + len;
 
+    /* The shape the runtime writes is fixed: a nanosecond timestamp in UTC,
+     * thirty bytes, then " stdout F " or one of its three siblings, then the
+     * message. That is every line of every file this reads, so it is settled
+     * by a few compares at known offsets and one word compare for the stream
+     * and tag together, ahead of the general parse below, which stands for
+     * the rest: an offset zone, a tag carrying attributes, a hand-written
+     * line. A space at byte thirty is not taken on trust -- the timestamp is
+     * parsed in full, and a refusal falls through to the general parse, which
+     * gives its own answer. */
+    if (len >= 39 && line[19] == '.' && line[30] == ' ' && line[37] == ' ' &&
+        (len == 39 || line[39] == ' ')) {
+        const char *st = line + 31;
+        bool        stdout_f = memcmp(st, "stdout F", 8) == 0;
+        bool        stderr_f = memcmp(st, "stderr F", 8) == 0;
+        bool        stdout_p = memcmp(st, "stdout P", 8) == 0;
+        bool        stderr_p = memcmp(st, "stderr P", 8) == 0;
+        if (stdout_f || stderr_f || stdout_p || stderr_p) {
+            uint64_t ts_ns;
+            if (rfc3339_parse(line, 30, &ts_ns)) {
+                out->ts_ns   = ts_ns;
+                out->stream  = (stdout_f || stdout_p) ? LOG_STREAM_STDOUT : LOG_STREAM_STDERR;
+                out->partial = stdout_p || stderr_p;
+                out->msg     = len == 39 ? end : line + 40;
+                out->msg_len = len == 39 ? 0 : len - 40;
+                return true;
+            }
+        }
+    }
+
     const char *sp1 = memchr(line, ' ', len);
     if (!sp1)
         return false;

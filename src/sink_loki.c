@@ -606,12 +606,32 @@ static size_t sanitize_key(const char *k, size_t len, char *out, size_t cap)
 }
 
 /* Whether k is already a label name, and so needs no copy at all. A digit
- * disqualifies only the first byte, which is settled before the loop so the
- * loop tests one thing. */
+ * disqualifies only the first byte, which is settled before the rest so the
+ * rest is one question. Past the first byte a key long enough is tested a
+ * word at a time, the last word overlapping the one before it when the
+ * length is not a multiple -- a byte checked twice is still a label byte --
+ * and a short one, "msg" or "level", byte by byte through the table, which
+ * for a few bytes is the cheaper of the two. */
 static bool key_is_label(const char *k, size_t len)
 {
     if (len == 0 || LABEL_BYTE[(unsigned char)k[0]] != 1)
         return false;
+    if (len - 1 >= sizeof(uint64_t)) {
+        size_t i = 1;
+        for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t)) {
+            uint64_t v;
+            memcpy(&v, k + i, sizeof(v));
+            if (!swar_all_label_bytes(v))
+                return false;
+        }
+        if (i < len) {
+            uint64_t v;
+            memcpy(&v, k + len - sizeof(v), sizeof(v));
+            if (!swar_all_label_bytes(v))
+                return false;
+        }
+        return true;
+    }
     for (size_t i = 1; i < len; i++)
         if (LABEL_BYTE[(unsigned char)k[i]] == 0)
             return false;

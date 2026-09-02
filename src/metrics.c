@@ -20,6 +20,42 @@ static size_t        g_series_count;
 static bool          g_series_full_reported;
 static bool          g_intern_full_reported;
 
+/* Series are found through an index on their family and label values: open
+ * addressing over twice the series table, so it is never more than half
+ * full, and never deleted from, because a series lives until metrics_reset()
+ * clears the index with everything else. Each family also keeps its list, in
+ * the order its series appeared, for the exposition; a lookup does not walk
+ * it, which for the fixed set would be a dozen label compares and on a node
+ * with hundreds of containers thousands, on every switch between files. */
+static constexpr int METRICS_INDEX_SIZE = METRICS_MAX_SERIES * 2;
+static metric       *g_index[METRICS_INDEX_SIZE];
+
+/* FNV-1a over the family's position and each label value. A byte no value
+ * carries ends each value and another stands for an absent one, so a tuple
+ * is told from every other tuple its bytes could also spell. */
+static uint32_t series_hash(const metric_family *family, const char *const *want)
+{
+    uint32_t h   = 2166136261u;
+    uint32_t fam = (uint32_t)(family - g_families);
+    for (unsigned i = 0; i < sizeof(fam); i++) {
+        h ^= (fam >> (8 * i)) & 0xffu;
+        h *= 16777619u;
+    }
+    for (unsigned i = 0; i < METRIC_MAX_LABELS; i++) {
+        if (!want[i]) {
+            h ^= 0xffu;
+            h *= 16777619u;
+            continue;
+        }
+        for (const unsigned char *p = (const unsigned char *)want[i]; *p; p++) {
+            h ^= *p;
+            h *= 16777619u;
+        }
+        h *= 16777619u; /* the terminator: xor with zero, then the step */
+    }
+    return h;
+}
+
 /* Label values are interned. Series are never retired, so their values live
  * for the life of the registry -- and they repeat: every family a file feeds
  * carries the same namespace, pod, container and application strings. One
@@ -119,7 +155,11 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
     for (unsigned i = 0; i < label_count; i++)
         want[i] = label_values[i];
 
-    for (metric *m = family->series; m; m = m->next) {
+    uint32_t hash = series_hash(family, want);
+    size_t   slot = hash & (METRICS_INDEX_SIZE - 1);
+    for (metric *m; (m = g_index[slot]) != nullptr; slot = (slot + 1) & (METRICS_INDEX_SIZE - 1)) {
+        if (m->hash != hash || m->family != family)
+            continue;
         bool hit = true;
         for (unsigned i = 0; i < METRIC_MAX_LABELS && hit; i++)
             hit = same_label(m->label_values[i], want[i]);
@@ -165,8 +205,10 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
     }
 
     g_series_count++;
-    m->family = family;
-    m->value  = 0;
+    m->family     = family;
+    m->value      = 0;
+    m->hash       = hash;
+    g_index[slot] = m; /* the empty slot the probe above stopped on */
 
     /* Append rather than prepend so the exposition order matches the order in
      * which series appeared, which makes diffing two scrapes easier. */
@@ -284,6 +326,7 @@ void metrics_reset(void)
     g_interned_count    = 0;
     memset(g_series, 0, sizeof(g_series));
     memset(g_families, 0, sizeof(g_families));
+    memset(g_index, 0, sizeof(g_index));
     g_series_count         = 0;
     g_family_count         = 0;
     g_series_full_reported = false;

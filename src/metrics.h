@@ -45,6 +45,7 @@ struct metric {
     metric_family *family;
     const char    *label_values[METRIC_MAX_LABELS]; /* interned; the registry owns them */
     uint64_t       value;
+    uint32_t       hash; /* of the family and the label values; the registry's index key */
 };
 
 struct metric_family {

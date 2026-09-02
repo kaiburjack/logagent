@@ -146,9 +146,13 @@ static uint32_t key_rank(const char *const *keys, uint32_t count, const char *ke
         /* Hoisted out of the loop below: for a key that is not one of these --
          * which is nearly every key of nearly every line -- the first byte
          * settles it, and paying the loop's setup to learn that was most of
-         * what this function cost. A zero-length key matches nothing, and
-         * reads the terminator of a string the arena always terminates. */
-        if (k[0] != key[0])
+         * what this function cost. The second settles most of what shares a
+         * first: "level" against "lvl", "msg" against "message". A byte
+         * always follows the key -- a key borrowed from the line is followed
+         * by its closing quote, a decoded one by the arena's terminator -- so
+         * a zero-length key reads that byte, matches nothing, and a one-byte
+         * key is compared on its one byte and the candidate's end. */
+        if (k[0] != key[0] || (key_len > 1 && k[1] != key[1]))
             continue;
         size_t j = 1;
         while (j < key_len && k[j] != '\0' && k[j] == key[j])

@@ -221,9 +221,84 @@ static void test_global_label(void)
     metrics_reset();
 }
 
+static void test_series_index(void)
+{
+    metrics_reset();
+
+    /* Tuples whose bytes could spell each other stay apart: the index hashes
+     * values with a stop after each and a mark for an absent one. */
+    static const char *const KEYS[3] = { "a", "b", "c" };
+    metric_family *f = metrics_definev("logagent_test_tuples", METRIC_COUNTER, "Tuples.", KEYS, 3);
+    const char *t1[3] = { "ab", "c", nullptr };
+    const char *t2[3] = { "a", "bc", nullptr };
+    const char *t3[3] = { "a", nullptr, "bc" };
+    const char *t4[3] = { nullptr, "a", "bc" };
+    const char *t5[3] = { "", "abc", nullptr };
+    const char *t6[3] = { "abc", "", nullptr };
+    metric *m1 = metrics_seriesv(f, t1, 3);
+    metric *m2 = metrics_seriesv(f, t2, 3);
+    metric *m3 = metrics_seriesv(f, t3, 3);
+    metric *m4 = metrics_seriesv(f, t4, 3);
+    metric *m5 = metrics_seriesv(f, t5, 3);
+    metric *m6 = metrics_seriesv(f, t6, 3);
+    CHECK(m1 && m2 && m3 && m4 && m5 && m6);
+    CHECK(m1 != m2 && m1 != m3 && m1 != m4 && m1 != m5 && m1 != m6);
+    CHECK(m2 != m3 && m2 != m4 && m2 != m5 && m2 != m6);
+    CHECK(m3 != m4 && m3 != m5 && m3 != m6 && m4 != m5 && m4 != m6 && m5 != m6);
+    CHECK(metrics_seriesv(f, t1, 3) == m1 && metrics_seriesv(f, t4, 3) == m4);
+    CHECK(metrics_seriesv(f, t5, 3) == m5 && metrics_seriesv(f, t6, 3) == m6);
+
+    /* The same tuple under another family is another series. */
+    metric_family *g =
+        metrics_definev("logagent_test_tuples_too", METRIC_COUNTER, "Tuples.", KEYS, 3);
+    metric *g1 = metrics_seriesv(g, t1, 3);
+    CHECK(g1 && g1 != m1);
+    CHECK(metrics_seriesv(g, t1, 3) == g1);
+    CHECK(metrics_seriesv(f, t1, 3) == m1);
+
+    /* Many series, then each found again from a fresh copy of its values --
+     * the lookup compares bytes, not pointers -- and listed in the order they
+     * appeared, which the exposition depends on. */
+    enum { MANY = 600 };
+    static char    names[MANY][16];
+    static metric *made[MANY];
+    for (unsigned i = 0; i < MANY; i++) {
+        snprintf(names[i], sizeof names[i], "pod-%u", i);
+        const char *v[3] = { names[i], i % 2 ? "x" : nullptr, "c" };
+        made[i]          = metrics_seriesv(f, v, 3);
+        CHECK(made[i] != nullptr);
+    }
+    for (unsigned i = 0; i < MANY; i++) {
+        char copy[16];
+        snprintf(copy, sizeof copy, "pod-%u", i);
+        const char *v[3] = { copy, i % 2 ? "x" : nullptr, "c" };
+        CHECK(metrics_seriesv(f, v, 3) == made[i]);
+    }
+    const metric *m = f->series;
+    for (unsigned skip = 0; skip < 6 && m; skip++)
+        m = m->next;
+    for (unsigned i = 0; i < MANY; i++) {
+        CHECK(m == made[i]);
+        m = m ? m->next : nullptr;
+    }
+    CHECK(m == nullptr);
+
+    /* A reset empties the index with the table: a lookup afterwards creates
+     * afresh rather than handing back a series the reset threw away. */
+    metric_add(m1, 7);
+    metrics_reset();
+    f = metrics_definev("logagent_test_tuples", METRIC_COUNTER, "Tuples.", KEYS, 3);
+    metric *again = metrics_seriesv(f, t1, 3);
+    CHECK(again != nullptr);
+    CHECK_U64(again ? again->value : 1, 0);
+
+    metrics_reset();
+}
+
 void suite_metrics(void)
 {
     test_run("metrics/counter-unlabelled", test_counter_unlabelled);
+    test_run("metrics/series-index", test_series_index);
     test_run("metrics/global-label", test_global_label);
     test_run("metrics/labelled-series", test_labelled_series);
     test_run("metrics/define-idempotent", test_define_is_idempotent);

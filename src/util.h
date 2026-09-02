@@ -334,4 +334,100 @@ static inline size_t swar_first(uint64_t mask)
 #endif
 }
 
+/* An exact mask of the lanes holding byte c: a lane lights only for its own
+ * byte, so the whole mask can be read, not just its lowest lane. Two
+ * operations dearer than swar_has_byte, which is why the scanners that only
+ * ever ask where the first hit is keep the cheaper one. */
+static inline uint64_t swar_is_byte(uint64_t v, unsigned char c)
+{
+    uint64_t x = v ^ (SWAR_ONES * c);
+    return ~(((x & ~SWAR_HIGHS) + ~SWAR_HIGHS) | x | ~SWAR_HIGHS);
+}
+
+/* The index of the first byte at or past i that is not c, or len. A run of
+ * padding -- the columns a log format aligns -- is skipped a word at a time
+ * while a whole word remains, then a byte at a time. */
+static inline size_t swar_skip_byte(const char *s, size_t i, size_t len, unsigned char c)
+{
+    while (len - i >= sizeof(uint64_t)) {
+        uint64_t v;
+        memcpy(&v, s + i, sizeof(v));
+        uint64_t other = ~swar_is_byte(v, c) & SWAR_HIGHS;
+        if (other)
+            return i + swar_first(other);
+        i += sizeof(uint64_t);
+    }
+    while (i < len && (unsigned char)s[i] == c)
+        i++;
+    return i;
+}
+
+/* The index of the first byte c at or past i, or len. memchr answers the
+ * same question and wins past a few dozen bytes; below that its setup is the
+ * cost, and a token ends within a word or two. */
+static inline size_t swar_find_byte(const char *s, size_t i, size_t len, unsigned char c)
+{
+    while (len - i >= sizeof(uint64_t)) {
+        uint64_t v;
+        memcpy(&v, s + i, sizeof(v));
+        uint64_t m = swar_has_byte(v, c);
+        if (m)
+            return i + swar_first(m);
+        i += sizeof(uint64_t);
+    }
+    while (i < len && (unsigned char)s[i] != c)
+        i++;
+    return i;
+}
+
+/* Eight ASCII digits as the number they spell, or false if any of the eight
+ * bytes is not a digit. The digit test is lane-wise: adding 0x46 lifts any
+ * byte past '9' into its high bit, subtracting '0' borrows any byte below it
+ * into its high bit. A carry out of a lane can only push the lane above it
+ * over, never rescue it, so a non-digit is always refused and a digit beside
+ * a high byte occasionally is; the caller's byte loop then gives the same
+ * answer for those. The fold to a number pairs lanes three times: digits to
+ * pairs, pairs to quads, quads to the whole. That reads the first digit from
+ * the lowest lane, which is the little-endian order; on the other order the
+ * fold is not attempted and the byte loop stands. */
+static inline bool swar_digits8(const char *s, uint32_t *out)
+{
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    (void)s;
+    (void)out;
+    return false;
+#else
+    uint64_t v;
+    memcpy(&v, s, sizeof(v));
+    if (((v + 0x4646464646464646ull) | (v - 0x3030303030303030ull)) & SWAR_HIGHS)
+        return false;
+    v -= 0x3030303030303030ull;
+    v = (v * 10 + (v >> 8)) & 0x00FF00FF00FF00FFull;
+    v = (v * 100 + (v >> 16)) & 0x0000FFFF0000FFFFull;
+    v = (v * 10000 + (v >> 32)) & 0xFFFFFFFFull;
+    *out = (uint32_t)v;
+    return true;
+#endif
+}
+
+/* Whether every byte of the word is a letter, a digit or an underscore: the
+ * bytes a Prometheus or Loki label name may carry past its first. The three
+ * ranges are tested with the lane's own high bit as a guard, so a borrow
+ * cannot leave its lane: after ORing 0x80 into a lane below 0x80, taking lo
+ * away leaves the high bit set exactly when the byte was at least lo, and
+ * taking hi + 1 away leaves it set exactly when the byte was past hi. Case is
+ * folded first for the letters, which maps nothing else into their range. */
+static inline bool swar_all_label_bytes(uint64_t v)
+{
+    if (v & SWAR_HIGHS)
+        return false; /* a byte past ASCII is never a label byte */
+    uint64_t g     = v | SWAR_HIGHS;
+    uint64_t digit = (g - SWAR_ONES * '0') & ~(g - SWAR_ONES * ('9' + 1));
+    uint64_t f     = v | SWAR_ONES * 0x20 | SWAR_HIGHS;
+    uint64_t alpha = (f - SWAR_ONES * 'a') & ~(f - SWAR_ONES * ('z' + 1));
+    uint64_t under = swar_is_byte(v, '_');
+    return ((digit | alpha | under) & SWAR_HIGHS) == SWAR_HIGHS;
+}
+
 #endif /* LOGAGENT_UTIL_H */
