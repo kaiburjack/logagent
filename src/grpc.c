@@ -129,12 +129,15 @@ static void percent_decode(char *dst, size_t cap, const char *src)
     size_t            out   = 0;
 
     for (const char *p = src; *p && out + 1 < cap; p++) {
-        if (p[0] == '%' && p[1] && p[2] && strchr(HEX, p[1]) && strchr(HEX, p[2])) {
-            unsigned hi = (unsigned)(strchr(HEX, p[1]) - HEX);
-            unsigned lo = (unsigned)(strchr(HEX, p[2]) - HEX);
-            hi          = hi > 15 ? hi - 6 : hi;
-            lo          = lo > 15 ? lo - 6 : lo;
-            dst[out++]  = (char)((hi << 4) | lo);
+        /* Each nibble looked up once. strchr finds the terminator too, which
+         * is why the two bytes are checked for being there first. */
+        const char *hi = p[0] == '%' && p[1] && p[2] ? strchr(HEX, p[1]) : nullptr;
+        const char *lo = hi ? strchr(HEX, p[2]) : nullptr;
+        if (hi && lo) {
+            unsigned h = (unsigned)(hi - HEX), l = (unsigned)(lo - HEX);
+            h          = h > 15 ? h - 6 : h;
+            l          = l > 15 ? l - 6 : l;
+            dst[out++] = (char)((h << 4) | l);
             p += 2;
             continue;
         }

@@ -1201,7 +1201,6 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
          * Pairs only: whoever writes the object owns the braces, because a
          * record's own label_fields go inside the same one. */
         gs->lbl_memo.len = 0;
-        bool        any  = false;
         const char *node = node_of(gs);
         if (is_grpc(gs)) {
             /* Complete map entries, which concatenate: protobuf has no object
@@ -1219,6 +1218,7 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
                     return false;
             }
         } else {
+            bool any = false;
             if (*node) {
                 if (put_kv(&gs->lbl_memo, "compute.googleapis.com/resource_name", node) != 0)
                     return false;

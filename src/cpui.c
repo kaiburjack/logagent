@@ -590,8 +590,7 @@ static void put_lc_item(void *ud, const lcstore_item *it)
     }
     w->first = false;
 
-    bool ok = true;
-    ok      = ok && buf_puts(w->b, "{\"namespace\":") == 0;
+    bool ok = buf_puts(w->b, "{\"namespace\":") == 0;
     ok      = ok && put_json_string(w->b, it->ns, strlen(it->ns));
     ok      = ok && buf_puts(w->b, ",\"name\":") == 0;
     ok      = ok && put_json_string(w->b, it->name, strlen(it->name));
@@ -625,10 +624,9 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
      * means. */
     uint32_t rules = ov ? config_overlay_rule_count(ov) : 0;
 
-    bool ok = true;
     buf_reset(b);
     TRY(buf_puts(b, "{\"controlPlane\":{\"pod\":"));
-    ok = ok && put_json_string(b, ui->pod_name, strlen(ui->pod_name));
+    bool ok = put_json_string(b, ui->pod_name, strlen(ui->pod_name));
     TRY(buf_puts(b, ",\"version\":"));
     ok = ok && put_json_string(b, LOGAGENT_VERSION, strlen(LOGAGENT_VERSION));
     TRY(buf_printf(b, ",\"uptimeSeconds\":%llu}",
@@ -835,7 +833,7 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
     TRY(buf_puts(b, ",\"fields\":["));
     {
         const char *names[64];
-        uint32_t    n = text_access_log_fields(names, LA_ARRAY_LEN(names));
+        uint32_t    n = text_access_log_fields(names, _Countof(names));
         for (uint32_t i = 0; i < n; i++) {
             if (i)
                 TRY(buf_putc(b, ','));
@@ -882,7 +880,7 @@ static const survey *pickers(cpui *ui, uint64_t now)
 static bool build_state(cpui *ui, buf *b)
 {
     cpserver_subscriber subs[512];
-    uint32_t nsubs = ui->fanout ? cpserver_subscribers(ui->fanout, subs, LA_ARRAY_LEN(subs)) : 0;
+    uint32_t nsubs = ui->fanout ? cpserver_subscribers(ui->fanout, subs, _Countof(subs)) : 0;
 
     /* Owned here, because emit_state has a way out on every buffer append and
      * cannot free anything on all of them. */
@@ -1013,7 +1011,7 @@ static bool document_ok(cpui *ui, const char *text, size_t len, char *err, size_
     }
 
     cpserver_subscriber subs[512];
-    uint32_t nsubs = ui->fanout ? cpserver_subscribers(ui->fanout, subs, LA_ARRAY_LEN(subs)) : 0;
+    uint32_t nsubs = ui->fanout ? cpserver_subscribers(ui->fanout, subs, _Countof(subs)) : 0;
     config  *sinkcfg = known_sinks(ui, subs, nsubs);
     *sinks_checked   = sinkcfg != nullptr;
 
@@ -1320,7 +1318,7 @@ static http_route_result on_explain(void *ud, const http_request *r, http_conn *
      * the explanation says the rule routes nowhere -- the one answer worse than
      * no answer, because it is confident and wrong. */
     cpserver_subscriber subs[512];
-    uint32_t nsubs   = ui->fanout ? cpserver_subscribers(ui->fanout, subs, LA_ARRAY_LEN(subs)) : 0;
+    uint32_t nsubs   = ui->fanout ? cpserver_subscribers(ui->fanout, subs, _Countof(subs)) : 0;
     config  *sinkcfg = known_sinks(ui, subs, nsubs);
 
     char            err[CONFIG_ERROR_MAX] = { 0 };
@@ -1601,7 +1599,7 @@ cpui *cpui_new(evloop *loop, const cpui_config *cfg)
         .max_conns      = CPUI_MAX_CONNS,
         .max_body_bytes = CPUI_MAX_BODY,
         .routes         = ui->routes,
-        .route_count    = LA_ARRAY_LEN(ui->routes),
+        .route_count    = _Countof(ui->routes),
         .what           = "the web interface",
     };
     ui->http = http_server_start_cfg(loop, &scfg);

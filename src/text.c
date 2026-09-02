@@ -829,15 +829,13 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
      * trusted from the position alone because this parser knows the format;
      * the pipeline applies the same map to a lifted status or response_code
      * field when no parser read a level (parse_severity_from_fields). */
-    if (tok[2].len >= 1) {
-        char c = tok[2].s[0];
-        if (c == '5')
-            out->severity = LOG_SEV_ERROR;
-        else if (c == '4')
-            out->severity = LOG_SEV_WARN;
-        else if (c == '2' || c == '3')
-            out->severity = LOG_SEV_INFO;
-    }
+    char c = tok[2].s[0];
+    if (c == '5')
+        out->severity = LOG_SEV_ERROR;
+    else if (c == '4')
+        out->severity = LOG_SEV_WARN;
+    else if (c == '2' || c == '3')
+        out->severity = LOG_SEV_INFO;
 
     out->msg     = line;
     out->msg_len = len;
@@ -905,7 +903,7 @@ static bool ngx_access_time(const char *s, size_t len, uint64_t *out_ns)
     if (s[11] != ':' || !ngx_two(s + 12, &hh) || s[14] != ':' || !ngx_two(s + 15, &mm) ||
         s[17] != ':' || !ngx_two(s + 18, &ss) || s[20] != ' ')
         return false;
-    if ((s[21] != '+' && s[21] != '-') || len < 26)
+    if (s[21] != '+' && s[21] != '-')
         return false;
     int oh, om;
     if (!ngx_two(s + 22, &oh) || !ngx_two(s + 24, &om))
