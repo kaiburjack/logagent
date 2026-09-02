@@ -178,7 +178,7 @@ static void test_rejects(void)
         "logs-%{}",           /* names nothing */
         "a%{pod}b%{pod}c%{pod}d%{pod}e%{pod}f%{pod}g%{pod}h%{pod}i%{pod}", /* too many */
     };
-    for (size_t i = 0; i < sizeof(BAD) / sizeof(BAD[0]); i++) {
+    for (size_t i = 0; i < _Countof(BAD); i++) {
         err[0] = '\0';
         CHECK(!es_index_compile(&ix, BAD[i], err, sizeof(err)));
         /* Every refusal says why, because this one is read in a config file. */
@@ -194,7 +194,7 @@ static void test_vocabulary_matches_labels(void)
 {
     const char *NAMES[] = { "namespace", "pod",     "container", "node", "stream",
                             "pod_uid",   "app",     "instance",  "component" };
-    for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
+    for (size_t i = 0; i < _Countof(NAMES); i++) {
         CHECK(sink_label_bit_named(NAMES[i]) != 0);
 
         char tmpl[64];
@@ -367,7 +367,7 @@ static void test_bulk_refuses_what_it_cannot_match(void)
         { "errors is absent", "{\"took\":1}", 2 },
     };
 
-    for (size_t i = 0; i < sizeof(BAD) / sizeof(BAD[0]); i++) {
+    for (size_t i = 0; i < _Countof(BAD); i++) {
         memset(v, 0xee, sizeof(v));
         if (es_bulk_read(BAD[i].body, strlen(BAD[i].body), BAD[i].expected, v, &out))
             test_failf(__FILE__, __LINE__, "\"%s\" was accepted", BAD[i].what);

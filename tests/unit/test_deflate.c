@@ -207,7 +207,7 @@ static void test_odd_sizes(void)
         src[i] = (char)('a' + (i % 26) + (i / 1000 % 3));
     static const size_t SIZES[] = { 5, 31, 32, 33, 127, 128, 129, 255, 257, 511,
                                     1023, 1024, 1025, 32767, 32768, 32769, 65535, 65536, 70000 };
-    for (size_t i = 0; i < sizeof(SIZES) / sizeof(SIZES[0]); i++)
+    for (size_t i = 0; i < _Countof(SIZES); i++)
         round_trip(src, SIZES[i], __LINE__);
     free(src);
 }

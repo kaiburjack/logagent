@@ -40,7 +40,7 @@ static void classify_all(const multiline_rule *r, const char *const *lines, size
 #define CHECK_SHAPE(rule, lines, want)                            \
     do {                                                          \
         char shape_[64];                                          \
-        classify_all((rule), (lines), LA_ARRAY_LEN(lines), shape_); \
+        classify_all((rule), (lines), _Countof(lines), shape_); \
         CHECK_STR(shape_, (want));                                \
     } while (0)
 

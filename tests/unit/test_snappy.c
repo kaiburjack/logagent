@@ -84,7 +84,7 @@ static void test_literal_length_forms(void)
         data[i] = (char)(x >> 24);
     }
 
-    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+    for (size_t i = 0; i < _Countof(sizes); i++) {
         char what[32];
         snprintf(what, sizeof(what), "random %zu", sizes[i]);
         round_trip(what, data, sizes[i]);

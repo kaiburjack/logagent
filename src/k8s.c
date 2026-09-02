@@ -451,7 +451,7 @@ static void start_list(k8s *k, uint64_t now_ms)
     }
 
     http_header hdrs[2];
-    size_t      nh = auth_headers(k, hdrs, LA_ARRAY_LEN(hdrs));
+    size_t      nh = auth_headers(k, hdrs, _Countof(hdrs));
 
     k->state = K8S_LISTING;
     if (!http_request(k->http, "GET", path, hdrs, nh, nullptr, 0, list_done, k))
@@ -594,7 +594,7 @@ static void start_watch(k8s *k, uint64_t now_ms)
                  k->path, k->node, k->resource_version);
 
     http_header hdrs[2];
-    size_t      nh = auth_headers(k, hdrs, LA_ARRAY_LEN(hdrs));
+    size_t      nh = auth_headers(k, hdrs, _Countof(hdrs));
 
     buf_reset(&k->stream);
     k->state = K8S_WATCHING;

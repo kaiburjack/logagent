@@ -249,7 +249,7 @@ static void start_read(cpstore *s, uint64_t now_ms)
     }
 
     http_header hdrs[3];
-    size_t      nh = auth_headers(s, hdrs, LA_ARRAY_LEN(hdrs), false);
+    size_t      nh = auth_headers(s, hdrs, _Countof(hdrs), false);
 
     s->state        = CPS_READING;
     s->next_poll_ms = now_ms + s->poll_ms;
@@ -360,7 +360,7 @@ bool cpstore_put(cpstore *s, const char *text, size_t len, cpstore_done_fn done,
     }
 
     http_header hdrs[3];
-    size_t      nh = auth_headers(s, hdrs, LA_ARRAY_LEN(hdrs), true);
+    size_t      nh = auth_headers(s, hdrs, _Countof(hdrs), true);
 
     s->put_done = done;
     s->put_ud   = ud;

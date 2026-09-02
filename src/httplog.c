@@ -51,7 +51,7 @@ static void http_fields_index(void)
     static bool ready;
     if (ready)
         return;
-    for (size_t k = 0; k < LA_ARRAY_LEN(HTTP_FIELDS); k++)
+    for (size_t k = 0; k < _Countof(HTTP_FIELDS); k++)
         HF_FIRST[(unsigned char)HTTP_FIELDS[k].name[0]] |= (uint16_t)(1u << k);
     ready = true;
 }

@@ -46,7 +46,7 @@ static const char *intern(const char *s)
     if (n > INTERN_SLAB)
         return nullptr; /* longer than a slab has no business being a label */
     if (g_intern_slab_count == 0 || g_intern_slab_used + n > INTERN_SLAB) {
-        if (g_intern_slab_count == sizeof(g_intern_slabs) / sizeof(g_intern_slabs[0]))
+        if (g_intern_slab_count == _Countof(g_intern_slabs))
             return nullptr;
         char *slab = malloc(INTERN_SLAB);
         if (!slab)

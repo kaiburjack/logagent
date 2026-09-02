@@ -18,7 +18,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         return 0;
 
     static const text_mode MODES[] = { TEXT_NONE, TEXT_LOGFMT, TEXT_ISTIO, TEXT_ENVOY };
-    text_mode              mode    = MODES[data[0] % (sizeof(MODES) / sizeof(MODES[0]))];
+    text_mode              mode    = MODES[data[0] % (_Countof(MODES))];
 
     cri_line cl;
     if (!cri_parse((const char *)data + 1, size - 1, &cl))

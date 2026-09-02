@@ -248,7 +248,7 @@ static void test_merge_can_place_a_rule_out_of_reach(void)
 
     route_rule out[8];
     uint32_t   n = 0;
-    CHECK(route_merge(&cfg, &o, out, LA_ARRAY_LEN(out), &n));
+    CHECK(route_merge(&cfg, &o, out, _Countof(out), &n));
     CHECK_U64(n, 3);
 
     /* The catch-all at 200 is reached first, so the override at 999 never is.

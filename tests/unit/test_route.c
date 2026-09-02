@@ -550,9 +550,9 @@ static void test_severity_thresholds(void)
     static const log_severity SCALE[] = { LOG_SEV_TRACE, LOG_SEV_DEBUG, LOG_SEV_INFO,
                                           LOG_SEV_NOTICE, LOG_SEV_WARN, LOG_SEV_ERROR,
                                           LOG_SEV_FATAL };
-    for (size_t t = 0; t < LA_ARRAY_LEN(SCALE); t++) {
+    for (size_t t = 0; t < _Countof(SCALE); t++) {
         match_rule m = { .min_severity = SCALE[t] };
-        for (size_t v = 0; v < LA_ARRAY_LEN(SCALE); v++) {
+        for (size_t v = 0; v < _Countof(SCALE); v++) {
             route_input in = rec(LOG_STREAM_STDOUT, SCALE[v], nullptr, 0);
             bool        want = v >= t;
             if (match_rule_matches(&m, &in, nullptr) != want)

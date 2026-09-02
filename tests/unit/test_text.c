@@ -502,7 +502,7 @@ static void test_every_voice_after_every_other(void)
 
     /* The chain's own answers first: the baseline every hinted run below
      * must reproduce. */
-    for (size_t b = 0; b < LA_ARRAY_LEN(V); b++) {
+    for (size_t b = 0; b < _Countof(V); b++) {
         parsed_line pl = { 0 };
         arena_reset(a);
         text_mode won = text_detect(a, &cfg, V[b].line, strlen(V[b].line), &pl, TEXT_NONE);
@@ -513,8 +513,8 @@ static void test_every_voice_after_every_other(void)
         CHECK(pl.matched && pl.severity == V[b].sev);
     }
 
-    for (size_t h = 0; h < LA_ARRAY_LEN(V); h++) {
-        for (size_t b = 0; b < LA_ARRAY_LEN(V); b++) {
+    for (size_t h = 0; h < _Countof(V); h++) {
+        for (size_t b = 0; b < _Countof(V); b++) {
             parsed_line pl = { 0 };
             arena_reset(a);
             text_mode won =
@@ -531,7 +531,7 @@ static void test_every_voice_after_every_other(void)
 
     /* Bare prose after every voice. */
     const char *prose = "   Hello! just some words with no format at all";
-    for (size_t h = 0; h < LA_ARRAY_LEN(V); h++) {
+    for (size_t h = 0; h < _Countof(V); h++) {
         parsed_line pl = { 0 };
         pl.msg     = prose;
         pl.msg_len = strlen(prose);
@@ -1596,7 +1596,7 @@ static void test_mode_names_round_trip(void)
         TEXT_NEXTJS, TEXT_VARNISH, TEXT_KLOG,  TEXT_NATS,   TEXT_REDIS,
         TEXT_ZEROLOG, TEXT_HAPROXY, TEXT_NODE, TEXT_GO,     TEXT_AUTO,
     };
-    for (size_t i = 0; i < LA_ARRAY_LEN(MODES); i++) {
+    for (size_t i = 0; i < _Countof(MODES); i++) {
         text_mode back;
         CHECK(text_mode_from_name(text_mode_name(MODES[i]), &back));
         CHECK(back == MODES[i]);

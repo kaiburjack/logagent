@@ -599,12 +599,12 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r)
          * line clickable from a trace. One that is not a trace id -- wrong
          * length, not hex, all zeroes -- stays an ordinary attribute rather
          * than being dropped or written as a broken link. */
-        if (!have_trace && name_in(TRACE_KEYS, LA_ARRAY_LEN(TRACE_KEYS), f.key, f.key_len) &&
+        if (!have_trace && name_in(TRACE_KEYS, _Countof(TRACE_KEYS), f.key, f.key_len) &&
             otlp_hex_id(f.val, f.val_len, trace, sizeof(trace))) {
             have_trace = true;
             continue;
         }
-        if (!have_span && name_in(SPAN_KEYS, LA_ARRAY_LEN(SPAN_KEYS), f.key, f.key_len) &&
+        if (!have_span && name_in(SPAN_KEYS, _Countof(SPAN_KEYS), f.key, f.key_len) &&
             otlp_hex_id(f.val, f.val_len, span, sizeof(span))) {
             have_span = true;
             continue;

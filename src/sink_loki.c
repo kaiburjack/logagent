@@ -724,7 +724,7 @@ static bool identity_metadata(loki_sink *ls, const record *r)
         ls->id_serial != r->src->serial || ls->id_stream != r->stream) {
         ls->id_src      = nullptr; /* poisoned until the build below succeeds */
         ls->id_memo.len = 0;
-        for (size_t i = 0; i < LA_ARRAY_LEN(FACTS); i++) {
+        for (size_t i = 0; i < _Countof(FACTS); i++) {
             if (ls->label_mask & FACTS[i].bit)
                 continue; /* already a stream label */
             if (!FACTS[i].value || !*FACTS[i].value)
@@ -1324,7 +1324,7 @@ static void loki_destroy(sink *s)
     buf_free(&ls->raw);
     buf_free(&ls->packed);
     buf_free(&ls->id_memo);
-    for (size_t i = 0; i < LA_ARRAY_LEN(ls->sev_memo); i++)
+    for (size_t i = 0; i < _Countof(ls->sev_memo); i++)
         buf_free(&ls->sev_memo[i]);
     free(ls);
 }

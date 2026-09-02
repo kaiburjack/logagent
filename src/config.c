@@ -308,7 +308,7 @@ static const struct {
 
 uint32_t sink_label_bit_named(const char *name)
 {
-    for (size_t i = 0; i < LA_ARRAY_LEN(known); i++) {
+    for (size_t i = 0; i < _Countof(known); i++) {
         if (strcmp(known[i].name, name) == 0)
             return known[i].bit;
     }
@@ -333,7 +333,7 @@ static bool bind_labels(binder *b, yaml_node *map, const char *path, uint32_t *o
             return false;
         }
         uint32_t bit = 0;
-        for (size_t k = 0; k < LA_ARRAY_LEN(known); k++)
+        for (size_t k = 0; k < _Countof(known); k++)
             if (strcmp(name, known[k].name) == 0)
                 bit = known[k].bit;
         if (!bit) {
@@ -805,7 +805,7 @@ static bool bind_workload(binder *b, yaml_node *map, enrich_config *en)
         { WL_INSTANCE, "instance", "enrich.workload.instance" },
         { WL_COMPONENT, "component", "enrich.workload.component" },
     };
-    for (size_t i = 0; i < LA_ARRAY_LEN(DIMS); i++)
+    for (size_t i = 0; i < _Countof(DIMS); i++)
         if (!bind_fallbacks(b, n, DIMS[i].key, DIMS[i].path, &en->workload[DIMS[i].dim]))
             return false;
     return true;
@@ -1737,7 +1737,7 @@ static bool bind_sinks(binder *b, yaml_node *root)
                 for (unsigned d = 0; d < WL_COUNT && !bad; d++)
                     if (strcmp(s->label_fields[k], WORKLOAD_KEYS[d]) == 0)
                         bad = s->label_fields[k];
-                for (size_t j = 0; j < LA_ARRAY_LEN(TAKEN) && !bad; j++)
+                for (size_t j = 0; j < _Countof(TAKEN) && !bad; j++)
                     if (strcmp(s->label_fields[k], TAKEN[j]) == 0)
                         bad = s->label_fields[k];
                 if (bad) {
@@ -2023,11 +2023,11 @@ config *config_defaults(void)
         const char *const  *labels;
         size_t              count;
     } DEFAULTS[] = {
-        { WL_APP, APP, LA_ARRAY_LEN(APP) },
-        { WL_INSTANCE, INSTANCE, LA_ARRAY_LEN(INSTANCE) },
-        { WL_COMPONENT, COMPONENT, LA_ARRAY_LEN(COMPONENT) },
+        { WL_APP, APP, _Countof(APP) },
+        { WL_INSTANCE, INSTANCE, _Countof(INSTANCE) },
+        { WL_COMPONENT, COMPONENT, _Countof(COMPONENT) },
     };
-    for (size_t d = 0; d < LA_ARRAY_LEN(DEFAULTS); d++) {
+    for (size_t d = 0; d < _Countof(DEFAULTS); d++) {
         label_fallbacks *f = &c->enrich.workload[DEFAULTS[d].dim];
         for (size_t i = 0; i < DEFAULTS[d].count; i++)
             f->labels[f->count++] = DEFAULTS[d].labels[i];
@@ -2996,7 +2996,7 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
           "control_plane.agent_config.poll" },
     };
 
-    for (size_t i = 0; i < LA_ARRAY_LEN(fixed); i++) {
+    for (size_t i = 0; i < _Countof(fixed); i++) {
         if (fixed[i].changed) {
             if (errcap)
                 snprintf(err, errcap, "%s cannot be changed without a restart", fixed[i].what);
@@ -3066,7 +3066,7 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
             { a->max_push_bytes != b->max_push_bytes, "max_push_bytes" },
             { a->timeout_ms != b->timeout_ms, "timeout" },
         };
-        for (size_t k = 0; k < LA_ARRAY_LEN(settings); k++) {
+        for (size_t k = 0; k < _Countof(settings); k++) {
             if (settings[k].changed) {
                 if (errcap)
                     snprintf(err, errcap,

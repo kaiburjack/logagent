@@ -82,7 +82,7 @@ static void add_entry(buf *b, int i)
 
     size_t p;
     pb_begin_big(b, 6, &p);
-    for (size_t k = 0; k < sizeof(KEYS) / sizeof(KEYS[0]); k++) {
+    for (size_t k = 0; k < _Countof(KEYS); k++) {
         size_t f, v;
         pb_begin(b, 1, &f);
         pb_string(b, 1, KEYS[k]);

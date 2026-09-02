@@ -336,7 +336,7 @@ static bool split_accessor(char *ident, accessor *acc, const char **key)
         { "field", 5, ACC_FIELD },
     };
 
-    for (size_t i = 0; i < LA_ARRAY_LEN(PLAIN); i++) {
+    for (size_t i = 0; i < _Countof(PLAIN); i++) {
         if (strcmp(ident, PLAIN[i].name) == 0) {
             *acc = PLAIN[i].acc;
             *key = nullptr;
@@ -344,7 +344,7 @@ static bool split_accessor(char *ident, accessor *acc, const char **key)
         }
     }
 
-    for (size_t i = 0; i < LA_ARRAY_LEN(PREFIXED); i++) {
+    for (size_t i = 0; i < _Countof(PREFIXED); i++) {
         char  *p = ident;
         size_t      n = PREFIXED[i].len;
         if (strncmp(p, PREFIXED[i].prefix, n) != 0)

@@ -124,7 +124,7 @@ struct watcher {
     struct {
         dev_t dev;
         ino_t ino;
-    } self_files[LA_ARRAY_LEN(((watcher_config *)0)->self_fds)];
+    } self_files[_Countof(((watcher_config *)0)->self_fds)];
     unsigned self_file_count;
 
     struct {
@@ -1223,7 +1223,7 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     /* Resolve our own output files before anything is scanned. Only regular
      * files matter: in a container, stdout is a pipe to the runtime and cannot
      * collide with anything on disk. */
-    for (unsigned i = 0; i < cfg->self_fd_count && i < LA_ARRAY_LEN(w->self_files); i++) {
+    for (unsigned i = 0; i < cfg->self_fd_count && i < _Countof(w->self_files); i++) {
         struct stat st;
         if (fstat(cfg->self_fds[i], &st) == 0 && S_ISREG(st.st_mode)) {
             w->self_files[w->self_file_count].dev = st.st_dev;

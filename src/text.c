@@ -403,12 +403,12 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
 
     token chunk[4];
     uint32_t n = 0;
-    for (size_t i = 0; i <= body_len && n < LA_ARRAY_LEN(chunk);) {
+    for (size_t i = 0; i <= body_len && n < _Countof(chunk);) {
         /* The last slot takes everything that is left. Splitting into it as
          * usual and then stopping would drop the remainder of the line from
          * the message entirely -- which is what happens to any istio line
          * whose message contains a tab of its own. */
-        bool        last = n + 1 == LA_ARRAY_LEN(chunk);
+        bool        last = n + 1 == _Countof(chunk);
         const char *tab  = last ? nullptr : memchr(body + i, '\t', body_len - i);
         size_t      end  = tab ? (size_t)(tab - body) : body_len;
         chunk[n].s      = body + i;
@@ -694,9 +694,9 @@ static const envoy_field ENVOY_FIELDS[] = {
 uint32_t text_access_log_fields(const char **out, uint32_t cap)
 {
     uint32_t n = 0;
-    for (size_t i = 0; i < LA_ARRAY_LEN(ENVOY_REQUEST_FIELDS) && n < cap; i++)
+    for (size_t i = 0; i < _Countof(ENVOY_REQUEST_FIELDS) && n < cap; i++)
         out[n++] = ENVOY_REQUEST_FIELDS[i].name;
-    for (size_t i = 0; i < LA_ARRAY_LEN(ENVOY_FIELDS) && n < cap; i++) {
+    for (size_t i = 0; i < _Countof(ENVOY_FIELDS) && n < cap; i++) {
         if (ENVOY_FIELDS[i].name)
             out[n++] = ENVOY_FIELDS[i].name;
     }
@@ -812,8 +812,8 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
     }
 
     const envoy_field *table = n >= 16 ? ENVOY_FIELDS : ENVOY_FIELDS_VANILLA;
-    uint32_t table_len = n >= 16 ? (uint32_t)LA_ARRAY_LEN(ENVOY_FIELDS)
-                                 : (uint32_t)LA_ARRAY_LEN(ENVOY_FIELDS_VANILLA);
+    uint32_t table_len = n >= 16 ? (uint32_t)_Countof(ENVOY_FIELDS)
+                                 : (uint32_t)_Countof(ENVOY_FIELDS_VANILLA);
     for (uint32_t i = 2; i < n && i < table_len; i++) {
         if (!table[i].name || tok[i].len == 0)
             continue;
@@ -1136,7 +1136,7 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
         { "alert", LOG_SEV_FATAL }, { "emerg", LOG_SEV_FATAL },
     };
     log_severity sev   = LOG_SEV_UNKNOWN;
-    for (size_t k = 0; k < LA_ARRAY_LEN(LEVELS); k++) {
+    for (size_t k = 0; k < _Countof(LEVELS); k++) {
         if (lvl_len == strlen(LEVELS[k].name) &&
             memcmp(line + lvl, LEVELS[k].name, lvl_len) == 0) {
             sev = LEVELS[k].sev;
@@ -1176,7 +1176,7 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
     for (size_t at = i; at + 3 < len; at++) {
         if (line[at] != ',' || line[at + 1] != ' ')
             continue;
-        for (size_t k = 0; k < LA_ARRAY_LEN(TAIL); k++) {
+        for (size_t k = 0; k < _Countof(TAIL); k++) {
             size_t klen = TAIL[k].len;
             if ((claimed & (1u << k)) || line[at + 2] != TAIL[k].name[0])
                 continue;
@@ -1398,7 +1398,7 @@ static const struct {
 
 static bool varnish_level(const char *s, size_t len, log_severity *sev, size_t *skip)
 {
-    for (size_t k = 0; k < LA_ARRAY_LEN(VARNISH_LEVELS); k++) {
+    for (size_t k = 0; k < _Countof(VARNISH_LEVELS); k++) {
         size_t n = VARNISH_LEVELS[k].len;
         if (len < n + 1 || memcmp(s, VARNISH_LEVELS[k].name, n) != 0 || s[n] != ':')
             continue;
@@ -1489,7 +1489,7 @@ static bool parse_nextjs_line(arena *scratch, const json_parse_config *cfg, cons
     while (i < len && line[i] == ' ')
         i++;
 
-    for (size_t k = 0; k < LA_ARRAY_LEN(NEXT_GLYPHS); k++) {
+    for (size_t k = 0; k < _Countof(NEXT_GLYPHS); k++) {
         size_t gl = NEXT_GLYPHS[k].len;
         if (i + gl >= len || memcmp(line + i, NEXT_GLYPHS[k].bytes, gl) != 0)
             continue;
@@ -1605,7 +1605,7 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
     };
     log_severity sev   = LOG_SEV_INFO;
     bool         found = false;
-    for (size_t t = 0; t < LA_ARRAY_LEN(LVL) && !found; t++) {
+    for (size_t t = 0; t < _Countof(LVL) && !found; t++) {
         if (memcmp(line + i, LVL[t].tag, 3) == 0) {
             sev   = LVL[t].sev;
             found = true;
@@ -1775,7 +1775,7 @@ static bool node_nest(arena *scratch, const json_parse_config *cfg, const char *
 
     log_severity sev   = LOG_SEV_INFO;
     bool         found = false;
-    for (size_t t = 0; t < LA_ARRAY_LEN(LEVELS) && !found; t++) {
+    for (size_t t = 0; t < _Countof(LEVELS) && !found; t++) {
         if (i + LEVELS[t].len <= len && memcmp(line + i, LEVELS[t].name, LEVELS[t].len) == 0 &&
             (i + LEVELS[t].len == len || line[i + LEVELS[t].len] == ' ')) {
             sev = LEVELS[t].sev;
@@ -1857,7 +1857,7 @@ static bool node_pino_pretty(arena *scratch, const json_parse_config *cfg, const
     };
     log_severity sev   = LOG_SEV_INFO;
     bool         found = false;
-    for (size_t t = 0; t < LA_ARRAY_LEN(LEVELS) && !found; t++) {
+    for (size_t t = 0; t < _Countof(LEVELS) && !found; t++) {
         if (i + LEVELS[t].len < len && memcmp(line + i, LEVELS[t].name, LEVELS[t].len) == 0 &&
             line[i + LEVELS[t].len] == ' ') {
             sev = LEVELS[t].sev;
@@ -1905,7 +1905,7 @@ static bool node_morgan_dev(arena *scratch, const json_parse_config *cfg, const 
                                            "PATCH",  "OPTIONS", "TRACE", "CONNECT" };
     size_t i = 0, m = 0;
     bool   found = false;
-    for (size_t t = 0; t < LA_ARRAY_LEN(METHODS) && !found; t++) {
+    for (size_t t = 0; t < _Countof(METHODS) && !found; t++) {
         size_t ml = strlen(METHODS[t]);
         if (len > ml + 1 && memcmp(line, METHODS[t], ml) == 0 && line[ml] == ' ') {
             m     = ml;
@@ -2135,7 +2135,7 @@ static bool haproxy_diag(arena *scratch, const json_parse_config *cfg, const cha
     size_t       i   = 0;
     log_severity sev = LOG_SEV_INFO;
     bool         found = false;
-    for (size_t t = 0; t < LA_ARRAY_LEN(LABELS) && !found; t++) {
+    for (size_t t = 0; t < _Countof(LABELS) && !found; t++) {
         if (len > LABELS[t].len + 2 && memcmp(line + 1, LABELS[t].name, LABELS[t].len) == 0 &&
             line[1 + LABELS[t].len] == ']') {
             sev = LABELS[t].sev;
@@ -2391,7 +2391,7 @@ static bool haproxy_controller(arena *scratch, const json_parse_config *cfg, con
     };
     log_severity sev   = LOG_SEV_INFO;
     bool         found = false;
-    for (size_t t = 0; t < LA_ARRAY_LEN(LEVELS) && !found; t++) {
+    for (size_t t = 0; t < _Countof(LEVELS) && !found; t++) {
         if (i + LEVELS[t].len < len && memcmp(line + i, LEVELS[t].name, LEVELS[t].len) == 0 &&
             line[i + LEVELS[t].len] == ' ') {
             sev = LEVELS[t].sev;
@@ -2494,7 +2494,7 @@ static bool parse_nats_line(arena *scratch, const json_parse_config *cfg, const 
     };
     log_severity sev   = LOG_SEV_INFO;
     bool         found = false;
-    for (size_t t = 0; t < LA_ARRAY_LEN(TAGS) && !found; t++) {
+    for (size_t t = 0; t < _Countof(TAGS) && !found; t++) {
         if (memcmp(line + i + 2, TAGS[t].tag, 3) == 0) {
             sev   = TAGS[t].sev;
             found = true;
@@ -2835,7 +2835,7 @@ bool text_mode_from_name(const char *name, text_mode *out)
         { "go", TEXT_GO },
         { "auto", TEXT_AUTO },
     };
-    for (size_t i = 0; i < LA_ARRAY_LEN(NAMES); i++) {
+    for (size_t i = 0; i < _Countof(NAMES); i++) {
         if (strcmp(name, NAMES[i].name) == 0) {
             *out = NAMES[i].mode;
             return true;

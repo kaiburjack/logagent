@@ -64,7 +64,7 @@ static void bench(const char *name, const redact_rule *r, const char *line)
 int main(void)
 {
     redact_rule r = { 0 };
-    for (size_t i = 0; i < LA_ARRAY_LEN(KEYS); i++)
+    for (size_t i = 0; i < _Countof(KEYS); i++)
         r.keys[r.key_count++] = KEYS[i];
     r.shapes = REDACT_SHAPE_BEARER | REDACT_SHAPE_JWT | REDACT_SHAPE_AWS_KEY |
                REDACT_SHAPE_GCP_KEY | REDACT_SHAPE_PEM;

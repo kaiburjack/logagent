@@ -324,7 +324,7 @@ static char *flatten_names(const json_value *pod, uint32_t max_count, uint32_t *
         return nullptr;
 
     buf b = BUF_INIT;
-    for (size_t l = 0; l < LA_ARRAY_LEN(LISTS); l++) {
+    for (size_t l = 0; l < _Countof(LISTS); l++) {
         const json_value *arr = json_object_get(spec, LISTS[l]);
         if (!arr || arr->kind != JSON_ARRAY)
             continue;

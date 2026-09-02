@@ -1026,7 +1026,7 @@ static int stub_metadata_body(const it_stub *s, const char *path, unsigned token
         { "/computeMetadata/v1/instance/zone", "projects/424242/zones/europe-west3-a" },
     };
 
-    for (size_t i = 0; i < sizeof(FACTS) / sizeof(FACTS[0]); i++)
+    for (size_t i = 0; i < _Countof(FACTS); i++)
         if (strcmp(path, FACTS[i].path) == 0)
             return snprintf(out, cap, "%s", FACTS[i].body);
 

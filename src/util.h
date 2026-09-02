@@ -35,7 +35,6 @@
  * inside is a format, not an attacker-supplied string. */
 #define LA_VPRINTF(fmt_idx)         [[gnu::format(printf, fmt_idx, 0)]]
 
-#define LA_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 #define LA_MIN(a, b)    ((a) < (b) ? (a) : (b))
 #define LA_MAX(a, b)    ((a) > (b) ? (a) : (b))
 

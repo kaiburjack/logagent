@@ -184,7 +184,7 @@ static void test_severity_spellings(void)
         { "{\"severity\":\"CRITICAL\"}", LOG_SEV_FATAL },
     };
 
-    for (size_t i = 0; i < LA_ARRAY_LEN(CASES); i++) {
+    for (size_t i = 0; i < _Countof(CASES); i++) {
         CHECK(run(CASES[i].doc, &pl));
         CHECK(pl.severity == CASES[i].want);
     }
@@ -411,7 +411,7 @@ static void test_severity_from_fields(void)
         { FLD("response_code", "[REDACTED]") },
         { FLD("status", "100") },     { FLD("statuses", "500") },
     };
-    for (size_t i = 0; i < LA_ARRAY_LEN(no); i++) {
+    for (size_t i = 0; i < _Countof(no); i++) {
         sev = LOG_SEV_UNKNOWN;
         CHECK(!parse_severity_from_fields(&no[i].f, 1, &sev));
         CHECK(sev == LOG_SEV_UNKNOWN); /* a refusal touches nothing */

@@ -116,7 +116,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 "two different answers about one record");
     FUZZ_ASSERT(memcmp(again, slot, sizeof(slot)) == 0, "two different slot sets");
 
-    for (size_t w = 0; w < sizeof(mask.w) / sizeof(mask.w[0]); w++)
+    for (size_t w = 0; w < _Countof(mask.w); w++)
         sink_u64(mask.w[w]);
     record_release(r);
     return 0;

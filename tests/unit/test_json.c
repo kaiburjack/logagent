@@ -185,7 +185,7 @@ static void test_rejections(void)
         "\"\\q\"",   "{\"a\":1} trailing",   "[1 2]",      "\"raw\nnewline\"",
     };
 
-    for (size_t i = 0; i < sizeof(BAD) / sizeof(BAD[0]); i++)
+    for (size_t i = 0; i < _Countof(BAD); i++)
         CHECK(parse(BAD[i]) == nullptr);
 }
 

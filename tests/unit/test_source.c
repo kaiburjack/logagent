@@ -696,7 +696,7 @@ static void test_severity_vocabulary(void)
         { "emergency", LOG_SEV_FATAL }, { "panic", LOG_SEV_FATAL },
     };
 
-    for (size_t i = 0; i < sizeof(WORDS) / sizeof(WORDS[0]); i++) {
+    for (size_t i = 0; i < _Countof(WORDS); i++) {
         const char *w = WORDS[i].word;
         size_t      n = strlen(w);
         log_severity v;

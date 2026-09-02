@@ -36,7 +36,7 @@ int main(void)
         { "cpustat", suite_cpustat },
     };
 
-    for (size_t i = 0; i < sizeof(suites) / sizeof(suites[0]); i++) {
+    for (size_t i = 0; i < _Countof(suites); i++) {
         printf("%s\n", suites[i].name);
         suites[i].fn();
     }

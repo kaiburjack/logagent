@@ -303,7 +303,7 @@ static void test_rfc3339_roundtrip(void)
         "2026-08-21T09:15:42.123456789Z", "2038-01-19T03:14:08.000000000Z",
         "2106-02-07T06:28:16.000000000Z", "2200-12-31T00:00:00.000000000Z",
     };
-    for (size_t i = 0; i < LA_ARRAY_LEN(stamps); i++) {
+    for (size_t i = 0; i < _Countof(stamps); i++) {
         uint64_t ns = 0;
         CHECK(rfc3339_parse(stamps[i], strlen(stamps[i]), &ns));
         char out[32];
@@ -650,7 +650,7 @@ static void test_url_roundtrip(void)
     static const char *CASES[] = {
         "loki", "loki,gcp", "a b", "a+b", "a%b", "a=b&c", "\xc3\xa9", "",
     };
-    for (size_t i = 0; i < LA_ARRAY_LEN(CASES); i++) {
+    for (size_t i = 0; i < _Countof(CASES); i++) {
         char enc[256], dec[256];
         CHECK(url_escape_query(enc, sizeof(enc), CASES[i]));
         CHECK(url_unescape(dec, sizeof(dec), enc, strlen(enc)));
@@ -758,7 +758,7 @@ static void test_base64_decode(void)
         { "Zm9v", "foo" },    { "Zm9vYg==", "foob" }, { "Zm9vYmE=", "fooba" },
         { "Zm9vYmFy", "foobar" },
     };
-    for (size_t i = 0; i < sizeof(OK) / sizeof(OK[0]); i++) {
+    for (size_t i = 0; i < _Countof(OK); i++) {
         ssize_t n = base64_decode(out, sizeof(out), OK[i].in, strlen(OK[i].in));
         CHECK_U64((uint64_t)(n < 0 ? 0 : n), strlen(OK[i].want));
         if (n > 0)
@@ -814,7 +814,7 @@ static void test_base64_encode(void)
         { "foo", "Zm9v" },    { "foob", "Zm9vYg==" }, { "fooba", "Zm9vYmE=" },
         { "foobar", "Zm9vYmFy" },
     };
-    for (size_t i = 0; i < sizeof(OK) / sizeof(OK[0]); i++) {
+    for (size_t i = 0; i < _Countof(OK); i++) {
         ssize_t n = base64_encode(out, sizeof(out), OK[i].in, strlen(OK[i].in));
         CHECK_U64((uint64_t)(n < 0 ? 0 : n), strlen(OK[i].want));
         CHECK_STR(out, OK[i].want);

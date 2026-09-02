@@ -20,11 +20,11 @@ void parse_config_defaults(json_parse_config *cfg)
 static const char *const TIME[] = { "time", "ts", "timestamp", "@timestamp", "t" };
     static const char *const MSG[]  = { "msg", "message", "log" };
 
-    for (size_t i = 0; i < LA_ARRAY_LEN(SEV); i++)
+    for (size_t i = 0; i < _Countof(SEV); i++)
         cfg->severity_keys[cfg->severity_key_count++] = SEV[i];
-    for (size_t i = 0; i < LA_ARRAY_LEN(TIME); i++)
+    for (size_t i = 0; i < _Countof(TIME); i++)
         cfg->time_keys[cfg->time_key_count++] = TIME[i];
-    for (size_t i = 0; i < LA_ARRAY_LEN(MSG); i++)
+    for (size_t i = 0; i < _Countof(MSG); i++)
         cfg->message_keys[cfg->message_key_count++] = MSG[i];
 
     cfg->lift_fields     = true;

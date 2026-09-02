@@ -330,7 +330,7 @@ bool es_field_reserved(const char *name)
      * carry as fields. */
     if (name[0] == '_')
         return true;
-    for (size_t i = 0; i < LA_ARRAY_LEN(RESERVED); i++)
+    for (size_t i = 0; i < _Countof(RESERVED); i++)
         if (strcmp(name, RESERVED[i]) == 0)
             return true;
     return false;

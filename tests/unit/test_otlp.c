@@ -63,7 +63,7 @@ static void test_http_retryable(void)
         { 0, false },   { -1, false },  { 99, false },  { 999, false },
     };
 
-    for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
+    for (size_t i = 0; i < _Countof(CASES); i++) {
         bool got = otlp_http_retryable(CASES[i].status);
         if (got != CASES[i].retry)
             test_failf(__FILE__, __LINE__, "http %d: got %s, want %s", CASES[i].status,
@@ -99,7 +99,7 @@ static void test_grpc_retryable(void)
         { -1, false }, { 99, false },
     };
 
-    for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
+    for (size_t i = 0; i < _Countof(CASES); i++) {
         if (CASES[i].code == GRPC_RESOURCE_EXHAUSTED)
             continue;
         for (int t = 0; t < 2; t++) {
@@ -542,7 +542,7 @@ static void test_group_past_the_varint_boundary(void)
 {
     static const size_t SIZES[] = { 100, 16380, 16384, 40000, 300000 };
 
-    for (size_t c = 0; c < sizeof(SIZES) / sizeof(SIZES[0]); c++) {
+    for (size_t c = 0; c < _Countof(SIZES); c++) {
         buf scope = BUF_INIT, resource = BUF_INIT, records = BUF_INIT, out = BUF_INIT;
         CHECK_U64(otlp_put_scope(&scope, "logagent", "9.9.9"), 0);
         CHECK_U64(otlp_put_kv(&resource, OTLP_F_RESOURCE_ATTRIBUTES, "a", 1, "b", 1), 0);

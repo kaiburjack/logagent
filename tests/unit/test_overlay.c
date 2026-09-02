@@ -69,7 +69,7 @@ static void test_empty_is_the_cleared_overlay(void)
      * one writes. If this were an error the only way back to the configuration
      * file alone would be to edit the configuration file. */
     const char *blank[] = { "", "\n", "   \n\t\n", "overrides: []\n" };
-    for (size_t i = 0; i < sizeof(blank) / sizeof(blank[0]); i++) {
+    for (size_t i = 0; i < _Countof(blank); i++) {
         config_overlay *o = parse(base, blank[i]);
         CHECK(o != nullptr);
         if (!o) {
@@ -287,14 +287,14 @@ static void test_priority_orders_the_merge(void)
      * is what the word means and what it did before priorities existed. */
     route_rule ov0[] = { ov_rule(0, "X") };
     route_table o0   = { ov0, 1 };
-    CHECK(route_merge(&cfg, &o0, out, LA_ARRAY_LEN(out), &n));
+    CHECK(route_merge(&cfg, &o0, out, _Countof(out), &n));
     CHECK_U64(n, 4);
     check_order(out, n, "X,a,b,c");
 
     /* Between the first and second configured rules. */
     route_rule ov1[] = { ov_rule(150, "X") };
     route_table o1   = { ov1, 1 };
-    CHECK(route_merge(&cfg, &o1, out, LA_ARRAY_LEN(out), &n));
+    CHECK(route_merge(&cfg, &o1, out, _Countof(out), &n));
     check_order(out, n, "a,X,b,c");
 
     /* On the same number as a configured rule: immediately before it, so that
@@ -302,14 +302,14 @@ static void test_priority_orders_the_merge(void)
      * having to reason about a tie-break. */
     route_rule ov2[] = { ov_rule(200, "X") };
     route_table o2   = { ov2, 1 };
-    CHECK(route_merge(&cfg, &o2, out, LA_ARRAY_LEN(out), &n));
+    CHECK(route_merge(&cfg, &o2, out, _Countof(out), &n));
     check_order(out, n, "a,X,b,c");
 
     /* Past the last one. Reachable, and worth being able to write: it is how a
      * rule is added after a catch-all rather than in front of it. */
     route_rule ov3[] = { ov_rule(1000, "X") };
     route_table o3   = { ov3, 1 };
-    CHECK(route_merge(&cfg, &o3, out, LA_ARRAY_LEN(out), &n));
+    CHECK(route_merge(&cfg, &o3, out, _Countof(out), &n));
     check_order(out, n, "a,b,c,X");
 }
 
@@ -325,14 +325,14 @@ static void test_merge_is_stable(void)
     route_table o    = { ov, 3 };
     route_rule  out[8];
     uint32_t    n = 0;
-    CHECK(route_merge(&cfg, &o, out, LA_ARRAY_LEN(out), &n));
+    CHECK(route_merge(&cfg, &o, out, _Countof(out), &n));
     CHECK_U64(n, 5);
     check_order(out, n, "a,X,Y,Z,b");
 
     /* And out-of-order priorities are sorted rather than taken as written. */
     route_rule  mixed[] = { ov_rule(300, "Z"), ov_rule(0, "X"), ov_rule(150, "Y") };
     route_table m       = { mixed, 3 };
-    CHECK(route_merge(&cfg, &m, out, LA_ARRAY_LEN(out), &n));
+    CHECK(route_merge(&cfg, &m, out, _Countof(out), &n));
     check_order(out, n, "X,a,Y,b,Z");
 }
 
@@ -361,7 +361,7 @@ static void test_merge_ranks_three_sources(void)
     const route_table *const tables[] = { &cfg, &l, &o };
     route_rule               out[8];
     uint32_t                 n = 0;
-    CHECK(route_merge_n(tables, 3, out, LA_ARRAY_LEN(out), &n));
+    CHECK(route_merge_n(tables, 3, out, _Countof(out), &n));
     CHECK_U64(n, 3);
     check_order(out, n, "O,L,c");
 
@@ -370,7 +370,7 @@ static void test_merge_ranks_three_sources(void)
     route_rule  early[] = { lc_rule(40, "L") };
     route_table e       = { early, 1 };
     const route_table *const tables2[] = { &cfg, &e, &o };
-    CHECK(route_merge_n(tables2, 3, out, LA_ARRAY_LEN(out), &n));
+    CHECK(route_merge_n(tables2, 3, out, _Countof(out), &n));
     check_order(out, n, "L,O,c");
 }
 
@@ -389,7 +389,7 @@ static void test_default_catchall_sits_behind_the_bands(void)
     const route_table *const  tables[] = { &c->routes, &doc };
     route_rule                out[4];
     uint32_t                  n = 0;
-    CHECK(route_merge_n(tables, 2, out, LA_ARRAY_LEN(out), &n));
+    CHECK(route_merge_n(tables, 2, out, _Countof(out), &n));
     CHECK_U64(n, 2);
     CHECK(out[0].source == ROUTE_FROM_LOGCONFIG);
     CHECK_U64(out[1].priority, ROUTE_PRIORITY_STEP);

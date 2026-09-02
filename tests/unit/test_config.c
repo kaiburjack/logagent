@@ -339,7 +339,7 @@ static void test_sink_and_route_errors(void)
      * stream labels and would stop applying the moment somebody set `labels`. */
     static const char *const GCP_TAKEN[] = { "app", "instance", "component",
                                              "truncated", "reassembled", "joined_lines" };
-    for (size_t i = 0; i < sizeof(GCP_TAKEN) / sizeof(GCP_TAKEN[0]); i++) {
+    for (size_t i = 0; i < _Countof(GCP_TAKEN); i++) {
         char text[512];
         snprintf(text, sizeof(text),
                  "sinks:\n  - { name: gcp, type: cloud_logging, labels: [namespace],"
@@ -618,7 +618,7 @@ static void test_elasticsearch_sink(void)
      * that sink lost. Caught in the file rather than in production. */
     static const char *const TAKEN[] = { "message", "stream", "log", "http", "labels",
                                          "kubernetes", "service", "client" };
-    for (size_t i = 0; i < sizeof(TAKEN) / sizeof(TAKEN[0]); i++) {
+    for (size_t i = 0; i < _Countof(TAKEN); i++) {
         char text[512];
         snprintf(text, sizeof(text),
                  "sinks:\n  - { name: es, type: elasticsearch, url: \"http://es:9200\","
@@ -739,7 +739,7 @@ static void test_elasticsearch_reload_rules(void)
     };
 
     char err[CONFIG_ERROR_MAX];
-    for (size_t i = 0; i < sizeof(CHANGES) / sizeof(CHANGES[0]); i++) {
+    for (size_t i = 0; i < _Countof(CHANGES); i++) {
         char text[1024];
         str_copy(text, sizeof(text), BASE);
         char *at = strstr(text, CHANGES[i].from);
@@ -1229,7 +1229,7 @@ static void test_reload_refuses_kubernetes(void)
                 { "true", "5m", "true", "control_plane.logconfigs.resync" },
                 { "true", "10m", "false", "control_plane.logconfigs.status_updates" },
             };
-            for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            for (size_t i = 0; i < _Countof(cases); i++) {
                 snprintf(b, sizeof(b), WITH_LC, cases[i].en, cases[i].re, cases[i].st);
                 config *next = load(b);
                 CHECK(next != nullptr);
@@ -1688,7 +1688,7 @@ static void test_otlp_reload_rules(void)
     };
 
     char err[CONFIG_ERROR_MAX];
-    for (size_t i = 0; i < sizeof(CHANGES) / sizeof(CHANGES[0]); i++) {
+    for (size_t i = 0; i < _Countof(CHANGES); i++) {
         char text[1024];
         str_copy(text, sizeof(text), BASE);
         char *at = strstr(text, CHANGES[i].from);

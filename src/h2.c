@@ -347,7 +347,7 @@ static bool session_start(h2_client *hc)
         { NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 1u << 20 },
         { NGHTTP2_SETTINGS_ENABLE_PUSH, 0 },
     };
-    rv = nghttp2_submit_settings(hc->sess, NGHTTP2_FLAG_NONE, iv, LA_ARRAY_LEN(iv));
+    rv = nghttp2_submit_settings(hc->sess, NGHTTP2_FLAG_NONE, iv, _Countof(iv));
     if (rv != 0) {
         finish_error(hc, "http/2 settings: %s", nghttp2_strerror(rv));
         return false;

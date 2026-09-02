@@ -250,7 +250,7 @@ static void watcher_config_from(const agent *a, const config *cfg, watcher_confi
     /* Any sink writing to a local file goes on the same list. Pointing one at
      * a path inside the log tree is a configuration mistake, but it is one
      * that would otherwise amplify without bound rather than merely duplicate. */
-    for (unsigned i = 0; i < a->sink_count && out->self_fd_count < LA_ARRAY_LEN(out->self_fds);
+    for (unsigned i = 0; i < a->sink_count && out->self_fd_count < _Countof(out->self_fds);
          i++) {
         int fd = sink_local_fd(a->sinks[i]);
         if (fd >= 0)

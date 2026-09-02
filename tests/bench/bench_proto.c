@@ -64,7 +64,7 @@ static int entry_one_byte(buf *b)
     size_t p;
     if (pb_begin(b, 6, &p) != 0)
         return -1;
-    for (size_t i = 0; i < sizeof(KEYS) / sizeof(KEYS[0]); i++) {
+    for (size_t i = 0; i < _Countof(KEYS); i++) {
         size_t f;
         if (pb_begin(b, 1, &f) != 0)
             return -1;
@@ -113,7 +113,7 @@ static int entry_two_byte(buf *b)
     size_t p;
     if (pb_begin_big(b, 6, &p) != 0)
         return -1;
-    for (size_t i = 0; i < sizeof(KEYS) / sizeof(KEYS[0]); i++) {
+    for (size_t i = 0; i < _Countof(KEYS); i++) {
         size_t f;
         if (pb_begin(b, 1, &f) != 0)
             return -1;

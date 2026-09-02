@@ -66,7 +66,7 @@ static void test_empty_is_the_cleared_document(void)
     /* Deleting the last LogConfig in the cluster pushes an empty document,
      * and it must apply -- silence cannot tell an agent its rules are gone. */
     const char *blank[] = { "", "\n", "   \n\t\n" };
-    for (size_t i = 0; i < sizeof(blank) / sizeof(blank[0]); i++) {
+    for (size_t i = 0; i < _Countof(blank); i++) {
         config_logconfig *d = parse(base, blank[i]);
         CHECK(d != nullptr);
         if (!d) {

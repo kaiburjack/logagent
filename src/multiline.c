@@ -386,7 +386,7 @@ bool multiline_klog_evidence(const char *line, size_t len)
 
 bool multiline_mode_from_name(const char *name, multiline_mode *out)
 {
-    for (size_t i = 0; i < LA_ARRAY_LEN(MODES); i++) {
+    for (size_t i = 0; i < _Countof(MODES); i++) {
         if (strcmp(MODES[i].name, name) == 0) {
             *out = MODES[i].mode;
             return true;
@@ -397,7 +397,7 @@ bool multiline_mode_from_name(const char *name, multiline_mode *out)
 
 const char *multiline_mode_name(multiline_mode m)
 {
-    for (size_t i = 0; i < LA_ARRAY_LEN(MODES); i++)
+    for (size_t i = 0; i < _Countof(MODES); i++)
         if (MODES[i].mode == m)
             return MODES[i].name;
     return "none";

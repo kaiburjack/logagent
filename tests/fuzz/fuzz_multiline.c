@@ -19,7 +19,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     };
     multiline_rule r;
     memset(&r, 0, sizeof(r));
-    r.mode = MODES[data[0] % (sizeof(MODES) / sizeof(MODES[0]))];
+    r.mode = MODES[data[0] % (_Countof(MODES))];
 
     const uint8_t *first, *line;
     size_t         first_len, line_len;

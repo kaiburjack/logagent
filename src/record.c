@@ -230,7 +230,7 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
     for (size_t i = 1; i < len; i++) {
         if (s[i] != '+' && s[i] != '-')
             continue;
-        for (size_t j = 0; j < LA_ARRAY_LEN(NAMES); j++) {
+        for (size_t j = 0; j < _Countof(NAMES); j++) {
             if (NAMES[j].len == i && ieq(s, i, NAMES[j].name)) {
                 *out = NAMES[j].sev;
                 return true;

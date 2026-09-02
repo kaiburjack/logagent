@@ -46,10 +46,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (detect) {
         /* The same selector bits pick the hint, so the corpus also walks
          * every remembered-voice-first path through the chain. */
-        text_mode hint = MODES[(data[0] >> 1) % (sizeof(MODES) / sizeof(MODES[0]))];
+        text_mode hint = MODES[(data[0] >> 1) % (_Countof(MODES))];
         text_detect(fuzz_scratch(), &cfg, line, len, &pl, hint);
     } else {
-        text_mode mode = MODES[(data[0] >> 1) % (sizeof(MODES) / sizeof(MODES[0]))];
+        text_mode mode = MODES[(data[0] >> 1) % (_Countof(MODES))];
         text_parse(mode, fuzz_scratch(), &cfg, line, len, &pl);
     }
 

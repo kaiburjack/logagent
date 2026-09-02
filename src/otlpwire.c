@@ -30,7 +30,7 @@ uint32_t otlp_severity_number(log_severity s)
 {
     /* A severity from outside the enum is a bug elsewhere, and answering
      * UNSPECIFIED is the honest reading of it: the agent does not know. */
-    if ((unsigned)s >= LA_ARRAY_LEN(SEVERITY))
+    if ((unsigned)s >= _Countof(SEVERITY))
         return OTLP_SEVERITY_UNSPECIFIED;
     return SEVERITY[s];
 }

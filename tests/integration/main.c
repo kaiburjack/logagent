@@ -3151,7 +3151,7 @@ static void scenario_phase_accounting(void)
                                           "watcher", "read",  "sinks",    "metadata",
                                           "scan" };
     unsigned long long total = 0, idle = 0, watcher = 0, sinks = 0;
-    for (size_t i = 0; i < sizeof(PHASES) / sizeof(PHASES[0]); i++) {
+    for (size_t i = 0; i < _Countof(PHASES); i++) {
         char name[128];
         snprintf(name, sizeof(name), "logagent_phase_ms_total{phase=\"%s\"}", PHASES[i]);
         unsigned long long v = 0;
@@ -11712,7 +11712,7 @@ static void scenario_k8s_workload_dimensions(void)
             { "instance", "prometheus-prod" },
             { "component", "alertmanager" },
         };
-        for (size_t i = 0; i < sizeof(EXPECT) / sizeof(EXPECT[0]); i++) {
+        for (size_t i = 0; i < _Countof(EXPECT); i++) {
             char *got = it_json_str(l.line[0], EXPECT[i].key);
             CHECK_STR(got ? got : "", EXPECT[i].want);
             free(got);
@@ -15781,7 +15781,7 @@ static void scenario_grpc_http_status_is_translated(void)
         { 404, GRPC_UNIMPLEMENTED }, { 418, GRPC_UNKNOWN },
     };
 
-    for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
+    for (size_t i = 0; i < _Countof(CASES); i++) {
         it_stub_respond(&g.stub, CASES[i].http);
 
         char        msg[64];

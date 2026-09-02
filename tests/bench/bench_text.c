@@ -141,7 +141,7 @@ int main(void)
     const unsigned ITER = 300000;
     parsed_line    pl;
 
-    for (size_t c = 0; c < LA_ARRAY_LEN(JSON_CASES); c++) {
+    for (size_t c = 0; c < _Countof(JSON_CASES); c++) {
         const char *line = JSON_CASES[c].line;
         size_t      jlen = strlen(line);
 
@@ -159,7 +159,7 @@ int main(void)
         report_fields(JSON_CASES[c].name, jlen, now_ns() - t0, ITER, jmatched, nfields);
     }
 
-    for (size_t c = 0; c < LA_ARRAY_LEN(CASES); c++) {
+    for (size_t c = 0; c < _Countof(CASES); c++) {
         const char *line = CASES[c].line;
         size_t      len  = strlen(line);
 
