@@ -572,8 +572,28 @@ static void test_nesting_sized(void)
     CHECK_U64(leaves, 8);
 }
 
+/* A field number is 29 bits. A tag naming one above 2^32 must be refused, not
+ * narrowed: 4294967303 wraps to 7, and field 7 means something. */
+static void test_field_number_ceiling(void)
+{
+    const unsigned char wrapped[] = { 0xba, 0x80, 0x80, 0x80, 0x80, 0x01, 0x02, 'h', 'i' };
+    pb_reader           r;
+    pb_field            f;
+    pb_read_init(&r, wrapped, sizeof wrapped);
+    CHECK(!pb_read(&r, &f));
+    CHECK(!pb_read_ok(&r));
+
+    /* The largest legal one still reads. */
+    const unsigned char biggest[] = { 0xfa, 0xff, 0xff, 0xff, 0x0f, 0x02, 'h', 'i' };
+    pb_read_init(&r, biggest, sizeof biggest);
+    CHECK(pb_read(&r, &f));
+    CHECK_U64(f.field, 536870911u);
+    CHECK_U64(f.wire, 2);
+}
+
 void suite_proto(void)
 {
+    test_run("proto/field-number-ceiling", test_field_number_ceiling);
     test_run("proto/varint", test_varint);
     test_run("proto/scalar-fields", test_scalar_fields);
     test_run("proto/nesting", test_nesting);

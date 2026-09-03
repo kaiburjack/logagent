@@ -188,14 +188,18 @@ bool pb_read(pb_reader *r, pb_field *f)
         return false;
 
     memset(f, 0, sizeof *f);
-    f->field = (uint32_t)(tag >> 3);
-    f->wire  = (uint32_t)(tag & 7);
     /* Field number zero does not exist, and accepting it would let a run of
-     * zero bytes read as an endless message of empty fields. */
-    if (f->field == 0) {
+     * zero bytes read as an endless message of empty fields. The ceiling is
+     * the format's: 29 bits. Taken from the tag with a cast instead, a number
+     * above 2^32 wraps and answers for whatever small field it lands on --
+     * a status code, or an entry in a partial-failure list. */
+    uint64_t field = tag >> 3;
+    if (field == 0 || field > 536870911u) {
         r->bad = true;
         return false;
     }
+    f->field = (uint32_t)field;
+    f->wire  = (uint32_t)(tag & 7);
 
     switch (f->wire) {
     case PB_WIRE_VARINT:

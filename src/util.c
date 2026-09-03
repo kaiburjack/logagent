@@ -619,7 +619,7 @@ static bool two_digits(const char *s, int *out)
     return true;
 }
 
-static int days_in_month(int y, int m)
+int days_in_month(int y, int m)
 {
     static const int dm[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     if (m == 2) {

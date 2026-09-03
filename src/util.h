@@ -436,6 +436,10 @@ static inline bool swar_all_label_bytes(uint64_t v)
  * cannot be created at the same nanosecond with the same number. A 0 on
  * either side of a comparison matches, so a filesystem without birth times
  * loses nothing over the pair alone. */
+/* Days in a month of a year, Gregorian. Shared so that every clock in the
+ * tree refuses an impossible date rather than folding it into a real one. */
+int days_in_month(int y, int m);
+
 uint64_t file_birth_ns(int fd);
 uint64_t path_birth_ns(const char *path);
 

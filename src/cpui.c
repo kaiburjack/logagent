@@ -1104,10 +1104,45 @@ static void ref_of(container_ref *out, const pod_entry *e, const char *container
     str_copy(out->container, sizeof(out->container), container);
 }
 
+/* Whether the annotation's value settles anything, which is the pipeline's
+ * rule and not merely "the pod carries the annotation": a value naming only
+ * sinks that do not exist is a typo, and the agent routes such a pod by the
+ * table. See sink_mask_of in pipeline.c, whose answer this mirrors. */
+static bool annotation_settles(const explain *x, const char *value)
+{
+    bool named = false, settled = false;
+    for (const char *at = value; *at;) {
+        while (*at == ' ' || *at == ',')
+            at++;
+        if (!*at)
+            break;
+        const char *end = at;
+        while (*end && *end != ',' && *end != ' ')
+            end++;
+        size_t len = (size_t)(end - at);
+        named      = true;
+        if (len == 4 && memcmp(at, "none", 4) == 0)
+            settled = true;
+        else if (len < CONFIG_NAME_MAX) {
+            char name[CONFIG_NAME_MAX];
+            memcpy(name, at, len);
+            name[len] = '\0';
+            if (config_sink_index(x->agent, name) >= 0)
+                settled = true;
+        }
+        at = end;
+    }
+    return !named || settled;
+}
+
 /* The annotation the pod carries naming its own sinks, or nullptr. Checked before
  * the table because the pipeline checks it before the table: a pod that named
  * its destinations never reaches a routing rule, and an explanation that walks
- * the table anyway would be describing a decision nobody makes. */
+ * the table anyway would be describing a decision nobody makes.
+ *
+ * Only when it settles something, for the same reason: a page that reports a
+ * misspelt annotation as decisive describes a pod shipping nowhere, while the
+ * agent ships it by the table. */
 static const char *sink_annotation_of(const explain *x, const pod_identity *id)
 {
     if (!x->agent || !x->meta || !x->meta->annotation || !x->meta->known)
@@ -1115,7 +1150,10 @@ static const char *sink_annotation_of(const explain *x, const pod_identity *id)
     const char *key = x->agent->enrich.sink_annotation;
     if (!key || !*key || !x->meta->known(x->meta->ud, id))
         return nullptr;
-    return x->meta->annotation(x->meta->ud, id, key);
+    const char *value = x->meta->annotation(x->meta->ud, id, key);
+    if (!value || !annotation_settles(x, value))
+        return nullptr;
+    return value;
 }
 
 static void walk_table(explain *x, const pod_identity *id, decision *out)

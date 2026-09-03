@@ -910,9 +910,16 @@ static bool ngx_access_time(const char *s, size_t len, uint64_t *out_ns)
         return false;
     /* Two digits is not yet a clock, and log lines are arbitrary bytes. The
      * same discipline as rfc3339_parse: a date that cannot be represented is
-     * refused, never folded into a plausible-looking one. */
-    if (day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 60 || oh > 23 || om > 59)
+     * refused, never folded into a plausible-looking one -- which is what
+     * `day > 31` alone did, since the civil-day arithmetic below carries a
+     * February the 31st forward into March. And the span has to be spent:
+     * accepting a tail after the zone would read "junk" as a timestamp's
+     * business. */
+    if (len != 26 || day < 1 || day > days_in_month(year, mon) || hh > 23 || mm > 59 || ss > 60 ||
+        oh > 23 || om > 59)
         return false;
+    if (ss == 60)
+        ss = 59; /* a leap second, clamped as rfc3339_parse clamps it */
     int64_t off = (int64_t)oh * 3600 + (int64_t)om * 60;
     if (s[21] == '-')
         off = -off;

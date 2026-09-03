@@ -410,6 +410,15 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                     break;
                 }
                 message = astrndup(e, js);
+                /* Checked, like collect.exclude below and for the same
+                 * reason: put_head() writes no line for a null constraint,
+                 * and a rule that loses one matches more than it was asked
+                 * to -- a drop rule that loses its container drops the
+                 * namespace, and a cluster-tier one drops everything. */
+                if (!message) {
+                    rc = -1;
+                    break;
+                }
             }
             js = jstr_of(json_object_get(match, "container"));
             if (js.s) {
@@ -418,6 +427,10 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                     break;
                 }
                 container = astrndup(e, js);
+                if (!container) {
+                    rc = -1;
+                    break;
+                }
             }
             js = jstr_of(json_object_get(match, "stream"));
             if (js.s) {
@@ -426,6 +439,10 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                     break;
                 }
                 stream = astrndup(e, js);
+                if (!stream) {
+                    rc = -1;
+                    break;
+                }
             }
             js = jstr_of(json_object_get(match, "minSeverity"));
             if (js.s) {

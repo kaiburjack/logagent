@@ -555,17 +555,29 @@ static field_mask label_field_mask(const gcp_sink *gs, const record *r)
     if (gs->label_field_count == 0)
         return mask;
 
+    /* Which label names have been taken, by their index in label_fields. */
+    field_mask taken = { 0 };
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
         if (idx >= PARSE_MAX_FIELDS)
             break;
         if (f.val_len == 0)
             continue; /* an empty label says nothing and costs an index entry */
+        if (f.key_len == 0)
+            continue; /* as the other sinks do: a nameless label is no label */
         for (uint32_t k = 0; k < gs->label_field_count; k++) {
             size_t n = gs->label_field_lens[k];
-            if (f.key_len == n && memcmp(f.key, gs->label_fields[k], n) == 0) {
+            if (f.key_len != n || memcmp(f.key, gs->label_fields[k], n) != 0)
+                continue;
+            /* Only the first of a repeated key, which is the one Loki and
+             * Elasticsearch keep. Marking every one writes the name twice
+             * into a map: last wins where that is accepted at all, and the
+             * protobuf JSON parser refuses it outright -- a 4xx this sink
+             * reads as permanent, so one duplicated key loses the batch. */
+            if (!field_mask_get(taken, k)) {
+                field_mask_set(&taken, k);
                 field_mask_set(&mask, idx);
-                break;
             }
+            break;
         }
     }
     return mask;
@@ -691,6 +703,8 @@ static int encode_payload(buf *b, const record *r, field_mask consumed, bool lif
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
         if (field_mask_get(consumed, idx))
             continue;
+        if (f.key_len == 0)
+            continue; /* unqueryable, and dropped by every other sink */
         /* The message was lifted into r->msg already; a field of the same name
          * would silently replace it, since a later key wins in JSON. */
         if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
@@ -1095,6 +1109,8 @@ static int encode_payload_pb(buf *b, const record *r, field_mask consumed, bool 
     idx = 0;
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
         if (field_mask_get(consumed, idx))
+            continue;
+        if (f.key_len == 0)
             continue;
         /* Same reason as the JSON path: a map with the key twice is a map
          * whose value depends on which one the server keeps. */

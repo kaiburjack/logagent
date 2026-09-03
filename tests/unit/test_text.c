@@ -719,6 +719,10 @@ static void test_long_field_is_cut_on_a_boundary(void)
     const char *v   = field(&pl, "detail", &len);
     CHECK(v != nullptr);
     if (v) {
+        /* Exactly what the comment above says: two euro signs, six bytes,
+         * and the marker. Bounds alone are also satisfied by a cut that
+         * threw a whole code point away. */
+        CHECK_U64(len, 6 + CUT_MARKER_LEN);
         CHECK(len <= cfg.max_field_bytes);
         CHECK(len > CUT_MARKER_LEN);
         /* Marked, so a reader can tell this from a value that was this long. */
@@ -898,6 +902,43 @@ static void test_nginx_access_log(void)
     CHECK(!pl.matched);
     pl = run(TEXT_NGINX,
              "127.0.0.1 - - [24/Aug/9999:10:49:01 +0000] \"GET / HTTP/1.1\" 200 1 \"-\" "
+             "\"-\" \"-\"");
+    CHECK(!pl.matched);
+
+    /* A day the month does not have. "day > 31" alone let this through, and
+     * the civil-day arithmetic then carried it forward -- 31 February became
+     * the 3rd of March, three days in the future and believed over the
+     * runtime's own stamp. rfc3339_parse refuses the same date. */
+    pl = run(TEXT_NGINX,
+             "127.0.0.1 - - [31/Feb/2026:00:00:00 +0000] \"GET / HTTP/1.1\" 200 1 \"-\" "
+             "\"-\" \"-\"");
+    CHECK(!pl.matched);
+    pl = run(TEXT_NGINX,
+             "127.0.0.1 - - [30/Feb/2024:00:00:00 +0000] \"GET / HTTP/1.1\" 200 1 \"-\" "
+             "\"-\" \"-\"");
+    CHECK(!pl.matched);
+    /* The 29th of a leap February is a real date and still parses. */
+    pl = run(TEXT_NGINX,
+             "127.0.0.1 - - [29/Feb/2024:00:00:00 +0000] \"GET / HTTP/1.1\" 200 1 \"-\" "
+             "\"-\" \"-\"");
+    CHECK(pl.matched);
+    CHECK(pl.has_ts);
+
+    /* A leap second is clamped rather than rolled into the next day, which is
+     * what rfc3339_parse does with the same instant. */
+    parsed_line leap = run(TEXT_NGINX,
+                           "127.0.0.1 - - [31/Dec/2016:23:59:60 +0000] \"GET / HTTP/1.1\" 200 1 "
+                           "\"-\" \"-\" \"-\"");
+    parsed_line just = run(TEXT_NGINX,
+                           "127.0.0.1 - - [31/Dec/2016:23:59:59 +0000] \"GET / HTTP/1.1\" 200 1 "
+                           "\"-\" \"-\" \"-\"");
+    CHECK(leap.matched && just.matched);
+    CHECK_U64(leap.ts_ns, just.ts_ns);
+
+    /* And the bracket has to hold a clock and nothing else: a tail after the
+     * zone was read as a timestamp's business and thrown away. */
+    pl = run(TEXT_NGINX,
+             "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000 junk] \"GET / HTTP/1.1\" 200 1 \"-\" "
              "\"-\" \"-\"");
     CHECK(!pl.matched);
 }
