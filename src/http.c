@@ -441,11 +441,24 @@ static bool decode_chunked(http_client *hc, bool *complete)
     }
 }
 
-/* Hands everything received so far to a streaming caller and forgets it, so
+/* Hands the body received so far to a streaming caller and forgets it, so
  * that a response with no end does not grow a buffer with no bound. */
 static bool drain_to_caller(http_client *hc)
 {
     size_t have = hc->in.len - hc->head_end;
+
+    /* As much of it as the framing says is body, and no more. What follows a
+     * body that is already whole belongs to whatever the peer said next, and
+     * a 204 has no body at all -- so on either the caller would be handed
+     * bytes that are not its response, and how many of them would depend on
+     * which of them happened to land in the same read as the head. */
+    if (hc->framing == BODY_NONE) {
+        have = 0;
+    } else if (hc->framing == BODY_LENGTH) {
+        size_t left = hc->streamed < hc->content_length ? hc->content_length - hc->streamed : 0;
+        if (have > left)
+            have = left;
+    }
     if (have == 0)
         return true;
 

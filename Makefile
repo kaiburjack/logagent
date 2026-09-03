@@ -631,6 +631,18 @@ $(FUZZ_DIR)/fuzz_snappy: tests/fuzz/fuzz_snappy.c tests/fuzz/fuzz_sink.c tests/s
 	$(FUZZ_CC) $(FUZZ_CPPFLAGS) $(FUZZ_CFLAGS) $(FUZZ_SAN_BIN) -Itests -o $@ \
 	    $< tests/fuzz/fuzz_sink.c tests/snappy_ref.c $(FUZZ_LIB_OBJ)
 
+# The response framing is file-static and has no caller outside the client, so
+# its target includes http.c instead of linking it -- and leaves the object out
+# of the link, which everything else in the library still needs for the rest of
+# the client's symbols.
+HTTP_OBJ := $(FUZZ_DIR)/obj/http.o
+
+$(FUZZ_DIR)/fuzz_httpresp: tests/fuzz/fuzz_httpresp.c tests/fuzz/fuzz_sink.c src/http.c \
+                           $(filter-out $(HTTP_OBJ),$(FUZZ_LIB_OBJ))
+	@mkdir -p $(@D)
+	$(FUZZ_CC) $(FUZZ_CPPFLAGS) $(FUZZ_CFLAGS) $(FUZZ_SAN_BIN) -o $@ \
+	    $< tests/fuzz/fuzz_sink.c $(filter-out $(HTTP_OBJ),$(FUZZ_LIB_OBJ))
+
 # Replays the corpus and exits: no mutation, no time limit, just every input
 # ever kept run once. Cheap enough for `devpod.sh check`, which is the point --
 # a crash somebody found in June should not need a fuzzing run to catch again

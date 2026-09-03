@@ -22,6 +22,7 @@ repository is not a cache.
 | `redact/armor-eats-the-next-begin` | the search for a PEM block's END armor ran past the next block's header and took its `PRIVATE KEY-----` as its own terminator, consuming the `-----BEGIN ` that would have been recognised and leaving the key under it in the clear |
 | `redact/doubled-scheme-under-a-key` | `token: Bearer Bearer <credential>` -- the value walk took one token after the scheme, masked the two words, and resumed past the second scheme word so the standalone shape never saw it either |
 | `redact/pem-as-a-keyed-value` | a PEM block as the value of a configured key: the value ended at the first space, inside the header line, so what got masked was the marker and what shipped was the key |
+| `httpresp/body-past-the-framings-end` | a streaming reader was handed everything buffered past the head, whatever the framing said its body was: a 204 carries none and a Content-Length says how many, and past either the bytes are the next response's -- so how much of one a watch received depended on where the network split the read |
 
 To add one: drop the reproducer libFuzzer wrote (`corpus/<target>/crash-...`)
 in here under a name that says what it is, and fix the bug.

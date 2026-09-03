@@ -1,3 +1,8 @@
 * text=auto eol=lf
 *.sh text eol=lf
 Makefile text eol=lf
+
+# A fuzz reproducer is bytes, not text. Normalising one would leave a file
+# that no longer reproduces: the HTTP response inputs are CRLF throughout,
+# and eol=lf above would quietly rewrite every one of them.
+tests/fuzz/regressions/** -text
