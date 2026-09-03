@@ -52,7 +52,10 @@ typedef struct {
     void (*mark_unseen)(void *ud);
     bool (*put)(void *ud, const json_value *obj);
     void (*remove)(void *ud, const char *uid);
-    void (*sweep)(void *ud);
+    /* `below` is the snapshot's resourceVersion, or UINT64_MAX for one the
+     * apiserver served consistently: an unseen entry newer than a snapshot
+     * served from the watch cache is one its author had not caught up to. */
+    void (*sweep)(void *ud, uint64_t below);
     bool (*synced)(void *ud);
     void (*set_synced)(void *ud);
     void *ud;

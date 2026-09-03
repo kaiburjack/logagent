@@ -1412,7 +1412,13 @@ static void batch_settled(gcp_sink *gs)
     gs->rec_bytes = 0;
     for (uint32_t i = 0; i < carry; i++)
         gs->rec_bytes += record_footprint(gs->recs[i]);
+    /* Room for twice the batch just settled, and the rest returned: one
+     * large batch -- a backlog drained after an outage -- must not pin its
+     * capacity for the life of the process, as the other sinks' bodies do
+     * not. */
+    size_t keep = 2 * gs->body.len;
     buf_reset(&gs->body);
+    buf_shrink(&gs->body, keep);
 }
 
 static void gcp_done(void *ud, const http_response *r);

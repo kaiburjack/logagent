@@ -50,10 +50,17 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
     if (!rqueue_init(&s->q, cap, max_bytes))
         return false;
 
-    /* Defined here, resolved per severity on first use in sink_submit. */
-    (void)metrics_definev("logagent_sink_submitted_total", METRIC_COUNTER,
-                          "Records accepted into a sink queue.",
-                          (const char *[]){ "sink", "level" }, 2);
+    /* Every level resolved now, like the drop reasons below: a series
+     * resolved on first use is one the table may be full for by then --
+     * workload metrics under pod churn fill it -- and a slot left null is a
+     * count that never starts and a lookup that runs on every record. */
+    metric_family *submitted = metrics_definev("logagent_sink_submitted_total", METRIC_COUNTER,
+                                               "Records accepted into a sink queue.",
+                                               (const char *[]){ "sink", "level" }, 2);
+    for (unsigned i = 0; i <= LOG_SEV_FATAL; i++) {
+        const char *values[2] = { s->name, level_of((log_severity)i) };
+        s->m.submitted[i]     = metrics_seriesv(submitted, values, 2);
+    }
     s->m.sent = series("logagent_sink_sent_total", METRIC_COUNTER,
                             "Records confirmed delivered by a sink.", s->name);
 
@@ -83,15 +90,7 @@ bool sink_submit(sink *s, record *r)
     if (!rqueue_push(&s->q, r))
         return false;
 
-    metric **slot = &s->m.submitted[r->severity <= LOG_SEV_FATAL ? r->severity : 0];
-    if (!*slot) {
-        metric_family *f = metrics_definev("logagent_sink_submitted_total", METRIC_COUNTER,
-                                           "Records accepted into a sink queue.",
-                                           (const char *[]){ "sink", "level" }, 2);
-        const char    *values[2] = { s->name, level_of(r->severity) };
-        *slot                    = metrics_seriesv(f, values, 2);
-    }
-    metric_inc(*slot);
+    metric_inc(s->m.submitted[r->severity <= LOG_SEV_FATAL ? r->severity : 0]);
     return true;
 }
 

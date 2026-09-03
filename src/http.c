@@ -299,10 +299,17 @@ static bool parse_head(http_client *hc)
         uint64_t    num;
 
         if (header_is(p + i, len, "content-length", &v, &vlen)) {
-            if (parse_u64(v, vlen, &num)) {
-                hc->content_length = (size_t)num;
-                have_length        = true;
+            /* A length that does not parse, or a second one that disagrees,
+             * is a framing error and not a guess: read-until-close on a
+             * keep-alive server would wait out the deadline, and the wrong
+             * one of two lengths would take part of the next response as
+             * this one's body. */
+            if (!parse_u64(v, vlen, &num) || (have_length && (size_t)num != hc->content_length)) {
+                str_copy(hc->err, sizeof(hc->err), "malformed Content-Length");
+                return false;
             }
+            hc->content_length = (size_t)num;
+            have_length        = true;
         } else if (header_is(p + i, len, "transfer-encoding", &v, &vlen)) {
             if (contains_token(v, vlen, "chunked"))
                 hc->framing = BODY_CHUNKED;
@@ -539,8 +546,15 @@ static void try_complete(http_client *hc, bool at_eof)
             finish_ok(hc);
             return;
         }
-        if (at_eof)
-            finish_ok(hc);
+        /* A close is the end of a body whose length nobody declared; one
+         * that fell short of a declared length is the connection going away
+         * under the response, as it is on the other paths. */
+        if (at_eof) {
+            if (hc->framing == BODY_LENGTH)
+                finish_error(hc, "connection closed before the response body was complete");
+            else
+                finish_ok(hc);
+        }
         return;
     }
 
@@ -643,8 +657,14 @@ static bool process_buffered(http_client *hc, uint32_t seq)
             return false; /* completed, or failed, or a new request took over */
 
         /* Only an *incomplete* body is held to the cap: a response that is
-         * already whole was delivered, however many stray bytes follow it. */
-        if (hc->in.len - hc->head_end > hc->max_response_bytes) {
+         * already whole was delivered, however many stray bytes follow it. A
+         * chunked body is measured as what has been decoded plus what has
+         * not been yet, not as the raw bytes, which carry the framing too:
+         * a body just under the cap would be refused for its chunk sizes. */
+        size_t held = hc->framing == BODY_CHUNKED
+                          ? hc->out_body.len + (hc->in.len - hc->chunk_pos)
+                          : hc->in.len - hc->head_end;
+        if (held > hc->max_response_bytes) {
             finish_error(hc, "response body too large");
             return false;
         }
@@ -872,8 +892,13 @@ static bool request(http_client *hc, const char *method, const char *path,
     hc->streamed       = 0;
     hc->err[0]         = '\0';
 
+    /* An IPv6 literal goes back into its brackets: the URL parser took them
+     * off, and Host is "host:port" only when the host carries no colon of
+     * its own. */
+    bool v6 = strchr(hc->host, ':') != nullptr;
     if (buf_printf(&hc->head, "%s %s HTTP/1.1\r\n", method, path) != 0 ||
-        buf_printf(&hc->head, "Host: %s:%u\r\n", hc->host, (unsigned)hc->port) != 0 ||
+        buf_printf(&hc->head, v6 ? "Host: [%s]:%u\r\n" : "Host: %s:%u\r\n", hc->host,
+                   (unsigned)hc->port) != 0 ||
         buf_puts(&hc->head, "User-Agent: logagent/" LOGAGENT_VERSION "\r\n") != 0)
         return false;
 

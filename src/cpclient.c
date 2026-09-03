@@ -18,6 +18,11 @@
  * and this deadline is what acts on the difference. */
 static constexpr unsigned CP_IDLE_MS = 90000u;
 
+/* A subscription that ends within this long of its snapshot was not closed
+ * by a control plane going away but dropped by one that found the agent too
+ * slow to keep -- and the next one, taken at the floor, goes the same way. */
+static constexpr uint64_t CP_SHORT_SUBSCRIPTION_MS = 30000u;
+
 /* One frame is a pod's metadata. Anything approaching this is not that. */
 static constexpr unsigned CP_MAX_FRAME = 1u << 20;
 
@@ -50,6 +55,7 @@ struct cpclient {
      * treated as one it would be resubscribed at the floor for ever, counted
      * nowhere. */
     bool     synced_this_conn;
+    uint64_t synced_ms; /* when it did */
 
     /* The stream, reassembled into whole lines. */
     buf   stream;
@@ -78,6 +84,20 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms);
 
 LA_PRINTF(3, 4) static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...);
 
+/* The wait before the next attempt, growing with the ones that failed.
+ * Jitter is not cosmetic here. The stampede this architecture removes from
+ * the apiserver reappears against the control plane the moment a replica
+ * restarts: every agent notices within one round trip and comes back in
+ * lockstep. */
+static uint64_t backoff_ms(const cpclient *cc)
+{
+    unsigned shift = cc->attempt > 7 ? 7 : cc->attempt;
+    uint64_t delay = cc->min_ms << shift;
+    if (delay > cc->max_ms)
+        delay = cc->max_ms;
+    return jitter_ms(delay);
+}
+
 static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...)
 {
     va_list ap;
@@ -88,15 +108,7 @@ static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...)
     metric_inc(cc->m_failures);
     metric_set(cc->m_connected, 0);
 
-    unsigned shift = cc->attempt > 7 ? 7 : cc->attempt;
-    uint64_t delay = cc->min_ms << shift;
-    if (delay > cc->max_ms)
-        delay = cc->max_ms;
-    /* Jitter is not cosmetic here. The stampede this architecture removes from
-     * the apiserver reappears against the control plane the moment a replica
-     * restarts: every agent notices within one round trip and comes back in
-     * lockstep. */
-    delay = jitter_ms(delay);
+    uint64_t delay = backoff_ms(cc);
     cc->attempt++;
 
     cc->state   = CP_BACKOFF;
@@ -181,6 +193,7 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
         uint32_t dropped = podcache_sweep(cc->cache, below);
         bool     first   = !podcache_synced(cc->cache);
         cc->synced_this_conn = true;
+        cc->synced_ms        = now_mono_ms();
         podcache_set_synced(cc->cache, true);
         metric_set(cc->m_synced, 1);
         if (first)
@@ -271,12 +284,25 @@ static void on_done(void *ud, const http_response *r)
      *
      * It still goes through the backoff, with the floor and the jitter, so a
      * replica that closes as fast as it accepts cannot become a connect
-     * storm. */
-    log_debug("control plane: the subscription ended; resubscribing");
+     * storm.
+     *
+     * Unless it ended soon after its snapshot: that is the control plane
+     * dropping a subscriber it found too slow, and a resubscription at the
+     * floor is a snapshot sent again four times a second for as long as the
+     * agent stays slow. Those climb the backoff like a failure would. */
     cc->state    = CP_BACKOFF;
-    cc->next_ms  = now + jitter_ms(cc->min_ms);
-    cc->attempt  = 0;
     cc->have_err = false;
+    if (now - cc->synced_ms < CP_SHORT_SUBSCRIPTION_MS) {
+        log_debug("control plane: the subscription ended %llu ms after its snapshot; "
+                  "resubscribing after a backoff (attempt %u)",
+                  (unsigned long long)(now - cc->synced_ms), cc->attempt);
+        cc->next_ms = now + backoff_ms(cc);
+        cc->attempt++;
+    } else {
+        log_debug("control plane: the subscription ended; resubscribing");
+        cc->next_ms = now + jitter_ms(cc->min_ms);
+        cc->attempt = 0;
+    }
 }
 
 static void start_subscribe(cpclient *cc, uint64_t now_ms)

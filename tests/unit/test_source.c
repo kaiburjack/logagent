@@ -663,6 +663,10 @@ static void test_severity_names_and_numbers(void)
     CHECK(log_severity_parse("60", 2, &v) && v == LOG_SEV_FATAL);
     CHECK(log_severity_parse("200", 3, &v) && v == LOG_SEV_INFO);
     CHECK(log_severity_parse("400", 3, &v) && v == LOG_SEV_WARN);
+    CHECK(log_severity_parse("500", 3, &v) && v == LOG_SEV_ERROR);
+    /* 600 CRITICAL and 700 ALERT land where the words do. */
+    CHECK(log_severity_parse("600", 3, &v) && v == LOG_SEV_FATAL);
+    CHECK(log_severity_parse("700", 3, &v) && v == LOG_SEV_FATAL);
     CHECK(log_severity_parse("800", 3, &v) && v == LOG_SEV_FATAL);
     CHECK(!log_severity_parse("99", 2, &v));
     CHECK(log_severity_parse("999999", 6, &v) && v == LOG_SEV_FATAL); /* >=800 is open-ended */

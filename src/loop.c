@@ -288,6 +288,9 @@ int loop_run_once(evloop *l, int max_wait_ms)
          * control plane's does not, and its time stays here. */
         phase_switch(PHASE_WORK);
         work_pending = l->work(l->work_ud);
+        /* The work function runs for up to its budget, and a timer due
+         * within that would otherwise wait out its whole delay again. */
+        l->now_ms = now_mono_ms();
     }
 
     int timeout = next_timeout_ms(l, work_pending);

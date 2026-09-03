@@ -13422,6 +13422,68 @@ static void scenario_loki_halves_a_push_a_413_does_not_size(void)
     env_done(&e);
 }
 
+/* A 413 from a proxy that later stops sending them: the ceiling it lowered
+ * climbs back, doubling every few seconds of accepted pushes, until it is
+ * where the setting put it. Left where the refusals put it, every record
+ * larger than that would be dropped without ever being tried. */
+static void scenario_loki_ceiling_climbs_back_after_a_413(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    it_stub_max_body(&stub, 1536 * 1024, 413);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  inflight_per_file: 4096\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 100000\n"
+               "    batch_bytes: 8MB\n"
+               "    max_push_bytes: 8MB\n"
+               "    batch_timeout: 500ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    write_noisy_lines(log, 1200, 4096);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1200, 30000));
+    CHECK(agent_logged(&e, "larger than it accepts (HTTP 413)", 5000));
+    unsigned long long ceiling = 8u << 20;
+    CHECK(it_metric(e.port, "logagent_loki_max_push_bytes{sink=\"loki\"}", &ceiling));
+    CHECK(ceiling < 1536 * 1024);
+
+    /* The proxy is fixed. Pushes go on being accepted, and the ceiling is
+     * back at the setting within a few climbs. */
+    it_stub_max_body(&stub, 64u << 20, 413);
+    unsigned long long sent = 0;
+    for (int i = 0; i < 40 && ceiling < (8u << 20); i++) {
+        write_lines(log, 20, "after the storm");
+        it_sleep_ms(1000);
+        CHECK(it_metric(e.port, "logagent_loki_max_push_bytes{sink=\"loki\"}", &ceiling));
+    }
+    CHECK_U64(ceiling, 8u << 20);
+
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
+    CHECK_U64(dropped, 0);
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent));
+    CHECK(sent > 1200);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A record Loki will not take on its own is the one thing re-cutting cannot
  * help, and it is dropped and counted rather than held in front of everything
  * behind it. */
@@ -16125,6 +16187,7 @@ int main(int argc, char **argv)
              scenario_loki_recuts_a_push_loki_calls_too_large);
     test_run("loki halves a push a 413 does not size",
              scenario_loki_halves_a_push_a_413_does_not_size);
+    test_run("loki ceiling climbs back after a 413", scenario_loki_ceiling_climbs_back_after_a_413);
     test_run("loki drops a record too large alone", scenario_loki_drops_a_record_too_large_alone);
     test_run("loki holds a 401", scenario_loki_holds_a_401);
     test_run("loki holds a redirect", scenario_loki_holds_a_redirect);

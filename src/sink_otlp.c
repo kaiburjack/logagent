@@ -117,13 +117,15 @@ typedef enum {
 } otlp_state;
 
 typedef struct {
-    /* What makes two records share a Resource. The inode catches a source
-     * struct reused at the same address for a different file; the generation
-     * catches a pod relabelled under a running batch, which changes
-     * service.name and so must start a new group. */
+    /* What makes two records share a Resource. The serial is process-unique
+     * and moves whenever what the source encodes to changes, so it tells a
+     * source struct reused at the same address for a different file from the
+     * one before it, and a pod relabelled under a running batch -- which
+     * changes service.name -- from itself before the relabel. The Resource is
+     * built from the source when the batch is encoded, so a group that
+     * outlives such a change carries the labels current at that moment. */
     const source *src;
-    ino_t         ino;
-    uint32_t      wgen;
+    uint32_t      serial;
     int           head, tail; /* indices into recs[], linked through next[] */
 } otlp_group;
 
@@ -667,8 +669,7 @@ static constexpr int GROUP_BATCH_FULL = -1;
 static int group_index_for(otlp_sink *os, const record *r)
 {
     for (uint32_t i = 0; i < os->group_count; i++) {
-        if (os->groups[i].src == r->src && os->groups[i].ino == r->src->ino &&
-            os->groups[i].wgen == r->src->workload_gen)
+        if (os->groups[i].src == r->src && os->groups[i].serial == r->src->serial)
             return (int)i;
     }
     if (os->group_count == OTLP_MAX_GROUPS) {
@@ -677,8 +678,7 @@ static int group_index_for(otlp_sink *os, const record *r)
     }
     otlp_group *g = &os->groups[os->group_count];
     g->src        = r->src;
-    g->ino        = r->src->ino;
-    g->wgen       = r->src->workload_gen;
+    g->serial     = r->src->serial;
     g->head = g->tail = -1;
     return (int)os->group_count++;
 }
@@ -729,6 +729,7 @@ static void batch_release(otlp_sink *os)
     os->est_full    = false;
     buf_reset(&os->body);
     buf_reset(&os->packed);
+    buf_reset(&os->run);
 }
 
 /* ------------------------------------------------------------------ send -- */
@@ -908,10 +909,12 @@ static void batch_delivered(otlp_sink *os, uint64_t now_ms)
      * zero, and buf_shrink with a keep of zero frees outright. */
     size_t keep        = 2 * os->body.len;
     size_t packed_keep = 2 * os->packed.len;
+    size_t run_keep    = 2 * os->run.len; /* the last group's records, about a body's worth */
 
     batch_release(os);
     buf_shrink(&os->body, keep);
     buf_shrink(&os->packed, packed_keep);
+    buf_shrink(&os->run, run_keep);
 
     os->state           = OTLP_IDLE;
     os->attempt         = 0;

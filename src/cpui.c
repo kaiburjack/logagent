@@ -1134,8 +1134,12 @@ static void walk_table(explain *x, const pod_identity *id, decision *out)
             out->considered++;
             continue;
         }
-        if (out->steps < EXPLAIN_TRAIL) {
-            trail_step *s   = &out->step[out->steps++];
+        /* The trail is capped, but the rule that decides is always in it:
+         * past the cap it takes the place of the last one listed, since the
+         * page names the decider by the trail's last entry. */
+        if (out->steps < EXPLAIN_TRAIL || a == APPLIES_ALWAYS) {
+            trail_step *s   = out->steps < EXPLAIN_TRAIL ? &out->step[out->steps++]
+                                                         : &out->step[EXPLAIN_TRAIL - 1];
             s->priority     = r->priority;
             s->from_override = r->source == ROUTE_FROM_OVERRIDE;
             str_copy(s->origin, sizeof(s->origin), r->origin ? r->origin : "");

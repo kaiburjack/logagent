@@ -63,6 +63,10 @@ static void test_every_reason_is_exposed_from_the_start(void)
     CHECK(sink_init(&s, "loki", &inert, 8, 1u << 20));
 
     const char *text = render();
+    /* The submitted counter, per level, as well: resolved on first use it
+     * would be a series the table may be full for by then. */
+    CHECK(contains(text, "logagent_sink_submitted_total{sink=\"loki\",level=\"info\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_submitted_total{sink=\"loki\",level=\"fatal\"} 0\n"));
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"} 0\n"));
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"too_large\"} 0\n"));
     CHECK(contains(text,

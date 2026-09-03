@@ -93,6 +93,9 @@ struct lcstore {
     config  *agent_parsed;
     uint32_t agent_parsed_gen;
     bool     agent_parse_failed;
+    /* The generation the last compile was asked against, so a change to the
+     * sink names re-verdicts every resource without waiting for the resync. */
+    uint32_t agent_seen_gen;
 
     lc_entry *buckets[LC_BUCKETS];
     uint32_t  count;
@@ -124,6 +127,7 @@ struct lcstore {
     char         auth[8208];
     bool         writing;
     lc_entry    *inflight;
+    int64_t      inflight_gen; /* the generation the in-flight patch observed */
     uint64_t     next_write_ms;
     buf          patch;
     char         patch_path[1200];
@@ -809,8 +813,9 @@ static void sink_remove(void *ud, const char *uid)
     s->dirty = true;
 }
 
-static void sink_sweep(void *ud)
+static void sink_sweep(void *ud, uint64_t below)
 {
+    (void)below; /* LogConfigs are listed consistently, and are few */
     lcstore *s = ud;
     for (uint32_t i = 0; i < LC_BUCKETS; i++) {
         lc_entry **pp = &s->buckets[i];
@@ -1097,8 +1102,10 @@ static void patch_done(void *ud, const http_response *r)
         e->st_dirty    = false;
         e->st_attempts = 0;
         /* The watch echo will confirm, but adopt now so the next compile does
-         * not queue the same write again in the meantime. */
-        e->st_gen = e->gen;
+         * not queue the same write again in the meantime. The generation is
+         * the one the patch carried: a spec change that landed while it was
+         * in flight is still unobserved, and the next compile must say so. */
+        e->st_gen = s->inflight_gen;
         str_copy(e->st_accepted, sizeof(e->st_accepted), e->accepted ? "True" : "False");
         str_copy(e->st_reason, sizeof(e->st_reason), e->reason);
         str_copy(e->st_message, sizeof(e->st_message), e->message);
@@ -1162,8 +1169,9 @@ static void start_patch(lcstore *s, lc_entry *e)
     }
     hdrs[nh++] = (http_header){ "Content-Type", "application/merge-patch+json" };
 
-    s->writing  = true;
-    s->inflight = e;
+    s->writing      = true;
+    s->inflight     = e;
+    s->inflight_gen = e->gen;
     if (!http_request(s->http, "PATCH", s->patch_path, hdrs, nh, s->patch.p, s->patch.len,
                       patch_done, s)) {
         s->writing     = false;
@@ -1179,6 +1187,19 @@ uint64_t lcstore_tick(lcstore *s, uint64_t now_ms)
     if (s->http)
         http_tick(s->http, now_ms);
 
+    /* The agents' ConfigMap is the evidence the sink names are checked
+     * against. A sink renamed there turns a document every agent ran into
+     * one every agent refuses, and the resource that named it must be
+     * demoted -- or promoted, when the name has arrived -- now, not at the
+     * next LogConfig event. */
+    if (s->agent_cfg_store && cpstore_ready(s->agent_cfg_store)) {
+        uint32_t g = cpstore_generation(s->agent_cfg_store);
+        if (g != s->agent_seen_gen) {
+            s->agent_seen_gen = g;
+            s->dirty          = true;
+        }
+    }
+
     if (s->dirty && s->synced && !s->listing) {
         if (!s->compile_at_ms)
             s->compile_at_ms = now_ms + LC_COMPILE_DEBOUNCE_MS;
@@ -1191,10 +1212,17 @@ uint64_t lcstore_tick(lcstore *s, uint64_t now_ms)
 
     if (s->http && s->status_updates && s->compiled_once && !s->writing &&
         now_ms >= s->next_write_ms) {
-        for (uint32_t i = 0; i < LC_BUCKETS && !s->writing; i++)
+        /* One a tick. `writing` alone is not the loop's guard: a request
+         * that fails before it leaves -- no route to the apiserver -- has
+         * its verdict delivered from inside start_patch, which clears the
+         * flag and moves next_write_ms, and every bucket would then start
+         * one in the same tick. */
+        bool started = false;
+        for (uint32_t i = 0; i < LC_BUCKETS && !started; i++)
             for (lc_entry *e = s->buckets[i]; e; e = e->next)
                 if (e->st_dirty && now_ms >= e->st_retry_ms) {
                     start_patch(s, e);
+                    started = true;
                     break;
                 }
     }

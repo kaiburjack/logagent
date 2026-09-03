@@ -542,11 +542,14 @@ h2_client *h2_new(evloop *l, const h2_config *cfg)
      * different name than the one its services are registered under. The
      * HTTP/1.1 client's Host header has always carried the port and has always
      * been accepted, which is why this only shows up here. */
-    bool default_port = cfg->port == (cfg->tls ? 443 : 80);
+    bool        default_port = cfg->port == (cfg->tls ? 443 : 80);
+    const char *host         = cfg->host ? cfg->host : "";
+    /* An IPv6 literal goes back into the brackets the URL parser took off. */
+    bool v6 = strchr(host, ':') != nullptr;
     if (default_port)
-        snprintf(hc->authority, sizeof(hc->authority), "%s", cfg->host ? cfg->host : "");
+        snprintf(hc->authority, sizeof(hc->authority), v6 ? "[%s]" : "%s", host);
     else
-        snprintf(hc->authority, sizeof(hc->authority), "%s:%u", cfg->host ? cfg->host : "",
+        snprintf(hc->authority, sizeof(hc->authority), v6 ? "[%s]:%u" : "%s:%u", host,
                  (unsigned)cfg->port);
 
     const conn_config cc = {
@@ -617,6 +620,11 @@ static bool has_header(const h2_header *hdrs, uint32_t nh, const char *name)
         if (strcmp(hdrs[i].name, name) == 0)
             return true;
     return false;
+}
+
+bool h2_idle(const h2_client *hc)
+{
+    return hc->phase == HP_IDLE;
 }
 
 bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_slice *body,
@@ -741,6 +749,12 @@ h2_client *h2_new(evloop *l, const h2_config *cfg)
 void h2_free(h2_client *hc)
 {
     (void)hc;
+}
+
+bool h2_idle(const h2_client *hc)
+{
+    (void)hc;
+    return false;
 }
 
 bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_slice *body,

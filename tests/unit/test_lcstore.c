@@ -49,7 +49,7 @@ static void list_and_compile(lcstore *s, const char *const *docs, size_t n)
     k->mark_unseen(k->ud);
     for (size_t i = 0; i < n; i++)
         put_json(s, docs[i]);
-    k->sweep(k->ud);
+    k->sweep(k->ud, UINT64_MAX);
     k->set_synced(k->ud);
     lcstore_tick(s, 1000);
     lcstore_tick(s, 5000); /* past the debounce */
@@ -463,7 +463,7 @@ static void test_no_compile_during_a_relist(void)
     CHECK_U64(lcstore_generation(s), gen);
 
     /* The sweep ends the list; only then does the compile land. */
-    k->sweep(k->ud);
+    k->sweep(k->ud, UINT64_MAX);
     lcstore_tick(s, 30000);
     lcstore_tick(s, 40000);
     CHECK(lcstore_generation(s) != gen);

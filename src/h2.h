@@ -109,6 +109,9 @@ void       h2_free(h2_client *hc);
 bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_slice *body,
                 uint32_t nseg, h2_done_fn done, void *ud);
 
+/* Whether h2_request would accept a request now: nothing is in flight. */
+bool h2_idle(const h2_client *hc);
+
 /* Drives deadlines and the connection. Returns the milliseconds until it wants
  * to be called again, or a large number when it wants nothing. */
 uint64_t h2_tick(h2_client *hc, uint64_t now_ms);

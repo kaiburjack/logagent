@@ -268,7 +268,7 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
         *out = BUNYAN[n / 10];
         return true;
     }
-    if (n >= 800)
+    if (n >= 600) /* CRITICAL, ALERT and EMERGENCY are all fatal here */
         *out = LOG_SEV_FATAL;
     else if (n >= 500)
         *out = LOG_SEV_ERROR;

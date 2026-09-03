@@ -122,6 +122,7 @@ struct k8s {
      * not also send one. */
     char     continue_token[2048];
     uint32_t list_kept;
+    uint32_t list_seen; /* and how many the LIST carried, for the difference */
     char token[8192];
     char auth[8256];
 
@@ -215,10 +216,20 @@ static void cache_remove(void *ud, const char *uid)
     podcache_remove(ud, uid);
 }
 
-static void cache_sweep(void *ud)
+static void cache_sweep(void *ud, uint64_t below)
 {
-    /* A LIST from the apiserver is authoritative: nothing it omits exists. */
-    podcache_sweep(ud, UINT64_MAX);
+    podcache_sweep(ud, below);
+}
+
+/* What the LIST just walked had reached. A consistent read is the
+ * apiserver's own truth, so nothing it omits exists; the per-node list asks
+ * for the watch cache, which can be behind the previous watch, so an entry
+ * newer than its resourceVersion is not something its silence speaks to. */
+static uint64_t list_watermark(const k8s *k)
+{
+    if (k->all_nodes)
+        return UINT64_MAX;
+    return strtoull(k->resource_version, nullptr, 10);
 }
 
 static bool cache_synced(void *ud)
@@ -282,9 +293,10 @@ static void list_absent(k8s *k, uint64_t now_ms, int status)
 {
     k->continue_token[0] = '\0';
     k->list_kept         = 0;
+    k->list_seen         = 0;
 
     k->sink.mark_unseen(k->sink.ud);
-    k->sink.sweep(k->sink.ud);
+    k->sink.sweep(k->sink.ud, UINT64_MAX);
     k->sink.set_synced(k->sink.ud);
 
     if (!k->absent) {
@@ -298,11 +310,12 @@ static void list_absent(k8s *k, uint64_t now_ms, int status)
                      "and checking again every %u minutes",
                      k->what, K8S_ABSENT_RECHECK_MS / 60000u);
     }
-    k->absent   = true;
-    k->attempt  = 0;
-    k->have_err = false;
-    k->state    = K8S_BACKOFF;
-    k->next_ms  = now_ms + jitter_ms(K8S_ABSENT_RECHECK_MS);
+    k->absent       = true;
+    k->attempt      = 0;
+    k->have_err     = false;
+    k->last_good_ms = now_ms; /* a 404 or 403 is an answer, and a fresh one */
+    k->state        = K8S_BACKOFF;
+    k->next_ms      = now_ms + jitter_ms(K8S_ABSENT_RECHECK_MS);
 }
 
 static void list_done(void *ud, const http_response *r)
@@ -354,10 +367,12 @@ static void list_done(void *ud, const http_response *r)
         k->sink.mark_unseen(k->sink.ud);
 
     const json_value *items = json_object_get(doc, "items");
-    if (items && items->kind == JSON_ARRAY)
+    if (items && items->kind == JSON_ARRAY) {
+        k->list_seen += items->u.arr.count;
         for (uint32_t i = 0; i < items->u.arr.count; i++)
             if (k->sink.put(k->sink.ud, items->u.arr.items[i]))
                 k->list_kept++;
+    }
 
     /* More pages? A list served from the watch cache ignores `limit` and
      * returns no token, so an absent one means this was the whole thing. */
@@ -375,8 +390,10 @@ static void list_done(void *ud, const http_response *r)
 
     k->continue_token[0] = '\0';
     uint32_t kept        = k->list_kept;
+    uint32_t seen        = k->list_seen;
     k->list_kept         = 0;
-    k->sink.sweep(k->sink.ud);
+    k->list_seen         = 0;
+    k->sink.sweep(k->sink.ud, list_watermark(k));
 
     arena_free(&a);
 
@@ -390,6 +407,10 @@ static void list_done(void *ud, const http_response *r)
                  k->all_nodes ? "in the cluster" : "on this node");
     else
         log_debug("kubernetes: relisted, %u %s", kept, k->what);
+    if (kept < seen)
+        log_warn("kubernetes: the cache took %u of the %u %s listed; the rest are unknown to "
+                 "it -- raise enrich.kubernetes.max_pods",
+                 kept, seen, k->what);
     k->sink.set_synced(k->sink.ud);
     k->resync_at_ms = now + jitter_ms(k->resync_ms);
 

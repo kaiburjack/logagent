@@ -387,8 +387,9 @@ static void test_metadata_bytes_are_capped(void)
         CHECK(e->ann_count < 250);
     }
 
-    /* And one pair that is too large on its own: the blob stops before it
-     * rather than growing to fit it, so the pod costs nothing extra at all. */
+    /* And one pair that is too large on its own: it is left out rather than
+     * grown to fit, and the pair after it -- which the apiserver's key order
+     * would have put after last-applied-configuration -- is kept. */
     buf huge = BUF_INIT;
     for (int i = 0; i < 262144; i++)
         MUST_OK(buf_putc(&huge, 'v'));
@@ -400,7 +401,7 @@ static void test_metadata_bytes_are_capped(void)
     buf b2 = BUF_INIT;
     MUST_OK(buf_printf(&b2,
                        "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"prod\",\"name\":\"fat\","
-                       "\"resourceVersion\":\"1\",\"annotations\":{\"b\":\"%s\"}},"
+                       "\"resourceVersion\":\"1\",\"annotations\":{\"b\":\"%s\",\"c\":\"kept\"}},"
                        "\"spec\":{\"nodeName\":\"node-b\"}}",
                        HASH_A, huge.p));
     char *t2 = arena_calloc(&a, b2.len);
@@ -418,7 +419,8 @@ static void test_metadata_bytes_are_capped(void)
         const char *k, *val;
         while (podcache_blob_next(&pp, &left, &k, &val))
             bytes += strlen(k) + strlen(val) + 2;
-        CHECK_U64(bytes, 0);
+        CHECK_U64(e2->ann_count, 1);
+        CHECK_U64(bytes, strlen("c") + strlen("kept") + 2);
     }
 
     buf_free(&huge);

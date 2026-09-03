@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "log.h"
 #include "util.h"
 
 /* Per pod. Both are bounded because a pod's annotations are user input and
@@ -17,6 +18,7 @@ struct podcache {
     uint32_t max_pods;
     metric  *m_pods;
     bool     track_node;
+    bool     full_warned; /* the ceiling is announced once */
 
     uint32_t    mask; /* buckets - 1; buckets is a power of two */
     pod_entry **buckets;
@@ -292,8 +294,13 @@ static char *flatten(const json_value *obj, uint32_t max_count, uint32_t *out_co
             klen = (size_t)(knul - m->key);
         if (vnul)
             vlen = (size_t)(vnul - m->value->u.str.s);
+        /* A pair that does not fit is skipped, not the end: the apiserver
+         * serialises annotations sorted by key, and one oversize value early
+         * in that order -- last-applied-configuration is the usual one --
+         * would otherwise cost the pod every annotation after it, the sink
+         * override among them. */
         if (b.len + klen + vlen + 2 > PODCACHE_MAX_META_BYTES)
-            break;
+            continue;
         if (buf_append(&b, m->key, klen) != 0 || buf_append(&b, "", 1) != 0 ||
             buf_append(&b, m->value->u.str.s, vlen) != 0 ||
             buf_append(&b, "", 1) != 0) {
@@ -392,7 +399,15 @@ bool podcache_put(podcache *pc, const json_value *pod)
 
     if (!e && pc->pod_count >= pc->max_pods) {
         /* Something is wrong upstream and growing without bound is not the
-         * answer. */
+         * answer -- but not silently: a pod the cache refuses is one whose
+         * labels are unknown to every filter and route, and a gauge sitting
+         * exactly at the ceiling looks like health. */
+        if (!pc->full_warned) {
+            pc->full_warned = true;
+            log_warn("pod cache: %u pods, which is the ceiling (enrich.kubernetes.max_pods); "
+                     "pods past it are not tracked and their labels are unknown",
+                     pc->max_pods);
+        }
         return false;
     }
 

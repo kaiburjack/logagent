@@ -1321,7 +1321,7 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
                                       "Bulk attempts that will be tried again.", "sink"),
                        es->base.name);
     es->m_bytes = metrics_series(metrics_define("logagent_es_sent_bytes_total", METRIC_COUNTER,
-                                                "Bulk body bytes Elasticsearch accepted.", "sink"),
+                                                "Bulk body bytes sent to Elasticsearch.", "sink"),
                                  es->base.name);
     /* Separate from the sink's dropped count on purpose. A rising rejection
      * rate with a flat drop rate is Elasticsearch asking for less load and
@@ -1340,6 +1340,7 @@ fail:
     if (es->timer)
         loop_timer_cancel(l, es->timer);
     http_free(es->http);
+    gzip_free(es->gz);
     es_index_free(&es->index);
     free(es->recs);
     free(es->verdict);

@@ -73,6 +73,12 @@ static constexpr unsigned LOKI_ENTRY_OVERHEAD = 1280;
  * is dropped like any other 4xx instead. */
 static constexpr uint64_t LOKI_PUSH_MIN = 4096;
 
+/* How long pushes must go accepted, with no refusal, before a lowered ceiling
+ * doubles once. Short enough that a proxy's passing 413s cost minutes and
+ * not the life of the process; long enough that one refusing past a limit
+ * it never names costs a refused push every few seconds, not every push. */
+static constexpr uint64_t LOKI_CEILING_CLIMB_MS = 5000;
+
 /* Loki's protobuf, from grafana/loki pkg/push/push.proto. The unit test in
  * tests/unit/test_proto.c pins these numbers to a byte-for-byte golden. */
 static constexpr int PB_PUSH_STREAMS      = 1;
@@ -122,10 +128,17 @@ typedef struct {
     uint32_t batch_entries;
     uint64_t batch_bytes;
     uint64_t batch_timeout_ms;
-    /* The ceiling on est_bytes below. It starts at the configured value and
-     * only ever moves down, when Loki refuses a push as larger than it
-     * takes; a restart puts it back. */
+    /* The ceiling on est_bytes below. It starts at the configured value,
+     * moves down when a push is refused as larger than the server takes,
+     * and climbs back on every accepted push -- towards what Loki said it
+     * takes, or the configured value when the refusal named no limit. A
+     * refusal that named none was a proxy's, and a ceiling pinned by one
+     * would drop every large record for the life of the process. */
     uint64_t max_push_bytes;
+    uint64_t max_push_cfg;    /* where it started */
+    uint64_t max_push_said;   /* the limit Loki itself named, or 0 */
+    uint64_t last_refusal_ms; /* when a push was last refused as too large */
+    uint64_t last_climb_ms;   /* when the ceiling last doubled back */
 
     loki_state state;
 
@@ -258,8 +271,10 @@ static int append_label(char *out, size_t cap, size_t at, bool *first, const cha
     return (int)at;
 }
 
-static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t cap, size_t *len)
+static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t cap, size_t *len,
+                         bool *none)
 {
+    *none = false;
     size_t at    = 0;
     bool   first = true;
     int    v;
@@ -379,9 +394,12 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
      * accepts: it rejects the push, and a 4xx is treated as permanent, so the
      * whole batch dies for one unlabelled record. Refusing here routes that
      * record through the unlabellable path instead, where it is dropped on its
-     * own, counted, and explained once. */
-    if (first)
+     * own, counted, and explained once -- as what it is, not as over the
+     * cap. */
+    if (first) {
+        *none = true;
         return false;
+    }
 
     if (at + 2 > cap)
         return false;
@@ -398,6 +416,7 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
  * is an infinite retry on the record at the head of the queue. */
 static constexpr int STREAM_BATCH_FULL   = -1; /* no room for another stream in this batch */
 static constexpr int STREAM_UNLABELLABLE = -2; /* this record's labels do not fit, ever */
+static constexpr int STREAM_NO_LABELS    = -3; /* every label resolved to nothing, ever */
 
 static int stream_index_for(loki_sink *ls, const record *r)
 {
@@ -412,8 +431,9 @@ static int stream_index_for(loki_sink *ls, const record *r)
 
     char   labels[LOKI_LABELS_MAX];
     size_t len;
-    if (!build_labels(ls, r, labels, sizeof(labels), &len))
-        return STREAM_UNLABELLABLE;
+    bool   none;
+    if (!build_labels(ls, r, labels, sizeof(labels), &len, &none))
+        return none ? STREAM_NO_LABELS : STREAM_UNLABELLABLE;
 
     for (uint32_t i = 0; i < ls->stream_count; i++) {
         if (ls->streams[i].labels_len == len && memcmp(ls->streams[i].labels, labels, len) == 0) {
@@ -543,7 +563,10 @@ static void batch_settle(loki_sink *ls, uint32_t n)
 /* How many leading records fit under the ceiling, by their estimates. Every
  * record of a batch admitted under the ceiling does, so this is rec_count
  * until the ceiling moves under a batch -- Loki having said so -- and then it
- * is the prefix that still fits. Zero means the head record cannot go alone. */
+ * is the prefix that still fits. Never zero for a batch with anything in it:
+ * the head record goes alone whatever the estimate says, because it is the
+ * server's refusal of a push of it alone that settles whether it can be
+ * carried, not an estimate against a ceiling a proxy may have lowered. */
 static uint32_t fitting_prefix(const loki_sink *ls)
 {
     uint64_t budget = ls->max_push_bytes > ls->label_bytes ? ls->max_push_bytes - ls->label_bytes
@@ -554,6 +577,8 @@ static uint32_t fitting_prefix(const loki_sink *ls)
         sum += ls->est[n];
         n++;
     }
+    if (n == 0 && ls->rec_count)
+        n = 1;
     return n;
 }
 
@@ -895,23 +920,14 @@ static bool encode_push(loki_sink *ls)
 
 /* Decides what the next push carries and encodes it: the longest prefix of
  * the batch that fits under the ceiling, which is the whole batch unless the
- * ceiling has moved under it. A head record that fits nowhere is dropped and
- * the next considered. False when nothing is left to send, or the encoder
- * failed and the batch went with it. */
+ * ceiling has moved under it, and the head record alone at the least. False
+ * when nothing is left to send, or the encoder failed and the batch went
+ * with it. */
 static bool cut_push(loki_sink *ls)
 {
-    for (;;) {
-        if (ls->rec_count == 0)
-            return false;
-        uint32_t n = fitting_prefix(ls);
-        if (n) {
-            ls->send_count = n;
-            break;
-        }
-        char why[80];
-        snprintf(why, sizeof(why), "max_push_bytes is %" PRIu64, ls->max_push_bytes);
-        drop_head(ls, why);
-    }
+    if (ls->rec_count == 0)
+        return false;
+    ls->send_count = fitting_prefix(ls);
 
     if (!encode_push(ls)) {
         log_error("sink %s: could not encode %u record(s); dropping them", ls->base.name,
@@ -1116,6 +1132,25 @@ static void loki_done(void *ud, const http_response *r)
         ls->state           = LOKI_IDLE;
         ls->attempt         = 0;
         ls->auth_complained = false;
+
+        /* A lowered ceiling climbs back, one doubling per interval of
+         * pushes accepted without a refusal, towards what Loki said it
+         * takes, or the configured value when the refusal named no limit:
+         * one that overshoots costs a refused push and comes down again. */
+        uint64_t target = ls->max_push_said ? ls->max_push_said - ls->max_push_said / 4
+                                            : ls->max_push_cfg;
+        if (target > ls->max_push_cfg)
+            target = ls->max_push_cfg;
+        if (ls->max_push_bytes < target && now - ls->last_refusal_ms >= LOKI_CEILING_CLIMB_MS &&
+            now - ls->last_climb_ms >= LOKI_CEILING_CLIMB_MS) {
+            uint64_t up        = ls->max_push_bytes * 2;
+            ls->max_push_bytes = up < target ? up : target;
+            ls->last_climb_ms  = now;
+            metric_set(ls->m_ceiling, ls->max_push_bytes);
+            log_info("sink %s: max_push_bytes back up to %" PRIu64 " after %" PRIu64
+                     " ms without a refusal",
+                     ls->base.name, ls->max_push_bytes, now - ls->last_refusal_ms);
+        }
         return;
     }
 
@@ -1167,7 +1202,10 @@ static void loki_done(void *ud, const http_response *r)
     }
     if (too_large) {
         uint64_t limit = loki_limit_in(r);
-        uint64_t push  = ls->raw.len;
+        if (limit)
+            ls->max_push_said = limit;
+        ls->last_refusal_ms = now;
+        uint64_t push       = ls->raw.len;
         uint64_t was   = ls->max_push_bytes;
         uint64_t next  = limit ? limit - limit / 4 : push / 2;
         if (next >= push)
@@ -1254,10 +1292,13 @@ static bool loki_tick(sink *s, uint64_t now_ms)
             break;
 
         uint64_t est = record_footprint(r) + LOKI_ENTRY_OVERHEAD;
-        if (est > ls->max_push_bytes) {
-            /* No push can carry it, so leaving it at the head of the queue
-             * stops the sink for good, the same way an unlabellable record
-             * below would: the queue fills, the tailer is refused, and the
+        if (est > ls->max_push_cfg || (ls->max_push_said && est > ls->max_push_said)) {
+            /* No push can carry it -- past the configured ceiling, or past
+             * what Loki said it takes; a ceiling lowered by a refusal that
+             * named no limit does not count, a push of the record alone is
+             * what settles that. Leaving it at the head of the queue stops
+             * the sink for good, the same way an unlabellable record below
+             * would: the queue fills, the tailer is refused, and the
              * checkpoint never passes it. Drop it, count it, say so once. */
             record *bad = rqueue_pop(&s->q);
             if (!ls->oversized_warned) {
@@ -1286,9 +1327,9 @@ static bool loki_tick(sink *s, uint64_t now_ms)
         int si = stream_index_for(ls, r);
         if (si == STREAM_BATCH_FULL)
             break;
-        if (si == STREAM_UNLABELLABLE) {
+        if (si == STREAM_UNLABELLABLE || si == STREAM_NO_LABELS) {
             /* Nothing about this record will change: its label set is over the
-             * limit and will still be over the limit next time. Leaving it at
+             * limit, or empty, and will be again next time. Leaving it at
              * the head of the queue stops the sink for good -- the queue fills,
              * the tailer is refused, and because the record is never acked the
              * checkpoint never advances, so a restart reads the same line and
@@ -1297,9 +1338,16 @@ static bool loki_tick(sink *s, uint64_t now_ms)
             if (!ls->unlabellable_warned) {
                 ls->unlabellable_warned = true;
                 char who[SOURCE_DESCRIBE_MAX];
-                log_warn("sink %s: dropping record(s) from %s whose stream labels exceed %d "
-                         "bytes; shorten the sink's labels or label_fields",
-                         s->name, source_describe(bad->src, who, sizeof who), LOKI_LABELS_MAX);
+                if (si == STREAM_NO_LABELS)
+                    log_warn("sink %s: dropping record(s) from %s for which every one of the "
+                             "sink's labels and label_fields resolved to nothing; a Loki stream "
+                             "needs at least one label",
+                             s->name, source_describe(bad->src, who, sizeof who));
+                else
+                    log_warn("sink %s: dropping record(s) from %s whose stream labels exceed %d "
+                             "bytes; shorten the sink's labels or label_fields",
+                             s->name, source_describe(bad->src, who, sizeof who),
+                             LOKI_LABELS_MAX);
             }
             sink_dropped(s, SINK_DROP_LABELS_TOO_LONG, 1);
             record_release(bad);
@@ -1433,6 +1481,7 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     ls->batch_bytes         = sc->batch_bytes;
     ls->batch_timeout_ms    = sc->batch_timeout_ms;
     ls->max_push_bytes      = sc->max_push_bytes;
+    ls->max_push_cfg        = sc->max_push_bytes;
     ls->memo_idx            = -1;
     /* Said at startup rather than discovered from the batch sizes: the
      * setting still bounds what is held, it just stops being what closes a

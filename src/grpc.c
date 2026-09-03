@@ -408,6 +408,12 @@ bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const ch
     if (msg_len > 0xffffffffu)
         return false;
 
+    /* Refused before anything here is touched: a call in flight borrows the
+     * prefix and the callback below, and a second call must not overwrite
+     * either under it. */
+    if (!h2_idle(gc->h2))
+        return false;
+
     /* The frame's first byte says whether this message is compressed and the
      * header below says with what. Both come from the caller's declaration,
      * because the caller is the one holding the buffer and the one that

@@ -521,6 +521,13 @@ static void conn_flush(http_conn *c)
         if (n < 0 && errno_would_block(errno)) {
             if (c->stall_since_ms == 0)
                 c->stall_since_ms = loop_now_ms(c->srv->loop);
+            /* What went out is gone. A subscription that drains slowly
+             * would otherwise keep every byte it ever sent until the first
+             * full drain, on top of the cap on what it still owes. */
+            if (c->streaming && c->sent > 0) {
+                buf_consume(&c->out, c->sent);
+                c->sent = 0;
+            }
             loop_mod_fd(c->srv->loop, c->fd, EPOLLOUT);
             return;
         }

@@ -103,7 +103,7 @@ struct pipeline {
 
     /* The text parser for the file the last record came from. */
     const source *tmemo_src;
-    ino_t         tmemo_ino;
+    uint32_t      tmemo_serial;
     uint32_t      tmemo_gen;
     uint32_t      tmemo_doc_gen;
     uint32_t      tmemo_meta_gen;
@@ -114,7 +114,7 @@ struct pipeline {
      * document means a new generation means a fresh resolution. Redact rules
      * are path-only, so no metadata generation is watched. */
     const source      *rmemo_src;
-    ino_t              rmemo_ino;
+    uint32_t           rmemo_serial;
     uint32_t           rmemo_gen;
     const redact_rule *rmemo_rule;
 };
@@ -235,11 +235,11 @@ static text_mode text_mode_for(pipeline *p, const source *src)
     uint32_t doc_gen  = config_logconfig_generation(p->lc);
     uint32_t meta_gen = (p->lc_text_needs_meta || p->cfg_text_needs_meta) ? meta_generation(p)
                                                                           : 0;
-    if (p->tmemo_src != src || p->tmemo_ino != src->ino ||
+    if (p->tmemo_src != src || p->tmemo_serial != src->serial ||
         p->tmemo_gen != p->cfg->generation || p->tmemo_doc_gen != doc_gen ||
         p->tmemo_meta_gen != meta_gen) {
         p->tmemo_src      = src;
-        p->tmemo_ino      = src->ino;
+        p->tmemo_serial   = src->serial;
         p->tmemo_gen      = p->cfg->generation;
         p->tmemo_doc_gen  = doc_gen;
         p->tmemo_meta_gen = meta_gen;
@@ -273,11 +273,12 @@ static text_mode text_mode_for(pipeline *p, const source *src)
  * the text parser above and for the same reason. */
 static const redact_rule *redact_for(pipeline *p, const source *src)
 {
-    if (p->rmemo_src != src || p->rmemo_ino != src->ino || p->rmemo_gen != p->cfg->generation) {
-        p->rmemo_src  = src;
-        p->rmemo_ino  = src->ino;
-        p->rmemo_gen  = p->cfg->generation;
-        p->rmemo_rule = config_redact_for(p->cfg, &src->pod);
+    if (p->rmemo_src != src || p->rmemo_serial != src->serial ||
+        p->rmemo_gen != p->cfg->generation) {
+        p->rmemo_src    = src;
+        p->rmemo_serial = src->serial;
+        p->rmemo_gen    = p->cfg->generation;
+        p->rmemo_rule   = config_redact_for(p->cfg, &src->pod);
     }
     return p->rmemo_rule;
 }
