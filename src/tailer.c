@@ -268,7 +268,11 @@ static bool group_append(tailer *t, source *src, const entry *e)
         src->join_truncated = true;
     }
 
-    if (buf_putc(&src->joined, '\n') != 0)
+    /* The separator counts against the room too. Appended unconditionally, a
+     * group past max_record_bytes still grew by a byte per line -- bounded
+     * only by the rule's own max_lines and max_bytes, which are validated
+     * against nothing else and reach 64 MiB. */
+    if (room > 1 && buf_putc(&src->joined, '\n') != 0)
         return false;
     if (len && buf_append(&src->joined, e->msg, len) != 0)
         return false;

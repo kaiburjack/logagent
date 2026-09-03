@@ -267,11 +267,27 @@ static bool line_is_json_object(const char *s, size_t n)
     return s[b - 1] == '}';
 }
 
+/* A line without the carriage return a CRLF writer leaves on it. The bytes
+ * are shipped verbatim -- that is a promise this agent keeps, and the CRI
+ * parser makes no exception for it -- but a classifier asking what shape a
+ * line has must not see it: a blank spacer arrives as "\r" and is not empty,
+ * a Node dump's closing brace arrives as "}\r" and is not one byte, and a Go
+ * frame arrives ending in "\r" rather than ")". Each of those split one event
+ * into several records, and the JSON test below already trimmed for the same
+ * reason. Classification only; nothing here changes what is emitted. */
+static size_t without_cr(const char *s, size_t n)
+{
+    return n && s[n - 1] == '\r' ? n - 1 : n;
+}
+
 multiline_action multiline_classify(const multiline_rule *r, const char *first, size_t first_len,
                                     const char *line, size_t len)
 {
     if (!r || r->mode == ML_NONE || !first)
         return ML_START;
+
+    len       = without_cr(line, len);
+    first_len = without_cr(first, first_len);
 
     /* A line that is a whole JSON object stands alone, whatever the mode would
      * otherwise make of it.

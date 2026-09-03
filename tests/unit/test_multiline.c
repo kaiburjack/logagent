@@ -44,6 +44,67 @@ static void classify_all(const multiline_rule *r, const char *const *lines, size
         CHECK_STR(shape_, (want));                                \
     } while (0)
 
+/* Every classifier is asked what shape a line has, and a CRLF writer leaves a
+ * carriage return on the end of it. The bytes ship verbatim -- that is a
+ * promise -- so the shape questions have to be asked without it: a Python
+ * blank spacer arrives as "\r" and was not empty, a Node dump's closing brace
+ * as "}\r" and was not one byte, a Go frame ending in ")\r" did not end in
+ * ")". Each of those split one event into several records. The shapes here are
+ * the ones the LF cases elsewhere in this file assert. */
+static void test_crlf_does_not_change_the_shape(void)
+{
+    static const char *const PY[] = {
+        "Traceback (most recent call last):\r",
+        "  File \"/app/t.py\", line 2, in <module>\r",
+        "    1/0\r",
+        "    ~^~\r",
+        "ZeroDivisionError: division by zero\r",
+        "\r",
+        "During handling of the above exception, another exception occurred:\r",
+        "\r",
+        "Traceback (most recent call last):\r",
+        "  File \"/app/t.py\", line 4, in <module>\r",
+        "    raise ValueError(\"bad\")\r",
+        "ValueError: bad\r",
+        "serving on :8080\r",
+    };
+    multiline_rule py = { .mode = ML_PYTHON };
+    CHECK_SHAPE(&py, PY, "[+++++++++++[");
+
+    static const char *const NODE[] = {
+        "Error: ENOENT: no such file or directory, open '/does-not-exist'\r",
+        "    at Object.openSync (node:fs:560:18)\r",
+        "    at process.processTimers (node:internal/timers:521:7) {\r",
+        "  errno: -2,\r",
+        "  code: 'ENOENT',\r",
+        "  syscall: 'open',\r",
+        "  path: '/does-not-exist'\r",
+        "}\r",
+        "handled hello 2 for customer cust-2\r",
+    };
+    multiline_rule node = { .mode = ML_NODE };
+    CHECK_SHAPE(&node, NODE, "[++++++][");
+
+    static const char *const GO[] = {
+        "2026/08/21 09:00:00 http: panic serving 127.0.0.1:52134: boom\r",
+        "goroutine 7 [running]:\r",
+        "net/http.(*conn).serve.func1()\r",
+        "\t/usr/local/go/src/net/http/server.go:1854 +0xbf\r",
+        "panic({0x104d40, 0x11f950})\r",
+        "\t/usr/local/go/src/runtime/panic.go:890 +0x263\r",
+        "main.handler({0x11fca8?, 0xc000164000?}, 0x14?)\r",
+        "\t/app/main.go:10 +0x2d\r",
+        "2026/08/21 09:00:01 GET /ok 200\r",
+    };
+    multiline_rule go = { .mode = ML_GO };
+    CHECK_SHAPE(&go, GO, "[+++++++[");
+
+    /* The indented mode reads the first byte and was never troubled by it. */
+    static const char *const IND[] = { "first event\r", "  detail\r", "second event\r" };
+    multiline_rule           ind    = { .mode = ML_INDENTED };
+    CHECK_SHAPE(&ind, IND, "[+[");
+}
+
 static void test_none_never_joins(void)
 {
     static const char *const LINES[] = { "a", "  indented", "b" };
@@ -469,6 +530,8 @@ void suite_multiline(void)
 {
     test_run("multiline/json-line-never-continues", test_json_line_is_never_a_continuation);
     test_run("multiline/node-mode", test_node_mode);
+    test_run("multiline/crlf-does-not-change-the-shape",
+             test_crlf_does_not_change_the_shape);
     test_run("multiline/none", test_none_never_joins);
     test_run("multiline/indented", test_indented);
     test_run("multiline/java", test_java_stack_trace);
