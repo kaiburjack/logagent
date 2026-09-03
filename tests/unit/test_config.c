@@ -72,6 +72,18 @@ static void test_settings_the_runtime_cannot_honour(void)
     }
     config_free(base);
     config_free(next);
+
+    /* Every control_plane.* setting is startup-only, this one included. */
+    base = load("control_plane: { restart_when_stale: 15m }\n");
+    next = load("control_plane: { restart_when_stale: 30m }\n");
+    CHECK(base != nullptr && next != nullptr);
+    if (base && next) {
+        char err[CONFIG_ERROR_MAX] = { 0 };
+        CHECK(!config_reload_ok(base, next, err, sizeof(err)));
+        CHECK(strstr(err, "control_plane.restart_when_stale") != nullptr);
+    }
+    config_free(base);
+    config_free(next);
 }
 
 /* Routes take a message glob; anything that decides about a whole file
@@ -1111,6 +1123,22 @@ static void test_duplicate_label_names(void)
         CHECK_U64(c->sinks[0].label_field_count, 2);
         config_free(c);
     }
+
+    /* The collision is a Loki stream's: the other sinks write the built-in
+     * names elsewhere than a promoted field lands, so a Cloud Logging sink
+     * may promote a field called container, and the check does not reach it
+     * through the label defaults it never uses. */
+    c = load("sinks:\n"
+             "  - name: g\n"
+             "    type: cloud_logging\n"
+             "    project: p\n"
+             "    label_fields: [container]\n"
+             "routes:\n  - { match: {}, sinks: [g] }\n");
+    CHECK(c != nullptr);
+    if (!c)
+        test_failf(__FILE__, __LINE__, "cloud_logging label_fields refused: %s", g_err);
+    else
+        config_free(c);
 }
 
 /* The whole enrich.kubernetes block, one setting per field, so that a document
@@ -1128,6 +1156,20 @@ static const k8s_vars K8S_DEFAULTS = {
     "true", "5m", "512", "32", "2s",
     "127.0.0.1:6443", "/etc/ca.crt", "/var/run/token", "false", "false",
 };
+
+/* With no sinks: block the built-in stdout sink stays, and it takes the
+ * buffer sizes the file names, as a listed sink would. */
+static void test_buffer_seeds_default_sink(void)
+{
+    config *c = load("buffer: { max_records: 32768, max_bytes: 64MB }\n");
+    CHECK(c != nullptr);
+    if (!c)
+        return;
+    CHECK_U64(c->sink_count, 1);
+    CHECK_U64(c->sinks[0].queue_records, 32768);
+    CHECK_U64(c->sinks[0].queue_bytes, 64u * 1024 * 1024);
+    config_free(c);
+}
 
 static config *load_k8s(const k8s_vars *v)
 {
@@ -1731,6 +1773,7 @@ void suite_config(void)
     test_run("config/empty-document", test_empty_document);
     test_run("config/partial-override", test_partial_override);
     test_run("config/sinks-and-routes", test_sinks_and_routes);
+    test_run("config/buffer-seeds-default-sink", test_buffer_seeds_default_sink);
     test_run("config/filters", test_filters);
     test_run("config/multiline", test_multiline);
     test_run("config/parse-json", test_json_parse_section);

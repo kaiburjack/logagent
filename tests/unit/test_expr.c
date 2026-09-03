@@ -358,6 +358,13 @@ static void test_accessor_forms(void)
 
     CHECK(expr_eval(ex("label.app.kubernetes.io/name = checkout"), &in, &meta) == MATCH_YES);
     CHECK(expr_eval(ex("label[app.kubernetes.io/name] = checkout"), &in, &meta) == MATCH_YES);
+    /* The documented spelling, and the one a key with a space needs. */
+    CHECK(expr_eval(ex("label[\"app.kubernetes.io/name\"] = checkout"), &in, &meta) == MATCH_YES);
+    CHECK(expr_eval(ex("label['app.kubernetes.io/name'] = checkout"), &in, &meta) == MATCH_YES);
+    fake_cache spaced = { .label_key = "team name", .label_value = "pay ments", .known = true };
+    pod_meta   smeta  = meta_for(&spaced);
+    CHECK(expr_eval(ex("label[\"team name\"] = \"pay ments\""), &in, &smeta) == MATCH_YES);
+    CHECK(expr_eval(ex("label[\"team name\"] = other"), &in, &smeta) == MATCH_NO);
     CHECK(expr_eval(ex("label.app.kubernetes.io/name = search"), &in, &meta) == MATCH_NO);
 
     /* A bare name is a lifted field, and field.<key> reaches the same thing --

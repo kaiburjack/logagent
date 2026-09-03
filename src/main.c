@@ -277,6 +277,9 @@ static void reload_config(agent *a)
          * plane that is misbehaving. */
         config *cp_next = config_load(a->config_path, nullptr, 0);
         if (cp_next) {
+            /* The command line still wins: -l keeps overriding the file's
+             * level across reloads here as it does in the agent. */
+            apply_overrides(cp_next, &a->ov);
             if (cp_next->telemetry.level != a->cfg->telemetry.level) {
                 log_set_level(cp_next->telemetry.level);
                 a->cfg->telemetry.level = cp_next->telemetry.level;
@@ -1410,7 +1413,9 @@ static bool is_live(void *ud)
     const agent *a = ud;
     if (!a->control_plane || !a->cfg->control_plane.stale_restart_ms || !a->k8s)
         return true;
-    uint64_t limit = a->cfg->control_plane.stale_restart_ms / 1000u;
+    /* Rounded up: the staleness is whole seconds, and a limit under one of
+     * them would otherwise be zero, which nothing is ever under. */
+    uint64_t limit = (a->cfg->control_plane.stale_restart_ms + 999u) / 1000u;
     return k8s_stale_seconds(a->k8s, now_mono_ms()) < limit;
 }
 

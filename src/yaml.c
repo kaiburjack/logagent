@@ -171,7 +171,10 @@ static bool split_lines(yparser *p, const char *text, size_t len)
                 else if (ch == '"')
                     in_dq = false;
             } else if (in_sq) {
-                if (ch == '\'')
+                /* '' is an escaped apostrophe, not the end of the scalar. */
+                if (ch == '\'' && k + 1 < end && text[k + 1] == '\'')
+                    k++;
+                else if (ch == '\'')
                     in_sq = false;
             } else {
                 /* A quoted scalar only starts where a scalar can start:

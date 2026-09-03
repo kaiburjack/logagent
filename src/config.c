@@ -394,14 +394,6 @@ static bool bind_label_fields(binder *b, yaml_node *map, const char *path, sink_
                 return false;
             }
         }
-        if (sink_label_bit_named(name) & s->labels) {
-            berr(b, item->line,
-                 "%s: \"%s\" is already a stream label of this sink; a label cannot be "
-                 "named twice",
-                 path, name);
-            return false;
-        }
-
         s->label_fields[s->label_field_count++] = name;
     }
     return true;
@@ -1371,8 +1363,14 @@ static bool bind_redact(binder *b, yaml_node *root)
 static bool bind_sinks(binder *b, yaml_node *root)
 {
     yaml_node *n = yaml_map_get(root, "sinks");
-    if (!n)
+    if (!n) {
+        /* The built-in stdout sink stays. It was seeded before the file's
+         * buffer block was read, so it takes those sizes now, as a listed
+         * sink would. */
+        b->c->sinks[0].queue_records = b->c->buffer.queue_records;
+        b->c->sinks[0].queue_bytes   = b->c->buffer.queue_bytes;
         return true;
+    }
     if (!want_kind(b, n, YAML_SEQ, "sinks"))
         return false;
     if (n->u.seq.count == 0) {
@@ -1745,6 +1743,23 @@ static bool bind_sinks(binder *b, yaml_node *root)
                          "%s.label_fields: \"%s\" is a label this sink already writes; two of "
                          "the same name in one entry is one of them silently winning",
                          path, bad);
+                    return false;
+                }
+            }
+        }
+        if (is_loki) {
+            /* A stream label can only be named once. Loki rejects a push
+             * whose label set repeats a name, so a lifted field colliding
+             * with one of the built-ins is a sink that never delivers
+             * anything. Caught here, by name, rather than as a 400 in
+             * production -- and only here: the other sinks write the
+             * built-ins elsewhere than the promoted fields land. */
+            for (uint32_t k = 0; k < s->label_field_count; k++) {
+                if (sink_label_bit_named(s->label_fields[k]) & s->labels) {
+                    berr(b, item->line,
+                         "%s.label_fields: \"%s\" is already a stream label of this sink; a "
+                         "label cannot be named twice",
+                         path, s->label_fields[k]);
                     return false;
                 }
             }
@@ -2966,6 +2981,8 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
           "control_plane.listen" },
         { cur->control_plane.max_subscribers != next->control_plane.max_subscribers,
           "control_plane.max_subscribers" },
+        { cur->control_plane.stale_restart_ms != next->control_plane.stale_restart_ms,
+          "control_plane.restart_when_stale" },
         { cur->control_plane.keepalive_ms != next->control_plane.keepalive_ms,
           "control_plane.keepalive" },
         { cur->control_plane.subscriber_buffer != next->control_plane.subscriber_buffer,

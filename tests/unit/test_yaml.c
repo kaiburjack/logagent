@@ -178,6 +178,7 @@ static void test_quoting_and_comments(void)
                          "hashed: \"a # b\"\n"
                          "escaped: \"line\\nbreak\\ttab\"\n"
                          "single: 'it''s here'\n"
+                         "paired: 'it''s # inside' # note\n"
                          "apo: don't-match-* # note\n"
                          "url: http://loki.loki-dev:3100/loki/api/v1/push\n"
                          "\n"
@@ -191,6 +192,8 @@ static void test_quoting_and_comments(void)
     CHECK_STR(scalar_of(n, "hashed"), "a # b");
     CHECK_STR(scalar_of(n, "escaped"), "line\nbreak\ttab");
     CHECK_STR(scalar_of(n, "single"), "it's here");
+    /* '' is an escaped apostrophe, so the scalar is still open at the '#'. */
+    CHECK_STR(scalar_of(n, "paired"), "it's # inside");
     /* An apostrophe mid-scalar is a character, not an opener; the comment
      * after it still comes off. */
     CHECK_STR(scalar_of(n, "apo"), "don't-match-*");

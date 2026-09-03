@@ -272,8 +272,29 @@ static void lex_next(lexer *lx)
     }
 
     size_t start = lx->i;
-    while (lx->i < lx->len && !word_stops(lx->s[lx->i]))
+    while (lx->i < lx->len && !word_stops(lx->s[lx->i])) {
+        if (lx->s[lx->i] == '[') {
+            /* A bracketed key runs to its closing bracket whatever it holds:
+             * the form exists for keys a bare word cannot carry, which are
+             * the quoted ones with a space or a quote in them. A bracket
+             * with no closing one is an ordinary character, as it is in a
+             * glob. */
+            size_t j = lx->i + 1;
+            char   q = j < lx->len && (lx->s[j] == '"' || lx->s[j] == '\'') ? lx->s[j] : '\0';
+            if (q) {
+                j++;
+                while (j < lx->len && lx->s[j] != q)
+                    j++;
+            }
+            while (j < lx->len && lx->s[j] != ']')
+                j++;
+            if (j < lx->len) {
+                lx->i = j + 1;
+                continue;
+            }
+        }
         lx->i++;
+    }
     if (lx->i == start) {
         lex_fail(lx, "cannot read \"%c\"", c);
         lx->kind = T_END;
@@ -361,8 +382,14 @@ static bool split_accessor(char *ident, accessor *acc, const char **key)
             if (len > 1 && p[n + 1 + len - 1] == ']') {
                 char *k    = p + n + 1;
                 k[len - 1] = '\0';
-                *acc       = PREFIXED[i].acc;
-                *key       = k;
+                len--;
+                /* One layer of quotes comes off: label["a b"] names a b. */
+                if (len >= 2 && (k[0] == '"' || k[0] == '\'') && k[len - 1] == k[0]) {
+                    k[len - 1] = '\0';
+                    k++;
+                }
+                *acc = PREFIXED[i].acc;
+                *key = k;
                 return *k != '\0';
             }
         }
