@@ -110,6 +110,7 @@ struct source {
     char        *path;
     dev_t        dev;
     ino_t        ino;
+    uint64_t     birth_ns; /* when the file was created, or 0: see path_birth_ns */
     pod_identity pod;
 
     /* The workload this file belongs to, in three parts: what the software is,

@@ -430,4 +430,13 @@ static inline bool swar_all_label_bytes(uint64_t v)
     return ((digit | alpha | under) & SWAR_HIGHS) == SWAR_HIGHS;
 }
 
+/* When a file was created, in nanoseconds since the epoch, or 0 when the
+ * filesystem does not say. With the device and inode it makes an identity
+ * that survives the inode number being handed to the next file: two files
+ * cannot be created at the same nanosecond with the same number. A 0 on
+ * either side of a comparison matches, so a filesystem without birth times
+ * loses nothing over the pair alone. */
+uint64_t file_birth_ns(int fd);
+uint64_t path_birth_ns(const char *path);
+
 #endif /* LOGAGENT_UTIL_H */

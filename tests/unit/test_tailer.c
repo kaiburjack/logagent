@@ -226,6 +226,32 @@ static void test_safe_end_stops_at_an_open_fragment(void)
     tailer_free(&t);
 }
 
+/* The same interloper, but with a rule that keeps it open as a group until
+ * the stream switches back: it is then flushed from inside the delivery of
+ * the closing fragment. The fragment is still open at that moment, so the
+ * group is bounded by its start exactly as the plain line above was. */
+static void test_safe_end_bounds_a_group_flushed_by_the_close(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer   t;
+    uint64_t seen[4] = { 0 };
+    CHECK(tailer_init(&t, 4096, 256, 512, capture_safe_end, seen));
+    tailer_set_multiline(&t, rule_ret, &r);
+
+    const char *head = TS " stdout P big-head \n";
+    const char *mid  = TS " stderr F interloper\n";
+    source     *src  = feed(&t, TS " stdout P big-head \n" TS " stderr F interloper\n" TS
+                                " stdout F big-tail\n");
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64(seen[3], strlen(head) + strlen(mid));
+    CHECK_U64(seen[1], 0);
+    CHECK_U64(seen[0], seen[2]);
+    CHECK(seen[2] > seen[3]);
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* A fragment flushed from a file that is going away carries itself: what its
  * acknowledgement may settle is its own end, not its own start. */
 static void test_flushed_fragment_settles_itself(void)
@@ -484,6 +510,50 @@ static void test_record_cap_holds_across_a_group(void)
 
 /* --- backpressure: a refused entry is presented again, exactly once --- */
 
+/* A refused line waits in the source's buffer with the rest of its chunk
+ * behind it. A file excluded while it waits is never pumped again, so the
+ * flush that closes it must split those lines itself rather than ship the
+ * buffer as one record. */
+static void test_flush_splits_a_refused_chunk(void)
+{
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, nullptr);
+    s.refuse = 1;
+
+    char path[] = "/tmp/logagent-test-tailer-XXXXXX";
+    int  fd     = mkstemp(path);
+    CHECK(fd >= 0);
+    const char *content = TS " stdout F one\n" TS " stdout F two\n" TS " stdout F three\n";
+    CHECK(write(fd, content, strlen(content)) == (ssize_t)strlen(content));
+    close(fd);
+
+    source *src = source_new("/var/log/pods/default_web-1_11111111-2222-3333-4444-555555555555/"
+                             "app/0.log",
+                             1, 2, 8);
+    CHECK(src != nullptr);
+    src->fd = open(path, O_RDONLY);
+    CHECK(src->fd >= 0);
+    unlink(path);
+
+    bool blocked = false;
+    CHECK(tailer_pump(&t, src, 4096, &blocked) == strlen(content));
+    CHECK(blocked);
+    CHECK_U64((uint64_t)s.n, 0);
+    CHECK_U64(src->pending.len, strlen(content));
+
+    src->excluded = true;
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[0], "one");
+    CHECK_STR(s.msg[1], "two");
+    CHECK_STR(s.msg[2], "three");
+    CHECK(!s.truncated[0] && !s.truncated[1] && !s.truncated[2]);
+    CHECK_U64(src->pending.len, 0);
+    source_release(src);
+    tailer_free(&t);
+}
+
 static void test_refused_line_arrives_exactly_once(void)
 {
     tailer t;
@@ -720,7 +790,10 @@ void suite_tailer(void)
     test_run("tailer/flush-both-partials", test_flush_emits_each_streams_partial);
     test_run("tailer/flush-keeps-live-partials", test_flush_keeps_a_live_files_partials);
     test_run("tailer/safe-end-stops-at-a-fragment", test_safe_end_stops_at_an_open_fragment);
+    test_run("tailer/safe-end-bounds-a-flushed-group",
+             test_safe_end_bounds_a_group_flushed_by_the_close);
     test_run("tailer/flushed-fragment-settles-itself", test_flushed_fragment_settles_itself);
+    test_run("tailer/flush-splits-a-refused-chunk", test_flush_splits_a_refused_chunk);
     test_run("tailer/auto-pino-head-locks-node", test_auto_pino_head_locks_node);
     test_run("tailer/cut-fragment-flagged", test_cut_fragment_marks_the_record);
     test_run("tailer/malformed-never-locks", test_malformed_line_never_locks_auto);

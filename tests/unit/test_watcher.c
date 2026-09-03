@@ -52,6 +52,9 @@ typedef struct {
      * the record but has not confirmed it yet. */
     bool track;
     bool hold;
+    /* How long a retired file is held open after its last byte; the
+     * watcher's default of a minute when zero. */
+    uint64_t linger_ms;
     struct {
         source  *src;
         uint64_t seq;
@@ -203,7 +206,7 @@ static void env_open(env *v, bool start_at_end)
         .max_line_bytes    = 8192,
         .max_record_bytes  = 16384,
         .iteration_budget  = 1u << 20,
-        .rotated_linger_ms = 60000,
+        .rotated_linger_ms = v->linger_ms ? v->linger_ms : 60000,
     };
     v->w = watcher_new(v->loop, &cfg, v->cp, collect, v);
     CHECK(v->w != nullptr);
@@ -484,6 +487,69 @@ static void test_a_shrink_leaves_other_files_alone(void)
     env_done(&v);
 }
 
+/* Descriptors this process holds: what tells a file closed from one held. */
+static int open_fds(void)
+{
+    DIR *d = opendir("/proc/self/fd");
+    if (!d)
+        return -1;
+    int n = 0;
+    while (readdir(d))
+        n++;
+    closedir(d);
+    return n;
+}
+
+/* A rotated file is closed once it has been read to its end and left alone
+ * for the linger, while a sink can still be holding its last records. The
+ * periodic checkpoint then asks the closed file whether anything is still
+ * owed on it, and the answer must come from what was read and not yet
+ * acknowledged -- not from a descriptor that is no longer there. */
+static void test_a_closed_rotated_files_position_waits_for_the_ack(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.linger_ms = 1;
+
+    uint64_t end = append_lines(v.log, "old", 1, 5);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 5);
+    int with_it_open = open_fds();
+
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(rotated, "late", 1, 3);
+    v.hold = true;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+
+    /* Read to its end, past the linger, and closed -- with three records
+     * still in the sink's hands. */
+    for (int i = 0; i < 20 && open_fds() >= with_it_open; i++)
+        pump(&v);
+    CHECK(open_fds() < with_it_open);
+
+    watcher_checkpoint(v.w);
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
+    CHECK_U64(off, end); /* kept, at the last byte a sink confirmed */
+
+    /* Acknowledged, nothing is owed, and the position goes with the file. */
+    ack_held(&v);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
+
+    env_done(&v);
+}
+
 /* ------------------------------------------------------- no position at all -- */
 
 /* An inode nobody has a position for, on a node that has been collected
@@ -531,7 +597,7 @@ static void test_a_rotated_files_position_follows_the_file(void)
     CHECK(stat(v.log, &st) == 0);
     watcher_checkpoint(v.w);
     uint64_t off = 1;
-    CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, v.log, &off));
+    CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, 0, v.log, &off));
     CHECK_U64(off, end); /* acknowledged as it went */
 
     /* The kubelet rotates by rename, and the writer gets three more lines in
@@ -547,7 +613,7 @@ static void test_a_rotated_files_position_follows_the_file(void)
     CHECK(has_message(&v, "late-3"));
 
     watcher_checkpoint(v.w);
-    CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, rotated, &off));
+    CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
     CHECK_U64(off, end); /* kept, at the last byte a sink confirmed */
 
     /* Whatever inode the new 0.log gets, it is read from its first byte. */
@@ -563,8 +629,8 @@ static void test_a_rotated_files_position_follows_the_file(void)
      * any more, and its position goes. */
     ack_held(&v);
     watcher_checkpoint(v.w);
-    CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, rotated, &off));
-    CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, v.log, &off));
+    CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
+    CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, 0, v.log, &off));
 
     env_done(&v);
 }
@@ -622,5 +688,7 @@ void suite_watcher(void)
     test_run("watcher/first-run-at-end", test_first_run_at_end_skips_the_backlog);
     test_run("watcher/rotated-file-position-follows-the-file",
              test_a_rotated_files_position_follows_the_file);
+    test_run("watcher/closed-rotated-position-waits-for-the-ack",
+             test_a_closed_rotated_files_position_waits_for_the_ack);
     test_run("watcher/first-run-at-beginning", test_first_run_at_beginning_reads_everything);
 }

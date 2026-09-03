@@ -89,6 +89,13 @@ typedef struct {
     tailer_rule_fn rule;
     void          *rule_ud;
 
+    /* Which stream's fragment the entry being delivered carries -- 0 or 1
+     * while a closing partial is on its way through deliver(), -1 otherwise.
+     * The fragment stays open through the delivery so that a group flushed
+     * on the other stream is still bounded by its start; the closing entry
+     * itself is not. */
+    int closing_pi;
+
     pod_meta    meta;
 
     /* Which pod labels name each workload dimension. Copied, names and all:

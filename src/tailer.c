@@ -20,6 +20,7 @@ bool tailer_init(tailer *t, size_t read_chunk, size_t max_line_bytes, size_t max
                  tailer_emit_fn emit, void *emit_ud)
 {
     memset(t, 0, sizeof(*t));
+    t->closing_pi       = -1;
     t->read_chunk       = read_chunk;
     t->max_line_bytes   = max_line_bytes;
     t->max_record_bytes = max_record_bytes;
@@ -164,11 +165,20 @@ static bool emit_entry(tailer *t, entry *e)
      * first byte, or a restart in between resumes after it and the record it
      * belonged to arrives without its head. Multiline groups are closed on a
      * stream switch and never have this problem; partials are held across
-     * one, because that is how the runtime interleaves them. */
+     * one, because that is how the runtime interleaves them.
+     *
+     * The entry that closes a fragment carries it, so its own stream's start
+     * does not hold it back -- but the fragment is still open here, because
+     * delivering that entry can first flush a group on the other stream,
+     * and that group ended past the fragment and shipped none of it. */
+    int self    = e->stream == LOG_STREAM_STDERR ? 1 : 0;
     e->safe_end = e->end_offset;
-    for (int pi = 0; pi < 2; pi++)
+    for (int pi = 0; pi < 2; pi++) {
+        if (pi == self && pi == t->closing_pi)
+            continue;
         if (e->src->partial_active[pi] && e->src->partial_start[pi] < e->safe_end)
             e->safe_end = e->src->partial_start[pi];
+    }
 
     /* Counted after the pipeline has taken it, not before. A refused entry is
      * presented again byte for byte, so counting on the way in turned a moment
@@ -521,16 +531,19 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
         e.truncated   = src->partial_truncated[pi] || cut;
         e.reassembled = true;
 
-        /* Closed before the emit rather than after: this entry carries the
-         * fragment, so its start must not hold the checkpoint back -- only
-         * another stream's open fragment does. Reopened if refused. */
-        src->partial_active[pi] = false;
-        if (!deliver(t, src, &e)) {
-            src->partial_active[pi]    = true;
+        /* Open through the emit: this entry carries the fragment, so its
+         * start must not hold the checkpoint back, and emit_entry is told
+         * which stream that is -- while a group the delivery flushes on the
+         * other stream is still bounded by it. Closed once delivered. */
+        t->closing_pi = pi;
+        bool taken    = deliver(t, src, &e);
+        t->closing_pi = -1;
+        if (!taken) {
             src->partial[pi].len       = saved_len;
             src->partial_truncated[pi] = saved_truncated;
             return false;
         }
+        src->partial_active[pi]    = false;
         src->partial_truncated[pi] = false;
         buf_reset(&src->partial[pi]);
         buf_shrink(&src->partial[pi], 2 * e.msg_len);
@@ -802,11 +815,16 @@ bool tailer_flush(tailer *t, source *src)
      * shipping the first part now and the rest as its own record afterwards.
      * Left alone, the bytes are simply re-read from the checkpoint. */
     if ((src->fd < 0 || src->retired || src->excluded) && src->pending.len > 0) {
-        if (src->skipping) {
-            /* The tail of a line already emitted at max_line_bytes. */
-            src->skipping = false;
-            buf_reset(&src->pending);
-        } else {
+        /* Not only a torn tail: a line a sink refused waits here with the
+         * rest of its chunk behind it, whole lines included, and an excluded
+         * or closed file is never pumped again to split them. Complete
+         * lines go out as themselves; what follows the last newline is the
+         * residue. The tail of a line already cut at max_line_bytes is
+         * consumed by the split and not emitted again. */
+        if (!process_pending(t, src))
+            return false;
+        src->skipping = false;
+        if (src->pending.len > 0) {
             if (!handle_line(t, src, src->pending.p, src->pending.len, src->read_offset, true))
                 return false;
             buf_reset(&src->pending);
@@ -838,14 +856,15 @@ bool tailer_flush(tailer *t, source *src)
             .truncated   = true,
             .reassembled = true,
         };
-        /* Closed before the emit, as handle_line does: the entry carries the
+        /* Open through the emit, as handle_line does: the entry carries the
          * fragment, so its own start must not bound what its acknowledgement
-         * may settle. */
-        src->partial_active[pi] = false;
-        if (!deliver(t, src, &e)) {
-            src->partial_active[pi] = true;
+         * may settle, while the other stream's fragment still does. */
+        t->closing_pi = pi;
+        bool taken    = deliver(t, src, &e);
+        t->closing_pi = -1;
+        if (!taken)
             return false;
-        }
+        src->partial_active[pi]    = false;
         src->partial_truncated[pi] = false;
         buf_reset(&src->partial[pi]);
         buf_shrink(&src->partial[pi], 2 * e.msg_len);

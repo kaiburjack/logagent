@@ -36,9 +36,12 @@ void        checkpoint_close(checkpoint *cp);
  * that. The path is part of the question because the inode number alone is
  * not an identity across a deletion: the filesystem hands a freed number to
  * the next file it creates, and a position recorded for the file that had it
- * before means nothing to the one that has it now. */
-bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, const char *path,
-                       uint64_t *out_offset);
+ * before means nothing to the one that has it now. The birth time -- see
+ * path_birth_ns -- closes the case the path cannot: the next file at the
+ * same path handed the same number. A birth of 0, recorded or asked, is
+ * unknown and matches. */
+bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                       const char *path, uint64_t *out_offset);
 
 /* The position recorded for an inode that now lives at a rotated name: the
  * kubelet renames 0.log to 0.log.<timestamp>, so a position recorded under
@@ -46,14 +49,14 @@ bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, const char *p
  * agrees and the recorded name is the found one's prefix at a dot. What a
  * restart uses to pick up a file that rotated while it was down, or that it
  * had not finished draining when it stopped. */
-bool checkpoint_lookup_rotated(const checkpoint *cp, dev_t dev, ino_t ino, const char *path,
-                               uint64_t *out_offset);
+bool checkpoint_lookup_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                               const char *path, uint64_t *out_offset);
 
 /* Drops whatever is recorded for this inode. For a file that has been drained
  * to its end, or deleted: nothing more will be read from it, so the position
  * has no consumer -- and left in the table it would answer for the next file
  * to be given the inode number, at the same path the next 0.log. */
-void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino);
+void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth);
 
 /* Copies a source's current safe offset into the in-memory table. A skip mark
  * for the same inode is replaced: the file is being read again, so the mark has
@@ -65,7 +68,8 @@ void checkpoint_update(checkpoint *cp, const source *src);
  * still holds bytes nobody has acknowledged: the source knows the file by the
  * name it was adopted at, the table may already know it by the rotated one,
  * and the position has to follow the file rather than the name. */
-bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t offset);
+bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                                uint64_t offset);
 
 /* Writes the table out if anything changed. Returns 0 on success. */
 int checkpoint_flush(checkpoint *cp);
@@ -83,7 +87,7 @@ int checkpoint_flush(checkpoint *cp);
  * with the process while the position file outlives it -- so a deletion alone
  * means a restart meets an inode it has no record of, and reads it from byte
  * zero, which is the replay the decision was meant to prevent. */
-void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, const char *path);
+void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path);
 
 /* Whether this file carries a skip mark, and so must be adopted at its end.
  *
@@ -92,10 +96,12 @@ void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, const char *path);
  * be handed the number. A mark that does not match on all three is no answer,
  * and the caller falls back to reading from the start -- duplicates rather than
  * a silent skip, which is the direction this file always errs in. */
-bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, const char *path);
+bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                        const char *path);
 
-/* Drops entries whose file no longer exists at the recorded path or no longer
- * has the recorded inode, so the file cannot grow without bound. */
+/* Drops entries whose file no longer exists at the recorded path, or no longer
+ * has the recorded inode, or has its number but not its birth -- a new file
+ * given the number -- so the file cannot grow without bound. */
 void checkpoint_gc(checkpoint *cp);
 
 

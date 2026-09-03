@@ -241,6 +241,55 @@ static void drop_watch(watcher *w, int wd)
     inotify_rm_watch(w->inotify_fd, wd);
 }
 
+/* A file is watched through the descriptor being read, not through its
+ * path: the path can move on to the successor file between the open and
+ * this call, and a mark taken by name then lands on that file. Two sources
+ * would share one descriptor, and the first one's close would take away the
+ * watch the second relies on -- the only thing that clears `eof` for a live
+ * file -- leaving it unread past its first end until it rotates. The kernel
+ * follows /proc/self/fd to the inode the descriptor holds, whatever its name
+ * is now and whether it still has one. */
+static int add_file_watch(watcher *w, source *src)
+{
+    char via[48];
+    snprintf(via, sizeof via, "/proc/self/fd/%d", src->fd);
+    int wd = inotify_add_watch(w->inotify_fd, via, FILE_WATCH_MASK);
+    if (wd < 0) {
+        if (errno != ENOENT) {
+            log_warn("inotify: cannot watch %s: %s", src->path, strerror(errno));
+            metric_inc(w->m.watch_errors);
+        }
+        return -1;
+    }
+    watch_entry *e = watch_insert(w, wd);
+    if (!e) {
+        inotify_rm_watch(w->inotify_fd, wd);
+        return -1;
+    }
+    /* One mark per inode: a source already holding this descriptor was
+     * watching this file, not its own, and is re-armed on the next scan. */
+    if (e->src && e->src != src)
+        e->src->wd = -1;
+    e->kind = WATCH_FILE;
+    e->src  = src;
+    return wd;
+}
+
+/* The counterpart: a descriptor that has since been handed to another
+ * source is theirs to drop. */
+static void drop_file_watch(watcher *w, source *src)
+{
+    if (src->wd < 0)
+        return;
+    watch_entry *e = watch_find(w, src->wd);
+    if (e && e->kind == WATCH_FILE && e->src != src) {
+        src->wd = -1;
+        return;
+    }
+    drop_watch(w, src->wd);
+    src->wd = -1;
+}
+
 /* ------------------------------------------------------------ deferred -- */
 
 static deferred *deferred_find(watcher *w, dev_t dev, ino_t ino, const char *path)
@@ -353,10 +402,7 @@ static void remove_source_at(watcher *w, uint32_t idx)
     if (w->cursor >= w->count)
         w->cursor = 0;
 
-    if (src->wd >= 0) {
-        drop_watch(w, src->wd);
-        src->wd = -1;
-    }
+    drop_file_watch(w, src);
     if (src->fd >= 0) {
         close(src->fd);
         src->fd = -1;
@@ -369,10 +415,11 @@ static void remove_source_at(watcher *w, uint32_t idx)
 }
 
 /* Picks the offset a newly discovered file should start from. */
-static uint64_t initial_offset(watcher *w, const struct stat *st, const char *path)
+static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth,
+                               const char *path)
 {
     uint64_t offset;
-    if (checkpoint_lookup(w->cp, st->st_dev, st->st_ino, path, &offset)) {
+    if (checkpoint_lookup(w->cp, st->st_dev, st->st_ino, birth, path, &offset)) {
         if (offset > (uint64_t)st->st_size) {
             /* Shorter than the position taken from it, and it shrank while
              * nothing was watching: a file truncated under a running agent is
@@ -413,7 +460,7 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, const char *pa
      * deferral gives -- start at the end -- is the one that survived the
      * restart. Without it this would fall through to byte zero below and
      * deliver exactly the backlog the decision refused. */
-    if (checkpoint_skipped(w->cp, st->st_dev, st->st_ino, path)) {
+    if (checkpoint_skipped(w->cp, st->st_dev, st->st_ino, birth, path)) {
         log_info("watcher: reading %s again: the rules can deliver from it now, starting at its "
                  "end (%llu)",
                  path, (unsigned long long)st->st_size);
@@ -471,7 +518,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
          * polling fallback until it takes: comparing the fresh size against
          * what has been read is exactly the question IN_MODIFY answers. */
         if (existing->wd < 0 && existing->fd >= 0) {
-            existing->wd = add_watch(w, path, FILE_WATCH_MASK, WATCH_FILE, existing);
+            existing->wd = add_file_watch(w, existing);
             if ((uint64_t)st->st_size > existing->read_offset) {
                 existing->maybe_more = true;
                 existing->eof        = false;
@@ -496,6 +543,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
      * "namespace: prod-*" and be handed files nobody can identify. */
     filter_result verdict   = FILTER_ACCEPT;
     bool          unroutable = false;
+    uint64_t      birth      = path_birth_ns(path);
 
     if (w->cfg.accept || w->cfg.routes_nowhere) {
         pod_identity id = { 0 };
@@ -539,7 +587,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
          * restart reading the file from byte zero, which is that same replay
          * arriving by the other door. The mark is the deferral above, written
          * where it survives the process. */
-        checkpoint_skip(w->cp, st->st_dev, st->st_ino, path);
+        checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
         return;
     }
 
@@ -563,7 +611,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
                  "end (%llu)",
                  path, (unsigned long long)offset);
     } else {
-        offset = pending ? pending->offset : initial_offset(w, st, path);
+        offset = pending ? pending->offset : initial_offset(w, st, birth, path);
     }
 
     if (verdict == FILTER_UNKNOWN) {
@@ -618,8 +666,9 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         close(fd);
         return;
     }
-    src->fd   = fd;
-    src->seen = true;
+    src->fd       = fd;
+    src->seen     = true;
+    src->birth_ns = file_birth_ns(fd);
 
     deferred_remove(w, st->st_dev, st->st_ino);
     source_seek(src, offset);
@@ -629,7 +678,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         return;
     }
 
-    src->wd = add_watch(w, path, FILE_WATCH_MASK, WATCH_FILE, src);
+    src->wd = add_file_watch(w, src);
     metric_inc(w->m.files_discovered);
     char who[SOURCE_DESCRIBE_MAX];
     log_debug("watcher: tailing %s from offset %llu (%s)", source_describe(src, who, sizeof who),
@@ -683,7 +732,8 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
         return; /* being drained through the descriptor already held */
 
     uint64_t offset;
-    if (!checkpoint_lookup_rotated(w->cp, st->st_dev, st->st_ino, path, &offset))
+    if (!checkpoint_lookup_rotated(w->cp, st->st_dev, st->st_ino, path_birth_ns(path), path,
+                                   &offset))
         return;
     if (offset >= (uint64_t)st->st_size)
         return; /* nothing owed; the collector drops the position with the file */
@@ -712,14 +762,15 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
         close(fd);
         return;
     }
-    src->fd   = fd;
-    src->seen = true;
+    src->fd       = fd;
+    src->seen     = true;
+    src->birth_ns = file_birth_ns(fd);
     source_seek(src, offset);
     if (!push_source(w, src)) {
         source_release(src);
         return;
     }
-    src->wd            = add_watch(w, path, FILE_WATCH_MASK, WATCH_FILE, src);
+    src->wd            = add_file_watch(w, src);
     src->retired       = true;
     src->maybe_more    = true;
     src->idle_since_ms = now_mono_ms();
@@ -1011,6 +1062,15 @@ static void on_tick_timer(void *ud)
  * long as the answer is yes. */
 static bool has_undelivered(const source *src)
 {
+    /* Read but not acknowledged, or read and still buffered: the position is
+     * what a restart resumes from, whether or not the descriptor is still
+     * open. The descriptor is closed after the linger and the source held
+     * until its last record is acknowledged, and in between the periodic
+     * checkpoint asks this question again -- and the answer must not be
+     * that a file with records in a sink's queue has nothing left. */
+    if (source_inflight(src) > 0 || tailer_has_buffered(src) ||
+        src->read_offset > src->safe_offset)
+        return true;
     struct stat st;
     if (src->fd < 0 || fstat(src->fd, &st) != 0)
         return false;
@@ -1034,11 +1094,12 @@ static bool has_undelivered(const source *src)
 static void checkpoint_source(watcher *w, source *src)
 {
     if (src->forget_position) {
-        checkpoint_skip(w->cp, src->dev, src->ino, src->path);
+        checkpoint_skip(w->cp, src->dev, src->ino, src->birth_ns, src->path);
     } else if (src->retired && !src->excluded) {
         if (!has_undelivered(src))
-            checkpoint_forget(w->cp, src->dev, src->ino);
-        else if (!checkpoint_update_position(w->cp, src->dev, src->ino, src->safe_offset))
+            checkpoint_forget(w->cp, src->dev, src->ino, src->birth_ns);
+        else if (!checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
+                                             src->safe_offset))
             checkpoint_update(w->cp, src);
     } else {
         checkpoint_update(w->cp, src);
@@ -1095,8 +1156,7 @@ static void reap(watcher *w)
              * only if a scan runs while the rule is still in force -- and
              * whether one does is timing, which an invariant must not be. */
             checkpoint_source(w, src);
-            drop_watch(w, src->wd);
-            src->wd = -1;
+            drop_file_watch(w, src);
             close(src->fd);
             src->fd = -1;
         }
@@ -1111,7 +1171,7 @@ static void reap(watcher *w)
          * checkpoint for this inode reflects what actually shipped. */
         if (src->fd < 0 && !tailer_has_buffered(src) && source_inflight(src) == 0) {
             if (src->forget_position) {
-                checkpoint_skip(w->cp, src->dev, src->ino, src->path);
+                checkpoint_skip(w->cp, src->dev, src->ino, src->birth_ns, src->path);
                 /* The decided marker outlives the source, so revival starts
                  * at the file's end however the scans happen to fall around
                  * this removal. It outlives the process too, as the mark just

@@ -91,6 +91,56 @@ static unsigned line_count(const char *text)
 
 /* ------------------------------------------------------------ positions -- */
 
+/* The filesystem hands a freed inode number to the next file it creates, at
+ * the same path the next 0.log. The birth time tells that file from the one
+ * before it; an unknown birth on either side, as a version 1 file or a
+ * filesystem without them gives, matches as the number alone did. */
+static void test_birth_tells_a_reused_inode_apart(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    source *s = src_at(PATH_A, 64, 100, 4096);
+    if (s) {
+        s->birth_ns = 5;
+        checkpoint_update(cp, s);
+        source_release(s);
+    }
+    checkpoint_skip(cp, 64, 101, 7, PATH_B);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(cp, 64, 100, 5, PATH_A, &off));
+    CHECK_U64(off, 4096);
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    CHECK(!checkpoint_lookup(cp, 64, 100, 6, PATH_A, &off));
+    CHECK(checkpoint_skipped(cp, 64, 101, 7, PATH_B));
+    CHECK(checkpoint_skipped(cp, 64, 101, 0, PATH_B));
+    CHECK(!checkpoint_skipped(cp, 64, 101, 8, PATH_B));
+    /* A recorded unknown learns the birth it is next met with. */
+    update_at(cp, PATH_B, 64, 102, 1);
+    CHECK(checkpoint_update_position(cp, 64, 102, 9, 2));
+    CHECK(!checkpoint_lookup(cp, 64, 102, 10, PATH_B, &off));
+    CHECK(checkpoint_lookup(cp, 64, 102, 9, PATH_B, &off));
+    CHECK_U64(off, 2);
+    /* Forgetting is as exact as looking up. */
+    checkpoint_forget(cp, 64, 100, 6);
+    CHECK(checkpoint_lookup(cp, 64, 100, 5, PATH_A, &off));
+    checkpoint_forget(cp, 64, 100, 5);
+    CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
 static void test_roundtrip(void)
 {
     char path[512];
@@ -115,13 +165,13 @@ static void test_roundtrip(void)
     CHECK(checkpoint_existed(cp));
 
     uint64_t off = 0;
-    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off));
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     CHECK_U64(off, 4096);
-    CHECK(checkpoint_lookup(cp, 64, 101, PATH_B, &off));
+    CHECK(checkpoint_lookup(cp, 64, 101, 0, PATH_B, &off));
     CHECK_U64(off, 17);
     /* An inode nobody recorded, and the same inode on another device. */
-    CHECK(!checkpoint_lookup(cp, 64, 999, PATH_A, &off));
-    CHECK(!checkpoint_lookup(cp, 65, 100, PATH_A, &off));
+    CHECK(!checkpoint_lookup(cp, 64, 999, 0, PATH_A, &off));
+    CHECK(!checkpoint_lookup(cp, 65, 100, 0, PATH_A, &off));
 
     checkpoint_close(cp);
     scratch_done(path);
@@ -161,13 +211,13 @@ static void test_skip_survives_a_reload(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    checkpoint_skip(cp, 64, 100, PATH_A);
+    checkpoint_skip(cp, 64, 100, 0, PATH_A);
     CHECK_U64(checkpoint_flush(cp), 0);
 
     /* In this process already: a mark is not a position. */
     uint64_t off = 12345;
-    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_A, &off));
-    CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
+    CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    CHECK(checkpoint_skipped(cp, 64, 100, 0, PATH_A));
     checkpoint_close(cp);
 
     /* And after a restart, which is the whole reason it is written down. */
@@ -175,8 +225,8 @@ static void test_skip_survives_a_reload(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_A, &off));
-    CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
+    CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    CHECK(checkpoint_skipped(cp, 64, 100, 0, PATH_A));
     checkpoint_close(cp);
     scratch_done(path);
 }
@@ -194,7 +244,7 @@ static void test_skip_replaces_a_position(void)
         return;
     update_at(cp, PATH_A, 64, 100, 900);
     update_at(cp, PATH_B, 64, 101, 900);
-    checkpoint_skip(cp, 64, 100, PATH_A);
+    checkpoint_skip(cp, 64, 100, 0, PATH_A);
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
 
@@ -203,12 +253,12 @@ static void test_skip_replaces_a_position(void)
     if (!cp)
         return;
     uint64_t off = 0;
-    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_A, &off));
-    CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
+    CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    CHECK(checkpoint_skipped(cp, 64, 100, 0, PATH_A));
     /* Its neighbour is untouched. */
-    CHECK(checkpoint_lookup(cp, 64, 101, PATH_B, &off));
+    CHECK(checkpoint_lookup(cp, 64, 101, 0, PATH_B, &off));
     CHECK_U64(off, 900);
-    CHECK(!checkpoint_skipped(cp, 64, 101, PATH_B));
+    CHECK(!checkpoint_skipped(cp, 64, 101, 0, PATH_B));
     checkpoint_close(cp);
     scratch_done(path);
 }
@@ -226,7 +276,7 @@ static void test_skip_is_matched_on_the_path(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    checkpoint_skip(cp, 64, 100, PATH_A);
+    checkpoint_skip(cp, 64, 100, 0, PATH_A);
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
 
@@ -234,12 +284,12 @@ static void test_skip_is_matched_on_the_path(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
-    CHECK(!checkpoint_skipped(cp, 64, 100, PATH_B));
-    CHECK(!checkpoint_skipped(cp, 64, 100, nullptr));
+    CHECK(checkpoint_skipped(cp, 64, 100, 0, PATH_A));
+    CHECK(!checkpoint_skipped(cp, 64, 100, 0, PATH_B));
+    CHECK(!checkpoint_skipped(cp, 64, 100, 0, nullptr));
     /* Right name, wrong file. */
-    CHECK(!checkpoint_skipped(cp, 64, 101, PATH_A));
-    CHECK(!checkpoint_skipped(cp, 65, 100, PATH_A));
+    CHECK(!checkpoint_skipped(cp, 64, 101, 0, PATH_A));
+    CHECK(!checkpoint_skipped(cp, 65, 100, 0, PATH_A));
     checkpoint_close(cp);
     scratch_done(path);
 }
@@ -255,12 +305,12 @@ static void test_skip_follows_a_rename(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    checkpoint_skip(cp, 64, 100, PATH_A);
-    checkpoint_skip(cp, 64, 100, PATH_B);
+    checkpoint_skip(cp, 64, 100, 0, PATH_A);
+    checkpoint_skip(cp, 64, 100, 0, PATH_B);
     CHECK_U64(checkpoint_flush(cp), 0);
 
-    CHECK(checkpoint_skipped(cp, 64, 100, PATH_B));
-    CHECK(!checkpoint_skipped(cp, 64, 100, PATH_A));
+    CHECK(checkpoint_skipped(cp, 64, 100, 0, PATH_B));
+    CHECK(!checkpoint_skipped(cp, 64, 100, 0, PATH_A));
     /* One entry, not two. */
     CHECK_U64(line_count(slurp(path)), 2); /* magic + one mark */
     checkpoint_close(cp);
@@ -279,7 +329,7 @@ static void test_skip_is_idempotent(void)
     if (!cp)
         return;
     for (int i = 0; i < 5; i++)
-        checkpoint_skip(cp, 64, 100, PATH_A);
+        checkpoint_skip(cp, 64, 100, 0, PATH_A);
     CHECK_U64(checkpoint_flush(cp), 0);
     CHECK_U64(line_count(slurp(path)), 2);
     checkpoint_close(cp);
@@ -288,7 +338,7 @@ static void test_skip_is_idempotent(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
+    CHECK(checkpoint_skipped(cp, 64, 100, 0, PATH_A));
     checkpoint_close(cp);
     scratch_done(path);
 }
@@ -304,18 +354,18 @@ static void test_update_clears_a_mark(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    checkpoint_skip(cp, 64, 100, PATH_A);
+    checkpoint_skip(cp, 64, 100, 0, PATH_A);
     update_at(cp, PATH_A, 64, 100, 500);
 
     uint64_t off = 0;
-    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off));
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     CHECK_U64(off, 500);
-    CHECK(!checkpoint_skipped(cp, 64, 100, PATH_A));
+    CHECK(!checkpoint_skipped(cp, 64, 100, 0, PATH_A));
 
     /* And a later update still moves it, which the early return in the mark
      * branch could plausibly have broken. */
     update_at(cp, PATH_A, 64, 100, 700);
-    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off));
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     CHECK_U64(off, 700);
 
     CHECK_U64(checkpoint_flush(cp), 0);
@@ -325,9 +375,9 @@ static void test_update_clears_a_mark(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off));
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     CHECK_U64(off, 700);
-    CHECK(!checkpoint_skipped(cp, 64, 100, PATH_A));
+    CHECK(!checkpoint_skipped(cp, 64, 100, 0, PATH_A));
     checkpoint_close(cp);
     scratch_done(path);
 }
@@ -348,18 +398,16 @@ static void test_mark_is_spelled_with_a_word(void)
     if (!cp)
         return;
     update_at(cp, PATH_B, 64, 101, 42);
-    checkpoint_skip(cp, 64, 100, PATH_A);
+    checkpoint_skip(cp, 64, 100, 0, PATH_A);
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
 
     const char *text = slurp(path);
     CHECK(text != nullptr);
     if (text) {
-        CHECK(strstr(text, "skip 64 100 " PATH_A "\n") != nullptr);
-        CHECK(strstr(text, "64 101 42 " PATH_B "\n") != nullptr);
-        /* The magic is unchanged: a file with no marks in it is byte for byte
-         * what the previous version wrote. */
-        CHECK(strncmp(text, "logagent-positions 1\n", 21) == 0);
+        CHECK(strstr(text, "skip 64 100 0 " PATH_A "\n") != nullptr);
+        CHECK(strstr(text, "64 101 42 0 " PATH_B "\n") != nullptr);
+        CHECK(strncmp(text, "logagent-positions 2\n", 21) == 0);
         CHECK_U64(line_count(text), 3);
     }
     checkpoint_close(nullptr); /* a no-op, and proof it is one */
@@ -385,9 +433,9 @@ static void test_reads_a_file_without_marks(void)
     if (!cp)
         return;
     uint64_t off = 0;
-    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off));
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     CHECK_U64(off, 4096);
-    CHECK(!checkpoint_skipped(cp, 64, 100, PATH_A));
+    CHECK(!checkpoint_skipped(cp, 64, 100, 0, PATH_A));
     checkpoint_close(cp);
     scratch_done(path);
 }
@@ -417,13 +465,13 @@ static void test_malformed_marks_are_skipped(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    CHECK(checkpoint_skipped(cp, 64, 100, PATH_A));
+    CHECK(checkpoint_skipped(cp, 64, 100, 0, PATH_A));
     uint64_t off = 0;
-    CHECK(checkpoint_lookup(cp, 64, 101, PATH_B, &off));
+    CHECK(checkpoint_lookup(cp, 64, 101, 0, PATH_B, &off));
     CHECK_U64(off, 42);
 
     /* Rewriting drops the noise and keeps the two real entries. */
-    checkpoint_skip(cp, 64, 102, PATH_B);
+    checkpoint_skip(cp, 64, 102, 0, PATH_B);
     CHECK_U64(checkpoint_flush(cp), 0);
     CHECK_U64(line_count(slurp(path)), 4); /* magic + mark + position + mark */
     checkpoint_close(cp);
@@ -459,18 +507,18 @@ static void test_gc_collects_marks(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    checkpoint_skip(cp, st_k.st_dev, st_k.st_ino, kept);
-    checkpoint_skip(cp, st_g.st_dev, st_g.st_ino, gone);
+    checkpoint_skip(cp, st_k.st_dev, st_k.st_ino, 0, kept);
+    checkpoint_skip(cp, st_g.st_dev, st_g.st_ino, 0, gone);
 
     checkpoint_gc(cp);
-    CHECK(checkpoint_skipped(cp, st_k.st_dev, st_k.st_ino, kept));
-    CHECK(checkpoint_skipped(cp, st_g.st_dev, st_g.st_ino, gone));
+    CHECK(checkpoint_skipped(cp, st_k.st_dev, st_k.st_ino, 0, kept));
+    CHECK(checkpoint_skipped(cp, st_g.st_dev, st_g.st_ino, 0, gone));
 
     /* The container is deleted and its log with it. */
     unlink(gone);
     checkpoint_gc(cp);
-    CHECK(checkpoint_skipped(cp, st_k.st_dev, st_k.st_ino, kept));
-    CHECK(!checkpoint_skipped(cp, st_g.st_dev, st_g.st_ino, gone));
+    CHECK(checkpoint_skipped(cp, st_k.st_dev, st_k.st_ino, 0, kept));
+    CHECK(!checkpoint_skipped(cp, st_g.st_dev, st_g.st_ino, 0, gone));
 
     CHECK_U64(checkpoint_flush(cp), 0);
     CHECK_U64(line_count(slurp(path)), 2);
@@ -496,17 +544,17 @@ static void test_lookup_is_matched_on_the_path(void)
     update_at(cp, PATH_A, 64, 100, 4096);
 
     uint64_t off = 0;
-    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off));
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     CHECK_U64(off, 4096);
-    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_B, &off));
-    CHECK(!checkpoint_lookup(cp, 64, 100, nullptr, &off));
+    CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_B, &off));
+    CHECK(!checkpoint_lookup(cp, 64, 100, 0, nullptr, &off));
 
     /* Being read at the other name takes the entry over: one inode, one
      * position, at the name it is now known by. */
     update_at(cp, PATH_B, 64, 100, 7);
-    CHECK(checkpoint_lookup(cp, 64, 100, PATH_B, &off));
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_B, &off));
     CHECK_U64(off, 7);
-    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_A, &off));
+    CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
     checkpoint_close(cp);
     scratch_done(path);
 }
@@ -527,23 +575,23 @@ static void test_lookup_follows_a_rotated_name(void)
     update_at(cp, PATH_A, 64, 100, 4096);
 
     uint64_t off = 0;
-    CHECK(checkpoint_lookup_rotated(cp, 64, 100, PATH_A ".20260821-120000", &off));
+    CHECK(checkpoint_lookup_rotated(cp, 64, 100, 0, PATH_A ".20260821-120000", &off));
     CHECK_U64(off, 4096);
-    CHECK(checkpoint_lookup_rotated(cp, 64, 100, PATH_A, &off));
+    CHECK(checkpoint_lookup_rotated(cp, 64, 100, 0, PATH_A, &off));
     /* A suffix has to start at a dot, and the inode has to agree. */
-    CHECK(!checkpoint_lookup_rotated(cp, 64, 100, PATH_A "2", &off));
-    CHECK(!checkpoint_lookup_rotated(cp, 64, 101, PATH_A ".20260821-120000", &off));
+    CHECK(!checkpoint_lookup_rotated(cp, 64, 100, 0, PATH_A "2", &off));
+    CHECK(!checkpoint_lookup_rotated(cp, 64, 101, 0, PATH_A ".20260821-120000", &off));
 
-    CHECK(checkpoint_update_position(cp, 64, 100, 8192));
-    CHECK(checkpoint_lookup_rotated(cp, 64, 100, PATH_A ".20260821-120000", &off));
+    CHECK(checkpoint_update_position(cp, 64, 100, 0, 8192));
+    CHECK(checkpoint_lookup_rotated(cp, 64, 100, 0, PATH_A ".20260821-120000", &off));
     CHECK_U64(off, 8192);
-    CHECK(checkpoint_lookup(cp, 64, 100, PATH_A, &off)); /* still known by its name */
-    CHECK(!checkpoint_update_position(cp, 64, 999, 1));  /* nothing recorded: nothing moved */
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off)); /* still known by its name */
+    CHECK(!checkpoint_update_position(cp, 64, 999, 0, 1));  /* nothing recorded: nothing moved */
 
     /* A skip mark is not a position, at either name. */
-    checkpoint_skip(cp, 64, 100, PATH_A);
-    CHECK(!checkpoint_lookup_rotated(cp, 64, 100, PATH_A ".20260821-120000", &off));
-    CHECK(!checkpoint_update_position(cp, 64, 100, 1));
+    checkpoint_skip(cp, 64, 100, 0, PATH_A);
+    CHECK(!checkpoint_lookup_rotated(cp, 64, 100, 0, PATH_A ".20260821-120000", &off));
+    CHECK(!checkpoint_update_position(cp, 64, 100, 0, 1));
 
     checkpoint_close(cp);
     scratch_done(path);
@@ -587,22 +635,22 @@ static void test_gc_follows_a_rotation(void)
     if (!cp)
         return;
     update_at(cp, current, st.st_dev, st.st_ino, 4);
-    checkpoint_skip(cp, st_m.st_dev, st_m.st_ino, marked);
+    checkpoint_skip(cp, st_m.st_dev, st_m.st_ino, 0, marked);
     CHECK(rename(current, rotated) == 0);
     CHECK(rename(marked, marked_rotated) == 0);
 
     /* Before the collector has looked, the old name answers for the rotated
      * one on its own. */
     uint64_t off = 0;
-    CHECK(checkpoint_lookup_rotated(cp, st.st_dev, st.st_ino, rotated, &off));
+    CHECK(checkpoint_lookup_rotated(cp, st.st_dev, st.st_ino, 0, rotated, &off));
     CHECK_U64(off, 4);
 
     checkpoint_gc(cp);
-    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, rotated, &off));
+    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, rotated, &off));
     CHECK_U64(off, 4);
-    CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, current, &off));
-    CHECK(!checkpoint_skipped(cp, st_m.st_dev, st_m.st_ino, marked));
-    CHECK(!checkpoint_skipped(cp, st_m.st_dev, st_m.st_ino, marked_rotated));
+    CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, current, &off));
+    CHECK(!checkpoint_skipped(cp, st_m.st_dev, st_m.st_ino, 0, marked));
+    CHECK(!checkpoint_skipped(cp, st_m.st_dev, st_m.st_ino, 0, marked_rotated));
 
     /* Under the new name on disk, which is where the next start looks. */
     CHECK_U64(checkpoint_flush(cp), 0);
@@ -610,13 +658,13 @@ static void test_gc_follows_a_rotation(void)
     cp = checkpoint_open(path);
     CHECK(cp != nullptr);
     if (cp) {
-        CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, rotated, &off));
+        CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, rotated, &off));
         CHECK_U64(off, 4);
 
         /* The kubelet deletes it in the end, and the position goes with it. */
         unlink(rotated);
         checkpoint_gc(cp);
-        CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, rotated, &off));
+        CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, rotated, &off));
         checkpoint_close(cp);
     }
 
@@ -639,12 +687,12 @@ static void test_forget_drops_a_position(void)
         return;
     update_at(cp, PATH_A, 64, 100, 4096);
     update_at(cp, PATH_B, 64, 101, 17);
-    checkpoint_forget(cp, 64, 100);
-    checkpoint_forget(cp, 64, 999); /* nothing there: nothing happens */
+    checkpoint_forget(cp, 64, 100, 0);
+    checkpoint_forget(cp, 64, 999, 0); /* nothing there: nothing happens */
 
     uint64_t off = 0;
-    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_A, &off));
-    CHECK(checkpoint_lookup(cp, 64, 101, PATH_B, &off));
+    CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    CHECK(checkpoint_lookup(cp, 64, 101, 0, PATH_B, &off));
     CHECK_U64(off, 17);
     CHECK_U64(checkpoint_flush(cp), 0);
     checkpoint_close(cp);
@@ -653,8 +701,8 @@ static void test_forget_drops_a_position(void)
     CHECK(cp != nullptr);
     if (!cp)
         return;
-    CHECK(!checkpoint_lookup(cp, 64, 100, PATH_A, &off));
-    CHECK(checkpoint_lookup(cp, 64, 101, PATH_B, &off));
+    CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    CHECK(checkpoint_lookup(cp, 64, 101, 0, PATH_B, &off));
     CHECK_U64(off, 17);
     CHECK_U64(line_count(slurp(path)), 2); /* magic + the one that stayed */
     checkpoint_close(cp);
@@ -679,4 +727,5 @@ void suite_checkpoint(void)
     test_run("checkpoint/lookup_follows_a_rotated_name", test_lookup_follows_a_rotated_name);
     test_run("checkpoint/gc_follows_a_rotation", test_gc_follows_a_rotation);
     test_run("checkpoint/forget_drops_a_position", test_forget_drops_a_position);
+    test_run("checkpoint/birth_tells_a_reused_inode_apart", test_birth_tells_a_reused_inode_apart);
 }

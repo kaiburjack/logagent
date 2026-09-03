@@ -1,9 +1,11 @@
 #include "util.h"
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1178,4 +1180,25 @@ ssize_t base64_encode(char *dst, size_t cap, const void *src, size_t len)
 
     dst[out] = '\0';
     return (ssize_t)out;
+}
+
+/* ------------------------------------------------------------- identity -- */
+
+static uint64_t birth_of(int dirfd, const char *path, int flags)
+{
+    struct statx sx;
+    if (statx(dirfd, path, flags | AT_STATX_SYNC_AS_STAT, STATX_BTIME, &sx) != 0 ||
+        !(sx.stx_mask & STATX_BTIME) || sx.stx_btime.tv_sec <= 0)
+        return 0;
+    return (uint64_t)sx.stx_btime.tv_sec * 1000000000ull + (uint64_t)sx.stx_btime.tv_nsec;
+}
+
+uint64_t file_birth_ns(int fd)
+{
+    return birth_of(fd, "", AT_EMPTY_PATH);
+}
+
+uint64_t path_birth_ns(const char *path)
+{
+    return birth_of(AT_FDCWD, path, 0);
 }

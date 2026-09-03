@@ -13,7 +13,11 @@
 #include "log.h"
 #include "util.h"
 
-#define CHECKPOINT_MAGIC "logagent-positions 1"
+/* Version 2 carries the file's birth time beside its inode: `dev ino offset
+ * birth path`, and `skip dev ino birth path` for a mark. Version 1, without
+ * it, is still read, with every birth unknown. */
+#define CHECKPOINT_MAGIC_PREFIX "logagent-positions "
+#define CHECKPOINT_MAGIC        CHECKPOINT_MAGIC_PREFIX "2"
 
 /* What stands where an offset would, on the line of a file the rules were
  * discarding everything from. A word rather than a sentinel number: an older
@@ -25,6 +29,7 @@ static constexpr size_t CHECKPOINT_SKIP_LEN = sizeof(CHECKPOINT_SKIP) - 1;
 typedef struct {
     dev_t    dev;
     ino_t    ino;
+    uint64_t birth; /* the file's creation time, or 0 for unknown */
     uint64_t offset;
     char    *path;
     bool     skip; /* a mark, not a position: adopt at the end of the file */
@@ -39,17 +44,37 @@ struct checkpoint {
     bool      existed; /* a position file was present at startup */
 };
 
-static cp_entry *find(const checkpoint *cp, dev_t dev, ino_t ino)
+/* The inode number is not an identity across a deletion: the filesystem
+ * hands a freed number to the next file it creates, at the same path the
+ * next 0.log. The birth time tells the two apart -- where it is known on
+ * both sides. */
+static bool same_birth(uint64_t a, uint64_t b)
+{
+    return a == 0 || b == 0 || a == b;
+}
+
+static cp_entry *find(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
 {
     for (uint32_t i = 0; i < cp->count; i++) {
-        if (cp->entries[i].dev == dev && cp->entries[i].ino == ino)
+        if (cp->entries[i].dev == dev && cp->entries[i].ino == ino &&
+            same_birth(cp->entries[i].birth, birth))
             return &cp->entries[i];
     }
     return nullptr;
 }
 
-static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t offset, const char *path,
-                        bool skip)
+/* An entry recorded before births were, met by a file that has one, takes
+ * it: from here on the number alone no longer answers for the file. */
+static void learn_birth(checkpoint *cp, cp_entry *e, uint64_t birth)
+{
+    if (e->birth == 0 && birth != 0) {
+        e->birth  = birth;
+        cp->dirty = true;
+    }
+}
+
+static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset,
+                        const char *path, bool skip)
 {
     if (cp->count == cp->cap) {
         uint32_t  cap = cp->cap ? cp->cap * 2 : 64;
@@ -62,6 +87,7 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t offset, c
     cp_entry *e = &cp->entries[cp->count];
     e->dev      = dev;
     e->ino      = ino;
+    e->birth    = birth;
     e->offset   = offset;
     e->skip     = skip;
     e->path     = strdup(path);
@@ -87,7 +113,11 @@ static void load(checkpoint *cp)
     cp->existed = true;
 
     char line[4096];
-    if (!fgets(line, sizeof(line), f) || strncmp(line, CHECKPOINT_MAGIC, strlen(CHECKPOINT_MAGIC)) != 0) {
+    int  version = 0;
+    if (fgets(line, sizeof(line), f) &&
+        strncmp(line, CHECKPOINT_MAGIC_PREFIX, strlen(CHECKPOINT_MAGIC_PREFIX)) == 0)
+        version = atoi(line + strlen(CHECKPOINT_MAGIC_PREFIX));
+    if (version != 1 && version != 2) {
         log_warn("checkpoint: %s is not a position file, ignoring it", cp->path);
         fclose(f);
         return;
@@ -96,17 +126,27 @@ static void load(checkpoint *cp)
     unsigned skipped = 0;
     unsigned marks   = 0;
     while (fgets(line, sizeof(line), f)) {
-        unsigned long long dev, ino, off = 0;
+        unsigned long long dev, ino, off = 0, birth = 0;
         int                path_pos = 0;
-        int                got;
+        int                got, want;
         bool               mark = strncmp(line, CHECKPOINT_SKIP, CHECKPOINT_SKIP_LEN) == 0;
         char              *rest = line + (mark ? CHECKPOINT_SKIP_LEN : 0);
 
-        if (mark)
-            got = sscanf(rest, "%llu %llu %n", &dev, &ino, &path_pos);
-        else
-            got = sscanf(rest, "%llu %llu %llu %n", &dev, &ino, &off, &path_pos);
-        if (got < (mark ? 2 : 3) || path_pos == 0) {
+        if (version == 1) {
+            want = mark ? 2 : 3;
+            if (mark)
+                got = sscanf(rest, "%llu %llu %n", &dev, &ino, &path_pos);
+            else
+                got = sscanf(rest, "%llu %llu %llu %n", &dev, &ino, &off, &path_pos);
+        } else {
+            want = mark ? 3 : 4;
+            if (mark)
+                got = sscanf(rest, "%llu %llu %llu %n", &dev, &ino, &birth, &path_pos);
+            else
+                got = sscanf(rest, "%llu %llu %llu %llu %n", &dev, &ino, &off, &birth,
+                             &path_pos);
+        }
+        if (got < want || path_pos == 0) {
             skipped++;
             continue;
         }
@@ -118,7 +158,7 @@ static void load(checkpoint *cp)
             skipped++;
             continue;
         }
-        if (!insert(cp, (dev_t)dev, (ino_t)ino, off, path, mark))
+        if (!insert(cp, (dev_t)dev, (ino_t)ino, birth, off, path, mark))
             break;
         if (mark)
             marks++;
@@ -159,10 +199,10 @@ void checkpoint_close(checkpoint *cp)
     free(cp);
 }
 
-bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, const char *path,
-                       uint64_t *out_offset)
+bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                       const char *path, uint64_t *out_offset)
 {
-    const cp_entry *e = find(cp, dev, ino);
+    const cp_entry *e = find(cp, dev, ino, birth);
     if (!e || e->skip)
         return false;
     if (!e->path || !path || strcmp(e->path, path) != 0)
@@ -180,10 +220,10 @@ static bool rotated_from(const char *recorded, const char *path)
     return strncmp(recorded, path, n) == 0 && path[n] == '.';
 }
 
-bool checkpoint_lookup_rotated(const checkpoint *cp, dev_t dev, ino_t ino, const char *path,
-                               uint64_t *out_offset)
+bool checkpoint_lookup_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                               const char *path, uint64_t *out_offset)
 {
-    const cp_entry *e = find(cp, dev, ino);
+    const cp_entry *e = find(cp, dev, ino, birth);
     if (!e || e->skip || !e->path || !path)
         return false;
     if (strcmp(e->path, path) != 0 && !rotated_from(e->path, path))
@@ -192,11 +232,13 @@ bool checkpoint_lookup_rotated(const checkpoint *cp, dev_t dev, ino_t ino, const
     return true;
 }
 
-bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t offset)
+bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                                uint64_t offset)
 {
-    cp_entry *e = find(cp, dev, ino);
+    cp_entry *e = find(cp, dev, ino, birth);
     if (!e || e->skip)
         return false;
+    learn_birth(cp, e, birth);
     if (e->offset != offset) {
         e->offset = offset;
         cp->dirty = true;
@@ -204,9 +246,9 @@ bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t o
     return true;
 }
 
-void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino)
+void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
 {
-    cp_entry *e = find(cp, dev, ino);
+    cp_entry *e = find(cp, dev, ino, birth);
     if (!e)
         return;
     free(e->path);
@@ -217,7 +259,9 @@ void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino)
 
 void checkpoint_update(checkpoint *cp, const source *src)
 {
-    cp_entry *e = find(cp, src->dev, src->ino);
+    cp_entry *e = find(cp, src->dev, src->ino, src->birth_ns);
+    if (e)
+        learn_birth(cp, e, src->birth_ns);
     if (e && e->path && src->path && strcmp(e->path, src->path) != 0) {
         /* The inode is now reachable at a different name. checkpoint_gc()
          * identifies a stale entry by stat()ing its path, so an entry left
@@ -231,7 +275,7 @@ void checkpoint_update(checkpoint *cp, const source *src)
         }
     }
     if (!e) {
-        if (!insert(cp, src->dev, src->ino, src->safe_offset, src->path, false))
+        if (!insert(cp, src->dev, src->ino, src->birth_ns, src->safe_offset, src->path, false))
             return;
         cp->dirty = true;
         return;
@@ -251,17 +295,18 @@ void checkpoint_update(checkpoint *cp, const source *src)
     }
 }
 
-void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, const char *path)
+void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path)
 {
     if (!path)
         return;
 
-    cp_entry *e = find(cp, dev, ino);
+    cp_entry *e = find(cp, dev, ino, birth);
     if (!e) {
-        if (insert(cp, dev, ino, 0, path, true))
+        if (insert(cp, dev, ino, birth, 0, path, true))
             cp->dirty = true;
         return;
     }
+    learn_birth(cp, e, birth);
 
     if (e->skip && e->path && strcmp(e->path, path) == 0)
         return; /* already marked, and at this name: nothing to rewrite */
@@ -280,9 +325,10 @@ void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, const char *path)
     cp->dirty = true;
 }
 
-bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, const char *path)
+bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                        const char *path)
 {
-    const cp_entry *e = find(cp, dev, ino);
+    const cp_entry *e = find(cp, dev, ino, birth);
     return e && e->skip && e->path && path && strcmp(e->path, path) == 0;
 }
 
@@ -321,7 +367,8 @@ static char *rotated_name_of(const cp_entry *e)
             (int)sizeof(candidate))
             continue;
         struct stat st;
-        if (stat(candidate, &st) == 0 && st.st_dev == e->dev && st.st_ino == e->ino)
+        if (stat(candidate, &st) == 0 && st.st_dev == e->dev && st.st_ino == e->ino &&
+            same_birth(e->birth, path_birth_ns(candidate)))
             found = strdup(candidate);
     }
     closedir(d);
@@ -335,8 +382,15 @@ void checkpoint_gc(checkpoint *cp)
         struct stat st;
         if (stat(cp->entries[i].path, &st) == 0 && st.st_dev == cp->entries[i].dev &&
             st.st_ino == cp->entries[i].ino) {
-            i++;
-            continue;
+            /* The same number at the same name -- and the same file, unless
+             * the number was freed and handed to a new one here in between,
+             * which its birth says. */
+            uint64_t birth = path_birth_ns(cp->entries[i].path);
+            if (same_birth(cp->entries[i].birth, birth)) {
+                learn_birth(cp, &cp->entries[i], birth);
+                i++;
+                continue;
+            }
         }
         /* The path points somewhere else now. A position whose inode lives on
          * under a rotated name follows it there: that is a file the agent had
@@ -421,11 +475,12 @@ int checkpoint_flush(checkpoint *cp)
         const cp_entry *e = &cp->entries[i];
         int             n;
         if (e->skip)
-            n = fprintf(f, CHECKPOINT_SKIP "%llu %llu %s\n", (unsigned long long)e->dev,
-                        (unsigned long long)e->ino, e->path);
+            n = fprintf(f, CHECKPOINT_SKIP "%llu %llu %llu %s\n", (unsigned long long)e->dev,
+                        (unsigned long long)e->ino, (unsigned long long)e->birth, e->path);
         else
-            n = fprintf(f, "%llu %llu %llu %s\n", (unsigned long long)e->dev,
-                        (unsigned long long)e->ino, (unsigned long long)e->offset, e->path);
+            n = fprintf(f, "%llu %llu %llu %llu %s\n", (unsigned long long)e->dev,
+                        (unsigned long long)e->ino, (unsigned long long)e->offset,
+                        (unsigned long long)e->birth, e->path);
         if (n < 0)
             rc = -1;
     }
