@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -571,6 +572,43 @@ char *it_http_raw(int port, const char *request, size_t len, int *out_status)
     if (out_status && have > 12 && strncmp(buf, "HTTP/1.", 7) == 0)
         *out_status = atoi(buf + 9);
     return buf;
+}
+
+int it_dial(int port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+
+    struct sockaddr_in addr = { 0 };
+    addr.sin_family         = AF_INET;
+    addr.sin_port           = htons((uint16_t)port);
+    addr.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int it_dribble_until_closed(int fd, int gap_ms, int budget_ms)
+{
+    for (int waited = 0; waited < budget_ms; waited += gap_ms) {
+        /* One byte of a request line that is never going to be finished. A
+         * write to a socket the far end has closed fails, or is answered by a
+         * reset that the next read reports -- either way the close is here. */
+        if (write(fd, "G", 1) != 1)
+            return waited;
+
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        if (poll(&p, 1, gap_ms) > 0) {
+            char    b[64];
+            ssize_t n = read(fd, b, sizeof(b));
+            if (n <= 0)
+                return waited;
+        }
+    }
+    return -1;
 }
 
 char *it_http_send(int port, const char *method, const char *path, const char *body,
@@ -1615,6 +1653,8 @@ static void stub_serve(it_stub *s, int lfd)
                 }
 
                 int plen = snprintf(payload, sizeof(payload), CM_SHAPE, rv, stored);
+                if (stub_read_count(s, "cmecho"))
+                    plen = snprintf(payload, sizeof(payload), "not an object at all");
                 n = snprintf(resp, sizeof(resp),
                              "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
                              "Content-Length: %d\r\n\r\n",
@@ -2111,6 +2151,11 @@ void it_stub_set_configmap(it_stub *s, const char *overrides_yaml)
 size_t it_stub_configmap(const it_stub *s, char *out, size_t cap)
 {
     return stub_read_file(s, "configmap", out, cap);
+}
+
+void it_stub_configmap_echo_unreadable(const it_stub *s, bool yes)
+{
+    stub_write_u64(s, "cmecho", yes ? 1 : 0);
 }
 
 void it_stub_set_reply(const it_stub *s, const char *json)

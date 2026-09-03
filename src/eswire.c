@@ -137,13 +137,23 @@ bool es_index_compile(es_index *ix, const char *tmpl, char *err, size_t errcap)
         goto fail;
     }
 
+    /* The name is rendered into a fixed budget, and a literal is never
+     * folded to fit -- so the operator's own text has to leave room for every
+     * placeholder to contribute at least one byte. Without this a template
+     * whose literals already fill the budget validates and then renders the
+     * same name for every record, which is the placeholder silently doing
+     * nothing: the one outcome this file exists to rule out. */
+    size_t lits = 0;
+    for (uint32_t i = 0; i < ix->count; i++)
+        lits += ix->seg[i].lit_len;
+    if (lits + (ix->count - 1) >= ES_INDEX_MAX) {
+        snprintf(err, errcap, "an index name must be shorter than %d bytes", ES_INDEX_MAX);
+        goto fail;
+    }
+
     /* No placeholders: render it once here and hand back the same bytes for
      * every record, which is the common case. */
     if (ix->count == 1) {
-        if (ix->seg[0].lit_len >= ES_INDEX_MAX) {
-            snprintf(err, errcap, "an index name must be shorter than %d bytes", ES_INDEX_MAX);
-            goto fail;
-        }
         memcpy(ix->fixed, ix->seg[0].lit, ix->seg[0].lit_len);
         ix->fixed[ix->seg[0].lit_len] = '\0';
         ix->constant                  = true;

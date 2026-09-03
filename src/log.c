@@ -128,8 +128,7 @@ void log_msg(log_level level, const char *fmt, ...)
     /* Announce anything the limiter ate before the message that got through,
      * so a flood leaves an honest trace rather than a silent gap. */
     if (g_log.suppressed > 0) {
-        uint64_t n     = g_log.suppressed;
-        g_log.suppressed = 0;
+        uint64_t n = g_log.suppressed;
         if (start_line(&g_log.line, LOG_WARN, now_real) == 0) {
             char note[96];
             int  len = snprintf(note, sizeof(note),
@@ -137,8 +136,15 @@ void log_msg(log_level level, const char *fmt, ...)
                                 (unsigned long long)n);
             if (len > 0)
                 (void)buf_append_json_escaped(&g_log.line, note, (size_t)len);
-            if (buf_puts(&g_log.line, "\"}") == 0)
+            if (buf_puts(&g_log.line, "\"}") == 0) {
                 emit(&g_log.line);
+                /* Cleared here and not a line earlier: building the notice
+                 * can fail on a failed allocation, and a count zeroed for a
+                 * line that never reached stderr is the silent gap this
+                 * exists to prevent. What arrived while it was being built
+                 * stays counted for the next one. */
+                g_log.suppressed -= n;
+            }
         }
     }
 

@@ -105,6 +105,15 @@ char *it_http_send(int port, const char *method, const char *path, const char *b
  * not match the body -- which is where a server's assumptions live. */
 char *it_http_raw(int port, const char *request, size_t len, int *out_status);
 
+/* A connected socket and nothing else: for the cases about what the listener
+ * does with a peer that is not going to send a request. The caller closes it. */
+int it_dial(int port);
+
+/* Writes one byte and waits for `gap_ms`, until the far end closes or the
+ * budget runs out. Returns the milliseconds it took for the close to arrive,
+ * or -1 if the connection was still open when the budget ran out. */
+int it_dribble_until_closed(int fd, int gap_ms, int budget_ms);
+
 /* ------------------------------------------------------------ stub sink --
  *
  * A minimal HTTP server in a forked child, for the failure paths a real Loki
@@ -220,6 +229,12 @@ void it_stub_set_configmap(it_stub *s, const char *overrides_yaml);
 
 /* What the stub currently holds for that key, or an empty string. */
 size_t it_stub_configmap(const it_stub *s, char *out, size_t cap);
+
+/* Answers a ConfigMap write with 200 and a body that is not the object -- the
+ * write lands, the echo cannot be read. A real apiserver does not do this; a
+ * proxy or a service mesh in front of one can, and the agent has to decide
+ * what to tell the operator about a save whose result it cannot see. */
+void it_stub_configmap_echo_unreadable(const it_stub *s, bool yes);
 void it_stub_set_watch(const it_stub *s, const char *ndjson);
 
 /* Apiserver mode: how many watch requests have been served. */

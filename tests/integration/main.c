@@ -6648,6 +6648,54 @@ static void scenario_health_endpoints(void)
 }
 
 
+/* A peer that keeps sending bytes but never finishes a request head. Bytes
+ * arriving are not the same thing as a request arriving, and only the second
+ * is progress: the connection table is a fixed number of slots shared with
+ * every real client, and a peer that can refresh the idle deadline one byte at
+ * a time holds a slot for the whole request budget without ever asking for
+ * anything. Reaped on the idle deadline instead, which is all the time a
+ * request head has ever needed. */
+static void scenario_a_dribbling_peer_does_not_hold_its_slot(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    int fd = it_dial(e.port);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        /* A byte every second, which under a deadline that any byte refreshes
+         * would keep this alive until the 30s request budget ran out. The
+         * budget here stops well short of that, so a pass means the idle
+         * deadline is what reaped it. */
+        int took = it_dribble_until_closed(fd, 1000, 20000);
+        CHECK(took >= 0);
+        CHECK(took < 20000);
+        close(fd);
+    }
+
+    /* And the listener is still a listener: reaping the dribbler is not the
+     * same as having stopped answering. */
+    char *healthz = it_http_get(e.port, "/healthz");
+    CHECK(healthz && strstr(healthz, "200") != nullptr);
+    free(healthz);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+
 /* -------------------------------------------------------------- reload -- */
 
 /* Sinks cannot be added to a running agent: a sink is an open file or a
@@ -8215,6 +8263,50 @@ static void scenario_override_conflict_is_reported(void)
     it_stub_configmap(&ce.api, held, sizeof(held));
     CHECK(strstr(held, "other-0") != nullptr);
     CHECK(strstr(held, "mine-0") == nullptr);
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* A write the apiserver stored and then described in a way we cannot read. The
+ * object did change, so the old document is no longer what the ConfigMap
+ * holds -- but it is still what this replica serves and what it has pushed to
+ * every agent. Reporting that as saved would leave the operator believing the
+ * fleet had been told, with nothing anywhere saying otherwise. */
+static void scenario_override_write_with_an_unreadable_echo_is_not_a_save(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    /* A long poll, so nothing re-reads behind our back and settles it. */
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: noisy-0}\n"
+                      "    action: drop\n",
+                      "290s")) {
+        env_done(&e);
+        return;
+    }
+
+    it_stub_configmap_echo_unreadable(&ce.api, true);
+
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
+                                "overrides:\n"
+                                "  - match: {pod: mine-0}\n"
+                                "    action: drop\n",
+                                &status);
+    CHECK(status != 200);
+    CHECK(resp && strstr(resp, "not a JSON object") != nullptr);
+    free(resp);
+
+    /* The object itself did land: the write reached the apiserver, and what
+     * this replica serves is settled by reading it again -- which is why the
+     * answer above is "could not confirm" and not "refused". */
+    char held[4096] = { 0 };
+    it_stub_configmap(&ce.api, held, sizeof(held));
+    CHECK(strstr(held, "mine-0") != nullptr);
 
     cp_env_stop(&ce);
     env_done(&e);
@@ -16567,6 +16659,8 @@ int main(int argc, char **argv)
     test_run("checkpoint waits for acknowledgement",
              scenario_checkpoint_waits_for_acknowledgement);
     test_run("health endpoints answer", scenario_health_endpoints);
+    test_run("a dribbling peer does not hold its slot",
+             scenario_a_dribbling_peer_does_not_hold_its_slot);
     test_run("reload refuses a new sink", scenario_reload_refuses_a_new_sink);
     test_run("reload refuses a sink setting change", scenario_reload_refuses_a_sink_setting);
     test_run("reload changes parsing in place", scenario_reload_changes_parsing);
@@ -16605,6 +16699,8 @@ int main(int argc, char **argv)
     test_run("ui refuses an endless header block", scenario_ui_refuses_an_endless_header_block);
     test_run("listener frames mixed line endings", scenario_listener_frames_mixed_line_endings);
     test_run("override conflict is reported", scenario_override_conflict_is_reported);
+    test_run("override write with an unreadable echo is not a save",
+             scenario_override_write_with_an_unreadable_echo_is_not_a_save);
     test_run("agent remembers overrides across a restart",
              scenario_agent_remembers_overrides_across_a_restart);
     test_run("agent keeps rules it can still run", scenario_agent_keeps_rules_it_can_still_run);

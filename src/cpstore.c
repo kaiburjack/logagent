@@ -135,21 +135,26 @@ static void note_error(cpstore *s, const char *fmt, ...)
 
 /* Takes on what the apiserver says the object is. The only way anything here
  * changes: a GET's answer and a write's echo go through the same door, so
- * "what we serve" cannot drift from "what the ConfigMap holds". */
-static void adopt(cpstore *s, const char *body, size_t len)
+ * "what we serve" cannot drift from "what the ConfigMap holds".
+ *
+ * False means the answer could not be taken on and `err` says why. A write
+ * whose echo lands here has to know that: a 200 whose body is unreadable
+ * leaves the old document being served, and calling that a saved change tells
+ * the operator the opposite of what happened. */
+static bool adopt(cpstore *s, const char *body, size_t len)
 {
     arena_reset(&s->scratch);
     json_value *o = json_parse_object(&s->scratch, body, len);
     if (!o) {
         note_error(s, "the apiserver's answer was not a JSON object");
-        return;
+        return false;
     }
 
     const json_value *meta = json_object_get(o, "metadata");
     char              rv[sizeof(s->rv)];
     if (!jstr_copy(rv, sizeof(rv), jstr_of(json_object_get(meta, "resourceVersion")))) {
         note_error(s, "the ConfigMap carried no usable resourceVersion");
-        return;
+        return false;
     }
 
     /* resourceVersions are opaque strings the apiserver only promises to make
@@ -162,8 +167,10 @@ static void adopt(cpstore *s, const char *body, size_t len)
     uint64_t v_new = strtoull(rv, &end_new, 10);
     uint64_t v_old = s->rv[0] ? strtoull(s->rv, &end_old, 10) : 0;
     if (end_new && *end_new == '\0' && end_old && *end_old == '\0' && s->rv[0] && v_new < v_old) {
+        /* Nothing adopted, but nothing wrong either: what we hold is newer
+         * than what arrived, so a write echoing this still took. */
         log_debug("overrides: ignoring resourceVersion %s, we hold %s", rv, s->rv);
-        return;
+        return true;
     }
 
     jstr        text = { nullptr, 0 };
@@ -179,12 +186,12 @@ static void adopt(cpstore *s, const char *body, size_t len)
     s->err[0] = '\0';
 
     if (!changed)
-        return;
+        return true;
 
     buf_reset(&s->text);
     if (text.len && buf_append(&s->text, text.s, text.len) != 0) {
         note_error(s, "out of memory holding the override document");
-        return;
+        return false;
     }
     s->generation++;
     metric_set(s->m_generation, s->generation);
@@ -192,6 +199,7 @@ static void adopt(cpstore *s, const char *body, size_t len)
 
     if (s->observer)
         s->observer(s->observer_ud);
+    return true;
 }
 
 /* ----------------------------------------------------------------- read -- */
@@ -237,7 +245,7 @@ static void read_done(void *ud, const http_response *r)
     }
 
     metric_inc(s->m_reads);
-    adopt(s, r->body, r->body_len);
+    (void)adopt(s, r->body, r->body_len);
 }
 
 static void start_read(cpstore *s, uint64_t now_ms)
@@ -304,8 +312,17 @@ static void write_done(void *ud, const http_response *r)
     metric_inc(s->m_writes);
     /* The apiserver echoes the stored object, so the write and the poll adopt
      * through exactly the same path -- and the replica that made the change
-     * sees it immediately rather than on its next poll. */
-    adopt(s, r->body, r->body_len);
+     * sees it immediately rather than on its next poll. Whether it could be
+     * taken on is the answer the caller gets: the object was stored either
+     * way, but if we could not read the echo we are still serving the old
+     * document and the operator needs to know that before they walk away. */
+    if (!adopt(s, r->body, r->body_len)) {
+        /* Re-read at once: the object was written, and a plain GET may well
+         * parse where the echo did not. */
+        s->next_poll_ms = 0;
+        finish_write(s, false, s->err);
+        return;
+    }
     finish_write(s, true, nullptr);
 }
 

@@ -158,6 +158,38 @@ static void test_length_is_capped(void)
     es_index_free(&ix);
 }
 
+/* The budget belongs to the whole name, and a literal is never folded to fit.
+ * So a template whose own text already fills it has placeholders that cannot
+ * contribute a byte: it would validate, and then render one name for every
+ * record in the cluster. Refused at compile time, where the operator is still
+ * looking at the message. */
+static void test_rejects_a_template_that_leaves_no_room(void)
+{
+    es_index ix;
+    char     err[256] = "";
+
+    char t[ES_INDEX_MAX + 32];
+    memset(t, 'a', ES_INDEX_MAX - 1);
+    strcpy(t + ES_INDEX_MAX - 1, "%{app}");
+    CHECK(!es_index_compile(&ix, t, err, sizeof(err)));
+    CHECK(strstr(err, "shorter than") != nullptr);
+
+    /* One byte shorter is accepted, and the placeholder does get that byte:
+     * the check has to draw the line where rendering does, not near it. */
+    memset(t, 'a', ES_INDEX_MAX - 2);
+    strcpy(t + ES_INDEX_MAX - 2, "%{app}");
+    CHECK(es_index_compile(&ix, t, err, sizeof(err)));
+
+    const char *v[ES_INDEX_VALUES];
+    values_clear(v);
+    v[V_APP] = "zebra";
+    char   out[ES_INDEX_MAX];
+    size_t n = es_index_render(&ix, v, out, sizeof(out));
+    CHECK_U64(n, ES_INDEX_MAX - 1);
+    CHECK_U64(out[ES_INDEX_MAX - 2], 'z');
+    es_index_free(&ix);
+}
+
 /* A literal is the operator's own bytes and is never folded: correcting it
  * would hide the typo rather than report it. */
 static void test_rejects(void)
@@ -447,6 +479,8 @@ void suite_es(void)
     test_run("es/index-folds-a-hostile-value", test_folds_a_hostile_value);
     test_run("es/index-leading-bytes-are-trimmed", test_leading_bytes_are_trimmed);
     test_run("es/index-length-is-capped", test_length_is_capped);
+    test_run("es/index-rejects-a-template-that-leaves-no-room",
+             test_rejects_a_template_that_leaves_no_room);
     test_run("es/index-rejects", test_rejects);
     test_run("es/index-vocabulary-matches-labels", test_vocabulary_matches_labels);
     test_run("es/item-verdicts", test_item_verdicts);

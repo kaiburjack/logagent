@@ -591,10 +591,6 @@ static void conn_event(void *ud, uint32_t events)
         conn_close(c);
         return;
     }
-    /* Bytes actually arrived, so this peer is making progress rather than
-     * merely being readable. Only that pushes the idle deadline out. */
-    c->deadline_ms = loop_now_ms(c->srv->loop) + c->srv->cfg.idle_ms;
-
     /* Where the headers end, and therefore where a body would start. The
      * bare-LF form is tolerated because things like `printf | nc` produce it
      * and a diagnostic that only works from a real client is half a
@@ -622,6 +618,15 @@ static void conn_event(void *ud, uint32_t events)
         conn_flush(c);
         return;
     }
+
+    /* A complete request head is what counts as progress, and only that
+     * pushes the idle deadline out -- a body arriving in pieces keeps
+     * refreshing it here, because the head is still in the buffer on every
+     * later read. Bytes alone are not progress: a peer that dribbles one at a
+     * time and never sends the blank line would otherwise hold a connection
+     * slot for the whole request budget without ever asking for anything, and
+     * the slot table is shared with every real client. */
+    c->deadline_ms = loop_now_ms(c->srv->loop) + c->srv->cfg.idle_ms;
 
     /* A declared body has to be here in full before the handler runs: a
      * handler that saw half a document would parse half a document. */

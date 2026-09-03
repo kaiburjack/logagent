@@ -24,9 +24,10 @@
  * NUL-terminated**. `len` is the only thing that says where one ends -- a JSON
  * string may contain a NUL, which is why the length is there at all.
  *
- * The parser is strict RFC 8259 with one deliberate exception: it accepts any
- * byte in a string, valid UTF-8 or not, and leaves validation to whoever
- * escapes the value on the way out.
+ * The parser is strict RFC 8259 with one deliberate exception: a string's
+ * bytes are not checked for being valid UTF-8, and validation is left to
+ * whoever escapes the value on the way out. Everything else the RFC forbids
+ * is still refused -- a raw control byte inside a string included.
  */
 #ifndef LOGAGENT_JSON_H
 #define LOGAGENT_JSON_H
@@ -88,8 +89,6 @@ struct json_value {
     } u;
 };
 
-/* Nesting deeper than this is refused rather than parsed: log lines are not a
- * place where 64 levels of nesting is anything but an attack or a bug. */
 /* The value as a double. Converted on demand rather than when the number was
  * parsed: a log line's numbers are status codes and durations, `is_int` and
  * `i` answer nearly every question asked of them, and the only caller that
@@ -99,6 +98,8 @@ struct json_value {
  * Only meaningful for a JSON_NUMBER; returns 0 for anything else. */
 double json_number_double(const json_value *v);
 
+/* Nesting deeper than this is refused rather than parsed: log lines are not a
+ * place where 64 levels of nesting is anything but an attack or a bug. */
 static constexpr int JSON_MAX_DEPTH = 64;
 
 /* Parses one complete value. Returns nullptr on any malformed input, including
