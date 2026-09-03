@@ -97,6 +97,7 @@ spec:
                         properties:
                           container:
                             type: string
+                            minLength: 1
                             maxLength: 256
                           stream:
                             type: string
@@ -106,14 +107,23 @@ spec:
                             enum: [trace, debug, info, notice, warn, error, fatal]
                           message:
                             type: string
+                            minLength: 1
                             maxLength: 256
                       sinks:
                         type: array
                         maxItems: 8
                         items:
+                          # A sink name is whatever the agents' ConfigMap
+                          # called it, and config.c constrains only its length
+                          # and the characters the sink annotation reserves --
+                          # a comma, a space, a tab, and the word "none". A
+                          # narrower pattern here refused a route to a sink
+                          # the cluster demonstrably has, before the compiler
+                          # ever saw it.
                           type: string
+                          minLength: 1
                           maxLength: 31
-                          pattern: '^[a-z0-9][a-z0-9_-]*$'
+                          pattern: '^[^,\s]+$'
                       action:
                         type: string
                         enum: [drop]
@@ -132,6 +142,7 @@ spec:
                       maxItems: 16
                       items:
                         type: string
+                        minLength: 1
                         maxLength: 256
 
                 # How lines join into records. Ordered; the first entry whose
@@ -151,15 +162,18 @@ spec:
                     properties:
                       container:
                         type: string
+                        minLength: 1
                         maxLength: 256
                       mode:
                         type: string
                         enum: [none, indented, java, python, go, timestamp, pattern, node, auto]
                       startPattern:
                         type: string
+                        minLength: 1
                         maxLength: 256
                       continuationPattern:
                         type: string
+                        minLength: 1
                         maxLength: 256
 
                 # Which text parser reads lines that are not JSON. Ordered,
@@ -173,6 +187,7 @@ spec:
                     properties:
                       container:
                         type: string
+                        minLength: 1
                         maxLength: 256
                       mode:
                         type: string

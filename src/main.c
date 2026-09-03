@@ -1182,8 +1182,9 @@ static bool agent_work(void *ud)
      * in this same turn, after the watcher ran. Without this the loop sleeps
      * until the next timer with the ring already empty again, so throughput
      * becomes (ring size) x (timer wake-ups per second) rather than anything
-     * to do with how fast the machine is. With the defaults that is 256
-     * records every 25ms, about 1% of what the same build does once it is
+     * to do with how fast the machine is. The fastest timer in the loop is
+     * the watcher's tick at 250ms, so with the defaults that is 256 records
+     * every 250ms -- a thousandth of what the same build does once it is
      * allowed to keep going.
      *
      * Conditioned on records actually being released, so a sink that is

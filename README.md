@@ -5,8 +5,9 @@ container log files the kubelet writes, and ships them to Grafana Loki, Elastics
 Google Cloud Logging and/or anything that speaks OpenTelemetry.
 
 It exists because the usual agents bring a runtime, a plugin system and a dependency tree far
-larger than the job needs. logagent is one statically linked binary — **975 KB**, of which 536 KB
-is the vendored TLS library — with no libc on the host and nothing to CVE-scan but itself. It is
+larger than the job needs. logagent is one statically linked binary — **1.3 MB**, of which
+450 KB is the vendored TLS library — with no libc on the host and nothing to CVE-scan but
+itself. It is
 designed to hold ~32 MB RSS while moving ~10 MB/s per node.
 
 ## Status
@@ -38,7 +39,7 @@ See [docs/config.md](docs/config.md) for the configuration reference.
 ## Design
 
 One process, one thread, one `epoll` loop. inotify, timers, signals, the metrics listener and
-(later) every sink socket hang off it.
+every sink socket hang off it.
 
 Regular files are the exception: a file with unread bytes is *always* readable, so tailing
 cannot be driven by readiness without spinning. The tailer is instead a **work function** the
@@ -160,7 +161,7 @@ make test            # unit tests
 make itest           # integration tests: the real binary against a synthetic pod tree
 make ASAN=1 test     # AddressSanitizer + UBSan
 make static          # stripped static musl binaries for amd64 and arm64, cross-compiled
-make TLS=0           # no TLS: 438 KB, and https:// urls are refused rather than downgraded
+make TLS=0           # no TLS: 830 KB, and https:// urls are refused rather than downgraded
 ```
 
 `make static` cross-compiles both architectures with the toolchain image's clang against each
@@ -269,12 +270,15 @@ deploy/  dev/  kind.yaml, builder.yaml, loki.yaml, elasticsearch.yaml
                controlplane.yaml + controlplane-networkpolicy.yaml (not applied)
                crds.yaml, logconfig-examples.yaml
                grafana.yaml + dashboards/, metrics-server.yaml, istio.yaml
-               probes.yaml, springapp/ + loadgen/  workloads to read the logs of
+               probes.yaml, chaos-mesh.yaml + chaos/    fault injection
+               nginx.yaml, haproxy.yaml, traefik.yaml, varnish.yaml
+               springapp/, springnoise/, nodeapp/, nextapp/, loadgen/
+                                                   workloads to read the logs of
          gke/  agent.yaml                          the DaemonSet on a real cluster
-               istio.yaml, prometheus.yaml, grafana.yaml
+               demo.yaml, istio.yaml, prometheus.yaml, grafana.yaml
 scripts/ devpod.sh, repro.sh, mkcacerts.sh, soak.sh
          loki-check.sh, es-check.sh, otel-check.sh, tls-check.sh
-         springboot-check.sh
+         springboot-check.sh, gcp-stub.py
          kibana-load.sh, grafana-lan.sh, gcp-token.sh
          memdrill.sh, allocdrill.sh, leakdrill.sh, churndrill.sh
 ```
