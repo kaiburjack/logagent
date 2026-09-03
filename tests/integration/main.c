@@ -4351,9 +4351,10 @@ static void scenario_gcp_drops_an_oversized_entry(void)
 
 /* insertId exists so that a record delivered twice is stored once, which only
  * works if the second copy carries the identifier the first one did. It is
- * built from the node, the file's inode and the record's end offset -- none
- * of which a restart changes -- so replaying the same file from the start
- * produces the same identifiers. A counter would not: it starts again. */
+ * built from the node, the file's inode and creation time, the seek
+ * generation and the record's end offset -- none of which a restart changes
+ * -- so replaying the same file from the start produces the same
+ * identifiers. A counter would not: it starts again. */
 static void scenario_gcp_insert_id_survives_a_restart(void)
 {
     env e;
@@ -4373,6 +4374,15 @@ static void scenario_gcp_insert_id_survives_a_restart(void)
     CHECK(it_stub_last_body(&g.api, first, sizeof(first)) > 0);
     char *id_at = strstr(first, "\"insertId\":\"");
     CHECK(id_at != nullptr);
+    /* And within what the API takes: past 128 characters Cloud Logging
+     * refuses the entry, which this sink reads as a permanent 4xx. */
+    if (id_at) {
+        const char *from = id_at + strlen("\"insertId\":\"");
+        const char *to   = strchr(from, '"');
+        CHECK(to != nullptr);
+        if (to)
+            CHECK((size_t)(to - from) <= 128);
+    }
     char id[192];
     id[0] = '\0';
     if (id_at) {

@@ -91,11 +91,15 @@ void *__wrap_calloc(size_t n, size_t size)
 void *__wrap_realloc(void *p, size_t n)
 {
     /* Three functions wearing one name, and they have to be counted as the
-     * three they are. realloc(nullptr, n) allocates. realloc(p, 0) frees, on
-     * glibc, and returns nullptr. Everything else resizes a block that already
-     * exists, which creates nothing and destroys nothing -- so counting it as
-     * an allocation makes the live-block count climb by one per resize and
-     * report a leak the process does not have. */
+     * three they are. realloc(nullptr, n) allocates. realloc(p, 0) frees on
+     * glibc and returns nullptr, while musl -- which is what the shipping
+     * image links -- frees p and returns a small live block instead, so the
+     * count below is glibc's reading of it. Nothing in the tree asks:
+     * buf_grow floors its size at 64 and buf_compact sends a want of zero to
+     * buf_free precisely so that it cannot. Everything else resizes a block
+     * that already exists, which creates nothing and destroys nothing -- so
+     * counting it as an allocation makes the live-block count climb by one
+     * per resize and report a leak the process does not have. */
     bool  outer = g_depth++ == 0;
     void *q     = __real_realloc(p, n);
     g_depth--;

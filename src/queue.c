@@ -17,15 +17,21 @@ static uint32_t round_up_pow2(uint32_t v)
 
 bool rqueue_init(rqueue *q, uint32_t cap, uint64_t max_bytes)
 {
-    q->cap = round_up_pow2(cap);
+    /* Everything but the allocation first, so that a failure cannot leave a
+     * live capacity standing over a null items array with indices nobody
+     * set. No caller touches a queue whose init failed, and this is what
+     * keeps that from being the only thing that saves it. */
+    uint32_t want  = round_up_pow2(cap);
+    q->cap         = 0;
+    q->head        = 0;
+    q->tail        = 0;
+    q->bytes       = 0;
+    q->max_bytes   = max_bytes;
     /* One slot is always left empty so head == tail means empty, never full. */
-    q->items = calloc(q->cap, sizeof(*q->items));
+    q->items = calloc(want, sizeof(*q->items));
     if (!q->items)
         return false;
-    q->head      = 0;
-    q->tail      = 0;
-    q->bytes     = 0;
-    q->max_bytes = max_bytes;
+    q->cap = want;
     return true;
 }
 

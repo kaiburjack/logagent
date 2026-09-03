@@ -361,7 +361,12 @@ void source_resolve_workload(source *src, const struct pod_meta *meta,
         for (uint32_t i = 0; i < f->count && !v; i++)
             v = meta->label(meta->ud, &src->pod, f->labels[i]);
 
-        source_set_workload(src, (workload_dim)d, v);
+        /* A failed copy leaves this dimension holding what it had, and the
+         * generation above is already stamped, so nothing asks again until
+         * the pod's labels change. One dimension of one file reads stale
+         * rather than empty, which is the better of the two on a node that
+         * has just run out of memory. */
+        (void)source_set_workload(src, (workload_dim)d, v);
     }
 }
 

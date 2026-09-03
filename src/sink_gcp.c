@@ -233,6 +233,7 @@ typedef struct {
     size_t           iid_prefix_len;
     const source    *iid_src;
     ino_t            iid_ino;
+    uint64_t         iid_birth;
     uint64_t         iid_gen;
     const gce_facts *iid_facts;
 
@@ -394,6 +395,24 @@ static int encode_resource(gcp_sink *gs, buf *b, const record *r)
     if (buf_puts_lit(b, ",") != 0 || put_kv(b, "container_name", or_empty(id->container)) != 0)
         return -1;
     return buf_puts_lit(b, "}}");
+}
+
+/* Lowercase hex digits of v at p, which needs room for sixteen. Returns how
+ * many. Hex rather than decimal where the number is an identity rather than
+ * something to read: it is four bits a character instead of just over three,
+ * and the insertId has a budget. */
+static size_t put_hex64(char *p, uint64_t v)
+{
+    static const char HEX[] = "0123456789abcdef";
+    char              tmp[16];
+    size_t            n = 0;
+    do {
+        tmp[n++] = HEX[v & 15];
+        v >>= 4;
+    } while (v);
+    for (size_t i = 0; i < n; i++)
+        p[i] = tmp[n - 1 - i];
+    return n;
 }
 
 /* Decimal digits of v at p, which needs room for twenty. Returns how many.
@@ -721,9 +740,18 @@ static int encode_payload(buf *b, const record *r, field_mask consumed, bool lif
 /* Stable across restarts, unique within a node: the same record replayed from
  * the same checkpoint produces the same identifier, which is exactly what
  * Cloud Logging deduplicates on. */
-/* The API caps insertId at 128 characters. The three numbers need at most 60
- * between them, so the node name is what gets trimmed -- and it only has to
- * separate nodes, which the first 72 characters of a Kubernetes node name do.
+/* The API caps insertId at 128 characters. The four numbers need at most 63
+ * between them -- the two identity numbers in hex, the gen and the offset in
+ * decimal -- so the node name is what gets trimmed, and it only has to
+ * separate nodes, which the first 48 characters of a Kubernetes node name do.
+ *
+ * The file's creation time is one of them because the inode number is not an
+ * identity on its own: the filesystem hands a freed number to the next file
+ * at the same path, and two records at the same offset of two such files
+ * would otherwise carry the same identifier -- which is Cloud Logging being
+ * asked to treat the second as a duplicate of the first and drop it. It is
+ * the same discriminator the position file uses, and 0 where the filesystem
+ * does not report one, which is the behaviour without it.
  *
  * Shared by both encoders on purpose: the identifier is what Cloud Logging
  * deduplicates on, so the same record must produce the same one whichever
@@ -738,14 +766,17 @@ static size_t build_insert_id(gcp_sink *gs, char *id, size_t cap, const record *
      * the sink already exists, and an id built before it must not outlive it. */
     const gce_facts *f = gcemeta_facts(gs->meta);
     if (gs->iid_src != r->src || gs->iid_ino != r->src->ino ||
-        gs->iid_gen != (uint64_t)r->seek_gen || gs->iid_facts != f) {
+        gs->iid_birth != r->src->birth_ns || gs->iid_gen != (uint64_t)r->seek_gen ||
+        gs->iid_facts != f) {
         const char *node = node_of(gs);
         size_t      n    = strlen(node);
-        if (n > 72)
-            n = 72;
+        if (n > 48)
+            n = 48;
         memcpy(gs->iid_prefix, node, n);
         gs->iid_prefix[n++] = '-';
-        n += put_u64(gs->iid_prefix + n, (uint64_t)r->src->ino);
+        n += put_hex64(gs->iid_prefix + n, (uint64_t)r->src->ino);
+        gs->iid_prefix[n++] = '-';
+        n += put_hex64(gs->iid_prefix + n, r->src->birth_ns);
         gs->iid_prefix[n++] = '-';
         n += put_u64(gs->iid_prefix + n, (uint64_t)r->seek_gen);
         gs->iid_prefix[n++] = '-';
@@ -753,6 +784,7 @@ static size_t build_insert_id(gcp_sink *gs, char *id, size_t cap, const record *
         gs->iid_prefix_len = n;
         gs->iid_src        = r->src;
         gs->iid_ino        = r->src->ino;
+        gs->iid_birth      = r->src->birth_ns;
         gs->iid_gen        = (uint64_t)r->seek_gen;
         gs->iid_facts      = f;
     }
