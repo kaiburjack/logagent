@@ -2341,47 +2341,76 @@ in step with Loki's own limit.
 
 ### Where the memory actually goes
 
-Not where the settings suggest. Measured by moving one knob at a time against
-a fixed workload:
+Not where the settings suggest -- and not in the same place whether the agent
+is keeping up or catching up.
+
+Everything below is the second case: `scripts/backlogdrill.sh`, N container
+logs already on disk, read from the beginning as fast as the sink will take
+them. That is the state a memory request has to cover, because an OOM kill
+happens while an agent works through a backlog after a restart or a sink
+outage, not while it is idling. `scripts/memdrill.sh` measures the idling
+state, where the same hundred files cost a little over half of this.
 
 | | peak RSS |
 | --- | ---: |
-| 1 file, everything stock | 2.0 MB |
-| 25 files | 5.7 MB |
-| 100 files | 13.1 MB |
-| 25 files, `inflight_per_file` 256 → 8192 | 5.8 → 6.7 MB |
+| 1 file, everything stock | 3.1 MB |
+| 25 files | 5.2 MB |
+| 100 files | 10.3 MB |
+| 25 files, `inflight_per_file` 256 → 8192 | 5.2 → 7.0 MB |
 | 25 files, `max_records` 8192 → 32768 | +0.1 MB |
-| 25 files, `batch_entries` 1000 → 10000, `batch_bytes` 1MB → 8MB | +0.0 MB |
+| 25 files, `batch_entries` 1000 → 10000, `batch_bytes` 1MB → 8MB | +0.5 MB |
 
-The ring, the queue and the batch are large *allocations* and barely any
-resident memory: they are calloc'd and the pages are faulted in only as they
-are touched, so a file that never has eight thousand records in flight never
-pays for a ring that could hold them. Raising them for throughput costs
-address space, not footprint.
+The queue and the batch are large *allocations* and barely any resident
+memory: they are calloc'd and the pages are faulted in only as they are
+touched, so a sink that never has thirty thousand records queued never pays
+for a queue that could hold them. Raising them for throughput costs address
+space, not footprint.
 
-What scales is the number of **tracked files**, and the knob behind it is
-`input.read_chunk`. Each source keeps a line-assembly buffer bounded at twice
-that, so with 100 files:
+`inflight_per_file` is the exception, and it is the one setting here that
+buys two things at once. It bounds how many records one file may have
+unacknowledged, and that is also what bounds how much of that file is worth
+reading at a time -- see below. Raising it raises both, which is visible in
+the row above and in the read count: the same work took 28,560 reads at 256
+and 7,818 at 8192.
+
+What scales is the number of **tracked files**, and what one costs while it is
+behind is a *read*:
 
 | `read_chunk` | peak RSS | throughput |
 | ---: | ---: | ---: |
-| 4KB | 4.4 MB | 2,083,000 lines/CPU-s |
-| 8KB | 4.9 MB | 2,105,000 |
-| 16KB | 5.9 MB | 2,105,000 |
-| 64KB (default) | 13.1 MB | 2,083,000 |
-| 256KB | 29.2 MB | 2,041,000 |
+| 4KB | 6.1 MB | 1,356,000 lines/CPU-s |
+| 16KB | 6.1 MB | 1,509,000 |
+| 64KB (default) | 10.3 MB | 1,435,000 |
+| 256KB | 10.3 MB | 1,488,000 |
 
 Read the right-hand column before the middle one. Throughput is flat across a
-sixty-four-fold range -- the `read()` calls were never the cost, and on a
-single hot file the small chunks come out marginally *ahead*, which is cache
-locality rather than anything clever. So the memory is bought with nothing.
+sixty-four-fold range and the spread here is the measurement, not the setting
+-- the `read()` calls were never the cost. So what the middle column buys is
+bought with nothing.
 
-`read_chunk: 16KB` is therefore close to free: same throughput, less than half
-the footprint. Two hundred containers at the default is about 22 MB of line
-buffers against a 32 MB budget; at 16KB it is 6 MB.
+**Why a read costs anything once it has been split.** A line the pipeline
+refuses -- because that file has its `inflight_per_file` records outstanding,
+or a sink queue is full -- stops the split where it is, and what is left of
+the chunk it arrived in waits in that file's own buffer. It is kept rather
+than seeked back over, because re-reading it behind a slow sink doubled the
+reads. So a backed-up file holds a remainder; every backed-up file holds one
+at the same time; and on a node tracking hundreds of them that is most of what
+the agent is carrying.
 
-It cannot be changed by a reload -- the buffers are already sized -- so it
-takes a restart.
+Which is why a read is sized to what the file has room to emit rather than to
+`read_chunk` alone: `inflight_per_file` records at whatever a line of that
+file has been weighing. A read that arrives with somewhere for every line to
+go leaves no remainder to hold. Past about 40 KB -- 256 records at a 160-byte
+JSON line -- `read_chunk` stops being reachable and the table flattens; below
+it, it still bounds the read and still buys a little.
+
+So the ceiling on what a stalled agent holds is `inflight_per_file` records
+per backed-up file, not `read_chunk` bytes: about 40 KB each at the default,
+and `inflight_per_file` is the knob that lowers it. Two hundred containers all
+behind at once is around 8 MB of remainders.
+
+`read_chunk` cannot be changed by a reload -- the buffer is already sized --
+so it takes a restart.
 
 ### What is left is the allocator, not the settings
 

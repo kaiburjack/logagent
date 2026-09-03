@@ -469,11 +469,32 @@ static bool partial_append(tailer *t, source *src, int pi, const char *msg, size
  * record it produces is reported as truncated even though its message fits. */
 /* One physical line has gone somewhere it will not come back from. Counted
  * here rather than on entry, because a refused line is presented again. */
-static void count_line(tailer *t, source *src, bool malformed)
+static void count_line(tailer *t, source *src, bool malformed, size_t len)
 {
     metric_inc(tm(t, src, TM_LINES));
     if (malformed)
         metric_inc(tm(t, src, TM_MALFORMED));
+
+    /* Halved once it would overflow a read's worth of arithmetic, which keeps
+     * the mean recent as well as bounded: a container that changes what it
+     * logs should not be sized by what it used to log an hour ago. */
+    src->line_bytes += len + 1; /* the newline it arrived with */
+    src->line_count++;
+    if (src->line_bytes > (1u << 30)) {
+        src->line_bytes >>= 1;
+        src->line_count >>= 1;
+    }
+}
+
+/* What one line of this file has been costing, for sizing a read. Generous
+ * before there is any evidence, and floored, so that a file of empty lines
+ * cannot drive the read size to nothing. */
+static size_t mean_line_bytes(const source *src)
+{
+    if (src->line_count == 0)
+        return 256;
+    size_t mean = (size_t)(src->line_bytes / src->line_count);
+    return mean < 16 ? 16 : mean;
 }
 
 static bool handle_line(tailer *t, source *src, const char *line, size_t len, uint64_t end_offset,
@@ -494,7 +515,7 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
         e.malformed = true;
         if (!deliver(t, src, &e))
             return false;
-        count_line(t, src, true);
+        count_line(t, src, true, len);
         return true;
     }
 
@@ -515,7 +536,7 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
         src->partial_truncated[pi] |= cut;
         if (!partial_append(t, src, pi, cl.msg, cl.msg_len))
             return false;
-        count_line(t, src, false);
+        count_line(t, src, false, len);
         return true; /* not an entry until the closing F line */
     }
 
@@ -551,7 +572,7 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
         src->partial_truncated[pi] = false;
         buf_reset(&src->partial[pi]);
         buf_shrink(&src->partial[pi], 2 * e.msg_len);
-        count_line(t, src, false);
+        count_line(t, src, false, len);
         return true;
     }
 
@@ -561,7 +582,7 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
     e.msg_len = cl.msg_len;
     if (!deliver(t, src, &e))
         return false;
-    count_line(t, src, false);
+    count_line(t, src, false, len);
     return true;
 }
 
@@ -699,6 +720,38 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
             return consumed;
 
         size_t want = LA_MIN(t->read_chunk, budget - consumed);
+
+        /* And no more than this file has room to emit.
+         *
+         * A line the pipeline refuses stops the split where it is, and the
+         * rest of the chunk it was read with waits in this source's own
+         * buffer -- kept rather than seeked back over, because re-reading it
+         * behind a slow sink doubled the reads. What that costs is a chunk
+         * per backed-up file, and on a node tracking hundreds of them the
+         * whole of it is resident at once: a hundred files at the default
+         * read_chunk is six megabytes of remainders, and at 256 KB it is
+         * twenty-five.
+         *
+         * Reading only what there is room for is what neither of those pays
+         * for. The in-flight ring is the limit a refusal comes from, so a
+         * read sized to the room left in it arrives with somewhere for every
+         * line to go, and the remainder that would have been held is a
+         * remainder that was never read.
+         *
+         * A full ring is floored at one line rather than skipped: the read is
+         * how the refusal happens, and the refusal is how the pipeline learns
+         * it has stopped reading and tells the sinks to flush what they have.
+         * Declining to read at all here left a batch waiting out its timeout
+         * with the queue full behind it -- "loki flushes when reading stalls"
+         * in the integration suite is that, and it is a 44x difference in how
+         * long a stalled push takes. One line's worth is enough to be told
+         * no, and what it leaves behind is one line. */
+        uint32_t room       = src->ring_max > source_inflight(src)
+                                  ? src->ring_max - source_inflight(src)
+                                  : 1;
+        size_t   room_bytes = (size_t)room * mean_line_bytes(src);
+        if (want > room_bytes)
+            want = room_bytes;
 
         /* The syscall alone. The copy into `pending` below is this agent's own
          * work rather than the kernel's, and belongs on the other side of the

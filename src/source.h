@@ -228,6 +228,14 @@ struct source {
     /* The deepest the ring has actually run since it last drained dry, which
      * is what an empty ring's capacity decays towards -- see source_ack. */
     uint32_t       ring_hw;
+
+    /* What a line of this file weighs, as a running mean: the bytes the
+     * tailer has read from it over the lines it made of them. It is how a
+     * read is sized against the room left in the ring above -- see
+     * tailer_pump -- and it is per file because line lengths are: a JSON
+     * access log and a one-word health check are not the same read. */
+    uint64_t       line_bytes;
+    uint64_t       line_count;
     uint64_t       ring_head;
     uint64_t       ring_tail;
     uint64_t       safe_offset;

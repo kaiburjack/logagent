@@ -1772,9 +1772,11 @@ static void flush_and_drain(agent *a)
  * to the largest batch ever built and never comes down.
  *
  * Setting it explicitly turns the adaptation off. 256 KB is above everything
- * that is allocated per record or per file -- a line buffer is read_chunk x 2,
- * a record is a log line -- so the churning small allocations still come from
- * the heap where they belong, and only the big transient ones pay for an mmap.
+ * that is allocated per record or per file -- a record is a log line, and what
+ * a file holds is the remainder of a read its sink refused, which is bounded
+ * by inflight_per_file records -- so the churning small allocations still come
+ * from the heap where they belong, and only the big transient ones pay for an
+ * mmap.
  *
  * glibc only. musl has no mallopt worth the name and returns memory on its
  * own, which is why `make static` needs none of this. */
