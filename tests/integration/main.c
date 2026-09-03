@@ -8933,6 +8933,67 @@ static void scenario_cp_list_paginates(void)
     env_done(&e);
 }
 
+/* A walk that is abandoned partway starts again from the beginning, and what
+ * its pages counted must not be added to the walk that replaces it. The two
+ * counters behind that are what tells an operator whether the pod cache
+ * refused anything: added together across a failure they report pods that
+ * were never dropped, and name a ceiling that never turned one away. */
+static void scenario_cp_a_failed_page_does_not_inflate_the_next_list(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = g_next_port++;
+    CHECK(it_stub_start_mode(&api, api_port, e.root, 200, IT_STUB_APISERVER));
+
+    /* Page one, and a token that says there is more. */
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\","
+                     "\"continue\":\"page-two-please\"},\"items\":[{"
+                     "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
+                     "\"name\":\"api-0\",\"resourceVersion\":\"9\"},"
+                     "\"spec\":{\"nodeName\":\"node-a\"}}]}");
+
+    /* And a second page that cannot be read, so the walk is given up with the
+     * first page already counted. */
+    it_stub_set_pods_next(&api, "this is not a PodList");
+
+    it_proc cp;
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel, "");
+    CHECK(fan > 0);
+
+    CHECK(agent_logged(&e, "the response was not JSON", 10000));
+
+    /* Now let the next walk finish. */
+    it_stub_set_pods_next(&api,
+                          "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"9\"},"
+                          "\"items\":[{"
+                          "\"metadata\":{\"uid\":\"" UID_B "\",\"namespace\":\"prod\","
+                          "\"name\":\"api-1\",\"resourceVersion\":\"9\"},"
+                          "\"spec\":{\"nodeName\":\"node-b\"}}]}");
+
+    CHECK(it_wait_metric(tel, "logagent_cp_pods", 2, 15000));
+    /* The watch is started after the list has had its say, so by the time one
+     * has been served the log holds everything that list wrote. */
+    CHECK(it_wait_metric(tel, "logagent_k8s_watches_total", 1, 10000));
+
+    it_lines l     = it_read_lines(e.errlog);
+    bool     blamed = false;
+    for (size_t i = 0; i < l.count; i++)
+        if (strstr(l.line[i], "the cache took")) {
+            blamed = true;
+            fprintf(stderr, "       agent: %s\n", l.line[i]);
+        }
+    it_free_lines(&l);
+    CHECK(!blamed);
+
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
 static void scenario_cp_ui_state_describes_the_rules(void)
 {
     env e;
@@ -16712,6 +16773,8 @@ int main(int argc, char **argv)
     test_run("k8s staleness is visible", scenario_k8s_staleness_is_visible);
     test_run("cp restarts when stale", scenario_cp_restarts_when_stale);
     test_run("cp list paginates", scenario_cp_list_paginates);
+    test_run("cp a failed page does not inflate the next list",
+             scenario_cp_a_failed_page_does_not_inflate_the_next_list);
     test_run("ui state describes the rules", scenario_cp_ui_state_describes_the_rules);
     test_run("ui validate verdicts", scenario_cp_ui_validate_verdicts);
     test_run("ui explains a pod", scenario_cp_ui_explains_a_pod);

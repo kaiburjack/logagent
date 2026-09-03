@@ -171,9 +171,14 @@ static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...)
 
     /* Start the next attempt from the beginning. A continue token belongs to
      * one snapshot; resuming a half-walked list after an error would sweep
-     * away every pod the pages we never reached would have confirmed. */
+     * away every pod the pages we never reached would have confirmed. Both
+     * counters go with it: they describe one walk, and a `seen` left behind
+     * by an abandoned one is added to the next walk's, which then reports
+     * pods the cache never refused and names the ceiling that did not
+     * refuse them. */
     k->continue_token[0] = '\0';
     k->list_kept         = 0;
+    k->list_seen         = 0;
 
     /* The shift is what bounds this, not the clamp: six doublings from one
      * second reach 32s, so K8S_BACKOFF_MAX was never the ceiling it looked
