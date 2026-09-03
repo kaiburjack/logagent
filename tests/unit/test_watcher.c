@@ -42,6 +42,10 @@ typedef struct {
     watcher    *w;
 
     char msg[SINK_MAX][SINK_MSG];
+    /* Who each record said it came from, which is what a routing rule and a
+     * Loki stream label are made of. */
+    char ns[SINK_MAX][64];
+    char ctr[SINK_MAX][64];
     int  n;
 
     /* Off, an entry is captured and never acknowledged, which leaves every
@@ -70,6 +74,10 @@ static bool collect(void *ud, const entry *e)
     size_t l = e->msg_len < SINK_MSG - 1 ? e->msg_len : SINK_MSG - 1;
     memcpy(v->msg[v->n], e->msg, l);
     v->msg[v->n][l] = '\0';
+    str_copy(v->ns[v->n], sizeof(v->ns[v->n]),
+             e->src->pod.namespace_ ? e->src->pod.namespace_ : "");
+    str_copy(v->ctr[v->n], sizeof(v->ctr[v->n]),
+             e->src->pod.container ? e->src->pod.container : "");
     v->n++;
 
     if (v->track) {
@@ -187,6 +195,19 @@ static void record_nothing(const env *v)
     CHECK(f != nullptr);
     if (f) {
         fprintf(f, "logagent-positions 1\n");
+        fclose(f);
+    }
+}
+
+/* The same, in the format this version writes: one that records a rotated
+ * file after it has been drained, so a rotated file with no entry is one
+ * nobody ever read. */
+static void record_nothing_v2(const env *v)
+{
+    FILE *f = fopen(v->positions, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fprintf(f, "logagent-positions 2\n");
         fclose(f);
     }
 }
@@ -487,6 +508,40 @@ static void test_a_shrink_leaves_other_files_alone(void)
     env_done(&v);
 }
 
+/* A rotated file nobody has a position for is one nobody read -- the middle
+ * file of a two-rotation outage -- and it is read from the start. Its records
+ * carry the identity of the log it was: source_parse_path refuses a rotated
+ * name on purpose, so that nothing adopts one as a current log, and nothing
+ * used to put the identity back. Those records shipped with no namespace, pod
+ * or container: unroutable by any rule naming one, and dropped by a Loki sink
+ * whose labels then resolve to nothing. */
+static void test_a_rotated_file_keeps_its_identity(void)
+{
+    env v;
+    env_init(&v);
+
+    /* A file written and rotated away entirely while nothing was watching,
+     * and a position file this version wrote, which is what makes a missing
+     * entry mean "never read". */
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    append_lines(rotated, "missed", 1, 3);
+    record_nothing_v2(&v);
+
+    env_open(&v, true); /* start_at_end, which a rotated file is not subject to */
+    pump(&v);
+
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(has_message(&v, "missed-1"));
+    CHECK(has_message(&v, "missed-3"));
+    for (int i = 0; i < v.n; i++) {
+        CHECK_STR(v.ns[i], "default");
+        CHECK_STR(v.ctr[i], "app");
+    }
+
+    env_done(&v);
+}
+
 /* Descriptors this process holds: what tells a file closed from one held. */
 static int open_fds(void)
 {
@@ -701,6 +756,7 @@ void suite_watcher(void)
     test_run("watcher/first-run-at-end", test_first_run_at_end_skips_the_backlog);
     test_run("watcher/rotated-file-position-follows-the-file",
              test_a_rotated_files_position_follows_the_file);
+    test_run("watcher/rotated-file-keeps-its-identity", test_a_rotated_file_keeps_its_identity);
     test_run("watcher/closed-rotated-position-waits-for-the-ack",
              test_a_closed_rotated_files_position_waits_for_the_ack);
     test_run("watcher/first-run-at-beginning", test_first_run_at_beginning_reads_everything);

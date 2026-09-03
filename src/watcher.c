@@ -721,6 +721,42 @@ static bool is_current_log(const char *name)
     return n > 4 && memcmp(name + n - 4, ".log", 4) == 0;
 }
 
+/* The name a rotated file had before the kubelet appended its timestamp,
+ * written into `out`. False when the name does not carry one. The identity of
+ * a rotated file is the identity of the log it was, and source_parse_path
+ * refuses a rotated name on purpose -- so that nothing adopts one as a
+ * current log -- which leaves this as the way to ask. */
+static bool unrotated_name(const char *path, char *out, size_t cap)
+{
+    const char *dot = strstr(path, ".log.");
+    if (!dot)
+        return false;
+    size_t keep = (size_t)(dot - path) + 4;
+    if (keep >= cap)
+        return false;
+    memcpy(out, path, keep);
+    out[keep] = '\0';
+    return true;
+}
+
+/* The pod identity a rotated file inherits from the log it was. Without this
+ * every record recovered from a rotated file shipped with no namespace, pod
+ * or container: unroutable by any rule naming one, and dropped outright by a
+ * Loki sink whose labels resolve to nothing. */
+static void adopt_identity_of_the_log_it_was(source *src, const char *path)
+{
+    if (src->pod.namespace_)
+        return; /* it parsed after all */
+    char base[PATH_MAX];
+    if (!unrotated_name(path, base, sizeof(base)))
+        return;
+    pod_identity id = { 0 };
+    if (!source_parse_path(base, &id))
+        return;
+    pod_identity_free(&src->pod);
+    src->pod = id;
+}
+
 /* A rotated log that is still plain text: "0.log.20260821-120000". Once the
  * kubelet compresses one it is a different file with a different inode, and
  * nothing the position file says can be about it. */
@@ -762,8 +798,10 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
         /* And it has to pass what a new file passes. adopt_rotated otherwise
          * decides nothing afresh, because the filters said yes to the file
          * when it was 0.log -- but this one they were never asked about. */
+        char        base[PATH_MAX];
         pod_identity id = { 0 };
-        source_parse_path(path, &id);
+        if (unrotated_name(path, base, sizeof(base)))
+            source_parse_path(base, &id);
         bool no = (w->cfg.routes_nowhere &&
                    w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &id)) ||
                   (w->cfg.accept && w->cfg.accept(w->cfg.accept_ud, &id) != FILTER_ACCEPT);
@@ -804,6 +842,7 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
     src->fd       = fd;
     src->seen     = true;
     src->birth_ns = file_birth_ns(fd);
+    adopt_identity_of_the_log_it_was(src, path);
     source_seek(src, offset);
     if (!push_source(w, src)) {
         source_release(src);
