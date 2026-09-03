@@ -129,7 +129,11 @@ static bool ts_from_scalar(const json_scalar *v, uint64_t *out_ns)
 {
     switch (v->kind) {
     case JSON_STRING:
-        return rfc3339_parse(v->s, v->len, out_ns);
+        /* Through the shared helper, not rfc3339_parse alone: an epoch number
+         * written as a string is a timestamp here as it is unquoted and as it
+         * is in a logfmt value, which is what that helper is for. Three
+         * spellings of one stamp had two answers between them. */
+        return parse_ts_from_text(v->s, v->len, out_ns);
     case JSON_NUMBER:
         return ts_from_number(v, out_ns);
     default:
@@ -364,14 +368,20 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
 
             size_t n = rendered->len - off;
             if (n > cap) {
-                size_t keep = cap > CUT_MARKER_LEN ? cap - CUT_MARKER_LEN : 0;
+                /* A cap smaller than the marker cannot carry one: appending it
+                 * anyway made the value longer than the cap it was being held
+                 * to. Under that, the value is cut and says nothing. */
+                bool   mark = cap > CUT_MARKER_LEN;
+                size_t keep = mark ? cap - CUT_MARKER_LEN : cap;
                 n             = utf8_cut(rendered->p + off, n, keep);
                 rendered->len = off + n;
-                if (buf_append(rendered, CUT_MARKER, CUT_MARKER_LEN) != 0) {
-                    lifting = false;
-                    continue;
+                if (mark) {
+                    if (buf_append(rendered, CUT_MARKER, CUT_MARKER_LEN) != 0) {
+                        lifting = false;
+                        continue;
+                    }
+                    n += CUT_MARKER_LEN;
                 }
-                n += CUT_MARKER_LEN;
             }
 
             refs[ref_count].field = out->field_count;

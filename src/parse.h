@@ -209,8 +209,12 @@ bool parse_severity_from_fields(const log_field *fields, uint32_t count, log_sev
  * while the raw line travelled as the record. The caller supplies the fallback
  * when every parser has declined; see pipeline.c.
  *
- * `scratch` and `rendered` are working memory owned by the caller; both are
- * reset on entry, and everything *out points at lives in one of them. */
+ * `scratch` and `rendered` are working memory owned by the caller and both are
+ * reset on entry -- but they are not the only backing store: a key or value
+ * that needed no unescaping is borrowed from `line`, and so is the message
+ * when the caller supplies it as the fallback. `line` therefore has to outlive
+ * the parsed_line as far as the caller reads it, which record_new ends by
+ * copying every one of them. */
 bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out);
 

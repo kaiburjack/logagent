@@ -112,6 +112,21 @@ static void test_numeric_timestamps(void)
     CHECK(run("{\"ts\":1755766800.5}", &pl)); /* fractional seconds */
     CHECK(pl.has_ts && pl.ts_ns == 1755766800500000000ULL);
 
+    /* Quoted, which is how plenty of libraries write it. The same stamp had
+     * three spellings and two answers between them: unquoted here and the
+     * same digits in a logfmt value were both read as an epoch, and this one
+     * was not read at all. */
+    CHECK(run("{\"ts\":\"1755766800\"}", &pl));
+    CHECK(pl.has_ts && pl.ts_ns == 1755766800000000000ULL);
+    CHECK(run("{\"ts\":\"1755766800123456789\"}", &pl));
+    CHECK(pl.has_ts && pl.ts_ns == 1755766800123456789ULL);
+    /* And a quoted RFC 3339 stamp still parses as one. */
+    CHECK(run("{\"ts\":\"2026-08-21T09:00:00.123456789Z\"}", &pl));
+    CHECK(pl.has_ts);
+    /* A quoted string that is neither is not a timestamp. */
+    CHECK(run("{\"ts\":\"yesterday\"}", &pl));
+    CHECK(!pl.has_ts);
+
     CHECK(run("{\"ts\":-1}", &pl));
     CHECK(!pl.has_ts);
 
