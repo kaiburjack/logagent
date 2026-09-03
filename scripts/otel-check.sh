@@ -229,16 +229,16 @@ has "[http] k8s.node.name"               "$parsed" "check-node"
 has "[http] service.name"                "$parsed" '"service_name": "api"'
 
 # Record attributes, which the conventions say must NOT be resource ones.
-has "[http] log.iostream"                "$parsed" "stderr"
-has "[http] log.file.path"               "$parsed" "0.log"
+has "[http] log.iostream"                "$parsed" '"log_iostream": "stderr"'
+has "[http] log.file.path"               "$parsed" '"log_file_path": "/'
 
 # The JSON line: message lifted, fields carried, severity mapped, and the
 # trace id promoted out of the attributes into LogRecord's own field.
-has "[http] json message was lifted"     "$parsed" "disk full"
-has "[http] json field travelled"        "$parsed" "/dev/sda"
-has "[http] severity mapped to ERROR"    "$parsed" "ERROR"
-has "[http] trace id was promoted"       "$parsed" "4bf92f3577b34da6a3ce929d0e0e4736"
-has "[http] span id was promoted"        "$parsed" "00f067aa0ba902b7"
+has "[http] json message was lifted"     "$parsed" '"line": "disk full"'
+has "[http] json field travelled"        "$parsed" '"disk": "/dev/sda"'
+has "[http] severity mapped to ERROR"    "$parsed" '"severity_text": "ERROR"'
+has "[http] trace id was promoted"       "$parsed" '"trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"'
+has "[http] span id was promoted"        "$parsed" '"span_id": "00f067aa0ba902b7"'
 # The stack trace: one record, four lines.
 has "[http] stack trace joined"          "$parsed" "at com.example.Main.main"
 has "[http] and after it"                "$parsed" "after the trace"
@@ -258,9 +258,9 @@ parsed=$(read_back "$NS_GRPC" 5)
 entries=$(printf '%s' "$parsed" | grep -c '^ENTRY' || true)
 check "[grpc] records read back from Loki" "$entries" "5"
 has "[grpc] the plain line arrived"      "$parsed" "plain line one"
-has "[grpc] json message was lifted"     "$parsed" "disk full"
+has "[grpc] json message was lifted"     "$parsed" '"line": "disk full"'
 has "[grpc] k8s.pod.name"                "$parsed" '"k8s_pod_name": "api-0"'
-has "[grpc] trace id was promoted"       "$parsed" "4bf92f3577b34da6a3ce929d0e0e4736"
+has "[grpc] trace id was promoted"       "$parsed" '"trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"'
 has "[grpc] stack trace joined"          "$parsed" "at com.example.Main.main"
 
 # --- uncompressed, for the comparison --------------------------------------

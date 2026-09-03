@@ -26,6 +26,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     FUZZ_ASSERT(pl.field_count <= PARSE_MAX_FIELDS,
                 "more fields than the array they live in");
+    FUZZ_ASSERT(pl.field_count <= cfg.max_fields, "more fields than max_fields allows");
     for (uint32_t i = 0; i < pl.field_count; i++) {
         sink_bytes(pl.fields[i].key, pl.fields[i].key_len);
         sink_bytes(pl.fields[i].val, pl.fields[i].val_len);

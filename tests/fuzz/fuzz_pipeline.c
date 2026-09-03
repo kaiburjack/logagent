@@ -40,11 +40,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         pl.msg     = cl.msg;
         pl.msg_len = cl.msg_len;
     }
-    if (pl.msg < (const char *)data && pl.msg_len > 0) {
-        /* Fine: it may point into the arena instead. Only the case where it
-         * points into our input is checkable, and that is the tailer's
-         * invariant. */
-    }
+    /* Where the message does point into our input, it has to lie inside it:
+     * pointing into the arena instead is equally fine and not checkable from
+     * here, which is why this is a range test rather than an assertion that
+     * it points at the input at all. */
+    if (pl.msg >= (const char *)data && pl.msg < (const char *)data + size)
+        FUZZ_ASSERT(pl.msg + pl.msg_len <= (const char *)data + size,
+                    "the message runs past the input it points into");
     sink_bytes(pl.msg, pl.msg_len);
     sink_u64(pl.ts_ns);
     for (uint32_t i = 0; i < pl.field_count; i++)

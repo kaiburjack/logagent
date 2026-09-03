@@ -276,10 +276,41 @@ kill $meta_pid 2>/dev/null || true
 meta_pid=
 
 echo "tls-check: 5. a build without TLS refuses rather than downgrading"
-if "$BIN" -t -c "$ROOT/c4/config.yaml" > /dev/null 2>&1; then
-    echo "  ok   the https configuration is accepted by this build"
+# The case is about the build that has no TLS in it, so it needs that build.
+# Running $BIN here -- which has TLS -- and asserting the https config is
+# accepted is the opposite assertion under the same name, and it stayed green
+# however the no-TLS path behaved.
+if make TLS=0 -j8 build-notls/logagent > "$ROOT/notls-build.log" 2>&1; then
+    # In the condition, not before it: set -e is on, and a refusal is the
+    # outcome this case is looking for.
+    if notls_out=$(build-notls/logagent -t -c "$ROOT/c4/config.yaml" 2>&1); then
+        echo "  FAIL a build without TLS accepted an https url instead of refusing it"
+        fails=$((fails + 1))
+    elif printf '%s' "$notls_out" | grep -qiE 'tls|https'; then
+        echo "  ok   the https configuration is refused, and the message says why"
+    else
+        echo "  FAIL refused, but not for a reason that names TLS: $notls_out"
+        fails=$((fails + 1))
+    fi
+    # And the same build takes a plain http sink, so the refusal above is
+    # about the scheme rather than the build being unable to read a config at
+    # all. Written here rather than reused from a case above: every one of
+    # those names an https url, which is the thing being refused.
+    mkdir -p "$ROOT/notls"
+    cat > "$ROOT/notls/config.yaml" <<'PLAIN'
+sinks:
+  - { name: loki, type: loki, url: "http://127.0.0.1:3100/loki/api/v1/push" }
+routes:
+  - { match: {}, sinks: [loki] }
+PLAIN
+    if build-notls/logagent -t -c "$ROOT/notls/config.yaml" > /dev/null 2>&1; then
+        echo "  ok   and it still accepts a plain http sink"
+    else
+        echo "  FAIL a build without TLS refused a plain http sink too"
+        fails=$((fails + 1))
+    fi
 else
-    echo "  FAIL the https configuration was rejected"
+    echo "  FAIL could not build without TLS; see $ROOT/notls-build.log"
     fails=$((fails + 1))
 fi
 

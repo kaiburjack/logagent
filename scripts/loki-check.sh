@@ -195,8 +195,12 @@ has "severity was derived"          "$parsed" '"severity": "ERROR"'
 # lifted fields for exactly this, and this is the assertion that says the
 # order still lands the right way up against a real Loki.
 has "the line arrived"              "$parsed" '"line": "impostor"'
-has "identity beats the log line"   "$parsed" '"pod": "api-0"'
-has "and so does the node"          "$parsed" '"node": "check-node"'
+# On the impostor's own entry, not on the whole dump: every other entry
+# carries the right pod and node already, so grepping all of them says
+# nothing about this one.
+impostor=$(printf '%s' "$parsed" | grep -F '"line": "impostor"')
+has "identity beats the log line"   "$impostor" '"pod": "api-0"'
+has "and so does the node"          "$impostor" '"node": "check-node"'
 if printf '%s' "$parsed" | grep -q 'not-my-pod"'; then
     if printf '%s' "$parsed" | grep -q '"pod": "not-my-pod"'; then
         echo "  FAIL a log line renamed its own pod"

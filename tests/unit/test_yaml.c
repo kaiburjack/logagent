@@ -369,6 +369,10 @@ static void test_byte_order_mark(void)
      * error and not a one-key map named "". */
     n = parse("\xEF\xBB\xBF");
     CHECK(n != nullptr);
+    if (n) {
+        CHECK(n->kind == YAML_MAP);
+        CHECK_U64(n->u.map.count, 0);
+    }
 
     /* And a truncated one is left alone rather than half-eaten. */
     n = parse("\xEF\xBB" "a: 1\n");

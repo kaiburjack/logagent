@@ -729,6 +729,15 @@ static unsigned long long probe_metric(const void *ud)
 
 bool it_wait_metric(int port, const char *name, unsigned long long want, int timeout_ms)
 {
+    /* A want of zero is satisfied by every reading, including the zero an
+     * unreachable agent produces -- probe_metric cannot tell an absent series
+     * from a dead process. Waiting for a gauge to come back down is what
+     * it_wait_metric_below is for; asking for it here is a check that cannot
+     * fail, so it fails instead. */
+    if (want == 0) {
+        fprintf(stderr, "it_wait_metric(%s, 0) cannot fail; use it_wait_metric_below\n", name);
+        return false;
+    }
     metric_probe mp = { .port = port, .name = name };
     return wait_for_progress(probe_metric, &mp, want, timeout_ms);
 }

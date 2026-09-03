@@ -577,7 +577,11 @@ static void test_group_past_the_varint_boundary(void)
         pb_field  f;
         pb_read_init(&r, out.p, out.len);
         CHECK(pb_read(&r, &f));
-        CHECK_U64(f.len + (out.len - f.len), out.len);
+        /* The frame is the whole message: its body plus the key and the
+         * length that introduce it. Comparing f.len + (out.len - f.len) to
+         * out.len, as this once did, is true whatever the encoder wrote. */
+        CHECK(f.len > 0);
+        CHECK_U64(f.len + (size_t)((const uint8_t *)f.data - (const uint8_t *)out.p), out.len);
         CHECK(!pb_read(&r, &f));
         CHECK(pb_read_ok(&r));
 

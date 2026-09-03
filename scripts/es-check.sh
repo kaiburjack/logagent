@@ -46,6 +46,17 @@ check() {
         fails=$((fails + 1))
     fi
 }
+# Fixed-string has() cannot express "nine digits", and that is exactly what
+# the timestamp assertion below is about.
+has_re() {
+    if printf '%s' "$2" | grep -qE -- "$3"; then
+        echo "  ok   $1"
+    else
+        echo "  FAIL $1: /$3/ did not match"
+        fails=$((fails + 1))
+    fi
+}
+
 has() {
     if printf '%s' "$2" | grep -qF -- "$3"; then
         echo "  ok   $1"
@@ -276,7 +287,8 @@ has "the url is a wildcard"         "$types" "TYPE url.original wildcard"
 # stores milliseconds. If Elasticsearch had refused that, nothing above would
 # have been indexed at all -- so this asserts the value survived, not merely
 # that the document did.
-has "nanosecond timestamps are kept" "$parsed" '"@timestamp": "20'
+has_re "nanosecond timestamps are kept" "$parsed" \
+       '"@timestamp": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{9}Z"'
 
 # A range query over the status: the reason for typing it at all. Text would
 # have answered this wrongly rather than not at all.

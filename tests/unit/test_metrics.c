@@ -184,8 +184,11 @@ static void test_counter_folds_for_float64(void)
     /* Whatever is exported is representable in a double without loss, which is
      * the whole point. */
     metric_set(c, METRIC_COUNTER_WRAP - 1);
-    double as_double = (double)(METRIC_COUNTER_WRAP - 1);
-    CHECK((uint64_t)as_double == METRIC_COUNTER_WRAP - 1);
+    /* Read back through the exposition, which is where the double would lose
+     * it: comparing the constant to its own cast asks nothing of the code. */
+    char want[64];
+    snprintf(want, sizeof want, "test_fold_total %llu", (unsigned long long)(METRIC_COUNTER_WRAP - 1));
+    CHECK(contains(render(), want));
 
     /* A gauge is an absolute quantity and is never folded: resident bytes
      * dropping to zero would be a lie about the machine rather than a reset. */

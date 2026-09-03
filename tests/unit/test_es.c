@@ -194,6 +194,10 @@ static void test_vocabulary_matches_labels(void)
 {
     const char *NAMES[] = { "namespace", "pod",     "container", "node", "stream",
                             "pod_uid",   "app",     "instance",  "component" };
+    /* Walking the names forward only says every name works; it does not say
+     * these are all of them. A label added to config.c's table without a slot
+     * here renders as the sentinel and truncates the index name silently. */
+    CHECK_U64(_Countof(NAMES), ES_INDEX_VALUES);
     for (size_t i = 0; i < _Countof(NAMES); i++) {
         CHECK(sink_label_bit_named(NAMES[i]) != 0);
 

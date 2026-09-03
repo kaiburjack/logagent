@@ -1678,7 +1678,7 @@ static void scenario_loki_delivers(void)
     free(resp);
 
     unsigned long long dropped = 0;
-    it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
     CHECK_U64(dropped, 0);
 
     env_stop(&e);
@@ -1795,7 +1795,7 @@ static void scenario_loki_retries_5xx(void)
     it_stub_respond(&stub, 204);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 15000));
 
-    it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
     CHECK_U64(dropped, 0);
 
     env_stop(&e);
@@ -1869,7 +1869,7 @@ static void scenario_loki_backpressure(void)
     unsigned long long live = 0, dropped = 0;
     CHECK(it_metric(e.port, "logagent_records_live", &live));
     CHECK(live <= 64);
-    it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
     CHECK_U64(dropped, 0);
 
     /* Bring a server back. Killing the stub resets the connection under the
@@ -1879,7 +1879,7 @@ static void scenario_loki_backpressure(void)
     CHECK(it_stub_start(&stub2, port, e.root, 204));
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 300, 30000));
-    it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
     CHECK_U64(dropped, 0);
 
     env_stop(&e);
@@ -3177,9 +3177,11 @@ static void scenario_phase_accounting(void)
     CHECK(idle > 0);
     CHECK(idle * 2 > total);
 
-    /* And the two phases that did the work are attributed, not zero. Together
-     * they are a sliver of the wall clock, which is the whole point. */
-    CHECK(watcher + sinks <= total);
+    /* And the two phases that did the work are a sliver of the wall clock,
+     * which is the whole point. Not "greater than zero": the gauges are whole
+     * milliseconds and fifty lines do not amount to one, so both legitimately
+     * read zero here. The loop above is what proves they exist at all. */
+    CHECK(watcher + sinks < idle);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -5598,7 +5600,7 @@ static void scenario_rotation_closes_the_last_group(void)
         it_free_lines(&l);
 
         unsigned long long cut = 0;
-        it_metric(e.port, "logagent_multiline_cut_total", &cut);
+        CHECK(it_metric(e.port, "logagent_multiline_cut_total", &cut));
         CHECK_U64(cut, 0);
     }
 
@@ -5923,7 +5925,7 @@ static void scenario_loki_connection_reset(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 20000));
 
     unsigned long long dropped = 0;
-    it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped);
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
     CHECK_U64(dropped, 0);
 
     env_stop(&e);
@@ -5964,7 +5966,7 @@ static void scenario_one_sink_stalled_other_flows(void)
     CHECK(it_stub_wait_requests(&stub, 1, 8000));
 
     unsigned long long loki_sent = 0;
-    it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &loki_sent);
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &loki_sent));
     CHECK_U64(loki_sent, 0);
 
     it_stub_respond(&stub, 204);
@@ -6074,7 +6076,7 @@ static void scenario_max_record_bytes(void)
                "  multiline:\n"
                "    default: indented\n"
                "    flush_timeout: 300ms\n"
-               "    max_bytes: 1KB\n"
+               "    max_bytes: 8KB\n"
                "sinks:\n"
                "  - { name: out, type: stdout, path: \"%s\" }\n"
                "routes:\n"
@@ -6082,19 +6084,27 @@ static void scenario_max_record_bytes(void)
                e.out);
     env_start_config(&e);
 
+    /* Enough continuation lines to pass max_record_bytes well before the
+     * multiline cap: it is the record ceiling that has to bind here, or the
+     * case is about the multiline cap under another name. */
     it_append_cri(log, TS, "stdout", "F", "start of something long");
-    for (int i = 0; i < 40; i++)
+    for (int i = 0; i < 100; i++)
         it_append_cri(log, TS, "stdout", "F", "  a continuation line of about forty characters");
 
     if (expect_lines(&e, 1, 6000)) {
         it_wait_settled(e.out, 500, 3000);
         it_lines l = it_read_lines(e.out);
+        CHECK(l.count > 0);
         for (size_t i = 0; i < l.count; i++) {
             char *m = it_json_str(l.line[i], "message");
             if (m)
                 CHECK(strlen(m) <= 2048);
             free(m);
         }
+        /* And the record that hit the ceiling says so, rather than arriving
+         * looking like a complete one. */
+        if (l.count)
+            CHECK(it_json_true(l.line[0], "truncated"));
         it_free_lines(&l);
     }
 
@@ -6136,7 +6146,7 @@ static void scenario_collect_self_on(void)
 
     CHECK(expect_lines(&e, 2, 6000));
     unsigned long long skipped = 0;
-    it_metric(e.port, "logagent_self_logs_skipped_total", &skipped);
+    CHECK(it_metric(e.port, "logagent_self_logs_skipped_total", &skipped));
     CHECK_U64(skipped, 0);
 
     env_stop(&e);
@@ -6348,15 +6358,17 @@ static void scenario_checkpoint_written_periodically(void)
     write_lines(log, 3, "checkpoint me");
     CHECK(expect_lines(&e, 3, 6000));
 
-    /* Written before any shutdown has happened. */
-    bool appeared = false;
-    for (int waited = 0; waited < 4000 && !appeared; waited += 100) {
-        if (it_file_size(e.positions) > 0)
-            appeared = true;
-        else
+    /* Written before any shutdown has happened, and carrying the position
+     * rather than merely existing: a file holding a magic line and an offset
+     * of zero is the same replay on restart that having no file at all is. */
+    unsigned long long off = 0;
+    for (int waited = 0; waited < 4000 && off == 0; waited += 100) {
+        off = position_offset(e.positions);
+        if (off == 0)
             it_sleep_ms(100);
     }
-    CHECK(appeared);
+    CHECK(off > 0);
+    CHECK_U64(off, (unsigned long long)it_file_size(log));
 
     env_stop(&e);
     free(log);
@@ -6669,7 +6681,7 @@ static void scenario_overrides_survive_a_reload(void)
 
     /* Rejected, and counted as such -- not silently ignored. */
     unsigned long long rejected = 0;
-    it_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", &rejected);
+    CHECK(it_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", &rejected));
     CHECK_U64(rejected, 0);
 
     env_stop(&e);
@@ -6943,7 +6955,24 @@ static void scenario_cri_unknown_tag(void)
     it_wait_settled(e.out, 400, 2000);
 
     it_lines l = it_read_lines(e.out);
+    /* Two records: the well-formed one, and the unknown tag shipped as the
+     * raw bytes it is. Reading the tag as F would put its text through as a
+     * parsed message; dropping it would lose the line. Neither happens --
+     * the record carries the whole line, timestamp and tag included. */
+    CHECK_U64(l.count, 2);
     CHECK(has_message(&l, "a normal one"));
+    CHECK(!has_message(&l, "a tag nobody defines"));
+    bool raw = false;
+    for (size_t i = 0; i < l.count; i++) {
+        char *m = it_json_str(l.line[i], "message");
+        if (m && strstr(m, "stdout X a tag nobody defines"))
+            raw = true;
+        free(m);
+    }
+    CHECK(raw);
+    unsigned long long malformed = 0;
+    CHECK(it_metric(e.port, "logagent_lines_malformed_total", &malformed));
+    CHECK(malformed >= 1);
     it_free_lines(&l);
 
     env_stop(&e);
@@ -7105,9 +7134,11 @@ static void scenario_k8s_routing_on_a_label(void)
     CHECK(expect_lines(&e, 2, 8000));
 
     /* An annotation the pod actually carries, from the same cache. */
+    /* The series is created on the first such drop, so its absence is the
+     * proof: reading it and comparing to zero would also pass when the
+     * family was renamed out from under the query. */
     unsigned long long dropped = 0;
-    it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", &dropped);
-    CHECK_U64(dropped, 0);
+    CHECK(!it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", &dropped));
 
     env_stop(&e);
     unsetenv("NODE_NAME");
@@ -10121,8 +10152,7 @@ static void scenario_control_plane_end_to_end(void)
     /* And the agent never went near the apiserver: the stub saw exactly the
      * one client, the control plane. */
     unsigned long long lists = 0;
-    it_metric(e.port, "logagent_k8s_lists_total", &lists);
-    CHECK_U64(lists, 0);
+    CHECK(!it_metric(e.port, "logagent_k8s_lists_total", &lists));
 
     /* The control plane counted a subscriber. */
     unsigned long long subs = 0;
@@ -10211,7 +10241,7 @@ static void scenario_metadata_arrival_wakes_deferred_files(void)
     it_stub_set_pods(&api, POD_LIST("checkout"));
 
     CHECK(expect_lines(&e, 1, 10000));
-    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 0, 5000));
+    CHECK(it_wait_metric_below(e.port, "logagent_files_deferred", 1, 5000));
 
     env_stop(&e);
     unsetenv("NODE_NAME");
@@ -10803,7 +10833,8 @@ static void scenario_logconfig_collect_off_stops_reading(void)
                                 "\"name\":\"default\",\"resourceVersion\":\"52\",\"generation\":1},"
                                 "\"spec\":{\"collect\":{\"exclude\":[\"app\"]}}}}\n");
     CHECK(it_wait_metric(e.port, "logagent_files_retired_collect_total", 1, 10000));
-    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 0, 8000));
+    CHECK(it_wait_metric_below(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1,
+                               8000));
 
     /* Written into the suppressed window: explicitly unwanted. */
     write_lines(log, 2, "while turned off");
@@ -12298,9 +12329,11 @@ static void scenario_unparseable_lines_still_ship(void)
         it_free_lines(&l);
     }
 
+    /* The series is created on the first such drop, so its absence is the
+     * proof: reading it and comparing to zero would also pass when the
+     * family was renamed out from under the query. */
     unsigned long long dropped = 0;
-    it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", &dropped);
-    CHECK_U64(dropped, 0);
+    CHECK(!it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", &dropped));
 
     env_stop(&e);
     free(log);
@@ -12436,7 +12469,7 @@ static void scenario_rotation_without_a_final_newline(void)
     }
 
     /* And the file is actually let go of, which is the half that leaked. */
-    CHECK(it_wait_metric(e.port, "logagent_files_open", 0, 8000));
+    CHECK(it_wait_metric_below(e.port, "logagent_files_open", 1, 8000));
 
 out:
     env_stop(&e);
@@ -12541,7 +12574,7 @@ static void scenario_filter_stops_a_live_file(void)
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
     CHECK(it_wait_metric(e.port, "logagent_files_retired_by_filter_total", 1, 8000));
-    CHECK(it_wait_metric(e.port, "logagent_files_open", 0, 8000));
+    CHECK(it_wait_metric_below(e.port, "logagent_files_open", 1, 8000));
 
     /* The container carries on logging. Nothing from here should ship. */
     append_numbered(log, "excluded", 1, 4);

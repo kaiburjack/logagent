@@ -17,13 +17,27 @@ static char  g_err[192];
 
 static const expr *ex(const char *text)
 {
+    g_err[0]        = '\0';
+    const expr *e = expr_parse(&g_arena, text, strlen(text), g_err, sizeof(g_err));
+    /* expr_eval answers MATCH_YES for a null expression -- "no condition
+     * holds" -- so a case that parses its text here and checks for MATCH_YES
+     * would pass on a parse failure. Say so at the source rather than at
+     * twenty call sites. */
+    if (!e)
+        test_failf(__FILE__, __LINE__, "\"%s\" did not parse: %s", text, g_err);
+    return e;
+}
+
+/* For the cases that mean to parse something invalid. */
+static const expr *ex_raw(const char *text)
+{
     g_err[0] = '\0';
     return expr_parse(&g_arena, text, strlen(text), g_err, sizeof(g_err));
 }
 
 static void bad(const char *text, const char *hint)
 {
-    const expr *e = ex(text);
+    const expr *e = ex_raw(text);
     CHECK(e == nullptr);
     if (e)
         return;
@@ -250,7 +264,7 @@ static void test_operator_chains_are_bounded(void)
     size_t at = (size_t)snprintf(text, sizeof(text), "namespace = a");
     for (int i = 0; i < 300 && at + 20 < sizeof(text); i++)
         at += (size_t)snprintf(text + at, sizeof(text) - at, " && namespace = a");
-    CHECK(ex(text) == nullptr);
+    CHECK(ex_raw(text) == nullptr);
     CHECK(strstr(g_err, "terms") != nullptr);
 
     /* A chain a person might actually write still parses. */

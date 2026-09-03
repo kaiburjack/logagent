@@ -29,6 +29,9 @@ static void test_cpu_ms_goes_forwards(void)
     /* Never backwards. That is the whole contract of a counter: Prometheus
      * reads a decrease as a restart. */
     CHECK(after >= before);
+    /* And it moved: a constant, or the wall clock read while nothing waits,
+     * would satisfy "not backwards" just as well. */
+    CHECK(after > before);
     /* And it is process time, not wall time: a few million multiplications
      * cost something, and nothing here waits. */
     CHECK(after > 0);

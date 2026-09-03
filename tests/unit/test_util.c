@@ -881,6 +881,7 @@ static void test_base64_decode(void)
     };
     for (size_t i = 0; i < _Countof(OK); i++) {
         ssize_t n = base64_decode(out, sizeof(out), OK[i].in, strlen(OK[i].in));
+        CHECK(n >= 0); /* or a refusal reads as the empty row's zero */
         CHECK_U64((uint64_t)(n < 0 ? 0 : n), strlen(OK[i].want));
         if (n > 0)
             CHECK_MEM(out, (size_t)n, OK[i].want);
