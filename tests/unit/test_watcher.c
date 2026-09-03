@@ -541,10 +541,14 @@ static void test_a_closed_rotated_files_position_waits_for_the_ack(void)
     CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
     CHECK_U64(off, end); /* kept, at the last byte a sink confirmed */
 
-    /* Acknowledged, nothing is owed, and the position goes with the file. */
+    /* Acknowledged. The position stays, at the end it was drained to, and is
+     * collected with the file rather than dropped on the drain. */
     ack_held(&v);
     pump(&v);
     watcher_checkpoint(v.w);
+    CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
+    unlink(rotated);
+    checkpoint_gc(v.cp);
     CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
 
     env_done(&v);
@@ -625,12 +629,21 @@ static void test_a_rotated_files_position_follows_the_file(void)
     CHECK(has_message(&v, "new-1"));
     CHECK(has_message(&v, "new-3"));
 
-    /* The sink confirms the late lines: nothing is owed on the rotated file
-     * any more, and its position goes. */
+    /* The sink confirms the late lines. The position stays, now at the end
+     * of the file: its absence is what tells a later start that a rotation
+     * was never read at all, so a drained one has to be on the record. It
+     * goes when the file does, which checkpoint_gc decides. */
     ack_held(&v);
     watcher_checkpoint(v.w);
+    CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
+    struct stat rst;
+    CHECK(stat(rotated, &rst) == 0);
+    CHECK_U64(off, (uint64_t)rst.st_size);
+
+    /* And the kubelet deletes it, as it eventually does. */
+    unlink(rotated);
+    checkpoint_gc(v.cp);
     CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
-    CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, 0, v.log, &off));
 
     env_done(&v);
 }

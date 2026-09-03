@@ -626,6 +626,60 @@ out:
  * position follows the inode to its rotated name, the restart adopts the
  * rotated file and drains it, and once drained the position goes -- so the
  * restart after that replays nothing. */
+/* Down long enough for two rotations. The file in the middle -- written
+ * whole, rotated away, and never opened -- used to be skipped entirely: its
+ * position was dropped the moment the agent finished with its predecessor,
+ * and a rotated file with no position was indistinguishable from one already
+ * read. Up to a whole rotation of a container's logs, silently. */
+static void scenario_restart_reads_a_file_rotated_twice_while_down(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+
+    env_start(&e, "end");
+    append_numbered(p, "first", 1, 3);
+    if (!expect_lines(&e, 3, 8000))
+        goto out;
+    /* Drained to its end and acknowledged, so the old build dropped its
+     * position here. */
+    env_stop(&e);
+
+    /* Rotation one: what the agent read becomes .t1, and a new 0.log starts.
+     * Rotation two: that new file -- which the agent never opened -- becomes
+     * .t2, and a third 0.log starts. */
+    char t1[PATH_MAX], t2[PATH_MAX];
+    snprintf(t1, sizeof(t1), "%s.20260821-120000", p);
+    CHECK(rename(p, t1) == 0);
+    append_numbered(p, "missed", 1, 4);
+    snprintf(t2, sizeof(t2), "%s.20260821-130000", p);
+    CHECK(rename(p, t2) == 0);
+    append_numbered(p, "current", 1, 2);
+
+    env_start(&e, "end");
+    if (expect_lines(&e, 9, 12000)) {
+        it_wait_settled(e.out, 500, 3000);
+        it_lines l = it_read_lines(e.out);
+        /* The four nobody had read, and the two in the file that took over. */
+        CHECK(has_message(&l, "missed-1"));
+        CHECK(has_message(&l, "missed-4"));
+        CHECK(has_message(&l, "current-1"));
+        CHECK(has_message(&l, "current-2"));
+        /* And nothing twice: the first file was read to its end before the
+         * agent stopped, and its position says so. */
+        CHECK_U64(count_message(&l, "first-1"), 1);
+        CHECK_U64(count_message(&l, "first-3"), 1);
+        CHECK_U64(count_message(&l, "missed-1"), 1);
+        CHECK_U64(l.count, 9);
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
 static void scenario_restart_drains_a_file_rotated_while_down(void)
 {
     env e;
@@ -16205,6 +16259,8 @@ int main(int argc, char **argv)
     test_run("rotation without a final newline", scenario_rotation_without_a_final_newline);
     test_run("restart drains a file rotated while down",
              scenario_restart_drains_a_file_rotated_while_down);
+    test_run("restart reads a file rotated twice while down",
+             scenario_restart_reads_a_file_rotated_twice_while_down);
     test_run("loki label set too long", scenario_loki_label_set_too_long);
     test_run("filter stops a live file", scenario_filter_stops_a_live_file);
     test_run("reload keeps borrowed config alive", scenario_reload_keeps_borrowed_config_alive);

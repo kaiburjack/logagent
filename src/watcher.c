@@ -111,6 +111,7 @@ struct watcher {
     bool        blocked;
     bool        initial_scan_done;
     bool        open_limit_warned;
+    bool        open_error_warned; /* an open() failure that is not a rotation race */
     bool        self_warned;
     uint32_t    scan_filtered;
     uint32_t    scan_unrouted;
@@ -645,10 +646,22 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
 
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
-        log_warn("watcher: cannot open %s: %s", path, strerror(errno));
-        metric_inc(w->m.open_errors);
+        /* ENOENT is the ordinary rotation race between the scan and here, as
+         * it is in adopt_rotated. The rest is said once per run of failures:
+         * a descriptor limit reached with hundreds of container logs is one
+         * warning per file per scan, which spends the log rate limit on the
+         * symptom instead of the diagnosis. */
+        if (errno != ENOENT) {
+            if (!w->open_error_warned) {
+                w->open_error_warned = true;
+                log_warn("watcher: cannot open %s: %s (said once until one opens)", path,
+                         strerror(errno));
+            }
+            metric_inc(w->m.open_errors);
+        }
         return;
     }
+    w->open_error_warned = false;
 
     /* A rotation between the scan's stat and this open puts the successor
      * file behind the descriptor: a source labelled with one inode reading
@@ -733,8 +746,34 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
 
     uint64_t offset;
     if (!checkpoint_lookup_rotated(w->cp, st->st_dev, st->st_ino, path_birth_ns(path), path,
-                                   &offset))
-        return;
+                                   &offset)) {
+        /* No position for it at all. On a file written by a version that
+         * records a drained rotation, that means this file was never read:
+         * the agent was down across two rotations and this is the one in the
+         * middle, whole and owed. Read it from the start.
+         *
+         * Only then. Without such a file -- a fresh node, or one whose
+         * positions an older version wrote -- a missing entry also describes
+         * a file that was read to its end, and reading those again would
+         * replay every retained rotation on the node. */
+        if (!checkpoint_existed(w->cp) || !checkpoint_records_drained(w->cp))
+            return;
+        offset = 0;
+        /* And it has to pass what a new file passes. adopt_rotated otherwise
+         * decides nothing afresh, because the filters said yes to the file
+         * when it was 0.log -- but this one they were never asked about. */
+        pod_identity id = { 0 };
+        source_parse_path(path, &id);
+        bool no = (w->cfg.routes_nowhere &&
+                   w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &id)) ||
+                  (w->cfg.accept && w->cfg.accept(w->cfg.accept_ud, &id) != FILTER_ACCEPT);
+        pod_identity_free(&id);
+        if (no)
+            return;
+        log_info("watcher: %s was never read -- rotated away while nothing was watching; "
+                 "reading it from the start",
+                 path);
+    }
     if (offset >= (uint64_t)st->st_size)
         return; /* nothing owed; the collector drops the position with the file */
 
@@ -1056,27 +1095,6 @@ static void on_tick_timer(void *ud)
 /* Retires sources that are drained, and frees the ones whose records have all
  * been acknowledged. */
 
-/* Whether a file still holds bytes past what every sink has acknowledged. For
- * a rotated file that is the question of whether its position is still worth
- * anything: a restart drains it from there, so the position is kept for as
- * long as the answer is yes. */
-static bool has_undelivered(const source *src)
-{
-    /* Read but not acknowledged, or read and still buffered: the position is
-     * what a restart resumes from, whether or not the descriptor is still
-     * open. The descriptor is closed after the linger and the source held
-     * until its last record is acknowledged, and in between the periodic
-     * checkpoint asks this question again -- and the answer must not be
-     * that a file with records in a sink's queue has nothing left. */
-    if (source_inflight(src) > 0 || tailer_has_buffered(src) ||
-        src->read_offset > src->safe_offset)
-        return true;
-    struct stat st;
-    if (src->fd < 0 || fstat(src->fd, &st) != 0)
-        return false;
-    return (uint64_t)st.st_size > src->safe_offset;
-}
-
 /* What a file's position means now, in the table the position file is written
  * from.
  *
@@ -1096,10 +1114,20 @@ static void checkpoint_source(watcher *w, source *src)
     if (src->forget_position) {
         checkpoint_skip(w->cp, src->dev, src->ino, src->birth_ns, src->path);
     } else if (src->retired && !src->excluded) {
-        if (!has_undelivered(src))
-            checkpoint_forget(w->cp, src->dev, src->ino, src->birth_ns);
-        else if (!checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
-                                             src->safe_offset))
+        /* Kept even when it is drained, at the end it was drained to. The
+         * entry used to be dropped here, on the grounds that a position with
+         * nothing left to read has no consumer -- but its absence is
+         * evidence, and dropping it destroyed that: a rotated file with no
+         * entry then meant either "already read" or "never seen", and
+         * adopt_rotated could only assume the first. A container that
+         * rotated twice while the agent was down had its middle file skipped
+         * entirely, up to containerd's whole rotation size. What made
+         * keeping it unsafe -- an entry answering for the next file handed
+         * the same inode number -- is what the birth time in the identity
+         * now settles, and checkpoint_gc drops the entry when the kubelet
+         * finally deletes or compresses the file. */
+        if (!checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
+                                        src->safe_offset))
             checkpoint_update(w->cp, src);
     } else {
         checkpoint_update(w->cp, src);

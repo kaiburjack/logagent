@@ -110,6 +110,12 @@ void checkpoint_gc(checkpoint *cp);
  * is safe to skip over logs that are already there. */
 bool checkpoint_existed(const checkpoint *cp);
 
+/* Whether the file this was loaded from records a rotated file after it has
+ * been drained, which version 2 does and version 1 did not. It decides what
+ * a *missing* entry for a rotated file means: with this, "never read"; without
+ * it, "read to its end, or never read" -- and those want opposite answers. */
+bool checkpoint_records_drained(const checkpoint *cp);
+
 /* Makes a rename over `path` durable: fsyncs the directory holding it.
  * Shared with the persisted control-plane documents, which are written the
  * same tmp-fsync-rename way the position file is. Warns and returns -1 when

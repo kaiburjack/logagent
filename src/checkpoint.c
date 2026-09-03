@@ -41,7 +41,12 @@ struct checkpoint {
     uint32_t  count;
     uint32_t  cap;
     bool      dirty;
-    bool      existed; /* a position file was present at startup */
+    bool      existed;         /* a position file was present at startup */
+    bool      load_incomplete; /* the file could not be read to its end */
+    /* The file on disk was written by a version that records a rotated file
+     * once it has been drained. Version 1 dropped those, so an entry missing
+     * from such a file says nothing about whether the file was read. */
+    bool      records_drained;
 };
 
 /* The inode number is not an identity across a deletion: the filesystem
@@ -117,6 +122,7 @@ static void load(checkpoint *cp)
     if (fgets(line, sizeof(line), f) &&
         strncmp(line, CHECKPOINT_MAGIC_PREFIX, strlen(CHECKPOINT_MAGIC_PREFIX)) == 0)
         version = atoi(line + strlen(CHECKPOINT_MAGIC_PREFIX));
+    cp->records_drained = version == 2;
     if (version != 1 && version != 2) {
         log_warn("checkpoint: %s is not a position file, ignoring it", cp->path);
         fclose(f);
@@ -158,13 +164,24 @@ static void load(checkpoint *cp)
             skipped++;
             continue;
         }
-        if (!insert(cp, (dev_t)dev, (ino_t)ino, birth, off, path, mark))
+        if (!insert(cp, (dev_t)dev, (ino_t)ino, birth, off, path, mark)) {
+            /* Out of memory partway through. Every position past this point
+             * is lost, and writing what was read back over the file would
+             * make that permanent -- each of those files then resumes at
+             * byte zero and ships its whole backlog again. */
+            cp->load_incomplete = true;
             break;
+        }
         if (mark)
             marks++;
     }
     fclose(f);
 
+    if (cp->load_incomplete)
+        log_error("checkpoint: could not read all of %s (out of memory after %u entry(s)); "
+                  "the positions past that point are not loaded and this file will not be "
+                  "written over, so a restart with room can still read them",
+                  cp->path, cp->count);
     if (skipped)
         log_warn("checkpoint: skipped %u malformed line(s) in %s", skipped, cp->path);
     if (marks)
@@ -456,6 +473,10 @@ int checkpoint_flush(checkpoint *cp)
 {
     if (!cp->dirty)
         return 0;
+    /* What was loaded is not what the file holds, so writing it out would
+     * discard the difference. Said once: the load already explained it. */
+    if (cp->load_incomplete)
+        return -1;
 
     buf tmp_path = BUF_INIT;
     if (buf_printf(&tmp_path, "%s.tmp", cp->path) != 0)
@@ -487,10 +508,18 @@ int checkpoint_flush(checkpoint *cp)
 
     /* fflush before fsync: the data has to reach the kernel before it can
      * reach the disk. */
-    if (rc == 0 && (fflush(f) != 0 || fsync(fileno(f)) != 0))
+    int why = 0;
+    if (rc == 0 && (fflush(f) != 0 || fsync(fileno(f)) != 0)) {
+        why = errno; /* a full disk arrives here, not at fopen */
+        rc  = -1;
+    }
+    if (fclose(f) != 0) {
+        if (!why)
+            why = errno;
         rc = -1;
-    if (fclose(f) != 0)
-        rc = -1;
+    }
+    if (rc != 0 && why)
+        log_error("checkpoint: writing %s failed: %s", tmp_path.p, strerror(why));
 
     if (rc == 0 && rename(tmp_path.p, cp->path) != 0) {
         log_error("checkpoint: rename to %s failed: %s", cp->path, strerror(errno));
@@ -512,4 +541,9 @@ int checkpoint_flush(checkpoint *cp)
 bool checkpoint_existed(const checkpoint *cp)
 {
     return cp->existed;
+}
+
+bool checkpoint_records_drained(const checkpoint *cp)
+{
+    return cp->records_drained;
 }
