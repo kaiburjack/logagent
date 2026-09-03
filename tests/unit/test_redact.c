@@ -141,6 +141,26 @@ static void test_bearer_and_basic(void)
     CHECK_MASKED(&r, "Basic auth failed for bob", "Basic auth failed for bob", 0);
 }
 
+/* A scheme is not a secret, and two of them are not either. A client that
+ * prepends "Bearer" to a value that already has one is ordinary, and taking
+ * only the first token after the scheme masked both words and left the
+ * credential -- with scanning resumed past the second scheme word, so the
+ * standalone shape, which gets this right on its own, never saw it. */
+static void test_doubled_scheme_under_a_key(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "token: Bearer Bearer abcdefghijklmnop",
+                 "token: [REDACTED]", 1);
+    CHECK_MASKED(&r, "token: Bearer Basic abcdefghijklmnop",
+                 "token: [REDACTED]", 1);
+    /* The ordinary case is unchanged: one scheme, one token, and the word
+     * after the token is not part of the value. */
+    CHECK_MASKED(&r, "token: Bearer abcdefghijklmnop expired",
+                 "token: [REDACTED] expired", 1);
+    /* A scheme with nothing after it is the whole value. */
+    CHECK_MASKED(&r, "token: Bearer Bearer", "token: [REDACTED]", 1);
+}
+
 static void test_jwt_gate_strictness(void)
 {
     redact_rule r = std_rule();
@@ -198,6 +218,47 @@ static void test_pem_block(void)
     /* A certificate is handed out, not leaked. */
     CHECK_MASKED(&r, "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----",
                  "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----", 0);
+
+    /* Two blocks, each ending where it says it does. */
+    CHECK_MASKED(&r,
+                 "-----BEGIN RSA PRIVATE KEY-----\nAAA\n-----END RSA PRIVATE KEY-----\n"
+                 "-----BEGIN RSA PRIVATE KEY-----\nBBB\n-----END RSA PRIVATE KEY-----",
+                 "[REDACTED]\n[REDACTED]", 2);
+
+    /* A bundle whose armor does not line up: the END here belongs to a
+     * certificate, so the key block above it never closes. The next header's
+     * own "PRIVATE KEY-----" is 16 bytes that would serve as a terminator for
+     * anything looking for one, and taking it would end the first block past
+     * the second's header -- consuming the "-----BEGIN " that would have been
+     * recognised on its own and leaving MIIsecret in the clear. The search
+     * for an armor stops where the next block starts, so the unterminated
+     * block masks through the one after it instead. */
+    CHECK_MASKED(&r,
+                 "-----BEGIN PRIVATE KEY-----\nAAA\n-----END CERTIFICATE-----\n"
+                 "-----BEGIN RSA PRIVATE KEY-----\nMIIsecret\n-----END RSA PRIVATE KEY-----",
+                 "[REDACTED]", 1);
+}
+
+/* A key whose value opens a PEM block. The value walk ends at the first
+ * space, inside the header line, and scanning would resume past the
+ * "-----BEGIN " that the block detector needs -- masking the ten bytes of the
+ * marker and shipping the key underneath it. */
+static void test_pem_as_a_keyed_value(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r,
+                 "api_key: -----BEGIN RSA PRIVATE KEY-----\nMIIsecret\n"
+                 "-----END RSA PRIVATE KEY----- done",
+                 "api_key: [REDACTED] done", 1);
+    /* And behind a scheme word, where the value is "Basic" and the marker is
+     * the token the scheme walk took after it. */
+    CHECK_MASKED(&r,
+                 "api_key: Basic -----BEGIN RSA PRIVATE KEY-----\nMIIsecret\n"
+                 "-----END RSA PRIVATE KEY----- done",
+                 "api_key: [REDACTED] done", 1);
+    /* A quoted one already ended where its quote did. */
+    CHECK_MASKED(&r, "api_key: \"-----BEGIN RSA PRIVATE KEY-----\" done",
+                 "api_key: \"[REDACTED]\" done", 1);
 }
 
 static void test_mask_idempotent(void)
@@ -267,10 +328,12 @@ void suite_redact(void)
     test_run("redact/case_and_suffix", test_case_and_suffix);
     test_run("redact/empty_value_untouched", test_empty_value_untouched);
     test_run("redact/bearer_and_basic", test_bearer_and_basic);
+    test_run("redact/doubled_scheme_under_a_key", test_doubled_scheme_under_a_key);
     test_run("redact/jwt_gate_strictness", test_jwt_gate_strictness);
     test_run("redact/aws_key_boundaries", test_aws_key_boundaries);
     test_run("redact/gcp_key_shapes", test_gcp_key_shapes);
     test_run("redact/pem_block", test_pem_block);
+    test_run("redact/pem_as_a_keyed_value", test_pem_as_a_keyed_value);
     test_run("redact/mask_idempotent", test_mask_idempotent);
     test_run("redact/fields_masking", test_fields_masking);
     test_run("redact/span_overflow_fails_closed", test_span_overflow_fails_closed);

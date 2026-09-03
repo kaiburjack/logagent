@@ -321,15 +321,28 @@ static bool scan_pem(const char *s, size_t len, size_t i, size_t *end)
     if (!hdr_end)
         return false;
 
+    /* The search for the END armor stops where the next block begins. A PEM
+     * body is base64 and never holds "-----BEGIN ", so anything past that
+     * point belongs to another block -- and the terminator this is looking
+     * for, "PRIVATE KEY-----", is exactly what that block's own header ends
+     * with. Without the stop, an END that never completes takes the next
+     * header's dashes as its own, swallows the "-----BEGIN " that would have
+     * been recognised on its own, and leaves the key underneath it in the
+     * clear. "-----END CERTIFICATE-----" in front of a private key is enough
+     * to do it. A block with no armor of its own before the next one starts
+     * is a truncated block, and masks through to the end as one. */
+    size_t next_begin = find_past(s, hdr_end, len, BEGIN, sizeof(BEGIN) - 1);
+    size_t stop_at    = next_begin ? next_begin - (sizeof(BEGIN) - 1) : len;
+
     size_t at = hdr_end;
     for (;;) {
-        size_t end_word = find_past(s, at, len, END, sizeof(END) - 1);
+        size_t end_word = find_past(s, at, stop_at, END, sizeof(END) - 1);
         if (!end_word) {
             *end = len; /* truncated block: mask what there is */
             return true;
         }
-        size_t armor_end =
-            find_past(s, end_word, LA_MIN(len, end_word + 48 + sizeof(PK) - 1), PK, sizeof(PK) - 1);
+        size_t armor_end = find_past(s, end_word, LA_MIN(stop_at, end_word + 48 + sizeof(PK) - 1),
+                                     PK, sizeof(PK) - 1);
         if (armor_end) {
             *end = armor_end;
             return true;
@@ -422,18 +435,47 @@ static bool match_pair(const redact_rule *r, uint32_t kmask, const char *s, size
         *v1 = j;
         /* An unquoted value spelled Bearer or Basic is a scheme, not a
          * secret; the secret is the token after it. Here the key is the
-         * evidence, so unlike the standalone shape there is no length
-         * floor. */
-        size_t w = *v1 - *v0;
-        if (((w == 6 && lit_ci(s, len, *v0, "bearer", 6)) ||
-             (w == 5 && lit_ci(s, len, *v0, "basic", 5))) &&
-            *v1 < len && s[*v1] == ' ') {
+         * evidence, so unlike the standalone shape there is no length floor.
+         *
+         * Repeated, because a client that prepends a scheme to a value that
+         * already carries one writes "Bearer Bearer <token>" -- and taking
+         * only the first token after the scheme would mask the two words and
+         * leave the credential, with `resume` then past the second scheme
+         * word so the standalone shape never sees it either. The standalone
+         * shape does get this right on the same bytes, which is the shape of
+         * the mistake: the path with more evidence masking less. */
+        size_t tok = *v0;
+        while (((*v1 - tok == 6 && lit_ci(s, len, tok, "bearer", 6)) ||
+                (*v1 - tok == 5 && lit_ci(s, len, tok, "basic", 5))) &&
+               *v1 < len && s[*v1] == ' ') {
             size_t t = *v1 + 1;
             while (t < len && bearer_char(s[t]))
                 t++;
-            if (t > *v1 + 1)
-                *v1 = t;
+            if (t == *v1 + 1)
+                break; /* a space and then nothing that could be a token */
+            tok = *v1 + 1;
+            *v1 = t;
         }
+
+        /* A value that opens a PEM block runs to its END armor, which is
+         * several spaces and newlines past where the token walk above
+         * stopped -- inside the header line -- so `resume` would be past the
+         * "-----BEGIN " that the standalone detector has to see to recognise
+         * the block at all, and what got masked is the marker rather than the
+         * key under it. The key already said this value is a secret; the
+         * block is what says where it ends.
+         *
+         * Looked for at `tok` and not at *v0, because the scheme walk above
+         * may have moved on: in "api_key: Basic -----BEGIN ..." the value is
+         * the scheme and the marker is the token after it. Every other shape
+         * is a single token and needs nothing here. Not gated on the PEM
+         * shape being configured, for the same reason the scheme walk is not:
+         * this is how far a value a configured key named reaches, not a
+         * detector the operator declined. */
+        size_t pem_end;
+        if (scan_pem(s, len, tok, &pem_end) && pem_end > *v1)
+            *v1 = pem_end;
+
         res = *v1;
     }
 
