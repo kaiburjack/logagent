@@ -1142,12 +1142,20 @@ static void on_tick_timer(void *ud)
  * adopted at, the table may already know it by the rotated one, and the
  * offset moves without the name. That is what lets a restart pick the file up
  * at 0.log.<timestamp> and drain what was owed from it, rather than lose the
- * tail of every file that rotated while the agent was down or behind. Once it
- * is drained, or deleted, the position has no consumer and is dropped: left in
- * the table it would answer for the next file the filesystem gives the inode
- * number to, which at the same path is the next 0.log. A decided stop takes
- * its position with it, as a skip mark. A filter exclusion keeps it, because
- * the file is still there and a lifted filter resumes it. */
+ * tail of every file that rotated while the agent was down or behind. It is
+ * kept once drained, too, because its absence from the table is what tells a
+ * later start that a rotation was never read at all.
+ *
+ * A file that was deleted rather than rotated is the other case, and the two
+ * want opposite answers: nothing can adopt a deleted file, so its position
+ * has no consumer and is dropped at once. Left for the collector to notice a
+ * minute later, a node with pod churn carries every pod that died in that
+ * minute in its position file and rewrites and fsyncs all of it on every
+ * flush. The link count tells them apart while the descriptor is still open.
+ *
+ * A decided stop takes its position with it, as a skip mark. A filter
+ * exclusion keeps it, because the file is still there and a lifted filter
+ * resumes it. */
 static void checkpoint_source(watcher *w, source *src)
 {
     if (src->forget_position) {
@@ -1163,10 +1171,14 @@ static void checkpoint_source(watcher *w, source *src)
          * entirely, up to containerd's whole rotation size. What made
          * keeping it unsafe -- an entry answering for the next file handed
          * the same inode number -- is what the birth time in the identity
-         * now settles, and checkpoint_gc drops the entry when the kubelet
-         * finally deletes or compresses the file. */
-        if (!checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
-                                        src->safe_offset))
+         * now settles.
+         *
+         * Unless the file is gone, in which case there is nothing for the
+         * evidence to be about. */
+        if (src->unlinked)
+            checkpoint_forget(w->cp, src->dev, src->ino, src->birth_ns);
+        else if (!checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
+                                             src->safe_offset))
             checkpoint_update(w->cp, src);
     } else {
         checkpoint_update(w->cp, src);
@@ -1215,6 +1227,15 @@ static void reap(watcher *w)
          * leaking its descriptor, its watch and its slot for the life of the
          * process; tailer_flush() emits that residue as a truncated record, and
          * the retry below comes back for it if a sink queue refused it. */
+        /* While the descriptor is still open, and so while the answer can
+         * still be had: a file with no links left was deleted, and one with
+         * links was renamed. After the close neither is knowable. */
+        if (src->retired && src->fd >= 0) {
+            struct stat st;
+            if (fstat(src->fd, &st) == 0)
+                src->unlinked = st.st_nlink == 0;
+        }
+
         if (src->retired && quiet && src->fd >= 0) {
             tailer_flush(&w->t, src);
             /* A decided stop takes its position with it; recording one here

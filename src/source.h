@@ -111,6 +111,11 @@ struct source {
     dev_t        dev;
     ino_t        ino;
     uint64_t     birth_ns; /* when the file was created, or 0: see path_birth_ns */
+    /* The file had no name left when it was last looked at: deleted rather
+     * than rotated. Nothing can ever adopt it again, so its position has no
+     * consumer -- where a rotated file's absence from the table is evidence
+     * and has to be kept. */
+    bool         unlinked;
     pod_identity pod;
 
     /* The workload this file belongs to, in three parts: what the software is,
