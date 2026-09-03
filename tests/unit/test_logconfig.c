@@ -381,6 +381,11 @@ static void test_the_document_outlives_the_configuration(void)
         CHECK_U64(t->rules[0].sinks, 1u);
     }
     CHECK(strstr(config_logconfig_document(d), "payments") != nullptr);
+    /* The sink names: the one thing here that would still be pointing into
+     * the freed arena if they were borrowed rather than copied, and the one
+     * thing nothing above reads. */
+    CHECK_STR(config_logconfig_sink_name(d, 0), "loki");
+    CHECK(config_logconfig_sink_name(d, 99) == nullptr);
     config_logconfig_free(d);
 }
 

@@ -213,6 +213,11 @@ static void test_an_overlay_outlives_the_configuration(void)
         CHECK_U64(t->rules[0].sinks, 1u);
     }
     CHECK(strstr(config_overlay_text(o), "payments") != nullptr);
+    /* The sink names, which are the one thing the overlay borrows from that
+     * arena unless it copies them -- and everything above reads either the
+     * overlay's own arena or a bitmask, so all of it passes on a borrow. */
+    CHECK_STR(config_overlay_sink_name(o, 0), "loki");
+    CHECK(config_overlay_sink_name(o, 99) == nullptr);
     config_overlay_free(o);
 }
 

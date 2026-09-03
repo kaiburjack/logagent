@@ -5161,23 +5161,37 @@ static void scenario_json_severity_spellings(void)
 
     if (expect_lines(&e, 5, 5000)) {
         it_lines l = it_read_lines(e.out);
+        unsigned seen = 0;
         for (size_t i = 0; i < l.count; i++) {
             char *m = it_json_str(l.line[i], "message");
             char *s = it_json_str(l.line[i], "severity");
-            if (m && strcmp(m, "a") == 0)
+            if (m && strcmp(m, "a") == 0) {
                 CHECK_STR(s ? s : "", "WARNING");
-            if (m && strcmp(m, "b") == 0)
+                seen++;
+            }
+            if (m && strcmp(m, "b") == 0) {
                 CHECK_STR(s ? s : "", "ERROR");
-            if (m && strcmp(m, "c") == 0)
+                seen++;
+            }
+            if (m && strcmp(m, "c") == 0) {
                 CHECK_STR(s ? s : "", "ERROR"); /* syslog 3 */
-            if (m && strcmp(m, "d") == 0)
+                seen++;
+            }
+            if (m && strcmp(m, "d") == 0) {
                 CHECK_STR(s ? s : "", "CRITICAL");
+                seen++;
+            }
             /* A word nobody uses means "no severity", not "info". */
-            if (m && strcmp(m, "e") == 0)
+            if (m && strcmp(m, "e") == 0) {
                 CHECK(s == nullptr);
+                seen++;
+            }
             free(m);
             free(s);
         }
+        /* All five guards fired: a message that stopped being lifted would
+         * match none of them and skip every check above. */
+        CHECK_U64(seen, 5);
         it_free_lines(&l);
     }
 
@@ -5350,6 +5364,10 @@ static void scenario_multiline_pattern_mode(void)
         it_wait_settled(e.out, 500, 3000);
         it_lines l = it_read_lines(e.out);
         CHECK_U64(l.count, 2);
+        /* Where the groups were cut, not merely how many: a boundary off by
+         * one line also gives two records. */
+        CHECK(has_message(&l, "BEGIN first\nmiddle"));
+        CHECK(has_message(&l, "BEGIN second\ntail"));
         it_free_lines(&l);
     }
 
@@ -6727,7 +6745,10 @@ static void scenario_overrides_survive_a_reload(void)
                "  - { match: {}, sinks: [a] }\n",
                elsewhere, e.out);
     it_signal(&e.proc, SIGHUP);
-    it_sleep_ms(800);
+    /* Waited for, not slept through: a handler that returned without reading
+     * anything leaves the flag winning by default, so a sleep here cannot
+     * tell "the override was honoured" from "the reload never happened". */
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
 
     /* Still reading the tree the flag named, not the one the file now names. */
     write_lines(log, 1, "after");
@@ -11405,23 +11426,36 @@ static void scenario_prose_between_voices_changes_nothing(void)
 
     if (expect_lines(&e, 4, 8000)) {
         it_lines l = it_read_lines(e.out);
+        unsigned seen = 0;
         CHECK_U64(l.count, 4);
         for (size_t i = 0; i < l.count; i++) {
             char *m = it_json_str(l.line[i], "message");
             char *s = it_json_str(l.line[i], "severity");
             /* The prose keeps its bytes and gains no severity... */
-            if (m && strcmp(m, "   Hello!") == 0)
+            if (m && strcmp(m, "   Hello!") == 0) {
                 CHECK(s == nullptr);
-            if (m && strcmp(m, "just some words again") == 0)
+                seen++;
+            }
+            if (m && strcmp(m, "just some words again") == 0) {
                 CHECK(s == nullptr);
+                seen++;
+            }
             /* ...and the structured lines around it stay structured. */
-            if (m && strcmp(m, "first structured") == 0)
+            if (m && strcmp(m, "first structured") == 0) {
                 CHECK_STR(s ? s : "", "INFO");
-            if (m && strcmp(m, "still structured") == 0)
+                seen++;
+            }
+            if (m && strcmp(m, "still structured") == 0) {
                 CHECK_STR(s ? s : "", "WARNING");
+                seen++;
+            }
             free(m);
             free(s);
         }
+        /* Every guard above fired. Without this the case passes when the
+         * message never matched -- a parser that put the whole raw line in
+         * `message` skips all four and reports ok. */
+        CHECK_U64(seen, 4);
         it_free_lines(&l);
     }
 
@@ -16188,6 +16222,44 @@ out:
 /* The connection is kept and reused. Three calls, one connection: HTTP/2 has
  * no reason to reconnect, and a client that did would pay a handshake per
  * batch against an endpoint that is being written to continuously. */
+/* A proxy in front of the receiver adds its own response headers, and the
+ * trailers that carry grpc-status arrive behind all of them. A client whose
+ * header table fills up first loses the verdict and reports INTERNAL -- which
+ * the OTLP sink reads as permanent, so a batch the server accepted is dropped
+ * for a header count. The verdict takes the last slot instead. */
+static void scenario_grpc_verdict_survives_a_crowded_header_block(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    it_stub_grpc_reply(&g.stub, 0, nullptr, 0);
+    it_stub_grpc_header_pad(&g.stub, 90); /* past any fixed table */
+
+    char        msg[64];
+    size_t      n   = grpc_test_message(msg, sizeof(msg), "crowded");
+    grpc_result res = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
+    CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
+    CHECK(res.ok);
+    CHECK_U64(res.code, GRPC_OK);
+
+    /* And a refusal is still read as the refusal it is, not as INTERNAL. */
+    it_stub_grpc_reply(&g.stub, 8 /* RESOURCE_EXHAUSTED */, nullptr, 0);
+    grpc_result res2 = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res2));
+    CHECK(grpc_pump(g.loop, g.gc, &res2, 8000));
+    CHECK(res2.ok);
+    CHECK_U64(res2.code, 8);
+
+    it_stub_grpc_header_pad(&g.stub, 0);
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
 static void scenario_grpc_reuses_the_connection(void)
 {
     env e;
@@ -16583,6 +16655,8 @@ int main(int argc, char **argv)
     test_run("grpc refused stream is survived", scenario_grpc_refused_stream_is_survived);
     test_run("grpc times out", scenario_grpc_times_out);
     test_run("grpc large body", scenario_grpc_large_body);
+    test_run("grpc verdict survives a crowded header block",
+             scenario_grpc_verdict_survives_a_crowded_header_block);
     test_run("grpc reuses the connection", scenario_grpc_reuses_the_connection);
 #endif
 
