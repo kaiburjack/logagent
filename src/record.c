@@ -76,6 +76,17 @@ void record_ref(record *r)
         r->refs++;
 }
 
+static void record_drop(record *r, bool settle)
+{
+    if (settle)
+        source_ack(r->src, r->seq);
+    source_release(r->src);
+
+    g_live_bytes -= record_footprint(r);
+    g_live_count--;
+    free(r);
+}
+
 void record_release(record *r)
 {
     if (!r || --r->refs > 0)
@@ -84,12 +95,20 @@ void record_release(record *r)
     /* The last reference is the acknowledgement: whether the record was
      * delivered, dropped by a rule or discarded, the source may now count
      * those bytes as settled. */
-    source_ack(r->src, r->seq);
-    source_release(r->src);
+    record_drop(r, true);
+}
 
-    g_live_bytes -= record_footprint(r);
-    g_live_count--;
-    free(r);
+void record_abandon(record *r)
+{
+    if (!r || --r->refs > 0)
+        return;
+
+    /* Freed without settling: these bytes reached no destination and were not
+     * decided about, so the position must not move past them. A restart reads
+     * them again, which is the direction this agent errs in -- settling them
+     * would checkpoint as delivered what was counted as dropped, which is the
+     * one outcome the whole ring exists to prevent. */
+    record_drop(r, false);
 }
 
 void record_fields_begin(const record *r, record_field_iter *it)

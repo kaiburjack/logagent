@@ -151,6 +151,11 @@ record *record_new(const record_spec *spec);
 void record_ref(record *r);
 void record_release(record *r);
 
+/* Drops a reference without settling the source. For records abandoned
+ * rather than decided about -- a sink torn down with its queue still full --
+ * so that the position does not advance past bytes nothing delivered. */
+void record_abandon(record *r);
+
 /* Field iteration. Fields keep the order they had in the source document. */
 typedef struct {
     const char *p;

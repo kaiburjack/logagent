@@ -79,6 +79,33 @@ static void test_arena_reset(void)
     arena_free(&a);
 }
 
+/* One oversized allocation is given a block of its own, spliced in behind the
+ * head so that a reset can free it. Asked for first, when there is no head to
+ * splice behind, it used to become the head itself -- and a reset only frees
+ * what is after the head, so that block was pinned for the arena's life. One
+ * pathological line arriving before any other held its megabytes for the life
+ * of the process, where the same line arriving second did not. */
+static void test_arena_reset_releases_a_big_first_block(void)
+{
+    arena a;
+    arena_init(&a, 1024);
+    CHECK(arena_alloc(&a, 512 * 1024) != nullptr); /* the very first request */
+    size_t big = arena_bytes(&a);
+    CHECK(big > 512 * 1024);
+
+    arena_reset(&a);
+    CHECK(arena_bytes(&a) < big);
+    CHECK(arena_bytes(&a) < 64 * 1024);
+
+    /* Still an arena afterwards, and a later reset still gives the block back. */
+    CHECK(arena_alloc(&a, 16) != nullptr);
+    CHECK(arena_alloc(&a, 512 * 1024) != nullptr);
+    CHECK(arena_bytes(&a) > 512 * 1024);
+    arena_reset(&a);
+    CHECK(arena_bytes(&a) < big);
+    arena_free(&a);
+}
+
 static void test_buf_basic(void)
 {
     buf b = BUF_INIT;
@@ -761,6 +788,14 @@ static void test_utf8_cut(void)
      * being invented. */
     CHECK_U64(utf8_cut("\xC3\xA9", 2, 0), 0);
     CHECK_U64(utf8_cut("\x80\x80\x80", 3, 2), 0);
+
+    /* And the walk back is bounded by what a sequence can be. A value that is
+     * nothing but continuation bytes -- binary in a lifted field -- used to
+     * walk all the way to zero, whatever its length, and the whole value went
+     * away. On a Loki label that is the empty stream label the caller repairs
+     * bad bytes to avoid, so the repair has to be given something to work on. */
+    static const char BINARY[] = "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80";
+    CHECK_U64(utf8_cut(BINARY, 10, 8), 5); /* three back at the most */
 }
 
 /* The query string is what an agent uses to tell the control plane which sinks
@@ -974,6 +1009,8 @@ void suite_util(void)
     test_run("arena/basic", test_arena_basic);
     test_run("arena/large-alloc", test_arena_large_alloc);
     test_run("arena/reset", test_arena_reset);
+    test_run("arena/reset-releases-a-big-first-block",
+             test_arena_reset_releases_a_big_first_block);
     test_run("buf/basic", test_buf_basic);
     test_run("buf/large-printf", test_buf_large_printf);
     test_run("json/escape", test_json_escape);

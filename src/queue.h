@@ -25,7 +25,9 @@ typedef struct {
 } rqueue;
 
 bool rqueue_init(rqueue *q, uint32_t cap, uint64_t max_bytes);
-void rqueue_free(rqueue *q); /* releases every record still held */
+/* Abandons every record still held: they are freed without settling their
+ * source, so a restart reads those bytes again. See record_abandon. */
+void rqueue_free(rqueue *q);
 
 bool    rqueue_push(rqueue *q, record *r); /* false when full: no ref taken */
 record *rqueue_pop(rqueue *q);             /* nullptr when empty */

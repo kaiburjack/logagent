@@ -31,8 +31,11 @@ bool rqueue_init(rqueue *q, uint32_t cap, uint64_t max_bytes)
 
 void rqueue_free(rqueue *q)
 {
+    /* Abandoned, not settled: a queue is freed when its sink is torn down
+     * with records still in it, and those reached nothing. Acknowledging them
+     * would let the position move past bytes counted as dropped. */
     for (record *r = rqueue_pop(q); r; r = rqueue_pop(q))
-        record_release(r);
+        record_abandon(r);
     free(q->items);
     q->items = nullptr;
     q->cap   = 0;

@@ -93,8 +93,6 @@ struct pod_meta;
 const char *source_describe(const source *src, char *out, size_t cap);
 
 struct source {
-    source *next; /* intrusive list, owned by the watcher */
-
     /* Freed once the watcher has retired it and every outstanding record has
      * been released, so records can safely hold a raw pointer. */
     uint32_t refs;
@@ -233,7 +231,6 @@ struct source {
     uint64_t       ring_head;
     uint64_t       ring_tail;
     uint64_t       safe_offset;
-    bool           dirty; /* safe_offset moved since the last checkpoint write */
     /* Bumped by every source_seek(). Part of a record's identity, so that an
      * offset from before an in-place truncation cannot collide with the same
      * offset after it. */

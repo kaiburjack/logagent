@@ -121,11 +121,13 @@ static void test_free_releases_records(void)
         CHECK(rqueue_push(&q, make_record("y", 1, (uint64_t)(i + 1))));
     CHECK_U64(record_live_count(), 5);
 
-    /* Abandoning a queue must not leak, and the records it drops still settle
-     * their source so the checkpoint is not stuck forever. */
+    /* Abandoning a queue must not leak -- and must not settle, either. These
+     * records reached nothing, so the position stays behind them and a
+     * restart reads those bytes again. Settling them here would checkpoint as
+     * delivered what a sink counts as dropped at teardown. */
     rqueue_free(&q);
     CHECK_U64(record_live_count(), 0);
-    CHECK_U64(g_src->safe_offset, 5);
+    CHECK_U64(g_src->safe_offset, 0);
 
     teardown();
 }

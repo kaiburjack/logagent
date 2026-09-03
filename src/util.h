@@ -307,8 +307,14 @@ static inline bool errno_would_block(int e)
  *
  * The one wrinkle is that a borrow can cross into the next lane, so a lane
  * can light up because the lane *below* it matched. That can only ever add a
- * bit above a real one, never below, so the lowest set lane is always a true
- * match -- which is the only thing read out of the mask. */
+ * bit above a real one, never below, so the arithmetically lowest set lane is
+ * always a true match.
+ *
+ * Which lane that is in the *string* is a different question, and the two
+ * answers agree only on a little-endian load. So the masks below say whether
+ * a word holds a hit; where the position is wanted, the word is resolved by
+ * the byte loop that would have run anyway -- eight tests, once per span.
+ * swar_is_byte's mask is exact and can be read directly. */
 static constexpr unsigned long long SWAR_ONES  = 0x0101010101010101ull;
 static constexpr unsigned long long SWAR_HIGHS = 0x8080808080808080ull;
 
@@ -370,9 +376,9 @@ static inline size_t swar_find_byte(const char *s, size_t i, size_t len, unsigne
     while (len - i >= sizeof(uint64_t)) {
         uint64_t v;
         memcpy(&v, s + i, sizeof(v));
-        uint64_t m = swar_has_byte(v, c);
-        if (m)
-            return i + swar_first(m);
+        /* The mask says this word holds one; the loop below says where. */
+        if (swar_has_byte(v, c))
+            break;
         i += sizeof(uint64_t);
     }
     while (i < len && (unsigned char)s[i] != c)

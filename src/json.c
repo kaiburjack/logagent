@@ -141,9 +141,10 @@ static size_t span_scan(const char *s, size_t from, size_t stop)
     while (stop - from >= sizeof(uint64_t)) {
         uint64_t v;
         memcpy(&v, s + from, sizeof(v));
-        uint64_t m = swar_has_byte(v, '"') | swar_has_byte(v, '\\') | swar_has_less(v, 0x20);
-        if (m)
-            return from + swar_first(m);
+        /* Whether this word holds one, not which byte: the position comes
+         * from the byte loop below, which is exact whatever the byte order. */
+        if (swar_has_byte(v, '"') | swar_has_byte(v, '\\') | swar_has_less(v, 0x20))
+            break;
         from += sizeof(uint64_t);
     }
     while (from < stop) {

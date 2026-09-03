@@ -208,12 +208,25 @@ void *arena_alloc(arena *a, size_t n)
         if (!big)
             return nullptr;
         big->used = need;
-        if (b) {
-            big->next = b->next;
-            b->next   = big;
-        } else {
-            a->head = big;
+        if (!b) {
+            /* Nothing to splice behind yet. An ordinary block goes in front,
+             * so that the oversized one is reachable as head->next and a
+             * reset can free it: made the head instead, it always has room,
+             * nothing is ever pushed in front of it, and it is pinned for the
+             * life of the arena. One 4 MB line arriving first would hold its
+             * block for the process's life, where the same line arriving
+             * second does not. */
+            arena_block *first = arena_new_block(a, a->block_size);
+            if (!first) {
+                a->total -= sizeof(*big) + big->cap;
+                free(big);
+                return nullptr;
+            }
+            a->head = first;
+            b       = first;
         }
+        big->next = b->next;
+        b->next   = big;
         return big->data;
     }
 
@@ -354,7 +367,11 @@ int buf_vprintf(buf *b, const char *fmt, va_list ap)
     int w = vsnprintf(b->p + b->len, (size_t)n + 1, fmt, ap);
     if (w < 0)
         return -1;
-    b->len += (size_t)w;
+    /* What it would have written, not what it did -- and only n + 1 bytes were
+     * reserved. Taking it at its word on a disagreement between the two passes
+     * puts len past cap, where buf_reserve's cap - len underflows and every
+     * later append writes past the block with no growth at all. */
+    b->len += (size_t)w < (size_t)n ? (size_t)w : (size_t)n;
     return 0;
 }
 
@@ -371,6 +388,8 @@ int buf_printf(buf *b, const char *fmt, ...)
  * are not a valid, shortest-form, non-surrogate encoding. */
 size_t utf8_seq_len(const unsigned char *p, size_t avail)
 {
+    if (avail == 0)
+        return 0; /* the header offers 0 as an input; reading p[0] first is a byte past the end */
     unsigned char c = p[0];
     if (c < 0x80)
         return 1;
@@ -491,8 +510,14 @@ size_t utf8_cut(const char *s, size_t len, size_t cap)
 {
     if (len <= cap)
         return len;
+    /* Back to the start of the sequence the cut landed inside. At most three
+     * bytes: a sequence is four at the longest, so a fourth continuation byte
+     * is not part of one and there is nothing to back out of. Unbounded, a
+     * value that is entirely continuation bytes -- binary in a lifted field --
+     * walks all the way to zero and the whole value is thrown away, which on
+     * a Loki label is the empty stream label the caller is trying to avoid. */
     size_t n = cap;
-    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
+    for (int back = 0; back < 3 && n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80; back++)
         n--;
     return n;
 }

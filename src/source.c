@@ -412,7 +412,6 @@ void source_ack(source *src, uint64_t seq)
             break;
         if (head->end_offset > src->safe_offset) {
             src->safe_offset = head->end_offset;
-            src->dirty       = true;
         }
         head->used = false;
         head->done = false;
@@ -430,7 +429,6 @@ void source_seek(source *src, uint64_t offset)
 
     src->read_offset = offset;
     src->safe_offset = offset;
-    src->dirty       = true;
     src->eof         = false;
     src->maybe_more  = true;
 
