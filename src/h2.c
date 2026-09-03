@@ -20,6 +20,10 @@ static constexpr int H2_ERR_MAX = 256;
  * large -- an authority is only ever built from a host conn already accepted. */
 static constexpr int H2_AUTHORITY_MAX         = 288;
 static constexpr int H2_MAX_HEADERS           = 64; /* response headers and trailers together */
+/* Of those, the slots kept back for the headers that carry the call's answer;
+ * see header_is_the_verdict. One per name, so they cannot crowd each other
+ * out either. */
+static constexpr int H2_VERDICT_SLOTS         = 4;
 /* The most a request may carry: what grpc.c builds at its fullest -- eight of
  * its own plus GRPC_MAX_METADATA -- and the two pseudo-headers added here. */
 static constexpr int H2_MAX_REQ_HEADERS       = 32;
@@ -206,11 +210,32 @@ static bool settle_if_closed(h2_client *hc)
 
 /* ------------------------------------------------------------- callbacks -- */
 
+/* Whether dropping this one would throw away the answer rather than a detail.
+ * Trailers arrive last, so a peer or proxy that sends enough headers pushes
+ * grpc-status off the end -- and a call with no grpc-status is reported
+ * INTERNAL, which the OTLP sink treats as permanent. A batch the server
+ * accepted is then dropped for a header count. */
+static bool header_is_the_verdict(const uint8_t *name, size_t namelen)
+{
+    static const char *const KEEP[] = { "grpc-status", "grpc-message", "grpc-status-details-bin",
+                                        ":status" };
+    for (size_t i = 0; i < _Countof(KEEP); i++)
+        if (namelen == strlen(KEEP[i]) && memcmp(name, KEEP[i], namelen) == 0)
+            return true;
+    return false;
+}
+
 static int store_header(h2_client *hc, const uint8_t *name, size_t namelen, const uint8_t *value,
                         size_t valuelen)
 {
-    if (hc->hdr_count >= H2_MAX_HEADERS)
-        return 0; /* kept what we can; a verdict does not need sixty-five */
+    /* The last few slots are the verdict's. Everything else stops short of
+     * them, so a peer that fills the table with its own headers cannot push
+     * grpc-status and its companions off the end -- there are exactly as many
+     * reserved slots as there are names that carry an answer. */
+    size_t cap = header_is_the_verdict(name, namelen) ? (size_t)H2_MAX_HEADERS
+                                                      : (size_t)H2_MAX_HEADERS - H2_VERDICT_SLOTS;
+    if (hc->hdr_count >= cap)
+        return 0;
 
     size_t   name_off  = hc->hdr_text.len;
     if (buf_append(&hc->hdr_text, name, namelen) != 0 || buf_putc(&hc->hdr_text, '\0') != 0)

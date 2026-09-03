@@ -53,6 +53,7 @@ enrich:
     resync: 10m
     startup_grace: 2s
     max_labels_per_pod: 32
+    max_pods: 512                       # the agent's default; a control plane's is 32768
 
 parse:
   json:
@@ -2551,6 +2552,12 @@ is refused whole, naming the setting:
 `telemetry.instructions`, and the whole of each sink — every one of its settings, from `type`,
 `url`, `labels` and `label_fields` through `tenant`, `insecure`, `batch_bytes`, `batch_entries`
 and the rest; the `buffer.*` sizes seed a sink's queue, so they are refused the same way
+
+`max_pods` bounds the pod cache, and its default depends on which role the process is: an agent
+caches the pods of its own node, so 512; a control plane caches every pod in the cluster, so
+32768. It is a ceiling against a runaway rather than a budget, and a cache that reaches it says
+so once and stops taking pods — whose labels are then unknown to every filter and route, which
+is why a node-sized number on a control plane was worth not defaulting to.
 
 And all of `enrich.kubernetes.*` — `enabled`, `source`, `resync`, `startup_grace`,
 `max_labels_per_pod`, `max_pods`, `endpoint`, `ca_file`, `token_file`, `insecure`, `plaintext`

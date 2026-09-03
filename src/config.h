@@ -598,6 +598,13 @@ size_t             config_overlay_text_len(const config_overlay *o);
 uint32_t           config_overlay_generation(const config_overlay *o);
 uint32_t           config_overlay_rule_count(const config_overlay *o);
 
+/* The name an overlay knows sink `i` by, or nullptr past the last. Exposed so
+ * that a test can read one back after the configuration it was parsed against
+ * has been freed: that these are copied rather than borrowed is the whole
+ * reason an overlay may outlive a reload, and nothing else in the interface
+ * touches them. */
+const char        *config_overlay_sink_name(const config_overlay *o, uint32_t i);
+
 /* -------------------------------------------------------------- logconfig --
  *
  * The compiled LogConfig document: what the control plane makes of every
@@ -653,6 +660,9 @@ const collect_rule       *config_logconfig_collect(const config_logconfig *d, ui
 const multiline_override *config_logconfig_multiline(const config_logconfig *d, uint32_t *count);
 const text_override      *config_logconfig_text(const config_logconfig *d, uint32_t *count);
 const char               *config_logconfig_document(const config_logconfig *d);
+
+/* As config_overlay_sink_name, and for the same reason. */
+const char               *config_logconfig_sink_name(const config_logconfig *d, uint32_t i);
 size_t                    config_logconfig_document_len(const config_logconfig *d);
 uint32_t                  config_logconfig_generation(const config_logconfig *d);
 /* Rules across all four sections; what the "is anything in force" gauge shows. */

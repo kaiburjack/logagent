@@ -180,6 +180,17 @@ static void usage(FILE *out, const char *argv0)
 
 /* --------------------------------------------------------------- config -- */
 
+/* How many pods this process's cache holds. Set in the configuration, it is
+ * whatever the operator said. Unset, the role decides: an agent watches one
+ * node, a control plane watches every node there is, and the ceiling exists
+ * to stop a runaway rather than to budget for a healthy cluster. */
+static uint32_t max_pods_for(const config *c, bool control_plane)
+{
+    if (c->enrich.max_pods)
+        return c->enrich.max_pods;
+    return control_plane ? 32768 : 512;
+}
+
 static void apply_overrides(config *c, const overrides *ov)
 {
     if (ov->pods_dir)
@@ -924,7 +935,7 @@ static int run_control_plane(agent *a)
         .plaintext          = a->cfg->enrich.plaintext,
         .resync_ms          = a->cfg->enrich.resync_ms,
         .max_labels_per_pod = a->cfg->enrich.max_labels_per_pod,
-        .max_pods           = a->cfg->enrich.max_pods,
+        .max_pods           = max_pods_for(a->cfg, true),
     };
     if (!(a->k8s = k8s_new(a->loop, &kcfg)))
         return 1;
@@ -1950,7 +1961,7 @@ int main(int argc, char **argv)
             .plaintext          = a.cfg->enrich.plaintext,
             .resync_ms          = a.cfg->enrich.resync_ms,
             .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
-            .max_pods           = a.cfg->enrich.max_pods,
+            .max_pods           = max_pods_for(a.cfg, false),
         };
         if (a.cfg->enrich.source == POD_SOURCE_CONTROL_PLANE) {
             char token[512] = { 0 };
@@ -1975,7 +1986,7 @@ int main(int argc, char **argv)
                 .token              = token[0] ? token : nullptr,
                 .sinks              = sinks,
                 .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
-                .max_pods           = a.cfg->enrich.max_pods,
+                .max_pods           = max_pods_for(a.cfg, false),
                 .reconnect_min_ms   = a.cfg->enrich.control_plane.reconnect_min_ms,
                 .reconnect_max_ms   = a.cfg->enrich.control_plane.reconnect_max_ms,
                 .on_override        = on_override_pushed,

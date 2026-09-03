@@ -2000,7 +2000,12 @@ config *config_defaults(void)
     c->enrich.kubernetes         = true;
     c->enrich.resync_ms          = 10 * 60 * 1000;
     c->enrich.max_labels_per_pod = 32;
-    c->enrich.max_pods           = 512;
+    /* Left unset, so that the role can size it: an agent caches the pods of
+     * one node and a control plane caches a cluster's, and one number cannot
+     * be right for both. A node-sized default on a control plane is a cache
+     * that silently stops taking pods partway through the cluster. See
+     * max_pods_for() in main.c. */
+    c->enrich.max_pods           = 0;
     c->enrich.startup_grace_ms   = 2000;
     /* source defaults to apiserver, which is zero, so an existing deployment
      * that says nothing keeps the behaviour it has. */
@@ -2429,6 +2434,13 @@ uint32_t config_overlay_generation(const config_overlay *o)
     return o ? o->shim->generation : 0;
 }
 
+const char *config_overlay_sink_name(const config_overlay *o, uint32_t i)
+{
+    if (!o || !o->shim || i >= o->shim->sink_count)
+        return nullptr;
+    return o->shim->sinks[i].name;
+}
+
 uint32_t config_overlay_rule_count(const config_overlay *o)
 {
     return o ? o->rule_count : 0;
@@ -2757,6 +2769,13 @@ const text_override *config_logconfig_text(const config_logconfig *d, uint32_t *
 {
     *count = d ? d->text_count : 0;
     return d ? d->text : nullptr;
+}
+
+const char *config_logconfig_sink_name(const config_logconfig *d, uint32_t i)
+{
+    if (!d || !d->shim || i >= d->shim->sink_count)
+        return nullptr;
+    return d->shim->sinks[i].name;
 }
 
 const char *config_logconfig_document(const config_logconfig *d)

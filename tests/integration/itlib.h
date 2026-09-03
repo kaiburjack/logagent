@@ -253,6 +253,11 @@ void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t
  * path in the client from a status that arrives after a message. */
 void it_stub_grpc_trailers_only(it_stub *s, bool yes);
 
+/* Sends `headers` filler response headers ahead of the body, so the trailers
+ * that carry grpc-status arrive behind them. What a proxy that adds its own
+ * headers does to a client with a fixed header table. */
+void it_stub_grpc_header_pad(it_stub *s, int headers);
+
 /* gRPC mode: a grpc-retry-pushback-ms trailer on every answer, verbatim --
  * the text is the server's, so a scenario can send one that does not fit in
  * any integer. Empty or nullptr sends none. */

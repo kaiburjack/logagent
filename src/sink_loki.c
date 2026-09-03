@@ -79,8 +79,10 @@ static constexpr uint64_t LOKI_PUSH_MIN = 4096;
  * it never names costs a refused push every few seconds, not every push. */
 static constexpr uint64_t LOKI_CEILING_CLIMB_MS = 5000;
 
-/* Loki's protobuf, from grafana/loki pkg/push/push.proto. The unit test in
- * tests/unit/test_proto.c pins these numbers to a byte-for-byte golden. */
+/* Loki's protobuf, from grafana/loki pkg/push/push.proto. The golden in
+ * tests/unit/test_proto.c writes these numbers as literals of its own, so it
+ * pins the encoder rather than this table; the assertions below are what stop
+ * a renumbering here from compiling. */
 static constexpr int PB_PUSH_STREAMS      = 1;
 static constexpr int PB_STREAM_LABELS     = 1;
 static constexpr int PB_STREAM_ENTRIES    = 2;
@@ -91,6 +93,13 @@ static constexpr int PB_LABELPAIR_NAME    = 1;
 static constexpr int PB_LABELPAIR_VALUE   = 2;
 static constexpr int PB_TIMESTAMP_SECONDS = 1;
 static constexpr int PB_TIMESTAMP_NANOS   = 2;
+
+static_assert(PB_PUSH_STREAMS == 1 && PB_STREAM_LABELS == 1 && PB_STREAM_ENTRIES == 2 &&
+                  PB_ENTRY_TIMESTAMP == 1 && PB_ENTRY_LINE == 2 && PB_ENTRY_METADATA == 3 &&
+                  PB_LABELPAIR_NAME == 1 && PB_LABELPAIR_VALUE == 2 &&
+                  PB_TIMESTAMP_SECONDS == 1 && PB_TIMESTAMP_NANOS == 2,
+              "these are Loki's field numbers, not ours: changing one silently files every "
+              "entry under a field the server reads as something else");
 
 typedef enum {
     LOKI_IDLE = 0, /* accumulating */

@@ -1114,6 +1114,15 @@ static int grpc_on_header(nghttp2_session *sess, const nghttp2_frame *frame,
     return 0;
 }
 
+/* How many filler response headers to send ahead of the trailers, so that a
+ * scenario can push grpc-status past a client's header table. */
+static int stub_grpc_pad(const it_stub *s)
+{
+    char   text[32];
+    size_t n = stub_read_file(s, "grpcpad", text, sizeof(text));
+    return n ? atoi(text) : 0;
+}
+
 /* How the parent tells the child what to answer: "<grpc-status> <trailers
  * only>", written by it_stub_grpc_reply and re-read per request so a scenario
  * can change it mid-run. */
@@ -1265,13 +1274,23 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         return;
     }
 
-    const nghttp2_nv head[] = {
-        GRPC_NV(":status", "200"),
-        GRPC_NV("content-type", "application/grpc"),
-    };
+    /* Enough response headers to fill any client's table, when a scenario
+     * asks: a proxy in front of a receiver adds its own, and the trailers
+     * that carry grpc-status arrive after all of them. */
+    enum { GRPC_PAD_MAX = 96 };
+    nghttp2_nv head[2 + GRPC_PAD_MAX];
+    char       pad_names[GRPC_PAD_MAX][24];
+    head[0]     = (nghttp2_nv)GRPC_NV(":status", "200");
+    head[1]     = (nghttp2_nv)GRPC_NV("content-type", "application/grpc");
+    size_t nh   = 2;
+    int    pads = stub_grpc_pad(gc->s);
+    for (int i = 0; i < pads && nh < 2 + GRPC_PAD_MAX; i++, nh++) {
+        snprintf(pad_names[i], sizeof(pad_names[i]), "x-filler-%03d", i);
+        head[nh] = (nghttp2_nv)GRPC_NV(pad_names[i], "y");
+    }
     const nghttp2_data_provider2 prd = { .source = { .ptr = nullptr },
                                          .read_callback = grpc_body_read };
-    nghttp2_submit_response2(sess, stream_id, head, 2, &prd);
+    nghttp2_submit_response2(sess, stream_id, head, nh, &prd);
 
     nghttp2_nv trailers[5] = {
         GRPC_NV("grpc-status", code_text),
@@ -1920,6 +1939,13 @@ void it_stub_grpc_pushback(it_stub *s, const char *ms_text)
 void it_stub_grpc_reset_stream(it_stub *s, bool yes)
 {
     stub_write_file(s, "rst", yes ? "1" : "0");
+}
+
+void it_stub_grpc_header_pad(it_stub *s, int headers)
+{
+    char text[32];
+    snprintf(text, sizeof(text), "%d\n", headers);
+    stub_write_file(s, "grpcpad", text);
 }
 
 void it_stub_grpc_trailers_only(it_stub *s, bool yes)
