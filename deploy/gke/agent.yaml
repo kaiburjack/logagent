@@ -88,7 +88,9 @@ metadata:
   namespace: logagent
 spec:
   hard:
-    pods: "4"
+    # A count, and every agent pod counts against it: one per node, so this is
+    # the ceiling on the node pool, not a budget. Set far above any pool.
+    pods: "1000"
   scopeSelector:
     matchExpressions:
       - operator: In

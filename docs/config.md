@@ -613,13 +613,20 @@ record settles: it is dropped and counted, once with a line saying which
 container it came from. Every refusal either shortens the push or drops it,
 so a proxy that answers `413` to everything cannot keep the sink going round:
 a push already under 4 KB that is still refused is dropped as any other `4xx`
-is. The ceiling only ever moves down; a restart puts it back to the setting.
-`logagent_loki_max_push_bytes` shows where it is and
+is. A lowered ceiling climbs back: after five seconds of pushes accepted
+without a refusal it doubles, and again every five seconds, towards three
+quarters of what Loki said it takes, or the setting when the refusal named no
+limit. A proxy that answered `413` for a while therefore cannot leave the sink
+at the floor for the life of the process; one that always refuses past a limit
+it never names costs a refused push every few seconds, and the warning that
+comes with it is the sign to set `max_push_bytes` to that limit.
+`logagent_loki_max_push_bytes` shows where the ceiling is and
 `logagent_loki_configured_push_bytes` where it started, so the gap between
 them is a query rather than a number to remember.
 
-So a `max_push_bytes` that is too high costs one refused push and a warning,
-and one that is too low costs nothing but smaller pushes. Raise it with Loki's
+So a `max_push_bytes` that is too high costs a refused push and a warning --
+once, when Loki names its limit -- and one that is too low costs nothing but
+smaller pushes. Raise it with Loki's
 limit and nothing else; `batch_bytes` above the ceiling still bounds what is
 held, it just stops being what closes a batch, and the agent says so at
 startup.
@@ -754,7 +761,7 @@ vocabulary is the same on every sink:
 |---|---|
 | `rejected` | the destination said no, for good: a `4xx` about the batch, a mapping conflict, the refusals in a partial success; the log has the server's words |
 | `too_large` | a record, or a batch, that no request can carry: past `max_push_bytes`, Elasticsearch's document ceiling, Cloud Logging's entry ceiling, OTLP's record ceiling |
-| `labels_too_long` | a Loki stream label set past the cap; shorten `labels` or `label_fields` |
+| `labels_too_long` | a Loki stream label set past the cap, or one in which every label resolved to nothing; shorten `labels` or `label_fields`, or name one the pod carries |
 | `unencodable` | the request body could not be built, which is memory |
 | `unwritable` | the stdout sink's write or flush failed |
 | `shutdown` | still queued when the sink was torn down |
@@ -1012,9 +1019,11 @@ the lines are.
 
 The default is `none` rather than `gzip`, which is the opposite of the OTLP
 sink's, and the reason is the failure mode rather than the saving.
-Elasticsearch's `http.compression` defaults to `true` and a gzipped `_bulk` is
-accepted out of the box -- but a server with it disabled answers a compressed
-body with a 4xx, and this sink treats a 4xx as permanent and drops the batch.
+Elasticsearch's `http.compression` defaults to `true` only on plain HTTP; with
+TLS on, which is how a production cluster runs, it defaults to `false`, and a
+server with it off answers a compressed body with a 4xx, which this sink
+treats as permanent and drops the batch. Check the cluster's setting before
+turning this on against an `https://` URL.
 Turning it on is a saving somebody chose; defaulting it on would be a batch
 somebody never sees again. A rejection while compression is on says so in the
 log rather than leaving the cause to be guessed at.
@@ -1031,6 +1040,11 @@ or, for an API key, which is what Elastic recommends over the `elastic` user:
 ```yaml
     api_key_file: /var/run/secrets/es/apikey
 ```
+
+The file holds the `encoded` value the create-API-key call returns -- the
+base64 form of `id:api_key` -- on its first line; that is what goes on the
+wire after `ApiKey`. The `id:api_key` pair itself is refused by the cluster
+with a 401.
 
 Files rather than values, so the credential arrives from a Secret and never sits
 in the ConfigMap beside the routing rules. **The file is re-read whenever the
@@ -1544,21 +1558,24 @@ writes from that moment on, never a backlog of what you had asked to throw away.
 follows is the window between the rule changing and the next scan (`input.scan_interval`), whose
 lines are not collected.
 
-What takes the position's place in the file is a *skip mark* — the same `(device, inode, path)`
-identity with the word `skip` where an offset would be:
+What takes the position's place in the file is a *skip mark* — the same identity with the word
+`skip` where an offset would be. A file's identity is its device, inode, creation time and path;
+the creation time is what tells a file from the next one the filesystem hands its inode number,
+at the same path the next `0.log`, and is 0 where the filesystem does not report one:
 
-    logagent-positions 1
-    64516 148437036 3493974 /var/log/pods/prod_api-0_1f2e.../app/0.log
-    skip 64516 148437400 /var/log/pods/prod_istio-0_2a3b.../istio-proxy/0.log
+    logagent-positions 2
+    64516 148437036 3493974 1756886400123456789 /var/log/pods/prod_api-0_1f2e.../app/0.log
+    skip 64516 148437400 1756886411000000000 /var/log/pods/prod_istio-0_2a3b.../istio-proxy/0.log
 
 It is written because the decision has to outlive the process. Deleting the entry and nothing more
 would leave a restart facing an inode it has no record of, which under `start_position: beginning`
 is read from byte zero — the whole backlog the rule existed to discard, arriving by the one door
 the decision did not cover. The mark closes it: a marked file is adopted at its end, whether the
 rule was lifted a second ago or across a reboot. Reading it again turns the mark back into an
-ordinary position, and the mark is collected like any other entry once the file is gone. An older
-agent reading a file with marks in it counts those lines as malformed and says so, which costs a
-replay of those files and never a silent skip.
+ordinary position, and the mark is collected like any other entry once the file is gone. A version
+1 file, without the creation times, is still read, every time unknown; an older agent reads only
+version 1 and treats a version 2 file as no position file at all, which costs a replay and never a
+silent skip.
 
 **A rule that discards only *some* of a file's lines changes none of this.** `min_severity`,
 a `message` glob, a field or expression condition — anything decided per record — is not proof
@@ -1712,7 +1729,10 @@ in agent mode — one configuration shape serves both roles, so a typo fails on 
       keepalive: 20s              # 1s-1m; an agent gives up on 90s of silence
       subscriber_buffer: 1MB      # per subscriber; 64KB-64MB
 
-`token_file` holds the bearer token an agent must present. Without it the endpoint accepts
+`token_file` holds the bearer token an agent must present. The fan-out is plain HTTP, so the
+token crosses the pod network in the clear on every subscription; a NetworkPolicy that keeps
+the port to the agents, such as `deploy/dev/controlplane-networkpolicy.yaml`, is what stands
+between it and anything else on the network. Without it the endpoint accepts
 anyone who can reach the port, and reaching it is enough to be told which pods run where.
 
 **`max_subscribers` × `subscriber_buffer` is a memory number, not just a capacity one.** It is

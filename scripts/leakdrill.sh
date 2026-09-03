@@ -117,8 +117,11 @@ feed "$D" 20 delta
 sleep 4
 
 kill -TERM $VG 2>/dev/null || true
-wait $VG
-rc=$?
+# Under set -e a bare `wait` on a process that exits non-zero ends the script
+# here -- and non-zero is valgrind's way of saying it found something, which
+# is the one outcome the report below exists for.
+rc=0
+wait $VG || rc=$?
 sleep 1
 
 # The drill has to have done something before a clean report means anything.

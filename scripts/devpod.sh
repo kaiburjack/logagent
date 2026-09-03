@@ -3,7 +3,7 @@
 #
 # logagent is Linux-only -- epoll, inotify, signalfd, /proc -- so it cannot be
 # compiled on the macOS workstation at all. Everything therefore happens inside
-# a single-node kind cluster on the local podman machine:
+# a kind cluster on the local podman machine:
 #
 #   scripts/devpod.sh up             create the cluster, dev Loki and builder
 #   scripts/devpod.sh run make test  compile and run the unit tests
@@ -84,12 +84,16 @@ pid_limit_default() {
 # test suite that fails three scenarios in and does not say why.
 pid_limit() {
     [ "$(engine)" = podman ] || return 0
-    node="$CLUSTER-control-plane"
-    if [ "$(podman inspect "$node" --format '{{.HostConfig.PidsLimit}}' 2>/dev/null)" \
-             != "$PID_LIMIT" ]; then
-        podman update --pids-limit "$PID_LIMIT" --health-cmd none --health-timeout 30s "$node" \
-            >/dev/null 2>&1 || echo "devpod: could not raise $node's pid limit" >&2
-    fi
+    # Every node, not only the control plane: the builder is pinned to a
+    # worker, and it is the builder's clone() calls that fail first.
+    for node in $(podman ps -a --filter "label=io.x-k8s.kind.cluster=$CLUSTER" \
+                      --format '{{.Names}}' 2>/dev/null); do
+        if [ "$(podman inspect "$node" --format '{{.HostConfig.PidsLimit}}' 2>/dev/null)" \
+                 != "$PID_LIMIT" ]; then
+            podman update --pids-limit "$PID_LIMIT" --health-cmd none --health-timeout 30s \
+                "$node" >/dev/null 2>&1 || echo "devpod: could not raise $node's pid limit" >&2
+        fi
+    done
 }
 
 # Runs a command in the builder, mirroring it and everything it prints into the
@@ -138,6 +142,9 @@ up)
     else
         # The node config carries an absolute hostPath, which is this checkout
         # and nobody else's, so it is substituted rather than committed.
+        # The machine default has to be in place before the nodes are
+        # created: a node is born with the limit of its moment.
+        pid_limit_default
         tmp=$(mktemp)
         sed "s|__REPO__|$REPO|" "$REPO/deploy/dev/kind.yaml" > "$tmp"
         kind create cluster --config "$tmp"

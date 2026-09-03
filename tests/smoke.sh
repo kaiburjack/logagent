@@ -120,8 +120,10 @@ series "reload rejected" "$(curl -s "http://$ADDR/metrics")" \
     logagent_config_reloads_total 'outcome="rejected"' 1
 
 kill -TERM $pid
-wait $pid
-rc=$?
+# Not a bare `wait`: under set -e a non-zero exit would end the script here,
+# and the check below is what reports it.
+rc=0
+wait $pid || rc=$?
 trap - EXIT
 check "clean exit code" "$rc" "0"
 contains "shutdown logged" "$(cat /tmp/logagent-smoke.log)" "logagent stopped"

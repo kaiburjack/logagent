@@ -219,11 +219,11 @@ ifeq ($(ASAN),1)
   override CFLAGS := $(filter-out -O2 -O3 -flto=%,$(CFLAGS)) -O1 -fno-omit-frame-pointer \
                      -fsanitize=address,undefined -fno-sanitize-recover=all \
                      -fsanitize-address-use-after-scope
-  LDFLAGS += -fsanitize=address,undefined
+  override LDFLAGS += -fsanitize=address,undefined
 endif
 ifeq ($(UBSAN),1)
   override CFLAGS += -fsanitize=undefined -fno-sanitize-recover=all
-  LDFLAGS += -fsanitize=undefined
+  override LDFLAGS += -fsanitize=undefined
 endif
 
 # What the sanitiser runtimes are told, for every target that runs an
@@ -663,7 +663,7 @@ VALGRIND ?= valgrind
 # a sanitised build directory cannot quietly hand it instrumented objects.
 bench-redact: tests/bench/bench_redact.c src/redact.c src/util.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CPPFLAGS) -O3 $(WARNINGS) -o $(BUILD)/bench_redact $^
+	$(CC) $(CPPFLAGS) -std=c2y -O3 $(WARNINGS) -o $(BUILD)/bench_redact $^
 	$(BUILD)/bench_redact
 
 # One line of every supported format through its parser. Linked against the
@@ -675,12 +675,12 @@ bench-redact: tests/bench/bench_redact.c src/redact.c src/util.c
 # as part of a build that happens to have it.
 bench-gzip: tests/bench/bench_gzip.c src/deflate.c src/util.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CPPFLAGS) -O3 $(WARNINGS) -o $(BUILD)/bench_gzip $^
+	$(CC) $(CPPFLAGS) -std=c2y -O3 $(WARNINGS) -o $(BUILD)/bench_gzip $^
 	$(BUILD)/bench_gzip
 
 bench-proto: tests/bench/bench_proto.c src/proto.c src/util.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CPPFLAGS) -O3 $(WARNINGS) -o $(BUILD)/bench_proto $^
+	$(CC) $(CPPFLAGS) -std=c2y -O3 $(WARNINGS) -o $(BUILD)/bench_proto $^
 	$(BUILD)/bench_proto
 
 # Links the integration stub, which is the only real HTTP/2 server this tree
