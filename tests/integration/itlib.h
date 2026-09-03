@@ -225,6 +225,11 @@ void it_stub_set_watch(const it_stub *s, const char *ndjson);
 /* Apiserver mode: how many watch requests have been served. */
 unsigned it_stub_watches(const it_stub *s);
 
+/* Connections the stub accepted. it_stub_requests counts answered streams,
+ * which a client that reconnects for every call produces just as many of, so
+ * this is what a claim about connection reuse has to be made against. */
+unsigned it_stub_connections(const it_stub *s);
+
 /* The LogConfig API at /apis/logagent.dev/. An unseeded LIST answers 404 --
  * the CRD-not-installed case; seed a LogConfigList JSON to install it. Status
  * patches are captured verbatim (one per line) and counted. */

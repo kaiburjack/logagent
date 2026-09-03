@@ -1443,6 +1443,11 @@ static void stub_serve(it_stub *s, int lfd)
 
 #if LOGAGENT_HAVE_H2
         if (s->mode == IT_STUB_GRPC) {
+            /* Accepted connections, which is what tells a reused one from a
+             * client that reconnects for every call. The request counter
+             * cannot: it counts answered streams, and a reconnecting client
+             * answers just as many. */
+            stub_write_u64(s, "conns", stub_read_count(s, "conns") + 1);
             int st = stub_read_status(s);
             if (st == IT_STUB_RESET) {
                 close(fd);
@@ -2151,6 +2156,11 @@ unsigned it_stub_logconfig_statuses(const it_stub *s)
 size_t it_stub_logconfig_status_body(const it_stub *s, char *out, size_t cap)
 {
     return stub_read_file(s, "lcstatus", out, cap);
+}
+
+unsigned it_stub_connections(const it_stub *s)
+{
+    return (unsigned)stub_read_count(s, "conns");
 }
 
 unsigned it_stub_watches(const it_stub *s)

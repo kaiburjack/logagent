@@ -16281,6 +16281,9 @@ static void scenario_grpc_reuses_the_connection(void)
         CHECK_U64(res.code, GRPC_OK);
     }
     CHECK_U64(it_stub_requests(&g.stub), 3);
+    /* On one connection. Counting answered streams cannot say that: a client
+     * that opened a fresh connection for each call answers three too. */
+    CHECK_U64(it_stub_connections(&g.stub), 1);
 
     grpc_env_stop(&g);
 out:
