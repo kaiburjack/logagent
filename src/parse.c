@@ -101,6 +101,30 @@ static bool ts_from_number(const json_scalar *v, uint64_t *out_ns)
     return true;
 }
 
+/* A timestamp written as text: RFC 3339, or an epoch number in whatever unit
+ * its magnitude implies. What a JSON time key accepts, exported so that a
+ * logfmt time key accepts the same thing -- `ts=1756000000` used to be a
+ * timestamp in one encoding and nothing in the other. */
+bool parse_ts_from_text(const char *s, size_t len, uint64_t *out_ns)
+{
+    if (rfc3339_parse(s, len, out_ns))
+        return true;
+    if (len == 0 || len > 20)
+        return false;
+    uint64_t u = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+        if (u > (UINT64_MAX - (uint64_t)(s[i] - '0')) / 10)
+            return false;
+        u = u * 10 + (uint64_t)(s[i] - '0');
+    }
+    if (u == 0 || u > (uint64_t)INT64_MAX)
+        return false;
+    json_scalar v = { .kind = JSON_NUMBER, .s = s, .len = len, .is_int = true, .i = (int64_t)u };
+    return ts_from_number(&v, out_ns);
+}
+
 static bool ts_from_scalar(const json_scalar *v, uint64_t *out_ns)
 {
     switch (v->kind) {
@@ -127,8 +151,13 @@ static bool sev_from_scalar(const json_scalar *v, log_severity *out)
 
 /* Position of a key in a candidate list, or UINT32_MAX. The position is the
  * priority: "the first configured key that is present wins", regardless of the
- * order the application happened to serialise its object in. */
-static uint32_t key_rank(const char *const *keys, uint32_t count, const char *key, size_t key_len)
+ * order the application happened to serialise its object in.
+ *
+ * Shared with the text parsers, which read the same configured lists off the
+ * same lines: one of them ranking and the other taking whichever key came
+ * first meant the same record in two encodings could be stamped from
+ * different keys. */
+uint32_t parse_key_rank(const char *const *keys, uint32_t count, const char *key, size_t key_len)
 {
     for (uint32_t i = 0; i < count; i++) {
         /* Compared in place rather than measured first. strlen on a candidate
@@ -240,11 +269,11 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
         if (key_len) {
             uint32_t kbit = 1u << ((uint8_t)key[0] & 31u);
             if (mmask & kbit)
-                mr = key_rank(cfg->message_keys, cfg->message_key_count, key, key_len);
+                mr = parse_key_rank(cfg->message_keys, cfg->message_key_count, key, key_len);
             if (tmask & kbit)
-                tr = key_rank(cfg->time_keys, cfg->time_key_count, key, key_len);
+                tr = parse_key_rank(cfg->time_keys, cfg->time_key_count, key, key_len);
             if (smask & kbit)
-                sr = key_rank(cfg->severity_keys, cfg->severity_key_count, key, key_len);
+                sr = parse_key_rank(cfg->severity_keys, cfg->severity_key_count, key, key_len);
         }
 
         if (mr < msg_rank && v.kind == JSON_STRING) {

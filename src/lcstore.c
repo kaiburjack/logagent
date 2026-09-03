@@ -200,28 +200,36 @@ static bool valid_label_value(jstr s)
     return s.len <= 63 && span_in(s, "._-");
 }
 
+/* The rule config.c binds sink names by, so that a CR can route to any sink
+ * an agent can have. Narrower than that -- lowercase and digits only, as this
+ * once was -- refuses the whole resource for naming a sink the cluster
+ * demonstrably has. The name is emitted quoted, so the charset here is only
+ * about what a sink can be called. */
 static bool valid_sink_name(jstr s)
 {
-    if (s.len == 0 || s.len > 31)
+    if (s.len == 0 || s.len >= CONFIG_NAME_MAX)
         return false;
+    if (s.len == 4 && memcmp(s.s, "none", 4) == 0)
+        return false; /* reserved: the annotation reads it as nowhere */
     for (size_t i = 0; i < s.len; i++) {
-        char c = s.s[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+        unsigned char c = (unsigned char)s.s[i];
+        if (c < 0x20 || c == 0x7f || c == ',' || c == ' ' || c == '\t')
             return false;
     }
     return true;
 }
 
 /* A glob or pattern that will be quoted into the emitted YAML. The charset is
- * the emitter's safety, not the matcher's: nothing that could escape a quote
- * or smuggle a line. */
+ * the emitter's safety, not the matcher's: a control byte would smuggle a
+ * line, and nothing else can leave the quotes now that put_quoted escapes
+ * the two characters that could. */
 static bool safe_scalar(jstr s)
 {
     if (s.len == 0 || s.len > 256)
         return false;
     for (size_t i = 0; i < s.len; i++) {
         unsigned char c = (unsigned char)s.s[i];
-        if (c < 0x20 || c == '"' || c == '\'' || c == '\\')
+        if (c < 0x20 || c == 0x7f)
             return false;
     }
     return true;
@@ -235,10 +243,19 @@ static bool safe_scalar(jstr s)
             return -1;                                                                             \
     } while (0)
 
+/* A double-quoted YAML scalar, with the two characters that form defines an
+ * escape for escaped. Concatenating the value raw meant every value carrying
+ * one had to be refused instead, and a backslash is how the matcher is told
+ * to take a bracket literally -- `*\\[warn\\]*` is a glob the agent's own
+ * routes accept and a LogConfig could not carry. */
 static int put_quoted(buf *b, const char *s)
 {
     TRY(buf_putc(b, '"'));
-    TRY(buf_puts(b, s));
+    for (const char *p = s; *p; p++) {
+        if (*p == '"' || *p == '\\')
+            TRY(buf_putc(b, '\\'));
+        TRY(buf_putc(b, *p));
+    }
     return buf_putc(b, '"');
 }
 
@@ -503,7 +520,7 @@ static void parse_spec(lcstore *s, lc_entry *e, const json_value *obj)
                         e->sinks[e->n_sinks++] = name;
                     if (k)
                         rc |= buf_puts(&b, ", ");
-                    rc |= buf_puts(&b, name);
+                    rc |= put_quoted(&b, name);
                 }
                 if (!e->accepted || rc != 0)
                     break;
@@ -754,6 +771,17 @@ static bool sink_put(void *ud, const json_value *obj)
         !jstr_copy(ns, sizeof(ns), jstr_of(json_object_get(meta, "namespace"))) ||
         !jstr_copy(name, sizeof(name), jstr_of(json_object_get(meta, "name"))))
         return false;
+    /* Both are emitted into the document -- the namespace as a match, the two
+     * together as the origin -- and were the only scalars that reached
+     * put_quoted without a charset check. An apiserver validates them as
+     * DNS-1123 so this is a backstop, but the failure it backs up is the
+     * worst shape there is: a document that does not parse is not one
+     * resource refused with a reason, it is every agent's subscription
+     * answered 503 with nothing saying why. */
+    if (!safe_scalar((jstr){ ns, strlen(ns) }) || !safe_scalar((jstr){ name, strlen(name) })) {
+        log_warn("logconfigs: ignoring a resource whose namespace or name is not printable");
+        return false;
+    }
 
     uint64_t rv = 0;
     {
@@ -1041,6 +1069,12 @@ static void compile(lcstore *s)
                   "keeping the previous one",
                   err);
         buf_free(&out);
+        /* Compiled, even though this attempt was thrown away: readiness says
+         * whether the store has an answer, and the previous document is one.
+         * Left false on a first compile, cpserver answers every subscription
+         * 503 for as long as the bug lasts -- a compiler fault becoming a
+         * fleet-wide outage. */
+        s->compiled_once = true;
         return;
     }
 

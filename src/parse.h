@@ -183,6 +183,15 @@ static inline void parsed_line_reset(parsed_line *out)
 
 void parse_config_defaults(json_parse_config *cfg);
 
+/* Position of a key in a candidate list, or UINT32_MAX -- the priority the
+ * configured order gives it. Shared so that every parser reading these lists
+ * answers "which key wins" the same way. */
+uint32_t parse_key_rank(const char *const *keys, uint32_t count, const char *key, size_t key_len);
+
+/* A timestamp written as text: RFC 3339, or an epoch number whose magnitude
+ * says its unit. Shared for the same reason. */
+bool parse_ts_from_text(const char *s, size_t len, uint64_t *out_ns);
+
 /* Reads a severity out of lifted fields, for a record no parser gave one:
  * a level or severity field whose value spells a level, else a status or
  * response_code carrying a three-digit HTTP status, mapped the way the

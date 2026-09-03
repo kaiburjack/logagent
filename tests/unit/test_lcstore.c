@@ -496,15 +496,61 @@ static void test_message_glob_rides_the_route(void)
     s = store_new();
     if (!s)
         return;
-    const char *evil =
-        "{\"metadata\":{\"uid\":\"u-msgevil\",\"namespace\":\"payments\",\"name\":\"evil\","
+    /* A quote inside the glob is escaped into the document, not a reason to
+     * refuse the resource: the agent's own routes take such a glob, and the
+     * emitter is what has to carry it. What cannot be carried is a control
+     * byte, which test_injection_cannot_escape_the_quotes pins. */
+    const char *quoted =
+        "{\"metadata\":{\"uid\":\"u-msgq\",\"namespace\":\"payments\",\"name\":\"q\","
         "\"resourceVersion\":\"9\",\"generation\":1},"
         "\"spec\":{\"routes\":[{\"match\":{\"message\":\"x\\\" beep\"},"
         "\"action\":\"drop\"}]}}";
-    const char *docs2[] = { evil };
+    const char *docs2[] = { quoted };
     list_and_compile(s, docs2, 1);
-    CHECK_U64(lcstore_rejected(s), 1);
-    CHECK(strstr(lcstore_text(s, nullptr), "beep") == nullptr);
+    CHECK_U64(lcstore_rejected(s), 0);
+    CHECK(strstr(lcstore_text(s, nullptr), "beep") != nullptr);
+    CHECK_U64(lcstore_routes(s)->count, 1);
+    /* And it survives the round trip through the agent's parser as the value
+     * that was written, quote included. */
+    CHECK(lcstore_routes(s)->rules[0].match.message != nullptr);
+    if (lcstore_routes(s)->rules[0].match.message)
+        CHECK_STR(lcstore_routes(s)->rules[0].match.message, "x\" beep");
+
+    lcstore_free(s);
+
+    /* A backslash is how the matcher is told to take a bracket literally, so
+     * a glob using one is a glob a LogConfig has to be able to carry. */
+    s = store_new();
+    if (!s)
+        return;
+    const char *esc =
+        "{\"metadata\":{\"uid\":\"u-msgesc\",\"namespace\":\"payments\",\"name\":\"esc\","
+        "\"resourceVersion\":\"9\",\"generation\":1},"
+        "\"spec\":{\"routes\":[{\"match\":{\"message\":\"*\\\\[warn\\\\]*\"},"
+        "\"action\":\"drop\"}]}}";
+    const char *docs3[] = { esc };
+    list_and_compile(s, docs3, 1);
+    CHECK_U64(lcstore_rejected(s), 0);
+    CHECK_U64(lcstore_routes(s)->count, 1);
+    if (lcstore_routes(s)->count == 1 && lcstore_routes(s)->rules[0].match.message)
+        CHECK_STR(lcstore_routes(s)->rules[0].match.message, "*\\[warn\\]*");
+
+    lcstore_free(s);
+
+    /* A sink name the agent's own configuration accepts is one a route may
+     * name: refusing the whole resource for an uppercase letter refused a
+     * sink the cluster demonstrably has. */
+    s = store_new();
+    if (!s)
+        return;
+    const char *mixed =
+        "{\"metadata\":{\"uid\":\"u-mixed\",\"namespace\":\"payments\",\"name\":\"mixed\","
+        "\"resourceVersion\":\"9\",\"generation\":1},"
+        "\"spec\":{\"routes\":[{\"sinks\":[\"loki-EU\"]}]}}";
+    const char *docs4[] = { mixed };
+    list_and_compile(s, docs4, 1);
+    CHECK_U64(lcstore_rejected(s), 0);
+    CHECK(strstr(lcstore_text(s, nullptr), "loki-EU") != nullptr);
 
     lcstore_free(s);
 }

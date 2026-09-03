@@ -1067,6 +1067,12 @@ typedef struct {
 typedef struct {
     bool          found;
     container_ref who;
+    /* The agent would never open this container's log, so no rule is ever
+     * asked about it: the collect list said skip, or a configured filter
+     * refused it. Answering with a routing verdict here describes records
+     * that are not read. */
+    bool          not_collected;
+    char          not_collected_why[160];
     /* The pod named its own destinations and the table was never consulted. */
     bool          by_annotation;
     char          annotation[256];
@@ -1083,6 +1089,11 @@ typedef struct {
     /* For turning a sink mask back into names. See on_explain. */
     const config       *names;
     const pod_meta     *meta;
+    /* The collect list of the pushed document and the agent's own input
+     * filters, in the order pipeline_accept_file consults them. Without
+     * these the page answers for containers the agent never opens. */
+    const collect_rule *collect;
+    uint32_t            collect_count;
     /* The rules being explained: the document as edited. */
     const route_table  *overlay;
     rule_reach         *reach;
@@ -1156,8 +1167,45 @@ static const char *sink_annotation_of(const explain *x, const pod_identity *id)
     return value;
 }
 
+/* Whether the agent would read this container's log at all, in the order
+ * pipeline_accept_file asks: the pushed collect list first, since it can
+ * overrule the configured filters in either direction, then the filters. */
+static bool would_collect(const explain *x, const pod_identity *id, char *why, size_t whycap)
+{
+    switch (collect_check(x->collect, x->collect_count, id, x->meta)) {
+    case COLLECT_SKIP:
+        str_copy(why, whycap, "a collect rule in the LogConfig document turns it off");
+        return false;
+    case COLLECT_READ:
+    case COLLECT_UNKNOWN:
+        return true;
+    case COLLECT_DEFAULT:
+        break;
+    }
+    if (!x->agent)
+        return true;
+    switch (filter_check(&x->agent->input.filter, id, x->meta)) {
+    case FILTER_REJECT:
+        str_copy(why, whycap, "the agent's input filter excludes it");
+        return false;
+    case FILTER_SUPPRESS:
+        str_copy(why, whycap, "collection for it is turned off");
+        return false;
+    default:
+        return true;
+    }
+}
+
 static void walk_table(explain *x, const pod_identity *id, decision *out)
 {
+    /* Before anything about routing: a container the agent does not open
+     * produces no records for a rule to decide about, and an explanation
+     * that walks the table anyway is describing records nobody reads. */
+    if (!would_collect(x, id, out->not_collected_why, sizeof(out->not_collected_why))) {
+        out->not_collected = true;
+        return;
+    }
+
     const char *ann = sink_annotation_of(x, id);
     if (ann) {
         out->by_annotation = true;
@@ -1407,6 +1455,7 @@ static http_route_result on_explain(void *ud, const http_request *r, http_conn *
         lcdoc = config_logconfig_parse(sinkcfg, lctext, lclen, lcerr, sizeof(lcerr));
     }
     const route_table *lct   = config_logconfig_routes(lcdoc);
+    x.collect                = config_logconfig_collect(lcdoc, &x.collect_count);
     uint32_t           n_cfg = x.agent ? x.agent->routes.count : 0;
     uint32_t           n_lc  = lct ? lct->count : 0;
     uint32_t           n_ov  = x.overlay ? x.overlay->count : 0;
@@ -1498,6 +1547,12 @@ static http_route_result on_explain(void *ud, const http_request *r, http_conn *
             TRY(buf_puts(b, ",\"container\":"));
             ok = ok && put_json_string(b, dq->who.container, strlen(dq->who.container));
             TRY(buf_putc(b, '}'));
+            TRY(buf_printf(b, ",\"notCollected\":%s", dq->not_collected ? "true" : "false"));
+            if (dq->not_collected) {
+                TRY(buf_puts(b, ",\"notCollectedWhy\":"));
+                ok = ok && put_json_string(b, dq->not_collected_why,
+                                           strlen(dq->not_collected_why));
+            }
             TRY(buf_printf(b, ",\"byAnnotation\":%s", dq->by_annotation ? "true" : "false"));
             if (dq->by_annotation) {
                 TRY(buf_puts(b, ",\"annotation\":"));

@@ -2208,11 +2208,12 @@ its inode:
 | rotated away, and no position names it at all | byte zero — a file written and rotated entirely while nothing was watching, which is what two rotations in one outage leaves behind. It passes the same filters a new file does, since nothing ever decided about this one |
 
 The kubelet renames a log rather than copying it, so the inode is the same file under a new
-name; the position follows it there, and a restart drains what was owed. The position is kept once it is drained, at the end it was drained to, and goes when
-the file does — the kubelet deleting or compressing it. That is deliberate: the absence of a
-position for a rotated file is what says the file was never read, and a container that rotates
-twice during one outage leaves exactly such a file in the middle. Dropping the position on the
-drain made those two cases look alike, and the whole middle file was skipped.
+name; the position follows it there, and a restart drains what was owed. The position is kept
+once it is drained, at the end it was drained to, and goes when the file does — the kubelet
+deleting or compressing it. That is deliberate: the absence of a position for a rotated file is
+what says the file was never read, and a container that rotates twice during one outage leaves
+exactly such a file in the middle. Dropping the position on the drain made those two cases look
+alike, and the whole middle file was skipped.
 
 The third row is what an unclean shutdown leaves behind. The position file is fsynced and
 renamed into place; the kubelet's appends to a container log are neither, so a machine that

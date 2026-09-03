@@ -189,25 +189,6 @@ static uint32_t lift_logfmt(arena *scratch, parsed_line *out, const json_parse_c
     return added;
 }
 
-/* Whether `key` is one of a configured list. */
-static bool key_in(const char *const *keys, uint32_t count, const char *key, size_t key_len)
-{
-    /* In place, for the reason key_rank() in parse.c gives: measuring a
-     * constant with strlen before rejecting it on its first byte is the most
-     * expensive way to answer this question. */
-    for (uint32_t i = 0; i < count; i++) {
-        const char *k = keys[i];
-        if (k[0] != key[0])
-            continue; /* see key_rank() in parse.c */
-        size_t j = 1;
-        while (j < key_len && k[j] != '\0' && k[j] == key[j])
-            j++;
-        if (j == key_len && k[j] == '\0')
-            return true;
-    }
-    return false;
-}
-
 /* logfmt as a first-class format rather than as a bag of pairs.
  *
  * Grafana, Loki and most of the Go ecosystem write
@@ -229,6 +210,11 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
      * depend on what a parser that ran earlier left behind. */
     const char *msg     = nullptr;
     size_t      msg_len = 0;
+    /* The best rank seen for each, so that the configured order decides
+     * which key wins rather than the order the line was written in. */
+    uint32_t ts_rank  = UINT32_MAX;
+    uint32_t sev_rank = UINT32_MAX;
+    uint32_t msg_rank = UINT32_MAX;
 
     for (size_t i = 0; i < len;) {
         if (!key_char(line[i])) {
@@ -278,23 +264,36 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
         }
         pairs++;
 
-        if (!out->has_ts && key_in(cfg->time_keys, cfg->time_key_count, key, key_len)) {
-            if (rfc3339_parse(val, val_len, &out->ts_ns)) {
+        /* By the configured order, not by which key the line happened to
+         * write first: parse.c ranks these lists and a line carrying both
+         * `timestamp` and `time` must not be stamped from one of them here
+         * and the other there. */
+        uint32_t tr = parse_key_rank(cfg->time_keys, cfg->time_key_count, key, key_len);
+        if (tr < ts_rank) {
+            uint64_t ns;
+            /* Zero is an unset field, not the first instant of 1970 -- the
+             * same reading parse.c gives it. */
+            if (parse_ts_from_text(val, val_len, &ns) && ns != 0) {
+                ts_rank     = tr;
+                out->ts_ns  = ns;
                 out->has_ts = true;
                 continue;
             }
         }
-        if (out->severity == LOG_SEV_UNKNOWN &&
-            key_in(cfg->severity_keys, cfg->severity_key_count, key, key_len)) {
+        uint32_t sr = parse_key_rank(cfg->severity_keys, cfg->severity_key_count, key, key_len);
+        if (sr < sev_rank) {
             log_severity sev;
             if (log_severity_parse(val, val_len, &sev)) {
+                sev_rank      = sr;
                 out->severity = sev;
                 continue;
             }
         }
-        if (!msg && key_in(cfg->message_keys, cfg->message_key_count, key, key_len)) {
-            msg     = val;
-            msg_len = val_len;
+        uint32_t mr = parse_key_rank(cfg->message_keys, cfg->message_key_count, key, key_len);
+        if (mr < msg_rank) {
+            msg_rank = mr;
+            msg      = val;
+            msg_len  = val_len;
             continue;
         }
 

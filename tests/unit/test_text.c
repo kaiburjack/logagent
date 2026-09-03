@@ -943,6 +943,43 @@ static void test_nginx_access_log(void)
     CHECK(!pl.matched);
 }
 
+/* The logfmt parser and the JSON parser read the same configured key lists off
+ * the same line, so they have to answer "which key wins" the same way -- by
+ * the configured order, not by which key the line wrote first. */
+static void test_logfmt_keys_rank_like_json(void)
+{
+    /* `time` outranks `timestamp` in the default list, whichever comes first
+     * in the line. */
+    parsed_line pl = run(TEXT_LOGFMT,
+                         "timestamp=2020-01-01T00:00:00Z time=2026-08-21T00:00:00Z msg=hi");
+    CHECK(pl.matched);
+    CHECK(pl.has_ts);
+    uint64_t chosen = pl.ts_ns;
+    pl = run(TEXT_LOGFMT, "time=2026-08-21T00:00:00Z timestamp=2020-01-01T00:00:00Z msg=hi");
+    CHECK(pl.matched && pl.has_ts);
+    CHECK_U64(pl.ts_ns, chosen); /* the same key won both times */
+    pl = run(TEXT_LOGFMT, "time=2026-08-21T00:00:00Z msg=hi");
+    CHECK(pl.matched && pl.has_ts);
+    CHECK_U64(pl.ts_ns, chosen);
+
+    /* And the same for the message, which the same lists rank. */
+    pl = run(TEXT_LOGFMT, "message=second msg=first level=info");
+    CHECK(pl.matched);
+    CHECK(pl.msg_len == 5 && memcmp(pl.msg, "first", 5) == 0);
+
+    /* Epoch zero is an unset field, not the first instant of 1970: the JSON
+     * parser says so and this one shipped it. */
+    pl = run(TEXT_LOGFMT, "time=1970-01-01T00:00:00Z msg=hi");
+    CHECK(pl.matched);
+    CHECK(!pl.has_ts);
+
+    /* An epoch number is a timestamp here as it is there. */
+    pl = run(TEXT_LOGFMT, "time=1756000000 msg=hi");
+    CHECK(pl.matched);
+    CHECK(pl.has_ts);
+    CHECK_U64(pl.ts_ns, 1756000000ull * 1000000000ull);
+}
+
 static void test_nginx_error_log(void)
 {
     parsed_line pl =
@@ -1828,6 +1865,7 @@ void suite_text(void)
     test_run("text/nextjs-error-stack", test_nextjs_error_stack);
     test_run("text/nginx-access-log", test_nginx_access_log);
     test_run("text/istio-decline-leaves-no-trace", test_istio_decline_leaves_no_trace);
+    test_run("text/logfmt-keys-rank-like-json", test_logfmt_keys_rank_like_json);
     test_run("text/nginx-error-log", test_nginx_error_log);
     test_run("text/nginx-auto-detected", test_nginx_auto_detected);
     test_run("text/auto-detection-probe", test_auto_detection_probe);
