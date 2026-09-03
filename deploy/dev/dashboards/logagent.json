@@ -5813,7 +5813,7 @@
     {
       "type": "timeseries",
       "title": "Heap, by state",
-      "description": "The allocator's own accounting, which is where the difference between what the agent holds and what the process costs actually shows.\n\n*in use* is what has been handed out and not freed -- the real appetite. *free in heap* is inside the heap and unavailable to anything else: fragmentation, the price of churn. *mmapped* is taken straight from the kernel and returned the moment it is freed, which is why the large batch buffers are deliberately pushed above the mmap threshold.\n\nResident size is roughly the sum of the three. A gap that grows while *in use* stays flat is fragmentation, not a leak.\n\n_Summed over every logagent process on the selected nodes, so a node also running the control plane counts both._",
+      "description": "The allocator's own accounting for the heaviest process of each role, which is where the difference between what the agent holds and what the process costs actually shows.\n\n*in use* is what has been handed out and not freed -- the real appetite. *free in heap* is inside the heap and unavailable to anything else: fragmentation, the price of churn. *mmapped* is taken straight from the kernel and returned the moment it is freed.\n\nPer process for the same reason as *Allocations outstanding*: this diagnoses one allocator, and a sum across processes is a different quantity wearing the same name.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -5831,8 +5831,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(logagent_heap_bytes{state=\"in_use\", node=~\"$node\"})",
-          "legendFormat": "in use"
+          "expr": "max by (role) (logagent_heap_bytes{state=\"in_use\", node=~\"$node\"})",
+          "legendFormat": "in use \u00b7 {{role}}"
         },
         {
           "refId": "B",
@@ -5840,8 +5840,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(logagent_heap_bytes{state=\"free\", node=~\"$node\"})",
-          "legendFormat": "free in heap"
+          "expr": "max by (role) (logagent_heap_bytes{state=\"free\", node=~\"$node\"})",
+          "legendFormat": "free in heap \u00b7 {{role}}"
         },
         {
           "refId": "C",
@@ -5849,8 +5849,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(logagent_heap_bytes{state=\"mmapped\", node=~\"$node\"})",
-          "legendFormat": "mmapped"
+          "expr": "max by (role) (logagent_heap_bytes{state=\"mmapped\", node=~\"$node\"})",
+          "legendFormat": "mmapped \u00b7 {{role}}"
         }
       ],
       "fieldConfig": {
@@ -6007,7 +6007,7 @@
     {
       "type": "timeseries",
       "title": "Allocations outstanding",
-      "description": "Allocations made and not yet freed, as a count of blocks rather than bytes.\n\nIt should climb while the file set grows and then sit still. A line that rises steadily on a node whose container count is flat is the cheapest leak alarm there is -- and unlike resident size it does not move for fragmentation, so it says *leak* rather than *churn*.\n\nResizes are deliberately not in this number: a realloc of an existing block creates nothing, so counting it would make every buffer that grows look like a block never freed.\n\nA gauge, computed inside the agent. Subtracting the two counters in a query would look equivalent and is not: they are folded independently at 2^52, so such a query goes wrong for as long as it takes the second one to reach the same fold.\n\n_Summed over every logagent process on the selected nodes._",
+      "description": "Allocations made and not yet freed, as a count of blocks rather than bytes, for the heaviest process of each role.\n\nIt should climb while the file set grows and then sit still. A line that rises steadily on a node whose container count is flat is the cheapest leak alarm there is -- and unlike resident size it does not move for fragmentation, so it says *leak* rather than *churn*.\n\nPer process, and deliberately. Summed across a fleet this is a number that steps on every rollout, dilutes one leaking process among its healthy neighbours, and reads as though a single agent held all of it: eight processes at four hundred blocks each look exactly like one process at three and a half thousand.\n\nResizes are deliberately not in this number: a realloc that grows a buffer in place is not a new block.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -6025,8 +6025,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(logagent_alloc_blocks_live{node=~\"$node\"})",
-          "legendFormat": "held"
+          "expr": "max by (role) (logagent_alloc_blocks_live{node=~\"$node\"})",
+          "legendFormat": "held \u00b7 {{role}}"
         },
         {
           "refId": "B",
@@ -6034,8 +6034,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(logagent_records_live{node=~\"$node\"})",
-          "legendFormat": "records not yet released"
+          "expr": "max by (role) (logagent_records_live{node=~\"$node\"})",
+          "legendFormat": "records not yet released \u00b7 {{role}}"
         }
       ],
       "fieldConfig": {
