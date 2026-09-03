@@ -772,6 +772,78 @@ out:
     env_done(&e);
 }
 
+/* Crashes and rotations together, which is where the position file's rules
+ * meet each other: a file read to its end and kept on the record, a file
+ * rotated away with a tail still owed, and a file written and rotated
+ * entirely while nothing was watching -- with an unclean stop before each, so
+ * no shutdown ever gets to write a final position. Every line has to arrive.
+ * Duplicates are the direction this errs in and are allowed; a line that
+ * appears nowhere is the failure. */
+static void scenario_crashes_across_rotations_lose_nothing(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+
+    /* Read to the end of the first file, then killed with no flush. */
+    env_start(&e, "end");
+    append_numbered(p, "first", 1, 4);
+    if (!expect_lines(&e, 4, 8000))
+        goto out;
+    it_kill(&e.proc);
+
+    /* While it is down: the rest of that file, a rotation, and a new file. */
+    append_numbered(p, "owed", 1, 3);
+    char t1[PATH_MAX];
+    snprintf(t1, sizeof(t1), "%s.20260821-120000", p);
+    CHECK(rename(p, t1) == 0);
+    append_numbered(p, "second", 1, 3);
+
+    env_start(&e, "end");
+    if (!it_wait_lines(e.out, 10, 12000))
+        test_failf(__FILE__, __LINE__, "after the first crash: %zu record(s)",
+                   it_count_lines(e.out));
+    it_kill(&e.proc);
+
+    /* And again, with the file it was reading rotated away behind it and a
+     * third one taking the name. The middle file here is one it had read
+     * part of; the one before it, one it never opened at all. */
+    append_numbered(p, "more", 1, 3);
+    char t2[PATH_MAX];
+    snprintf(t2, sizeof(t2), "%s.20260821-130000", p);
+    CHECK(rename(p, t2) == 0);
+    append_numbered(p, "third", 1, 3);
+
+    env_start(&e, "end");
+    if (it_wait_lines(e.out, 16, 15000)) {
+        it_wait_settled(e.out, 600, 4000);
+        it_lines l = it_read_lines(e.out);
+        static const struct {
+            const char *prefix;
+            int         n;
+        } BATCHES[] = {
+            { "first", 4 }, { "owed", 3 }, { "second", 3 }, { "more", 3 }, { "third", 3 },
+        };
+        for (size_t b = 0; b < _Countof(BATCHES); b++) {
+            for (int i = 1; i <= BATCHES[b].n; i++) {
+                char msg[64];
+                snprintf(msg, sizeof(msg), "%s-%d", BATCHES[b].prefix, i);
+                if (!has_message(&l, msg))
+                    test_failf(__FILE__, __LINE__, "%s never arrived", msg);
+            }
+        }
+        it_free_lines(&l);
+    } else {
+        test_failf(__FILE__, __LINE__, "after the second crash: %zu record(s)",
+                   it_count_lines(e.out));
+    }
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
 static void scenario_crash_restart_loses_nothing(void)
 {
     env e;
@@ -16372,6 +16444,8 @@ int main(int argc, char **argv)
     test_run("unlinked file is drained", scenario_unlinked_file_is_drained);
     test_run("clean restart resumes exactly", scenario_clean_restart_resumes_exactly);
     test_run("crash restart loses nothing", scenario_crash_restart_loses_nothing);
+    test_run("crashes across rotations lose nothing",
+             scenario_crashes_across_rotations_lose_nothing);
     test_run("lost tail is not replayed", scenario_lost_tail_is_not_replayed);
     test_run("truncated while down resumes at the end",
              scenario_truncated_while_down_resumes_at_the_end);
