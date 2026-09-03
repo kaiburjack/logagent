@@ -36,6 +36,10 @@ record *rqueue_peek(const rqueue *q);
 uint32_t rqueue_len(const rqueue *q);
 bool     rqueue_empty(const rqueue *q);
 bool     rqueue_full(const rqueue *q);
+/* Slots still free, which is what a producer sizing its next read wants: a
+ * full queue is a refusal, and a refusal is what leaves a read's remainder
+ * buffered. Zero once the byte cap is reached, whatever the slot count says. */
+uint32_t rqueue_room(const rqueue *q);
 uint64_t rqueue_bytes(const rqueue *q);
 
 #endif /* LOGAGENT_QUEUE_H */

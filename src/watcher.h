@@ -105,6 +105,10 @@ uint32_t watcher_flush(watcher *w);
 /* Installs the multiline rule resolver the tailer consults per line. */
 void watcher_set_multiline(watcher *w, tailer_rule_fn fn, void *ud);
 
+/* Where the watcher asks how much the emit path will take, so that a read is
+ * sized to what can be delivered rather than to what a chunk holds. */
+void watcher_set_room(watcher *w, tailer_room_fn fn, void *ud);
+
 /* The pod cache, for resolving each file's application. Forwarded to the
  * tailer, which needs it before the first byte is counted. */
 void watcher_set_pod_meta(watcher *w, const pod_meta *meta,

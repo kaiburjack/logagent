@@ -62,6 +62,16 @@ bool rqueue_full(const rqueue *q)
     return rqueue_len(q) + 1 >= q->cap || q->bytes >= q->max_bytes;
 }
 
+uint32_t rqueue_room(const rqueue *q)
+{
+    if (q->bytes >= q->max_bytes || q->cap == 0)
+        return 0;
+    uint32_t used = rqueue_len(q);
+    /* One slot is always left empty -- see rqueue_init -- so the last usable
+     * slot is cap - 1. */
+    return used + 1 >= q->cap ? 0 : q->cap - 1 - used;
+}
+
 uint64_t rqueue_bytes(const rqueue *q)
 {
     return q->bytes;

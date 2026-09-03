@@ -64,6 +64,11 @@ typedef bool (*tailer_emit_fn)(void *ud, const entry *e);
  * implementation is expected to cache; returning nullptr means "no joining". */
 typedef const multiline_rule *(*tailer_rule_fn)(void *ud, source *src);
 
+/* How many more entries the emit path would accept right now. The tailer sizes
+ * its reads against it -- see tailer_pump -- and knows nothing else about what
+ * is downstream. Optional: unset means "as many as you like". */
+typedef uint32_t (*tailer_room_fn)(void *ud);
+
 /* Everything the tailer counts is about one container's log, so every family
  * can carry the workload labels. Which series to use is resolved once per file
  * rather than once per line; see tm() in tailer.c. */
@@ -88,6 +93,8 @@ typedef struct {
     void          *emit_ud;
     tailer_rule_fn rule;
     void          *rule_ud;
+    tailer_room_fn room;
+    void          *room_ud;
 
     /* Which stream's fragment the entry being delivered carries -- 0 or 1
      * while a closing partial is on its way through deliver(), -1 otherwise.
@@ -126,6 +133,9 @@ typedef struct {
 bool tailer_init(tailer *t, size_t read_chunk, size_t max_line_bytes, size_t max_record_bytes,
                  tailer_emit_fn emit, void *emit_ud);
 void tailer_set_multiline(tailer *t, tailer_rule_fn fn, void *ud);
+
+/* Where to ask how much the emit path will take. */
+void tailer_set_room(tailer *t, tailer_room_fn fn, void *ud);
 
 /* Whether to label this tailer's counters with the application and container
  * they belong to. See enrich.workload_metrics. */

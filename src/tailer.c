@@ -129,6 +129,12 @@ static metric *tm(tailer *t, source *src, unsigned which)
     return t->memo[which];
 }
 
+void tailer_set_room(tailer *t, tailer_room_fn fn, void *ud)
+{
+    t->room    = fn;
+    t->room_ud = ud;
+}
+
 void tailer_set_multiline(tailer *t, tailer_rule_fn fn, void *ud)
 {
     t->rule    = fn;
@@ -746,10 +752,20 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
          * in the integration suite is that, and it is a 44x difference in how
          * long a stalled push takes. One line's worth is enough to be told
          * no, and what it leaves behind is one line. */
-        uint32_t room       = src->ring_max > source_inflight(src)
-                                  ? src->ring_max - source_inflight(src)
-                                  : 1;
-        size_t   room_bytes = (size_t)room * mean_line_bytes(src);
+        uint32_t room = src->ring_max > source_inflight(src)
+                            ? src->ring_max - source_inflight(src)
+                            : 1;
+        /* The ring is only one of the two limits a refusal comes from. The
+         * other is a sink queue with nothing left in it, and that one is
+         * shared: on a node whose sink is behind, every file's ring has room
+         * and every file is refused anyway, which is exactly the state where
+         * a remainder per file is the whole of what the agent is holding. */
+        if (t->room) {
+            uint32_t emit_room = t->room(t->room_ud);
+            if (emit_room < room)
+                room = emit_room ? emit_room : 1;
+        }
+        size_t room_bytes = (size_t)room * mean_line_bytes(src);
         if (want > room_bytes)
             want = room_bytes;
 

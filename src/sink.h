@@ -96,6 +96,12 @@ static inline bool sink_accepts(const sink *s)
     return !rqueue_full(&s->q);
 }
 
+/* How many more records this sink would take right now. */
+static inline uint32_t sink_room(const sink *s)
+{
+    return rqueue_room(&s->q);
+}
+
 bool sink_tick(sink *s, uint64_t now_ms);
 
 /* Counts n records discarded for the given reason. The one way a drop is

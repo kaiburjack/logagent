@@ -1476,6 +1476,11 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     return w;
 }
 
+void watcher_set_room(watcher *w, tailer_room_fn fn, void *ud)
+{
+    tailer_set_room(&w->t, fn, ud);
+}
+
 void watcher_set_multiline(watcher *w, tailer_rule_fn fn, void *ud)
 {
     tailer_set_multiline(&w->t, fn, ud);

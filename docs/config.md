@@ -2354,11 +2354,11 @@ state, where the same hundred files cost a little over half of this.
 | | peak RSS |
 | --- | ---: |
 | 1 file, everything stock | 3.1 MB |
-| 25 files | 5.2 MB |
-| 100 files | 10.3 MB |
-| 25 files, `inflight_per_file` 256 → 8192 | 5.2 → 7.0 MB |
-| 25 files, `max_records` 8192 → 32768 | +0.1 MB |
-| 25 files, `batch_entries` 1000 → 10000, `batch_bytes` 1MB → 8MB | +0.5 MB |
+| 25 files | 5.0 MB |
+| 100 files | 6.5 MB |
+| 25 files, `inflight_per_file` 256 → 8192 | 5.0 → 5.6 MB |
+| 25 files, `max_records` 8192 → 32768 | +0.5 MB |
+| 25 files, `batch_entries` 1000 → 10000, `batch_bytes` 1MB → 8MB | +0.6 MB |
 
 The queue and the batch are large *allocations* and barely any resident
 memory: they are calloc'd and the pages are faulted in only as they are
@@ -2368,20 +2368,20 @@ space, not footprint.
 
 `inflight_per_file` is the exception, and it is the one setting here that
 buys two things at once. It bounds how many records one file may have
-unacknowledged, and that is also what bounds how much of that file is worth
-reading at a time -- see below. Raising it raises both, which is visible in
-the row above and in the read count: the same work took 28,560 reads at 256
-and 7,818 at 8192.
+unacknowledged, and that is also one of the two things bounding how much of
+that file is worth reading at a time -- see below. Raising it raises both,
+which is visible in the row above and in the read count: the same work took
+28,350 reads at 256 and 13,319 at 8192.
 
 What scales is the number of **tracked files**, and what one costs while it is
 behind is a *read*:
 
 | `read_chunk` | peak RSS | throughput |
 | ---: | ---: | ---: |
-| 4KB | 6.1 MB | 1,356,000 lines/CPU-s |
-| 16KB | 6.1 MB | 1,509,000 |
-| 64KB (default) | 10.3 MB | 1,435,000 |
-| 256KB | 10.3 MB | 1,488,000 |
+| 4KB | 5.2 MB | 1,379,000 lines/CPU-s |
+| 16KB | 5.2 MB | 1,495,000 |
+| 64KB (default) | 6.5 MB | 1,441,000 |
+| 256KB | 6.5 MB | 1,356,000 |
 
 Read the right-hand column before the middle one. Throughput is flat across a
 sixty-four-fold range and the spread here is the measurement, not the setting
@@ -2397,17 +2397,23 @@ reads. So a backed-up file holds a remainder; every backed-up file holds one
 at the same time; and on a node tracking hundreds of them that is most of what
 the agent is carrying.
 
-Which is why a read is sized to what the file has room to emit rather than to
-`read_chunk` alone: `inflight_per_file` records at whatever a line of that
-file has been weighing. A read that arrives with somewhere for every line to
-go leaves no remainder to hold. Past about 40 KB -- 256 records at a 160-byte
-JSON line -- `read_chunk` stops being reachable and the table flattens; below
-it, it still bounds the read and still buys a little.
+Which is why a read is sized to what can be *emitted* rather than to what a
+chunk holds: the smaller of the room left in that file's in-flight ring and
+the room left in the emptiest sink queue, times whatever a line of that file
+has been weighing. A read that arrives with somewhere for every line to go
+leaves no remainder to hold.
 
-So the ceiling on what a stalled agent holds is `inflight_per_file` records
-per backed-up file, not `read_chunk` bytes: about 40 KB each at the default,
-and `inflight_per_file` is the knob that lowers it. Two hundred containers all
-behind at once is around 8 MB of remainders.
+Both halves are needed, and they refuse for different reasons. The ring is
+per file, and it is what says no when one container outruns the rest. A sink
+queue is shared, and it is what says no when the *destination* is behind --
+the state where every file's ring has room and every file is refused anyway,
+which is exactly when a remainder per file is the whole of what the agent is
+carrying. Sizing against the ring alone left that case paying full price.
+
+So the ceiling on what a stalled agent holds is a queue's worth of records
+rather than a chunk per file. Past about 40 KB -- 256 records at a 160-byte
+JSON line -- `read_chunk` stops being the binding limit and the table
+flattens; below it, it still bounds the read and still buys a little.
 
 `read_chunk` cannot be changed by a reload -- the buffer is already sized --
 so it takes a restart.

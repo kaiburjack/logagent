@@ -60,6 +60,15 @@ bool pipeline_set_logconfig(pipeline *p, const config_logconfig *doc);
 /* tailer_emit_fn: the entry point for everything the tailer assembles. */
 bool pipeline_emit(void *ud, const entry *e);
 
+/* How many more records the pipeline would accept before it starts refusing.
+ *
+ * The tailer reads against this: a line it cannot emit stops the split where
+ * it is and leaves the rest of its chunk buffered per file, so a read worth
+ * making is one whose lines have somewhere to go. The answer is the emptiest
+ * sink's, because a record may be routed to any of them and the first one to
+ * refuse is the one that stops it. */
+uint32_t pipeline_room(void *ud);
+
 /* tailer_rule_fn: which multiline rule a file gets, cached per source. */
 const multiline_rule *pipeline_multiline(void *ud, source *src);
 

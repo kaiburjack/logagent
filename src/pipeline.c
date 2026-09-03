@@ -921,6 +921,20 @@ static void count_matched(pipeline *p, const route_rule *r)
         metric_inc(p->logconfig_matched);
 }
 
+uint32_t pipeline_room(void *ud)
+{
+    pipeline *p    = ud;
+    uint32_t  room = UINT32_MAX;
+    for (unsigned i = 0; i < p->sink_count; i++) {
+        uint32_t r = sink_room(p->sinks[i]);
+        if (r < room)
+            room = r;
+    }
+    /* No sinks at all is not a reason to stop reading: a record with nowhere
+     * to go is dropped by the routing table without ever being queued. */
+    return p->sink_count ? room : UINT32_MAX;
+}
+
 bool pipeline_emit(void *ud, const entry *e)
 {
     pipeline *p = ud;
