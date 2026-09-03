@@ -26,12 +26,19 @@
 # waste; each piece is floor, configuration, or working set that a burst
 # would immediately re-grow.
 #
-# The static musl build measures very differently under this same drill:
-# mallocng holds ~42 MB peak and resting where glibc reads 19.6 peak and 8.3
-# resting -- it does not return the burst's large spans in this allocation
-# pattern. The FROM scratch image pays that; the glibc build does not.
+# The static musl build is the one the image ships, and BIN= runs it:
+#
+#   scripts/devpod.sh run "BIN=./build/arm64/logagent sh scripts/memdrill.sh"
+#
+# It reads lower than the glibc build here, 3.1 MB against 5.5, most of the
+# difference being a mapped libc and its loader that a FROM scratch image does
+# not have. mallocng used to read far higher than glibc under this drill --
+# it does not return large spans in the pattern the agent had then -- and what
+# changed is that the agent stopped making the bursts: a read is sized to what
+# can be emitted, so there are no chunk-sized remainders to allocate and free.
 set -e
 ulimit -n 4096 2>/dev/null || true
+BIN=${BIN:-./build/logagent}   # build/arm64/logagent is what the image ships
 R=/tmp/loaddrill
 N=${N:-40}
 rm -rf $R; mkdir -p $R/pods
@@ -64,7 +71,7 @@ routes:
   - { match: {}, sinks: [loki] }
 YAML
 
-$PROF ./build/logagent -c $R/config.yaml -p $R/positions -a 127.0.0.1:19621 -l warn \
+$PROF $BIN -c $R/config.yaml -p $R/positions -a 127.0.0.1:19621 -l warn \
     >/dev/null 2>$R/err &
 PID=$!
 # Sustained load: every container writing steadily for 25 seconds.

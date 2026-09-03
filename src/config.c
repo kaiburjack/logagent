@@ -1992,7 +1992,20 @@ config *config_defaults(void)
     c->checkpoint.path        = "/var/lib/logagent/positions";
     c->checkpoint.interval_ms = 5000;
 
-    c->buffer.queue_records = 8192;
+    /* The sink queue is a smoothing buffer, not a backlog: when it fills, the
+     * tailer stops reading and the kubelet's files hold what has not been
+     * taken yet, which is where a backlog belongs. So its depth only has to
+     * cover a sink's hiccup, and every record in it is resident memory --
+     * measured at 5.25 MB peak against 3.27 at a quarter of the depth, on a
+     * hundred files reading a backlog through the shipping image.
+     *
+     * Two thousand and forty-eight rather than less because it must stay
+     * clear of batch_entries: a queue shallower than a batch caps the batch
+     * at its own depth, and at 512 the same work took 393 pushes averaging
+     * 508 entries where 2048 took 201 averaging 994 -- the same as 8192. It
+     * is also what 16 MB of queue_bytes comes to at the 8 KB line that cap
+     * was chosen for, so the two now bind at about the same place. */
+    c->buffer.queue_records = 2048;
     c->buffer.queue_bytes   = 16u * 1024u * 1024u;
 
     c->shutdown.drain_timeout_ms = 5000;

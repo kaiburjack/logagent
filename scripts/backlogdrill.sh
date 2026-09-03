@@ -30,6 +30,10 @@ BATCH_B=${BATCH_B:-}      # ... and batch_bytes
 SINK=${SINK:-loki}        # "null" writes to /dev/null and never refuses
 LOKI=${LOKI:-http://loki.loki-dev:3100}
 ADDR=127.0.0.1:19771
+# Which binary. The default is the dev build; build/arm64/logagent (or amd64)
+# is what the image ships, and it links musl rather than glibc -- a different
+# allocator, and on this workload not a small difference.
+BIN=${BIN:-./build/logagent}
 
 LINES=$((TOTAL / N))
 R=$(mktemp -d)
@@ -71,7 +75,7 @@ done
   echo "  - { match: {}, sinks: [out] }"
 } > "$R/config.yaml"
 
-NODE_NAME=backlogdrill ./build/logagent -c "$R/config.yaml" -p "$R/positions" -a $ADDR -l warn \
+NODE_NAME=backlogdrill $BIN -c "$R/config.yaml" -p "$R/positions" -a $ADDR -l warn \
     >/dev/null 2>"$R/err" &
 PID=$!
 

@@ -38,7 +38,7 @@ checkpoint:
   interval: 5s
 
 buffer:
-  max_records: 8192            # per sink
+  max_records: 2048            # per sink
   max_bytes: 16MB              # per sink
 
 enrich:
@@ -2344,94 +2344,103 @@ in step with Loki's own limit.
 Not where the settings suggest -- and not in the same place whether the agent
 is keeping up or catching up.
 
-Everything below is the second case: `scripts/backlogdrill.sh`, N container
-logs already on disk, read from the beginning as fast as the sink will take
-them. That is the state a memory request has to cover, because an OOM kill
-happens while an agent works through a backlog after a restart or a sink
-outage, not while it is idling. `scripts/memdrill.sh` measures the idling
-state, where the same hundred files cost a little over half of this.
+Everything below is the second case, measured on the binary the image ships:
+`scripts/backlogdrill.sh` with `BIN=build/arm64/logagent`, N container logs
+already on disk, read from the beginning as fast as the sink will take them.
+That is the state a memory request has to cover, because an OOM kill happens
+while an agent works through a backlog after a restart or a sink outage, not
+while it is idling. `scripts/memdrill.sh` measures the idling state, and forty
+containers there come to 3.1 MB.
+
+Which binary matters. The image is `FROM scratch` around a static musl build,
+and the development build this repository's `make` produces links glibc: the
+same hundred files read 2.9 MB through the first and 4.3 MB through the
+second, most of the difference being a mapped libc and its loader that the
+shipping image does not have at all.
 
 | | peak RSS |
 | --- | ---: |
-| 1 file, everything stock | 3.1 MB |
-| 25 files | 5.0 MB |
-| 100 files | 6.5 MB |
-| 25 files, `inflight_per_file` 256 → 8192 | 5.0 → 5.6 MB |
-| 25 files, `max_records` 8192 → 32768 | +0.5 MB |
-| 25 files, `batch_entries` 1000 → 10000, `batch_bytes` 1MB → 8MB | +0.6 MB |
+| 1 file, everything stock | 1.6 MB |
+| 25 files | 2.7 MB |
+| 100 files | 2.9 MB |
+| 25 files, `inflight_per_file` 256 → 8192 | +0.4 MB |
+| 25 files, `max_records` 2048 → 32768 | +1.3 MB |
+| 25 files, `batch_entries` 1000 → 10000, `batch_bytes` 1MB → 8MB | +0.5 MB |
 
-The queue and the batch are large *allocations* and barely any resident
-memory: they are calloc'd and the pages are faulted in only as they are
-touched, so a sink that never has thirty thousand records queued never pays
-for a queue that could hold them. Raising them for throughput costs address
-space, not footprint.
+The batch is a large *allocation* and barely any resident memory: it is
+calloc'd and the pages are faulted in only as they are touched, so a sink
+that never builds an eight-megabyte batch never pays for one. Raising it for
+throughput costs address space, not footprint.
 
-`inflight_per_file` is the exception, and it is the one setting here that
-buys two things at once. It bounds how many records one file may have
-unacknowledged, and that is also one of the two things bounding how much of
-that file is worth reading at a time -- see below. Raising it raises both,
-which is visible in the row above and in the read count: the same work took
-28,350 reads at 256 and 13,319 at 8192.
+`max_records` is the one that is not like that, because every record in a
+sink's queue is bytes that have been read and not yet handed over. The queue
+is a smoothing buffer and not a backlog: when it fills, the tailer stops
+reading and the kubelet's files hold the rest, which is where a backlog
+belongs. So its depth only has to cover a hiccup. It is worth keeping clear of
+`batch_entries` -- a queue shallower than a batch caps the batch at its own
+depth, and at 512 the same work took 393 pushes averaging 508 entries where
+2048 took 201 averaging 994, the same as 8192 did.
 
-What scales is the number of **tracked files**, and what one costs while it is
-behind is a *read*:
+`inflight_per_file` is the other one that buys two things at once: it bounds
+how many records one file may have unacknowledged, and that is one of the two
+things bounding how much of that file is worth reading at a time -- see below.
+
+What does *not* move it any more is `read_chunk`:
 
 | `read_chunk` | peak RSS | throughput |
 | ---: | ---: | ---: |
-| 4KB | 5.2 MB | 1,379,000 lines/CPU-s |
-| 16KB | 5.2 MB | 1,495,000 |
-| 64KB (default) | 6.5 MB | 1,441,000 |
-| 256KB | 6.5 MB | 1,356,000 |
+| 4KB | 2.9 MB | 1,081,000 lines/CPU-s |
+| 16KB | 3.0 MB | 1,081,000 |
+| 64KB (default) | 3.1 MB | 1,159,000 |
+| 256KB | 3.0 MB | 1,088,000 |
 
-Read the right-hand column before the middle one. Throughput is flat across a
-sixty-four-fold range and the spread here is the measurement, not the setting
--- the `read()` calls were never the cost. So what the middle column buys is
-bought with nothing.
+Flat across a sixty-four-fold range, in both columns. It did not use to be:
+the same table read 6.1, 6.1, 10.3 and 10.3 MB before reads were sized
+against what could be emitted, and 4.4 to 29.2 MB before that. What changed is
+below.
 
-**Why a read costs anything once it has been split.** A line the pipeline
-refuses -- because that file has its `inflight_per_file` records outstanding,
-or a sink queue is full -- stops the split where it is, and what is left of
-the chunk it arrived in waits in that file's own buffer. It is kept rather
-than seeked back over, because re-reading it behind a slow sink doubled the
-reads. So a backed-up file holds a remainder; every backed-up file holds one
-at the same time; and on a node tracking hundreds of them that is most of what
-the agent is carrying.
+**Why a read used to cost anything once it had been split.** A line the
+pipeline refuses -- because that file has its `inflight_per_file` records
+outstanding, or a sink queue is full -- stops the split where it is, and what
+is left of the chunk it arrived in waits in that file's own buffer. It is kept
+rather than seeked back over, because re-reading it behind a slow sink doubled
+the reads. So a backed-up file held a remainder, every backed-up file held one
+at the same time, and on a node tracking hundreds of them that was most of
+what the agent was carrying.
 
-Which is why a read is sized to what can be *emitted* rather than to what a
-chunk holds: the smaller of the room left in that file's in-flight ring and
-the room left in the emptiest sink queue, times whatever a line of that file
-has been weighing. A read that arrives with somewhere for every line to go
-leaves no remainder to hold.
+A read is now sized to what can be *emitted* rather than to what a chunk
+holds: the smaller of the room left in that file's in-flight ring and the room
+left in the emptiest sink queue, times whatever a line of that file has been
+weighing. A read that arrives with somewhere for every line to go leaves no
+remainder to hold.
 
-Both halves are needed, and they refuse for different reasons. The ring is
-per file, and it is what says no when one container outruns the rest. A sink
-queue is shared, and it is what says no when the *destination* is behind --
-the state where every file's ring has room and every file is refused anyway,
-which is exactly when a remainder per file is the whole of what the agent is
-carrying. Sizing against the ring alone left that case paying full price.
+Both halves are needed, and they refuse for different reasons. The ring is per
+file, and it is what says no when one container outruns the rest. A sink queue
+is shared, and it is what says no when the *destination* is behind -- the
+state where every file's ring has room and every file is refused anyway, which
+is exactly when a remainder per file is the whole of what the agent is
+carrying.
 
-So the ceiling on what a stalled agent holds is a queue's worth of records
-rather than a chunk per file. Past about 40 KB -- 256 records at a 160-byte
-JSON line -- `read_chunk` stops being the binding limit and the table
-flattens; below it, it still bounds the read and still buys a little.
-
-`read_chunk` cannot be changed by a reload -- the buffer is already sized --
-so it takes a restart.
+`read_chunk` still decides how many `read(2)` calls the same bytes arrive in
+-- 83,625 at 4KB against 24,184 at the default, for the same 242 MB -- and it
+cannot be changed by a reload, since the buffer is already sized, so it takes
+a restart. It is no longer a memory setting.
 
 ### What is left is the allocator, not the settings
 
 Past that point the footprint is not a setting at all -- it is memory the agent
 has freed and the C library has not handed back. Two mechanisms deal with it,
-and on a node at 4000 lines/s they are worth about 3 MB between them:
+and what is left between them is now small: on `scripts/memdrill.sh` the glibc
+build reads 5.5 MB three seconds after the load stops and 4.9 MB a minute
+later, once the trim below has run.
 
-| | RSS |
-| --- | ---: |
-| neither | 9.98 MB |
-| batch buffers trimmed | 8.51 MB |
-| batch buffers trimmed, and `malloc_trim()` | 6.82 MB |
-
-Throughput is unaffected by either: 4000 lines/s, nothing dropped, no retries,
-no read pauses.
+It used to be a much larger gap, and the reason it is not is upstream of the
+allocator rather than in it. What made a spike was a read whose lines could
+not be emitted: the remainder waited per file, and the allocate-and-free
+churn of chunk-sized blocks is exactly the pattern that leaves a heap wide and
+mostly free. Reads sized to what can be emitted do not make those blocks, so
+there is much less for either mechanism to hand back. Throughput is unaffected
+by either: nothing dropped, no retries, no read pauses.
 
 **Trimming the sink's batch buffers.** The Loki sink's protobuf and its snappy
 output grow to fit the largest batch sent, so one unusual batch -- a backlog
@@ -2444,15 +2453,16 @@ following few rather than persisting.
 **`malloc_trim()`.** `free()` returns memory to malloc, not to the kernel, and
 glibc raises its dynamic mmap threshold when a large mmap'd block is freed --
 so the next batch buffer is served from the `brk` heap, where `free()` cannot
-return it at all. That is why trimming alone recovers 1.5 MB of the 3.1 MB and
-the other 2 MB reappears as heap. `malloc_trim()` releases the free pages
+return it at all. That is why trimming the buffers alone leaves part of what
+they held behind, as heap. `malloc_trim()` releases the free pages
 inside the heap with `MADV_DONTNEED`, which is the only thing that hands them
 back. It runs once a minute, alongside the checkpoint GC -- and immediately
 after a deep sink queue drains, so the burst of records a sink outage freed is
 handed back within a second of the recovery instead of at the next minute.
 
-Both are glibc behaviours. musl -- what `make static` links against -- returns
-memory on its own, and `malloc_trim` is compiled out there.
+Both are glibc behaviours. musl -- what `make static` links against, and what
+the image ships -- returns memory on its own, and `malloc_trim` is compiled
+out there. It reads lower than glibc on the same drill, 3.1 MB against 5.5.
 
 ### Per-workload metrics do not scale to a busy node
 
