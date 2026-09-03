@@ -158,6 +158,22 @@ static void test_fast_path_lookalikes(void)
     CHECK(parse(TS " stderr P x", &c) && c.stream == LOG_STREAM_STDERR && c.partial);
     CHECK(!parse(TS " stdout Q x", &c));
     CHECK(!parse(TS " STDOUT F x", &c));
+
+    /* A space where the T belongs. rfc3339_parse takes a space between the
+     * date and the time -- a separator the JSON payloads want -- so the first
+     * thirty bytes still read as a stamp, and the fixed offsets still line up.
+     * But this format's fields are separated by spaces, so the general parse
+     * splits at that one and refuses the line. Both answers cannot be right:
+     * the fast path asks for the T so that this goes to the general parse,
+     * which refuses it, and the line ships as the raw bytes it is. Found by
+     * the differential in tests/fuzz/fuzz_cri.c. */
+    CHECK(!parse("2026-08-21 09:00:00.123456789Z stdout F hi", &c));
+    CHECK(!parse("2026-08-21 09:00:00.123456789Z stderr P ", &c));
+    /* A lowercase t is not the runtime's shape either, and the general parse
+     * is what answers -- and it accepts, because rfc3339_parse does and there
+     * is no earlier space to split on. */
+    CHECK(parse("2026-08-21t09:00:00.123456789Z stdout F hi", &c));
+    CHECK_MEM(c.msg, c.msg_len, "hi");
 }
 
 void suite_cri(void)

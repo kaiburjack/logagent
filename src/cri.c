@@ -21,9 +21,18 @@ bool cri_parse(const char *line, size_t len, cri_line *out)
      * the rest: an offset zone, a tag carrying attributes, a hand-written
      * line. A space at byte thirty is not taken on trust -- the timestamp is
      * parsed in full, and a refusal falls through to the general parse, which
-     * gives its own answer. */
-    if (len >= 39 && line[19] == '.' && line[30] == ' ' && line[37] == ' ' &&
-        (len == 39 || line[39] == ' ')) {
+     * gives its own answer.
+     *
+     * The 'T' is checked because rfc3339_parse also accepts a space between
+     * the date and the time, which is a separator the JSON payloads want and
+     * this format cannot have: with a space there the first thirty bytes
+     * still parse as a timestamp, so the fast path accepted a line whose
+     * fields the general parse splits at the earlier space and refuses. Two
+     * answers for one line, decided by whether the rest of it happened to sit
+     * at these offsets. Anything but 'T' goes to the general parse, which
+     * settles it either way. */
+    if (len >= 39 && line[10] == 'T' && line[19] == '.' && line[30] == ' ' &&
+        line[37] == ' ' && (len == 39 || line[39] == ' ')) {
         const char *st = line + 31;
         bool        stdout_f = memcmp(st, "stdout F", 8) == 0;
         bool        stderr_f = memcmp(st, "stderr F", 8) == 0;
