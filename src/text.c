@@ -2810,6 +2810,439 @@ static bool parse_klog_line(arena *scratch, const json_parse_config *cfg, const 
     return true;
 }
 
+/* ------------------------------------------------------------ postgres -- */
+
+/* PostgreSQL's stderr log, and Pgpool-II's, whose elog is PostgreSQL's with
+ * a different default prefix:
+ *
+ *   2026-09-07 11:03:55.845 UTC [81] ERROR:  duplicate key value violates unique constraint "users_pkey"
+ *   2026-09-07 11:03:55.845 UTC [81] DETAIL:  Key (id)=(1) already exists.
+ *   2026-09-07 11:03:56.166 UTC [81] postgres@postgres STATEMENT:  insert into users values (1)
+ *   2026-09-07 13:03:56 CEST [81]: [5-1] user=postgres,db=postgres,app=psql,client=[local] ERROR:  ...
+ *   2026-09-07 16:33:56 IST [81]: [5-1] 6a9e9a1c.51 744 postgres postgres psql [local] ERROR:  ...
+ *   2026-09-07 11:05:10.946: main pid 166: LOG:  memory cache initialized
+ *   2026-09-07 11:02:55: pid 249: ERROR:  failed to make persistent db connection
+ *
+ * The stamp is fixed: date, clock, milliseconds under %m, and a zone that
+ * PostgreSQL always prints and pgpool never does. What follows it is
+ * log_line_prefix, which is whatever the operator wrote, and it ends where
+ * the tag begins: a severity (LOG, ERROR, FATAL, ...) or the name of a part
+ * that belongs to the message above it (DETAIL, HINT, STATEMENT, ...), in
+ * either case followed by a colon and two spaces. Nothing else PostgreSQL
+ * writes has that shape, so the tag is searched for rather than expected at
+ * a column, and the prefix is whatever lies between.
+ *
+ * Out of the prefix come the shapes operators actually configure: [%p] as
+ * pid, %u@%d as user and db, key=value pairs by the names they were given,
+ * pgpool's "%a pid %p" as process and pid. Whatever else it carried -- a
+ * Spilo-style run of bare %c %x %d %u %a %h -- is kept whole as `prefix`
+ * rather than guessed at. A value PostgreSQL prints as [unknown] is the
+ * source saying it does not know, and is not lifted, the way a JSON null
+ * is not.
+ *
+ * The clock is believed only when its zone can be resolved: UTC, GMT, or a
+ * numeric offset. An abbreviation like CEST names a zone without saying
+ * its offset, and pgpool says nothing at all; those are shape-checked and
+ * the CRI timestamp stands.
+ *
+ * A part line on its own -- DETAIL under a multiline mode that did not join
+ * it -- keeps its tag as the head of its message and carries no severity,
+ * because it has none: the severity was the line before. Joined behind its
+ * message by the postgres joiner, each part loses the prefix it repeats and
+ * keeps its tag, so the record reads as the event it is. */
+
+typedef struct {
+    const char  *name;
+    uint8_t      len;
+    log_severity sev; /* LOG_SEV_UNKNOWN names a part, not a severity */
+} pg_tag;
+
+/* In the order the lines arrive: LOG is nearly every line of a healthy
+ * server, and the parts follow an ERROR. */
+static const pg_tag PG_TAGS[] = {
+    { "LOG", 3, LOG_SEV_INFO },          { "ERROR", 5, LOG_SEV_ERROR },
+    { "DETAIL", 6, LOG_SEV_UNKNOWN },    { "STATEMENT", 9, LOG_SEV_UNKNOWN },
+    { "FATAL", 5, LOG_SEV_FATAL },       { "WARNING", 7, LOG_SEV_WARN },
+    { "HINT", 4, LOG_SEV_UNKNOWN },      { "CONTEXT", 7, LOG_SEV_UNKNOWN },
+    { "DEBUG", 5, LOG_SEV_DEBUG },       { "NOTICE", 6, LOG_SEV_NOTICE },
+    { "INFO", 4, LOG_SEV_INFO },         { "PANIC", 5, LOG_SEV_FATAL },
+    { "QUERY", 5, LOG_SEV_UNKNOWN },     { "LOCATION", 8, LOG_SEV_UNKNOWN },
+    { "BACKTRACE", 9, LOG_SEV_UNKNOWN },
+};
+
+/* Where a line's fixed parts are. Offsets into the line; `sev` is the tag's
+ * severity, or LOG_SEV_UNKNOWN when the tag names a part. */
+typedef struct {
+    size_t       prefix; /* just past the stamp and its zone */
+    size_t       tag;
+    size_t       tag_len;
+    size_t       msg;    /* past the colon and two spaces */
+    log_severity sev;
+    bool         has_ts;
+    uint64_t     ts_ns;
+} pg_head;
+
+/* How far past the stamp a tag is looked for. log_line_prefix runs to a
+ * few dozen bytes in every configuration seen; an application name is
+ * capped at 63 and a host name at 255, so this is past what a line could
+ * legitimately carry and still a bound on what a line without a tag costs
+ * the probe. */
+static constexpr size_t PG_PREFIX_MAX = 384;
+
+static const pg_tag *pg_tag_lookup(const char *s, size_t n)
+{
+    for (size_t i = 0; i < _Countof(PG_TAGS); i++)
+        if (PG_TAGS[i].len == n && memcmp(s, PG_TAGS[i].name, n) == 0)
+            return &PG_TAGS[i];
+    return nullptr;
+}
+
+/* The stamp, and its zone when it has one. Sets *end to the byte after both
+ * and says whether the clock could be believed.
+ *
+ * Read once, the way the nginx access clock is: five punctuation bytes
+ * settle every other date-led voice, the digits are taken as they are
+ * checked, and the value is arithmetic on them. The shared RFC 3339 parser
+ * wants its zone spelled the RFC's way, which PostgreSQL's " UTC" is not,
+ * and going through it meant a copy and a second validation per line. */
+static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, uint64_t *ts_ns)
+{
+    if (len < 26 /* the stamp, the shortest tag and its colon */ || line[4] != '-' ||
+        line[7] != '-' || line[10] != ' ' || line[13] != ':' || line[16] != ':')
+        return false;
+    int yh, yl, mon, day, hh, mi, ss;
+    if (!ngx_two(line, &yh) || !ngx_two(line + 2, &yl) || !ngx_two(line + 5, &mon) ||
+        !ngx_two(line + 8, &day) || !ngx_two(line + 11, &hh) || !ngx_two(line + 14, &mi) ||
+        !ngx_two(line + 17, &ss))
+        return false;
+    if (mon < 1 || mon > 12 || day < 1 || day > 31 || hh > 23 || mi > 59 || ss > 60)
+        return false;
+    if (ss == 60) /* a leap second, clamped as rfc3339_parse clamps it */
+        ss = 59;
+
+    size_t   i    = 19;
+    uint32_t frac = 0;
+    if (line[i] == '.') { /* len covers it: the entry check reaches past here */
+        static const uint32_t SCALE[9] = { 100000000u, 10000000u, 1000000u, 100000u, 10000u,
+                                           1000u,      100u,      10u,      1u };
+        size_t d = ++i;
+        while (i < len && i - d < 9 && line[i] >= '0' && line[i] <= '9') {
+            frac += (uint32_t)(line[i] - '0') * SCALE[i - d];
+            i++;
+        }
+        if (i == d)
+            return false;
+    }
+    size_t clock_end = i;
+
+    /* The zone: letters, or a numeric offset as +HH, +HHMM or +HH:MM --
+     * the shapes tzdata abbreviations take. What ends it must be a space
+     * or the line's end, or it was the prefix and not a zone at all. */
+    int     offset   = 0; /* seconds; a day at most */
+    bool    believed = false;
+    size_t  zone_end = clock_end;
+    if (i + 1 < len && line[i] == ' ') {
+        size_t j = i + 1;
+        if (line[j] == '+' || line[j] == '-') {
+            int    oh = 0, om = 0;
+            size_t d  = j + 1;
+            if (ngx_two(line + d, &oh)) {
+                d += 2;
+                if (d + 3 <= len && line[d] == ':' && ngx_two(line + d + 1, &om))
+                    d += 3;
+                else if (d + 2 <= len && ngx_two(line + d, &om))
+                    d += 2;
+                if (oh <= 23 && om <= 59) {
+                    zone_end = d;
+                    offset   = (line[j] == '-' ? -1 : 1) * (oh * 3600 + om * 60);
+                    believed = true;
+                }
+            }
+        } else {
+            size_t d = j;
+            while (d < len && d - j < 6 && line[d] >= 'A' && line[d] <= 'Z')
+                d++;
+            if (d > j) {
+                zone_end = d;
+                size_t n = d - j;
+                believed = (n == 3 && (memcmp(line + j, "UTC", 3) == 0 ||
+                                       memcmp(line + j, "GMT", 3) == 0)) ||
+                           (n == 1 && line[j] == 'Z');
+            }
+        }
+        if (zone_end != clock_end && zone_end < len && line[zone_end] != ' ' &&
+            line[zone_end] != ':') {
+            zone_end = clock_end;
+            believed = false;
+        }
+    }
+
+    if (believed) {
+        int64_t wall = ngx_days_from_civil(yh * 100 + yl, mon, day) * 86400 + hh * 3600 +
+                       mi * 60 + ss - offset;
+        if (wall < 0)
+            return false;
+        *ts_ns = (uint64_t)wall * 1000000000ull + frac;
+    } else {
+        *ts_ns = 0;
+    }
+    *has_ts = believed;
+    *end    = zone_end;
+    return true;
+}
+
+/* Everything a line of the format fixes. Only the first line of a joined
+ * record is read: the tag is looked for up to its newline. */
+static bool pg_head_parse(const char *line, size_t len, pg_head *h)
+{
+    size_t from;
+    if (!pg_stamp(line, len, &from, &h->has_ts, &h->ts_ns))
+        return false;
+    h->prefix = from;
+
+    size_t stop = len;
+    if (len - from > PG_PREFIX_MAX + 12) /* the tag itself may straddle the bound */
+        stop = from + PG_PREFIX_MAX + 12;
+    const char *nl = memchr(line + from, '\n', stop - from);
+    if (nl)
+        stop = (size_t)(nl - line);
+
+    /* A colon, two spaces, and the capital word before the colon. Only
+     * colons are examined, which on a line the format did not write --
+     * every undecided line the probe sees -- is a memchr or two. */
+    for (size_t i = from; i < stop;) {
+        const char *c = memchr(line + i, ':', stop - i);
+        if (!c)
+            return false;
+        size_t at = (size_t)(c - line);
+        if (at + 3 <= len && line[at + 1] == ' ' && line[at + 2] == ' ') {
+            size_t w = at;
+            while (w > from && line[w - 1] >= 'A' && line[w - 1] <= 'Z')
+                w--;
+            const pg_tag *t = pg_tag_lookup(line + w, at - w);
+            if (t) {
+                h->tag     = w;
+                h->tag_len = at - w;
+                h->msg     = at + 3;
+                h->sev     = t->sev;
+                return true;
+            }
+        }
+        i = at + 1;
+    }
+    return false;
+}
+
+bool text_postgres_head(const char *line, size_t len, bool *part)
+{
+    pg_head h;
+    if (len == 0 || line[0] < '0' || line[0] > '9' || !pg_head_parse(line, len, &h))
+        return false;
+    *part = h.sev == LOG_SEV_UNKNOWN;
+    return true;
+}
+
+static bool pg_all_digits(const char *s, size_t n)
+{
+    if (n == 0 || n > 12)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+    return true;
+}
+
+/* [unknown] is PostgreSQL saying it does not know yet. */
+static bool pg_known(const char *s, size_t n)
+{
+    return n > 0 && !(n == 9 && memcmp(s, "[unknown]", 9) == 0);
+}
+
+/* The parts of a joined record, each relieved of the prefix it repeats.
+ * Returns the message to use: the input itself when no line needed it, or
+ * a copy in the scratch arena. */
+static const char *pg_strip_parts(arena *scratch, const char *m, size_t *mn)
+{
+    size_t      n     = *mn;
+    const char *first = memchr(m, '\n', n);
+    if (!first)
+        return m;
+
+    size_t head  = (size_t)(first - m) + 1;
+    size_t total = head;
+    bool   any   = false;
+    for (size_t i = head; i < n;) {
+        const char *nl = memchr(m + i, '\n', n - i);
+        size_t      e  = nl ? (size_t)(nl - m) : n;
+        size_t      drop = 0;
+        pg_head     h;
+        if (m[i] >= '0' && m[i] <= '9' && pg_head_parse(m + i, e - i, &h) &&
+            h.sev == LOG_SEV_UNKNOWN) {
+            drop = h.tag;
+            any  = true;
+        }
+        total += e - i - drop + (nl ? 1 : 0);
+        i = e + 1;
+    }
+    if (!any)
+        return m;
+
+    char *out = arena_calloc(scratch, total);
+    if (!out)
+        return m;
+    memcpy(out, m, head);
+    size_t o = head;
+    for (size_t i = head; i < n;) {
+        const char *nl = memchr(m + i, '\n', n - i);
+        size_t      e  = nl ? (size_t)(nl - m) : n;
+        size_t      s  = i;
+        pg_head     h;
+        if (m[i] >= '0' && m[i] <= '9' && pg_head_parse(m + i, e - i, &h) &&
+            h.sev == LOG_SEV_UNKNOWN)
+            s = i + h.tag;
+        memcpy(out + o, m + s, e - s);
+        o += e - s;
+        if (nl)
+            out[o++] = '\n';
+        i = e + 1;
+    }
+    *mn = o;
+    return out;
+}
+
+static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, const char *line,
+                                size_t len, parsed_line *out)
+{
+    if (len == 0 || line[0] < '0' || line[0] > '9')
+        return false;
+    pg_head h;
+    if (!pg_head_parse(line, len, &h))
+        return false;
+
+    /* The prefix, a token at a time. Spaces separate; the colons pgpool
+     * puts around its tokens, and the one PostgreSQL's [%p]: carries, are
+     * shed from either end. Bare tokens are held back until the end, since
+     * the one before "pid" is pgpool's process name and not a leftover. */
+    token    bare[16];
+    uint32_t nbare      = 0;
+    token    pid        = { 0 };
+    token    process    = { 0 };
+    bool     expect_pid = false;
+    bool     last_bare  = false;
+    size_t   pe         = h.tag;
+    for (size_t p = h.prefix; p < pe;) {
+        while (p < pe && (line[p] == ' ' || line[p] == ':'))
+            p++;
+        size_t s = p;
+        while (p < pe && line[p] != ' ')
+            p++;
+        size_t e = p;
+        while (e > s && line[e - 1] == ':')
+            e--;
+        if (e == s)
+            continue;
+        const char *t = line + s;
+        size_t      n = e - s;
+
+        if (expect_pid && pg_all_digits(t, n)) {
+            pid.s      = t;
+            pid.len    = n;
+            expect_pid = false;
+            if (last_bare && nbare > 0)
+                process = bare[--nbare];
+            last_bare = false;
+            continue;
+        }
+        expect_pid = false;
+        if (n == 3 && memcmp(t, "pid", 3) == 0) {
+            expect_pid = true;
+            continue;
+        }
+        last_bare = false;
+        if (t[0] == '[' && t[n - 1] == ']' && n > 2 && t[1] >= '0' && t[1] <= '9') {
+            /* [81] is the pid; [5-1] is the per-process line counter that
+             * the %l-1 idiom prints, which nobody routes on. */
+            if (pg_all_digits(t + 1, n - 2)) {
+                if (!pid.s) {
+                    pid.s   = t + 1;
+                    pid.len = n - 2;
+                }
+            }
+            continue;
+        }
+        if (memchr(t, '=', n)) {
+            /* key=value, comma-separated: user=app,db=appdb,client=10.0.0.5 */
+            for (size_t i = 0; i < n;) {
+                size_t ks = i;
+                while (i < n && key_char(t[i]))
+                    i++;
+                if (i == ks || i >= n || t[i] != '=') {
+                    while (i < n && t[i] != ',')
+                        i++;
+                    i++;
+                    continue;
+                }
+                size_t klen = i - ks;
+                size_t vs   = ++i;
+                while (i < n && t[i] != ',')
+                    i++;
+                if (pg_known(t + vs, i - vs))
+                    add_field(scratch, out, cfg, t + ks, klen, t + vs, i - vs);
+                i++;
+            }
+            continue;
+        }
+        const char *at = memchr(t, '@', n);
+        if (at && !memchr(at + 1, '@', n - (size_t)(at - t) - 1)) {
+            size_t ul = (size_t)(at - t);
+            if (pg_known(t, ul))
+                add_field(scratch, out, cfg, "user", 4, t, ul);
+            if (pg_known(at + 1, n - ul - 1))
+                add_field(scratch, out, cfg, "db", 2, at + 1, n - ul - 1);
+            continue;
+        }
+        if (nbare < _Countof(bare)) {
+            bare[nbare].s   = t;
+            bare[nbare].len = n;
+            nbare++;
+        }
+        last_bare = true;
+    }
+    if (pid.s)
+        add_field(scratch, out, cfg, "pid", 3, pid.s, pid.len);
+    if (process.s)
+        add_field(scratch, out, cfg, "process", 7, process.s, process.len);
+    if (nbare)
+        add_field(scratch, out, cfg, "prefix", 6, bare[0].s,
+                  (size_t)(bare[nbare - 1].s + bare[nbare - 1].len - bare[0].s));
+
+    /* A part keeps its name; a message stands alone. */
+    const char *m  = line + (h.sev == LOG_SEV_UNKNOWN ? h.tag : h.msg);
+    size_t      mn = len - (size_t)(m - line);
+
+    /* log_min_duration_statement's line -- "duration: 202.081 ms  statement:
+     * select ..." -- is the one PostgreSQL writes for a reader who will
+     * filter on the number, so the number is a field. */
+    if (mn > 10 && memcmp(m, "duration: ", 10) == 0) {
+        size_t i = 10, ds = 10;
+        while (i < mn && ((m[i] >= '0' && m[i] <= '9') || m[i] == '.'))
+            i++;
+        if (i > ds && i + 3 <= mn && memcmp(m + i, " ms", 3) == 0)
+            add_field(scratch, out, cfg, "duration", 8, m + ds, i - ds);
+    }
+
+    if (memchr(m, '\n', mn))
+        m = pg_strip_parts(scratch, m, &mn);
+
+    out->ts_ns    = h.ts_ns;
+    out->has_ts   = h.has_ts;
+    out->severity = h.sev;
+    out->msg      = m;
+    out->msg_len  = mn;
+    out->matched  = true;
+    return true;
+}
+
 bool text_mode_from_name(const char *name, text_mode *out)
 {
     static const struct {
@@ -2831,6 +3264,7 @@ bool text_mode_from_name(const char *name, text_mode *out)
         { "haproxy", TEXT_HAPROXY },
         { "node", TEXT_NODE },
         { "go", TEXT_GO },
+        { "postgres", TEXT_POSTGRES },
         { "auto", TEXT_AUTO },
     };
     for (size_t i = 0; i < _Countof(NAMES); i++) {
@@ -2859,6 +3293,7 @@ const char *text_mode_name(text_mode mode)
     case TEXT_HAPROXY: return "haproxy";
     case TEXT_NODE:   return "node";
     case TEXT_GO:     return "go";
+    case TEXT_POSTGRES: return "postgres";
     case TEXT_AUTO:   return "auto";
     case TEXT_NONE:   break;
     }
@@ -2947,6 +3382,9 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
 
     case TEXT_NODE:
         return parse_node_line(scratch, cfg, line, len, out);
+
+    case TEXT_POSTGRES:
+        return parse_postgres_line(scratch, cfg, line, len, out);
 
     case TEXT_AUTO: /* resolved by text_detect before parsing gets here */
     case TEXT_NONE:
@@ -3037,6 +3475,13 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
 
     if (digit0 && parse_spring_line(scratch, cfg, line, len, out))
         return TEXT_SPRING;
+    /* Next among the date-led voices: the stamp's own shape -- a space
+     * between date and clock, no T -- turns away go's slashes, istio's
+     * and zerolog's T at the first differing byte, and the tag it then
+     * demands is one no other format writes. The dash at byte four is
+     * repeated here from the parser's own gate to spare the call. */
+    if (digit0 && len > 4 && line[4] == '-' && parse_postgres_line(scratch, cfg, line, len, out))
+        return TEXT_POSTGRES;
     if ((c0 == 'I' || c0 == 'W' || c0 == 'E' || c0 == 'F') &&
         parse_klog_line(scratch, cfg, line, len, out))
         return TEXT_KLOG;

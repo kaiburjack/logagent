@@ -352,6 +352,43 @@ static void test_go_evidence(void)
     CHECK(!multiline_go_evidence(pr, strlen(pr)));
 }
 
+/* PostgreSQL writes an error's DETAIL, HINT and STATEMENT on lines of their
+ * own, each with the prefix repeated, and continues a multi-line statement
+ * tab-led. All of that is the message's; a severity-tagged line, or the
+ * prose around a container's first start, is not. */
+static void test_postgres_mode(void)
+{
+    multiline_rule r = { .mode = ML_POSTGRES };
+    const char *err = "2026-09-07 11:03:55.845 UTC [81] ERROR:  duplicate key value";
+    const char *det = "2026-09-07 11:03:55.845 UTC [81] DETAIL:  Key (id)=(1) already exists.";
+    const char *stm = "2026-09-07 11:03:55.845 UTC [81] STATEMENT:  insert into users values (1)";
+    const char *log = "2026-09-07 11:03:55.846 UTC [81] LOG:  duration: 0.176 ms  statement: select 1";
+    const char *tab = "\t from users";
+    const char *pgp = "2026-09-07 11:05:10.946: main pid 166: DETAIL:  memcache blocks :64";
+    const char *pro = "PostgreSQL init process complete; ready for start up.";
+    CHECK(multiline_classify(&r, err, strlen(err), det, strlen(det)) == ML_CONTINUE);
+    CHECK(multiline_classify(&r, err, strlen(err), stm, strlen(stm)) == ML_CONTINUE);
+    CHECK(multiline_classify(&r, err, strlen(err), log, strlen(log)) == ML_START);
+    CHECK(multiline_classify(&r, log, strlen(log), tab, strlen(tab)) == ML_CONTINUE);
+    CHECK(multiline_classify(&r, log, strlen(log), pgp, strlen(pgp)) == ML_CONTINUE);
+    CHECK(multiline_classify(&r, log, strlen(log), pro, strlen(pro)) == ML_START);
+    CHECK(multiline_classify(&r, pro, strlen(pro), err, strlen(err)) == ML_START);
+
+    CHECK(multiline_postgres_evidence(err, strlen(err)));
+    CHECK(multiline_postgres_evidence(det, strlen(det)));
+    CHECK(multiline_postgres_evidence(pgp, strlen(pgp)));
+    CHECK(!multiline_postgres_evidence(pro, strlen(pro)));
+    CHECK(!multiline_postgres_evidence(tab, strlen(tab)));
+    const char *dated = "2026-09-07 11:03:55 hello: world";
+    CHECK(!multiline_postgres_evidence(dated, strlen(dated)));
+    const char *spring = "2026-08-24 09:55:33.242  INFO 1 --- [main] d.l.LogNoise : order accepted";
+    CHECK(!multiline_postgres_evidence(spring, strlen(spring)));
+
+    multiline_mode m;
+    CHECK(multiline_mode_from_name("postgres", &m) && m == ML_POSTGRES);
+    CHECK_STR(multiline_mode_name(ML_POSTGRES), "postgres");
+}
+
 static void test_timestamp_mode(void)
 {
     static const char *const LINES[] = {
@@ -530,6 +567,7 @@ void suite_multiline(void)
 {
     test_run("multiline/json-line-never-continues", test_json_line_is_never_a_continuation);
     test_run("multiline/node-mode", test_node_mode);
+    test_run("multiline/postgres-mode", test_postgres_mode);
     test_run("multiline/crlf-does-not-change-the-shape",
              test_crlf_does_not_change_the_shape);
     test_run("multiline/none", test_none_never_joins);

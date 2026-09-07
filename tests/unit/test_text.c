@@ -495,6 +495,14 @@ static void test_every_voice_after_every_other(void)
         { "logfmt", TEXT_LOGFMT,
           "time=\"2025-10-01T11:20:26Z\" level=info msg=\"finished call\" grpc.code=OK",
           LOG_SEV_INFO },
+        { "postgres", TEXT_POSTGRES,
+          "2026-09-07 11:03:55.845 UTC [81] ERROR:  duplicate key value violates unique "
+          "constraint \"users_pkey\"",
+          LOG_SEV_ERROR },
+        { "pgpool", TEXT_POSTGRES,
+          "2026-09-07 11:02:55: pid 174: WARNING:  failed to open status file at: "
+          "\"/var/log/pgpool/pgpool_status\"",
+          LOG_SEV_WARN },
     };
 
     arena            *a   = scratch_arena();
@@ -1672,7 +1680,8 @@ static void test_mode_names_round_trip(void)
     static const text_mode MODES[] = {
         TEXT_LOGFMT, TEXT_ISTIO,   TEXT_ENVOY, TEXT_SPRING, TEXT_NGINX,
         TEXT_NEXTJS, TEXT_VARNISH, TEXT_KLOG,  TEXT_NATS,   TEXT_REDIS,
-        TEXT_ZEROLOG, TEXT_HAPROXY, TEXT_NODE, TEXT_GO,     TEXT_AUTO,
+        TEXT_ZEROLOG, TEXT_HAPROXY, TEXT_NODE, TEXT_GO,     TEXT_POSTGRES,
+        TEXT_AUTO,
     };
     for (size_t i = 0; i < _Countof(MODES); i++) {
         text_mode back;
@@ -1778,6 +1787,235 @@ static void test_new_formats_auto_detected(void)
     CHECK(text_detect(a, &cfg, lr, strlen(lr), &pl, TEXT_NONE) == TEXT_LOGFMT);
 }
 
+/* PostgreSQL's stderr log under the prefixes operators actually run: the
+ * default, Debian's %u@%d, the pgBadger-recommended pairs, and Spilo's run
+ * of bare escapes. Every line here was captured from a postgres:16 pod. */
+static void test_postgres_console(void)
+{
+    parsed_line pl = run(TEXT_POSTGRES,
+                         "2026-09-07 11:03:55.845 UTC [81] ERROR:  duplicate key value violates "
+                         "unique constraint \"users_pkey\"");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    CHECK(field_is(&pl, "pid", "81"));
+    const char *msg = "duplicate key value violates unique constraint \"users_pkey\"";
+    CHECK(pl.msg_len == strlen(msg) && memcmp(pl.msg, msg, pl.msg_len) == 0);
+    /* UTC is a zone with a known offset, so the clock is believed. */
+    uint64_t want;
+    CHECK(rfc3339_parse("2026-09-07T11:03:55.845Z", 24, &want));
+    CHECK(pl.has_ts && pl.ts_ns == want);
+    CHECK(pl.field_count == 1);
+
+    /* A part on its own keeps its name and has no severity of its own. */
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 11:03:56.166 UTC [81] postgres@postgres STATEMENT:  insert into users "
+             "values (1)");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_UNKNOWN);
+    CHECK(field_is(&pl, "user", "postgres"));
+    CHECK(field_is(&pl, "db", "postgres"));
+    CHECK(pl.msg_len == 40 && memcmp(pl.msg, "STATEMENT:  insert into users values (1)", 40) == 0);
+
+    /* [unknown] is the server saying it does not know yet. */
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 11:03:56.161 UTC [81] [unknown]@[unknown] LOG:  connection received: "
+             "host=[local]");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "pid", "81"));
+    CHECK(pl.field_count == 1);
+
+    /* The pairs keep their configured names; the [5-1] line counter is
+     * noise; CEST names a zone without saying its offset, so the CRI clock
+     * stands; and the duration line's number is a field. */
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 13:03:56 CEST [81]: [12-1] user=postgres,db=postgres,app=sampler,"
+             "client=[local] LOG:  duration: 202.081 ms  statement: select pg_sleep(0.2)");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    CHECK(!pl.has_ts);
+    CHECK(field_is(&pl, "pid", "81"));
+    CHECK(field_is(&pl, "user", "postgres"));
+    CHECK(field_is(&pl, "db", "postgres"));
+    CHECK(field_is(&pl, "app", "sampler"));
+    CHECK(field_is(&pl, "client", "[local]"));
+    CHECK(field_is(&pl, "duration", "202.081"));
+    CHECK(pl.field_count == 6);
+    msg = "duration: 202.081 ms  statement: select pg_sleep(0.2)";
+    CHECK(pl.msg_len == strlen(msg) && memcmp(pl.msg, msg, pl.msg_len) == 0);
+
+    /* Empty pairs, from a process with no session, lift nothing. */
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 13:03:04 CEST [55]: [3-1] user=,db=,app=,client= LOG:  database "
+             "system is ready to accept connections");
+    CHECK(pl.matched && pl.field_count == 1 && field_is(&pl, "pid", "55"));
+
+    /* Spilo's bare run stays whole, as the prefix it is. */
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 16:33:56 IST [81]: [5-1] 6a9e9a1c.51 744 postgres postgres psql "
+             "[local] ERROR:  duplicate key value violates unique constraint \"users_pkey\"");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR && !pl.has_ts);
+    CHECK(field_is(&pl, "pid", "81"));
+    CHECK(field_is(&pl, "prefix", "6a9e9a1c.51 744 postgres postgres psql [local]"));
+    CHECK(pl.field_count == 2);
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 16:33:05 IST [55]: [2-1] 6a9e99e9.37 0     LOG:  listening on Unix "
+             "socket \"/var/run/postgresql/.s.PGSQL.5432\"");
+    CHECK(pl.matched && field_is(&pl, "prefix", "6a9e99e9.37 0"));
+
+    /* A numeric zone, the way tzdata abbreviates most of the world now, is
+     * an offset and is believed -- in both widths. */
+    pl = run(TEXT_POSTGRES, "2026-09-07 13:03:56 +02 [81] FATAL:  role \"nobody\" does not exist");
+    CHECK(pl.matched && pl.severity == LOG_SEV_FATAL);
+    CHECK(rfc3339_parse("2026-09-07T13:03:56+02:00", 25, &want));
+    CHECK(pl.has_ts && pl.ts_ns == want);
+    pl = run(TEXT_POSTGRES, "2026-09-07 13:03:56.500 +0545 [81] PANIC:  out of memory");
+    CHECK(pl.matched && pl.severity == LOG_SEV_FATAL);
+    CHECK(rfc3339_parse("2026-09-07T13:03:56.500+05:45", 29, &want));
+    CHECK(pl.has_ts && pl.ts_ns == want);
+    pl = run(TEXT_POSTGRES, "2026-09-07 13:03:56 -03:30 [81] WARNING:  hello warning");
+    CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
+    CHECK(rfc3339_parse("2026-09-07T13:03:56-03:30", 25, &want));
+    CHECK(pl.has_ts && pl.ts_ns == want);
+
+    pl = run(TEXT_POSTGRES, "2026-09-07 11:03:56.080 UTC [85] NOTICE:  hello notice");
+    CHECK(pl.matched && pl.severity == LOG_SEV_NOTICE);
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 11:03:56.080 UTC [85] CONTEXT:  PL/pgSQL function inline_code_block "
+             "line 1 at RAISE");
+    CHECK(pl.matched && pl.severity == LOG_SEV_UNKNOWN);
+    CHECK(pl.msg_len > 9 && memcmp(pl.msg, "CONTEXT:  ", 10) == 0);
+
+    /* Not the format: one space after the colon, a colon with no tag, a
+     * lower-case tag, a month that does not exist, and a spring line whose
+     * clock has the same first ten bytes. Each declines without a trace. */
+    static const char *const NOT[] = {
+        "2026-09-07 11:03:55.845 UTC [81] LOG: one space",
+        "2026-09-07 11:03:55.845 UTC [81] hello:  world",
+        "2026-09-07 11:03:55.845 UTC [81] log:  lower",
+        "2026-13-07 11:03:55.845 UTC [81] LOG:  bad month",
+        "2026-09-07 11:03:55.845  INFO 1 --- [main] d.l.Noise : queue deep",
+        "2026-09-07 11:03:55",
+        "2026-09-07 11:03:55.845 UTC [81] LOG",
+    };
+    for (size_t i = 0; i < _Countof(NOT); i++) {
+        pl = run(TEXT_POSTGRES, NOT[i]);
+        if (pl.matched)
+            fprintf(stderr, "  claimed: %s\n", NOT[i]);
+        CHECK(!pl.matched);
+        CHECK(pl.field_count == 0 && pl.severity == LOG_SEV_UNKNOWN && !pl.has_ts);
+        CHECK(pl.msg == NOT[i] && pl.msg_len == strlen(NOT[i]));
+    }
+}
+
+/* Pgpool-II, whose elog is PostgreSQL's: the 4.2+ default prefix names the
+ * process, the older one only the pid, and neither carries a zone. Captured
+ * from pgpool/pgpool:latest and :4.1 pods. */
+static void test_pgpool_console(void)
+{
+    parsed_line pl =
+        run(TEXT_POSTGRES, "2026-09-07 11:05:10.946: main pid 166: LOG:  memory cache initialized");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_INFO);
+    CHECK(!pl.has_ts);
+    CHECK(field_is(&pl, "pid", "166"));
+    CHECK(field_is(&pl, "process", "main"));
+    CHECK(pl.field_count == 2);
+    CHECK(pl.msg_len == 24 && memcmp(pl.msg, "memory cache initialized", 24) == 0);
+
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 11:05:11.026: health_check0 pid 189: DEBUG:  initializing backend "
+             "status");
+    CHECK(pl.matched && pl.severity == LOG_SEV_DEBUG);
+    CHECK(field_is(&pl, "process", "health_check0"));
+    CHECK(field_is(&pl, "pid", "189"));
+
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 11:02:55: pid 249: ERROR:  failed to make persistent db connection");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+    CHECK(field_is(&pl, "pid", "249"));
+    CHECK(pl.field_count == 1);
+
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 11:02:55: pid 249: DETAIL:  connection to host:\"pg-default:5432\" "
+             "failed");
+    CHECK(pl.matched && pl.severity == LOG_SEV_UNKNOWN);
+    const char *msg = "DETAIL:  connection to host:\"pg-default:5432\" failed";
+    CHECK(pl.msg_len == strlen(msg) && memcmp(pl.msg, msg, pl.msg_len) == 0);
+}
+
+/* A record the postgres joiner assembled: the parts behind their message,
+ * each relieved of the prefix it repeated, and a statement's tab-led lines
+ * as they were. */
+static void test_postgres_joined_parts(void)
+{
+    parsed_line pl = run(TEXT_POSTGRES,
+                         "2026-09-07 11:03:55.845 UTC [81] ERROR:  duplicate key value violates "
+                         "unique constraint \"users_pkey\"\n"
+                         "2026-09-07 11:03:55.845 UTC [81] DETAIL:  Key (id)=(1) already exists.\n"
+                         "2026-09-07 11:03:55.845 UTC [81] STATEMENT:  insert into users values (1)");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+    CHECK(field_is(&pl, "pid", "81"));
+    const char *want = "duplicate key value violates unique constraint \"users_pkey\"\n"
+                       "DETAIL:  Key (id)=(1) already exists.\n"
+                       "STATEMENT:  insert into users values (1)";
+    CHECK(pl.msg_len == strlen(want) && memcmp(pl.msg, want, pl.msg_len) == 0);
+
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 11:03:55.846 UTC [81] LOG:  duration: 0.176 ms  statement: select 1\n"
+             "\t from users\n"
+             "\t where id = 1");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "duration", "0.176"));
+    want = "duration: 0.176 ms  statement: select 1\n\t from users\n\t where id = 1";
+    CHECK(pl.msg_len == strlen(want) && memcmp(pl.msg, want, pl.msg_len) == 0);
+
+    /* pgpool's parts, the same way. */
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 11:02:55: pid 249: ERROR:  failed to make persistent db connection\n"
+             "2026-09-07 11:02:55: pid 249: DETAIL:  connection to host:\"pg-default:5432\" "
+             "failed");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+    want = "failed to make persistent db connection\n"
+           "DETAIL:  connection to host:\"pg-default:5432\" failed";
+    CHECK(pl.msg_len == strlen(want) && memcmp(pl.msg, want, pl.msg_len) == 0);
+
+    /* The tag is looked for on the first line only: a joined line's own
+     * tag cannot become the record's. */
+    pl = run(TEXT_POSTGRES, "2026-09-07 11:03:55.845 UTC [81] prose\n"
+                            "2026-09-07 11:03:55.845 UTC [81] ERROR:  not this one");
+    CHECK(!pl.matched);
+}
+
+static void test_postgres_auto_detected(void)
+{
+    arena            *a   = scratch_arena();
+    json_parse_config cfg = limits();
+
+    parsed_line pl = { 0 };
+    const char *pg = "2026-09-07 11:03:03.047 UTC [1] LOG:  database system is ready to accept "
+                     "connections";
+    CHECK(text_detect(a, &cfg, pg, strlen(pg), &pl, TEXT_NONE) == TEXT_POSTGRES);
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO && field_is(&pl, "pid", "1"));
+
+    memset(&pl, 0, sizeof(pl));
+    const char *pp = "2026-09-07 11:05:11.024: main pid 166: LOG:  Setting up socket for 0.0.0.0:9999";
+    CHECK(text_detect(a, &cfg, pp, strlen(pp), &pl, TEXT_NONE) == TEXT_POSTGRES);
+    CHECK(pl.matched && field_is(&pl, "process", "main"));
+
+    /* The memo declines the prose around a container's first start and the
+     * chain finds nothing else, so it ships plain -- and the memo stays. */
+    memset(&pl, 0, sizeof(pl));
+    const char *init = "PostgreSQL init process complete; ready for start up.";
+    pl.msg     = init;
+    pl.msg_len = strlen(init);
+    CHECK(text_detect(a, &cfg, init, strlen(init), &pl, TEXT_POSTGRES) == TEXT_NONE);
+    CHECK(!pl.matched);
+
+    /* Spring's clock shares the first ten bytes and still lands on spring. */
+    memset(&pl, 0, sizeof(pl));
+    const char *sp = "2026-08-24 09:55:33.242  INFO 1 --- [main] d.l.LogNoise : order accepted";
+    CHECK(text_detect(a, &cfg, sp, strlen(sp), &pl, TEXT_POSTGRES) == TEXT_SPRING);
+}
+
 static void test_varnish_console(void)
 {
     parsed_line pl = run(TEXT_VARNISH,
@@ -1859,6 +2097,10 @@ void suite_text(void)
     test_run("text/nats-console", test_nats_console);
     test_run("text/redis-console", test_redis_console);
     test_run("text/new-formats-auto-detected", test_new_formats_auto_detected);
+    test_run("text/postgres-console", test_postgres_console);
+    test_run("text/pgpool-console", test_pgpool_console);
+    test_run("text/postgres-joined-parts", test_postgres_joined_parts);
+    test_run("text/postgres-auto-detected", test_postgres_auto_detected);
     test_run("text/varnish-console", test_varnish_console);
     test_run("text/varnishncsa-reads-as-nginx", test_varnishncsa_reads_as_nginx);
     test_run("text/nextjs-glyph-lines", test_nextjs_glyph_lines);

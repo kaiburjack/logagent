@@ -330,6 +330,10 @@ static bool deliver(tailer *t, source *src, entry *e)
              * it are a record of their own or the tail of the line before. */
             if (multiline_node_evidence(e->msg, e->msg_len))
                 *lock = 2;
+            /* Before the timestamp test, which a PostgreSQL line also
+             * passes: that lock would make every DETAIL a record. */
+            else if (multiline_postgres_evidence(e->msg, e->msg_len))
+                *lock = 5;
             else if (multiline_leads_timestamp(e->msg, e->msg_len))
                 *lock = 1;
             else if (multiline_klog_evidence(e->msg, e->msg_len))
@@ -341,6 +345,7 @@ static bool deliver(tailer *t, source *src, entry *e)
                : *lock == 2 ? ML_NODE
                : *lock == 3 ? ML_INDENTED
                : *lock == 4 ? ML_GO
+               : *lock == 5 ? ML_POSTGRES
                             : ML_NONE;
     }
 

@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "text.h"
 #include "util.h"
 
 static bool starts_with(const char *s, size_t len, const char *prefix)
@@ -339,6 +340,20 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
             return ML_CONTINUE;
         return ML_START;
 
+    case ML_POSTGRES: {
+        /* The parts of a message follow it on lines of their own, each
+         * with the prefix repeated and a tag naming the part; a message
+         * that spans lines continues them tab-led. A severity tag, or
+         * anything that is not the format, is a record of its own -- the
+         * initdb prose around a container's first start included. */
+        if (is_indented(line, len))
+            return ML_CONTINUE;
+        bool part;
+        if (text_postgres_head(line, len, &part) && part)
+            return ML_CONTINUE;
+        return ML_START;
+    }
+
     case ML_AUTO:
         /* The tailer resolves ML_AUTO to a concrete mode before classifying;
          * reaching here means it did not, and starting a record is the
@@ -359,6 +374,7 @@ static const struct {
     { "none", ML_NONE },   { "indented", ML_INDENTED },   { "java", ML_JAVA },
     { "python", ML_PYTHON }, { "go", ML_GO },             { "timestamp", ML_TIMESTAMP },
     { "node", ML_NODE },
+    { "postgres", ML_POSTGRES },
     { "auto", ML_AUTO },
     { "pattern", ML_PATTERN },
 };
@@ -398,6 +414,12 @@ bool multiline_klog_evidence(const char *line, size_t len)
         if (line[i] < '0' || line[i] > '9')
             return false;
     return line[5] == ' ';
+}
+
+bool multiline_postgres_evidence(const char *line, size_t len)
+{
+    bool part;
+    return text_postgres_head(line, len, &part);
 }
 
 bool multiline_mode_from_name(const char *name, multiline_mode *out)

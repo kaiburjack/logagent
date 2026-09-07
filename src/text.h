@@ -44,6 +44,7 @@ typedef enum {
     TEXT_HAPROXY,
     TEXT_NODE,
     TEXT_GO,
+    TEXT_POSTGRES,
     /* Not a format: an instruction to find one. Lines are probed against
      * the parsers, most specific first, and the winner is remembered per
      * stream -- a memo, not a verdict, because a container can change its
@@ -86,5 +87,13 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
  * Sourced from the parser's own tables rather than written out again, because
  * a list of field names that drifts from the parser is worse than no list. */
 uint32_t text_access_log_fields(const char **out, uint32_t cap);
+
+/* Whether a line opens the way PostgreSQL's and Pgpool-II's do -- the stamp,
+ * then within log_line_prefix's reach a tag followed by a colon and two
+ * spaces -- and, when it does, whether that tag names a part of the message
+ * above it (DETAIL, HINT, STATEMENT, ...) rather than a severity. The
+ * joiner's evidence and its continuation test, kept beside the parser so
+ * the two cannot disagree about what the format looks like. */
+bool text_postgres_head(const char *line, size_t len, bool *part);
 
 #endif /* LOGAGENT_TEXT_H */

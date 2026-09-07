@@ -15,7 +15,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         return 0;
 
     static const multiline_mode MODES[] = {
-        ML_NONE, ML_INDENTED, ML_JAVA, ML_PYTHON, ML_GO, ML_TIMESTAMP, ML_PATTERN,
+        ML_NONE, ML_INDENTED, ML_JAVA,     ML_PYTHON,   ML_GO,
+        ML_TIMESTAMP, ML_PATTERN, ML_NODE, ML_POSTGRES,
     };
     multiline_rule r;
     memset(&r, 0, sizeof(r));

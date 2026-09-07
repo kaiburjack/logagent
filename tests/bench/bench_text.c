@@ -56,6 +56,11 @@ static const struct {
     { "varnish", TEXT_VARNISH, "Info: Child (27) said Child starts" },
     { "nats", TEXT_NATS, "[7] 2025/02/05 23:24:52.677852 [INF] Starting nats-server" },
     { "redis", TEXT_REDIS, "1:M 06 Jan 2021 02:19:16.201 * Ready to accept connections" },
+    { "postgres", TEXT_POSTGRES,
+      "2026-09-07 13:03:56 CEST [81]: [10-1] user=postgres,db=postgres,app=psql,client=[local] "
+      "LOG:  duration: 0.226 ms  statement: select 1" },
+    { "pgpool", TEXT_POSTGRES,
+      "2026-09-07 11:05:10.946: main pid 166: LOG:  memory cache initialized" },
 };
 
 /* The JSON side, which goes through parse_line rather than text_parse.
@@ -179,6 +184,31 @@ int main(void)
             arena_reset(&scratch);
         }
         report(CASES[c].name, len, now_ns() - t1, ITER, matched);
+    }
+
+    /* The same lines through detection with no memo -- the whole chain, as
+     * the first line of every stream pays it -- so a new voice's probe can
+     * be seen in what every other voice now costs to find. */
+    puts("detect, no memo:");
+    for (size_t c = 0; c < _Countof(CASES); c++) {
+        const char *line = CASES[c].line;
+        size_t      len  = strlen(line);
+
+        parsed_line_reset(&pl);
+        pl.msg     = line;
+        pl.msg_len = len;
+        text_mode won = text_detect(&scratch, &cfg, line, len, &pl, TEXT_NONE);
+        arena_reset(&scratch);
+
+        uint64_t t2 = now_ns();
+        for (unsigned i = 0; i < ITER; i++) {
+            parsed_line_reset(&pl);
+            pl.msg     = line;
+            pl.msg_len = len;
+            g_sink ^= (uint32_t)text_detect(&scratch, &cfg, line, len, &pl, TEXT_NONE);
+            arena_reset(&scratch);
+        }
+        report(CASES[c].name, len, now_ns() - t2, ITER, won != TEXT_NONE);
     }
     return g_sink == 0xdeadbeef ? 1 : 0;
 }

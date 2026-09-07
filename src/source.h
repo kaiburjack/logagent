@@ -203,7 +203,10 @@ struct source {
     /* ML_AUTO's lock: what this stream of this file has shown. 0 is still
      * looking; 1 is timestamp-led lines, joining like ML_TIMESTAMP; 2 is
      * Node-style output -- an Error line or a V8 frame -- joining like
-     * ML_NODE so a stack stays one record. Per stream, not per file, because
+     * ML_NODE so a stack stays one record; 3 a klog header, joining like
+     * ML_INDENTED; 4 a Go runtime dump's head, like ML_GO; 5 a PostgreSQL
+     * or pgpool line, like ML_POSTGRES so an error and its DETAIL stay
+     * one record. Per stream, not per file, because
      * one container is two conversations: nginx dates its error log and
      * opens its access log with the client address, and a lock taken from
      * stderr must not glue stdout's lines together. Indexed by log_stream. */

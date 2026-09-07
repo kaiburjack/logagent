@@ -21,7 +21,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     static const text_mode MODES[] = {
         TEXT_LOGFMT, TEXT_ISTIO,  TEXT_ENVOY,   TEXT_SPRING, TEXT_NGINX,
         TEXT_NEXTJS, TEXT_VARNISH, TEXT_KLOG,   TEXT_NATS,   TEXT_REDIS,
-        TEXT_ZEROLOG, TEXT_HAPROXY, TEXT_NODE,   TEXT_GO,     TEXT_NONE,
+        TEXT_ZEROLOG, TEXT_HAPROXY, TEXT_NODE,   TEXT_GO,     TEXT_POSTGRES,
+        TEXT_NONE,
     };
     /* The low bit picks detect-vs-parse; the rest pick the explicit mode. */
     bool detect = data[0] & 1;

@@ -31,13 +31,14 @@ typedef enum {
     ML_TIMESTAMP, /* a new record starts wherever a line starts with a date or time */
     ML_PATTERN,   /* caller-supplied globs */
     ML_NODE,      /* a V8 stack frame continues the record before it */
+    ML_POSTGRES,  /* DETAIL/HINT/STATEMENT lines, and tab-led ones, continue the message above */
     /* Not a policy: an instruction to find one. Lines ship singly until the
      * file shows a timestamp-led line, and from then on it is ML_TIMESTAMP:
      * traces, banners and wrapped output join the timestamped line before
      * them. An Error-led line, a V8 frame or a pino-pretty clock head locks
-     * the stream to ML_NODE, a klog header to ML_INDENTED, and the head of
-     * a Go runtime dump -- "panic:", "fatal error:" -- to ML_GO, the same
-     * way. A stream that shows none of these -- JSON, say -- never locks
+     * the stream to ML_NODE, a klog header to ML_INDENTED, a PostgreSQL or
+     * pgpool line to ML_POSTGRES, and the head of a Go runtime dump --
+     * "panic:", "fatal error:" -- to ML_GO, the same way. A stream that shows none of these -- JSON, say -- never locks
      * and never joins, which is the safe answer. The lock is per file and
      * per stream, and lives with the tailer's source state. */
     ML_AUTO,
@@ -103,6 +104,12 @@ bool multiline_go_evidence(const char *line, size_t len);
  * ML_AUTO locks a file's stream to indented joining, for the tab-led
  * continuation detail klog writers append below a record. */
 bool multiline_klog_evidence(const char *line, size_t len);
+
+/* A PostgreSQL or Pgpool-II line -- the stamp and a tag -- the evidence on
+ * which ML_AUTO locks a file's stream to postgres joining, so an error's
+ * DETAIL, HINT and STATEMENT lines and a statement's tab-led continuation
+ * ride behind the message they belong to. */
+bool multiline_postgres_evidence(const char *line, size_t len);
 
 static inline bool multiline_active(const multiline_rule *r)
 {

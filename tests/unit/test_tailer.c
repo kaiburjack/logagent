@@ -366,6 +366,44 @@ static void test_auto_locks_node_and_klog(void)
     tailer_free(&t);
 }
 
+/* A stream that opens with a PostgreSQL line locks postgres joining, ahead
+ * of the timestamp lock the same line would also take: the error's DETAIL
+ * and STATEMENT ride behind it, a statement's tab-led lines behind theirs,
+ * and the next severity-tagged line is its own record. */
+static void test_auto_locks_postgres(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    source *src = feed(&t, TS " stderr F 2026-09-07 11:03:55.845 UTC [81] ERROR:  duplicate key "
+                           "value violates unique constraint \"users_pkey\"\n" TS
+                           " stderr F 2026-09-07 11:03:55.845 UTC [81] DETAIL:  Key (id)=(1) "
+                           "already exists.\n" TS
+                           " stderr F 2026-09-07 11:03:55.845 UTC [81] STATEMENT:  insert into "
+                           "users values (1)\n" TS
+                           " stderr F 2026-09-07 11:03:55.846 UTC [81] LOG:  duration: 0.176 ms  "
+                           "statement: select 1\n" TS " stderr F \t from users\n" TS
+                           " stderr F 2026-09-07 11:03:56.063 UTC [83] FATAL:  role \"nobody\" "
+                           "does not exist\n");
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[0],
+              "2026-09-07 11:03:55.845 UTC [81] ERROR:  duplicate key value violates unique "
+              "constraint \"users_pkey\"\n"
+              "2026-09-07 11:03:55.845 UTC [81] DETAIL:  Key (id)=(1) already exists.\n"
+              "2026-09-07 11:03:55.845 UTC [81] STATEMENT:  insert into users values (1)");
+    CHECK(s.joined[0]);
+    CHECK_STR(s.msg[1], "2026-09-07 11:03:55.846 UTC [81] LOG:  duration: 0.176 ms  statement: "
+                        "select 1\n\t from users");
+    CHECK(s.joined[1]);
+    CHECK_STR(s.msg[2], "2026-09-07 11:03:56.063 UTC [83] FATAL:  role \"nobody\" does not exist");
+    CHECK(!s.joined[2]);
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* A stream that opens a Go runtime dump locks go joining: the dump under
  * the panic head -- blank line, goroutine header, frames, the exit status
  * that closes it -- is one record, and the next column-zero line starts its
@@ -798,6 +836,7 @@ void suite_tailer(void)
     test_run("tailer/cut-fragment-flagged", test_cut_fragment_marks_the_record);
     test_run("tailer/malformed-never-locks", test_malformed_line_never_locks_auto);
     test_run("tailer/auto-node-and-klog", test_auto_locks_node_and_klog);
+    test_run("tailer/auto-postgres", test_auto_locks_postgres);
     test_run("tailer/auto-go-panic", test_auto_locks_go_on_a_panic_head);
     test_run("tailer/auto-timestamp-outranks-panic", test_auto_timestamp_outranks_a_later_panic);
     test_run("tailer/node-dump-one-record", test_node_error_dump_is_one_record);
