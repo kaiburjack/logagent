@@ -1170,6 +1170,24 @@ static void test_slog_text_reads_as_logfmt(void)
                                "\"system:serviceaccount:cert-manager:trust-manager\" "
                                "cannot list"));
     CHECK(field_is(&pl, "reflector", "k8s.io/client-go@v0.34.3"));
+
+    /* The default slog handler's line, source included, under auto: pairs
+     * through and through, so the chain lands it on logfmt with the clock
+     * believed, the level read and the source kept as a field. */
+    arena            *a   = scratch_arena();
+    json_parse_config cfg = limits();
+    memset(&pl, 0, sizeof(pl));
+    arena_reset(a);
+    const char *slog = "time=2026-09-07T11:25:39.164Z level=INFO source=clusterinfo.go:182 "
+                       "msg=\"providing consumers with updated cluster info label\"";
+    CHECK(text_detect(a, &cfg, slog, strlen(slog), &pl, TEXT_NONE) == TEXT_LOGFMT);
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO && pl.has_ts);
+    uint64_t want;
+    CHECK(rfc3339_parse("2026-09-07T11:25:39.164Z", 24, &want) && pl.ts_ns == want);
+    CHECK(field_is(&pl, "source", "clusterinfo.go:182"));
+    CHECK(pl.field_count == 1);
+    const char *msg = "providing consumers with updated cluster info label";
+    CHECK(pl.msg_len == strlen(msg) && memcmp(pl.msg, msg, pl.msg_len) == 0);
 }
 
 /* Argo CD and Argo Rollouts write logrus text: time/level/msg first, data
