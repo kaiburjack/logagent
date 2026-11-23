@@ -104,6 +104,11 @@ static void env_config(env *e, const char *fmt, ...)
     fclose(f);
 }
 
+/* The level the agent logs at. Warnings, unless a scenario is about something
+ * the agent only says at a finer one -- which sets this for its own start and
+ * puts it back. */
+static const char *g_agent_level = "warn";
+
 /* Starts the agent against the configuration file. Only the settings a
  * scenario cannot know in advance are still passed as flags. */
 static void env_start_config(env *e)
@@ -114,7 +119,7 @@ static void env_start_config(env *e)
     char *const argv[] = {
         (char *)g_binary, (char *)"-c", e->config,     (char *)"-d", e->pods,
         (char *)"-p",     e->positions, (char *)"-a",  e->addr,      (char *)"-l",
-        (char *)"warn",   nullptr,
+        (char *)g_agent_level, nullptr,
     };
     if (it_spawn(&e->proc, argv, e->errlog) != 0) {
         test_failf(__FILE__, __LINE__, "cannot start %s", g_binary);
@@ -4550,6 +4555,67 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
 
     env_stop(&e);
     gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* A sink keeps room for its next batch, and gives it back when there turns
+ * out to be no next batch: five seconds with nothing to send and the buffers
+ * are freed, which the agent says at debug level and nowhere else. What
+ * matters as much is what comes after -- the next record finds no buffer and
+ * has to be delivered all the same, by both of the sinks a node is likely to
+ * run. */
+static void scenario_a_quiet_sink_returns_its_batch_buffers(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub loki;
+    int     loki_port = g_next_port++;
+    CHECK(it_stub_start(&loki, loki_port, e.root, 204));
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki, gcp] }\n",
+               loki_port, g.api_port, g.meta_port);
+    g_agent_level = "debug";
+    env_start_config(&e);
+    g_agent_level = "warn";
+
+    write_lines(log, 3, "before the quiet");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 10000));
+
+    CHECK(agent_logged(&e, "sink loki: nothing to send; returning", 12000));
+    CHECK(agent_logged(&e, "sink gcp: nothing to send; returning", 12000));
+
+    unsigned pushes = it_stub_requests(&loki);
+    write_lines(log, 2, "after the quiet");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 5, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 5, 10000));
+    CHECK(it_stub_requests(&loki) > pushes);
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "after the quiet") != nullptr);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    it_stub_stop(&loki);
     free(log);
     env_done(&e);
 }
@@ -17607,6 +17673,8 @@ int main(int argc, char **argv)
              scenario_gcp_drops_an_oversized_entry);
     test_run("cloud logging writes its numbers digit for digit",
              scenario_gcp_writes_its_numbers_digit_for_digit);
+    test_run("a quiet sink returns its batch buffers",
+             scenario_a_quiet_sink_returns_its_batch_buffers);
     test_run("metrics page says how long it is", scenario_metrics_page_says_how_long_it_is);
     test_run("cloud logging insertId survives a restart",
              scenario_gcp_insert_id_survives_a_restart);

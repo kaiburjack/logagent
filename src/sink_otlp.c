@@ -1107,8 +1107,21 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
 
     if (os->rec_count == 0) {
         os->flush_now = false;
+        if (os->body.cap || os->packed.cap || os->run.cap) {
+            uint64_t left = sink_rest_left(s, now_ms);
+            if (left) {
+                arm_timer(os, left);
+            } else {
+                log_debug("sink %s: nothing to send; returning the %zu bytes of batch buffers",
+                          s->name, os->body.cap + os->packed.cap + os->run.cap);
+                buf_free(&os->body);
+                buf_free(&os->packed);
+                buf_free(&os->run);
+            }
+        }
         return false;
     }
+    sink_stirred(s);
 
     bool full = os->rec_count >= os->batch_entries || os->rec_bytes >= os->batch_bytes ||
                 os->est_bytes >= OTLP_MAX_REQUEST || os->est_full || os->groups_full ||

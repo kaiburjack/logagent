@@ -46,7 +46,9 @@ static const char *reason_of(sink_drop_reason why)
 bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, uint64_t max_bytes)
 {
     str_copy(s->name, sizeof(s->name), name);
-    s->vt = vt;
+    s->vt               = vt;
+    s->resting          = false;
+    s->resting_since_ms = 0;
     if (!rqueue_init(&s->q, cap, max_bytes))
         return false;
 

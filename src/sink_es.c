@@ -1083,8 +1083,21 @@ static bool es_tick(sink *s, uint64_t now_ms)
             /* Nothing left to take: the flush that was asked for has
              * happened. */
             es->flush_now = false;
+            if (es->body.cap || es->packed.cap) {
+                uint64_t left = sink_rest_left(s, now_ms);
+                if (left) {
+                    arm_timer(es, left);
+                } else {
+                    log_debug("sink %s: nothing to send; returning the %zu bytes of batch "
+                              "buffers",
+                              s->name, es->body.cap + es->packed.cap);
+                    buf_free(&es->body);
+                    buf_free(&es->packed);
+                }
+            }
             return false;
         }
+        sink_stirred(s);
 
         bool full = es->rec_count >= es->batch_entries || es->rec_bytes >= es->batch_bytes ||
                     es->flush_now;

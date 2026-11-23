@@ -1385,8 +1385,20 @@ static bool loki_tick(sink *s, uint64_t now_ms)
          * needed two batches sat out a full batch_timeout waiting for the
          * second one, having already been told not to wait. */
         ls->flush_now = false;
+        if (ls->raw.cap || ls->packed.cap) {
+            uint64_t left = sink_rest_left(s, now_ms);
+            if (left) {
+                arm_timer(ls, left);
+            } else {
+                log_debug("sink %s: nothing to send; returning the %zu bytes of batch buffers",
+                          s->name, ls->raw.cap + ls->packed.cap);
+                buf_free(&ls->raw);
+                buf_free(&ls->packed);
+            }
+        }
         return false;
     }
+    sink_stirred(s);
 
     bool full = ls->rec_count >= ls->batch_entries || ls->rec_bytes >= ls->batch_bytes ||
                 ls->est_bytes >= ls->max_push_bytes || ls->est_full || ls->streams_full ||

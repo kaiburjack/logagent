@@ -143,11 +143,38 @@ static void test_records_queued_at_teardown_count_as_shutdown(void)
     teardown();
 }
 
+/* How long a sink holds its batch buffers once it has nothing to send: the
+ * clock starts at the first tick that found nothing, not at the last batch,
+ * runs down to zero and stays there, and starts again from the top after the
+ * sink has had records in hand. */
+static void test_rest_is_counted_from_the_first_empty_tick(void)
+{
+    setup();
+    sink s;
+    CHECK(sink_init(&s, "t", &inert, 8, 1 << 20));
+
+    CHECK_U64(sink_rest_left(&s, 1000), SINK_REST_RELEASE_MS);
+    CHECK_U64(sink_rest_left(&s, 1000 + 1200), SINK_REST_RELEASE_MS - 1200);
+    CHECK_U64(sink_rest_left(&s, 1000 + SINK_REST_RELEASE_MS - 1), 1);
+    CHECK_U64(sink_rest_left(&s, 1000 + SINK_REST_RELEASE_MS), 0);
+    CHECK_U64(sink_rest_left(&s, 1000 + 10 * SINK_REST_RELEASE_MS), 0);
+
+    /* Records in hand: whatever quiet came before no longer counts. */
+    sink_stirred(&s);
+    CHECK_U64(sink_rest_left(&s, 90000), SINK_REST_RELEASE_MS);
+    CHECK_U64(sink_rest_left(&s, 90000 + SINK_REST_RELEASE_MS), 0);
+
+    sink_destroy(&s);
+    teardown();
+}
+
 void suite_sink(void)
 {
     test_run("sink/every-reason-exposed-from-the-start", test_every_reason_is_exposed_from_the_start);
     test_run("sink/drop-counted-under-its-reason", test_a_drop_is_counted_under_its_reason);
     test_run("sink/reasons-are-per-sink", test_reasons_are_per_sink);
     test_run("sink/teardown-counts-shutdown", test_records_queued_at_teardown_count_as_shutdown);
+    test_run("sink/rest-counted-from-the-first-empty-tick",
+             test_rest_is_counted_from_the_first_empty_tick);
     buf_free(&g_rendered);
 }

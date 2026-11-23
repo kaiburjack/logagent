@@ -79,7 +79,42 @@ struct sink {
         metric *queue_bytes;
         metric *queue_len;
     } m;
+
+    /* Nothing to send, and since when: see sink_rest_left(). */
+    bool     resting;
+    uint64_t resting_since_ms;
 };
+
+/* A sink keeps room for its next batch -- twice the size of the last one --
+ * so that steady traffic never reallocates. When the traffic stops, that is
+ * room for a batch that is not coming: the last batch of a burst is as large
+ * as any, and its buffers would stay resident, half a megabyte or more, for
+ * as long as the node stays quiet. So a tick that finds nothing to send asks
+ * here how much longer to hold them, and frees them at zero; the first batch
+ * afterwards grows them again, which is a few reallocations once per quiet
+ * spell.
+ *
+ * Milliseconds until SINK_REST_RELEASE_MS of having nothing to send are up,
+ * counted from the first tick that found nothing: zero from then on. The
+ * caller sets its timer by it, so the release does not wait on whatever
+ * wakes the loop next. */
+static constexpr uint64_t SINK_REST_RELEASE_MS = 5000;
+
+static inline uint64_t sink_rest_left(sink *s, uint64_t now_ms)
+{
+    if (!s->resting) {
+        s->resting          = true;
+        s->resting_since_ms = now_ms;
+    }
+    uint64_t rested = now_ms - s->resting_since_ms;
+    return rested >= SINK_REST_RELEASE_MS ? 0 : SINK_REST_RELEASE_MS - rested;
+}
+
+/* From a tick that holds records. */
+static inline void sink_stirred(sink *s)
+{
+    s->resting = false;
+}
 
 bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, uint64_t max_bytes);
 

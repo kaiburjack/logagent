@@ -9,33 +9,33 @@
 # Two numbers matter and they answer different questions. The default reading,
 # three seconds after the load stops, is the *peak* -- what a memory request
 # has to cover and what an OOM kill would be measured against. POSTWAIT=75 is
-# the resting value, after the minute-ly malloc_trim has run.
+# the resting value, after the sinks have returned their batch buffers (five
+# seconds with nothing to send), the files' in-flight rings have rested (two
+# checkpoint intervals) and the minute-ly malloc_trim has run.
 #
-# The gap between them is allocator retention rather than anything the agent is
-# holding: records_live_bytes is zero at both readings.
+# records_live_bytes is zero at both readings: what is resident afterwards is
+# not records.
 #
 # MALLOC_MMAP_THRESHOLD_ is honoured (main.c leaves glibc's tunable alone when
 # it is set), which is how the pinned threshold is measured against its
 # absence.
 #
-# The resting number itemizes completely: ~2.2 MB of text and libraries,
-# ~2.8 MB of mmap'd batch-buffer remainder (glibc serves the 8 MB batches
-# from mmap; the 2x-of-last-batch decay is what it shrinks to), and ~3.4 MB
-# of heap that is 40 sources' recurring working set -- the in-flight ring at
-# this drill's 8192 depth, the pending cap, the structs. Nothing in it is
-# waste; each piece is floor, configuration, or working set that a burst
-# would immediately re-grow.
+# The resting number itemizes completely, and most of it is this drill's own
+# configuration: of 4.9 MB, ~2.4 MB is text and libraries, ~2.2 MB is the
+# 200,000-record queue's ring -- one allocation, touched all the way round
+# once the queue has turned over, and far past the 2,048 a deployment has by
+# default -- and ~0.3 MB is heap: forty files' structs and their rings at
+# rest. The batch buffers are not in it. The peak is 5.4 MB.
 #
 # The static musl build is the one the image ships, and BIN= runs it:
 #
 #   scripts/devpod.sh run "BIN=./build/arm64/logagent sh scripts/memdrill.sh"
 #
-# It reads lower than the glibc build here, 3.1 MB against 5.5, most of the
-# difference being a mapped libc and its loader that a FROM scratch image does
-# not have. mallocng used to read far higher than glibc under this drill --
-# it does not return large spans in the pattern the agent had then -- and what
-# changed is that the agent stopped making the bursts: a read is sized to what
-# can be emitted, so there are no chunk-sized remainders to allocate and free.
+# It reads lower than the glibc build here, 2.8 MB resting against 4.9 and
+# 2.9 at the peak against 5.4, most of the difference being a mapped libc and
+# its loader that a FROM scratch image does not have. With the default queue
+# and batch sizes, a hundred and ten containers and the Cloud Logging sink it
+# rests at 1.4 MB, of which 0.8 is the binary itself.
 set -e
 ulimit -n 4096 2>/dev/null || true
 BIN=${BIN:-./build/logagent}   # build/arm64/logagent is what the image ships

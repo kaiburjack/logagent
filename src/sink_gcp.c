@@ -2041,9 +2041,20 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
          * already been told not to wait. The Loki sink carries the same rule --
          * the two sinks must not disagree about what this flag means. */
         gs->flush_now = false;
+        if (gs->body.cap) {
+            uint64_t left = sink_rest_left(s, now_ms);
+            if (left) {
+                want_wake(&wake, left);
+            } else {
+                log_debug("sink %s: nothing to send; returning the %zu-byte batch buffer",
+                          s->name, gs->body.cap);
+                buf_free(&gs->body);
+            }
+        }
         arm_timer(gs, wake);
         return false;
     }
+    sink_stirred(s);
 
     bool full = gs->rec_count >= gs->batch_entries || gs->rec_bytes >= gs->batch_bytes ||
                 gs->flush_now;

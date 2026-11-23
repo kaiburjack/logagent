@@ -2502,7 +2502,10 @@ drained at startup, or the queue emptying after Loki has been away -- would pin
 that size for the life of the process: 4 MB of address space each and 3.1 MB
 resident on a node whose steady-state batch needs 600 KB. They are trimmed to
 twice the batch actually sent after every push, so a spike decays over the
-following few rather than persisting.
+following few rather than persisting. And a sink that has had nothing to send
+for five seconds returns them altogether: the last batch of a burst is as large
+as any, and a node that then falls quiet would otherwise hold it for as long as
+the quiet lasts. Every batching sink does both.
 
 **A quiet file's in-flight ring.** Each file's ring grows towards
 `inflight_per_file` while its records wait on a sink, and comes back down to
@@ -2523,7 +2526,7 @@ handed back within a second of the recovery instead of at the next minute.
 
 Both are glibc behaviours. musl -- what `make static` links against, and what
 the image ships -- returns memory on its own, and `malloc_trim` is compiled
-out there. It reads lower than glibc on the same drill, 3.1 MB against 5.5.
+out there. It reads lower than glibc on the same drill, 2.8 MB at rest against 4.9.
 
 ### Per-workload metrics do not scale to a busy node
 
