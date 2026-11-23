@@ -1109,7 +1109,7 @@ endpoint has a correct default, and everything the entries have to say about
 *where* they came from is either in the log file's path or available from the
 GCE metadata server.
 
-Each entry is written with:
+Each entry is stored with:
 
 | field | from |
 |---|---|
@@ -1121,6 +1121,21 @@ Each entry is written with:
 | `labels` | the node, as `compute.googleapis.com/resource_name`, whichever of `app`, `instance` and `component` the pod carries, whatever the agent had to do to the entry (`truncated`, `reassembled`, `joined_lines`), and any lifted field named in `label_fields` |
 | `httpRequest` | an access log's method, url, protocol, status, sizes, latency, user agent, remote address and referer -- when the record is one |
 | `textPayload` or `jsonPayload` | the message, or the message plus the fields lifted from it |
+
+**What entries share, the request says once.** `entries.write` takes a log name, a resource
+and labels beside its entries, and gives them to every entry that carries none of its own --
+the log name and the resource whole, the labels key by key, an entry's own value standing.
+On a node, most of what an entry says its neighbours say too: the node label is every
+entry's, the log is one of two, and the resource is the same two hundred bytes for every
+line of a container. So each request names the resource of the container most of its
+entries came from and the log most of them were written to, and carries the node label; an
+entry states its own log or resource only where it differs from the request's. What Cloud
+Logging stores is the entry in the table either way -- it is how Google's own client
+libraries send a batch -- and the request is smaller for it: 265 bytes an entry rather than
+571 when the batch is one busy container's Spring Boot lines, 423 rather than 536 when it is
+drawn evenly from a hundred and ten containers. Every byte not sent is a byte not encrypted,
+and over TLS that is where half of this sink's work is. An entry is still held to the API's
+256 KB limit as the entry that is stored, not as the bytes it was written in.
 
 **The transport is `rest` or `grpc`, and the entries are the same either way.**
 

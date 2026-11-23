@@ -66,6 +66,9 @@ static constexpr int GCP_COMPLAIN_EVERY    = 10;
  * google/logging/v2/logging.proto, google/logging/v2/log_entry.proto,
  * google/logging/type/http_request.proto, google/api/monitored_resource.proto,
  * google/protobuf/{timestamp,duration,struct}.proto. */
+static constexpr int PB_WRITE_LOG_NAME        = 1;
+static constexpr int PB_WRITE_RESOURCE        = 2;
+static constexpr int PB_WRITE_LABELS          = 3;
 static constexpr int PB_WRITE_ENTRIES         = 4;
 static constexpr int PB_WRITE_PARTIAL_SUCCESS = 5;
 
@@ -133,6 +136,19 @@ static_assert(GCP_MAX_REQUEST > GCP_MAX_ENTRY + 64u * 1024,
 
 static constexpr int GCP_TOKEN_WAIT_MS = 250;
 
+/* The label the node goes under: the name GKE's own agent uses, so that
+ * "everything from this node" is the same query here as it is for a managed
+ * cluster. It is in the insertId too, but that is an identity rather than
+ * something anybody can filter on. */
+#define GCP_NODE_LABEL "compute.googleapis.com/resource_name"
+
+static constexpr size_t GCP_LOG_NAME_MAX = 512;
+
+/* The table pick_lead() counts a batch's files in. More slots than a node
+ * has containers, so that each file finds its own within a few steps. */
+static constexpr unsigned LEAD_SLOTS  = 128;
+static constexpr unsigned LEAD_PROBES = 8;
+
 typedef enum {
     GCP_IDLE = 0,
     GCP_INFLIGHT,
@@ -198,23 +214,41 @@ typedef struct {
     bool     waiting_for_token; /* so the wait is logged once, not every tick */
     uint64_t token_serial;      /* which token the batch in flight was signed with */
 
-    /* Everything an entry says that depends only on the sink's configuration,
-     * the record's source and its stream: the log name, the monitored
-     * resource, and the workload labels. It used to be rendered per record --
-     * six escaped values and a dozen measured key literals -- which made JSON
-     * escaping a fifth of the agent's instructions on a Cloud Logging drill.
-     * Rendered once per file now and copied per record, which is the trick
-     * the Loki sink plays with its identity metadata.
+    /* What an entry says that depends only on the sink's configuration, the
+     * record's file and its stream: the log name and the monitored resource.
+     * Six escaped values and a dozen key literals, rendered once per file and
+     * copied per record -- the trick the Loki sink plays with its identity
+     * metadata.
+     *
+     * The log name comes first and the resource after it, each complete in
+     * itself, and id_name_len is where the one ends and the other begins:
+     * an entry leaves out whichever of the two the request has already said
+     * for it (see encode_said_once).
      *
      * The facts pointer is part of the key because the resource carries the
      * project, cluster and location, and those arrive from the metadata
      * server after the sink already exists. */
     buf              id_memo;
+    size_t           id_name_len;
     /* The label pairs that are constant for the file, without their braces:
-     * the node and the workload. They are kept apart from id_memo because
-     * label_fields puts a record's own values in the same object, so the
-     * braces cannot be written until the record is in hand. */
+     * the workload. They are kept apart from id_memo because label_fields
+     * puts a record's own values in the same object, so the braces cannot be
+     * written until the record is in hand. */
     buf              lbl_memo;
+
+    /* What the request being encoded says once, for every entry that does not
+     * say otherwise: the resource of the file most of the batch came from, and
+     * the log of the stream most of it was written to. Set by encode_batch
+     * for the length of one encoding, and only ever compared against.
+     *
+     * said_once_labels is the size of the labels the request carries, and
+     * unsaid what the entry just encoded left to the request, in bytes: an
+     * entry is held to the API's size limit as if it had said everything
+     * itself, because that is the entry the server stores. */
+    const source    *lead_src;
+    bool             lead_stderr;
+    size_t           said_once_labels;
+    size_t           unsaid;
     /* The date-and-time half of an RFC 3339 stamp -- everything before the
      * fractional second. It changes once a second, and a container writing
      * thousands of lines a second was paying the civil-calendar arithmetic and
@@ -1051,12 +1085,12 @@ static int encode_time_pb(buf *b, uint32_t field, uint64_t seconds, uint32_t nan
     return pb_end(b, m);
 }
 
-static int encode_resource_pb(gcp_sink *gs, buf *b, const record *r)
+static int encode_resource_pb(gcp_sink *gs, buf *b, uint32_t field, const record *r)
 {
     const pod_identity *id = &r->src->pod;
     size_t              m;
 
-    if (pb_begin(b, PB_ENTRY_RESOURCE, &m) != 0)
+    if (pb_begin(b, field, &m) != 0)
         return -1;
     if (pb_string(b, PB_RESOURCE_TYPE, "k8s_container") != 0)
         return -1;
@@ -1275,8 +1309,8 @@ static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r)
         return -1;
 
     /* The log name and the resource, from the same per-file memo the JSON
-     * path uses -- holding protobuf rather than JSON, and rebuilt on the same
-     * key. */
+     * path uses -- holding protobuf rather than JSON, rebuilt on the same
+     * key, and left out on the same terms. */
     if (!entry_prefix(gs, b, r))
         return -1;
 
@@ -1304,11 +1338,22 @@ static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r)
     return pb_end_big(b, m);
 }
 
-/* The constant half of an entry, built once per file and copied thereafter.
- * The keys are in a different order than they were written by hand -- labels
- * now sit beside the resource rather than after the timestamp -- because a
- * JSON object is unordered and this is what makes the constant part one
- * contiguous run of bytes. */
+/* One log per stream, which is what makes "show me stderr" a query rather
+ * than a filter. The id is a bare word, so nothing here needs escaping. */
+static void log_name_of(const gcp_sink *gs, bool is_stderr, char *out, size_t cap)
+{
+    snprintf(out, cap, "projects/%s/logs/%s", or_empty(project_of(gs)),
+             is_stderr ? "stderr" : "stdout");
+}
+
+/* The part of an entry that is the same for every line of one file and
+ * stream -- its log and its resource -- built once per file and copied
+ * thereafter, less whatever the request has already said for this entry.
+ *
+ * Each of the two is complete in itself: a JSON member with its comma in
+ * front, or a protobuf field. So either can be left out without the other
+ * noticing, and the entry's remaining members follow with commas of their
+ * own. The workload labels are rendered on the same key, into lbl_memo. */
 static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
 {
     const gce_facts *f = gcemeta_facts(gs->meta);
@@ -1319,22 +1364,20 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
         gs->id_src      = nullptr; /* poisoned until the build below succeeds */
         gs->id_memo.len = 0;
 
-        /* One log per stream, which is what makes "show me stderr" a query
-         * rather than a filter. The id is a bare word, so nothing here needs
-         * escaping. */
-        char log_name[512];
-        snprintf(log_name, sizeof(log_name), "projects/%s/logs/%s", or_empty(project_of(gs)),
-                 r->stream == LOG_STREAM_STDERR ? "stderr" : "stdout");
+        char log_name[GCP_LOG_NAME_MAX];
+        log_name_of(gs, r->stream == LOG_STREAM_STDERR, log_name, sizeof(log_name));
 
         if (is_grpc(gs)) {
             if (pb_string(&gs->id_memo, PB_ENTRY_LOG_NAME, log_name) != 0)
                 return false;
-            if (encode_resource_pb(gs, &gs->id_memo, r) != 0)
+            gs->id_name_len = gs->id_memo.len;
+            if (encode_resource_pb(gs, &gs->id_memo, PB_ENTRY_RESOURCE, r) != 0)
                 return false;
         } else {
-            if (buf_puts_lit(&gs->id_memo, "{") != 0 ||
+            if (buf_puts_lit(&gs->id_memo, ",") != 0 ||
                 put_kv(&gs->id_memo, "logName", log_name) != 0)
                 return false;
+            gs->id_name_len = gs->id_memo.len;
             if (buf_puts_lit(&gs->id_memo, ",") != 0 ||
                 encode_resource(gs, &gs->id_memo, r) != 0)
                 return false;
@@ -1345,23 +1388,17 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
          * they go where user-defined facts go and stay queryable as
          * labels.app, labels.instance and labels.component.
          *
-         * The node leads them under the name GKE's own agent uses, so that
-         * "everything from this node" is the same query here as it is for a
-         * managed cluster. It is in the insertId too, but that is an identity
-         * rather than something anybody can filter on.
+         * The node is not among them. It is the same for every entry this
+         * agent writes, so the request carries it once and the API adds it to
+         * each of them.
          *
          * Pairs only: whoever writes the object owns the braces, because a
          * record's own label_fields go inside the same one. */
         gs->lbl_memo.len = 0;
-        const char *node = node_of(gs);
         if (is_grpc(gs)) {
             /* Complete map entries, which concatenate: protobuf has no object
              * to open, so the "whoever writes the object owns the braces" rule
              * above simply does not arise here. */
-            if (*node &&
-                pb_map_entry_str(&gs->lbl_memo, PB_ENTRY_LABELS,
-                                 "compute.googleapis.com/resource_name", node) != 0)
-                return false;
             for (unsigned d = 0; d < WL_COUNT; d++) {
                 if (!r->src->workload[d])
                     continue;
@@ -1371,11 +1408,6 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
             }
         } else {
             bool any = false;
-            if (*node) {
-                if (put_kv(&gs->lbl_memo, "compute.googleapis.com/resource_name", node) != 0)
-                    return false;
-                any = true;
-            }
             for (unsigned d = 0; d < WL_COUNT; d++) {
                 if (!r->src->workload[d])
                     continue;
@@ -1392,7 +1424,17 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
         gs->id_stream = r->stream;
         gs->id_facts  = f;
     }
-    return buf_append(b, gs->id_memo.p, gs->id_memo.len) == 0;
+
+    /* The log unless the request names this entry's, the resource unless the
+     * request's is this entry's file. What is left out is still counted
+     * against the entry's size. */
+    bool   own_name     = (r->stream == LOG_STREAM_STDERR) != gs->lead_stderr;
+    bool   own_resource = r->src != gs->lead_src;
+    size_t from         = own_name ? 0 : gs->id_name_len;
+    size_t to           = own_resource ? gs->id_memo.len : gs->id_name_len;
+
+    gs->unsaid = gs->id_memo.len - (to - from) + gs->said_once_labels;
+    return to == from || buf_append(b, gs->id_memo.p + from, to - from) == 0;
 }
 
 static int encode_entry(gcp_sink *gs, buf *b, const record *r)
@@ -1401,14 +1443,18 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
 
     size_t ts_len = format_ts(gs, r->ts_ns, ts, sizeof(ts));
 
-    /* The log name, the resource and the labels, from the per-file memo. */
-    if (!entry_prefix(gs, b, r))
-        return -1;
-    /* Appended rather than escaped: this is digits, dashes, colons, a dot and
+    /* The timestamp leads because every entry has one: what follows may or
+     * may not be there, and each member brings its own comma.
+     *
+     * Appended rather than escaped: this is digits, dashes, colons, a dot and
      * a Z, and running an escaper over thirty bytes that provably contain
      * nothing to escape is thirty comparisons for a known answer. */
-    if (buf_puts_lit(b, ",\"timestamp\":\"") != 0 || buf_append(b, ts, ts_len) != 0 ||
+    if (buf_puts_lit(b, "{\"timestamp\":\"") != 0 || buf_append(b, ts, ts_len) != 0 ||
         buf_puts_lit(b, "\"") != 0)
+        return -1;
+    /* The log name and the resource, from the per-file memo -- whichever of
+     * them the request has not said for this entry. */
+    if (!entry_prefix(gs, b, r))
         return -1;
     if (buf_puts_lit(b, ",") != 0 || encode_insert_id(gs, b, r) != 0)
         return -1;
@@ -1442,6 +1488,115 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
 }
 
 
+/* A file in pick_lead()'s table: one of its records, to know it by, and how
+ * many of the batch are its. */
+typedef struct {
+    const record *first;
+    uint32_t      count;
+} lead_slot;
+
+static void lead_count(lead_slot *slot, const record *first, uint32_t n, const lead_slot **best)
+{
+    size_t at = (size_t)(((uint64_t)(uintptr_t)first->src * UINT64_C(0x9E3779B97F4A7C15)) >> 57);
+
+    static_assert(LEAD_SLOTS == 128, "lead_count takes the top seven bits of its hash");
+    for (unsigned probe = 0; probe < LEAD_PROBES; probe++, at = (at + 1) % LEAD_SLOTS) {
+        lead_slot *s = &slot[at];
+        if (s->first && s->first->src != first->src)
+            continue;
+        s->first  = first;
+        s->count += n;
+        /* Strictly more, so that of two files with as many the one counted
+         * first leads: the same batch always encodes to the same bytes. */
+        if (!*best || s->count > (*best)->count)
+            *best = s;
+        return;
+    }
+    /* No slot near its place: a batch drawn from more files than the table
+     * was sized for. This one goes uncounted, which can cost the request a
+     * better choice of lead and nothing else -- any file's resource is a
+     * correct thing for the request to say. */
+}
+
+/* Which file most of the held records came from, and which stream most of
+ * them were written to. Returns one record of that file, or nullptr for an
+ * empty batch.
+ *
+ * Records arrive in runs -- the tailer reads one file for a while and then
+ * the next -- so this is a comparison per record and a table lookup per run. */
+static const record *pick_lead(gcp_sink *gs)
+{
+    lead_slot        slot[LEAD_SLOTS] = { 0 };
+    const lead_slot *best             = nullptr;
+    const record    *head             = nullptr;
+    uint32_t         run              = 0;
+    uint32_t         on_stderr        = 0;
+
+    for (uint32_t i = 0; i < gs->rec_count; i++) {
+        const record *r = gs->recs[i];
+        on_stderr += r->stream == LOG_STREAM_STDERR;
+        if (head && r->src == head->src) {
+            run++;
+            continue;
+        }
+        if (head)
+            lead_count(slot, head, run, &best);
+        head = r;
+        run  = 1;
+    }
+    if (head)
+        lead_count(slot, head, run, &best);
+
+    gs->lead_src    = best ? best->first->src : nullptr;
+    gs->lead_stderr = on_stderr > gs->rec_count - on_stderr;
+    return best ? best->first : nullptr;
+}
+
+/* What the request says once.
+ *
+ * entries.write takes a log name, a resource and labels beside its entries,
+ * and gives each to every entry that does not carry its own: the log name
+ * and the resource whole, the labels key by key, an entry's own value for a
+ * key standing. It is how Google's own clients send a batch, and the entry
+ * that is stored is the same entry either way.
+ *
+ * On a node, most of what an entry says is what its neighbours say too. The
+ * node label is the same on every entry, the log is one of two, and the
+ * resource -- two hundred bytes of project, cluster, namespace, pod and
+ * container -- is the same for every line of a file. A batch is mostly one
+ * or two busy containers, so the request names the busiest file's resource
+ * and the commoner stream's log, and only the entries that differ say so. */
+static bool encode_said_once(gcp_sink *gs, const record *lead)
+{
+    buf        *b    = &gs->body;
+    const char *node = node_of(gs);
+    char        log_name[GCP_LOG_NAME_MAX];
+    size_t      labels_at;
+
+    log_name_of(gs, gs->lead_stderr, log_name, sizeof(log_name));
+
+    if (is_grpc(gs)) {
+        if (pb_string(b, PB_WRITE_LOG_NAME, log_name) != 0)
+            return false;
+        if (lead && encode_resource_pb(gs, b, PB_WRITE_RESOURCE, lead) != 0)
+            return false;
+        labels_at = b->len;
+        if (*node && pb_map_entry_str(b, PB_WRITE_LABELS, GCP_NODE_LABEL, node) != 0)
+            return false;
+    } else {
+        if (buf_puts_lit(b, ",") != 0 || put_kv(b, "logName", log_name) != 0)
+            return false;
+        if (lead && (buf_puts_lit(b, ",") != 0 || encode_resource(gs, b, lead) != 0))
+            return false;
+        labels_at = b->len;
+        if (*node && (buf_puts_lit(b, ",\"labels\":{") != 0 ||
+                      put_kv(b, GCP_NODE_LABEL, node) != 0 || buf_puts_lit(b, "}") != 0))
+            return false;
+    }
+    gs->said_once_labels = b->len - labels_at;
+    return true;
+}
+
 /* An encode gave up partway through the batch.
  *
  * By this point the array is in three states at once: `[0, written)` holds the
@@ -1472,9 +1627,14 @@ static bool encode_batch(gcp_sink *gs)
     if (is_grpc(gs)) {
         if (pb_uint64(&gs->body, PB_WRITE_PARTIAL_SUCCESS, 1) != 0)
             return false;
-    } else if (buf_puts_lit(&gs->body, "{\"partialSuccess\":true,\"entries\":[") != 0) {
+    } else if (buf_puts_lit(&gs->body, "{\"partialSuccess\":true") != 0) {
         return false;
     }
+    /* Then what the entries share, ahead of the entries that rely on it. */
+    if (!encode_said_once(gs, pick_lead(gs)))
+        return false;
+    if (!is_grpc(gs) && buf_puts_lit(&gs->body, ",\"entries\":[") != 0)
+        return false;
 
     uint32_t written    = 0;
     uint32_t carry_from = gs->rec_count;
@@ -1502,10 +1662,12 @@ static bool encode_batch(gcp_sink *gs)
 
         /* An entry the server would reject on size is dropped here instead,
          * where we can say which one it was. Sending it would cost the whole
-         * batch a round trip to learn the same thing. */
-        if (gs->body.len - before > GCP_MAX_ENTRY) {
+         * batch a round trip to learn the same thing. Its size is what it
+         * wrote plus what it left for the request to say. */
+        size_t entry_len = gs->body.len - before + gs->unsaid;
+        if (entry_len > GCP_MAX_ENTRY) {
             log_warn("sink %s: dropping a %zu-byte entry from %s/%s/%s; the limit is %u",
-                     gs->base.name, gs->body.len - before,
+                     gs->base.name, entry_len,
                      or_empty(gs->recs[i]->src->pod.namespace_),
                      or_empty(gs->recs[i]->src->pod.pod),
                      or_empty(gs->recs[i]->src->pod.container), GCP_MAX_ENTRY);

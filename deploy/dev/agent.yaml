@@ -214,20 +214,19 @@ data:
       - name: gcp
         type: cloud_logging
         # The two transports send the same entries; what differs is the cost.
-        # Measured over 200,000 identical records by the "transport
-        # comparison" case in the integration suite:
+        # Measured over 20,000 identical records by the "transport
+        # comparison" case in the integration suite, the middle of five runs:
         #
-        #     rest   0.42 us/entry   649.4 bytes/entry
-        #     grpc   1.88 us/entry   466.5 bytes/entry
+        #     rest   0.31 us/entry   368 bytes/entry
+        #     grpc   2.11 us/entry   235 bytes/entry
         #
         # gRPC is protobuf over HTTP/2 and it is what Google's own clients
-        # speak, so its 28% saving on the wire is real -- and so is the four
-        # and a half times the CPU it spends getting there, most of it in
-        # HTTP/2 framing and in flow control metering a 466 KB batch through a
-        # 64 KB window. On a node the agent shares with the workloads it
-        # collects, CPU is the scarcer of the two. Spelled out rather than
-        # left to the default, because it is a decision here and not an
-        # oversight.
+        # speak, so its 36% saving on the wire is real -- and so is the seven
+        # times the CPU it spends getting there, most of it in HTTP/2 framing
+        # and in flow control metering a 235 KB batch through a 64 KB window.
+        # On a node the agent shares with the workloads it collects, CPU is
+        # the scarcer of the two. Spelled out rather than left to the
+        # default, because it is a decision here and not an oversight.
         transport: rest
         project: the-project-test-372213
         cluster: kind-logagent

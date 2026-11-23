@@ -36,6 +36,7 @@ static void seed_ports(unsigned index)
 
 #define UID_A "1f2e3d4c-5b6a-7890-abcd-ef0123456789"
 #define UID_B "2a3b4c5d-6e7f-8091-a2b3-c4d5e6f70819"
+#define UID_C "3c4d5e6f-7081-92a3-b4c5-d6e7f8091a2b"
 #define TS    "2026-08-21T09:00:00.000000000Z"
 
 typedef struct {
@@ -3938,9 +3939,10 @@ static void gcp_config(env *e, const gcp_stubs *g, const char *extra)
                g->api_port, g->meta_port, extra);
 }
 
-/* The whole shape of one write: the entries carry the identity Cloud Logging
- * needs, and they carry it per entry rather than per request, because one
- * batch holds records from every container on the node. */
+/* The whole shape of one write: the identity Cloud Logging needs, which the
+ * request states for the entries that share it and an entry states for
+ * itself where it differs. Here there is one container, so the request says
+ * all of it. */
 static void scenario_gcp_delivers(void)
 {
     env e;
@@ -4470,6 +4472,187 @@ static void scenario_gcp_drops_an_oversized_entry(void)
     env_done(&e);
 }
 
+/* One entry of a captured request, found by its message and copied out: from
+ * the "{\"timestamp\"" that opens it to the one that opens the next. */
+static bool gcp_entry_with(const char *entries, const char *msg, char *out, size_t cap)
+{
+    const char *at = strstr(entries, msg);
+    if (!at)
+        return false;
+    const char *open = nullptr;
+    for (const char *p = entries; (p = strstr(p, "{\"timestamp\"")) != nullptr && p < at; p++)
+        open = p;
+    if (!open)
+        return false;
+    const char *end = strstr(at, "{\"timestamp\"");
+    size_t      n   = end ? (size_t)(end - open) : strlen(open);
+    if (n >= cap)
+        return false;
+    memcpy(out, open, n);
+    out[n] = '\0';
+    return true;
+}
+
+/* What the entries of a request share is said once, by the request.
+ *
+ * Three containers in one batch of nine. Six entries are the second
+ * container's, so its resource is the request's; six went to stderr, so that
+ * log is the request's; and the node, which is every entry's, is the
+ * request's label. An entry then says only what the request does not say for
+ * it: five say nothing, one says its log (the busy container, on stdout), one
+ * its resource (another container, on stderr), and two say both. What the API
+ * keeps for an entry is its own where it has one and the request's where it
+ * does not -- so each of the nine is stored as it would have been had it said
+ * everything itself. */
+static void scenario_gcp_says_once_what_entries_share(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *quiet = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *busy  = it_make_container_dir(e.root, "prod", "web-1", UID_B, "app", "0.log");
+    char *third = it_make_container_dir(e.root, "prod", "db-2", UID_C, "app", "0.log");
+
+    it_append_cri(quiet, TS, "stdout", "F", "quiet on stdout");
+    for (int i = 0; i < 5; i++)
+        it_append_cri(busy, TS, "stderr", "F", "busy on stderr");
+    it_append_cri(busy, TS, "stdout", "F", "busy on stdout");
+    it_append_cri(third, TS, "stderr", "F", "third on stderr");
+    it_append_cri(third, TS, "stdout", "F", "third on stdout");
+
+    /* One request, of all nine: the batch closes on its count, and nothing
+     * else closes it first. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_entries: 9\n"
+               "    batch_timeout: 30s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [gcp] }\n",
+               g.api_port, g.meta_port);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 9, 10000));
+
+    static char body[64 * 1024];
+    static char entry[8 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    CHECK_U64(count_substr(body, "\"insertId\":"), 9);
+
+    char *entries = strstr(body, "\"entries\":[");
+    CHECK(entries != nullptr);
+    if (entries) {
+        /* The request: everything before its entries. */
+        *entries = '\0';
+        CHECK(strstr(body, "\"logName\":\"projects/it-project/logs/stderr\"") != nullptr);
+        CHECK(strstr(body, "\"pod_name\":\"web-1\"") != nullptr);
+        CHECK(strstr(body, "\"project_id\":\"it-project\"") != nullptr);
+        CHECK(strstr(body, "\"labels\":{\"compute.googleapis.com/resource_name\":\"it-node\"}") !=
+              nullptr);
+        CHECK_U64(count_substr(body, "\"resource\":"), 1);
+
+        /* The entries, counted: nothing of the request's is said again. */
+        entries++;
+        CHECK_U64(count_substr(entries, "\"pod_name\":\"web-1\""), 0);
+        CHECK_U64(count_substr(entries, "logs/stderr"), 0);
+        CHECK_U64(count_substr(entries, "\"pod_name\":\"api-0\""), 1);
+        CHECK_U64(count_substr(entries, "\"pod_name\":\"db-2\""), 2);
+        CHECK_U64(count_substr(entries, "\"resource\":"), 3);
+        CHECK_U64(count_substr(entries, "\"logName\":\"projects/it-project/logs/stdout\""), 3);
+        /* Three resources, each with the labels a resource has -- and no
+         * entry with labels of its own, the node least of all. */
+        CHECK_U64(count_substr(entries, "\"labels\":"), 3);
+        CHECK_U64(count_substr(entries, "resource_name"), 0);
+        CHECK_U64(count_substr(entries, "busy on stderr"), 5);
+
+        /* And one by one: which entry says what. */
+        CHECK(gcp_entry_with(entries, "busy on stderr", entry, sizeof(entry)));
+        CHECK(strstr(entry, "\"logName\"") == nullptr);
+        CHECK(strstr(entry, "\"resource\"") == nullptr);
+
+        CHECK(gcp_entry_with(entries, "busy on stdout", entry, sizeof(entry)));
+        CHECK(strstr(entry, "\"logName\":\"projects/it-project/logs/stdout\"") != nullptr);
+        CHECK(strstr(entry, "\"resource\"") == nullptr);
+
+        CHECK(gcp_entry_with(entries, "third on stderr", entry, sizeof(entry)));
+        CHECK(strstr(entry, "\"logName\"") == nullptr);
+        CHECK(strstr(entry, "\"pod_name\":\"db-2\"") != nullptr);
+
+        CHECK(gcp_entry_with(entries, "third on stdout", entry, sizeof(entry)));
+        CHECK(strstr(entry, "\"logName\":\"projects/it-project/logs/stdout\"") != nullptr);
+        CHECK(strstr(entry, "\"pod_name\":\"db-2\"") != nullptr);
+
+        CHECK(gcp_entry_with(entries, "quiet on stdout", entry, sizeof(entry)));
+        CHECK(strstr(entry, "\"logName\":\"projects/it-project/logs/stdout\"") != nullptr);
+        CHECK(strstr(entry, "\"pod_name\":\"api-0\"") != nullptr);
+    }
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(quiet);
+    free(busy);
+    free(third);
+    env_done(&e);
+}
+
+/* An entry is held to the API's size limit as the entry the server stores,
+ * which includes what it left for the request to say. Two lines from one
+ * container, so both are described by the request and write neither their
+ * log nor their resource: one whose stored size is inside the limit, and one
+ * three hundred bytes longer, whose written size is inside it and whose
+ * stored size is not. The first is sent; the second is dropped here and named,
+ * rather than refused there. */
+static void scenario_gcp_size_limit_counts_what_the_request_says(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    /* 43,000 control bytes are 258,000 once escaped; the tail of letters
+     * places the entry. With 3,589 of them the entry is stored at about
+     * 261,990 bytes, some 150 short of the 262,144 allowed. With 3,889 it is
+     * written at about 262,000 -- still short -- and stored at about 262,290. */
+    static char fits[43000 + 3589 + 1];
+    static char over[43000 + 3889 + 1];
+    memset(fits, '\a', 43000);
+    memset(fits + 43000, 'f', sizeof(fits) - 43000 - 1);
+    memset(over, '\a', 43000);
+    memset(over + 43000, 'o', sizeof(over) - 43000 - 1);
+
+    it_append_cri(log, TS, "stdout", "F", "before the big ones");
+    it_append_cri(log, TS, "stdout", "F", fits);
+    it_append_cri(log, TS, "stdout", "F", over);
+    it_append_cri(log, TS, "stdout", "F", "after the big ones");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"too_large\"}", 1,
+                         5000));
+
+    unsigned long long sent = 0;
+    it_sleep_ms(300);
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
+    CHECK_U64(sent, 3);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 /* Two numbers in every entry are written by this sink's own hand, a digit
  * pair at a time: the nine digits after the second in the timestamp, and the
  * record's offset in its file, which is what the insertId ends in. Both are
@@ -4808,12 +4991,13 @@ static void scenario_gcp_label_fields_absent_and_empty(void)
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
 
-    /* Neither entry's labels gained a tenant: the object closes on the node
-     * label, which is all the file itself contributed. */
+    /* Neither entry gained a tenant label. The node is the only label there
+     * is, and the request says it once: no entry has labels of its own. */
     CHECK(strstr(body, "\"labels\":{\"compute.googleapis.com/resource_name\":\"it-node\"}") !=
           nullptr);
-    CHECK(strstr(body, "\"labels\":{\"compute.googleapis.com/resource_name\":\"it-node\","
-                       "\"tenant\"") == nullptr);
+    const char *entries = strstr(body, "\"entries\":[");
+    CHECK(entries != nullptr);
+    CHECK_U64(count_substr(entries ? entries : "", "\"labels\":"), 0);
 
     /* The empty one is still a field, because a payload records what the
      * application wrote. Only the index is spared it. */
@@ -11897,7 +12081,6 @@ static void scenario_logconfig_collect_on_reincludes(void)
 
 /* A label-conditioned collect rule for a pod the cache does not know defers
  * the file -- losslessly -- until metadata arrives and the rule can answer. */
-#define UID_C "3c4d5e6f-7081-92a3-b4c5-d6e7f8091a2b"
 
 static void scenario_logconfig_collect_defers_on_labels(void)
 {
@@ -14916,12 +15099,17 @@ static void scenario_reload_off_flushes_an_open_group(void)
  * needs, and anything more would be a second decoder to keep honest.
  */
 
-/* The first field with this number at the top level of a message. */
+/* The first field with this number at the top level of a message. When there
+ * is none, `out` is an empty field rather than whatever the caller's stack
+ * held: a scenario whose CHECK on this has just failed goes on to read it,
+ * and must read nothing instead of somewhere. */
 static bool pb_first(const void *data, size_t len, uint32_t field, pb_field *out)
 {
     pb_reader r;
     pb_field  f;
 
+    memset(out, 0, sizeof(*out));
+    out->data = "";
     pb_read_init(&r, data, len);
     while (pb_read(&r, &f)) {
         if (f.field == field) {
@@ -14940,6 +15128,8 @@ static bool pb_map_find(const void *data, size_t len, uint32_t field, const char
     pb_field  f;
     size_t    klen = strlen(key);
 
+    memset(out, 0, sizeof(*out));
+    out->data = "";
     pb_read_init(&r, data, len);
     while (pb_read(&r, &f)) {
         if (f.field != field || f.wire != PB_WIRE_LEN)
@@ -14996,6 +15186,8 @@ static bool grpc_entry(unsigned n, pb_field *out)
     pb_field  f;
     unsigned  seen = 0;
 
+    memset(out, 0, sizeof(*out));
+    out->data = "";
     pb_read_init(&r, g_pb_body, g_pb_len);
     while (pb_read(&r, &f)) {
         if (f.field != 4 || f.wire != PB_WIRE_LEN)
@@ -15006,6 +15198,28 @@ static bool grpc_entry(unsigned n, pb_field *out)
         }
     }
     return false;
+}
+
+/* An entry as the API stores it. The request carries a log name, a resource
+ * and labels beside its entries, and an entry without its own has the
+ * request's -- labels key by key. These read one the way the server does, so
+ * a scenario asserts on what the entry says rather than on which of the two
+ * places the sink wrote it; the scenarios that care about the place read the
+ * fields themselves. */
+static bool grpc_entry_log_name(const pb_field *entry, pb_field *out)
+{
+    return pb_first(entry->data, entry->len, 12, out) || pb_first(g_pb_body, g_pb_len, 1, out);
+}
+
+static bool grpc_entry_resource(const pb_field *entry, pb_field *out)
+{
+    return pb_first(entry->data, entry->len, 8, out) || pb_first(g_pb_body, g_pb_len, 2, out);
+}
+
+static bool grpc_entry_label(const pb_field *entry, const char *key, pb_field *out)
+{
+    return pb_map_find(entry->data, entry->len, 11, key, out) ||
+           pb_map_find(g_pb_body, g_pb_len, 3, key, out);
 }
 
 typedef struct {
@@ -16051,11 +16265,11 @@ static void scenario_grpc_gcp_delivers(void)
     CHECK(grpc_entry(0, &entry));
 
     pb_field f;
-    CHECK(pb_first(entry.data, entry.len, 12, &f)); /* log_name */
+    CHECK(grpc_entry_log_name(&entry, &f));
     CHECK(pb_str_is(&f, "projects/it-project/logs/stdout"));
 
     pb_field resource;
-    CHECK(pb_first(entry.data, entry.len, 8, &resource));
+    CHECK(grpc_entry_resource(&entry, &resource));
     CHECK(pb_first(resource.data, resource.len, 1, &f));
     CHECK(pb_str_is(&f, "k8s_container"));
 
@@ -16086,7 +16300,8 @@ static void scenario_grpc_gcp_delivers(void)
     CHECK(pb_str_is(&f, "over grpc"));
 
     /* The node, under the name GKE's own agent uses. */
-    CHECK(pb_map_find(entry.data, entry.len, 11, "compute.googleapis.com/resource_name", &f));
+    CHECK(grpc_entry_label(&entry, "compute.googleapis.com/resource_name", &f));
+    CHECK(pb_str_is(&f, "it-node"));
 
     unsigned long long dropped = 99;
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
@@ -16098,6 +16313,108 @@ static void scenario_grpc_gcp_delivers(void)
     env_stop(&e);
     grpc_gcp_stop(&gg);
     free(log);
+    env_done(&e);
+}
+
+/* The same batch as "cloud logging says once what its entries share", over
+ * the other transport: the request's own log_name, resource and labels are
+ * fields 1, 2 and 3, and an entry's are 12, 8 and 11. */
+static void scenario_grpc_gcp_says_once_what_entries_share(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    char *quiet = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *busy  = it_make_container_dir(e.root, "prod", "web-1", UID_B, "app", "0.log");
+    char *third = it_make_container_dir(e.root, "prod", "db-2", UID_C, "app", "0.log");
+
+    it_append_cri(quiet, TS, "stdout", "F", "quiet on stdout");
+    for (int i = 0; i < 5; i++)
+        it_append_cri(busy, TS, "stderr", "F", "busy on stderr");
+    it_append_cri(busy, TS, "stdout", "F", "busy on stdout");
+    it_append_cri(third, TS, "stderr", "F", "third on stderr");
+    it_append_cri(third, TS, "stdout", "F", "third on stdout");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    transport: grpc\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_entries: 9\n"
+               "    batch_timeout: 30s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [gcp] }\n",
+               gg.api_port, gg.g.meta_port);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 9, 10000));
+    CHECK(grpc_last_request(&gg.api));
+
+    /* The request. */
+    pb_field f, resource;
+    CHECK(pb_first(g_pb_body, g_pb_len, 1, &f));
+    CHECK(pb_str_is(&f, "projects/it-project/logs/stderr"));
+    CHECK(pb_first(g_pb_body, g_pb_len, 2, &resource));
+    CHECK(pb_first(resource.data, resource.len, 1, &f));
+    CHECK(pb_str_is(&f, "k8s_container"));
+    CHECK(pb_map_find(resource.data, resource.len, 2, "pod_name", &f));
+    CHECK(pb_str_is(&f, "web-1"));
+    CHECK(pb_map_find(g_pb_body, g_pb_len, 3, "compute.googleapis.com/resource_name", &f));
+    CHECK(pb_str_is(&f, "it-node"));
+
+    /* The entries. For each: whether it says its own log and its own
+     * resource, and what it says once the request's is read into it. */
+    static const struct {
+        const char *text, *pod, *log;
+        bool        own_name, own_resource;
+        unsigned    times;
+    } WANT[] = {
+        { "busy on stderr", "web-1", "projects/it-project/logs/stderr", false, false, 5 },
+        { "busy on stdout", "web-1", "projects/it-project/logs/stdout", true, false, 1 },
+        { "third on stderr", "db-2", "projects/it-project/logs/stderr", false, true, 1 },
+        { "third on stdout", "db-2", "projects/it-project/logs/stdout", true, true, 1 },
+        { "quiet on stdout", "api-0", "projects/it-project/logs/stdout", true, true, 1 },
+    };
+    unsigned seen[sizeof(WANT) / sizeof(WANT[0])] = { 0 };
+    unsigned total = 0, with_node = 0, own_labels = 0;
+
+    pb_field entry;
+    for (unsigned i = 0; grpc_entry(i, &entry); i++, total++) {
+        pb_field text, name, pod;
+        CHECK(pb_first(entry.data, entry.len, 3, &text));
+        own_labels += pb_first(entry.data, entry.len, 11, &f);
+        with_node  += grpc_entry_label(&entry, "compute.googleapis.com/resource_name", &f);
+
+        for (size_t w = 0; w < sizeof(WANT) / sizeof(WANT[0]); w++) {
+            if (!pb_str_is(&text, WANT[w].text))
+                continue;
+            seen[w]++;
+            CHECK(pb_first(entry.data, entry.len, 12, &f) == WANT[w].own_name);
+            CHECK(pb_first(entry.data, entry.len, 8, &f) == WANT[w].own_resource);
+            CHECK(grpc_entry_log_name(&entry, &name));
+            CHECK(pb_str_is(&name, WANT[w].log));
+            CHECK(grpc_entry_resource(&entry, &resource));
+            CHECK(pb_map_find(resource.data, resource.len, 2, "pod_name", &pod));
+            CHECK(pb_str_is(&pod, WANT[w].pod));
+        }
+    }
+    CHECK_U64(total, 9);
+    for (size_t w = 0; w < sizeof(WANT) / sizeof(WANT[0]); w++)
+        CHECK_U64(seen[w], WANT[w].times);
+    CHECK_U64(own_labels, 0);
+    CHECK_U64(with_node, 9);
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(quiet);
+    free(busy);
+    free(third);
     env_done(&e);
 }
 
@@ -17721,6 +18038,10 @@ int main(int argc, char **argv)
              scenario_gcp_drops_an_oversized_entry);
     test_run("cloud logging writes its numbers digit for digit",
              scenario_gcp_writes_its_numbers_digit_for_digit);
+    test_run("cloud logging says once what its entries share",
+             scenario_gcp_says_once_what_entries_share);
+    test_run("cloud logging size limit counts what the request says",
+             scenario_gcp_size_limit_counts_what_the_request_says);
     test_run("a quiet file is read again", scenario_a_quiet_file_is_read_again);
     test_run("a quiet sink returns its batch buffers",
              scenario_a_quiet_sink_returns_its_batch_buffers);
@@ -17754,6 +18075,8 @@ int main(int argc, char **argv)
     test_run("otlp over grpc holds unauthenticated with literal headers",
              scenario_otlp_grpc_holds_unauthenticated_with_literal_headers);
     test_run("cloud logging over grpc delivers", scenario_grpc_gcp_delivers);
+    test_run("cloud logging over grpc says once what its entries share",
+             scenario_grpc_gcp_says_once_what_entries_share);
     test_run("cloud logging over grpc severity", scenario_grpc_gcp_severity);
     test_run("cloud logging over grpc numbers", scenario_grpc_gcp_numbers);
     test_run("cloud logging over grpc httpRequest", scenario_grpc_gcp_http_request);
