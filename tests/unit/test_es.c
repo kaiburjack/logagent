@@ -262,9 +262,14 @@ static void test_item_verdicts(void)
     CHECK_U64(es_item_verdict(503), ES_ITEM_RETRY);
     CHECK_U64(es_item_verdict(504), ES_ITEM_RETRY);
 
+    /* Refused for who is asking: a role or a credential, which a
+     * configuration change fixes. Held, as the same answer to the whole
+     * request is. */
+    CHECK_U64(es_item_verdict(401), ES_ITEM_RETRY);
+    CHECK_U64(es_item_verdict(403), ES_ITEM_RETRY);
+
     /* Wrong in a way that will still be wrong. */
     CHECK_U64(es_item_verdict(400), ES_ITEM_DROP);
-    CHECK_U64(es_item_verdict(403), ES_ITEM_DROP);
     CHECK_U64(es_item_verdict(404), ES_ITEM_DROP);
     CHECK_U64(es_item_verdict(413), ES_ITEM_DROP);
     CHECK_U64(es_item_verdict(500), ES_ITEM_DROP);

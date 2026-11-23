@@ -244,6 +244,15 @@ es_item es_item_verdict(int status)
      * failure. */
     if (status == 429 || status == 502 || status == 503 || status == 504)
         return ES_ITEM_RETRY;
+    /* Not allowed to write this document's index, or the index is blocked.
+     * The same answer a refused credential gets for the whole request, for
+     * the same reason: a role is fixed by a configuration change, and the
+     * records should still be here after it. The index a document lands in
+     * comes from its namespace, so this arrives per document -- 200 for the
+     * request, 403 for the ones the role does not cover -- exactly when the
+     * operator is told to check the user's index privileges. */
+    if (status == 401 || status == 403)
+        return ES_ITEM_RETRY;
     /* Anything else is a mapping conflict or a malformed document, and it will
      * be exactly as wrong next time. Retrying it forever would wedge a sink
      * behind one bad line. */

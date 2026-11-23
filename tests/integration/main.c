@@ -4161,6 +4161,50 @@ static void scenario_gcp_numeric_payload_fields(void)
     env_done(&e);
 }
 
+/* Two keys that are different bytes and the same name once written.
+ *
+ * A byte that does not decode goes out as U+FFFD, on either transport, so
+ * "caf\xE9" and "caf\xE8" -- Latin-1 where UTF-8 was expected, or plain
+ * garbage -- are two fields to the lifter and one name in the payload. That
+ * is the repeated map key the API answers with 400 for the whole request,
+ * and one such line would cost every entry batched with it. The first one is
+ * kept, the rule everywhere else. */
+static void scenario_gcp_payload_keys_that_sanitise_alike(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"hi\",\"caf\xE9\":1,\"keep\":\"x\",\"caf\xE8\":2,"
+                  "\"caf\xEF\xBF\xBD\":3}");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    /* Once, whichever bytes the line spelled it with -- and the first. */
+    CHECK_U64(count_substr(body, "\"caf\xEF\xBF\xBD\":"), 1);
+    CHECK(strstr(body, "\"caf\xEF\xBF\xBD\":1") != nullptr);
+    CHECK(strstr(body, "\"keep\":\"x\"") != nullptr);
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 /* A line that says the same key twice.
  *
  * A logged command line is the ordinary case: `--source=a --source=b` is two
@@ -13424,6 +13468,78 @@ static bool has_key(const buf *keys, const char *want)
     return false;
 }
 
+/* The label set of every stream in a Loki push, one per line, read back off
+ * the wire: PushRequest{streams=1} / StreamAdapter{labels=1}. */
+static bool loki_stream_labels(const char *body, size_t len, buf *labels)
+{
+    buf plain = BUF_INIT;
+    if (!snappy_ref_uncompress(body, len, &plain)) {
+        buf_free(&plain);
+        return false;
+    }
+    pb_reader top;
+    pb_read_init(&top, plain.p, plain.len);
+    pb_field f;
+    bool     ok = true;
+    while (pb_read(&top, &f)) {
+        if (f.field != 1 || f.wire != PB_WIRE_LEN)
+            continue;
+        pb_reader stream;
+        pb_read_init(&stream, f.data, f.len);
+        pb_field sf;
+        while (pb_read(&stream, &sf)) {
+            if (sf.field != 1 || sf.wire != PB_WIRE_LEN)
+                continue;
+            MUST_OK(buf_append(labels, sf.data, sf.len));
+            MUST_OK(buf_putc(labels, '\n'));
+        }
+        ok = ok && pb_read_ok(&stream);
+    }
+    ok = ok && pb_read_ok(&top);
+    MUST_OK(buf_putc(labels, '\0'));
+    buf_free(&plain);
+    return ok;
+}
+
+/* A label value holding U+FFFD. It is well-formed UTF-8, and the parser Loki
+ * reads a stream's labels with refuses it all the same: it decodes a rune
+ * at a time and takes that one for a decoding failure wherever it meets it,
+ * which is a 400 for the push and a batch dropped for one value. The JSON
+ * lifter writes exactly that rune for a lone surrogate -- a string cut in
+ * the middle of an emoji -- so it folds to '_' with the bytes that do not
+ * decode at all. */
+static void scenario_loki_label_value_with_a_replacement_character(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    label_fields: [who]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"hi\",\"who\":\"ab\\ud83dcd\"}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1, 5000));
+
+    char   body[65536];
+    size_t blen = it_stub_last_body(&stub, body, sizeof(body));
+    CHECK(blen > 0);
+
+    buf labels = BUF_INIT;
+    CHECK(loki_stream_labels(body, blen, &labels));
+    CHECK(labels.p && strstr(labels.p, "who=\"ab_cd\"") != nullptr);
+    CHECK(labels.p && strstr(labels.p, "\xEF\xBF\xBD") == nullptr);
+    buf_free(&labels);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_loki_structured_metadata_keys(void)
 {
     env e;
@@ -14940,6 +15056,56 @@ static void scenario_otlp_headers(void)
     env_stop(&e);
     it_stub_stop(&stub);
     free(log);
+}
+
+/* A header line as long as a real credential. A bearer token from an identity
+ * provider runs to kilobytes, and the file is read a line at a time: taken in
+ * pieces, the header goes out cut short and the rest of the token is read as
+ * a second line that is not "Name: value" -- a 401 on every push, and a
+ * complaint about a malformed line the file does not contain. */
+static void scenario_otlp_header_longer_than_a_buffer(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512], secret[600];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+
+    /* Two and a half kilobytes of token, and a short header after it that
+     * has to arrive as itself. */
+    static char token[2501];
+    for (size_t i = 0; i < sizeof(token) - 1; i++)
+        token[i] = (char)('a' + (int)(i % 26));
+    token[sizeof(token) - 1] = '\0';
+    static char text[3000];
+    snprintf(text, sizeof(text), "authorization: Bearer %s\nx-after: still-here\n", token);
+    snprintf(secret, sizeof(secret), "%s/otlp-headers", e.root);
+    write_secret(secret, text);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  extra[900];
+    snprintf(extra, sizeof(extra), OTLP_DEFAULTS "    compression: none\n    header_file: %s\n",
+             secret);
+    otlp_config(&e, port, extra);
+    env_start_config(&e);
+
+    write_lines(log, 1, "with a long credential");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 1, 10000));
+
+    static char v[3000];
+    CHECK(it_stub_last_header(&stub, "authorization", v, sizeof(v)));
+    CHECK_U64(strlen(v), strlen("Bearer ") + sizeof(token) - 1);
+    CHECK(strncmp(v, "Bearer ", 7) == 0 && strcmp(v + 7, token) == 0);
+    CHECK(it_stub_last_header(&stub, "x-after", v, sizeof(v)));
+    CHECK_STR(v, "still-here");
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
 }
 
 #if LOGAGENT_HAVE_H2
@@ -16591,6 +16757,8 @@ int main(int argc, char **argv)
     test_run("loki holds a 401", scenario_loki_holds_a_401);
     test_run("loki holds a redirect", scenario_loki_holds_a_redirect);
     test_run("loki structured metadata keys", scenario_loki_structured_metadata_keys);
+    test_run("loki label value with a replacement character",
+             scenario_loki_label_value_with_a_replacement_character);
     test_run("stdout sink flush failure", scenario_stdout_sink_flush_failure);
     test_run("reload off flushes an open group", scenario_reload_off_flushes_an_open_group);
     test_run("truncation", scenario_truncation);
@@ -16652,6 +16820,7 @@ int main(int argc, char **argv)
              scenario_otlp_holds_a_401_with_literal_headers);
     test_run("otlp sink holds a redirect", scenario_otlp_holds_a_redirect);
     test_run("otlp sink headers", scenario_otlp_headers);
+    test_run("otlp sink header longer than a buffer", scenario_otlp_header_longer_than_a_buffer);
     test_run("es sink delivers", scenario_es_delivers);
     test_run("es sink gzips", scenario_es_gzip);
     test_run("es sink names ecs fields", scenario_es_ecs_fields);
@@ -16862,6 +17031,8 @@ int main(int argc, char **argv)
     test_run("cloud logging sends numbers as numbers",
              scenario_gcp_numeric_payload_fields);
     test_run("cloud logging duplicate payload keys", scenario_gcp_duplicate_payload_keys);
+    test_run("cloud logging payload keys that sanitise alike",
+             scenario_gcp_payload_keys_that_sanitise_alike);
     test_run("cloud logging lift_nulls", scenario_gcp_lift_nulls);
     test_run("cloud logging labels stay strings", scenario_gcp_labels_stay_strings);
     test_run("cloud logging waits for credentials", scenario_gcp_waits_for_credentials);

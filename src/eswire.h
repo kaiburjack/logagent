@@ -85,7 +85,7 @@ size_t es_index_render(const es_index *ix, const char **values, char *dst, size_
 /* What the response said about one document. */
 typedef enum {
     ES_ITEM_ACCEPTED = 0,
-    ES_ITEM_RETRY,    /* refused for load or movement; true again later */
+    ES_ITEM_RETRY,    /* refused for load, movement or a privilege; not for good */
     ES_ITEM_DROP,     /* a mapping conflict or a malformed document */
 } es_item;
 

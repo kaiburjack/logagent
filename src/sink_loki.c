@@ -380,18 +380,29 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
              * whole push over one bad byte -- the key fold below exists for
              * the same reason. Invalid sequences (and embedded NULs, which
              * would silently truncate the label) fold to '_' instead of
-             * taking the batch down. */
+             * taking the batch down.
+             *
+             * So does U+FFFD, well-formed as it is. The parser Loki reads a
+             * stream's labels with decodes a rune at a time and takes that
+             * one for a decoding failure wherever it meets it, and the JSON
+             * lifter writes it for a lone surrogate -- a string cut in the
+             * middle of an emoji is enough. */
+            size_t w = 0;
             for (size_t b = 0; b < n;) {
-                if (value[b] == '\0') {
-                    value[b++] = '_';
-                    continue;
-                }
-                size_t sl = utf8_seq_len((const unsigned char *)value + b, n - b);
-                if (sl == 0)
-                    value[b++] = '_';
-                else
+                size_t sl = value[b] ? utf8_seq_len((const unsigned char *)value + b, n - b) : 0;
+                if (sl == 0) {
+                    value[w++] = '_';
+                    b++;
+                } else if (sl == 3 && memcmp(value + b, "\xEF\xBF\xBD", 3) == 0) {
+                    value[w++] = '_';
+                    b += 3;
+                } else {
+                    memmove(value + w, value + b, sl);
+                    w += sl;
                     b += sl;
+                }
             }
+            value[w] = '\0';
             if ((v = append_label(out, cap, at, &first, ls->label_fields[f], value)) < 0)
                 return false;
             at = (size_t)v;

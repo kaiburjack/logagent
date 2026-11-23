@@ -945,10 +945,11 @@ static void es_done(void *ud, const http_response *r)
         es->auth_complained = false;
 
         if (out.retried) {
-            /* Part of the batch was refused for load. Settle what landed, hold
-             * exactly what did not, and back off before trying again: a 429 is
-             * the server asking for less, and answering it at once with the
-             * same documents is not less. */
+            /* Part of the batch was refused for load, or for a privilege the
+             * role does not have yet. Settle what landed, hold exactly what
+             * did not, and back off before trying again: a 429 is the server
+             * asking for less, and answering it at once with the same
+             * documents is not less. */
             metric_add(es->m_rejected, out.retried);
             batch_settled(es, es->verdict);
             log_warn("sink %s: Elasticsearch took %u of %u document(s) and asked for %u again "

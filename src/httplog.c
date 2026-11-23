@@ -118,8 +118,14 @@ field_mask httplog_slots(const record *r, httplog_val *slot)
                                    f.val[0] >= '1' && f.val[0] <= '5';
                               break;
             case HTTPLOG_REQ_SIZE:
-            case HTTPLOG_RESP_SIZE:
-            case HTTPLOG_LATENCY_MS: ok = all_digits(f.val, f.val_len); break;
+            case HTTPLOG_RESP_SIZE: ok = all_digits(f.val, f.val_len); break;
+            /* A latency travels as a Duration, and a Duration ends at ten
+             * thousand years: 315,576,000,000 seconds, fifteen digits of
+             * milliseconds. Fourteen digits are inside it whatever they are,
+             * and past it a receiver refuses the request the value arrived
+             * in, with every other entry in it. Longer than that it is not
+             * a latency anybody measured, and stays the field it was. */
+            case HTTPLOG_LATENCY_MS: ok = f.val_len <= 14 && all_digits(f.val, f.val_len); break;
             default: break; /* the string fields are whatever they are */
             }
             if (!ok)

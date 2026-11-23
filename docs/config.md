@@ -972,6 +972,7 @@ time:
 |---|---|
 | `200`, `201`, `409` | delivered, and the record is released |
 | `429`, `502`, `503`, `504` | held, and sent again after a backoff |
+| `401`, `403` | held the same way: the role does not cover that document's index, or the index is blocked, and either is fixed by a change the records should still be here after |
 | anything else | dropped and counted, with the error type in the log |
 
 A document refused for load is **not lost and not counted as dropped**; it leads

@@ -188,6 +188,29 @@ static void test_values_are_checked(void)
         check_slot(s2, HTTPLOG_LATENCY_MS, nullptr);
         record_release(r);
     }
+
+    /* A latency is sent as a Duration, which ends at ten thousand years.
+     * Fourteen digits of milliseconds are inside that and are taken; a
+     * fifteenth may not be, and such a value stays an ordinary field rather
+     * than become one a receiver refuses the whole request over. */
+    const log_field slow[] = { F("status", "200"), F("duration_ms", "99999999999999") };
+    r = rec_with(slow, 2);
+    CHECK(r != nullptr);
+    if (r) {
+        httplog_val s3[HTTPLOG_COUNT] = { { nullptr, 0 } };
+        CHECK_U64(low64(httplog_slots(r, s3)), 3);
+        check_slot(s3, HTTPLOG_LATENCY_MS, "99999999999999");
+        record_release(r);
+    }
+    const log_field absurd[] = { F("status", "200"), F("duration_ms", "999999999999999") };
+    r = rec_with(absurd, 2);
+    CHECK(r != nullptr);
+    if (r) {
+        httplog_val s4[HTTPLOG_COUNT] = { { nullptr, 0 } };
+        CHECK_U64(low64(httplog_slots(r, s4)), 1); /* only the status */
+        check_slot(s4, HTTPLOG_LATENCY_MS, nullptr);
+        record_release(r);
+    }
 }
 
 /* Both spellings of a slot exist because different proxies write different

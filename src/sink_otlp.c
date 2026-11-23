@@ -79,6 +79,11 @@ static constexpr unsigned OTLP_BACKOFF_BASE = 500u;
 static constexpr unsigned OTLP_BACKOFF_MAX  = 30000u;
 static constexpr int OTLP_COMPLAIN_EVERY    = 10;
 
+/* The longest line a header file may hold. A bearer token from an identity
+ * provider runs to a few kilobytes; past sixteen no receiver takes the
+ * header it would make. */
+static constexpr size_t OTLP_HEADER_LINE_MAX = 16u * 1024u;
+
 /* An attribute value past this is cut on a UTF-8 boundary. Same reasoning as
  * the Elasticsearch sink's: a runaway field should cost its own value and not
  * the batch it travels in. */
@@ -271,11 +276,25 @@ static bool load_headers(otlp_sink *os)
     char    *names[SINK_MAX_HEADERS]  = { 0 };
     char    *values[SINK_MAX_HEADERS] = { 0 };
     uint32_t count                    = 0;
-    char     line[2048];
-    bool     ok = true;
+    /* Read whole, whatever its length: a bearer token from an identity
+     * provider runs to kilobytes, and a line taken in pieces is a
+     * credential cut short and its remainder read as a line of its own --
+     * a 401 on every push, and a complaint about a malformed line that the
+     * file does not contain. */
+    char  *line     = nullptr;
+    size_t line_cap = 0;
+    bool   ok       = true;
 
-    while (count < SINK_MAX_HEADERS && fgets(line, sizeof(line), f)) {
+    while (count < SINK_MAX_HEADERS && getline(&line, &line_cap, f) >= 0) {
         size_t n = strlen(line);
+        if (n > OTLP_HEADER_LINE_MAX) {
+            /* Past what any receiver takes in one header. Sent, it would be
+             * refused; cut, it would be a different credential. */
+            log_warn("sink %s: %s has a line longer than %zu bytes; keeping the headers in hand",
+                     os->base.name, os->header_file, OTLP_HEADER_LINE_MAX);
+            ok = false;
+            break;
+        }
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
             line[--n] = '\0';
         if (n == 0 || line[0] == '#')
@@ -301,9 +320,10 @@ static bool load_headers(otlp_sink *os)
 
     /* A header past the limit would otherwise be a credential that is simply
      * not sent, which looks exactly like one that is wrong. Say so. */
-    if (ok && count == SINK_MAX_HEADERS && fgets(line, sizeof(line), f))
+    if (ok && count == SINK_MAX_HEADERS && getline(&line, &line_cap, f) >= 0)
         log_warn("sink %s: %s has more than %d headers; the rest are not being sent",
                  os->base.name, os->header_file, SINK_MAX_HEADERS);
+    free(line);
     fclose(f);
 
     /* Built whole and swapped in, so a failure part-way leaves the previous

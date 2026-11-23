@@ -686,6 +686,70 @@ static int encode_labels(gcp_sink *gs, buf *b, const record *r, field_mask mask)
     return buf_puts_lit(b, "}");
 }
 
+/* Whether two names are one name once they are written. Both transports
+ * put U+FFFD where a byte does not decode -- the JSON escaper and
+ * put_text_pb -- so two keys that differ only in such bytes go out spelled
+ * alike, and so does a key that says U+FFFD outright beside one that merely
+ * decodes to it. */
+static bool same_name_as_sent(const char *a, size_t an, const char *b, size_t bn)
+{
+    static const unsigned char REPLACEMENT[] = "\xEF\xBF\xBD";
+    const unsigned char       *p = (const unsigned char *)a;
+    const unsigned char       *q = (const unsigned char *)b;
+    size_t                     i = 0, j = 0;
+
+    while (i < an && j < bn) {
+        size_t               sa = utf8_seq_len(p + i, an - i);
+        size_t               sb = utf8_seq_len(q + j, bn - j);
+        const unsigned char *ua = sa ? p + i : REPLACEMENT;
+        const unsigned char *ub = sb ? q + j : REPLACEMENT;
+        size_t               la = sa ? sa : 3, lb = sb ? sb : 3;
+        if (la != lb || memcmp(ua, ub, la) != 0)
+            return false;
+        i += sa ? sa : 1;
+        j += sb ? sb : 1;
+    }
+    return i == an && j == bn;
+}
+
+static bool past_ascii(const char *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)s[i] >= 0x80)
+            return true;
+    return false;
+}
+
+/* Whether an earlier field of this record already went into the payload
+ * under the name the one at `idx` would be written as.
+ *
+ * The lift keeps one field per name and compares the bytes as they were
+ * read, where "caf\xE9" and "caf\xE8" are two names. Written, they are
+ * both "caf" and U+FFFD -- and a payload is a Struct, whose fields are a
+ * map: the API refuses a repeated key with 400, for the whole request and
+ * not for the entry that carried it, so one line with two such keys costs
+ * every entry in its batch. The first one wins, as it does at the lift.
+ *
+ * Only a name with a byte past ASCII can meet another this way: everything
+ * below 0x80 is written as it is or escaped one-to-one. So the ordinary
+ * record pays one scan of each key and nothing else. */
+static bool name_already_sent(const record *r, field_mask consumed, unsigned idx,
+                              const log_field *f)
+{
+    if (!past_ascii(f->key, f->key_len))
+        return false;
+    record_field_iter it;
+    log_field         e;
+    unsigned          i = 0;
+    for (record_fields_begin(r, &it); i < idx && record_field_next(&it, &e); i++) {
+        if (field_mask_get(consumed, i) || e.key_len == 0 || !past_ascii(e.key, e.key_len))
+            continue;
+        if (same_name_as_sent(e.key, e.key_len, f->key, f->key_len))
+            return true;
+    }
+    return false;
+}
+
 /* A record with fields lifted out of a JSON payload becomes a jsonPayload, so
  * that Cloud Logging indexes them and the log viewer shows them as fields
  * rather than as one long string. Everything else is a textPayload.
@@ -727,6 +791,8 @@ static int encode_payload(buf *b, const record *r, field_mask consumed, bool lif
         /* The message was lifted into r->msg already; a field of the same name
          * would silently replace it, since a later key wins in JSON. */
         if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
+            continue;
+        if (name_already_sent(r, consumed, idx, &f))
             continue;
         if (buf_puts_lit(b, ",") != 0 || put_json_str(b, f.key, f.key_len) != 0)
             return -1;
@@ -1147,6 +1213,8 @@ static int encode_payload_pb(buf *b, const record *r, field_mask consumed, bool 
         /* Same reason as the JSON path: a map with the key twice is a map
          * whose value depends on which one the server keeps. */
         if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
+            continue;
+        if (name_already_sent(r, consumed, idx, &f))
             continue;
         if (encode_struct_field_pb(b, f.key, f.key_len, f.val, f.val_len, lift_nulls) != 0)
             return -1;
