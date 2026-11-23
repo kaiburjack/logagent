@@ -2210,7 +2210,16 @@ its inode:
 | named by no position, on a node whose position file exists | byte zero, whichever way `start_position` is set: a new container, or one being read when the agent was killed |
 | named by no position, on a node with no position file at all | `start_position` decides — `end` leaves the backlog already on the node alone, `beginning` reads it |
 | rotated away — `0.log.<timestamp>` whose inode a position names, with bytes past it | its position to its end, then closed: the tail the agent was owed when the file rotated, whether it rotated while the agent was down or while it was behind |
-| rotated away, and no position names it at all | byte zero — a file written and rotated entirely while nothing was watching, which is what two rotations in one outage leaves behind. It passes the same filters a new file does, since nothing ever decided about this one |
+| rotated away, and no position names it at all | byte zero — a file written and rotated entirely while nothing was watching, which is what two rotations in one outage leaves behind |
+| rotated away, and marked rather than positioned | nowhere: the rules were discarding everything from it when it was the log, or it was already on the node at the first start, where nothing can say whether it was ever read — and nothing in it is owed |
+
+A rotated file is read for a container that would be read now, and only for one. The input
+filter and the rules are asked about it what they are asked about a live log: a container the
+filter excludes keeps its position and is left alone until the filter lets it back in, and one
+whose records the rules discard has the position replaced by a mark, the same trade a live log
+makes. A rotation is the log's name and the kubelet's timestamp — `0.log.20260821-120000`. The
+`.tmp` the kubelet compresses an older rotation into, and the `.gz` it becomes, are not logs
+and are not opened.
 
 The kubelet renames a log rather than copying it, so the inode is the same file under a new
 name; the position follows it there, and a restart drains what was owed. The position is kept
@@ -2227,6 +2236,12 @@ in the file has already been delivered, so reading it again ships all of it a se
 a replay is not merely duplication. Loki refuses entries older than `reject_old_samples_max_age`
 with HTTP 400, so replaying a file that spans hours arrives as a batch of rejections and a drop
 count, not as duplicates.
+
+A position file that is there and cannot be opened is not a fresh node. Only a missing file
+says nothing was ever collected here; one that exists and is unreadable — a permission somebody
+changed, a descriptor table that was full at that moment — holds positions this start cannot
+have. The agent says so at `error`, reads every file from its start rather than skipping to its
+end, and leaves the file as it is, so that a later start can still read it.
 
 `logagent_file_shrinks_total` counts it, and every such file says so at `warn`:
 

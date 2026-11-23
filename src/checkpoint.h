@@ -27,7 +27,10 @@
 
 typedef struct checkpoint checkpoint;
 
-/* Loads an existing position file; a missing file is not an error. */
+/* Loads an existing position file; a missing file is not an error, and is
+ * the only thing that says this node was never collected. One that is there
+ * and cannot be opened leaves the table empty, counts as having existed, and
+ * is never written over. */
 checkpoint *checkpoint_open(const char *path);
 void        checkpoint_close(checkpoint *cp);
 
@@ -99,9 +102,20 @@ void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
 bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                         const char *path);
 
+/* The same question about a file found under a rotated name: whether its
+ * inode carries a mark, recorded under that name or under the one it had
+ * before the rename. A marked file that rotated is one nothing is owed from
+ * -- what it holds was being discarded on purpose, or was on the node before
+ * anything collected here -- and the mark is what keeps it from reading as a
+ * rotation nobody ever saw. */
+bool checkpoint_skipped_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                                const char *path);
+
 /* Drops entries whose file no longer exists at the recorded path, or no longer
  * has the recorded inode, or has its number but not its birth -- a new file
- * given the number -- so the file cannot grow without bound. */
+ * given the number -- so the file cannot grow without bound. An entry whose
+ * inode a rotation moved to another name in the same directory is kept, and
+ * renamed after it. */
 void checkpoint_gc(checkpoint *cp);
 
 

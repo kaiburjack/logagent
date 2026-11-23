@@ -597,6 +597,33 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
     return true;
 }
 
+/* Settles bytes that were read and will never be an entry: the rest of a
+ * line that was cut at max_line_bytes. The record made from its head ends
+ * where the cut was made, so its acknowledgement moves the position to the
+ * middle of the line and no further; whatever comes next moves it on, but
+ * when nothing does -- the last line of a file that went quiet, or of one
+ * that rotated -- the position rests inside the line, and a restart reads
+ * the discarded rest of it as lines of its own, where a rotated file is
+ * taken for one with bytes still owed on every scan.
+ *
+ * An in-flight slot taken and released at once is how bytes dropped on
+ * purpose are acknowledged everywhere else, and it keeps them in order
+ * behind the record they follow. False when the ring has no room: the
+ * caller leaves the span unconsumed and comes back. A fragment still open
+ * on either stream holds the position back here as it does for an entry. */
+static bool settle_discarded(source *src, uint64_t end)
+{
+    uint64_t safe = end;
+    for (int pi = 0; pi < 2; pi++)
+        if (src->partial_active[pi] && src->partial_start[pi] < safe)
+            safe = src->partial_start[pi];
+    uint64_t seq;
+    if (!source_track(src, safe, &seq))
+        return false;
+    source_ack(src, seq);
+    return true;
+}
+
 /* Converts a span of bytes into records: every complete line in base[0..len),
  * and the cut of an over-long one. `at` is the file offset of base[0], which
  * is what the checkpoint records. Returns false when emission was refused, in
@@ -648,6 +675,10 @@ static bool split_lines(tailer *t, source *src, const char *base, size_t len, ui
         size_t consumed = line_len + 1;
 
         if (src->skipping) {
+            if (!settle_discarded(src, at + off + consumed)) {
+                ok = false;
+                break;
+            }
             src->skipping = false;
             off += consumed;
             continue;

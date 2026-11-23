@@ -106,8 +106,23 @@ static void load(checkpoint *cp)
 {
     FILE *f = fopen(cp->path, "re");
     if (!f) {
-        if (errno != ENOENT)
-            log_warn("checkpoint: cannot read %s: %s", cp->path, strerror(errno));
+        if (errno != ENOENT) {
+            /* There, and not readable: a node that has been collected before,
+             * whose positions this start cannot have. Only a file that does
+             * not exist says nothing was ever collected here -- read as that,
+             * a permission somebody changed or a descriptor table that was
+             * full for a moment starts every file at its end and skips what
+             * was written while the agent was down, and the first flush then
+             * replaces the positions a later start could have read. So the
+             * files are read from the start, which is a replay and not a
+             * loss, and the file is left as it is. */
+            log_error("checkpoint: cannot read %s: %s; its positions are not loaded, every "
+                      "file is read from its start, and the file will not be written over",
+                      cp->path, strerror(errno));
+            cp->existed         = true;
+            cp->load_incomplete = true;
+            return;
+        }
         /* Dirty so that the first flush creates the file even with nothing in
          * it. Its mere existence tells the next start that this node has been
          * collected before, which is what stops a crash from being mistaken
@@ -349,6 +364,14 @@ bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t bir
     return e && e->skip && e->path && path && strcmp(e->path, path) == 0;
 }
 
+bool checkpoint_skipped_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+                                const char *path)
+{
+    const cp_entry *e = find(cp, dev, ino, birth);
+    return e && e->skip && e->path && path &&
+           (strcmp(e->path, path) == 0 || rotated_from(e->path, path));
+}
+
 /* Where an entry's inode went when its path stopped pointing at it: the same
  * directory, under the recorded name with a rotation suffix. The kubelet
  * renames a log rather than copying it, so the inode is the same and the name
@@ -409,21 +432,22 @@ void checkpoint_gc(checkpoint *cp)
                 continue;
             }
         }
-        /* The path points somewhere else now. A position whose inode lives on
-         * under a rotated name follows it there: that is a file the agent had
-         * not finished with when it rotated, and the position is what a
-         * restart drains it from. A skip mark does not follow -- it was about
-         * the name, and the name has moved on to a file the rules may deliver
-         * from. */
-        if (!cp->entries[i].skip) {
-            char *moved = rotated_name_of(&cp->entries[i]);
-            if (moved) {
-                free(cp->entries[i].path);
-                cp->entries[i].path = moved;
-                followed++;
-                i++;
-                continue;
-            }
+        /* The path points somewhere else now. An entry whose inode lives on
+         * under a rotated name follows it there, position and mark alike. A
+         * position is a file the agent had not finished with when it rotated,
+         * and what a restart drains it from. A mark is a file nothing was
+         * wanted from, and has to stay on the record for as long as the file
+         * does: a rotated file with no entry at all reads as one nobody ever
+         * saw, and is owed from its first byte. The name it left behind
+         * belongs to a new file with a number of its own, which this entry
+         * does not answer for. */
+        char *moved = rotated_name_of(&cp->entries[i]);
+        if (moved) {
+            free(cp->entries[i].path);
+            cp->entries[i].path = moved;
+            followed++;
+            i++;
+            continue;
         }
         /* The inode is gone: this position can never be useful again. */
         free(cp->entries[i].path);
@@ -433,7 +457,7 @@ void checkpoint_gc(checkpoint *cp)
     }
     if (removed || followed) {
         cp->dirty = true;
-        log_debug("checkpoint: dropped %u stale position(s), followed %u to a rotated name",
+        log_debug("checkpoint: dropped %u stale entr(ies), followed %u to a rotated name",
                   removed, followed);
     }
 }

@@ -598,10 +598,11 @@ static void test_lookup_follows_a_rotated_name(void)
 }
 
 /* The collector follows an inode to its rotated name rather than dropping the
- * position with the name, writes it out under the new name so a restart finds
- * it there, and drops it once the file itself is gone. A skip mark does not
- * follow: it was about the name, which has moved on to a file the rules may
- * deliver from. */
+ * entry with the name, writes it out under the new name so a restart finds
+ * it there, and drops it once the file itself is gone. A skip mark follows
+ * the same way: it says nothing in the file is owed, and a rotated file with
+ * no entry at all reads as one nobody ever saw. The name it left belongs to
+ * a new file, which the mark does not answer for. */
 static void test_gc_follows_a_rotation(void)
 {
     char path[512];
@@ -650,7 +651,9 @@ static void test_gc_follows_a_rotation(void)
     CHECK_U64(off, 4);
     CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, current, &off));
     CHECK(!checkpoint_skipped(cp, st_m.st_dev, st_m.st_ino, 0, marked));
-    CHECK(!checkpoint_skipped(cp, st_m.st_dev, st_m.st_ino, 0, marked_rotated));
+    CHECK(checkpoint_skipped_rotated(cp, st_m.st_dev, st_m.st_ino, 0, marked_rotated));
+    /* A mark is not a position, under either name. */
+    CHECK(!checkpoint_lookup_rotated(cp, st_m.st_dev, st_m.st_ino, 0, marked_rotated, &off));
 
     /* Under the new name on disk, which is where the next start looks. */
     CHECK_U64(checkpoint_flush(cp), 0);
@@ -660,16 +663,84 @@ static void test_gc_follows_a_rotation(void)
     if (cp) {
         CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, rotated, &off));
         CHECK_U64(off, 4);
+        CHECK(checkpoint_skipped_rotated(cp, st_m.st_dev, st_m.st_ino, 0, marked_rotated));
 
-        /* The kubelet deletes it in the end, and the position goes with it. */
+        /* The kubelet deletes them in the end, and the entries go with them. */
         unlink(rotated);
+        unlink(marked_rotated);
         checkpoint_gc(cp);
         CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, rotated, &off));
+        CHECK(!checkpoint_skipped_rotated(cp, st_m.st_dev, st_m.st_ino, 0, marked_rotated));
         checkpoint_close(cp);
     }
 
     unlink(marked_rotated);
     rmdir(dir);
+    scratch_done(path);
+}
+
+/* A mark answers for its file under the name it was recorded at and under
+ * that name with a rotation suffix, before the collector has renamed it --
+ * and for no other file that happens to carry the number. */
+static void test_a_mark_answers_for_the_rotated_name(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    checkpoint_skip(cp, 64, 100, 0, PATH_A);
+    update_at(cp, PATH_B, 64, 101, 17);
+
+    CHECK(checkpoint_skipped_rotated(cp, 64, 100, 0, PATH_A));
+    CHECK(checkpoint_skipped_rotated(cp, 64, 100, 0, PATH_A ".20260821-120000"));
+    CHECK(!checkpoint_skipped_rotated(cp, 64, 100, 0, PATH_A "2"));
+    CHECK(!checkpoint_skipped_rotated(cp, 64, 100, 0, PATH_B ".20260821-120000"));
+    /* A position is not a mark. */
+    CHECK(!checkpoint_skipped_rotated(cp, 64, 101, 0, PATH_B ".20260821-120000"));
+    CHECK(!checkpoint_skipped_rotated(cp, 64, 999, 0, PATH_A));
+
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* Only a file that is not there says this node was never collected. One that
+ * is there and cannot be opened -- a permission somebody changed, a
+ * descriptor table that was full -- holds positions this start cannot have:
+ * taken for a first run, every log would start at its end and what was
+ * written while the agent was down would be skipped, and the first flush
+ * would write an empty table over the positions a later start could read. */
+static void test_an_unreadable_file_is_not_a_first_run(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    /* A link to itself: there, and impossible to open, whoever asks. */
+    CHECK(symlink(path, path) == 0);
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    CHECK(checkpoint_existed(cp));
+
+    update_at(cp, PATH_A, 64, 100, 4096);
+    CHECK(checkpoint_flush(cp) != 0);
+    struct stat st;
+    CHECK(lstat(path, &st) == 0 && S_ISLNK(st.st_mode)); /* left as it was */
+    checkpoint_close(cp);
+
+    /* A file that does not exist is still the first run it always was. */
+    unlink(path);
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        CHECK(!checkpoint_existed(cp));
+        CHECK_U64(checkpoint_flush(cp), 0);
+        checkpoint_close(cp);
+    }
     scratch_done(path);
 }
 
@@ -712,6 +783,10 @@ static void test_forget_drops_a_position(void)
 void suite_checkpoint(void)
 {
     test_run("checkpoint/roundtrip", test_roundtrip);
+    test_run("checkpoint/unreadable_file_is_not_a_first_run",
+             test_an_unreadable_file_is_not_a_first_run);
+    test_run("checkpoint/mark_answers_for_the_rotated_name",
+             test_a_mark_answers_for_the_rotated_name);
     test_run("checkpoint/empty_file_is_written", test_empty_file_is_written);
     test_run("checkpoint/skip_survives_a_reload", test_skip_survives_a_reload);
     test_run("checkpoint/skip_replaces_a_position", test_skip_replaces_a_position);

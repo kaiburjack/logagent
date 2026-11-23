@@ -757,63 +757,101 @@ static void adopt_identity_of_the_log_it_was(source *src, const char *path)
     src->pod = id;
 }
 
-/* A rotated log that is still plain text: "0.log.20260821-120000". Once the
- * kubelet compresses one it is a different file with a different inode, and
- * nothing the position file says can be about it. */
+/* A rotated log that is still plain text: "0.log.20260821-120000", the log's
+ * name and the kubelet's timestamp, digits and a dash and nothing after them.
+ * The shape is asked for rather than the exceptions listed, because the
+ * directory holds more than rotations. The kubelet compresses the previous
+ * one into "0.log.<timestamp>.tmp" and renames that to ".gz" when it is
+ * done, and the temporary file is a new inode no position names, appearing
+ * under a name that says ".log." -- read as a rotation nobody ever saw, it
+ * is gzip shipped as log lines. Once compressed, a rotation is a different
+ * file with a different inode, and nothing the position file says can be
+ * about it. */
 static bool is_rotated_log(const char *name)
 {
-    size_t      n   = strlen(name);
     const char *dot = strstr(name, ".log.");
-    return dot && dot[5] != '\0' && !(n > 3 && memcmp(name + n - 3, ".gz", 3) == 0);
+    if (!dot || dot[5] == '\0')
+        return false;
+    for (const char *p = dot + 5; *p; p++)
+        if (!((*p >= '0' && *p <= '9') || *p == '-'))
+            return false;
+    return true;
 }
 
-/* A rotated file the position file names, with bytes past its position: one
- * the agent was reading when it rotated and had not finished with by the time
- * it last wrote its positions -- because it was down for the rotation, or
- * behind on the file, or stopped with the tail still owed. It is adopted as
- * what it is, a retired file: read from its position to its end, held for the
- * linger, closed, and its position dropped. Nothing else about it is decided
- * afresh -- the filters and rules said yes to it when it was 0.log, and what
- * it holds was owed to a sink then. */
+/* A rotated file with bytes nobody has delivered: one the position file
+ * names, with bytes past its position -- the agent was reading it when it
+ * rotated and had not finished with it by the time it last wrote its
+ * positions, because it was down for the rotation, or behind on the file, or
+ * stopped with the tail still owed -- or one no entry names at all, written
+ * and rotated away while nothing was watching. It is adopted as what it is,
+ * a retired file: read from where it stands to its end, held for the linger,
+ * and closed.
+ *
+ * What it is owed, it is owed as the container's log, so the container has
+ * to be one that is read now. The filters and the rules are asked what they
+ * are asked about a 0.log, and answer the same way: a container the input
+ * filter excludes keeps its position and is left alone until the filter
+ * lets it back in, and one whose records the rules discard trades its
+ * position for a mark, because what the file holds was thrown away on
+ * purpose and stays thrown away. */
 static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
 {
     if (find_source(w, st->st_dev, st->st_ino, nullptr))
         return; /* being drained through the descriptor already held */
 
+    uint64_t birth = path_birth_ns(path);
+
+    /* A mark stands where a position would: nothing in this file is owed. */
+    if (checkpoint_skipped_rotated(w->cp, st->st_dev, st->st_ino, birth, path))
+        return;
+
     uint64_t offset;
-    if (!checkpoint_lookup_rotated(w->cp, st->st_dev, st->st_ino, path_birth_ns(path), path,
-                                   &offset)) {
-        /* No position for it at all. On a file written by a version that
+    bool     named = checkpoint_lookup_rotated(w->cp, st->st_dev, st->st_ino, birth, path, &offset);
+    if (!named) {
+        /* No entry for it at all. On a file written by a version that
          * records a drained rotation, that means this file was never read:
          * the agent was down across two rotations and this is the one in the
          * middle, whole and owed. Read it from the start.
          *
          * Only then. Without such a file -- a fresh node, or one whose
          * positions an older version wrote -- a missing entry also describes
-         * a file that was read to its end, and reading those again would
-         * replay every retained rotation on the node. */
-        if (!checkpoint_existed(w->cp) || !checkpoint_records_drained(w->cp))
+         * a file that was read to its end, or one that was on the node
+         * before anything collected here, and reading those would replay
+         * every retained rotation on the node. They are left alone, and
+         * marked: the positions file this start writes is one that makes a
+         * missing entry mean "never read", and without the mark the next
+         * start would find these files with no entry and take them for
+         * exactly that. */
+        if (!checkpoint_existed(w->cp) || !checkpoint_records_drained(w->cp)) {
+            checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
             return;
+        }
         offset = 0;
-        /* And it has to pass what a new file passes. adopt_rotated otherwise
-         * decides nothing afresh, because the filters said yes to the file
-         * when it was 0.log -- but this one they were never asked about. */
-        char        base[PATH_MAX];
-        pod_identity id = { 0 };
-        if (unrotated_name(path, base, sizeof(base)))
-            source_parse_path(base, &id);
-        bool no = (w->cfg.routes_nowhere &&
-                   w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &id)) ||
-                  (w->cfg.accept && w->cfg.accept(w->cfg.accept_ud, &id) != FILTER_ACCEPT);
-        pod_identity_free(&id);
-        if (no)
-            return;
-        log_info("watcher: %s was never read -- rotated away while nothing was watching; "
-                 "reading it from the start",
-                 path);
     }
     if (offset >= (uint64_t)st->st_size)
         return; /* nothing owed; the collector drops the position with the file */
+
+    char         base[PATH_MAX];
+    pod_identity id = { 0 };
+    if (unrotated_name(path, base, sizeof(base)))
+        source_parse_path(base, &id);
+    bool unroutable =
+        w->cfg.routes_nowhere && w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &id);
+    filter_result verdict = FILTER_ACCEPT;
+    if (!unroutable && w->cfg.accept)
+        verdict = w->cfg.accept(w->cfg.accept_ud, &id);
+    pod_identity_free(&id);
+    if (unroutable || verdict == FILTER_SUPPRESS) {
+        checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
+        return;
+    }
+    if (verdict != FILTER_ACCEPT)
+        return;
+
+    if (!named)
+        log_info("watcher: %s was never read -- rotated away while nothing was watching; "
+                 "reading it from the start",
+                 path);
 
     if (w->count >= w->cfg.max_open_files) {
         metric_inc(w->m.limit_hits);

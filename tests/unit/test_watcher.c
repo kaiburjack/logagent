@@ -59,6 +59,9 @@ typedef struct {
     /* How long a retired file is held open after its last byte; the
      * watcher's default of a minute when zero. */
     uint64_t linger_ms;
+    /* Whether the watcher is given an input filter and a routing check to
+     * ask: the two below, which answer for the one container there is. */
+    bool filtered;
     struct {
         source  *src;
         uint64_t seq;
@@ -93,6 +96,26 @@ static bool collect(void *ud, const entry *e)
         }
     }
     return true;
+}
+
+/* What the input filter and the rules say about the container right now,
+ * for the cases where they change their mind about one whose log has
+ * rotated. */
+static filter_result g_verdict;
+static bool          g_unroutable;
+
+static filter_result verdict_now(void *ud, const pod_identity *id)
+{
+    (void)ud;
+    (void)id;
+    return g_verdict;
+}
+
+static bool unroutable_now(void *ud, const pod_identity *id)
+{
+    (void)ud;
+    (void)id;
+    return g_unroutable;
 }
 
 /* The sinks catch up: everything held is acknowledged. */
@@ -229,8 +252,22 @@ static void env_open(env *v, bool start_at_end)
         .iteration_budget  = 1u << 20,
         .rotated_linger_ms = v->linger_ms ? v->linger_ms : 60000,
     };
+    if (v->filtered) {
+        cfg.accept         = verdict_now;
+        cfg.routes_nowhere = unroutable_now;
+    }
     v->w = watcher_new(v->loop, &cfg, v->cp, collect, v);
     CHECK(v->w != nullptr);
+}
+
+/* The agent stops and comes back: the positions as it last wrote them, and a
+ * new watcher over the same tree. */
+static void env_restart(env *v, bool start_at_end)
+{
+    watcher_checkpoint(v->w);
+    watcher_free(v->w);
+    checkpoint_close(v->cp);
+    env_open(v, start_at_end);
 }
 
 /* One turn of what the agent does: let inotify report whatever was written,
@@ -542,6 +579,211 @@ static void test_a_rotated_file_keeps_its_identity(void)
     env_done(&v);
 }
 
+/* The kubelet compresses the rotation before last into "<name>.tmp" and
+ * renames that to ".gz" when it is done. Neither is a log: the temporary
+ * file is a new inode no position names, under a name that says ".log.",
+ * and read as a rotation nobody ever saw it is gzip shipped as log lines. */
+static void test_the_kubelets_other_files_are_not_rotations(void)
+{
+    env v;
+    env_init(&v);
+
+    char tmp[400], gz[400], odd[400];
+    snprintf(tmp, sizeof(tmp), "%s.20260821-120000.tmp", v.log);
+    snprintf(gz, sizeof(gz), "%s.20260820-120000.gz", v.log);
+    snprintf(odd, sizeof(odd), "%s.20260819-120000.bak", v.log);
+    /* Lines the tailer would read happily, so a file that is adopted shows. */
+    append_lines(tmp, "tmp", 1, 3);
+    append_lines(gz, "gz", 1, 3);
+    append_lines(odd, "odd", 1, 3);
+    record_nothing_v2(&v); /* a missing entry means "never read" */
+
+    env_open(&v, true);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+
+    /* The temporary file grows while the kubelet writes it, and is renamed. */
+    append_lines(tmp, "tmp", 4, 6);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+    CHECK_U64(watcher_source_count(v.w), 0);
+
+    env_done(&v);
+}
+
+/* A rotation that was on the node before anything collected here is backlog,
+ * and start_position: end leaves it alone -- on the first start and on every
+ * start after it. The first one finds no position file and skips the file;
+ * the positions it then writes are the kind that make a missing entry mean
+ * "never read", so the file has to be on that record as settled, or the
+ * second start ships it whole. */
+static void test_a_rotation_from_before_the_first_start_stays_unread(void)
+{
+    env v;
+    env_init(&v);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    append_lines(rotated, "backlog", 1, 3);
+    append_lines(v.log, "old", 1, 2);
+
+    env_open(&v, true); /* no position file: a fresh node */
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+
+    env_restart(&v, true);
+    CHECK(checkpoint_existed(v.cp));
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+    CHECK(!has_message(&v, "backlog-1"));
+
+    /* And what the container writes from here on is read as ever. */
+    append_lines(v.log, "fresh", 1, 2);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK(has_message(&v, "fresh-2"));
+
+    env_done(&v);
+}
+
+/* A container the input filter stops is not read while the filter says no,
+ * and its log rotating changes nothing about that: the rotated file holds
+ * bytes past the position the container was stopped at, which is what a
+ * drain looks for, and they are exactly what the filter is there to keep
+ * out. The position is kept, so the day the filter lets the container back
+ * in, it resumes where it stopped. */
+static void test_a_filtered_containers_rotation_is_not_drained(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+
+    append_lines(v.log, "kept", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    g_verdict = FILTER_REJECT;
+    watcher_scan(v.w);
+    pump(&v);
+
+    append_lines(v.log, "excluded", 1, 3);
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(!has_message(&v, "excluded-1"));
+
+    g_verdict = FILTER_ACCEPT;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 6);
+    CHECK(has_message(&v, "excluded-1"));
+    CHECK(has_message(&v, "excluded-3"));
+    CHECK_U64((uint64_t)count_message(&v, "kept-1"), 1);
+
+    g_verdict = FILTER_ACCEPT;
+    env_done(&v);
+}
+
+/* A rule that discards everything a container writes takes the file's
+ * position and leaves a mark, so that lifting the rule does not deliver the
+ * backlog it was discarding. The mark has to hold when the file rotates
+ * while the rule is in force: through the rename, through the collector's
+ * pass over the table, and through a restart. Without it the rotated file
+ * has no entry, reads as one nobody ever saw, and is shipped from its first
+ * byte -- what was delivered before the rule a second time, and what the
+ * rule discarded for the first. */
+static void test_a_discarded_containers_rotation_stays_discarded(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    append_lines(v.log, "wanted", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    g_unroutable = true;
+    watcher_scan(v.w);
+    pump(&v);
+
+    append_lines(v.log, "discarded", 1, 3);
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    checkpoint_gc(v.cp);
+
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    g_unroutable = false;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(!has_message(&v, "discarded-1"));
+    CHECK_U64((uint64_t)count_message(&v, "wanted-1"), 1);
+
+    env_done(&v);
+}
+
+/* A line longer than max_line_bytes is cut: its head ships as a record and
+ * the rest is discarded up to its newline. The record ends where the cut was
+ * made, so its acknowledgement alone leaves the position in the middle of
+ * the line -- and when the line is the last thing in the file, nothing else
+ * moves it. The discarded rest is settled when its newline arrives, so the
+ * position a restart resumes from is the start of whatever comes next. */
+static void test_the_discarded_rest_of_a_long_line_is_settled(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+
+    append_lines(v.log, "before", 1, 1);
+    FILE *f = fopen(v.log, "ae");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs(TS " stdout F ", f);
+        for (int i = 0; i < 20000; i++) /* max_line_bytes here is 8192 */
+            fputc('x', f);
+        fputc('\n', f);
+        fclose(f);
+    }
+
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    watcher_checkpoint(v.w);
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, 0, v.log, &off));
+    CHECK_U64(off, (uint64_t)st.st_size);
+
+    /* And a restart reads nothing of it again. */
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+
+    env_done(&v);
+}
+
 /* Descriptors this process holds: what tells a file closed from one held. */
 static int open_fds(void)
 {
@@ -757,6 +999,16 @@ void suite_watcher(void)
     test_run("watcher/rotated-file-position-follows-the-file",
              test_a_rotated_files_position_follows_the_file);
     test_run("watcher/rotated-file-keeps-its-identity", test_a_rotated_file_keeps_its_identity);
+    test_run("watcher/discarded-rest-of-a-long-line-is-settled",
+             test_the_discarded_rest_of_a_long_line_is_settled);
+    test_run("watcher/kubelet-temp-and-gz-are-not-rotations",
+             test_the_kubelets_other_files_are_not_rotations);
+    test_run("watcher/rotation-from-before-the-first-start",
+             test_a_rotation_from_before_the_first_start_stays_unread);
+    test_run("watcher/filtered-containers-rotation-is-not-drained",
+             test_a_filtered_containers_rotation_is_not_drained);
+    test_run("watcher/discarded-containers-rotation-stays-discarded",
+             test_a_discarded_containers_rotation_stays_discarded);
     test_run("watcher/closed-rotated-position-waits-for-the-ack",
              test_a_closed_rotated_files_position_waits_for_the_ack);
     test_run("watcher/first-run-at-beginning", test_first_run_at_beginning_reads_everything);
