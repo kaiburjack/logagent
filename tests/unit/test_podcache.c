@@ -290,6 +290,54 @@ static void test_node_and_address_indexes(void)
     arena_free(&a);
 }
 
+/* A pod that has ended still carries its address, for as long as the object
+ * is kept, and the network gives that address to the next pod that asks.
+ * The index answers for the one that is using it: a subscriber connecting
+ * from 10.0.0.1 is on the node of the pod that has the address now, however
+ * the two happen to be chained. */
+#define ENDED(ip, phase) ip "\",\"phase\":\"" phase
+
+static void test_an_ended_pod_gives_up_its_address(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+
+    /* Both orders: which of two entries a chain reaches first is an accident
+     * of insertion, and the answer must not be. */
+    for (int order = 0; order < 2; order++) {
+        podcache *pc = fresh(true);
+        CHECK(pc != nullptr);
+        if (!pc)
+            return;
+        json_value *done = pod(&a, UUID_A, "batch", "job-1-abcde", "1", nullptr, "node-a",
+                               ENDED("10.0.0.1", "Succeeded"));
+        json_value *live = pod(&a, HASH_A, "logagent", "agent-xyz", "2", nullptr, "node-b",
+                               "10.0.0.1");
+        CHECK(podcache_put(pc, order ? live : done));
+        CHECK(podcache_put(pc, order ? done : live));
+        CHECK_STR(podcache_node_of_ip(pc, "10.0.0.1"), "node-b");
+        podcache_free(pc);
+    }
+
+    /* A pod that ends while it is in the cache lets go of the address then,
+     * and a failed one the same as one that finished. */
+    podcache *pc = fresh(true);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "batch", "job-2-fghij", "1", nullptr, "node-a",
+                               "10.0.0.7")));
+    CHECK_STR(podcache_node_of_ip(pc, "10.0.0.7"), "node-a");
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "batch", "job-2-fghij", "2", nullptr, "node-a",
+                               ENDED("10.0.0.7", "Failed"))));
+    CHECK(podcache_node_of_ip(pc, "10.0.0.7") == nullptr);
+    /* It is still the node's pod: only the address went. */
+    CHECK(podcache_node_first(pc, "node-a") != nullptr);
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
 /* An agent's cache does not track nodes, and must not pretend to. */
 static void test_node_index_is_off_by_default(void)
 {
@@ -441,6 +489,7 @@ void suite_podcache(void)
     test_run("podcache/sweep-respects-watermark", test_sweep_keeps_what_the_snapshot_could_not_know);
     test_run("podcache/static-pod-name-fallback", test_static_pod_falls_back_to_name);
     test_run("podcache/node-and-address-indexes", test_node_and_address_indexes);
+    test_run("podcache/ended-pod-gives-up-its-address", test_an_ended_pod_gives_up_its_address);
     test_run("podcache/node-index-off-by-default", test_node_index_is_off_by_default);
     test_run("podcache/full-cache-refuses-new", test_full_cache_refuses_new_pods);
     test_run("podcache/metadata-bytes-are-capped", test_metadata_bytes_are_capped);

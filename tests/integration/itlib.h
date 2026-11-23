@@ -237,6 +237,16 @@ size_t it_stub_configmap(const it_stub *s, char *out, size_t cap);
 void it_stub_configmap_echo_unreadable(const it_stub *s, bool yes);
 void it_stub_set_watch(const it_stub *s, const char *ndjson);
 
+/* Apiserver mode: whether the last write to an existing ConfigMap replaced
+ * the object (a PUT) rather than patching it. A replacement drops whatever
+ * the object held that the request did not repeat. */
+bool it_stub_configmap_replaced(const it_stub *s);
+
+/* Apiserver mode: answer every watch with this status while lists are still
+ * served, which is what a role granting `list` without `watch` looks like.
+ * Zero, the default, serves the watch. */
+void it_stub_refuse_watch(const it_stub *s, int status);
+
 /* Apiserver mode: how many watch requests have been served. */
 unsigned it_stub_watches(const it_stub *s);
 

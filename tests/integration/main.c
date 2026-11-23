@@ -7542,6 +7542,62 @@ static void scenario_k8s_rewatches(void)
     env_done(&e);
 }
 
+/* A watch the apiserver refuses while it still serves the list: a role that
+ * grants `list` and not `watch`, or an apiserver shedding its long requests.
+ * The list succeeding is not recovery, and must not put the next attempt
+ * back at the floor -- that is a full list and a refused watch every second
+ * for as long as it lasts. The backoff climbs across them instead: one, two,
+ * four seconds, so the fourth watch is seven seconds out. */
+static void scenario_k8s_refused_watch_backs_off(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+    it_stub_refuse_watch(&api, 403);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    k8s_config_for(&e, port, "");
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    /* The first watch, and then five and a half seconds of whatever follows.
+     * With the delays doubling there is room for two more in that -- the
+     * jitter puts the third no later than 3.75 s and the fourth no earlier
+     * than 5.25 s after the third's earliest moment, so three is the count.
+     * At the floor there would be five or more. A slow build makes fewer,
+     * never more, so the ceiling is what is asserted. */
+    for (int waited = 0; waited < 15000 && it_stub_watches(&api) < 1; waited += 50)
+        it_sleep_ms(50);
+    CHECK(it_stub_watches(&api) >= 1);
+    it_sleep_ms(5500);
+    unsigned watches = it_stub_watches(&api);
+    CHECK(watches >= 2); /* it does keep trying */
+    CHECK(watches <= 4);
+
+    /* The list half still works, and what it brought is in use. */
+    write_lines(log, 1, "still labelled");
+    if (expect_lines(&e, 1, 8000)) {
+        it_lines l   = it_read_lines(e.out);
+        char    *app = it_json_str(l.line[0], "app");
+        CHECK_STR(app ? app : "", "checkout");
+        free(app);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 /* Which label names the application is configuration, because the convention
  * is not universal: the recommended label set spells it differently. */
 static void scenario_k8s_custom_app_label(void)
@@ -8107,9 +8163,48 @@ static void scenario_override_saved_through_the_page(void)
     env_done(&e);
 }
 
+/* A save changes the one key and leaves the rest of the ConfigMap alone.
+ * The object is the operator's: a chart puts its ownership labels on it,
+ * another key can live beside this one, and a save that replaced the object
+ * with one rebuilt from a name and a key would delete all of it. So an
+ * existing object is patched -- with its version, so that a second editor
+ * is still refused. */
+static void scenario_override_save_patches_the_configmap(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: noisy-0}\n"
+                      "    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
+                                "overrides:\n"
+                                "  - match: {pod: api-0}\n"
+                                "    action: drop\n",
+                                &status);
+    CHECK_U64(status, 200);
+    free(resp);
+
+    char held[4096] = { 0 };
+    it_stub_configmap(&ce.api, held, sizeof(held));
+    CHECK(strstr(held, "api-0") != nullptr);
+    CHECK(!it_stub_configmap_replaced(&ce.api));
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* A ConfigMap deleted by hand while the page holds an empty document. The
  * store learns of the deletion from its poll -- a 404 -- and has to forget
- * the version it held with the text, or every later save is a PUT to an
+ * the version it held with the text, or every later save is a patch of an
  * object that is not there, refused with a 404, for ever. */
 static void scenario_override_save_survives_a_deleted_configmap(void)
 {
@@ -10829,6 +10924,75 @@ static void scenario_cp_snapshot_larger_than_the_buffer(void)
     env_done(&e);
 }
 
+/* A document larger than a subscriber's whole buffer can be sent to nobody,
+ * and the two sizes are set in different places: the buffer goes down to
+ * 64 KB, an override document up to four times that. The control plane says
+ * so, by the setting's name -- and does not hang up over it, because the
+ * document is the first thing every subscription is sent: dropped there,
+ * no agent would ever reach its snapshot, and the whole fleet would be
+ * without its pods for the sake of a document none of them could have. */
+static void scenario_cp_document_larger_than_the_buffer(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, CP_TWO_PODS);
+
+    /* One rule and ninety kilobytes of commentary: a valid document, past
+     * the smallest buffer the configuration accepts. */
+    static char doc[100 * 1024];
+    size_t      at = (size_t)snprintf(doc, sizeof(doc),
+                                      "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n");
+    for (int i = 0; i < 90; i++) {
+        doc[at++] = '#';
+        memset(doc + at, 'x', 1000);
+        at += 1000;
+        doc[at++] = '\n';
+    }
+    doc[at] = '\0';
+    it_stub_set_configmap(&api, doc);
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel,
+                           "  subscriber_buffer: 64KB\n"
+                           "  overrides:\n"
+                           "    configmap: logagent-overrides\n"
+                           "    key: overrides.yaml\n"
+                           "    poll: 1s\n");
+    if (fan < 0) {
+        unsetenv("POD_NAMESPACE");
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+    CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 1, 8000));
+
+    cp_agent_config(&e, fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    /* The snapshot arrives, the document or not. */
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 10000));
+    unsigned long long drops = 99;
+    CHECK(it_metric(tel, "logagent_cp_subscriber_drops_total", &drops));
+    CHECK_U64(drops, 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
 /* A subscription the control plane accepts and then ends before SYNCED is
  * not a clean close, and is counted as the failure it is. Treated as clean, it
  * would be resubscribed at the floor for ever, with nothing counted and
@@ -11313,6 +11477,73 @@ static void scenario_logconfig_collect_defers_on_labels(void)
     /* The pod appears, with a label the selector does not match: the rule
      * answers "not this one", the configured filter accepts, and the file is
      * read from where it was first seen -- nothing lost to the wait. */
+    it_stub_set_pods(&ce.api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"90\"},\"items\":["
+                     "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
+                     "\"name\":\"api-0\",\"resourceVersion\":\"90\","
+                     "\"labels\":{\"app\":\"checkout\"}},"
+                     "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}},"
+                     "{\"metadata\":{\"uid\":\"" UID_C "\",\"namespace\":\"prod\","
+                     "\"name\":\"ghost-0\",\"resourceVersion\":\"90\","
+                     "\"labels\":{\"app\":\"other\"}},"
+                     "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.3\"}}]}");
+
+    CHECK(expect_lines(&e, 2, 10000));
+    it_lines l = it_read_lines(e.out);
+    CHECK(has_message(&l, "written while unknown"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* A pushed `collect: true` overrules the configured filters, and that is
+ * all it overrules. Which rule the container is joined and parsed by is a
+ * separate question, and one a label can decide: a namespace default that
+ * wants everything read, beside a resource that joins traces for the pods
+ * its selector names. For a pod the cache does not know yet that question
+ * has no answer, and the file waits for one the way any accepted file does
+ * -- read at once, its first records are joined by the wrong rule, which is
+ * the one mistake about a file that cannot be taken back. */
+static void scenario_logconfig_collect_on_still_waits_for_its_rules(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s",
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":["
+                           "{\"metadata\":{\"uid\":\"lc-on\",\"namespace\":\"prod\","
+                           "\"name\":\"default\",\"resourceVersion\":\"51\",\"generation\":1},"
+                           "\"spec\":{\"collect\":{\"default\":true}}},"
+                           "{\"metadata\":{\"uid\":\"lc-ml\",\"namespace\":\"prod\","
+                           "\"name\":\"checkout\",\"resourceVersion\":\"52\",\"generation\":1},"
+                           "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"
+                           "\"multiline\":[{\"container\":\"app\",\"mode\":\"java\"}]}}]}")) {
+        env_done(&e);
+        return;
+    }
+
+    /* ghost-0 is not in the pod list, so whether the selector names it is
+     * not yet knowable. */
+    char *log = it_make_container_dir(e.root, "prod", "ghost-0", UID_C, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"multiline\"}", 1, 8000));
+
+    write_lines(log, 2, "written while unknown");
+    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
+    it_wait_settled(e.out, 400, 2000);
+    CHECK_U64(it_count_lines(e.out), 0);
+
+    /* The pod appears, with a label the selector does not match: no joining
+     * rule is its, the collect rule still wants it, and it is read from
+     * where it was first seen. */
     it_stub_set_pods(&ce.api,
                      "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"90\"},\"items\":["
                      "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
@@ -16907,6 +17138,7 @@ int main(int argc, char **argv)
     test_run("k8s watch updates the label", scenario_k8s_watch_updates_the_label);
     test_run("k8s unavailable degrades gracefully", scenario_k8s_unavailable_degrades);
     test_run("k8s re-establishes the watch", scenario_k8s_rewatches);
+    test_run("k8s backs off a refused watch", scenario_k8s_refused_watch_backs_off);
     test_run("k8s custom app label", scenario_k8s_custom_app_label);
     test_run("k8s app label fallbacks", scenario_k8s_app_label_fallback);
     test_run("k8s app label first wins", scenario_k8s_app_label_first_wins);
@@ -16923,6 +17155,7 @@ int main(int argc, char **argv)
     test_run("override from the configmap", scenario_override_from_the_configmap);
     test_run("route by message", scenario_route_by_message);
     test_run("override saved through the page", scenario_override_saved_through_the_page);
+    test_run("override save patches the configmap", scenario_override_save_patches_the_configmap);
     test_run("override refuses a catch-all", scenario_override_refuses_a_catchall);
     test_run("override save survives a deleted configmap",
              scenario_override_save_survives_a_deleted_configmap);
@@ -16960,6 +17193,8 @@ int main(int argc, char **argv)
     test_run("logconfig collect off stops reading", scenario_logconfig_collect_off_stops_reading);
     test_run("logconfig collect on re-includes", scenario_logconfig_collect_on_reincludes);
     test_run("logconfig collect defers on labels", scenario_logconfig_collect_defers_on_labels);
+    test_run("logconfig collect on still waits for its rules",
+             scenario_logconfig_collect_on_still_waits_for_its_rules);
     test_run("logconfig multiline by label", scenario_logconfig_multiline_by_label);
     test_run("logconfig text by match", scenario_logconfig_text_by_match);
     test_run("logconfig auto detects formats", scenario_logconfig_auto_detects_formats);
@@ -16973,6 +17208,8 @@ int main(int argc, char **argv)
     test_run("go panic is one fatal record", scenario_go_panic_is_one_fatal_record);
     test_run("control plane client staleness counts from startup",
              scenario_cp_client_staleness_counts_from_startup);
+    test_run("control plane document larger than the buffer",
+             scenario_cp_document_larger_than_the_buffer);
     test_run("control plane snapshot larger than the buffer",
              scenario_cp_snapshot_larger_than_the_buffer);
     test_run("control plane client counts a stream without a snapshot",

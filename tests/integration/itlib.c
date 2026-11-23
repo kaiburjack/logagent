@@ -1608,7 +1608,9 @@ static void stub_serve(it_stub *s, int lfd)
                  * one. Answering the PUT with a creation would hide the case
                  * where a client keeps a version for an object somebody
                  * deleted underneath it. */
-                if (!have && strcmp(req.method, "PUT") == 0) {
+                bool replaces = strcmp(req.method, "PUT") == 0;
+                bool patches  = strcmp(req.method, "PATCH") == 0;
+                if (!have && (replaces || patches)) {
                     n = snprintf(resp, sizeof(resp),
                                  "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: text/plain\r\n"
                                  "Content-Length: 9\r\n\r\nnot found");
@@ -1616,6 +1618,22 @@ static void stub_serve(it_stub *s, int lfd)
                         break;
                     continue;
                 }
+
+                /* A patch has to say which kind it is: the apiserver takes
+                 * three, and a plain JSON body is none of them. */
+                if (patches && !strstr(req.headers, "application/merge-patch+json")) {
+                    n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 415 Unsupported Media Type\r\nConnection: close\r\n"
+                                 "Content-Type: text/plain\r\nContent-Length: 11\r\n\r\nunsupported");
+                    if (write(fd, resp, (size_t)n) != n)
+                        break;
+                    continue;
+                }
+                /* What the object held besides the one key survives a patch
+                 * and does not survive a replacement. The stub keeps only the
+                 * data block, so it keeps that fact instead. */
+                if (have)
+                    stub_write_u64(s, "cmreplaced", replaces ? 1 : 0);
 
                 /* A write. The version the client sent has to be the one we
                  * hold, or this is the second of two edits and the first one
@@ -1784,6 +1802,24 @@ static void stub_serve(it_stub *s, int lfd)
                         payload, sizeof(payload),
                         "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
                         "\"items\":[]}");
+
+                unsigned long refuse = is_watch ? stub_read_count(s, "watchstatus") : 0;
+                if (refuse) {
+                    /* The list is served and the watch is not: a role that
+                     * grants one verb and not the other. Counted like any
+                     * other watch request, because how often one is made is
+                     * what a case about this is measuring. */
+                    watches++;
+                    stub_note_watch(s, watches);
+                    int rlen = snprintf(payload, sizeof(payload), "stub says %lu", refuse);
+                    n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 %lu %s\r\nConnection: close\r\n"
+                                 "Content-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s",
+                                 refuse, stub_reason((int)refuse), rlen, payload);
+                    if (write(fd, resp, (size_t)n) != n)
+                        break;
+                    continue;
+                }
 
                 if (is_watch) {
                     watches++;
@@ -2181,6 +2217,16 @@ void it_stub_set_pods(const it_stub *s, const char *json)
 void it_stub_set_watch(const it_stub *s, const char *ndjson)
 {
     stub_write_file(s, "watch", ndjson);
+}
+
+bool it_stub_configmap_replaced(const it_stub *s)
+{
+    return stub_read_count(s, "cmreplaced") != 0;
+}
+
+void it_stub_refuse_watch(const it_stub *s, int status)
+{
+    stub_write_u64(s, "watchstatus", (unsigned long)status);
 }
 
 void it_stub_set_logconfigs(const it_stub *s, const char *json)

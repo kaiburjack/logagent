@@ -128,6 +128,13 @@ struct lcstore {
     bool         writing;
     lc_entry    *inflight;
     int64_t      inflight_gen; /* the generation the in-flight patch observed */
+    /* And the verdict it carried, which is what the object's status says
+     * once the patch lands -- not whatever the entry's verdict has become
+     * by then. */
+    char inflight_accepted[8];
+    char inflight_reason[64];
+    char inflight_message[256];
+    char inflight_tier[16];
     uint64_t     next_write_ms;
     buf          patch;
     char         patch_path[1200];
@@ -1150,17 +1157,22 @@ static void patch_done(void *ud, const http_response *r)
 
     if (r->ok && (r->status == 200 || r->status == 201)) {
         metric_inc(s->m_status_writes);
-        e->st_dirty    = false;
         e->st_attempts = 0;
         /* The watch echo will confirm, but adopt now so the next compile does
-         * not queue the same write again in the meantime. The generation is
-         * the one the patch carried: a spec change that landed while it was
-         * in flight is still unobserved, and the next compile must say so. */
+         * not queue the same write again in the meantime. What is adopted is
+         * what the patch carried, generation and verdict both: a spec change
+         * or a compile that landed while it was in flight has moved the
+         * entry on, and the object does not say that yet. Whether it is
+         * still owed a write is then the ordinary question -- recording the
+         * entry's verdict of the moment instead would answer "no" for a
+         * status the cluster was never sent, and nothing would write it
+         * until some later compile happened to disagree. */
         e->st_gen = s->inflight_gen;
-        str_copy(e->st_accepted, sizeof(e->st_accepted), e->accepted ? "True" : "False");
-        str_copy(e->st_reason, sizeof(e->st_reason), e->reason);
-        str_copy(e->st_message, sizeof(e->st_message), e->message);
-        str_copy(e->st_tier, sizeof(e->st_tier), e->tier ? e->tier : "");
+        str_copy(e->st_accepted, sizeof(e->st_accepted), s->inflight_accepted);
+        str_copy(e->st_reason, sizeof(e->st_reason), s->inflight_reason);
+        str_copy(e->st_message, sizeof(e->st_message), s->inflight_message);
+        str_copy(e->st_tier, sizeof(e->st_tier), s->inflight_tier);
+        e->st_dirty = !status_current(e);
         return;
     }
     if (r->ok && r->status == 404) {
@@ -1223,6 +1235,10 @@ static void start_patch(lcstore *s, lc_entry *e)
     s->writing      = true;
     s->inflight     = e;
     s->inflight_gen = e->gen;
+    str_copy(s->inflight_accepted, sizeof(s->inflight_accepted), e->accepted ? "True" : "False");
+    str_copy(s->inflight_reason, sizeof(s->inflight_reason), e->reason);
+    str_copy(s->inflight_message, sizeof(s->inflight_message), e->message);
+    str_copy(s->inflight_tier, sizeof(s->inflight_tier), e->tier ? e->tier : "");
     if (!http_request(s->http, "PATCH", s->patch_path, hdrs, nh, s->patch.p, s->patch.len,
                       patch_done, s)) {
         s->writing     = false;

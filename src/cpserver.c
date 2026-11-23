@@ -124,9 +124,10 @@ static bool emit_pod(buf *b, const pod_entry *e, const char *type)
 
 /* A whole document in one frame -- the override document and the compiled
  * LogConfig document travel identically, told apart by kind. Whole rather
- * than incremental on purpose: there is exactly one of each, both are bounded
- * well under a subscriber's buffer, and a complete document means an agent's
- * rules cannot drift from the source's by having missed a message. */
+ * than incremental on purpose: there is exactly one of each, and a complete
+ * document means an agent's rules cannot drift from the source's by having
+ * missed a message. Whether the frame fits a subscriber's buffer is
+ * doc_fits()'s question, asked before it is sent anywhere. */
 static bool emit_doc(buf *b, const char *kind, const char *text, size_t len)
 {
     buf_reset(b);
@@ -217,6 +218,32 @@ static void on_change(void *ud, podcache_op op, const pod_entry *e, const char *
         log_warn("control plane: could not announce a change on node %s", or_none(e->node));
 }
 
+/* Whether the document frame in the scratch buffer can be delivered at all.
+ *
+ * A frame larger than a subscriber's whole buffer is refused by the stream
+ * however fast the peer reads, and the two sizes are set in different
+ * places: the buffer in this process's configuration, down to 64 KB, the
+ * documents by whoever edits a ConfigMap or applies a LogConfig, up to four
+ * times that. Sent anyway, the refusal reads as a subscriber that fell
+ * behind and the subscriber is dropped -- every one of them, on every
+ * change, and again on every reconnect, since the document is the first
+ * thing a subscription is sent. The agents then have neither the rules nor
+ * their pods, and what says why is a line about a slow reader.
+ *
+ * So it is not sent, and it is said once per attempt with the setting that
+ * fixes it. The agents keep the document they have, which is what a dropped
+ * subscriber keeps too -- and they keep their subscription. */
+static bool doc_fits(const cpserver *cp, const char *kind, size_t text_len)
+{
+    if (cp->scratch.len <= cp->max_stream_bytes)
+        return true;
+    log_error("control plane: the %s document is %zu byte(s), %zu as a frame, and a "
+              "subscriber's whole buffer is %zu: it cannot be sent to any agent, and they "
+              "keep the rules they have. Raise control_plane.subscriber_buffer.",
+              kind, text_len, cp->scratch.len, cp->max_stream_bytes);
+    return false;
+}
+
 static void broadcast_all(cpserver *cp, const char *p, size_t n)
 {
     for (uint32_t i = 0; i < cp->sub_cap; i++) {
@@ -245,6 +272,8 @@ static void on_override_change(void *ud)
                  "subscribers keep the rules they have until they reconnect", n);
         return;
     }
+    if (!doc_fits(cp, "override", n))
+        return;
     log_info("control plane: pushing %zu byte(s) of overrides to %u subscriber(s)", n,
              cp->sub_count);
     broadcast_all(cp, cp->scratch.p, cp->scratch.len);
@@ -263,6 +292,8 @@ static void on_logconfig_change(void *ud)
                  "subscribers keep the rules they have until they reconnect", n);
         return;
     }
+    if (!doc_fits(cp, "LogConfig", n))
+        return;
     log_info("control plane: pushing %zu byte(s) of LogConfig rules to %u subscriber(s)", n,
              cp->sub_count);
     broadcast_all(cp, cp->scratch.p, cp->scratch.len);
@@ -468,8 +499,11 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
     {
         size_t      olen = 0;
         const char *otext = cp->overrides ? cpstore_text(cp->overrides, &olen) : "";
-        if (!emit_doc(&cp->scratch, "Override", otext, olen) ||
-            !send_to(s, cp->scratch.p, cp->scratch.len)) {
+        bool        built = emit_doc(&cp->scratch, "Override", otext, olen);
+        if (built && !doc_fits(cp, "override", olen)) {
+            /* Nobody can be sent this one, so hanging up over it would hang
+             * up on everybody. The agent goes on with the rules it has. */
+        } else if (!built || !send_to(s, cp->scratch.p, cp->scratch.len)) {
             log_warn("control plane: could not send %s the override document; dropping the "
                      "subscriber rather than letting it run on stale rules",
                      r->peer);
@@ -485,8 +519,10 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
     {
         size_t      llen = 0;
         const char *ltext = cp->logconfigs ? lcstore_text(cp->logconfigs, &llen) : "";
-        if (!emit_doc(&cp->scratch, "LogConfig", ltext, llen) ||
-            !send_to(s, cp->scratch.p, cp->scratch.len)) {
+        bool        built = emit_doc(&cp->scratch, "LogConfig", ltext, llen);
+        if (built && !doc_fits(cp, "LogConfig", llen)) {
+            /* The same: undeliverable to anyone is not this agent's fault. */
+        } else if (!built || !send_to(s, cp->scratch.p, cp->scratch.len)) {
             log_warn("control plane: could not send %s the LogConfig document; dropping the "
                      "subscriber rather than letting it run on stale rules",
                      r->peer);

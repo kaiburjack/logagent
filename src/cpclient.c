@@ -108,6 +108,19 @@ static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...)
     metric_inc(cc->m_failures);
     metric_set(cc->m_connected, 0);
 
+    /* A subscription that ran on past its snapshot had proved the path, so
+     * what ended it is the start of an outage and not one more attempt in
+     * the streak before it: retried from the floor, and said out loud. The
+     * streak is only ever cleared by a stream that ends cleanly, and a
+     * replica whose node died, or a partition, never sends that ending --
+     * left as it was, the first retry after days of a healthy stream waits
+     * the whole ceiling and the outage is logged where nobody reads. */
+    if (cc->synced_this_conn && now_ms - cc->synced_ms >= CP_SHORT_SUBSCRIPTION_MS) {
+        cc->attempt  = 0;
+        cc->have_err = false;
+    }
+    cc->synced_this_conn = false;
+
     uint64_t delay = backoff_ms(cc);
     cc->attempt++;
 

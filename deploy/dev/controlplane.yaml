@@ -78,7 +78,7 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     resourceNames: [logagent-overrides]
-    verbs: [get, update]
+    verbs: [get, patch]
   # And read-only on the DaemonSet's own ConfigMap, so the web interface can
   # show the rules an override is being placed among. The agents read this
   # themselves; this grant exists so an operator does not have to hold the

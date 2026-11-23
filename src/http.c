@@ -734,8 +734,8 @@ static void try_recv(http_client *hc)
  * 413 is exactly that -- and one unread byte keeps a level-triggered epoll
  * hot for ever while the send blocks on a peer that has stopped reading.
  * Buffer whatever arrives; try_recv parses it the moment the send completes,
- * and try_send's failure path parses it when the peer gives up on the upload
- * first. */
+ * and when the peer gives up on the upload first: here, where the read
+ * that follows its answer fails, or in try_send, where the write does. */
 static void absorb_early(http_client *hc)
 {
     for (;;) {
@@ -757,6 +757,14 @@ static void absorb_early(http_client *hc)
             return;
         }
         if (r < 0) {
+            if (hc->in.len) {
+                /* It answered and then reset the connection, which is what
+                 * closing with the rest of the upload unread does. The
+                 * answer is the verdict; the reset is how it hung up. */
+                hc->phase = HP_RECEIVING;
+                try_recv(hc);
+                return;
+            }
             finish_error(hc, conn_error(hc->c));
             return;
         }
@@ -767,6 +775,19 @@ static void absorb_early(http_client *hc)
 static void send_then_receive(http_client *hc)
 {
     uint32_t seq = hc->seq;
+
+    /* Part of the request is out and the peer has had a chance to say
+     * something about it: read first. An answer and the reset behind it
+     * arrive together, and a write tried first fails on the reset and takes
+     * the connection down with the answer still unread in the kernel -- so
+     * a refusal for good is reported as a transport error, and the caller
+     * sends the same request again. */
+    if (hc->sent > 0 && hc->phase == HP_SENDING) {
+        absorb_early(hc);
+        if (hc->seq != seq || hc->phase != HP_SENDING)
+            return;
+    }
+
     try_send(hc);
     if (hc->seq != seq)
         return;
@@ -1045,6 +1066,17 @@ void http_tick(http_client *hc, uint64_t now_ms)
     }
 
     if (now_ms >= hc->deadline_ms) {
+        if (hc->phase == HP_SENDING && hc->in.len) {
+            /* The peer answered early and then neither read the rest of the
+             * upload nor hung up. What it said is the verdict, if it is all
+             * there; the deadline only ends the wait for it to finish
+             * listening. */
+            uint32_t seq = hc->seq;
+            hc->phase    = HP_RECEIVING;
+            try_recv(hc);
+            if (hc->seq != seq || hc->phase != HP_RECEIVING)
+                return;
+        }
         char msg[96];
         snprintf(msg, sizeof(msg), "no response within %ums", hc->request_timeout_ms);
         finish_error(hc, msg);

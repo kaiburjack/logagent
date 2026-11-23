@@ -1757,6 +1757,16 @@ dropped on every reconnect, for ever, and the log line says so by name:
     control plane: could not send 10.244.1.7 the snapshot for node kind-worker: it does not
     fit in 65536 byte(s), reached 41 pod(s). Raise control_plane.subscriber_buffer.
 
+A single frame does have to fit, and the two document frames are the large ones: the override
+document and the compiled LogConfig document each travel whole, up to 256 KB of text and more
+once escaped. One that is larger than the whole buffer can be sent to nobody. It is not sent,
+the agents keep the document they have and their subscription with it, and every attempt says
+so at `error`, by the same name:
+
+    control plane: the LogConfig document is 181304 byte(s), 190112 as a frame, and a
+    subscriber's whole buffer is 65536: it cannot be sent to any agent, and they keep the
+    rules they have. Raise control_plane.subscriber_buffer.
+
 **`keepalive` is what makes a silent connection legible.** A node whose pods are not changing
 produces no traffic at all, so the interval re-arms the agent's idle deadline; and a write that
 fails is how a peer that vanished without a FIN is noticed at all. The agent gives up on a
@@ -1897,12 +1907,13 @@ control-plane replicas read the same object so they converge without talking to 
 `kubectl get cm logagent-overrides -o yaml` is a record of what the fleet is doing that exists
 whether or not the control plane is running.
 
-Writes are a PUT carrying the resourceVersion, so two operators with the page open produce a 409
-and a message rather than a silent overwrite. Reads are a poll rather than a watch: one object
+A save is a merge patch of that one key, carrying the resourceVersion: whatever else the
+ConfigMap holds -- other keys, a chart's labels and annotations -- is left as it was, and two
+operators with the page open produce a 409 and a message rather than a silent overwrite. Reads are a poll rather than a watch: one object
 that changes when a human clicks a button does not earn a streaming watch, and `poll` is also the
 window in which the replica that did *not* take the edit is still serving the previous rules.
 
-The control plane needs `create` on configmaps in its own namespace, and `get`/`update` on that
+The control plane needs `create` on configmaps in its own namespace, and `get`/`patch` on that
 one name. It needs `$POD_NAMESPACE`; without it there is nowhere to write, and it says so at
 startup and serves the page read-only rather than refusing to start.
 

@@ -416,8 +416,19 @@ bool podcache_put(podcache *pc, const json_value *pod)
     jstr node = { nullptr, 0 };
     jstr ip   = { nullptr, 0 };
     if (pc->track_node) {
+        const json_value *status = json_object_get(pod, "status");
         node = jstr_of(json_object_get(json_object_get(pod, "spec"), "nodeName"));
-        ip   = jstr_of(json_object_get(json_object_get(pod, "status"), "podIP"));
+        ip   = jstr_of(json_object_get(status, "podIP"));
+        /* A pod that has ended keeps the address in its status for as long
+         * as the object exists -- a finished Job's pod, for days -- while
+         * the network has long since handed it to somebody else. Left in
+         * the address index it answers for that somebody, and the node a
+         * subscriber is taken to be on is whichever of the two the chain
+         * reaches first. An address belongs to a pod that is still using
+         * it. */
+        jstr phase = jstr_of(json_object_get(status, "phase"));
+        if (JSTR_IS(phase, "Succeeded") || JSTR_IS(phase, "Failed"))
+            ip = (jstr){ nullptr, 0 };
     }
 
     uint32_t label_count = 0, ann_count = 0, ctr_count = 0;

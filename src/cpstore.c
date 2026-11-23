@@ -19,7 +19,8 @@ static constexpr int CPSTORE_DEFAULT_PORT = 443;
 /* A ConfigMap cannot exceed 1 MiB, and the one entry we care about is bounded
  * far below that by CONFIG_OVERLAY_MAX_BYTES. The slack is for the rest of the
  * object -- other keys, annotations, managed fields -- which we do not read
- * but do have to receive, and must preserve on the way back out. */
+ * but do have to receive, and which a save leaves exactly as it found them:
+ * see cpstore_put. */
 static constexpr unsigned CPSTORE_MAX_BYTES = 2u * 1024u * 1024u;
 
 /* Long enough for a slow apiserver, short enough that a wedged write does not
@@ -106,7 +107,9 @@ static bool read_token(cpstore *s)
     return n > 0;
 }
 
-static size_t auth_headers(cpstore *s, http_header *hdrs, size_t cap, bool with_body)
+/* `body_type` is the Content-Type of what is being sent, or nullptr for a
+ * request with no body. */
+static size_t auth_headers(cpstore *s, http_header *hdrs, size_t cap, const char *body_type)
 {
     size_t n = 0;
     if (n < cap)
@@ -115,8 +118,8 @@ static size_t auth_headers(cpstore *s, http_header *hdrs, size_t cap, bool with_
         snprintf(s->auth, sizeof(s->auth), "Bearer %s", s->token);
         hdrs[n++] = (http_header){ "Authorization", s->auth };
     }
-    if (with_body && n < cap)
-        hdrs[n++] = (http_header){ "Content-Type", "application/json" };
+    if (body_type && n < cap)
+        hdrs[n++] = (http_header){ "Content-Type", body_type };
     return n;
 }
 
@@ -221,7 +224,7 @@ static void read_done(void *ud, const http_response *r)
         /* The version goes whatever the text held. An empty document saved
          * earlier leaves rv set with no text to show for it, and if a
          * ConfigMap somebody then deletes by hand kept that version in hand,
-         * every later save would PUT to an object that is not there, be
+         * every later save would patch an object that is not there, be
          * refused with a 404, and nothing on this path would ever clear it.
          * Only the announcement is conditional. */
         bool announce = s->text.len || !s->ready;
@@ -257,7 +260,7 @@ static void start_read(cpstore *s, uint64_t now_ms)
     }
 
     http_header hdrs[3];
-    size_t      nh = auth_headers(s, hdrs, _Countof(hdrs), false);
+    size_t      nh = auth_headers(s, hdrs, _Countof(hdrs), nullptr);
 
     s->state        = CPS_READING;
     s->next_poll_ms = now_ms + s->poll_ms;
@@ -347,20 +350,30 @@ bool cpstore_put(cpstore *s, const char *text, size_t len, cpstore_done_fn done,
         return false;
     }
 
-    /* A ConfigMap is built here rather than patched, so the object that lands
-     * is exactly the one described: one key, whose content is what was sent.
-     * The resourceVersion is what makes it a compare-and-set. */
+    /* An object that does not exist is created whole: one key, whose content
+     * is what was sent. One that exists is changed in that key and nowhere
+     * else -- a merge patch, not a replacement. The ConfigMap is the
+     * operator's object and need not be this key alone: a chart's ownership
+     * labels and annotations are on it, another key may live beside this
+     * one, and replacing the object with one rebuilt from a name and a key
+     * deletes all of that on the first save from the page.
+     *
+     * The resourceVersion in the patch is what makes it a compare-and-set:
+     * the apiserver refuses a patch that names a version other than the
+     * stored one with the same 409 a replacement would get. */
     buf_reset(&s->put_body);
     s->put_creates = (s->rv[0] == '\0');
 
-    int rc = buf_puts(&s->put_body, "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{");
-    rc |= buf_puts(&s->put_body, "\"name\":\"");
-    rc |= buf_append_json_escaped(&s->put_body, s->name, strlen(s->name));
-    rc |= buf_puts(&s->put_body, "\",\"namespace\":\"");
-    rc |= buf_append_json_escaped(&s->put_body, s->ns, strlen(s->ns));
-    rc |= buf_puts(&s->put_body, "\"");
-    if (!s->put_creates) {
-        rc |= buf_puts(&s->put_body, ",\"resourceVersion\":\"");
+    int rc = 0;
+    if (s->put_creates) {
+        rc |= buf_puts(&s->put_body,
+                       "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"");
+        rc |= buf_append_json_escaped(&s->put_body, s->name, strlen(s->name));
+        rc |= buf_puts(&s->put_body, "\",\"namespace\":\"");
+        rc |= buf_append_json_escaped(&s->put_body, s->ns, strlen(s->ns));
+        rc |= buf_puts(&s->put_body, "\"");
+    } else {
+        rc |= buf_puts(&s->put_body, "{\"metadata\":{\"resourceVersion\":\"");
         rc |= buf_append_json_escaped(&s->put_body, s->rv, strlen(s->rv));
         rc |= buf_puts(&s->put_body, "\"");
     }
@@ -377,12 +390,14 @@ bool cpstore_put(cpstore *s, const char *text, size_t len, cpstore_done_fn done,
     }
 
     http_header hdrs[3];
-    size_t      nh = auth_headers(s, hdrs, _Countof(hdrs), true);
+    size_t      nh = auth_headers(s, hdrs, _Countof(hdrs),
+                                  s->put_creates ? "application/json"
+                                                 : "application/merge-patch+json");
 
     s->put_done = done;
     s->put_ud   = ud;
     s->state    = CPS_WRITING;
-    if (!http_request(s->http, s->put_creates ? "POST" : "PUT",
+    if (!http_request(s->http, s->put_creates ? "POST" : "PATCH",
                       s->put_creates ? s->collection_path : s->item_path, hdrs, nh, s->put_body.p,
                       s->put_body.len, write_done, s)) {
         s->put_done = nullptr;

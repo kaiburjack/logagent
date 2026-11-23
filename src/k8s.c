@@ -73,6 +73,11 @@ static constexpr unsigned K8S_WATCH_IDLE_MS = 300000u;
  * storm aimed at the control plane. */
 static constexpr unsigned K8S_REWATCH_MIN_MS = 250u;
 
+/* How long a watch has to hold before it counts as having worked, quiet as
+ * it may have been. A watch the apiserver refuses is answered in
+ * milliseconds; one that carried the node for half a minute was working. */
+static constexpr uint64_t K8S_WATCH_PROVEN_MS = 30000u;
+
 /* How often to look again for a resource whose API answered 404 or 403.
  * Installing a CRD is a rare, human-paced event; five minutes is prompt
  * enough and costs one request. */
@@ -115,8 +120,21 @@ struct k8s {
     unsigned  attempt;
     uint64_t  next_ms;
     uint64_t  resync_at_ms;
+    /* Watches in a row that failed young: before delivering an event, and
+     * before lasting K8S_WATCH_PROVEN_MS. While there are any, a list that
+     * succeeds is not the end of the trouble. */
+    unsigned  watch_strikes;
+    uint64_t  watch_started_ms;
 
     char resource_version[32];
+    /* The resourceVersion the sink is whole up to: where the last list that
+     * completed stood, or the last watch event that applied. It stays put
+     * while resource_version moves ahead of the sink or is cleared -- across
+     * a relist, from the first page until the last has been applied, and
+     * after an expiry until the next list answers -- because through all of
+     * that the sink still holds what it held, and that is what a snapshot
+     * built from it can vouch for. */
+    char watermark[32];
     /* Pagination across a cluster-wide list. The token is opaque base64 and
      * carries its own resourceVersion, which is why a continue request must
      * not also send one. */
@@ -399,14 +417,26 @@ static void list_done(void *ud, const http_response *r)
     k->list_kept         = 0;
     k->list_seen         = 0;
     k->sink.sweep(k->sink.ud, list_watermark(k));
+    memcpy(k->watermark, k->resource_version, sizeof(k->watermark));
 
     arena_free(&a);
 
     metric_inc(k->m_lists);
     k->last_good_ms = now;
-    k->attempt  = 0;
-    k->have_err = false;
-    k->absent   = false;
+    /* A list that answers is the end of an outage -- unless the watch behind
+     * the last one died young. A list is half of what this client needs, and
+     * the watch can be refused on its own, every time: a role that grants
+     * list and not watch, an apiserver shedding its long requests. Counted
+     * as recovery there, each good list would put the next attempt back at
+     * the floor -- a full list and a refused watch a second for as long as
+     * it lasted, each one announced as the first. So while watches are
+     * striking out the backoff keeps climbing across the lists between
+     * them, and it is a watch that works which settles it. */
+    if (k->watch_strikes == 0) {
+        k->attempt  = 0;
+        k->have_err = false;
+    }
+    k->absent = false;
     if (!k->sink.synced(k->sink.ud))
         log_info("kubernetes: %u %s %s", kept, k->what,
                  k->all_nodes ? "in the cluster" : "on this node");
@@ -502,12 +532,22 @@ static void handle_event(k8s *k, const char *line, size_t len)
 
     metric_inc(k->m_events);
     k->last_good_ms = now_mono_ms();
+    /* A watch that says anything is a watch that works: whatever fails next
+     * is a new outage, said once out loud and retried from the floor. */
+    k->watch_strikes = 0;
+    k->attempt       = 0;
+    k->have_err      = false;
 
     /* Every object carries the resourceVersion to resume from, bookmarks
      * included -- that is the entire point of asking for bookmarks. */
     const json_value *meta = json_object_get(obj, "metadata");
-    (void)jstr_copy(k->resource_version, sizeof(k->resource_version),
-                    jstr_of(json_object_get(meta, "resourceVersion")));
+    bool              moved = jstr_copy(k->resource_version, sizeof(k->resource_version),
+                                        jstr_of(json_object_get(meta, "resourceVersion")));
+    /* An event is applied below before anything else can ask, and a bookmark
+     * says the stream is whole up to where it stands; an expiry says nothing
+     * about what the sink holds. */
+    if (moved && !JSTR_IS(type, "ERROR"))
+        memcpy(k->watermark, k->resource_version, sizeof(k->watermark));
 
     if (JSTR_IS(type, "BOOKMARK"))
         return;
@@ -572,8 +612,11 @@ static void watch_done(void *ud, const http_response *r)
      * failure counts against the backoff. */
     if (r->ok && r->status == 200) {
         log_debug("kubernetes: the watch ended; resuming");
-        k->state   = K8S_REWATCH;
-        k->next_ms = now + K8S_REWATCH_MIN_MS;
+        k->watch_strikes = 0;
+        k->attempt       = 0;
+        k->have_err      = false;
+        k->state         = K8S_REWATCH;
+        k->next_ms       = now + K8S_REWATCH_MIN_MS;
         return;
     }
     if (r->ok && (r->status == 410 || (k->absent_ok && r->status == 404))) {
@@ -585,6 +628,16 @@ static void watch_done(void *ud, const http_response *r)
         k->state               = K8S_START;
         k->next_ms             = now;
         return;
+    }
+    /* One that held for a while was working, and what ended it starts an
+     * outage of its own: retried from the floor, and the list that answers
+     * next ends it. One that died young is a strike. */
+    if (now - k->watch_started_ms >= K8S_WATCH_PROVEN_MS) {
+        k->watch_strikes = 0;
+        k->attempt       = 0;
+        k->have_err      = false;
+    } else {
+        k->watch_strikes++;
     }
     if (!r->ok)
         fail(k, now, "watching %s: %s", k->what, r->error);
@@ -623,7 +676,8 @@ static void start_watch(k8s *k, uint64_t now_ms)
     size_t      nh = auth_headers(k, hdrs, _Countof(hdrs));
 
     buf_reset(&k->stream);
-    k->state = K8S_WATCHING;
+    k->state            = K8S_WATCHING;
+    k->watch_started_ms = now_ms;
     metric_inc(k->m_watches);
     if (!http_request_stream(k->http, "GET", path, hdrs, nh, nullptr, 0, watch_chunk, watch_done, k))
         fail(k, now_ms, "could not start watching %s", k->what);
@@ -646,7 +700,7 @@ podcache *k8s_podcache(k8s *k)
 
 const char *k8s_resource_version(const k8s *k)
 {
-    return k->resource_version;
+    return k->watermark;
 }
 
 bool k8s_ready(const k8s *k)

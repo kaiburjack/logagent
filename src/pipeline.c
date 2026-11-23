@@ -781,25 +781,33 @@ filter_result pipeline_accept_file(void *ud, const pod_identity *id)
      * metadata question a filter asks. */
     uint32_t            cn = 0;
     const collect_rule *cr = config_logconfig_collect(p->lc, &cn);
+    bool                asked_for = false;
     switch (collect_check(cr, cn, id, &p->meta)) {
     case COLLECT_SKIP:
         return FILTER_SUPPRESS;
     case COLLECT_READ:
-        return FILTER_ACCEPT;
+        /* Overrules the configured filters, and nothing else: what the file
+         * is read *with* is still decided below. */
+        asked_for = true;
+        break;
     case COLLECT_UNKNOWN:
         return FILTER_UNKNOWN;
     case COLLECT_DEFAULT:
         break;
     }
 
-    filter_result verdict = filter_check(&p->cfg->input.filter, id, &p->meta);
-    if (verdict != FILTER_ACCEPT)
-        return verdict;
+    if (!asked_for) {
+        filter_result verdict = filter_check(&p->cfg->input.filter, id, &p->meta);
+        if (verdict != FILTER_ACCEPT)
+            return verdict;
+    }
 
     /* An accepted file whose pushed multiline or text rule cannot be decided
      * yet is held back too: joining with the wrong rule from the first line
      * is not recoverable the way late routing is, and in control-plane mode
-     * the metadata is pushed proactively, so the window is small. */
+     * the metadata is pushed proactively, so the window is small. However
+     * the file came to be accepted -- a `collect: true` says the container
+     * is wanted, not which of the pod's rules it is joined and parsed by. */
     uint32_t                  n  = 0;
     const multiline_override *mr = config_logconfig_multiline(p->lc, &n);
     if (n && lc_first_match(&mr[0].match, sizeof(*mr), n, id, &p->meta) == -2)
