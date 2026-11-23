@@ -6035,6 +6035,41 @@ static void scenario_redact_masks_a_pair(void)
     env_done(&e);
 }
 
+/* A reload that changes the keys changes what is masked, from the next line
+ * of a file the agent was already reading. The pipeline keeps a file's rule,
+ * and the form of it the scanner works from, between records; both belong to
+ * the configuration they were resolved in and go when it does. */
+static void scenario_redact_follows_a_reload(void)
+{
+    env e;
+    env_init(&e);
+    char *log = redact_env(&e, "redact:\n  keys: [password]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "first password=hunter2 token=opensesame");
+    if (expect_lines(&e, 1, 5000)) {
+        it_wait_settled(e.out, 300, 3000);
+        CHECK(!output_contains(&e, "hunter2"));
+        CHECK(output_contains(&e, "token=opensesame"));
+
+        /* The same file, the other key. */
+        free(redact_env(&e, "redact:\n  keys: [token]\n"));
+        it_signal(&e.proc, SIGHUP);
+        it_sleep_ms(500);
+
+        it_append_cri(log, TS, "stdout", "F", "second password=swordfish token=abracadabra");
+        if (expect_lines(&e, 2, 5000)) {
+            it_wait_settled(e.out, 300, 3000);
+            CHECK(output_contains(&e, "second password=swordfish token=[REDACTED]"));
+            CHECK(!output_contains(&e, "abracadabra"));
+        }
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 /* The JSON lifter pulls api_key out of the object and the sinks serialise
  * the lifted field -- so the field, not only the message, must be masked. */
 static void scenario_redact_lifted_field(void)
@@ -17800,6 +17835,7 @@ int main(int argc, char **argv)
     test_run("rotation closes the last group", scenario_rotation_closes_the_last_group);
     test_run("multiline per-container rules", scenario_multiline_per_container_rules);
     test_run("redact masks a pair", scenario_redact_masks_a_pair);
+    test_run("redact follows a reload", scenario_redact_follows_a_reload);
     test_run("redact masks a lifted field", scenario_redact_lifted_field);
     test_run("redact masks shapes in text", scenario_redact_shapes_in_text);
     test_run("redact per-workload opt-out", scenario_redact_per_workload_optout);

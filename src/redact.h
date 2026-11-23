@@ -60,6 +60,27 @@ static inline bool redact_rule_active(const redact_rule *r)
     return r->key_count != 0 || r->shapes != 0;
 }
 
+/* A rule made ready to scan with. At every place a key could begin the
+ * scanner asks which of the configured keys open with this byte and are this
+ * long, and this is that answer worked out once: by the pipeline when it
+ * resolves a file's rule, rather than by the scanner for every record of the
+ * file. It borrows the rule and the rule's keys -- good for as long as they
+ * are, and to be made again when either changes. */
+typedef struct {
+    const redact_rule *rule;
+    /* For each value the low five bits of a folded first byte can take: the
+     * keys that open with such a byte, as bits of their numbers. A filter,
+     * like the bytes it folds together; the comparison that follows is
+     * exact. */
+    uint16_t by_first[32];
+    /* Each key's length, 255 for one too long ever to be a token's. */
+    uint8_t  key_len[REDACT_MAX_KEYS];
+} redact_plan;
+
+static_assert(REDACT_MAX_KEYS <= 16, "redact_plan numbers a rule's keys in sixteen bits");
+
+void redact_plan_init(redact_plan *plan, const redact_rule *r);
+
 typedef struct {
     uint32_t start, end; /* [start, end) byte range to mask */
 } redact_span;
@@ -91,5 +112,9 @@ uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_spa
  * Returns the number of values masked; 0 means nothing was touched. */
 uint32_t redact_apply(const redact_rule *r, arena *scratch, buf *out, const char **msg,
                       size_t *msg_len, log_field *fields, uint32_t field_count);
+
+/* The same, with a rule already made ready. */
+uint32_t redact_apply_plan(const redact_plan *plan, arena *scratch, buf *out, const char **msg,
+                           size_t *msg_len, log_field *fields, uint32_t field_count);
 
 #endif /* LOGAGENT_REDACT_H */

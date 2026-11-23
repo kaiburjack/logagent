@@ -1653,6 +1653,11 @@ them, and a `password=` pair the parser lifted would otherwise leave through the
 | `gcp_key` | a GCP API key (`AIza` + 35), an OAuth access token (`ya29.` + a long run), a GCS HMAC access ID for the S3-interoperable API (`GOOG1` + 20 or more) |
 | `pem` | `-----BEGIN … PRIVATE KEY-----` through its END armor — certificates are left alone; a GCP service-account JSON key is caught here, via its `private_key` value. Recognising a block spelled across lines needs the joiner: with no multiline joining, only the BEGIN line itself is masked, and the body lines carry nothing a scanner can recognise |
 
+A shape is recognised wherever no letter or digit stands in front of it: at the start of a
+token, and behind any `-`, `_` or `.` inside one, however long the token is and wherever in it
+the separator falls. A credential glued onto an identifier -- `trace-<sixty hex digits>-AKIA…`,
+`prefix.eyJ…` -- is found at its own boundary.
+
 **Every ambiguity resolves toward masking.** An unterminated quote masks to the end of the
 text; a PEM block whose END armor was cut off by a size limit masks everything after BEGIN;
 more than 64 hits in one record mask from the last one through to the end; an allocation
@@ -1671,7 +1676,12 @@ exist. An override inherits the default's lists and replaces whichever it restat
 one as empty is how a workload opts out.
 
 The cost is one gated linear scan per record — first-byte gates, bounded walks, no
-backtracking — and a record with nothing to mask allocates and copies nothing. The masked
+backtracking — and a record with nothing to mask allocates and copies nothing. It is linear
+whatever the line says: a quarter of a megabyte of near-misses, each opening like a credential
+and none of them one, costs the same walk as a quarter of a megabyte of anything else. With
+the thirteen keys and five shapes of `deploy/gke/agent.yaml` that walk is about a seventh of
+the instructions a JSON line costs on its way to Cloud Logging and a quarter of a Spring Boot
+line's, TLS not counted. The masked
 values are counted by `logagent_redactions_total`, which carries the workload labels when
 `enrich.workload_metrics` is on: "which workload is leaking secrets into its logs" is the
 question this section exists to make answerable. Per-application redaction through LogConfig

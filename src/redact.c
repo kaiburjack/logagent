@@ -4,6 +4,20 @@
  * first-byte gate and a word boundary, so the common line -- one with no
  * secrets on it -- costs a walk and nothing else: no allocation, no copy,
  * no touched output buffer. Only a hit pays for a rebuild.
+ *
+ * The walk stops where something can begin and nowhere else. A pair can only
+ * begin where a key token does. A shape can only begin at a gate byte with no
+ * word byte in front of it, which is a token's first byte or the one behind a
+ * separator inside it. Everything between those places is stepped over a
+ * class lookup at a time (token_next, and the skip at the foot of
+ * scan_masked), and every such place is visited: there is no length of token
+ * past which the scanner stops looking inside it.
+ *
+ * And it is linear in the line, whatever the line says. A detector that
+ * gives up after reading a long run either cannot be asked again about the
+ * same run (scan_jwt) or never reads further than its own fixed length
+ * (everything else): a container that writes a quarter of a megabyte of
+ * near-misses costs a walk too.
  */
 #include <string.h>
 
@@ -109,16 +123,23 @@ static bool tail_is(const char *tok, size_t p, size_t tok_len, const char *key)
     return p + j == tok_len && key[j] == '\0';
 }
 
-/* The folded first bytes of the configured keys, as bits, so a candidate
- * position that opens with a letter no key opens with is rejected by one AND
- * instead of a compare per key. Sixteen keys cost sixteen ops to summarise,
- * once per record. */
-static uint32_t key_first_mask(const redact_rule *r)
+/* The configured keys by the byte they open with, and how long each is, so
+ * that a place a key could begin is settled by one lookup when no key opens
+ * with that letter, and by a comparison with only the keys that do -- and of
+ * those, only the ones as long as what is left of the token. */
+void redact_plan_init(redact_plan *plan, const redact_rule *r)
 {
-    uint32_t mask = 0;
-    for (uint32_t k = 0; k < r->key_count; k++)
-        mask |= 1u << ((uint8_t)key_fold(r->keys[k][0]) & 31u);
-    return mask;
+    if (!g_class_ready)
+        class_init();
+
+    plan->rule = r;
+    memset(plan->by_first, 0, sizeof(plan->by_first));
+    memset(plan->key_len, 0, sizeof(plan->key_len));
+    for (uint32_t k = 0; k < r->key_count && k < REDACT_MAX_KEYS; k++) {
+        size_t n = strlen(r->keys[k]);
+        plan->key_len[k] = n > REDACT_MAX_KEY_LEN ? 255 : (uint8_t)n;
+        plan->by_first[(uint8_t)key_fold(r->keys[k][0]) & 31u] |= (uint16_t)(1u << k);
+    }
 }
 
 /* Whether a key token names a secret: the whole token, or its tail after a
@@ -126,19 +147,19 @@ static uint32_t key_first_mask(const redact_rule *r)
  * DB_PASSWORD, X-Api-Key's "key", and user.password without a pattern
  * language -- a separator is a word boundary the application chose, where
  * "oauth" containing "auth" is just spelling. */
-static bool key_names_secret(const redact_rule *r, uint32_t kmask, const char *tok,
-                             size_t tok_len)
+static bool key_names_secret(const redact_plan *pl, const char *tok, size_t tok_len)
 {
     if (tok_len == 0 || tok_len > REDACT_MAX_KEY_LEN)
         return false;
     for (size_t p = 0; p < tok_len; p++) {
-        if (p != 0 && tok[p - 1] != '-' && tok[p - 1] != '_' && tok[p - 1] != '.')
+        if (p != 0 && !(class_of(tok[p - 1]) & C_SEG))
             continue;
-        if (!(kmask & (1u << ((uint8_t)key_fold(tok[p]) & 31u))))
-            continue;
-        for (uint32_t k = 0; k < r->key_count; k++)
-            if (tail_is(tok, p, tok_len, r->keys[k]))
+        size_t tail = tok_len - p;
+        for (unsigned ks = pl->by_first[(uint8_t)key_fold(tok[p]) & 31u]; ks; ks &= ks - 1) {
+            unsigned k = (unsigned)__builtin_ctz(ks);
+            if (pl->key_len[k] == tail && tail_is(tok, p, tok_len, pl->rule->keys[k]))
                 return true;
+        }
     }
     return false;
 }
@@ -194,8 +215,15 @@ static bool scan_bearer(const char *s, size_t len, size_t i, size_t *tok_start, 
  * optionally '.' + signature. Requiring *both* leading segments to open with
  * eyJ -- the base64 of '{"' -- and to carry at least eight payload bytes is
  * what keeps ordinary base64 from matching; a token cut after two segments
- * (a truncated line) still does, which is the failing-closed direction. */
-static bool scan_jwt(const char *s, size_t len, size_t i, size_t *end)
+ * (a truncated line) still does, which is the failing-closed direction.
+ *
+ * *none_before is moved up when a first segment was read and came to nothing.
+ * That segment is a whole run of base64url, so a token beginning anywhere
+ * further along the same run ends where this one did, is no longer than this
+ * one, and meets the same dot and the same second segment: it comes to
+ * nothing too, and the caller need not ask. Without it, a line of "eyJ"s
+ * strung on dashes is read to its end once for each of them. */
+static bool scan_jwt(const char *s, size_t len, size_t i, size_t *end, size_t *none_before)
 {
     if (len - i < 11 + 1 + 11) /* two minimum segments and their dot */
         return false;
@@ -204,6 +232,7 @@ static bool scan_jwt(const char *s, size_t len, size_t i, size_t *end)
     size_t j = i + 3;
     while (j < len && b64url_char(s[j]))
         j++;
+    *none_before = j; /* taken back below, if this one is a token after all */
     if (j - i < 11 || j >= len || s[j] != '.')
         return false;
     size_t seg2 = j + 1;
@@ -214,6 +243,7 @@ static bool scan_jwt(const char *s, size_t len, size_t i, size_t *end)
         j++;
     if (j - seg2 < 11)
         return false;
+    *none_before = 0;
     if (j < len && s[j] == '.') {
         j++;
         while (j < len && b64url_char(s[j]))
@@ -255,10 +285,13 @@ static bool scan_gcp(const char *s, size_t len, size_t i, size_t *end)
     case 'A': /* AIza + 35, exact: longer is some other token */
         if (len - i < 39 || memcmp(s + i, "AIza", 4) != 0)
             return false;
-        j = i + 4;
-        while (j < len && b64url_char(s[j]))
-            j++;
-        if (j - i != 39)
+        /* Thirty-five and then a look at the thirty-sixth, not a walk to
+         * wherever the run ends: a key that is too long is known to be at
+         * its fortieth byte, however much longer it goes on. */
+        for (j = i + 4; j < i + 39; j++)
+            if (!b64url_char(s[j]))
+                return false;
+        if (j < len && b64url_char(s[j]))
             return false;
         break;
     case 'y': /* ya29. + a long opaque run, dots included */
@@ -375,6 +408,30 @@ static size_t backslashes_before(const char *s, size_t i)
     return run;
 }
 
+/* From i, which is inside a key token -- the byte before it is one of the
+ * token's -- to the next place in s[..stop) where anything can begin: the
+ * first byte that is not the token's, or, when shapes are being looked for,
+ * a gate byte behind one of the token's own separators. A pair cannot begin
+ * inside a token, and a shape begins only where no word byte precedes it, so
+ * nothing in between is of interest to anybody. */
+static size_t token_next(const char *s, size_t stop, size_t i, bool gates)
+{
+    while (i < stop) {
+        uint8_t c = class_of(s[i]);
+        if (!(c & C_KEY))
+            break;
+        if (gates && (c & C_GATE) && !(class_of(s[i - 1]) & C_WORD))
+            break;
+        i++;
+        /* That was a letter or a digit, and nothing begins at the letters
+         * and digits that follow one: on to the end of the run. */
+        if (c & C_WORD)
+            while (i < stop && (class_of(s[i]) & C_WORD))
+                i++;
+    }
+    return i;
+}
+
 /* Attempts to read a `key=value`, `key: value` or `"key":"value"` pair whose
  * key token starts at i -- the last also in its serialised spelling,
  * `\"key\":\"value\"`, at any depth quote_depth() knows. True only for a
@@ -382,35 +439,39 @@ static size_t backslashes_before(const char *s, size_t i)
  * and *v1 then bound the value bytes; *resume is where scanning continues.
  * On false, *resume never reaches past anything unscanned that could hide a
  * credential: a quoted key that came to nothing resumes just inside its
- * quote, and a skipped token resumes at its first '.', '-' or '_'
- * sub-boundary if it has one, so a shape glued on after a separator is
- * still seen at its own boundary. */
-static bool match_pair(const redact_rule *r, uint32_t kmask, const char *s, size_t len,
-                       size_t i, size_t *v0, size_t *v1, size_t *resume)
+ * quote, and a token that came to nothing resumes at the first place inside
+ * it a shape could begin -- a gate byte behind a '.', '-' or '_' -- so a
+ * credential glued on after a separator is still seen at its own boundary,
+ * wherever in the token that is. */
+static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t i, size_t *v0,
+                       size_t *v1, size_t *resume)
 {
+    const redact_rule *r = pl->rule;
     size_t k0  = i + (s[i] == '"' ? 1 : 0);
-    size_t seg = 0;
     bool   quoted_key = s[i] == '"';
     /* The escaping the key's own quote wears, which its closing quote has
      * to wear too. */
     size_t esc = quoted_key ? quote_depth(backslashes_before(s, i)) : 0;
-    /* A sub-boundary is only worth resuming at to re-expose a shape gate; a
-     * key candidate can never start mid-token. With no shapes configured, a
-     * skipped token is skipped whole. */
-    bool want_seg = r->shapes != 0;
 
-    /* The walk is capped: a kilobyte of base64 is all key_char, and walking
-     * it to learn it is too long, from every position that retries it, is
-     * how a scanner goes quadratic. */
-    size_t j    = k0;
+    /* The token, read once. `gate` is the first place inside it a shape
+     * could begin, which is where the caller goes next if the token turns
+     * out to be nobody's key; with no shapes configured there is no such
+     * place and a skipped token is skipped whole.
+     *
+     * The walk is capped at one byte more than a key may be. A token that
+     * is still going there is a payload, not a key, and how far it goes is
+     * the caller's to find out as it steps through it. */
     size_t stop = LA_MIN(len, k0 + REDACT_MAX_KEY_LEN + 1);
-    while (j < stop) {
-        uint8_t cj = class_of(s[j]);
-        if (!(cj & C_KEY))
-            break;
-        if (want_seg && !seg && (cj & C_SEG) && j > k0)
-            seg = j + 1;
-        j++;
+    size_t j    = k0;
+    size_t gate = 0;
+    if (j < stop && (class_of(s[j]) & C_KEY)) {
+        j = token_next(s, stop, k0 + 1, r->shapes != 0);
+        if (j < stop && (class_of(s[j]) & C_KEY)) {
+            gate = j; /* stopped at a gate, with the token still going */
+            do
+                j++;
+            while (j < stop && (class_of(s[j]) & C_KEY));
+        }
     }
     size_t klen = j - k0;
 
@@ -423,14 +484,9 @@ static bool match_pair(const redact_rule *r, uint32_t kmask, const char *s, size
                 return false;
         j += esc + 1; /* the closing quote, escaping and all */
     } else {
-        if (j < len && key_char(s[j])) {
-            /* Over-long: a payload, not a key. Skip the rest of it whole. */
-            while (j < len && key_char(s[j]))
-                j++;
-            *resume = seg ? seg : j;
-            return false;
-        }
-        *resume = seg ? seg : j;
+        *resume = gate ? gate : j;
+        if (j < len && key_char(s[j]))
+            return false; /* over-long: a payload, not a key */
     }
 
     if (j >= len || (s[j] != '=' && s[j] != ':'))
@@ -441,7 +497,7 @@ static bool match_pair(const redact_rule *r, uint32_t kmask, const char *s, size
         while (j < len && (s[j] == ' ' || s[j] == '\t'))
             j++;
 
-    if (!key_names_secret(r, kmask, s + k0, klen))
+    if (!key_names_secret(pl, s + k0, klen))
         return false;
     if (j >= len)
         return false;
@@ -568,11 +624,14 @@ static bool push_span(redact_span *spans, uint32_t cap, uint32_t *n, size_t star
     return true;
 }
 
-static uint32_t scan_masked(const redact_rule *r, uint32_t kmask, const char *s, size_t len,
-                            redact_span *spans, uint32_t cap)
+static uint32_t scan_masked(const redact_plan *pl, const char *s, size_t len, redact_span *spans,
+                            uint32_t cap)
 {
+    const redact_rule *r = pl->rule;
     uint32_t n = 0;
     size_t   i = 0;
+    /* No JWT begins before this: see scan_jwt. */
+    size_t   jwt_from = 0;
 
     while (i < len) {
         char    c     = s[i];
@@ -588,7 +647,7 @@ static uint32_t scan_masked(const redact_rule *r, uint32_t kmask, const char *s,
             if ((c == 'B' || c == 'b') && (r->shapes & REDACT_SHAPE_BEARER))
                 hit = scan_bearer(s, len, i, &sp0, &sp1);
             else if (c == 'e' && (r->shapes & REDACT_SHAPE_JWT))
-                hit = scan_jwt(s, len, i, &sp1);
+                hit = i >= jwt_from && scan_jwt(s, len, i, &sp1, &jwt_from);
             else if (c == 'A' && (r->shapes & REDACT_SHAPE_AWS_KEY))
                 hit = scan_aws(s, len, i, &sp1);
             else if (c == '-' && (r->shapes & REDACT_SHAPE_PEM))
@@ -606,8 +665,23 @@ static uint32_t scan_masked(const redact_rule *r, uint32_t kmask, const char *s,
         }
 
         if (r->key_count && (c_cls & (C_KEY | C_QK)) && !(p_cls & C_KEY)) {
+            /* Most of every line is plain words: letters and digits, and
+             * then a byte that neither continues the token nor is the '='
+             * or ':' of a pair. Such a word is nobody's key, and has no
+             * separator for a shape to hide behind, so it is stepped over
+             * here without being read as a pair that it cannot be. */
+            if (c_cls & C_WORD) {
+                size_t j = i + 1;
+                while (j < len && (class_of(s[j]) & C_WORD))
+                    j++;
+                if (j == len || (!(class_of(s[j]) & C_KEY) && s[j] != '=' && s[j] != ':')) {
+                    i = j;
+                    continue;
+                }
+            }
+
             size_t v0 = 0, v1 = 0, resume = i;
-            if (match_pair(r, kmask, s, len, i, &v0, &v1, &resume)) {
+            if (match_pair(pl, s, len, i, &v0, &v1, &resume)) {
                 if (!push_span(spans, cap, &n, v0, v1, len))
                     return n;
                 i = resume > v1 ? resume : v1;
@@ -617,7 +691,16 @@ static uint32_t scan_masked(const redact_rule *r, uint32_t kmask, const char *s,
             continue;
         }
 
+        /* Nothing began here. On to the next place something can: inside a
+         * token that is its next gate or its end, and between tokens it is
+         * the next byte a token or a quoted key could open with. Every gate
+         * byte is a token byte, so no shape begins in what is skipped. */
         i++;
+        if (c_cls & C_KEY)
+            i = token_next(s, len, i, r->shapes != 0);
+        else
+            while (i < len && !(class_of(s[i]) & (C_KEY | C_QK)))
+                i++;
     }
     return n;
 }
@@ -625,9 +708,9 @@ static uint32_t scan_masked(const redact_rule *r, uint32_t kmask, const char *s,
 uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_span *spans,
                      uint32_t cap)
 {
-    if (!g_class_ready)
-        class_init();
-    return scan_masked(r, key_first_mask(r), s, len, spans, cap);
+    redact_plan plan;
+    redact_plan_init(&plan, r);
+    return scan_masked(&plan, s, len, spans, cap);
 }
 
 /* ----------------------------------------------------------------- apply -- */
@@ -671,15 +754,19 @@ static const char *rebuild_arena(arena *a, const char *s, size_t len, const reda
 uint32_t redact_apply(const redact_rule *r, arena *scratch, buf *out, const char **msg,
                       size_t *msg_len, log_field *fields, uint32_t field_count)
 {
-    if (!g_class_ready)
-        class_init(); /* key_names_secret runs on fields before any scan */
+    redact_plan plan;
+    redact_plan_init(&plan, r);
+    return redact_apply_plan(&plan, scratch, out, msg, msg_len, fields, field_count);
+}
 
-    uint32_t    kmask = key_first_mask(r);
+uint32_t redact_apply_plan(const redact_plan *plan, arena *scratch, buf *out, const char **msg,
+                           size_t *msg_len, log_field *fields, uint32_t field_count)
+{
     redact_span spans[REDACT_MAX_SPANS];
     uint32_t    total = 0;
 
     if (*msg && *msg_len) {
-        uint32_t n = scan_masked(r, kmask, *msg, *msg_len, spans, REDACT_MAX_SPANS);
+        uint32_t n = scan_masked(plan, *msg, *msg_len, spans, REDACT_MAX_SPANS);
         if (n) {
             if (rebuild_buf(out, *msg, *msg_len, spans, n) == 0) {
                 *msg     = out->p;
@@ -696,7 +783,7 @@ uint32_t redact_apply(const redact_rule *r, arena *scratch, buf *out, const char
         log_field *fld = &fields[f];
         if (fld->val_len == 0)
             continue;
-        if (key_names_secret(r, kmask, fld->key, fld->key_len)) {
+        if (key_names_secret(plan, fld->key, fld->key_len)) {
             if (is_mask(fld->val, fld->val_len))
                 continue;
             fld->val     = REDACT_MASK;
@@ -704,7 +791,7 @@ uint32_t redact_apply(const redact_rule *r, arena *scratch, buf *out, const char
             total++;
             continue;
         }
-        uint32_t n = scan_masked(r, kmask, fld->val, fld->val_len, spans, REDACT_MAX_SPANS);
+        uint32_t n = scan_masked(plan, fld->val, fld->val_len, spans, REDACT_MAX_SPANS);
         if (!n)
             continue;
         size_t      rlen = 0;

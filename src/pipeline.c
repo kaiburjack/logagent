@@ -109,14 +109,17 @@ struct pipeline {
     uint32_t      tmemo_meta_gen;
     text_mode     tmemo_mode;
 
-    /* The redact rule for that file. The cached pointer aims into the config
-     * arena, so the generation check is what makes a reload safe: a new
-     * document means a new generation means a fresh resolution. Redact rules
-     * are path-only, so no metadata generation is watched. */
+    /* The redact rule for that file, and the form of it the scanner works
+     * from. The cached pointer aims into the config arena, and the plan
+     * borrows the rule's keys from there, so the generation check is what
+     * makes a reload safe for both: a new document means a new generation
+     * means a fresh resolution and a plan made again. Redact rules are
+     * path-only, so no metadata generation is watched. */
     const source      *rmemo_src;
     uint32_t           rmemo_serial;
     uint32_t           rmemo_gen;
     const redact_rule *rmemo_rule;
+    redact_plan        rmemo_plan;
 };
 
 /* The "reason" a slot counts, or nullptr for a family that has no such label. */
@@ -279,6 +282,7 @@ static const redact_rule *redact_for(pipeline *p, const source *src)
         p->rmemo_serial = src->serial;
         p->rmemo_gen    = p->cfg->generation;
         p->rmemo_rule   = config_redact_for(p->cfg, &src->pod);
+        redact_plan_init(&p->rmemo_plan, p->rmemo_rule);
     }
     return p->rmemo_rule;
 }
@@ -1035,8 +1039,8 @@ bool pipeline_emit(void *ud, const entry *e)
     uint32_t masked = 0;
     const redact_rule *rr = redact_for(p, e->src);
     if (redact_rule_active(rr))
-        masked = redact_apply(rr, &p->scratch, &p->redacted, &pl.msg, &pl.msg_len, pl.fields,
-                              pl.field_count);
+        masked = redact_apply_plan(&p->rmemo_plan, &p->scratch, &p->redacted, &pl.msg, &pl.msg_len,
+                                   pl.fields, pl.field_count);
 
     source_resolve_workload(e->src, &p->meta, p->cfg->enrich.workload,
                             p->cfg->generation);

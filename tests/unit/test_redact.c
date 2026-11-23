@@ -1,4 +1,6 @@
+#include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "record.h"
 #include "redact.h"
@@ -53,6 +55,147 @@ static bool contains(const char *hay, size_t hay_len, const char *needle)
         CHECK_U64(n_, (want_n));                                                               \
         CHECK_MEM(msg_, len_, (want));                                                         \
     } while (0)
+
+/* A credential glued onto the end of a token is found at the separator it
+ * follows, however long the token before it is. Seventy bytes with no
+ * separator in them are past what a key may be, and the token is then skipped
+ * as a payload -- up to its first sub-boundary, wherever that falls. */
+static void test_shape_after_a_long_token(void)
+{
+    redact_rule r = std_rule();
+    char        in[256], want[256];
+    char        run[71];
+    memset(run, 'x', 70);
+    run[70] = '\0';
+
+    /* The same credential after a short run and after a long one. */
+    CHECK_MASKED(&r, "abc-AKIAIOSFODNN7EXAMPLE end", "abc-[REDACTED] end", 1);
+
+    snprintf(in, sizeof(in), "%s-AKIAIOSFODNN7EXAMPLE end", run);
+    snprintf(want, sizeof(want), "%s-[REDACTED] end", run);
+    CHECK_MASKED(&r, in, want, 1);
+
+    snprintf(in, sizeof(in),
+             "%s.eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl end", run);
+    snprintf(want, sizeof(want), "%s.[REDACTED] end", run);
+    CHECK_MASKED(&r, in, want, 1);
+
+    /* And after a second separator, far into the token. */
+    snprintf(in, sizeof(in), "%s_%s_AKIAIOSFODNN7EXAMPLE end", run, run);
+    snprintf(want, sizeof(want), "%s_%s_[REDACTED] end", run, run);
+    CHECK_MASKED(&r, in, want, 1);
+
+    /* The separator may be the token's own first byte: what stands in front
+     * of the credential is not a word byte, which is all a shape asks. */
+    CHECK_MASKED(&r, "see -AKIAIOSFODNN7EXAMPLE end", "see -[REDACTED] end", 1);
+    CHECK_MASKED(&r, "see .eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl end",
+                 "see .[REDACTED] end", 1);
+    CHECK_MASKED(&r, "see _ya29.a0AfH6SMBx1234567890abcdef end", "see _[REDACTED] end", 1);
+
+    /* A long token is still nobody's key: seventy bytes and an equals sign
+     * are a payload with something after it, whatever the bytes spell. */
+    snprintf(in, sizeof(in), "%spassword=hunter2 end", run);
+    CHECK_MASKED(&r, in, in, 0);
+}
+
+/* A plain word is stepped over without being read as a pair, and that is
+ * only right while it is not one: the same word in front of '=' or ':' is a
+ * key, at the end of the text it is nothing, and behind a separator it is
+ * the tail a key is matched by. */
+static void test_plain_words_and_keys(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "token", "token", 0);
+    CHECK_MASKED(&r, "token expired for user", "token expired for user", 0);
+    CHECK_MASKED(&r, "token=abc123 next", "token=[REDACTED] next", 1);
+    CHECK_MASKED(&r, "token: abc123, next", "token: [REDACTED], next", 1);
+    CHECK_MASKED(&r, "a token=abc123", "a token=[REDACTED]", 1);
+    CHECK_MASKED(&r, "x.token=abc123 y_token: def456", "x.token=[REDACTED] y_token: [REDACTED]", 2);
+    CHECK_MASKED(&r, "tokens=abc123 mytoken=abc123", "tokens=abc123 mytoken=abc123", 0);
+    CHECK_MASKED(&r, "token=", "token=", 0);
+    CHECK_MASKED(&r, "9token=abc 1=2 a=b", "9token=abc 1=2 a=b", 0);
+}
+
+/* A rule made ready once gives what the rule gives, record after record:
+ * the pipeline scans with the one it made when it resolved the file. */
+static void test_plan_is_the_rule(void)
+{
+    static const char *const LINES[] = {
+        "login ok password=hunter2 user=bob",
+        "X-Api-Key: sk-treasure123 and DB_PASSWORD=\"p w\" and oauth=fine",
+        "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345",
+        "nothing to see here, move along",
+        "{\"user\":\"bob\",\"secret\":\"s3cr3t\",\"n\":1}",
+        "AKIAIOSFODNN7EXAMPLE and token=t0k3n and session=open",
+    };
+    redact_rule r = std_rule();
+    redact_plan plan;
+    redact_plan_init(&plan, &r);
+
+    static buf out_rule, out_plan;
+    for (int round = 0; round < 3; round++) {
+        for (size_t i = 0; i < _Countof(LINES); i++) {
+            const char *a = LINES[i], *b = LINES[i];
+            size_t      an = strlen(a), bn = an;
+            log_field   fa[2] = { { .key = "password", .key_len = 8, .val = "hunter2", .val_len = 7 },
+                                  { .key = "note", .key_len = 4, .val = "token=abc", .val_len = 9 } };
+            log_field   fb[2] = { fa[0], fa[1] };
+
+            uint32_t na = redact_apply(&r, scratch(), &out_rule, &a, &an, fa, 2);
+            uint32_t nb = redact_apply_plan(&plan, scratch(), &out_plan, &b, &bn, fb, 2);
+            CHECK_U64(nb, na);
+            CHECK_U64(bn, an);
+            CHECK(memcmp(b, a, an) == 0);
+            for (int f = 0; f < 2; f++) {
+                CHECK_U64(fb[f].val_len, fa[f].val_len);
+                CHECK(memcmp(fb[f].val, fa[f].val, fa[f].val_len) == 0);
+            }
+            CHECK_MEM(fb[0].val, fb[0].val_len, REDACT_MASK);
+            CHECK_MEM(fb[1].val, fb[1].val_len, "token=" REDACT_MASK);
+        }
+    }
+
+    /* A key list that changed is a plan to make again; made again, it is
+     * the new list and none of the old. */
+    r.keys[0] = "user";
+    redact_plan_init(&plan, &r);
+    const char *m  = "password=hunter2 user=bob";
+    size_t      mn = strlen(m);
+    CHECK_U64(redact_apply_plan(&plan, scratch(), &out_plan, &m, &mn, nullptr, 0), 1);
+    CHECK_MEM(m, mn, "password=hunter2 user=[REDACTED]");
+
+    buf_free(&out_rule);
+    buf_free(&out_plan);
+}
+
+/* A line of near-misses costs a walk, as any line does. Each of these is a
+ * quarter of a megabyte of something that opens like a credential and is
+ * not one, strung on separators so that every one of them is a place a
+ * shape could begin. Read to the end of its run each time, the first two
+ * take seconds; the bound is processor time, and wide enough for a scanner
+ * running under an instrumenting checker. */
+static void test_near_misses_cost_a_walk(void)
+{
+    static const char *const UNITS[] = { "eyJ-", "AIza-", "-e", "GOOG1-", "a.b_", "\"a" };
+    static char              line[256 * 1024];
+    static redact_span       spans[REDACT_MAX_SPANS];
+    redact_rule              r = std_rule();
+
+    for (size_t u = 0; u < _Countof(UNITS); u++) {
+        size_t ul = strlen(UNITS[u]), n = 0;
+        while (n + ul <= sizeof(line)) {
+            memcpy(line + n, UNITS[u], ul);
+            n += ul;
+        }
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t0);
+        uint32_t found = redact_scan(&r, line, n, spans, REDACT_MAX_SPANS);
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1);
+        double took = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+        CHECK_U64(found, 0);
+        CHECK(took < 1.0);
+    }
+}
 
 /* A scan given no room for spans writes none. The overflow path extends the
  * last span to the end of the line, and with a capacity of zero there is no
@@ -388,6 +531,10 @@ void suite_redact(void)
     test_run("redact/fields_masking", test_fields_masking);
     test_run("redact/span_overflow_fails_closed", test_span_overflow_fails_closed);
     test_run("redact/utf8_value_whole", test_utf8_value_whole);
+    test_run("redact/shape_after_a_long_token", test_shape_after_a_long_token);
+    test_run("redact/plain_words_and_keys", test_plain_words_and_keys);
+    test_run("redact/plan_is_the_rule", test_plan_is_the_rule);
+    test_run("redact/near_misses_cost_a_walk", test_near_misses_cost_a_walk);
     arena_free(&g_scratch);
     buf_free(&g_out);
 }
