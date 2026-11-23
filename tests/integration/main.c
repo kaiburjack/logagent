@@ -9207,6 +9207,11 @@ static void scenario_cp_restarts_when_stale(void)
     int     fan = cp_start(&e, &cp, api_port, &tel, "  restart_when_stale: 4s\n");
     CHECK(fan > 0);
 
+    /* The first list has to be in before the apiserver is taken away, or
+     * what is being watched go stale is an empty cache. cp_start waits for
+     * the telemetry port and no further. */
+    CHECK(it_wait_metric(tel, "logagent_cp_pods", 1, 8000));
+
     int   status = 0;
     char *health = it_http_send(tel, "GET", "/healthz", nullptr, &status);
     CHECK(health != nullptr);
@@ -9269,8 +9274,10 @@ static void scenario_k8s_staleness_is_visible(void)
     int     fan = cp_start(&e, &cp, api_port, &tel, "");
     CHECK(fan > 0);
 
-    /* Healthy: it has just listed, so nothing is stale. cp_start already
-     * waited for the first list. */
+    /* Healthy: it has just listed, so nothing is stale. The list is waited
+     * for here -- cp_start waits for the telemetry port and no further -- or
+     * the apiserver below could stop answering before it had answered once. */
+    CHECK(it_wait_metric(tel, "logagent_cp_pods", 1, 8000));
     unsigned long long stale = 999;
     CHECK(it_metric(tel, "logagent_k8s_stale_seconds", &stale));
     CHECK_U64(stale, 0);
