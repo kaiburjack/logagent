@@ -4465,6 +4465,95 @@ static void scenario_gcp_drops_an_oversized_entry(void)
     env_done(&e);
 }
 
+/* Two numbers in every entry are written by this sink's own hand, a digit
+ * pair at a time: the nine digits after the second in the timestamp, and the
+ * record's offset in its file, which is what the insertId ends in. Both are
+ * read back here against what went in -- fractions with zeros at the front,
+ * in the middle and nowhere, and offsets of every length from two digits to
+ * seven. The offsets come from lines the route drops, which move the file
+ * along without adding to what is sent; each kept line is waited for before
+ * the next is written, so the request it arrived in is the last one. */
+static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {message: \"keep*\"}, sinks: [gcp] }\n",
+               g.api_port, g.meta_port);
+    env_start_config(&e);
+
+    static const char *const STAMP[] = {
+        "2026-08-21T09:00:00.000000001Z", "2026-08-21T09:00:00.100000000Z",
+        "2026-08-21T09:00:00.999999999Z", "2026-08-21T09:00:00.012345678Z",
+        "2026-08-21T09:00:01.000000000Z", "2026-08-21T09:00:01.123456789Z",
+        "2026-08-21T09:00:01.000001000Z", "2026-08-21T09:00:01.909090909Z",
+    };
+    /* How far into the file each kept line starts, at least. */
+    static const unsigned long long FROM[] = { 0, 60, 100, 1000, 10000, 100000, 1000000, 1000100 };
+    static_assert(_Countof(STAMP) == _Countof(FROM));
+
+    static char filler[901];
+    memset(filler, 'x', sizeof(filler) - 1);
+    /* "<stamp> stdout F " in front of the message and a newline behind it. */
+    const size_t       frame = strlen(TS) + strlen(" stdout F ") + 1;
+    unsigned long long at    = 0;
+    for (size_t i = 0; i < _Countof(STAMP); i++) {
+        while (at < FROM[i]) {
+            /* A short one when a long one would overshoot by a digit. */
+            const char *pad = FROM[i] - at > 2000 ? filler : "x";
+            it_append_cri(log, TS, "stdout", "F", pad);
+            at += frame + strlen(pad);
+        }
+        it_append_cri(log, STAMP[i], "stdout", "F", "keep this one");
+        at += frame + strlen("keep this one");
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", i + 1, 20000));
+
+        static char body[64 * 1024];
+        CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+        /* The newest entry is the last one in the request. */
+        const char *ts = nullptr;
+        for (const char *q = body; (q = strstr(q, "\"timestamp\":\"")) != nullptr; q++)
+            ts = q;
+        char want[96];
+        snprintf(want, sizeof(want), "\"timestamp\":\"%s\"", STAMP[i]);
+        CHECK(ts != nullptr && strncmp(ts, want, strlen(want)) == 0);
+        if (!ts)
+            break;
+
+        const char *id  = strstr(ts, "\"insertId\":\"");
+        const char *end = id ? strchr(id + strlen("\"insertId\":\""), '"') : nullptr;
+        CHECK(end != nullptr);
+        if (!end)
+            break;
+        /* The offset is everything after the last dash. */
+        const char *dash = end;
+        while (dash > id && dash[-1] != '-')
+            dash--;
+        snprintf(want, sizeof(want), "%llu", at);
+        CHECK((size_t)(end - dash) == strlen(want) && strncmp(dash, want, strlen(want)) == 0);
+    }
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 /* insertId exists so that a record delivered twice is stored once, which only
  * works if the second copy carries the identifier the first one did. It is
  * built from the node, the file's inode and creation time, the seek
@@ -17459,6 +17548,8 @@ int main(int argc, char **argv)
     test_run("cloud logging records what it had to do", scenario_gcp_record_markers);
     test_run("cloud logging drops an oversized entry",
              scenario_gcp_drops_an_oversized_entry);
+    test_run("cloud logging writes its numbers digit for digit",
+             scenario_gcp_writes_its_numbers_digit_for_digit);
     test_run("cloud logging insertId survives a restart",
              scenario_gcp_insert_id_survives_a_restart);
     test_run("cloud logging label_fields absent and empty",

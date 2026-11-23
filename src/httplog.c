@@ -103,8 +103,7 @@ field_mask httplog_slots(const record *r, httplog_val *slot)
         while (candidates) {
             size_t k = (size_t)__builtin_ctz(candidates);
             candidates &= (uint16_t)(candidates - 1);
-            if (f.key_len != HTTP_FIELDS[k].len ||
-                memcmp(f.key, HTTP_FIELDS[k].name, f.key_len) != 0)
+            if (f.key_len != HTTP_FIELDS[k].len || !mem_eq(f.key, HTTP_FIELDS[k].name, f.key_len))
                 continue;
             unsigned s = HTTP_FIELDS[k].slot;
             if (slot[s].v || f.val_len == 0)

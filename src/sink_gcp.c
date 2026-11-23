@@ -419,31 +419,51 @@ static size_t put_hex64(char *p, uint64_t v)
  * Written out rather than left to snprintf: this runs on every record, and
  * parsing a format string to learn it says "%llu" was three percent of the
  * agent on the drill. */
+static const char DIGIT_PAIRS[] = "00010203040506070809101112131415161718192021222324"
+                                 "25262728293031323334353637383940414243444546474849"
+                                 "50515253545556575859606162636465666768697071727374"
+                                 "75767778798081828384858687888990919293949596979899";
+
 static size_t put_u64(char *p, uint64_t v)
 {
-    char   tmp[20];
-    size_t n = 0;
-    do {
-        tmp[n++] = (char)('0' + (v % 10));
-        v /= 10;
-    } while (v);
-    for (size_t i = 0; i < n; i++)
-        p[i] = tmp[n - 1 - i];
-    return n;
+    /* Two digits a division, written from the right into a scratch that is
+     * then copied whole: twenty bytes at p whatever the number is, the digits
+     * first and nothing that matters after them. A digit at a time and then
+     * reversed is fifteen instructions a digit, on the one number every
+     * record carries -- its offset in the file, for the insert id. */
+    char  tmp[40] = { 0 };
+    char *at      = tmp + 20;
+    while (v >= 100) {
+        uint64_t q = v / 100;
+        at -= 2;
+        memcpy(at, DIGIT_PAIRS + 2 * (v - q * 100), 2);
+        v = q;
+    }
+    if (v >= 10) {
+        at -= 2;
+        memcpy(at, DIGIT_PAIRS + 2 * v, 2);
+    } else {
+        *--at = (char)('0' + v);
+    }
+    memcpy(p, at, 20);
+    return (size_t)(tmp + 20 - at);
 }
 
 /* ---------------------------------------------------------- httpRequest -- */
 
-static int put_hr_str(buf *b, bool *any, const char *key, const httplog_val *v)
+static int put_hr_field(buf *b, bool *any, const char *key, size_t key_len, const httplog_val *v)
 {
     if (!v->v)
         return 0;
-    if (buf_puts(b, *any ? ",\"" : "\"") != 0 || buf_puts(b, key) != 0 ||
-        buf_puts_lit(b, "\":") != 0)
+    if ((*any && buf_putc(b, ',') != 0) || buf_putc(b, '"') != 0 ||
+        buf_append(b, key, key_len) != 0 || buf_puts_lit(b, "\":") != 0)
         return -1;
     *any = true;
     return put_json_str(b, v->v, v->len);
 }
+/* The key is always a literal, whose length the compiler knows; measured at
+ * run time it is a strlen for every field of every access-log line. */
+#define put_hr_str(b, any, key, v) put_hr_field((b), (any), "" key, sizeof(key) - 1, (v))
 
 static int encode_http_request(buf *b, const httplog_val *slot)
 {
@@ -463,7 +483,7 @@ static int encode_http_request(buf *b, const httplog_val *slot)
      * proto3's JSON mapping writes as strings -- which is also how they
      * arrived. */
     if (slot[HTTPLOG_STATUS].v) {
-        if (buf_puts(b, any ? ",\"status\":" : "\"status\":") != 0 ||
+        if ((any && buf_putc(b, ',') != 0) || buf_puts_lit(b, "\"status\":") != 0 ||
             buf_append(b, slot[HTTPLOG_STATUS].v, slot[HTTPLOG_STATUS].len) != 0)
             return -1;
         any = true;
@@ -485,7 +505,7 @@ static int encode_http_request(buf *b, const httplog_val *slot)
         num[n++]     = (char)('0' + ((rem / 10) % 10));
         num[n++]     = (char)('0' + (rem % 10));
         num[n++]     = 's';
-        if (buf_puts(b, any ? ",\"latency\":\"" : "\"latency\":\"") != 0 ||
+        if ((any && buf_putc(b, ',') != 0) || buf_puts_lit(b, "\"latency\":\"") != 0 ||
             buf_append(b, num, n) != 0 || buf_puts_lit(b, "\"") != 0)
             return -1;
     }
@@ -712,9 +732,16 @@ static bool same_name_as_sent(const char *a, size_t an, const char *b, size_t bn
     return i == an && j == bn;
 }
 
-static bool past_ascii(const char *s, size_t n)
+static inline bool past_ascii(const char *s, size_t n)
 {
-    for (size_t i = 0; i < n; i++)
+    size_t i = 0;
+    for (; n - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
+        uint64_t v;
+        memcpy(&v, s + i, sizeof(v));
+        if (v & SWAR_HIGHS)
+            return true;
+    }
+    for (; i < n; i++)
         if ((unsigned char)s[i] >= 0x80)
             return true;
     return false;
@@ -792,7 +819,10 @@ static int encode_payload(buf *b, const record *r, field_mask consumed, bool lif
          * would silently replace it, since a later key wins in JSON. */
         if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
             continue;
-        if (name_already_sent(r, consumed, idx, &f))
+        /* Asked here whether the name is plain ASCII, which settles it for
+         * nearly every field there is, so that only a name that could
+         * collide costs a call. */
+        if (past_ascii(f.key, f.key_len) && name_already_sent(r, consumed, idx, &f))
             continue;
         if (buf_puts_lit(b, ",") != 0 || put_json_str(b, f.key, f.key_len) != 0)
             return -1;
@@ -884,10 +914,13 @@ static size_t format_ts(gcp_sink *gs, uint64_t ns, char *out, size_t cap)
 
     memcpy(out, gs->ts_head, 19);
     out[19] = '.';
-    for (int i = 28; i >= 20; i--) {
-        out[i] = (char)('0' + (frac % 10u));
-        frac /= 10u;
+    /* Nine digits: four pairs from the right and the one that is left. */
+    for (int i = 27; i >= 21; i -= 2) {
+        uint32_t q = frac / 100u;
+        memcpy(out + i, DIGIT_PAIRS + 2 * (frac - q * 100u), 2);
+        frac = q;
     }
+    out[20] = (char)('0' + frac);
     out[29] = 'Z';
     return GCP_TS_LEN;
 }
@@ -1214,7 +1247,10 @@ static int encode_payload_pb(buf *b, const record *r, field_mask consumed, bool 
          * whose value depends on which one the server keeps. */
         if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
             continue;
-        if (name_already_sent(r, consumed, idx, &f))
+        /* Asked here whether the name is plain ASCII, which settles it for
+         * nearly every field there is, so that only a name that could
+         * collide costs a call. */
+        if (past_ascii(f.key, f.key_len) && name_already_sent(r, consumed, idx, &f))
             continue;
         if (encode_struct_field_pb(b, f.key, f.key_len, f.val, f.val_len, lift_nulls) != 0)
             return -1;
@@ -1377,8 +1413,11 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
     if (buf_puts_lit(b, ",") != 0 || encode_insert_id(gs, b, r) != 0)
         return -1;
 
+    /* A level's name is a word of ours in capitals, with nothing in it to
+     * escape, so it goes between its quotes as it is. */
     const char *sev = gcp_severity(r->severity);
-    if (sev && (buf_puts_lit(b, ",") != 0 || put_kv(b, "severity", sev) != 0))
+    if (sev && (buf_puts_lit(b, ",\"severity\":\"") != 0 || buf_puts(b, sev) != 0 ||
+                buf_puts_lit(b, "\"") != 0))
         return -1;
 
     /* An access log says what it is: give Cloud Logging the request rather
