@@ -1,6 +1,13 @@
 # The build directory is the host's, and object files from another libc or
 # another architecture would be silently linked into the image.
 build/
+# The per-mode trees beside it -- sanitizer builds, the TLS-less one -- are
+# nothing the image is made from.
+build-*/
+# libFuzzer's working corpus: a hundred thousand small files that would ride
+# along in every build context, and change the context whenever a fuzzing
+# run adds one, so the build layer could never be reused.
+tests/fuzz/corpus/
 .git/
 compile_commands.json
 *.o
