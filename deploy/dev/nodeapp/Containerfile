@@ -6,7 +6,7 @@
 #   podman save --format docker-archive localhost/nodenoise:dev | \
 #       podman exec -i logagent-control-plane ctr -n k8s.io images import -
 #   kubectl apply -f deploy/dev/nodeapp/nodenoise.yaml
-FROM docker.io/library/node:22-alpine
+FROM docker.io/library/node:26-alpine
 WORKDIR /app
 COPY package.json .
 RUN npm install --no-audit --no-fund

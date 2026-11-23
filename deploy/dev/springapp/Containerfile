@@ -16,12 +16,12 @@
 # Maven resolving a Spring Boot dependency tree through qemu is the difference
 # between a minute and most of an hour. Same-architecture builds are unchanged:
 # BUILDPLATFORM is then the platform already in force.
-FROM --platform=$BUILDPLATFORM docker.io/library/maven:3-eclipse-temurin-21 AS build
+FROM --platform=$BUILDPLATFORM docker.io/library/maven:3-eclipse-temurin-27 AS build
 WORKDIR /src
 COPY pom.xml .
 COPY src ./src
 RUN mvn -B -q -DskipTests package
 
-FROM docker.io/library/eclipse-temurin:21-jre
+FROM docker.io/library/eclipse-temurin:27-jre
 COPY --from=build /src/target/logdemo-0.0.1-SNAPSHOT.jar /app.jar
 ENTRYPOINT ["java", "-jar", "/app.jar"]

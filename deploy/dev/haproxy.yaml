@@ -40,7 +40,7 @@ spec:
     spec:
       containers:
         - name: haproxy
-          image: docker.io/library/haproxy:3.0-alpine
+          image: docker.io/library/haproxy:3.4-alpine
           # Alpine carries no tzdata; musl reads the POSIX form directly.
           env:
             - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
@@ -55,7 +55,7 @@ spec:
           resources:
             requests: {cpu: 25m, memory: 32Mi}
         - name: traffic
-          image: docker.io/library/busybox:1.36
+          image: docker.io/library/busybox:1.38
           env:
             - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
           command: ["sh", "-c"]

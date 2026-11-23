@@ -5,7 +5,7 @@
 #   podman build -t localhost/nextnoise:dev deploy/dev/nextapp
 #
 # Nothing about logging is configured anywhere in it.
-FROM docker.io/library/node:22-alpine
+FROM docker.io/library/node:26-alpine
 ENV NEXT_TELEMETRY_DISABLED=1
 WORKDIR /app
 COPY package.json .

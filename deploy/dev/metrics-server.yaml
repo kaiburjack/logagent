@@ -160,7 +160,7 @@ spec:
         # recreating the node, and the node is where the volumes live.
         - --metric-resolution=10s
         - --kubelet-request-timeout=5s
-        image: registry.k8s.io/metrics-server/metrics-server:v0.9.0
+        image: registry.k8s.io/metrics-server/metrics-server:v0.9.1
         imagePullPolicy: IfNotPresent
         env:
           - {name: TZ, value: Europe/Berlin}
