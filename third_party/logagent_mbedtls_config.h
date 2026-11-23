@@ -3,8 +3,9 @@
  * Written as a *diff* against the upstream default rather than as a copy of
  * it: upgrading the vendored tree then means replacing third_party/mbedtls and
  * nothing else, and anything new that upstream turns on arrives turned on. A
- * copied 4000-line configuration would silently freeze at whatever 3.6.7
- * happened to think, including its idea of which algorithms are safe.
+ * copied 4000-line configuration would silently freeze at whatever the
+ * release it was copied from happened to think, including its idea of which
+ * algorithms are safe.
  *
  * The agent is a TLS *client* that talks to three things -- the Kubernetes
  * apiserver, Google's APIs, and possibly a Loki behind HTTPS -- so everything
