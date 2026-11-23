@@ -78,6 +78,39 @@ int pb_string(buf *b, uint32_t field, const char *s)
     return pb_bytes(b, field, s, strlen(s));
 }
 
+/* Moves the n bytes at p up by k: a length that outgrew the bytes held back
+ * for it, making room below the body it describes.
+ *
+ * That is an overlapping move, and so memmove's by rights -- and not given to
+ * it, because a C library may do one a byte at a time whenever source and
+ * destination are not aligned alike. k is one to three, so here they never
+ * are, and musl, which is what the release binary is linked against, then
+ * spends four instructions on every byte of every stream body of every push.
+ *
+ * Top down, a block at a time, each block read whole before any of it is
+ * written. What is written lands k above where it was read, which is above
+ * everything not yet read, so nothing is overwritten before its turn. */
+static void shift_up(char *p, size_t n, size_t k)
+{
+    char *top = p + n; /* one past what is still to be moved */
+    while (top - p >= 64) {
+        uint64_t w[8];
+        top -= sizeof(w);
+        memcpy(w, top, sizeof(w));
+        memcpy(top + k, w, sizeof(w));
+    }
+    while (top - p >= 8) {
+        uint64_t w;
+        top -= sizeof(w);
+        memcpy(&w, top, sizeof(w));
+        memcpy(top + k, &w, sizeof(w));
+    }
+    while (top > p) {
+        top--;
+        top[k] = top[0];
+    }
+}
+
 int pb_begin(buf *b, uint32_t field, size_t *marker)
 {
     if (pb_tag(b, field, PB_WIRE_LEN) != 0)
@@ -109,7 +142,7 @@ int pb_end(buf *b, size_t marker)
      * the common case. */
     if (buf_reserve(b, n - 1) != 0)
         return -1;
-    memmove(b->p + marker + n, b->p + marker + 1, body);
+    shift_up(b->p + marker + 1, body, n - 1);
     varint_put(b->p + marker, body);
     b->len += n - 1;
     return 0;
@@ -276,7 +309,7 @@ int pb_end_big(buf *b, size_t marker)
      * the tail of the buffer, so only its own bytes move. */
     if (buf_reserve(b, n - 2) != 0)
         return -1;
-    memmove(b->p + marker + n, b->p + marker + 2, body);
+    shift_up(b->p + marker + 2, body, n - 2);
     varint_put(b->p + marker, body);
     b->len += n - 2;
     return 0;

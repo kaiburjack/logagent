@@ -574,6 +574,50 @@ static void test_nesting_sized(void)
 
 /* A field number is 29 bits. A tag naming one above 2^32 must be refused, not
  * narrowed: 4294967303 wraps to 7, and field 7 means something. */
+/* A body that outgrows the bytes held back for its length is moved up to
+ * make room, and moved in blocks. Every size from nothing to a few blocks,
+ * so that every length of tail and every count of whole blocks is one of
+ * them, and then the sizes at which the length takes another byte; with
+ * content that says where each byte started out, because a move that puts
+ * the right number of bytes in the wrong order still has the right length. */
+static void body_survives(bool big, size_t n)
+{
+    static char src[2200000];
+    for (size_t i = 0; i < n; i++)
+        src[i] = (char)((i * 131u + (i >> 8) * 7u + 3u) & 0xff);
+
+    reset();
+    size_t m;
+    if (big)
+        CHECK(pb_begin_big(&g_b, 3, &m) == 0);
+    else
+        CHECK(pb_begin(&g_b, 3, &m) == 0);
+    CHECK(buf_append(&g_b, src, n) == 0);
+    CHECK((big ? pb_end_big(&g_b, m) : pb_end(&g_b, m)) == 0);
+
+    pb_reader r;
+    pb_field  f;
+    pb_read_init(&r, g_b.p, g_b.len);
+    CHECK(pb_read(&r, &f));
+    CHECK_U64(f.field, 3);
+    CHECK_U64(f.len, n);
+    CHECK(f.len == n && (n == 0 || memcmp(f.data, src, n) == 0));
+    CHECK(!pb_read(&r, &f));
+    CHECK(pb_read_ok(&r));
+}
+
+static void test_shifted_bodies(void)
+{
+    for (int big = 0; big <= 1; big++) {
+        for (size_t n = 0; n <= 300; n++)
+            body_survives(big != 0, n);
+        static const size_t edges[] = { 16383, 16384, 16385, 16415, 16416, 16417, 100003,
+                                        2097151, 2097152, 2097153 };
+        for (size_t i = 0; i < _Countof(edges); i++)
+            body_survives(big != 0, edges[i]);
+    }
+}
+
 static void test_field_number_ceiling(void)
 {
     const unsigned char wrapped[] = { 0xba, 0x80, 0x80, 0x80, 0x80, 0x01, 0x02, 'h', 'i' };
@@ -599,6 +643,7 @@ void suite_proto(void)
     test_run("proto/nesting", test_nesting);
     test_run("proto/nesting-long-body", test_nesting_long_body);
     test_run("proto/nesting-sized", test_nesting_sized);
+    test_run("proto/shifted-bodies", test_shifted_bodies);
     test_run("proto/loki-push-request", test_loki_push_request);
     test_run("proto/fixed-width", test_fixed_width);
     test_run("proto/read-round-trip", test_read_round_trip);
