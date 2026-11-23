@@ -43,7 +43,7 @@
 # built by deploy/dev/toolchain/Containerfile, on trixie -- so the binary here
 # and the binary `scripts/devpod.sh run make` produces come off the same
 # compiler and the same glibc as the runtime base below.
-ARG TOOLCHAIN=localhost/logagent-toolchain:2026-09-02
+ARG TOOLCHAIN=localhost/logagent-toolchain:2026-11-23
 FROM $TOOLCHAIN AS build
 WORKDIR /src
 COPY . .
