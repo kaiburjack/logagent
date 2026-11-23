@@ -93,10 +93,22 @@ const char *cpstore_error(const cpstore *s);
  * message the operator can act on when the apiserver refused it.
  *
  * Only one write may be in flight; a second is refused rather than queued, so
- * a page that double-submits cannot silently apply the older of two edits. */
+ * a page that double-submits cannot silently apply the older of two edits.
+ *
+ * A save that meets the store's own periodic read is neither: it is accepted,
+ * waits for that read, and is sent against the version the read leaves held.
+ * `text` is copied if it has to wait.
+ *
+ * `base` is the resourceVersion the text was edited against -- what
+ * cpstore_version() said when the editor was filled, "" for an object that
+ * did not exist -- or nullptr from a caller that has no such claim to make.
+ * The store reads on its own schedule, so by the time a save arrives it may
+ * hold a newer document than the one the operator was looking at; a base that
+ * is not the version held is that case, and is answered as the conflict it
+ * is, through `done`, which may run before this returns. */
 typedef void (*cpstore_done_fn)(void *ud, bool ok, const char *err);
-bool cpstore_put(cpstore *s, const char *text, size_t len, cpstore_done_fn done, void *ud,
-                 char *err, size_t errcap);
+bool cpstore_put(cpstore *s, const char *text, size_t len, const char *base, cpstore_done_fn done,
+                 void *ud, char *err, size_t errcap);
 
 /* Which object this is, for the page to show: "namespace/name", the data key,
  * and the resourceVersion currently held ("" when it has never been read or

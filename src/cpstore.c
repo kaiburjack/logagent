@@ -27,6 +27,10 @@ static constexpr unsigned CPSTORE_MAX_BYTES = 2u * 1024u * 1024u;
  * leave the page saying "saving" for ever. */
 static constexpr int CPSTORE_TIMEOUT_MS = 15000;
 
+/* A resourceVersion, terminated. The apiserver's are a few digits; this is
+ * what one may be before the object carrying it is taken for unusable. */
+static constexpr unsigned CPSTORE_VERSION_BYTES = 32;
+
 typedef enum {
     CPS_IDLE,
     CPS_READING,
@@ -55,7 +59,7 @@ struct cpstore {
 
     /* What we hold, and where it came from. */
     buf      text;
-    char     rv[32]; /* the object's resourceVersion, "" when never read */
+    char     rv[CPSTORE_VERSION_BYTES]; /* the object's resourceVersion, "" when never read */
     uint32_t generation;
     bool     ready;
     char     err[256];
@@ -70,6 +74,14 @@ struct cpstore {
     bool            put_creates; /* POST rather than PUT: it does not exist yet */
     cpstore_done_fn put_done;
     void           *put_ud;
+
+    /* A save that arrived while a read was in flight, waiting for it: see
+     * cpstore_put. A copy, because the caller's text is the body of a request
+     * whose connection need not outlive the read. */
+    buf  held_text;
+    char held_base[CPSTORE_VERSION_BYTES];
+    bool held_based; /* the save named the version it was edited against */
+    bool held;
 
     void (*observer)(void *ud);
     void *observer_ud;
@@ -207,11 +219,8 @@ static bool adopt(cpstore *s, const char *body, size_t len)
 
 /* ----------------------------------------------------------------- read -- */
 
-static void read_done(void *ud, const http_response *r)
+static void take_read(cpstore *s, const http_response *r)
 {
-    cpstore *s = ud;
-    s->state   = CPS_IDLE;
-
     if (!r->ok) {
         note_error(s, "cannot read the override ConfigMap: %s", r->error ? r->error : "no reply");
         return;
@@ -251,6 +260,17 @@ static void read_done(void *ud, const http_response *r)
     (void)adopt(s, r->body, r->body_len);
 }
 
+static void send_held(cpstore *s);
+
+static void read_done(void *ud, const http_response *r)
+{
+    cpstore *s = ud;
+    s->state   = CPS_IDLE;
+    take_read(s, r);
+    if (s->held)
+        send_held(s);
+}
+
 static void start_read(cpstore *s, uint64_t now_ms)
 {
     if (!read_token(s)) {
@@ -271,6 +291,9 @@ static void start_read(cpstore *s, uint64_t now_ms)
 }
 
 /* ---------------------------------------------------------------- write -- */
+
+static const char CPSTORE_CONFLICT[] =
+    "somebody else changed the overrides first; reload and reapply";
 
 static void finish_write(cpstore *s, bool ok, const char *err)
 {
@@ -303,7 +326,7 @@ static void write_done(void *ud, const http_response *r)
         metric_inc(s->m_conflicts);
         s->next_poll_ms = 0;
         note_error(s, "somebody else changed the overrides first");
-        finish_write(s, false, "somebody else changed the overrides first; reload and reapply");
+        finish_write(s, false, CPSTORE_CONFLICT);
         return;
     }
     if (r->status != 200 && r->status != 201) {
@@ -329,21 +352,11 @@ static void write_done(void *ud, const http_response *r)
     finish_write(s, true, nullptr);
 }
 
-bool cpstore_put(cpstore *s, const char *text, size_t len, cpstore_done_fn done, void *ud,
-                 char *err, size_t errcap)
+/* Builds the write against the version held and sends it. The store is idle
+ * and has read the object at least once. */
+static bool start_write(cpstore *s, const char *text, size_t len, cpstore_done_fn done, void *ud,
+                        char *err, size_t errcap)
 {
-    if (s->state != CPS_IDLE) {
-        if (errcap)
-            snprintf(err, errcap, "%s",
-                     s->state == CPS_WRITING ? "a change is already being saved"
-                                             : "reading the current overrides; try again");
-        return false;
-    }
-    if (!s->ready) {
-        if (errcap)
-            snprintf(err, errcap, "the current overrides have not been read yet");
-        return false;
-    }
     if (!read_token(s)) {
         if (errcap)
             snprintf(err, errcap, "cannot read the service-account token");
@@ -409,6 +422,103 @@ bool cpstore_put(cpstore *s, const char *text, size_t len, cpstore_done_fn done,
         return false;
     }
     return true;
+}
+
+/* Whether a save edited against `base` is a save of what the store holds.
+ * No base is no claim, and is taken at its word. The apiserver asks the same
+ * question of the patch, about the interval between this store's last read
+ * and its write; this one is about the interval before that, between the
+ * operator's page being filled and the save arriving here -- which is minutes
+ * where the other is milliseconds, and in which the store's own poll may have
+ * taken on somebody else's edit. */
+static bool based_on_held(const cpstore *s, const char *base)
+{
+    return !base || strcmp(base, s->rv) == 0;
+}
+
+/* The save that waited for a read, now that the read is done. It goes out
+ * against the version that read left held, which is the newest there is. */
+static void send_held(cpstore *s)
+{
+    cpstore_done_fn done = s->put_done;
+    void           *ud   = s->put_ud;
+    s->held              = false;
+    s->put_done          = nullptr;
+    s->put_ud            = nullptr;
+
+    char err[sizeof(s->err) + 64] = { 0 };
+    bool sent                     = false;
+    if (!s->ready) {
+        /* It waited for the first read, and that read did not come back with
+         * the object: there is still nothing to save against. */
+        snprintf(err, sizeof(err), "the current overrides could not be read: %s",
+                 s->err[0] ? s->err : "no answer");
+    } else if (!based_on_held(s, s->held_based ? s->held_base : nullptr)) {
+        metric_inc(s->m_conflicts);
+        snprintf(err, sizeof(err), "%s", CPSTORE_CONFLICT);
+    } else {
+        sent = start_write(s, s->held_text.p ? s->held_text.p : "", s->held_text.len, done, ud,
+                           err, sizeof(err));
+    }
+    /* start_write has copied the text into the request it built. */
+    buf_free(&s->held_text);
+    if (!sent && done)
+        done(ud, false, err);
+}
+
+bool cpstore_put(cpstore *s, const char *text, size_t len, const char *base, cpstore_done_fn done,
+                 void *ud, char *err, size_t errcap)
+{
+    if (s->state == CPS_WRITING || s->held) {
+        if (errcap)
+            snprintf(err, errcap, "a change is already being saved");
+        return false;
+    }
+    /* A version longer than any this store can hold is not the one it holds,
+     * and will not be after any read either. Answered through done(), like
+     * the apiserver's own 409: to the caller the two are one event, and it
+     * has one place that handles it. */
+    if (base && strlen(base) >= sizeof(s->rv)) {
+        metric_inc(s->m_conflicts);
+        if (done)
+            done(ud, false, CPSTORE_CONFLICT);
+        return true;
+    }
+    if (s->state == CPS_READING) {
+        /* The store reads on its own schedule, and a save that happens to
+         * arrive during one of those reads is not one the operator should
+         * have to make twice -- least of all when the apiserver is slow,
+         * which is what makes the window wide and is also the day an
+         * override is wanted in a hurry. It waits for the read, which has a
+         * deadline of its own, and is sent when that is done. */
+        buf_reset(&s->held_text);
+        if (buf_append(&s->held_text, text, len) != 0) {
+            if (errcap)
+                snprintf(err, errcap, "out of memory holding the write");
+            return false;
+        }
+        /* The version it names is compared when it is sent, against what the
+         * read brings back. */
+        s->held_based = base != nullptr;
+        if (base)
+            str_copy(s->held_base, sizeof(s->held_base), base);
+        s->held     = true;
+        s->put_done = done;
+        s->put_ud   = ud;
+        return true;
+    }
+    if (!s->ready) {
+        if (errcap)
+            snprintf(err, errcap, "the current overrides have not been read yet");
+        return false;
+    }
+    if (!based_on_held(s, base)) {
+        metric_inc(s->m_conflicts);
+        if (done)
+            done(ud, false, CPSTORE_CONFLICT);
+        return true;
+    }
+    return start_write(s, text, len, done, ud, err, errcap);
 }
 
 /* ----------------------------------------------------------------- tick -- */
@@ -599,5 +709,6 @@ void cpstore_free(cpstore *s)
     arena_free(&s->scratch);
     buf_free(&s->text);
     buf_free(&s->put_body);
+    buf_free(&s->held_text);
     free(s);
 }

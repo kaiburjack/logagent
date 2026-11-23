@@ -158,6 +158,12 @@ int http_stream_begin(http_conn *c, const char *content_type);
  * which is cheaper and safer than queueing without bound. */
 bool http_stream_write(http_conn *c, const void *p, size_t n);
 
+/* Finds one header's value in a request's header block: borrowed like the
+ * block, not terminated, leading blanks skipped. The name is matched without
+ * regard to case. False if the request does not carry it. */
+bool http_request_header(const http_request *r, const char *name, const char **out,
+                         size_t *out_len);
+
 /* Says that this connection's answer is not known yet: the handler is
  * returning HTTP_ROUTE_STREAM but will not stream, and will call
  * http_respond_late later.

@@ -239,6 +239,42 @@ void http_conn_defer(http_conn *c)
     }
 }
 
+bool http_request_header(const http_request *r, const char *name, const char **out,
+                         size_t *out_len)
+{
+    size_t      nlen = strlen(name);
+    const char *p    = r->headers;
+    size_t      left = r->headers_len;
+
+    while (p && left) {
+        const char *eol = memchr(p, '\n', left);
+        size_t      len = eol ? (size_t)(eol - p) : left;
+        size_t      l   = len;
+        while (l && (p[l - 1] == '\r'))
+            l--;
+        if (l == 0)
+            break; /* the blank line: what follows is the body, not a header */
+
+        if (l > nlen && p[nlen] == ':' && strncasecmp(p, name, nlen) == 0) {
+            const char *v = p + nlen + 1;
+            size_t      vl = l - nlen - 1;
+            while (vl && (*v == ' ' || *v == '\t')) {
+                v++;
+                vl--;
+            }
+            *out     = v;
+            *out_len = vl;
+            return true;
+        }
+
+        if (!eol)
+            break;
+        left -= len + 1;
+        p = eol + 1;
+    }
+    return false;
+}
+
 int http_respond_late(http_conn *c, int status, const char *reason, const char *content_type,
                       const char *body, size_t body_len)
 {

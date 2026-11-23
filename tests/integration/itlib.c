@@ -1598,6 +1598,13 @@ static void stub_serve(it_stub *s, int lfd)
                 unsigned long rv = stub_read_u64(s, "cmrv");
 
                 if (strcmp(req.method, "GET") == 0) {
+                    /* Counted on arrival and answered after the pause, so a
+                     * test that sees the count move knows the other side has
+                     * a read in flight for as long as the pause lasts. */
+                    stub_write_u64(s, "cmreads", stub_read_count(s, "cmreads") + 1);
+                    unsigned long pause_ms = stub_read_count(s, "cmpause");
+                    if (pause_ms)
+                        usleep((useconds_t)(pause_ms * 1000));
                     if (!have) {
                         n = snprintf(resp, sizeof(resp),
                                      "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: text/plain\r\n"
@@ -2206,6 +2213,16 @@ size_t it_stub_configmap(const it_stub *s, char *out, size_t cap)
 void it_stub_configmap_echo_unreadable(const it_stub *s, bool yes)
 {
     stub_write_u64(s, "cmecho", yes ? 1 : 0);
+}
+
+void it_stub_configmap_read_pause(const it_stub *s, int ms)
+{
+    stub_write_u64(s, "cmpause", (unsigned long)ms);
+}
+
+unsigned it_stub_configmap_reads(const it_stub *s)
+{
+    return (unsigned)stub_read_count(s, "cmreads");
 }
 
 void it_stub_set_reply(const it_stub *s, const char *json)

@@ -1918,9 +1918,23 @@ whether or not the control plane is running.
 
 A save is a merge patch of that one key, carrying the resourceVersion: whatever else the
 ConfigMap holds -- other keys, a chart's labels and annotations -- is left as it was, and two
-operators with the page open produce a 409 and a message rather than a silent overwrite. Reads are a poll rather than a watch: one object
-that changes when a human clicks a button does not earn a streaming watch, and `poll` is also the
-window in which the replica that did *not* take the edit is still serving the previous rules.
+operators with the page open produce a 409 and a message rather than a silent overwrite. The
+page sends, with every save, the version its editor was filled from, and a save that names a
+version the control plane no longer holds is refused -- however long ago the other change was
+made, and whether it came from the other replica's page or from `kubectl edit`. While an edit is
+open and the document moves underneath it, the line under the editor says so before Save does.
+
+    curl -X PUT --data-binary @overrides.yaml -H 'If-Match: "48213"' \
+        http://127.0.0.1:9552/api/overrides
+
+is the same save from a script, through a port-forward to the page: `resourceVersion` under
+`overrides` in `/api/state` is the number, and the answer to a save carries the new one. Without
+the header a save is unconditional.
+
+Reads are a poll rather than a watch: one object that changes when a human clicks a button does
+not earn a streaming watch, and `poll` is also the window in which the replica that did *not*
+take the edit is still serving the previous rules. A save that arrives while one of those reads
+is in flight waits for it and is then sent; it is not refused for the coincidence.
 
 The control plane needs `create` on configmaps in its own namespace, and `get`/`patch` on that
 one name. It needs `$POD_NAMESPACE`; without it there is nowhere to write, and it says so at

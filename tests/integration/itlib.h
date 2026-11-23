@@ -240,6 +240,13 @@ size_t it_stub_configmap(const it_stub *s, char *out, size_t cap);
  * proxy or a service mesh in front of one can, and the agent has to decide
  * what to tell the operator about a save whose result it cannot see. */
 void it_stub_configmap_echo_unreadable(const it_stub *s, bool yes);
+
+/* A slow apiserver, for the ConfigMap's reads only: each GET is answered `ms`
+ * after it arrives, and it_stub_configmap_reads counts them as they arrive.
+ * Between the count moving and the pause running out, whoever sent that GET
+ * is waiting for it. */
+void     it_stub_configmap_read_pause(const it_stub *s, int ms);
+unsigned it_stub_configmap_reads(const it_stub *s);
 void it_stub_set_watch(const it_stub *s, const char *ndjson);
 
 /* Apiserver mode: whether the last write to an existing ConfigMap replaced

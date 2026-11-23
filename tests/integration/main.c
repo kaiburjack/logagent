@@ -8208,6 +8208,196 @@ static void scenario_override_save_patches_the_configmap(void)
     env_done(&e);
 }
 
+/* The store reads the ConfigMap on its own schedule, and a save that arrives
+ * while one of those reads is in flight is the operator's save all the same:
+ * it waits for the read and goes out after it. The window is a millisecond
+ * against a healthy apiserver and most of the poll against a slow one --
+ * which is the day somebody wants an override in a hurry, and "try again" is
+ * the wrong thing to tell them. */
+static void scenario_override_save_waits_for_the_stores_read(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: api-0}\n"
+                      "    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    /* From here every poll's read takes most of a second to be answered. The
+     * count moving says one has just arrived at the apiserver, so the store
+     * is waiting for it now and for a good while yet. */
+    it_stub_configmap_read_pause(&ce.api, 700);
+    unsigned before  = it_stub_configmap_reads(&ce.api);
+    bool     reading = false;
+    for (int i = 0; i < 500 && !reading; i++) {
+        reading = it_stub_configmap_reads(&ce.api) > before;
+        if (!reading)
+            it_sleep_ms(10);
+    }
+    CHECK(reading);
+
+    int   status = 0;
+    char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
+                                "overrides:\n"
+                                "  - match: {pod: noisy-0}\n"
+                                "    action: drop\n",
+                                &status);
+    CHECK_U64(status, 200);
+    free(resp);
+
+    char held[4096] = { 0 };
+    it_stub_configmap(&ce.api, held, sizeof(held));
+    CHECK(strstr(held, "noisy-0") != nullptr);
+
+    /* And it was a patch against the version that read brought back, not a
+     * blind one: the page shows what was saved. */
+    it_stub_configmap_read_pause(&ce.api, 0);
+    char *body = it_http_get(ce.ui, "/api/state");
+    CHECK(body != nullptr);
+    if (body) {
+        CHECK(strstr(body, "noisy-0") != nullptr);
+        free(body);
+    }
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* The override document's version as the page is given it. */
+static bool overrides_version(int ui, char *out, size_t cap)
+{
+    char *body = it_http_get(ui, "/api/state");
+    bool  ok   = false;
+    if (body) {
+        const char *o = strstr(body, "\"overrides\":{");
+        const char *v = o ? strstr(o, "\"resourceVersion\":\"") : nullptr;
+        if (v) {
+            v += strlen("\"resourceVersion\":\"");
+            const char *end = strchr(v, '"');
+            if (end && (size_t)(end - v) < cap) {
+                memcpy(out, v, (size_t)(end - v));
+                out[end - v] = '\0';
+                ok           = true;
+            }
+        }
+        free(body);
+    }
+    return ok;
+}
+
+/* A save the way the page makes one: with the version its editor was filled
+ * from, in If-Match. `if_match` is the header's whole value. Caller frees. */
+static char *save_if_match(int ui, const char *if_match, const char *doc, int *status)
+{
+    char req[2048];
+    int  n = snprintf(req, sizeof(req),
+                      "PUT /api/overrides HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+                      "Content-Type: application/yaml\r\nIf-Match: %s\r\nContent-Length: %zu\r\n\r\n%s",
+                      if_match, strlen(doc), doc);
+    return it_http_raw(ui, req, (size_t)n, status);
+}
+
+/* Two people with the page open. The second one's edit was begun on a
+ * document the first has since replaced, and by the time it is saved the
+ * store's poll has taken the replacement on -- so the store, asked to write,
+ * holds the current version and the apiserver has nothing to object to. Only
+ * the version the page names says the edit was made without the other one in
+ * view, and a save that names a version no longer held is refused. */
+static void scenario_override_save_names_the_version_it_edited(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: api-0}\n"
+                      "    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    /* What an open page holds. */
+    char first[32] = { 0 };
+    CHECK(overrides_version(ce.ui, first, sizeof(first)));
+    CHECK(first[0] != '\0');
+
+    /* Somebody else changes the object, and the poll takes it on. */
+    it_stub_set_configmap(&ce.api, "overrides:\n"
+                                   "  - match: {pod: noisy-0}\n"
+                                   "    action: drop\n");
+    char now[32]  = { 0 };
+    bool moved    = false;
+    for (int i = 0; i < 80 && !moved; i++) {
+        moved = overrides_version(ce.ui, now, sizeof(now)) && strcmp(now, first) != 0;
+        if (!moved)
+            it_sleep_ms(100);
+    }
+    CHECK(moved);
+
+    /* The open page saves what it had been editing all along. */
+    char quoted[40];
+    snprintf(quoted, sizeof(quoted), "\"%s\"", first);
+    int   status = 0;
+    char *resp   = save_if_match(ce.ui, quoted,
+                                 "overrides:\n"
+                                 "  - match: {namespace: prod}\n"
+                                 "    action: drop\n",
+                                 &status);
+    CHECK_U64(status, 409);
+    CHECK(resp && strstr(resp, "somebody else changed the overrides first") != nullptr);
+    free(resp);
+    char held[4096] = { 0 };
+    it_stub_configmap(&ce.api, held, sizeof(held));
+    CHECK(strstr(held, "noisy-0") != nullptr);
+    CHECK(strstr(held, "namespace: prod") == nullptr);
+
+    /* Reloaded, the same edit is an edit of the current document, and the
+     * answer says which version it produced -- the one the next save names. */
+    snprintf(quoted, sizeof(quoted), "\"%s\"", now);
+    resp = save_if_match(ce.ui, quoted,
+                         "overrides:\n"
+                         "  - match: {namespace: prod}\n"
+                         "    action: drop\n",
+                         &status);
+    CHECK_U64(status, 200);
+    char after[32] = { 0 };
+    CHECK(overrides_version(ce.ui, after, sizeof(after)));
+    CHECK(strcmp(after, now) != 0);
+    char expect[64];
+    snprintf(expect, sizeof(expect), "\"resourceVersion\":\"%s\"", after);
+    CHECK(resp && strstr(resp, expect) != nullptr);
+    free(resp);
+    memset(held, 0, sizeof(held));
+    it_stub_configmap(&ce.api, held, sizeof(held));
+    CHECK(strstr(held, "namespace: prod") != nullptr);
+
+    /* A version outside quotes is not something the page sends, and is not
+     * guessed at: a save that was meant to be conditional must not go through
+     * as an unconditional one. */
+    resp = save_if_match(ce.ui, after, "overrides: []\n", &status);
+    CHECK_U64(status, 400);
+    free(resp);
+    /* And a version no object could carry is simply not the one held. */
+    resp = save_if_match(ce.ui, "\"0123456789012345678901234567890123456789\"", "overrides: []\n",
+                         &status);
+    CHECK_U64(status, 409);
+    free(resp);
+    memset(held, 0, sizeof(held));
+    it_stub_configmap(&ce.api, held, sizeof(held));
+    CHECK(strstr(held, "namespace: prod") != nullptr);
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* A ConfigMap deleted by hand while the page holds an empty document. The
  * store learns of the deletion from its poll -- a 404 -- and has to forget
  * the version it held with the text, or every later save is a patch of an
@@ -17163,6 +17353,10 @@ int main(int argc, char **argv)
     test_run("override saved through the page", scenario_override_saved_through_the_page);
     test_run("override save patches the configmap", scenario_override_save_patches_the_configmap);
     test_run("override refuses a catch-all", scenario_override_refuses_a_catchall);
+    test_run("override save waits for the store's read",
+             scenario_override_save_waits_for_the_stores_read);
+    test_run("override save names the version it edited",
+             scenario_override_save_names_the_version_it_edited);
     test_run("override save survives a deleted configmap",
              scenario_override_save_survives_a_deleted_configmap);
     test_run("ui refuses an endless header block", scenario_ui_refuses_an_endless_header_block);

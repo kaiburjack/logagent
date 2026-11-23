@@ -326,42 +326,6 @@ static void on_subscriber_closed(void *ud)
     metric_set(s->cp->m_subscribers, s->cp->sub_count);
 }
 
-/* Finds one header's value in a borrowed, unterminated header block. */
-static bool header_value(const http_request *r, const char *name, const char **out, size_t *out_len)
-{
-    size_t      nlen = strlen(name);
-    const char *p    = r->headers;
-    size_t      left = r->headers_len;
-
-    while (p && left) {
-        const char *eol = memchr(p, '\n', left);
-        size_t      len = eol ? (size_t)(eol - p) : left;
-        size_t      l   = len;
-        while (l && (p[l - 1] == '\r'))
-            l--;
-        if (l == 0)
-            break; /* the blank line: what follows is the body, not a header */
-
-        if (l > nlen && p[nlen] == ':' && strncasecmp(p, name, nlen) == 0) {
-            const char *v = p + nlen + 1;
-            size_t      vl = l - nlen - 1;
-            while (vl && (*v == ' ' || *v == '\t')) {
-                v++;
-                vl--;
-            }
-            *out     = v;
-            *out_len = vl;
-            return true;
-        }
-
-        if (!eol)
-            break;
-        left -= len + 1;
-        p = eol + 1;
-    }
-    return false;
-}
-
 static bool token_ok(const cpserver *cp, const http_request *r)
 {
     if (!cp->check_token)
@@ -369,7 +333,7 @@ static bool token_ok(const cpserver *cp, const http_request *r)
 
     const char *v;
     size_t      vl;
-    if (!header_value(r, "authorization", &v, &vl))
+    if (!http_request_header(r, "authorization", &v, &vl))
         return false;
     if (vl <= 7 || strncasecmp(v, "Bearer ", 7) != 0)
         return false;

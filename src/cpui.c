@@ -940,6 +940,24 @@ static void reply_late(http_conn *c, int status, const char *reason, const char 
     buf_free(&b);
 }
 
+/* A save's answer: the same shape, and the version the document now has. The
+ * page's next save is an edit of this document, and has to be able to say so
+ * without waiting for its next look at /api/state. */
+static void reply_saved(http_conn *c, const char *version)
+{
+    buf b = BUF_INIT;
+    if (buf_puts(&b, "{\"detail\":\"saved to the ConfigMap and pushed to every connected agent\","
+                     "\"ruleCount\":0,\"resourceVersion\":\"") != 0 ||
+        buf_append_json_escaped(&b, version, strlen(version)) != 0 || buf_puts(&b, "\"}\n") != 0) {
+        buf_free(&b);
+        http_conn_close(c);
+        return;
+    }
+    if (http_respond_late(c, 200, "OK", "application/json", b.p, b.len) != 0)
+        http_conn_close(c);
+    buf_free(&b);
+}
+
 static http_route_result on_page(void *ud, const http_request *r, http_conn *c)
 {
     cpui *ui = ud;
@@ -1368,8 +1386,7 @@ static void on_saved(void *ud, bool ok, const char *err)
     }
 
     if (ok)
-        reply_late(c, 200, "OK", "detail",
-                   "saved to the ConfigMap and pushed to every connected agent");
+        reply_saved(c, cpstore_version(ui->store));
     else
         reply_late(c, 409, "Conflict", "error", err ? err : "the write was refused");
 }
@@ -1612,6 +1629,34 @@ static http_route_result on_overrides(void *ud, const http_request *r, http_conn
         return HTTP_ROUTE_DONE;
     }
 
+    /* If-Match: the version of the document the editor was filled from, the
+     * way /api/state gave it. The page sends it with every save, and it is
+     * what makes two people with the page open a conflict rather than the
+     * second one winning: the store polls, so by the time the second save
+     * arrives the store may already hold the first one's document, and has
+     * no way to know the second was not written with it in view. A client
+     * that sends no such header makes no such claim. */
+    char        based_on[64];
+    const char *base = nullptr;
+    {
+        const char *v  = nullptr;
+        size_t      vl = 0;
+        if (http_request_header(r, "if-match", &v, &vl)) {
+            while (vl && (v[vl - 1] == ' ' || v[vl - 1] == '\t'))
+                vl--;
+            if (vl < 2 || v[0] != '"' || v[vl - 1] != '"' || vl - 2 >= sizeof(based_on)) {
+                reply_json(c, 400, "Bad Request", "error",
+                           "If-Match takes the document's resourceVersion in double quotes, as "
+                           "/api/state gives it",
+                           0);
+                return HTTP_ROUTE_DONE;
+            }
+            memcpy(based_on, v + 1, vl - 2);
+            based_on[vl - 2] = '\0';
+            base             = based_on;
+        }
+    }
+
     /* Checked here, before it is stored, so a document that no agent could
      * apply never reaches the ConfigMap. An agent checks it again on arrival
      * -- it has to, since it knows things this does not -- but a store that
@@ -1642,7 +1687,7 @@ static http_route_result on_overrides(void *ud, const http_request *r, http_conn
     http_conn_defer(c);
     http_conn_on_close(c, on_waiter_closed, ui);
 
-    if (!cpstore_put(ui->store, r->body, r->body_len, on_saved, ui, err, sizeof(err))) {
+    if (!cpstore_put(ui->store, r->body, r->body_len, base, on_saved, ui, err, sizeof(err))) {
         /* Only if it is still ours: cpstore_put can complete synchronously, in
          * which case on_saved has already answered and released it. */
         if (ui->waiting == c) {
