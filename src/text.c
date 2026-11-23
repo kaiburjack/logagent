@@ -2820,6 +2820,7 @@ static bool parse_klog_line(arena *scratch, const json_parse_config *cfg, const 
  *   2026-09-07 11:03:56.166 UTC [81] postgres@postgres STATEMENT:  insert into users values (1)
  *   2026-09-07 13:03:56 CEST [81]: [5-1] user=postgres,db=postgres,app=psql,client=[local] ERROR:  ...
  *   2026-09-07 16:33:56 IST [81]: [5-1] 6a9e9a1c.51 744 postgres postgres psql [local] ERROR:  ...
+ *   2026-09-07 11:03:56 UTC:10.0.0.5(52314):app@appdb:[81]:LOG:  connection authorized: ...
  *   2026-09-07 11:05:10.946: main pid 166: LOG:  memory cache initialized
  *   2026-09-07 11:02:55: pid 249: ERROR:  failed to make persistent db connection
  *
@@ -2915,7 +2916,8 @@ static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, ui
         !ngx_two(line + 8, &day) || !ngx_two(line + 11, &hh) || !ngx_two(line + 14, &mi) ||
         !ngx_two(line + 17, &ss))
         return false;
-    if (mon < 1 || mon > 12 || day < 1 || day > 31 || hh > 23 || mi > 59 || ss > 60)
+    if (mon < 1 || mon > 12 || day < 1 || day > days_in_month(yh * 100 + yl, mon) || hh > 23 ||
+        mi > 59 || ss > 60)
         return false;
     if (ss == 60) /* a leap second, clamped as rfc3339_parse clamps it */
         ss = 59;
@@ -2936,8 +2938,9 @@ static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, ui
     size_t clock_end = i;
 
     /* The zone: letters, or a numeric offset as +HH, +HHMM or +HH:MM --
-     * the shapes tzdata abbreviations take. What ends it must be a space
-     * or the line's end, or it was the prefix and not a zone at all. */
+     * the shapes tzdata abbreviations take. What ends it must be a space,
+     * a colon or the line's end, or it was the prefix and not a zone at
+     * all. */
     int     offset   = 0; /* seconds; a day at most */
     bool    believed = false;
     size_t  zone_end = clock_end;
@@ -2946,13 +2949,24 @@ static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, ui
         if (line[j] == '+' || line[j] == '-') {
             int    oh = 0, om = 0;
             size_t d  = j + 1;
-            if (ngx_two(line + d, &oh)) {
+            if (d + 2 <= len && ngx_two(line + d, &oh)) {
                 d += 2;
+                /* The minutes belong to the zone only when the zone ends
+                 * behind them. A prefix joined on with a colon can open
+                 * with two digits of its own -- "-03:10.0.0.5(52314):" is
+                 * an offset of three hours and then a client address --
+                 * and there the hours alone are the zone. */
+                size_t with = d;
                 if (d + 3 <= len && line[d] == ':' && ngx_two(line + d + 1, &om))
-                    d += 3;
+                    with = d + 3;
                 else if (d + 2 <= len && ngx_two(line + d, &om))
-                    d += 2;
-                if (oh <= 23 && om <= 59) {
+                    with = d + 2;
+                if (with != d && om <= 59 &&
+                    (with == len || line[with] == ' ' || line[with] == ':'))
+                    d = with;
+                else
+                    om = 0;
+                if (oh <= 23) {
                     zone_end = d;
                     offset   = (line[j] == '-' ? -1 : 1) * (oh * 3600 + om * 60);
                     believed = true;
@@ -2980,7 +2994,11 @@ static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, ui
     if (believed) {
         int64_t wall = ngx_days_from_civil(yh * 100 + yl, mon, day) * 86400 + hh * 3600 +
                        mi * 60 + ss - offset;
-        if (wall < 0)
+        /* The bounds rfc3339_parse keeps, for its reason: the year is four
+         * digits of somebody's log line, nanoseconds in a uint64 run out
+         * in 2554, and a date that cannot be represented is refused rather
+         * than folded into one that can. */
+        if (wall < 0 || wall > 18446744073LL || (wall == 18446744073LL && frac > 709551615u))
             return false;
         *ts_ns = (uint64_t)wall * 1000000000ull + frac;
     } else {
@@ -3119,10 +3137,15 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
     if (!pg_head_parse(line, len, &h))
         return false;
 
-    /* The prefix, a token at a time. Spaces separate; the colons pgpool
-     * puts around its tokens, and the one PostgreSQL's [%p]: carries, are
-     * shed from either end. Bare tokens are held back until the end, since
-     * the one before "pid" is pgpool's process name and not a leftover. */
+    /* The prefix, a token at a time. Spaces separate, and so do colons:
+     * pgpool puts them around its tokens, PostgreSQL's [%p]: carries one,
+     * and "%t:%r:%u@%d:[%p]:" -- the prefix managed services ship -- joins
+     * every escape with one and no space at all. A word of pairs is the
+     * exception and stays one token, because a value may hold colons of
+     * its own: client=2001:db8::1. Bare tokens are held back until the
+     * end, since the one before "pid" is pgpool's process name and not a
+     * leftover; held as the span from the first to the last, an address
+     * the colons split is whole again in `prefix`. */
     token    bare[16];
     uint32_t nbare      = 0;
     token    pid        = { 0 };
@@ -3133,9 +3156,15 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
     for (size_t p = h.prefix; p < pe;) {
         while (p < pe && (line[p] == ' ' || line[p] == ':'))
             p++;
-        size_t s = p;
-        while (p < pe && line[p] != ' ')
-            p++;
+        size_t s    = p;
+        size_t word = p;
+        while (word < pe && line[word] != ' ')
+            word++;
+        if (memchr(line + s, '=', word - s))
+            p = word;
+        else
+            while (p < word && line[p] != ':')
+                p++;
         size_t e = p;
         while (e > s && line[e - 1] == ':')
             e--;

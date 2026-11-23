@@ -6,6 +6,7 @@
  * thing worth asserting against is what they actually emit.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "parse.h"
@@ -1902,14 +1903,66 @@ static void test_postgres_console(void)
     CHECK(pl.matched && pl.severity == LOG_SEV_UNKNOWN);
     CHECK(pl.msg_len > 9 && memcmp(pl.msg, "CONTEXT:  ", 10) == 0);
 
+    /* The prefix managed services ship, "%t:%r:%u@%d:[%p]:", joins every
+     * escape with a colon and no space: the same three shapes, read the
+     * same way, and the client address is what is left over. */
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 11:03:56 UTC:10.0.0.5(52314):app@appdb:[81]:LOG:  connection "
+             "authorized: user=app database=appdb");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    CHECK(rfc3339_parse("2026-09-07T11:03:56Z", 20, &want));
+    CHECK(pl.has_ts && pl.ts_ns == want);
+    CHECK(field_is(&pl, "user", "app"));
+    CHECK(field_is(&pl, "db", "appdb"));
+    CHECK(field_is(&pl, "pid", "81"));
+    CHECK(field_is(&pl, "prefix", "10.0.0.5(52314)"));
+    CHECK(pl.field_count == 4);
+    msg = "connection authorized: user=app database=appdb";
+    CHECK(pl.msg_len == strlen(msg) && memcmp(pl.msg, msg, pl.msg_len) == 0);
+
+    /* An IPv6 client is split at its colons and whole again as the prefix. */
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 11:03:56 UTC:2001:db8::1(52314):app@appdb:[81]:LOG:  disconnection");
+    CHECK(pl.matched && field_is(&pl, "prefix", "2001:db8::1(52314)"));
+    CHECK(field_is(&pl, "user", "app") && field_is(&pl, "pid", "81"));
+
+    /* A word of pairs keeps the colons its values hold. */
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 11:03:56 UTC [81]: user=app,db=appdb,client=2001:db8::1 LOG:  hello");
+    CHECK(pl.matched && field_is(&pl, "client", "2001:db8::1"));
+    CHECK(field_is(&pl, "pid", "81") && pl.field_count == 4);
+
+    /* Under a numeric zone that prefix puts a colon and two digits straight
+     * behind the hours. They are the client's, not the zone's minutes: the
+     * offset is three hours and the clock is believed. */
+    pl = run(TEXT_POSTGRES,
+             "2026-09-07 08:03:56 -03:10.0.0.5(52314):app@appdb:[81]:LOG:  connection received");
+    CHECK(pl.matched);
+    CHECK(rfc3339_parse("2026-09-07T08:03:56-03:00", 25, &want));
+    CHECK(pl.has_ts && pl.ts_ns == want);
+    CHECK(field_is(&pl, "user", "app") && field_is(&pl, "pid", "81"));
+    CHECK(field_is(&pl, "prefix", "10.0.0.5(52314)"));
+
+    /* A date the record's clock cannot hold is refused, the way the shared
+     * RFC 3339 parser refuses it: nanoseconds in a uint64 end in 2554. The
+     * last representable second is believed. */
+    pl = run(TEXT_POSTGRES, "2554-07-21 23:34:33.709 UTC [1] LOG:  the last second");
+    CHECK(pl.matched && pl.has_ts);
+    CHECK(rfc3339_parse("2554-07-21T23:34:33.709Z", 24, &want));
+    CHECK(pl.ts_ns == want);
+
     /* Not the format: one space after the colon, a colon with no tag, a
-     * lower-case tag, a month that does not exist, and a spring line whose
+     * lower-case tag, a month that does not exist, a day its month does
+     * not have, a year past the clock's range, and a spring line whose
      * clock has the same first ten bytes. Each declines without a trace. */
     static const char *const NOT[] = {
         "2026-09-07 11:03:55.845 UTC [81] LOG: one space",
         "2026-09-07 11:03:55.845 UTC [81] hello:  world",
         "2026-09-07 11:03:55.845 UTC [81] log:  lower",
         "2026-13-07 11:03:55.845 UTC [81] LOG:  bad month",
+        "2026-02-30 11:03:55.845 UTC [81] LOG:  bad day",
+        "9999-12-31 23:59:59.999 UTC [81] LOG:  past the clock",
+        "2554-07-21 23:34:33.709551616 UTC [81] LOG:  past it by a nanosecond",
         "2026-09-07 11:03:55.845  INFO 1 --- [main] d.l.Noise : queue deep",
         "2026-09-07 11:03:55",
         "2026-09-07 11:03:55.845 UTC [81] LOG",
@@ -2034,6 +2087,51 @@ static void test_postgres_auto_detected(void)
     CHECK(text_detect(a, &cfg, sp, strlen(sp), &pl, TEXT_POSTGRES) == TEXT_SPRING);
 }
 
+/* A line is its bytes and a length, and nothing promises a terminator behind
+ * it: the tailer hands over a slice of its read buffer, or a reassembly
+ * buffer that still holds an earlier record's bytes past the end. Every cut
+ * of these lines is read from a block of exactly its size, so a read past
+ * the length is one the sanitiser sees. */
+static void test_postgres_reads_within_the_line(void)
+{
+    static const char *const LINES[] = {
+        "2026-09-07 11:03:55.8451 +05:30 [81] LOG:  x",
+        "2026-09-07 11:03:55.845 -0330 [81] ERROR:  y",
+        "2026-09-07 11:03:55 UTC:10.0.0.5(52314):app@appdb:[81]:LOG:  z",
+        "2026-09-07 11:03:55.845 UTC [81] ERROR:  e\n2026-09-07 11:03:55.8451 +05:30 DETAIL:  d",
+    };
+    json_parse_config cfg = limits();
+    for (size_t i = 0; i < _Countof(LINES); i++) {
+        size_t full = strlen(LINES[i]);
+        for (size_t n = 1; n <= full; n++) {
+            char *exact = malloc(n);
+            CHECK(exact != nullptr);
+            if (!exact)
+                return;
+            memcpy(exact, LINES[i], n);
+            bool part = false;
+            (void)text_postgres_head(exact, n, &part);
+            parsed_line pl = { 0 };
+            arena_reset(scratch_arena());
+            (void)text_parse(TEXT_POSTGRES, scratch_arena(), &cfg, exact, n, &pl);
+            free(exact);
+        }
+    }
+
+    /* The zone's sign as the last byte, and two digits of an earlier record
+     * behind it: they are not this line's, so there is no zone, no tag, and
+     * no claim. */
+    char   stale[64];
+    size_t n = strlen("2026-09-07 11:03:55.8451 +");
+    memset(stale, '0', sizeof(stale));
+    memcpy(stale, "2026-09-07 11:03:55.8451 +", n);
+    bool part = false;
+    CHECK(!text_postgres_head(stale, n, &part));
+    parsed_line pl = { 0 };
+    CHECK(!text_parse(TEXT_POSTGRES, scratch_arena(), &cfg, stale, n, &pl));
+    CHECK(!pl.matched && pl.field_count == 0 && !pl.has_ts);
+}
+
 static void test_varnish_console(void)
 {
     parsed_line pl = run(TEXT_VARNISH,
@@ -2119,6 +2217,7 @@ void suite_text(void)
     test_run("text/pgpool-console", test_pgpool_console);
     test_run("text/postgres-joined-parts", test_postgres_joined_parts);
     test_run("text/postgres-auto-detected", test_postgres_auto_detected);
+    test_run("text/postgres-reads-within-the-line", test_postgres_reads_within_the_line);
     test_run("text/varnish-console", test_varnish_console);
     test_run("text/varnishncsa-reads-as-nginx", test_varnishncsa_reads_as_nginx);
     test_run("text/nextjs-glyph-lines", test_nextjs_glyph_lines);
