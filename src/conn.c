@@ -18,8 +18,6 @@
 #include "util.h"
 
 #if LOGAGENT_HAVE_TLS
-#  include <mbedtls/ctr_drbg.h>
-#  include <mbedtls/entropy.h>
 #  include <mbedtls/error.h>
 /* Only for the MBEDTLS_ERR_NET_* constants: MBEDTLS_NET_C is switched off in
  * our configuration precisely so that nobody can reach for mbedTLS's own
@@ -27,6 +25,7 @@
 #  include <mbedtls/net_sockets.h>
 #  include <mbedtls/ssl.h>
 #  include <mbedtls/x509_crt.h>
+#  include <psa/crypto.h>
 #endif
 
 static constexpr int CONN_HOST_MAX             = 256;
@@ -256,9 +255,7 @@ static void update_interest(conn *c)
 
 #if LOGAGENT_HAVE_TLS
 
-static mbedtls_entropy_context  g_entropy;
-static mbedtls_ctr_drbg_context g_drbg;
-static bool                     g_rng_ready;
+static bool g_crypto_ready;
 
 static const char *tls_strerror(int ret)
 {
@@ -267,22 +264,23 @@ static const char *tls_strerror(int ret)
     return msg;
 }
 
-static bool rng_init(char *err, size_t errcap)
+/* The library's cryptography is one piece of process-wide state: its key
+ * store, and the random generator it seeds from the kernel and hands to
+ * everything that needs one. It has to exist before a certificate is parsed
+ * or a handshake begins, and nothing here holds an entropy source or a
+ * generator of its own. Once, on the first TLS connection. */
+static bool crypto_init(char *err, size_t errcap)
 {
-    if (g_rng_ready)
+    if (g_crypto_ready)
         return true;
 
-    mbedtls_entropy_init(&g_entropy);
-    mbedtls_ctr_drbg_init(&g_drbg);
-
-    static const char pers[] = "logagent";
-    int ret = mbedtls_ctr_drbg_seed(&g_drbg, mbedtls_entropy_func, &g_entropy,
-                                    (const unsigned char *)pers, sizeof(pers) - 1);
-    if (ret != 0) {
-        snprintf(err, errcap, "cannot seed the RNG: %s", tls_strerror(ret));
+    psa_status_t status = psa_crypto_init();
+    if (status != PSA_SUCCESS) {
+        snprintf(err, errcap, "cannot start the TLS library's cryptography: %s",
+                 tls_strerror((int)status));
         return false;
     }
-    g_rng_ready = true;
+    g_crypto_ready = true;
     return true;
 }
 
@@ -323,7 +321,7 @@ static int bio_recv(void *ctx, unsigned char *b, size_t len)
 
 static bool tls_start(conn *c)
 {
-    if (!rng_init(c->err, sizeof(c->err))) {
+    if (!crypto_init(c->err, sizeof(c->err))) {
         c->state = CONN_FAILED;
         return false;
     }
@@ -368,8 +366,6 @@ static bool tls_start(conn *c)
         mbedtls_ssl_conf_authmode(&c->ssl_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
         mbedtls_ssl_conf_ca_chain(&c->ssl_conf, &c->ca, nullptr);
     }
-
-    mbedtls_ssl_conf_rng(&c->ssl_conf, mbedtls_ctr_drbg_random, &g_drbg);
 
     /* Before ssl_setup, which is when the configuration is read. The cast
      * drops one const: mbedTLS wants `const char **` and never writes through

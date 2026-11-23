@@ -46,12 +46,16 @@ OBJ_LIB  := $(filter-out $(BUILD)/main.o,$(OBJ))
 
 HARNESS_OBJ := $(BUILD)/tests/harness.o $(BUILD)/tests/snappy_ref.o
 
-# TLS comes from a vendored mbedTLS, configured by third_party/logagent_mbedtls_config.h.
-# It is built with its own flags: our warning set is tuned for code we wrote and
-# maintain, and turning a third-party library's style choices into build errors
-# would just mean patching it on every upgrade.
-TLS         ?= 1
-MBEDTLS_DIR := third_party/mbedtls
+# TLS comes from a vendored Mbed TLS, which is two trees: the TLS and X.509
+# library, and under tf-psa-crypto the cryptography it sits on. Each has a
+# configuration of ours beside the tree -- third_party/logagent_mbedtls_config.h
+# and logagent_crypto_config.h. They are built with their own flags: our
+# warning set is tuned for code we wrote and maintain, and turning a
+# third-party library's style choices into build errors would just mean
+# patching it on every upgrade.
+TLS            ?= 1
+MBEDTLS_DIR    := third_party/mbedtls
+MBEDTLS_CRYPTO := $(MBEDTLS_DIR)/tf-psa-crypto
 
 # HTTP/2 comes from a vendored nghttp2, which the Cloud Logging sink's gRPC
 # transport speaks. Built the same way and for the same reason as mbedTLS
@@ -75,13 +79,31 @@ DEP      := $(OBJ:.o=.d) $(UNIT_OBJ:.o=.d) $(ITEST_OBJ:.o=.d) $(HARNESS_OBJ:.o=.
 CPPFLAGS += -D_GNU_SOURCE -DLOGAGENT_VERSION='"$(VERSION)"' -Isrc -MMD -MP
 
 ifeq ($(TLS),1)
-  MBEDTLS_SRC := $(sort $(wildcard $(MBEDTLS_DIR)/library/*.c))
-  MBEDTLS_OBJ := $(patsubst $(MBEDTLS_DIR)/library/%.c,$(BUILD)/mbedtls/%.o,$(MBEDTLS_SRC))
+  # Every source file of both trees, as upstream's own build takes them: the
+  # directories are the list. Objects keep their path under the tree, since
+  # nothing promises two of these directories will never share a file name.
+  MBEDTLS_SRC := $(sort $(wildcard $(MBEDTLS_DIR)/library/*.c \
+                                   $(MBEDTLS_CRYPTO)/core/*.c \
+                                   $(MBEDTLS_CRYPTO)/drivers/builtin/src/*.c \
+                                   $(MBEDTLS_CRYPTO)/extras/*.c \
+                                   $(MBEDTLS_CRYPTO)/platform/*.c \
+                                   $(MBEDTLS_CRYPTO)/utilities/*.c))
+  MBEDTLS_OBJ := $(patsubst $(MBEDTLS_DIR)/%.c,$(BUILD)/mbedtls/%.o,$(MBEDTLS_SRC))
+  # What the library's own sources include from each other and nobody else
+  # may: the directories upstream keeps private.
+  MBEDTLS_PRIVATE := -I$(MBEDTLS_DIR)/library -I$(MBEDTLS_CRYPTO)/core \
+                     -I$(MBEDTLS_CRYPTO)/drivers/builtin/src -I$(MBEDTLS_CRYPTO)/dispatch \
+                     -I$(MBEDTLS_CRYPTO)/extras -I$(MBEDTLS_CRYPTO)/platform \
+                     -I$(MBEDTLS_CRYPTO)/utilities
   # -isystem, not -I: a vendored library's headers are not ours to keep warning
   # clean, and with -I every one of its declarations is a -Wredundant-decls or
   # a -Wundef we would have to suppress by hand.
-  CPPFLAGS    += -DLOGAGENT_HAVE_TLS=1 -isystem $(MBEDTLS_DIR)/include -isystem third_party \
-                 -DMBEDTLS_CONFIG_FILE='"logagent_mbedtls_config.h"'
+  CPPFLAGS    += -DLOGAGENT_HAVE_TLS=1 -isystem $(MBEDTLS_DIR)/include \
+                 -isystem $(MBEDTLS_CRYPTO)/include \
+                 -isystem $(MBEDTLS_CRYPTO)/drivers/builtin/include \
+                 -isystem $(MBEDTLS_CRYPTO)/drivers/pqcp/include -isystem third_party \
+                 -DMBEDTLS_CONFIG_FILE='"logagent_mbedtls_config.h"' \
+                 -DTF_PSA_CRYPTO_CONFIG_FILE='"logagent_crypto_config.h"'
   DEP         += $(MBEDTLS_OBJ:.o=.d)
 else
   # Defined either way, not defined-or-absent: the code tests it with #if, and
@@ -184,9 +206,10 @@ CFLAGS   ?= -O3 -g $(LTO)
 
 # -ffunction-sections and -fdata-sections give every function and object its
 # own section, which is what lets --gc-sections below drop the ones nothing
-# reaches. Worth 79 KB of .text on the static binary -- mostly inside mbedTLS,
-# whose unused algorithms are already off in logagent_mbedtls_config.h but
-# which still carries functions no client path calls.
+# reaches. Worth tens of kilobytes of .text on the static binary -- mostly
+# inside Mbed TLS, whose unused algorithms are already off in the two
+# configuration headers beside it but which still carries functions no client
+# path calls.
 #
 # -std=c2y, and what that means here. Every compiler that reads this tree
 # comes out of one image, deploy/dev/toolchain/Containerfile: LLVM's main,
@@ -334,9 +357,16 @@ $(BUILD)/%.o: src/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
-$(BUILD)/mbedtls/%.o: $(MBEDTLS_DIR)/library/%.c
+$(BUILD)/mbedtls/%.o: $(MBEDTLS_DIR)/%.c
 	@mkdir -p $(@D)
-	$(CC) $(CPPFLAGS) -I$(MBEDTLS_DIR)/library $(MBEDTLS_CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(MBEDTLS_PRIVATE) $(MBEDTLS_CFLAGS) -c -o $@ $<
+
+# The two configuration headers reach the compiler through -isystem, and a
+# header found there is one -MMD leaves out of the dependency file. Unnamed
+# here, an edit to either rebuilds nothing: the library keeps the options it
+# was last compiled with, and the binary goes on behaving as it did.
+$(MBEDTLS_OBJ) $(BUILD)/conn.o $(BUILD)/tests/unit/test_cacerts.o: \
+    third_party/logagent_mbedtls_config.h third_party/logagent_crypto_config.h
 
 # The four platform facts nghttp2's sources ask about, answered directly
 # rather than through a generated config.h. There are exactly four -- the

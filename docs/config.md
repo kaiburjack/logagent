@@ -801,6 +801,15 @@ sinks:
 `insecure: true` skips verification. It exists for a self-signed test server
 and says what it is in the log every time the agent starts.
 
+The agent speaks TLS 1.3, and TLS 1.2 with an ephemeral elliptic-curve key
+exchange (ECDHE with an RSA or ECDSA certificate) -- what the apiserver, Google's
+endpoints and anything maintained in this decade negotiate. A server that offers
+1.2 with only an RSA or a finite-field key exchange is one the handshake cannot
+complete with: the library has neither, the server answers with an alert, and
+the sink says so on every attempt:
+
+    TLS handshake with loki.example.com: SSL - A fatal alert message was received from our peer
+
 A binary built with `make TLS=0` refuses an `https://` url at configuration
 time rather than sending logs to it in the clear.
 

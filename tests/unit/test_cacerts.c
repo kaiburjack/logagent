@@ -15,9 +15,15 @@
 
 #if LOGAGENT_HAVE_TLS
 #include <mbedtls/x509_crt.h>
+#include <psa/crypto.h>
 
 static void test_the_bundle_parses_whole(void)
 {
+    /* Parsing a certificate reads its key through the library's
+     * cryptography, which has to have been started -- as conn.c starts it
+     * before its first connection. */
+    CHECK(psa_crypto_init() == PSA_SUCCESS);
+
     mbedtls_x509_crt chain;
     mbedtls_x509_crt_init(&chain);
     /* The terminator counted in, which is how conn.c hands it over. */
@@ -43,6 +49,9 @@ static void test_the_bundle_parses_whole(void)
     CHECK_U64(expired, 0);
 
     mbedtls_x509_crt_free(&chain);
+    /* And stopped, so that what it allocated is not left for the leak
+     * checkers to find at exit. */
+    mbedtls_psa_crypto_free();
 }
 #endif
 

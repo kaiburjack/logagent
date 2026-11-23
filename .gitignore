@@ -10,6 +10,10 @@ build-*/
 core
 core.*
 vgcore.*
+# ... which is also the name of a directory in the vendored crypto library,
+# and an ignored directory is one `git add` passes over without a word: the
+# tree builds here and not from a checkout.
+!/third_party/mbedtls/tf-psa-crypto/core/
 compile_commands.json
 tests/fuzz/corpus/
 

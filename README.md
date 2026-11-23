@@ -151,9 +151,12 @@ cross-compiles the release binaries; GCC's master runs its analyzer over it; cpp
 reads it. That image is the development builder and the build stage of both `Containerfile`s,
 so there is no other floor to keep in step; moving the pins is how the floor moves.
 
-mbedTLS is vendored in `third_party/` and built at C11, the standard upstream writes against.
-The Makefile builds it from `third_party/logagent_mbedtls_config.h` — which is written as a
-diff against mbedTLS's own defaults, so upgrading means replacing the tree and nothing else.
+Mbed TLS is vendored in `third_party/` and built at C11, the standard upstream writes against:
+the TLS and X.509 library, and under `tf-psa-crypto/` the cryptography library it sits on. The
+Makefile builds both from `third_party/logagent_mbedtls_config.h` and
+`third_party/logagent_crypto_config.h` — each written as a diff against upstream's own
+defaults, so upgrading means replacing the tree and nothing else, which
+`scripts/vendor-mbedtls.sh` does from a release tarball.
 
 ```sh
 make                 # build/logagent
