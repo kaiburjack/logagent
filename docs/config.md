@@ -2535,8 +2535,10 @@ the quiet lasts. Every batching sink does both.
 **A quiet file holds nothing for records.** A file's in-flight ring is made by
 its first record, grows towards `inflight_per_file` while its records wait on a
 sink, and is given back once the file has had nothing in flight for two
-checkpoint intervals -- along with whichever of the file's own buffers are
-empty; one holding half a line or an open multi-line group is not, and stays.
+checkpoint intervals -- along with the hundred bytes in which the file
+remembers which metric series its lines are counted in, and whichever of its
+own buffers are empty; one holding half a line or an open multi-line group is
+not, and stays.
 The tailer's read buffer goes the same way when nothing at all has been read
 for as long. The next record makes them again. A slot is eight bytes, so a busy
 file's ring is at most 2 KB at the default `inflight_per_file` of 256, and on a

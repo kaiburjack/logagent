@@ -1151,6 +1151,14 @@ static void on_inotify(void *ud, uint32_t events)
             handle_event(w, e);
             p += sizeof(*e) + e->len;
         }
+
+        /* The kernel fills the buffer with whole events for as long as the
+         * next one fits. A read that left room for the largest event there
+         * is found the queue empty, and reading again to be told so is a
+         * system call for every line a quiet node writes. Should one arrive
+         * in between, the descriptor is readable and the loop comes back. */
+        if ((size_t)n + sizeof(struct inotify_event) + NAME_MAX + 1 <= sizeof(buffer))
+            return;
     }
 }
 

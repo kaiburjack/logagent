@@ -83,6 +83,39 @@ static constexpr uint64_t INFLIGHT_OFFSET = (UINT64_C(1) << 62) - 1;
 
 typedef struct source source;
 
+/* How many metric series a file's lines can be counted in: the tailer's
+ * families first, then the pipeline's. Each of the two checks that what it
+ * numbers fits its share. */
+static constexpr unsigned SOURCE_SERIES_TAILER   = 8;
+static constexpr unsigned SOURCE_SERIES_PIPELINE = 48;
+static constexpr unsigned SOURCE_SERIES          = SOURCE_SERIES_TAILER + SOURCE_SERIES_PIPELINE;
+
+/* What a table slot holds for a series that was looked for and is not to be
+ * had -- the registry was full -- so that it is not looked for again on
+ * every line. */
+static constexpr uint16_t SOURCE_SERIES_NONE = UINT16_MAX;
+
+struct metric_family;
+struct metric;
+
+/* The series of `family` that this file's lines are counted in: the one
+ * labelled with `lead` -- a reason, a level, both or neither -- followed by
+ * the file's own labels. `slot` is the caller's number for it, below
+ * SOURCE_SERIES. The first call for a slot looks the series up by its
+ * labels; the ones after it read its number from the file's table, until
+ * the file's labels change or the file goes to rest. */
+struct metric *source_metric(source *src, unsigned slot, struct metric_family *family,
+                             const char *const *lead, unsigned lead_count);
+
+/* True the first time `who` -- 0 the tailer, 1 the pipeline -- asks it for
+ * the labels this file has now, and false after that. A file's series are
+ * all made when its first line is counted, the ones still at zero included,
+ * so that a counter exists from the moment its labels are known and a rate
+ * over it has somewhere to start; this is how each of the two knows it has
+ * that to do. The series themselves stay in the registry, so it is asked
+ * once per file and set of labels, however often the table comes and goes. */
+bool source_series_claim(source *src, unsigned who);
+
 /* Fills `out` with this source's label values, in SOURCE_LABEL_KEYS order.
  * Values are borrowed from the source and stay valid until it is released or
  * its application is re-resolved. */
@@ -133,6 +166,22 @@ struct source {
     char    *workload[WL_COUNT];
     uint32_t workload_gen;     /* the pod-cache generation they were resolved at */
     uint32_t workload_cfg_gen; /* ... and the configuration generation */
+
+    /* The metric series this file's lines are counted in, by number: see
+     * source_metric(). They follow from the labels above, so the table is
+     * good for the `serial` it was filled at, and for the registry it was
+     * filled from.
+     *
+     * Per file, because a node's lines arrive interleaved -- one from this
+     * container, the next from that -- and a memo of the last file alone has
+     * every series looked up again, by its labels, for nearly every line. It
+     * is made by the file's first line and given back when the file rests,
+     * so a container that says nothing holds a pointer and no table. */
+    uint16_t *series;
+    uint32_t  series_serial;
+    uint32_t  series_epoch;
+    uint32_t  series_claimed[2]; /* see source_series_claim(): the serial, */
+    uint32_t  series_claimed_epoch[2]; /* ... and the registry's epoch */
 
     /* A per-pod override of which sinks this file's records go to, from the
      * annotation named by enrich.sink_annotation. Resolved by the pipeline,

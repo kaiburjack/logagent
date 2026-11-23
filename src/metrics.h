@@ -107,6 +107,15 @@ static constexpr uint64_t METRIC_COUNTER_WRAP = UINT64_C(1) << 52;
  * nullptr after the last. */
 const metric *metric_next(const metric *m);
 
+/* A series by number: two bytes for what a pointer says in eight, which is
+ * the difference between a table of them per tailed file and no table.
+ * Numbers start at one; zero is no series, both ways. A number is good until
+ * metrics_reset(), which metrics_epoch() tells apart: it moves each time the
+ * registry is emptied. */
+uint16_t metric_number(const metric *m);
+metric  *metric_at(uint16_t number);
+uint32_t metrics_epoch(void);
+
 static inline void metric_add(metric *m, uint64_t delta)
 {
     if (m)

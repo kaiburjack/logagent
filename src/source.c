@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "log.h"
+#include "metrics.h"
 #include "route.h"
 
 /* Scans backwards for the '/' that precedes the component ending at `from`.
@@ -213,6 +214,56 @@ const char *source_describe(const source *src, char *out, size_t cap)
     return out;
 }
 
+metric *source_metric(source *src, unsigned slot, metric_family *family, const char *const *lead,
+                      unsigned lead_count)
+{
+    uint32_t epoch = metrics_epoch();
+
+    if (!src->series) {
+        /* Without the table every call looks its series up, which is slower
+         * and no less right. */
+        src->series = calloc(SOURCE_SERIES, sizeof(*src->series));
+    } else if (src->series_serial != src->serial || src->series_epoch != epoch) {
+        memset(src->series, 0, SOURCE_SERIES * sizeof(*src->series));
+    }
+    src->series_serial = src->serial;
+    src->series_epoch  = epoch;
+
+    uint16_t known = src->series && slot < SOURCE_SERIES ? src->series[slot] : 0;
+    if (known == SOURCE_SERIES_NONE)
+        return nullptr;
+    if (known)
+        return metric_at(known);
+
+    const char *values[METRIC_MAX_LABELS] = { nullptr };
+    unsigned    n                         = 0;
+    for (unsigned i = 0; i < lead_count && n < METRIC_MAX_LABELS; i++)
+        values[n++] = lead[i];
+    if (n + SOURCE_LABEL_COUNT > METRIC_MAX_LABELS)
+        return nullptr; /* a family with more labels than a series can carry */
+    source_label_values(src, &values[n]);
+    n += SOURCE_LABEL_COUNT;
+
+    metric *m = metrics_seriesv(family, values, n);
+    if (src->series && slot < SOURCE_SERIES) {
+        uint16_t number = metric_number(m);
+        src->series[slot] = number ? number : SOURCE_SERIES_NONE;
+    }
+    return m;
+}
+
+bool source_series_claim(source *src, unsigned who)
+{
+    /* A serial is never zero, which is what a file that has claimed nothing
+     * holds. */
+    uint32_t epoch = metrics_epoch();
+    if (src->series_claimed[who] == src->serial && src->series_claimed_epoch[who] == epoch)
+        return false;
+    src->series_claimed[who]       = src->serial;
+    src->series_claimed_epoch[who] = epoch;
+    return true;
+}
+
 void source_release(source *src)
 {
     if (!src || --src->refs > 0)
@@ -226,6 +277,7 @@ void source_release(source *src)
     buf_free(&src->joined);
     pod_identity_free(&src->pod);
     free(src->ring);
+    free(src->series);
     for (unsigned d = 0; d < WL_COUNT; d++)
         free(src->workload[d]);
     free(src); /* the path lives in this block */
@@ -435,13 +487,16 @@ void source_rest(source *src)
         return;
     }
     /* Nothing in flight and nothing new for a whole interval: the file is at
-     * rest, and gives back what it holds only for records -- the ring, and
-     * whichever of its buffers are empty. A line begun and not yet ended, or
-     * a group still open, is in a buffer that is not empty and stays. */
+     * rest, and gives back what it holds only for records -- the ring, the
+     * table of series its lines are counted in, and whichever of its buffers
+     * are empty. A line begun and not yet ended, or a group still open, is in
+     * a buffer that is not empty and stays. */
     free(src->ring);
     src->ring     = nullptr;
     src->ring_cap = 0;
     src->ring_hw  = 0;
+    free(src->series);
+    src->series = nullptr;
     if (src->pending.len == 0)
         buf_free(&src->pending);
     if (src->joined.len == 0)

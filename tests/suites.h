@@ -34,6 +34,7 @@ void suite_redact(void);
 void suite_checkpoint(void);
 void suite_sink(void);
 void suite_cacerts(void);
+void suite_loop(void);
 void suite_tlscrypto(void);
 
 #endif /* LOGAGENT_TEST_SUITES_H */

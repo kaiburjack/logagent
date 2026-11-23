@@ -72,14 +72,20 @@
 # Logging (LINES=25000), static binary, in millions of instructions:
 #
 #                      bare    SHAPE=gke    SHAPE=gke TLS=1
-#   FORMAT=json        2154       2598           3940
-#   FORMAT=spring      2086       3040           4908
+#   FORMAT=json        2154       2567           3912
+#   FORMAT=spring      2086       2992           4864
 #
 # TLS is a third of the last column and nearly all of it is the library's
 # AES-GCM, a byte at a time: what moves it is sending fewer bytes. Masking is
 # a tenth of it for JSON and a sixth for Spring Boot lines. A change that
 # claims to make the fleet cheaper should show it in that column -- the totals
 # there repeat to about 1%, against 0.1% in the first.
+#
+# And how the lines arrive. This drill reads a backlog, hundreds of lines
+# from one file before the next; a running node writes one line here and one
+# there, and a line that is the only one of its pass, from a file that is not
+# the one before, costs a third more than the columns above say.
+# trickledrill.sh is this drill's other half.
 #
 # It is stripped. For names, build another beside it with
 #   make static-arm64 BUILD=build-muslg RELEASE_OPT='-O3 -g -flto=thin' \

@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -3980,6 +3981,14 @@ static void scenario_gcp_delivers(void)
     CHECK(strstr(body, "\"insertId\":") != nullptr);
     CHECK(strstr(body, "\"textPayload\":\"hello from the cloud logging sink\"") != nullptr);
 
+    /* The insertId opens with the node and the file's inode in hex: the
+     * identity a resent line is recognised by. */
+    struct stat st;
+    CHECK(stat(log, &st) == 0);
+    char id_head[96];
+    snprintf(id_head, sizeof(id_head), "\"insertId\":\"it-node-%llx-", (unsigned long long)st.st_ino);
+    CHECK(strstr(body, id_head) != nullptr);
+
     /* And it got there having asked for a token exactly once: the facts and
      * the credential are fetched, not fetched per batch. */
     CHECK_U64(it_stub_tokens_issued(&g.meta), 1);
@@ -4739,6 +4748,78 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
     env_stop(&e);
     gcp_stubs_stop(&g);
     free(log);
+    env_done(&e);
+}
+
+/* Lines that arrive one from this container and the next from that are each
+ * counted for their own container. It is how lines arrive on a node, and it
+ * is the case in which everything remembered about "the file in hand" is
+ * wrong for the next line: the series a line is counted in come from what
+ * its own file remembers, and the two files' never cross. */
+static void scenario_interleaved_files_are_counted_apart(void)
+{
+    env e;
+    env_init(&e);
+
+    char *a = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *b = it_make_container_dir(e.root, "prod", "web-1", UID_B, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  workload_metrics: true\n"
+               "parse:\n"
+               "  json: { enabled: true }\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    /* Seven rounds, each line waited for before the other file's is written:
+     * every line is a change of file. The first container logs at info and,
+     * every other round, a second line at error; the second logs at warn. */
+    unsigned a_lines = 0, a_errors = 0, b_lines = 0;
+    for (unsigned round = 0; round < 7; round++) {
+        it_append_cri(a, TS, "stdout", "F", "{\"level\":\"info\",\"msg\":\"from the first\"}");
+        a_lines++;
+        if (round % 2 == 0) {
+            it_append_cri(a, TS, "stderr", "F", "{\"level\":\"error\",\"msg\":\"first, failing\"}");
+            a_lines++;
+            a_errors++;
+        }
+        CHECK(it_wait_metric(e.port, "logagent_lines_read_total{pod=\"api-0\"}", a_lines, 5000));
+        it_append_cri(b, TS, "stdout", "F", "{\"level\":\"warn\",\"msg\":\"from the second\"}");
+        b_lines++;
+        CHECK(it_wait_metric(e.port, "logagent_lines_read_total{pod=\"web-1\"}", b_lines, 5000));
+    }
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"file\"}", a_lines + b_lines, 5000));
+
+    unsigned long long v = 0;
+    CHECK(it_metric(e.port, "logagent_lines_read_total{pod=\"api-0\"}", &v));
+    CHECK_U64(v, a_lines);
+    CHECK(it_metric(e.port, "logagent_lines_read_total{pod=\"web-1\"}", &v));
+    CHECK_U64(v, b_lines);
+    CHECK(it_metric(e.port, "logagent_records_emitted_total{level=\"info\",pod=\"api-0\"}", &v));
+    CHECK_U64(v, a_lines - a_errors);
+    CHECK(it_metric(e.port, "logagent_records_emitted_total{level=\"error\",pod=\"api-0\"}", &v));
+    CHECK_U64(v, a_errors);
+    CHECK(it_metric(e.port, "logagent_records_emitted_total{level=\"warn\",pod=\"web-1\"}", &v));
+    CHECK_U64(v, b_lines);
+    /* Nothing of one container's under the other's name. */
+    v = 99;
+    it_metric(e.port, "logagent_records_emitted_total{level=\"warn\",pod=\"api-0\"}", &v);
+    CHECK(v == 0 || v == 99);
+    v = 99;
+    it_metric(e.port, "logagent_records_emitted_total{level=\"error\",pod=\"web-1\"}", &v);
+    CHECK(v == 0 || v == 99);
+    CHECK(it_metric(e.port, "logagent_json_parsed_total{pod=\"web-1\"}", &v));
+    CHECK_U64(v, b_lines);
+
+    env_stop(&e);
+    free(a);
+    free(b);
     env_done(&e);
 }
 
@@ -18079,6 +18160,7 @@ int main(int argc, char **argv)
     test_run("cloud logging size limit counts what the request says",
              scenario_gcp_size_limit_counts_what_the_request_says);
     test_run("a quiet file is read again", scenario_a_quiet_file_is_read_again);
+    test_run("interleaved files are counted apart", scenario_interleaved_files_are_counted_apart);
     test_run("a quiet sink returns its batch buffers",
              scenario_a_quiet_sink_returns_its_batch_buffers);
     test_run("metrics page says how long it is", scenario_metrics_page_says_how_long_it_is);

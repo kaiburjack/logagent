@@ -129,6 +129,7 @@ typedef struct {
     const source *memo_src;
     ino_t         memo_ino;
     uint32_t      memo_gen;
+    uint32_t      memo_epoch;
     metric       *memo[TM_COUNT];
 } tailer;
 

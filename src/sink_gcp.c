@@ -142,8 +142,6 @@ static constexpr int GCP_TOKEN_WAIT_MS = 250;
  * something anybody can filter on. */
 #define GCP_NODE_LABEL "compute.googleapis.com/resource_name"
 
-static constexpr size_t GCP_LOG_NAME_MAX = 512;
-
 /* The table pick_lead() counts a batch's files in. More slots than a node
  * has containers, so that each file finds its own within a few steps. */
 static constexpr unsigned LEAD_SLOTS  = 128;
@@ -230,6 +228,17 @@ typedef struct {
      * server after the sink already exists. */
     buf              id_memo;
     size_t           id_name_len;
+    /* The parts of a log name and of a resource that are the sink's and not
+     * the file's -- the project, and with it the location and the cluster --
+     * in the transport's spelling, rendered once for each answer the metadata
+     * server has given. A file's memo starts from these, so a change of file
+     * renders the three values that are the file's and copies the rest: the
+     * lines of a node arrive one from this container and the next from that,
+     * and the memo above is made again for nearly every one of them. */
+    buf              name_head;
+    buf              res_head;
+    const gce_facts *head_facts;
+    bool             head_ready;
     /* The label pairs that are constant for the file, without their braces:
      * the workload. They are kept apart from id_memo because label_fields
      * puts a record's own values in the same object, so the braces cannot be
@@ -410,17 +419,15 @@ static int put_kv(buf *b, const char *key, const char *val)
     return put_json_str(b, val, strlen(val));
 }
 
+static bool heads_ready(gcp_sink *gs);
+
+/* The resource as a JSON member, its comma in front: the head that is the
+ * same for every file, then the three labels that are this one's. */
 static int encode_resource(gcp_sink *gs, buf *b, const record *r)
 {
     const pod_identity *id = &r->src->pod;
 
-    if (buf_puts_lit(b, "\"resource\":{\"type\":\"k8s_container\",\"labels\":{") != 0)
-        return -1;
-    if (put_kv(b, "project_id", or_empty(project_of(gs))) != 0)
-        return -1;
-    if (buf_puts_lit(b, ",") != 0 || put_kv(b, "location", or_empty(location_of(gs))) != 0)
-        return -1;
-    if (buf_puts_lit(b, ",") != 0 || put_kv(b, "cluster_name", or_empty(cluster_of(gs))) != 0)
+    if (!heads_ready(gs) || buf_append(b, gs->res_head.p, gs->res_head.len) != 0)
         return -1;
     if (buf_puts_lit(b, ",") != 0 || put_kv(b, "namespace_name", or_empty(id->namespace_)) != 0)
         return -1;
@@ -431,23 +438,9 @@ static int encode_resource(gcp_sink *gs, buf *b, const record *r)
     return buf_puts_lit(b, "}}");
 }
 
-/* Lowercase hex digits of v at p, which needs room for sixteen. Returns how
- * many. Hex rather than decimal where the number is an identity rather than
- * something to read: it is four bits a character instead of just over three,
- * and the insertId has a budget. */
-static size_t put_hex64(char *p, uint64_t v)
-{
-    static const char HEX[] = "0123456789abcdef";
-    char              tmp[16];
-    size_t            n = 0;
-    do {
-        tmp[n++] = HEX[v & 15];
-        v >>= 4;
-    } while (v);
-    for (size_t i = 0; i < n; i++)
-        p[i] = tmp[n - 1 - i];
-    return n;
-}
+/* The inode and the birth time in an insertId are hex rather than decimal:
+ * each is an identity rather than something to read, hex is four bits a
+ * character instead of just over three, and the insertId has a budget. */
 
 /* Decimal digits of v at p, which needs room for twenty. Returns how many.
  * Written out rather than left to snprintf: this runs on every record, and
@@ -904,9 +897,9 @@ static size_t build_insert_id(gcp_sink *gs, char *id, size_t cap, const record *
             n = 48;
         memcpy(gs->iid_prefix, node, n);
         gs->iid_prefix[n++] = '-';
-        n += put_hex64(gs->iid_prefix + n, (uint64_t)r->src->ino);
+        n += hex64_put(gs->iid_prefix + n, (uint64_t)r->src->ino);
         gs->iid_prefix[n++] = '-';
-        n += put_hex64(gs->iid_prefix + n, r->src->birth_ns);
+        n += hex64_put(gs->iid_prefix + n, r->src->birth_ns);
         gs->iid_prefix[n++] = '-';
         n += put_u64(gs->iid_prefix + n, (uint64_t)r->seek_gen);
         gs->iid_prefix[n++] = '-';
@@ -1092,15 +1085,13 @@ static int encode_resource_pb(gcp_sink *gs, buf *b, uint32_t field, const record
 
     if (pb_begin(b, field, &m) != 0)
         return -1;
-    if (pb_string(b, PB_RESOURCE_TYPE, "k8s_container") != 0)
+    /* All six labels, always, and empty when unknown: k8s_container has
+     * exactly this label set, and a resource missing one of them is a
+     * different resource as far as the log viewer's grouping is concerned.
+     * The type and the first three are the head; the last three the file's. */
+    if (!heads_ready(gs) || buf_append(b, gs->res_head.p, gs->res_head.len) != 0)
         return -1;
-    /* All six, always, and empty when unknown: k8s_container has exactly this
-     * label set, and a resource missing one of them is a different resource as
-     * far as the log viewer's grouping is concerned. */
-    if (pb_map_entry_str(b, PB_RESOURCE_LABELS, "project_id", or_empty(project_of(gs))) != 0 ||
-        pb_map_entry_str(b, PB_RESOURCE_LABELS, "location", or_empty(location_of(gs))) != 0 ||
-        pb_map_entry_str(b, PB_RESOURCE_LABELS, "cluster_name", or_empty(cluster_of(gs))) != 0 ||
-        pb_map_entry_str(b, PB_RESOURCE_LABELS, "namespace_name", or_empty(id->namespace_)) != 0 ||
+    if (pb_map_entry_str(b, PB_RESOURCE_LABELS, "namespace_name", or_empty(id->namespace_)) != 0 ||
         pb_map_entry_str(b, PB_RESOURCE_LABELS, "pod_name", or_empty(id->pod)) != 0 ||
         pb_map_entry_str(b, PB_RESOURCE_LABELS, "container_name", or_empty(id->container)) != 0)
         return -1;
@@ -1338,12 +1329,75 @@ static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r)
     return pb_end_big(b, m);
 }
 
-/* One log per stream, which is what makes "show me stderr" a query rather
- * than a filter. The id is a bare word, so nothing here needs escaping. */
-static void log_name_of(const gcp_sink *gs, bool is_stderr, char *out, size_t cap)
+/* Renders name_head and res_head for the facts the metadata server has given
+ * now, unless they are already for those. */
+static bool heads_ready(gcp_sink *gs)
 {
-    snprintf(out, cap, "projects/%s/logs/%s", or_empty(project_of(gs)),
-             is_stderr ? "stderr" : "stdout");
+    const gce_facts *f = gcemeta_facts(gs->meta);
+    if (gs->head_ready && gs->head_facts == f)
+        return true;
+
+    const char *project = or_empty(project_of(gs));
+    gs->head_ready      = false;
+    buf_reset(&gs->name_head);
+    buf_reset(&gs->res_head);
+
+    if (is_grpc(gs)) {
+        /* The name's bytes, to go inside whichever field asks for them; and
+         * the resource's type and first three labels, complete fields that
+         * the last three are appended to. */
+        if (buf_puts_lit(&gs->name_head, "projects/") != 0 ||
+            buf_puts(&gs->name_head, project) != 0 || buf_puts_lit(&gs->name_head, "/logs/") != 0)
+            return false;
+        if (pb_string(&gs->res_head, PB_RESOURCE_TYPE, "k8s_container") != 0 ||
+            pb_map_entry_str(&gs->res_head, PB_RESOURCE_LABELS, "project_id", project) != 0 ||
+            pb_map_entry_str(&gs->res_head, PB_RESOURCE_LABELS, "location",
+                             or_empty(location_of(gs))) != 0 ||
+            pb_map_entry_str(&gs->res_head, PB_RESOURCE_LABELS, "cluster_name",
+                             or_empty(cluster_of(gs))) != 0)
+            return false;
+    } else {
+        /* Both as JSON members cut off where the file's part begins, each
+         * with its comma in front. The project is escaped as any value is;
+         * the words around it have nothing in them to escape. */
+        if (buf_puts_lit(&gs->name_head, ",\"logName\":\"projects/") != 0 ||
+            buf_append_json_escaped(&gs->name_head, project, strlen(project)) != 0 ||
+            buf_puts_lit(&gs->name_head, "/logs/") != 0)
+            return false;
+        if (buf_puts_lit(&gs->res_head,
+                         ",\"resource\":{\"type\":\"k8s_container\",\"labels\":{") != 0 ||
+            put_kv(&gs->res_head, "project_id", project) != 0 ||
+            buf_puts_lit(&gs->res_head, ",") != 0 ||
+            put_kv(&gs->res_head, "location", or_empty(location_of(gs))) != 0 ||
+            buf_puts_lit(&gs->res_head, ",") != 0 ||
+            put_kv(&gs->res_head, "cluster_name", or_empty(cluster_of(gs))) != 0)
+            return false;
+    }
+    gs->head_facts = f;
+    gs->head_ready = true;
+    return true;
+}
+
+/* One log per stream, which is what makes "show me stderr" a query rather
+ * than a filter. The id is a bare word, so nothing in it needs escaping.
+ * Written as a JSON member with its comma in front, or as protobuf field
+ * `field`. */
+static int put_log_name(gcp_sink *gs, buf *b, uint32_t field, bool is_stderr)
+{
+    const char *stream = is_stderr ? "stderr" : "stdout";
+
+    if (!heads_ready(gs))
+        return -1;
+    if (is_grpc(gs)) {
+        size_t m;
+        if (pb_begin(b, field, &m) != 0 ||
+            buf_append(b, gs->name_head.p, gs->name_head.len) != 0 || buf_append(b, stream, 6) != 0)
+            return -1;
+        return pb_end(b, m);
+    }
+    if (buf_append(b, gs->name_head.p, gs->name_head.len) != 0 || buf_append(b, stream, 6) != 0)
+        return -1;
+    return buf_puts_lit(b, "\"");
 }
 
 /* The part of an entry that is the same for every line of one file and
@@ -1364,24 +1418,12 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
         gs->id_src      = nullptr; /* poisoned until the build below succeeds */
         gs->id_memo.len = 0;
 
-        char log_name[GCP_LOG_NAME_MAX];
-        log_name_of(gs, r->stream == LOG_STREAM_STDERR, log_name, sizeof(log_name));
-
-        if (is_grpc(gs)) {
-            if (pb_string(&gs->id_memo, PB_ENTRY_LOG_NAME, log_name) != 0)
-                return false;
-            gs->id_name_len = gs->id_memo.len;
-            if (encode_resource_pb(gs, &gs->id_memo, PB_ENTRY_RESOURCE, r) != 0)
-                return false;
-        } else {
-            if (buf_puts_lit(&gs->id_memo, ",") != 0 ||
-                put_kv(&gs->id_memo, "logName", log_name) != 0)
-                return false;
-            gs->id_name_len = gs->id_memo.len;
-            if (buf_puts_lit(&gs->id_memo, ",") != 0 ||
-                encode_resource(gs, &gs->id_memo, r) != 0)
-                return false;
-        }
+        if (put_log_name(gs, &gs->id_memo, PB_ENTRY_LOG_NAME, r->stream == LOG_STREAM_STDERR) != 0)
+            return false;
+        gs->id_name_len = gs->id_memo.len;
+        if ((is_grpc(gs) ? encode_resource_pb(gs, &gs->id_memo, PB_ENTRY_RESOURCE, r)
+                         : encode_resource(gs, &gs->id_memo, r)) != 0)
+            return false;
 
         /* The workload, as entry labels. Not part of the monitored resource:
          * k8s_container has a fixed label set and none of these are in it, so
@@ -1570,23 +1612,19 @@ static bool encode_said_once(gcp_sink *gs, const record *lead)
 {
     buf        *b    = &gs->body;
     const char *node = node_of(gs);
-    char        log_name[GCP_LOG_NAME_MAX];
     size_t      labels_at;
 
-    log_name_of(gs, gs->lead_stderr, log_name, sizeof(log_name));
+    if (put_log_name(gs, b, PB_WRITE_LOG_NAME, gs->lead_stderr) != 0)
+        return false;
 
     if (is_grpc(gs)) {
-        if (pb_string(b, PB_WRITE_LOG_NAME, log_name) != 0)
-            return false;
         if (lead && encode_resource_pb(gs, b, PB_WRITE_RESOURCE, lead) != 0)
             return false;
         labels_at = b->len;
         if (*node && pb_map_entry_str(b, PB_WRITE_LABELS, GCP_NODE_LABEL, node) != 0)
             return false;
     } else {
-        if (buf_puts_lit(b, ",") != 0 || put_kv(b, "logName", log_name) != 0)
-            return false;
-        if (lead && (buf_puts_lit(b, ",") != 0 || encode_resource(gs, b, lead) != 0))
+        if (lead && encode_resource(gs, b, lead) != 0)
             return false;
         labels_at = b->len;
         if (*node && (buf_puts_lit(b, ",\"labels\":{") != 0 ||
@@ -2302,6 +2340,8 @@ static void gcp_destroy(sink *s)
     buf_free(&gs->body);
     buf_free(&gs->id_memo);
     buf_free(&gs->lbl_memo);
+    buf_free(&gs->name_head);
+    buf_free(&gs->res_head);
     for (uint32_t i = 0; i < gs->label_field_count; i++)
         free(gs->label_fields[i]);
     free(gs);

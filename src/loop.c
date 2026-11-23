@@ -36,6 +36,12 @@ struct evloop {
     io_slot     *slots;
     size_t       slot_count;
     loop_timer   timers[LOOP_MAX_TIMERS];
+    /* One past the highest slot that has ever been claimed. Slots are taken
+     * lowest first, so this is about how many timers the agent has -- a
+     * dozen -- and it is what the two walks of the table on every pass of
+     * the loop go up to, where the table's sixty-four were most of what a
+     * pass cost when it had one line to read. */
+    size_t       timer_top;
     loop_work_fn work;
     void        *work_ud;
     uint64_t     now_ms;
@@ -154,6 +160,8 @@ static loop_timer *timer_claim(evloop *l)
             continue;
         memset(t, 0, sizeof(*t));
         t->used = true;
+        if (i >= l->timer_top)
+            l->timer_top = i + 1;
         return t;
     }
     log_error("loop: timer table full (%d), timer not registered", LOOP_MAX_TIMERS);
@@ -230,7 +238,7 @@ static int next_timeout_ms(const evloop *l, bool work_pending)
 
     uint64_t best  = 0;
     bool     found = false;
-    for (size_t i = 0; i < LOOP_MAX_TIMERS; i++) {
+    for (size_t i = 0; i < l->timer_top; i++) {
         const loop_timer *t = &l->timers[i];
         if (!t->active)
             continue;
@@ -251,8 +259,10 @@ static int next_timeout_ms(const evloop *l, bool work_pending)
 static void fire_timers(evloop *l)
 {
     /* Iterating the fixed table by index keeps this safe against callbacks
-     * that add or cancel timers while we are walking it. */
-    for (size_t i = 0; i < LOOP_MAX_TIMERS; i++) {
+     * that add or cancel timers while we are walking it. The bound is read
+     * afresh each time round, so a timer a callback claims above it is
+     * reached in this pass, as it was when the whole table was walked. */
+    for (size_t i = 0; i < l->timer_top; i++) {
         loop_timer *t = &l->timers[i];
         if (!t->active || t->deadline_ms > l->now_ms)
             continue;

@@ -113,17 +113,30 @@ static metric *tm(tailer *t, source *src, unsigned which)
 
     source_resolve_workload(src, &t->meta, t->workload, t->workload_cfg_gen);
 
-    if (t->memo_src != src || t->memo_ino != src->ino || t->memo_gen != src->serial) {
-        const char *values[SOURCE_LABEL_COUNT];
-        source_label_values(src, values);
-        for (unsigned i = 0; i < TM_COUNT; i++)
-            t->memo[i] = metrics_seriesv(t->fam[i], values, SOURCE_LABEL_COUNT);
-        t->memo_src = src;
-        t->memo_ino = src->ino;
-        t->memo_gen = src->serial;
+    /* The memo is the file in hand, and empties when the file changes. What
+     * fills it again is the file's own table, a series at a time as each is
+     * asked for: the lines of a node arrive one from this container and the
+     * next from that, and looking every family up by its labels on each
+     * change was most of what such a line cost. */
+    if (t->memo_src != src || t->memo_ino != src->ino || t->memo_gen != src->serial ||
+        t->memo_epoch != metrics_epoch()) {
+        memset(t->memo, 0, sizeof(t->memo));
+        t->memo_src   = src;
+        t->memo_ino   = src->ino;
+        t->memo_gen   = src->serial;
+        t->memo_epoch = metrics_epoch();
+        /* Every family's series for a file is made with its first line, so
+         * that the ones a healthy container never moves are there at zero. */
+        if (source_series_claim(src, 0))
+            for (unsigned i = 0; i < TM_COUNT; i++)
+                t->memo[i] = source_metric(src, i, t->fam[i], nullptr, 0);
     }
+    if (!t->memo[which])
+        t->memo[which] = source_metric(src, which, t->fam[which], nullptr, 0);
     return t->memo[which];
 }
+
+static_assert(TM_COUNT <= SOURCE_SERIES_TAILER, "the tailer's families outgrew their share of a file's table");
 
 void tailer_set_room(tailer *t, tailer_room_fn fn, void *ud)
 {
@@ -926,6 +939,18 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
         }
         if (!ok) {
             *blocked = true;
+            return consumed;
+        }
+
+        /* A read that came back with less than it was asked for stopped at
+         * the end of the file. Asking again says the same with a read of
+         * nothing and the size check that follows one -- two system calls,
+         * for every line a container writes on its own, to learn what this
+         * read already said. A file cut short in place is found, as it
+         * always was, by the read that returns nothing: the next one. */
+        if ((size_t)n < want) {
+            src->eof        = true;
+            src->maybe_more = false;
             return consumed;
         }
     }

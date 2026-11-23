@@ -88,17 +88,22 @@ struct pipeline {
 
     bool workload_labels;
 
-    /* Resolved once per file. Records arrive in runs from the same source, so
-     * the memo is a hit essentially always; the generation catches a pod being
-     * relabelled and the inode a source replaced at the same address. */
+    /* The series for the file in hand, each filled when it is first asked
+     * for and all of them emptied when the file changes; the generation
+     * catches a pod being relabelled and the inode a source replaced at the
+     * same address. What fills them is the file's own table
+     * (source_metric), so a change of file costs a lookup by number and not
+     * one by labels: records arrive in runs from one file when a backlog is
+     * read, and one at a time from every file in turn the rest of the time. */
     const source *memo_src;
     ino_t         memo_ino;
     uint32_t      memo_gen;
+    uint32_t      memo_epoch;
     metric       *memo[PM_COUNT];
     /* The record-counting families carry a "level" label as well, so their
-     * series are per (file, severity). Filled lazily: a file logs one or two
-     * levels in practice, and resolving all eight eagerly would be series
-     * churn for combinations that never occur. */
+     * series are per (file, severity). A file logs one or two levels in
+     * practice, and resolving all eight eagerly would be series churn for
+     * combinations that never occur. */
     metric *memo_lvl[PM_COUNT][LOG_SEV_FATAL + 1];
 
     /* The text parser for the file the last record came from. */
@@ -119,7 +124,10 @@ struct pipeline {
     uint32_t           rmemo_serial;
     uint32_t           rmemo_gen;
     const redact_rule *rmemo_rule;
+    /* Made for a rule in a configuration, not for a file: most files resolve
+     * to the same rule, and the file changes with nearly every line. */
     redact_plan        rmemo_plan;
+    uint32_t           rmemo_plan_gen;
 };
 
 /* The "reason" a slot counts, or nullptr for a family that has no such label. */
@@ -161,37 +169,74 @@ static const char *level_label(log_severity sev)
     return "unknown";
 }
 
-static void resolve(pipeline *p, const source *src)
+/* Where a leveled family's series sit in a file's table, after the one slot
+ * each family has for itself: eight to a family, one per severity. */
+static unsigned level_block(unsigned which)
 {
-    for (unsigned i = 0; i < PM_COUNT; i++) {
-        /* The leveled families resolve in pml(), where the severity is in
-         * hand. Resolving them here would misalign the value list against a
-         * key list that has "level" in the middle of it. */
-        if (leveled(i)) {
-            p->memo[i] = nullptr;
-            continue;
-        }
-        const char *reason = reason_of(i);
-        const char *values[1 + SOURCE_LABEL_COUNT] = {};
-        unsigned    n = 0;
-
-        if (reason)
-            values[n++] = reason;
-        if (src) {
-            source_label_values(src, &values[n]);
-            n += SOURCE_LABEL_COUNT;
-        }
-        p->memo[i] = metrics_seriesv(p->fam[i], values, n);
+    switch (which) {
+    case PM_EMITTED:          return 0;
+    case PM_DROPPED_RULE:     return 1;
+    case PM_DROPPED_UNROUTED: return 2;
+    default:                  return 3; /* PM_DROPPED_OOM */
     }
+}
+
+static_assert(PM_COUNT + 4 * (LOG_SEV_FATAL + 1) <= SOURCE_SERIES_PIPELINE,
+              "the pipeline's families outgrew their share of a file's table");
+
+/* One series of one family, for a file or for no file in particular: with
+ * the workload dimension on and a file in hand it is the file's, by way of
+ * its table; otherwise it is the family's one series for that reason and
+ * level. `sev` is negative for a family that carries no level. */
+static metric *resolve(pipeline *p, source *src, unsigned which, int sev)
+{
+    const char *lead[2];
+    unsigned    n      = 0;
+    const char *reason = reason_of(which);
+
+    if (reason)
+        lead[n++] = reason;
+    if (sev >= 0)
+        lead[n++] = level_label((log_severity)sev);
+
+    if (!p->workload_labels || !src)
+        return metrics_seriesv(p->fam[which], lead, n);
+
+    unsigned slot = sev < 0 ? which
+                            : PM_COUNT + level_block(which) * (LOG_SEV_FATAL + 1) + (unsigned)sev;
+    return source_metric(src, SOURCE_SERIES_TAILER + slot, p->fam[which], lead, n);
+}
+
+/* The memo is for the file in hand: emptied here when that changes. A file
+ * seen for the first time has the series of every family that is not leveled
+ * made for it, moved or not, as a family with no file has its one series
+ * from the start; the leveled ones wait for a severity to be seen. */
+static void memo_for(pipeline *p, source *src)
+{
+    uint32_t gen = src ? src->serial : 0;
+    ino_t    ino = src ? src->ino : 0;
+    if (p->memo_src == src && p->memo_ino == ino && p->memo_gen == gen &&
+        p->memo_epoch == metrics_epoch())
+        return;
+    memset(p->memo, 0, sizeof(p->memo));
     memset(p->memo_lvl, 0, sizeof(p->memo_lvl));
+    p->memo_src   = src;
+    p->memo_ino   = ino;
+    p->memo_gen   = gen;
+    p->memo_epoch = metrics_epoch();
+    if (!src || source_series_claim(src, 1))
+        for (unsigned i = 0; i < PM_COUNT; i++)
+            if (!leveled(i))
+                p->memo[i] = resolve(p, src, i, -1);
 }
 
 static void set_workload_labels(pipeline *p, bool on)
 {
     p->workload_labels = on;
     p->memo_src        = nullptr;
+    p->memo_epoch      = 0; /* no registry has this epoch: the next use empties the memo */
     if (!on)
-        resolve(p, nullptr);
+        memo_for(p, nullptr);
 }
 
 /* First decisive match over a pushed decision list, with collect_check's
@@ -282,7 +327,10 @@ static const redact_rule *redact_for(pipeline *p, const source *src)
         p->rmemo_serial = src->serial;
         p->rmemo_gen    = p->cfg->generation;
         p->rmemo_rule   = config_redact_for(p->cfg, &src->pod);
-        redact_plan_init(&p->rmemo_plan, p->rmemo_rule);
+        if (p->rmemo_plan.rule != p->rmemo_rule || p->rmemo_plan_gen != p->cfg->generation) {
+            redact_plan_init(&p->rmemo_plan, p->rmemo_rule);
+            p->rmemo_plan_gen = p->cfg->generation;
+        }
     }
     return p->rmemo_rule;
 }
@@ -422,48 +470,29 @@ static void resolve_sink_override(pipeline *p, source *src)
               key, src->sink_override);
 }
 
-/* The series for one of the pipeline's families, for the record's source. */
-static metric *pm(pipeline *p, const source *src, unsigned which)
+/* The series for one of the pipeline's families, for the record's source.
+ * Not for the leveled families: their series are per severity, and one
+ * resolved without a level would set its labels against a key list that has
+ * "level" in the middle of it. Those are pml()'s. */
+static metric *pm(pipeline *p, source *src, unsigned which)
 {
-    if (!p->workload_labels)
-        return p->memo[which];
-
-    if (p->memo_src != src || p->memo_ino != src->ino || p->memo_gen != src->serial) {
-        resolve(p, src);
-        p->memo_src = src;
-        p->memo_ino = src->ino;
-        p->memo_gen = src->serial;
-    }
+    if (leveled(which))
+        return nullptr;
+    memo_for(p, p->workload_labels ? src : nullptr);
+    if (!p->memo[which])
+        p->memo[which] = resolve(p, src, which, -1);
     return p->memo[which];
 }
 
 /* pm() for the leveled families: same file memo, one series per severity
  * actually seen. */
-static metric *pml(pipeline *p, const source *src, unsigned which, log_severity sev)
+static metric *pml(pipeline *p, source *src, unsigned which, log_severity sev)
 {
-    if (p->workload_labels &&
-        (p->memo_src != src || p->memo_ino != src->ino || p->memo_gen != src->serial)) {
-        resolve(p, src);
-        p->memo_src = src;
-        p->memo_ino = src->ino;
-        p->memo_gen = src->serial;
-    }
+    memo_for(p, p->workload_labels ? src : nullptr);
 
     metric **slot = &p->memo_lvl[which][sev];
-    if (!*slot) {
-        const char *reason = reason_of(which);
-        const char *values[2 + SOURCE_LABEL_COUNT];
-        unsigned    n = 0;
-
-        if (reason)
-            values[n++] = reason;
-        values[n++] = level_label(sev);
-        if (p->workload_labels && src) {
-            source_label_values(src, &values[n]);
-            n += SOURCE_LABEL_COUNT;
-        }
-        *slot = metrics_seriesv(p->fam[which], values, n);
-    }
+    if (!*slot)
+        *slot = resolve(p, src, which, (int)sev);
     return *slot;
 }
 

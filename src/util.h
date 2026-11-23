@@ -335,6 +335,19 @@ static inline uint64_t swar_has_less(uint64_t v, unsigned char n)
     return (v - SWAR_ONES * n) & ~v & SWAR_HIGHS;
 }
 
+/* The lowercase hex digits of v at p, with no zeros in front and "0" for
+ * zero. Returns how many there are; sixteen is the most. The count comes
+ * first, from where the top bit is, so that each digit is written where it
+ * goes. */
+static inline size_t hex64_put(char *p, uint64_t v)
+{
+    static const char HEX[] = "0123456789abcdef";
+    size_t            n     = v ? (67u - (size_t)__builtin_clzll(v)) / 4 : 1;
+    for (size_t i = n; i-- > 0; v >>= 4)
+        p[i] = HEX[v & 15];
+    return n;
+}
+
 /* Which byte of the word lit the mask. Only meaningful for a non-zero mask. */
 static inline size_t swar_first(uint64_t mask)
 {

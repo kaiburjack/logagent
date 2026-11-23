@@ -123,6 +123,73 @@ static void test_partial_reassembles_across_reads(void)
     tailer_free(&t);
 }
 
+/* A read that comes back with less than was asked for is the end of the
+ * file, and the file is known to be at its end without being asked again:
+ * one pass reads the lines and leaves it so. What is appended later is read
+ * by the next pass, and a file cut short in place is still found by the read
+ * that returns nothing. */
+static void test_a_short_read_is_the_end(void)
+{
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, nullptr);
+
+    char path[] = "/tmp/logagent-test-short-XXXXXX";
+    int  fd     = mkstemp(path);
+    CHECK(fd >= 0);
+    const char *two = TS " stdout F one\n" TS " stdout F two\n";
+    CHECK(write(fd, two, strlen(two)) == (ssize_t)strlen(two));
+
+    source *src = source_new("/var/log/pods/default_web-1_11111111-2222-3333-4444-555555555555/"
+                             "app/0.log",
+                             1, 2, 8);
+    CHECK(src != nullptr);
+    src->fd = open(path, O_RDONLY);
+    CHECK(src->fd >= 0);
+    src->maybe_more = true;
+
+    bool blocked = false;
+    CHECK(tailer_pump(&t, src, 4096, &blocked) == strlen(two));
+    CHECK(!blocked);
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK(src->eof);
+    CHECK(!src->maybe_more);
+
+    /* More arrives; the file is not at its end any longer, and then is. */
+    const char *third = TS " stdout F three\n";
+    CHECK(write(fd, third, strlen(third)) == (ssize_t)strlen(third));
+    src->maybe_more = true;
+    CHECK(tailer_pump(&t, src, 4096, &blocked) == strlen(third));
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[2], "three");
+    CHECK(src->eof);
+
+    /* A read that fills what it asked for says nothing about the end: the
+     * budget is one line's worth, and the line after it is still there. */
+    const char *more = TS " stdout F four\n" TS " stdout F five\n";
+    CHECK(write(fd, more, strlen(more)) == (ssize_t)strlen(more));
+    src->maybe_more = true;
+    size_t first = tailer_pump(&t, src, strlen(TS " stdout F four\n"), &blocked);
+    CHECK_U64(first, strlen(TS " stdout F four\n"));
+    CHECK(!src->eof);
+    CHECK_U64((uint64_t)s.n, 4);
+    pump_dry(&t, src);
+    CHECK_U64((uint64_t)s.n, 5);
+    CHECK(src->eof);
+
+    /* Cut short in place: the next read returns nothing, and that is where
+     * it is noticed. */
+    CHECK(ftruncate(fd, 0) == 0);
+    src->maybe_more = true;
+    CHECK(tailer_pump(&t, src, 4096, &blocked) == 0);
+    CHECK_U64(src->read_offset, 0);
+
+    close(fd);
+    unlink(path);
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* The buffer every read goes through exists while files are being read and
  * not otherwise: it is made by the first read, kept while each checkpoint
  * interval sees bytes come through it, returned when two in a row see none,
@@ -869,6 +936,7 @@ static void test_busy_file_keeps_a_residue_not_a_chunk(void)
 void suite_tailer(void)
 {
     test_run("tailer/read-buffer-rests-and-comes-back", test_read_buffer_rests_and_comes_back);
+    test_run("tailer/a-short-read-is-the-end", test_a_short_read_is_the_end);
     test_run("tailer/busy-file-keeps-a-residue", test_busy_file_keeps_a_residue_not_a_chunk);
     test_run("tailer/partial-reassembly", test_partial_reassembles_across_reads);
     test_run("tailer/partial-streams-apart", test_partial_streams_stay_apart);

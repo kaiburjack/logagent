@@ -1057,6 +1057,27 @@ static void test_base64_encode(void)
 /* mem_eq against memcmp: every length from nothing to a few words, equal
  * and with one byte different at every position, from heap blocks of exactly
  * that length so that a read past either is caught. */
+/* Every length a number can have in hex, at its smallest and its largest,
+ * against the library's own spelling: the digit count is worked out from the
+ * top bit, and one too few is a different inode in an insertId. */
+static void test_hex64_put(void)
+{
+    char got[17], want[17];
+    CHECK_U64(hex64_put(got, 0), 1);
+    CHECK(got[0] == '0');
+    for (unsigned bits = 1; bits <= 64; bits++) {
+        uint64_t low  = UINT64_C(1) << (bits - 1);
+        uint64_t high = bits == 64 ? UINT64_MAX : (UINT64_C(1) << bits) - 1;
+        uint64_t mid  = low | (UINT64_C(0x0123456789abcdef) & (low - 1));
+        for (int k = 0; k < 3; k++) {
+            uint64_t v = k == 0 ? low : k == 1 ? high : mid;
+            int      n = snprintf(want, sizeof(want), "%llx", (unsigned long long)v);
+            CHECK_U64(hex64_put(got, v), (uint64_t)n);
+            CHECK(memcmp(got, want, (size_t)n) == 0);
+        }
+    }
+}
+
 static void test_mem_eq(void)
 {
     for (size_t n = 0; n <= 40; n++) {
@@ -1164,6 +1185,7 @@ void suite_util(void)
     test_run("url/roundtrip", test_url_roundtrip);
     test_run("url/unescape-rejects", test_url_unescape_rejects);
     test_run("util/parse-port", test_parse_port);
+    test_run("util/hex64-put", test_hex64_put);
     test_run("url/unescape-empties-on-refusal", test_url_unescape_empties_on_refusal);
     test_run("url/query-get", test_url_query_get);
 }

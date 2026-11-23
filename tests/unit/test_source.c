@@ -4,6 +4,7 @@
 
 #include "record.h"
 #include "route.h"
+#include "metrics.h"
 #include "source.h"
 #include "suites.h"
 #include "test.h"
@@ -836,6 +837,116 @@ static void test_severity_vocabulary(void)
     CHECK(log_severity_parse("warning", 7, &v) && v == LOG_SEV_WARN);
 }
 
+/* A file's lines are counted in series that carry its labels, and the file
+ * remembers which: by number, in a table it holds while it is active. What
+ * the table must never do is answer with a series that is not the one a
+ * lookup by labels would find -- after the labels move, after the file has
+ * rested and the table is gone, after the registry itself has been emptied. */
+static void test_series_are_remembered_per_file(void)
+{
+    metrics_reset();
+    metric_family *lines =
+        metrics_definev("logagent_test_lines_total", METRIC_COUNTER, "t", SOURCE_LABEL_KEYS,
+                        SOURCE_LABEL_COUNT);
+    static const char *const WITH_REASON[] = { "reason", "namespace", "pod", "container", "app" };
+    metric_family *drops =
+        metrics_definev("logagent_test_drops_total", METRIC_COUNTER, "t", WITH_REASON, 5);
+
+    source *a = make_source(8);
+    CHECK(a != nullptr);
+    if (!a)
+        return;
+    CHECK(a->series == nullptr); /* a file that has counted nothing holds no table */
+
+    const char *labels[SOURCE_LABEL_COUNT];
+    source_label_values(a, labels);
+    metric *by_labels = metrics_seriesv(lines, labels, SOURCE_LABEL_COUNT);
+    CHECK(by_labels != nullptr);
+
+    /* The first call looks it up, the second reads its number: one series. */
+    CHECK(source_metric(a, 0, lines, nullptr, 0) == by_labels);
+    CHECK(a->series != nullptr);
+    CHECK_U64(a->series[0], metric_number(by_labels));
+    CHECK(source_metric(a, 0, lines, nullptr, 0) == by_labels);
+
+    /* A family with a label in front of the file's own. */
+    const char *reason[] = { "too_noisy" };
+    const char *all[5]   = { "too_noisy", labels[0], labels[1], labels[2], labels[3] };
+    metric     *drop     = metrics_seriesv(drops, all, 5);
+    CHECK(source_metric(a, 9, drops, reason, 1) == drop);
+    CHECK(source_metric(a, 9, drops, reason, 1) == drop);
+    CHECK(drop != by_labels);
+
+    /* The labels move: what was remembered was for the old ones. */
+    CHECK(source_set_workload(a, WL_APP, "billing"));
+    source_label_values(a, labels);
+    metric *relabelled = metrics_seriesv(lines, labels, SOURCE_LABEL_COUNT);
+    CHECK(relabelled != by_labels);
+    CHECK(source_metric(a, 0, lines, nullptr, 0) == relabelled);
+    CHECK(source_metric(a, 0, lines, nullptr, 0) == relabelled);
+
+    /* The file rests: the table goes, and the next line finds its series
+     * again by label. */
+    source_rest(a);
+    source_rest(a);
+    CHECK(a->series == nullptr);
+    CHECK(source_metric(a, 0, lines, nullptr, 0) == relabelled);
+    CHECK(a->series != nullptr);
+
+    /* The registry is emptied and filled again, another family first so
+     * that the numbers no longer mean what they did. */
+    metrics_reset();
+    metric_family *other = metrics_define("logagent_test_other_total", METRIC_COUNTER, "t", nullptr);
+    CHECK(metrics_series(other, nullptr) != nullptr);
+    lines = metrics_definev("logagent_test_lines_total", METRIC_COUNTER, "t", SOURCE_LABEL_KEYS,
+                            SOURCE_LABEL_COUNT);
+    metric *again = source_metric(a, 0, lines, nullptr, 0);
+    CHECK(again != nullptr);
+    CHECK(again == metrics_seriesv(lines, labels, SOURCE_LABEL_COUNT));
+    metric_inc(again);
+    CHECK_U64(metric_get(metrics_series(other, nullptr)), 0);
+
+    /* A series that is not to be had is not asked for on every line: the
+     * slot says so, and says it again. */
+    CHECK(source_metric(a, 3, nullptr, nullptr, 0) == nullptr);
+    CHECK_U64(a->series[3], SOURCE_SERIES_NONE);
+    CHECK(source_metric(a, 3, lines, nullptr, 0) == nullptr);
+
+    source_release(a);
+    metrics_reset();
+}
+
+/* Each of the two that count a file's lines makes all of its series when the
+ * file's first line arrives, and is told once that it has that to do: again
+ * when the labels change, and not when the table merely comes and goes. */
+static void test_series_are_claimed_once_per_labels(void)
+{
+    metrics_reset();
+    source *a = make_source(8);
+    CHECK(a != nullptr);
+    if (!a)
+        return;
+
+    CHECK(source_series_claim(a, 0));
+    CHECK(!source_series_claim(a, 0));
+    CHECK(source_series_claim(a, 1)); /* the other of the two has its own turn */
+    CHECK(!source_series_claim(a, 1));
+
+    source_rest(a);
+    source_rest(a);
+    CHECK(!source_series_claim(a, 0));
+
+    CHECK(source_set_workload(a, WL_APP, "billing"));
+    CHECK(source_series_claim(a, 0));
+    CHECK(!source_series_claim(a, 0));
+
+    metrics_reset();
+    CHECK(source_series_claim(a, 0)); /* a registry with nothing in it yet */
+
+    source_release(a);
+    metrics_reset();
+}
+
 void suite_source(void)
 {
     test_run("source/parse-path", test_parse_path);
@@ -846,6 +957,8 @@ void suite_source(void)
     test_run("source/ring-full-backpressure", test_ring_full_is_backpressure);
     test_run("source/ring-wraps", test_ring_wraps);
     test_run("source/ring-decays-after-a-burst", test_ring_decays_after_a_burst);
+    test_run("source/series-remembered-per-file", test_series_are_remembered_per_file);
+    test_run("source/series-claimed-once-per-labels", test_series_are_claimed_once_per_labels);
     test_run("source/ring-rests-when-the-file-goes-quiet",
              test_ring_rests_when_the_file_goes_quiet);
     test_run("source/late-ack-harmless", test_late_ack_is_harmless);

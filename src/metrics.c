@@ -116,6 +116,23 @@ static const char *label_of(const metric *m, unsigned i)
     return m->label[i] ? g_interned[m->label[i] - 1] : nullptr;
 }
 
+static uint32_t g_epoch = 1;
+
+uint16_t metric_number(const metric *m)
+{
+    return m ? (uint16_t)(m - g_series + 1) : 0;
+}
+
+metric *metric_at(uint16_t number)
+{
+    return number && number <= g_series_count ? &g_series[number - 1] : nullptr;
+}
+
+uint32_t metrics_epoch(void)
+{
+    return g_epoch;
+}
+
 const metric *metric_next(const metric *m)
 {
     return m && m->next ? &g_series[m->next - 1] : nullptr;
@@ -359,6 +376,7 @@ void metrics_reset(void)
     g_series_count         = 0;
     g_family_count         = 0;
     g_series_full_reported = false;
+    g_epoch++;
     g_intern_full_reported = false;
     g_global_key           = nullptr;
     g_global_value         = nullptr;
