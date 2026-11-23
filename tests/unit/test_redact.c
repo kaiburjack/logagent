@@ -110,6 +110,55 @@ static void test_json_pair_inside_text(void)
                  "refused {\"token\":\"[REDACTED]\",\"a\":1}", 1);
 }
 
+/* A document logged inside a document: the pairs of a string that was
+ * serialised wear a backslash on every quote -- three after a second round
+ * -- and are still pairs. The lifted field is masked from its decoded value;
+ * this is the same text where it is still text, in a message. */
+static void test_serialised_pairs(void)
+{
+    redact_rule r = std_rule();
+
+    /* One round: a request body logged as a member of a JSON line. */
+    CHECK_MASKED(&r, "{\"event\":\"login\",\"payload\":\"{\\\"user\\\":\\\"bob\\\",\\\"password\\\":\\\"hunter2\\\"}\"}",
+                 "{\"event\":\"login\",\"payload\":\"{\\\"user\\\":\\\"bob\\\",\\\"password\\\":\\\"[REDACTED]\\\"}\"}", 1);
+
+    /* The same pair in plain text, the way a client logs the body it sent. */
+    CHECK_MASKED(&r, "request body: {\\\"user\\\":\\\"bob\\\",\\\"password\\\":\\\"hunter2\\\"}",
+                 "request body: {\\\"user\\\":\\\"bob\\\",\\\"password\\\":\\\"[REDACTED]\\\"}", 1);
+
+    /* Two rounds: that line as the message of another. */
+    CHECK_MASKED(&r, "{\"log\":\"{\\\"payload\\\":\\\"{\\\\\\\"password\\\\\\\":\\\\\\\"hunter2\\\\\\\"}\\\"}\"}",
+                 "{\"log\":\"{\\\"payload\\\":\\\"{\\\\\\\"password\\\\\\\":\\\\\\\"[REDACTED]\\\\\\\"}\\\"}\"}", 1);
+
+    /* A quote the value itself holds wears more backslashes than the one
+     * that closes it, and does not end the value. */
+    CHECK_MASKED(&r, "{\\\"password\\\":\\\"a\\\\\\\"b\\\",\\\"n\\\":1}",
+                 "{\\\"password\\\":\\\"[REDACTED]\\\",\\\"n\\\":1}", 1);
+
+    /* A value that ends in a backslash: the closing quote's own escaping is
+     * the last one of the run. */
+    CHECK_MASKED(&r, "{\\\"password\\\":\\\"a\\\\\\\\\\\",\\\"n\\\":1}",
+                 "{\\\"password\\\":\\\"[REDACTED]\\\",\\\"n\\\":1}", 1);
+
+    /* A bare key with an escaped value: a logfmt pair inside a serialised
+     * string. */
+    CHECK_MASKED(&r, "{\"msg\":\"login password=\\\"hunter2\\\" ok\"}",
+                 "{\"msg\":\"login password=\\\"[REDACTED]\\\" ok\"}", 1);
+
+    /* A bare number under an escaped key ends where the structure resumes. */
+    CHECK_MASKED(&r, "{\\\"token\\\":12345,\\\"a\\\":1} and {\\\"token\\\":777}\\\"",
+                 "{\\\"token\\\":[REDACTED],\\\"a\\\":1} and {\\\"token\\\":[REDACTED]}\\\"", 2);
+
+    /* Unterminated masks through to the end: fail closed. */
+    CHECK_MASKED(&r, "{\\\"password\\\":\\\"it never closes",
+                 "{\\\"password\\\":\\\"[REDACTED]", 1);
+
+    /* An empty value carries nothing to hide, a key that names no secret is
+     * left alone, and what is already masked scans to nothing. */
+    CHECK_MASKED(&r, "{\\\"password\\\":\\\"\\\",\\\"user\\\":\\\"bob\\\",\\\"token\\\":\\\"[REDACTED]\\\"}",
+                 "{\\\"password\\\":\\\"\\\",\\\"user\\\":\\\"bob\\\",\\\"token\\\":\\\"[REDACTED]\\\"}", 0);
+}
+
 static void test_case_and_suffix(void)
 {
     redact_rule r = std_rule();
@@ -325,6 +374,7 @@ void suite_redact(void)
     test_run("redact/quoted_value_with_escapes", test_quoted_value_with_escapes);
     test_run("redact/colon_form", test_colon_form);
     test_run("redact/json_pair_inside_text", test_json_pair_inside_text);
+    test_run("redact/serialised_pairs", test_serialised_pairs);
     test_run("redact/case_and_suffix", test_case_and_suffix);
     test_run("redact/empty_value_untouched", test_empty_value_untouched);
     test_run("redact/bearer_and_basic", test_bearer_and_basic);

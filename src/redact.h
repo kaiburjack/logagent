@@ -10,7 +10,8 @@
  * a pattern language anybody with ConfigMap access can point at a hot loop is
  * a liability. Detection is two fixed mechanisms instead. A configured key
  * list masks the value of any `key=value`, `key: value` or `"key":"value"`
- * pair whose key names a secret -- matched case-insensitively, as the whole
+ * pair whose key names a secret, the quotes bare or wearing the backslashes
+ * of a string that was serialised -- matched case-insensitively, as the whole
  * key or as its tail after a '-', '_' or '.', so "password" covers
  * DB_PASSWORD and user.password while "auth" does not fire inside "oauth".
  * And four shape detectors recognise credentials that carry their own

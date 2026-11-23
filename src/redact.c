@@ -353,20 +353,47 @@ static bool scan_pem(const char *s, size_t len, size_t i, size_t *end)
 
 /* ------------------------------------------------------------- key pairs -- */
 
+/* How many backslashes a quote wears when the text around it is a string
+ * that was serialised: one round of JSON escaping writes \", a second
+ * \\\", a third seven of them. A document logged inside a document is
+ * the ordinary case -- a request body as a member of a JSON line, a line
+ * that is itself the message of another -- and its pairs are still pairs.
+ * Zero for any other count: a bare quote, or one behind literal backslashes
+ * that say nothing about nesting. */
+static size_t quote_depth(size_t backslashes)
+{
+    return backslashes == 1 || backslashes == 3 || backslashes == 7 ? backslashes : 0;
+}
+
+/* The backslashes straight before s[i], counted no further than a quote's
+ * escaping can reach. */
+static size_t backslashes_before(const char *s, size_t i)
+{
+    size_t run = 0;
+    while (run < i && run < 8 && s[i - 1 - run] == '\\')
+        run++;
+    return run;
+}
+
 /* Attempts to read a `key=value`, `key: value` or `"key":"value"` pair whose
- * key token starts at i. True only for a configured key with a non-empty
- * value that is not already the mask; *v0 and *v1 then bound the value bytes;
- * *resume is where scanning continues. On false, *resume never reaches past
- * anything unscanned that could hide a credential: a quoted key that came to
- * nothing resumes just inside its quote, and a skipped token resumes at its
- * first '.', '-' or '_' sub-boundary if it has one, so a shape glued on
- * after a separator is still seen at its own boundary. */
+ * key token starts at i -- the last also in its serialised spelling,
+ * `\"key\":\"value\"`, at any depth quote_depth() knows. True only for a
+ * configured key with a non-empty value that is not already the mask; *v0
+ * and *v1 then bound the value bytes; *resume is where scanning continues.
+ * On false, *resume never reaches past anything unscanned that could hide a
+ * credential: a quoted key that came to nothing resumes just inside its
+ * quote, and a skipped token resumes at its first '.', '-' or '_'
+ * sub-boundary if it has one, so a shape glued on after a separator is
+ * still seen at its own boundary. */
 static bool match_pair(const redact_rule *r, uint32_t kmask, const char *s, size_t len,
                        size_t i, size_t *v0, size_t *v1, size_t *resume)
 {
     size_t k0  = i + (s[i] == '"' ? 1 : 0);
     size_t seg = 0;
     bool   quoted_key = s[i] == '"';
+    /* The escaping the key's own quote wears, which its closing quote has
+     * to wear too. */
+    size_t esc = quoted_key ? quote_depth(backslashes_before(s, i)) : 0;
     /* A sub-boundary is only worth resuming at to re-expose a shape gate; a
      * key candidate can never start mid-token. With no shapes configured, a
      * skipped token is skipped whole. */
@@ -389,9 +416,12 @@ static bool match_pair(const redact_rule *r, uint32_t kmask, const char *s, size
 
     if (quoted_key) {
         *resume = i + 1;
-        if (klen == 0 || j >= len || s[j] != '"')
+        if (klen == 0 || len - j <= esc || s[j + esc] != '"')
             return false; /* not a quoted key; rescan the interior */
-        j++;              /* the closing quote */
+        for (size_t b = 0; b < esc; b++)
+            if (s[j + b] != '\\')
+                return false;
+        j += esc + 1; /* the closing quote, escaping and all */
     } else {
         if (j < len && key_char(s[j])) {
             /* Over-long: a payload, not a key. Skip the rest of it whole. */
@@ -416,8 +446,39 @@ static bool match_pair(const redact_rule *r, uint32_t kmask, const char *s, size
     if (j >= len)
         return false;
 
+    /* A value quoted under escaping, whatever the key wore: a logfmt pair
+     * inside a serialised string writes password=\"...\" with a bare key. */
+    size_t vrun = 0;
+    while (vrun < 8 && j + vrun < len && s[j + vrun] == '\\')
+        vrun++;
+    size_t vesc = j + vrun < len && s[j + vrun] == '"' ? quote_depth(vrun) : 0;
+
     size_t res;
-    if (s[j] == '"' || s[j] == '\'') {
+    if (vesc) {
+        /* The value ends at the next quote wearing exactly this escaping.
+         * Each round of serialisation doubles the backslashes in front of
+         * a quote and adds one, so a quote that belongs to the value -- one
+         * the string itself contains -- wears more, and a count's low bits
+         * tell the two apart: at one backslash the closing quote has 1, 5,
+         * 9, and a quote inside the value 3, 7, 11. */
+        size_t low = 2 * vesc + 1, run = 0;
+        j += vesc + 1;
+        *v0 = j;
+        while (j < len) {
+            if (s[j] == '\\') {
+                run++;
+            } else {
+                if (s[j] == '"' && (run & low) == vesc)
+                    break;
+                run = 0;
+            }
+            j++;
+        }
+        /* The closing quote's own backslashes are its, not the value's.
+         * Unterminated: through to the end -- fail closed. */
+        *v1 = j < len ? j - vesc : j;
+        res = j < len ? j + 1 : j;
+    } else if (s[j] == '"' || s[j] == '\'') {
         char q = s[j];
         j++;
         *v0 = j;
@@ -430,7 +491,9 @@ static bool match_pair(const redact_rule *r, uint32_t kmask, const char *s, size
         res  = j < len ? j + 1 : j;
     } else {
         *v0 = j;
-        while (j < len && !val_end_char(s[j]))
+        /* Under an escaped key a backslash ends the value too: what follows
+         * a bare number or word there is the next escaped quote. */
+        while (j < len && !val_end_char(s[j]) && !(esc && s[j] == '\\'))
             j++;
         *v1 = j;
         /* An unquoted value spelled Bearer or Basic is a scheme, not a

@@ -1610,7 +1610,9 @@ engine here, for the reason the parsing sections give.
 
 **Keys** mask the value of any pair whose key names a secret, wherever pairs appear: a lifted
 JSON or logfmt field, and `key=value`, `key: value` or `"key":"value"` spelled out inside
-message text. A key matches case-insensitively, as the whole token or as its tail after a `-`,
+message text -- also where that text is a string somebody serialised, a request body logged as
+a member of a JSON line, and every quote wears a backslash: `\"key\":\"value\"` and
+`key=\"value\"`, through three rounds of escaping. A key matches case-insensitively, as the whole token or as its tail after a `-`,
 `_` or `.` — so `password` covers `DB_PASSWORD` and `user.password`, and `api_key` covers
 `X-Api-Key` (`-` and `_` match each other) — but never as a bare substring: `auth` does not fire
 inside `oauth`. Masking the lifted fields matters as much as the message: the sinks serialise
