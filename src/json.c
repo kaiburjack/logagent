@@ -51,8 +51,12 @@ static json_value *value_new(jparser *p, json_kind kind)
     return v;
 }
 
-static void skip_ws(jparser *p)
+static inline void skip_ws(jparser *p)
 {
+    /* Compact JSON has none, and this is asked five times a member: one
+     * compare says so, where the loop would test for each of the four. */
+    if (p->i < p->len && (unsigned char)p->s[p->i] > ' ')
+        return;
     while (p->i < p->len) {
         char c = p->s[p->i];
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
@@ -163,23 +167,19 @@ static size_t span_scan(const char *s, size_t from, size_t stop)
     return from;
 }
 
-static bool parse_string(jparser *p, const char **out, size_t *out_len)
+static bool parse_string_rest(jparser *p, size_t start, size_t probe, size_t pstop, bool windowed,
+                              const char **out, size_t *out_len);
+
+/* A string, from its opening quote. The short clean one -- every key, a
+ * level, most values -- is settled here, in whoever is asking, because there
+ * are half a dozen to a line and the call would cost what the scan does.
+ * Anything else is parse_string_rest's. */
+static inline bool parse_string(jparser *p, const char **out, size_t *out_len)
 {
     if (p->i >= p->len || p->s[p->i] != '"')
         return false;
     size_t start = p->i + 1;
 
-    /* Two regimes, decided by where the string ends. A short string -- every
-     * key, "info", most values -- closes within a couple of dozen bytes,
-     * where memchr's setup costs more than the walk it replaces: the window
-     * below resolves it, a word at a time, falling to single bytes only for
-     * the tail that will not fill one. A long one -- a stack trace shipped
-     * as a JSON string -- is worth two memchr sweeps and a one-compare range
-     * check instead of a byte-state machine. Either way a clean string is
-     * borrowed and nothing is copied; anything carrying a backslash falls
-     * through to the decoding walk, which then always copies, because every
-     * escape consumes at least two input bytes and produces at most one
-     * code point. */
     /* pstop is bounded by p->len, so the wide loads inside span_scan never
      * reach a byte a plain walk would not have. */
     const bool windowed = start + 24 < p->len;
@@ -191,10 +191,24 @@ static bool parse_string(jparser *p, const char **out, size_t *out_len)
         *out_len = probe - start;
         return true;
     }
+    return parse_string_rest(p, start, probe, pstop, windowed, out, out_len);
+}
+
+static bool parse_string_rest(jparser *p, size_t start, size_t probe, size_t pstop, bool windowed,
+                              const char **out, size_t *out_len)
+{
+    /* What the window in parse_string did not settle. If it held nothing at
+     * all -- no quote, no escape, no control byte -- the string is a long
+     * one, a stack trace shipped as a JSON string, and worth two mem_find
+     * sweeps and a one-compare range check instead of a byte-state machine;
+     * clean, it is borrowed like a short one and nothing is copied. Anything
+     * carrying a backslash falls through to the decoding walk, which then
+     * always copies, because every escape consumes at least two input bytes
+     * and produces at most one code point. */
     if (probe == pstop && windowed) {
         /* Long: the window held no quote, escape or control byte; hunt the
-         * quote from here with memchr. A backslash before it would be the
-         * only thing able to escape it, so a second memchr settles that. */
+         * quote from here with mem_find. A backslash before it would be the
+         * only thing able to escape it, so a second search settles that. */
         const char *close = mem_find(p->s + probe, '"', p->len - probe);
         if (!close)
             return false; /* unterminated */
@@ -360,16 +374,26 @@ static bool int_from_span(const char *s, size_t n, int64_t *out)
 static bool scan_number(jparser *p, json_scalar *out)
 {
     size_t start = p->i;
-    if (p->i < p->len && p->s[p->i] == '-')
+    bool   neg   = false;
+    if (p->i < p->len && p->s[p->i] == '-') {
+        neg = true;
         p->i++;
+    }
 
     if (p->i >= p->len || p->s[p->i] < '0' || p->s[p->i] > '9')
         return false;
+    /* The integer part is added up as it is walked. Eighteen digits cannot
+     * overflow and are a status, a duration, a count -- nearly every number
+     * a log line holds -- so those are done here; a longer run is handed to
+     * int_from_span below, which checks each step. */
+    uint64_t whole  = 0;
+    size_t   digits = p->i;
     if (p->s[p->i] == '0')
         p->i++;
     else
         while (p->i < p->len && p->s[p->i] >= '0' && p->s[p->i] <= '9')
-            p->i++;
+            whole = whole * 10 + (uint64_t)(p->s[p->i++] - '0');
+    digits = p->i - digits;
 
     bool is_int = true;
     if (p->i < p->len && p->s[p->i] == '.') {
@@ -396,7 +420,12 @@ static bool scan_number(jparser *p, json_scalar *out)
     out->len    = p->i - start;
     out->nested = nullptr;
     out->i      = 0;
-    out->is_int = is_int && int_from_span(out->s, out->len, &out->i);
+    if (is_int && digits <= 18) {
+        out->i      = neg ? -(int64_t)whole : (int64_t)whole;
+        out->is_int = true;
+    } else {
+        out->is_int = is_int && int_from_span(out->s, out->len, &out->i);
+    }
     return true;
 }
 

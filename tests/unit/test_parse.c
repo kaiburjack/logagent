@@ -387,6 +387,57 @@ static void test_custom_keys(void)
     check_field(&pl, "msg", "decoy");
 }
 
+/* An indexed configuration reads a line exactly as an unindexed one does:
+ * the index is the lists' first letters worked out once instead of for
+ * every line, and nothing else. Lines that use every role, none, and keys
+ * that share a first letter with a role's without being one; then the lists
+ * are changed and indexed again, because an index left over from the lists
+ * it was made for would make the new names invisible. */
+static void test_indexed_config_agrees(void)
+{
+    static const char *const LINE[] = {
+        "{\"level\":\"warn\",\"msg\":\"m\",\"ts\":1755766800,\"x\":1}",
+        "{\"lvl\":\"error\",\"message\":\"m2\",\"time\":\"2026-08-21T09:00:00Z\"}",
+        "{\"limit\":5,\"machine\":\"a\",\"total\":7,\"severe\":true}",
+        "{\"a\":1,\"b\":\"two\"}",
+        "{\"at\":1755766800,\"prio\":\"error\",\"text\":\"boom\",\"msg\":\"decoy\"}",
+        "{}",
+    };
+    for (int custom = 0; custom <= 1; custom++) {
+        setup();
+        if (custom) {
+            g_cfg.message_key_count = g_cfg.severity_key_count = g_cfg.time_key_count = 0;
+            g_cfg.message_keys[g_cfg.message_key_count++]   = "text";
+            g_cfg.severity_keys[g_cfg.severity_key_count++] = "prio";
+            g_cfg.time_keys[g_cfg.time_key_count++]         = "at";
+        }
+        for (size_t i = 0; i < _Countof(LINE); i++) {
+            parsed_line plain, indexed;
+            char        a[512], b[512];
+
+            g_cfg.indexed = false;
+            bool pa       = run(LINE[i], &plain);
+            snprintf(a, sizeof(a), "%d %.*s %d %d %llu %u", pa, (int)plain.msg_len,
+                     plain.msg ? plain.msg : "", (int)plain.severity, plain.has_ts,
+                     (unsigned long long)plain.ts_ns, plain.field_count);
+
+            parse_config_index(&g_cfg);
+            CHECK(g_cfg.indexed);
+            bool pb = run(LINE[i], &indexed);
+            snprintf(b, sizeof(b), "%d %.*s %d %d %llu %u", pb, (int)indexed.msg_len,
+                     indexed.msg ? indexed.msg : "", (int)indexed.severity, indexed.has_ts,
+                     (unsigned long long)indexed.ts_ns, indexed.field_count);
+            CHECK_STR(b, a);
+        }
+    }
+    /* And the custom names were found as roles, not lifted as fields. */
+    parsed_line pl;
+    CHECK(run(LINE[4], &pl));
+    CHECK_MEM(pl.msg, pl.msg_len, "boom");
+    CHECK(pl.severity == LOG_SEV_ERROR && pl.has_ts);
+    setup();
+}
+
 #define FLD(k, v) { (k), sizeof(k) - 1, (v), sizeof(v) - 1 }
 
 static void test_severity_from_fields(void)
@@ -666,6 +717,7 @@ void suite_parse(void)
     test_run("parse/declining-resets-the-scratch", test_declining_still_resets_the_scratch);
     test_run("parse/wrong-typed-keys", test_wrong_typed_keys);
     test_run("parse/custom-keys", test_custom_keys);
+    test_run("parse/indexed-config-agrees", test_indexed_config_agrees);
     test_run("parse/golden", test_golden);
     test_run("parse/key-candidates-by-prefix", test_key_candidates_by_prefix);
 

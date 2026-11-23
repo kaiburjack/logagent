@@ -26,6 +26,8 @@ static const char *const TIME[] = { "time", "ts", "timestamp", "@timestamp", "t"
         cfg->time_keys[cfg->time_key_count++] = TIME[i];
     for (size_t i = 0; i < _Countof(MSG); i++)
         cfg->message_keys[cfg->message_key_count++] = MSG[i];
+    /* Not indexed: a caller that takes the defaults and then edits a list
+     * would be left with the bits of the list it replaced. */
 
     cfg->lift_fields     = true;
     cfg->lift_nulls      = false;
@@ -196,6 +198,23 @@ uint32_t parse_key_rank(const char *const *keys, uint32_t count, const char *key
     return UINT32_MAX;
 }
 
+/* Which first bytes a list's names begin with, folded to five bits each. */
+static uint32_t first_bytes(const char *const *keys, uint32_t count)
+{
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < count; i++)
+        mask |= 1u << ((uint8_t)keys[i][0] & 31u);
+    return mask;
+}
+
+void parse_config_index(json_parse_config *cfg)
+{
+    cfg->severity_first = first_bytes(cfg->severity_keys, cfg->severity_key_count);
+    cfg->time_first     = first_bytes(cfg->time_keys, cfg->time_key_count);
+    cfg->message_first  = first_bytes(cfg->message_keys, cfg->message_key_count);
+    cfg->indexed        = true;
+}
+
 /* ------------------------------------------------------------------ lift -- */
 
 /* Where a copied value ended up in the shared buffer. That buffer may
@@ -249,13 +268,12 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
 
     /* The first bytes of each candidate list, as bits: most members of most
      * objects are ordinary fields, and one AND per list spares its walk. */
-    uint32_t mmask = 0, tmask = 0, smask = 0;
-    for (uint32_t i = 0; i < cfg->message_key_count; i++)
-        mmask |= 1u << ((uint8_t)cfg->message_keys[i][0] & 31u);
-    for (uint32_t i = 0; i < cfg->time_key_count; i++)
-        tmask |= 1u << ((uint8_t)cfg->time_keys[i][0] & 31u);
-    for (uint32_t i = 0; i < cfg->severity_key_count; i++)
-        smask |= 1u << ((uint8_t)cfg->severity_keys[i][0] & 31u);
+    uint32_t mmask = cfg->message_first, tmask = cfg->time_first, smask = cfg->severity_first;
+    if (!cfg->indexed) {
+        mmask = first_bytes(cfg->message_keys, cfg->message_key_count);
+        tmask = first_bytes(cfg->time_keys, cfg->time_key_count);
+        smask = first_bytes(cfg->severity_keys, cfg->severity_key_count);
+    }
 
     for (;;) {
         const char *key;

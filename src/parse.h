@@ -99,6 +99,15 @@ typedef struct {
     const char *message_keys[PARSE_MAX_KEYS];
     uint32_t    message_key_count;
 
+    /* The first byte of every name in each list above, as a bit apiece: what
+     * lets the parser dismiss an ordinary member with one AND per list. They
+     * are parse_config_index()'s to fill, once, when the lists are final, and
+     * `indexed` says it has; until then they are worked out from the lists
+     * for every line, which is the same answer at a hundred instructions a
+     * line. Whoever changes a list afterwards indexes again. */
+    uint32_t severity_first, time_first, message_first;
+    bool     indexed;
+
     /* Whether the remaining top-level members become record fields. Keys
      * consumed as message, time or severity are never lifted again. */
     bool     lift_fields;
@@ -182,6 +191,7 @@ static inline void parsed_line_reset(parsed_line *out)
 }
 
 void parse_config_defaults(json_parse_config *cfg);
+void parse_config_index(json_parse_config *cfg);
 
 /* Position of a key in a candidate list, or UINT32_MAX -- the priority the
  * configured order gives it. Shared so that every parser reading these lists

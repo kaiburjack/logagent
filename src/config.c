@@ -2073,6 +2073,7 @@ config *config_defaults(void)
     c->telemetry.instructions = true;
 
     parse_config_defaults(&c->json);
+    parse_config_index(&c->json);
 
     c->multiline.dflt = multiline_rule_defaults();
     /* c->redact stays zeroed: no keys, no shapes, masking off. What counts as
@@ -2160,8 +2161,11 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
     /* JSON parsing reaches as far as a line may be: a separate, smaller cap
      * here would ship a long JSON event as a plain message with none of its
      * fields, and nothing in the file would say why. */
-    if (ok)
+    if (ok) {
         c->json.max_line_bytes = c->input.max_line_bytes;
+        /* The key lists are final from here on. */
+        parse_config_index(&c->json);
+    }
 
     const char *unknown_key = nullptr;
     int         unknown_line = 0;

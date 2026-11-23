@@ -112,6 +112,10 @@ static void test_defaults(void)
 
     CHECK_STR(c->input.pods_dir, "/var/log/pods");
     CHECK(c->input.start_at_end);
+    /* The key lists' index is made with the configuration, or every line
+     * parsed against it pays for making it again. */
+    CHECK(c->json.indexed);
+    CHECK((c->json.message_first & (1u << ('m' & 31u))) != 0);
     CHECK(!c->input.collect_self);
     CHECK_U64(c->input.read_chunk, 64 * 1024);
     CHECK_STR(c->checkpoint.path, "/var/lib/logagent/positions");
@@ -301,6 +305,9 @@ static void test_json_parse_section(void)
     CHECK_STR(c->json.severity_keys[0], "lvl");
     CHECK_U64(c->json.time_key_count, 1);
     CHECK_STR(c->json.message_keys[0], "text");
+    /* Indexed for the list as configured, not for the defaults it replaced. */
+    CHECK(c->json.indexed);
+    CHECK(c->json.message_first == (1u << ('t' & 31u)));
     CHECK_U64(c->json.max_fields, 8);
     CHECK_U64(c->json.max_field_bytes, 256);
 

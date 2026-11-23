@@ -1,4 +1,6 @@
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "json.h"
@@ -52,6 +54,62 @@ static void test_large_integers(void)
     CHECK(n->u.num.is_int);
     CHECK_U64((uint64_t)n->u.num.i, 1755763200123456789ULL);
     CHECK_MEM(n->u.num.raw, n->u.num.raw_len, "1755763200123456789");
+}
+
+/* An integer is added up as its digits are walked when it has eighteen or
+ * fewer, and checked step by step when it has more; where the two meet, and
+ * where the second one stops fitting, are the lengths worth reading back.
+ * Every length from one digit to twenty-one, both signs, against what the
+ * C library makes of the same text. */
+static void test_integers_of_every_length(void)
+{
+    static const char DIGITS[] = "987654321098765432109";
+    for (size_t n = 1; n <= 21; n++) {
+        for (int neg = 0; neg <= 1; neg++) {
+            char text[32];
+            snprintf(text, sizeof(text), "%s%.*s", neg ? "-" : "", (int)n, DIGITS);
+            errno          = 0;
+            long long want = strtoll(text, nullptr, 10);
+            bool      fits = errno == 0;
+
+            json_value *v = parse(text);
+            CHECK(v != nullptr && v->kind == JSON_NUMBER);
+            if (!v || v->kind != JSON_NUMBER)
+                continue;
+            CHECK(v->u.num.is_int == fits);
+            if (fits)
+                CHECK(v->u.num.i == want);
+            CHECK_MEM(v->u.num.raw, v->u.num.raw_len, text);
+        }
+    }
+
+    /* The edges of the range themselves, and one past each. */
+    static const struct {
+        const char *text;
+        bool        fits;
+        int64_t     want;
+    } EDGE[] = {
+        { "0", true, 0 },
+        { "-0", true, 0 },
+        { "999999999999999999", true, INT64_C(999999999999999999) },
+        { "-999999999999999999", true, -INT64_C(999999999999999999) },
+        { "1000000000000000000", true, INT64_C(1000000000000000000) },
+        { "9223372036854775807", true, INT64_MAX },
+        { "9223372036854775808", false, 0 },
+        { "-9223372036854775808", true, INT64_MIN },
+        { "-9223372036854775809", false, 0 },
+        { "1.0", false, 0 },
+        { "1e3", false, 0 },
+    };
+    for (size_t i = 0; i < _Countof(EDGE); i++) {
+        json_value *v = parse(EDGE[i].text);
+        CHECK(v != nullptr && v->kind == JSON_NUMBER);
+        if (!v || v->kind != JSON_NUMBER)
+            continue;
+        CHECK(v->u.num.is_int == EDGE[i].fits);
+        if (EDGE[i].fits)
+            CHECK(v->u.num.i == EDGE[i].want);
+    }
 }
 
 static void test_objects_and_arrays(void)
@@ -238,6 +296,7 @@ void suite_json(void)
 
     test_run("json/scalars", test_scalars);
     test_run("json/large-integers", test_large_integers);
+    test_run("json/integers-of-every-length", test_integers_of_every_length);
     test_run("json/objects-and-arrays", test_objects_and_arrays);
     test_run("json/string-escapes", test_string_escapes);
     test_run("json/string-span-boundaries", test_string_span_boundaries);
