@@ -73,6 +73,11 @@ bool it_json_true(const char *line, const char *key);
  * "the agent is up and has decided where each existing file starts". */
 bool it_wait_port(int port, int timeout_ms);
 
+/* Waits until /readyz on the telemetry port answers 200. A listening port
+ * says the process is up; this says it has what it needs to be asked things
+ * -- for a control plane, the pod list and both pushed documents, read. */
+bool it_wait_ready(int port, int timeout_ms);
+
 void it_sleep_ms(int ms);
 
 /* -------------------------------------------------------------- metrics -- */

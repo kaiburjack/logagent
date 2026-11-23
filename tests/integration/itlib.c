@@ -780,6 +780,20 @@ bool it_wait_metric(int port, const char *name, unsigned long long want, int tim
     return wait_for_progress(probe_metric, &mp, want, timeout_ms);
 }
 
+static unsigned long long probe_ready(const void *ud)
+{
+    const int *port = ud;
+    char      *r    = http_get(*port, "/readyz");
+    bool       yes  = r && strncmp(r, "HTTP/1.", 7) == 0 && atoi(r + 9) == 200;
+    free(r);
+    return yes ? 1 : 0;
+}
+
+bool it_wait_ready(int port, int timeout_ms)
+{
+    return wait_for_progress(probe_ready, &port, 1, timeout_ms);
+}
+
 bool it_wait_metric_below(int port, const char *name, unsigned long long want, int timeout_ms)
 {
     for (int waited = 0; waited < timeout_ms; waited += 100) {
@@ -1629,17 +1643,17 @@ static void stub_serve(it_stub *s, int lfd)
                         break;
                     continue;
                 }
-                /* What the object held besides the one key survives a patch
-                 * and does not survive a replacement. The stub keeps only the
-                 * data block, so it keeps that fact instead. */
-                if (have)
-                    stub_write_u64(s, "cmreplaced", replaces ? 1 : 0);
-
                 /* A write. The version the client sent has to be the one we
                  * hold, or this is the second of two edits and the first one
                  * is about to be lost -- which is exactly the case an operator
                  * has to be told about rather than have decided for them. */
                 if (have) {
+                    /* What the object held besides the one key survives a
+                     * patch and does not survive a replacement. The stub
+                     * keeps only the data block, so it keeps that fact
+                     * instead. */
+                    stub_write_u64(s, "cmreplaced", replaces ? 1 : 0);
+
                     char want[64];
                     snprintf(want, sizeof(want), "\"resourceVersion\":\"%lu\"", rv);
                     if (!strstr(body, want)) {

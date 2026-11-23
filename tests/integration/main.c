@@ -7957,10 +7957,16 @@ static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, co
         it_stub_stop(&ce->api);
         return false;
     }
-    /* Readiness now means the pod list *and* the override document, so waiting
-     * for the page to answer is waiting for both. */
     if (!it_wait_port(ce->ui, 5000)) {
         test_failf(__FILE__, __LINE__, "the web interface did not come up");
+        return false;
+    }
+    /* The page's port listens from the start and the pod list is one read of
+     * three: neither says the override document is in. /readyz does -- the
+     * pod list and both documents -- and a scenario that asks the page what
+     * the rules are before then is told, truthfully, that there are none. */
+    if (!it_wait_ready(ce->tel, 8000)) {
+        test_failf(__FILE__, __LINE__, "the control plane did not become ready");
         return false;
     }
     return it_wait_metric(ce->tel, "logagent_k8s_lists_total", 1, 8000);
