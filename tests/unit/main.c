@@ -16,6 +16,7 @@ int main(void)
         { "watcher", suite_watcher },
         { "queue", suite_queue },   { "sink", suite_sink },
         { "cacerts", suite_cacerts },
+        { "tlscrypto", suite_tlscrypto },
         { "yaml", suite_yaml },     { "json", suite_json },
         { "multiline", suite_multiline },
         { "parse", suite_parse },   { "route", suite_route },

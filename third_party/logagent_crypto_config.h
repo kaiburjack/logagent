@@ -31,6 +31,24 @@
 /* Built-in self tests and their vectors. */
 #undef MBEDTLS_SELF_TEST
 
+/* The library is told that a buffer handed to it is the caller's alone.
+ *
+ * Without this, every call into the cryptography copies its input into a
+ * buffer it allocates, writes its output into a second one, copies that back
+ * and frees both: a defence for a caller on the far side of a trust boundary,
+ * who could change the bytes while they are being read. There is no such
+ * caller here. The agent is one process with one thread, and the only buffers
+ * that reach the library are the TLS records Mbed TLS itself assembles.
+ *
+ * It is what the option's own description says it is for, and for a TLS
+ * record it is two sixteen-kilobyte allocations and two copies of the record
+ * per record sent or received -- on top of the one copy into the record
+ * buffer, which stays. The records are encrypted in place, which each of the
+ * built-in AEADs is written to do: GCM documents it, ChaCha20-Poly1305
+ * authenticates the ciphertext before or after touching it as the direction
+ * requires, and CCM decrypts through a block of its own. */
+#define MBEDTLS_PSA_ASSUME_EXCLUSIVE_BUFFERS
+
 /* Deliberately kept, and worth saying why:
  *
  *   MBEDTLS_FS_IO        a ca_file has to be readable from disk; the

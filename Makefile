@@ -365,7 +365,8 @@ $(BUILD)/mbedtls/%.o: $(MBEDTLS_DIR)/%.c
 # header found there is one -MMD leaves out of the dependency file. Unnamed
 # here, an edit to either rebuilds nothing: the library keeps the options it
 # was last compiled with, and the binary goes on behaving as it did.
-$(MBEDTLS_OBJ) $(BUILD)/conn.o $(BUILD)/tests/unit/test_cacerts.o: \
+$(MBEDTLS_OBJ) $(BUILD)/conn.o $(BUILD)/tests/unit/test_cacerts.o \
+    $(BUILD)/tests/unit/test_tlscrypto.o: \
     third_party/logagent_mbedtls_config.h third_party/logagent_crypto_config.h
 
 # The four platform facts nghttp2's sources ask about, answered directly
