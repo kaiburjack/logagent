@@ -8,6 +8,11 @@ point is to measure what the agent spends encoding, not what Google does with
 the result.
 
     python3 scripts/gcp-stub.py 19701 &
+    python3 scripts/gcp-stub.py 19701 cert.pem key.pem &
+
+With a certificate and its key, entries:write is also served over TLS on the
+port above -- 19702 here -- which is how the sink reaches the real one: the
+metadata server stays in the clear, as it is on a node.
 
 The token is a fake string. Nothing here validates anything, because nothing
 here is a security boundary -- it listens on loopback and exists for the
@@ -60,4 +65,14 @@ if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 19701
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     srv.entries = 0
+    if len(sys.argv) > 3:
+        import ssl
+        import threading
+
+        tls = ThreadingHTTPServer(("127.0.0.1", port + 1), Handler)
+        tls.entries = 0
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(sys.argv[2], sys.argv[3])
+        tls.socket = ctx.wrap_socket(tls.socket, server_side=True)
+        threading.Thread(target=tls.serve_forever, daemon=True).start()
     srv.serve_forever()

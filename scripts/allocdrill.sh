@@ -59,6 +59,28 @@
 #
 #   make static-arm64 && BIN=./build/arm64/logagent sh scripts/allocdrill.sh
 #
+# And which configuration. The default here is the bare pipeline: one parser,
+# no masking, the sink in the clear. What deploy/gke/agent.yaml runs is more,
+# and two settings bring the drill to it:
+#
+#   SHAPE=gke   the manifest's parse and redact settings -- JSON lifting,
+#               automatic text format and multi-line detection, thirteen keys
+#               and five shapes to mask
+#   TLS=1       with SINK=gcp, entries:write behind TLS, as the real one is
+#
+# They matter because they are most of the bill. Per 400,000 lines to Cloud
+# Logging (LINES=25000), static binary, in millions of instructions:
+#
+#                      bare    SHAPE=gke    SHAPE=gke TLS=1
+#   FORMAT=json        2154       2598           3940
+#   FORMAT=spring      2086       3040           4908
+#
+# TLS is a third of the last column and nearly all of it is the library's
+# AES-GCM, a byte at a time: what moves it is sending fewer bytes. Masking is
+# a tenth of it for JSON and a sixth for Spring Boot lines. A change that
+# claims to make the fleet cheaper should show it in that column -- the totals
+# there repeat to about 1%, against 0.1% in the first.
+#
 # It is stripped. For names, build another beside it with
 #   make static-arm64 BUILD=build-muslg RELEASE_OPT='-O3 -g -flto=thin' \
 #       CROSS_LDFLAGS='-static-pie -fuse-ld=lld -rtlib=libgcc --unwindlib=none'
@@ -72,6 +94,8 @@ LINES=${LINES:-4000} # lines per container
 FORMAT=${FORMAT:-json} # json | logfmt | spring -- which parser the corpus exercises
 SINK=${SINK:-loki}     # loki | gcp -- which encoder the delivery path exercises
 STUB_PORT=${STUB_PORT:-19701}
+SHAPE=${SHAPE:-}       # gke -- the manifest's parse and redact settings, not the bare pipeline
+TLS=${TLS:-}           # 1 -- with SINK=gcp, the write endpoint behind TLS
 # Overridable so a variant build can be measured against the default one --
 # a -O2 or a no-LTO binary, say, whose callgrind attribution is readable.
 BIN=${BIN:-./build/logagent}
@@ -116,16 +140,35 @@ enrich:
 # Harmless for the JSON corpus -- a line that parses as JSON never reaches
 # the text parser -- and what makes the text corpora exercise their parser
 # rather than shipping bare lines.
+$(if [ "$SHAPE" = gke ]; then cat <<GKE
+parse:
+  json: { enabled: true, max_fields: 128 }
+  text: { default: auto }
+  multiline: { default: auto, flush_timeout: 1s }
+redact:
+  keys: [password, passwd, secret, token, api_key, apikey, access_key, secret_key, private_key, authorization, credential, cookie, session]
+  shapes: [bearer, jwt, aws_key, gcp_key, pem]
+GKE
+else cat <<BARE
 parse:
   text:
     default: $([ "$FORMAT" = spring ] && echo spring || echo logfmt)
+BARE
+fi)
 buffer:
   max_bytes: 16MB
 sinks:
 $(if [ "$SINK" = gcp ]; then cat <<GCP
   - name: gcp
     type: cloud_logging
+$(if [ -n "$TLS" ]; then cat <<SECURE
+    url: "https://127.0.0.1:$((STUB_PORT + 1))/v2/entries:write"
+    ca_file: $R/cert.pem
+SECURE
+else cat <<CLEAR
     url: "http://127.0.0.1:$STUB_PORT/v2/entries:write"
+CLEAR
+fi)
     metadata_endpoint: "127.0.0.1:$STUB_PORT"
     queue_records: 200000
     queue_bytes: 16MB
@@ -152,7 +195,17 @@ YAML
 # entries:write that always accepts. Nothing is billed and nothing leaves the
 # machine -- what is being measured is the encoder, not the API.
 if [ "$SINK" = gcp ]; then
-  python3 "$(dirname "$0")/gcp-stub.py" $STUB_PORT &
+  if [ -n "$TLS" ]; then
+    # A certificate for the length of the drill, which the sink is told to
+    # trust by name: the handshake and the record protection are the real
+    # ones, and the verification is of a chain one certificate long.
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout $R/key.pem -out $R/cert.pem -days 2 -subj "/CN=127.0.0.1" \
+        -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
+    python3 "$(dirname "$0")/gcp-stub.py" $STUB_PORT $R/cert.pem $R/key.pem &
+  else
+    python3 "$(dirname "$0")/gcp-stub.py" $STUB_PORT &
+  fi
   STUB_PID=$!
   trap 'kill $STUB_PID 2>/dev/null || true' EXIT INT TERM
   waited=0
