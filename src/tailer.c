@@ -652,7 +652,7 @@ static bool split_lines(tailer *t, source *src, const char *base, size_t len, ui
             break;
 
         const char *p  = base + off;
-        const char *nl = memchr(p, '\n', remaining);
+        const char *nl = mem_find(p, '\n', remaining);
         if (!nl) {
             /* No newline yet. A line longer than the cap would otherwise grow
              * the buffer without bound, so cut it here and discard the rest of
@@ -848,7 +848,7 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
             /* A line begun earlier: complete it in the buffer, or when this
              * chunk has no newline either, keep gathering it there, where
              * split_lines cuts it at max_line_bytes like any other. */
-            const char *nl = memchr(t->chunk, '\n', (size_t)n);
+            const char *nl = mem_find(t->chunk, '\n', (size_t)n);
             pos            = nl ? (size_t)(nl - t->chunk) + 1 : (size_t)n;
             if (buf_append(&src->pending, t->chunk, pos) != 0) {
                 /* Out of memory: leave the read offset alone so these bytes

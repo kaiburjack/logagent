@@ -45,6 +45,25 @@
 # a variant build against the default one -- and build the variant with
 # CFLAGS='-O3 -g' if the annotation matters, because LTO merges functions and
 # then the attribution is fiction.
+#
+# Which binary, though. build/logagent is linked against glibc, and what goes
+# into the image is not: it is build/arm64/logagent or build/amd64/logagent,
+# static against musl. About a tenth of what the agent runs is the C library,
+# and it is not the same code in the two: glibc's string functions are
+# hand-written assembly; musl's memchr, memcmp and strlen are C a word or a
+# byte at a time, and its memmove is a byte at a time whenever the two ends
+# are not aligned alike. A cost that is all inside one of those is invisible
+# in the default build and real in the one that ships -- which is why the hot
+# paths search with mem_find and compare with mem_eq, not with the library --
+# so measure that one as well:
+#
+#   make static-arm64 && BIN=./build/arm64/logagent sh scripts/allocdrill.sh
+#
+# It is stripped. For names, build another beside it with
+#   make static-arm64 BUILD=build-muslg RELEASE_OPT='-O3 -g -flto=thin' \
+#       CROSS_LDFLAGS='-static-pie -fuse-ld=lld -rtlib=libgcc --unwindlib=none'
+# and add --dump-instr=yes to the callgrind line: cost by instruction address,
+# set against `nm -n`, is attribution that inlining cannot confuse.
 set -e
 ulimit -n 4096 2>/dev/null || true
 R=/tmp/allocdrill

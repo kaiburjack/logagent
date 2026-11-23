@@ -178,6 +178,58 @@ static void test_json_escape(void)
     check_escape("ok\xffgo", 5, "ok\xEF\xBF\xBDgo");
 }
 
+/* The escaper decides first whether a string needs escaping at all, and how
+ * it reads and copies one depends on the string's length: under a word in
+ * overlapping halves, a word or more with the last word read from the end,
+ * and the copy in halves again up to thirty-two bytes. So every length that
+ * crosses one of those lines, with nothing to escape and with one byte of
+ * each kind at every position -- from a heap block of exactly that length,
+ * so the address sanitizer objects to a read past it, and into a buffer that
+ * already holds something, so a copy that lands in the wrong place shows. */
+static void test_json_escape_every_length(void)
+{
+    static const unsigned char SPECIAL[] = { 'x', '"', '\\', '\n', 0x01, 0x80, 0x7f };
+    for (size_t n = 0; n <= 70; n++) {
+        char *in = malloc(n + 1);
+        CHECK(in != nullptr);
+        if (!in)
+            return;
+        for (size_t s = 0; s < _Countof(SPECIAL); s++) {
+            bool ok = true;
+            for (size_t at = 0; at < (n ? n : 1) && ok; at++) {
+                for (size_t i = 0; i < n; i++)
+                    in[i] = (char)('a' + i % 26);
+                if (n)
+                    in[at] = (char)SPECIAL[s];
+
+                buf want = BUF_INIT, got = BUF_INIT;
+                ok = buf_puts(&want, "{\"k\":\"") == 0 && buf_puts(&got, "{\"k\":\"") == 0;
+                for (size_t i = 0; i < n && ok; i++) {
+                    unsigned char c = (unsigned char)in[i];
+                    if (c == '"')
+                        ok = buf_puts(&want, "\\\"") == 0;
+                    else if (c == '\\')
+                        ok = buf_puts(&want, "\\\\") == 0;
+                    else if (c == '\n')
+                        ok = buf_puts(&want, "\\n") == 0;
+                    else if (c < 0x20)
+                        ok = buf_printf(&want, "\\u%04x", c) == 0;
+                    else if (c == 0x80) /* a lone continuation byte is not UTF-8 */
+                        ok = buf_puts(&want, "\xEF\xBF\xBD") == 0;
+                    else
+                        ok = buf_putc(&want, (char)c) == 0;
+                }
+                ok = ok && buf_append_json_escaped(&got, in, n) == 0 && got.len == want.len &&
+                     (got.len == 0 || memcmp(got.p, want.p, got.len) == 0);
+                buf_free(&got);
+                buf_free(&want);
+            }
+            CHECK(ok);
+        }
+        free(in);
+    }
+}
+
 /* The escaper scans a word at a time and finishes by the byte, so a byte that
  * needs attention must be found wherever it falls: in the first word, in a
  * word's last lane, in the next word's first, in the tail. Every class of
@@ -1002,6 +1054,81 @@ static void test_base64_encode(void)
     CHECK(base64_encode(tight, 0, "", 0) < 0);
 }
 
+/* mem_eq against memcmp: every length from nothing to a few words, equal
+ * and with one byte different at every position, from heap blocks of exactly
+ * that length so that a read past either is caught. */
+static void test_mem_eq(void)
+{
+    for (size_t n = 0; n <= 40; n++) {
+        char *a = malloc(n + 1), *b = malloc(n + 1);
+        CHECK(a != nullptr && b != nullptr);
+        if (!a || !b) {
+            free(a);
+            free(b);
+            return;
+        }
+        for (size_t i = 0; i < n; i++)
+            a[i] = b[i] = (char)('a' + i % 26);
+        bool ok = mem_eq(a, b, n);
+        for (size_t at = 0; at < n && ok; at++) {
+            b[at] ^= 0x20;
+            ok = !mem_eq(a, b, n) && mem_eq(a, b, at);
+            b[at] ^= 0x20;
+        }
+        CHECK(ok);
+        free(a);
+        free(b);
+    }
+}
+
+/* mem_find against the loop it replaces: every length from nothing to a few
+ * blocks, a hit at every position and none at all, from every alignment a
+ * block can start on -- in a heap block of exactly the length searched, so
+ * that under the address sanitizer a read one byte past it is a failure and
+ * not luck. The needle is a byte with its high bit set in half the cases,
+ * since that is where a signed char would compare wrongly. */
+static void test_mem_find(void)
+{
+    for (size_t pad = 0; pad < 16; pad++) {
+        for (size_t n = 0; n <= 70; n++) {
+            char *block = malloc(pad + n + 1);
+            CHECK(block != nullptr);
+            if (!block)
+                return;
+            char *s = block + pad;
+            for (int high = 0; high <= 1; high++) {
+                const char needle = high ? (char)0xe2 : '\n';
+                const char other  = high ? (char)0x62 : 'x';
+                memset(block, needle, pad); /* a hit just before the range is not one */
+                memset(s, other, n);
+                bool ok = mem_find(s, (unsigned char)needle, n) == nullptr;
+                for (size_t at = 0; at < n && ok; at++) {
+                    s[at] = needle;
+                    ok    = mem_find(s, (unsigned char)needle, n) == s + at;
+                    /* And the first of two, wherever the second is. */
+                    if (ok && at + 1 < n) {
+                        s[n - 1] = needle;
+                        ok       = mem_find(s, (unsigned char)needle, n) == s + at;
+                        s[n - 1] = other;
+                    }
+                    /* Searching only up to it does not find it. */
+                    ok    = ok && mem_find(s, (unsigned char)needle, at) == nullptr;
+                    s[at] = other;
+                }
+                CHECK(ok);
+            }
+            free(block);
+        }
+    }
+    /* Long enough for the loop to run many times before the hit. */
+    static char longer[5000];
+    memset(longer, 'a', sizeof(longer));
+    longer[4321] = '\n';
+    CHECK(mem_find(longer, '\n', sizeof(longer)) == longer + 4321);
+    CHECK(mem_find(longer, '\n', 4321) == nullptr);
+    CHECK(mem_find(longer + 1, 'a', 0) == nullptr);
+}
+
 void suite_util(void)
 {
     test_run("base64/decode", test_base64_decode);
@@ -1015,6 +1142,7 @@ void suite_util(void)
     test_run("buf/large-printf", test_buf_large_printf);
     test_run("json/escape", test_json_escape);
     test_run("json/escape-across-words", test_json_escape_across_words);
+    test_run("json/escape-every-length", test_json_escape_every_length);
     test_run("swar/helpers", test_swar_helpers);
     test_run("rfc3339/parse", test_rfc3339_parse);
     test_run("rfc3339/reject", test_rfc3339_reject);
@@ -1031,6 +1159,8 @@ void suite_util(void)
     test_run("buf/compact", test_buf_compact);
     test_run("buf/shrink-decays-after-spike", test_buf_shrink_decays_after_spike);
     test_run("utf8_cut", test_utf8_cut);
+    test_run("mem_find/agrees-with-a-byte-loop", test_mem_find);
+    test_run("mem_eq/agrees-with-memcmp", test_mem_eq);
     test_run("url/roundtrip", test_url_roundtrip);
     test_run("url/unescape-rejects", test_url_unescape_rejects);
     test_run("util/parse-port", test_parse_port);

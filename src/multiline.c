@@ -174,7 +174,7 @@ static bool go_frame_func(const char *s, size_t n)
     char c = s[0];
     if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'))
         return false;
-    return memchr(s, '(', n) != nullptr;
+    return mem_find(s, '(', n) != nullptr;
 }
 
 static multiline_action classify_go(const char *first, size_t first_len, const char *line,

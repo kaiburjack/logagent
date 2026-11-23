@@ -51,7 +51,7 @@ bool cri_parse(const char *line, size_t len, cri_line *out)
         }
     }
 
-    const char *sp1 = memchr(line, ' ', len);
+    const char *sp1 = mem_find(line, ' ', len);
     if (!sp1)
         return false;
 
@@ -60,7 +60,7 @@ bool cri_parse(const char *line, size_t len, cri_line *out)
         return false;
 
     const char *stream_start = sp1 + 1;
-    const char *sp2          = memchr(stream_start, ' ', (size_t)(end - stream_start));
+    const char *sp2          = mem_find(stream_start, ' ', (size_t)(end - stream_start));
     if (!sp2)
         return false;
 
@@ -76,7 +76,7 @@ bool cri_parse(const char *line, size_t len, cri_line *out)
     /* The message may be empty, in which case there is no space after the tag
      * and the tag runs to the end of the line. */
     const char *tag_start = sp2 + 1;
-    const char *sp3       = memchr(tag_start, ' ', (size_t)(end - tag_start));
+    const char *sp3       = mem_find(tag_start, ' ', (size_t)(end - tag_start));
     const char *tag_end   = sp3 ? sp3 : end;
     if (tag_end == tag_start)
         return false;

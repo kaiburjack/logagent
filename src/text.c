@@ -346,7 +346,7 @@ static bool looks_like_pairs(const char *s, size_t len)
             i++;
         /* A tab inside the token means the chunk holds message text glued to
          * a pair; judging it all-pairs would drop the text from the record. */
-        if (!memchr(s + start, '=', i - start) || memchr(s + start, '\t', i - start))
+        if (!mem_find(s + start, '=', i - start) || mem_find(s + start, '\t', i - start))
             return false;
     }
     return true;
@@ -369,7 +369,7 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
      * prose of any length. */
     if (len == 0 || line[0] < '0' || line[0] > '9')
         return false;
-    const char *t1 = memchr(line, '\t', len < 40 ? len : 40);
+    const char *t1 = mem_find(line, '\t', len < 40 ? len : 40);
     if (!t1)
         return false;
 
@@ -384,7 +384,7 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
     const char *rest     = t1 + 1;
     size_t      rest_len = len - ts_len - 1;
 
-    const char *t2 = memchr(rest, '\t', rest_len);
+    const char *t2 = mem_find(rest, '\t', rest_len);
     if (!t2)
         return false;
 
@@ -408,7 +408,7 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
          * the message entirely -- which is what happens to any istio line
          * whose message contains a tab of its own. */
         bool        last = n + 1 == _Countof(chunk);
-        const char *tab  = last ? nullptr : memchr(body + i, '\t', body_len - i);
+        const char *tab  = last ? nullptr : mem_find(body + i, '\t', body_len - i);
         size_t      end  = tab ? (size_t)(tab - body) : body_len;
         chunk[n].s      = body + i;
         chunk[n].len    = end - i;
@@ -621,7 +621,7 @@ static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap)
             /* Delimited spans are the long ones -- a request id is 36 bytes,
              * a route name longer -- which is where memchr earns its setup;
              * the bare words below are short and keep the plain walk. */
-            const char *q = memchr(line + i, close, len - i);
+            const char *q = mem_find(line + i, close, len - i);
             i             = q ? (size_t)(q - line) : len;
             out[n].s      = line + start;
             out[n].len    = i - start;
@@ -787,12 +787,12 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
     /* "GET /ok HTTP/1.1" */
     const char *req      = tok[1].s;
     size_t      req_len  = tok[1].len;
-    const char *sp1      = memchr(req, ' ', req_len);
+    const char *sp1      = mem_find(req, ' ', req_len);
     if (sp1) {
         size_t      method_len = (size_t)(sp1 - req);
         const char *after      = sp1 + 1;
         size_t      after_len  = req_len - method_len - 1;
-        const char *sp2        = memchr(after, ' ', after_len);
+        const char *sp2        = mem_find(after, ' ', after_len);
         const envoy_field *rf = ENVOY_REQUEST_FIELDS;
         /* "-" is Envoy's placeholder here as everywhere else: a TCP line
          * writes "- - -" for the request it never saw. */
@@ -936,7 +936,7 @@ static bool ngx_quoted(const char *line, size_t len, size_t *i, token *out)
     if (*i >= len || line[*i] != '"')
         return false;
     size_t start = *i + 1;
-    const char *close = memchr(line + start, '"', len - start);
+    const char *close = mem_find(line + start, '"', len - start);
     if (!close)
         return false;
     out->s   = line + start;
@@ -949,7 +949,7 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
                                size_t len, parsed_line *out)
 {
     /* $remote_addr - $remote_user [time] "request" status bytes "ref" "ua" */
-    const char *sp = memchr(line, ' ', len < 256 ? len : 256); /* a hostname ends by 255 */
+    const char *sp = mem_find(line, ' ', len < 256 ? len : 256); /* a hostname ends by 255 */
     if (!sp || sp == line)
         return false;
     size_t addr_len = (size_t)(sp - line);
@@ -967,7 +967,7 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
 
     if (i >= len || line[i] != '[')
         return false;
-    const char *close = memchr(line + i, ']', len - i);
+    const char *close = mem_find(line + i, ']', len - i);
     if (!close)
         return false;
     /* Held locally until the request settles the line: five decline points
@@ -1070,12 +1070,12 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
         add_field(scratch, out, cfg, "user", 4, line + user, user_len);
 
     /* "GET /path HTTP/1.1" split into what people route on. */
-    const char *m1 = memchr(req.s, ' ', req.len);
+    const char *m1 = mem_find(req.s, ' ', req.len);
     if (m1) {
         add_field(scratch, out, cfg, "method", 6, req.s, (size_t)(m1 - req.s));
         const char *path     = m1 + 1;
         size_t      path_len = req.len - (size_t)(path - req.s);
-        const char *m2       = memchr(path, ' ', path_len);
+        const char *m2       = mem_find(path, ' ', path_len);
         if (m2) {
             add_field(scratch, out, cfg, "protocol", 8, m2 + 1,
                       path_len - (size_t)(m2 + 1 - path));
@@ -1125,7 +1125,7 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
     /* Local wall clock with no zone: the shape is checked, the CRI timestamp
      * is believed -- the Boot 2 rule, for the Boot 2 reason. */
 
-    const char *close = memchr(line + 20, ']', len - 20);
+    const char *close = mem_find(line + 20, ']', len - 20);
     if (!close)
         return false;
     size_t lvl     = 21;
@@ -1158,7 +1158,7 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
     size_t pid = i;
     while (i < len && line[i] != ':' && line[i] != ' ')
         i++;
-    if (i == pid || i >= len || line[i] != ':' || !memchr(line + pid, '#', i - pid))
+    if (i == pid || i >= len || line[i] != ':' || !mem_find(line + pid, '#', i - pid))
         return false;
     i++;
     if (i < len && line[i] == ' ')
@@ -1191,7 +1191,7 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
             size_t ve = vs;
             if (line[vs] == '"') {
                 vs++;
-                const char *q = memchr(line + vs, '"', len - vs);
+                const char *q = mem_find(line + vs, '"', len - vs);
                 ve            = q ? (size_t)(q - line) : len;
                 at            = ve; /* the byte after this is past the quote */
             } else {
@@ -1257,14 +1257,14 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     /* The stamp is at most 35 bytes, so a later space cannot open a spring
      * line -- and bounding the search keeps the probe flat on a line-long
      * token. */
-    const char *sp    = memchr(line, ' ', len < 48 ? len : 48);
+    const char *sp    = mem_find(line, ' ', len < 48 ? len : 48);
     if (!sp)
         return false;
     size_t ts_len = (size_t)(sp - line);
     if (!rfc3339_parse(line, ts_len, &ts_ns)) {
         if (ts_len != 10)
             return false;
-        const char *sp2 = memchr(sp + 1, ' ', len - ts_len - 1);
+        const char *sp2 = mem_find(sp + 1, ' ', len - ts_len - 1);
         if (!sp2)
             return false;
         size_t full = (size_t)(sp2 - line);
@@ -1528,7 +1528,7 @@ static bool caller_shaped(const char *s, size_t n)
             colon = s + k;
     if (!colon || colon == s || colon == s + n - 1)
         return false;
-    if (!memchr(s, '/', (size_t)(colon - s)) && !memchr(s, '.', (size_t)(colon - s)))
+    if (!mem_find(s, '/', (size_t)(colon - s)) && !mem_find(s, '.', (size_t)(colon - s)))
         return false;
     for (const char *c = colon + 1; c < s + n; c++)
         if (*c < '0' || *c > '9')
@@ -1574,7 +1574,7 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
 {
     if (len == 0 || (line[0] != 0x1b && (line[0] < '0' || line[0] > '9')))
         return false;
-    if (memchr(line, 0x1b, len)) {
+    if (mem_find(line, 0x1b, len)) {
         size_t      plain_len = len;
         const char *plain     = strip_ansi(scratch, line, &plain_len);
         if (!plain)
@@ -1583,7 +1583,7 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
         len  = plain_len;
     }
 
-    const char *sp = memchr(line, ' ', len < 48 ? len : 48); /* a stamp is <= 35 bytes */
+    const char *sp = mem_find(line, ' ', len < 48 ? len : 48); /* a stamp is <= 35 bytes */
     if (!sp)
         return false;
     uint64_t ts_ns;
@@ -1788,7 +1788,7 @@ static bool node_nest(arena *scratch, const json_parse_config *cfg, const char *
 
     /* [Context], when the caller named one. */
     if (i < len && line[i] == '[') {
-        const char *close = memchr(line + i, ']', len - i);
+        const char *close = mem_find(line + i, ']', len - i);
         if (close) {
             add_field(scratch, out, cfg, "context", 7, line + i + 1,
                       (size_t)(close - (line + i + 1)));
@@ -1825,7 +1825,7 @@ static bool node_pino_pretty(arena *scratch, const json_parse_config *cfg, const
      * partial or local, so it is shape-checked and never believed. */
     if (len < 20 || line[0] != '[')
         return false;
-    const char *close = memchr(line + 1, ']', len < 40 ? len - 1 : 39);
+    const char *close = mem_find(line + 1, ']', len < 40 ? len - 1 : 39);
     if (!close)
         return false;
     size_t clen   = (size_t)(close - (line + 1));
@@ -1872,7 +1872,7 @@ static bool node_pino_pretty(arena *scratch, const json_parse_config *cfg, const
     const char *proc     = nullptr;
     size_t      proc_len = 0;
     if (i < len && line[i] == '(') {
-        const char *rparen = memchr(line + i, ')', len - i);
+        const char *rparen = mem_find(line + i, ')', len - i);
         if (!rparen)
             return false;
         proc     = line + i + 1;
@@ -1994,7 +1994,7 @@ static bool node_probe_plain(arena *scratch, const json_parse_config *cfg, const
  * go before anything else. nullptr when there were none to strip. */
 static const char *node_plain(arena *scratch, const char *line, size_t *len)
 {
-    if (!memchr(line, 0x1b, *len < 8 ? *len : 8))
+    if (!mem_find(line, 0x1b, *len < 8 ? *len : 8))
         return nullptr;
     return strip_ansi(scratch, line, len);
 }
@@ -2058,14 +2058,14 @@ static bool parse_node_line(arena *scratch, const json_parse_config *cfg, const 
     /* The debug package's non-TTY voice: an ISO clock with a zone -- the
      * one Node clock that is believed -- then the namespace, then prose. */
     if (line[0] >= '0' && line[0] <= '9') {
-        const char *sp = memchr(line, ' ', len < 40 ? len : 40);
+        const char *sp = mem_find(line, ' ', len < 40 ? len : 40);
         uint64_t    ts_ns;
         if (sp && rfc3339_parse(line, (size_t)(sp - line), &ts_ns)) {
             size_t i  = (size_t)(sp - line) + 1;
             size_t ns = i;
             while (i < len && line[i] != ' ')
                 i++;
-            if (i > ns && i < len && memchr(line + ns, ':', i - ns)) {
+            if (i > ns && i < len && mem_find(line + ns, ':', i - ns)) {
                 add_field(scratch, out, cfg, "namespace", 9, line + ns, i - ns);
                 out->ts_ns    = ts_ns;
                 out->has_ts   = true;
@@ -2234,7 +2234,7 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
     size_t i = 0;
     /* The syslog tag some formats keep: "haproxy[674]: ". */
     if (len > 10 && memcmp(line, "haproxy[", 8) == 0) {
-        const char *close = memchr(line + 8, ']', len - 8);
+        const char *close = mem_find(line + 8, ']', len - 8);
         if (!close || (size_t)(close - line) + 2 >= len || close[1] != ':' || close[2] != ' ')
             return false;
         i = (size_t)(close - line) + 3;
@@ -2246,12 +2246,12 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
         i++;
     size_t client_len = i - client;
     if (client_len < 4 || i >= len || line[i] != ' ' ||
-        !memchr(line + client, ':', client_len))
+        !mem_find(line + client, ':', client_len))
         return false;
     i++;
     if (i >= len || line[i] != '[')
         return false;
-    const char *close = memchr(line + i, ']', len - i);
+    const char *close = mem_find(line + i, ']', len - i);
     if (!close || !haproxy_clock(line + i + 1, (size_t)(close - (line + i + 1))))
         return false;
     i = (size_t)(close - line) + 1;
@@ -2270,7 +2270,7 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
     while (i < len && line[i] != ' ')
         i++;
     size_t      be_len = i - be;
-    const char *slash  = be_len ? memchr(line + be, '/', be_len) : nullptr;
+    const char *slash  = be_len ? mem_find(line + be, '/', be_len) : nullptr;
     if (!slash || i >= len)
         return false;
     i++;
@@ -2329,14 +2329,14 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
             if (open > i && open < len - 1) {
                 const char *req  = line + open;
                 size_t      rlen = len - 1 - open;
-                const char *s1   = memchr(req, ' ', rlen);
+                const char *s1   = mem_find(req, ' ', rlen);
                 bool        methodish = s1 && s1 > req && (size_t)(s1 - req) <= 16;
                 for (const char *c = req; methodish && c < s1; c++)
                     methodish = *c >= 'A' && *c <= 'Z';
                 if (methodish) {
                     const char *rest  = s1 + 1;
                     size_t      rrest = rlen - (size_t)(s1 - req) - 1;
-                    const char *s2    = memchr(rest, ' ', rrest);
+                    const char *s2    = mem_find(rest, ' ', rrest);
                     if (s2) {
                         add_field(scratch, out, cfg, "path", 4, rest, (size_t)(s2 - rest));
                         add_field(scratch, out, cfg, "protocol", 8, s2 + 1,
@@ -2790,7 +2790,7 @@ static bool parse_klog_line(arena *scratch, const json_parse_config *cfg, const 
         size_t pre = 0;
         while (pre < n && p[pre] != ' ')
             pre++;
-        if (pre && pre + 2 < n && p[pre + 1] == '"' && !memchr(p, '=', pre)) {
+        if (pre && pre + 2 < n && p[pre + 1] == '"' && !mem_find(p, '=', pre)) {
             add_field(scratch, out, cfg, "logger", 6, p, pre);
             klog_quoted_pairs(scratch, out, cfg, p + pre + 1, n - pre - 1);
             if (out->msg == p + pre + 1) {
@@ -3021,7 +3021,7 @@ static bool pg_head_parse(const char *line, size_t len, pg_head *h)
     size_t stop = len;
     if (len - from > PG_PREFIX_MAX + 12) /* the tag itself may straddle the bound */
         stop = from + PG_PREFIX_MAX + 12;
-    const char *nl = memchr(line + from, '\n', stop - from);
+    const char *nl = mem_find(line + from, '\n', stop - from);
     if (nl)
         stop = (size_t)(nl - line);
 
@@ -3029,7 +3029,7 @@ static bool pg_head_parse(const char *line, size_t len, pg_head *h)
      * colons are examined, which on a line the format did not write --
      * every undecided line the probe sees -- is a memchr or two. */
     for (size_t i = from; i < stop;) {
-        const char *c = memchr(line + i, ':', stop - i);
+        const char *c = mem_find(line + i, ':', stop - i);
         if (!c)
             return false;
         size_t at = (size_t)(c - line);
@@ -3082,7 +3082,7 @@ static bool pg_known(const char *s, size_t n)
 static const char *pg_strip_parts(arena *scratch, const char *m, size_t *mn)
 {
     size_t      n     = *mn;
-    const char *first = memchr(m, '\n', n);
+    const char *first = mem_find(m, '\n', n);
     if (!first)
         return m;
 
@@ -3090,7 +3090,7 @@ static const char *pg_strip_parts(arena *scratch, const char *m, size_t *mn)
     size_t total = head;
     bool   any   = false;
     for (size_t i = head; i < n;) {
-        const char *nl = memchr(m + i, '\n', n - i);
+        const char *nl = mem_find(m + i, '\n', n - i);
         size_t      e  = nl ? (size_t)(nl - m) : n;
         size_t      drop = 0;
         pg_head     h;
@@ -3111,7 +3111,7 @@ static const char *pg_strip_parts(arena *scratch, const char *m, size_t *mn)
     memcpy(out, m, head);
     size_t o = head;
     for (size_t i = head; i < n;) {
-        const char *nl = memchr(m + i, '\n', n - i);
+        const char *nl = mem_find(m + i, '\n', n - i);
         size_t      e  = nl ? (size_t)(nl - m) : n;
         size_t      s  = i;
         pg_head     h;
@@ -3160,7 +3160,7 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
         size_t word = p;
         while (word < pe && line[word] != ' ')
             word++;
-        if (memchr(line + s, '=', word - s))
+        if (mem_find(line + s, '=', word - s))
             p = word;
         else
             while (p < word && line[p] != ':')
@@ -3199,7 +3199,7 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
             }
             continue;
         }
-        if (memchr(t, '=', n)) {
+        if (mem_find(t, '=', n)) {
             /* key=value, comma-separated: user=app,db=appdb,client=10.0.0.5 */
             for (size_t i = 0; i < n;) {
                 size_t ks = i;
@@ -3221,8 +3221,8 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
             }
             continue;
         }
-        const char *at = memchr(t, '@', n);
-        if (at && !memchr(at + 1, '@', n - (size_t)(at - t) - 1)) {
+        const char *at = mem_find(t, '@', n);
+        if (at && !mem_find(at + 1, '@', n - (size_t)(at - t) - 1)) {
             size_t ul = (size_t)(at - t);
             if (pg_known(t, ul))
                 add_field(scratch, out, cfg, "user", 4, t, ul);
@@ -3260,7 +3260,7 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
             add_field(scratch, out, cfg, "duration", 8, m + ds, i - ds);
     }
 
-    if (memchr(m, '\n', mn))
+    if (mem_find(m, '\n', mn))
         m = pg_strip_parts(scratch, m, &mn);
 
     out->ts_ns    = h.ts_ns;

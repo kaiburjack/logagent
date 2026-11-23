@@ -419,13 +419,100 @@ size_t utf8_seq_len(const unsigned char *p, size_t avail)
     return 0;
 }
 
-int buf_append_json_escaped(buf *b, const char *s, size_t n)
+/* The lanes of a word that need a look before they can go into a JSON
+ * string as they are: a control byte, a quote, a backslash, or a byte with
+ * its high bit set. Zero says all eight can. */
+static inline uint64_t json_special(uint64_t v)
+{
+    return swar_has_less(v, 0x20) | swar_has_byte(v, '"') | swar_has_byte(v, '\\') |
+           (v & SWAR_HIGHS);
+}
+
+/* One to seven bytes as a word, for json_special to judge. Halves that
+ * overlap rather than a loop, and the lanes no byte reaches hold a digit,
+ * which is as plain as a byte gets. Which lane holds which byte does not
+ * matter to a question whose answer is yes or no. */
+static inline uint64_t load_under8(const unsigned char *p, size_t n)
+{
+    if (n >= 4) {
+        uint32_t head, tail;
+        memcpy(&head, p, sizeof(head));
+        memcpy(&tail, p + n - sizeof(tail), sizeof(tail));
+        return (uint64_t)head << 32 | tail;
+    }
+    if (n >= 2) {
+        uint16_t head, tail;
+        memcpy(&head, p, sizeof(head));
+        memcpy(&tail, p + n - sizeof(tail), sizeof(tail));
+        return 0x3030303000000000u | (uint64_t)head << 16 | tail;
+    }
+    return 0x3030303030303000u | p[0];
+}
+
+/* How much of the front of p[0..n) is known to need no escaping: n when
+ * none of it does. A word at a time, and the last word read from the end
+ * rather than a byte loop over what is left of it. A string with something
+ * in its tail gets back only the words before it, which is all the caller
+ * needs: the rest is the slow path's to walk. */
+static inline size_t json_clean_prefix(const unsigned char *p, size_t n)
+{
+    if (n >= sizeof(uint64_t)) {
+        size_t   i = 0;
+        uint64_t v;
+        for (; n - i >= sizeof(v); i += sizeof(v)) {
+            memcpy(&v, p + i, sizeof(v));
+            uint64_t m = json_special(v);
+            if (m)
+                return i + swar_first(m);
+        }
+        if (i == n)
+            return n;
+        memcpy(&v, p + n - sizeof(v), sizeof(v));
+        return json_special(v) ? i : n;
+    }
+    return n && json_special(load_under8(p, n)) ? 0 : n;
+}
+
+/* The same n bytes copied as two halves that overlap, so that the escaper's
+ * entry point can finish a short string without calling anything. 1 <= n <= 32. */
+static inline void copy_upto32(char *d, const char *s, size_t n)
+{
+    if (n >= 16) {
+        memcpy(d, s, 16);
+        memcpy(d + n - 16, s + n - 16, 16);
+    } else if (n >= 8) {
+        memcpy(d, s, 8);
+        memcpy(d + n - 8, s + n - 8, 8);
+    } else if (n >= 4) {
+        memcpy(d, s, 4);
+        memcpy(d + n - 4, s + n - 4, 4);
+    } else if (n >= 2) {
+        memcpy(d, s, 2);
+        memcpy(d + n - 2, s + n - 2, 2);
+    } else {
+        d[0] = s[0];
+    }
+}
+
+/* An append the buffer is known to have room for, by memcpy. Its own
+ * function so that the escaper's entry point makes no call it has to come
+ * back from, and so needs to save nothing on the way in. */
+[[gnu::noinline]] static int append_fits(buf *b, const char *s, size_t n)
+{
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    return 0;
+}
+
+/* The string that does have something to escape, from byte i on; everything
+ * before i is known clean and not yet written. */
+[[gnu::noinline]] static int json_escape_from(buf *b, const char *s, size_t n, size_t i)
 {
     static const char hex[] = "0123456789abcdef";
     const unsigned char *p = (const unsigned char *)s;
-    size_t i = 0;
 
-    if (buf_reserve(b, n) != 0) /* the common case needs no further expansion */
+    /* Room for the string as it stands; each escape then grows it a little. */
+    if (buf_reserve(b, n) != 0 || buf_append(b, s, i) != 0)
         return -1;
 
     while (i < n) {
@@ -443,8 +530,7 @@ int buf_append_json_escaped(buf *b, const char *s, size_t n)
         while (n - run >= sizeof(uint64_t)) {
             uint64_t v;
             memcpy(&v, p + run, sizeof(v));
-            uint64_t m = swar_has_less(v, 0x20) | swar_has_byte(v, '"') |
-                         swar_has_byte(v, '\\') | (v & SWAR_HIGHS);
+            uint64_t m = json_special(v);
             if (m) {
                 run += swar_first(m);
                 break;
@@ -499,6 +585,101 @@ int buf_append_json_escaped(buf *b, const char *s, size_t n)
         }
     }
     return 0;
+}
+
+int buf_append_json_escaped(buf *b, const char *s, size_t n)
+{
+    /* Almost no string that reaches here has anything in it to escape: a
+     * key, a level, a logger, a thread name, most messages. Those are the
+     * ones this function is for -- a few words to see that they are clean and
+     * one copy -- and every call it makes is its last act, so that it needs
+     * no frame of its own: it runs several times for every log line and the
+     * strings average twenty bytes, where the entry and exit of a larger
+     * function cost more than the scan. Anything else goes to the loop
+     * above. */
+    size_t clean = json_clean_prefix((const unsigned char *)s, n);
+    if (clean != n)
+        return json_escape_from(b, s, n, clean);
+    if (b->cap - b->len < n)
+        return buf_append_slow(b, s, n);
+    if (n > 32)
+        return append_fits(b, s, n);
+    if (n == 0)
+        return 0;
+    char *d = b->p + b->len;
+    b->len += n;
+    copy_upto32(d, s, n);
+    return 0;
+}
+
+/* ------------------------------------------------------------ mem_find -- */
+
+/* Sixteen bytes as one value. Compared lane by lane the result is 0xff in
+ * every lane that matched and zero elsewhere, which is exact -- unlike the
+ * borrow tricks of the word scanners, any lit lane is a real hit -- and read
+ * back as two words it turns "where" into a bit count.
+ *
+ * The union is how the bytes get in and the words get out: the same sixteen
+ * bytes under three names, with the size written where every tool that reads
+ * this file can see it, including the ones that do not know what a vector
+ * type is. */
+static constexpr size_t BLOCK = 16;
+typedef unsigned char   lanes16 [[gnu::vector_size(16)]];
+typedef union {
+    unsigned char b[16];
+    uint64_t      w[2];
+    lanes16       v;
+} block16;
+
+/* Where in the sixteen bytes at p the first byte of `needle` is, or BLOCK. */
+static inline size_t block16_find(const char *p, lanes16 needle)
+{
+    block16 in, hit;
+    memcpy(in.b, p, sizeof(in.b));
+    hit.v = (lanes16)(in.v == needle);
+    if (hit.w[0])
+        return swar_first(hit.w[0]);
+    if (hit.w[1])
+        return sizeof(hit.w[0]) + swar_first(hit.w[1]);
+    return BLOCK;
+}
+
+const char *mem_find(const char *s, int c, size_t n)
+{
+    const unsigned char want = (unsigned char)c;
+
+    if (n >= BLOCK) {
+        const lanes16 needle = { want, want, want, want, want, want, want, want,
+                                 want, want, want, want, want, want, want, want };
+        size_t        i      = 0;
+        for (; n - i >= BLOCK; i += BLOCK) {
+            size_t at = block16_find(s + i, needle);
+            if (at < BLOCK)
+                return s + i + at;
+        }
+        if (i == n)
+            return nullptr;
+        /* What is left is shorter than a block, so it is read as the last
+         * whole one. The bytes that block shares with the one before were
+         * just found clean, so its first hit is the first hit. */
+        size_t at = block16_find(s + n - BLOCK, needle);
+        return at < BLOCK ? s + n - BLOCK + at : nullptr;
+    }
+    if (n >= sizeof(uint64_t)) {
+        /* The same, a word at a time: the first eight, then the last eight. */
+        uint64_t v, m;
+        memcpy(&v, s, sizeof(v));
+        if ((m = swar_is_byte(v, want)) != 0)
+            return s + swar_first(m);
+        memcpy(&v, s + n - sizeof(v), sizeof(v));
+        if ((m = swar_is_byte(v, want)) != 0)
+            return s + n - sizeof(v) + swar_first(m);
+        return nullptr;
+    }
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)s[i] == want)
+            return s + i;
+    return nullptr;
 }
 
 void buf_reset(buf *b)

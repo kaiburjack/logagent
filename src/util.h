@@ -311,10 +311,11 @@ static inline bool errno_would_block(int e)
  * always a true match.
  *
  * Which lane that is in the *string* is a different question, and the two
- * answers agree only on a little-endian load. So the masks below say whether
- * a word holds a hit; where the position is wanted, the word is resolved by
- * the byte loop that would have run anyway -- eight tests, once per span.
- * swar_is_byte's mask is exact and can be read directly. */
+ * answers agree only on a little-endian load. On the other order the lane
+ * swar_first() names can lie before the true one, never after it. So a
+ * scanner takes that lane as where to resume, not as the answer, and the
+ * byte loop it ends with confirms it: one test where the orders agree, a few
+ * where they do not. swar_is_byte's mask is exact and can be read directly. */
 static constexpr unsigned long long SWAR_ONES  = 0x0101010101010101ull;
 static constexpr unsigned long long SWAR_HIGHS = 0x8080808080808080ull;
 
@@ -376,15 +377,67 @@ static inline size_t swar_find_byte(const char *s, size_t i, size_t len, unsigne
     while (len - i >= sizeof(uint64_t)) {
         uint64_t v;
         memcpy(&v, s + i, sizeof(v));
-        /* The mask says this word holds one; the loop below says where. */
-        if (swar_has_byte(v, c))
+        /* The lane that lit is where the loop below resumes, and on the
+         * usual byte order where it stops at once. */
+        uint64_t m = swar_has_byte(v, c);
+        if (m) {
+            i += swar_first(m);
             break;
+        }
         i += sizeof(uint64_t);
     }
     while (i < len && (unsigned char)s[i] != c)
         i++;
     return i;
 }
+
+/* Whether two ranges of n bytes hold the same bytes: memcmp's answer for a
+ * caller that only wants to know if a key is the key it is looking for.
+ * Inline and by the word, the last word read from the end, because the names
+ * compared are a dozen bytes and musl's memcmp is a call and a byte loop:
+ * seven instructions for each of them. */
+static inline bool mem_eq(const char *a, const char *b, size_t n)
+{
+    if (n >= sizeof(uint64_t)) {
+        uint64_t x, y;
+        size_t   i = 0;
+        for (; n - i >= sizeof(x); i += sizeof(x)) {
+            memcpy(&x, a + i, sizeof(x));
+            memcpy(&y, b + i, sizeof(y));
+            if (x != y)
+                return false;
+        }
+        if (i == n)
+            return true;
+        memcpy(&x, a + n - sizeof(x), sizeof(x));
+        memcpy(&y, b + n - sizeof(y), sizeof(y));
+        return x == y;
+    }
+    if (n >= sizeof(uint32_t)) {
+        uint32_t x, y, xe, ye;
+        memcpy(&x, a, sizeof(x));
+        memcpy(&y, b, sizeof(y));
+        memcpy(&xe, a + n - sizeof(xe), sizeof(xe));
+        memcpy(&ye, b + n - sizeof(ye), sizeof(ye));
+        return x == y && xe == ye;
+    }
+    for (size_t i = 0; i < n; i++)
+        if (a[i] != b[i])
+            return false;
+    return true;
+}
+
+/* The first byte c in the n bytes at s, or nullptr: memchr's question and
+ * memchr's answer, from here rather than from the C library.
+ *
+ * The release binary is linked against musl, whose memchr is a word at a time
+ * behind a byte loop that first walks to an aligned address: two instructions
+ * a byte on a log line, for the search that finds the newline ending every
+ * line there is. This reads sixteen bytes a step with one compare, wherever
+ * they start, and finishes on the last sixteen instead of on a byte loop;
+ * glibc's own is no slower than this, so the development build is where it
+ * would be without it. Nothing outside s[0..n) is read. */
+const char *mem_find(const char *s, int c, size_t n);
 
 /* Eight ASCII digits as the number they spell, or false if any of the eight
  * bytes is not a digit. The digit test is lane-wise: adding 0x46 lifts any

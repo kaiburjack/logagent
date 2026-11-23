@@ -141,10 +141,17 @@ static size_t span_scan(const char *s, size_t from, size_t stop)
     while (stop - from >= sizeof(uint64_t)) {
         uint64_t v;
         memcpy(&v, s + from, sizeof(v));
-        /* Whether this word holds one, not which byte: the position comes
-         * from the byte loop below, which is exact whatever the byte order. */
-        if (swar_has_byte(v, '"') | swar_has_byte(v, '\\') | swar_has_less(v, 0x20))
+        uint64_t m = swar_has_byte(v, '"') | swar_has_byte(v, '\\') | swar_has_less(v, 0x20);
+        if (m) {
+            /* Straight to the lane that lit. A key or a short value closes
+             * inside its first word, and walking up to that quote a byte at
+             * a time is three tests for every character of every key. The
+             * byte loop below then has one byte to confirm -- or, on the
+             * byte order where a lit lane can sit before the real one, the
+             * few between them to walk. */
+            from += swar_first(m);
             break;
+        }
         from += sizeof(uint64_t);
     }
     while (from < stop) {
@@ -188,11 +195,11 @@ static bool parse_string(jparser *p, const char **out, size_t *out_len)
         /* Long: the window held no quote, escape or control byte; hunt the
          * quote from here with memchr. A backslash before it would be the
          * only thing able to escape it, so a second memchr settles that. */
-        const char *close = memchr(p->s + probe, '"', p->len - probe);
+        const char *close = mem_find(p->s + probe, '"', p->len - probe);
         if (!close)
             return false; /* unterminated */
         size_t span_end = (size_t)(close - p->s);
-        if (!memchr(p->s + probe, '\\', span_end - probe)) {
+        if (!mem_find(p->s + probe, '\\', span_end - probe)) {
             const unsigned char *b = (const unsigned char *)p->s;
             for (size_t j = probe; j < span_end; j++)
                 if (b[j] < 0x20)
