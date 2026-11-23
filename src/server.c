@@ -204,6 +204,47 @@ static int respond_buf(buf *out, int status, const char *reason, const char *con
     return 0;
 }
 
+/* The head of a 200 whose body is about to be written into `out` behind it,
+ * and whose length is therefore not known yet: the digits get a field of
+ * their own width, blank for now, and respond_written() fills it in. The
+ * blanks that are left after the number are trailing whitespace in a field
+ * value, which a reader of HTTP drops.
+ *
+ * For the one response that is large: the metrics page is a hundred and
+ * fifty bytes a series, half a megabyte on a node of two hundred containers,
+ * and rendered into a buffer of its own and then copied here it would be
+ * that twice over for every scrape. */
+static constexpr size_t LENGTH_FIELD = 20; /* the digits of any size_t */
+
+static int respond_open(buf *out, const char *content_type, size_t *length_at, size_t *body_at)
+{
+    if (buf_printf(out,
+                   "HTTP/1.1 200 OK\r\n"
+                   "Content-Type: %s\r\n"
+                   "Content-Length: ",
+                   content_type) != 0)
+        return -1;
+    *length_at = out->len;
+    if (buf_printf(out,
+                   "%*s\r\n"
+                   "Cache-Control: no-store\r\n"
+                   "Connection: close\r\n"
+                   "\r\n",
+                   (int)LENGTH_FIELD, "") != 0)
+        return -1;
+    *body_at = out->len;
+    return 0;
+}
+
+static void respond_written(buf *out, size_t length_at, size_t body_at, bool head_only)
+{
+    char digits[LENGTH_FIELD + 1];
+    int  n = snprintf(digits, sizeof(digits), "%zu", out->len - body_at);
+    memcpy(out->p + length_at, digits, (size_t)n);
+    if (head_only)
+        out->len = body_at; /* a HEAD says how long the page is and sends none of it */
+}
+
 int http_respond(http_conn *c, int status, const char *reason, const char *content_type,
                  const char *body, size_t body_len, bool head_only)
 {
@@ -476,16 +517,17 @@ static void handle_request(http_conn *c, size_t body_at, size_t body_len, bool *
     }
 
     if (strcmp(path, "/metrics") == 0) {
-        buf body = BUF_INIT;
-        if (metrics_render(&body) != 0) {
-            buf_free(&body);
+        /* Rendered where it is sent from: see respond_open. */
+        size_t mark = c->out.len, length_at = 0, page_at = 0;
+        if (respond_open(&c->out, "text/plain; version=0.0.4; charset=utf-8", &length_at,
+                         &page_at) != 0 ||
+            metrics_render(&c->out) != 0) {
+            c->out.len = mark; /* none of a page that stopped half way */
             (void)respond_buf(&c->out, 500, "Internal Server Error", "text/plain",
                               "render failed\n", 14, is_head);
             return;
         }
-        (void)respond_buf(&c->out, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", body.p,
-                          body.len, is_head);
-        buf_free(&body);
+        respond_written(&c->out, length_at, page_at, is_head);
         return;
     }
 

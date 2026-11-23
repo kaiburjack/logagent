@@ -4554,6 +4554,56 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
     env_done(&e);
 }
 
+/* The metrics page is written straight into the connection it is sent on,
+ * behind a head whose length field is filled in afterwards. What a client
+ * has to be able to rely on: the length is the page's length, a number and
+ * nothing else on its line, and a HEAD gets the same head with no page. */
+static void scenario_metrics_page_says_how_long_it_is(void)
+{
+    env e;
+    env_init(&e);
+    env_start(&e, "end");
+
+    static const char GET[]  = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    static const char HEAD[] = "HEAD /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+
+    for (int head = 0; head <= 1; head++) {
+        int   status = 0;
+        char *resp   = it_http_raw(e.port, head ? HEAD : GET, strlen(head ? HEAD : GET), &status);
+        CHECK(resp != nullptr);
+        if (!resp)
+            continue;
+        CHECK_U64((uint64_t)status, 200);
+
+        const char *page = strstr(resp, "\r\n\r\n");
+        const char *len  = strstr(resp, "Content-Length:");
+        CHECK(page != nullptr && len != nullptr && len < page);
+        if (page && len && len < page) {
+            page += 4;
+            len += strlen("Content-Length:");
+            char              *end  = nullptr;
+            unsigned long long said = strtoull(len, &end, 10);
+            /* Digits, then nothing but blanks to the end of the line. */
+            CHECK(end != len);
+            while (*end == ' ')
+                end++;
+            CHECK(end[0] == '\r' && end[1] == '\n');
+            CHECK(said > 100);
+            if (head) {
+                CHECK_U64(strlen(page), 0);
+            } else {
+                CHECK_U64(strlen(page), said);
+                CHECK(strncmp(page, "# HELP ", 7) == 0);
+                CHECK(strstr(page, "logagent_") != nullptr);
+            }
+        }
+        free(resp);
+    }
+
+    env_stop(&e);
+    env_done(&e);
+}
+
 /* insertId exists so that a record delivered twice is stored once, which only
  * works if the second copy carries the identifier the first one did. It is
  * built from the node, the file's inode and creation time, the seek
@@ -17557,6 +17607,7 @@ int main(int argc, char **argv)
              scenario_gcp_drops_an_oversized_entry);
     test_run("cloud logging writes its numbers digit for digit",
              scenario_gcp_writes_its_numbers_digit_for_digit);
+    test_run("metrics page says how long it is", scenario_metrics_page_says_how_long_it_is);
     test_run("cloud logging insertId survives a restart",
              scenario_gcp_insert_id_survives_a_restart);
     test_run("cloud logging label_fields absent and empty",

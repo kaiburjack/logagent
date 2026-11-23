@@ -279,10 +279,10 @@ static void test_series_index(void)
     }
     const metric *m = f->series;
     for (unsigned skip = 0; skip < 6 && m; skip++)
-        m = m->next;
+        m = metric_next(m);
     for (unsigned i = 0; i < MANY; i++) {
         CHECK(m == made[i]);
-        m = m ? m->next : nullptr;
+        m = metric_next(m);
     }
     CHECK(m == nullptr);
 
@@ -298,6 +298,70 @@ static void test_series_index(void)
     metrics_reset();
 }
 
+/* A series names its label values by their number among the interned ones,
+ * so the table of those is a ceiling of its own: when it is full, a series
+ * with a value not seen before cannot be made -- it is refused, and nothing
+ * is half made -- while every series made of values already known still can
+ * be, and what was made before reads back as it was written. Six labels a
+ * series fills that table before the series table fills. */
+static void test_label_values_run_out_before_series_do(void)
+{
+    metrics_reset();
+    static const char *const keys[] = { "a", "b", "c", "d", "e", "f" };
+    metric_family *f = metrics_definev("t_wide_total", METRIC_COUNTER, "six labels", keys, 6);
+    CHECK(f != nullptr);
+
+    char     v[6][16];
+    unsigned made = 0;
+    metric  *first = nullptr, *last = nullptr;
+    for (unsigned i = 0; i < 2000; i++) {
+        const char *vals[6];
+        for (unsigned k = 0; k < 6; k++) {
+            snprintf(v[k], sizeof(v[k]), "v%u-%u", i, k);
+            vals[k] = v[k];
+        }
+        metric *m = metrics_seriesv(f, vals, 6);
+        if (!m)
+            break;
+        if (!first)
+            first = m;
+        last = m;
+        metric_add(m, i + 1);
+        made++;
+    }
+    /* It stopped, and well short of the series table's own limit. */
+    CHECK(made > 600 && made < 800);
+
+    /* Values already known still make a series: the last one's, in a family
+     * of its own. */
+    metric_family *g = metrics_definev("t_known_total", METRIC_COUNTER, "known values", keys, 6);
+    const char    *known[6];
+    char           kv[6][16];
+    for (unsigned k = 0; k < 6; k++) {
+        snprintf(kv[k], sizeof(kv[k]), "v%u-%u", made - 1, k);
+        known[k] = kv[k];
+    }
+    metric *again = metrics_seriesv(g, known, 6);
+    CHECK(again != nullptr);
+    metric_add(again, 7);
+
+    /* And the first and the last made read back with their own values. */
+    buf out = BUF_INIT;
+    CHECK(metrics_render(&out) == 0);
+    CHECK(buf_putc(&out, '\0') == 0);
+    char want[160];
+    snprintf(want, sizeof(want),
+             "t_wide_total{a=\"v0-0\",b=\"v0-1\",c=\"v0-2\",d=\"v0-3\",e=\"v0-4\",f=\"v0-5\"} 1\n");
+    CHECK(strstr(out.p, want) != nullptr);
+    snprintf(want, sizeof(want), "t_wide_total{a=\"v%u-0\",b=\"v%u-1\"", made - 1, made - 1);
+    CHECK(strstr(out.p, want) != nullptr);
+    snprintf(want, sizeof(want), "t_known_total{a=\"v%u-0\"", made - 1);
+    CHECK(strstr(out.p, want) != nullptr);
+    CHECK(first != nullptr && last != nullptr && metric_next(last) == nullptr);
+    buf_free(&out);
+    metrics_reset();
+}
+
 void suite_metrics(void)
 {
     test_run("metrics/counter-unlabelled", test_counter_unlabelled);
@@ -310,5 +374,7 @@ void suite_metrics(void)
     test_run("metrics/label-escaping", test_label_escaping);
     test_run("metrics/empty-family-omitted", test_empty_family_is_omitted);
     test_run("metrics/counter-folds-for-float64", test_counter_folds_for_float64);
+    test_run("metrics/label-values-run-out-before-series-do",
+             test_label_values_run_out_before_series_do);
     buf_free(&g_rendered);
 }

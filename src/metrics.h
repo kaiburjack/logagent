@@ -40,13 +40,21 @@ typedef enum {
 typedef struct metric        metric;
 typedef struct metric_family metric_family;
 
+/* One series. Everything it refers to is named by number rather than by
+ * pointer -- the next series of its family, the family, each label value --
+ * because all of them live in tables of at most a few thousand entries, and
+ * eight pointers made a series eighty bytes where this is thirty-two. A node
+ * running a few hundred containers has thousands of them, and they are never
+ * retired. */
 struct metric {
-    metric        *next;
-    metric_family *family;
-    const char    *label_values[METRIC_MAX_LABELS]; /* interned; the registry owns them */
-    uint64_t       value;
-    uint32_t       hash; /* of the family and the label values; the registry's index key */
+    uint64_t value;
+    uint32_t hash;   /* of the family and the label values; the registry's index key */
+    uint16_t next;   /* the family's next series: its number in the table plus one, zero at the end */
+    uint16_t family; /* the family's position in its table */
+    uint16_t label[METRIC_MAX_LABELS]; /* each value's number among the interned ones plus one;
+                                        * zero where the series has none */
 };
+static_assert(sizeof(metric) == 32, "a series is counted in the thousands; see above");
 
 struct metric_family {
     const char *name;
@@ -94,6 +102,10 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
  * The counters themselves stay full-width uint64 internally. This is a
  * property of the exposition, not of the accounting. */
 static constexpr uint64_t METRIC_COUNTER_WRAP = UINT64_C(1) << 52;
+
+/* The series after m in its family, in the order they were created, or
+ * nullptr after the last. */
+const metric *metric_next(const metric *m);
 
 static inline void metric_add(metric *m, uint64_t delta)
 {

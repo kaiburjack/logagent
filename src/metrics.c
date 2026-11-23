@@ -77,32 +77,48 @@ static char       *g_intern_slabs[64];
 static size_t      g_intern_slab_count;
 static size_t      g_intern_slab_used; /* into the newest slab */
 
-static const char *intern(const char *s)
+static_assert(INTERN_MAX < 65535, "a value's number plus one must fit a series' label slot");
+
+/* The value's number among the interned ones plus one, which is how a series
+ * names it; zero when there is no room left for a value not seen before. */
+static uint16_t intern(const char *s)
 {
     for (size_t i = 0; i < g_interned_count; i++) {
         if (strcmp(g_interned[i], s) == 0)
-            return g_interned[i];
+            return (uint16_t)(i + 1);
     }
+    /* A series names its values by number, so a value with no number cannot
+     * be one: the table of them fills, and that is the end of new values. */
+    if (g_interned_count == INTERN_MAX)
+        return 0;
     size_t n = strlen(s) + 1;
     if (n > INTERN_SLAB)
-        return nullptr; /* longer than a slab has no business being a label */
+        return 0; /* longer than a slab has no business being a label */
     if (g_intern_slab_count == 0 || g_intern_slab_used + n > INTERN_SLAB) {
         if (g_intern_slab_count == _Countof(g_intern_slabs))
-            return nullptr;
+            return 0;
         char *slab = malloc(INTERN_SLAB);
         if (!slab)
-            return nullptr;
+            return 0;
         g_intern_slabs[g_intern_slab_count++] = slab;
         g_intern_slab_used                    = 0;
     }
     char *copy = g_intern_slabs[g_intern_slab_count - 1] + g_intern_slab_used;
     memcpy(copy, s, n);
     g_intern_slab_used += n;
-    /* A full table degrades only the dedup: the copy is still returned, and
-     * later duplicates cost slab bytes rather than correctness. */
-    if (g_interned_count < INTERN_MAX)
-        g_interned[g_interned_count++] = copy;
-    return copy;
+    g_interned[g_interned_count++] = copy;
+    return (uint16_t)g_interned_count;
+}
+
+/* A series' i-th label value, or nullptr where it has none. */
+static const char *label_of(const metric *m, unsigned i)
+{
+    return m->label[i] ? g_interned[m->label[i] - 1] : nullptr;
+}
+
+const metric *metric_next(const metric *m)
+{
+    return m && m->next ? &g_series[m->next - 1] : nullptr;
 }
 
 metric_family *metrics_define(const char *name, metric_kind kind, const char *help,
@@ -161,14 +177,15 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
         want[i] = label_values[i];
 
     uint32_t hash = series_hash(family, want);
+    uint16_t fam  = (uint16_t)(family - g_families);
     size_t   slot = hash & (METRICS_INDEX_SIZE - 1);
     for (uint16_t s; (s = g_index[slot]) != 0; slot = (slot + 1) & (METRICS_INDEX_SIZE - 1)) {
         metric *m = &g_series[s - 1];
-        if (m->hash != hash || m->family != family)
+        if (m->hash != hash || m->family != fam)
             continue;
         bool hit = true;
         for (unsigned i = 0; i < METRIC_MAX_LABELS && hit; i++)
-            hit = same_label(m->label_values[i], want[i]);
+            hit = same_label(label_of(m, i), want[i]);
         if (hit)
             return m;
     }
@@ -193,7 +210,7 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
             continue;
         /* Values already interned stay interned on failure -- the next
          * series to want them finds them for free. */
-        if (!(m->label_values[i] = intern(want[i]))) {
+        if (!(m->label[i] = intern(want[i]))) {
             /* Once, like the series table: past this point a series with
              * label values not seen before cannot be created, and the
              * counters behind it stop moving rather than the agent. The
@@ -211,18 +228,23 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
     }
 
     g_series_count++;
-    m->family     = family;
+    uint16_t self = (uint16_t)(m - g_series + 1);
+    m->family     = fam;
     m->value      = 0;
     m->hash       = hash;
-    g_index[slot] = (uint16_t)(m - g_series + 1); /* the empty slot the probe above stopped on */
+    m->next       = 0;
+    g_index[slot] = self; /* the empty slot the probe above stopped on */
 
     /* Append rather than prepend so the exposition order matches the order in
      * which series appeared, which makes diffing two scrapes easier. */
-    metric **tail = &family->series;
-    while (*tail)
-        tail = &(*tail)->next;
-    m->next = nullptr;
-    *tail   = m;
+    if (!family->series) {
+        family->series = m;
+    } else {
+        metric *last = family->series;
+        while (last->next)
+            last = &g_series[last->next - 1];
+        last->next = self;
+    }
     return m;
 }
 
@@ -273,13 +295,14 @@ static int render_labels(buf *out, const metric_family *f, const metric *m)
         any = true;
     }
     for (unsigned i = 0; i < f->label_count; i++) {
-        if (!m->label_values[i])
+        const char *value = label_of(m, i);
+        if (!value)
             continue;
         if (buf_puts(out, any ? "," : "{") != 0)
             return -1;
         any = true;
         if (buf_puts(out, f->label_keys[i]) != 0 || buf_puts(out, "=\"") != 0 ||
-            append_escaped(out, m->label_values[i], true) != 0 || buf_putc(out, '"') != 0)
+            append_escaped(out, value, true) != 0 || buf_putc(out, '"') != 0)
             return -1;
     }
     return any ? buf_putc(out, '}') : 0;
@@ -301,7 +324,7 @@ int metrics_render(buf *out)
         if (buf_puts(out, f->kind == METRIC_COUNTER ? " counter\n" : " gauge\n") != 0)
             return -1;
 
-        for (const metric *m = f->series; m; m = m->next) {
+        for (const metric *m = f->series; m; m = metric_next(m)) {
             if (buf_puts(out, f->name) != 0)
                 return -1;
             if (render_labels(out, f, m) != 0)
