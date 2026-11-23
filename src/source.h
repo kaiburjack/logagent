@@ -70,11 +70,16 @@ static constexpr int SOURCE_LABEL_COUNT = 4;
 extern const char *const SOURCE_LABEL_KEYS[SOURCE_LABEL_COUNT];
 
 
-typedef struct {
-    uint64_t end_offset;
-    bool     done;
-    bool     used;
-} inflight_slot;
+/* One record in flight: where it ends in its file, and two flags, in one
+ * word. A file offset has sixty-two bits to itself and will not miss the
+ * other two; as a struct of an offset and two bools the slot was sixteen
+ * bytes, and every tailed file holds at least sixty-four of them for as long
+ * as it is open -- on a node of a few hundred containers the rings were the
+ * largest thing on the heap at rest. */
+typedef uint64_t inflight_slot;
+static constexpr uint64_t INFLIGHT_USED   = UINT64_C(1) << 63; /* taken by source_track */
+static constexpr uint64_t INFLIGHT_DONE   = UINT64_C(1) << 62; /* acknowledged */
+static constexpr uint64_t INFLIGHT_OFFSET = (UINT64_C(1) << 62) - 1;
 
 typedef struct source source;
 
@@ -231,6 +236,8 @@ struct source {
     /* The deepest the ring has actually run since it last drained dry, which
      * is what an empty ring's capacity decays towards -- see source_ack. */
     uint32_t       ring_hw;
+    /* Nothing has been tracked since source_rest() last looked: see there. */
+    bool           ring_rested;
 
     /* What a line of this file weighs, as a running mean: the bytes the
      * tailer has read from it over the lines it made of them. It is how a
@@ -293,6 +300,13 @@ void source_resolve_workload(source *src, const struct pod_meta *meta,
 /* Marks a slot acknowledged and advances the safe offset over any completed
  * prefix. Safe to call in any order. */
 void source_ack(source *src, uint64_t seq);
+
+/* Called for every file once a checkpoint interval. A ring that is empty and
+ * has had nothing put in it since the call before gives back whatever a burst
+ * grew it to: the decay in source_ack needs one more record to come and go
+ * before it acts, and a file that fell quiet after its burst never sends
+ * one. A file with records moving through it is left exactly as it is. */
+void source_rest(source *src);
 
 /* Records currently in flight from this source. */
 uint32_t source_inflight(const source *src);

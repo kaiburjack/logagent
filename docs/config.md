@@ -2504,6 +2504,13 @@ resident on a node whose steady-state batch needs 600 KB. They are trimmed to
 twice the batch actually sent after every push, so a spike decays over the
 following few rather than persisting.
 
+**A quiet file's in-flight ring.** Each file's ring grows towards
+`inflight_per_file` while its records wait on a sink, and comes back down to
+its floor of 64 slots once the file has been empty-handed for two checkpoint
+intervals. A slot is eight bytes, so a file at rest holds half a kilobyte of
+ring: on a node of 110 containers the rings come to 56 KB at rest, against
+225 KB with every one of them at the default `inflight_per_file` of 256.
+
 **`malloc_trim()`.** `free()` returns memory to malloc, not to the kernel, and
 glibc raises its dynamic mmap threshold when a large mmap'd block is freed --
 so the next batch buffer is served from the `brk` heap, where `free()` cannot

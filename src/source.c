@@ -285,12 +285,10 @@ bool source_track(source *src, uint64_t end_offset, uint64_t *out_seq)
     if (source_inflight(src) >= src->ring_cap && !grow_ring(src))
         return false;
 
-    uint64_t       seq  = src->ring_tail++;
-    inflight_slot *slot = &src->ring[seq & (src->ring_cap - 1)];
-    slot->end_offset    = end_offset;
-    slot->done          = false;
-    slot->used          = true;
-    *out_seq            = seq;
+    uint64_t seq                         = src->ring_tail++;
+    src->ring[seq & (src->ring_cap - 1)] = (end_offset & INFLIGHT_OFFSET) | INFLIGHT_USED;
+    src->ring_rested                     = false;
+    *out_seq                             = seq;
 
     uint32_t inflight = source_inflight(src);
     if (inflight > src->ring_hw)
@@ -407,24 +405,36 @@ void source_ack(source *src, uint64_t seq)
         return;
 
     inflight_slot *slot = &src->ring[seq & (src->ring_cap - 1)];
-    if (!slot->used)
+    if (!(*slot & INFLIGHT_USED))
         return;
-    slot->done = true;
+    *slot |= INFLIGHT_DONE;
 
     while (src->ring_head < src->ring_tail) {
         inflight_slot *head = &src->ring[src->ring_head & (src->ring_cap - 1)];
-        if (!head->done)
+        if (!(*head & INFLIGHT_DONE))
             break;
-        if (head->end_offset > src->safe_offset) {
-            src->safe_offset = head->end_offset;
+        uint64_t end = *head & INFLIGHT_OFFSET;
+        if (end > src->safe_offset) {
+            src->safe_offset = end;
         }
-        head->used = false;
-        head->done = false;
+        *head = 0;
         src->ring_head++;
     }
 
     if (src->ring_head == src->ring_tail)
         ring_decay(src);
+}
+
+void source_rest(source *src)
+{
+    if (src->ring_head != src->ring_tail)
+        return;
+    if (!src->ring_rested) {
+        /* Empty now; whether it stays so is the next call's to see. */
+        src->ring_rested = true;
+        return;
+    }
+    ring_decay(src);
 }
 
 void source_seek(source *src, uint64_t offset)

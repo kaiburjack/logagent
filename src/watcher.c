@@ -1576,8 +1576,12 @@ void watcher_reconfigure(watcher *w, const watcher_config *cfg)
 
 void watcher_checkpoint(watcher *w)
 {
-    for (uint32_t i = 0; i < w->count; i++)
+    for (uint32_t i = 0; i < w->count; i++) {
         checkpoint_source(w, w->sources[i]);
+        /* The one place every file is visited on a timer, so it is also
+         * where a file that has gone quiet hands back its ring. */
+        source_rest(w->sources[i]);
+    }
     if (checkpoint_flush(w->cp) != 0)
         log_warn("checkpoint: flush failed");
 }

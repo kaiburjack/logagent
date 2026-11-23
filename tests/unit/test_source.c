@@ -189,6 +189,63 @@ static void test_ring_decays_after_a_burst(void)
     source_release(s);
 }
 
+/* A file that has its burst and then says nothing more. The decay above
+ * waits for one more record to come and go, and this file never sends one,
+ * so the timer that visits every file is what takes the ring back down --
+ * on the second visit that finds it empty and untouched, not the first, and
+ * never while anything is in flight. */
+static void test_ring_rests_when_the_file_goes_quiet(void)
+{
+    source  *s = make_source(8192);
+    uint64_t seq[2048];
+
+    for (int i = 0; i < 2048; i++)
+        CHECK(source_track(s, (uint64_t)(i + 1) * 10, &seq[i]));
+    /* In flight: a visit changes nothing, however many there are. */
+    source_rest(s);
+    source_rest(s);
+    CHECK(s->ring_cap >= 2048);
+    CHECK_U64(source_inflight(s), 2048);
+
+    for (int i = 0; i < 2048; i++)
+        source_ack(s, seq[i]);
+    CHECK(s->ring_cap >= 2048);
+    CHECK_U64(s->safe_offset, 20480);
+
+    /* The first visit after the drain only notes that it is empty. */
+    source_rest(s);
+    CHECK(s->ring_cap >= 2048);
+    /* The second finds nothing happened in between. */
+    source_rest(s);
+    CHECK_U64(s->ring_cap, SOURCE_RING_MIN);
+
+    /* A record between two visits is activity: the count starts again, and
+     * the ring still works at its small size. */
+    uint64_t one;
+    CHECK(source_track(s, 30000, &one));
+    source_ack(s, one);
+    CHECK_U64(s->safe_offset, 30000);
+    source_rest(s);
+    source_rest(s);
+    CHECK_U64(s->ring_cap, SOURCE_RING_MIN);
+
+    /* Out-of-order acknowledgements still move the safe offset only over a
+     * finished prefix, with the flags sharing the word the offset is in. */
+    uint64_t a = 0, b = 0, c = 0;
+    CHECK(source_track(s, 30010, &a));
+    CHECK(source_track(s, 30020, &b));
+    CHECK(source_track(s, 30030, &c));
+    source_ack(s, c);
+    source_ack(s, b);
+    CHECK_U64(s->safe_offset, 30000);
+    source_ack(s, a);
+    CHECK_U64(s->safe_offset, 30030);
+    source_ack(s, a); /* late and repeated: harmless */
+    CHECK_U64(source_inflight(s), 0);
+
+    source_release(s);
+}
+
 static void test_ring_wraps(void)
 {
     source *s = make_source(4);
@@ -766,6 +823,8 @@ void suite_source(void)
     test_run("source/ring-full-backpressure", test_ring_full_is_backpressure);
     test_run("source/ring-wraps", test_ring_wraps);
     test_run("source/ring-decays-after-a-burst", test_ring_decays_after_a_burst);
+    test_run("source/ring-rests-when-the-file-goes-quiet",
+             test_ring_rests_when_the_file_goes_quiet);
     test_run("source/late-ack-harmless", test_late_ack_is_harmless);
     test_run("source/seek-discards-inflight", test_seek_discards_inflight);
     test_run("record/release-acks", test_record_release_acks);
