@@ -212,22 +212,45 @@ static void test_ring_rests_when_the_file_goes_quiet(void)
     CHECK(s->ring_cap >= 2048);
     CHECK_U64(s->safe_offset, 20480);
 
+    /* A line begun and not ended is held in a buffer that is not empty, and
+     * a buffer that has been used and emptied is only capacity. */
+    CHECK(buf_puts(&s->pending, "half a li") == 0);
+    CHECK(buf_puts(&s->joined, "a whole group, long since flushed") == 0);
+    buf_reset(&s->joined);
+
     /* The first visit after the drain only notes that it is empty. */
     source_rest(s);
     CHECK(s->ring_cap >= 2048);
-    /* The second finds nothing happened in between. */
+    CHECK(s->joined.cap != 0);
+    /* The second finds nothing happened in between: the ring goes, and the
+     * empty buffer with it; the line in progress stays where it is. */
     source_rest(s);
-    CHECK_U64(s->ring_cap, SOURCE_RING_MIN);
+    CHECK_U64(s->ring_cap, 0);
+    CHECK(s->ring == nullptr);
+    CHECK_U64(s->joined.cap, 0);
+    CHECK_MEM(s->pending.p, s->pending.len, "half a li");
+    /* And visits after that find nothing left to give back. */
+    source_rest(s);
+    CHECK_U64(s->ring_cap, 0);
 
-    /* A record between two visits is activity: the count starts again, and
-     * the ring still works at its small size. */
+    /* The next record makes the ring again, at the size a file starts with,
+     * and is tracked and acknowledged as any other. */
     uint64_t one;
     CHECK(source_track(s, 30000, &one));
+    CHECK_U64(s->ring_cap, SOURCE_RING_MIN);
+    CHECK_U64(source_inflight(s), 1);
     source_ack(s, one);
     CHECK_U64(s->safe_offset, 30000);
-    source_rest(s);
+
+    /* A record between two visits is activity: the count starts again. */
     source_rest(s);
     CHECK_U64(s->ring_cap, SOURCE_RING_MIN);
+    CHECK(source_track(s, 30005, &one));
+    source_ack(s, one);
+    source_rest(s);
+    CHECK_U64(s->ring_cap, SOURCE_RING_MIN);
+    source_rest(s);
+    CHECK_U64(s->ring_cap, 0);
 
     /* Out-of-order acknowledgements still move the safe offset only over a
      * finished prefix, with the flags sharing the word the offset is in. */
@@ -237,7 +260,7 @@ static void test_ring_rests_when_the_file_goes_quiet(void)
     CHECK(source_track(s, 30030, &c));
     source_ack(s, c);
     source_ack(s, b);
-    CHECK_U64(s->safe_offset, 30000);
+    CHECK_U64(s->safe_offset, 30005);
     source_ack(s, a);
     CHECK_U64(s->safe_offset, 30030);
     source_ack(s, a); /* late and repeated: harmless */

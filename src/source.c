@@ -157,13 +157,10 @@ source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap)
     src->path = (char *)(src + 1);
     memcpy(src->path, path, path_n);
 
+    /* No ring yet: source_track makes one for the first record. Most of the
+     * containers on a node say nothing for minutes at a time, and a file that
+     * has nothing in flight has nothing to keep a ring for. */
     src->ring_max = round_up_pow2(ring_cap);
-    src->ring_cap = src->ring_max < SOURCE_RING_MIN ? src->ring_max : SOURCE_RING_MIN;
-    src->ring     = calloc(src->ring_cap, sizeof(*src->ring));
-    if (!src->ring) {
-        free(src);
-        return nullptr;
-    }
 
     if (!source_parse_path(path, &src->pod)) {
         /* Still tracked: shipping a log without pod metadata beats dropping
@@ -244,7 +241,8 @@ bool source_ring_full(const source *src)
     return source_inflight(src) >= src->ring_max;
 }
 
-/* Doubles the ring, rehoming what is in flight.
+/* Doubles the ring, rehoming what is in flight -- or makes the first one, of
+ * SOURCE_RING_MIN slots, for a file that has none.
  *
  * The index is `seq & (cap - 1)`, so changing the capacity changes where every
  * live entry belongs: they have to be copied to their new slots rather than
@@ -259,7 +257,9 @@ static bool grow_ring(source *src)
     if (src->ring_cap >= src->ring_max)
         return false;
 
-    uint32_t       cap  = src->ring_cap * 2;
+    uint32_t cap = src->ring_cap * 2;
+    if (cap == 0)
+        cap = src->ring_max < SOURCE_RING_MIN ? src->ring_max : SOURCE_RING_MIN;
     inflight_slot *ring = calloc(cap, sizeof(*ring));
     if (!ring)
         return false;
@@ -434,7 +434,21 @@ void source_rest(source *src)
         src->ring_rested = true;
         return;
     }
-    ring_decay(src);
+    /* Nothing in flight and nothing new for a whole interval: the file is at
+     * rest, and gives back what it holds only for records -- the ring, and
+     * whichever of its buffers are empty. A line begun and not yet ended, or
+     * a group still open, is in a buffer that is not empty and stays. */
+    free(src->ring);
+    src->ring     = nullptr;
+    src->ring_cap = 0;
+    src->ring_hw  = 0;
+    if (src->pending.len == 0)
+        buf_free(&src->pending);
+    if (src->joined.len == 0)
+        buf_free(&src->joined);
+    for (size_t i = 0; i < _Countof(src->partial); i++)
+        if (src->partial[i].len == 0)
+            buf_free(&src->partial[i]);
 }
 
 void source_seek(source *src, uint64_t offset)

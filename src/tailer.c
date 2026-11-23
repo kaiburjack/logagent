@@ -27,10 +27,6 @@ bool tailer_init(tailer *t, size_t read_chunk, size_t max_line_bytes, size_t max
     t->emit             = emit;
     t->emit_ud          = emit_ud;
 
-    t->chunk = malloc(read_chunk);
-    if (!t->chunk)
-        return false;
-
     const char *const *KEYS = SOURCE_LABEL_KEYS;
 
     t->fam[TM_LINES] = metrics_definev("logagent_lines_read_total", METRIC_COUNTER,
@@ -139,6 +135,21 @@ void tailer_set_multiline(tailer *t, tailer_rule_fn fn, void *ud)
 {
     t->rule    = fn;
     t->rule_ud = ud;
+}
+
+void tailer_rest(tailer *t)
+{
+    if (t->chunk_read) {
+        t->chunk_read   = false;
+        t->chunk_rested = false;
+        return;
+    }
+    if (!t->chunk_rested) {
+        t->chunk_rested = true;
+        return;
+    }
+    free(t->chunk);
+    t->chunk = nullptr;
 }
 
 void tailer_free(tailer *t)
@@ -814,6 +825,15 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
          * fails. Reading errno after it -- which is what the EINTR check below
          * does -- is reading a value nothing promised, and the analyzer says
          * so. */
+        /* The buffer every read goes through, made here rather than at
+         * start: tailer_rest() returns it when nothing has been read for a
+         * while, and a node where nothing is logging has no use for it. With
+         * no memory for it the file waits, as it would on a full sink. */
+        if (!t->chunk && !(t->chunk = malloc(t->read_chunk))) {
+            *blocked = true;
+            return consumed;
+        }
+
         phase_switch(PHASE_READ);
         ssize_t n   = read(src->fd, t->chunk, want);
         int     err = errno;
@@ -828,6 +848,8 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
             src->maybe_more = false;
             return consumed;
         }
+        if (n > 0)
+            t->chunk_read = true;
         if (n == 0) {
             handle_eof(t, src);
             return consumed;

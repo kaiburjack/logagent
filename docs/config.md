@@ -2507,12 +2507,16 @@ for five seconds returns them altogether: the last batch of a burst is as large
 as any, and a node that then falls quiet would otherwise hold it for as long as
 the quiet lasts. Every batching sink does both.
 
-**A quiet file's in-flight ring.** Each file's ring grows towards
-`inflight_per_file` while its records wait on a sink, and comes back down to
-its floor of 64 slots once the file has been empty-handed for two checkpoint
-intervals. A slot is eight bytes, so a file at rest holds half a kilobyte of
-ring: on a node of 110 containers the rings come to 56 KB at rest, against
-225 KB with every one of them at the default `inflight_per_file` of 256.
+**A quiet file holds nothing for records.** A file's in-flight ring is made by
+its first record, grows towards `inflight_per_file` while its records wait on a
+sink, and is given back once the file has had nothing in flight for two
+checkpoint intervals -- along with whichever of the file's own buffers are
+empty; one holding half a line or an open multi-line group is not, and stays.
+The tailer's read buffer goes the same way when nothing at all has been read
+for as long. The next record makes them again. A slot is eight bytes, so a busy
+file's ring is at most 2 KB at the default `inflight_per_file` of 256, and on a
+node of 110 containers of which a handful are logging at any moment the rings
+are a few kilobytes, not the 225 KB of every file holding one.
 
 **`malloc_trim()`.** `free()` returns memory to malloc, not to the kernel, and
 glibc raises its dynamic mmap threshold when a large mmap'd block is freed --

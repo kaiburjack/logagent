@@ -123,6 +123,52 @@ static void test_partial_reassembles_across_reads(void)
     tailer_free(&t);
 }
 
+/* The buffer every read goes through exists while files are being read and
+ * not otherwise: it is made by the first read, kept while each checkpoint
+ * interval sees bytes come through it, returned when two in a row see none,
+ * and made again by the next read -- which reads exactly as the first did. */
+static void test_read_buffer_rests_and_comes_back(void)
+{
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, nullptr);
+    CHECK(t.chunk == nullptr); /* nothing has been read yet */
+
+    char    path[64];
+    source *src = feed_file(&t, TS " stdout F one\n" TS " stdout F two\n", path);
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK(t.chunk != nullptr);
+
+    /* Bytes came through since the last look: kept, and the count restarts. */
+    tailer_rest(&t);
+    CHECK(t.chunk != nullptr);
+    /* A look that finds none only notes it. */
+    tailer_rest(&t);
+    CHECK(t.chunk != nullptr);
+    /* The next one returns the buffer. */
+    tailer_rest(&t);
+    CHECK(t.chunk == nullptr);
+    tailer_rest(&t); /* and again changes nothing */
+    CHECK(t.chunk == nullptr);
+
+    /* The file grows; reading it makes the buffer again. */
+    int fd = open(path, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    const char *more = TS " stdout F three\n";
+    CHECK(write(fd, more, strlen(more)) == (ssize_t)strlen(more));
+    close(fd);
+    src->eof        = false;
+    src->maybe_more = true;
+    pump_dry(&t, src);
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[2], "three");
+    CHECK(t.chunk != nullptr);
+
+    unlink(path);
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* The runtime copies stdout and stderr independently, so another stream's
  * complete line lands between a fragment and its close. Each stream keeps
  * its own partial; nothing is spliced. */
@@ -822,6 +868,7 @@ static void test_busy_file_keeps_a_residue_not_a_chunk(void)
 
 void suite_tailer(void)
 {
+    test_run("tailer/read-buffer-rests-and-comes-back", test_read_buffer_rests_and_comes_back);
     test_run("tailer/busy-file-keeps-a-residue", test_busy_file_keeps_a_residue_not_a_chunk);
     test_run("tailer/partial-reassembly", test_partial_reassembles_across_reads);
     test_run("tailer/partial-streams-apart", test_partial_streams_stay_apart);

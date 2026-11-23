@@ -4559,6 +4559,54 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
     env_done(&e);
 }
 
+/* A file that says nothing for two checkpoint intervals gives back its ring
+ * and its empty buffers, and the tailer its read buffer; the next line makes
+ * them again. Two things have to hold across that: what comes after the quiet
+ * is read and delivered as it was before, and half a record that was waiting
+ * when the quiet began is still there to be finished -- a CRI partial is held
+ * in one of those buffers, which is not empty and so is not given back. */
+static void scenario_a_quiet_file_is_read_again(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "checkpoint:\n"
+               "  interval: 200ms\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    write_lines(log, 3, "before the quiet");
+    it_append_cri(log, TS, "stdout", "P", "half a li");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"file\"}", 3, 5000));
+
+    /* Several checkpoint intervals with nothing new. */
+    it_sleep_ms(1500);
+
+    it_append_cri(log, TS, "stdout", "F", "ne");
+    write_lines(log, 2, "after the quiet");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"file\"}", 6, 5000));
+
+    it_wait_settled(e.out, 300, 2000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 6);
+    CHECK(has_message(&l, "before the quiet"));
+    CHECK(has_message(&l, "half a line"));
+    CHECK(has_message(&l, "after the quiet"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 /* A sink keeps room for its next batch, and gives it back when there turns
  * out to be no next batch: five seconds with nothing to send and the buffers
  * are freed, which the agent says at debug level and nowhere else. What
@@ -17673,6 +17721,7 @@ int main(int argc, char **argv)
              scenario_gcp_drops_an_oversized_entry);
     test_run("cloud logging writes its numbers digit for digit",
              scenario_gcp_writes_its_numbers_digit_for_digit);
+    test_run("a quiet file is read again", scenario_a_quiet_file_is_read_again);
     test_run("a quiet sink returns its batch buffers",
              scenario_a_quiet_sink_returns_its_batch_buffers);
     test_run("metrics page says how long it is", scenario_metrics_page_says_how_long_it_is);

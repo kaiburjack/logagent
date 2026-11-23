@@ -1582,6 +1582,7 @@ void watcher_checkpoint(watcher *w)
          * where a file that has gone quiet hands back its ring. */
         source_rest(w->sources[i]);
     }
+    tailer_rest(&w->t);
     if (checkpoint_flush(w->cp) != 0)
         log_warn("checkpoint: flush failed");
 }

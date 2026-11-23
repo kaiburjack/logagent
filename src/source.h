@@ -264,7 +264,7 @@ struct source {
 bool source_parse_path(const char *path, pod_identity *out);
 void pod_identity_free(pod_identity *id);
 
-/* The ring a file starts with. Enough that a container producing a few hundred
+/* The ring a file's first record gives it. Enough that a container producing a few hundred
  * lines a second never grows it -- a loop iteration puts a couple of dozen in
  * flight -- and small enough that a node full of quiet containers spends
  * kilobytes rather than megabytes on rings nothing will fill. */
@@ -301,9 +301,10 @@ void source_resolve_workload(source *src, const struct pod_meta *meta,
  * prefix. Safe to call in any order. */
 void source_ack(source *src, uint64_t seq);
 
-/* Called for every file once a checkpoint interval. A ring that is empty and
- * has had nothing put in it since the call before gives back whatever a burst
- * grew it to: the decay in source_ack needs one more record to come and go
+/* Called for every file once a checkpoint interval. A file with nothing in
+ * flight, and nothing put in flight since the call before, is at rest: it
+ * gives back its ring and its empty buffers, and has them made again by the
+ * next record. The decay in source_ack needs one more record to come and go
  * before it acts, and a file that fell quiet after its burst never sends
  * one. A file with records moving through it is left exactly as it is. */
 void source_rest(source *src);

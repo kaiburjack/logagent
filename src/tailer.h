@@ -88,7 +88,9 @@ typedef struct {
     size_t         read_chunk;       /* bytes per read(2) */
     size_t         max_line_bytes;   /* a physical line longer than this is cut */
     size_t         max_record_bytes; /* a reassembled record longer than this is cut */
-    char          *chunk;            /* read_chunk-sized scratch buffer */
+    char          *chunk;            /* read_chunk-sized scratch buffer; none while at rest */
+    bool           chunk_read;       /* bytes came through it since tailer_rest() last looked */
+    bool           chunk_rested;     /* and it had seen none the time before, either */
     tailer_emit_fn emit;
     void          *emit_ud;
     tailer_rule_fn rule;
@@ -146,6 +148,11 @@ void tailer_set_workload_labels(tailer *t, bool on);
 void tailer_set_pod_meta(tailer *t, const pod_meta *meta,
                          const struct label_fallbacks *workload, uint32_t cfg_gen);
 void tailer_free(tailer *t);
+
+/* Called once a checkpoint interval. The read buffer is returned when two
+ * calls in a row find that nothing was read through it in between, and made
+ * again by the next read. */
+void tailer_rest(tailer *t);
 
 /* Reads and emits from one source, consuming at most `budget` bytes of file.
  * Returns the number of file bytes read. *blocked is set when it stopped

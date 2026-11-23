@@ -10,8 +10,9 @@
 # three seconds after the load stops, is the *peak* -- what a memory request
 # has to cover and what an OOM kill would be measured against. POSTWAIT=75 is
 # the resting value, after the sinks have returned their batch buffers (five
-# seconds with nothing to send), the files' in-flight rings have rested (two
-# checkpoint intervals) and the minute-ly malloc_trim has run.
+# seconds with nothing to send), the files have given back their rings and the
+# tailer its read buffer (two checkpoint intervals with nothing in flight) and
+# the minute-ly malloc_trim has run.
 #
 # records_live_bytes is zero at both readings: what is resident afterwards is
 # not records.
@@ -24,8 +25,9 @@
 # configuration: of 4.9 MB, ~2.4 MB is text and libraries, ~2.2 MB is the
 # 200,000-record queue's ring -- one allocation, touched all the way round
 # once the queue has turned over, and far past the 2,048 a deployment has by
-# default -- and ~0.3 MB is heap: forty files' structs and their rings at
-# rest. The batch buffers are not in it. The peak is 5.4 MB.
+# default -- and ~0.3 MB is heap: forty files' structs, and what the sinks
+# and the configuration keep. The batch buffers, the rings and the read buffer
+# are not in it. The peak is 5.4 MB.
 #
 # The static musl build is the one the image ships, and BIN= runs it:
 #
