@@ -1,5 +1,7 @@
 #include "snappy.h"
 
+#include "util.h"
+
 #include <stdint.h>
 #include <string.h>
 
@@ -73,6 +75,20 @@ static size_t match_len(const char *a, const char *b, const char *limit)
      * sixteen bytes. The XOR's lowest set bit is in the first byte that
      * differs, which is only true little-endian; elsewhere the plain loop
      * below runs. */
+    /* And before either, thirty-two: two blocks from each side, and one
+     * question of all four -- is anything different. This loop only says
+     * yes or no; the steps below find where. */
+    while (a + m + 32 <= limit) {
+        block16 a0, a1, b0, b1, diff;
+        memcpy(a0.b, a + m, sizeof(a0.b));
+        memcpy(a1.b, a + m + 16, sizeof(a1.b));
+        memcpy(b0.b, b + m, sizeof(b0.b));
+        memcpy(b1.b, b + m + 16, sizeof(b1.b));
+        diff.v = (a0.v ^ b0.v) | (a1.v ^ b1.v);
+        if (diff.w[0] | diff.w[1])
+            break;
+        m += 32;
+    }
     while (a + m + 16 <= limit) {
         uint64_t x = load64(a + m) ^ load64(b + m);
         uint64_t y = load64(a + m + 8) ^ load64(b + m + 8);

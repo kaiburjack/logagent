@@ -116,8 +116,13 @@ typedef struct {
         return 0;
     if (b->cap - b->len < n)
         return buf_append_slow(b, data, n);
-    memcpy(b->p + b->len, data, n);
-    b->len += n;
+    /* The length first, then the bytes: with nothing left to do after the
+     * copy but return, nothing has to be kept in a saved register across it,
+     * here or in a caller this is inlined into -- and where it is not
+     * inlined, this is called ten times for a Cloud Logging entry. */
+    size_t at = b->len;
+    b->len    = at + n;
+    memcpy(b->p + at, data, n);
     return 0;
 }
 
@@ -425,6 +430,42 @@ static inline bool mem_eq(const char *a, const char *b, size_t n)
         if (a[i] != b[i])
             return false;
     return true;
+}
+
+/* Sixteen bytes as one value, for the scanners that want to ask something
+ * of sixteen at once. Compared or combined lane by lane the answer is exact
+ * in every lane, and read back as two words it is a bit count away from a
+ * position. The union is how the bytes get in and the words get out: the
+ * same sixteen bytes under three names, with the size written where every
+ * tool that reads this can see it, including the ones that do not know what
+ * a vector type is. */
+typedef unsigned char lanes16 [[gnu::vector_size(16)]];
+typedef union {
+    unsigned char b[16];
+    uint64_t      w[2];
+    lanes16       v;
+} block16;
+
+/* One to seven bytes as a word, for a test whose answer is yes or no about
+ * all of them. Halves that overlap rather than a loop, and the lanes no byte
+ * reaches hold the digit '0', which is as plain as a byte gets: clean in a
+ * JSON string, legal in a label name. Which lane holds which byte is not
+ * something the result says. */
+static inline uint64_t swar_load_short(const unsigned char *p, size_t n)
+{
+    if (n >= 4) {
+        uint32_t head, tail;
+        memcpy(&head, p, sizeof(head));
+        memcpy(&tail, p + n - sizeof(tail), sizeof(tail));
+        return (uint64_t)head << 32 | tail;
+    }
+    if (n >= 2) {
+        uint16_t head, tail;
+        memcpy(&head, p, sizeof(head));
+        memcpy(&tail, p + n - sizeof(tail), sizeof(tail));
+        return 0x3030303000000000u | (uint64_t)head << 16 | tail;
+    }
+    return 0x3030303030303000u | p[0];
 }
 
 /* The first byte c in the n bytes at s, or nullptr: memchr's question and

@@ -428,27 +428,6 @@ static inline uint64_t json_special(uint64_t v)
            (v & SWAR_HIGHS);
 }
 
-/* One to seven bytes as a word, for json_special to judge. Halves that
- * overlap rather than a loop, and the lanes no byte reaches hold a digit,
- * which is as plain as a byte gets. Which lane holds which byte does not
- * matter to a question whose answer is yes or no. */
-static inline uint64_t load_under8(const unsigned char *p, size_t n)
-{
-    if (n >= 4) {
-        uint32_t head, tail;
-        memcpy(&head, p, sizeof(head));
-        memcpy(&tail, p + n - sizeof(tail), sizeof(tail));
-        return (uint64_t)head << 32 | tail;
-    }
-    if (n >= 2) {
-        uint16_t head, tail;
-        memcpy(&head, p, sizeof(head));
-        memcpy(&tail, p + n - sizeof(tail), sizeof(tail));
-        return 0x3030303000000000u | (uint64_t)head << 16 | tail;
-    }
-    return 0x3030303030303000u | p[0];
-}
-
 /* How much of the front of p[0..n) is known to need no escaping: n when
  * none of it does. A word at a time, and the last word read from the end
  * rather than a byte loop over what is left of it. A string with something
@@ -470,7 +449,7 @@ static inline size_t json_clean_prefix(const unsigned char *p, size_t n)
         memcpy(&v, p + n - sizeof(v), sizeof(v));
         return json_special(v) ? i : n;
     }
-    return n && json_special(load_under8(p, n)) ? 0 : n;
+    return n && json_special(swar_load_short(p, n)) ? 0 : n;
 }
 
 /* The same n bytes copied as two halves that overlap, so that the escaper's
@@ -499,8 +478,9 @@ static inline void copy_upto32(char *d, const char *s, size_t n)
  * back from, and so needs to save nothing on the way in. */
 [[gnu::noinline]] static int append_fits(buf *b, const char *s, size_t n)
 {
-    memcpy(b->p + b->len, s, n);
-    b->len += n;
+    size_t at = b->len;
+    b->len    = at + n;
+    memcpy(b->p + at, s, n);
     return 0;
 }
 
@@ -614,22 +594,7 @@ int buf_append_json_escaped(buf *b, const char *s, size_t n)
 
 /* ------------------------------------------------------------ mem_find -- */
 
-/* Sixteen bytes as one value. Compared lane by lane the result is 0xff in
- * every lane that matched and zero elsewhere, which is exact -- unlike the
- * borrow tricks of the word scanners, any lit lane is a real hit -- and read
- * back as two words it turns "where" into a bit count.
- *
- * The union is how the bytes get in and the words get out: the same sixteen
- * bytes under three names, with the size written where every tool that reads
- * this file can see it, including the ones that do not know what a vector
- * type is. */
-static constexpr size_t BLOCK = 16;
-typedef unsigned char   lanes16 [[gnu::vector_size(16)]];
-typedef union {
-    unsigned char b[16];
-    uint64_t      w[2];
-    lanes16       v;
-} block16;
+static constexpr size_t BLOCK = sizeof(block16);
 
 /* Where in the sixteen bytes at p the first byte of `needle` is, or BLOCK. */
 static inline size_t block16_find(const char *p, lanes16 needle)
