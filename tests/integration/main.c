@@ -2075,6 +2075,17 @@ static void scenario_loki_flushes_when_stalled(void)
     CHECK(it_metric(e.port, "logagent_loki_pushes_total{sink=\"loki\"}", &pushes));
     CHECK(pushes >= 5);
 
+    /* And the agent said so when it started: a batch one container can never
+     * fill is allowed, and is not what anybody meant. */
+    it_lines said = it_read_lines(e.errlog);
+    bool     warned = false;
+    for (size_t i = 0; i < said.count; i++)
+        if (strstr(said.line[i], "inflight_per_file is 64") &&
+            strstr(said.line[i], "batch_entries is 5000"))
+            warned = true;
+    CHECK(warned);
+    it_free_lines(&said);
+
     env_stop(&e);
     it_stub_stop(&stub);
     free(log);
@@ -4501,6 +4512,54 @@ static bool gcp_entry_with(const char *entries, const char *msg, char *out, size
     memcpy(out, open, n);
     out[n] = '\0';
     return true;
+}
+
+/* One container, logging on its own, fills whole batches. A file may have
+ * only input.inflight_per_file lines unacknowledged, and that is the most of
+ * it one request can carry: at a default below the batch size, a container
+ * that was most of a node's traffic was sent a ring at a time -- 256 lines a
+ * round trip where the sink would have taken a thousand -- and read no
+ * faster than that. Three thousand lines from one container are three or
+ * four requests here; they were twelve. */
+static void scenario_gcp_one_container_fills_a_batch(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 3000, "one of three thousand");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 10s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [gcp] }\n",
+               g.api_port, g.meta_port);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3000, 10000));
+    CHECK(it_stub_requests(&g.api) <= 5);
+
+    /* Nothing was said at startup about batches that cannot fill: with the
+     * defaults there is nothing to say. */
+    it_lines said = it_read_lines(e.errlog);
+    for (size_t i = 0; i < said.count; i++)
+        CHECK(strstr(said.line[i], "inflight_per_file") == nullptr);
+    it_free_lines(&said);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
 }
 
 /* What the entries of a request share is said once, by the request.
@@ -18366,6 +18425,8 @@ int main(int argc, char **argv)
              scenario_gcp_writes_its_numbers_digit_for_digit);
     test_run("cloud logging says once what its entries share",
              scenario_gcp_says_once_what_entries_share);
+    test_run("cloud logging: one container fills a batch",
+             scenario_gcp_one_container_fills_a_batch);
     test_run("cloud logging size limit counts what the request says",
              scenario_gcp_size_limit_counts_what_the_request_says);
     test_run("a quiet file is read again", scenario_a_quiet_file_is_read_again);

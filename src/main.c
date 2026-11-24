@@ -520,10 +520,24 @@ static sink *make_sink(agent *a, const sink_config *sc)
 static bool build_sinks(agent *a)
 {
     for (uint32_t i = 0; i < a->cfg->sink_count; i++) {
-        sink *s = make_sink(a, &a->cfg->sinks[i]);
+        const sink_config *sc = &a->cfg->sinks[i];
+        sink              *s  = make_sink(a, sc);
         if (!s)
             return false;
         a->sinks[a->sink_count++] = s;
+
+        /* Allowed, and worth saying once: a file can have no more than
+         * inflight_per_file lines unacknowledged, so that is the most of one
+         * file a request can carry. Many containers fill a batch between
+         * them; one that is alone in logging cannot, and is read at this
+         * many lines for each round trip to the sink whatever the batch
+         * size says. */
+        if (sc->batch_entries > a->cfg->input.inflight_per_file)
+            log_warn("sink %s: batch_entries is %u and input.inflight_per_file is %u: a "
+                     "container logging on its own is read %u lines per round trip to this "
+                     "sink, not a batch",
+                     sc->name, sc->batch_entries, a->cfg->input.inflight_per_file,
+                     a->cfg->input.inflight_per_file);
     }
     return true;
 }

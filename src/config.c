@@ -1983,7 +1983,16 @@ config *config_defaults(void)
     c->input.max_line_bytes    = 256u * 1024u;
     c->input.max_record_bytes  = 256u * 1024u;
     c->input.max_open_files    = 512;
-    c->input.inflight_per_file = 256;
+    /* What one file may have read and not yet acknowledged. It is also how
+     * much of one file a sink can be sent in a round trip, so it has to be
+     * clear of a batch -- a thousand entries -- or a container that is alone
+     * in logging is read a ring at a time however large a batch may be: at
+     * 256, and a sink fifty milliseconds away, five thousand lines a second
+     * and no more. Not larger than that needs, because what it allows one
+     * file to hold is memory: twice and four times this deliver two or three
+     * lines in a hundred more and hold a quarter and three quarters of a
+     * megabyte more while they do. */
+    c->input.inflight_per_file = 1024;
     c->input.scan_interval_ms  = 10000;
     /* Short against anything a reader of logs would notice -- a sink holds a
      * batch for a second before sending it -- and long against the time

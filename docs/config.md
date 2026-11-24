@@ -27,7 +27,8 @@ input:
   rotated_linger: 2s         # hold a rotated-away file open this long after
                              # it last produced anything
   max_open_files: 512
-  inflight_per_file: 256
+  inflight_per_file: 1024    # lines one file may have read and not yet
+                             # acknowledged; see "One container on its own"
   scan_interval: 10s
   read_interval: 20ms        # a container that keeps writing is read this
                              # often rather than line by line; 0 turns it off
@@ -2391,6 +2392,45 @@ either way -- and that queue is bounded (`fs.inotify.max_queued_events`, 16,384
 by default). A queue that overflows is recovered from by looking at every
 file, which is correct and is not cheap.
 
+### One container on its own
+
+A file can have at most `input.inflight_per_file` lines read and not yet
+acknowledged by every sink they went to. That bounds what a crash replays, and
+it is also the most of one file that a request can carry. Many containers fill
+a batch between them. One that is most of a node's traffic cannot fill a batch
+larger than its own allowance, and is read at that many lines for each round
+trip to the sink whatever `batch_entries` says.
+
+So the default, 1024, is clear of a batch of a thousand, and the agent says so
+at startup when a configuration puts it below a sink's `batch_entries`.
+Measured with one container writing 60,000 lines a second, the settings of
+`deploy/gke/agent.yaml`, and a Cloud Logging that answers after a fixed delay
+-- lines delivered a second:
+
+| the sink answers after | `inflight_per_file: 256` | `1024` (default) |
+| ---: | ---: | ---: |
+| under a millisecond | 60,000 | 60,000 |
+| 20 ms | 11,900 | 44,200 |
+| 50 ms | 5,000 | 19,000 |
+| 100 ms | 2,500 | 9,800 |
+
+The right-hand column is the batch divided by the round trip: with the
+allowance out of the way the sink is the ceiling, which is the next section.
+Nothing is dropped in any of these cells. An agent that cannot keep up stops
+reading, and the file it is not reading is the buffer -- it is behind, and
+catches up when the writing slows. `scripts/ratedrill.sh` is the measurement.
+
+What the allowance costs is what it lets one file hold. Where one or a few
+containers are most of the traffic the peak is 0.3 to 0.5 MB above what 256
+gave -- 1.4 MB against 1.1 for one container at 20,000 lines a second, 1.9
+against 1.4 for three at 30,000 -- because that much more of them is in
+flight. With many containers nothing changes: 110 of them measure the same at
+rest, at peak, and behind a sink that has stopped answering, since it is the
+queue they fill between them that bounds all of it. Twice and four times the
+default deliver two to four lines in a hundred more and hold a quarter and
+three quarters of a megabyte more while they do, which is why the default is
+no larger than a batch.
+
 ### The sink is the ceiling, and it is arithmetic
 
 A Loki sink has one batch in flight at a time. It fills a batch, sends it, and
@@ -2423,12 +2463,11 @@ stays behind. The setting that fixes it is not `queue_records`.
 
 ```yaml
 input:
-  # One container writing 50k lines/s fills a 256-slot ring 200 times a
-  # second, and reading stops each time. Nothing is lost and the loop resumes
-  # immediately, but logagent_backpressure_total{reason="inflight_full"}
-  # climbs steadily for no useful reason. A thousand slots is about two
-  # seconds of a busy file.
-  inflight_per_file: 1024
+  # What one file may have unacknowledged is the most of it a request can
+  # carry, so it has to be clear of the batch below and of what arrives while
+  # that batch is in flight -- or one container that is most of the traffic
+  # is read an allowance at a time, however large the batch.
+  inflight_per_file: 16384
 
 buffer:
   # A batch, plus what arrives while that batch is in flight.
@@ -2477,18 +2516,18 @@ containers there come to 3.1 MB.
 
 Which binary matters. The image is `FROM scratch` around a static musl build,
 and the development build this repository's `make` produces links glibc: the
-same hundred files read 2.9 MB through the first and 4.3 MB through the
+same hundred files read 3.2 MB through the first and 4.4 MB through the
 second, most of the difference being a mapped libc and its loader that the
 shipping image does not have at all.
 
 | | peak RSS |
 | --- | ---: |
-| 1 file, everything stock | 1.6 MB |
-| 25 files | 2.7 MB |
-| 100 files | 2.9 MB |
-| 25 files, `inflight_per_file` 256 → 8192 | +0.4 MB |
-| 25 files, `max_records` 2048 → 32768 | +1.3 MB |
-| 25 files, `batch_entries` 1000 → 10000, `batch_bytes` 1MB → 8MB | +0.5 MB |
+| 1 file, everything stock | 1.9 MB |
+| 25 files | 2.6 MB |
+| 100 files | 3.2 MB |
+| 25 files, `inflight_per_file` 1024 → 8192 | +0.1 MB |
+| 25 files, `max_records` 2048 → 32768 | +4.7 MB |
+| 25 files, `batch_entries` 1000 → 10000, `batch_bytes` 1MB → 8MB | +0.6 MB |
 
 The batch is a large *allocation* and barely any resident memory: it is
 calloc'd and the pages are faulted in only as they are touched, so a sink
@@ -2496,7 +2535,9 @@ that never builds an eight-megabyte batch never pays for one. Raising it for
 throughput costs address space, not footprint.
 
 `max_records` is the one that is not like that, because every record in a
-sink's queue is bytes that have been read and not yet handed over. The queue
+sink's queue is bytes that have been read and not yet handed over -- and a
+deeper queue is filled: twenty-five files that are behind have 25,600 lines
+they are allowed to have in flight between them. The queue
 is a smoothing buffer and not a backlog: when it fills, the tailer stops
 reading and the kubelet's files hold the rest, which is where a backlog
 belongs. So its depth only has to cover a hiccup. It is worth keeping clear of
@@ -2584,10 +2625,12 @@ remembers which metric series its lines are counted in, and whichever of its
 own buffers are empty; one holding half a line or an open multi-line group is
 not, and stays.
 The tailer's read buffer goes the same way when nothing at all has been read
-for as long. The next record makes them again. A slot is eight bytes, so a busy
-file's ring is at most 2 KB at the default `inflight_per_file` of 256, and on a
-node of 110 containers of which a handful are logging at any moment the rings
-are a few kilobytes, not the 225 KB of every file holding one.
+for as long. The next record makes them again. A slot is eight bytes and a
+ring is no larger than twice what its file has had in flight, so a container
+logging at an ordinary rate holds half a kilobyte of it and one that is
+saturating a sink at most 8 KB, at the default `inflight_per_file` of 1024;
+on a node of 110 containers of which a handful are logging at any moment the
+rings are a few kilobytes.
 
 **`malloc_trim()`.** `free()` returns memory to malloc, not to the kernel, and
 glibc raises its dynamic mmap threshold when a large mmap'd block is freed --

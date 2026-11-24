@@ -9,6 +9,11 @@ the result.
 
     python3 scripts/gcp-stub.py 19701 &
     python3 scripts/gcp-stub.py 19701 cert.pem key.pem &
+    DELAY_MS=50 python3 scripts/gcp-stub.py 19701 &
+
+DELAY_MS is how long entries:write takes to answer, which is what decides how
+fast a sink with one request in flight can go: the real endpoint is a network
+and a service away, and this one is neither.
 
 With a certificate and its key, entries:write is also served over TLS on the
 port above -- 19702 here -- which is how the sink reaches the real one: the
@@ -18,8 +23,12 @@ The token is a fake string. Nothing here validates anything, because nothing
 here is a security boundary -- it listens on loopback and exists for the
 length of a benchmark.
 """
+import os
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DELAY = float(os.environ.get("DELAY_MS", "0")) / 1000.0
 
 FACTS = {
     "/computeMetadata/v1/project/project-id": b"drill-project",
@@ -34,6 +43,16 @@ TOKEN = b'{"access_token":"drill-token","expires_in":3600,"token_type":"Bearer"}
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # keep-alive, like the real endpoints
+    # A response here is two writes, the headers and then the body. Left to
+    # Nagle the second waits for the first to be acknowledged, and the agent,
+    # with nothing to send, acknowledges after forty milliseconds: every
+    # request would take that long, and a drill would be timing this stub.
+    disable_nagle_algorithm = True
+    # A response here is two writes, the headers and then the body. Left to
+    # Nagle the second waits for the first to be acknowledged, and the agent,
+    # with nothing to send, acknowledges after forty milliseconds: every
+    # request would take that long, and a drill would be timing this stub.
+    disable_nagle_algorithm = True
 
     def _send(self, code, body, ctype="text/plain"):
         self.send_response(code)
@@ -55,6 +74,8 @@ class Handler(BaseHTTPRequestHandler):
         while n > 0:  # read and drop
             n -= len(self.rfile.read(min(n, 65536)))
         self.server.entries += 1
+        if DELAY:
+            time.sleep(DELAY)
         self._send(200, b"{}", "application/json")
 
     def log_message(self, *_):
