@@ -1368,6 +1368,32 @@ static bool bind_redact(binder *b, yaml_node *root)
     return true;
 }
 
+/* How deep a sink's queue is when neither buffer.max_records nor the sink's
+ * own queue_records says: one batch. A queue of n slots holds n - 1 records,
+ * so one more than the batch, which the queue rounds up to a power of two. */
+static uint32_t queue_for_batch(uint32_t batch_entries)
+{
+    return batch_entries + 1 < 16 ? 16 : batch_entries + 1;
+}
+
+/* The byte bound of a queue whose depth was set and whose bytes were not: a
+ * queue somebody deepened is not cut back to a batch behind their back. It
+ * is what sixteen megabytes of eight-kilobyte lines comes to at the depth
+ * people set. */
+static constexpr uint64_t QUEUE_BYTES_WHEN_DEEPENED = 16u * 1024u * 1024u;
+
+/* A sink's queue, once its batch is known. Nothing set: one batch, in
+ * records and in bytes. Depth set, bytes not: the depth, and the bound
+ * above. Bytes set, depth not: those bytes, and a batch of records. */
+static void settle_queue(sink_config *s)
+{
+    bool deepened = s->queue_records != 0;
+    if (!s->queue_records)
+        s->queue_records = queue_for_batch(s->batch_entries);
+    if (!s->queue_bytes)
+        s->queue_bytes = deepened ? QUEUE_BYTES_WHEN_DEEPENED : s->batch_bytes;
+}
+
 static bool bind_sinks(binder *b, yaml_node *root)
 {
     yaml_node *n = yaml_map_get(root, "sinks");
@@ -1377,6 +1403,7 @@ static bool bind_sinks(binder *b, yaml_node *root)
          * sink would. */
         b->c->sinks[0].queue_records = b->c->buffer.queue_records;
         b->c->sinks[0].queue_bytes   = b->c->buffer.queue_bytes;
+        settle_queue(&b->c->sinks[0]);
         return true;
     }
     if (!want_kind(b, n, YAML_SEQ, "sinks"))
@@ -1463,6 +1490,7 @@ static bool bind_sinks(binder *b, yaml_node *root)
         snprintf(sub, sizeof(sub), "%s.batches_in_flight", path);
         if (!bind_u32(b, item, "batches_in_flight", sub, 1, 16, &s->batches_in_flight))
             return false;
+        settle_queue(s);
         snprintf(sub, sizeof(sub), "%s.max_push_bytes", path);
         {
             size_t mp = (size_t)s->max_push_bytes;
@@ -2028,19 +2056,22 @@ config *config_defaults(void)
 
     /* The sink queue is a smoothing buffer, not a backlog: when it fills, the
      * tailer stops reading and the kubelet's files hold what has not been
-     * taken yet, which is where a backlog belongs. So its depth only has to
-     * cover a sink's hiccup, and every record in it is resident memory --
-     * measured at 5.25 MB peak against 3.27 at a quarter of the depth, on a
-     * hundred files reading a backlog through the shipping image.
+     * taken yet, which is where a backlog belongs. Every record in it is
+     * resident memory, and all it has to hold is the batch that gathers
+     * while another is out. Less caps the batch at the queue's own depth --
+     * at 512 a backlog took 393 pushes averaging 508 entries where a queue
+     * that held a batch took 201 averaging 994 -- and more is read ahead of
+     * a sink that is no faster for it: a queue of two batches delivers what
+     * a queue of one does and holds a third of a megabyte more behind a
+     * sink that is the limit.
      *
-     * Two thousand and forty-eight rather than less because it must stay
-     * clear of batch_entries: a queue shallower than a batch caps the batch
-     * at its own depth, and at 512 the same work took 393 pushes averaging
-     * 508 entries where 2048 took 201 averaging 994 -- the same as 8192. It
-     * is also what 16 MB of queue_bytes comes to at the 8 KB line that cap
-     * was chosen for, so the two now bind at about the same place. */
-    c->buffer.queue_records = 2048;
-    c->buffer.queue_bytes   = 16u * 1024u * 1024u;
+     * So zero here, which is "not set": each sink's queue is then as deep
+     * as one of its own batches, in records and in bytes. The bytes are
+     * what bounds it when lines are long: a thousand stack traces of eight
+     * kilobytes are eight megabytes, and a batch of them is one. See
+     * queue_for_batch(). */
+    c->buffer.queue_records = 0;
+    c->buffer.queue_bytes   = 0;
 
     c->shutdown.drain_timeout_ms = 5000;
 
@@ -2125,10 +2156,9 @@ config *config_defaults(void)
     c->control_plane.agent_config.poll_ms = 60000;
 
     c->sinks[0].path             = "-";
-    c->sinks[0].queue_records    = c->buffer.queue_records;
-    c->sinks[0].queue_bytes      = c->buffer.queue_bytes;
     c->sinks[0].batch_bytes      = 1u << 20;
     c->sinks[0].batch_entries    = 1000;
+    settle_queue(&c->sinks[0]);
     c->sinks[0].batches_in_flight = 1;
     c->sinks[0].batch_timeout_ms = 1000;
     c->sinks[0].max_push_bytes   = 3u << 20;
@@ -3174,10 +3204,12 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
             { a->structured_metadata != b->structured_metadata, "structured_metadata" },
             { a->labels != b->labels, "labels" },
             { label_fields_differ(a, b), "label_fields" },
+            /* Before the queue, which follows them when nobody set one: a
+             * changed batch is then what the refusal names. */
+            { a->batch_entries != b->batch_entries, "batch_entries" },
+            { a->batch_bytes != b->batch_bytes, "batch_bytes" },
             { a->queue_records != b->queue_records, "queue_records" },
             { a->queue_bytes != b->queue_bytes, "queue_bytes" },
-            { a->batch_bytes != b->batch_bytes, "batch_bytes" },
-            { a->batch_entries != b->batch_entries, "batch_entries" },
             { a->batch_timeout_ms != b->batch_timeout_ms, "batch_timeout" },
             { a->batches_in_flight != b->batches_in_flight, "batches_in_flight" },
             { a->max_push_bytes != b->max_push_bytes, "max_push_bytes" },

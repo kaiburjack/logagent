@@ -42,6 +42,18 @@
 # 9,700, 19,500 and 38,800 lines a second delivered at DELAY_MS=100 with one,
 # two and four -- and what is held while they are out is a batch each.
 #
+# BUSY is how many of the FILES containers do the writing, for a node as nodes
+# are: a few containers that log a great deal and many that say five lines
+# as they start and then nothing -- or, with QUIET_EVERY=2, a line every two
+# seconds from every other one of them:
+#
+#   FILES=110 BUSY=3 QUIET_EVERY=2 RATE=30000 DELAY_MS=50 sh scripts/ratedrill.sh
+#
+# LINE_BYTES=8000 makes every line about that long -- a stack trace's worth --
+# where they are otherwise 165 bytes:
+#
+#   FILES=20 RATE=2000 LINE_BYTES=8000 DELAY_MS=50 sh scripts/ratedrill.sh
+#
 # OUTAGE=from:for is the destination refusing everything, from that many
 # seconds into the writing and for that long:
 #
@@ -56,9 +68,11 @@
 set -e
 ulimit -n 4096 2>/dev/null || true
 BIN=${BIN:-./build/logagent}
-RATE=${RATE:-20000}  # lines a second, all containers together
+RATE=${RATE:-20000}  # lines a second, all the busy containers together
 SECS=${SECS:-15}
 FILES=${FILES:-1}
+BUSY=${BUSY:-$FILES}   # how many of them do the writing; see below
+QUIET_EVERY=${QUIET_EVERY:-0}
 DELAY_MS=${DELAY_MS:-0}
 OUTAGE=${OUTAGE:-0:0}
 STUB_PORT=${STUB_PORT:-19701}
@@ -70,24 +84,45 @@ rm -rf $R; mkdir -p $R/pods
 cat > $R/writer.py <<'PY'
 import os, sys, time
 root, k, rate, secs = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
+busy = int(sys.argv[5]) if len(sys.argv) > 5 else k
+quiet_every = float(sys.argv[6]) if len(sys.argv) > 6 else 0
 fds = []
 for i in range(1, k + 1):
     d = "%s/ns%d_pod%d_%08d-0000-0000-0000-000000000000/app" % (root, i % 7, i, i)
     os.makedirs(d, exist_ok=True)
     fds.append(os.open(d + "/0.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644))
+pad = int(os.environ.get("LINE_BYTES", "0"))
 tail = b'","response_code":200,"duration":12,"path":"/api/v1/items/42","user":"u-8812701"}\n'
-n, start = 0, time.monotonic()
+trace = b" at com.example.Service.handle(Service.java:42)" * (pad // 47) + b"\n"
+def line(n):
+    if pad:
+        # Not JSON: a field of a lifted line is cut at parse.json.max_field_bytes,
+        # and what is wanted here is a record as long as its line.
+        return (b'2026-08-23T10:00:00.%09dZ stdout F ERROR request %d failed' % (n % 1000000000, n)
+                + trace)
+    return (b'2026-08-23T10:00:00.%09dZ stdout F {"level":"info","msg":"request %d handled'
+            % (n % 1000000000, n) + tail)
+n, start, extra, said = 0, time.monotonic(), 0, 0
+if busy < k and secs > 1:
+    # What a container says as it starts, and then, for most of them, nothing.
+    for fd in fds[busy:]:
+        for _ in range(5):
+            os.write(fd, line(extra)); extra += 1
 while True:
     now = time.monotonic() - start
     if now >= secs:
         break
     due = int(now * rate)
     while n < due:
-        os.write(fds[n % k], b'2026-08-23T10:00:00.%09dZ stdout F {"level":"info","msg":"request %d handled'
-                 % (n % 1000000000, n) + tail)
+        os.write(fds[n % busy], line(n))
         n += 1
+    if quiet_every and busy < k and now - said >= quiet_every:
+        # Every other one of the rest says a line now and then.
+        said = now
+        for fd in fds[busy::2]:
+            os.write(fd, line(extra)); extra += 1
     time.sleep(0.001)
-print(n)
+print(n + extra)
 PY
 python3 $R/writer.py $R/pods $FILES 1 0.01 >/dev/null   # the files, with next to nothing in them
 
@@ -130,7 +165,7 @@ metric() {
 }
 
 out_from=${OUTAGE%:*}; out_for=${OUTAGE#*:}; out_end=$((out_from + out_for))
-python3 $R/writer.py $R/pods $FILES $RATE $SECS > $R/written &
+python3 $R/writer.py $R/pods $FILES $RATE $SECS $BUSY $QUIET_EVERY > $R/written &
 t=0; behind=0; peak=0; at_stop_read=0; at_stop_sent=0; out_mark=0; out_read=; out_peak=0
 while [ $t -lt $((SECS + 120)) ]; do
     sleep 1; t=$((t + 1))
@@ -151,7 +186,7 @@ while [ $t -lt $((SECS + 120)) ]; do
 done
 total=$(cat $R/written)
 
-echo "containers            $FILES"
+echo "containers            $FILES, $BUSY of them writing"
 echo "written               $total lines in ${SECS}s"
 echo "sink answers after    ${DELAY_MS}ms"
 echo "read when it stopped  $at_stop_read"

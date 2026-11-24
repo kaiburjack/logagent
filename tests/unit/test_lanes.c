@@ -717,7 +717,11 @@ static void test_the_wait_is_timed(void)
     uint64_t slept = now_mono_ms() - t0;
     CHECK(slept >= 90 && slept < 2500);
 
-    /* Its time is up, and the one lane there may be is out. */
+    /* Its time is up -- past it, so that a wait that ended a millisecond
+     * early is not what the next tick sees -- and the one lane there may be
+     * is out. */
+    while (now_mono_ms() - t0 < 110)
+        (void)loop_run_once(g_loop, 2);
     sink_tick(s, now_mono_ms());
     CHECK_U64(g_lane[0]->sends, 1);
     uint64_t t1 = now_mono_ms();

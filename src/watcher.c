@@ -1440,6 +1440,14 @@ bool watcher_work(void *ud)
 
     w->blocked = false;
 
+    /* How many files have something to read: what there is room for
+     * downstream is shared among them. */
+    uint32_t waiting = 0;
+    for (uint32_t i = 0; i < w->count; i++) {
+        const source *src = w->sources[i];
+        waiting += !(src->fd < 0 || src->excluded || (src->eof && !src->maybe_more));
+    }
+
     for (uint32_t i = 0; i < w->count; i++) {
         source *src = w->sources[(w->cursor + i) % w->count];
         if (src->fd < 0 || src->excluded || (src->eof && !src->maybe_more))
@@ -1450,9 +1458,16 @@ bool watcher_work(void *ud)
         }
 
         /* A per-source slice, so one very chatty container cannot consume the
-         * whole iteration budget while others wait. */
-        size_t slice   = LA_MIN(budget, w->cfg.read_chunk * 4);
-        bool   blocked = false;
+         * whole iteration budget while others wait -- and no more of the room
+         * downstream than this file's part of it, among the files still to
+         * come in this pass: see tailer_share(). */
+        size_t slice = LA_MIN(budget, w->cfg.read_chunk * 4);
+        size_t share = tailer_share(&w->t, src, waiting);
+        if (waiting)
+            waiting--;
+        if (slice > share)
+            slice = share;
+        bool blocked = false;
         size_t n       = tailer_pump(&w->t, src, slice, &blocked);
         budget -= n;
         if (n > 0)

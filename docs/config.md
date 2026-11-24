@@ -41,9 +41,9 @@ checkpoint:
   path: /var/lib/logagent/positions
   interval: 5s
 
-buffer:
-  max_records: 2048            # per sink
-  max_bytes: 16MB              # per sink
+buffer:                        # per sink. Left out, each sink's queue is as
+  max_records: 2048            # deep as one of its own batches, in records
+  max_bytes: 16MB              # and in bytes
 
 enrich:
   workload:                                 # first label the pod has wins
@@ -555,7 +555,7 @@ of into memory -- see [Backpressure](#backpressure).
 |---|---|---|
 | `name` | all | how routes refer to it |
 | `type` | all | `stdout`, `loki`, `cloud_logging`, `elasticsearch` or `otlp` |
-| `queue_records`, `queue_bytes` | all | the bound on what may wait |
+| `queue_records`, `queue_bytes` | all | the bound on what may wait; one batch when neither is set here or under `buffer` |
 | `batch_bytes`, `batch_entries`, `batch_timeout` | the network sinks | when a batch goes |
 | `batches_in_flight` | the network sinks | the most batches sent and not yet answered, 1 to 16; see [Several batches in flight](#several-batches-in-flight) |
 | `timeout` | the network sinks | how long the server may go quiet before the attempt fails |
@@ -2365,6 +2365,50 @@ setting changed -- how many batches its sink may have in flight -- or three,
 for larger batches; and the one that matters most is not the one people reach
 for first.
 
+### What follows the load, and what is a ceiling
+
+Most of what decides how much the agent holds is not a setting. It follows
+what the containers are doing, container by container and from one moment to
+the next:
+
+| | follows |
+| --- | --- |
+| how much of a file is read at a time | the room there is downstream, divided among the files that have something to read just then, in that file's own bytes to a line |
+| what a file has in flight | what it was given of that room; the ring that keeps count is as large as the most the file has had in flight lately, and is gone when it has nothing |
+| a file's buffers, and its table of metric series | whether it is saying anything: both are given back when it stops |
+| when a file is looked at | whether it is written steadily -- once an interval -- or now and then -- at once |
+| how many batches are out | how many are ready, up to `batches_in_flight` |
+| how many connections a sink has | how many batches are out; one, when one is |
+| a sink's request buffer | the last batch, and nothing after five quiet seconds |
+
+So a node on which three containers log a great deal, fifty a little, and the
+rest said five lines when they started and nothing since is held as exactly
+that. The three share the room between them. One of the fifty takes a line's
+worth when it has a line. A container that has gone quiet costs about a
+kilobyte and a half -- its name, where the agent is in its file, its counters
+-- and nothing is kept ready for it. Measured: 30,000 lines a second from
+three containers, behind a sink fifty milliseconds away with four batches
+allowed in flight, is 2.5 MB at its peak on their own and 2.9 MB with a
+hundred and seven such others beside them. And when all hundred and ten
+write 60,000 lines a second between them into a sink that takes 19,000, each
+has a few dozen lines in flight and the agent holds 2.6 MB -- 0.8 MB less
+than the same lines cost when the room goes to one file at a time and the
+queue is two batches deep.
+
+What is set, or follows another setting when it is not, is the ceilings:
+
+| ceiling | when it is not set |
+| --- | --- |
+| `input.inflight_per_file`, the most one file may have in flight | what the sinks can have in flight, and at least 1024 |
+| a sink's `queue_records` -- `buffer.max_records` for all of them | one of that sink's batches |
+| `batches_in_flight` | 1 |
+| `batch_entries`, `batch_bytes` | 1000, 1MB |
+
+They stay where they are put. A ceiling that rose by itself when the
+destination slowed would hold more exactly when the destination is in
+trouble, and what an agent may hold has to be a number that is known on the
+day its sink is down for an hour.
+
 ### A container that keeps writing is read once an interval
 
 A line written after a pause is read the moment it is written, and so are the
@@ -2442,12 +2486,12 @@ reading, and the file it is not reading is the buffer -- it is behind, and
 catches up when the writing slows. `scripts/ratedrill.sh` is the measurement.
 
 What the allowance costs is what it lets one file hold. Where one or a few
-containers are most of the traffic the peak is 0.3 to 0.5 MB above what 256
-gave -- 1.4 MB against 1.1 for one container at 20,000 lines a second, 1.9
-against 1.4 for three at 30,000 -- because that much more of them is in
-flight. With many containers nothing changes: 110 of them measure the same at
-rest, at peak, and behind a sink that has stopped answering, since it is the
-queue they fill between them that bounds all of it. Twice and four times the
+containers are most of the traffic that is what the peak is made of -- 1.5 MB
+for one container at 20,000 lines a second and 1.9 MB for three at 30,000,
+behind a sink fifty milliseconds away, 0.3 to 0.5 MB more than an allowance
+of 256 holds. With many containers it is not reached: what there is room for
+is shared among them, and it is the queue they fill between them that bounds
+all of it. Twice and four times the
 default deliver two to four lines in a hundred more and hold a quarter and
 three quarters of a megabyte more while they do, which is why the default is
 no larger than a batch.
@@ -2534,13 +2578,13 @@ more is handed out and no connection is opened: what was already out is kept
 and retried, the queue fills behind it, and reading stops, as behind a sink
 with one batch in flight. Three containers writing 20,000 lines a second
 between them for forty seconds, and a destination that refused everything
-for twenty-five of those: with one batch in flight the agent held 2.0 MB by
-the end of the outage and with four 2.2 MB, and read nothing in its last five
-seconds in either case. What four buys is afterwards. When the writing
+for twenty-five of those: the agent held 1.9 MB by the end of the outage
+with one batch in flight and 1.9 MB with four, and read nothing in its last
+five seconds in either case. What four buys is afterwards. When the writing
 stopped, ten seconds after the destination came back, one batch at a time had
-delivered 269,000 of the 800,000 lines and needed thirteen seconds more for
-the rest; four had delivered 777,000 and needed one -- at a peak of 4.0 MB
-while they caught up, and 1.0 MB again at rest. `scripts/ratedrill.sh` with
+delivered 265,000 of the 800,000 lines and needed fourteen seconds more for
+the rest; four had delivered 784,000 and needed one -- at a peak of 3.8 MB
+while they caught up, and 0.9 MB again at rest. `scripts/ratedrill.sh` with
 `OUTAGE` is the measurement.
 
 **Entries arrive out of order.** Two batches that are out together can be
@@ -2616,79 +2660,86 @@ containers there come to 3.1 MB.
 
 Which binary matters. The image is `FROM scratch` around a static musl build,
 and the development build this repository's `make` produces links glibc: the
-same hundred files read 3.2 MB through the first and 4.4 MB through the
+same hundred files read 2.4 MB through the first and 3.7 MB through the
 second, most of the difference being a mapped libc and its loader that the
 shipping image does not have at all.
 
 | | peak RSS |
 | --- | ---: |
-| 1 file, everything stock | 1.9 MB |
-| 25 files | 2.6 MB |
-| 100 files | 3.2 MB |
+| 1 file, everything stock | 1.8 MB |
+| 25 files | 2.1 MB |
+| 100 files | 2.4 MB |
 | 25 files, `inflight_per_file` 1024 → 8192 | +0.1 MB |
-| 25 files, `max_records` 2048 → 32768 | +4.7 MB |
-| 25 files, `batch_entries` 1000 → 10000, `batch_bytes` 1MB → 8MB | +0.6 MB |
+| 25 files, `max_records` → 32768 | +5.0 MB |
+| 25 files, `batch_entries` 1000 → 10000, `batch_bytes` 1MB → 8MB | +4.0 MB |
 
-The batch is a large *allocation* and barely any resident memory: it is
-calloc'd and the pages are faulted in only as they are touched, so a sink
-that never builds an eight-megabyte batch never pays for one. Raising it for
-throughput costs address space, not footprint.
+The queue is what the last two rows are, in both. Every record in a sink's
+queue is bytes that have been read and not yet handed over, and a queue is
+filled: twenty-five files that are behind have 25,600 lines they are allowed
+to have in flight between them. It is a smoothing buffer and not a backlog --
+when it fills, the tailer stops reading and the kubelet's files hold the
+rest, which is where a backlog belongs -- so all it has to hold is the batch
+that gathers while another is out, and left alone that is what it is: as deep
+as one of its sink's batches, in records and in bytes. Less caps the batch at
+the queue's own depth: at `max_records: 512` the same work took 3,132 pushes
+averaging 510 entries where the queue left alone took 1,600 of a thousand.
+More is read ahead of a sink that goes no faster for it. And a batch ten
+times the size is a queue ten times as deep, which is the last row; the
+request buffer a larger batch needs is a large *allocation* and barely any
+resident memory, faulted in only as it is used.
 
-`max_records` is the one that is not like that, because every record in a
-sink's queue is bytes that have been read and not yet handed over -- and a
-deeper queue is filled: twenty-five files that are behind have 25,600 lines
-they are allowed to have in flight between them. The queue
-is a smoothing buffer and not a backlog: when it fills, the tailer stops
-reading and the kubelet's files hold the rest, which is where a backlog
-belongs. So its depth only has to cover a hiccup. It is worth keeping clear of
-`batch_entries` -- a queue shallower than a batch caps the batch at its own
-depth, and at 512 the same work took 393 pushes averaging 508 entries where
-2048 took 201 averaging 994, the same as 8192 did.
+The bytes are what matter when lines are long. Twenty containers writing
+5,000 lines of eight kilobytes a second between them -- stack traces -- into
+a sink that takes half of that: 5.1 MB at the peak with the queue left alone,
+and 20.1 MB with `queue_records: 2048` and `queue_bytes: 16MB` set, for the
+same lines delivered. Setting the depth is asking for that: a queue whose
+`queue_records`, or `buffer.max_records`, is set and whose bytes are not is
+bounded at 16 MB, so that a queue somebody deepened is not cut back to a
+batch behind their back.
 
 `inflight_per_file` is the other one that buys two things at once: it bounds
-how many records one file may have unacknowledged, and that is one of the two
+how many records one file may have unacknowledged, and that is one of the
 things bounding how much of that file is worth reading at a time -- see below.
 
-What does *not* move it any more is `read_chunk`:
+What does *not* move it is `read_chunk`:
 
 | `read_chunk` | peak RSS | throughput |
 | ---: | ---: | ---: |
-| 4KB | 2.9 MB | 1,081,000 lines/CPU-s |
-| 16KB | 3.0 MB | 1,081,000 |
-| 64KB (default) | 3.1 MB | 1,159,000 |
-| 256KB | 3.0 MB | 1,088,000 |
+| 4KB | 2.5 MB | 1,250,000 lines/CPU-s |
+| 16KB | 2.5 MB | 1,194,000 |
+| 64KB (default) | 2.4 MB | 1,222,000 |
+| 256KB | 2.4 MB | 1,240,000 |
 
-Flat across a sixty-four-fold range, in both columns. It did not use to be:
-the same table read 6.1, 6.1, 10.3 and 10.3 MB before reads were sized
-against what could be emitted, and 4.4 to 29.2 MB before that. What changed is
-below.
+Flat across a sixty-four-fold range, in both columns, because a read is sized
+to what can be *emitted* and not to what a chunk holds: the smallest of the
+room left in that file's in-flight ring, the room left in the emptiest sink
+queue, and this file's share of that room among the files that have something
+to read -- times whatever a line of that file has been weighing. A read that
+arrives with somewhere for every line to go leaves no remainder to hold.
 
-**Why a read used to cost anything once it had been split.** A line the
-pipeline refuses -- because that file has its `inflight_per_file` records
-outstanding, or a sink queue is full -- stops the split where it is, and what
-is left of the chunk it arrived in waits in that file's own buffer. It is kept
-rather than seeked back over, because re-reading it behind a slow sink doubled
-the reads. So a backed-up file held a remainder, every backed-up file held one
-at the same time, and on a node tracking hundreds of them that was most of
-what the agent was carrying.
+A read sized any other way does. A line the pipeline refuses -- because that
+file has its `inflight_per_file` records outstanding, or a sink queue is full
+-- stops the split where it is, and what is left of the chunk it arrived in
+waits in that file's own buffer. It is kept rather than seeked back over,
+because re-reading it behind a slow sink doubles the reads. So a backed-up
+file holds a remainder, every backed-up file holds one at the same time, and
+on a node tracking hundreds of them that is most of what an agent carries.
 
-A read is now sized to what can be *emitted* rather than to what a chunk
-holds: the smaller of the room left in that file's in-flight ring and the room
-left in the emptiest sink queue, times whatever a line of that file has been
-weighing. A read that arrives with somewhere for every line to go leaves no
-remainder to hold.
+All three are needed, and they are about different things. The ring is per
+file, and it is what says no when one container outruns the rest. A sink
+queue is shared, and it is what says no when the *destination* is behind --
+the state where every file's ring has room and every file is refused anyway.
+The share is what keeps the room in that queue from going to whichever file
+a pass reaches first: a queue's worth to one file is a thousand lines in
+flight for it and a ring to count them, for every busy file in its turn,
+where a few dozen lines from each fill the same batch. Never less than
+sixty-four lines to a file, so that a share is not a system call for a
+handful.
 
-Both halves are needed, and they refuse for different reasons. The ring is per
-file, and it is what says no when one container outruns the rest. A sink queue
-is shared, and it is what says no when the *destination* is behind -- the
-state where every file's ring has room and every file is refused anyway, which
-is exactly when a remainder per file is the whole of what the agent is
-carrying.
-
-`read_chunk` still decides how many `read(2)` calls the same bytes arrive in
--- 83,625 at 4KB against 24,184 at the default, for the same 242 MB -- and it
-cannot be changed by a reload, since the buffer is already sized, so it takes
-a restart. It is no longer a memory setting.
+`read_chunk` still decides the most one `read(2)` brings -- 105,574 calls at
+4KB against 56,000 at the default, for the same 242 MB -- and it cannot be
+changed by a reload, since the buffer is already sized, so it takes a
+restart. It is not a memory setting.
 
 ### What is left is the allocator, not the settings
 

@@ -517,6 +517,97 @@ static void test_inflight_follows_the_sinks(void)
         config_free(said);
 }
 
+/* How deep a sink's queue is, when nothing says: one of its batches -- a
+ * queue of n slots holds n - 1 records, so one more than the batch. Said,
+ * for every sink or for one, it is what was said. */
+static void test_queue_follows_the_batch(void)
+{
+    static const struct {
+        const char *text;
+        uint32_t    want;
+    } cases[] = {
+        { "input: { pods_dir: /a }\n", 1001 },
+        { LOKI_SINK(""), 1001 },
+        { LOKI_SINK(", batch_entries: 5000"), 5001 },
+        { LOKI_SINK(", batch_entries: 4"), 16 },
+        /* Batches in flight are the lanes' to hold, not the queue's. */
+        { LOKI_SINK(", batches_in_flight: 4"), 1001 },
+        { "buffer: { max_records: 8192 }\n" LOKI_SINK(""), 8192 },
+        { "buffer: { max_records: 8192 }\n" LOKI_SINK(", batch_entries: 5000"), 8192 },
+        { "buffer: { max_records: 8192 }\n" LOKI_SINK(", queue_records: 64"), 64 },
+        { LOKI_SINK(", queue_records: 64, batch_entries: 5000"), 64 },
+        { "buffer: { max_records: 4096 }\n", 4096 },
+    };
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        config *c = load(cases[i].text);
+        CHECK(c != nullptr);
+        if (!c)
+            continue;
+        CHECK_U64(c->sinks[0].queue_records, cases[i].want);
+        config_free(c);
+    }
+
+    /* And in bytes, which is what bounds a queue of long lines. */
+    static const struct {
+        const char *text;
+        uint64_t    want;
+    } bytes[] = {
+        { "input: { pods_dir: /a }\n", 1u << 20 },
+        { LOKI_SINK(""), 1u << 20 },
+        { LOKI_SINK(", batch_bytes: 256KB"), 256u << 10 },
+        { LOKI_SINK(", batch_bytes: 4KB"), 4096 },
+        { "buffer: { max_bytes: 32MB }\n" LOKI_SINK(""), 32u << 20 },
+        { "buffer: { max_bytes: 32MB }\n", 32u << 20 },
+        { "buffer: { max_bytes: 32MB }\n" LOKI_SINK(", queue_bytes: 2MB"), 2u << 20 },
+        { LOKI_SINK(", queue_bytes: 2MB, batch_bytes: 256KB"), 2u << 20 },
+        /* A queue somebody deepened is not cut back to a batch's bytes. */
+        { "buffer: { max_records: 32768 }\n" LOKI_SINK(""), 16u << 20 },
+        { "buffer: { max_records: 32768 }\n", 16u << 20 },
+        { LOKI_SINK(", queue_records: 32768, batch_bytes: 256KB"), 16u << 20 },
+    };
+    for (size_t i = 0; i < _Countof(bytes); i++) {
+        config *c = load(bytes[i].text);
+        CHECK(c != nullptr);
+        if (!c)
+            continue;
+        CHECK_U64(c->sinks[0].queue_bytes, bytes[i].want);
+        config_free(c);
+    }
+
+    /* A reload that changes the batch is refused for the batch, not for the
+     * queue that moved with it; one that changes the queue, for the queue. */
+    static const struct {
+        const char *cur, *next, *says;
+    } reloads[] = {
+        { LOKI_SINK(""), LOKI_SINK(", batch_entries: 2000"),
+          "sink l: batch_entries cannot be changed" },
+        { LOKI_SINK(""), LOKI_SINK(", batch_bytes: 2MB"),
+          "sink l: batch_bytes cannot be changed" },
+        { LOKI_SINK(""), LOKI_SINK(", queue_bytes: 2MB"),
+          "sink l: queue_bytes cannot be changed" },
+        { LOKI_SINK(""), LOKI_SINK(", queue_records: 4096"),
+          "sink l: queue_records cannot be changed" },
+        { LOKI_SINK(""), "buffer: { max_records: 4096 }\n" LOKI_SINK(""),
+          "sink l: queue_records cannot be changed" },
+    };
+    for (size_t i = 0; i < _Countof(reloads); i++) {
+        config *cur  = load(reloads[i].cur);
+        config *next = load(reloads[i].next);
+        CHECK(cur != nullptr && next != nullptr);
+        if (cur && next) {
+            char err[CONFIG_ERROR_MAX] = "";
+            CHECK(!config_reload_ok(cur, next, err, sizeof(err)));
+            if (!strstr(err, reloads[i].says))
+                test_failf(__FILE__, __LINE__, "reload %zu refused with \"%s\", not \"%s\"", i,
+                           err, reloads[i].says);
+        }
+        if (cur)
+            config_free(cur);
+        if (next)
+            config_free(next);
+    }
+}
+
 static void test_range_checks(void)
 {
     reject("input:\n  read_chunk: 16\n", "between");
@@ -1971,6 +2062,7 @@ void suite_config(void)
     test_run("config/read-interval", test_read_interval);
     test_run("config/batches-in-flight", test_batches_in_flight);
     test_run("config/inflight-follows-the-sinks", test_inflight_follows_the_sinks);
+    test_run("config/queue-follows-the-batch", test_queue_follows_the_batch);
     test_run("config/sink-and-route-errors", test_sink_and_route_errors);
     test_run("config/loki-sink", test_loki_sink);
     test_run("config/text-parsing", test_text_parsing_section);

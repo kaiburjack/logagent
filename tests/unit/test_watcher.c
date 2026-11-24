@@ -65,6 +65,9 @@ typedef struct {
     /* Whether the watcher is given an input filter and a routing check to
      * ask: the two below, which answer for the one container there is. */
     bool filtered;
+    /* How many entries there is room for downstream, all told; what
+     * room_left() answers from. */
+    int room;
     struct {
         source  *src;
         uint64_t seq;
@@ -1119,6 +1122,89 @@ static void test_first_run_at_beginning_reads_everything(void)
     env_done(&v);
 }
 
+static uint32_t room_left(void *ud)
+{
+    const env *v = ud;
+    return v->room > v->n ? (uint32_t)(v->room - v->n) : 0;
+}
+
+static int said_by(const env *v, const char *container)
+{
+    int n = 0;
+    for (int i = 0; i < v->n; i++)
+        n += strcmp(v->ctr[i], container) == 0;
+    return n;
+}
+
+/* What there is room for downstream is shared among the files that have
+ * something to read. Two containers each a hundred and twenty lines behind,
+ * and room for a hundred and twenty-eight: each gets its half in the same
+ * pass, where the file the pass reached first used to take all it had and
+ * leave the other eight. A file on its own is not held to a share at all,
+ * and a file with nothing to read is not counted among those sharing. */
+static void test_room_is_shared(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    char side[320], idle[320];
+    make_log(&v, "sidecar", side, sizeof(side));
+    make_log(&v, "idle", idle, sizeof(idle));
+
+    /* A few lines first, so that each file's line length is known: a share
+     * is counted in lines and read in bytes. */
+    append_lines(v.log, "app", 1, 8);
+    append_lines(side, "side", 1, 8);
+    append_lines(idle, "idle", 1, 8);
+    env_open(&v, false);
+    v.room = SINK_MAX;
+    watcher_set_room(v.w, room_left, &v);
+    pump(&v);
+    CHECK_U64(v.n, 24);
+
+    v.n = 0;
+    append_lines(v.log, "app", 9, 128);
+    append_lines(side, "side", 9, 128);
+    loop_run_once(v.loop, 50);
+    (void)watcher_work(v.w);
+    CHECK_U64(v.n, SINK_MAX);
+    int app = said_by(&v, "app"), sidecar = said_by(&v, "sidecar");
+    CHECK(app >= 48 && app <= 80);
+    CHECK(sidecar >= 48 && sidecar <= 80);
+    CHECK_U64(said_by(&v, "idle"), 0);
+
+    /* One file with something to read has all the room there is. */
+    v.n = 0;
+    while (watcher_work(v.w))
+        ;
+    v.n = 0;
+    append_lines(v.log, "app", 129, 248);
+    loop_run_once(v.loop, 50);
+    (void)watcher_work(v.w);
+    CHECK_U64(said_by(&v, "app"), 120);
+
+    /* A share is never a handful of lines: three files behind and room for
+     * a hundred and twenty-eight is two reads of sixty-four, not three of
+     * forty-odd, and the third file's turn is the next pass. */
+    v.n = 0;
+    while (watcher_work(v.w))
+        ;
+    v.n = 0;
+    append_lines(v.log, "app", 249, 368);
+    append_lines(side, "side", 129, 248);
+    append_lines(idle, "idle", 9, 128);
+    loop_run_once(v.loop, 50);
+    (void)watcher_work(v.w);
+    CHECK_U64(v.n, SINK_MAX);
+    /* A share is lines counted in bytes, so near enough sixty-four: what the
+     * first two leave over is a line or two for the third. */
+    int got[3] = { said_by(&v, "app"), said_by(&v, "sidecar"), said_by(&v, "idle") };
+    int least  = LA_MIN(got[0], LA_MIN(got[1], got[2]));
+    CHECK(least <= 8);
+    CHECK(got[0] + got[1] + got[2] - least >= 120);
+    env_done(&v);
+}
+
 /* How far behind the reading is, in bytes of file. A file whose lines cannot
  * be taken -- sixty-four in flight and none acknowledged -- is behind by
  * everything after them, and by more as more is written; when the sinks
@@ -1220,4 +1306,5 @@ void suite_watcher(void)
              test_without_an_interval_every_line_is_read_at_once);
     test_run("watcher/freed-while-not-listening", test_freed_while_not_listening);
     test_run("watcher/how-far-behind", test_how_far_behind);
+    test_run("watcher/room-is-shared", test_room_is_shared);
 }

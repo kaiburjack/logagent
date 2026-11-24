@@ -140,6 +140,24 @@ void tailer_set_multiline(tailer *t, tailer_rule_fn fn, void *ud);
 /* Where to ask how much the emit path will take. */
 void tailer_set_room(tailer *t, tailer_room_fn fn, void *ud);
 
+/* The least a file's share of a pass is, in lines: below this a read is a
+ * system call for a handful of lines. */
+static constexpr uint32_t TAILER_SHARE_MIN = 64;
+
+/* How many bytes of `src` to read in a pass that `among` files have something
+ * to read in: an equal part of the records there is room for downstream, in
+ * this file's own bytes to a line. One file on its own may take all of it,
+ * and is not limited here at all.
+ *
+ * Without it the room goes to whichever file the pass reaches first, a queue
+ * at a time: every busy file in turn has a thousand lines in flight where
+ * ten each would have filled the same batches, and a file's in-flight ring
+ * is as large as the most it has had in flight. On a node of a hundred busy
+ * containers behind a sink that cannot keep up, that is most of a megabyte
+ * of rings for nothing. Shared, a batch is made of every file's lines, each
+ * file holds a few dozen, and no file waits a hundred turns for its own. */
+size_t tailer_share(const tailer *t, const source *src, uint32_t among);
+
 /* Whether to label this tailer's counters with the application and container
  * they belong to. See enrich.workload_metrics. */
 void tailer_set_workload_labels(tailer *t, bool on);

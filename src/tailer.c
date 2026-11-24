@@ -532,6 +532,16 @@ static size_t mean_line_bytes(const source *src)
     return mean < 16 ? 16 : mean;
 }
 
+size_t tailer_share(const tailer *t, const source *src, uint32_t among)
+{
+    if (!t->room || among < 2)
+        return SIZE_MAX;
+    uint32_t lines = t->room(t->room_ud) / among;
+    if (lines < TAILER_SHARE_MIN)
+        lines = TAILER_SHARE_MIN;
+    return (size_t)lines * mean_line_bytes(src);
+}
+
 static bool handle_line(tailer *t, source *src, const char *line, size_t len, uint64_t end_offset,
                         bool cut)
 {

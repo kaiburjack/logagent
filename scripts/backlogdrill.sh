@@ -87,6 +87,7 @@ while [ "$(date +%s)" -lt $deadline ]; do
     [ "$sent" -ge "$TOTAL" ] && break
 done
 
+pushes=$(printf '%s\n' "$m" | awk '/^logagent_loki_pushes_total/{s+=$2} END{printf "%d", s+0}')
 hwm=$(awk '/^VmHWM/{print $2}' /proc/$PID/status)
 ticks=$(awk '{print $14 + $15}' /proc/$PID/stat)
 reads=$(awk -F': ' '/^syscr/{print $2}' /proc/$PID/io 2>/dev/null || echo 0)
@@ -94,9 +95,13 @@ rchar=$(awk -F': ' '/^rchar/{print $2}' /proc/$PID/io 2>/dev/null || echo 0)
 hz=$(getconf CLK_TCK)
 
 awk -v n="$N" -v c="${CHUNK:-default}" -v hwm="$hwm" -v t="$ticks" -v hz="$hz" \
-    -v sent="$sent" -v tot="$TOTAL" -v reads="$reads" -v rchar="$rchar" \
+    -v sent="$sent" -v tot="$TOTAL" -v reads="$reads" -v rchar="$rchar" -v pushes="$pushes" \
   'BEGIN{
      cpu = t / hz;
-     printf "files=%-4s read_chunk=%-8s peak RSS=%7.2f MB  %9d lines/CPU-s  reads=%-7d  read=%.1f MB  delivered=%d/%d\n",
+     printf "files=%-4s read_chunk=%-8s peak RSS=%7.2f MB  %9d lines/CPU-s  reads=%-7d  read=%.1f MB  delivered=%d/%d",
             n, c, hwm/1024, (cpu > 0 ? sent/cpu : 0), reads, rchar/1048576, sent, tot;
+     # How full the batches were: a queue that cannot hold one caps them.
+     if (pushes > 0)
+         printf "  pushes=%d of %d", pushes, sent / pushes;
+     printf "\n";
    }'
