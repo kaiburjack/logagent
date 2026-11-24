@@ -7253,7 +7253,8 @@ static void scenario_gcp_says_why_it_retries(void)
 
     write_lines(log, 3, "this has to survive a 503");
     CHECK(it_stub_wait_requests(&g.api, 2, 10000));
-    CHECK(agent_logged(&e, "sink gcp: attempt 1 for 3 entr(ies) failed (HTTP 503)", 5000));
+    CHECK(agent_logged(&e, "sink gcp: attempt 1 for 3 entr(ies) failed (HTTP 503: stub says 503)",
+                       5000));
 
     it_stub_respond(&g.api, 200);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 20000));
@@ -16296,6 +16297,132 @@ static void scenario_loki_label_value_with_a_replacement_character(void)
     env_done(&e);
 }
 
+/* Loki is sent no name without a letter or a digit in it. Such a name is in
+ * the label alphabet -- "_" is -- and Loki refuses the whole push that
+ * carries one, with a 500, for as long as it is sent: every file on the
+ * node unread behind one line. A JSON member called "_" is one; so is a key
+ * of punctuation, which folds to underscores, and a key that is one digit,
+ * which may not begin a name. The record arrives, with the names it has
+ * that are names. */
+static void scenario_loki_is_sent_no_name_without_a_letter_or_digit(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"level\":\"info\",\"msg\":\"names\",\"_\":1,\"__\":2,\"-\":3,\"+.\":4,"
+                  "\"9\":5,\"_x\":6,\"x_\":7,\"_9\":8,\"kept\":9}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1, 5000));
+
+    char   body[65536];
+    size_t blen = it_stub_last_body(&stub, body, sizeof(body));
+    CHECK(blen > 0);
+    buf keys = BUF_INIT;
+    CHECK(loki_metadata_keys(body, blen, &keys));
+
+    CHECK(has_key(&keys, "kept"));
+    CHECK(has_key(&keys, "_x"));
+    CHECK(has_key(&keys, "x_"));
+    CHECK(has_key(&keys, "_9"));
+    CHECK(!has_key(&keys, "_"));
+    CHECK(!has_key(&keys, "__"));
+    /* And none at all that is underscores alone, whatever it was folded
+     * from. */
+    int bare = 0;
+    for (size_t i = 0; i < keys.len;) {
+        size_t j = i;
+        bool   says = false;
+        for (; j < keys.len && keys.p[j] != '\n'; j++)
+            says |= keys.p[j] != '_';
+        bare += j > i && !says;
+        i = j + 1;
+    }
+    CHECK_U64((uint64_t)bare, 0);
+
+    buf_free(&keys);
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A push Loki calls invalid is not sent for ever. Loki answers such a push
+ * with a 500 and a sentence, and would answer it the same way every time:
+ * taken for an outage it was held, and everything read after it behind it.
+ * It is dropped as refused -- with Loki's sentence in the agent's log, which
+ * is otherwise in Loki's and nowhere else -- and what is written afterwards
+ * arrives. */
+static void scenario_loki_a_push_called_invalid_is_not_sent_for_ever(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 500));
+    it_stub_set_reply(&stub,
+                      "normalization for label name \"_\" resulted in invalid name \"_\"\n");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    write_lines(log, 3, "in a push Loki will not have");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"}",
+                         3, 10000));
+    it_sleep_ms(600);
+    CHECK(it_stub_requests(&stub) == 1);
+    CHECK(agent_said(&e, "Loki refused", "normalization for label name"));
+
+    it_stub_respond(&stub, 204);
+    write_lines(log, 2, "and after it");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 10000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* An attempt that failed says what the server said, and not only its status:
+ * "HTTP 500" is an outage and "HTTP 500: <a sentence>" may be a request that
+ * will never be taken, and the sentence is what tells them apart. */
+static void scenario_loki_a_failed_attempt_says_what_the_server_said(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 503));
+    it_stub_set_reply(&stub, "ingester is not ready: waiting for 15s after being ready\nmore\n");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    write_lines(log, 2, "held for a moment");
+    CHECK(it_stub_wait_requests(&stub, 2, 10000));
+    CHECK(agent_said(&e, "attempt 1 for 2 record(s) failed",
+                     "(HTTP 503: ingester is not ready: waiting for 15s after being ready)"));
+
+    it_stub_respond(&stub, 204);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 15000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_loki_structured_metadata_keys(void)
 {
     env e;
@@ -17789,7 +17916,7 @@ static void scenario_otlp_holds_a_401_with_literal_headers(void)
 
     write_lines(log, 2, "not welcome yet");
     CHECK(it_stub_wait_requests(&stub, 2, 15000));
-    CHECK(agent_logged(&e, "refused our credentials (HTTP 401)", 5000));
+    CHECK(agent_logged(&e, "refused our credentials (HTTP 401: stub says 401)", 5000));
 
     unsigned long long dropped = 1;
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
@@ -20085,6 +20212,12 @@ int main(int argc, char **argv)
     test_run("loki holds a 401", scenario_loki_holds_a_401);
     test_run("loki holds a redirect", scenario_loki_holds_a_redirect);
     test_run("loki structured metadata keys", scenario_loki_structured_metadata_keys);
+    test_run("loki is sent no name without a letter or digit",
+             scenario_loki_is_sent_no_name_without_a_letter_or_digit);
+    test_run("loki a push called invalid is not sent for ever",
+             scenario_loki_a_push_called_invalid_is_not_sent_for_ever);
+    test_run("loki a failed attempt says what the server said",
+             scenario_loki_a_failed_attempt_says_what_the_server_said);
     test_run("loki label value with a replacement character",
              scenario_loki_label_value_with_a_replacement_character);
     test_run("stdout sink flush failure", scenario_stdout_sink_flush_failure);

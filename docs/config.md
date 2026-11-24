@@ -186,6 +186,11 @@ whole `logger=... t=... level=... msg=...` string as its message and no level
 at all, which is exactly how such logs look in a viewer that does not know the
 format.
 
+A key is a name: letters, digits, `_`, `.` and `-`, with at least one letter
+or digit among them. `bytes -= n` in a program's output is a line of code and
+not a pair whose key is `-`, and is not lifted as one -- a field no
+destination can name, and one of them refuses the whole request it is in.
+
 **An access log gets the severity its status code implies.** Neither Envoy nor
 nginx writes one: `5xx` becomes `ERROR`, `4xx` becomes `WARNING`, `2xx` and
 `3xx` become `INFO`. It is done because the alternative is every access log
@@ -712,7 +717,17 @@ of the stream identity: the identity facts `labels` left out, the fields lifted
 out of the log line, the derived `severity`, and -- only when they are true --
 `truncated`, `reassembled` and `joined_lines`. Keys are folded into Loki's label alphabet (anything outside
 `[a-zA-Z0-9_]` becomes `_`), because a key Loki considers malformed fails the
-whole push rather than just itself.
+whole push rather than just itself. A key with no letter or digit left in it
+-- a JSON member called `_`, or one of punctuation that folds to that -- is in
+that alphabet and is still not a name Loki takes: it answers the push that
+carries one with a `500`, every time it is sent. Such a pair is left out, and
+`label_fields` refuses such a name when the configuration is loaded.
+
+A push Loki will never take is dropped rather than held: any `4xx` but `408`
+and `429`, and a `500` whose body says the push itself is invalid, which is
+how Loki spells that refusal. Everything else is an outage and is retried,
+and the line that says an attempt failed quotes the first line of what Loki
+answered -- `HTTP 500` alone does not tell an outage from a refusal.
 
 Structured metadata needs schema `v13` with `allow_structured_metadata: true`.
 Against an older Loki, set `structured_metadata: false`; a 400 whose body

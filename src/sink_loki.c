@@ -717,6 +717,20 @@ static bool put_metadata_raw(loki_sink *ls, const char *key, size_t key_len, con
     return put_metadata_raw_to(&ls->raw, key, key_len, val, val_len);
 }
 
+/* Whether a name has a letter or a digit in it. One that has none -- "_",
+ * "__", or anything that folds to that -- is in the label alphabet and is
+ * not a name: Loki refuses the whole push that carries it, with a 500, and
+ * goes on refusing it for as long as it is sent. A JSON member called "_"
+ * is enough, or a line of C in a container's output: "bytes -= n" reads as
+ * a pair whose key is "-". */
+static bool name_says_something(const char *k, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        if (k[i] != '_' && LABEL_BYTE[(unsigned char)k[i]] != 0)
+            return true;
+    return false;
+}
+
 static bool put_metadata(loki_sink *ls, const char *key, size_t key_len, const char *val,
                          size_t val_len)
 {
@@ -725,12 +739,17 @@ static bool put_metadata(loki_sink *ls, const char *key, size_t key_len, const c
      * "response_code" -- and then the pair is written from the record's own
      * bytes and the buffer below is never touched. The length bound is what
      * sanitize_key would have copied without truncating, so the two paths
-     * agree on every key either of them accepts. */
-    if (key_len < sizeof(safe) && key_is_label(key, key_len))
+     * agree on every key either of them accepts. One that begins with a
+     * letter has said something; only one that begins with an underscore is
+     * looked at further. */
+    if (key_len < sizeof(safe) && key_is_label(key, key_len)) {
+        if (key[0] == '_' && !name_says_something(key, key_len))
+            return true;
         return put_metadata_raw(ls, key, key_len, val, val_len);
+    }
 
     size_t safe_len = sanitize_key(key, key_len, safe, sizeof(safe));
-    if (safe_len == 0)
+    if (safe_len == 0 || !name_says_something(safe, safe_len))
         return true;
     return put_metadata_raw(ls, safe, safe_len, val, val_len);
 }
@@ -1266,6 +1285,14 @@ static void loki_done(void *ud, const http_response *r)
      * line names where the server pointed. */
     bool permanent = too_large || (r->ok && r->status >= 400 && r->status < 500 &&
                                    r->status != 429 && r->status != 408);
+    /* And a 5xx that is one in status only. Loki answers a push it finds
+     * invalid -- a label or metadata name it will not have -- with a 500
+     * and a sentence saying so, and will answer the same push the same way
+     * for ever: held for an outage, it is every file on the node unread
+     * behind one line. The sink sends no such name, so this is for the
+     * rule it does not know yet. */
+    if (r->ok && r->status >= 500 && body_mentions(r, "invalid name"))
+        permanent = true;
     if (permanent) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         /* "Some or all": Loki drops the entries it objects to -- too old,

@@ -97,6 +97,19 @@ static bool key_char(char c)
     return g_keyclass[(unsigned char)c];
 }
 
+/* Whether a run of key characters is a key: it has a letter or a digit in
+ * it. "-", "." and "_" are key characters and are not names, and a line of
+ * code in a program's output is where they turn up in front of an equals
+ * sign -- "bytes -= n", "x.=y" -- to be lifted as a field no destination
+ * can name. Nearly every key begins with a letter, which settles it. */
+static bool key_is_a_name(const char *k, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        if (k[i] != '_' && k[i] != '.' && k[i] != '-')
+            return true;
+    return false;
+}
+
 /* key=value, key="value with spaces". Anything that is not a pair is skipped
  * rather than treated as an error: a logfmt line is usually a sentence with
  * some pairs at the end. */
@@ -142,7 +155,8 @@ static uint32_t lift_logfmt(arena *scratch, parsed_line *out, const json_parse_c
         size_t key_start = i;
         while (i < len && key_char(s[i]))
             i++;
-        if (i >= len || s[i] != '=' || i == key_start) {
+        if (i >= len || s[i] != '=' || i == key_start ||
+            !key_is_a_name(s + key_start, i - key_start)) {
             /* Not a pair; skip to the next separator so a word containing no
              * '=' is not rescanned character by character. */
             while (i < len && s[i] != ' ' && s[i] != '\t')
@@ -224,7 +238,8 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
         size_t key_start = i;
         while (i < len && key_char(line[i]))
             i++;
-        if (i >= len || line[i] != '=' || i == key_start) {
+        if (i >= len || line[i] != '=' || i == key_start ||
+            !key_is_a_name(line + key_start, i - key_start)) {
             while (i < len && line[i] != ' ' && line[i] != '\t')
                 i++;
             continue;

@@ -1037,6 +1037,10 @@ static void test_loki_label_fields(void)
     reject("sinks:\n"
            "  - { name: l, type: loki, url: \"http://x:3100/p\", label_fields: [\"has-dash\"] }\n",
            "not a usable label name");
+    /* Underscores alone are in the alphabet and are not a name. */
+    reject("sinks:\n"
+           "  - { name: l, type: loki, url: \"http://x:3100/p\", label_fields: [\"__\"] }\n",
+           "needs a letter or a digit");
     reject("sinks:\n"
            "  - { name: l, type: loki, url: \"http://x:3100/p\", "
            "label_fields: [a, b, c, d, e] }\n",

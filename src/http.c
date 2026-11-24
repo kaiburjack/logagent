@@ -169,7 +169,27 @@ const char *http_response_reason(const http_response *r, char *out, size_t cap)
                  r->status, r->location ? r->location : "somewhere it did not say");
         return out;
     }
-    snprintf(out, cap, "HTTP %d", r->status);
+    /* And what the server said, as far as its first line goes: "HTTP 500"
+     * is an outage and "HTTP 500: normalization for label name ..." is a
+     * push that will never be taken, and only the second half tells them
+     * apart -- which is otherwise in the server's log and nowhere else. */
+    int n = snprintf(out, cap, "HTTP %d", r->status);
+    if (n > 0 && (size_t)n + 4 < cap && r->body && r->body_len) {
+        size_t at   = (size_t)n;
+        size_t room = cap - at - 1 < 162 ? cap - at - 1 : 162;
+        size_t put  = 0;
+        out[at++]   = ':';
+        out[at++]   = ' ';
+        for (size_t i = 0; i < r->body_len && put + 2 < room; i++) {
+            unsigned char c = (unsigned char)r->body[i];
+            if (c == '\n' || c == '\r')
+                break;
+            out[at + put++] = c < 0x20 || c == 0x7f ? ' ' : (char)c;
+        }
+        if (put == 0)
+            at -= 2;
+        out[at + put] = '\0';
+    }
     return out;
 }
 

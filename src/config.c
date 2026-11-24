@@ -378,9 +378,11 @@ static bool bind_label_fields(binder *b, yaml_node *map, const char *path, sink_
             berr(b, item->line, "%s entries must be field names", path);
             return false;
         }
+        bool says_something = false;
         for (const char *c = name; *c; c++) {
             bool ok = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || *c == '_' ||
                       (c != name && *c >= '0' && *c <= '9');
+            says_something |= ok && *c != '_';
             if (!ok) {
                 berr(b, item->line,
                      "%s: \"%s\" is not a usable label name; use letters, digits and "
@@ -388,6 +390,14 @@ static bool bind_label_fields(binder *b, yaml_node *map, const char *path, sink_
                      path, name);
                 return false;
             }
+        }
+        /* Underscores alone are in the alphabet and are not a name: Loki
+         * refuses every push that carries one as a label. */
+        if (!says_something) {
+            berr(b, item->line,
+                 "%s: \"%s\" is not a usable label name; it needs a letter or a digit", path,
+                 name);
+            return false;
         }
         /* A stream label can only be named once. Loki rejects a push whose
          * label set repeats a name, so a lifted field colliding with one of

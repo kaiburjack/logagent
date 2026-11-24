@@ -131,6 +131,40 @@ static void test_logfmt_repeated_key(void)
     CHECK(field_is(&pl, "aZc", "3"));
 }
 
+/* A key is a name: it has a letter or a digit in it. A dash, a dot and an
+ * underscore are key characters and are not keys, and where they stand in
+ * front of an equals sign is a line of code in a program's output --
+ * "bytes -= n" -- which is not a pair. Lifted, it is a field called "-" that
+ * no destination can name, and one of them refuses the whole request it
+ * arrives in. */
+static void test_logfmt_a_key_is_a_name(void)
+{
+    parsed_line pl = run(TEXT_LOGFMT,
+                         "    q->bytes -= record_footprint(r); _=y .=x --=z kept=1 -v=2 _a=3");
+    CHECK(pl.matched);
+    CHECK_U64(pl.field_count, 3);
+    CHECK(field_is(&pl, "kept", "1"));
+    CHECK(field_is(&pl, "-v", "2"));
+    CHECK(field_is(&pl, "_a", "3"));
+    size_t len;
+    CHECK(field(&pl, "-", &len) == nullptr);
+    CHECK(field(&pl, "_", &len) == nullptr);
+    CHECK(field(&pl, ".", &len) == nullptr);
+    CHECK(field(&pl, "--", &len) == nullptr);
+
+    /* With nothing else on it, such a line is not logfmt at all. */
+    pl = run(TEXT_LOGFMT, "    q->bytes -= record_footprint(r);");
+    CHECK(!pl.matched);
+    CHECK_U64(pl.field_count, 0);
+
+    /* The same in the pairs that trail another format's line. */
+    pl = run(TEXT_GO, "2026/08/22 13:20:12 INFO queue deep: n -= 4 ._=1 component=store");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "component", "store"));
+    CHECK(field(&pl, "-", &len) == nullptr);
+    CHECK(field(&pl, "._", &len) == nullptr);
+}
+
 /* A line copied out of the Grafana running in the development cluster. Its
  * timestamp key is "t", its level is a pair, and everything else is context --
  * which is exactly the shape a viewer needs to be told about. */
@@ -2234,6 +2268,7 @@ void suite_text(void)
     test_run("text/spring-decline-leaves-no-trace", test_spring_decline_leaves_no_trace);
     test_run("text/logfmt", test_logfmt);
     test_run("text/logfmt-repeated-key", test_logfmt_repeated_key);
+    test_run("text/logfmt-a-key-is-a-name", test_logfmt_a_key_is_a_name);
     test_run("text/long-field-cut-on-boundary", test_long_field_is_cut_on_a_boundary);
     test_run("text/logfmt-grafana", test_logfmt_grafana);
     test_run("text/istio-operational", test_istio_operational_line);
