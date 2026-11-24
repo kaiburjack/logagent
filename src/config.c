@@ -1376,22 +1376,46 @@ static uint32_t queue_for_batch(uint32_t batch_entries)
     return batch_entries + 1 < 16 ? 16 : batch_entries + 1;
 }
 
-/* The byte bound of a queue whose depth was set and whose bytes were not: a
- * queue somebody deepened is not cut back to a batch behind their back. It
- * is what sixteen megabytes of eight-kilobyte lines comes to at the depth
- * people set. */
+uint32_t sink_batch_entries(const sink_config *s)
+{
+    if (s->type && strcmp(s->type, "cloud_logging") == 0 &&
+        s->batch_entries > CLOUD_LOGGING_MAX_ENTRIES)
+        return CLOUD_LOGGING_MAX_ENTRIES;
+    return s->batch_entries;
+}
+
+uint64_t sink_batch_bytes(const sink_config *s)
+{
+    /* Half the request: the sink leaves the rest for the framing around the
+     * entries. */
+    if (s->type && strcmp(s->type, "cloud_logging") == 0 &&
+        s->batch_bytes > CLOUD_LOGGING_MAX_REQUEST / 2)
+        return CLOUD_LOGGING_MAX_REQUEST / 2;
+    return s->batch_bytes;
+}
+
+/* The byte bound of a queue that was made deeper than a batch and whose
+ * bytes were not set: a queue somebody deepened is not cut back to a batch
+ * behind their back. It is what sixteen megabytes of eight-kilobyte lines
+ * comes to at the depth people set -- and never less than a batch, or the
+ * depth would have been raised to hold batches the bytes then refuse. */
 static constexpr uint64_t QUEUE_BYTES_WHEN_DEEPENED = 16u * 1024u * 1024u;
 
 /* A sink's queue, once its batch is known. Nothing set: one batch, in
- * records and in bytes. Depth set, bytes not: the depth, and the bound
- * above. Bytes set, depth not: those bytes, and a batch of records. */
+ * records and in bytes. A depth set above a batch, and no bytes: the depth,
+ * and the bound above. A depth set at or below a batch is a queue no deeper
+ * than it would have been, and keeps a batch's bytes. Bytes set, depth not:
+ * those bytes, and a batch of records. */
 static void settle_queue(sink_config *s)
 {
-    bool deepened = s->queue_records != 0;
+    uint32_t batch    = queue_for_batch(sink_batch_entries(s));
+    uint64_t bytes    = sink_batch_bytes(s);
+    bool     deepened = s->queue_records > batch;
     if (!s->queue_records)
-        s->queue_records = queue_for_batch(s->batch_entries);
+        s->queue_records = batch;
     if (!s->queue_bytes)
-        s->queue_bytes = deepened ? QUEUE_BYTES_WHEN_DEEPENED : s->batch_bytes;
+        s->queue_bytes = deepened && bytes < QUEUE_BYTES_WHEN_DEEPENED ? QUEUE_BYTES_WHEN_DEEPENED
+                                                                      : bytes;
 }
 
 static bool bind_sinks(binder *b, yaml_node *root)
@@ -2039,7 +2063,8 @@ config *config_defaults(void)
      * lines in a hundred more and hold a quarter and three quarters of a
      * megabyte more while they do. A configuration that does not set it
      * gets it from its sinks: see inflight_from_sinks(). */
-    c->input.inflight_per_file = INFLIGHT_PER_FILE_MIN_DEFAULT;
+    c->input.inflight_per_file   = INFLIGHT_PER_FILE_MIN_DEFAULT;
+    c->input.inflight_from_sinks = true;
     c->input.scan_interval_ms  = 10000;
     /* Short against anything a reader of logs would notice -- a sink holds a
      * batch for a second before sending it -- and long against the time
@@ -2196,7 +2221,8 @@ static uint32_t inflight_from_sinks(const config *c)
 {
     uint64_t most = INFLIGHT_PER_FILE_MIN_DEFAULT;
     for (uint32_t i = 0; i < c->sink_count; i++) {
-        uint64_t carries = (uint64_t)c->sinks[i].batch_entries * c->sinks[i].batches_in_flight;
+        uint64_t carries =
+            (uint64_t)sink_batch_entries(&c->sinks[i]) * c->sinks[i].batches_in_flight;
         if (carries > most)
             most = carries;
     }
@@ -2250,10 +2276,11 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
         c->json.max_line_bytes = c->input.max_line_bytes;
         /* The key lists are final from here on. */
         parse_config_index(&c->json);
-        if (!c->input.inflight_per_file) {
-            c->input.inflight_per_file   = inflight_from_sinks(c);
-            c->input.inflight_from_sinks = true;
-        }
+        /* Said one way or the other: the defaults this began from say it
+         * follows the sinks, and a file that sets it does not. */
+        c->input.inflight_from_sinks = !c->input.inflight_per_file;
+        if (c->input.inflight_from_sinks)
+            c->input.inflight_per_file = inflight_from_sinks(c);
     }
 
     const char *unknown_key = nullptr;

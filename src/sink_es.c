@@ -1065,8 +1065,13 @@ static bool es_tick(sink *s, uint64_t now_ms)
     }
 
     if (es->state == ES_BACKOFF) {
-        if (now_ms < es->next_try_ms)
+        if (now_ms < es->next_try_ms) {
+            /* The timer runs on the loop's clock and this on its own: woken
+             * a few milliseconds early, ask again for the rest, or the retry
+             * waits for whatever wakes the loop next. */
+            arm_timer(es, es->next_try_ms - now_ms);
             return false;
+        }
         /* and fall through to encode and send what is left */
     } else {
         while (es->rec_count < es->batch_entries && es->rec_bytes < es->batch_bytes) {
@@ -1122,13 +1127,15 @@ static bool es_tick(sink *s, uint64_t now_ms)
         metric_inc(s->m.errors);
         sink_dropped(s, SINK_DROP_UNENCODABLE, es->rec_count);
         batch_release(es);
-        es->state = ES_IDLE;
+        es->state   = ES_IDLE;
+        es->attempt = 0;
         return false;
     }
     if (es->enc_count == 0) {
         /* Every document in hand was oversized and has been dropped and
          * counted; there is nothing to post. */
-        es->state = ES_IDLE;
+        es->state   = ES_IDLE;
+        es->attempt = 0;
         return false;
     }
     /* Compressed here rather than in send_batch, because this is the one place
@@ -1142,7 +1149,8 @@ static bool es_tick(sink *s, uint64_t now_ms)
             metric_inc(s->m.errors);
             sink_dropped(s, SINK_DROP_UNENCODABLE, es->rec_count);
             batch_release(es);
-            es->state = ES_IDLE;
+            es->state   = ES_IDLE;
+            es->attempt = 0;
             return false;
         }
     }
@@ -1166,7 +1174,12 @@ static void es_destroy(sink *s)
     if (es->rec_count)
         log_warn("sink %s: abandoning %u document(s) that were in flight", s->name,
                  es->rec_count);
-    batch_release(es);
+    /* Abandoned, not released: these reached nothing, and releasing a
+     * record is acknowledging it -- the position would move past lines
+     * nobody has. */
+    for (uint32_t i = 0; i < es->rec_count; i++)
+        record_abandon(es->recs[i]);
+    es->rec_count = 0;
 
     if (es->timer)
         loop_timer_cancel(es->loop, es->timer);
@@ -1200,7 +1213,8 @@ static bool es_quiet(const sink *s)
 
 static bool es_retrying(const sink *s)
 {
-    return ((const es_sink *)s)->attempt > 0;
+    const es_sink *es = (const es_sink *)s;
+    return es->rec_count > 0 && es->attempt > 0;
 }
 
 static const sink_vtable ES_VTABLE = {

@@ -108,6 +108,14 @@ static void finish(http_client *hc, const http_response *r)
     http_done_fn done = hc->done;
     void        *ud   = hc->ud;
 
+    /* A verdict that arrived before the request was all sent -- a 413 or a
+     * 429 off the headers -- leaves a connection with half a request on it,
+     * and a write the transport still holds the arguments of. Kept, the next
+     * request's first write is refused as a different write retried, and
+     * that request fails for no fault of its own. */
+    if (hc->sent < hc->head.len + hc->body_len)
+        hc->close_after = true;
+
     reset_request(hc);
     if (hc->close_after)
         http_disconnect(hc);

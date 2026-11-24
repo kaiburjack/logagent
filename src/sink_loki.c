@@ -1300,8 +1300,13 @@ static bool loki_tick(sink *s, uint64_t now_ms)
         return false;
     }
     if (ls->state == LOKI_BACKOFF) {
-        if (now_ms < ls->next_try_ms)
+        if (now_ms < ls->next_try_ms) {
+            /* The timer runs on the loop's clock and this on its own: woken
+             * a few milliseconds early, ask again for the rest, or the retry
+             * waits for whatever wakes the loop next. */
+            arm_timer(ls, ls->next_try_ms - now_ms);
             return false;
+        }
         send_batch(ls, now_ms);
         return false;
     }
@@ -1432,7 +1437,12 @@ static void loki_destroy(sink *s)
 
     if (ls->rec_count)
         log_warn("sink %s: abandoning %u record(s) that were in flight", s->name, ls->rec_count);
-    batch_release(ls);
+    /* Abandoned, not released: these reached nothing, and releasing a
+     * record is acknowledging it -- the position would move past lines
+     * nobody has. */
+    for (uint32_t i = 0; i < ls->rec_count; i++)
+        record_abandon(ls->recs[i]);
+    ls->rec_count = 0;
 
     if (ls->timer)
         loop_timer_cancel(ls->loop, ls->timer);
@@ -1466,7 +1476,22 @@ static bool loki_quiet(const sink *s)
 
 static bool loki_retrying(const sink *s)
 {
-    return ((const loki_sink *)s)->attempt > 0;
+    const loki_sink *ls = (const loki_sink *)s;
+    return ls->rec_count > 0 && ls->attempt > 0;
+}
+
+/* One of several: the ceiling the first has learned. A Loki that takes less
+ * than max_push_bytes has said so to the first lane, with a refusal; a lane
+ * that starts from the configured figure has to be refused in its turn, and
+ * while it is every lane waits. The gauge is the sink's, not the lane's, so
+ * it goes back to what the first set it to. */
+static void loki_adopt(sink *s, sink *first)
+{
+    loki_sink       *ls = (loki_sink *)s;
+    const loki_sink *of = (const loki_sink *)first;
+    ls->max_push_bytes  = of->max_push_bytes;
+    ls->last_refusal_ms = of->last_refusal_ms;
+    metric_set(ls->m_ceiling, ls->max_push_bytes);
 }
 
 static const sink_vtable LOKI_VTABLE = {
@@ -1476,6 +1501,7 @@ static const sink_vtable LOKI_VTABLE = {
     .quiet    = loki_quiet,
     .flush    = loki_flush,
     .retrying = loki_retrying,
+    .adopt    = loki_adopt,
 };
 
 sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)

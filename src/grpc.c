@@ -123,6 +123,21 @@ static uint64_t retry_info_ms(const void *details, size_t len)
  * outside a small printable range, and everything else is itself. Anything
  * that is not a valid escape is kept literally, because this is a message for
  * a human in a log line and refusing to show it would help nobody. */
+bool grpc_status_parse(const char *text, int *code)
+{
+    int         n = 0;
+    const char *p = text;
+    for (; *p >= '0' && *p <= '9'; p++) {
+        n = n * 10 + (*p - '0');
+        if (n > 999)
+            return false; /* no such status */
+    }
+    if (p == text || *p != '\0')
+        return false;
+    *code = n;
+    return true;
+}
+
 static void percent_decode(char *dst, size_t cap, const char *src)
 {
     static const char HEX[] = "0123456789abcdefABCDEF";
@@ -269,14 +284,16 @@ static void on_h2_done(void *ud, const h2_response *hr)
          * it success would silently drop every record in the batch. */
         r.code    = GRPC_INTERNAL;
         r.message = "the server sent no grpc-status";
+    } else if (!grpc_status_parse(status, &r.code)) {
+        /* There, and not a status: empty, or words. Zero is what nothing
+         * parses to and zero is OK, so read as a number this would be every
+         * record in the batch counted as delivered on the word of a peer
+         * that said nothing anybody can read. */
+        r.code = GRPC_INTERNAL;
+        snprintf(gc->message, sizeof(gc->message), "the server sent grpc-status \"%.40s\"",
+                 status);
+        r.message = gc->message;
     } else {
-        r.code = 0;
-        for (const char *p = status; *p >= '0' && *p <= '9'; p++) {
-            r.code = r.code * 10 + (*p - '0');
-            if (r.code > 999)
-                break; /* no such status; stop before an int overflows */
-        }
-
         const char *msg = h2_header_last(hr, "grpc-message");
         if (msg) {
             percent_decode(gc->message, sizeof(gc->message), msg);

@@ -64,6 +64,12 @@ typedef struct {
     char                    err[CONN_ERR_MAX];
     uint64_t                expires_ms;
     bool                    used;
+    /* Connections established to this address right now. While there is one
+     * the address is known to be good, whatever its age: asking again would
+     * stop the loop to be told what a working connection already says --
+     * and the connections opened beside a working one are opened when the
+     * load is rising, which is the worst moment to stop it. */
+    unsigned                live;
 } dns_entry;
 
 static dns_entry g_dns[DNS_CACHE_SIZE];
@@ -103,7 +109,9 @@ static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage 
     uint64_t now = now_mono_ms();
     for (unsigned i = 0; i < DNS_CACHE_SIZE; i++) {
         dns_entry *e = &g_dns[i];
-        if (!e->used || e->port != port || e->expires_ms <= now || strcmp(e->host, host) != 0)
+        if (!e->used || e->port != port || strcmp(e->host, host) != 0)
+            continue;
+        if (e->expires_ms <= now && !(e->live && e->addr_len))
             continue;
         if (e->addr_len) {
             *out     = e->addr;
@@ -135,9 +143,25 @@ static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage 
     if (spent >= DNS_SLOW_MS)
         log_warn("dns: resolving %s took %" PRIu64 "ms, blocking the event loop", host, spent);
 
-    dns_entry *e = &g_dns[g_dns_next++ % DNS_CACHE_SIZE];
-    str_copy(e->host, sizeof(e->host), host);
-    e->port = port;
+    /* The entry for this name if there is one, so that a name has one entry
+     * and the connections counted on it are counted in one place; otherwise
+     * the next in turn that no connection is counted on. */
+    dns_entry *e = nullptr;
+    for (unsigned i = 0; i < DNS_CACHE_SIZE && !e; i++)
+        if (g_dns[i].used && g_dns[i].port == port && strcmp(g_dns[i].host, host) == 0)
+            e = &g_dns[i];
+    for (unsigned tries = 0; tries < DNS_CACHE_SIZE && !e; tries++) {
+        dns_entry *next = &g_dns[g_dns_next++ % DNS_CACHE_SIZE];
+        if (!next->used || !next->live)
+            e = next;
+    }
+    if (!e)
+        e = &g_dns[g_dns_next++ % DNS_CACHE_SIZE];
+    if (!e->used || e->port != port || strcmp(e->host, host) != 0) {
+        str_copy(e->host, sizeof(e->host), host);
+        e->port = port;
+        e->live = 0;
+    }
     e->used = true;
 
     if (rc != 0 || !res) {
@@ -162,6 +186,14 @@ static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage 
     e->addr_len   = *out_len;
     e->expires_ms = now_mono_ms() + DNS_TTL_MS;
     return true;
+}
+
+static dns_entry *dns_entry_of(const char *host, uint16_t port)
+{
+    for (unsigned i = 0; i < DNS_CACHE_SIZE; i++)
+        if (g_dns[i].used && g_dns[i].port == port && strcmp(g_dns[i].host, host) == 0)
+            return &g_dns[i];
+    return nullptr;
 }
 
 /* ----------------------------------------------------------------- conn -- */
@@ -197,6 +229,9 @@ struct conn {
     const void *pending_ptr;
     size_t      pending_len;
 
+    /* Counted on its address's cache entry: see dns_entry.live. */
+    bool dns_held;
+
 #if LOGAGENT_HAVE_TLS
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config  ssl_conf;
@@ -206,6 +241,7 @@ struct conn {
 };
 
 LA_PRINTF(2, 3) static void fail(conn *c, const char *fmt, ...);
+static void now_ready(conn *c);
 
 static void fail(conn *c, const char *fmt, ...)
 {
@@ -419,10 +455,10 @@ static void tls_pump_handshake(conn *c)
             log_debug("conn: TLS established with %s (%s, %s, alpn %s)", c->host,
                       mbedtls_ssl_get_version(&c->ssl), mbedtls_ssl_get_ciphersuite(&c->ssl),
                       agreed);
-            c->state = CONN_READY;
+            now_ready(c);
             return;
         }
-        c->state = CONN_READY;
+        now_ready(c);
         log_debug("conn: TLS established with %s (%s, %s)", c->host,
                   mbedtls_ssl_get_version(&c->ssl), mbedtls_ssl_get_ciphersuite(&c->ssl));
         return;
@@ -531,10 +567,27 @@ void conn_free(conn *c)
     free(c);
 }
 
+/* Established: the address it reached is good for as long as this lasts. */
+static void now_ready(conn *c)
+{
+    c->state     = CONN_READY;
+    dns_entry *e = c->dns_held ? nullptr : dns_entry_of(c->host, c->port);
+    if (e && e->addr_len) {
+        e->live++;
+        c->dns_held = true;
+    }
+}
+
 void conn_close(conn *c)
 {
     if (!c)
         return;
+    if (c->dns_held) {
+        dns_entry *e = dns_entry_of(c->host, c->port);
+        if (e && e->live)
+            e->live--;
+        c->dns_held = false;
+    }
     tls_stop(c);
     if (c->in_loop && c->fd >= 0)
         loop_del_fd(c->loop, c->fd);
@@ -642,7 +695,7 @@ static void finish_connect(conn *c)
     }
 
     if (!c->tls) {
-        c->state = CONN_READY;
+        now_ready(c);
         log_debug("conn: connected to %s:%u", c->host, (unsigned)c->port);
         return;
     }

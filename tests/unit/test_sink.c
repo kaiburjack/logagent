@@ -3,6 +3,7 @@
  * integration suite; this is the common floor they stand on. */
 #include <string.h>
 
+#include "loop.h"
 #include "metrics.h"
 #include "record.h"
 #include "sink.h"
@@ -168,8 +169,76 @@ static void test_rest_is_counted_from_the_first_empty_tick(void)
     teardown();
 }
 
+/* A sink torn down with a batch in its hand has not delivered it, and must
+ * not say it has. Each of the four network sinks, pointed at a port nothing
+ * listens on: three records are taken into a batch and sent nowhere, and the
+ * sink is destroyed. The file's position is where it was -- releasing a
+ * record is acknowledging it, and a position moved past lines nobody has is
+ * lines the next start never reads. */
+static void test_teardown_does_not_acknowledge(void)
+{
+    static const struct {
+        const char *type;
+        sink *(*make)(const sink_config *sc, evloop *l, const char *node);
+    } kinds[] = {
+        { "loki", sink_loki_new },
+        { "cloud_logging", sink_gcp_new },
+        { "elasticsearch", sink_es_new },
+        { "otlp", sink_otlp_new },
+    };
+    for (size_t k = 0; k < _Countof(kinds); k++) {
+        setup();
+        evloop *l = loop_new();
+        CHECK(l != nullptr);
+        sink_config sc = {
+            .name              = "gone",
+            .type              = kinds[k].type,
+            .url               = "http://127.0.0.1:9/x",
+            .metadata_endpoint = "127.0.0.1:9",
+            .project           = "p",
+            .cluster           = "c",
+            .location          = "l",
+            .index             = "logs",
+            .queue_records     = 64,
+            .queue_bytes       = 1u << 20,
+            .batch_entries     = 3,
+            .batch_bytes       = 1u << 20,
+            .batch_timeout_ms  = 1000,
+            .batches_in_flight = 1,
+            .max_push_bytes    = 3u << 20,
+            .timeout_ms        = 1000,
+            .labels            = SINK_LABEL_NAMESPACE | SINK_LABEL_POD | SINK_LABEL_CONTAINER,
+        };
+        sink *s = l ? kinds[k].make(&sc, l, "node") : nullptr;
+        CHECK(s != nullptr);
+        if (s) {
+            for (uint64_t at = 1; at <= 3; at++) {
+                record *r = make_record(at * 10);
+                CHECK(r != nullptr && sink_submit(s, r));
+            }
+            CHECK_U64(g_src->safe_offset, 0);
+            sink_request_flush(s);
+            sink_tick(s, now_mono_ms());
+            /* In hand, whatever the sink could do with them. */
+            CHECK(rqueue_empty(&s->q));
+            if (sink_quiet(s))
+                test_failf(__FILE__, __LINE__, "the %s sink has nothing in hand", kinds[k].type);
+            sink_destroy(s);
+            if (g_src->safe_offset != 0 || source_inflight(g_src) != 3)
+                test_failf(__FILE__, __LINE__,
+                           "the %s sink left the position at %llu with %u in flight",
+                           kinds[k].type, (unsigned long long)g_src->safe_offset,
+                           source_inflight(g_src));
+        }
+        if (l)
+            loop_free(l);
+        teardown();
+    }
+}
+
 void suite_sink(void)
 {
+    test_run("sink/teardown-does-not-acknowledge", test_teardown_does_not_acknowledge);
     test_run("sink/every-reason-exposed-from-the-start", test_every_reason_is_exposed_from_the_start);
     test_run("sink/drop-counted-under-its-reason", test_a_drop_is_counted_under_its_reason);
     test_run("sink/reasons-are-per-sink", test_reasons_are_per_sink);

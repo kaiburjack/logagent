@@ -160,4 +160,9 @@ bool grpc_code_is_auth(int code);
 /* False in a build without nghttp2, where grpc_new() returns nullptr. */
 bool grpc_available(void);
 
+/* The value of a grpc-status trailer: decimal digits and nothing else. False
+ * for anything that is not -- empty, words, a number no status has -- which
+ * a caller must not take for the zero that means OK. */
+bool grpc_status_parse(const char *text, int *code);
+
 #endif /* LOGAGENT_GRPC_H */

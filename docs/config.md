@@ -41,9 +41,9 @@ checkpoint:
   path: /var/lib/logagent/positions
   interval: 5s
 
-buffer:                        # per sink. Left out, each sink's queue is as
-  max_records: 2048            # deep as one of its own batches, in records
-  max_bytes: 16MB              # and in bytes
+# buffer:                      # per sink. Left out, as here, each sink's
+#   max_records: 2048          # queue is as deep as one of its own batches,
+#   max_bytes: 16MB            # in records and in bytes
 
 enrich:
   workload:                                 # first label the pod has wins
@@ -2360,10 +2360,9 @@ not read on purpose, filtered out or routed nowhere, are not counted.
 ## Throughput
 
 The defaults are sized for a node whose containers log at something like human
-speed. A node producing tens of thousands of lines a second needs either one
-setting changed -- how many batches its sink may have in flight -- or three,
-for larger batches; and the one that matters most is not the one people reach
-for first.
+speed. A node producing tens of thousands of lines a second needs one of two
+things changed: how many batches its sink may have in flight, or how large
+they are. Neither is the setting people reach for first.
 
 ### What follows the load, and what is a ceiling
 
@@ -2542,12 +2541,16 @@ It is a ceiling, and the load decides what is under it. A sink starts with one
 connection and sends one batch at a time down it, exactly as it does without
 the setting. When a batch is ready and every connection there is has one out,
 another is opened -- up to the number given -- and the batch goes at once.
-One that has had nothing to send for half a minute is closed. So a node that
-is not in a hurry cannot tell the setting is there, a node that is gets what
-its lines need, and when the hurry is over it is back to one connection and
-the memory of one. Nothing has to be measured to make that come out right:
-the number in use settles at the lines a second times the round trip, over
-the batch.
+One that has had nothing to send for half a minute is closed. A connection
+opened later starts with what the first one already has -- Cloud Logging's
+access token, the push ceiling a Loki has taught it, the address the name
+resolved to -- so it sends at once, without asking for any of them again.
+
+So a node that is not in a hurry cannot tell the setting is there, a node
+that is gets what its lines need, and when the hurry is over it is back to
+one connection and the memory of one. Nothing has to be measured to make
+that come out right: the number in use settles at the lines a second times
+the round trip, over the batch.
 
 One container writing 60,000 lines a second, the settings of
 `deploy/gke/agent.yaml`, lines delivered a second and the most the agent held
@@ -2587,6 +2590,12 @@ the rest; four had delivered 784,000 and needed one -- at a peak of 3.8 MB
 while they caught up, and 0.9 MB again at rest. `scripts/ratedrill.sh` with
 `OUTAGE` is the measurement.
 
+**One slow batch holds its own file back.** A file is never read more than
+its allowance past its oldest line that has not been confirmed -- that is
+what bounds what a crash replays -- so while one batch waits a long time for
+its answer, the files with lines in it are read that far and no further,
+however many lanes are free. The other files are not held by it.
+
 **Entries arrive out of order.** Two batches that are out together can be
 answered either way round, and a retried one lands after batches that were
 read later. Nothing is lost or read twice by that: a record's place in its
@@ -2606,20 +2615,6 @@ destination minds is its own affair:
 ### Fifty thousand lines a second
 
 ```yaml
-input:
-  # What one file may have unacknowledged is the most of it a request can
-  # carry, so it has to be clear of the batch below -- or one container that
-  # is most of the traffic is read an allowance at a time, however large the
-  # batch. Left out, it would follow the sink and be the same.
-  inflight_per_file: 16384
-
-buffer:
-  # A batch, plus what arrives while that batch is in flight.
-  max_records: 32768
-  # The bound that actually caps memory, and the one that binds first: log
-  # records vary in size by three orders of magnitude.
-  max_bytes: 16MB
-
 sinks:
   - name: loki
     type: loki
@@ -2633,11 +2628,14 @@ sinks:
     batch_timeout: 500ms
 ```
 
-Measured at 50,000 records a second with those settings: 17 MB resident, sink
-queue empty, nothing dropped. The budget is 32 MB.
+That is all of it: the queue behind the sink and what one file may have in
+flight are not set, so they follow the batch. What the larger batch costs is
+the deeper queue that goes with it -- catching up on twenty-five files'
+backlog peaks at 6.1 MB with these settings where the defaults peak at 2.1
+(`BATCH_E=10000 BATCH_B=8MB sh scripts/backlogdrill.sh`).
 
 If your Loki is further away than 200 ms, or you want margin, `batch_entries:
-20000` doubles the ceiling for about 3 MB more. Check it against Loki's own
+20000` doubles the ceiling, and the queue with it. Check it against Loki's own
 `ingestion_burst_size_mb` before raising it much past that -- the agent's
 `batch_bytes` counts records as they sit in memory, and Loki counts them
 decompressed on arrival. The push itself never exceeds `max_push_bytes`
@@ -2790,8 +2788,9 @@ return it at all. That is why trimming the buffers alone leaves part of what
 they held behind, as heap. `malloc_trim()` releases the free pages
 inside the heap with `MADV_DONTNEED`, which is the only thing that hands them
 back. It runs once a minute, alongside the checkpoint GC -- and immediately
-after a deep sink queue drains, so the burst of records a sink outage freed is
-handed back within a second of the recovery instead of at the next minute.
+after a megabyte or more of held records has drained, so the burst of records
+a sink outage freed is handed back within a second of the recovery instead of
+at the next minute.
 
 Both are glibc behaviours. musl -- what `make static` links against, and what
 the image ships -- returns memory on its own, and `malloc_trim` is compiled

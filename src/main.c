@@ -558,18 +558,27 @@ static bool build_sinks(agent *a)
          * sink's batches between them; one that is alone in logging cannot,
          * and is read at this many lines for each round trip to the sink
          * whatever the batch size and the number in flight say. */
-        uint32_t allowed = a->cfg->input.inflight_per_file;
-        if (sc->batch_entries > allowed)
+        /* What a file is held to is the power of two at or above what was
+         * asked for: the count is kept in a ring. */
+        uint32_t allowed = 1;
+        while (allowed < a->cfg->input.inflight_per_file)
+            allowed <<= 1;
+        uint32_t batch = sink_batch_entries(sc);
+        /* Not of a sink that writes each record as it gets it: there is no
+         * batch for a file to fail to fill. */
+        if (strcmp(sc->type, "stdout") == 0)
+            continue;
+        if (batch > allowed)
             log_warn("sink %s: batch_entries is %u and input.inflight_per_file is %u: a "
                      "container logging on its own is read %u lines per round trip to this "
                      "sink, not a batch",
-                     sc->name, sc->batch_entries, allowed, allowed);
-        else if ((uint64_t)sc->batch_entries * sc->batches_in_flight > allowed)
+                     sc->name, batch, a->cfg->input.inflight_per_file, allowed);
+        else if ((uint64_t)batch * sc->batches_in_flight > allowed)
             log_warn("sink %s: batches_in_flight is %u, batch_entries is %u and "
                      "input.inflight_per_file is %u: a container logging on its own has %u "
                      "of those batches in flight, not %u",
-                     sc->name, sc->batches_in_flight, sc->batch_entries, allowed,
-                     allowed / sc->batch_entries, sc->batches_in_flight);
+                     sc->name, sc->batches_in_flight, batch, a->cfg->input.inflight_per_file,
+                     allowed / batch, sc->batches_in_flight);
     }
     return true;
 }
@@ -1230,9 +1239,9 @@ static bool agent_work(void *ud)
      * until the next timer with the ring already empty again, so throughput
      * becomes (ring size) x (timer wake-ups per second) rather than anything
      * to do with how fast the machine is. The fastest timer in the loop is
-     * the watcher's tick at 250ms, so with the defaults that is 256 records
-     * every 250ms -- a thousandth of what the same build does once it is
-     * allowed to keep going.
+     * the watcher's tick at 250ms, so that is one file's allowance every
+     * 250ms -- a small part of what the same build does once it is allowed
+     * to keep going.
      *
      * Conditioned on records actually being released, so a sink that is
      * genuinely stuck -- a Loki that is down, a batch waiting on an ack --
@@ -1365,20 +1374,21 @@ static void sample_gauges(void *ud)
 
 #if defined(__GLIBC__)
     /* A drained backlog is handed back at once rather than at the minute.
-     * The records a sink outage queued are freed in one burst when the sink
+     * The records a sink outage held are freed in one burst when the sink
      * recovers, and the pages under them would otherwise sit resident until
      * the next housekeeping trim -- which is exactly the minute in which
-     * someone watches the graph to see whether the memory comes back. Deep
-     * then near-empty is the signature of that burst; the spacing keeps a
-     * busy sink that legitimately cycles its queue from paying for a trim
-     * every second. */
-    enum { QUEUE_DEEP_BYTES = 4u << 20 };
-    uint64_t queued = 0;
-    for (unsigned i = 0; i < a->sink_count; i++)
-        queued += rqueue_bytes(&a->sinks[i]->q);
-    if (queued > QUEUE_DEEP_BYTES) {
+     * someone watches the graph to see whether the memory comes back. A
+     * megabyte of records held and then next to none is the signature of
+     * that burst; the spacing keeps a busy sink that legitimately cycles
+     * what it holds from paying for a trim every second.
+     *
+     * Every record there is, wherever it is held: a queue is a batch deep
+     * and most of what an outage holds is in the hands of the sinks. */
+    enum { HELD_DEEP_BYTES = 1u << 20 };
+    uint64_t held = record_live_bytes();
+    if (held > HELD_DEEP_BYTES) {
         a->queues_were_deep = true;
-    } else if (a->queues_were_deep && queued < QUEUE_DEEP_BYTES / 16) {
+    } else if (a->queues_were_deep && held < HELD_DEEP_BYTES / 16) {
         uint64_t now = now_mono_ms();
         if (now - a->last_drain_trim_ms >= 30000) {
             a->queues_were_deep   = false;

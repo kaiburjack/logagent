@@ -68,6 +68,13 @@ typedef struct {
     /* Whether the batch in hand has failed or been refused and is being
      * tried again. Optional. See sink_retrying(). */
     bool (*retrying)(const sink *s);
+    /* For a sink that is one of several of the same sink, made after
+     * `first`: take over what `first` holds or has learned that the two can
+     * share -- credentials it already fetched, a limit the destination has
+     * already taught it -- instead of starting from nothing and finding out
+     * again, with a batch in hand, while the others wait. `first` outlives
+     * `s`. Optional. */
+    void (*adopt)(sink *s, sink *first);
 } sink_vtable;
 
 struct sink {

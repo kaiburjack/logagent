@@ -154,7 +154,8 @@ typedef enum {
      * network away does and the serial stub cannot: several requests being
      * waited on at the same moment. Answers what it_stub_respond() last
      * said, 200 with "{}" or 204 with nothing or a refusal, and keeps the
-     * connection open. It counts what a scenario needs to know about that:
+     * connection open; a 200 carries what it_stub_set_reply() gave, with
+     * "(nothing)" for an empty body. It counts what a scenario needs to know:
      * the most requests it held at once, and how often a needle occurred in
      * the bodies it accepted. */
     IT_STUB_PARALLEL,
@@ -185,6 +186,14 @@ typedef struct {
  * absorbs a few megabytes before its writes block, so a body that is meant
  * to be seen uploading slowly has to be well past that. */
 #define IT_STUB_SLOW (-4)
+/* Answer 503 off the headers of the first request, without reading its body
+ * and without saying the connection is to close -- then hold it open,
+ * reading nothing, until the client hangs up; and answer 200 from then on.
+ * Behind the same small receive window as IT_STUB_SLOW, and for the same
+ * reason only as the status a stub is started with: a body large enough is
+ * still being written when the verdict lands, and the client is left with a
+ * connection that has half a request on it. */
+#define IT_STUB_EARLY_HELD (-5)
 
 bool it_stub_start(it_stub *s, int port, const char *dir, int status);
 
@@ -342,6 +351,16 @@ unsigned it_stub_most_at_once(const it_stub *s);
  * -- twice for an entry it was sent twice. */
 void          it_stub_count(const it_stub *s, const char *needle);
 unsigned long it_stub_counted(const it_stub *s);
+
+/* IT_STUB_PARALLEL only. The first request the stub receives is held this
+ * long, whatever the others are: the oldest batch still out while later
+ * ones are answered, which is the order a position on disk must survive. */
+void it_stub_first_takes(const it_stub *s, int ms);
+/* Keeps the body of every request answered with a 2xx from now on, one after
+ * another; it_stub_kept() returns all of them, NUL-terminated, for the caller
+ * to free, and their length. */
+void  it_stub_keep(const it_stub *s);
+char *it_stub_kept(const it_stub *s, size_t *len);
 
 /* Requests fully received so far, and the total body bytes in them. */
 unsigned it_stub_requests(const it_stub *s);

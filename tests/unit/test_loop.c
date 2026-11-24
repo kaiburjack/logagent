@@ -145,8 +145,34 @@ static void test_a_timer_claimed_while_firing_is_reached(void)
     loop_free(l);
 }
 
+/* Every sink may be told to open sixteen lanes and each lane has a timer: a
+ * hundred and fifty at once are all given one, and given back they are
+ * there to be had again. */
+static void test_room_for_every_lane(void)
+{
+    evloop *l = loop_new();
+    CHECK(l != nullptr);
+    if (!l)
+        return;
+    enum { MANY = 150 };
+    loop_timer *t[MANY];
+    for (int round = 0; round < 2; round++) {
+        unsigned got = 0;
+        for (int i = 0; i < MANY; i++) {
+            t[i] = loop_timer_new(l, nullptr, nullptr);
+            got += t[i] != nullptr;
+        }
+        CHECK_U64(got, MANY);
+        for (int i = 0; i < MANY; i++)
+            if (t[i])
+                loop_timer_cancel(l, t[i]);
+    }
+    loop_free(l);
+}
+
 void suite_loop(void)
 {
+    test_run("loop/room-for-every-lane", test_room_for_every_lane);
     test_run("loop/timer-fires-in-any-slot", test_a_timer_fires_in_any_slot);
     test_run("loop/sleep-bounded-by-a-high-slot", test_the_sleep_is_bounded_by_a_high_slot);
     test_run("loop/timer-claimed-while-firing", test_a_timer_claimed_while_firing_is_reached);

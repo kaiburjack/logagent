@@ -116,8 +116,8 @@ static constexpr int PB_HTTPLOG_PROTOCOL  = 15;
  * per request and 1000 entries. The configured batch limits are clamped to
  * something below both, because a request that exceeds them is rejected whole
  * and there is nothing useful to do about it at that point. */
-static constexpr int GCP_MAX_ENTRIES      = 1000;
-static constexpr unsigned GCP_MAX_REQUEST = 9u * 1024 * 1024;
+static constexpr int GCP_MAX_ENTRIES      = CLOUD_LOGGING_MAX_ENTRIES;
+static constexpr unsigned GCP_MAX_REQUEST = CLOUD_LOGGING_MAX_REQUEST;
 
 /* Entries above 256 KB are rejected by the server. Ours cannot normally get
  * there -- input.max_record_bytes defaults to the same figure -- but JSON
@@ -2325,7 +2325,12 @@ static void gcp_destroy(sink *s)
 
     if (gs->rec_count)
         log_warn("sink %s: abandoning %u record(s) that were in flight", s->name, gs->rec_count);
-    batch_release(gs);
+    /* Abandoned, not released: these reached nothing, and releasing a
+     * record is acknowledging it -- the position would move past lines
+     * nobody has. */
+    for (uint32_t i = 0; i < gs->rec_count; i++)
+        record_abandon(gs->recs[i]);
+    gs->rec_count = 0;
 
     if (gs->timer)
         loop_timer_cancel(gs->loop, gs->timer);
@@ -2363,7 +2368,21 @@ static bool gcp_quiet(const sink *s)
 static bool gcp_retrying(const sink *s)
 {
     const gcp_sink *gs = (const gcp_sink *)s;
-    return gs->attempt > 0 || gs->waiting_for_token;
+    return gs->rec_count > 0 && (gs->attempt > 0 || gs->waiting_for_token);
+}
+
+/* One of several: the first one's metadata client, which has the project's
+ * facts and a token already. With one of its own a lane opened under load
+ * would hold its first batch for six requests to the metadata server, say
+ * so at warn, and be counted as retrying -- which stops every lane -- each
+ * time one is opened. */
+static void gcp_adopt(sink *s, sink *first)
+{
+    gcp_sink *gs = (gcp_sink *)s;
+    if (gs->own_meta)
+        gcemeta_free(gs->meta);
+    gs->meta     = ((gcp_sink *)first)->meta;
+    gs->own_meta = false;
 }
 
 static const sink_vtable GCP_VTABLE = {
@@ -2373,6 +2392,7 @@ static const sink_vtable GCP_VTABLE = {
     .quiet    = gcp_quiet,
     .flush    = gcp_flush,
     .retrying = gcp_retrying,
+    .adopt    = gcp_adopt,
 };
 
 sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)

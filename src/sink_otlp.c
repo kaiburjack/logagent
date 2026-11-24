@@ -1053,8 +1053,13 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
         return false;
     }
     if (os->state == OTLP_BACKOFF) {
-        if (now_ms < os->next_try_ms)
+        if (now_ms < os->next_try_ms) {
+            /* The timer runs on the loop's clock and this on its own: woken
+             * a few milliseconds early, ask again for the rest, or the retry
+             * waits for whatever wakes the loop next. */
+            arm_timer(os, os->next_try_ms - now_ms);
             return false;
+        }
         send_batch(os, now_ms);
         return false;
     }
@@ -1155,7 +1160,12 @@ static void otlp_destroy(sink *s)
 
     if (os->rec_count)
         log_warn("sink %s: abandoning %u record(s) that were in flight", s->name, os->rec_count);
-    batch_release(os);
+    /* Abandoned, not released: these reached nothing, and releasing a
+     * record is acknowledging it -- the position would move past lines
+     * nobody has. */
+    for (uint32_t i = 0; i < os->rec_count; i++)
+        record_abandon(os->recs[i]);
+    os->rec_count = 0;
 
     if (os->timer)
         loop_timer_cancel(os->loop, os->timer);
@@ -1193,7 +1203,8 @@ static bool otlp_quiet(const sink *s)
 
 static bool otlp_retrying(const sink *s)
 {
-    return ((const otlp_sink *)s)->attempt > 0;
+    const otlp_sink *os = (const otlp_sink *)s;
+    return os->rec_count > 0 && os->attempt > 0;
 }
 
 static const sink_vtable OTLP_VTABLE = {

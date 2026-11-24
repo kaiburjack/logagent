@@ -100,6 +100,12 @@ typedef enum {
     SINK_COMPRESS_GZIP,
 } sink_compression;
 
+/* What Cloud Logging's entries.write takes in one request, whatever a sink
+ * is told: the sink lowers a larger batch to these, and so does everything
+ * that is sized from a batch -- see sink_batch_entries(). */
+static constexpr uint32_t CLOUD_LOGGING_MAX_ENTRIES = 1000;
+static constexpr uint32_t CLOUD_LOGGING_MAX_REQUEST = 9u * 1024 * 1024;
+
 typedef struct {
     const char *name;
     /* "stdout", "loki", "cloud_logging", "elasticsearch" or "otlp" */
@@ -528,6 +534,14 @@ void config_free(config *c);
  * telemetry socket, the set of sinks -- cannot be changed without a restart,
  * and saying so is better than pretending to apply them. */
 bool config_reload_ok(const config *cur, const config *next, char *err, size_t errcap);
+
+/* What one batch of this sink is, which is not always what the file said: a
+ * destination with a limit of its own lowers it. Everything that is sized
+ * from a batch -- a sink's queue, what one file may have in flight, what a
+ * lane is handed -- is sized from these, or it is sized for a batch that is
+ * never sent. */
+uint32_t sink_batch_entries(const sink_config *s);
+uint64_t sink_batch_bytes(const sink_config *s);
 
 /* Index of a sink by name, or -1. */
 int config_sink_index(const config *c, const char *name);

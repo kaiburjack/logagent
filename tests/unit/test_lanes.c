@@ -33,11 +33,17 @@ typedef struct {
     uint32_t last_sent;
 } fake;
 
+/* The most a stand-in sends in one request, when that is less than a batch:
+ * a destination with a limit of its own, below what the sink was told. */
+static uint32_t g_request_max;
+
 /* Every lane ever made, in the order they were; a closed one leaves a gap. */
 static fake       *g_lane[16];
 static unsigned    g_made;
 static unsigned    g_closed;
 static unsigned    g_attempts; /* times a lane was asked for */
+static unsigned    g_adopted;  /* lanes given the first one to take from */
+static unsigned    g_last_closed = 99;
 static bool        g_fail;     /* the next one cannot be made */
 static sink_config g_cfg;
 static source     *g_src;
@@ -54,7 +60,8 @@ static bool fake_tick(sink *s, uint64_t now_ms)
     uint64_t bytes = 0;
     for (uint32_t i = 0; i < f->held; i++)
         bytes += record_footprint(f->hand[i]);
-    while (f->held < f->batch_entries && bytes < f->batch_bytes && f->held < _Countof(f->hand)) {
+    uint32_t most = g_request_max ? g_request_max : f->batch_entries;
+    while (f->held < most && bytes < f->batch_bytes && f->held < _Countof(f->hand)) {
         record *r = rqueue_pop(&s->q);
         if (!r)
             break;
@@ -65,10 +72,12 @@ static bool fake_tick(sink *s, uint64_t now_ms)
         f->flush_now = false;
         return false;
     }
-    if (f->held >= f->batch_entries || bytes >= f->batch_bytes || f->flush_now) {
+    if (f->held >= most || bytes >= f->batch_bytes || f->flush_now) {
         f->out       = true;
         f->last_sent = f->held;
         f->sends++;
+        /* As every real sink does: told once, for the batch it then sends. */
+        f->flush_now = false;
     }
     return false;
 }
@@ -94,8 +103,16 @@ static void fake_destroy(sink *s)
     for (uint32_t i = 0; i < f->held; i++)
         record_abandon(f->hand[i]);
     g_lane[f->slot] = nullptr;
+    g_last_closed   = f->slot;
     g_closed++;
     free(f);
+}
+
+static void fake_adopt(sink *s, sink *first)
+{
+    /* The first lane, and never itself. */
+    if (first == &g_lane[0]->base && s != first)
+        g_adopted++;
 }
 
 static const sink_vtable FAKE_VT = {
@@ -105,6 +122,7 @@ static const sink_vtable FAKE_VT = {
     .quiet    = fake_quiet,
     .flush    = fake_flush,
     .retrying = fake_retrying,
+    .adopt    = fake_adopt,
 };
 
 static sink *fake_make(void *ud)
@@ -147,8 +165,10 @@ static sink *lanes_timed(uint32_t most, uint32_t batch_entries, uint64_t batch_b
 {
     metrics_reset();
     memset(g_lane, 0, sizeof(g_lane));
-    g_made = g_closed = g_attempts = 0;
-    g_offset = 0;
+    g_made = g_closed = g_attempts = g_adopted = 0;
+    g_offset      = 0;
+    g_request_max = 0;
+    g_last_closed = 99;
     g_src    = source_new("/var/log/pods/ns_app-0_uid/app/0.log", 1, 1, 4096);
     g_loop   = loop_new();
     g_cfg    = (sink_config){
@@ -298,6 +318,8 @@ static void test_a_ready_batch_takes_the_next_lane(void)
     sink_tick(s, 1002);
     CHECK_U64(g_made, 3);
     CHECK(g_made == 3 && g_lane[2]->out);
+    /* Each lane made after the first was given the first to take from. */
+    CHECK_U64(g_adopted, 2);
     CHECK_U64(rqueue_len(&s->q), 8);
     sink_tick(s, 1003);
     CHECK_U64(rqueue_len(&s->q), 8);
@@ -356,10 +378,21 @@ static void test_told_to_flush(void)
     accept(g_lane[0]);
     sink_tick(s, 2003);
 
+    /* A batch exactly, with reading stopped: it goes, and the tick asks to
+     * be run again although the queue it leaves is empty -- there is room
+     * in it now, and something was waiting for room. */
+    CHECK(submit(s, 4));
+    sink_request_flush(s);
+    CHECK(sink_tick(s, 2500));
+    CHECK_U64(g_lane[0]->sends, 3);
+    CHECK(rqueue_empty(&s->q));
+    accept(g_lane[0]);
+    CHECK(!sink_tick(s, 2501));
+
     CHECK(submit(s, 6));
     sink_request_flush(s);
     CHECK(sink_tick(s, 3000));
-    CHECK_U64(g_lane[0]->sends, 3);
+    CHECK_U64(g_lane[0]->sends, 4);
     CHECK_U64(g_lane[0]->last_sent, 4);
     CHECK_U64(rqueue_len(&s->q), 2);
     CHECK(!sink_tick(s, 3001));
@@ -371,7 +404,7 @@ static void test_told_to_flush(void)
      * two are all there is. */
     accept(g_lane[0]);
     sink_tick(s, 3002);
-    CHECK_U64(g_lane[0]->sends, 4);
+    CHECK_U64(g_lane[0]->sends, 5);
     CHECK_U64(g_lane[0]->last_sent, 2);
     CHECK_U64(g_made, 1);
     CHECK(rqueue_empty(&s->q));
@@ -597,6 +630,41 @@ static void test_a_batch_is_handed_whole(void)
     done(s);
 }
 
+/* What a lane is handed it sends, all of it, however many requests that
+ * takes. A destination that takes less in a request than the sink's batch --
+ * a limit of its own, a push that closes at a byte ceiling, entries held
+ * over for the next request -- leaves the lane with the rest in hand, and a
+ * sink is told to send only once, for the request it then makes: left at
+ * that, the rest waits out batch_timeout with the lane counted as busy. */
+static void test_a_lane_sends_all_it_is_handed(void)
+{
+    sink *s = lanes(2, 8, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    g_request_max = 5;
+
+    CHECK(submit(s, 8));
+    sink_tick(s, 1000);
+    CHECK_U64(g_lane[0]->sends, 1);
+    CHECK_U64(g_lane[0]->last_sent, 5);
+    CHECK(!sink_quiet(s));
+
+    /* The answer comes: the three go now, not a second from now. */
+    for (uint32_t i = 0; i < g_lane[0]->held; i++)
+        record_release(g_lane[0]->hand[i]);
+    g_lane[0]->held = 0;
+    g_lane[0]->out  = false;
+    sink_tick(s, 1001);
+    CHECK_U64(g_lane[0]->sends, 2);
+    CHECK_U64(g_lane[0]->last_sent, 3);
+    accept(g_lane[0]);
+    sink_tick(s, 1002);
+    CHECK(sink_quiet(s));
+    CHECK_U64(g_made, 1);
+    done(s);
+}
+
 /* A queue that cannot hold a batch is full before a batch is waiting, and
  * full is as ready as it gets. */
 static void test_a_queue_shallower_than_a_batch(void)
@@ -645,10 +713,17 @@ static void test_gauges_and_teardown(void)
     CHECK_U64(metric_get(s->m.queue_len), 6);
     CHECK_U64(in_flight_gauge(s), 1);
 
-    CHECK_U64(record_live_count(), live + 10);
+    /* A second lane, so that there is an order to tear them down in: the
+     * first goes last, since the others may be using what is its. */
+    accept(g_lane[0]);
+    sink_tick(s, 1002);
+    CHECK_U64(g_made, 2);
+
+    CHECK_U64(record_live_count(), live + 6);
     sink_destroy(s);
     CHECK_U64(record_live_count(), live);
-    CHECK_U64(g_closed, 1);
+    CHECK_U64(g_closed, 2);
+    CHECK_U64(g_last_closed, 0);
     done(nullptr);
 }
 
@@ -746,6 +821,7 @@ void suite_lanes(void)
     test_run("lanes/a-lane-nobody-needs-is-closed", test_a_lane_nobody_needs_is_closed);
     test_run("lanes/a-batch-by-bytes", test_a_batch_by_bytes);
     test_run("lanes/a-batch-is-handed-whole", test_a_batch_is_handed_whole);
+    test_run("lanes/a-lane-sends-all-it-is-handed", test_a_lane_sends_all_it_is_handed);
     test_run("lanes/a-queue-shallower-than-a-batch", test_a_queue_shallower_than_a_batch);
     test_run("lanes/gauges-and-teardown", test_gauges_and_teardown);
     test_run("lanes/a-lane-that-cannot-be-made", test_a_lane_that_cannot_be_made);

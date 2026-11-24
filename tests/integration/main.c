@@ -2552,6 +2552,60 @@ static void scenario_es_holds_a_redirect(void)
     env_done(&e);
 }
 
+/* A verdict that arrives while the request is still being sent leaves a
+ * connection with half a request on it, and it is not used again.
+ *
+ * Twelve megabytes of bulk, a server that says 503 off the headers and then
+ * neither reads on nor hangs up: the batch is kept and tried again, as a 503
+ * asks. The second attempt goes over a connection of its own and is taken.
+ * Sent down the one the first half-request is still sitting on, it failed
+ * before a byte moved -- the transport holds the arguments of the write that
+ * blocked, and refuses a different one -- and the batch needed a third
+ * attempt for no fault of the server's or its own. */
+static void scenario_es_half_sent_request_is_not_reused(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, IT_STUB_EARLY_HELD);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: logs-k8s\n"
+               "    queue_bytes: 64MB\n"
+               "    batch_entries: 100000\n"
+               "    batch_bytes: 32MB\n"
+               "    batch_timeout: 1s\n"
+               "    timeout: 10s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [es] }\n",
+               port);
+    env_start_config(&e);
+
+    static char line[60000];
+    memset(line, 'z', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\0';
+    write_lines(log, 200, line);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 200, 40000));
+    unsigned long long retries = 0;
+    CHECK(it_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", &retries));
+    CHECK_U64(retries, 1);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* The request timeout bounds the server's silence, not the whole exchange. A
  * batch that takes longer than the timeout to upload -- because the link is
  * slow, not the server -- keeps going for as long as bytes keep moving.
@@ -2567,9 +2621,9 @@ static void scenario_es_upload_outlasts_the_timeout(void)
     es_stub_start(&stub, port, &e, IT_STUB_SLOW);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    /* One batch, whole: the per-file ring is raised past the record count so
-     * the tailer is not held at 256 unacknowledged records, which would
-     * split the upload into two that each fit inside the timeout. */
+    /* One batch, whole: what the file may have in flight is set past the
+     * record count, so that the upload is not split into several that each
+     * fit inside the timeout. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -4623,6 +4677,9 @@ static void scenario_several_batches_in_flight(void)
     CHECK_U64(it_stub_most_at_once(&g.api), 4);
     CHECK_U64(it_stub_requests(&g.api), 8);
     CHECK_U64(it_stub_counted(&g.api), 8000);
+    /* One set of credentials for all four: the metadata server was asked
+     * for a token once, and no lane sat on a batch waiting for its own. */
+    CHECK_U64(it_stub_tokens_issued(&g.meta), 1);
 
     unsigned long long dropped = 1;
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"rejected\"}",
@@ -4630,14 +4687,83 @@ static void scenario_several_batches_in_flight(void)
     CHECK_U64(dropped, 0);
 
     /* Nothing to say at startup: the allowance was not set, so it is what
-     * the sink can have in flight. */
+     * the sink can have in flight. And the first batch may be read before
+     * the first token is, which is said once; no lane opened later sits on
+     * a batch waiting for a token of its own. */
+    it_lines said     = it_read_lines(e.errlog);
+    unsigned held_for = 0;
+    for (size_t i = 0; i < said.count; i++) {
+        CHECK(strstr(said.line[i], "inflight_per_file") == nullptr);
+        held_for += strstr(said.line[i], "until there is an access token") != nullptr;
+    }
+    CHECK(held_for <= 1);
+    it_free_lines(&said);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* A batch larger than the destination takes. Cloud Logging takes a thousand
+ * entries a request whatever the sink is told, and a sink told five thousand
+ * with four batches in flight is four requests of a thousand out at once --
+ * not four lanes holding five thousand each and sending them a thousand at
+ * a time, with a wait between. Eight thousand lines are eight requests, and
+ * they are done in well under the second a held-back tail would wait. */
+static void scenario_batch_larger_than_the_destination_takes(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start_parallel(&g, &e, 200, 100);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 8000, "one of eight thousand");
+
+    gcp_lanes_config(&e, &g, 4, "    batch_entries: 5000\n    batch_timeout: 10s\n");
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 8000, 5000));
+    CHECK_U64(it_stub_most_at_once(&g.api), 4);
+    CHECK_U64(it_stub_requests(&g.api), 8);
+    CHECK_U64(it_stub_counted(&g.api), 8000);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* A sink that writes each record as it gets it has no batch for a file to
+ * fail to fill, and an agent with a small allowance and nothing but such a
+ * sink has nothing to be told about one. */
+static void scenario_no_batch_warning_for_stdout(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 20, "to a file");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  inflight_per_file: 64\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 20, 5000));
+
     it_lines said = it_read_lines(e.errlog);
     for (size_t i = 0; i < said.count; i++)
         CHECK(strstr(said.line[i], "inflight_per_file") == nullptr);
     it_free_lines(&said);
 
     env_stop(&e);
-    gcp_stubs_stop(&g);
     free(log);
     env_done(&e);
 }
@@ -4873,6 +4999,209 @@ static void scenario_an_outage_behind_several_batches(void)
     gcp_stubs_stop(&g);
     for (int i = 0; i < 3; i++)
         free(log[i]);
+    env_done(&e);
+}
+
+/* The outage again, through each of the other sinks: every one of them has
+ * to say when it is trying a batch again, and has to stop saying it when the
+ * batch has gone, or the lanes in front of it either pile batches into an
+ * outage or never hand out another. The destination answers, then refuses
+ * everything, then answers again; a batch is refused, twelve thousand lines
+ * are written behind it, and the agent sends that one batch over and over
+ * and reads no further than its queue. Afterwards all of it is delivered,
+ * several requests at a time. */
+static void outage_behind_lanes(const char *type, const char *url_path, const char *extra,
+                                int ok_status, const char *ok_body, const char *retries)
+{
+    env e;
+    env_init(&e);
+
+    char stubdir[320];
+    snprintf(stubdir, sizeof(stubdir), "%s/stub", e.root);
+    CHECK(it_mkdirs(stubdir) == 0);
+    int     port = g_next_port++;
+    it_stub stub;
+    CHECK(it_stub_start_mode(&stub, port, stubdir, ok_status, IT_STUB_PARALLEL));
+    it_stub_answer_after(&stub, 50);
+    if (ok_body)
+        it_stub_set_reply(&stub, ok_body);
+
+    char       *log[3];
+    const char *uid[3] = { UID_A, UID_B, UID_C };
+    const char *pod[3] = { "api-0", "api-1", "api-2" };
+    for (int i = 0; i < 3; i++)
+        log[i] = it_make_container_dir(e.root, "prod", pod[i], uid[i], "app", "0.log");
+    write_lines(log[0], 300, "while all is well");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: out\n"
+               "    type: %s\n"
+               "    url: \"http://127.0.0.1:%d%s\"\n"
+               "    batch_timeout: 100ms\n"
+               "    batches_in_flight: 4\n"
+               "%s"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               type, port, url_path, extra);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 300, 10000));
+
+    it_stub_respond(&stub, 503);
+    write_lines(log[0], 1000, "the batch that is refused");
+    CHECK(it_wait_metric(e.port, retries, 1, 10000));
+
+    for (int i = 0; i < 3; i++)
+        write_lines(log[i], 4000, "written into the outage");
+    CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1,
+                         10000));
+
+    unsigned long long read_then = 0, read_now = 0, sent = 0;
+    CHECK(it_metric(e.port, "logagent_lines_read_total", &read_then));
+    CHECK_U64(read_then, 300 + 1000 + 1023);
+    it_sleep_ms(1500);
+    CHECK(it_metric(e.port, "logagent_lines_read_total", &read_now));
+    CHECK_U64(read_now, read_then);
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", &sent));
+    CHECK_U64(sent, 300);
+    CHECK_U64(it_stub_most_at_once(&stub), 1);
+
+    it_stub_respond(&stub, ok_status);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 13300, 30000));
+    CHECK(it_stub_most_at_once(&stub) >= 2);
+    CHECK(it_stub_most_at_once(&stub) <= 4);
+    CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+    CHECK(it_wait_metric_below(e.port, "logagent_unread_bytes", 1, 5000));
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"out\",reason=\"rejected\"}",
+                    &dropped));
+    CHECK_U64(dropped, 0);
+
+    /* And a quiet line afterwards still goes: the sink has not been left
+     * believing something is being retried. */
+    write_lines(log[1], 5, "after it all");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 13305, 5000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    for (int i = 0; i < 3; i++)
+        free(log[i]);
+    env_done(&e);
+}
+
+static void scenario_loki_outage_behind_lanes(void)
+{
+    outage_behind_lanes("loki", "/loki/api/v1/push", "", 204, nullptr,
+                        "logagent_loki_retries_total{sink=\"out\"}");
+}
+
+static void scenario_es_outage_behind_lanes(void)
+{
+    outage_behind_lanes("elasticsearch", "", "    index: logs-k8s\n", 200,
+                        "{\"took\":1,\"errors\":false}",
+                        "logagent_es_retries_total{sink=\"out\"}");
+}
+
+static void scenario_otlp_outage_behind_lanes(void)
+{
+    outage_behind_lanes("otlp", "", "", 200, "(nothing)",
+                        "logagent_otlp_retries_total{sink=\"out\"}");
+}
+
+/* Killed with several batches in flight, the oldest of them unanswered.
+ *
+ * The first request is held for five seconds while the lanes beside it are
+ * answered in eighty milliseconds: three thousand lines that were read later
+ * are acknowledged while the first thousand are not, and the position is
+ * written to disk ten times a second throughout. The file is read no
+ * further than its allowance past that first line -- which is the other
+ * thing seen here: one batch that takes long holds its own file back. Then
+ * the agent is killed outright. What is on disk must not be past the first
+ * line nobody confirmed, and the agent that starts next, from that position,
+ * delivers every line: none is missing from what the destination took in
+ * the two runs together. Lines taken twice are the price of a kill and are
+ * not counted against it. */
+static void scenario_killed_with_batches_in_flight(void)
+{
+    enum { LINES = 9000 };
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start_parallel(&g, &e, 200, 80);
+    it_stub_first_takes(&g.api, 5000);
+    it_stub_keep(&g.api);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    for (int i = 0; i < LINES; i++) {
+        char msg[48];
+        snprintf(msg, sizeof(msg), "kill-line-%05d", i);
+        it_append_cri(log, TS, "stdout", "F", msg);
+    }
+
+    gcp_lanes_config(&e, &g, 4, "    batch_timeout: 10s\ncheckpoint: { interval: 100ms }\n");
+    env_start_config(&e);
+
+    /* The three thousand after the first thousand, which are still out. */
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3000, 4000));
+    it_sleep_ms(400);
+    /* 4,000 asked for is 4,096 held: that far and no further, with nine
+     * thousand lines in the file and three lanes with nothing to send. */
+    unsigned long long read = 0, sent = 0;
+    CHECK(it_metric(e.port, "logagent_lines_read_total", &read));
+    CHECK_U64(read, 4096);
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
+    CHECK_U64(sent, 3000);
+    it_kill(&e.proc);
+
+    size_t len  = 0;
+    char  *kept = it_stub_kept(&g.api, &len);
+    CHECK(kept != nullptr);
+    /* The premise: the first line was not among what had been taken. */
+    CHECK(kept && strstr(kept, "kill-line-00000") == nullptr);
+    CHECK(kept && strstr(kept, "kill-line-03999") != nullptr);
+    free(kept);
+
+    it_stub_first_takes(&g.api, 0);
+    env_start_config(&e);
+    /* It cannot know what the first run delivered, only where it may start:
+     * wait for it to have nothing left, rather than for a count. */
+    unsigned long long unread = 1, live = 1;
+    for (int tries = 0; tries < 200; tries++) {
+        it_sleep_ms(100);
+        if (it_metric(e.port, "logagent_unread_bytes", &unread) &&
+            it_metric(e.port, "logagent_records_live", &live) && unread == 0 && live == 0 &&
+            tries > 15)
+            break;
+    }
+    CHECK_U64(unread, 0);
+    CHECK_U64(live, 0);
+    env_stop(&e);
+
+    kept = it_stub_kept(&g.api, &len);
+    CHECK(kept != nullptr);
+    static unsigned char seen[LINES];
+    memset(seen, 0, sizeof(seen));
+    unsigned taken = 0;
+    for (const char *p = kept; p && (p = strstr(p, "kill-line-")) != nullptr; p += 10) {
+        unsigned long n = strtoul(p + 10, nullptr, 10);
+        if (n < LINES) {
+            seen[n] = 1;
+            taken++;
+        }
+    }
+    unsigned missing = 0;
+    for (int i = 0; i < LINES; i++)
+        missing += !seen[i];
+    CHECK_U64(missing, 0);
+    /* And the kill did cost something, or this was not the case it claims. */
+    CHECK(taken > LINES);
+    free(kept);
+
+    gcp_stubs_stop(&g);
+    free(log);
     env_done(&e);
 }
 
@@ -5256,6 +5585,14 @@ static void scenario_steady_writing_is_read_at_intervals(void)
         snprintf(pod, sizeof(pod), "web-%d", k);
         others[k] = it_make_container_dir(e.root, "prod", pod, UID_B, "app", "0.log");
     }
+    /* There before the agent is, and empty: each line of the burst below is
+     * then one change to a file already watched, and one look. Made by the
+     * first line's own write, the file's appearing and the line's arriving
+     * are two things to be told about, and an agent quick enough to be woken
+     * between them has had its look for the first line twice -- and decides
+     * the writing is steady a line early, with the fourth line still to
+     * come and a second to wait for it. */
+    CHECK(it_append(log, "", 0) == 0);
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -18677,6 +19014,8 @@ int main(int argc, char **argv)
     test_run("es sink retries a 5xx", scenario_es_retries_5xx);
     test_run("es sink holds a redirect", scenario_es_holds_a_redirect);
     test_run("es sink upload outlasts the timeout", scenario_es_upload_outlasts_the_timeout);
+    test_run("elasticsearch: a half-sent request's connection is not reused",
+             scenario_es_half_sent_request_is_not_reused);
     test_run("es sink names an unreadable response", scenario_es_names_an_unreadable_response);
     test_run("es sink drops a 4xx", scenario_es_drops_4xx);
     test_run("es sink sends basic auth", scenario_es_basic_auth);
@@ -18885,12 +19224,22 @@ int main(int argc, char **argv)
              scenario_gcp_one_container_fills_a_batch);
     test_run("several batches in flight", scenario_several_batches_in_flight);
     test_run("batches in flight is a ceiling", scenario_batches_in_flight_is_a_ceiling);
+    test_run("a batch larger than the destination takes",
+             scenario_batch_larger_than_the_destination_takes);
+    test_run("no batch warning for a stdout sink", scenario_no_batch_warning_for_stdout);
     test_run("lanes opened after a reload", scenario_lanes_opened_after_a_reload);
     test_run("batches in flight past what a file may have in flight",
              scenario_batches_in_flight_past_the_allowance);
     test_run("an outage behind several batches in flight",
              scenario_an_outage_behind_several_batches);
     test_run("a stop drains every lane", scenario_a_stop_drains_every_lane);
+    test_run("killed with several batches in flight", scenario_killed_with_batches_in_flight);
+    test_run("loki: an outage behind several batches in flight",
+             scenario_loki_outage_behind_lanes);
+    test_run("elasticsearch: an outage behind several batches in flight",
+             scenario_es_outage_behind_lanes);
+    test_run("otlp: an outage behind several batches in flight",
+             scenario_otlp_outage_behind_lanes);
     test_run("loki: several batches in flight", scenario_loki_several_batches_in_flight);
     test_run("cloud logging size limit counts what the request says",
              scenario_gcp_size_limit_counts_what_the_request_says);

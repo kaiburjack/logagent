@@ -34,57 +34,16 @@ data:
   config.yaml: |
     input:
       pods_dir: /var/log/pods
-      # The agent's real memory knob, and the one whose name does not say so.
-      # Each tracked file keeps a line-assembly buffer bounded at twice this,
-      # paid for every file whether it is busy or not -- so footprint is
-      # read_chunk x containers, and nothing else moves it much.
-      #
-      # It buys nothing back. Measured across a 64x range on two million lines
-      # of JSON, throughput is flat inside noise -- 2.08M lines/CPU-s at 4KB,
-      # 2.04M at 256KB -- because the read() calls were never the cost. On a
-      # single hot file the small chunks are marginally *faster*, which is
-      # cache locality rather than anything clever.
-      #
-      # So: 100 files cost 13.1 MB at the 64KB default and 5.9 MB here, for the
-      # same throughput. A two-hundred-container node is the difference between
-      # 22 MB of line buffers and 6 MB, against a 32 MB budget.
-      read_chunk: 16KB
       # Everything already on disk, so a fresh agent sees the workload's whole
       # history rather than only what it writes from now on.
       start_position: beginning
-      # This is a ceiling on unacknowledged records *per file*, so what sizes
-      # it is the busiest single file, not what the node produces in total.
-      # That distinction is why the number here is larger than the one
-      # docs/config.md recommends for a production node: fifty thousand lines a
-      # second spread over two hundred containers is 250 a second each, where
-      # this cluster puts its entire load through one sidecar's access log.
-      #
-      # The rule that has held at every rate this cluster has been run at:
-      # reading pauses at about (lines per second / ring size) times a second,
-      # so a ring holding two seconds of the busiest file keeps the pauses
-      # rare. At 4000 lines/s that is 8192. Nothing is lost at any size -- the
-      # loop resumes at once and the queue stays empty -- but the counter
-      # climbing for no reason is noise on the one dashboard that should mean
-      # something.
-      #
-      # The cost is memory, and it is bounded anyway by the 16 MB
-      # buffer.max_bytes below: eight thousand access-log lines is under six
-      # megabytes. Past that bound the sink queue would start refusing first,
-      # which is a more meaningful signal than the ring filling.
-      inflight_per_file: 8192
+      # inflight_per_file is left out: it then follows the sink below, a batch
+      # of ten thousand, so the one sidecar this cluster puts its whole load
+      # through can fill a batch by itself.
 
     checkpoint:
       path: /var/lib/logagent/positions
       interval: 5s
-
-    buffer:
-      # Sized against the batch below: a full batch, plus what arrives while
-      # that batch is waiting for its acknowledgement. The default 8192 is
-      # smaller than one batch, so the sink could never fill one.
-      max_records: 32768
-      # And the bound that actually caps memory, since records vary in size by
-      # three orders of magnitude. This is what binds first in practice.
-      max_bytes: 16MB
 
     enrich:
       # Left at the defaults, which are a list per dimension rather than one

@@ -1,5 +1,6 @@
 #include <string.h>
 
+#include "grpc.h"
 #include "proto.h"
 #include "suites.h"
 #include "test.h"
@@ -635,8 +636,27 @@ static void test_field_number_ceiling(void)
     CHECK_U64(f.wire, 2);
 }
 
+/* A grpc-status is digits and nothing else. What is not -- nothing at all,
+ * words, a number no status has -- must not come out as the zero that means
+ * the batch was taken. */
+static void test_grpc_status(void)
+{
+    int code = -1;
+    CHECK(grpc_status_parse("0", &code) && code == 0);
+    CHECK(grpc_status_parse("14", &code) && code == 14);
+    CHECK(grpc_status_parse("007", &code) && code == 7);
+    static const char *const not_a_status[] = { "", " ", "OK", "0 ", " 0", "1x", "-1", "1000",
+                                                "99999999999999999999" };
+    for (size_t i = 0; i < _Countof(not_a_status); i++) {
+        code = -1;
+        CHECK(!grpc_status_parse(not_a_status[i], &code));
+        CHECK(code == -1);
+    }
+}
+
 void suite_proto(void)
 {
+    test_run("proto/grpc-status", test_grpc_status);
     test_run("proto/field-number-ceiling", test_field_number_ceiling);
     test_run("proto/varint", test_varint);
     test_run("proto/scalar-fields", test_scalar_fields);

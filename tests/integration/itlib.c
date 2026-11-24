@@ -1553,6 +1553,16 @@ static void par_answer(const it_stub *s, par_conn *c)
 
     stub_note(s, (unsigned long long)blen, status);
     stub_save_body(s, body, blen);
+    if (taken && stub_read_count(s, "keep")) {
+        char path[600];
+        stub_file(s, "kept", path, sizeof(path));
+        FILE *f = fopen(path, "a");
+        if (f) {
+            fwrite(body, 1, blen, f);
+            fputc('\n', f);
+            fclose(f);
+        }
+    }
     if (taken) {
         char needle[128];
         if (stub_read_file(s, "needle", needle, sizeof(needle)))
@@ -1560,12 +1570,18 @@ static void par_answer(const it_stub *s, par_conn *c)
                            stub_read_count(s, "counted") + par_occurrences(body, blen, needle));
     }
 
-    char text[64] = "";
-    if (status == 200)
-        snprintf(text, sizeof(text), "{}");
-    else if (!taken)
+    /* What it_stub_set_reply() gave, for a destination whose yes has a
+     * shape; "{}" otherwise, and nothing with a 204. */
+    char text[512] = "";
+    if (status == 200) {
+        if (!stub_read_file(s, "reply", text, sizeof(text)))
+            snprintf(text, sizeof(text), "{}");
+        else if (strcmp(text, "(nothing)") == 0)
+            text[0] = '\0';
+    } else if (!taken) {
         snprintf(text, sizeof(text), "stub says %d", status);
-    char resp[256];
+    }
+    char resp[768];
     /* One write, so that nothing here waits on the client acknowledging the
      * first half of an answer. */
     int n = snprintf(resp, sizeof(resp),
@@ -1591,6 +1607,7 @@ static void stub_serve_parallel(const it_stub *s, int lfd)
     for (int i = 0; i < PAR_MAX; i++)
         conn[i] = (par_conn){ .fd = -1 };
     unsigned most = 0;
+    unsigned seen = 0; /* whole requests received */
 
     for (;;) {
         struct pollfd pfd[PAR_MAX + 1];
@@ -1671,8 +1688,9 @@ static void stub_serve_parallel(const it_stub *s, int lfd)
             if (c->fd < 0)
                 continue;
             if (!c->held && par_whole(c)) {
-                c->held      = true;
-                c->answer_ms = now + stub_read_count(s, "delay");
+                unsigned long first = seen++ ? 0 : stub_read_count(s, "firstms");
+                c->held             = true;
+                c->answer_ms        = now + (first ? first : stub_read_count(s, "delay"));
             }
             if (c->held && c->answer_ms <= now)
                 par_answer(s, c);
@@ -1731,6 +1749,30 @@ static void stub_serve(it_stub *s, int lfd)
             /* The early behavior answers from the headers alone and never
              * drains the body -- the client is still sending when the
              * verdict lands, which is the shape under test. */
+            if (pre == IT_STUB_EARLY_HELD) {
+                char   hdr[4096];
+                size_t have = 0;
+                while (have < sizeof(hdr) - 1) {
+                    ssize_t r = read(fd, hdr + have, sizeof(hdr) - 1 - have);
+                    if (r <= 0)
+                        break;
+                    have += (size_t)r;
+                    hdr[have] = '\0';
+                    if (strstr(hdr, "\r\n\r\n"))
+                        break;
+                }
+                stub_note(s, 0, 503);
+                const char *r503 = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+                (void)!write(fd, r503, strlen(r503));
+                /* From here on it answers. */
+                it_stub_respond(s, 200);
+                /* Held, unread, for as long as the client keeps it: the next
+                 * connection is not accepted until this one is let go. */
+                struct pollfd held = { .fd = fd, .events = POLLRDHUP };
+                (void)poll(&held, 1, 15000);
+                break;
+            }
+
             if (pre == IT_STUB_EARLY) {
                 char   hdr[4096];
                 size_t have = 0;
@@ -2178,7 +2220,8 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
     unlink(headers);
     /* And what a parallel stub keeps, for the same reason. */
     for (const char *const *what = (const char *const[]){ "delay", "atonce", "needle", "counted",
-                                                          "conns", nullptr };
+                                                          "conns", "firstms", "keep", "kept",
+                                                          "reply", nullptr };
          *what; what++) {
         char path[600];
         stub_file(s, *what, path, sizeof(path));
@@ -2190,7 +2233,7 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
         return false;
     int on = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-    if (status == IT_STUB_SLOW) {
+    if (status == IT_STUB_SLOW || status == IT_STUB_EARLY_HELD) {
         /* The window the accepted sockets inherit. Small, so the client is
          * held to the pace the stub reads at rather than parking the whole
          * upload in the kernel and returning at once. */
@@ -2551,6 +2594,37 @@ static void stub_totals(const it_stub *s, unsigned *count, unsigned long long *b
 void it_stub_answer_after(const it_stub *s, int ms)
 {
     stub_write_u64(s, "delay", (unsigned long)ms);
+}
+
+void it_stub_first_takes(const it_stub *s, int ms)
+{
+    stub_write_u64(s, "firstms", (unsigned long)ms);
+}
+
+void it_stub_keep(const it_stub *s)
+{
+    stub_write_u64(s, "keep", 1);
+}
+
+char *it_stub_kept(const it_stub *s, size_t *len)
+{
+    char path[600];
+    stub_file(s, "kept", path, sizeof(path));
+    *len    = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return nullptr;
+    char *all = nullptr;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long size = ftell(f);
+        rewind(f);
+        if (size >= 0 && (all = malloc((size_t)size + 1)) != nullptr) {
+            *len      = fread(all, 1, (size_t)size, f);
+            all[*len] = '\0';
+        }
+    }
+    fclose(f);
+    return all;
 }
 
 unsigned it_stub_most_at_once(const it_stub *s)

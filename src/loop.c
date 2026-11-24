@@ -11,7 +11,11 @@
 #include "util.h"
 
 static constexpr int LOOP_MAX_EVENTS = 64;
-static constexpr int LOOP_MAX_TIMERS = 64;
+/* Room for every sink to have every lane it may be told to open, each with a
+ * timer of its own, and the agent's own handful: eight sinks of sixteen
+ * lanes and one more each is 136. The table is walked only as far as the
+ * highest slot ever claimed, so what is not used costs nothing. */
+static constexpr int LOOP_MAX_TIMERS = 192;
 
 typedef struct {
     loop_io_fn cb;

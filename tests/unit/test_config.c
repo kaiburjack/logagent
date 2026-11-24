@@ -564,6 +564,16 @@ static void test_queue_follows_the_batch(void)
         { "buffer: { max_records: 32768 }\n" LOKI_SINK(""), 16u << 20 },
         { "buffer: { max_records: 32768 }\n", 16u << 20 },
         { LOKI_SINK(", queue_records: 32768, batch_bytes: 256KB"), 16u << 20 },
+        /* Nor given fewer bytes than one of its batches is. */
+        { LOKI_SINK(", queue_records: 65536, batch_bytes: 32MB"), 32u << 20 },
+        /* One made no deeper than a batch has not been deepened. */
+        { LOKI_SINK(", queue_records: 256"), 1u << 20 },
+        { LOKI_SINK(", queue_records: 1001"), 1u << 20 },
+        /* Cloud Logging takes four and a half megabytes of batch, whatever
+         * it is told. */
+        { "sinks:\n  - { name: g, type: cloud_logging, batch_bytes: 32MB }\n"
+          "routes:\n  - { match: {}, sinks: [g] }\n",
+          CLOUD_LOGGING_MAX_REQUEST / 2 },
     };
     for (size_t i = 0; i < _Countof(bytes); i++) {
         config *c = load(bytes[i].text);
@@ -573,6 +583,60 @@ static void test_queue_follows_the_batch(void)
         CHECK_U64(c->sinks[0].queue_bytes, bytes[i].want);
         config_free(c);
     }
+
+    /* What a batch is, for a destination with a limit of its own: a Cloud
+     * Logging sink told five thousand entries sends a thousand, and its
+     * queue, and what a file may have in flight for it, are sized for that. */
+    config *g = load("sinks:\n  - { name: g, type: cloud_logging, batch_entries: 5000,"
+                     " batches_in_flight: 4 }\n"
+                     "routes:\n  - { match: {}, sinks: [g] }\n");
+    CHECK(g != nullptr);
+    if (g) {
+        CHECK_U64(sink_batch_entries(&g->sinks[0]), 1000);
+        CHECK_U64(g->sinks[0].batch_entries, 5000);
+        CHECK_U64(g->sinks[0].queue_records, 1001);
+        CHECK_U64(g->input.inflight_per_file, 4000);
+        config_free(g);
+    }
+    config *l = load(LOKI_SINK(", batch_entries: 5000"));
+    CHECK(l != nullptr);
+    if (l) {
+        CHECK_U64(sink_batch_entries(&l->sinks[0]), 5000);
+        CHECK_U64(sink_batch_bytes(&l->sinks[0]), 1u << 20);
+        config_free(l);
+    }
+
+    /* Saying the depth it would have had anyway changes nothing, and a
+     * reload that does so goes through. */
+    config *unsaid = load(LOKI_SINK(""));
+    config *said   = load(LOKI_SINK(", queue_records: 1001"));
+    CHECK(unsaid != nullptr && said != nullptr);
+    if (unsaid && said) {
+        char err[CONFIG_ERROR_MAX] = "";
+        CHECK(config_reload_ok(unsaid, said, err, sizeof(err)));
+    }
+    if (unsaid)
+        config_free(unsaid);
+    if (said)
+        config_free(said);
+
+    /* An agent started with no file at all, and then given one: what it is
+     * refused for is what the file says, not an allowance it never
+     * mentions. */
+    config *none = config_defaults();
+    config *file = load("sinks:\n  - { name: stdout, type: stdout, batch_entries: 2000 }\n"
+                        "routes:\n  - { match: {}, sinks: [stdout] }\n");
+    CHECK(none != nullptr && file != nullptr);
+    if (none && file) {
+        char err[CONFIG_ERROR_MAX] = "";
+        CHECK(!config_reload_ok(none, file, err, sizeof(err)));
+        if (strstr(err, "inflight_per_file"))
+            test_failf(__FILE__, __LINE__, "refused with \"%s\"", err);
+    }
+    if (none)
+        config_free(none);
+    if (file)
+        config_free(file);
 
     /* A reload that changes the batch is refused for the batch, not for the
      * queue that moved with it; one that changes the queue, for the queue. */
