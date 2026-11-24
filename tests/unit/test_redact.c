@@ -509,6 +509,232 @@ static void test_utf8_value_whole(void)
     CHECK_MASKED(&r, "password=пароль x=1", "password=[REDACTED] x=1", 1);
 }
 
+/* The standard rule and the two header names a secret travels under. */
+static redact_rule header_rule(void)
+{
+    redact_rule r         = std_rule();
+    r.keys[r.key_count++] = "authorization";
+    r.keys[r.key_count++] = "cookie";
+    return r;
+}
+
+/* A value that comes wrapped is the whole of what is wrapped. The walk of an
+ * unquoted value ends at a quote, which is right for a value that is
+ * followed by the quote closing the string round it -- and masked the
+ * wrapper and shipped the secret for every dialect that puts something in
+ * front of the quote: a list, a hash rocket, a constructor, a bytes prefix,
+ * a nested object. */
+static void test_a_wrapped_value_is_masked_whole(void)
+{
+    redact_rule r = std_rule();
+    /* Go's http.Header marshals a header as a list. */
+    CHECK_MASKED(&r, "{\"X-Api-Key\":[\"sk_live_abc\"]}", "{\"X-Api-Key\":[REDACTED]}", 1);
+    CHECK_MASKED(&r, "token: [abc, def, ghi] rest", "token: [REDACTED] rest", 1);
+    CHECK_MASKED(&r, "{\"secret\":[\"one\",\"two\"],\"n\":1}", "{\"secret\":[REDACTED],\"n\":1}", 1);
+    /* Ruby, PHP and Elixir write a pair with a rocket. */
+    CHECK_MASKED(&r, "{\"password\"=>\"hunter2\"}", "{\"password\"=>\"[REDACTED]\"}", 1);
+    CHECK_MASKED(&r, ":password => 'hunter2', :user => 'bob'",
+                 ":password => '[REDACTED]', :user => 'bob'", 1);
+    /* Rust's Debug, and anything else that names a constructor. */
+    CHECK_MASKED(&r, "password: Some(\"hunter2\") next", "password: [REDACTED] next", 1);
+    CHECK_MASKED(&r, "secret=SecretString(\"hunter2\"), id=3", "secret=[REDACTED], id=3", 1);
+    /* Python's bytes and raw strings. */
+    CHECK_MASKED(&r, "password=b'hunter2' x=1", "password=[REDACTED] x=1", 1);
+    CHECK_MASKED(&r, "password=rb\"hun ter2\" x=1", "password=[REDACTED] x=1", 1);
+    /* A nested object under a secret's name is the secret. */
+    CHECK_MASKED(&r, "\"secret\":{\"pass\":\"x\",\"n\":[1,2]} tail", "\"secret\":[REDACTED] tail", 1);
+    /* And what follows the wrapper is still the value: Spring's {bcrypt}. */
+    CHECK_MASKED(&r, "password={bcrypt}$2a$10$abcdefghij user=bob",
+                 "password=[REDACTED] user=bob", 1);
+    /* Never closed: to the end, which is the direction to fail in. */
+    CHECK_MASKED(&r, "password=[abc def", "password=[REDACTED]", 1);
+
+    /* What it must not become: a value followed by the quote that closes
+     * the string round it ends at that quote, as it always has. */
+    CHECK_MASKED(&r, "{\"msg\":\"login password=abc\",\"user\":\"bob\"}",
+                 "{\"msg\":\"login password=[REDACTED]\",\"user\":\"bob\"}", 1);
+    CHECK_MASKED(&r, "'user=bob password=abc' and more", "'user=bob password=[REDACTED]' and more",
+                 1);
+    CHECK_MASKED(&r, "password: [REDACTED] again", "password: [REDACTED] again", 0);
+}
+
+/* A header's value is everything the header says. Bearer and Basic are two
+ * schemes of many -- Token, ApiKey, Negotiate, NTLM, SSWS -- and with only
+ * those two known, the others had the scheme's name masked and the
+ * credential shipped beside it. A Cookie is a list, and its first member is
+ * not the session. */
+static void test_a_header_value_is_masked_whole(void)
+{
+    redact_rule r = header_rule();
+    CHECK_MASKED(&r, "Authorization: Token 9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b",
+                 "Authorization: [REDACTED]", 1);
+    CHECK_MASKED(&r, "authorization: token ghp_abcdefghijklmnopqrstuvwxyz0123456789 status=200",
+                 "authorization: [REDACTED] status=200", 1);
+    CHECK_MASKED(&r, "Authorization: Negotiate YIIJvwYGKwYBBQUCoIIJszCCCa8=, x: 1",
+                 "Authorization: [REDACTED], x: 1", 1);
+    CHECK_MASKED(&r, "Cookie: a=1; sessionid=S3ssion; theme=dark next",
+                 "Cookie: [REDACTED] next", 1);
+    CHECK_MASKED(&r, "Set-Cookie: sid=abc123; Path=/; HttpOnly", "Set-Cookie: [REDACTED]", 1);
+    CHECK_MASKED(&r,
+                 "Authorization: Digest username=\"bob\", realm=\"x\", response=\"6629fae4\" done",
+                 "Authorization: [REDACTED] done", 1);
+    /* The next header is the next header. */
+    CHECK_MASKED(&r, "x-api-key: abc123, user-agent: curl", "x-api-key: [REDACTED], user-agent: curl",
+                 1);
+    CHECK_MASKED(&r, "password: abc, user: bob", "password: [REDACTED], user: bob", 1);
+}
+
+/* A value given with an equals sign ends at white space, or where the next
+ * pair begins -- not at the first comma or ampersand in it. A password is
+ * where such characters are. */
+static void test_a_value_ends_where_the_next_pair_begins(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "password=p@ss,w0rd! user=bob", "password=[REDACTED] user=bob", 1);
+    CHECK_MASKED(&r, "password=a;b&c;d user=bob", "password=[REDACTED] user=bob", 1);
+    /* The lists of pairs that are written with them still are. */
+    CHECK_MASKED(&r, "User(name=bob, password=x1, id=3)", "User(name=bob, password=[REDACTED], id=3)",
+                 1);
+    CHECK_MASKED(&r, "GET /login?password=abc&user=bob HTTP/1.1",
+                 "GET /login?password=[REDACTED]&user=bob HTTP/1.1", 1);
+    CHECK_MASKED(&r, "token=abc,user=bob", "token=[REDACTED],user=bob", 1);
+    CHECK_MASKED(&r, "secret=abc; path=/", "secret=[REDACTED]; path=/", 1);
+    CHECK_MASKED(&r, "{password=abc}", "{password=[REDACTED]}", 1);
+}
+
+/* Blanks round the separator are still a pair. Jackson's pretty printer
+ * writes "key" : "value"; INI, TOML, HCL and half of all code write
+ * key = value. With the separator required to touch the key, each of those
+ * shipped its secret in the message. */
+static void test_blanks_round_the_separator(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "{\"user\":\"bob\",\"password\" : \"hunter2\"}",
+                 "{\"user\":\"bob\",\"password\" : \"[REDACTED]\"}", 1);
+    CHECK_MASKED(&r, "password = hunter2", "password = [REDACTED]", 1);
+    CHECK_MASKED(&r, "password =hunter2 x", "password =[REDACTED] x", 1);
+    CHECK_MASKED(&r, "password= hunter2 x", "password= [REDACTED] x", 1);
+    CHECK_MASKED(&r, "db_password   =   \"hunter2\"", "db_password   =   \"[REDACTED]\"", 1);
+    CHECK_MASKED(&r, "secret\t:\thunter2", "secret\t:\t[REDACTED]", 1);
+    /* A word with a blank after it and no separator is a word. */
+    CHECK_MASKED(&r, "the password was wrong = rejected", "the password was wrong = rejected", 0);
+}
+
+/* Where a key begins and ends. A key is not always a token with nothing
+ * against it: an escape letter sits in front of one in a string that was
+ * serialised, some dialects quote theirs with an apostrophe, a form body
+ * brackets it, and a property name is longer than a key may be while its
+ * last segment is one. */
+static void test_where_a_key_begins_and_ends(void)
+{
+    redact_rule r = header_rule();
+    /* An escaped line break, then the header. */
+    CHECK_MASKED(&r, "send: b'GET / HTTP/1.1\\r\\nAuthorization: Token abc\\r\\n'",
+                 "send: b'GET / HTTP/1.1\\r\\nAuthorization: [REDACTED]\\r\\n'", 1);
+    CHECK_MASKED(&r, "{\"stdout\":\"HOME=/root\\nPASSWORD=hunter2\\n\"}",
+                 "{\"stdout\":\"HOME=/root\\nPASSWORD=[REDACTED]\\n\"}", 1);
+    /* Python's dict repr. */
+    CHECK_MASKED(&r, "{'user': 'bob', 'password': 'hunter2'}",
+                 "{'user': 'bob', 'password': '[REDACTED]'}", 1);
+    /* A quoted key with an escape letter against its quote. */
+    CHECK_MASKED(&r, "x\\t\"password\":\"hunter2\"", "x\\t\"password\":\"[REDACTED]\"", 1);
+    /* Rails and PHP form bodies. */
+    CHECK_MASKED(&r, "user[password]=hunter2&user[name]=bob",
+                 "user[password]=[REDACTED]&user[name]=bob", 1);
+    /* Seventy-two bytes of property name, the last segment of which is the
+     * key. */
+    CHECK_MASKED(&r,
+                 "spring.security.oauth2.client.registration.my-client-name.client-secret=abc123 end",
+                 "spring.security.oauth2.client.registration.my-client-name.client-secret=[REDACTED] "
+                 "end",
+                 1);
+    /* An apostrophe after a word is not a key's. */
+    CHECK_MASKED(&r, "the token's owner: bob", "the token's owner: bob", 0);
+}
+
+/* The two shapes that were told apart from prose too strictly. Basic's
+ * credential is base64 of user:password, and that of root:root is twelve
+ * characters; what tells it from a word is what it decodes to. And a PGP
+ * private key's armor says BLOCK after KEY. */
+static void test_short_basic_and_pgp_armor(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "the header was Basic cm9vdDpyb290 today", "the header was Basic [REDACTED] today",
+                 1);
+    CHECK_MASKED(&r, "Basic dXNlcjpwYXNz", "Basic [REDACTED]", 1);
+    /* Words of the same length and alphabet that are not a credential. */
+    CHECK_MASKED(&r, "Basic settings were applied", "Basic settings were applied", 0);
+    CHECK_MASKED(&r, "Basic authentication failed", "Basic authentication failed", 0);
+    CHECK_MASKED(&r, "Basic checksum mismatch", "Basic checksum mismatch", 0);
+
+    CHECK_MASKED(&r,
+                 "key: -----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF\n=abcd\n"
+                 "-----END PGP PRIVATE KEY BLOCK----- after",
+                 "key: [REDACTED] after", 1);
+}
+
+/* A match hides nothing. What stands inside a value, or is glued on behind
+ * it, is scanned like any other text and found as what it is. With the
+ * scan going on behind the value instead -- which is how it went -- every
+ * new way of reading a pair was also a new way of taking the next pair's
+ * key along with the value and leaving that pair's own value standing. Each
+ * of these lines is one a comparison of the two scanners over ten million
+ * random ones turned up. */
+static void test_a_match_hides_nothing(void)
+{
+    redact_rule r = header_rule();
+
+    /* The value runs into the key of the pair behind it, and that pair's
+     * value is masked too. */
+    CHECK_MASKED(&r, "token => p@ss!_db_password:\t\"hunter2\" x",
+                 "token => [REDACTED]\t\"[REDACTED]\" x", 2);
+    CHECK_MASKED(&r, "password: abc_x-api-key: s3cr3t next", "password: [REDACTED] [REDACTED] next",
+                 2);
+    /* A quoted value that is itself the key of what follows. */
+    CHECK_MASKED(&r, "client-secret:\"auth\":12345 x", "client-secret:\"[REDACTED]\":[REDACTED] x", 2);
+    CHECK_MASKED(&r, "'client-secret':'PASSWORD:'p@ss,w0rd!' x",
+                 "'client-secret':'[REDACTED]'[REDACTED]' x", 2);
+    /* A scheme and its token behind a character that was part of the
+     * value. */
+    CHECK_MASKED(&r, "token = x&Bearer abcdefghijklmnopqrstuvwxyz end",
+                 "token = [REDACTED] [REDACTED] end", 2);
+    /* A PEM block whose armor the value ended in. */
+    CHECK_MASKED(&r,
+                 "secret=x,-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY----- "
+                 "end",
+                 "secret=[REDACTED] end", 1);
+    /* A credential glued into the key of a pair that matched. */
+    CHECK_MASKED(&r, "id.AKIAIOSFODNN7EXAMPLE-client-secret : \"x1\" end",
+                 "id.[REDACTED]-client-secret : \"[REDACTED]\" end", 2);
+    /* A key glued to the end of a credential. */
+    CHECK_MASKED(&r, "Basic cm9vdDpyb290cm9vdDpyb290-x-api-key: s3cr3t end",
+                 "Basic [REDACTED]: [REDACTED] end", 2);
+    /* A key whose opening quote closed the value before it. */
+    CHECK_MASKED(&r, "password= \"a b \"token\"=>p@ss end",
+                 "password= \"[REDACTED]\"token\"=>[REDACTED] end", 2);
+}
+
+/* The spans are sorted and disjoint whatever order they are found in: a
+ * shape inside a key is found after the value behind that key, and a pair
+ * inside a value after the value. */
+static void test_spans_are_sorted_whatever_the_order(void)
+{
+    redact_rule r = header_rule();
+    static const char line[] =
+        "a.AKIAIOSFODNN7EXAMPLE-token : \"x1 password=y2\" k.AKIAIOSFODNN7EXAMPLE_secret=z3";
+    redact_span sp[REDACT_MAX_SPANS];
+    uint32_t    n = redact_scan(&r, line, sizeof(line) - 1, sp, REDACT_MAX_SPANS);
+    CHECK_U64(n, 4);
+    for (uint32_t i = 0; i < n; i++) {
+        CHECK(sp[i].start < sp[i].end && sp[i].end <= sizeof(line) - 1);
+        if (i)
+            CHECK(sp[i].start > sp[i - 1].end);
+    }
+    /* The inner pair's value is inside the outer one's, and is one span
+     * with it. */
+    CHECK_MASKED(&r, line, "a.[REDACTED]-token : \"[REDACTED]\" k.[REDACTED]_secret=[REDACTED]", 4);
+}
+
 void suite_redact(void)
 {
     test_run("redact/clean_line_untouched", test_clean_line_untouched);
@@ -535,6 +761,15 @@ void suite_redact(void)
     test_run("redact/plain_words_and_keys", test_plain_words_and_keys);
     test_run("redact/plan_is_the_rule", test_plan_is_the_rule);
     test_run("redact/near_misses_cost_a_walk", test_near_misses_cost_a_walk);
+    test_run("redact/a_wrapped_value_is_masked_whole", test_a_wrapped_value_is_masked_whole);
+    test_run("redact/a_header_value_is_masked_whole", test_a_header_value_is_masked_whole);
+    test_run("redact/a_value_ends_where_the_next_pair_begins",
+             test_a_value_ends_where_the_next_pair_begins);
+    test_run("redact/blanks_round_the_separator", test_blanks_round_the_separator);
+    test_run("redact/where_a_key_begins_and_ends", test_where_a_key_begins_and_ends);
+    test_run("redact/short_basic_and_pgp_armor", test_short_basic_and_pgp_armor);
+    test_run("redact/a_match_hides_nothing", test_a_match_hides_nothing);
+    test_run("redact/spans_are_sorted_whatever_the_order", test_spans_are_sorted_whatever_the_order);
     arena_free(&g_scratch);
     buf_free(&g_out);
 }

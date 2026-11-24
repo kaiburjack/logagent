@@ -1771,15 +1771,44 @@ a member of a JSON line, and every quote wears a backslash: `\"key\":\"value\"` 
 inside `oauth`. Masking the lifted fields matters as much as the message: the sinks serialise
 them, and a `password=` pair the parser lifted would otherwise leave through the side door.
 
+A pair is not always written tight, and a key is not always a bare word. These are all pairs:
+
+| spelling | where it comes from |
+|---|---|
+| `"key" : "value"`, `key = value` | blanks round the separator: Jackson's pretty printer, INI, TOML, HCL |
+| `"key"=>"value"`, `:key => 'value'` | a rocket: Ruby, PHP, Elixir |
+| `'key': 'value'` | apostrophes round the key: Python's `dict` repr |
+| `user[key]=value` | a form body's brackets: Rails, PHP |
+| `\nKEY=value`, `\t"key":"value"` | an escape's letter against the key, in text that was serialised |
+| `some.long.property.name.key=value` | a name longer than a key may be, whose last segment is the key |
+
+**How far a value reaches.** A quoted value ends at its closing quote. An unquoted one ends at
+white space, at a quote, at a closing brace or parenthesis -- and at a comma, a semicolon or an
+ampersand only where that character separates: `password=p@ss,w0rd!` is one value, while
+`a=1, b=2`, `a=1&b=2` and `name=bob, password=x` are lists of pairs. Beyond that:
+
+- **what comes wrapped is taken whole** -- `["a","b"]`, `{"k":"v"}`, `Some("x")`, `b'x'` --
+  to the closer that balances it, so a list of header values or a nested object under a
+  secret's name is masked as one;
+- **a header's value is everything the header says**: `Authorization: Token …`,
+  `ApiKey …`, `Negotiate …` are masked with their scheme as `Bearer …` is; a `Cookie` and a
+  `Set-Cookie` with every cookie and attribute behind the first; a `Digest` with its fields.
+  The next header -- a name and a colon -- is where it ends.
+
+**A match hides nothing.** The text of a masked value, and whatever is glued on behind it, is
+scanned like any other: `token=x_db_password: "y"` is a value and then the pair that follows
+it, and both values are masked; a credential glued into a key, or a key glued to the end of
+a credential, is each found as what it is.
+
 **Shapes** recognise credentials that carry their own evidence, no key name in sight:
 
 | shape | what it recognises |
 |---|---|
-| `bearer` | `Bearer <token>` and `Basic <token>` — the scheme word survives, the token goes; a token under 16 bytes is prose, not a credential |
+| `bearer` | `Bearer <token>` and `Basic <token>` — the scheme word survives, the token goes; a token under 16 bytes is prose, not a credential, unless it follows `Basic` and decodes to a user, a colon and a password (`cm9vdDpyb290` is `root:root`) |
 | `jwt` | a compact JWT — both leading segments must open with `eyJ`, which is what keeps ordinary base64 out; a truncated two-segment token still matches |
 | `aws_key` | an AWS access key ID: `AKIA` plus exactly sixteen of `[A-Z0-9]`, word-bounded |
 | `gcp_key` | a GCP API key (`AIza` + 35), an OAuth access token (`ya29.` + a long run), a GCS HMAC access ID for the S3-interoperable API (`GOOG1` + 20 or more) |
-| `pem` | `-----BEGIN … PRIVATE KEY-----` through its END armor — certificates are left alone; a GCP service-account JSON key is caught here, via its `private_key` value. Recognising a block spelled across lines needs the joiner: with no multiline joining, only the BEGIN line itself is masked, and the body lines carry nothing a scanner can recognise |
+| `pem` | `-----BEGIN … PRIVATE KEY-----` through its END armor, a PGP block's `PRIVATE KEY BLOCK-----` included — certificates are left alone; a GCP service-account JSON key is caught here, via its `private_key` value. Recognising a block spelled across lines needs the joiner: with no multiline joining, only the BEGIN line itself is masked, and the body lines carry nothing a scanner can recognise |
 
 A shape is recognised wherever no letter or digit stands in front of it: at the start of a
 token, and behind any `-`, `_` or `.` inside one, however long the token is and wherever in it

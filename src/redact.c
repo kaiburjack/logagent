@@ -185,11 +185,32 @@ static bool lit_ci(const char *s, size_t len, size_t i, const char *lit, size_t 
 /* "Bearer <token>" / "Basic <token>". The scheme word survives -- it is how a
  * reader knows what was masked -- only the token span is returned. A token
  * shorter than 16 bytes declines: prose writes "Basic auth failed" and
- * "Bearer of bad news", and no credential either scheme carries is that
- * short (base64 of the shortest real user:pass is already 16). A pair whose
- * *key* names a secret is masked by the key detector regardless of length,
- * where the context is evidence enough. */
+ * "Bearer of bad news". A pair whose *key* names a secret is masked by the
+ * key detector regardless of length, where the context is evidence enough.
+ *
+ * Basic's credential can be shorter than that and still be one -- base64 of
+ * root:root is twelve characters -- and what tells it from "settings" and
+ * "checksum", which are base64 too, is what it decodes to: a user, a colon
+ * and a password, in printable characters. */
 static constexpr int BEARER_MIN_TOKEN = 16;
+static constexpr int BASIC_MIN_TOKEN  = 8;
+
+static bool basic_is_user_and_password(const char *tok, size_t n)
+{
+    if (n % 4 != 0)
+        return false;
+    unsigned char plain[BEARER_MIN_TOKEN];
+    ssize_t       got = base64_decode(plain, sizeof(plain), tok, n);
+    if (got < 3)
+        return false;
+    bool colon = false;
+    for (ssize_t i = 0; i < got; i++) {
+        if (plain[i] < 0x20 || plain[i] > 0x7e)
+            return false;
+        colon |= plain[i] == ':' && i > 0 && i + 1 < got;
+    }
+    return colon;
+}
 
 static bool scan_bearer(const char *s, size_t len, size_t i, size_t *tok_start, size_t *end)
 {
@@ -204,7 +225,8 @@ static bool scan_bearer(const char *s, size_t len, size_t i, size_t *tok_start, 
     size_t j  = t0;
     while (j < len && bearer_char(s[j]))
         j++;
-    if (j - t0 < BEARER_MIN_TOKEN)
+    if (j - t0 < BEARER_MIN_TOKEN &&
+        !(wlen == 6 && j - t0 >= BASIC_MIN_TOKEN && basic_is_user_and_password(s + t0, j - t0)))
         return false;
     *tok_start = t0;
     *end       = j;
@@ -338,11 +360,31 @@ static size_t find_past(const char *s, size_t from, size_t stop, const char *lit
  * limit -- masks through to the end of the text. A certificate's armor never
  * says PRIVATE KEY and is left alone: certificates are handed out, not
  * leaked. Newlines are just bytes here, which is what lets one detector
- * cover a block the joiner reassembled into a single record. */
+ * cover a block the joiner reassembled into a single record.
+ *
+ * A PGP private key says "PRIVATE KEY BLOCK-----", so the words are what is
+ * looked for and either ending is taken after them. */
+static size_t find_private_key(const char *s, size_t from, size_t stop)
+{
+    static const char PK[]    = "PRIVATE KEY";
+    static const char BLOCK[] = " BLOCK";
+    for (size_t at = from;;) {
+        size_t past = find_past(s, at, stop, PK, sizeof(PK) - 1);
+        if (!past)
+            return 0;
+        size_t tail = past;
+        if (stop - tail >= sizeof(BLOCK) - 1 && memcmp(s + tail, BLOCK, sizeof(BLOCK) - 1) == 0)
+            tail += sizeof(BLOCK) - 1;
+        if (stop - tail >= 5 && memcmp(s + tail, "-----", 5) == 0)
+            return tail + 5;
+        at = past;
+    }
+}
+
 static bool scan_pem(const char *s, size_t len, size_t i, size_t *end)
 {
     static const char BEGIN[] = "-----BEGIN ";
-    static const char PK[]    = "PRIVATE KEY-----";
+    static const char PK[]    = "PRIVATE KEY BLOCK-----";
     static const char END[]   = "-----END ";
 
     if (len - i < sizeof(BEGIN) - 1)
@@ -350,7 +392,7 @@ static bool scan_pem(const char *s, size_t len, size_t i, size_t *end)
     if (memcmp(s + i, BEGIN, sizeof(BEGIN) - 1) != 0)
         return false;
     size_t lab     = i + sizeof(BEGIN) - 1;
-    size_t hdr_end = find_past(s, lab, LA_MIN(len, lab + 48 + sizeof(PK) - 1), PK, sizeof(PK) - 1);
+    size_t hdr_end = find_private_key(s, lab, LA_MIN(len, lab + 48 + sizeof(PK) - 1));
     if (!hdr_end)
         return false;
 
@@ -374,8 +416,8 @@ static bool scan_pem(const char *s, size_t len, size_t i, size_t *end)
             *end = len; /* truncated block: mask what there is */
             return true;
         }
-        size_t armor_end = find_past(s, end_word, LA_MIN(stop_at, end_word + 48 + sizeof(PK) - 1),
-                                     PK, sizeof(PK) - 1);
+        size_t armor_end =
+            find_private_key(s, end_word, LA_MIN(stop_at, end_word + 48 + sizeof(PK) - 1));
         if (armor_end) {
             *end = armor_end;
             return true;
@@ -432,19 +474,240 @@ static size_t token_next(const char *s, size_t stop, size_t i, bool gates)
     return i;
 }
 
+static size_t skip_blanks(const char *s, size_t len, size_t j)
+{
+    while (j < len && (s[j] == ' ' || s[j] == '\t'))
+        j++;
+    return j;
+}
+
+/* Whether the blank at s[j] has a separator behind it, more blanks or none
+ * between: 0 when it has not, and otherwise where the separator is. Asked
+ * of nearly every word and every token of a line, since a blank is what
+ * most of them are followed by -- so the first question is the one nearly
+ * all of them answer no to. The byte behind the blank is the next word's
+ * letter, and a letter is past '=' in the alphabet; the few that are not
+ * are looked up in a word of bits. */
+static inline size_t separator_behind_blank(const char *s, size_t len, size_t j)
+{
+    static constexpr uint64_t BEHIND = (UINT64_C(1) << '=') | (UINT64_C(1) << ':') |
+                                       (UINT64_C(1) << ' ') | (UINT64_C(1) << '\t');
+    if (j + 1 >= len)
+        return 0;
+    unsigned char x = (unsigned char)s[j + 1];
+    if (x > '=' || !((BEHIND >> x) & 1))
+        return 0;
+    j = skip_blanks(s, len, j + 1);
+    return j < len && (s[j] == '=' || s[j] == ':') ? j : 0;
+}
+
+/* Where the quoted run that opens at s[q] ends: just past the quote that
+ * closes it, or len when nothing does. A quote that was serialised closes
+ * at one wearing the same escaping -- see quote_depth() -- and a bare one at
+ * the next that no backslash stands in front of. */
+static size_t quoted_end(const char *s, size_t len, size_t q)
+{
+    char   qc   = s[q];
+    size_t vesc = quote_depth(backslashes_before(s, q));
+    size_t j    = q + 1;
+    if (!vesc) {
+        while (j < len && s[j] != qc) {
+            if (s[j] == '\\' && j + 1 < len)
+                j++;
+            j++;
+        }
+        return j < len ? j + 1 : len;
+    }
+    size_t low = 2 * vesc + 1, run = 0;
+    for (; j < len; j++) {
+        if (s[j] == '\\') {
+            run++;
+        } else {
+            if (s[j] == qc && (run & low) == vesc)
+                return j + 1;
+            run = 0;
+        }
+    }
+    return len;
+}
+
+/* Where what the opener at s[at] wraps ends: just past the closer that
+ * balances it, quoted runs stepped over whole, or len when it is never
+ * closed -- which masks to the end, the direction to fail in. */
+static size_t wrapped_end(const char *s, size_t len, size_t at)
+{
+    char   open  = s[at];
+    char   close = open == '(' ? ')' : open == '[' ? ']' : '}';
+    size_t depth = 0;
+    for (size_t j = at; j < len;) {
+        char c = s[j];
+        if (c == '"' || c == '\'') {
+            j = quoted_end(s, len, j);
+            continue;
+        }
+        if (c == open)
+            depth++;
+        else if (c == close && --depth == 0)
+            return j + 1;
+        j++;
+    }
+    return len;
+}
+
+/* Whether s[from..to) is what some languages write in front of a string:
+ * b'...', r"...", rb'...'. */
+static bool string_prefix(const char *s, size_t from, size_t to)
+{
+    if (to == from || to - from > 2)
+        return false;
+    for (size_t i = from; i < to; i++) {
+        char c = (char)(s[i] | 0x20);
+        if (c != 'b' && c != 'u' && c != 'r' && c != 'f')
+            return false;
+    }
+    return true;
+}
+
+/* Whether a pair begins at s[at]: a run of key bytes -- a form body's
+ * brackets among them, user[name] -- and then `sep`. */
+static bool pair_begins(const char *s, size_t len, size_t at, char sep)
+{
+    size_t n = at;
+    while (n < len && (class_of(s[n]) & C_KEY))
+        n++;
+    if (n == at)
+        return false;
+    while (n < len && s[n] == '[') {
+        size_t m = n + 1;
+        while (m < len && (class_of(s[m]) & C_KEY))
+            m++;
+        if (m == n + 1 || m >= len || s[m] != ']')
+            break;
+        n = m + 1;
+    }
+    return n < len && s[n] == sep;
+}
+
+/* Whether a header's parameter begins at s[at]: a pair, or a bare word that
+ * is all there is before the next semicolon or the end -- HttpOnly, Secure. */
+static bool parameter_begins(const char *s, size_t len, size_t at)
+{
+    size_t n = at;
+    while (n < len && (class_of(s[n]) & C_KEY))
+        n++;
+    return n > at && (n == len || s[n] == '=' || s[n] == ';');
+}
+
+/* Where an unquoted value that begins at s[from] ends.
+ *
+ * At white space, at a quote, at a closing brace or parenthesis -- and at a
+ * comma, a semicolon or an ampersand when it is one that separates: with
+ * white space, a quote, a closer or the next pair behind it. One with
+ * anything else behind it is part of the value, which for a password is
+ * where such a character is. In a header (`colon`) the pairs that follow a
+ * semicolon or a comma are the header's own parameters -- a Cookie's other
+ * cookies, a Digest's fields, their values quoted or not -- and the value
+ * goes on through them; the next header, which is a name and a colon, is
+ * where it ends.
+ *
+ * What comes wrapped is taken whole: from an opener that begins the value
+ * or has a quote straight behind it -- ["a","b"], Some("x"), {"k":"v"} -- to
+ * the closer that balances it, and a string with a prefix on it -- b'x' --
+ * to its closing quote. The walk goes on after either, because what follows
+ * may still be the value: {bcrypt}$2a$10$...
+ *
+ * In a string that was serialised (`esc`) a backslash ends the value: what
+ * follows a bare number or word there is the next escaped quote, or the
+ * line break before the next pair. */
+static size_t unquoted_end(const char *s, size_t len, size_t from, bool colon, bool esc)
+{
+    size_t j = from;
+    while (j < len) {
+        char c = s[j];
+        if (!(class_of(c) & C_VEND)) {
+            if (c == '\\') {
+                if (esc)
+                    break;
+            } else if ((c == '(' || c == '[' || c == '{') &&
+                       (j == from ||
+                        (j + 1 < len && (s[j + 1] == '"' || s[j + 1] == '\'' || s[j + 1] == '\\')))) {
+                j = wrapped_end(s, len, j);
+                continue;
+            }
+            j++;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            /* A string with a prefix on it, or a header parameter's quoted
+             * value: realm="x". Not a quoted string with a separator behind
+             * it, which is the key of the next pair. */
+            bool param = colon && j > from && s[j - 1] == '=';
+            if (!param && !string_prefix(s, from, j))
+                break;
+            size_t past = quoted_end(s, len, j);
+            if (param) {
+                size_t a = skip_blanks(s, len, past);
+                if (a < len && (s[a] == ':' || s[a] == '='))
+                    break;
+            }
+            j = past;
+            continue;
+        }
+        if (c != ',' && c != ';' && c != '&')
+            break; /* white space, a closing brace or parenthesis */
+
+        size_t k     = j + 1;
+        bool   blank = k < len && s[k] == ' ';
+        if (blank)
+            k++;
+        if (colon && c != '&' &&
+            (c == ';' ? parameter_begins(s, len, k) : pair_begins(s, len, k, '='))) {
+            j = k; /* a parameter of the same header */
+            continue;
+        }
+        if (blank || k >= len || s[k] == '\\' || (class_of(s[k]) & C_VEND) ||
+            pair_begins(s, len, k, '=') || pair_begins(s, len, k, ':'))
+            break;
+        j++;
+    }
+    return j;
+}
+
+/* A scheme's name, as an Authorization header spells one: a few letters. */
+static bool scheme_word(const char *s, size_t from, size_t to)
+{
+    if (to - from < 2 || to - from > 16)
+        return false;
+    for (size_t i = from; i < to; i++)
+        if ((unsigned char)((s[i] | 0x20) - 'a') > 'z' - 'a')
+            return false;
+    return true;
+}
+
 /* Attempts to read a `key=value`, `key: value` or `"key":"value"` pair whose
  * key token starts at i -- the last also in its serialised spelling,
  * `\"key\":\"value\"`, at any depth quote_depth() knows. True only for a
  * configured key with a non-empty value that is not already the mask; *v0
- * and *v1 then bound the value bytes; *resume is where scanning continues.
- * On false, *resume never reaches past anything unscanned that could hide a
- * credential: a quoted key that came to nothing resumes just inside its
- * quote, and a token that came to nothing resumes at the first place inside
- * it a shape could begin -- a gate byte behind a '.', '-' or '_' -- so a
- * credential glued on after a separator is still seen at its own boundary,
- * wherever in the token that is. */
+ * and *v1 then bound the value bytes.
+ *
+ * *resume is where scanning continues, and is the same place whether the
+ * pair came to something or to nothing: just inside a quoted key's quote,
+ * and for a bare token the first place inside it a shape could begin -- a
+ * gate byte behind a '.', '-' or '_' -- or its end. A match hides nothing:
+ * what is inside the value, or glued on behind it, is scanned like any
+ * other text and found as what it is -- the next pair, whose key this value
+ * took with it; a scheme and its token; a PEM block -- and a credential
+ * glued into the key itself is still seen at its own boundary.
+ *
+ * A pair is not always written tight. Blanks may stand on either side of
+ * the separator ("key" : "value", key = value); the separator may be a
+ * rocket (=>); and a key may wear what its dialect puts round one -- an
+ * apostrophe ('key': ...), a form body's brackets (user[key]=...).
+ *
+ * *quoted says the value was a quoted one, which ends where its quote does
+ * whatever is in it. */
 static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t i, size_t *v0,
-                       size_t *v1, size_t *resume)
+                       size_t *v1, size_t *resume, bool *quoted)
 {
     const redact_rule *r = pl->rule;
     size_t k0  = i + (s[i] == '"' ? 1 : 0);
@@ -454,13 +717,13 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
     size_t esc = quoted_key ? quote_depth(backslashes_before(s, i)) : 0;
 
     /* The token, read once. `gate` is the first place inside it a shape
-     * could begin, which is where the caller goes next if the token turns
-     * out to be nobody's key; with no shapes configured there is no such
-     * place and a skipped token is skipped whole.
+     * could begin, which is where the caller goes next; with no shapes
+     * configured there is no such place and the token is stepped over
+     * whole.
      *
      * The walk is capped at one byte more than a key may be. A token that
-     * is still going there is a payload, not a key, and how far it goes is
-     * the caller's to find out as it steps through it. */
+     * is still going there is a payload, not a key -- unless it is a name
+     * in segments, the last of which is one; see below. */
     size_t stop = LA_MIN(len, k0 + REDACT_MAX_KEY_LEN + 1);
     size_t j    = k0;
     size_t gate = 0;
@@ -485,20 +748,75 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         j += esc + 1; /* the closing quote, escaping and all */
     } else {
         *resume = gate ? gate : j;
-        if (j < len && key_char(s[j]))
-            return false; /* over-long: a payload, not a key */
+        if (j < len && key_char(s[j])) {
+            /* Longer than a key may be. A property name is: its segments
+             * add up -- spring.security.oauth2.client.registration.x.
+             * client-secret -- and its last one is the key. Read on to the
+             * token's end, no further than a name goes, and take the tail
+             * that begins at a segment and fits. Anything longer still is
+             * a payload, and the caller's to step through. */
+            size_t end = j, far = LA_MIN(len, k0 + 4 * (size_t)REDACT_MAX_KEY_LEN);
+            while (end < far && key_char(s[end]))
+                end++;
+            if (end < len && key_char(s[end]))
+                return false;
+            size_t t0 = end - REDACT_MAX_KEY_LEN;
+            while (t0 < end && !(class_of(s[t0 - 1]) & C_SEG))
+                t0++;
+            if (t0 == end)
+                return false;
+            k0   = t0;
+            klen = end - t0;
+            j    = end;
+        }
     }
 
-    if (j >= len || (s[j] != '=' && s[j] != ':'))
+    /* The separator, which nearly always touches the key or is not there
+     * at all: that is asked first, and the rest only of what is neither. */
+    if (j >= len)
         return false;
+    if (s[j] != '=' && s[j] != ':') {
+        char n = s[j];
+        if (n == ' ' || n == '\t') {
+            j = separator_behind_blank(s, len, j);
+            if (!j)
+                return false;
+        } else if (!quoted_key && i > 0 &&
+                   ((n == '\'' && s[i - 1] == '\'') || (n == ']' && s[i - 1] == '['))) {
+            /* The quote or bracket a dialect puts round a key, closing the
+             * one that stands in front of it; then blanks. */
+            j = skip_blanks(s, len, j + 1);
+            if (j >= len || (s[j] != '=' && s[j] != ':'))
+                return false;
+        } else {
+            return false;
+        }
+    }
     bool colon = s[j] == ':';
     j++;
-    if (colon)
-        while (j < len && (s[j] == ' ' || s[j] == '\t'))
-            j++;
+    if (!colon && j < len && s[j] == '>')
+        j++; /* a rocket */
+    if (j < len && (s[j] == ' ' || s[j] == '\t')) {
+        j = skip_blanks(s, len, j);
+        /* "password= next=1" is a password that is empty and then another
+         * pair, not a password that is the pair. */
+        if (!colon && pair_begins(s, len, j, '='))
+            return false;
+    }
 
-    if (!key_names_secret(pl, s + k0, klen))
-        return false;
+    /* Whether the text is a string that was serialised: the key's quote was
+     * escaped, or -- below -- the key had an escape's letter against it. */
+    bool serialised = esc != 0;
+    if (!key_names_secret(pl, s + k0, klen)) {
+        /* An escape letter in front of the key: in a string that was
+         * serialised, "\nPASSWORD=" is a line break and then the key, and
+         * the token read from its 'n'. */
+        if (k0 == 0 || s[k0 - 1] != '\\' || quoted_key || klen < 2 ||
+            (s[k0] != 'n' && s[k0] != 'r' && s[k0] != 't') ||
+            !key_names_secret(pl, s + k0 + 1, klen - 1))
+            return false;
+        serialised = true;
+    }
     if (j >= len)
         return false;
 
@@ -509,7 +827,6 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         vrun++;
     size_t vesc = j + vrun < len && s[j + vrun] == '"' ? quote_depth(vrun) : 0;
 
-    size_t res;
     if (vesc) {
         /* The value ends at the next quote wearing exactly this escaping.
          * Each round of serialisation doubles the backslashes in front of
@@ -532,8 +849,8 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         }
         /* The closing quote's own backslashes are its, not the value's.
          * Unterminated: through to the end -- fail closed. */
-        *v1 = j < len ? j - vesc : j;
-        res = j < len ? j + 1 : j;
+        *v1     = j < len ? j - vesc : j;
+        *quoted = true;
     } else if (s[j] == '"' || s[j] == '\'') {
         char q = s[j];
         j++;
@@ -543,33 +860,40 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
                 j++; /* err="a \"b\" c" must not end at b */
             j++;
         }
-        *v1 = j; /* unterminated: through to the end -- fail closed */
-        res  = j < len ? j + 1 : j;
+        *v1     = j; /* unterminated: through to the end -- fail closed */
+        *quoted = true;
     } else {
-        *v0 = j;
-        /* Under an escaped key a backslash ends the value too: what follows
-         * a bare number or word there is the next escaped quote. */
-        while (j < len && !val_end_char(s[j]) && !(esc && s[j] == '\\'))
-            j++;
-        *v1 = j;
+        *quoted = false;
+        *v0     = j;
+        *v1 = unquoted_end(s, len, j, colon, serialised);
         /* An unquoted value spelled Bearer or Basic is a scheme, not a
          * secret; the secret is the token after it. Here the key is the
          * evidence, so unlike the standalone shape there is no length floor.
          *
          * Repeated, because a client that prepends a scheme to a value that
-         * already carries one writes "Bearer Bearer <token>" -- and taking
-         * only the first token after the scheme would mask the two words and
-         * leave the credential, with `resume` then past the second scheme
-         * word so the standalone shape never sees it either. The standalone
-         * shape does get this right on the same bytes, which is the shape of
-         * the mistake: the path with more evidence masking less. */
+         * already carries one writes "Bearer Bearer <token>", and the token
+         * is behind the second.
+         *
+         * In a header those two are not the only schemes -- Token, ApiKey,
+         * Negotiate, NTLM, SSWS, Digest -- and a value that is one word of
+         * letters with something behind it is read as one: "is not set"
+         * after "password:" loses two words and no more. What the scheme
+         * carries is a token, or a Digest's fields, which are parameters
+         * like a Cookie's. */
         size_t tok = *v0;
-        while (((*v1 - tok == 6 && lit_ci(s, len, tok, "bearer", 6)) ||
-                (*v1 - tok == 5 && lit_ci(s, len, tok, "basic", 5))) &&
-               *v1 < len && s[*v1] == ' ') {
+        while (*v1 < len && s[*v1] == ' ') {
+            bool known = (*v1 - tok == 6 && lit_ci(s, len, tok, "bearer", 6)) ||
+                         (*v1 - tok == 5 && lit_ci(s, len, tok, "basic", 5));
+            bool other = !known && colon && tok == *v0 && scheme_word(s, tok, *v1);
+            if (!known && !other)
+                break;
             size_t t = *v1 + 1;
-            while (t < len && bearer_char(s[t]))
-                t++;
+            if (other) {
+                t = unquoted_end(s, len, t, true, serialised);
+            } else {
+                while (t < len && bearer_char(s[t]))
+                    t++;
+            }
             if (t == *v1 + 1)
                 break; /* a space and then nothing that could be a token */
             tok = *v1 + 1;
@@ -578,50 +902,99 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
 
         /* A value that opens a PEM block runs to its END armor, which is
          * several spaces and newlines past where the token walk above
-         * stopped -- inside the header line -- so `resume` would be past the
-         * "-----BEGIN " that the standalone detector has to see to recognise
-         * the block at all, and what got masked is the marker rather than the
-         * key under it. The key already said this value is a secret; the
-         * block is what says where it ends.
+         * stopped -- inside the header line. The key already said this
+         * value is a secret; the block is what says where it ends.
          *
          * Looked for at `tok` and not at *v0, because the scheme walk above
          * may have moved on: in "api_key: Basic -----BEGIN ..." the value is
-         * the scheme and the marker is the token after it. Every other shape
-         * is a single token and needs nothing here. Not gated on the PEM
-         * shape being configured, for the same reason the scheme walk is not:
-         * this is how far a value a configured key named reaches, not a
+         * the scheme and the marker is the token after it. Not gated on the
+         * PEM shape being configured, for the same reason the scheme walk is
+         * not: this is how far a value a configured key named reaches, not a
          * detector the operator declined. */
         size_t pem_end;
         if (scan_pem(s, len, tok, &pem_end) && pem_end > *v1)
             *v1 = pem_end;
-
-        res = *v1;
     }
 
     if (*v1 == *v0)
         return false; /* "password=" carries nothing to hide */
     if (is_mask(s + *v0, *v1 - *v0))
         return false; /* already masked; counting it again would lie */
-    *resume = res;
     return true;
 }
 
 /* ------------------------------------------------------------------ scan -- */
 
-/* False means the table overflowed: the last span now runs to the end and
- * the caller stops scanning. Whatever the unscanned tail held, it is masked. */
+/* Adds [start, end) to the spans, which stay sorted and disjoint: a range
+ * that touches or overlaps ones already there is merged into them. Ranges
+ * do not arrive in order -- a shape inside a key is found after the value
+ * behind that key, an inner pair's value inside the outer one's -- but
+ * never far out of it, so the place is looked for from the end.
+ *
+ * False means the table overflowed: the last span now runs to the end, from
+ * wherever this range would have begun if that is earlier, and the caller
+ * stops scanning. Whatever the unscanned tail held, it is masked. */
 static bool push_span(redact_span *spans, uint32_t cap, uint32_t *n, size_t start, size_t end,
                       size_t len)
 {
-    if (*n >= cap) {
-        if (cap)
-            spans[cap - 1].end = (uint32_t)len;
-        return false;
+    uint32_t at = *n;
+    while (at > 0 && spans[at - 1].start > start)
+        at--;
+    /* `at` is where the range goes by its start. It is merged with the one
+     * before it when that one reaches it, and swallows the ones after it
+     * that it reaches. */
+    if (at > 0 && spans[at - 1].end >= start) {
+        at--;
+        if (spans[at].end >= end)
+            return true; /* inside what is already masked */
+        spans[at].end = (uint32_t)end;
+    } else {
+        if (*n >= cap) {
+            if (cap) {
+                if (spans[cap - 1].start > start)
+                    spans[cap - 1].start = (uint32_t)start;
+                spans[cap - 1].end = (uint32_t)len;
+                /* And nothing before it may now overlap it. */
+                uint32_t k = cap - 1;
+                while (k > 0 && spans[k - 1].end >= spans[cap - 1].start) {
+                    if (spans[k - 1].start < spans[cap - 1].start)
+                        spans[cap - 1].start = spans[k - 1].start;
+                    k--;
+                }
+                if (k < cap - 1) {
+                    spans[k] = spans[cap - 1];
+                    *n       = k + 1;
+                }
+            }
+            return false;
+        }
+        memmove(spans + at + 1, spans + at, (*n - at) * sizeof(*spans));
+        spans[at].start = (uint32_t)start;
+        spans[at].end   = (uint32_t)end;
+        (*n)++;
     }
-    spans[*n].start = (uint32_t)start;
-    spans[*n].end   = (uint32_t)end;
-    (*n)++;
+    uint32_t next = at + 1;
+    while (next < *n && spans[next].start <= spans[at].end) {
+        if (spans[next].end > spans[at].end)
+            spans[at].end = spans[next].end;
+        next++;
+    }
+    if (next > at + 1) {
+        memmove(spans + at + 1, spans + next, (*n - next) * sizeof(*spans));
+        *n -= next - (at + 1);
+    }
     return true;
+}
+
+/* Whether the word s[i..j), which is followed by neither a token byte nor a
+ * separator, can still be a key: with blanks before its separator, or
+ * wearing the apostrophes or brackets some dialect puts round one. */
+static inline bool word_may_be_key(const char *s, size_t len, size_t i, size_t j)
+{
+    char n = s[j];
+    if (n == ' ' || n == '\t')
+        return separator_behind_blank(s, len, j) != 0;
+    return i > 0 && ((n == '\'' && s[i - 1] == '\'') || (n == ']' && s[i - 1] == '['));
 }
 
 static uint32_t scan_masked(const redact_plan *pl, const char *s, size_t len, redact_span *spans,
@@ -632,6 +1005,14 @@ static uint32_t scan_masked(const redact_plan *pl, const char *s, size_t len, re
     size_t   i = 0;
     /* No JWT begins before this: see scan_jwt. */
     size_t   jwt_from = 0;
+    /* The quoted value of the pair matched last, s[quoted_lo..quoted_hi).
+     * No shape is looked for in there: a quoted value ends at its quote,
+     * and a PEM header inside one that never reaches its END armor does
+     * not get to run on past it to the end of the text. Pairs are looked
+     * for in there all the same -- they are how a key the value took with
+     * it is found -- and shapes in front of it are, the key of the pair
+     * included. */
+    size_t   quoted_lo = 0, quoted_hi = 0;
 
     while (i < len) {
         char    c     = s[i];
@@ -640,8 +1021,15 @@ static uint32_t scan_masked(const redact_plan *pl, const char *s, size_t len, re
 
         /* A detector fires only at a boundary: half a token is nobody's key
          * and nobody's credential. Bytes >= 0x80 are in no class at all, so
-         * a span can neither open nor close inside a UTF-8 sequence. */
-        if (r->shapes && (c_cls & C_GATE) && !(p_cls & C_WORD)) {
+         * a span can neither open nor close inside a UTF-8 sequence.
+         *
+         * A hit does not end the looking. What a shape covers is scanned
+         * on, from the byte after its first, and so is the value of a pair
+         * that matched, from just behind its key: a key glued to the end of
+         * a credential -- "Basic cm9v...-x-api-key: ..." -- is a key, and
+         * its value is what would otherwise be left standing. */
+        if (r->shapes && (c_cls & C_GATE) && !(p_cls & C_WORD) &&
+            !(i >= quoted_lo && i < quoted_hi)) {
             size_t sp0 = i, sp1 = 0;
             bool   hit = false;
             if ((c == 'B' || c == 'b') && (r->shapes & REDACT_SHAPE_BEARER))
@@ -656,36 +1044,48 @@ static uint32_t scan_masked(const redact_plan *pl, const char *s, size_t len, re
              * chance rather than an else-if branch of its own. */
             if (!hit && (c == 'A' || c == 'y' || c == 'G') && (r->shapes & REDACT_SHAPE_GCP_KEY))
                 hit = scan_gcp(s, len, i, &sp1);
-            if (hit) {
-                if (!push_span(spans, cap, &n, sp0, sp1, len))
-                    return n;
-                i = sp1;
-                continue;
-            }
+            if (hit && !push_span(spans, cap, &n, sp0, sp1, len))
+                return n;
         }
 
-        if (r->key_count && (c_cls & (C_KEY | C_QK)) && !(p_cls & C_KEY)) {
+        /* A key begins where no key byte stands in front of it. A quoted
+         * one begins at its quote whatever stands there -- the letter of an
+         * escape does, in a string that was serialised: \t"password" -- as
+         * long as a key byte follows the quote, which is what tells an
+         * opening quote from the closing one of the value before it. */
+        if (r->key_count &&
+            (c_cls & (C_KEY | C_QK)) &&
+            (!(p_cls & C_KEY) ||
+             ((c_cls & C_QK) && i + 1 < len && (class_of(s[i + 1]) & C_KEY)))) {
             /* Most of every line is plain words: letters and digits, and
-             * then a byte that neither continues the token nor is the '='
-             * or ':' of a pair. Such a word is nobody's key, and has no
+             * then a byte that neither continues the token nor could make
+             * a pair of it. Such a word is nobody's key, and has no
              * separator for a shape to hide behind, so it is stepped over
              * here without being read as a pair that it cannot be. */
             if (c_cls & C_WORD) {
                 size_t j = i + 1;
                 while (j < len && (class_of(s[j]) & C_WORD))
                     j++;
-                if (j == len || (!(class_of(s[j]) & C_KEY) && s[j] != '=' && s[j] != ':')) {
+                if (j == len || (!(class_of(s[j]) & C_KEY) && s[j] != '=' && s[j] != ':' &&
+                                 !word_may_be_key(s, len, i, j))) {
                     i = j;
                     continue;
                 }
             }
 
             size_t v0 = 0, v1 = 0, resume = i;
-            if (match_pair(pl, s, len, i, &v0, &v1, &resume)) {
+            bool   quoted = false;
+            if (match_pair(pl, s, len, i, &v0, &v1, &resume, &quoted)) {
                 if (!push_span(spans, cap, &n, v0, v1, len))
                     return n;
-                i = resume > v1 ? resume : v1;
-                continue;
+                /* A quoted value inside the one before it changes nothing;
+                 * one that begins in it and ends behind it makes it longer. */
+                if (quoted && v0 >= quoted_hi) {
+                    quoted_lo = v0;
+                    quoted_hi = v1;
+                } else if (quoted && v1 > quoted_hi) {
+                    quoted_hi = v1;
+                }
             }
             i = resume > i ? resume : i + 1;
             continue;
