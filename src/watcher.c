@@ -1448,14 +1448,21 @@ bool watcher_work(void *ud)
         waiting += !(src->fd < 0 || src->excluded || (src->eof && !src->maybe_more));
     }
 
+    /* The first file this pass had anything to read from: the next pass
+     * starts after it. */
+    uint32_t first = UINT32_MAX;
+
     for (uint32_t i = 0; i < w->count; i++) {
-        source *src = w->sources[(w->cursor + i) % w->count];
+        uint32_t at  = (w->cursor + i) % w->count;
+        source  *src = w->sources[at];
         if (src->fd < 0 || src->excluded || (src->eof && !src->maybe_more))
             continue;
         if (budget == 0) {
             more = true;
             break;
         }
+        if (first == UINT32_MAX)
+            first = at;
 
         /* A per-source slice, so one very chatty container cannot consume the
          * whole iteration budget while others wait -- and no more of the room
@@ -1492,8 +1499,14 @@ bool watcher_work(void *ud)
      * another translation unit it might have written anything. Checking costs
      * a predictable branch and turns an invariant a comment asserts into one
      * the compiler can see. */
+    /* On from the file that went first, not from the slot the pass began
+     * at: when there is room for a few files' shares and many files are
+     * waiting, the ones that get them are the first few after the cursor,
+     * and a cursor that steps a slot at a time spends most passes pointing
+     * at files with nothing to read -- so the same few waiting files come
+     * first again and again, and the ones behind them get what is left. */
     if (w->count > 0)
-        w->cursor = (w->cursor + 1) % w->count;
+        w->cursor = ((first != UINT32_MAX ? first : w->cursor) + 1) % w->count;
     reap(w);
     return more;
 }

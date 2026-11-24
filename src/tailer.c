@@ -506,19 +506,30 @@ static bool partial_append(tailer *t, source *src, int pi, const char *msg, size
  * here rather than on entry, because a refused line is presented again. */
 static void count_line(tailer *t, source *src, bool malformed, size_t len)
 {
+    t->taken++;
     metric_inc(tm(t, src, TM_LINES));
     if (malformed)
         metric_inc(tm(t, src, TM_MALFORMED));
 
-    /* Halved once it would overflow a read's worth of arithmetic, which keeps
-     * the mean recent as well as bounded: a container that changes what it
-     * logs should not be sized by what it used to log an hour ago. */
+    /* Halved every couple of thousand lines, which keeps the mean one of
+     * the last thousand or two: a container that changes what it logs --
+     * access lines, then stack traces -- is sized by what it logs now. A
+     * read sized by lines a quarter of the length is a read for every
+     * quarter of a line; one sized by lines four times the length brings
+     * four times what there is room for, and the rest is held. */
     src->line_bytes += len + 1; /* the newline it arrived with */
     src->line_count++;
-    if (src->line_bytes > (1u << 30)) {
+    if (src->line_count >= TAILER_MEAN_OVER) {
         src->line_bytes >>= 1;
         src->line_count >>= 1;
     }
+}
+
+static size_t mean_line_bytes(const source *src);
+
+size_t tailer_mean_line_bytes(const source *src)
+{
+    return mean_line_bytes(src);
 }
 
 /* What one line of this file has been costing, for sizing a read. Generous
@@ -784,8 +795,9 @@ static void handle_eof(tailer *t, source *src)
 
 size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
 {
-    size_t consumed = 0;
-    *blocked        = false;
+    size_t consumed     = 0;
+    bool   went_through = false; /* a line was taken with no room reported */
+    *blocked            = false;
 
     for (;;) {
         if (!process_pending(t, src)) {
@@ -814,7 +826,7 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
          * line to go, and the remainder that would have been held is a
          * remainder that was never read.
          *
-         * A full ring is floored at one line rather than skipped: the read is
+         * No room is floored at one line rather than skipped: the read is
          * how the refusal happens, and the refusal is how the pipeline learns
          * it has stopped reading and tells the sinks to flush what they have.
          * Declining to read at all here left a batch waiting out its timeout
@@ -822,19 +834,31 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
          * in the integration suite is that, and it is a 44x difference in how
          * long a stalled push takes. One line's worth is enough to be told
          * no, and what it leaves behind is one line. */
-        uint32_t room = src->ring_max > source_inflight(src)
-                            ? src->ring_max - source_inflight(src)
-                            : 1;
+        uint32_t held      = source_inflight(src);
+        uint32_t ring_room = src->ring_max > held ? src->ring_max - held : 0;
+        uint32_t room      = ring_room;
         /* The ring is only one of the two limits a refusal comes from. The
          * other is a sink queue with nothing left in it, and that one is
          * shared: on a node whose sink is behind, every file's ring has room
          * and every file is refused anyway, which is exactly the state where
          * a remainder per file is the whole of what the agent is holding. */
+        bool     no_room = false;
+        uint64_t taken   = t->taken;
         if (t->room) {
             uint32_t emit_room = t->room(t->room_ud);
+            no_room            = emit_room == 0;
             if (emit_room < room)
-                room = emit_room ? emit_room : 1;
+                room = emit_room;
         }
+        /* The floor, said once for both limits: one line, to be told no
+         * with. Unless a line of this file has just gone through with no
+         * room reported: then the sink that is full is not one this file's
+         * lines go to -- two sinks, one of them down -- and a read a line
+         * long for every line is sixty-four system calls where two bring
+         * the same share. Never past the ring, which is this file's own
+         * limit whatever the sinks say. */
+        if (room == 0)
+            room = went_through && ring_room ? LA_MIN(ring_room, TAILER_SHARE_MIN) : 1;
         size_t room_bytes = (size_t)room * mean_line_bytes(src);
         if (want > room_bytes)
             want = room_bytes;
@@ -951,6 +975,8 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
             *blocked = true;
             return consumed;
         }
+        if (no_room && t->taken != taken)
+            went_through = true;
 
         /* A read that came back with less than it was asked for stopped at
          * the end of the file. Asking again says the same with a read of
@@ -964,6 +990,16 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
             return consumed;
         }
     }
+}
+
+/* Whether nothing more will ever be read from this file: it is closed, or
+ * turned away, or rotated and read to its end. A rotated file that is still
+ * being read is none of these -- the agent that starts next picks it up
+ * where the position says, so what it has of an unfinished line is a line
+ * whose rest is still in the file, exactly as for a live one. */
+static bool going_away(const source *src)
+{
+    return src->fd < 0 || src->excluded || (src->retired && src->eof && !src->maybe_more);
 }
 
 bool tailer_flush(tailer *t, source *src)
@@ -980,7 +1016,7 @@ bool tailer_flush(tailer *t, source *src)
      * merely late: emitting there would cut a line in half across the restart,
      * shipping the first part now and the rest as its own record afterwards.
      * Left alone, the bytes are simply re-read from the checkpoint. */
-    if ((src->fd < 0 || src->retired || src->excluded) && src->pending.len > 0) {
+    if (going_away(src) && src->pending.len > 0) {
         /* Not only a torn tail: a line a sink refused waits here with the
          * rest of its chunk behind it, whole lines included, and an excluded
          * or closed file is never pumped again to split them. Complete
@@ -1005,7 +1041,7 @@ bool tailer_flush(tailer *t, source *src)
          * byte (see emit_entry), so a restart re-reads the record whole.
          * Emitting them here would ship a truncated head now and the closing
          * fragment as a second record after the restart. */
-        if (src->fd >= 0 && !src->retired && !src->excluded)
+        if (!going_away(src))
             break;
         /* The file is going away with an unterminated entry in it. Emitting
          * what we have loses less than discarding it. Its bytes end where

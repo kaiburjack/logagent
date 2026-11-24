@@ -97,6 +97,9 @@ typedef struct {
     void          *rule_ud;
     tailer_room_fn room;
     void          *room_ud;
+    /* Lines that have gone where they will not come back from, ever: what a
+     * read looks at to know whether anything it brought was taken. */
+    uint64_t taken;
 
     /* Which stream's fragment the entry being delivered carries -- 0 or 1
      * while a closing partial is on its way through deliver(), -1 otherwise.
@@ -143,6 +146,13 @@ void tailer_set_room(tailer *t, tailer_room_fn fn, void *ud);
 /* The least a file's share of a pass is, in lines: below this a read is a
  * system call for a handful of lines. */
 static constexpr uint32_t TAILER_SHARE_MIN = 64;
+
+/* How many lines the mean line length of a file is taken over, at most:
+ * what a read is sized by is what the file has been writing lately. */
+static constexpr uint32_t TAILER_MEAN_OVER = 2048;
+
+/* What a line of this file has been costing lately, in bytes. */
+size_t tailer_mean_line_bytes(const source *src);
 
 /* How many bytes of `src` to read in a pass that `among` files have something
  * to read in: an equal part of the records there is room for downstream, in

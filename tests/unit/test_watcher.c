@@ -24,6 +24,7 @@
 #include "source.h"
 #include "suites.h"
 #include "test.h"
+#include "tailer.h"
 #include "watcher.h"
 
 #define TS  "2026-08-21T09:00:00.000000000Z"
@@ -66,8 +67,13 @@ typedef struct {
      * ask: the two below, which answer for the one container there is. */
     bool filtered;
     /* How many entries there is room for downstream, all told; what
-     * room_left() answers from. */
+     * room_left() answers from, and past which collect() refuses. */
     int room;
+    /* Count what arrives and keep only the first SINK_MAX of it, for a case
+     * that reads thousands of lines and cares how, not what. */
+    bool uncounted;
+    /* The file the last entry came from. */
+    source *last_src;
     struct {
         source  *src;
         uint64_t seq;
@@ -77,8 +83,13 @@ typedef struct {
 
 static bool collect(void *ud, const entry *e)
 {
-    env *v = ud;
-    if (v->n >= SINK_MAX)
+    env *v      = ud;
+    v->last_src = e->src;
+    if (v->uncounted) {
+        v->n++;
+        return true;
+    }
+    if (v->n >= SINK_MAX || (v->room && v->n >= v->room))
         return false;
     size_t l = e->msg_len < SINK_MSG - 1 ? e->msg_len : SINK_MSG - 1;
     memcpy(v->msg[v->n], e->msg, l);
@@ -1205,6 +1216,217 @@ static void test_room_is_shared(void)
     env_done(&v);
 }
 
+/* A stop does not cut a line in two in a rotated file that is not yet read
+ * to its end. The file was read as far as there was room for, which ended in
+ * the middle of a line as reads sized that way do; then it was rotated; then
+ * the agent was stopped. The agent that starts next goes on from the
+ * position, so the half line in hand is a line whose other half is still in
+ * the file -- as for a live file -- and what arrives, before the stop and
+ * after it, is whole lines only. Flushed as the end of a file that is going
+ * away, the first half shipped as a record cut short and the second as one
+ * that begins in the middle. */
+static void test_a_stop_leaves_a_half_read_rotation_whole(void)
+{
+    enum { LINES = 40 };
+    env v;
+    env_init(&v);
+    v.track = true;
+
+    append_lines(v.log, "line", 1, LINES);
+    env_open(&v, false);
+    v.room = 5;
+    watcher_set_room(v.w, room_left, &v);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 5);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(v.log, "new", 1, 1);
+    watcher_scan(v.w);
+
+    /* The stop: the sinks have room again for whatever is flushed. */
+    v.room = 0;
+    (void)watcher_flush(v.w);
+    env_restart(&v, false);
+    pump(&v);
+
+    bool seen[LINES + 1] = { false };
+    int  odd             = 0;
+    bool fresh           = false;
+    for (int i = 0; i < v.n; i++) {
+        int  n    = 0;
+        char tail = '\0';
+        if (strcmp(v.msg[i], "new-1") == 0)
+            fresh = true;
+        else if (sscanf(v.msg[i], "line-%d%c", &n, &tail) == 1 && n >= 1 && n <= LINES)
+            seen[n] = true;
+        else
+            odd++;
+    }
+    CHECK_U64((uint64_t)odd, 0);
+    int missing = 0;
+    for (int n = 1; n <= LINES; n++)
+        missing += !seen[n];
+    CHECK_U64((uint64_t)missing, 0);
+    CHECK(fresh);
+    env_done(&v);
+}
+
+/* Files that are waiting take turns at going first. Five files, two of them
+ * far behind, and room each pass for one file's share: the two are served
+ * turn and turn about, wherever among the five they happen to sit. A pass
+ * that began one slot on from where the last began -- rather than after the
+ * file the last one served -- begins most passes at a file with nothing to
+ * read, and the same waiting file is the first one after it most of the
+ * time. */
+static void test_waiting_files_take_turns(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    char        other[4][320];
+    const char *name[4] = { "sidecar", "c", "d", "e" };
+    for (int i = 0; i < 4; i++) {
+        make_log(&v, name[i], other[i], sizeof(other[i]));
+        append_lines(other[i], name[i], 1, 8);
+    }
+    append_lines(v.log, "app", 1, 8);
+    env_open(&v, false);
+    watcher_set_room(v.w, room_left, &v);
+    v.room = SINK_MAX;
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 40);
+
+    append_lines(v.log, "app", 9, 800);
+    append_lines(other[0], "sidecar", 9, 800);
+    loop_run_once(v.loop, 50);
+
+    int first_app = 0, first_side = 0;
+    for (int turn = 0; turn < 10; turn++) {
+        v.n    = 0;
+        v.room = 64;
+        (void)watcher_work(v.w);
+        int app = said_by(&v, "app"), side = said_by(&v, "sidecar");
+        CHECK(app + side == 64);
+        first_app += app > side;
+        first_side += side > app;
+    }
+    CHECK_U64((uint64_t)(first_app + first_side), 10);
+    CHECK(first_app - first_side <= 1 && first_side - first_app <= 1);
+    env_done(&v);
+}
+
+/* What a read is sized by is what the file has been writing lately. Three
+ * thousand short lines and then twenty-five hundred long ones: the mean the
+ * next read is sized by is the long lines', not something between that the
+ * file has not written for thousands of lines. */
+static void test_the_mean_line_is_a_recent_one(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.uncounted = true;
+
+    append_lines(v.log, "s", 1, 3000);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3000);
+    CHECK(v.last_src != nullptr);
+    if (!v.last_src) {
+        env_done(&v);
+        return;
+    }
+    size_t shortly = tailer_mean_line_bytes(v.last_src);
+    CHECK(shortly > 30 && shortly < 60);
+
+    static char longer[401];
+    memset(longer, 'x', sizeof(longer) - 1);
+    append_lines(v.log, longer, 1, 2500);
+    pump(&v);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 5500);
+    /* A long line with its envelope is some 450 bytes, a short one 45, and
+     * the mean of all fifty-five hundred is 225. */
+    CHECK(tailer_mean_line_bytes(v.last_src) > 350);
+    env_done(&v);
+}
+
+static uint64_t reads_so_far(void)
+{
+    FILE *f = fopen("/proc/thread-self/io", "re");
+    if (!f)
+        return 0;
+    char               line[128];
+    unsigned long long n = 0;
+    while (fgets(line, sizeof(line), f))
+        if (sscanf(line, "syscr: %llu", &n) == 1)
+            break;
+    fclose(f);
+    return n;
+}
+
+static uint32_t no_room(void *ud)
+{
+    (void)ud;
+    return 0;
+}
+
+/* No room downstream is one line's worth of read, to be refused with. A file
+ * whose line is taken all the same is not being refused -- the sink that is
+ * full is not one its lines go to -- and it is read a share at a time after
+ * that, not a line at a time: six hundred and forty lines in tens of reads,
+ * where a read a line was six hundred and forty. */
+static void test_no_room_for_others_is_not_a_read_a_line(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.uncounted = true;
+
+    append_lines(v.log, "line", 1, 8);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+
+    watcher_set_room(v.w, no_room, &v);
+    append_lines(v.log, "line", 9, 648);
+    loop_run_once(v.loop, 50);
+    uint64_t before = reads_so_far();
+    while (watcher_work(v.w))
+        ;
+    uint64_t reads = reads_so_far() - before;
+    CHECK_U64((uint64_t)v.n, 648);
+    CHECK(before > 0);
+    CHECK(reads < 200);
+    env_done(&v);
+
+    /* But never past what the file itself may have in flight. Sixty-four,
+     * none of them acknowledged: the read that follows the sixty-fourth is
+     * for one line, which is refused, and one line is what is left in hand
+     * -- not a share's worth read into a file that is at its own limit. */
+    env held;
+    env_init(&held);
+    held.track = true;
+    append_lines(held.log, "line", 1, 8);
+    env_open(&held, false);
+    pump(&held);
+    held.hold = true;
+    held.n    = 0;
+    watcher_set_room(held.w, no_room, &held);
+    append_lines(held.log, "line", 9, 300);
+    loop_run_once(held.loop, 50);
+    while (watcher_work(held.w))
+        ;
+    CHECK_U64((uint64_t)held.nheld, 64);
+    CHECK(held.last_src != nullptr);
+    if (held.last_src)
+        CHECK(held.last_src->pending.len < 120);
+    held.hold = false;
+    ack_held(&held);
+    env_done(&held);
+}
+
 /* How far behind the reading is, in bytes of file. A file whose lines cannot
  * be taken -- sixty-four in flight and none acknowledged -- is behind by
  * everything after them, and by more as more is written; when the sinks
@@ -1307,4 +1529,10 @@ void suite_watcher(void)
     test_run("watcher/freed-while-not-listening", test_freed_while_not_listening);
     test_run("watcher/how-far-behind", test_how_far_behind);
     test_run("watcher/room-is-shared", test_room_is_shared);
+    test_run("watcher/a-stop-leaves-a-half-read-rotation-whole",
+             test_a_stop_leaves_a_half_read_rotation_whole);
+    test_run("watcher/waiting-files-take-turns", test_waiting_files_take_turns);
+    test_run("watcher/the-mean-line-is-a-recent-one", test_the_mean_line_is_a_recent_one);
+    test_run("watcher/no-room-for-others-is-not-a-read-a-line",
+             test_no_room_for_others_is_not_a_read_a_line);
 }
