@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -247,15 +248,29 @@ int it_append_cri(const char *path, const char *ts, const char *stream, const ch
 
 /* ------------------------------------------------------------- process -- */
 
+static bool          g_spawn_nofile;
+static struct rlimit g_spawn_nofile_is;
+
+void it_next_spawn_nofile(unsigned long soft, unsigned long hard)
+{
+    g_spawn_nofile    = true;
+    g_spawn_nofile_is = (struct rlimit){ .rlim_cur = soft, .rlim_max = hard };
+}
+
 int it_spawn(it_proc *p, char *const argv[], const char *stderr_path)
 {
     p->stderr_path = stderr_path ? strdup(stderr_path) : nullptr;
+
+    bool limited   = g_spawn_nofile;
+    g_spawn_nofile = false;
 
     pid_t pid = fork();
     if (pid < 0)
         return -1;
 
     if (pid == 0) {
+        if (limited && setrlimit(RLIMIT_NOFILE, &g_spawn_nofile_is) != 0)
+            _exit(126);
         if (stderr_path) {
             int fd = open(stderr_path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
             if (fd >= 0) {

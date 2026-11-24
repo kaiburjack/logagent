@@ -116,7 +116,13 @@ bool checkpoint_skipped_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint
  * given the number -- so the file cannot grow without bound. An entry whose
  * inode a rotation moved to another name in the same directory is kept, and
  * renamed after it. */
-void checkpoint_gc(checkpoint *cp);
+/* `root` is the pod log tree, and is what makes "gone" believable: a file
+ * that cannot be found is only gone if the tree it was in can be seen. With
+ * the tree missing, unreadable or empty -- a volume that was not mounted, a
+ * path that was mistyped -- nothing is collected, because every position
+ * would be, and the next start with the tree back would find a positions
+ * file that says none of its files was ever read. Nullptr skips that check. */
+void checkpoint_gc(checkpoint *cp, const char *root);
 
 
 /* Whether a position file was already on disk when this one was opened. False

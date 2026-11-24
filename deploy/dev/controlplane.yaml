@@ -132,17 +132,13 @@ subjects:
     name: logagent-control-plane
     namespace: logagent-dev
 ---
-# Created empty rather than left to appear on the first save, so that `kubectl
-# get cm logagent-overrides -o yaml` answers "nothing is overridden" from the
-# moment the cluster is up instead of "not found" -- which reads as a mistake.
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: logagent-overrides
-  namespace: logagent-dev
-data:
-  overrides.yaml: ""
----
+# The overrides ConfigMap, logagent-overrides, is not in this file. The control
+# plane makes it on the first save and reads its absence as "nothing is
+# overridden". Shipped here with an empty document, every `kubectl apply` of
+# this manifest -- for a new image, for anything -- put the empty document
+# back over whatever had been saved, and every agent in the cluster dropped
+# its overrides five seconds later.
+
 # The shared secret both ends present and check.
 #
 # This is a development value in a file in git, which is fine for a kind

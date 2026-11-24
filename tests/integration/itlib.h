@@ -43,6 +43,10 @@ typedef struct {
 
 /* argv must be nullptr-terminated. stderr goes to stderr_path for diagnosis. */
 int  it_spawn(it_proc *p, char *const argv[], const char *stderr_path);
+/* The next it_spawn()'s child starts with this many descriptors allowed, soft
+ * and hard, and no later one does. Set in the child: a hard limit lowered in
+ * the runner would stay lowered for every scenario after. */
+void it_next_spawn_nofile(unsigned long soft, unsigned long hard);
 int  it_signal(const it_proc *p, int sig);
 /* Waits for exit; returns the exit code, or -1 on timeout. */
 int  it_wait(it_proc *p, int timeout_ms);

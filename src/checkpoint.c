@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "log.h"
+#include "metrics.h"
 #include "util.h"
 
 /* Version 2 carries the file's birth time beside its inode: `dev ino offset
@@ -43,6 +44,8 @@ struct checkpoint {
     bool      dirty;
     bool      existed;         /* a position file was present at startup */
     bool      load_incomplete; /* the file could not be read to its end */
+    bool      gc_held;         /* the last collection was not done, and said so */
+    metric   *m_write_failures;
     /* The file on disk was written by a version that records a rotated file
      * once it has been drained. Version 1 dropped those, so an entry missing
      * from such a file says nothing about whether the file was read. */
@@ -138,6 +141,32 @@ static void load(checkpoint *cp)
         strncmp(line, CHECKPOINT_MAGIC_PREFIX, strlen(CHECKPOINT_MAGIC_PREFIX)) == 0)
         version = atoi(line + strlen(CHECKPOINT_MAGIC_PREFIX));
     cp->records_drained = version == 2;
+    if (version > 2) {
+        /* Written by a version that knows more than this one: a roll back.
+         * It cannot be read here and must not be written over -- it is what
+         * the newer version finds its files by when it is rolled forward
+         * again. Set aside under its own name, and this version starts a
+         * file of its own, reading every log from its start: a replay, where
+         * taking the node for a new one would skip what was written while
+         * no agent ran. */
+        fclose(f);
+        buf aside = BUF_INIT;
+        if (buf_printf(&aside, "%s.v%d", cp->path, version) != 0 ||
+            rename(cp->path, aside.p) != 0) {
+            log_error("checkpoint: %s was written by a newer version (format %d) and could "
+                      "not be set aside; its positions are not loaded, every file is read "
+                      "from its start, and the file will not be written over",
+                      cp->path, version);
+            cp->load_incomplete = true;
+        } else {
+            log_error("checkpoint: %s was written by a newer version (format %d); it is kept "
+                      "as %s, and every file is read from its start",
+                      cp->path, version, aside.p);
+            cp->dirty = true;
+        }
+        buf_free(&aside);
+        return;
+    }
     if (version != 1 && version != 2) {
         log_warn("checkpoint: %s is not a position file, ignoring it", cp->path);
         fclose(f);
@@ -216,6 +245,12 @@ checkpoint *checkpoint_open(const char *path)
         free(cp);
         return nullptr;
     }
+    cp->m_write_failures = metrics_series(
+        metrics_define("logagent_checkpoint_write_failures_total", METRIC_COUNTER,
+                       "Times the positions file could not be written. What was delivered "
+                       "since the last good write is sent again after a restart.",
+                       nullptr),
+        nullptr);
     load(cp);
     return cp;
 }
@@ -377,9 +412,11 @@ bool checkpoint_skipped_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint
  * renames a log rather than copying it, so the inode is the same and the name
  * is the old one with a timestamp on the end. Returns the new path, or
  * nullptr when no sibling carries the inode -- the file is gone, or was
- * replaced by a copy, which is not this file. */
-static char *rotated_name_of(const cp_entry *e)
+ * replaced by a copy, which is not this file. `unknown` is set when that
+ * could not be found out: the directory is there and could not be read. */
+static char *rotated_name_of(const cp_entry *e, bool *unknown)
 {
+    *unknown          = false;
     const char *slash = strrchr(e->path, '/');
     if (!slash)
         return nullptr;
@@ -394,8 +431,10 @@ static char *rotated_name_of(const cp_entry *e)
     dir[dir_len] = '\0';
 
     DIR *d = opendir(dir);
-    if (!d)
+    if (!d) {
+        *unknown = errno != ENOENT && errno != ENOTDIR;
         return nullptr;
+    }
 
     char                *found = nullptr;
     const struct dirent *de;
@@ -415,12 +454,47 @@ static char *rotated_name_of(const cp_entry *e)
     return found;
 }
 
-void checkpoint_gc(checkpoint *cp)
+/* Whether the tree can be seen and has anything in it. A node always has at
+ * least the agent's own pod there, so an empty tree is one that is not the
+ * tree. */
+static bool tree_is_there(const char *root)
 {
+    DIR *d = opendir(root);
+    if (!d)
+        return false;
+    bool                 any = false;
+    const struct dirent *de;
+    while (!any && (de = readdir(d)) != nullptr)
+        any = strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0;
+    closedir(d);
+    return any;
+}
+
+void checkpoint_gc(checkpoint *cp, const char *root)
+{
+    if (root && cp->count && !tree_is_there(root)) {
+        if (!cp->gc_held) {
+            cp->gc_held = true;
+            log_warn("checkpoint: %s is missing, unreadable or empty; keeping all %u position(s) "
+                     "rather than taking every file to be gone",
+                     root, cp->count);
+        }
+        return;
+    }
+    cp->gc_held = false;
+
     uint32_t removed = 0, followed = 0;
     for (uint32_t i = 0; i < cp->count;) {
         struct stat st;
-        if (stat(cp->entries[i].path, &st) == 0 && st.st_dev == cp->entries[i].dev &&
+        int         found = stat(cp->entries[i].path, &st);
+        if (found != 0 && errno != ENOENT && errno != ENOTDIR) {
+            /* Not gone: not to be seen, for a reason that says nothing
+             * about the file -- a permission, a descriptor table that is
+             * full. The position waits for a look that can tell. */
+            i++;
+            continue;
+        }
+        if (found == 0 && st.st_dev == cp->entries[i].dev &&
             st.st_ino == cp->entries[i].ino) {
             /* The same number at the same name -- and the same file, unless
              * the number was freed and handed to a new one here in between,
@@ -441,11 +515,16 @@ void checkpoint_gc(checkpoint *cp)
          * saw, and is owed from its first byte. The name it left behind
          * belongs to a new file with a number of its own, which this entry
          * does not answer for. */
-        char *moved = rotated_name_of(&cp->entries[i]);
+        bool  unknown;
+        char *moved = rotated_name_of(&cp->entries[i], &unknown);
         if (moved) {
             free(cp->entries[i].path);
             cp->entries[i].path = moved;
             followed++;
+            i++;
+            continue;
+        }
+        if (unknown) {
             i++;
             continue;
         }
@@ -509,6 +588,7 @@ int checkpoint_flush(checkpoint *cp)
     FILE *f = fopen(tmp_path.p, "we");
     if (!f) {
         log_error("checkpoint: cannot write %s: %s", tmp_path.p, strerror(errno));
+        metric_inc(cp->m_write_failures);
         buf_free(&tmp_path);
         return -1;
     }
@@ -552,6 +632,10 @@ int checkpoint_flush(checkpoint *cp)
     if (rc == 0)
         rc = checkpoint_fsync_parent(cp->path);
     if (rc != 0) {
+        /* Counted, because the log line is all there otherwise is, and what
+         * a positions file that cannot be written costs is paid at the next
+         * restart, by whoever is not reading this log. */
+        metric_inc(cp->m_write_failures);
         unlink(tmp_path.p);
     } else {
         cp->dirty = false;

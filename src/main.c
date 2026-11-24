@@ -9,6 +9,7 @@
 #include <sys/epoll.h>
 #include <sys/inotify.h>
 #include <sys/signalfd.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -527,6 +528,33 @@ static sink *make_sink(agent *a, const sink_config *sc)
     return nullptr;
 }
 
+/* Every file the agent tails is a descriptor, and input.max_open_files says
+ * how many it may tail; the kernel has a number of its own for the process,
+ * and a container runtime's default can be the smaller. Asked for up front,
+ * as far as the hard limit goes -- and said, when that is not far enough,
+ * because what happens otherwise is an open() that fails on the busiest
+ * day, on files that are then not read. The margin is for everything that
+ * is not a log: connections, the positions file, the listener, inotify. */
+static void want_descriptors(const config *c)
+{
+    enum { NOT_LOGS = 256 };
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+        return;
+    rlim_t want = (rlim_t)c->input.max_open_files + NOT_LOGS;
+    if (rl.rlim_cur >= want)
+        return;
+    rlim_t had  = rl.rlim_cur;
+    rl.rlim_cur = rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= want ? want : rl.rlim_max;
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+        rl.rlim_cur = had;
+    if (rl.rlim_cur < want)
+        log_warn("input.max_open_files is %u, but this process may have only %llu descriptors "
+                 "open: about %llu log files can be tailed, and the rest will fail to open",
+                 c->input.max_open_files, (unsigned long long)rl.rlim_cur,
+                 (unsigned long long)(rl.rlim_cur > NOT_LOGS ? rl.rlim_cur - NOT_LOGS : 0));
+}
+
 /* One lane of a sink that keeps several batches in flight. Made from the
  * configuration the agent holds now: a lane is opened when the load wants
  * it, and the configuration the sink was first made from may have been
@@ -991,6 +1019,7 @@ static int run_control_plane(agent *a)
         .plaintext          = a->cfg->enrich.plaintext,
         .resync_ms          = a->cfg->enrich.resync_ms,
         .max_labels_per_pod = a->cfg->enrich.max_labels_per_pod,
+        .keep_annotation    = a->cfg->enrich.sink_annotation,
         .max_pods           = max_pods_for(a->cfg, true),
     };
     if (!(a->k8s = k8s_new(a->loop, &kcfg)))
@@ -1431,7 +1460,7 @@ static void on_checkpoint_timer(void *ud)
      * one stat() per remembered position and nothing is lost by being late. */
     if (++a->checkpoint_ticks * a->cfg->checkpoint.interval_ms >= 60000) {
         a->checkpoint_ticks = 0;
-        checkpoint_gc(a->cp);
+        checkpoint_gc(a->cp, a->cfg->input.pods_dir);
 
 #if defined(__GLIBC__)
         /* And give the allocator's free pages back while we are here.
@@ -1987,10 +2016,12 @@ int main(int argc, char **argv)
     log_info("logagent %s starting (config: %s, pods: %s)", LOGAGENT_VERSION, a.config_path,
              a.cfg->input.pods_dir);
 
+    want_descriptors(a.cfg);
+
     a.cp = checkpoint_open(a.cfg->checkpoint.path);
     if (!a.cp)
         goto out;
-    checkpoint_gc(a.cp);
+    checkpoint_gc(a.cp, a.cfg->input.pods_dir);
 
     if (!build_sinks(&a))
         goto out;
@@ -2023,6 +2054,7 @@ int main(int argc, char **argv)
             .plaintext          = a.cfg->enrich.plaintext,
             .resync_ms          = a.cfg->enrich.resync_ms,
             .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
+            .keep_annotation    = a.cfg->enrich.sink_annotation,
             .max_pods           = max_pods_for(a.cfg, false),
         };
         if (a.cfg->enrich.source == POD_SOURCE_CONTROL_PLANE) {
@@ -2048,6 +2080,7 @@ int main(int argc, char **argv)
                 .token              = token[0] ? token : nullptr,
                 .sinks              = sinks,
                 .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
+            .keep_annotation    = a.cfg->enrich.sink_annotation,
                 .max_pods           = max_pods_for(a.cfg, false),
                 .reconnect_min_ms   = a.cfg->enrich.control_plane.reconnect_min_ms,
                 .reconnect_max_ms   = a.cfg->enrich.control_plane.reconnect_max_ms,

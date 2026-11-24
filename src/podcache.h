@@ -117,6 +117,9 @@ typedef struct {
     bool track_node;
     /* Optional gauge, set to the entry count whenever it changes. */
     metric *pods;
+    /* The annotation that is kept whatever else has to go: the one a pod
+     * names its sinks with. Copied. Nullptr or "" for none. */
+    const char *keep_annotation;
 } podcache_config;
 
 podcache *podcache_new(const podcache_config *cfg);

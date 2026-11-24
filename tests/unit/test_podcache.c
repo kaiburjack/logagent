@@ -9,6 +9,7 @@
  */
 #include <string.h>
 
+#include "metrics.h"
 #include "podcache.h"
 #include "suites.h"
 #include "test.h"
@@ -479,8 +480,108 @@ static void test_metadata_bytes_are_capped(void)
     arena_free(&a);
 }
 
+/* What is left out of a pod's metadata is chosen, not whatever sorts last.
+ * A pod with sixty annotations ahead of the one that names its sinks -- a
+ * mesh's, a monitoring agent's, each of them unremarkable -- and a count of
+ * thirty-two kept: the sinks annotation is among the thirty-two, because it
+ * is the one the agent was told to keep. And of the rest, the short ones are
+ * kept before the long: a rule that asks about a tier finds it, behind eight
+ * kilobytes of somebody's status. What was left out is counted. */
+static void test_what_is_cut_is_chosen(void)
+{
+    metrics_reset();
+    podcache_config cfg = { .max_labels_per_pod = 32, .max_pods = 16, .track_node = true,
+                            .keep_annotation = "logagent.dev/sinks" };
+    podcache       *pc  = podcache_new(&cfg);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+
+    arena a;
+    arena_init(&a, 1 << 20);
+
+    /* Sixty that sort before "logagent.dev/sinks"; four long ones, each a
+     * kilobyte and a half, that sort before everything; and a short one
+     * that sorts last of all. */
+    buf ann = BUF_INIT;
+    for (int i = 0; i < 4; i++)
+        MUST_OK(buf_printf(&ann, "%s\"a.status/%d\":\"%01500d\"", i ? "," : "", i, i));
+    for (int i = 0; i < 60; i++)
+        MUST_OK(buf_printf(&ann, ",\"b.mesh/%02d\":\"%d\"", i, i));
+    MUST_OK(buf_printf(&ann, ",\"logagent.dev/sinks\":\"none\",\"zz.tier\":\"gold\""));
+
+    buf b = BUF_INIT;
+    MUST_OK(buf_printf(&b,
+                       "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"prod\",\"name\":\"many\","
+                       "\"resourceVersion\":\"1\",\"annotations\":{%s}},"
+                       "\"spec\":{\"nodeName\":\"node-a\"}}",
+                       UUID_A, ann.p));
+    char *text = arena_calloc(&a, b.len);
+    memcpy(text, b.p, b.len);
+    json_value *v = json_parse_object(&a, text, b.len);
+    CHECK(v != nullptr);
+    CHECK(podcache_put(pc, v));
+
+    const pod_entry *e = podcache_node_first(pc, "node-a");
+    CHECK(e != nullptr);
+    if (e) {
+        CHECK_U64(e->ann_count, 32);
+        bool        sinks = false, longs = false;
+        const char *pp   = e->annotations;
+        uint32_t    left = e->ann_count;
+        const char *k, *val;
+        while (podcache_blob_next(&pp, &left, &k, &val)) {
+            if (strcmp(k, "logagent.dev/sinks") == 0)
+                sinks = strcmp(val, "none") == 0;
+            longs |= strncmp(k, "a.status/", 9) == 0;
+        }
+        CHECK(sinks);
+        /* Thirty-two short ones were to be had, so no long one is kept. */
+        CHECK(!longs);
+    }
+    /* Sixty-six pairs, thirty-two kept. */
+    CHECK_U64(metric_get(metrics_series(
+                  metrics_define("logagent_k8s_metadata_cut_total", METRIC_COUNTER, "", nullptr),
+                  nullptr)),
+              34);
+    podcache_free(pc);
+
+    /* With room in the count, the short one that sorts last is kept and the
+     * long ones go in after it, as many as fit in the bytes. */
+    cfg.max_labels_per_pod = 256;
+    pc = podcache_new(&cfg);
+    CHECK(pc != nullptr);
+    if (pc) {
+        CHECK(podcache_put(pc, v));
+        e = podcache_node_first(pc, "node-a");
+        CHECK(e != nullptr);
+        if (e) {
+            bool        tier = false;
+            unsigned    longs = 0;
+            const char *pp   = e->annotations;
+            uint32_t    left = e->ann_count;
+            const char *k, *val;
+            while (podcache_blob_next(&pp, &left, &k, &val)) {
+                tier |= strcmp(k, "zz.tier") == 0 && strcmp(val, "gold") == 0;
+                longs += strncmp(k, "a.status/", 9) == 0;
+            }
+            CHECK(tier);
+            /* Sixty-two short pairs are some 900 bytes; two long ones fit in
+             * what is left of 4096 and two do not. */
+            CHECK_U64(longs, 2);
+        }
+        podcache_free(pc);
+    }
+
+    buf_free(&ann);
+    buf_free(&b);
+    arena_free(&a);
+    metrics_reset();
+}
+
 void suite_podcache(void)
 {
+    test_run("podcache/what-is-cut-is-chosen", test_what_is_cut_is_chosen);
     test_run("podcache/not-yet-is-not-no", test_not_yet_is_not_no);
     test_run("podcache/embedded-nul-cannot-shift-the-blob",
              test_embedded_nul_cannot_shift_the_blob);

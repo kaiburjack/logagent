@@ -759,6 +759,8 @@ static void conn_event(void *ud, uint32_t events)
     conn_flush(c);
 }
 
+static http_conn *oldest_silent(http_server *srv);
+
 static void on_accept(void *ud, uint32_t events)
 {
     http_server *srv = ud;
@@ -805,8 +807,25 @@ static void on_accept(void *ud, uint32_t events)
             }
         }
         if (!c) {
-            /* Shedding is the right answer here: a scrape that cannot get a
-             * slot retries, and the agent's real work keeps its memory. */
+            /* Every slot is taken. The one that has waited longest without
+             * having asked for anything makes way: the listener is open to
+             * every pod, and a peer that opens connections and says nothing
+             * would otherwise hold all of them for the ten seconds each is
+             * allowed, again and again -- and the kubelet's probe is one more
+             * connection that finds no slot, three times, and has a healthy
+             * agent restarted. A probe, or a scrape, asks at once; whoever
+             * has not is who is turned out. */
+            c = oldest_silent(srv);
+            if (c) {
+                log_debug("server: full; closing a connection from %s that has asked for nothing",
+                          c->peer);
+                conn_close(c);
+            }
+        }
+        if (!c) {
+            /* All of them are being answered or held as streams. Shedding is
+             * the right answer then: a scrape that cannot get a slot retries,
+             * and the agent's real work keeps its memory. */
             close(fd);
             continue;
         }
@@ -842,6 +861,22 @@ static void on_accept(void *ud, uint32_t events)
             c->in_use = false;
         }
     }
+}
+
+/* The connection that was accepted longest ago and has not yet sent a whole
+ * request: not one being answered, not one a handler has taken over, not a
+ * stream. Nullptr when there is none. */
+static http_conn *oldest_silent(http_server *srv)
+{
+    http_conn *oldest = nullptr;
+    for (uint32_t i = 0; i < srv->conn_cap; i++) {
+        http_conn *c = &srv->conns[i];
+        if (!c->in_use || c->streaming || c->deferred || c->out.len)
+            continue;
+        if (!oldest || c->hard_deadline_ms < oldest->hard_deadline_ms)
+            oldest = c;
+    }
+    return oldest;
 }
 
 static void reap_idle(void *ud)

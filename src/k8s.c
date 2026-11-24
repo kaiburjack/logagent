@@ -901,6 +901,7 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
             .max_labels_per_pod = cfg->max_labels_per_pod,
             .max_pods           = cfg->max_pods,
             .pods               = k->m_pods,
+            .keep_annotation    = cfg->keep_annotation,
             /* Cluster-wide means a control plane, which needs each pod's node
              * to fan out by and each pod's address to tell one subscriber
              * from another -- and needs more buckets, because a cluster's

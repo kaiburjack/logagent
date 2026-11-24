@@ -475,6 +475,7 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
         .max_labels_per_pod = cfg->max_labels_per_pod,
         .max_pods           = cfg->max_pods,
         .pods               = cc->m_pods,
+        .keep_annotation    = cfg->keep_annotation,
     };
     if (!(cc->cache = podcache_new(&pcfg)))
         goto fail;

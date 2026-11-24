@@ -320,6 +320,17 @@ distinguish "no" from "not yet": a rule that asks about a label the agent
 cannot see yet holds the *file* aside -- unread, its offset remembered -- while
 routing never waits for anything.
 
+**What is kept of a pod is bounded, and what is left out is chosen.** A pod's
+labels and annotations are held up to `max_labels_per_pod` of each (32) and
+four kilobytes of each -- annotations are whatever a controller writes, and
+some write a great deal. When a pod has more than fits, the annotation named
+by `enrich.sink_annotation` is kept before anything else, then the pairs with
+short values in the order the apiserver gives them, then the long ones: what
+a rule asks about is a team or a tier, and what fills the space is a
+sidecar's status. Anything left out is counted in
+`logagent_k8s_metadata_cut_total` and said once per pod, because a rule that
+names a key that was cut simply does not match.
+
 A relisting every `resync` reconciles the cache even if the watch silently
 misses an event; the watch itself is re-established whenever the apiserver
 closes it, which it does routinely.
@@ -2326,6 +2337,35 @@ is bounded by nothing and lands on every sink at once. The kubelet does not trun
 logs in place — it rotates by rename, and a renamed file keeps every byte it had — so on the
 files this agent reads the case does not arise.
 
+A position is dropped when its file is gone, which the agent finds out by
+looking -- and it believes "gone" only while it can see the tree the file was
+in. With `input.pods_dir` missing, unreadable or empty (a volume that was
+not mounted, a path mistyped in a rollout) every position is kept, and the
+agent says so once: collected then, they would all go, and the next start
+with the tree back would read every file from its first byte. A file whose
+directory cannot be read for some other reason than its absence is likewise
+kept until a look that can tell.
+
+Three things are counted, because each is otherwise only a line in a log
+nobody is reading when it matters:
+
+- `logagent_checkpoint_write_failures_total` -- the positions file could not
+  be written: a full disk, a read-only or missing directory. The agent keeps
+  running and keeps trying; what it delivers meanwhile is delivered again
+  after a restart, and with `start_position: end` and no file at all, a
+  restart skips what was written while the agent was down.
+- `logagent_files_held_after_rotation` -- rotated or deleted files the agent
+  still has open because a sink has not taken everything in them. They keep
+  their bytes on disk and count against `input.max_open_files`; a number that
+  climbs through an outage is a node's disk filling with logs the kubelet
+  believes it deleted.
+- `logagent_k8s_metadata_cut_total` -- labels and annotations left out of a
+  pod's entry in the cache; see [Pod metadata](#pod-metadata).
+
+The agent asks for as many file descriptors as `input.max_open_files` needs,
+with room for everything that is not a log, and warns at startup when the
+process is not allowed that many.
+
 ## Backpressure
 
 Nothing in the agent grows without a bound, and the way that is enforced is
@@ -2497,7 +2537,8 @@ no larger than a batch.
 
 ### The sink is the ceiling, and it is arithmetic
 
-A Loki sink has one batch in flight at a time. It fills a batch, sends it, and
+A sink has one batch in flight at a time, unless it is told it may have more
+-- the section after this one. It fills a batch, sends it, and
 waits for the acknowledgement before starting the next -- which is what makes
 "delivered" and "safe to forget" the same event, and what lets the checkpoint
 mean anything. The consequence is that the sustained rate is

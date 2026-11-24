@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "checkpoint.h"
+#include "metrics.h"
 #include "source.h"
 #include "suites.h"
 #include "test.h"
@@ -510,13 +511,13 @@ static void test_gc_collects_marks(void)
     checkpoint_skip(cp, st_k.st_dev, st_k.st_ino, 0, kept);
     checkpoint_skip(cp, st_g.st_dev, st_g.st_ino, 0, gone);
 
-    checkpoint_gc(cp);
+    checkpoint_gc(cp, nullptr);
     CHECK(checkpoint_skipped(cp, st_k.st_dev, st_k.st_ino, 0, kept));
     CHECK(checkpoint_skipped(cp, st_g.st_dev, st_g.st_ino, 0, gone));
 
     /* The container is deleted and its log with it. */
     unlink(gone);
-    checkpoint_gc(cp);
+    checkpoint_gc(cp, nullptr);
     CHECK(checkpoint_skipped(cp, st_k.st_dev, st_k.st_ino, 0, kept));
     CHECK(!checkpoint_skipped(cp, st_g.st_dev, st_g.st_ino, 0, gone));
 
@@ -646,7 +647,7 @@ static void test_gc_follows_a_rotation(void)
     CHECK(checkpoint_lookup_rotated(cp, st.st_dev, st.st_ino, 0, rotated, &off));
     CHECK_U64(off, 4);
 
-    checkpoint_gc(cp);
+    checkpoint_gc(cp, nullptr);
     CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, rotated, &off));
     CHECK_U64(off, 4);
     CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, current, &off));
@@ -668,7 +669,7 @@ static void test_gc_follows_a_rotation(void)
         /* The kubelet deletes them in the end, and the entries go with them. */
         unlink(rotated);
         unlink(marked_rotated);
-        checkpoint_gc(cp);
+        checkpoint_gc(cp, nullptr);
         CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, rotated, &off));
         CHECK(!checkpoint_skipped_rotated(cp, st_m.st_dev, st_m.st_ino, 0, marked_rotated));
         checkpoint_close(cp);
@@ -780,8 +781,137 @@ static void test_forget_drops_a_position(void)
     scratch_done(path);
 }
 
+/* The collector does not take "I cannot see it" for "it is gone". The tree
+ * the positions are about is missing -- a volume that was not mounted, a
+ * path that was mistyped -- or is there and empty, which on a node it never
+ * is: every position is kept. Collected, the agent wrote an empty positions
+ * file within its first second, and the next start, with the tree back, found
+ * that none of its files had ever been read. With the tree in sight, a file
+ * that is gone is believed to be. */
+static void test_gc_does_not_take_unseen_for_gone(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    char root[] = "/tmp/logagent-test-cp-root-XXXXXX";
+    CHECK(mkdtemp(root) != nullptr);
+    char pod[600], ctr[700], file[800], away[600];
+    snprintf(pod, sizeof(pod), "%s/ns_pod_uid", root);
+    snprintf(ctr, sizeof(ctr), "%s/app", pod);
+    snprintf(file, sizeof(file), "%s/0.log", ctr);
+    snprintf(away, sizeof(away), "%s.away", root);
+    CHECK(mkdir(pod, 0o755) == 0 && mkdir(ctr, 0o755) == 0);
+    FILE *f = fopen(file, "w");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs("some bytes\n", f);
+        fclose(f);
+    }
+    struct stat st;
+    if (stat(file, &st) != 0) {
+        test_failf(__FILE__, __LINE__, "cannot stat the scratch file");
+        return;
+    }
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    update_at(cp, file, st.st_dev, st.st_ino, 4);
+    uint64_t off = 0;
+
+    /* Not there at all. */
+    CHECK(rename(root, away) == 0);
+    checkpoint_gc(cp, root);
+    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, file, &off));
+    CHECK_U64(off, 4);
+
+    /* There, and nothing in it. */
+    CHECK(mkdir(root, 0o755) == 0);
+    checkpoint_gc(cp, root);
+    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, file, &off));
+    CHECK(rmdir(root) == 0);
+
+    /* Back, and the file with it. */
+    CHECK(rename(away, root) == 0);
+    checkpoint_gc(cp, root);
+    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, file, &off));
+
+    /* And then really gone. */
+    CHECK(unlink(file) == 0);
+    checkpoint_gc(cp, root);
+    CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, file, &off));
+
+    checkpoint_close(cp);
+    rmdir(ctr);
+    rmdir(pod);
+    rmdir(root);
+    unlink(path);
+}
+
+/* A positions file that cannot be written is counted, not only logged: what
+ * it costs is paid at the next restart, by whoever was not reading the log. */
+static void test_a_failed_write_is_counted(void)
+{
+    metrics_reset();
+    checkpoint *cp = checkpoint_open("/tmp/logagent-test-no-such-directory/positions");
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    CHECK(checkpoint_flush(cp) != 0);
+    CHECK(checkpoint_flush(cp) != 0);
+    CHECK_U64(metric_get(metrics_series(
+                  metrics_define("logagent_checkpoint_write_failures_total", METRIC_COUNTER, "",
+                                 nullptr),
+                  nullptr)),
+              2);
+    checkpoint_close(cp);
+    metrics_reset();
+}
+
+/* A positions file written by a newer version is set aside, not read as
+ * nothing and written over. It is what that version finds its files by when
+ * the roll back is rolled forward again; and this version, which cannot
+ * read it, knows from its being there that the node has been collected
+ * before, and reads from the start rather than from the end. */
+static void test_a_newer_file_is_set_aside(void)
+{
+    char path[512], aside[540];
+    scratch_path(path, sizeof(path));
+    snprintf(aside, sizeof(aside), "%s.v3", path);
+    static const char newer[] = "logagent-positions 3\n1 2 3 4 5 /var/log/pods/x/app/0.log\n";
+    FILE *f = fopen(path, "w");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs(newer, f);
+        fclose(f);
+    }
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    CHECK(checkpoint_existed(cp));
+    const char *kept = slurp(aside);
+    CHECK(kept != nullptr && strcmp(kept, newer) == 0);
+
+    /* And it writes its own, beside it. */
+    CHECK(checkpoint_flush(cp) == 0);
+    const char *own = slurp(path);
+    CHECK(own != nullptr && strncmp(own, "logagent-positions 2\n", 21) == 0);
+    kept = slurp(aside);
+    CHECK(kept != nullptr && strcmp(kept, newer) == 0);
+
+    checkpoint_close(cp);
+    unlink(path);
+    unlink(aside);
+}
+
 void suite_checkpoint(void)
 {
+    test_run("checkpoint/a-newer-file-is-set-aside", test_a_newer_file_is_set_aside);
+    test_run("checkpoint/gc-does-not-take-unseen-for-gone", test_gc_does_not_take_unseen_for_gone);
+    test_run("checkpoint/a-failed-write-is-counted", test_a_failed_write_is_counted);
     test_run("checkpoint/roundtrip", test_roundtrip);
     test_run("checkpoint/unreadable_file_is_not_a_first_run",
              test_an_unreadable_file_is_not_a_first_run);

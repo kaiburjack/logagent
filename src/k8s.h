@@ -90,6 +90,9 @@ typedef struct {
 
     uint64_t resync_ms;          /* re-LIST this often even while healthy */
     uint32_t max_labels_per_pod; /* beyond this the rest are dropped */
+    /* The annotation a pod names its sinks with: kept whatever else of a
+     * pod's metadata has to go. */
+    const char *keep_annotation;
     uint32_t max_pods;
 
     /* The resource being watched. nullptr means pods: path "/api/v1/pods",

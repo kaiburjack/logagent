@@ -893,6 +893,19 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
             log_warn("read failed on %s: %s", src->path, strerror(errno));
             metric_inc(tm(t, src, TM_READ_ERRORS));
             src->maybe_more = false;
+            /* A file that is still being written is asked again when it
+             * next changes. One that has been rotated away never changes
+             * again: left as it is it is neither read nor at its end, and
+             * is held open, its bytes on disk, for the life of the process.
+             * This is its end as far as this descriptor goes. It is closed
+             * at the position it was read to, and a file that is still on
+             * the node then is found by a later scan and read on from
+             * there. */
+            if (src->retired) {
+                log_error("%s cannot be read to its end (%s); closing it at offset %llu",
+                          src->path, strerror(errno), (unsigned long long)src->read_offset);
+                src->eof = true;
+            }
             return consumed;
         }
         if (n > 0)

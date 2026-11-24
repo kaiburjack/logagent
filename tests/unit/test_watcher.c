@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -804,6 +805,100 @@ static void test_a_rotation_from_before_the_first_start_stays_unread(void)
  * drain looks for, and they are exactly what the filter is there to keep
  * out. The position is kept, so the day the filter lets the container back
  * in, it resumes where it stopped. */
+/* A rotated file that turns up after the agent's first look was never read,
+ * whatever the positions file was when the agent started. On a fresh node --
+ * no positions file, start at the end -- the rotations already there are
+ * left alone, as above. But a log this agent was not reading when it rotated
+ * -- it was waiting on a pod's labels, or was one file more than may be
+ * open, or rotated twice between two looks -- is found for the first time
+ * under its rotated name, with no position, and is owed from its first
+ * byte. Taken for one of the old ones it was marked and never read, for as
+ * long as the file was there.
+ *
+ * And it is read as the container's: a pod may have ".log." in its name,
+ * and the rotated file's own name is where the rotation is looked for. */
+static void test_a_rotation_first_seen_later_was_never_read(void)
+{
+    env v;
+    env_init(&v);
+
+    append_lines(v.log, "old", 1, 2);
+    env_open(&v, true); /* no position file: a fresh node */
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+
+    char dir[400], late[500];
+    snprintf(dir, sizeof(dir), "%s/default_x.log.y_" UID, v.pods);
+    CHECK(mkdir(dir, 0o755) == 0);
+    snprintf(dir, sizeof(dir), "%s/default_x.log.y_" UID "/side", v.pods);
+    CHECK(mkdir(dir, 0o755) == 0);
+    snprintf(late, sizeof(late), "%s/0.log.20260821-130000", dir);
+    append_lines(late, "missed", 1, 3);
+
+    loop_run_once(v.loop, 50);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(has_message(&v, "missed-1") && has_message(&v, "missed-3"));
+    for (int i = 0; i < v.n; i++) {
+        CHECK_STR(v.ns[i], "default");
+        CHECK_STR(v.ctr[i], "side");
+    }
+    env_done(&v);
+}
+
+/* One directory that cannot be read holds back its own files, and no others.
+ * Two containers are being read; one's log is deleted, and the other's
+ * directory stops being readable -- a permission somebody changed. The scan
+ * that follows does not see either file. The deleted one is retired, as it
+ * would have been; the one behind the unreadable directory is kept, since
+ * not seeing it says nothing. With a failed directory stopping retirement
+ * for the whole tree, every rotation and every deleted pod on the node kept
+ * its descriptor until the agent had as many files open as it may and took
+ * no new one. */
+static void test_an_unreadable_directory_holds_back_only_its_own(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    char other[320], hidden_dir[320];
+    make_log(&v, "sidecar", other, sizeof(other));
+    snprintf(hidden_dir, sizeof(hidden_dir), "%s/default_web-1_" UID "/sidecar", v.pods);
+    append_lines(v.log, "app", 1, 3);
+    append_lines(other, "side", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 6);
+
+    metric *held = metrics_series(
+        metrics_define("logagent_files_held_after_rotation", METRIC_GAUGE, "", nullptr), nullptr);
+    watcher_sample_gauges(v.w);
+    CHECK_U64(metric_get(held), 0);
+
+    /* The suite runs as root, to whom no directory is unreadable: the scan
+     * is made as somebody else. */
+    CHECK(unlink(v.log) == 0);
+    CHECK(chmod(v.root, 0o755) == 0 && chmod(hidden_dir, 0) == 0);
+    CHECK(seteuid(65534) == 0);
+    watcher_scan(v.w);
+    CHECK(seteuid(0) == 0);
+    /* A process that has changed who it is may no longer be traced, and
+     * the leak check at exit is a tracer. */
+    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+    CHECK(chmod(hidden_dir, 0o755) == 0);
+
+    watcher_sample_gauges(v.w);
+    CHECK_U64(metric_get(held), 1);
+
+    /* And the one that was kept is still being read, where it was. */
+    v.n = 0;
+    append_lines(other, "side", 4, 5);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK(has_message(&v, "side-5"));
+    env_done(&v);
+}
+
 static void test_a_filtered_containers_rotation_is_not_drained(void)
 {
     env v;
@@ -877,7 +972,7 @@ static void test_a_discarded_containers_rotation_stays_discarded(void)
     watcher_scan(v.w);
     pump(&v);
     watcher_checkpoint(v.w);
-    checkpoint_gc(v.cp);
+    checkpoint_gc(v.cp, nullptr);
 
     env_restart(&v, false);
     pump(&v);
@@ -996,9 +1091,60 @@ static void test_a_closed_rotated_files_position_waits_for_the_ack(void)
     watcher_checkpoint(v.w);
     CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
     unlink(rotated);
-    checkpoint_gc(v.cp);
+    checkpoint_gc(v.cp, nullptr);
     CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
 
+    env_done(&v);
+}
+
+/* A rotated file that cannot be read is not held. A file still being written
+ * is asked again when it next changes; one that has been rotated away never
+ * changes again, so a read that fails on it leaves it neither read nor at
+ * its end -- open, its bytes on disk and its slot taken, for the life of the
+ * process. It is closed instead, at the position it was read to: and being
+ * still on the node, with that position, it is found again at a later look
+ * and read on through a descriptor of its own. */
+static void test_a_rotated_file_that_cannot_be_read_is_not_held(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.linger_ms = 1;
+
+    append_lines(v.log, "old", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(v.last_src != nullptr);
+    if (!v.last_src) {
+        env_done(&v);
+        return;
+    }
+    int with_it_open = open_fds();
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(rotated, "late", 1, 3);
+
+    /* From here the descriptor answers every read with an error, as a
+     * directory's does. */
+    int dir = open(v.pods, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dir >= 0 && dup2(dir, v.last_src->fd) == v.last_src->fd);
+    close(dir);
+
+    watcher_scan(v.w);
+    for (int i = 0; i < 20 && open_fds() >= with_it_open; i++)
+        pump(&v);
+    CHECK(open_fds() < with_it_open);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    for (int i = 0; i < 20 && v.n < 6; i++) {
+        watcher_scan(v.w);
+        pump(&v);
+    }
+    CHECK_U64((uint64_t)v.n, 6);
+    CHECK(has_message(&v, "late-3"));
     env_done(&v);
 }
 
@@ -1090,7 +1236,7 @@ static void test_a_rotated_files_position_follows_the_file(void)
 
     /* And the kubelet deletes it, as it eventually does. */
     unlink(rotated);
-    checkpoint_gc(v.cp);
+    checkpoint_gc(v.cp, nullptr);
     CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
 
     env_done(&v);
@@ -1527,6 +1673,12 @@ void suite_watcher(void)
     test_run("watcher/no-interval-reads-every-line-at-once",
              test_without_an_interval_every_line_is_read_at_once);
     test_run("watcher/freed-while-not-listening", test_freed_while_not_listening);
+    test_run("watcher/a-rotation-first-seen-later-was-never-read",
+             test_a_rotation_first_seen_later_was_never_read);
+    test_run("watcher/an-unreadable-directory-holds-back-only-its-own",
+             test_an_unreadable_directory_holds_back_only_its_own);
+    test_run("watcher/a-rotated-file-that-cannot-be-read-is-not-held",
+             test_a_rotated_file_that_cannot_be_read_is_not_held);
     test_run("watcher/how-far-behind", test_how_far_behind);
     test_run("watcher/room-is-shared", test_room_is_shared);
     test_run("watcher/a-stop-leaves-a-half-read-rotation-whole",

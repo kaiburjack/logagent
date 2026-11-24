@@ -66,6 +66,7 @@ typedef struct {
     const char *sinks;
 
     uint32_t max_labels_per_pod;
+    const char *keep_annotation; /* as k8s_config's */
     uint32_t max_pods;
 
     uint64_t reconnect_min_ms;

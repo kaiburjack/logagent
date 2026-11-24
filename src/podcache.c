@@ -12,11 +12,21 @@
  * some controllers write large ones -- last-applied-configuration in
  * particular, which is the whole manifest. */
 static constexpr int PODCACHE_MAX_META_BYTES = 4096;
+/* A value no longer than this is stored before any that is longer. What a
+ * rule asks about is short -- a team, a tier, "none" -- and what fills a pod's
+ * annotations is not: a sidecar's status, a network attachment, a checksum
+ * for every mounted ConfigMap. */
+static constexpr size_t PODCACHE_SHORT_VALUE = 256;
 
 struct podcache {
     uint32_t max_labels;
     uint32_t max_pods;
     metric  *m_pods;
+    /* Labels and annotations that were left out of an entry for want of
+     * room: a rule that names one of them does not match, and this is what
+     * says so. */
+    metric  *m_cut;
+    char    *keep_annotation;
     bool     track_node;
     bool     full_warned; /* the ceiling is announced once */
 
@@ -269,46 +279,73 @@ static bool blob_same(const char *a, uint32_t ac, const char *b, uint32_t bc)
     return true;
 }
 
-/* Flattens a JSON object of strings into "key\0value\0...", stopping at the
- * configured count or byte ceiling. Returns nullptr when there is nothing to
- * store, which is the common case for annotations. */
-static char *flatten(const json_value *obj, uint32_t max_count, uint32_t *out_count)
+/* One pair onto the blob: 1 stored, 0 no room for it, -1 out of memory. */
+static int store_pair(buf *b, const json_member *m)
+{
+    /* The blob is walked with strlen, so a decoded \u0000 inside a key or
+     * value would shift every later boundary. Truncated at the NUL: the
+     * walk stays in agreement with what was stored. */
+    size_t      klen = m->key_len, vlen = m->value->u.str.len;
+    const char *knul = memchr(m->key, '\0', klen);
+    const char *vnul = memchr(m->value->u.str.s, '\0', vlen);
+    if (knul)
+        klen = (size_t)(knul - m->key);
+    if (vnul)
+        vlen = (size_t)(vnul - m->value->u.str.s);
+    /* A pair that does not fit is skipped, not the end: the apiserver
+     * serialises annotations sorted by key, and one oversize value early in
+     * that order -- last-applied-configuration is the usual one -- would
+     * otherwise cost the pod every annotation after it, the sink override
+     * among them. */
+    if (b->len + klen + vlen + 2 > PODCACHE_MAX_META_BYTES)
+        return 0;
+    if (buf_append(b, m->key, klen) != 0 || buf_append(b, "", 1) != 0 ||
+        buf_append(b, m->value->u.str.s, vlen) != 0 || buf_append(b, "", 1) != 0)
+        return -1;
+    return 1;
+}
+
+/* Flattens a JSON object of strings into "key\0value\0...", within the
+ * configured count and the byte ceiling. Returns nullptr when there is
+ * nothing to store, which is the common case for annotations.
+ *
+ * What does not fit is left out, and what is left out is chosen: `first`, if
+ * the object has it, is stored before anything else; then the pairs with
+ * short values, in the order the apiserver gives them; then the rest. Taken
+ * in key order alone, a pod with enough annotations sorting ahead of the one
+ * that names its sinks -- a mesh's, a monitoring agent's -- has that one cut,
+ * and a pod that said "none" has its logs shipped. `cut` is how many pairs
+ * were left out. */
+static char *flatten(const json_value *obj, uint32_t max_count, const char *first,
+                     uint32_t *out_count, uint32_t *cut)
 {
     *out_count = 0;
     if (!obj || obj->kind != JSON_OBJECT || obj->u.obj.count == 0)
         return nullptr;
 
-    buf b = BUF_INIT;
-    for (const json_member *m = obj->u.obj.first; m; m = m->next) {
-        if (*out_count >= max_count)
-            break;
-        if (!m->value || m->value->kind != JSON_STRING)
-            continue;
-        /* The blob is walked with strlen, so a decoded \u0000 inside a key
-         * or value would shift every later boundary. Truncated at the NUL:
-         * the walk stays in agreement with what was stored. */
-        size_t      klen = m->key_len, vlen = m->value->u.str.len;
-        const char *knul = memchr(m->key, '\0', klen);
-        const char *vnul = memchr(m->value->u.str.s, '\0', vlen);
-        if (knul)
-            klen = (size_t)(knul - m->key);
-        if (vnul)
-            vlen = (size_t)(vnul - m->value->u.str.s);
-        /* A pair that does not fit is skipped, not the end: the apiserver
-         * serialises annotations sorted by key, and one oversize value early
-         * in that order -- last-applied-configuration is the usual one --
-         * would otherwise cost the pod every annotation after it, the sink
-         * override among them. */
-        if (b.len + klen + vlen + 2 > PODCACHE_MAX_META_BYTES)
-            continue;
-        if (buf_append(&b, m->key, klen) != 0 || buf_append(&b, "", 1) != 0 ||
-            buf_append(&b, m->value->u.str.s, vlen) != 0 ||
-            buf_append(&b, "", 1) != 0) {
-            buf_free(&b);
-            *out_count = 0;
-            return nullptr;
+    size_t first_len = first ? strlen(first) : 0;
+    buf    b         = BUF_INIT;
+    enum { THE_FIRST, THE_SHORT, THE_REST, PASSES };
+    for (int pass = first_len ? THE_FIRST : THE_SHORT; pass < PASSES; pass++) {
+        for (const json_member *m = obj->u.obj.first; m; m = m->next) {
+            if (!m->value || m->value->kind != JSON_STRING)
+                continue;
+            bool is_first = first_len && m->key_len == first_len &&
+                            memcmp(m->key, first, first_len) == 0;
+            bool is_short = m->value->u.str.len <= PODCACHE_SHORT_VALUE;
+            if (pass != (is_first ? THE_FIRST : is_short ? THE_SHORT : THE_REST))
+                continue;
+            int stored = *out_count < max_count ? store_pair(&b, m) : 0;
+            if (stored < 0) {
+                buf_free(&b);
+                *out_count = 0;
+                return nullptr;
+            }
+            if (stored)
+                (*out_count)++;
+            else
+                (*cut)++;
         }
-        (*out_count)++;
     }
 
     if (*out_count == 0) {
@@ -431,9 +468,11 @@ bool podcache_put(podcache *pc, const json_value *pod)
             ip = (jstr){ nullptr, 0 };
     }
 
-    uint32_t label_count = 0, ann_count = 0, ctr_count = 0;
-    char    *labels = flatten(json_object_get(meta, "labels"), pc->max_labels, &label_count);
-    char    *anns   = flatten(json_object_get(meta, "annotations"), pc->max_labels, &ann_count);
+    uint32_t label_count = 0, ann_count = 0, ctr_count = 0, cut = 0;
+    char    *labels = flatten(json_object_get(meta, "labels"), pc->max_labels, nullptr,
+                              &label_count, &cut);
+    char    *anns   = flatten(json_object_get(meta, "annotations"), pc->max_labels,
+                              pc->keep_annotation, &ann_count, &cut);
     char    *ctrs   = pc->track_node ? flatten_names(pod, pc->max_labels, &ctr_count) : nullptr;
 
     if (e && jstr_same(ns, e->namespace_) && jstr_same(nm, e->name) &&
@@ -461,6 +500,17 @@ bool podcache_put(podcache *pc, const json_value *pod)
             e->rv = rv;
         e->seen = true;
         return true;
+    }
+
+    /* Said when the entry is made or changes, which is when what was left
+     * out was decided: a rule that names something cut does not match, and
+     * silence would make that a rule that mysteriously does nothing. */
+    if (cut) {
+        metric_add(pc->m_cut, cut);
+        log_warn("pod %s: %u label(s) or annotation(s) do not fit in what is kept of a pod "
+                 "(%u entries, %d bytes) and were left out, the longest first; a rule that "
+                 "names one of them will not match",
+                 uid, cut, pc->max_labels, PODCACHE_MAX_META_BYTES);
     }
 
     /* Copied, not borrowed: the entry's own node string is freed a few lines
@@ -681,6 +731,14 @@ podcache *podcache_new(const podcache_config *cfg)
     pc->max_pods   = cfg->max_pods ? cfg->max_pods : 512;
     pc->m_pods     = cfg->pods;
     pc->track_node = cfg->track_node;
+    pc->m_cut      = metrics_series(
+        metrics_define("logagent_k8s_metadata_cut_total", METRIC_COUNTER,
+                       "Pod labels and annotations left out of the cache for want of room.",
+                       nullptr),
+        nullptr);
+    if (cfg->keep_annotation && *cfg->keep_annotation &&
+        !(pc->keep_annotation = strdup(cfg->keep_annotation)))
+        goto fail;
 
     uint32_t want = cfg->buckets ? cfg->buckets : 256;
     uint32_t n    = 1;
@@ -727,5 +785,6 @@ void podcache_free(podcache *pc)
     free(pc->name_buckets);
     free(pc->node_buckets);
     free(pc->ip_buckets);
+    free(pc->keep_annotation);
     free(pc);
 }

@@ -6,7 +6,9 @@
  *
  *   build/itest build/logagent
  */
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -14,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -4734,6 +4737,104 @@ static void scenario_batch_larger_than_the_destination_takes(void)
     gcp_stubs_stop(&g);
     free(log);
     env_done(&e);
+}
+
+/* The telemetry listener answers a probe with every one of its slots taken
+ * by connections that say nothing. It is open to every pod in the cluster
+ * and has sixteen slots; a peer that opens sixteen connections and sends
+ * nothing held all of them for the ten seconds each is allowed, the probe's
+ * connection found no slot and was closed unanswered, and three of those
+ * are a healthy agent restarted by its kubelet. The one that has waited
+ * longest without asking for anything makes way -- for a probe, and for the
+ * next silent connection too, so that holding the listener takes opening
+ * connections faster than a probe can send a line. */
+static void scenario_silent_connections_do_not_keep_a_probe_out(void)
+{
+    enum { SILENT = 24 };
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_start(&e, "end");
+
+    int fds[SILENT];
+    for (int i = 0; i < SILENT; i++) {
+        fds[i] = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(fds[i] >= 0);
+        struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons((uint16_t)e.port) };
+        to.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
+        CHECK(connect(fds[i], (struct sockaddr *)&to, sizeof(to)) == 0);
+        /* Half of them half a request: still nothing that can be answered. */
+        if (i % 2)
+            CHECK(write(fds[i], "GET /hea", 8) == 8);
+    }
+    it_sleep_ms(100);
+
+    for (int probe = 0; probe < 3; probe++) {
+        char *answer = it_http_get(e.port, "/healthz");
+        CHECK(answer != nullptr && strstr(answer, " 200 ") != nullptr);
+        free(answer);
+    }
+    unsigned long long up = 0;
+    CHECK(it_metric(e.port, "logagent_uptime_seconds", &up));
+
+    for (int i = 0; i < SILENT; i++)
+        close(fds[i]);
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* What the agent is allowed to tail and what the kernel lets the process
+ * open are two numbers, and a container runtime's default for the second can
+ * be the smaller. Started with fewer descriptors than input.max_open_files
+ * needs and allowed more, the agent takes them; allowed fewer than it needs,
+ * it says at startup how many files that leaves -- rather than at the open()
+ * that fails, on a file that is then not read. */
+static void scenario_descriptors_are_asked_for(void)
+{
+    struct rlimit was;
+    CHECK(getrlimit(RLIMIT_NOFILE, &was) == 0);
+
+    for (int round = 0; round < 2; round++) {
+        env e;
+        env_init(&e);
+        char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+        write_lines(log, 3, "a line");
+        env_config(&e,
+                   "input:\n"
+                   "  start_position: beginning\n"
+                   "  max_open_files: 512\n"
+                   "sinks:\n"
+                   "  - { name: out, type: stdout, path: \"%s\" }\n"
+                   "routes:\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   e.out);
+
+        it_next_spawn_nofile(128, round ? 300 : (unsigned long)was.rlim_max);
+        env_start_config(&e);
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 3, 5000));
+
+        char limits[64];
+        snprintf(limits, sizeof(limits), "/proc/%d/limits", (int)e.proc.pid);
+        unsigned long long soft  = 0;
+        it_lines           lines = it_read_lines(limits);
+        for (size_t i = 0; i < lines.count; i++)
+            (void)sscanf(lines.line[i], "Max open files %llu", &soft);
+        it_free_lines(&lines);
+        CHECK_U64(soft, round ? 300 : 512 + 256);
+
+        bool     warned = false;
+        it_lines said   = it_read_lines(e.errlog);
+        for (size_t i = 0; i < said.count; i++)
+            warned |= strstr(said.line[i], "may have only 300 descriptors") != nullptr &&
+                      strstr(said.line[i], "about 44 log files") != nullptr;
+        it_free_lines(&said);
+        CHECK(warned == (round == 1));
+
+        env_stop(&e);
+        free(log);
+        env_done(&e);
+    }
 }
 
 /* A sink that writes each record as it gets it has no batch for a file to
@@ -19227,6 +19328,9 @@ int main(int argc, char **argv)
     test_run("a batch larger than the destination takes",
              scenario_batch_larger_than_the_destination_takes);
     test_run("no batch warning for a stdout sink", scenario_no_batch_warning_for_stdout);
+    test_run("descriptors are asked for", scenario_descriptors_are_asked_for);
+    test_run("silent connections do not keep a probe out",
+             scenario_silent_connections_do_not_keep_a_probe_out);
     test_run("lanes opened after a reload", scenario_lanes_opened_after_a_reload);
     test_run("batches in flight past what a file may have in flight",
              scenario_batches_in_flight_past_the_allowance);

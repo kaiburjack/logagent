@@ -16,6 +16,10 @@
 #include "metrics.h"
 #include "util.h"
 
+/* How many directories a scan remembers having failed to read; see
+ * scan_missed(). */
+enum { WATCHER_FAILED_DIRS = 8 };
+
 /* Structural changes anywhere in the tree trigger a rescan. */
 static constexpr uint32_t DIR_WATCH_MASK =
     IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM | IN_DELETE_SELF | IN_MOVE_SELF;
@@ -97,9 +101,14 @@ struct watcher {
     size_t       watch_count;
     size_t       watch_cap;
 
-    /* A scan that could not read part of the tree. Nothing is retired on
-     * its word: a file it did not see may well still be there. */
-    bool scan_incomplete;
+    /* A scan that could not read part of the tree. Nothing under that part
+     * is retired on its word: a file it did not see may well still be there.
+     * The parts are remembered by name, a handful of them; past that, or
+     * when it is the root that could not be read, it is the whole tree. */
+    bool     scan_incomplete;
+    bool     scan_failed_all;
+    char    *scan_failed_dir[WATCHER_FAILED_DIRS];
+    unsigned scan_failed_dirs;
 
     source **sources;
     uint32_t count;
@@ -145,6 +154,7 @@ struct watcher {
     struct {
         metric *files_open;
         metric *unread_bytes;
+        metric *held_rotated;
         metric *files_discovered;
         metric *files_retired;
         metric *scans;
@@ -743,7 +753,10 @@ static bool is_current_log(const char *name)
  * current log -- which leaves this as the way to ask. */
 static bool unrotated_name(const char *path, char *out, size_t cap)
 {
-    const char *dot = strstr(path, ".log.");
+    /* In the file's own name, not anywhere in the path: a pod may be called
+     * x.log.y, and the first ".log." in the path is then in its directory. */
+    const char *slash = strrchr(path, '/');
+    const char *dot   = strstr(slash ? slash + 1 : path, ".log.");
     if (!dot)
         return false;
     size_t keep = (size_t)(dot - path) + 4;
@@ -836,8 +849,18 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
          * marked: the positions file this start writes is one that makes a
          * missing entry mean "never read", and without the mark the next
          * start would find these files with no entry and take them for
-         * exactly that. */
-        if (!checkpoint_existed(w->cp) || !checkpoint_records_drained(w->cp)) {
+         * exactly that.
+         *
+         * And only at the first look. What the positions file was when it
+         * was loaded says nothing about a file that turns up afterwards:
+         * that one was written, and rotated, on this process's watch --
+         * its log was waiting on a pod's labels, or was one more than the
+         * agent may have open, or rotated twice between two looks -- and
+         * nobody has read a byte of it. Marked like the others, it would
+         * stay unread for as long as the file is there, on any node whose
+         * first agent is still its agent. */
+        if (!w->initial_scan_done &&
+            (!checkpoint_existed(w->cp) || !checkpoint_records_drained(w->cp))) {
             checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
             return;
         }
@@ -916,9 +939,34 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
 static void scan_failed(watcher *w, const char *dir)
 {
     if (!w->scan_incomplete)
-        log_warn("watcher: cannot read %s: %s; retiring nothing this scan", dir,
+        log_warn("watcher: cannot read %s: %s; retiring nothing under it this scan", dir,
                  strerror(errno));
     w->scan_incomplete = true;
+    if (w->scan_failed_dirs < WATCHER_FAILED_DIRS &&
+        (w->scan_failed_dir[w->scan_failed_dirs] = strdup(dir)) != nullptr)
+        w->scan_failed_dirs++;
+    else
+        w->scan_failed_all = true;
+}
+
+/* Whether the last scan could not see where this file is, so that not having
+ * seen the file says nothing about it. One directory that cannot be read --
+ * a permission somebody changed on one pod -- is that pod's files held on
+ * to, and not every file on the node: with retirement stopped for all of
+ * them, each rotation and each deleted pod left a descriptor open until the
+ * agent had as many as it may have and took no new file at all. */
+static bool scan_missed(const watcher *w, const char *path)
+{
+    if (!w->scan_incomplete)
+        return false;
+    if (w->scan_failed_all)
+        return true;
+    for (unsigned i = 0; i < w->scan_failed_dirs; i++) {
+        size_t n = strlen(w->scan_failed_dir[i]);
+        if (strncmp(path, w->scan_failed_dir[i], n) == 0 && path[n] == '/')
+            return true;
+    }
+    return false;
 }
 
 static void scan_container_dir(watcher *w, const char *dir)
@@ -990,11 +1038,16 @@ void watcher_scan(watcher *w)
     w->scan_collect_off = 0;
     w->scan_deferred    = 0;
     w->scan_incomplete  = false;
+    w->scan_failed_all  = false;
+    for (unsigned i = 0; i < w->scan_failed_dirs; i++)
+        free(w->scan_failed_dir[i]);
+    w->scan_failed_dirs = 0;
 
     DIR *d = opendir(w->cfg.pods_dir);
     if (!d) {
         log_warn("watcher: cannot open %s: %s", w->cfg.pods_dir, strerror(errno));
         w->scan_incomplete = true;
+        w->scan_failed_all = true;
     } else {
         add_watch(w, w->cfg.pods_dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
         const struct dirent *de;
@@ -1010,12 +1063,13 @@ void watcher_scan(watcher *w)
 
     /* Anything the scan did not find has been renamed or deleted. Keep reading
      * it -- the fd still refers to the original inode -- but stop expecting it
-     * to reappear. Unless the scan itself fell short, in which case not being
-     * found says nothing: a whole tree retired on one failed opendir() is
-     * every file closed after the linger and reopened from its checkpoint. */
-    for (uint32_t i = 0; i < w->count && !w->scan_incomplete; i++) {
+     * to reappear. Unless the scan fell short where the file is, in which
+     * case not being found says nothing: a tree retired on one failed
+     * opendir() is every file in it closed after the linger and reopened
+     * from its checkpoint. */
+    for (uint32_t i = 0; i < w->count; i++) {
         source *src = w->sources[i];
-        if (src->seen || src->retired)
+        if (src->seen || src->retired || scan_missed(w, src->path))
             continue;
         src->retired       = true;
         src->maybe_more    = true;
@@ -1567,6 +1621,13 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     w->m.files_open = metrics_series(
         metrics_define("logagent_files_open", METRIC_GAUGE, "Log files currently tracked.", nullptr),
         nullptr);
+    w->m.held_rotated = metrics_series(
+        metrics_define("logagent_files_held_after_rotation", METRIC_GAUGE,
+                       "Rotated or deleted log files still held open because not everything "
+                       "in them has been delivered; each keeps its bytes on disk and counts "
+                       "against input.max_open_files.",
+                       nullptr),
+        nullptr);
     w->m.unread_bytes = metrics_series(
         metrics_define("logagent_unread_bytes", METRIC_GAUGE,
                        "Bytes written to the files being read that have not been read yet: how "
@@ -1668,6 +1729,8 @@ void watcher_free(watcher *w)
 {
     if (!w)
         return;
+    for (unsigned i = 0; i < w->scan_failed_dirs; i++)
+        free(w->scan_failed_dir[i]);
 
     if (w->scan_timer)
         loop_timer_cancel(w->loop, w->scan_timer);
@@ -1774,6 +1837,10 @@ uint64_t watcher_unread_bytes(const watcher *w)
 void watcher_sample_gauges(watcher *w)
 {
     metric_set(w->m.unread_bytes, watcher_unread_bytes(w));
+    uint32_t held = 0;
+    for (uint32_t i = 0; i < w->count; i++)
+        held += w->sources[i]->retired && w->sources[i]->fd >= 0;
+    metric_set(w->m.held_rotated, held);
 }
 
 uint32_t watcher_deferred_count(const watcher *w)
