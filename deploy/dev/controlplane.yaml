@@ -399,7 +399,9 @@ spec:
                   matchLabels: {app: logagent-control-plane}
       containers:
         - name: logagent
-          image: gcc:16-trixie
+          # For its libc and nothing else; see deploy/dev/agent.yaml.
+          image: gcr.io/distroless/base-nossl-debian13:latest
+          imagePullPolicy: IfNotPresent
           command:
             - /work/build/logagent
             - --control-plane

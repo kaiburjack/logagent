@@ -5,8 +5,13 @@
 #
 # This is the development deployment, not the shipping one (that is M6, with a
 # scratch image). It runs the binary straight out of the bind-mounted working
-# tree, using the builder image for its libc, so a rebuild plus a pod delete is
-# the whole edit-test cycle -- no image to build, push or load.
+# tree, so a rebuild plus a pod delete is the whole edit-test cycle -- no image
+# to build, push or load. The image is there for one file: build/logagent is
+# linked against glibc. A distroless base holds that, the time zones and the
+# CA bundle, and nothing to run besides -- no shell, no package manager. It is
+# the Debian 13 one because the builder is made from that release, and the
+# build asks for a newer glibc than Debian 12 has. The `debug` tag of the same
+# image adds a busybox shell, for the day one is wanted in the pod.
 ---
 apiVersion: v1
 kind: Namespace
@@ -300,7 +305,10 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: logagent
-          image: gcc:16-trixie
+          image: gcr.io/distroless/base-nossl-debian13:latest
+          # Not the Always a `latest` tag defaults to: a development cluster
+          # on a laptop starts its pods without the registry being reachable.
+          imagePullPolicy: IfNotPresent
           command: ["/work/build/logagent", "-c", "/etc/logagent/config.yaml"]
           securityContext:
             allowPrivilegeEscalation: false
