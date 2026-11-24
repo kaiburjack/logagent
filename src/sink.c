@@ -119,10 +119,19 @@ bool sink_quiet(const sink *s)
     return s->vt->quiet ? s->vt->quiet(s) : true;
 }
 
+bool sink_retrying(const sink *s)
+{
+    return s->vt->retrying ? s->vt->retrying(s) : false;
+}
+
 void sink_sample_gauges(sink *s)
 {
-    metric_set(s->m.queue_bytes, rqueue_bytes(&s->q));
-    metric_set(s->m.queue_len, rqueue_len(&s->q));
+    uint32_t records = rqueue_len(&s->q);
+    uint64_t bytes   = rqueue_bytes(&s->q);
+    if (s->vt->sample)
+        s->vt->sample(s, &records, &bytes);
+    metric_set(s->m.queue_bytes, bytes);
+    metric_set(s->m.queue_len, records);
 }
 
 int sink_local_fd(const sink *s)

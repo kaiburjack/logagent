@@ -1191,12 +1191,18 @@ static bool otlp_quiet(const sink *s)
     return ((const otlp_sink *)s)->rec_count == 0;
 }
 
+static bool otlp_retrying(const sink *s)
+{
+    return ((const otlp_sink *)s)->attempt > 0;
+}
+
 static const sink_vtable OTLP_VTABLE = {
-    .type    = "otlp",
-    .tick    = otlp_tick,
-    .destroy = otlp_destroy,
-    .quiet   = otlp_quiet,
-    .flush   = otlp_flush,
+    .type     = "otlp",
+    .tick     = otlp_tick,
+    .destroy  = otlp_destroy,
+    .quiet    = otlp_quiet,
+    .flush    = otlp_flush,
+    .retrying = otlp_retrying,
 };
 
 /* The gRPC method, which is a path like any other on the wire. */

@@ -15,6 +15,7 @@ int main(void)
         { "source", suite_source }, { "tailer", suite_tailer },
         { "watcher", suite_watcher },
         { "queue", suite_queue },   { "sink", suite_sink },
+        { "lanes", suite_lanes },
         { "loop", suite_loop },
         { "cacerts", suite_cacerts },
         { "tlscrypto", suite_tlscrypto },

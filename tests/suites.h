@@ -33,6 +33,7 @@ void suite_matching(void);
 void suite_redact(void);
 void suite_checkpoint(void);
 void suite_sink(void);
+void suite_lanes(void);
 void suite_cacerts(void);
 void suite_loop(void);
 void suite_tlscrypto(void);

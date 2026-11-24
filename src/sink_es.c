@@ -1198,12 +1198,18 @@ static bool es_quiet(const sink *s)
     return ((const es_sink *)s)->rec_count == 0;
 }
 
+static bool es_retrying(const sink *s)
+{
+    return ((const es_sink *)s)->attempt > 0;
+}
+
 static const sink_vtable ES_VTABLE = {
-    .type    = "elasticsearch",
-    .tick    = es_tick,
-    .destroy = es_destroy,
-    .quiet   = es_quiet,
-    .flush   = es_flush,
+    .type     = "elasticsearch",
+    .tick     = es_tick,
+    .destroy  = es_destroy,
+    .quiet    = es_quiet,
+    .flush    = es_flush,
+    .retrying = es_retrying,
 };
 
 sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)

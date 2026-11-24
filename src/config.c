@@ -16,6 +16,12 @@
 /* A configuration file that does not fit in this is not a configuration file. */
 static constexpr unsigned CONFIG_MAX_FILE = 1u << 20;
 
+/* input.inflight_per_file: what the file may ask for, and what a
+ * configuration that does not ask gets at least. */
+static constexpr uint32_t INFLIGHT_PER_FILE_MIN         = 8;
+static constexpr uint32_t INFLIGHT_PER_FILE_MAX         = 65536;
+static constexpr uint32_t INFLIGHT_PER_FILE_MIN_DEFAULT = 1024;
+
 /* --------------------------------------------------------------- binder -- */
 
 typedef struct {
@@ -691,8 +697,8 @@ static bool bind_input(binder *b, yaml_node *root)
                        &in->rotated_linger_ms) ||
         !bind_u32(b, n, "max_open_files", "input.max_open_files", 1, 65536,
                   &in->max_open_files) ||
-        !bind_u32(b, n, "inflight_per_file", "input.inflight_per_file", 8, 65536,
-                  &in->inflight_per_file) ||
+        !bind_u32(b, n, "inflight_per_file", "input.inflight_per_file", INFLIGHT_PER_FILE_MIN,
+                  INFLIGHT_PER_FILE_MAX, &in->inflight_per_file) ||
         !bind_duration(b, n, "scan_interval", "input.scan_interval", 100, 3600000,
                        &in->scan_interval_ms) ||
         !bind_duration(b, n, "read_interval", "input.read_interval", 0, 1000,
@@ -1399,6 +1405,7 @@ static bool bind_sinks(binder *b, yaml_node *root)
         s->batch_bytes   = 1u << 20;
         s->batch_entries = 1000;
         s->batch_timeout_ms = 1000;
+        s->batches_in_flight = 1;
         /* Under Loki's default message limit of 4 MiB, with room for the
          * sink's estimate of the encoded size to err high. */
         s->max_push_bytes = 3u << 20;
@@ -1452,6 +1459,9 @@ static bool bind_sinks(binder *b, yaml_node *root)
             return false;
         snprintf(sub, sizeof(sub), "%s.batch_timeout", path);
         if (!bind_duration(b, item, "batch_timeout", sub, 10, 600000, &s->batch_timeout_ms))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.batches_in_flight", path);
+        if (!bind_u32(b, item, "batches_in_flight", sub, 1, 16, &s->batches_in_flight))
             return false;
         snprintf(sub, sizeof(sub), "%s.max_push_bytes", path);
         {
@@ -1623,6 +1633,14 @@ static bool bind_sinks(binder *b, yaml_node *root)
         }
         if (is_loki && !s->url) {
             berr(b, item->line, "%s is a loki sink and needs a url", path);
+            return false;
+        }
+        if (is_stdout && s->batches_in_flight > 1) {
+            /* It writes each record as it gets it: there is no round trip
+             * to have several of. */
+            berr(b, item->line, "%s.batches_in_flight is for a sink that sends over a network; "
+                                "a stdout sink has no batches",
+                 path);
             return false;
         }
         if (is_es) {
@@ -1991,8 +2009,9 @@ config *config_defaults(void)
      * and no more. Not larger than that needs, because what it allows one
      * file to hold is memory: twice and four times this deliver two or three
      * lines in a hundred more and hold a quarter and three quarters of a
-     * megabyte more while they do. */
-    c->input.inflight_per_file = 1024;
+     * megabyte more while they do. A configuration that does not set it
+     * gets it from its sinks: see inflight_from_sinks(). */
+    c->input.inflight_per_file = INFLIGHT_PER_FILE_MIN_DEFAULT;
     c->input.scan_interval_ms  = 10000;
     /* Short against anything a reader of logs would notice -- a sink holds a
      * batch for a second before sending it -- and long against the time
@@ -2110,6 +2129,7 @@ config *config_defaults(void)
     c->sinks[0].queue_bytes      = c->buffer.queue_bytes;
     c->sinks[0].batch_bytes      = 1u << 20;
     c->sinks[0].batch_entries    = 1000;
+    c->sinks[0].batches_in_flight = 1;
     c->sinks[0].batch_timeout_ms = 1000;
     c->sinks[0].max_push_bytes   = 3u << 20;
     c->sinks[0].timeout_ms       = 30000;
@@ -2136,6 +2156,23 @@ config *config_defaults(void)
 
 /* ----------------------------------------------------------------- load -- */
 
+/* What one file may have in flight when the configuration does not say: as
+ * much as the sink that can carry most has room for -- every batch it may
+ * have in flight, full -- and never less than the default. A container that
+ * is most of a node's traffic then fills what the sink was configured to
+ * send, where a fixed allowance would read it a thousand lines a round trip
+ * behind a sink told to keep four thousand in flight. */
+static uint32_t inflight_from_sinks(const config *c)
+{
+    uint64_t most = INFLIGHT_PER_FILE_MIN_DEFAULT;
+    for (uint32_t i = 0; i < c->sink_count; i++) {
+        uint64_t carries = (uint64_t)c->sinks[i].batch_entries * c->sinks[i].batches_in_flight;
+        if (carries > most)
+            most = carries;
+    }
+    return most > INFLIGHT_PER_FILE_MAX ? INFLIGHT_PER_FILE_MAX : (uint32_t)most;
+}
+
 config *config_parse(const char *text, size_t len, char *err, size_t errcap)
 {
     config *c = config_defaults();
@@ -2144,6 +2181,9 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
             snprintf(err, errcap, "out of memory");
         return nullptr;
     }
+    /* Zero is "not set", which the file cannot say: the least it can ask for
+     * is INFLIGHT_PER_FILE_MIN. */
+    c->input.inflight_per_file = 0;
 
     yaml_error yerr;
     yaml_node *root = yaml_parse(&c->arena, text, len, &yerr);
@@ -2180,6 +2220,10 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
         c->json.max_line_bytes = c->input.max_line_bytes;
         /* The key lists are final from here on. */
         parse_config_index(&c->json);
+        if (!c->input.inflight_per_file) {
+            c->input.inflight_per_file   = inflight_from_sinks(c);
+            c->input.inflight_from_sinks = true;
+        }
     }
 
     const char *unknown_key = nullptr;
@@ -2980,7 +3024,11 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
         { cur->input.max_line_bytes != next->input.max_line_bytes, "input.max_line_bytes" },
         { cur->input.max_record_bytes != next->input.max_record_bytes,
           "input.max_record_bytes" },
-        { cur->input.inflight_per_file != next->input.inflight_per_file,
+        /* Not when both took it from their sinks: then it moved because a
+         * sink's settings did, and the refusal below names the setting that
+         * somebody actually changed. */
+        { cur->input.inflight_per_file != next->input.inflight_per_file &&
+              !(cur->input.inflight_from_sinks && next->input.inflight_from_sinks),
           "input.inflight_per_file" },
         /* The watcher's accept and routes-nowhere callbacks are startup
          * wiring, like the listener socket: watcher_reconfigure applies
@@ -3131,6 +3179,7 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
             { a->batch_bytes != b->batch_bytes, "batch_bytes" },
             { a->batch_entries != b->batch_entries, "batch_entries" },
             { a->batch_timeout_ms != b->batch_timeout_ms, "batch_timeout" },
+            { a->batches_in_flight != b->batches_in_flight, "batches_in_flight" },
             { a->max_push_bytes != b->max_push_bytes, "max_push_bytes" },
             { a->timeout_ms != b->timeout_ms, "timeout" },
         };

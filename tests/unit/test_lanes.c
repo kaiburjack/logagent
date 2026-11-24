@@ -1,0 +1,749 @@
+/* test_lanes.c -- several of one sink behind one queue.
+ *
+ * The lanes here are stand-ins that do what every real sink does with its
+ * queue and nothing else: take a batch into hand, send it when it is full or
+ * when told not to wait, and hold it until the test says what the
+ * destination answered. What is under test is what gets handed to which of
+ * them, and when -- and above all when not: a destination that is refusing
+ * batches is not handed more of them, and a lane nobody needs is not there.
+ */
+#include <stdlib.h>
+#include <string.h>
+
+#include "loop.h"
+#include "metrics.h"
+#include "record.h"
+#include "sink.h"
+#include "source.h"
+#include "suites.h"
+#include "test.h"
+#include "util.h"
+
+typedef struct {
+    sink     base;
+    unsigned slot;
+    record  *hand[64];
+    uint32_t held;
+    uint32_t batch_entries;
+    uint64_t batch_bytes;
+    bool     flush_now;
+    bool     out;     /* sent, and no answer yet */
+    unsigned attempt; /* times the batch in hand has been refused */
+    unsigned sends;
+    uint32_t last_sent;
+} fake;
+
+/* Every lane ever made, in the order they were; a closed one leaves a gap. */
+static fake       *g_lane[16];
+static unsigned    g_made;
+static unsigned    g_closed;
+static unsigned    g_attempts; /* times a lane was asked for */
+static bool        g_fail;     /* the next one cannot be made */
+static sink_config g_cfg;
+static source     *g_src;
+static evloop     *g_loop;
+static uint64_t    g_offset;
+
+static bool fake_tick(sink *s, uint64_t now_ms)
+{
+    (void)now_ms;
+    fake *f = (fake *)s;
+    if (f->out || f->attempt)
+        return false;
+
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < f->held; i++)
+        bytes += record_footprint(f->hand[i]);
+    while (f->held < f->batch_entries && bytes < f->batch_bytes && f->held < _Countof(f->hand)) {
+        record *r = rqueue_pop(&s->q);
+        if (!r)
+            break;
+        f->hand[f->held++] = r;
+        bytes += record_footprint(r);
+    }
+    if (!f->held) {
+        f->flush_now = false;
+        return false;
+    }
+    if (f->held >= f->batch_entries || bytes >= f->batch_bytes || f->flush_now) {
+        f->out       = true;
+        f->last_sent = f->held;
+        f->sends++;
+    }
+    return false;
+}
+
+static bool fake_quiet(const sink *s)
+{
+    return ((const fake *)s)->held == 0;
+}
+
+static void fake_flush(sink *s)
+{
+    ((fake *)s)->flush_now = true;
+}
+
+static bool fake_retrying(const sink *s)
+{
+    return ((const fake *)s)->attempt > 0;
+}
+
+static void fake_destroy(sink *s)
+{
+    fake *f = (fake *)s;
+    for (uint32_t i = 0; i < f->held; i++)
+        record_abandon(f->hand[i]);
+    g_lane[f->slot] = nullptr;
+    g_closed++;
+    free(f);
+}
+
+static const sink_vtable FAKE_VT = {
+    .type     = "fake",
+    .tick     = fake_tick,
+    .destroy  = fake_destroy,
+    .quiet    = fake_quiet,
+    .flush    = fake_flush,
+    .retrying = fake_retrying,
+};
+
+static sink *fake_make(void *ud)
+{
+    g_attempts++;
+    if (g_fail || ud != &g_cfg || g_made == _Countof(g_lane))
+        return nullptr;
+    sink_config one = sink_lane_config(&g_cfg);
+    fake       *f   = calloc(1, sizeof(*f));
+    if (!f || !sink_init(&f->base, one.name, &FAKE_VT, one.queue_records, one.queue_bytes)) {
+        free(f);
+        return nullptr;
+    }
+    f->batch_entries = one.batch_entries;
+    f->batch_bytes   = one.batch_bytes;
+    f->slot          = g_made;
+    g_lane[g_made++] = f;
+    return &f->base;
+}
+
+/* The destination took the batch. */
+static void accept(fake *f)
+{
+    for (uint32_t i = 0; i < f->held; i++)
+        record_release(f->hand[i]);
+    f->held    = 0;
+    f->out     = false;
+    f->attempt = 0;
+}
+
+/* The destination said no, and the lane will try again. */
+static void refuse(fake *f)
+{
+    f->out = false;
+    f->attempt++;
+}
+
+static sink *lanes_timed(uint32_t most, uint32_t batch_entries, uint64_t batch_bytes,
+                         uint32_t queue, uint64_t timeout_ms)
+{
+    metrics_reset();
+    memset(g_lane, 0, sizeof(g_lane));
+    g_made = g_closed = g_attempts = 0;
+    g_offset = 0;
+    g_src    = source_new("/var/log/pods/ns_app-0_uid/app/0.log", 1, 1, 4096);
+    g_loop   = loop_new();
+    g_cfg    = (sink_config){
+        .name              = "x",
+        .type              = "fake",
+        .queue_records     = queue,
+        .queue_bytes       = 1u << 20,
+        .batch_entries     = batch_entries,
+        .batch_bytes       = batch_bytes,
+        .batch_timeout_ms  = timeout_ms,
+        .batches_in_flight = most,
+    };
+    return sink_lanes_new(&g_cfg, g_loop, fake_make, &g_cfg);
+}
+
+static sink *lanes(uint32_t most, uint32_t batch_entries, uint64_t batch_bytes, uint32_t queue)
+{
+    return lanes_timed(most, batch_entries, batch_bytes, queue, 1000);
+}
+
+static void done(sink *s)
+{
+    if (s)
+        sink_destroy(s);
+    loop_free(g_loop);
+    source_release(g_src);
+    g_src  = nullptr;
+    g_loop = nullptr;
+    g_fail = false;
+    metrics_reset();
+}
+
+static bool submit(sink *s, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++) {
+        uint64_t seq;
+        if (!source_track(g_src, ++g_offset, &seq))
+            return false;
+        record_spec spec = { .src = g_src, .seq = seq, .ts_ns = 1, .msg = "x", .msg_len = 1 };
+        record     *r    = record_new(&spec);
+        if (!r)
+            return false;
+        if (!sink_submit(s, r)) {
+            record_abandon(r);
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint64_t in_flight_gauge(sink *s)
+{
+    sink_sample_gauges(s);
+    return metric_get(metrics_series(
+        metrics_define("logagent_sink_batches_in_flight", METRIC_GAUGE, "", "sink"), "x"));
+}
+
+/* A node that is not in a hurry sends everything down one lane, as a sink on
+ * its own would: less than a batch waits its time, a batch goes at once --
+ * and no other lane is ever made. */
+static void test_one_lane_while_it_keeps_up(void)
+{
+    sink *s = lanes(3, 4, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    CHECK_U64(g_made, 1);
+
+    CHECK(submit(s, 2));
+    sink_tick(s, 1000);
+    sink_tick(s, 1999);
+    CHECK_U64(g_lane[0]->sends, 0);
+    CHECK_U64(rqueue_len(&s->q), 2);
+    sink_tick(s, 2000);
+    CHECK_U64(g_lane[0]->sends, 1);
+    CHECK_U64(g_lane[0]->last_sent, 2);
+    CHECK(!sink_quiet(s));
+    accept(g_lane[0]);
+    sink_tick(s, 2001);
+    CHECK(sink_quiet(s));
+
+    CHECK(submit(s, 4));
+    sink_tick(s, 3000);
+    CHECK_U64(g_lane[0]->sends, 2);
+    CHECK_U64(g_lane[0]->last_sent, 4);
+    accept(g_lane[0]);
+
+    /* A batch and a bit: the batch at once, the bit when its own time is up,
+     * counted from when it was left behind. */
+    CHECK(submit(s, 5));
+    sink_tick(s, 4000);
+    CHECK_U64(g_lane[0]->sends, 3);
+    CHECK_U64(rqueue_len(&s->q), 1);
+    accept(g_lane[0]);
+    sink_tick(s, 4999);
+    CHECK_U64(g_lane[0]->sends, 3);
+    sink_tick(s, 5000);
+    CHECK_U64(g_lane[0]->sends, 4);
+    CHECK_U64(g_lane[0]->last_sent, 1);
+    accept(g_lane[0]);
+
+    /* And from when it was left behind, not from when the batch it missed
+     * began to gather: two wait from six seconds in, three more make a batch
+     * of four at 6.9, and the one left over has until 7.9. */
+    sink_tick(s, 5001);
+    CHECK(submit(s, 2));
+    sink_tick(s, 6000);
+    CHECK(submit(s, 3));
+    sink_tick(s, 6900);
+    CHECK_U64(g_lane[0]->sends, 5);
+    CHECK_U64(g_lane[0]->last_sent, 4);
+    accept(g_lane[0]);
+    sink_tick(s, 7000);
+    sink_tick(s, 7899);
+    CHECK_U64(g_lane[0]->sends, 5);
+    sink_tick(s, 7900);
+    CHECK_U64(g_lane[0]->sends, 6);
+    accept(g_lane[0]);
+
+    CHECK_U64(g_made, 1);
+    CHECK_U64(in_flight_gauge(s), 1);
+    done(s);
+}
+
+/* A batch that is ready while every lane there is has one out gets a lane
+ * made for it, up to as many as there may be; past that it waits in the
+ * queue, which is what stops the reading. */
+static void test_a_ready_batch_takes_the_next_lane(void)
+{
+    sink *s = lanes(3, 4, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+
+    CHECK(submit(s, 4));
+    sink_tick(s, 1000);
+    CHECK(g_lane[0]->out);
+    CHECK_U64(g_made, 1);
+
+    CHECK(submit(s, 4));
+    sink_tick(s, 1001);
+    CHECK_U64(g_made, 2);
+    CHECK(g_made == 2 && g_lane[1]->out);
+
+    /* Three batches at once: one more lane may be made, so one goes. */
+    CHECK(submit(s, 12));
+    sink_tick(s, 1002);
+    CHECK_U64(g_made, 3);
+    CHECK(g_made == 3 && g_lane[2]->out);
+    CHECK_U64(rqueue_len(&s->q), 8);
+    sink_tick(s, 1003);
+    CHECK_U64(rqueue_len(&s->q), 8);
+    CHECK_U64(g_made, 3);
+    CHECK_U64(in_flight_gauge(s), 3);
+    if (g_made != 3) {
+        done(s);
+        return;
+    }
+
+    /* Whichever answers first takes the next, whatever its place. */
+    accept(g_lane[1]);
+    sink_tick(s, 1004);
+    CHECK_U64(g_lane[1]->sends, 2);
+    CHECK_U64(rqueue_len(&s->q), 4);
+    accept(g_lane[0]);
+    accept(g_lane[2]);
+    sink_tick(s, 1005);
+    CHECK_U64(g_lane[0]->sends, 2);
+    CHECK_U64(g_lane[2]->sends, 1);
+    CHECK(rqueue_empty(&s->q));
+
+    accept(g_lane[0]);
+    accept(g_lane[1]);
+    sink_tick(s, 1006);
+    CHECK(sink_quiet(s));
+    done(s);
+}
+
+/* "Reading has stopped": what is waiting goes now, if nothing is out. With a
+ * batch out it stays, because that batch's answer is what starts the reading
+ * again and what is waiting is the head of the batch that reading fills; and
+ * a tick that has made room in a stalled queue asks to be run again at
+ * once. */
+static void test_told_to_flush(void)
+{
+    sink *s = lanes(3, 4, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+
+    CHECK(submit(s, 2));
+    sink_request_flush(s);
+    CHECK(!sink_tick(s, 1000));
+    CHECK_U64(g_lane[0]->sends, 1);
+    CHECK_U64(g_lane[0]->last_sent, 2);
+    accept(g_lane[0]);
+    sink_tick(s, 1001);
+
+    /* The flush ended with the queue it emptied. */
+    CHECK(submit(s, 2));
+    sink_tick(s, 1002);
+    CHECK_U64(g_lane[0]->sends, 1);
+    sink_tick(s, 2002);
+    CHECK_U64(g_lane[0]->sends, 2);
+    accept(g_lane[0]);
+    sink_tick(s, 2003);
+
+    CHECK(submit(s, 6));
+    sink_request_flush(s);
+    CHECK(sink_tick(s, 3000));
+    CHECK_U64(g_lane[0]->sends, 3);
+    CHECK_U64(g_lane[0]->last_sent, 4);
+    CHECK_U64(rqueue_len(&s->q), 2);
+    CHECK(!sink_tick(s, 3001));
+    CHECK_U64(rqueue_len(&s->q), 2);
+    /* Nor is a lane made for two records that are waiting for a batch. */
+    CHECK_U64(g_made, 1);
+
+    /* The answer comes and the reading it allowed brought nothing: now the
+     * two are all there is. */
+    accept(g_lane[0]);
+    sink_tick(s, 3002);
+    CHECK_U64(g_lane[0]->sends, 4);
+    CHECK_U64(g_lane[0]->last_sent, 2);
+    CHECK_U64(g_made, 1);
+    CHECK(rqueue_empty(&s->q));
+
+    /* Or it brought the rest of a batch, and that is what goes. */
+    CHECK(submit(s, 5));
+    sink_request_flush(s);
+    sink_tick(s, 3003);
+    CHECK_U64(g_made, 2);
+    CHECK_U64(rqueue_len(&s->q), 1);
+    CHECK(submit(s, 3));
+    sink_tick(s, 3004);
+    CHECK_U64(g_made, 3);
+    CHECK(rqueue_empty(&s->q));
+    if (g_made == 3) {
+        CHECK_U64(g_lane[1]->sends, 1);
+        CHECK_U64(g_lane[2]->sends, 1);
+        CHECK_U64(g_lane[2]->last_sent, 4);
+        accept(g_lane[0]);
+        accept(g_lane[1]);
+        accept(g_lane[2]);
+        sink_tick(s, 3005);
+        CHECK(sink_quiet(s));
+    }
+    done(s);
+}
+
+/* The outage. A lane whose batch was refused keeps it and tries again, and
+ * while it does nothing is handed out and no lane is made -- not for a ready
+ * batch, not for one whose time is up, not at a flush. The queue fills, which
+ * is what stops the reading; what is held is the queue and what the lanes
+ * already had. When the retry goes through, everything that waited goes out
+ * at once. */
+static void test_a_refusing_destination_gets_no_more(void)
+{
+    sink *s = lanes(3, 4, 1u << 20, 16);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+
+    CHECK(submit(s, 4));
+    sink_tick(s, 1000);
+    CHECK(g_lane[0]->out);
+    CHECK(!sink_retrying(s));
+    refuse(g_lane[0]);
+    CHECK(sink_retrying(s));
+
+    uint64_t live = record_live_count();
+    unsigned took = 0;
+    while (sink_accepts(s) && took < 100) {
+        CHECK(submit(s, 1));
+        took++;
+        sink_tick(s, 1001 + took);
+    }
+    CHECK_U64(took, 15); /* a queue of sixteen holds fifteen */
+    CHECK_U64(record_live_count(), live + 15);
+    CHECK_U64(g_made, 1);
+    CHECK_U64(g_lane[0]->held, 4);
+
+    /* Nor for waiting, nor for being told. */
+    sink_request_flush(s);
+    sink_tick(s, 60000);
+    sink_tick(s, 120000);
+    CHECK_U64(g_made, 1);
+    CHECK_U64(g_attempts, 1);
+    CHECK_U64(rqueue_len(&s->q), 15);
+    CHECK(!sink_accepts(s));
+
+    /* It is back. */
+    accept(g_lane[0]);
+    CHECK(!sink_retrying(s));
+    sink_tick(s, 120001);
+    CHECK_U64(g_made, 3);
+    if (g_made != 3) {
+        done(s);
+        return;
+    }
+    CHECK(g_lane[0]->out && g_lane[1]->out && g_lane[2]->out);
+    CHECK_U64(rqueue_len(&s->q), 3);
+    CHECK(sink_accepts(s));
+
+    /* Two lanes refused, one of them recovered: still refusing. */
+    refuse(g_lane[0]);
+    refuse(g_lane[1]);
+    accept(g_lane[2]);
+    sink_tick(s, 120002);
+    CHECK_U64(g_lane[2]->sends, 1);
+    accept(g_lane[0]);
+    sink_tick(s, 120003);
+    CHECK_U64(g_lane[0]->sends, 2);
+    CHECK_U64(g_lane[2]->sends, 1);
+    CHECK_U64(rqueue_len(&s->q), 3);
+    accept(g_lane[1]);
+    sink_tick(s, 120004);
+    /* The flush asked for during the outage still stands, and nothing is
+     * out: the three go. */
+    CHECK_U64(g_lane[0]->sends, 3);
+    CHECK_U64(g_lane[0]->last_sent, 3);
+    CHECK(rqueue_empty(&s->q));
+
+    accept(g_lane[0]);
+    sink_tick(s, 120005);
+    CHECK(sink_quiet(s));
+    CHECK_U64(record_live_count(), live - 4);
+    done(s);
+}
+
+/* A lane other than the first that has had nothing to send for half a minute
+ * is closed, and made again when there is a batch for it. One that is holding
+ * a batch is not closed for however long it holds it. */
+static void test_a_lane_nobody_needs_is_closed(void)
+{
+    sink *s = lanes(3, 4, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+
+    CHECK(submit(s, 12));
+    sink_tick(s, 1000);
+    CHECK_U64(g_made, 3);
+    if (g_made != 3) {
+        done(s);
+        return;
+    }
+    accept(g_lane[0]);
+    accept(g_lane[1]);
+    refuse(g_lane[2]);
+
+    sink_tick(s, 2000);
+    sink_tick(s, 31999);
+    CHECK_U64(g_closed, 0);
+    sink_tick(s, 32000);
+    CHECK_U64(g_closed, 1);
+    CHECK(g_lane[0] && !g_lane[1] && g_lane[2]);
+
+    /* Held for ten minutes, and still there. */
+    sink_tick(s, 600000);
+    CHECK_U64(g_closed, 1);
+    CHECK(g_lane[2] != nullptr);
+    if (!g_lane[2]) {
+        done(s);
+        return;
+    }
+    accept(g_lane[2]);
+    sink_tick(s, 600001);
+    sink_tick(s, 630000);
+    CHECK_U64(g_closed, 1);
+    sink_tick(s, 630001);
+    CHECK_U64(g_closed, 2);
+
+    /* The first lane is the sink: it stays however long nothing comes. */
+    sink_tick(s, 9000000);
+    CHECK_U64(g_closed, 2);
+    CHECK(g_lane[0] != nullptr);
+
+    /* And when there is a hurry again, there are lanes again. */
+    CHECK(submit(s, 8));
+    sink_tick(s, 9000001);
+    CHECK_U64(g_made, 4);
+    CHECK(g_lane[0]->out);
+    CHECK(g_made == 4 && g_lane[3]->out);
+    accept(g_lane[0]);
+    if (g_made == 4)
+        accept(g_lane[3]);
+    done(s);
+}
+
+/* A batch is also batch_bytes of records, however few those are. */
+static void test_a_batch_by_bytes(void)
+{
+    sink *probe = lanes(2, 32, 1u << 20, 64);
+    CHECK(probe != nullptr);
+    if (!probe)
+        return;
+    CHECK(submit(probe, 1));
+    uint64_t one = rqueue_bytes(&probe->q);
+    CHECK(one > 0);
+    done(probe);
+
+    /* Past two records' worth, short of three: the third is the one that
+     * takes a batch over. */
+    sink *s = lanes(2, 32, 2 * one + 1, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    CHECK(submit(s, 2));
+    sink_tick(s, 1000);
+    CHECK_U64(g_lane[0]->sends, 0);
+    CHECK(submit(s, 5));
+    sink_tick(s, 1001);
+    CHECK_U64(g_lane[0]->sends, 1);
+    CHECK_U64(g_lane[0]->last_sent, 3);
+    CHECK_U64(g_made, 2);
+    if (g_made == 2) {
+        CHECK_U64(g_lane[1]->sends, 1);
+        CHECK_U64(g_lane[1]->last_sent, 3);
+        accept(g_lane[1]);
+    }
+    CHECK_U64(rqueue_len(&s->q), 1);
+    accept(g_lane[0]);
+    done(s);
+}
+
+/* A batch is handed over whole, whatever its size works out to beside a
+ * power of two: a lane's queue has room for all of it. */
+static void test_a_batch_is_handed_whole(void)
+{
+    sink *s = lanes(2, 32, 1u << 20, 128);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    CHECK(submit(s, 64));
+    sink_tick(s, 1000);
+    CHECK_U64(g_lane[0]->sends, 1);
+    CHECK_U64(g_lane[0]->last_sent, 32);
+    CHECK_U64(g_made, 2);
+    if (g_made == 2) {
+        CHECK_U64(g_lane[1]->last_sent, 32);
+        accept(g_lane[1]);
+    }
+    CHECK(rqueue_empty(&s->q));
+    accept(g_lane[0]);
+    done(s);
+}
+
+/* A queue that cannot hold a batch is full before a batch is waiting, and
+ * full is as ready as it gets. */
+static void test_a_queue_shallower_than_a_batch(void)
+{
+    sink *s = lanes(2, 32, 1u << 20, 16);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    CHECK(submit(s, 15));
+    CHECK(!sink_accepts(s));
+    sink_tick(s, 1000);
+    CHECK_U64(g_lane[0]->sends, 1);
+    CHECK_U64(g_lane[0]->last_sent, 15);
+    CHECK(sink_accepts(s));
+    accept(g_lane[0]);
+    done(s);
+}
+
+/* What is waiting is what the gauges say, wherever in the sink it waits; and
+ * a sink torn down with records in its queue, in a lane's queue and in a
+ * lane's hand lets go of all of them. */
+static void test_gauges_and_teardown(void)
+{
+    sink *s = lanes(2, 4, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    uint64_t live = record_live_count();
+
+    CHECK(submit(s, 4));
+    sink_tick(s, 1000);
+    refuse(g_lane[0]);
+    CHECK(submit(s, 6));
+    sink_tick(s, 1001);
+
+    /* Four in a hand, which no queue gauge has ever counted, and six
+     * waiting. */
+    sink_sample_gauges(s);
+    CHECK_U64(metric_get(s->m.queue_len), 6);
+    CHECK(metric_get(s->m.queue_bytes) == rqueue_bytes(&s->q));
+
+    /* One of them in a lane's own queue: still six waiting. */
+    record *r = rqueue_pop(&s->q);
+    CHECK(r && rqueue_push(&g_lane[0]->base.q, r));
+    sink_sample_gauges(s);
+    CHECK_U64(metric_get(s->m.queue_len), 6);
+    CHECK_U64(in_flight_gauge(s), 1);
+
+    CHECK_U64(record_live_count(), live + 10);
+    sink_destroy(s);
+    CHECK_U64(record_live_count(), live);
+    CHECK_U64(g_closed, 1);
+    done(nullptr);
+}
+
+/* A first lane that cannot be made is a sink that cannot be made. A later
+ * one is a batch that waits for a lane there is, and is asked for again
+ * after a while -- not on every pass of the loop. */
+static void test_a_lane_that_cannot_be_made(void)
+{
+    g_fail  = true;
+    sink *s = lanes(3, 4, 1u << 20, 64);
+    CHECK(s == nullptr);
+    CHECK_U64(g_attempts, 1);
+    done(s);
+
+    s = lanes(3, 4, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    g_fail = true;
+    CHECK(submit(s, 8));
+    sink_tick(s, 1000);
+    CHECK(g_lane[0]->out);
+    CHECK_U64(g_attempts, 2);
+    CHECK_U64(rqueue_len(&s->q), 4);
+    sink_tick(s, 1001);
+    sink_tick(s, 5999);
+    CHECK_U64(g_attempts, 2);
+
+    /* The lane there is carries on meanwhile. */
+    accept(g_lane[0]);
+    sink_tick(s, 5999);
+    CHECK_U64(g_lane[0]->sends, 2);
+    CHECK(rqueue_empty(&s->q));
+
+    g_fail = false;
+    CHECK(submit(s, 4));
+    sink_tick(s, 6000);
+    CHECK_U64(g_attempts, 3);
+    CHECK_U64(g_made, 2);
+    CHECK(g_made == 2 && g_lane[1]->out);
+    accept(g_lane[0]);
+    if (g_made == 2)
+        accept(g_lane[1]);
+    done(s);
+}
+
+/* Less than a batch has the loop woken when its time is up, not whenever
+ * something else happens to. Once the time is up and there is no lane for it
+ * the loop is not woken at all: the answer that frees a lane does that, and
+ * a timer set for "now" on every pass would be a core spent waiting. */
+static void test_the_wait_is_timed(void)
+{
+    sink *s = lanes_timed(1, 4, 1u << 20, 64, 100);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    CHECK(submit(s, 4));
+    sink_tick(s, now_mono_ms());
+    CHECK(g_lane[0]->out);
+
+    CHECK(submit(s, 1));
+    uint64_t t0 = now_mono_ms();
+    sink_tick(s, t0);
+    /* Would sleep the full five seconds were no timer set for the wait. */
+    CHECK(loop_run_once(g_loop, 5000) == 0);
+    uint64_t slept = now_mono_ms() - t0;
+    CHECK(slept >= 90 && slept < 2500);
+
+    /* Its time is up, and the one lane there may be is out. */
+    sink_tick(s, now_mono_ms());
+    CHECK_U64(g_lane[0]->sends, 1);
+    uint64_t t1 = now_mono_ms();
+    CHECK(loop_run_once(g_loop, 150) == 0);
+    CHECK(now_mono_ms() - t1 >= 140);
+
+    accept(g_lane[0]);
+    sink_tick(s, now_mono_ms());
+    CHECK_U64(g_lane[0]->sends, 2);
+    CHECK_U64(g_lane[0]->last_sent, 1);
+    accept(g_lane[0]);
+    done(s);
+}
+
+void suite_lanes(void)
+{
+    test_run("lanes/one-lane-while-it-keeps-up", test_one_lane_while_it_keeps_up);
+    test_run("lanes/a-ready-batch-takes-the-next-lane", test_a_ready_batch_takes_the_next_lane);
+    test_run("lanes/told-to-flush", test_told_to_flush);
+    test_run("lanes/a-refusing-destination-gets-no-more",
+             test_a_refusing_destination_gets_no_more);
+    test_run("lanes/a-lane-nobody-needs-is-closed", test_a_lane_nobody_needs_is_closed);
+    test_run("lanes/a-batch-by-bytes", test_a_batch_by_bytes);
+    test_run("lanes/a-batch-is-handed-whole", test_a_batch_is_handed_whole);
+    test_run("lanes/a-queue-shallower-than-a-batch", test_a_queue_shallower_than_a_batch);
+    test_run("lanes/gauges-and-teardown", test_gauges_and_teardown);
+    test_run("lanes/a-lane-that-cannot-be-made", test_a_lane_that_cannot_be_made);
+    test_run("lanes/the-wait-is-timed", test_the_wait_is_timed);
+}

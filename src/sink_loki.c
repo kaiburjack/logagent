@@ -1464,12 +1464,18 @@ static bool loki_quiet(const sink *s)
     return ((const loki_sink *)s)->rec_count == 0;
 }
 
+static bool loki_retrying(const sink *s)
+{
+    return ((const loki_sink *)s)->attempt > 0;
+}
+
 static const sink_vtable LOKI_VTABLE = {
-    .type    = "loki",
-    .tick    = loki_tick,
-    .destroy = loki_destroy,
-    .quiet   = loki_quiet,
-    .flush   = loki_flush,
+    .type     = "loki",
+    .tick     = loki_tick,
+    .destroy  = loki_destroy,
+    .quiet    = loki_quiet,
+    .flush    = loki_flush,
+    .retrying = loki_retrying,
 };
 
 sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)

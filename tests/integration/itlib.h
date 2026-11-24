@@ -149,6 +149,15 @@ typedef enum {
      * Plaintext h2 with no upgrade dance, which is what the agent does when a
      * gRPC endpoint is configured with an http:// url. */
     IT_STUB_GRPC,
+    /* Takes any number of connections at once and holds each request for
+     * it_stub_answer_after() before answering it -- what a destination a
+     * network away does and the serial stub cannot: several requests being
+     * waited on at the same moment. Answers what it_stub_respond() last
+     * said, 200 with "{}" or 204 with nothing or a refusal, and keeps the
+     * connection open. It counts what a scenario needs to know about that:
+     * the most requests it held at once, and how often a needle occurred in
+     * the bodies it accepted. */
+    IT_STUB_PARALLEL,
 } it_stub_mode;
 
 typedef struct {
@@ -321,6 +330,18 @@ void it_stub_respond(it_stub *s, int status);
  * which names nothing. Smaller requests get the ordinary answer. Zero turns
  * it off. */
 void it_stub_max_body(it_stub *s, unsigned long long bytes, int status);
+
+/* IT_STUB_PARALLEL only. How long a request is held before it is answered,
+ * applied to requests that arrive from now on. */
+void it_stub_answer_after(const it_stub *s, int ms);
+/* The most requests that were being held at the same moment. */
+unsigned it_stub_most_at_once(const it_stub *s);
+/* Counts occurrences of `needle` in the body of every request answered with
+ * a 2xx from now on; it_stub_counted() is the total. For a body that says
+ * something once per entry, that is how many entries the destination took
+ * -- twice for an entry it was sent twice. */
+void          it_stub_count(const it_stub *s, const char *needle);
+unsigned long it_stub_counted(const it_stub *s);
 
 /* Requests fully received so far, and the total body bytes in them. */
 unsigned it_stub_requests(const it_stub *s);

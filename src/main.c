@@ -67,7 +67,15 @@ typedef struct {
     bool        start_at_end;
 } overrides;
 
+typedef struct agent agent;
+
+/* Which sink a lane is one of: what make_lane() is handed. */
 typedef struct {
+    agent   *a;
+    uint32_t which;
+} sink_lane;
+
+struct agent {
     evloop      *loop;
     http_server *server;
     checkpoint  *cp;
@@ -109,6 +117,7 @@ typedef struct {
 
     sink    *sinks[CONFIG_MAX_SINKS];
     unsigned sink_count;
+    sink_lane lane_of[CONFIG_MAX_SINKS];
 
     int         sigfd;
     int         cfg_ifd;
@@ -153,7 +162,7 @@ typedef struct {
         metric *heap_mmapped;
         metric *heap_releasable;
     } m;
-} agent;
+};
 
 static void usage(FILE *out, const char *argv0)
 {
@@ -504,6 +513,7 @@ static sink *make_sink(agent *a, const sink_config *sc)
 {
     if (strcmp(sc->type, "stdout") == 0)
         return sink_stdout_new(sc->name, sc->path, sc->queue_records, sc->queue_bytes);
+
     if (strcmp(sc->type, "loki") == 0)
         return sink_loki_new(sc, a->loop, getenv("NODE_NAME"));
     if (strcmp(sc->type, "cloud_logging") == 0)
@@ -517,27 +527,49 @@ static sink *make_sink(agent *a, const sink_config *sc)
     return nullptr;
 }
 
+/* One lane of a sink that keeps several batches in flight. Made from the
+ * configuration the agent holds now: a lane is opened when the load wants
+ * it, and the configuration the sink was first made from may have been
+ * reloaded away by then. A reload cannot change a sink's settings or its
+ * place in the list, so the one in that place is still this one. */
+static sink *make_lane(void *ud)
+{
+    const sink_lane *of  = ud;
+    sink_config      one = sink_lane_config(&of->a->cfg->sinks[of->which]);
+    return make_sink(of->a, &one);
+}
+
 static bool build_sinks(agent *a)
 {
     for (uint32_t i = 0; i < a->cfg->sink_count; i++) {
         const sink_config *sc = &a->cfg->sinks[i];
-        sink              *s  = make_sink(a, sc);
+        a->lane_of[i]         = (sink_lane){ .a = a, .which = i };
+        /* One batch in flight is the sink itself, with nothing in front. */
+        sink *s = sc->batches_in_flight > 1
+                      ? sink_lanes_new(sc, a->loop, make_lane, &a->lane_of[i])
+                      : make_sink(a, sc);
         if (!s)
             return false;
         a->sinks[a->sink_count++] = s;
 
         /* Allowed, and worth saying once: a file can have no more than
          * inflight_per_file lines unacknowledged, so that is the most of one
-         * file a request can carry. Many containers fill a batch between
-         * them; one that is alone in logging cannot, and is read at this
-         * many lines for each round trip to the sink whatever the batch
-         * size says. */
-        if (sc->batch_entries > a->cfg->input.inflight_per_file)
+         * file that can be on its way to a sink. Many containers fill a
+         * sink's batches between them; one that is alone in logging cannot,
+         * and is read at this many lines for each round trip to the sink
+         * whatever the batch size and the number in flight say. */
+        uint32_t allowed = a->cfg->input.inflight_per_file;
+        if (sc->batch_entries > allowed)
             log_warn("sink %s: batch_entries is %u and input.inflight_per_file is %u: a "
                      "container logging on its own is read %u lines per round trip to this "
                      "sink, not a batch",
-                     sc->name, sc->batch_entries, a->cfg->input.inflight_per_file,
-                     a->cfg->input.inflight_per_file);
+                     sc->name, sc->batch_entries, allowed, allowed);
+        else if ((uint64_t)sc->batch_entries * sc->batches_in_flight > allowed)
+            log_warn("sink %s: batches_in_flight is %u, batch_entries is %u and "
+                     "input.inflight_per_file is %u: a container logging on its own has %u "
+                     "of those batches in flight, not %u",
+                     sc->name, sc->batches_in_flight, sc->batch_entries, allowed,
+                     allowed / sc->batch_entries, sc->batches_in_flight);
     }
     return true;
 }
@@ -1328,6 +1360,8 @@ static void sample_gauges(void *ud)
      * exist when there is no watcher to register it. */
     for (unsigned i = 0; i < a->sink_count; i++)
         sink_sample_gauges(a->sinks[i]);
+    if (a->watcher)
+        watcher_sample_gauges(a->watcher);
 
 #if defined(__GLIBC__)
     /* A drained backlog is handed back at once rather than at the minute.

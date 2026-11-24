@@ -1119,6 +1119,71 @@ static void test_first_run_at_beginning_reads_everything(void)
     env_done(&v);
 }
 
+/* How far behind the reading is, in bytes of file. A file whose lines cannot
+ * be taken -- sixty-four in flight and none acknowledged -- is behind by
+ * everything after them, and by more as more is written; when the sinks
+ * catch up it is behind by nothing. A file read to its end and not written
+ * to since is not even asked about, and one that is not being read on
+ * purpose is not behind at all. */
+static void test_how_far_behind(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.hold  = true;
+
+    uint64_t first = append_lines(v.log, "line", 1, 64);
+    uint64_t all   = append_lines(v.log, "line", 65, 100);
+    env_open(&v, false);
+    CHECK_U64(watcher_unread_bytes(v.w), all);
+
+    pump(&v);
+    CHECK_U64(v.nheld, 64);
+    CHECK_U64(watcher_unread_bytes(v.w), all - first);
+
+    uint64_t more = append_lines(v.log, "line", 101, 110);
+    CHECK_U64(watcher_unread_bytes(v.w), more - first);
+
+    /* The gauge is this number, when it is sampled. */
+    metric *gauge = metrics_series(
+        metrics_define("logagent_unread_bytes", METRIC_GAUGE, "", nullptr), nullptr);
+    watcher_sample_gauges(v.w);
+    CHECK_U64(metric_get(gauge), more - first);
+
+    v.hold = false;
+    ack_held(&v);
+    v.n = 0;
+    pump(&v);
+    CHECK_U64(watcher_unread_bytes(v.w), 0);
+    watcher_sample_gauges(v.w);
+    CHECK_U64(metric_get(gauge), 0);
+
+    /* Written to, and the watcher has not heard yet: at its end as far as
+     * it knows, and so not asked about. Once it has heard, it is. */
+    uint64_t later = append_lines(v.log, "line", 111, 113);
+    CHECK_U64(watcher_unread_bytes(v.w), 0);
+    loop_run_once(v.loop, 50);
+    CHECK_U64(watcher_unread_bytes(v.w), later - more);
+    pump(&v);
+    CHECK_U64(watcher_unread_bytes(v.w), 0);
+    env_done(&v);
+
+    /* A container the filter turns away has a file with lines in it that
+     * nobody is going to read. */
+    env x;
+    env_init(&x);
+    x.filtered   = true;
+    g_verdict    = FILTER_REJECT;
+    g_unroutable = false;
+    append_lines(x.log, "line", 1, 20);
+    env_open(&x, false);
+    pump(&x);
+    CHECK_U64(x.n, 0);
+    CHECK_U64(watcher_unread_bytes(x.w), 0);
+    g_verdict = FILTER_ACCEPT;
+    env_done(&x);
+}
+
 void suite_watcher(void)
 {
     test_run("watcher/position-inside-reads-the-rest", test_position_inside_the_file_reads_the_rest);
@@ -1154,4 +1219,5 @@ void suite_watcher(void)
     test_run("watcher/no-interval-reads-every-line-at-once",
              test_without_an_interval_every_line_is_read_at_once);
     test_run("watcher/freed-while-not-listening", test_freed_while_not_listening);
+    test_run("watcher/how-far-behind", test_how_far_behind);
 }

@@ -28,7 +28,8 @@ input:
                              # it last produced anything
   max_open_files: 512
   inflight_per_file: 1024    # lines one file may have read and not yet
-                             # acknowledged; see "One container on its own"
+                             # acknowledged. Left out, it is what the sinks
+                             # can have in flight: "One container on its own"
   scan_interval: 10s
   read_interval: 20ms        # a container that keeps writing is read this
                              # often rather than line by line; 0 turns it off
@@ -98,6 +99,8 @@ sinks:
     structured_metadata: true
     batch_bytes: 1MB
     batch_entries: 1000
+    batches_in_flight: 1       # the most batches sent and not yet answered;
+                               # see "Several batches in flight"
     batch_timeout: 1s
     timeout: 30s
     queue_records: 8192
@@ -554,6 +557,7 @@ of into memory -- see [Backpressure](#backpressure).
 | `type` | all | `stdout`, `loki`, `cloud_logging`, `elasticsearch` or `otlp` |
 | `queue_records`, `queue_bytes` | all | the bound on what may wait |
 | `batch_bytes`, `batch_entries`, `batch_timeout` | the network sinks | when a batch goes |
+| `batches_in_flight` | the network sinks | the most batches sent and not yet answered, 1 to 16; see [Several batches in flight](#several-batches-in-flight) |
 | `timeout` | the network sinks | how long the server may go quiet before the attempt fails |
 | `ca_file`, `insecure` | the network sinks | TLS trust |
 | `path` | stdout | `-` for standard output, or a file |
@@ -2339,16 +2343,27 @@ What that looks like from outside:
 - `logagent_backpressure_total{reason="sink_queue_full"}` climbs
 - `logagent_records_live` and `logagent_records_live_bytes` stop growing
 - `logagent_bytes_read_total` stops growing
+- `logagent_unread_bytes` climbs for as long as the containers keep writing
 - `logagent_records_dropped_total` stays where it was
 
 The last one is the point. Reading stops so that nothing has to be thrown away.
 
+`logagent_unread_bytes` is how far behind that leaves the agent: the bytes
+that are in the files it is reading and have not been turned into records.
+It is zero on a node that is keeping up, apart from the moment between a line
+being written and being read; a value that stays, or grows, is an agent that
+is behind, and the size of it against the kubelet's rotation -- ten megabytes
+a file and five files, unless the node says otherwise -- is how long that can
+go on before the oldest of those lines is rotated away unread. Files that are
+not read on purpose, filtered out or routed nowhere, are not counted.
+
 ## Throughput
 
 The defaults are sized for a node whose containers log at something like human
-speed. A node producing tens of thousands of lines a second needs three
-settings changed, and the one that matters most is not the one people reach for
-first.
+speed. A node producing tens of thousands of lines a second needs either one
+setting changed -- how many batches its sink may have in flight -- or three,
+for larger batches; and the one that matters most is not the one people reach
+for first.
 
 ### A container that keeps writing is read once an interval
 
@@ -2401,13 +2416,18 @@ a batch between them. One that is most of a node's traffic cannot fill a batch
 larger than its own allowance, and is read at that many lines for each round
 trip to the sink whatever `batch_entries` says.
 
-So the default, 1024, is clear of a batch of a thousand, and the agent says so
-at startup when a configuration puts it below a sink's `batch_entries`.
-Measured with one container writing 60,000 lines a second, the settings of
+So when it is left out it follows the sinks: it is what the sink that can
+carry most may have in flight, `batch_entries` times `batches_in_flight`, and
+never less than 1024 -- a batch of a thousand with nothing else set, four
+thousand behind a sink told to keep four batches in flight. (Whatever the
+number, a file is held to the next power of two above it.) Set, it is what it
+was set to, and the agent says so at startup when that is less than a sink
+could carry. A reload cannot change it. Measured with one container writing
+60,000 lines a second, the settings of
 `deploy/gke/agent.yaml`, and a Cloud Logging that answers after a fixed delay
 -- lines delivered a second:
 
-| the sink answers after | `inflight_per_file: 256` | `1024` (default) |
+| the sink answers after | `inflight_per_file: 256` | `1024` (what one batch in flight gives) |
 | ---: | ---: | ---: |
 | under a millisecond | 60,000 | 60,000 |
 | 20 ms | 11,900 | 44,200 |
@@ -2415,7 +2435,8 @@ Measured with one container writing 60,000 lines a second, the settings of
 | 100 ms | 2,500 | 9,800 |
 
 The right-hand column is the batch divided by the round trip: with the
-allowance out of the way the sink is the ceiling, which is the next section.
+allowance out of the way the sink is the ceiling, which is the next two
+sections.
 Nothing is dropped in any of these cells. An agent that cannot keep up stops
 reading, and the file it is not reading is the buffer -- it is behind, and
 catches up when the writing slows. `scripts/ratedrill.sh` is the measurement.
@@ -2459,14 +2480,93 @@ permanently full and the tailer permanently refused. Nothing is lost, because
 that is what backpressure is for, but the node falls behind its own logs and
 stays behind. The setting that fixes it is not `queue_records`.
 
+### Several batches in flight
+
+The other way to raise a ceiling of one batch for each round trip is to have
+more than one batch out. `batches_in_flight` is the most a sink may have sent
+and not yet had answered, and it works on every sink that sends over a
+network:
+
+```yaml
+sinks:
+  - name: gcp
+    type: cloud_logging
+    batches_in_flight: 4
+```
+
+It is a ceiling, and the load decides what is under it. A sink starts with one
+connection and sends one batch at a time down it, exactly as it does without
+the setting. When a batch is ready and every connection there is has one out,
+another is opened -- up to the number given -- and the batch goes at once.
+One that has had nothing to send for half a minute is closed. So a node that
+is not in a hurry cannot tell the setting is there, a node that is gets what
+its lines need, and when the hurry is over it is back to one connection and
+the memory of one. Nothing has to be measured to make that come out right:
+the number in use settles at the lines a second times the round trip, over
+the batch.
+
+One container writing 60,000 lines a second, the settings of
+`deploy/gke/agent.yaml`, lines delivered a second and the most the agent held
+while it did:
+
+| `batches_in_flight` | answered after 50 ms | after 100 ms | peak, at 100 ms |
+| ---: | ---: | ---: | ---: |
+| 1 | 19,000 | 9,700 | 1.6 MB |
+| 2 | 37,800 | 19,500 | 2.0 MB |
+| 4 | 59,900 (all of it) | 38,800 | 3.1 MB |
+| 8 | | 59,800 (all of it) | 5.4 MB |
+
+The cost is in the last column: each batch that is out is a thousand records
+and the request that carries them, about half a megabyte at these lines. It is
+paid while the batches are out and not after -- forty seconds past the end of
+those runs the agent held 1.0, 1.1 and 1.2 MB with one, four and eight allowed
+-- and a ceiling that is never reached costs nothing at all: sixteen allowed
+and one in use measures the same at rest as one allowed. The number of
+requests does not change; they overlap instead of queueing.
+
+`logagent_sink_batches_in_flight{sink}` is the most that were out at once in
+the last second. Sitting at the setting while `logagent_unread_bytes` grows is
+a ceiling that is too low; never reaching it is one that is high enough.
+
+**When the destination is down** the setting must not turn into that many
+batches held, and it does not. While any batch is being tried again nothing
+more is handed out and no connection is opened: what was already out is kept
+and retried, the queue fills behind it, and reading stops, as behind a sink
+with one batch in flight. Three containers writing 20,000 lines a second
+between them for forty seconds, and a destination that refused everything
+for twenty-five of those: with one batch in flight the agent held 2.0 MB by
+the end of the outage and with four 2.2 MB, and read nothing in its last five
+seconds in either case. What four buys is afterwards. When the writing
+stopped, ten seconds after the destination came back, one batch at a time had
+delivered 269,000 of the 800,000 lines and needed thirteen seconds more for
+the rest; four had delivered 777,000 and needed one -- at a peak of 4.0 MB
+while they caught up, and 1.0 MB again at rest. `scripts/ratedrill.sh` with
+`OUTAGE` is the measurement.
+
+**Entries arrive out of order.** Two batches that are out together can be
+answered either way round, and a retried one lands after batches that were
+read later. Nothing is lost or read twice by that: a record's place in its
+file is acknowledged record by record, and the position written to disk is
+always behind every line that has not been confirmed. Whether the
+destination minds is its own affair:
+
+- Cloud Logging orders entries by their timestamps, which are the
+  container runtime's, whenever they arrive.
+- Loki accepts out-of-order entries within a stream by default since 2.4. One
+  configured with `unordered_writes: false`, or older, refuses them, and a
+  refused entry is a dropped one -- `logagent_sink_dropped_total{reason="rejected"}`.
+  Leave the setting at 1 for such a Loki.
+- Elasticsearch has no order to disturb.
+- OTLP is as particular as whatever is behind the collector.
+
 ### Fifty thousand lines a second
 
 ```yaml
 input:
   # What one file may have unacknowledged is the most of it a request can
-  # carry, so it has to be clear of the batch below and of what arrives while
-  # that batch is in flight -- or one container that is most of the traffic
-  # is read an allowance at a time, however large the batch.
+  # carry, so it has to be clear of the batch below -- or one container that
+  # is most of the traffic is read an allowance at a time, however large the
+  # batch. Left out, it would follow the sink and be the same.
   inflight_per_file: 16384
 
 buffer:

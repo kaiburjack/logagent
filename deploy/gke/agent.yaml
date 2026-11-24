@@ -164,10 +164,18 @@ data:
       keys: [password, passwd, secret, token, api_key, apikey, access_key, secret_key, private_key, authorization, credential, cookie, session]
       shapes: [bearer, jwt, aws_key, gcp_key, pem]
     sinks:
-      # That is the whole configuration on GKE: there is one Cloud Logging, and
-      # the project, cluster and location come from the metadata server.
+      # That is nearly the whole configuration on GKE: there is one Cloud
+      # Logging, and the project, cluster and location come from the metadata
+      # server.
       - name: gcp
         type: cloud_logging
+        # Up to four writes out at once, for the node whose pods log faster
+        # than one write at a time can carry: a thousand entries for each
+        # round trip otherwise, whatever the pods do. A ceiling, not a level
+        # -- a node that keeps up with one connection has one, and what the
+        # others cost, about half a megabyte each, is paid only while they
+        # are in use. See "Several batches in flight" in docs/config.md.
+        batches_in_flight: 4
     routes:
       - { match: {}, sinks: [gcp] }
     telemetry:

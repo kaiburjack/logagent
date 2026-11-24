@@ -2358,12 +2358,21 @@ static bool gcp_quiet(const sink *s)
     return gs->rec_count == 0 && rqueue_empty(&s->q);
 }
 
+/* A batch held for want of an access token is one the destination is not
+ * taking, as much as one it has refused. */
+static bool gcp_retrying(const sink *s)
+{
+    const gcp_sink *gs = (const gcp_sink *)s;
+    return gs->attempt > 0 || gs->waiting_for_token;
+}
+
 static const sink_vtable GCP_VTABLE = {
-    .type    = "cloud_logging",
-    .tick    = gcp_tick,
-    .destroy = gcp_destroy,
-    .quiet   = gcp_quiet,
-    .flush   = gcp_flush,
+    .type     = "cloud_logging",
+    .tick     = gcp_tick,
+    .destroy  = gcp_destroy,
+    .quiet    = gcp_quiet,
+    .flush    = gcp_flush,
+    .retrying = gcp_retrying,
 };
 
 sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)

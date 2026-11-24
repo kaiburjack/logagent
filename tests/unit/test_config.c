@@ -380,6 +380,143 @@ static void test_read_interval(void)
         config_free(next);
 }
 
+#define LOKI_SINK(extra) \
+    "sinks:\n  - { name: l, type: loki, url: \"http://h:3100/loki/api/v1/push\"" extra " }\n" \
+    "routes:\n  - { match: {}, sinks: [l] }\n"
+
+/* How many batches a sink may have sent and not had answered: one unless it
+ * is told otherwise, at most sixteen, not something a stdout sink has, and
+ * not something a reload can change -- the lanes are made from it. */
+static void test_batches_in_flight(void)
+{
+    config *one = load(LOKI_SINK(""));
+    CHECK(one != nullptr);
+    if (one) {
+        CHECK_U64(one->sinks[0].batches_in_flight, 1);
+        config_free(one);
+    }
+    config *four = load(LOKI_SINK(", batches_in_flight: 4"));
+    CHECK(four != nullptr);
+    if (four) {
+        CHECK_U64(four->sinks[0].batches_in_flight, 4);
+        config_free(four);
+    }
+    config *most = load(LOKI_SINK(", batches_in_flight: 16"));
+    CHECK(most != nullptr);
+    if (most)
+        config_free(most);
+    reject(LOKI_SINK(", batches_in_flight: 0"), "between");
+    reject(LOKI_SINK(", batches_in_flight: 17"), "between");
+    reject("sinks:\n  - { name: o, type: stdout, batches_in_flight: 2 }\n"
+           "routes:\n  - { match: {}, sinks: [o] }\n",
+           "a stdout sink has no batches");
+
+    /* The sink nobody configured has one as well. */
+    config *none = load("input: { pods_dir: /a }\n");
+    CHECK(none != nullptr);
+    if (none) {
+        CHECK_U64(none->sinks[0].batches_in_flight, 1);
+        config_free(none);
+    }
+
+    config *base = load(LOKI_SINK(", batches_in_flight: 2"));
+    config *next = load(LOKI_SINK(", batches_in_flight: 3"));
+    CHECK(base != nullptr && next != nullptr);
+    if (base && next) {
+        char err[CONFIG_ERROR_MAX] = "";
+        CHECK(!config_reload_ok(base, next, err, sizeof(err)));
+        CHECK(strstr(err, "sink l: batches_in_flight cannot be changed without a restart") !=
+              nullptr);
+    }
+    if (base)
+        config_free(base);
+    if (next)
+        config_free(next);
+}
+
+/* What one file may have in flight, when the file does not say: what the
+ * sink that can carry most has room for, and never less than a thousand and
+ * twenty-four. Said, it is what was said. */
+static void test_inflight_follows_the_sinks(void)
+{
+    static const struct {
+        const char *text;
+        uint32_t    want;
+    } cases[] = {
+        { "input: { pods_dir: /a }\n", 1024 },
+        { LOKI_SINK(""), 1024 },
+        { LOKI_SINK(", batch_entries: 200"), 1024 },
+        { LOKI_SINK(", batches_in_flight: 4"), 4000 },
+        { LOKI_SINK(", batch_entries: 5000"), 5000 },
+        { LOKI_SINK(", batch_entries: 500, batches_in_flight: 8"), 4000 },
+        /* No further than the setting itself goes. */
+        { LOKI_SINK(", batch_entries: 100000, batches_in_flight: 16"), 65536 },
+        /* The one that carries most, of several. */
+        { "sinks:\n"
+          "  - { name: a, type: loki, url: \"http://h:3100/loki/api/v1/push\" }\n"
+          "  - { name: b, type: loki, url: \"http://h:3100/loki/api/v1/push\","
+          " batches_in_flight: 3 }\n"
+          "routes:\n  - { match: {}, sinks: [a, b] }\n",
+          3000 },
+        { "input: { inflight_per_file: 256 }\n" LOKI_SINK(", batches_in_flight: 4"), 256 },
+        { "input: { inflight_per_file: 8 }\n" LOKI_SINK(""), 8 },
+    };
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        config *c = load(cases[i].text);
+        CHECK(c != nullptr);
+        if (!c)
+            continue;
+        CHECK_U64(c->input.inflight_per_file, cases[i].want);
+        config_free(c);
+    }
+    reject("input: { inflight_per_file: 4 }\n", "between");
+    reject("input: { inflight_per_file: 70000 }\n", "between");
+
+    /* A reload cannot change it. When it moved because it was set, or
+     * unset, that is what the refusal says; when it moved because the sink
+     * it follows was changed, the refusal names that -- the setting somebody
+     * touched, not one they have never heard of. */
+    static const struct {
+        const char *cur, *next, *says;
+    } reloads[] = {
+        { "input: { inflight_per_file: 2000 }\n" LOKI_SINK(""),
+          "input: { inflight_per_file: 3000 }\n" LOKI_SINK(""),
+          "input.inflight_per_file cannot be changed" },
+        { LOKI_SINK(""), "input: { inflight_per_file: 3000 }\n" LOKI_SINK(""),
+          "input.inflight_per_file cannot be changed" },
+        { LOKI_SINK(""), LOKI_SINK(", batch_entries: 3000"),
+          "sink l: batch_entries cannot be changed" },
+    };
+    for (size_t i = 0; i < _Countof(reloads); i++) {
+        config *cur  = load(reloads[i].cur);
+        config *next = load(reloads[i].next);
+        CHECK(cur != nullptr && next != nullptr);
+        if (cur && next) {
+            char err[CONFIG_ERROR_MAX] = "";
+            CHECK(!config_reload_ok(cur, next, err, sizeof(err)));
+            if (!strstr(err, reloads[i].says))
+                test_failf(__FILE__, __LINE__, "reload %zu refused with \"%s\", not \"%s\"", i,
+                           err, reloads[i].says);
+        }
+        if (cur)
+            config_free(cur);
+        if (next)
+            config_free(next);
+    }
+    /* Said in so many words what it would have been anyway: nothing moved. */
+    config *unsaid = load(LOKI_SINK(""));
+    config *said   = load("input: { inflight_per_file: 1024 }\n" LOKI_SINK(""));
+    CHECK(unsaid != nullptr && said != nullptr);
+    if (unsaid && said) {
+        char err[CONFIG_ERROR_MAX] = "";
+        CHECK(config_reload_ok(unsaid, said, err, sizeof(err)));
+    }
+    if (unsaid)
+        config_free(unsaid);
+    if (said)
+        config_free(said);
+}
+
 static void test_range_checks(void)
 {
     reject("input:\n  read_chunk: 16\n", "between");
@@ -1832,6 +1969,8 @@ void suite_config(void)
     test_run("config/type-errors", test_type_errors);
     test_run("config/range-checks", test_range_checks);
     test_run("config/read-interval", test_read_interval);
+    test_run("config/batches-in-flight", test_batches_in_flight);
+    test_run("config/inflight-follows-the-sinks", test_inflight_follows_the_sinks);
     test_run("config/sink-and-route-errors", test_sink_and_route_errors);
     test_run("config/loki-sink", test_loki_sink);
     test_run("config/text-parsing", test_text_parsing_section);

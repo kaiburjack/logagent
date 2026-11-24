@@ -36,6 +36,23 @@
 # setting can be tried against the same writing:
 #
 #   INPUT='  inflight_per_file: 256' RATE=20000 DELAY_MS=50 sh scripts/ratedrill.sh
+#   EXTRA='    batches_in_flight: 4' RATE=60000 DELAY_MS=100 sh scripts/ratedrill.sh
+#
+# With several batches in flight the ceiling is that many times the above --
+# 9,700, 19,500 and 38,800 lines a second delivered at DELAY_MS=100 with one,
+# two and four -- and what is held while they are out is a batch each.
+#
+# OUTAGE=from:for is the destination refusing everything, from that many
+# seconds into the writing and for that long:
+#
+#   EXTRA='    batches_in_flight: 4' RATE=20000 SECS=40 OUTAGE=5:25 sh scripts/ratedrill.sh
+#
+# The last five seconds of it are reported on their own: the lines read in
+# them, which should be none -- the agent has what its queue and its lanes
+# hold and reads no more -- and the most memory it had by then. At the end,
+# once everything is delivered and the agent has been left alone for REST
+# seconds, ten unless said, what it holds at rest: REST=40 is past the half
+# minute after which a connection that is no longer needed is closed.
 set -e
 ulimit -n 4096 2>/dev/null || true
 BIN=${BIN:-./build/logagent}
@@ -43,6 +60,7 @@ RATE=${RATE:-20000}  # lines a second, all containers together
 SECS=${SECS:-15}
 FILES=${FILES:-1}
 DELAY_MS=${DELAY_MS:-0}
+OUTAGE=${OUTAGE:-0:0}
 STUB_PORT=${STUB_PORT:-19701}
 R=/tmp/ratedrill
 
@@ -73,7 +91,7 @@ print(n)
 PY
 python3 $R/writer.py $R/pods $FILES 1 0.01 >/dev/null   # the files, with next to nothing in them
 
-DELAY_MS=$DELAY_MS python3 "$(dirname "$0")/gcp-stub.py" $STUB_PORT &
+DELAY_MS=$DELAY_MS OUTAGE=$OUTAGE python3 "$(dirname "$0")/gcp-stub.py" $STUB_PORT &
 STUB_PID=$!
 trap 'kill $STUB_PID 2>/dev/null || true' EXIT INT TERM
 sleep 1
@@ -111,13 +129,18 @@ metric() {
         awk -v p="$1" 'index($0, p) == 1 { s += $NF } END { printf "%d", s + 0 }'
 }
 
+out_from=${OUTAGE%:*}; out_for=${OUTAGE#*:}; out_end=$((out_from + out_for))
 python3 $R/writer.py $R/pods $FILES $RATE $SECS > $R/written &
-t=0; behind=0; peak=0; at_stop_read=0; at_stop_sent=0
+t=0; behind=0; peak=0; at_stop_read=0; at_stop_sent=0; out_mark=0; out_read=; out_peak=0
 while [ $t -lt $((SECS + 120)) ]; do
     sleep 1; t=$((t + 1))
     sent=$(metric logagent_sink_sent_total)
     rss=$(awk '/^VmRSS/{print $2}' /proc/$PID/status 2>/dev/null || echo 0)
     [ "${rss:-0}" -gt $peak ] && peak=$rss
+    if [ $out_for -gt 6 ]; then
+        [ $t -eq $((out_end - 6)) ] && out_mark=$(metric logagent_lines_read_total)
+        [ $t -eq $((out_end - 1)) ] && out_read=$(($(metric logagent_lines_read_total) - out_mark)) && out_peak=$peak
+    fi
     if [ $t -le $SECS ]; then
         lag=$((RATE * t - sent)); [ $lag -gt $behind ] && behind=$lag
         at_stop_read=$(metric logagent_lines_read_total); at_stop_sent=$sent
@@ -137,6 +160,13 @@ echo "furthest behind       $behind lines"
 echo "all delivered         $((t - SECS))s after the writing stopped"
 echo "dropped               $(metric logagent_sink_dropped_total)"
 echo "peak rss kB           $peak"
+if [ -n "$out_read" ]; then
+    echo "outage                ${out_for}s, from ${out_from}s in"
+    echo "read in its last 5s   $out_read lines"
+    echo "peak rss kB by then   $out_peak"
+fi
+sleep ${REST:-10}
+echo "rss kB at rest        $(awk '/^VmRSS/{print $2}' /proc/$PID/status 2>/dev/null || echo 0)"
 
 kill $PID 2>/dev/null || true
 wait $PID 2>/dev/null || true

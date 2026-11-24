@@ -149,6 +149,20 @@ bool watcher_blocked(const watcher *w);
 
 uint32_t watcher_source_count(const watcher *w);
 
+/* How far behind the reading is: the bytes that have been written to the
+ * files being read and not yet turned into records -- those still in the
+ * file, and those fetched from it that a full ring or a full queue has kept
+ * from going further. A file that was read to its end and
+ * has not been written to since is known to have none and is not asked
+ * about, so a node at rest pays nothing for the answer; every other file
+ * costs one fstat. Files that are deliberately not read -- filtered out,
+ * routed nowhere -- do not count: nobody is behind on those. */
+uint64_t watcher_unread_bytes(const watcher *w);
+
+/* Sets the gauges the watcher keeps by looking rather than by counting.
+ * Called once a second with everybody else's. */
+void watcher_sample_gauges(watcher *w);
+
 /* How many files are held unread because a filter asked about a label the pod
  * cache could not answer. Zero almost always; when it is not, the answer they
  * are waiting for is worth acting on the moment it arrives. */

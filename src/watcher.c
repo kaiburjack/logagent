@@ -144,6 +144,7 @@ struct watcher {
 
     struct {
         metric *files_open;
+        metric *unread_bytes;
         metric *files_discovered;
         metric *files_retired;
         metric *scans;
@@ -1538,6 +1539,12 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     w->m.files_open = metrics_series(
         metrics_define("logagent_files_open", METRIC_GAUGE, "Log files currently tracked.", nullptr),
         nullptr);
+    w->m.unread_bytes = metrics_series(
+        metrics_define("logagent_unread_bytes", METRIC_GAUGE,
+                       "Bytes written to the files being read that have not been read yet: how "
+                       "far behind the agent is.",
+                       nullptr),
+        nullptr);
     w->m.files_discovered =
         metrics_series(metrics_define("logagent_files_discovered_total", METRIC_COUNTER,
                                       "Log files picked up since start.", nullptr),
@@ -1715,6 +1722,30 @@ bool watcher_blocked(const watcher *w)
 uint32_t watcher_source_count(const watcher *w)
 {
     return w->count;
+}
+
+uint64_t watcher_unread_bytes(const watcher *w)
+{
+    uint64_t unread = 0;
+    for (uint32_t i = 0; i < w->count; i++) {
+        const source *src = w->sources[i];
+        /* The files the work loop passes over, for the reasons it does. */
+        if (src->fd < 0 || src->excluded || (src->eof && !src->maybe_more))
+            continue;
+        /* What has been fetched and not handed on is as unread as what is
+         * still in the file: a tail that is stopped mid-chunk has the rest
+         * of the chunk here. */
+        unread += src->pending.len;
+        struct stat st;
+        if (fstat(src->fd, &st) == 0 && (uint64_t)st.st_size > src->read_offset)
+            unread += (uint64_t)st.st_size - src->read_offset;
+    }
+    return unread;
+}
+
+void watcher_sample_gauges(watcher *w)
+{
+    metric_set(w->m.unread_bytes, watcher_unread_bytes(w));
 }
 
 uint32_t watcher_deferred_count(const watcher *w)

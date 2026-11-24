@@ -14,8 +14,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -1475,11 +1477,219 @@ done:
 
 #endif /* LOGAGENT_HAVE_H2 */
 
+/* ---- IT_STUB_PARALLEL ----------------------------------------------------- */
+
+typedef struct {
+    int      fd;
+    char    *buf;
+    size_t   have, cap;
+    size_t   head;      /* bytes of request line and headers, once they are in */
+    size_t   need;      /* head plus Content-Length */
+    bool     held;      /* a whole request, waiting for its answer */
+    uint64_t answer_ms; /* when it gets one */
+} par_conn;
+
+static uint64_t par_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void par_close(par_conn *c)
+{
+    close(c->fd);
+    free(c->buf);
+    *c = (par_conn){ .fd = -1 };
+}
+
+/* Whether the bytes so far are a whole request; sets head and need on the
+ * way. Only what the agent's own client sends: a Content-Length, no chunks. */
+static bool par_whole(par_conn *c)
+{
+    if (!c->head) {
+        if (c->have < 4)
+            return false;
+        const char *end = memmem(c->buf, c->have, "\r\n\r\n", 4);
+        if (!end)
+            return false;
+        c->head = (size_t)(end - c->buf) + 4;
+        c->need = c->head;
+        for (const char *p = c->buf; p < end;) {
+            const char *eol = memmem(p, (size_t)(end - p) + 2, "\r\n", 2);
+            if (!eol)
+                break;
+            if ((size_t)(eol - p) > 15 && strncasecmp(p, "Content-Length:", 15) == 0)
+                c->need = c->head + (size_t)strtoul(p + 15, nullptr, 10);
+            p = eol + 2;
+        }
+    }
+    return c->have >= c->need;
+}
+
+static unsigned long par_occurrences(const char *body, size_t len, const char *needle)
+{
+    size_t        nlen = strlen(needle);
+    unsigned long n    = 0;
+    if (!nlen)
+        return 0;
+    for (const char *p = body, *end = body + len;
+         (p = memmem(p, (size_t)(end - p), needle, nlen)) != nullptr; p += nlen)
+        n++;
+    return n;
+}
+
+static void par_answer(const it_stub *s, par_conn *c)
+{
+    int status = stub_read_status(s);
+    if (status == IT_STUB_HANG) {
+        /* Never: held until the client gives up or the scenario ends. */
+        c->answer_ms = UINT64_MAX;
+        return;
+    }
+    const char *body  = c->buf + c->head;
+    size_t      blen  = c->need - c->head;
+    bool        taken = status >= 200 && status < 300;
+
+    stub_note(s, (unsigned long long)blen, status);
+    stub_save_body(s, body, blen);
+    if (taken) {
+        char needle[128];
+        if (stub_read_file(s, "needle", needle, sizeof(needle)))
+            stub_write_u64(s, "counted",
+                           stub_read_count(s, "counted") + par_occurrences(body, blen, needle));
+    }
+
+    char text[64] = "";
+    if (status == 200)
+        snprintf(text, sizeof(text), "{}");
+    else if (!taken)
+        snprintf(text, sizeof(text), "stub says %d", status);
+    char resp[256];
+    /* One write, so that nothing here waits on the client acknowledging the
+     * first half of an answer. */
+    int n = snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n%s", status,
+                     taken ? "OK" : "No", status == 200 ? "application/json" : "text/plain",
+                     strlen(text), text);
+    if (write(c->fd, resp, (size_t)n) != n) {
+        par_close(c);
+        return;
+    }
+    /* The connection is kept, and what the client had already sent behind
+     * this request, if anything, is the start of its next one. */
+    memmove(c->buf, c->buf + c->need, c->have - c->need);
+    c->have -= c->need;
+    c->head = c->need = 0;
+    c->held           = false;
+}
+
+static void stub_serve_parallel(const it_stub *s, int lfd)
+{
+    enum { PAR_MAX = 32 };
+    par_conn conn[PAR_MAX];
+    for (int i = 0; i < PAR_MAX; i++)
+        conn[i] = (par_conn){ .fd = -1 };
+    unsigned most = 0;
+
+    for (;;) {
+        struct pollfd pfd[PAR_MAX + 1];
+        int           who[PAR_MAX + 1];
+        int           n    = 0;
+        uint64_t      now  = par_now_ms();
+        int           wait = 1000;
+        unsigned      held = 0;
+
+        pfd[n]   = (struct pollfd){ .fd = lfd, .events = POLLIN };
+        who[n++] = -1;
+        for (int i = 0; i < PAR_MAX; i++) {
+            par_conn *c = &conn[i];
+            if (c->fd < 0)
+                continue;
+            if (c->held) {
+                held++;
+                if (c->answer_ms != UINT64_MAX) {
+                    uint64_t left = c->answer_ms > now ? c->answer_ms - now : 0;
+                    if (left < (uint64_t)wait)
+                        wait = (int)left;
+                }
+            }
+            /* Watched while held too: a client that gives up and hangs up
+             * is no longer being held. */
+            pfd[n]   = (struct pollfd){ .fd = c->fd, .events = POLLIN };
+            who[n++] = i;
+        }
+        if (held > most) {
+            most = held;
+            stub_write_u64(s, "atonce", most);
+        }
+
+        if (poll(pfd, (nfds_t)n, wait) < 0 && errno != EINTR)
+            _exit(1);
+        now = par_now_ms();
+
+        for (int k = 0; k < n; k++) {
+            if (!(pfd[k].revents & (POLLIN | POLLHUP | POLLERR)))
+                continue;
+            if (who[k] < 0) {
+                int fd = accept(lfd, nullptr, nullptr);
+                if (fd < 0)
+                    continue;
+                int on = 1;
+                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+                stub_write_u64(s, "conns", stub_read_count(s, "conns") + 1);
+                int slot = 0;
+                while (slot < PAR_MAX && conn[slot].fd >= 0)
+                    slot++;
+                if (slot == PAR_MAX)
+                    close(fd);
+                else
+                    conn[slot] = (par_conn){ .fd = fd };
+                continue;
+            }
+            par_conn *c = &conn[who[k]];
+            if (c->have == c->cap) {
+                size_t cap = c->cap ? c->cap * 2 : 64 * 1024;
+                char  *p   = realloc(c->buf, cap);
+                if (!p) {
+                    par_close(c);
+                    continue;
+                }
+                c->buf = p;
+                c->cap = cap;
+            }
+            ssize_t r = read(c->fd, c->buf + c->have, c->cap - c->have);
+            if (r <= 0) {
+                par_close(c);
+                continue;
+            }
+            c->have += (size_t)r;
+        }
+
+        for (int i = 0; i < PAR_MAX; i++) {
+            par_conn *c = &conn[i];
+            if (c->fd < 0)
+                continue;
+            if (!c->held && par_whole(c)) {
+                c->held      = true;
+                c->answer_ms = now + stub_read_count(s, "delay");
+            }
+            if (c->held && c->answer_ms <= now)
+                par_answer(s, c);
+        }
+    }
+}
+
 static void stub_serve(it_stub *s, int lfd)
 {
     /* A client that timed out and hung up must surface as a failed write,
      * not as the death of the apiserver every other client still needs. */
     signal(SIGPIPE, SIG_IGN);
+
+    if (s->mode == IT_STUB_PARALLEL) {
+        stub_serve_parallel(s, lfd);
+        return;
+    }
 
     static char body[256 * 1024];
     unsigned    tokens  = 0;
@@ -1966,6 +2176,14 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
     char headers[600];
     stub_file(s, "headers", headers, sizeof(headers));
     unlink(headers);
+    /* And what a parallel stub keeps, for the same reason. */
+    for (const char *const *what = (const char *const[]){ "delay", "atonce", "needle", "counted",
+                                                          "conns", nullptr };
+         *what; what++) {
+        char path[600];
+        stub_file(s, *what, path, sizeof(path));
+        unlink(path);
+    }
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0)
@@ -2328,6 +2546,26 @@ static void stub_totals(const it_stub *s, unsigned *count, unsigned long long *b
         *bytes += b;
     }
     fclose(f);
+}
+
+void it_stub_answer_after(const it_stub *s, int ms)
+{
+    stub_write_u64(s, "delay", (unsigned long)ms);
+}
+
+unsigned it_stub_most_at_once(const it_stub *s)
+{
+    return (unsigned)stub_read_count(s, "atonce");
+}
+
+void it_stub_count(const it_stub *s, const char *needle)
+{
+    stub_write_file(s, "needle", needle);
+}
+
+unsigned long it_stub_counted(const it_stub *s)
+{
+    return stub_read_count(s, "counted");
 }
 
 unsigned it_stub_requests(const it_stub *s)

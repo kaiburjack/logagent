@@ -59,6 +59,15 @@ typedef struct {
     /* "Send what you have, now." Optional; ignored by a sink that does not
      * batch. See sink_request_flush(). */
     void (*flush)(sink *s);
+    /* Called when the gauges are sampled, once a second. Adds what is
+     * waiting to be sent beyond the sink's own queue -- for a sink that
+     * keeps queues of its own behind that one, so that the queue gauges say
+     * what is waiting and not where -- and sets whatever gauges the sink
+     * keeps for itself. Optional. */
+    void (*sample)(sink *s, uint32_t *records, uint64_t *bytes);
+    /* Whether the batch in hand has failed or been refused and is being
+     * tried again. Optional. See sink_retrying(). */
+    bool (*retrying)(const sink *s);
 } sink_vtable;
 
 struct sink {
@@ -161,6 +170,12 @@ void sink_request_flush(sink *s);
  * offsets on the next start. */
 bool sink_quiet(const sink *s);
 
+/* Whether the destination is not taking what this sink sends: the batch in
+ * hand has failed at least once and is waiting to be tried again, or is being
+ * tried again now. A sink that holds several batches asks this before it
+ * commits another one to a destination that is refusing them. */
+bool sink_retrying(const sink *s);
+
 /* The file this sink writes to, when it writes to a local file at all, or -1.
  * The watcher needs it so that pointing a sink at a file inside the log tree
  * cannot make the agent tail its own output -- which with any file sink is an
@@ -171,6 +186,17 @@ void sink_sample_gauges(sink *s);
 
 /* Concrete sinks. */
 sink *sink_stdout_new(const char *name, const char *path, uint32_t cap, uint64_t max_bytes);
+
+/* Up to sc->batches_in_flight of one sink behind one queue: see sink_lanes.c.
+ *
+ * `make` makes one of them, from sink_lane_config() of the sink's settings.
+ * It is called here, for the first, and again whenever the load wants a lane
+ * that is not there -- which may be days and several reloads later, so it
+ * reads the configuration that is current when it is called and never one
+ * it was shown before. */
+typedef sink *(*sink_lane_fn)(void *ud);
+sink       *sink_lanes_new(const sink_config *sc, evloop *l, sink_lane_fn make, void *ud);
+sink_config sink_lane_config(const sink_config *sc);
 
 /* node is the value of the "node" stream label, normally $NODE_NAME from the
  * Downward API; an empty or missing one simply leaves the label out. */

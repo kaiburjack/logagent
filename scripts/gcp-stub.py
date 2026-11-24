@@ -15,6 +15,12 @@ DELAY_MS is how long entries:write takes to answer, which is what decides how
 fast a sink with one request in flight can go: the real endpoint is a network
 and a service away, and this one is neither.
 
+    OUTAGE=5:20 python3 scripts/gcp-stub.py 19701 &
+
+OUTAGE is an outage: from five seconds after the first write, and for twenty,
+every write is answered 503. The requests are served on threads, so a sink
+that keeps several in flight has them answered side by side.
+
 With a certificate and its key, entries:write is also served over TLS on the
 port above -- 19702 here -- which is how the sink reaches the real one: the
 metadata server stays in the clear, as it is on a node.
@@ -29,6 +35,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DELAY = float(os.environ.get("DELAY_MS", "0")) / 1000.0
+OUTAGE_FROM, OUTAGE_FOR = (float(x) for x in os.environ.get("OUTAGE", "0:0").split(":"))
+FIRST_WRITE = []
 
 FACTS = {
     "/computeMetadata/v1/project/project-id": b"drill-project",
@@ -43,11 +51,6 @@ TOKEN = b'{"access_token":"drill-token","expires_in":3600,"token_type":"Bearer"}
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # keep-alive, like the real endpoints
-    # A response here is two writes, the headers and then the body. Left to
-    # Nagle the second waits for the first to be acknowledged, and the agent,
-    # with nothing to send, acknowledges after forty milliseconds: every
-    # request would take that long, and a drill would be timing this stub.
-    disable_nagle_algorithm = True
     # A response here is two writes, the headers and then the body. Left to
     # Nagle the second waits for the first to be acknowledged, and the agent,
     # with nothing to send, acknowledges after forty milliseconds: every
@@ -76,6 +79,12 @@ class Handler(BaseHTTPRequestHandler):
         self.server.entries += 1
         if DELAY:
             time.sleep(DELAY)
+        if not FIRST_WRITE:
+            FIRST_WRITE.append(time.monotonic())
+        since = time.monotonic() - FIRST_WRITE[0]
+        if OUTAGE_FOR and OUTAGE_FROM <= since < OUTAGE_FROM + OUTAGE_FOR:
+            self._send(503, b"the drill says no")
+            return
         self._send(200, b"{}", "application/json")
 
     def log_message(self, *_):

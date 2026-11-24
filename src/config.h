@@ -112,6 +112,10 @@ typedef struct {
     uint64_t batch_bytes;
     uint32_t batch_entries;
     uint64_t batch_timeout_ms;
+    /* How many batches this sink may have sent and not yet had answered.
+     * One is a sink as it is; more is that many of it behind one queue, for
+     * a destination whose round trip is the ceiling. See sink_lanes.c. */
+    uint32_t batches_in_flight;
 
     /* Loki. */
     const char *tenant;  /* X-Scope-OrgID, for a multi-tenant Loki */
@@ -265,6 +269,8 @@ typedef struct {
     size_t      max_record_bytes;
     uint32_t    max_open_files;
     uint32_t    inflight_per_file;
+    /* The file did not set it: it is what the sinks can have in flight. */
+    bool        inflight_from_sinks;
     uint64_t    scan_interval_ms;
     /* How often files that are being written steadily are read: see
      * watcher.h. Zero reads every line as it is written. */
