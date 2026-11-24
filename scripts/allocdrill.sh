@@ -75,14 +75,22 @@
 # Logging (LINES=25000), static binary, in millions of instructions:
 #
 #                      bare    SHAPE=gke    SHAPE=gke TLS=1
-#   FORMAT=json        2154       2567           3912
-#   FORMAT=spring      2086       2992           4864
+#   FORMAT=json        2120       2564           4009
+#   FORMAT=spring      2024       3006           4742
 #
 # TLS is a third of the last column and nearly all of it is the library's
 # AES-GCM, a byte at a time: what moves it is sending fewer bytes. Masking is
 # a tenth of it for JSON and a sixth for Spring Boot lines. A change that
 # claims to make the fleet cheaper should show it in that column -- the totals
 # there repeat to about 1%, against 0.1% in the first.
+#
+# And which sink. Bare, per 400,000 lines, static binary, in millions of
+# instructions -- Elasticsearch and OTLP gzipped, which is a third of the
+# first's figure and a seventh of the second's:
+#
+#                      loki     gcp    otlp      es
+#   FORMAT=json        1827    2120    2145    2692
+#   FORMAT=spring      1689    2024    2243    2843
 #
 # And how the lines arrive. This drill reads a backlog, hundreds of lines
 # from one file before the next; a running node writes one line here and one

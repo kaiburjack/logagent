@@ -463,6 +463,69 @@ static void test_rfc3339_format(void)
     CHECK_U64((unsigned char)small[0], 'k');
 }
 
+/* One timestamp after another, as a sink formats them. The date and the time
+ * to the second are written once for a run of timestamps in the same second
+ * and copied after that, so what has to hold is that a second which is not
+ * the one before is noticed -- the next one in the same minute, the same
+ * second of the next minute, one long past, the first there is -- and that
+ * going back to one seen earlier gives what it gave then. */
+static void test_rfc3339_format_second_after_second(void)
+{
+    static const struct {
+        uint64_t    secs;
+        uint32_t    frac;
+        const char *want;
+    } t[] = {
+        { 1787303742, 1, "2026-08-21T09:15:42.000000001Z" },
+        { 1787303742, 999999999, "2026-08-21T09:15:42.999999999Z" },
+        { 1787303742, 120034005, "2026-08-21T09:15:42.120034005Z" },
+        { 1787303743, 0, "2026-08-21T09:15:43.000000000Z" },
+        { 1787303802, 7, "2026-08-21T09:16:42.000000007Z" },
+        { 1787303742, 1, "2026-08-21T09:15:42.000000001Z" },
+        { 0, 5, "1970-01-01T00:00:00.000000005Z" },
+        { 1, 0, "1970-01-01T00:00:01.000000000Z" },
+        { 0, 0, "1970-01-01T00:00:00.000000000Z" },
+        { 951782400, 10, "2000-02-29T00:00:00.000000010Z" },
+        { 951868799, 0, "2000-02-29T23:59:59.000000000Z" },
+        { 951868800, 0, "2000-03-01T00:00:00.000000000Z" },
+        { UINT64_C(18446744073), 709551615, "2554-07-21T23:34:33.709551615Z" },
+        { 1787303742, 3, "2026-08-21T09:15:42.000000003Z" },
+    };
+    for (size_t i = 0; i < _Countof(t); i++) {
+        char out[32];
+        CHECK_U64(rfc3339_format(t[i].secs * UINT64_C(1000000000) + t[i].frac, out, sizeof(out)), 30);
+        CHECK_STR(out, t[i].want);
+    }
+}
+
+/* A number's digits, against the library's. Every count of digits there is,
+ * the values either side of each power of ten, and that nothing is written
+ * in front of where it was told to write. */
+static void test_u64_decimal(void)
+{
+    uint64_t v[64];
+    size_t   n = 0;
+    v[n++]     = 0;
+    for (uint64_t p = 1; n + 3 < _Countof(v); p *= 10) {
+        v[n++] = p - 1;
+        v[n++] = p;
+        v[n++] = p + 7;
+        if (p > UINT64_MAX / 10)
+            break;
+    }
+    v[n++] = UINT64_MAX;
+    v[n++] = 12345678901234567890u;
+    for (size_t i = 0; i < n; i++) {
+        char got[24], want[24];
+        memset(got, '#', sizeof(got));
+        size_t len  = u64_decimal(got + 2, v[i]);
+        int    wlen = snprintf(want, sizeof(want), "%" PRIu64, v[i]);
+        CHECK_U64(len, (uint64_t)wlen);
+        CHECK(len == (size_t)wlen && memcmp(got + 2, want, len) == 0);
+        CHECK(got[0] == '#' && got[1] == '#' && got[22] == '#' && got[23] == '#');
+    }
+}
+
 /* The local variant follows TZ -- across a DST boundary -- and renders the
  * established Z shape when TZ is UTC or unset. */
 static void test_rfc3339_format_local(void)
@@ -1168,6 +1231,8 @@ void suite_util(void)
     test_run("rfc3339/parse", test_rfc3339_parse);
     test_run("rfc3339/reject", test_rfc3339_reject);
     test_run("rfc3339/format", test_rfc3339_format);
+    test_run("rfc3339/format-second-after-second", test_rfc3339_format_second_after_second);
+    test_run("util/u64-decimal", test_u64_decimal);
     test_run("rfc3339/format-local", test_rfc3339_format_local);
     test_run("rfc3339/roundtrip", test_rfc3339_roundtrip);
     test_run("glob", test_glob);

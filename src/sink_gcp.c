@@ -272,16 +272,6 @@ typedef struct {
     bool             lead_stderr;
     size_t           said_once_labels;
     size_t           unsaid;
-    /* The date-and-time half of an RFC 3339 stamp -- everything before the
-     * fractional second. It changes once a second, and a container writing
-     * thousands of lines a second was paying the civil-calendar arithmetic and
-     * six digit conversions for each of them, to get back the bytes it got
-     * last time. Same trick, and the same reason, as rfc3339_parse's own
-     * same-second memo in util.c. */
-    char     ts_head[20];
-    uint64_t ts_sec;
-    bool     ts_valid;
-
     /* "<node>-<inode>-<seekgen>-": everything of an insertId except the byte
      * offset that makes it unique. The node name alone is up to 72 bytes
      * copied per record for a value that changes when the metadata server
@@ -469,40 +459,6 @@ static int encode_resource(gcp_sink *gs, buf *b, const record *r)
  * each is an identity rather than something to read, hex is four bits a
  * character instead of just over three, and the insertId has a budget. */
 
-/* Decimal digits of v at p, which needs room for twenty. Returns how many.
- * Written out rather than left to snprintf: this runs on every record, and
- * parsing a format string to learn it says "%llu" was three percent of the
- * agent on the drill. */
-static const char DIGIT_PAIRS[] = "00010203040506070809101112131415161718192021222324"
-                                 "25262728293031323334353637383940414243444546474849"
-                                 "50515253545556575859606162636465666768697071727374"
-                                 "75767778798081828384858687888990919293949596979899";
-
-static size_t put_u64(char *p, uint64_t v)
-{
-    /* Two digits a division, written from the right into a scratch that is
-     * then copied whole: twenty bytes at p whatever the number is, the digits
-     * first and nothing that matters after them. A digit at a time and then
-     * reversed is fifteen instructions a digit, on the one number every
-     * record carries -- its offset in the file, for the insert id. */
-    char  tmp[40] = { 0 };
-    char *at      = tmp + 20;
-    while (v >= 100) {
-        uint64_t q = v / 100;
-        at -= 2;
-        memcpy(at, DIGIT_PAIRS + 2 * (v - q * 100), 2);
-        v = q;
-    }
-    if (v >= 10) {
-        at -= 2;
-        memcpy(at, DIGIT_PAIRS + 2 * v, 2);
-    } else {
-        *--at = (char)('0' + v);
-    }
-    memcpy(p, at, 20);
-    return (size_t)(tmp + 20 - at);
-}
-
 /* ---------------------------------------------------------- httpRequest -- */
 
 static int put_hr_field(buf *b, bool *any, const char *key, size_t key_len, const httplog_val *v)
@@ -552,7 +508,7 @@ static int encode_http_request(buf *b, const httplog_val *slot)
         uint64_t ms = 0;
         for (uint32_t i = 0; i < slot[HTTPLOG_LATENCY_MS].len; i++)
             ms = ms * 10 + (uint64_t)(slot[HTTPLOG_LATENCY_MS].v[i] - '0');
-        size_t n = put_u64(num, ms / 1000);
+        size_t n = u64_decimal(num, ms / 1000);
         num[n++] = '.';
         uint64_t rem = ms % 1000;
         num[n++]     = (char)('0' + (rem / 100));
@@ -934,7 +890,7 @@ static size_t build_insert_id(gcp_sink *gs, char *id, size_t cap, const record *
         gs->iid_prefix[n++] = '-';
         n += hex64_put(gs->iid_prefix + n, r->src->birth_ns);
         gs->iid_prefix[n++] = '-';
-        n += put_u64(gs->iid_prefix + n, (uint64_t)r->seek_gen);
+        n += u64_decimal(gs->iid_prefix + n, (uint64_t)r->seek_gen);
         gs->iid_prefix[n++] = '-';
 
         gs->iid_prefix_len = n;
@@ -946,43 +902,7 @@ static size_t build_insert_id(gcp_sink *gs, char *id, size_t cap, const record *
     }
 
     memcpy(id, gs->iid_prefix, gs->iid_prefix_len);
-    return gs->iid_prefix_len + put_u64(id + gs->iid_prefix_len, (uint64_t)r->end_offset);
-}
-
-/* An RFC 3339 stamp, with everything above the fractional second remembered.
- * Writes exactly 30 bytes: nineteen of date and time, a dot, nine digits and
- * a Z. */
-static constexpr int GCP_TS_LEN = 30;
-
-static size_t format_ts(gcp_sink *gs, uint64_t ns, char *out, size_t cap)
-{
-    uint64_t secs = ns / 1000000000u;
-    uint32_t frac = (uint32_t)(ns % 1000000000u);
-
-    if (cap < GCP_TS_LEN + 1)
-        return 0;
-
-    if (!gs->ts_valid || secs != gs->ts_sec) {
-        char   full[40];
-        size_t n = rfc3339_format(secs * 1000000000u, full, sizeof(full));
-        if (n < 19)
-            return rfc3339_format(ns, out, cap); /* a clock nobody can render */
-        memcpy(gs->ts_head, full, 19);
-        gs->ts_sec   = secs;
-        gs->ts_valid = true;
-    }
-
-    memcpy(out, gs->ts_head, 19);
-    out[19] = '.';
-    /* Nine digits: four pairs from the right and the one that is left. */
-    for (int i = 27; i >= 21; i -= 2) {
-        uint32_t q = frac / 100u;
-        memcpy(out + i, DIGIT_PAIRS + 2 * (frac - q * 100u), 2);
-        frac = q;
-    }
-    out[20] = (char)('0' + frac);
-    out[29] = 'Z';
-    return GCP_TS_LEN;
+    return gs->iid_prefix_len + u64_decimal(id + gs->iid_prefix_len, (uint64_t)r->end_offset);
 }
 
 static int encode_insert_id(gcp_sink *gs, buf *b, const record *r)
@@ -1529,7 +1449,7 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
 {
     char ts[40];
 
-    size_t ts_len = format_ts(gs, r->ts_ns, ts, sizeof(ts));
+    size_t ts_len = rfc3339_format(r->ts_ns, ts, sizeof(ts));
 
     /* The timestamp leads because every entry has one: what follows may or
      * may not be there, and each member brings its own comma.

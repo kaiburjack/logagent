@@ -2274,6 +2274,9 @@ static void scenario_es_delivers(void)
      * same: the host's own. */
     CHECK(strstr(body, "\"_id\":\"-") == nullptr);
     CHECK(strstr(body, "\"message\":\"hello from the es sink\"") != nullptr);
+    /* The line's own time, to the nanosecond and the Z, and closed: it is
+     * rendered straight into the document. */
+    CHECK(strstr(body, ",\"@timestamp\":\"" TS "\",") != nullptr);
 
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped);

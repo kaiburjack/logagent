@@ -933,29 +933,37 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
     return true;
 }
 
+const char DIGIT_PAIRS[201] = "00010203040506070809101112131415161718192021222324"
+                              "25262728293031323334353637383940414243444546474849"
+                              "50515253545556575859606162636465666768697071727374"
+                              "75767778798081828384858687888990919293949596979899";
+
+/* v in exactly `width` digits, zeroes in front. */
 static char *put_digits(char *p, unsigned v, int width)
 {
-    for (int i = width - 1; i >= 0; i--) {
-        p[i] = (char)('0' + v % 10);
-        v /= 10;
+    int i = width;
+    for (; i >= 2; i -= 2) {
+        unsigned q = v / 100;
+        memcpy(p + i - 2, DIGIT_PAIRS + 2 * (v - q * 100), 2);
+        v = q;
     }
+    if (i)
+        p[0] = (char)('0' + v % 10);
     return p + width;
 }
 
-size_t rfc3339_format(uint64_t ns, char *out, size_t cap)
-{
-    if (cap < 31)
-        return 0;
+uint64_t rfc3339_memo_secs;
+char     rfc3339_memo[21] = "1970-01-01T00:00:00.";
 
-    uint64_t secs = ns / 1000000000u;
-    uint32_t frac = (uint32_t)(ns % 1000000000u);
+void rfc3339_second(uint64_t secs)
+{
     int64_t  days = (int64_t)(secs / 86400u);
     uint32_t sod  = (uint32_t)(secs % 86400u);
 
     int y, m, d;
     civil_from_days(days, &y, &m, &d);
 
-    char *p = out;
+    char *p = rfc3339_memo;
     p    = put_digits(p, (unsigned)y, 4);
     *p++ = '-';
     p    = put_digits(p, (unsigned)m, 2);
@@ -967,11 +975,8 @@ size_t rfc3339_format(uint64_t ns, char *out, size_t cap)
     p    = put_digits(p, (sod / 60u) % 60u, 2);
     *p++ = ':';
     p    = put_digits(p, sod % 60u, 2);
-    *p++ = '.';
-    p    = put_digits(p, frac, 9);
-    *p++ = 'Z';
-    *p   = '\0';
-    return (size_t)(p - out);
+    *p   = '.';
+    rfc3339_memo_secs = secs;
 }
 
 size_t rfc3339_format_local(uint64_t ns, char *out, size_t cap)

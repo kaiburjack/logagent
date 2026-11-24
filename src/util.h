@@ -245,9 +245,77 @@ uint64_t now_real_ns(void);  /* CLOCK_REALTIME nanoseconds since the epoch */
  * Returns false (leaving *out_ns untouched) if the input is malformed. */
 bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns);
 
+/* "00" to "99", end to end: two digits for one division. */
+extern const char DIGIT_PAIRS[201];
+
+/* The decimal digits of v at p, and how many there are. Twenty bytes at p
+ * are written whatever the number is -- the digits first and nothing that
+ * matters behind them -- so p needs room for twenty. No terminator.
+ *
+ * Written out rather than left to snprintf: a sink writes a number or three
+ * on every record, and parsing a format string to learn that it says "%llu"
+ * was three per cent of the agent on a drill. And here rather than in
+ * util.c, because it is short and the call is a tenth of it. */
+static inline size_t u64_decimal(char *p, uint64_t v)
+{
+    /* Two digits a division, written from the right into a scratch that is
+     * then copied whole. A digit at a time and then reversed is fifteen
+     * instructions a digit, on numbers every record carries -- its offset in
+     * the file, a status, a size. */
+    char  tmp[40] = { 0 };
+    char *at      = tmp + 20;
+    while (v >= 100) {
+        uint64_t q = v / 100;
+        at -= 2;
+        memcpy(at, DIGIT_PAIRS + 2 * (v - q * 100), 2);
+        v = q;
+    }
+    if (v >= 10) {
+        at -= 2;
+        memcpy(at, DIGIT_PAIRS + 2 * v, 2);
+    } else {
+        *--at = (char)('0' + v);
+    }
+    memcpy(p, at, 20);
+    return (size_t)(tmp + 20 - at);
+}
+
+/* The date and the time of day down to the second -- "2026-08-21T09:15:42."
+ * -- of the second rfc3339_format() was last asked about, and that second.
+ * rfc3339_second() makes them so for another. */
+extern uint64_t rfc3339_memo_secs;
+extern char     rfc3339_memo[21];
+void            rfc3339_second(uint64_t secs);
+
 /* Formats as YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ. Needs a 31-byte buffer;
- * returns the number of bytes written, or 0 if cap is too small. */
-size_t rfc3339_format(uint64_t ns, char *out, size_t cap);
+ * returns the number of bytes written, or 0 if cap is too small.
+ *
+ * A sink that writes timestamps as text writes one for every record, and
+ * records come many to a second: the calendar and the six numbers of a date
+ * are worked out when the second is not the one before, and copied while it
+ * is. What is left for each record is here rather than in util.c -- a
+ * division, a comparison, twenty bytes copied and nine digits. rfc3339_parse
+ * keeps the same memo for the way in. One thread, so one of these. */
+static inline size_t rfc3339_format(uint64_t ns, char *out, size_t cap)
+{
+    if (cap < 31)
+        return 0;
+    uint64_t secs = ns / 1000000000u;
+    uint32_t frac = (uint32_t)(ns - secs * 1000000000u);
+    if (secs != rfc3339_memo_secs)
+        rfc3339_second(secs);
+    memcpy(out, rfc3339_memo, 20);
+    /* Nine digits: four pairs from the right and the one that is left. */
+    for (int i = 27; i >= 21; i -= 2) {
+        uint32_t q = frac / 100u;
+        memcpy(out + i, DIGIT_PAIRS + 2 * (frac - q * 100u), 2);
+        frac = q;
+    }
+    out[20] = (char)('0' + frac);
+    out[29] = 'Z';
+    out[30] = '\0';
+    return 30;
+}
 
 /* The same instant as local wall-clock time with a numeric offset suffix,
  * honouring TZ the way every other workload's logger does. Renders the plain

@@ -322,16 +322,17 @@ static int put_key(buf *b, const char *key, size_t len)
  * because the identity block always opens with a field that is always known
  * -- so nothing downstream has to track whether it is first.
  *
- * The key is written as given. This one is for the names in this file, which
- * are ECS and contain the dots that make ECS what it is; a key that came out
- * of a log line goes through put_lifted below instead. */
-static int put_pair(buf *b, const char *key, size_t klen, const char *val, size_t vlen)
-{
-    if (buf_puts_lit(b, ",\"") != 0 || buf_append(b, key, klen) != 0 ||
-        buf_puts_lit(b, "\":\"") != 0 || buf_append_json_escaped(b, val, vlen) != 0)
-        return -1;
-    return buf_putc(b, '"');
-}
+ * The key is a literal and is written as given. This one is for the names in
+ * this file, which are ECS and contain the dots that make ECS what it is; a
+ * key that came out of a log line goes through put_lifted below instead. A
+ * literal, so that the comma, the quotes and the name go into the buffer as
+ * the one piece they are: a document is some twenty of these, and three
+ * appends each was most of what the buffer was asked to do. */
+#define PUT_PAIR(b, key, val, vlen)                                                           \
+    (buf_puts_lit((b), ",\"" key "\":\"") != 0 ||                                             \
+             buf_append_json_escaped((b), (val), (vlen)) != 0                                 \
+         ? -1                                                                                 \
+         : buf_putc((b), '"'))
 
 /* And one whose name an application chose: `prefix` is the ECS parent it goes
  * under, or nothing when the sink was told to promote it. */
@@ -359,7 +360,7 @@ static int put_lifted(buf *b, const char *prefix, size_t plen, const char *key, 
 }
 
 #define PUT_LIT(b, key, val)                                       \
-    ((val) && *(val) ? put_pair((b), "" key, sizeof(key) - 1, (val), strlen(val)) : 0)
+    ((val) && *(val) ? PUT_PAIR((b), key, (val), strlen(val)) : 0)
 
 /* Whether a lifted field was named in label_fields and so travels at the top
  * level rather than under labels. */
@@ -502,34 +503,20 @@ static bool identity_memo(es_sink *es, const record *r)
     return true;
 }
 
-/* Digits straight into the buffer. The same reason sink_gcp.c has one of
- * these: parsing a format string to learn that it says %llu is not free at a
- * hundred thousand lines a second. */
+/* Digits straight into the buffer, which u64_decimal() wants twenty bytes of
+ * whatever the number is. */
 static int put_u64(buf *b, uint64_t v)
 {
-    char   tmp[20];
-    size_t n = 0;
-    do {
-        tmp[n++] = (char)('0' + v % 10);
-        v /= 10;
-    } while (v);
-    if (buf_reserve(b, n) != 0)
+    if (buf_reserve(b, 20) != 0)
         return -1;
-    while (n)
-        b->p[b->len++] = tmp[--n];
+    b->len += u64_decimal(b->p + b->len, v);
     return 0;
 }
 
-static int put_number(buf *b, const char *key, size_t klen, uint64_t v)
-{
-    if (buf_puts_lit(b, ",\"") != 0 || buf_append(b, key, klen) != 0 ||
-        buf_puts_lit(b, "\":") != 0)
-        return -1;
-    return put_u64(b, v);
-}
+/* "key":number, comma first; the key a literal, as in PUT_PAIR. */
+#define PUT_NUMBER(b, key, v) (buf_puts_lit((b), ",\"" key "\":") != 0 ? -1 : put_u64((b), (v)))
 
-#define PUT_SLOT(b, key, sl)                                                       \
-    ((sl)->v ? put_pair((b), "" key, sizeof(key) - 1, (sl)->v, (sl)->len) : 0)
+#define PUT_SLOT(b, key, sl) ((sl)->v ? PUT_PAIR((b), key, (sl)->v, (sl)->len) : 0)
 
 /* ECS types client.ip as an ip, and Elasticsearch refuses a *document* whose
  * ip field is not one -- not the field, the document. The value here came out
@@ -578,7 +565,7 @@ static int encode_http(buf *b, const httplog_val *slot)
             v += 5;
             n -= 5;
         }
-        if (n && put_pair(b, "http.version", 12, v, n) != 0)
+        if (n && PUT_PAIR(b, "http.version", v, n) != 0)
             return -1;
     }
 
@@ -587,24 +574,21 @@ static int encode_http(buf *b, const httplog_val *slot)
         /* client.address is where ECS says to put a client whose spelling is
          * not known to be an address, which is most of them. */
         if (is_ip_literal(ip->v, ip->len)) {
-            if (put_pair(b, "client.ip", 9, ip->v, ip->len) != 0)
+            if (PUT_PAIR(b, "client.ip", ip->v, ip->len) != 0)
                 return -1;
-        } else if (put_pair(b, "client.address", 14, ip->v, ip->len) != 0) {
+        } else if (PUT_PAIR(b, "client.address", ip->v, ip->len) != 0) {
             return -1;
         }
     }
 
     if (slot[HTTPLOG_STATUS].v &&
-        put_number(b, "http.response.status_code", 25,
-                   httplog_number(&slot[HTTPLOG_STATUS])) != 0)
+        PUT_NUMBER(b, "http.response.status_code", httplog_number(&slot[HTTPLOG_STATUS])) != 0)
         return -1;
     if (slot[HTTPLOG_REQ_SIZE].v &&
-        put_number(b, "http.request.body.bytes", 23,
-                   httplog_number(&slot[HTTPLOG_REQ_SIZE])) != 0)
+        PUT_NUMBER(b, "http.request.body.bytes", httplog_number(&slot[HTTPLOG_REQ_SIZE])) != 0)
         return -1;
     if (slot[HTTPLOG_RESP_SIZE].v &&
-        put_number(b, "http.response.body.bytes", 24,
-                   httplog_number(&slot[HTTPLOG_RESP_SIZE])) != 0)
+        PUT_NUMBER(b, "http.response.body.bytes", httplog_number(&slot[HTTPLOG_RESP_SIZE])) != 0)
         return -1;
 
     if (slot[HTTPLOG_LATENCY_MS].v) {
@@ -613,7 +597,7 @@ static int encode_http(buf *b, const httplog_val *slot)
          * multiplied blind: the digits came out of a log line, and nothing
          * says they are a plausible number of milliseconds. */
         if (ms <= UINT64_MAX / 1000000u &&
-            put_number(b, "event.duration", 14, ms * 1000000u) != 0)
+            PUT_NUMBER(b, "event.duration", ms * 1000000u) != 0)
             return -1;
     }
     return 0;
@@ -632,12 +616,15 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         return -1;
     }
 
-    char ts[32];
-    if (buf_puts_lit(b, ",\"@timestamp\":\"") != 0)
+    /* Rendered where it goes. It ends in a terminator, which is where the
+     * closing quote belongs. */
+    if (buf_puts_lit(b, ",\"@timestamp\":\"") != 0 || buf_reserve(b, 32) != 0)
         return -1;
-    size_t n = rfc3339_format(r->ts_ns, ts, sizeof(ts));
-    if (n == 0 || buf_append(b, ts, n) != 0 || buf_putc(b, '"') != 0)
+    size_t n = rfc3339_format(r->ts_ns, b->p + b->len, 32);
+    if (n == 0)
         return -1;
+    b->p[b->len + n] = '"';
+    b->len += n + 1;
 
     const char *level = SEV_ECS[r->severity];
     if (level && PUT_LIT(b, "log.level", level) != 0)
@@ -655,9 +642,9 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
      * Under log., which is ECS's namespace for facts about the log record
      * rather than about the application, and -- as with the workload names
      * above -- out of reach of anything an application can call a field. */
-    if (r->truncated && put_pair(b, "log.truncated", 13, "true", 4) != 0)
+    if (r->truncated && buf_puts_lit(b, ",\"log.truncated\":\"true\"") != 0)
         return -1;
-    if (r->reassembled && put_pair(b, "log.reassembled", 15, "true", 4) != 0)
+    if (r->reassembled && buf_puts_lit(b, ",\"log.reassembled\":\"true\"") != 0)
         return -1;
     if (r->joined) {
         if (buf_puts_lit(b, ",\"log.joined_lines\":\"") != 0 ||

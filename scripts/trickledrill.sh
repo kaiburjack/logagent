@@ -19,8 +19,10 @@
 # write() per line as a container runtime does it, all of them on the same
 # beat: so every pass of the agent reads one line from each of FILES files.
 # BURST lines in one write turn that back into runs. The agent runs the
-# parse and redact settings of deploy/gke/agent.yaml against the Cloud
-# Logging stub.
+# parse and redact settings of deploy/gke/agent.yaml against the stub, as the
+# Cloud Logging sink or, with SINK=loki, es or otlp, as one of the others --
+# each with its own defaults, so a batch closes on its timer with the few
+# records a beat or two brought.
 #
 # What it prints is counts, which do not depend on the machine: wakeups and
 # read() calls per line, from the kernel's own counters. For instructions,
@@ -38,6 +40,10 @@
 # read() calls when ten files take turns and 2 when a single file is read a
 # line at a time.
 #
+# The other sinks, ten files taking turns, READ_INTERVAL=0, in instructions a
+# line: Loki 8,200, OTLP 8,500, and Elasticsearch 12,500 -- its document is
+# the largest of the four, and each small batch is gzipped on its own.
+#
 # input.read_interval is what the agent does about it, and is on by default:
 # writing that goes on is read once an interval. At the default 20ms a
 # container writing 2,000 lines a second costs 0.03 wakeups a line instead of
@@ -54,6 +60,8 @@ SECS=${SECS:-20}
 BURST=${BURST:-1}    # lines per write()
 SETTLE=${SETTLE:-4}  # seconds for the agent to start; more under valgrind
 READ_INTERVAL=${READ_INTERVAL:-} # input.read_interval; unset is the agent's default, 0 is off
+SINK=${SINK:-gcp}    # gcp | loki | es | otlp -- which sink the lines go to
+COMPRESSION=${COMPRESSION:-} # none | gzip, for es and otlp; unset is gzip
 STUB_PORT=${STUB_PORT:-19701}
 R=/tmp/trickledrill
 
@@ -104,12 +112,33 @@ redact:
   keys: [password, passwd, secret, token, api_key, apikey, access_key, secret_key, private_key, authorization, credential, cookie, session]
   shapes: [bearer, jwt, aws_key, gcp_key, pem]
 sinks:
+$(if [ "$SINK" = loki ]; then cat <<LOKI
+  - name: loki
+    type: loki
+    url: "http://127.0.0.1:$STUB_PORT/loki/api/v1/push"
+LOKI
+elif [ "$SINK" = es ]; then cat <<ES
+  - name: es
+    type: elasticsearch
+    url: "http://127.0.0.1:$STUB_PORT"
+    index: "logs-k8s-%{namespace}"
+    compression: ${COMPRESSION:-gzip}
+ES
+elif [ "$SINK" = otlp ]; then cat <<OTLP
+  - name: otlp
+    type: otlp
+    url: "http://127.0.0.1:$STUB_PORT"
+    compression: ${COMPRESSION:-gzip}
+OTLP
+else cat <<GCP
   - name: gcp
     type: cloud_logging
     url: "http://127.0.0.1:$STUB_PORT/v2/entries:write"
     metadata_endpoint: "127.0.0.1:$STUB_PORT"
+GCP
+fi)
 routes:
-  - { match: {}, sinks: [gcp] }
+  - { match: {}, sinks: [$SINK] }
 YAML
 
 $PROF $BIN -c $R/config.yaml -p $R/positions -a 127.0.0.1:19621 -l warn >/dev/null 2>$R/err &
