@@ -1268,14 +1268,56 @@ until its own expiry would be an hour of failing for a binding that has
 already been repaired.
 
 Requests are capped at 1000 entries and just under 10 MB, which are the API's
-own limits; `batch_entries` is clamped to the first. A single entry above
-256 KB is dropped with a line saying which container it came from, because the
-server would reject it and there is nothing to be done about it on the next
-attempt either.
+own limits; `batch_entries` is clamped to the first.
+
+**An entry above the API's 256 KB is cut to fit, and says so.** The limit is
+on the entry as it is stored -- message, labels, resource and all -- so a line
+as long as `input.max_line_bytes` allows by default is over it by its
+envelope, and so is a much shorter line of bytes that JSON spells with six
+characters each. Such an entry is sent with the `truncated` label, the one a
+line cut at `max_line_bytes` carries, and with as much of itself as fits:
+
+- the message gives way first, when it is large enough to: it keeps what the
+  limit leaves, to within a few hundred bytes;
+- otherwise lifted fields are left out, the largest first and each one whole,
+  until the rest fits -- a value cut in the middle is a number or an object
+  that no longer is one -- and the message gives up what they could not.
+
+Each is counted in `logagent_gcp_entries_cut_total{sink}` and named in a
+warning with its namespace, pod and container. An entry that is still too
+large with no message and no fields -- its labels or its `httpRequest` alone
+are past the limit -- is dropped, counted under `reason="too_large"` and
+named the same way: the server would reject it, and there is nothing to be
+done about it on the next attempt either.
 
 The response is requested with `partialSuccess`, so an entry the server
 dislikes does not fail the batch it happens to share a request with. Entries
-refused that way are reported and are not retried.
+refused that way are reported and are not retried. The answer wears the
+status of one refused entry and lists the others; whichever status that is,
+a list naming fewer entries than were sent is a write of the rest and is
+counted as one. The list may be long -- a batch is up to a thousand entries
+and each one refused is named -- and is read up to a megabyte over REST and
+as far as an HTTP/2 header reaches over gRPC, about 48 KB. An answer longer
+than that still settles its batch: the status says it would be refused
+again, so every entry is counted as refused, and said to have been.
+
+**What is sent again and what is not.** A batch is held and retried for as
+long as the answer is about the moment, the credential or the call, and
+given up when it is about the entries:
+
+| | sent again | given up |
+|---|---|---|
+| `rest` | no answer at all, `3xx`, `408`, `409`, `429`, `499`, `5xx`; `401` and `403` behind a fresh token | every other `4xx` |
+| `grpc` | no answer or no `grpc-status`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `INTERNAL`, `UNKNOWN`, `CANCELLED`, `ABORTED`; `UNAUTHENTICATED` and `PERMISSION_DENIED` behind a fresh token | `INVALID_ARGUMENT`, `NOT_FOUND`, `FAILED_PRECONDITION`, `OUT_OF_RANGE`, `UNIMPLEMENTED` and the rest |
+
+A line the runtime did not write as CRI -- torn by a crash, usually -- has
+no timestamp of its own and is given that of the last line of its file that
+had one, so the entry carries the same `timestamp` and `insertId` whenever
+and however often the file is read. The `insertId` is built from the node,
+the file's inode and creation time, and the record's offset; it also counts
+how often the file has been truncated in place while this agent ran, which
+a restart forgets -- a log the kubelet rotates is never truncated in place,
+so for those the identifier is the same across restarts.
 
 #### Trust anchors
 

@@ -88,6 +88,13 @@ static inline field_mask field_mask_or(field_mask a, field_mask b)
     return a;
 }
 
+static inline field_mask field_mask_without(field_mask a, field_mask b)
+{
+    for (size_t i = 0; i < _Countof(a.w); i++)
+        a.w[i] &= ~b.w[i];
+    return a;
+}
+
 typedef struct {
     bool enabled;
 

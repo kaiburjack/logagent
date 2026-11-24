@@ -4494,13 +4494,49 @@ static void scenario_gcp_severity_vocabulary(void)
     env_done(&e);
 }
 
-/* An entry the server would refuse on size is refused here instead, where the
- * agent can say which container it came from. Escaping is what gets there:
- * control bytes become six characters each, so a line well inside
- * max_line_bytes can still encode past the API's ceiling. The rest of the
- * batch is unaffected, which is the part worth pinning -- one enormous line
- * must not cost its neighbours their delivery. */
-static void scenario_gcp_drops_an_oversized_entry(void)
+/* A CRI line of any length; it_append_cri() stops at 64 KB. */
+static void append_long_cri(const char *path, const char *msg, size_t len)
+{
+    static const char head[] = TS " stdout F ";
+    size_t            hlen   = sizeof(head) - 1;
+    char             *line   = malloc(hlen + len + 1);
+    CHECK(line != nullptr);
+    if (!line)
+        return;
+    memcpy(line, head, hlen);
+    memcpy(line + hlen, msg, len);
+    line[hlen + len] = '\n';
+    CHECK(it_append(path, line, hlen + len + 1) == 0);
+    free(line);
+}
+
+static size_t times_in(const char *hay, const char *needle)
+{
+    size_t n = 0, step = strlen(needle);
+    for (const char *at = hay; (at = strstr(at, needle)) != nullptr; at += step)
+        n++;
+    return n;
+}
+
+static bool agent_said(const env *e, const char *one, const char *other)
+{
+    it_lines l    = it_read_lines(e->errlog);
+    bool     said = false;
+    for (size_t i = 0; i < l.count; i++)
+        said |= strstr(l.line[i], one) != nullptr && strstr(l.line[i], other) != nullptr;
+    it_free_lines(&l);
+    return said;
+}
+
+/* An entry the server would refuse on size is cut to fit here, labelled as
+ * cut, and sent. Escaping is what gets this one there: control bytes become
+ * six characters each, so a line well inside max_line_bytes encodes past the
+ * API's ceiling. What is cut is measured in what the message encodes to, so
+ * nearly all of the 256 KB an entry may be is used -- cut by the bytes it is
+ * over, as if a byte were a character, this line would lose all of itself.
+ * The rest of the batch is unaffected: one enormous line does not cost its
+ * neighbours their delivery, and is not itself the price. */
+static void scenario_gcp_cuts_an_oversized_entry_to_fit(void)
 {
     env e;
     env_init(&e);
@@ -4523,26 +4559,150 @@ static void scenario_gcp_drops_an_oversized_entry(void)
     it_append_cri(log, TS, "stdout", "F", huge);
     it_append_cri(log, TS, "stdout", "F", "after the big one");
 
-    /* Its neighbours arrive. */
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
-    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 1, 10000));
-    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"too_large\"}", 1,
-                         5000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_gcp_entries_cut_total{sink=\"gcp\"}", 1, 5000));
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"too_large\"}",
+                    &dropped));
+    CHECK_U64(dropped, 0);
 
     static char body[512 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
     CHECK(strstr(body, "before the big one") != nullptr);
     CHECK(strstr(body, "after the big one") != nullptr);
 
-    /* And the agent said which one it was, rather than letting the API say
-     * it for the whole batch. */
-    it_lines l = it_read_lines(e.errlog);
-    bool     said = false;
-    for (size_t i = 0; i < l.count; i++)
-        if (strstr(l.line[i], "dropping a") && strstr(l.line[i], "prod/api-0/app"))
-            said = true;
-    CHECK(said);
-    it_free_lines(&l);
+    /* Inside the limit, and within a kilobyte of it. */
+    size_t kept = times_in(body, "\\u0007");
+    CHECK(kept * 6 <= 256 * 1024);
+    CHECK(kept * 6 > 255 * 1024);
+    /* It says it was cut, and it is the only one that does. */
+    CHECK_U64(times_in(body, "\"truncated\":\"true\""), 1);
+
+    /* And the agent said which one it was. */
+    CHECK(agent_said(&e, "sent with", "prod/api-0/app"));
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* When the message cannot give up what the entry is over by, the largest
+ * lifted field is left out, whole: a JSON line whose bulk is one member that
+ * is not its message arrives with its message, its other members and the
+ * label that says it was cut. A lifted value is a kilobyte at most unless
+ * parse.json.max_field_bytes says otherwise, which here it does. */
+static void scenario_gcp_leaves_out_a_field_too_large_to_send(void)
+{
+    /* Wherever the field would have gone: into the payload, or -- named in
+     * label_fields -- among the entry's labels. */
+    for (int as_label = 0; as_label < 2; as_label++) {
+        env e;
+        env_init(&e);
+
+        gcp_stubs g;
+        gcp_stubs_start(&g, &e, 200);
+
+        char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+        env_config(&e,
+                   "input:\n"
+                   "  start_position: beginning\n"
+                   "  max_line_bytes: 1MB\n"
+                   "  max_record_bytes: 1MB\n"
+                   "parse:\n"
+                   "  json:\n"
+                   "    max_field_bytes: 512KB\n"
+                   "sinks:\n"
+                   "  - name: gcp\n"
+                   "    type: cloud_logging\n"
+                   "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+                   "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+                   "    batch_timeout: 100ms\n"
+                   "%s"
+                   "routes:\n"
+                   "  - { match: {}, sinks: [gcp] }\n",
+                   g.api_port, g.meta_port, as_label ? "    label_fields: [blob]\n" : "");
+        env_start_config(&e);
+
+        enum { BLOB = 290000 };
+        static char line[BLOB + 128];
+        size_t n = (size_t)snprintf(line, sizeof(line), "{\"msg\":\"small one\",\"blob\":\"");
+        memset(line + n, 'b', BLOB);
+        n += BLOB;
+        n += (size_t)snprintf(line + n, sizeof(line) - n, "\",\"keep\":\"yes\"}");
+        append_long_cri(log, line, n);
+
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+        CHECK(it_wait_metric(e.port, "logagent_gcp_entries_cut_total{sink=\"gcp\"}", 1, 5000));
+
+        static char body[512 * 1024];
+        CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+        CHECK(strstr(body, "small one") != nullptr);
+        CHECK(strstr(body, "\"keep\":\"yes\"") != nullptr);
+        CHECK(strstr(body, "bbbbbbbb") == nullptr);
+        CHECK(strstr(body, "\"truncated\":\"true\"") != nullptr);
+        CHECK(agent_said(&e, "1 field(s) left out", "prod/api-0/app"));
+
+        env_stop(&e);
+        gcp_stubs_stop(&g);
+        free(log);
+        env_done(&e);
+    }
+}
+
+/* What nothing makes fit is dropped here, and named, rather than refused
+ * there for the whole batch to learn of. A request whose path alone is past
+ * the limit is such an entry: the path is the httpRequest's, which is neither
+ * the message nor a field of the payload. Its neighbour arrives. */
+static void scenario_gcp_drops_what_cannot_be_made_to_fit(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_line_bytes: 1MB\n"
+               "  max_record_bytes: 1MB\n"
+               "parse:\n"
+               "  json:\n"
+               "    max_field_bytes: 512KB\n"
+               "sinks:\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [gcp] }\n",
+               g.api_port, g.meta_port);
+    env_start_config(&e);
+
+    enum { PATH = 300000 };
+    static char line[PATH + 128];
+    size_t      n =
+        (size_t)snprintf(line, sizeof(line), "{\"method\":\"GET\",\"status\":200,\"path\":\"/");
+    memset(line + n, 'p', PATH);
+    n += PATH;
+    n += (size_t)snprintf(line + n, sizeof(line) - n, "\"}");
+    append_long_cri(log, line, n);
+    it_append_cri(log, TS, "stdout", "F", "the one after");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"too_large\"}", 1,
+                         5000));
+    unsigned long long cut = 1;
+    CHECK(it_metric(e.port, "logagent_gcp_entries_cut_total{sink=\"gcp\"}", &cut));
+    CHECK_U64(cut, 0);
+
+    static char body[512 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "the one after") != nullptr);
+    CHECK(agent_said(&e, "dropping a", "prod/api-0/app"));
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -5510,8 +5670,8 @@ static void scenario_gcp_says_once_what_entries_share(void)
  * container, so both are described by the request and write neither their
  * log nor their resource: one whose stored size is inside the limit, and one
  * three hundred bytes longer, whose written size is inside it and whose
- * stored size is not. The first is sent; the second is dropped here and named,
- * rather than refused there. */
+ * stored size is not. The first is sent as it is; the second is cut to fit
+ * and says so, rather than being refused there. */
 static void scenario_gcp_size_limit_counts_what_the_request_says(void)
 {
     env e;
@@ -5540,14 +5700,21 @@ static void scenario_gcp_size_limit_counts_what_the_request_says(void)
     it_append_cri(log, TS, "stdout", "F", over);
     it_append_cri(log, TS, "stdout", "F", "after the big ones");
 
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 10000));
-    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"too_large\"}", 1,
-                         5000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 4, 10000));
 
-    unsigned long long sent = 0;
+    unsigned long long cut = 0, dropped = 1;
     it_sleep_ms(300);
-    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
-    CHECK_U64(sent, 3);
+    CHECK(it_metric(e.port, "logagent_gcp_entries_cut_total{sink=\"gcp\"}", &cut));
+    CHECK_U64(cut, 1);
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"too_large\"}",
+                    &dropped));
+    CHECK_U64(dropped, 0);
+
+    /* The one that was cut is the one that was over: every 'f' is there. */
+    static char body[1024 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    CHECK_U64(times_in(body, "f") >= 3589, 1);
+    CHECK_U64(times_in(body, "\"truncated\":\"true\""), 1);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -6352,6 +6519,165 @@ static void scenario_gcp_partial_success_under_a_400(void)
     unsigned long long sent = 0;
     CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
     CHECK_U64(sent, 2);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* A partial failure wears the status of one refused entry, and that need not
+ * be 400. Under a 403 it is still a write of everything not listed: taken
+ * for a credential to be renewed, the batch was sent again, written again
+ * and answered again, for as long as the agent ran. */
+static void scenario_gcp_partial_success_under_a_403(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 403);
+    it_stub_set_reply(&g.api,
+                      "{\"error\":{\"code\":7,\"message\":\"some entries could not be written\","
+                      "\"details\":[{\"@type\":\"type.googleapis.com/"
+                      "google.logging.v2.WriteLogEntriesPartialErrors\","
+                      "\"logEntryErrors\":{\"1\":{\"code\":7,\"message\":\"not this log\"},"
+                      "\"2\":{\"code\":7,\"message\":\"nor this one\"}}}]}}");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    write_lines(log, 4, "two of these will be refused");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 2, 10000));
+    unsigned long long sent = 0;
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
+    CHECK_U64(sent, 2);
+    it_sleep_ms(600);
+    CHECK(it_stub_requests(&g.api) == 1); /* settled, not sent again */
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* The list of refused entries may be long: a batch is up to a thousand, and
+ * each one refused is named, with a sentence. Six hundred of eight hundred
+ * here, in three hundred kilobytes of answer, and the two hundred that were
+ * written are counted as written. An answer past what the sink reads is one
+ * it cannot count from. */
+static void scenario_gcp_counts_a_long_list_of_refusals(void)
+{
+    enum { SENT = 800, REFUSED = 600, SENTENCE = 440 };
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 400);
+
+    buf reply = BUF_INIT;
+    CHECK(buf_puts(&reply, "{\"error\":{\"code\":3,\"message\":\"some entries could not be "
+                           "written\",\"details\":[{\"@type\":\"type.googleapis.com/"
+                           "google.logging.v2.WriteLogEntriesPartialErrors\","
+                           "\"logEntryErrors\":{") == 0);
+    static char sentence[SENTENCE + 1];
+    memset(sentence, 'w', SENTENCE);
+    for (int i = 0; i < REFUSED; i++)
+        CHECK(buf_printf(&reply, "%s\"%d\":{\"code\":3,\"message\":\"%s\"}", i ? "," : "", i + 1,
+                         sentence) == 0);
+    CHECK(buf_puts(&reply, "}}]}}") == 0 && buf_putc(&reply, '\0') == 0);
+    CHECK(reply.len > 256 * 1024 && reply.len < 500 * 1024);
+    it_stub_set_reply(&g.api, reply.p);
+
+    /* Written before the agent starts, so that they are one batch. */
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, SENT, "partly refused");
+    gcp_config(&e, &g, "    batch_entries: 1000\n");
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", REFUSED, 15000));
+    it_sleep_ms(300);
+    unsigned long long sent = 0, dropped = 0;
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
+    CHECK_U64(sent, SENT - REFUSED);
+    CHECK_U64(dropped, REFUSED);
+    CHECK(it_stub_requests(&g.api) == 1);
+
+    buf_free(&reply);
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* A call that was cut short or collided with another on its way says nothing
+ * about the entries: 499 and 409 are held and sent again, as a 503 is. */
+static void scenario_gcp_retries_a_409_and_a_499(void)
+{
+    static const int STATUS[] = { 409, 499 };
+    for (size_t i = 0; i < _Countof(STATUS); i++) {
+        env e;
+        env_init(&e);
+
+        gcp_stubs g;
+        gcp_stubs_start(&g, &e, STATUS[i]);
+
+        char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+        gcp_config(&e, &g, "");
+        env_start_config(&e);
+
+        write_lines(log, 3, "this has to survive it");
+        CHECK(it_stub_wait_requests(&g.api, 2, 10000));
+
+        unsigned long long sent = 1, dropped = 1;
+        CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
+        CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
+        CHECK_U64(sent, 0);
+        CHECK_U64(dropped, 0);
+
+        it_stub_respond(&g.api, 200);
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 20000));
+
+        env_stop(&e);
+        gcp_stubs_stop(&g);
+        free(log);
+        env_done(&e);
+    }
+}
+
+/* An answer too long to read is still an answer. A 400 whose body is past
+ * what the sink will take in settles the batch -- as refused, which the
+ * status says and the unread list would have said entry by entry -- where a
+ * failed transfer to be tried again was the same batch, the same 400 and
+ * the same body for as long as the agent ran, with everything behind it
+ * waiting. The lines written afterwards are what shows the sink moved on. */
+static void scenario_gcp_settles_an_answer_too_long_to_read(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 400);
+    it_stub_reply_bytes(&g.api, 3u * 1024 * 1024 / 2);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    write_lines(log, 3, "refused, at length");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"rejected\"}", 3,
+                         10000));
+    it_sleep_ms(600);
+    CHECK(it_stub_requests(&g.api) == 1);
+    CHECK(agent_said(&e, "too long to read", "HTTP 400"));
+
+    it_stub_reply_bytes(&g.api, 0);
+    it_stub_respond(&g.api, 200);
+    write_lines(log, 2, "and after it");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -16395,7 +16721,7 @@ static bool pb_double_is(const pb_field *f, double want)
 
 /* The request the stub last captured. Static because it is up to nine
  * megabytes in production and a scenario's stack is not. */
-static char  g_pb_body[256 * 1024];
+static char  g_pb_body[512 * 1024];
 static size_t g_pb_len;
 
 static bool grpc_last_request(const it_stub *api)
@@ -16491,6 +16817,61 @@ static void grpc_gcp_config(env *e, const grpc_gcp *gg, const char *extra)
                "routes:\n"
                "  - { match: {}, sinks: [gcp] }\n",
                gg->api_port, gg->g.meta_port, extra);
+}
+
+/* A line as long as a line may be is an entry longer than an entry may be:
+ * the two limits are the same figure, and the entry has an envelope. It
+ * arrives, short by what it was over, with the label that says so -- here
+ * over gRPC, where the message is a field of the entry and the label an
+ * entry of its map. The line is under max_line_bytes, so nothing upstream
+ * marked it: the label is the sink's own. */
+static void scenario_gcp_grpc_cuts_a_line_at_the_limit(void)
+{
+    /* As text, and as a JSON line whose message is nearly all of it: the
+     * message is then a member of the payload's struct, beside the others. */
+    for (int as_json = 0; as_json < 2; as_json++) {
+        env e;
+        env_init(&e);
+
+        grpc_gcp gg;
+        grpc_gcp_start(&gg, &e);
+
+        char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+        grpc_gcp_config(&e, &gg, "");
+        env_start_config(&e);
+
+        enum { LONG = 262000 };
+        static char line[LONG];
+        memset(line, 'x', sizeof(line));
+        if (as_json) {
+            static const char head[] = "{\"kept\":\"yes\",\"msg\":\"";
+            memcpy(line, head, sizeof(head) - 1);
+            memcpy(line + sizeof(line) - 2, "\"}", 2);
+        }
+        append_long_cri(log, line, sizeof(line));
+
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+        CHECK(it_wait_metric(e.port, "logagent_gcp_entries_cut_total{sink=\"gcp\"}", 1, 5000));
+        unsigned long long dropped = 1;
+        CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"too_large\"}",
+                        &dropped));
+        CHECK_U64(dropped, 0);
+
+        CHECK(grpc_last_request(&gg.api));
+        pb_field entry, payload, mark;
+        CHECK(grpc_entry(0, &entry));
+        CHECK(entry.len <= 256 * 1024);
+        /* text_payload is 3 and json_payload 6; either way it is nearly all
+         * of the entry, and nearly all of what an entry may be. */
+        CHECK(pb_first(entry.data, entry.len, as_json ? 6 : 3, &payload));
+        CHECK(payload.len < LONG && payload.len > 255 * 1024);
+        CHECK(grpc_entry_label(&entry, "truncated", &mark) && pb_str_is(&mark, "true"));
+
+        env_stop(&e);
+        grpc_gcp_stop(&gg);
+        free(log);
+        env_done(&e);
+    }
 }
 
 /* ------------------------------------------------------------ otlp sink -- */
@@ -17421,6 +17802,44 @@ static void scenario_otlp_grpc_status_policy(void)
     free(log);
 }
 
+/* A stream that ends with no grpc-status is not an answer: the receiver did
+ * not say the batch was bad, something between here and it ended the call.
+ * The batch is held and sent again -- it is not on OTLP's list of statuses
+ * to drop for, because it is not a status. */
+static void scenario_otlp_grpc_holds_a_batch_that_got_no_status(void)
+{
+    for (int trailers_only = 0; trailers_only < 2; trailers_only++) {
+        env e;
+        env_init(&e);
+        it_stub stub;
+        int     port = g_next_port++;
+        char    dir[512];
+        snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
+        CHECK(it_mkdirs(dir) == 0);
+        CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
+        it_stub_grpc_trailers_only(&stub, trailers_only != 0);
+        it_stub_grpc_reply(&stub, -1, nullptr, 0);
+
+        char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+        otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n");
+        env_start_config(&e);
+
+        write_lines(log, 2, "nobody said no");
+        CHECK(it_stub_wait_requests(&stub, 2, 20000));
+        unsigned long long dropped = 1;
+        CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
+        CHECK_U64(dropped, 0);
+
+        it_stub_grpc_reply(&stub, 0, nullptr, 0);
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 25000));
+
+        env_stop(&e);
+        it_stub_stop(&stub);
+        free(log);
+        env_done(&e);
+    }
+}
+
 /* UNAUTHENTICATED with literal headers: held and retried, as over HTTP.
  * There is no Secret to re-read, and that used to be the difference between
  * holding the batch and losing it. */
@@ -18060,6 +18479,98 @@ static void scenario_grpc_gcp_drops_and_retries(void)
     it_stub_grpc_reply(&gg.api, 0, nullptr, 0);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 20000));
 
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
+/* CANCELLED and ABORTED are about the call and not the entries -- a proxy
+ * that let go of the stream, a backend going down under it -- and what they
+ * were said of is held and sent again. */
+static void scenario_grpc_gcp_holds_what_was_cut_short(void)
+{
+    static const int CODE[] = { 1 /* CANCELLED */, 10 /* ABORTED */ };
+    for (size_t i = 0; i < _Countof(CODE); i++) {
+        env e;
+        env_init(&e);
+        grpc_gcp gg;
+        grpc_gcp_start(&gg, &e);
+        it_stub_grpc_reply(&gg.api, CODE[i], nullptr, 0);
+
+        char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+        grpc_gcp_config(&e, &gg, "");
+        env_start_config(&e);
+
+        write_lines(log, 2, "come back later");
+        CHECK(it_wait_metric(e.port, "logagent_gcp_retries_total{sink=\"gcp\"}", 1, 10000));
+        unsigned long long dropped = 1;
+        CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
+        CHECK_U64(dropped, 0);
+
+        it_stub_grpc_reply(&gg.api, 0, nullptr, 0);
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 20000));
+
+        env_stop(&e);
+        grpc_gcp_stop(&gg);
+        free(log);
+        env_done(&e);
+    }
+}
+
+/* The list of refused entries may be long: a batch is up to a thousand, and
+ * each one refused is named. Six hundred of eight hundred, here -- some
+ * thirty kilobytes of status details -- and the two hundred that were
+ * written are counted as written. With room for eight kilobytes of details
+ * the list was not read, and a batch refused in part was counted as refused
+ * whole. */
+static void scenario_grpc_gcp_counts_a_long_list_of_refusals(void)
+{
+    enum { SENT = 800, REFUSED = 600 };
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    buf detail = BUF_INIT;
+    pb_int32(&detail, 1, 3);
+    pb_string(&detail, 2, "some entries could not be written");
+    size_t any;
+    pb_begin_big(&detail, 3, &any);
+    pb_string(&detail, 1, "type.googleapis.com/google.logging.v2.WriteLogEntriesPartialErrors");
+    size_t val;
+    pb_begin_big(&detail, 2, &val);
+    for (int i = 0; i < REFUSED; i++) {
+        size_t ent, st;
+        pb_begin(&detail, 1, &ent);
+        pb_int32(&detail, 1, i + 1);
+        pb_begin(&detail, 2, &st);
+        pb_int32(&detail, 1, 3);
+        pb_string(&detail, 2, "an entry the service would not take");
+        pb_end(&detail, st);
+        pb_end(&detail, ent);
+    }
+    pb_end_big(&detail, val);
+    pb_end_big(&detail, any);
+    CHECK(detail.len > 24 * 1024 && detail.len < 47 * 1024);
+    it_stub_grpc_reply(&gg.api, GRPC_INVALID_ARGUMENT, detail.p, detail.len);
+
+    /* Written before the agent starts, so that they are one batch. */
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, SENT, "partly refused");
+    grpc_gcp_config(&e, &gg, "    batch_entries: 1000\n");
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", REFUSED, 15000));
+    it_sleep_ms(300);
+    unsigned long long sent = 0, dropped = 0;
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
+    CHECK_U64(sent, SENT - REFUSED);
+    CHECK_U64(dropped, REFUSED);
+    CHECK(it_stub_requests(&gg.api) == 1);
+
+    buf_free(&detail);
     env_stop(&e);
     grpc_gcp_stop(&gg);
     free(log);
@@ -19315,8 +19826,19 @@ int main(int argc, char **argv)
     test_run("cloud logging indexes label_fields", scenario_gcp_label_fields);
     test_run("cloud logging severity vocabulary", scenario_gcp_severity_vocabulary);
     test_run("cloud logging records what it had to do", scenario_gcp_record_markers);
-    test_run("cloud logging drops an oversized entry",
-             scenario_gcp_drops_an_oversized_entry);
+    test_run("cloud logging cuts an oversized entry to fit",
+             scenario_gcp_cuts_an_oversized_entry_to_fit);
+    test_run("cloud logging leaves out a field too large to send",
+             scenario_gcp_leaves_out_a_field_too_large_to_send);
+    test_run("cloud logging drops what cannot be made to fit",
+             scenario_gcp_drops_what_cannot_be_made_to_fit);
+    test_run("cloud logging partial success under a 403",
+             scenario_gcp_partial_success_under_a_403);
+    test_run("cloud logging retries a 409 and a 499", scenario_gcp_retries_a_409_and_a_499);
+    test_run("cloud logging counts a long list of refusals",
+             scenario_gcp_counts_a_long_list_of_refusals);
+    test_run("cloud logging settles an answer too long to read",
+             scenario_gcp_settles_an_answer_too_long_to_read);
     test_run("cloud logging writes its numbers digit for digit",
              scenario_gcp_writes_its_numbers_digit_for_digit);
     test_run("cloud logging says once what its entries share",
@@ -19381,6 +19903,8 @@ int main(int argc, char **argv)
     test_run("otlp over grpc plain", scenario_otlp_grpc_plain);
     test_run("otlp over grpc headers", scenario_otlp_grpc_headers);
     test_run("otlp over grpc status policy", scenario_otlp_grpc_status_policy);
+    test_run("otlp over grpc holds a batch that got no status",
+             scenario_otlp_grpc_holds_a_batch_that_got_no_status);
     test_run("otlp over grpc holds unauthenticated with literal headers",
              scenario_otlp_grpc_holds_unauthenticated_with_literal_headers);
     test_run("cloud logging over grpc delivers", scenario_grpc_gcp_delivers);
@@ -19397,6 +19921,12 @@ int main(int argc, char **argv)
     test_run("cloud logging over grpc partial success", scenario_grpc_gcp_partial_success);
     test_run("cloud logging over grpc refreshes the token", scenario_grpc_gcp_refreshes_token);
     test_run("cloud logging over grpc drops and retries", scenario_grpc_gcp_drops_and_retries);
+    test_run("cloud logging over grpc cuts a line at the limit",
+             scenario_gcp_grpc_cuts_a_line_at_the_limit);
+    test_run("cloud logging over grpc holds what was cut short",
+             scenario_grpc_gcp_holds_what_was_cut_short);
+    test_run("cloud logging over grpc counts a long list of refusals",
+             scenario_grpc_gcp_counts_a_long_list_of_refusals);
     test_run("transport comparison", scenario_transport_comparison);
     test_run("grpc round trip", scenario_grpc_round_trip);
     test_run("grpc status with details", scenario_grpc_status_with_details);

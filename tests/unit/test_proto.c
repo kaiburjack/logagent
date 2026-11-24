@@ -639,6 +639,22 @@ static void test_field_number_ceiling(void)
 /* A grpc-status is digits and nothing else. What is not -- nothing at all,
  * words, a number no status has -- must not come out as the zero that means
  * the batch was taken. */
+/* What Cloud Logging's sink sends again and what it gives up on. The ones
+ * about the moment, the credential and the call are held; the ones about the
+ * request are final. */
+static void test_grpc_codes_to_send_again(void)
+{
+    static const int AGAIN[] = { GRPC_UNAVAILABLE,     GRPC_DEADLINE_EXCEEDED, GRPC_RESOURCE_EXHAUSTED,
+                                 GRPC_INTERNAL,        GRPC_UNKNOWN,           GRPC_UNAUTHENTICATED,
+                                 GRPC_PERMISSION_DENIED, GRPC_CANCELLED,       GRPC_ABORTED };
+    static const int FINAL[] = { GRPC_INVALID_ARGUMENT, GRPC_NOT_FOUND, GRPC_FAILED_PRECONDITION,
+                                 GRPC_OUT_OF_RANGE,     GRPC_UNIMPLEMENTED };
+    for (size_t i = 0; i < _Countof(AGAIN); i++)
+        CHECK(grpc_code_retryable(AGAIN[i]));
+    for (size_t i = 0; i < _Countof(FINAL); i++)
+        CHECK(!grpc_code_retryable(FINAL[i]));
+}
+
 static void test_grpc_status(void)
 {
     int code = -1;
@@ -656,6 +672,7 @@ static void test_grpc_status(void)
 
 void suite_proto(void)
 {
+    test_run("proto/grpc-codes-to-send-again", test_grpc_codes_to_send_again);
     test_run("proto/grpc-status", test_grpc_status);
     test_run("proto/field-number-ceiling", test_field_number_ceiling);
     test_run("proto/varint", test_varint);

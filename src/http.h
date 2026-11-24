@@ -37,6 +37,13 @@ typedef struct {
     size_t      body_len;
     const char *error; /* why ok is false */
 
+    /* Only with ok false: the server did answer, with `status`, and its body
+     * was longer than max_response_bytes. What it said is lost; that it said
+     * it, and with which status, is not. A caller for whom the same request
+     * would get the same answer again must not take this for a request that
+     * may simply be sent again -- it would be, for ever. */
+    bool oversize;
+
     /* From a Retry-After header, in milliseconds; 0 when absent. A server that
      * tells us when to come back knows better than our backoff curve. */
     uint64_t retry_after_ms;

@@ -124,6 +124,11 @@ static constexpr unsigned GCP_MAX_REQUEST = CLOUD_LOGGING_MAX_REQUEST;
  * escaping can double a line of control characters, so it is checked. */
 static constexpr unsigned GCP_MAX_ENTRY = 256u * 1024;
 
+/* The longest answer that is read. A write that refuses entries names each
+ * of them, with a sentence, and a batch is up to a thousand: a megabyte is
+ * every one of them refused with a kilobyte of reason. */
+static constexpr unsigned GCP_MAX_RESPONSE = 1024u * 1024;
+
 /* Encoding stops adding entries once the body reaches this, so a batch can
  * never encode past the request ceiling: what can still follow is one entry
  * (capped at GCP_MAX_ENTRY) plus separators. */
@@ -165,6 +170,15 @@ typedef enum {
     GCP_TRANSPORT_REST = 0,
     GCP_TRANSPORT_GRPC,
 } gcp_transport;
+
+/* How an entry that is over the API's size limit as it stands is encoded
+ * again; see fit_entry(). All zero, it asks for nothing. */
+typedef struct {
+    bool       cut;      /* the entry is being made to fit, and says so */
+    size_t     msg_len;  /* how much of the message is sent */
+    field_mask left_out; /* lifted fields that are not sent */
+    unsigned   fields_out;
+} gcp_fit;
 
 typedef struct {
     sink         base;
@@ -306,7 +320,20 @@ typedef struct {
      * only when nulls are lifted at all; otherwise it is a string that
      * spells one, and rendering it as a null would invent it. */
     bool    lift_nulls;
+
+    gcp_fit fit;
+    /* How many bytes of body the message took in the entry encoded last:
+     * what fit_entry() measures a cut by. */
+    size_t  msg_enc;
+    metric *m_cut;
 } gcp_sink;
+
+/* How much of a record's message its entry carries: all of it, unless the
+ * entry is being made to fit. */
+static size_t msg_sent(const gcp_sink *gs, const record *r)
+{
+    return gs->fit.cut ? utf8_cut(r->msg, r->msg_len, gs->fit.msg_len) : r->msg_len;
+}
 
 static bool is_grpc(const gcp_sink *gs)
 {
@@ -668,10 +695,10 @@ typedef struct {
     char        val[16];
 } gcp_marker;
 
-static unsigned entry_markers(const record *r, gcp_marker *out)
+static unsigned entry_markers(const record *r, bool cut, gcp_marker *out)
 {
     unsigned n = 0;
-    if (r->truncated) {
+    if (r->truncated || cut) {
         out[n].key = RECORD_MARK_TRUNCATED;
         str_copy(out[n].val, sizeof(out[n].val), "true");
         n++;
@@ -699,7 +726,7 @@ static int encode_labels(gcp_sink *gs, buf *b, const record *r, field_mask mask)
     unsigned          idx = 0;
 
     gcp_marker mk[GCP_MAX_MARKERS];
-    unsigned   nmk = entry_markers(r, mk);
+    unsigned   nmk = entry_markers(r, gs->fit.cut, mk);
 
     if (gs->lbl_memo.len == 0 && !field_mask_any(mask) && nmk == 0)
         return 0;
@@ -811,12 +838,13 @@ static bool name_already_sent(const record *r, field_mask consumed, unsigned idx
  * `consumed` names the fields httpRequest already carries. They are left out
  * rather than repeated: the raw line is still the message, so nothing is
  * lost, and an access log entry is not paid for twice on a billed API. */
-static int encode_payload(buf *b, const record *r, field_mask consumed, bool lift_nulls)
+static int encode_payload(gcp_sink *gs, buf *b, const record *r, field_mask consumed)
 {
     record_field_iter it;
     log_field         f;
-    unsigned          idx  = 0;
-    bool              left = false;
+    unsigned          idx        = 0;
+    bool              left       = false;
+    bool              lift_nulls = gs->lift_nulls;
 
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
         if (field_mask_get(consumed, idx))
@@ -825,16 +853,21 @@ static int encode_payload(buf *b, const record *r, field_mask consumed, bool lif
         break;
     }
 
+    size_t at = b->len + (left ? sizeof("\"jsonPayload\":{\"message\":") - 1
+                               : sizeof("\"textPayload\":") - 1);
     if (!left) {
-        if (buf_puts_lit(b, "\"textPayload\":") != 0)
+        if (buf_puts_lit(b, "\"textPayload\":") != 0 ||
+            put_json_str(b, r->msg, msg_sent(gs, r)) != 0)
             return -1;
-        return put_json_str(b, r->msg, r->msg_len);
+        gs->msg_enc = b->len - at;
+        return 0;
     }
 
     if (buf_puts_lit(b, "\"jsonPayload\":{\"message\":") != 0)
         return -1;
-    if (put_json_str(b, r->msg, r->msg_len) != 0)
+    if (put_json_str(b, r->msg, msg_sent(gs, r)) != 0)
         return -1;
+    gs->msg_enc = b->len - at;
 
     idx = 0;
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
@@ -1221,7 +1254,7 @@ static int encode_labels_pb(gcp_sink *gs, buf *b, const record *r, field_mask ma
         return -1;
 
     gcp_marker mk[GCP_MAX_MARKERS];
-    unsigned   nmk = entry_markers(r, mk);
+    unsigned   nmk = entry_markers(r, gs->fit.cut, mk);
     for (unsigned i = 0; i < nmk; i++)
         if (pb_map_entry_str(b, PB_ENTRY_LABELS, mk[i].key, mk[i].val) != 0)
             return -1;
@@ -1237,12 +1270,13 @@ static int encode_labels_pb(gcp_sink *gs, buf *b, const record *r, field_mask ma
     return 0;
 }
 
-static int encode_payload_pb(buf *b, const record *r, field_mask consumed, bool lift_nulls)
+static int encode_payload_pb(gcp_sink *gs, buf *b, const record *r, field_mask consumed)
 {
     record_field_iter it;
     log_field         f;
-    unsigned          idx  = 0;
-    bool              left = false;
+    unsigned          idx        = 0;
+    bool              left       = false;
+    bool              lift_nulls = gs->lift_nulls;
 
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
         if (field_mask_get(consumed, idx))
@@ -1251,16 +1285,23 @@ static int encode_payload_pb(buf *b, const record *r, field_mask consumed, bool 
         break;
     }
 
-    if (!left)
-        return put_text_pb(b, PB_ENTRY_TEXT_PAYLOAD, r->msg, (uint32_t)r->msg_len);
+    size_t at = b->len;
+    if (!left) {
+        if (put_text_pb(b, PB_ENTRY_TEXT_PAYLOAD, r->msg, (uint32_t)msg_sent(gs, r)) != 0)
+            return -1;
+        gs->msg_enc = b->len - at;
+        return 0;
+    }
 
     /* An entry's payload and the entry itself are the two children that are
      * reliably past 127 bytes; everything smaller keeps the one-byte form. */
     size_t m;
     if (pb_begin_big(b, PB_ENTRY_JSON_PAYLOAD, &m) != 0)
         return -1;
-    if (encode_text_field_pb(b, "message", 7, r->msg, (uint32_t)r->msg_len) != 0)
+    at = b->len;
+    if (encode_text_field_pb(b, "message", 7, r->msg, (uint32_t)msg_sent(gs, r)) != 0)
         return -1;
+    gs->msg_enc = b->len - at;
 
     idx = 0;
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
@@ -1321,10 +1362,15 @@ static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r)
         return -1;
 
     field_mask labelled = label_field_mask(gs, r);
+    field_mask elsewhere = field_mask_or(consumed, labelled);
+    if (gs->fit.cut) {
+        labelled  = field_mask_without(labelled, gs->fit.left_out);
+        elsewhere = field_mask_or(elsewhere, gs->fit.left_out);
+    }
     if (encode_labels_pb(gs, b, r, labelled) != 0)
         return -1;
 
-    if (encode_payload_pb(b, r, field_mask_or(consumed, labelled), gs->lift_nulls) != 0)
+    if (encode_payload_pb(gs, b, r, elsewhere) != 0)
         return -1;
     return pb_end_big(b, m);
 }
@@ -1519,12 +1565,16 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
      * It may also be part of the request above -- asking for response_code
      * as a label and having it as httpRequest.status are both true, and
      * neither is the other's answer. */
-    field_mask labelled = label_field_mask(gs, r);
+    field_mask labelled  = label_field_mask(gs, r);
+    field_mask elsewhere = field_mask_or(consumed, labelled);
+    if (gs->fit.cut) {
+        labelled  = field_mask_without(labelled, gs->fit.left_out);
+        elsewhere = field_mask_or(elsewhere, gs->fit.left_out);
+    }
     if (encode_labels(gs, b, r, labelled) != 0)
         return -1;
 
-    if (buf_puts_lit(b, ",") != 0 ||
-        encode_payload(b, r, field_mask_or(consumed, labelled), gs->lift_nulls) != 0)
+    if (buf_puts_lit(b, ",") != 0 || encode_payload(gs, b, r, elsewhere) != 0)
         return -1;
     return buf_puts_lit(b, "}");
 }
@@ -1655,6 +1705,108 @@ static bool encode_gave_up(gcp_sink *gs, uint32_t written, uint32_t from)
     return false;
 }
 
+/* One entry onto the body, with the comma JSON wants before every entry but
+ * the first. */
+static int encode_one(gcp_sink *gs, const record *r, bool first)
+{
+    if (is_grpc(gs))
+        return encode_entry_pb(gs, &gs->body, r);
+    if (!first && buf_puts_lit(&gs->body, ",") != 0)
+        return -1;
+    return encode_entry(gs, &gs->body, r);
+}
+
+/* The largest lifted field still being sent is left out. How long it was, or
+ * nothing when there is none. */
+static uint32_t leave_out_largest(gcp_sink *gs, const record *r)
+{
+    record_field_iter it;
+    log_field         f;
+    unsigned          idx = 0, at = 0;
+    uint32_t          most = 0;
+    for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
+        if (idx >= PARSE_MAX_FIELDS || f.val_len <= most ||
+            field_mask_get(gs->fit.left_out, idx))
+            continue;
+        most = f.val_len;
+        at   = idx;
+    }
+    if (!most)
+        return 0;
+    field_mask_set(&gs->fit.left_out, at);
+    gs->fit.fields_out++;
+    return most;
+}
+
+/* An entry that is over the API's limit as it stands is made to fit, and
+ * marked as cut the way a line over input.max_line_bytes is. A line at
+ * input.max_line_bytes is the ordinary case: the limit a line is read to and
+ * the limit an entry may be are the same figure, so every such line is over
+ * by its envelope, and a container that writes one is a container whose
+ * longest lines are exactly the ones that never arrive.
+ *
+ * What gives way is whatever loses least. The message, when it took more
+ * bytes than the entry is over by: it keeps the share of itself those bytes
+ * leave, measured in what it encoded to and not in what it is, since a
+ * control byte is six characters of JSON. Otherwise lifted fields, the
+ * largest first and each one whole -- a value cut in the middle is a number
+ * or an object that no longer is one -- until they hold what the entry is
+ * over by, and the message for whatever they do not. Each round encodes the
+ * entry again and measures it, so an estimate that fell short -- the escapes
+ * were all at the front, the field was said in the request and not in the
+ * payload -- is corrected by the next.
+ *
+ * 1 when it fits now, 0 when nothing made it fit -- what is left is an
+ * entry whose labels or request are too large on their own -- and -1 when
+ * there was no memory to encode it with. */
+static int fit_entry(gcp_sink *gs, const record *r, size_t before, bool first, size_t *entry_len)
+{
+    enum { ROUNDS = 8 };
+    /* The mark that says it was cut, which the entry as it stood did not
+     * carry, and the rounding of the share. */
+    static constexpr size_t MARK = 128;
+    size_t was = *entry_len;
+    int    rc  = 0;
+
+    gs->fit = (gcp_fit){ .cut = true, .msg_len = r->msg_len };
+    for (int round = 0; round < ROUNDS && *entry_len > GCP_MAX_ENTRY; round++) {
+        size_t over = *entry_len - GCP_MAX_ENTRY + MARK;
+        if (!gs->fit.msg_len || gs->msg_enc <= over) {
+            size_t   saved = 0;
+            uint32_t one;
+            while (saved < over && (one = leave_out_largest(gs, r)) != 0)
+                saved += one;
+            if (!saved && !gs->fit.msg_len)
+                break; /* nothing is left that could give way */
+            over = saved < over ? over - saved : 0;
+        }
+        if (over && gs->fit.msg_len) {
+            uint64_t share = gs->msg_enc > over
+                                 ? (uint64_t)gs->fit.msg_len * (gs->msg_enc - over) / gs->msg_enc
+                                 : 0;
+            gs->fit.msg_len = utf8_cut(r->msg, r->msg_len, (size_t)share);
+        }
+        gs->body.len = before;
+        if (encode_one(gs, r, first) != 0) {
+            rc = -1;
+            break;
+        }
+        *entry_len = gs->body.len - before + gs->unsaid;
+    }
+    if (rc == 0 && *entry_len <= GCP_MAX_ENTRY) {
+        rc = 1;
+        metric_inc(gs->m_cut);
+        log_warn("sink %s: an entry from %s/%s/%s is %zu bytes and the limit is %u; sent with "
+                 "%zu of its message's %zu bytes and %u field(s) left out",
+                 gs->base.name, or_empty(r->src->pod.namespace_), or_empty(r->src->pod.pod),
+                 or_empty(r->src->pod.container), was, GCP_MAX_ENTRY,
+                 utf8_cut(r->msg, r->msg_len, gs->fit.msg_len), (size_t)r->msg_len,
+                 gs->fit.fields_out);
+    }
+    gs->fit = (gcp_fit){ 0 };
+    return rc;
+}
+
 static bool encode_batch(gcp_sink *gs)
 {
     buf_reset(&gs->body);
@@ -1688,22 +1840,21 @@ static bool encode_batch(gcp_sink *gs)
             break;
         }
 
-        if (is_grpc(gs)) {
-            if (encode_entry_pb(gs, &gs->body, gs->recs[i]) != 0)
-                return encode_gave_up(gs, written, i);
-        } else {
-            if (written && buf_puts_lit(&gs->body, ",") != 0)
-                return encode_gave_up(gs, written, i);
-            if (encode_entry(gs, &gs->body, gs->recs[i]) != 0)
-                return encode_gave_up(gs, written, i);
-        }
+        if (encode_one(gs, gs->recs[i], written == 0) != 0)
+            return encode_gave_up(gs, written, i);
 
-        /* An entry the server would reject on size is dropped here instead,
-         * where we can say which one it was. Sending it would cost the whole
-         * batch a round trip to learn the same thing. Its size is what it
-         * wrote plus what it left for the request to say. */
+        /* An entry the server would reject on size is made to fit, and one
+         * that cannot be is dropped here, where we can say which one it
+         * was. Sending it would cost the whole batch a round trip to learn
+         * the same thing. Its size is what it wrote plus what it left for
+         * the request to say. */
         size_t entry_len = gs->body.len - before + gs->unsaid;
-        if (entry_len > GCP_MAX_ENTRY) {
+        int    fits      = entry_len <= GCP_MAX_ENTRY
+                               ? 1
+                               : fit_entry(gs, gs->recs[i], before, written == 0, &entry_len);
+        if (fits < 0)
+            return encode_gave_up(gs, written, i);
+        if (!fits) {
             log_warn("sink %s: dropping a %zu-byte entry from %s/%s/%s; the limit is %u",
                      gs->base.name, entry_len,
                      or_empty(gs->recs[i]->src->pod.namespace_),
@@ -1926,6 +2077,17 @@ static uint32_t partial_failures(const http_response *r)
     return refused;
 }
 
+/* Whether a status is the last word on a request: the same bytes would get
+ * the same answer. Not the ones that are about the moment (408, 429), about
+ * the credential (401, 403), or about a call cut short or collided with on
+ * its way (499, 409 -- the HTTP faces of CANCELLED and ABORTED), none of
+ * which says anything about the entries. */
+static bool status_is_final(int status)
+{
+    return status >= 400 && status < 500 && status != 401 && status != 403 && status != 408 &&
+           status != 409 && status != 429 && status != 499;
+}
+
 static void gcp_done(void *ud, const http_response *r)
 {
     gcp_sink *gs  = ud;
@@ -1973,6 +2135,31 @@ static void gcp_done(void *ud, const http_response *r)
     char        reason[384];
     const char *why = http_response_reason(r, reason, sizeof(reason));
 
+    /* With partialSuccess the API writes what it can and answers with the
+     * status of one entry it would not take, listing the rest under
+     * error.details[].logEntryErrors. That is a delivery of everything not
+     * listed, and is counted as one, whichever status the one entry had --
+     * sent again, the batch would be written again and answered again.
+     * Only a body naming no entry, or every entry, is the batch refused. */
+    if (r->ok && r->status >= 400 && r->status < 500 && r->body_len > 2 &&
+        body_mentions(r, "logEntryErrors")) {
+        uint32_t refused = partial_failures(r);
+        if (refused && refused < gs->enc_count) {
+            log_warn("sink %s: Cloud Logging wrote the batch but refused %u of %u entr(ies): "
+                     "%.*s",
+                     gs->base.name, refused, gs->enc_count,
+                     (int)(r->body_len > 400 ? 400 : r->body_len), r->body);
+            metric_add(gs->base.m.sent, gs->enc_count - refused);
+            sink_dropped(&gs->base, SINK_DROP_REJECTED, refused);
+            metric_inc(gs->m_writes);
+            metric_add(gs->m_bytes, gs->body.len);
+            batch_settled(gs);
+            gs->state   = GCP_IDLE;
+            gs->attempt = 0;
+            return;
+        }
+    }
+
     /* 401 and 403 are not permanent the way a malformed request is: a token
      * expires, and Workload Identity bindings are edited while the agent runs.
      * They go back in the queue behind a fresh token -- which has to be asked
@@ -1990,35 +2177,22 @@ static void gcp_done(void *ud, const http_response *r)
         gcemeta_invalidate_token(gs->meta, gs->token_serial);
     }
 
-    bool permanent = r->ok && r->status >= 400 && r->status < 500 && r->status != 429 &&
-                     r->status != 408 && r->status != 401 && r->status != 403;
+    bool permanent = r->ok && status_is_final(r->status);
+    /* An answer too long to read is still an answer. Its status says the
+     * batch would be refused again, and what it lost is which entries: the
+     * list of them is what made it that long, so it named nearly all. */
+    bool unread = !r->ok && r->oversize && status_is_final(r->status);
 
-    if (permanent) {
-        /* With partialSuccess the API writes what it can and answers with
-         * the status of one entry it would not take, listing the rest under
-         * error.details[].logEntryErrors. That is a delivery of everything
-         * not listed, and is counted as one; only a body naming no entry is
-         * the whole batch refused. */
-        uint32_t refused = 0;
-        if (r->status == 400 && r->body_len > 2 && body_mentions(r, "logEntryErrors"))
-            refused = partial_failures(r);
-        if (refused && refused < gs->enc_count) {
-            log_warn("sink %s: Cloud Logging wrote the batch but refused %u of %u entr(ies): "
-                     "%.*s",
-                     gs->base.name, refused, gs->enc_count,
-                     (int)(r->body_len > 400 ? 400 : r->body_len), r->body);
-            metric_add(gs->base.m.sent, gs->enc_count - refused);
-            sink_dropped(&gs->base, SINK_DROP_REJECTED, refused);
-            metric_inc(gs->m_writes);
-            metric_add(gs->m_bytes, gs->body.len);
-            batch_settled(gs);
-            gs->state   = GCP_IDLE;
-            gs->attempt = 0;
-            return;
-        }
+    if (permanent || unread) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
-        log_error("sink %s: Cloud Logging rejected %u entr(ies) with HTTP %d%s: %.*s",
-                  gs->base.name, gs->enc_count, r->status, rejection_hint(gs, r), n, r->body);
+        if (unread)
+            log_error("sink %s: Cloud Logging rejected entr(ies) of a batch of %u with HTTP %d "
+                      "and an answer too long to read (%s); all %u are counted as refused",
+                      gs->base.name, gs->enc_count, r->status, why, gs->enc_count);
+        else
+            log_error("sink %s: Cloud Logging rejected %u entr(ies) with HTTP %d%s: %.*s",
+                      gs->base.name, gs->enc_count, r->status, rejection_hint(gs, r), n,
+                      r->body);
         sink_dropped(&gs->base, SINK_DROP_REJECTED, gs->enc_count);
         batch_settled(gs);
         gs->state   = GCP_IDLE;
@@ -2149,12 +2323,17 @@ static void grpc_done(void *ud, const grpc_response *r)
      * INVALID_ARGUMENT with the entries it refused named in the details, and
      * everything else in the batch was written. Without the details this is
      * indistinguishable from a batch that was rejected whole -- so a refusal
-     * we can count is a partial success, and one we cannot is a drop. */
-    if (r->ok && r->code == GRPC_INVALID_ARGUMENT && r->details) {
+     * we can count is a partial success, and one we cannot is a drop.
+     *
+     * INVALID_ARGUMENT is the usual one and not the only one: the status is
+     * that of one refused entry. Under any other, a list that names fewer
+     * entries than were sent is still a write of the rest; one that names
+     * them all is left to what the status itself means. */
+    if (r->ok && r->code != GRPC_OK && r->details) {
         uint32_t refused = partial_failures_pb(r->details, r->details_len);
-        if (refused) {
-            if (refused > gs->enc_count)
-                refused = gs->enc_count;
+        if (refused > gs->enc_count)
+            refused = gs->enc_count;
+        if (refused && (refused < gs->enc_count || r->code == GRPC_INVALID_ARGUMENT)) {
             log_warn("sink %s: Cloud Logging wrote the batch but refused %u of %u entr(ies): %s",
                      gs->base.name, refused, gs->enc_count, r->message);
             metric_add(gs->base.m.sent, gs->enc_count - refused);
@@ -2176,9 +2355,12 @@ static void grpc_done(void *ud, const grpc_response *r)
     bool permanent = r->ok && !grpc_code_retryable(r->code);
 
     if (permanent) {
-        log_error("sink %s: Cloud Logging refused %u entr(ies) with %s: %s%s", gs->base.name,
+        log_error("sink %s: Cloud Logging refused %u entr(ies) with %s: %s%s%s", gs->base.name,
                   gs->enc_count, grpc_code_name(r->code), r->message,
-                  grpc_rejection_hint(r->code));
+                  grpc_rejection_hint(r->code),
+                  r->details_lost ? " (it said which, in more than could be read: all are "
+                                    "counted as refused)"
+                                  : "");
         sink_dropped(&gs->base, SINK_DROP_REJECTED, gs->enc_count);
         batch_settled(gs);
         gs->state   = GCP_IDLE;
@@ -2471,7 +2653,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
             .insecure           = sc->insecure,
             .connect_timeout_ms = 10000,
             .request_timeout_ms = (uint32_t)sc->timeout_ms,
-            .max_response_bytes = 256 * 1024,
+            .max_response_bytes = GCP_MAX_RESPONSE,
         };
         gs->grpc = grpc_new(l, &gcfg);
         if (!gs->grpc) {
@@ -2490,7 +2672,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
             .insecure           = sc->insecure,
             .connect_timeout_ms = 10000,
             .request_timeout_ms = (uint32_t)sc->timeout_ms,
-            .max_response_bytes = 256 * 1024,
+            .max_response_bytes = GCP_MAX_RESPONSE,
         };
         gs->http = http_new(l, &hcfg);
         if (!gs->http)
@@ -2521,6 +2703,12 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
     gs->m_bytes = metrics_series(
         metrics_define("logagent_gcp_sent_bytes_total", METRIC_COUNTER,
                        "Request bytes accepted by Cloud Logging.", "sink"),
+        gs->base.name);
+    gs->m_cut = metrics_series(
+        metrics_define("logagent_gcp_entries_cut_total", METRIC_COUNTER,
+                       "Entries sent with part of their message or a field left out, to fit "
+                       "the 256 KB the API allows an entry.",
+                       "sink"),
         gs->base.name);
 
     log_info("sink %s: writing to %s%s", sc->name, url, tls ? "" : " (plain HTTP)");

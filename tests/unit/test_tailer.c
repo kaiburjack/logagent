@@ -28,6 +28,7 @@ typedef struct {
     bool truncated[SINK_MAX];
     bool reassembled[SINK_MAX];
     bool joined[SINK_MAX];
+    uint64_t ts_ns[SINK_MAX];
     int  n;
     int  refuse; /* refuse this many emits first, like a full queue */
 } sink;
@@ -49,6 +50,7 @@ static bool collect(void *ud, const entry *e)
     s->truncated[s->n]   = e->truncated;
     s->reassembled[s->n] = e->reassembled;
     s->joined[s->n]      = e->joined;
+    s->ts_ns[s->n]       = e->ts_ns;
     s->n++;
     return true;
 }
@@ -449,6 +451,35 @@ static void test_malformed_line_never_locks_auto(void)
     CHECK_U64((uint64_t)s.n, 3);
     CHECK(!s.joined[0] && !s.joined[1] && !s.joined[2]);
     CHECK_STR(s.msg[1], "{\"level\":\"info\",\"msg\":\"a\"}");
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* A line that is not CRI has no time of its own, and takes its neighbour's:
+ * the last line of the file that had one. That is when it was written, near
+ * enough, and it is the same however late and however often the file is
+ * read. Only a file whose first line read is such a line has nothing to go
+ * by but the clock. */
+static void test_a_malformed_line_takes_its_neighbours_time(void)
+{
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, nullptr);
+    uint64_t before = now_real_ns();
+    source  *src    = feed(&t, "torn before anything\n" TS " stdout F first\n"
+                               "torn after it\n"
+                               "2026-08-21T09:00:07.000000000Z stderr F second\n"
+                               "and again\n");
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 5);
+    CHECK_STR(s.msg[0], "torn before anything");
+    CHECK(s.ts_ns[0] >= before && s.ts_ns[0] <= now_real_ns());
+    CHECK_STR(s.msg[2], "torn after it");
+    CHECK(s.ts_ns[1] != 0 && s.ts_ns[1] < before);
+    CHECK_U64(s.ts_ns[2], s.ts_ns[1]);
+    CHECK_U64(s.ts_ns[3], s.ts_ns[1] + UINT64_C(7000000000));
+    CHECK_STR(s.msg[4], "and again");
+    CHECK_U64(s.ts_ns[4], s.ts_ns[3]);
     source_release(src);
     tailer_free(&t);
 }
@@ -950,6 +981,8 @@ void suite_tailer(void)
     test_run("tailer/auto-pino-head-locks-node", test_auto_pino_head_locks_node);
     test_run("tailer/cut-fragment-flagged", test_cut_fragment_marks_the_record);
     test_run("tailer/malformed-never-locks", test_malformed_line_never_locks_auto);
+    test_run("tailer/a-malformed-line-takes-its-neighbours-time",
+             test_a_malformed_line_takes_its_neighbours_time);
     test_run("tailer/auto-node-and-klog", test_auto_locks_node_and_klog);
     test_run("tailer/auto-postgres", test_auto_locks_postgres);
     test_run("tailer/auto-go-panic", test_auto_locks_go_on_a_panic_head);

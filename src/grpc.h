@@ -82,6 +82,10 @@ typedef struct {
      * business. nullptr when the server sent none. */
     const void *details;
     size_t      details_len;
+    /* The server sent details and they are not here: longer than a header
+     * this client keeps, or not base64. A caller that reads them to tell a
+     * batch refused in part from one refused whole knows that it could not. */
+    bool        details_lost;
 
     /* How long the server asks us to wait, from grpc-retry-pushback-ms or,
      * failing that, a google.rpc.RetryInfo among the status details. 0 when

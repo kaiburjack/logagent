@@ -20,6 +20,7 @@
 #include <netinet/tcp.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1301,10 +1302,11 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     char code_text[16];
     snprintf(code_text, sizeof(code_text), "%d", code);
 
-    static char details[16384];
-    details[0] = '\0';
-    unsigned char raw[8192];
-    size_t        raw_len = stub_read_file(gc->s, "details", (char *)raw, sizeof(raw));
+    /* As much as one header value may be: 64 KB of base64. */
+    static char          details[64 * 1024];
+    static unsigned char raw[47 * 1024];
+    details[0]     = '\0';
+    size_t raw_len = stub_read_file(gc->s, "details", (char *)raw, sizeof(raw));
     if (raw_len)
         grpc_b64(details, sizeof(details), raw, raw_len);
 
@@ -1336,7 +1338,8 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
             GRPC_NV("content-type", "application/grpc"),
             GRPC_NV("grpc-status", code_text),
         };
-        size_t n = 3;
+        /* A status below zero is a scenario asking for none to be sent. */
+        size_t n = code < 0 ? 2 : 3;
         if (details[0])
             nva[n++] = (nghttp2_nv)GRPC_NV("grpc-status-details-bin", details);
         nghttp2_submit_response2(sess, stream_id, nva, n, nullptr);
@@ -1364,8 +1367,10 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     nghttp2_nv trailers[5] = {
         GRPC_NV("grpc-status", code_text),
     };
+    if (code < 0)
+        trailers[0] = (nghttp2_nv)GRPC_NV("x-status", "none was sent");
     size_t nt = 1;
-    if (code != 0)
+    if (code > 0)
         trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-message", "the stub said so");
     if (details[0])
         trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-status-details-bin", details);
@@ -1724,7 +1729,9 @@ static void stub_serve(it_stub *s, int lfd)
         return;
     }
 
-    static char body[256 * 1024];
+    /* Past the largest request a scenario makes on purpose: an entry at
+     * Cloud Logging's limit with its neighbours beside it. */
+    static char body[1024 * 1024];
     unsigned    tokens  = 0;
     unsigned    watches = 0;
 
@@ -2168,12 +2175,31 @@ static void stub_serve(it_stub *s, int lfd)
             } else if (status == 204 || status == 304) {
                 n = snprintf(resp, sizeof(resp), "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                              status, stub_reason(status));
+            } else if (stub_read_count(s, "replybytes") > 0) {
+                /* A body of a stated length and no content to speak of. The
+                 * client may well hang up on reading the length, which is
+                 * the case being made. */
+                unsigned long want = stub_read_count(s, "replybytes");
+                n = snprintf(resp, sizeof(resp),
+                             "HTTP/1.1 %d %s\r\nConnection: close\r\n"
+                             "Content-Type: application/json\r\nContent-Length: %lu\r\n\r\n",
+                             status, stub_reason(status), want);
+                if (write(fd, resp, (size_t)n) != n)
+                    break;
+                static char filler[65536];
+                memset(filler, 'x', sizeof(filler));
+                while (want) {
+                    ssize_t w = write(fd, filler, want < sizeof(filler) ? want : sizeof(filler));
+                    if (w <= 0)
+                        break;
+                    want -= (size_t)w;
+                }
+                break;
             } else {
                 /* Whatever the case asked to be answered with, or the
-                 * placeholder. Sized to fit inside `resp` along with its
-                 * headers, so a reply that would not fit is truncated here
-                 * rather than producing a Content-Length that lies. */
-                char        msg[4096];
+                 * placeholder. As long as a case makes it: the head goes
+                 * into `resp` and the body beside it, in one write. */
+                static char msg[512 * 1024];
                 const char *ctype = "application/json";
                 int         mlen;
                 if (refusal[0]) {
@@ -2189,16 +2215,39 @@ static void stub_serve(it_stub *s, int lfd)
                 if (status >= 300 && status < 400)
                     snprintf(location, sizeof(location),
                              "Location: http://127.0.0.1:%d/elsewhere\r\n", s->port);
+                if (mlen >= (int)sizeof(msg))
+                    mlen = (int)sizeof(msg) - 1;
                 n = snprintf(resp, sizeof(resp),
                              "HTTP/1.1 %d %s\r\nConnection: close\r\n%sContent-Type: %s\r\n"
-                             "Content-Length: %d\r\n\r\n%s",
-                             status, stub_reason(status), location, ctype, mlen, msg);
+                             "Content-Length: %d\r\n\r\n",
+                             status, stub_reason(status), location, ctype, mlen);
+                struct iovec out[2] = { { resp, (size_t)n }, { msg, (size_t)mlen } };
+                ssize_t      sent   = writev(fd, out, 2);
+                size_t       all    = (size_t)n + (size_t)mlen;
+                /* A long body does not go in one piece; the rest follows. */
+                while (sent > 0 && (size_t)sent < all) {
+                    size_t  done = (size_t)sent;
+                    ssize_t w    = done < (size_t)n
+                                       ? write(fd, resp + done, (size_t)n - done)
+                                       : write(fd, msg + (done - (size_t)n), all - done);
+                    if (w <= 0)
+                        break;
+                    sent += w;
+                }
+                if (sent < 0 || (size_t)sent != all)
+                    break;
+                continue;
             }
             if (write(fd, resp, (size_t)n) != n)
                 break;
         }
         close(fd);
     }
+}
+
+void it_stub_reply_bytes(const it_stub *s, unsigned long long n)
+{
+    stub_write_u64(s, "replybytes", n);
 }
 
 bool it_stub_start(it_stub *s, int port, const char *dir, int status)

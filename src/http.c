@@ -48,6 +48,8 @@ struct http_client {
     uint16_t port;
     uint32_t request_timeout_ms;
     size_t   max_response_bytes;
+    /* The response in hand has a status and a body past the limit. */
+    bool     oversize;
 
     http_phase phase;
 
@@ -137,7 +139,10 @@ static void finish_error(http_client *hc, const char *what)
      * know how much of the request the server saw. */
     hc->close_after = true;
 
-    http_response r = { .ok = false, .error = hc->err };
+    http_response r = { .ok       = false,
+                        .error    = hc->err,
+                        .status   = hc->oversize ? hc->status : 0,
+                        .oversize = hc->oversize };
     finish(hc, &r);
 }
 
@@ -360,6 +365,7 @@ static bool parse_head(http_client *hc)
     if (hc->framing == BODY_LENGTH && hc->content_length > hc->max_response_bytes) {
         snprintf(hc->err, sizeof(hc->err), "response body of %zu bytes exceeds the %zu-byte limit",
                  hc->content_length, hc->max_response_bytes);
+        hc->oversize = true;
         return false;
     }
 
@@ -433,12 +439,14 @@ static bool decode_chunked(http_client *hc, bool *complete)
         if (hc->out_body.len > hc->max_response_bytes ||
             size > hc->max_response_bytes - hc->out_body.len) {
             str_copy(hc->err, sizeof(hc->err), "response body too large");
+            hc->oversize = true;
             return false;
         }
         if (data + size + 2 > n)
             return true; /* need more */
         if (hc->out_body.len + size > hc->max_response_bytes) {
             str_copy(hc->err, sizeof(hc->err), "response body too large");
+            hc->oversize = true;
             return false;
         }
         if (buf_append(&hc->out_body, p + data, (size_t)size) != 0) {
@@ -686,6 +694,7 @@ static bool process_buffered(http_client *hc, uint32_t seq)
                           ? hc->out_body.len + (hc->in.len - hc->chunk_pos)
                           : hc->in.len - hc->head_end;
         if (held > hc->max_response_bytes) {
+            hc->oversize = true;
             finish_error(hc, "response body too large");
             return false;
         }
@@ -925,6 +934,7 @@ static bool request(http_client *hc, const char *method, const char *path,
     hc->head_end       = 0;
     hc->scan_pos       = 0;
     hc->status         = 0;
+    hc->oversize       = false;
     hc->framing        = BODY_NONE;
     hc->content_length = 0;
     hc->close_after    = false;

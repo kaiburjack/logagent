@@ -232,6 +232,9 @@ unsigned it_stub_tokens_issued(const it_stub *s);
  * "reply", not "body": stub.body is where the stub records the *request* it
  * received, for it_stub_last_body. */
 void it_stub_set_reply(const it_stub *s, const char *json);
+/* A response body of this many bytes and no particular content, for a case
+ * about an answer longer than its reader will take. 0 for the usual reply. */
+void it_stub_reply_bytes(const it_stub *s, unsigned long long n);
 
 void it_stub_set_pods(const it_stub *s, const char *json);
 

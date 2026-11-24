@@ -560,9 +560,17 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
 
     cri_line cl;
     if (!cri_parse(line, len, &cl)) {
-        /* Unparseable bytes are still somebody's log output. Ship them with
-         * the current wall clock rather than dropping them on the floor. */
-        e.ts_ns     = now_real_ns();
+        /* Unparseable bytes are still somebody's log output, and are
+         * shipped rather than dropped on the floor. They have no time of
+         * their own and take their neighbour's -- the last line of this
+         * file that had one -- which is near enough when they were written
+         * and, unlike the clock, is the same however late and however often
+         * the file is read: a backlog read days on is not stamped with
+         * today, and a replay after a restart carries the entry under the
+         * timestamp a destination that drops duplicates already has it
+         * under. Only a file whose first line read is such a line has
+         * nothing to go by but the clock. */
+        e.ts_ns     = src->last_cri_ns ? src->last_cri_ns : now_real_ns();
         e.stream    = LOG_STREAM_STDOUT;
         e.msg       = line;
         e.msg_len   = len;
@@ -575,7 +583,8 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
         return true;
     }
 
-    int pi = cl.stream == LOG_STREAM_STDERR ? 1 : 0;
+    src->last_cri_ns = cl.ts_ns;
+    int pi           = cl.stream == LOG_STREAM_STDERR ? 1 : 0;
 
     if (cl.partial) {
         if (!src->partial_active[pi]) {

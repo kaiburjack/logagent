@@ -14,7 +14,10 @@
 static constexpr int GRPC_PREFIX_LEN = 5;
 
 static constexpr int GRPC_MSG_MAX     = 512; /* of grpc-message we keep */
-static constexpr int GRPC_DETAILS_MAX = 8192; /* of decoded status details we keep */
+/* Of decoded status details we keep: what the largest header value the
+ * HTTP/2 layer hands over -- 64 KB of base64 -- decodes to. A Cloud Logging
+ * write that refuses some of a thousand entries names each of them here. */
+static constexpr int GRPC_DETAILS_MAX = 48 * 1024;
 static constexpr int GRPC_AUTH_MAX    = 2304; /* "Bearer " plus a Google access token */
 
 /* The longest a server may park us, whatever it said: the ceiling http.c puts
@@ -38,9 +41,11 @@ struct grpc_client {
     char auth[GRPC_AUTH_MAX];
     char prefix[GRPC_PREFIX_LEN];
 
-    char          message[GRPC_MSG_MAX];
-    unsigned char details[GRPC_DETAILS_MAX];
-    size_t        details_len;
+    char message[GRPC_MSG_MAX];
+    /* Made when a response carries details and given back before the next
+     * call: most never do, and a client at rest holds none. */
+    unsigned char *details;
+    size_t         details_len;
 
     grpc_done_fn done;
     void        *ud;
@@ -225,6 +230,8 @@ bool grpc_code_retryable(int code)
     case GRPC_UNKNOWN:            /* including a stream that died without a status */
     case GRPC_UNAUTHENTICATED:    /* after a fresh token */
     case GRPC_PERMISSION_DENIED:  /* IAM changes propagate; this can heal */
+    case GRPC_CANCELLED:          /* cut short on the way: a proxy, a backend going down */
+    case GRPC_ABORTED:            /* a collision the service expects to clear */
         return true;
     default:
         /* INVALID_ARGUMENT, NOT_FOUND, FAILED_PRECONDITION, OUT_OF_RANGE,
@@ -278,21 +285,26 @@ static void on_h2_done(void *ud, const h2_response *hr)
         r.code = status_from_http(hr->status);
         snprintf(gc->message, sizeof(gc->message), "HTTP %d", hr->status);
         r.message = gc->message;
-    } else if (!status) {
-        /* 200 with no grpc-status at all. The protocol requires one even for
-         * success, so this is a peer that is not speaking gRPC -- and calling
-         * it success would silently drop every record in the batch. */
-        r.code    = GRPC_INTERNAL;
-        r.message = "the server sent no grpc-status";
-    } else if (!grpc_status_parse(status, &r.code)) {
-        /* There, and not a status: empty, or words. Zero is what nothing
-         * parses to and zero is OK, so read as a number this would be every
-         * record in the batch counted as delivered on the word of a peer
-         * that said nothing anybody can read. */
-        r.code = GRPC_INTERNAL;
-        snprintf(gc->message, sizeof(gc->message), "the server sent grpc-status \"%.40s\"",
-                 status);
-        r.message = gc->message;
+    } else if (!status || !grpc_status_parse(status, &r.code)) {
+        /* 200 and no grpc-status, or one that is not a status: empty, or
+         * words. The protocol requires one even for success, so this is no
+         * answer -- a peer that is not speaking gRPC, or a stream something
+         * in between ended before its trailers. Read as success (zero is
+         * what nothing parses to, and zero is OK) it is every record in the
+         * batch counted as delivered on the word of a peer that said nothing
+         * anybody can read. Read as a refusal it is every record dropped by
+         * a caller whose list of statuses says one it does not know is
+         * final. It is a call that got no verdict, and may be sent again. */
+        if (status)
+            snprintf(gc->message, sizeof(gc->message), "the server sent grpc-status \"%.40s\"",
+                     status);
+        else
+            str_copy(gc->message, sizeof(gc->message), "the server sent no grpc-status");
+        r.ok    = false;
+        r.error = gc->message;
+        if (done)
+            done(cbud, &r);
+        return;
     } else {
         const char *msg = h2_header_last(hr, "grpc-message");
         if (msg) {
@@ -317,20 +329,25 @@ static void on_h2_done(void *ud, const h2_response *hr)
     }
 
     const char *details = h2_header_last(hr, "grpc-status-details-bin");
-    if (details) {
-        ssize_t n = base64_decode(gc->details, sizeof(gc->details), details, strlen(details));
+    if (details && details[0]) {
+        size_t  text = strlen(details);
+        size_t  room = text / 4 * 3 + 3;
+        ssize_t n    = -1;
+        if (room <= (size_t)GRPC_DETAILS_MAX && (gc->details = malloc(room)) != nullptr)
+            n = base64_decode(gc->details, room, details, text);
         if (n > 0) {
             gc->details_len = (size_t)n;
             r.details       = gc->details;
             r.details_len   = gc->details_len;
             if (r.retry_after_ms == 0)
                 r.retry_after_ms = retry_info_ms(r.details, r.details_len);
-        } else if (n < 0) {
+        } else {
             /* Not fatal: the status itself is the verdict and the details are
-             * an elaboration. Said at debug because a server that sends
-             * unparseable details is worth knowing about eventually. */
-            log_debug("grpc: could not decode grpc-status-details-bin (%zu bytes)",
-                      strlen(details));
+             * an elaboration -- but the caller is told they were there. Said
+             * at debug because a server that sends details nobody can read
+             * is worth knowing about eventually. */
+            r.details_lost = true;
+            log_debug("grpc: could not keep grpc-status-details-bin (%zu bytes)", text);
         }
     }
 
@@ -395,6 +412,7 @@ void grpc_free(grpc_client *gc)
     if (!gc)
         return;
     h2_free(gc->h2);
+    free(gc->details);
     free(gc);
 }
 
@@ -430,6 +448,12 @@ bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const ch
      * either under it. */
     if (!h2_idle(gc->h2))
         return false;
+
+    /* The last response's details were its caller's for as long as the
+     * callback ran. */
+    free(gc->details);
+    gc->details     = nullptr;
+    gc->details_len = 0;
 
     /* The frame's first byte says whether this message is compressed and the
      * header below says with what. Both come from the caller's declaration,
