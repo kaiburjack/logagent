@@ -345,7 +345,7 @@ override NGHTTP2_CFLAGS += -ffunction-sections -fdata-sections
 
 .PHONY: all test itest analyze analyze-all analyze-gcc analyze-clang analyze-cppcheck \
         analyze-tidy fuzz fuzz-build fuzz-regress valgrind leakdrill \
-        static static-amd64 static-arm64 native-static clean
+        static static-amd64 static-arm64 test-amd64 test-arm64 native-static clean
 
 all: $(BIN)
 
@@ -800,6 +800,22 @@ static-amd64:
 static-arm64:
 	$(MAKE) BUILD=$(BUILD)/arm64 CC="$(call cross-cc,aarch64)" \
 	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" all
+
+# The unit suite built as a release binary is, for either architecture, and
+# run. `make test` runs it as the builder's own architecture only, and some
+# code exists for one processor: the gzip checksum is one instruction on
+# arm64 and carry-less multiplication on x86-64, and whichever the builder is
+# not would otherwise be compiled, shipped and never once executed. Needs a
+# kernel that runs the other architecture's binaries -- binfmt_misc with an
+# emulator, which podman's machine and Docker Desktop both set up -- and
+# takes about ten seconds under one.
+test-amd64:
+	$(MAKE) BUILD=$(BUILD)/amd64 CC="$(call cross-cc,x86_64)" \
+	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" test
+
+test-arm64:
+	$(MAKE) BUILD=$(BUILD)/arm64 CC="$(call cross-cc,aarch64)" \
+	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" test
 
 clean:
 	rm -rf $(BUILD)

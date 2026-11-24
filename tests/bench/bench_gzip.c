@@ -96,13 +96,41 @@ static void run(const char *what, const buf *in, unsigned iters)
     buf_free(&out);
 }
 
-int main(void)
+/* A request body as a sink sent it, kept by the stub: KEEP=<dir> in
+ * scripts/gcp-stub.py, with the sink's compression set to none. */
+static void run_file(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        perror(path);
+        exit(1);
+    }
+    buf  in = BUF_INIT;
+    char chunk[65536];
+    for (size_t n; (n = fread(chunk, 1, sizeof(chunk), f)) > 0;)
+        if (buf_append(&in, chunk, n) != 0)
+            exit(1);
+    fclose(f);
+    const char *name = strrchr(path, '/');
+    run(name ? name + 1 : path, &in, in.len ? (unsigned)(64u * 1024 * 1024 / in.len) + 1 : 1);
+    buf_free(&in);
+}
+
+int main(int argc, char **argv)
 {
     buf otlp = BUF_INIT, plain = BUF_INIT, small = BUF_INIT;
 
     g_ctx = gzip_new();
     if (!g_ctx)
         return 1;
+
+    /* With arguments, those bodies and nothing else. */
+    if (argc > 1) {
+        for (int i = 1; i < argc; i++)
+            run_file(argv[i]);
+        gzip_free(g_ctx);
+        return 0;
+    }
 
     build_otlp_like(&otlp, 3000);  /* about a megabyte, a large export */
     build_otlp_like(&small, 200);  /* a small one, where fixed costs show */

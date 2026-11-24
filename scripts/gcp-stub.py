@@ -29,6 +29,12 @@ With a certificate and its key, entries:write is also served over TLS on the
 port above -- 19702 here -- which is how the sink reaches the real one: the
 metadata server stays in the clear, as it is on a node.
 
+    KEEP=/tmp/bodies python3 scripts/gcp-stub.py 19701 &
+
+KEEP is a directory the first eight request bodies are written to, as they
+arrived, for looking at what a sink sends -- or for measuring something on
+exactly that.
+
 The token is a fake string. Nothing here validates anything, because nothing
 here is a security boundary -- it listens on loopback and exists for the
 length of a benchmark.
@@ -39,6 +45,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DELAY = float(os.environ.get("DELAY_MS", "0")) / 1000.0
+KEEP = os.environ.get("KEEP")
 OUTAGE_FROM, OUTAGE_FOR = (float(x) for x in os.environ.get("OUTAGE", "0:0").split(":"))
 FIRST_WRITE = []
 
@@ -78,8 +85,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
-        while n > 0:  # read and drop
-            n -= len(self.rfile.read(min(n, 65536)))
+        keep = KEEP and self.server.entries < 8
+        body = []
+        while n > 0:  # read, and drop unless it is one to keep
+            chunk = self.rfile.read(min(n, 65536))
+            n -= len(chunk)
+            if keep:
+                body.append(chunk)
+        if keep:
+            name = "%03d-%s" % (self.server.entries, self.path.strip("/").replace("/", "_")[:40])
+            with open(os.path.join(KEEP, name), "wb") as f:
+                f.write(b"".join(body))
         self.server.entries += 1
         if DELAY:
             time.sleep(DELAY)

@@ -178,6 +178,178 @@ static void test_repetitive_records(void)
     buf_free(&b);
 }
 
+/* CRC-32 a bit at a time, from the polynomial and nothing else: what the
+ * encoder's ways of computing it are held to. */
+static uint32_t crc_bit_by_bit(const unsigned char *p, size_t n)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++)
+            c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+/* The checksum, by every way there is of computing it. The reference decoder
+ * checks the one a member carries, but on any one machine the encoder
+ * computes it one way only -- arm64's instruction, x86-64's carry-less
+ * multiplication, or tables -- so the way this machine takes and the tables
+ * are both held here to the figures everybody quotes and to a third
+ * computation that shares nothing with either, at every length and alignment
+ * any of them has an edge at: the instruction takes thirty-two bytes a step
+ * and then eight, the multiplication sixty-four once there are sixty-four
+ * and then sixteen, and what is left over goes to the tables. */
+static void test_the_checksum_every_way(void)
+{
+    CHECK_U64(gzip_crc32_tables("123456789", 9), 0xCBF43926u);
+    CHECK_U64(gzip_crc32("123456789", 9), 0xCBF43926u);
+    CHECK_U64(gzip_crc32_tables("", 0), 0);
+    CHECK_U64(gzip_crc32("", 0), 0);
+    CHECK_U64(gzip_crc32_tables("The quick brown fox jumps over the lazy dog", 43), 0x414FA339u);
+    CHECK_U64(gzip_crc32("The quick brown fox jumps over the lazy dog", 43), 0x414FA339u);
+
+    /* Which way this machine takes. On arm64 there is nothing to ask. */
+    const char *how = gzip_crc32_method();
+#if defined(__aarch64__)
+    CHECK_STR(how, "crc32");
+#else
+    CHECK(strcmp(how, "pclmulqdq") == 0 || strcmp(how, "tables") == 0);
+#endif
+
+    static unsigned char bytes[720];
+    uint32_t             s = 7;
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        s        = s * 1103515245u + 12345u;
+        bytes[i] = (unsigned char)(s >> 16);
+    }
+    int wrong = 0, wrong_tables = 0;
+    for (size_t from = 0; from < 16; from++) {
+        for (size_t len = 0; from + len <= sizeof(bytes); len++) {
+            uint32_t want = crc_bit_by_bit(bytes + from, len);
+            wrong += gzip_crc32(bytes + from, len) != want;
+            wrong_tables += gzip_crc32_tables(bytes + from, len) != want;
+        }
+    }
+    CHECK_U64((uint64_t)wrong, 0);
+    CHECK_U64((uint64_t)wrong_tables, 0);
+
+    /* And a body's worth, where the steps run for longer than their setup. */
+    size_t         n   = 300007;
+    unsigned char *big = malloc(n);
+    CHECK(big != nullptr);
+    if (!big)
+        return;
+    for (size_t i = 0; i < n; i++) {
+        s      = s * 1103515245u + 12345u;
+        big[i] = (unsigned char)(s >> 16);
+    }
+    uint32_t want = crc_bit_by_bit(big, n);
+    CHECK_U64(gzip_crc32(big, n), want);
+    CHECK_U64(gzip_crc32_tables(big, n), want);
+    CHECK_U64(gzip_crc32(big + 3, n - 3), crc_bit_by_bit(big + 3, n - 3));
+    free(big);
+}
+
+static void fill_noise(char *p, size_t n, uint32_t seed)
+{
+    for (size_t i = 0; i < n; i++) {
+        seed = seed * 1103515245u + 12345u;
+        p[i] = (char)(seed >> 16);
+    }
+}
+
+/* A match begins where it begins, not where it was found -- and is no longer
+ * for it than a match can be.
+ *
+ * Inside a long match only some positions go into the chains -- the first
+ * few, the last few and one in sixteen between -- so text that turns up
+ * again later, beginning somewhere inside, is found a few bytes after its
+ * beginning, at the next position that is in. The bytes before that are the
+ * match's all the same, and are not written as literals.
+ *
+ * The input is 700 bytes of noise, R, three times with noise between: once
+ * as literals, once as long matches of the first -- which is what leaves R's
+ * inside thinly in the chains, with the first copy by then too far back to
+ * be reached -- and then only a stretch of it, three ways:
+ *
+ *   199 bytes from offset 101, a position that is in the chains;
+ *   203 bytes from offset 97, four before it. Both are one match, of lengths
+ *       and distances that cost the same bits, so the two inputs compress
+ *       to the same number of bytes: four literals in front of the second
+ *       would make it four or five longer;
+ *   603 bytes from offset 97. What is found at 101 is already as long as a
+ *       match can be, so the four bytes before it stay literals.
+ *
+ * Eight bytes copied from elsewhere stand in front of each stretch, so that
+ * the distance of the match before is not the distance the stretch is found
+ * at.
+ *
+ * This leans on DF_INSERT_EDGE being 4 and DF_INSERT_STRIDE 16: offset 101
+ * is in, and 97 to 100 are not. */
+static void test_a_match_begins_where_it_begins(void)
+{
+    enum { R = 700, GAP = 20000, MAX = 2 * GAP + R };
+    static const size_t from[3] = { 101, 97, 97 };
+    static const size_t take[3] = { 199, 203, 603 };
+    size_t              packed[3] = { 0, 0, 0 };
+
+    char r[R];
+    fill_noise(r, sizeof(r), 4242);
+    for (int v = 0; v < 3; v++) {
+        char *in = malloc(MAX);
+        CHECK(in != nullptr);
+        if (!in)
+            return;
+        fill_noise(in, MAX, 99);
+        memcpy(in, r, R);
+        memcpy(in + GAP, r, R);
+        size_t at = 2 * GAP;
+        memcpy(in + at - 8, in + at - 8 - 5000, 8);
+        memcpy(in + at, r + from[v], take[v]);
+        packed[v] = round_trip(in, at + take[v], __LINE__);
+        free(in);
+    }
+    CHECK(packed[0] > 0);
+    CHECK_U64(packed[1], packed[0]);
+    /* Four literals and a match more than the first, and no fewer. */
+    CHECK(packed[2] >= packed[0] + 4);
+}
+
+/* A body of documents, as the Elasticsearch sink sends one: an action line
+ * and a document, a thousand times, the same but for an id, an offset and a
+ * few words. It comes back as it went in, and goes out at better than ten
+ * to one -- the long matches a record apart are found, and what is left out
+ * of the chains inside them does not cost the ones that follow. */
+static void test_a_body_of_documents(void)
+{
+    buf b = BUF_INIT;
+    for (int i = 0; i < 1000; i++) {
+        char doc[700];
+        int  n = snprintf(doc, sizeof(doc),
+                          "{\"create\":{\"_index\":\"logs-k8s-ns%d\",\"_id\":\"node-c874da2-18eb13e6a0d31b95-"
+                          "1-%d\"}}\n"
+                          "{\"stream\":\"stdout\",\"kubernetes.namespace\":\"ns%d\",\"kubernetes.pod.name\":"
+                          "\"pod%d\",\"kubernetes.pod.uid\":\"0000000%d-0000-0000-0000-000000000000\","
+                          "\"kubernetes.container.name\":\"app\",\"container.name\":\"app\",\"log.file.path\":"
+                          "\"/var/log/pods/ns%d_pod%d_0000000%d-0000-0000-0000-000000000000/app/0.log\","
+                          "\"@timestamp\":\"2026-08-23T10:00:%02d.%09dZ\",\"log.level\":\"%s\","
+                          "\"http.response.status_code\":%d,\"event.duration\":%d000000,"
+                          "\"message\":\"line %d container %d took %d ms\"}\n",
+                          i / 250, 118 * (i + 1), i / 250, i / 250, i / 250, i / 250, i / 250, i / 250,
+                          i % 60, i * 7919 % 1000000000, i % 7 ? "info" : "warn", 200 + (i % 5) * 100,
+                          i % 90, i, i / 250, i * 31 % 977);
+        CHECK(n > 0 && (size_t)n < sizeof(doc));
+        CHECK_U64(buf_append(&b, doc, (size_t)n), 0);
+    }
+    size_t got = round_trip(b.p, b.len, __LINE__);
+    CHECK(got > 0);
+    if (got && b.len / got < 10)
+        test_failf(__FILE__, __LINE__, "%zu bytes compressed to %zu, only %zux", b.len, got,
+                   b.len / (got ? got : 1));
+    buf_free(&b);
+}
+
 /* Every length from nothing to past the longest match, because the length
  * alphabet has twenty-nine slots with different extra-bit widths and an
  * off-by-one in the slot lookup only shows up at a boundary. */
@@ -224,6 +396,9 @@ void suite_deflate(void)
     test_run("deflate/incompressible", test_incompressible);
     test_run("deflate/past-the-window", test_past_the_window);
     test_run("deflate/repetitive-records", test_repetitive_records);
+    test_run("deflate/the-checksum-every-way", test_the_checksum_every_way);
+    test_run("deflate/a-match-begins-where-it-begins", test_a_match_begins_where_it_begins);
+    test_run("deflate/a-body-of-documents", test_a_body_of_documents);
     test_run("deflate/all-match-lengths", test_all_match_lengths);
     test_run("deflate/odd-sizes", test_odd_sizes);
     gzip_free(g_ctx);

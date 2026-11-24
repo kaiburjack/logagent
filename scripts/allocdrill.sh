@@ -68,8 +68,8 @@
 #               and five shapes to mask
 #   TLS=1       with SINK=gcp, entries:write behind TLS, as the real one is
 #
-# SINK is loki, gcp, es or otlp, and EXTRA adds lines to that sink's YAML
-# ('    compression: none').
+# SINK is loki, gcp, es or otlp; COMPRESSION=none sends es and otlp as they
+# are encoded; EXTRA adds lines to the sink's YAML.
 #
 # They matter because they are most of the bill. Per 400,000 lines to Cloud
 # Logging (LINES=25000), static binary, in millions of instructions:
@@ -102,7 +102,8 @@ N=${N:-16}           # containers
 LINES=${LINES:-4000} # lines per container
 FORMAT=${FORMAT:-json} # json | logfmt | spring -- which parser the corpus exercises
 SINK=${SINK:-loki}     # loki | gcp | es | otlp -- which encoder the delivery path exercises
-EXTRA=${EXTRA:-}       # more lines of the sink's YAML, e.g. '    compression: none'
+EXTRA=${EXTRA:-}       # more lines of the sink's YAML, e.g. '    batches_in_flight: 4'
+COMPRESSION=${COMPRESSION:-} # none | gzip, for es and otlp; unset is the fleet's, gzip for both
 STUB_PORT=${STUB_PORT:-19701}
 SHAPE=${SHAPE:-}       # gke -- the manifest's parse and redact settings, not the bare pipeline
 TLS=${TLS:-}           # 1 -- with SINK=gcp, the write endpoint behind TLS
@@ -190,7 +191,7 @@ elif [ "$SINK" = es ]; then cat <<ES
     type: elasticsearch
     url: "http://127.0.0.1:$STUB_PORT"
     index: "logs-k8s-%{namespace}"
-    compression: gzip
+    compression: ${COMPRESSION:-gzip}
     queue_records: 200000
     queue_bytes: 16MB
     batch_entries: 1000
@@ -201,6 +202,7 @@ elif [ "$SINK" = otlp ]; then cat <<OTLP
   - name: otlp
     type: otlp
     url: "http://127.0.0.1:$STUB_PORT"
+    compression: ${COMPRESSION:-gzip}
     queue_records: 200000
     queue_bytes: 16MB
     batch_entries: 1000
@@ -265,6 +267,8 @@ while [ $waited -lt 600 ]; do
   read_so_far=$(wget -qO- http://127.0.0.1:19621/metrics 2>/dev/null |
       awk '/^logagent_lines_read_total/{s+=$2} END{printf "%d", s+0}')
   [ "$read_so_far" -ge "$TOTAL" ] && break
+  # An agent that did not start is not one to wait ten minutes for.
+  kill -0 $PID 2>/dev/null || { echo "the agent exited: $(tail -2 $R/err)" >&2; exit 1; }
   sleep 1
   waited=$((waited + 1))
 done

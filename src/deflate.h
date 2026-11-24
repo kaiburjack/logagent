@@ -34,11 +34,13 @@
 
 /* The match finder's tables, which are the whole of a compressor's state.
  *
- * They are a hundred and twenty-eight kilobytes and they are the reason this
+ * They are a hundred and twenty-eight kilobytes, and they are the reason this
  * is a handle rather than a bare function like snappy's: built per call they
- * were an allocation, a free and a clear of all of it on every batch, which on
- * a small export was measurable against the compression itself. One per sink,
- * made once.
+ * would be an allocation, a free and a clear of all of it on every batch,
+ * which on a small export is measurable against the compression itself. One
+ * per sink, made once -- and of those kilobytes a call clears and touches
+ * what its input calls for, about a tenth of them for a body of three
+ * kilobytes, so a sink on a quiet node never has most of them resident.
  *
  * Not thread-safe, and it does not need to be: a sink is driven from one event
  * loop and compresses one batch at a time. */
@@ -62,5 +64,17 @@ size_t gzip_max_compressed_len(size_t n);
  * Calls are independent: nothing of one input is used to compress the next,
  * so every member stands alone and can be decompressed alone. */
 int gzip_compress(gzip_ctx *ctx, buf *out, const char *in, size_t n);
+
+/* The checksum a member ends in. It is computed by one instruction a word
+ * where the processor has that instruction and from tables where it has not,
+ * so on any one machine only one of the two ever runs: both are exposed, for
+ * the tests to hold them to each other and to the RFC's own figures. */
+uint32_t gzip_crc32(const void *data, size_t n);
+uint32_t gzip_crc32_tables(const void *data, size_t n);
+
+/* Which of its ways gzip_crc32() goes on this machine: "crc32" for arm64's
+ * instruction, "pclmulqdq" for x86-64's carry-less multiplication, "tables"
+ * for neither. */
+const char *gzip_crc32_method(void);
 
 #endif /* LOGAGENT_DEFLATE_H */
