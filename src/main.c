@@ -243,6 +243,7 @@ static void watcher_config_from(const agent *a, const config *cfg, watcher_confi
         .max_open_files    = cfg->input.max_open_files,
         .inflight_per_file = cfg->input.inflight_per_file,
         .scan_interval_ms  = cfg->input.scan_interval_ms,
+        .read_interval_ms  = cfg->input.read_interval_ms,
         .read_chunk        = cfg->input.read_chunk,
         .max_line_bytes    = cfg->input.max_line_bytes,
         .max_record_bytes  = cfg->input.max_record_bytes,

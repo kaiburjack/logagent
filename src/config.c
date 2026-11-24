@@ -694,7 +694,9 @@ static bool bind_input(binder *b, yaml_node *root)
         !bind_u32(b, n, "inflight_per_file", "input.inflight_per_file", 8, 65536,
                   &in->inflight_per_file) ||
         !bind_duration(b, n, "scan_interval", "input.scan_interval", 100, 3600000,
-                       &in->scan_interval_ms))
+                       &in->scan_interval_ms) ||
+        !bind_duration(b, n, "read_interval", "input.read_interval", 0, 1000,
+                       &in->read_interval_ms))
         return false;
 
     if (!bind_filter_list(b, n, "include", "input.include", &in->filter.include,
@@ -1983,6 +1985,10 @@ config *config_defaults(void)
     c->input.max_open_files    = 512;
     c->input.inflight_per_file = 256;
     c->input.scan_interval_ms  = 10000;
+    /* Short against anything a reader of logs would notice -- a sink holds a
+     * batch for a second before sending it -- and long against the time
+     * between two lines of a container that is busy. */
+    c->input.read_interval_ms  = 20;
     c->input.iteration_budget  = 1024u * 1024u;
     /* Long enough for a writer that was mid-line when the kubelet renamed the
      * file, short enough that a node rotating hundreds of files does not hold

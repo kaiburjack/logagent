@@ -29,6 +29,8 @@ input:
   max_open_files: 512
   inflight_per_file: 256
   scan_interval: 10s
+  read_interval: 20ms        # a container that keeps writing is read this
+                             # often rather than line by line; 0 turns it off
   include: []                  # empty means everything
   exclude:
     - { namespace: kube-system, container: istio-proxy }
@@ -2347,6 +2349,48 @@ speed. A node producing tens of thousands of lines a second needs three
 settings changed, and the one that matters most is not the one people reach for
 first.
 
+### A container that keeps writing is read once an interval
+
+A line written after a pause is read the moment it is written, and so are the
+few lines of a burst. A container that keeps writing is another matter. Read
+line by line, each of its lines is a wakeup of its own -- the agent sleeps, is
+woken, reads one line from one file and goes back to sleep, two thousand times
+a second for two thousand lines -- and each costs a quarter more to process
+than a line read in a run, because the line before it was some other
+container's and nothing remembered about that one applies.
+
+`input.read_interval` (default `20ms`) is how often such writing is looked at.
+When the agent has been brought back for the fourth time running, each time
+inside one interval of the last, it stops listening for changes and reads what
+has been written once an interval instead: a run of lines from each file. An
+interval in which nothing was written ends that, and the next line is read at
+once again. So a line waits to be read for at most the interval, and only
+while lines are arriving faster than that -- in front of a sink that holds a
+batch for up to `batch_timeout` anyway.
+
+Measured with the settings of `deploy/gke/agent.yaml`, each line a `write()` of
+its own as a container runtime writes them:
+
+| how the lines arrive | | `read_interval: 0` | `20ms` |
+|---|---|---:|---:|
+| one container, 2,000 lines/s | wakeups a line | 0.99 | 0.03 |
+| | `read()` calls a line | 1.98 | 0.06 |
+| | instructions a line | 7,980 | 6,360 |
+| ten containers, 200 lines/s each | wakeups a line | 0.11 | 0.03 |
+| | `read()` calls a line | 1.20 | 0.26 |
+| | instructions a line | 8,520 | 6,860 |
+| one container, a line every 50 ms | wakeups a line | 1.39 | 1.37 |
+
+The last row is the point of the rule about four looks running: a container
+that logs now and then is not what this is for, and is left exactly as it was.
+
+`read_interval: 0` reads every line as it lands. The setting stops at one
+second. What is held back while the agent is not listening is the kernel's
+queue of change notifications, not the lines -- those are in their files
+either way -- and that queue is bounded (`fs.inotify.max_queued_events`, 16,384
+by default). A queue that overflows is recovered from by looking at every
+file, which is correct and is not cheap.
+
 ### The sink is the ceiling, and it is arithmetic
 
 A Loki sink has one batch in flight at a time. It fills a batch, sends it, and
@@ -2713,7 +2757,7 @@ settings: they arrive over the subscription and are applied the moment they do. 
 re-parses whichever of them is in force against the new configuration, and says so if one no
 longer applies. Everything else in the file applies in
 place: routes, filters, parsing, multiline, redaction and the log level, and
-also `input.collect_self`, `input.scan_interval`, `input.rotated_linger`,
+also `input.collect_self`, `input.scan_interval`, `input.read_interval`, `input.rotated_linger`,
 `input.max_open_files`, `input.iteration_budget`, `input.start_position`, `checkpoint.interval`,
 `shutdown.drain_timeout`, and the three parts of `enrich` that are not about the watch —
 `sink_annotation`, `workload` and `workload_metrics`.

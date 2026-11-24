@@ -266,6 +266,9 @@ typedef struct {
     uint32_t    max_open_files;
     uint32_t    inflight_per_file;
     uint64_t    scan_interval_ms;
+    /* How often files that are being written steadily are read: see
+     * watcher.h. Zero reads every line as it is written. */
+    uint64_t    read_interval_ms;
     size_t      iteration_budget;
 
     /* How long a rotated-away file is held open after it last produced

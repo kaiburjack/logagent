@@ -27,6 +27,23 @@ typedef struct {
     uint32_t    max_open_files;
     uint32_t    inflight_per_file; /* in-flight ring size per source */
     uint64_t    scan_interval_ms;
+    /* How often files that are being written steadily are read.
+     *
+     * A line written after a pause is read at once, and so are the lines
+     * of a burst. Writing that keeps the agent looking again and again,
+     * each time before this long has passed since the last, is steady
+     * writing, and from then on what the kernel has to say about files is
+     * collected once an interval rather than as it happens, until an
+     * interval goes by in which nothing was written.
+     *
+     * Without it every line a container writes is a wakeup of its own: the
+     * agent sleeps, wakes, reads one line from one file and sleeps again,
+     * two thousand times a second for a container that writes two thousand
+     * lines. With it that container costs fifty wakeups a second at the
+     * default, each reading forty lines in a run, and the price is that a
+     * line may wait this long to be read -- in front of a sink that will
+     * hold it for a batch timeout anyway. Zero turns it off. */
+    uint64_t    read_interval_ms;
     size_t      read_chunk;
     size_t      max_line_bytes;
     size_t      max_record_bytes;

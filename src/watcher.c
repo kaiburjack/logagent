@@ -28,6 +28,11 @@ static constexpr uint32_t FILE_WATCH_MASK = IN_MODIFY;
  * a bound on how long a finished stack trace can sit unshipped. */
 static constexpr int WATCHER_TICK_MS = 250;
 
+/* How many looks at the kernel's queue in a row, each inside read_interval of
+ * the one before, say that the tree is being written steadily rather than in
+ * a burst: see on_inotify(). */
+static constexpr unsigned WATCHER_HOLD_AFTER = 3;
+
 typedef enum {
     WATCH_NONE = 0,
     WATCH_DIR,
@@ -119,6 +124,15 @@ struct watcher {
     uint32_t    scan_deferred;
     loop_timer *scan_timer;
     loop_timer *tick_timer;
+
+    /* cfg.read_interval_ms at work: when the kernel's queue of file events
+     * was last read, how many times running it has been read again inside
+     * the interval, and whether the agent has stopped listening to it --
+     * `holding` -- and reads it from hold_timer instead. See on_inotify(). */
+    uint64_t    events_read_ms;
+    unsigned    quick_looks;
+    bool        holding;
+    loop_timer *hold_timer;
 
     /* Resolved from cfg.self_fds at startup: the files the agent writes to
      * itself, which must never be tailed no matter what the tree says. */
@@ -1127,24 +1141,25 @@ static void handle_event(watcher *w, const struct inotify_event *e)
         w->rescan_pending = true;
 }
 
-static void on_inotify(void *ud, uint32_t events)
+/* Reads everything the kernel has queued about files and acts on it. Returns
+ * whether there was anything. */
+static bool read_events(watcher *w)
 {
-    watcher *w = ud;
-    (void)events;
-
     /* Aligned because the kernel hands back a packed stream of variable-length
      * inotify_event structs that we walk in place. */
     _Alignas(struct inotify_event) char buffer[8192];
+    bool                                any = false;
 
     for (;;) {
         ssize_t n = read(w->inotify_fd, buffer, sizeof(buffer));
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            return; /* EAGAIN: drained */
+            return any; /* EAGAIN: drained */
         }
         if (n == 0)
-            return;
+            return any;
+        any = true;
 
         for (char *p = buffer; p < buffer + n;) {
             const struct inotify_event *e = (const struct inotify_event *)(void *)p;
@@ -1158,8 +1173,81 @@ static void on_inotify(void *ud, uint32_t events)
          * system call for every line a quiet node writes. Should one arrive
          * in between, the descriptor is readable and the loop comes back. */
         if ((size_t)n + sizeof(struct inotify_event) + NAME_MAX + 1 <= sizeof(buffer))
-            return;
+            return any;
     }
+}
+
+/* Something was written, or made, or renamed, under the tree.
+ *
+ * It is acted on at once: the events are read, the files they name are
+ * marked, and the work function reads them on its way round. A container
+ * that logs now and then is read the moment it does, and so are the few
+ * lines of a burst.
+ *
+ * But a look that comes inside read_interval of the one before, for the
+ * WATCHER_HOLD_AFTER'th time running, is not a burst. The tree is being
+ * written steadily, and reading each line as it lands is a wakeup, three
+ * system calls and a change of file for every one of them. So after this
+ * look the agent stops listening -- the descriptor stays open and the kernel
+ * goes on queueing -- and hold_timer reads the queue instead, once an
+ * interval, each time finding a run of lines per file where there would
+ * have been one. An interval that ends with nothing queued is the end of
+ * the steady writing, and the agent listens again.
+ *
+ * Not listening means the descriptor is taken out of the loop altogether,
+ * not left in it with nothing asked of it. An inotify queue wakes whoever
+ * waits on it without saying what for, so a descriptor that is merely asked
+ * for no events still has the kernel wake the sleeping agent for every
+ * write, look, find nothing it may report and put it back to sleep -- a
+ * dozen times an interval, where the point was to sleep through it.
+ *
+ * So a line waits to be read for at most the interval, and only while lines
+ * are arriving faster than that. What is held is the kernel's queue, not the
+ * lines: they are in their files either way, and a position is only ever
+ * moved past what was read. The queue is bounded by the kernel, and one
+ * that overflows says so in an event of its own, which rescans everything --
+ * which is why the interval is held to a second. */
+static void on_inotify(void *ud, uint32_t events)
+{
+    watcher *w   = ud;
+    uint64_t now = loop_now_ms(w->loop);
+    uint64_t gap = w->cfg.read_interval_ms;
+    (void)events;
+
+    (void)read_events(w);
+
+    bool quick        = gap && w->events_read_ms && now - w->events_read_ms < gap;
+    w->quick_looks    = quick ? w->quick_looks + 1 : 0;
+    w->events_read_ms = now;
+
+    if (w->quick_looks >= WATCHER_HOLD_AFTER && w->hold_timer &&
+        loop_del_fd(w->loop, w->inotify_fd) == 0) {
+        w->holding = true;
+        loop_timer_set(w->loop, w->hold_timer, gap);
+    }
+}
+
+/* The interval is up: what was queued while the agent was not listening. */
+static void on_hold_timer(void *ud)
+{
+    watcher *w = ud;
+    if (!w->holding)
+        return;
+
+    bool     any = read_events(w);
+    uint64_t gap = w->cfg.read_interval_ms;
+    w->events_read_ms = loop_now_ms(w->loop);
+
+    /* Still being written: the same again an interval from now. Also when
+     * listening cannot be resumed, which leaves this timer as the only way
+     * anything written is ever noticed. */
+    if ((any && gap) ||
+        loop_add_fd(w->loop, w->inotify_fd, EPOLLIN, on_inotify, w) != 0) {
+        loop_timer_set(w->loop, w->hold_timer, gap ? gap : WATCHER_TICK_MS);
+        return;
+    }
+    w->holding     = false;
+    w->quick_looks = 0;
 }
 
 static void on_scan_timer(void *ud)
@@ -1519,6 +1607,9 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     w->scan_timer =
         loop_timer_add(loop, cfg->scan_interval_ms, cfg->scan_interval_ms, on_scan_timer, w);
     w->tick_timer = loop_timer_add(loop, WATCHER_TICK_MS, WATCHER_TICK_MS, on_tick_timer, w);
+    /* Without this one there is nothing to read the queue while the agent is
+     * not listening, and on_inotify() never stops listening. */
+    w->hold_timer = loop_timer_new(loop, on_hold_timer, w);
     return w;
 }
 
@@ -1547,11 +1638,14 @@ void watcher_free(watcher *w)
         loop_timer_cancel(w->loop, w->scan_timer);
     if (w->tick_timer)
         loop_timer_cancel(w->loop, w->tick_timer);
+    if (w->hold_timer)
+        loop_timer_cancel(w->loop, w->hold_timer);
     while (w->count > 0)
         remove_source_at(w, w->count - 1);
 
     if (w->inotify_fd >= 0) {
-        loop_del_fd(w->loop, w->inotify_fd);
+        if (!w->holding) /* while holding it is not in the loop to be taken out */
+            loop_del_fd(w->loop, w->inotify_fd);
         close(w->inotify_fd);
     }
     tailer_free(&w->t);
@@ -1579,6 +1673,14 @@ void watcher_reconfigure(watcher *w, const watcher_config *cfg)
             loop_timer_cancel(w->loop, w->scan_timer);
         w->scan_timer = loop_timer_add(w->loop, cfg->scan_interval_ms, cfg->scan_interval_ms,
                                        on_scan_timer, w);
+    }
+
+    if (cfg->read_interval_ms != w->cfg.read_interval_ms) {
+        w->cfg.read_interval_ms = cfg->read_interval_ms;
+        /* A queue being held under the interval that was: read now, and
+         * the timer decides what happens next under the one that is. */
+        if (w->holding)
+            loop_timer_set(w->loop, w->hold_timer, 0);
     }
 }
 

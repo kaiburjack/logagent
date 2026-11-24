@@ -6,6 +6,7 @@
  *
  *   build/itest build/logagent
  */
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -4748,6 +4749,214 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
     env_stop(&e);
     gcp_stubs_stop(&g);
     free(log);
+    env_done(&e);
+}
+
+/* How many times a process has gone to sleep of its own accord: the
+ * kernel's count, which is every wait the event loop came back from and
+ * every one it was woken inside and went back to. */
+static unsigned long long voluntary_switches(pid_t pid)
+{
+    char path[64], line[256];
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+    FILE              *f = fopen(path, "re");
+    unsigned long long n = 0;
+    if (!f)
+        return 0;
+    while (fgets(line, sizeof(line), f))
+        if (sscanf(line, "voluntary_ctxt_switches: %llu", &n) == 1)
+            break;
+    fclose(f);
+    return n;
+}
+
+/* input.read_interval, end to end. A container that goes on writing is read
+ * once an interval rather than once a line: after the few lines that are
+ * read at once, four hundred more are written to ten files, and while that
+ * goes on the agent reads none of them and -- the point of it -- is not
+ * woken by them either. Its sleeps are counted by the kernel, and a
+ * descriptor merely asked for no events has it woken again and again by
+ * writing it is not going to read. Then the interval is taken away by a reload: what was being held is
+ * read at once rather than when the old interval would have been up,
+ * nothing is lost or out of order, and the same writing is read line by line
+ * from then on. */
+static void scenario_steady_writing_is_read_at_intervals(void)
+{
+    enum { OTHERS = 9, BEATS = 40 };
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *others[OTHERS];
+    int   fds[OTHERS + 1];
+    for (int k = 0; k < OTHERS; k++) {
+        char pod[32];
+        snprintf(pod, sizeof(pod), "web-%d", k);
+        others[k] = it_make_container_dir(e.root, "prod", pod, UID_B, "app", "0.log");
+    }
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  read_interval: 1s\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    /* A burst, each line seen before the next is written: these are read as
+     * they land, and the last of them is what tells the agent the writing
+     * is steady. */
+    char msg[160];
+    for (int i = 1; i <= 4; i++) {
+        snprintf(msg, sizeof(msg), "burst %d", i);
+        it_append_cri(log, TS, "stdout", "F", msg);
+        CHECK(it_wait_metric(e.port, "logagent_lines_read_total", (unsigned long long)i, 800));
+    }
+
+    /* Then ten containers, written the way a runtime writes them: each file
+     * held open, a write() to a line, all ten on one beat, forty beats five
+     * milliseconds apart. Four hundred changes to be told about, none of
+     * which the kernel can fold into the one before it, inside a quarter of
+     * the interval. */
+    fds[0] = open(log, O_WRONLY | O_APPEND);
+    CHECK(fds[0] >= 0);
+    for (int k = 0; k < OTHERS; k++) {
+        fds[k + 1] = open(others[k], O_WRONLY | O_APPEND | O_CREAT, 0o644);
+        CHECK(fds[k + 1] >= 0);
+    }
+    for (int beat = 1; beat <= BEATS; beat++) {
+        for (int k = 0; k <= OTHERS; k++) {
+            int n = k == 0 ? snprintf(msg, sizeof(msg), TS " stdout F steady %d\n", beat)
+                           : snprintf(msg, sizeof(msg), TS " stdout F another container\n");
+            CHECK(write(fds[k], msg, (size_t)n) == n);
+        }
+        it_sleep_ms(5);
+    }
+    for (int k = 0; k <= OTHERS; k++)
+        close(fds[k]);
+
+    unsigned long long read = 0;
+    CHECK(it_metric(e.port, "logagent_lines_read_total", &read));
+    CHECK_U64(read, 4);
+
+    /* The interval goes while they are held: they are read now. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  read_interval: 0\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    it_signal(&e.proc, SIGHUP);
+    const unsigned long long all = 4 + (unsigned long long)BEATS * (OTHERS + 1);
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", all, 450));
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"file\"}", all, 3000));
+    it_wait_settled(e.out, 300, 2000);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, all);
+    /* The first container's lines in the order they were written, the
+     * others' among them. */
+    size_t mine = 0, theirs = 0;
+    for (size_t i = 0; i < l.count; i++) {
+        char *m = it_json_str(l.line[i], "message");
+        if (m && strcmp(m, "another container") == 0) {
+            theirs++;
+        } else {
+            mine++;
+            if (mine <= 4)
+                snprintf(msg, sizeof(msg), "burst %zu", mine);
+            else
+                snprintf(msg, sizeof(msg), "steady %zu", mine - 4);
+            CHECK(m != nullptr && strcmp(m, msg) == 0);
+        }
+        free(m);
+    }
+    CHECK_U64(mine, 4 + BEATS);
+    CHECK_U64(theirs, (uint64_t)BEATS * OTHERS);
+    it_free_lines(&l);
+
+    /* And with no interval the same steady writing is read as it lands: a
+     * line is never still unread two hundred milliseconds after it was
+     * written. */
+    for (int i = 1; i <= 8; i++) {
+        snprintf(msg, sizeof(msg), "live %d", i);
+        it_append_cri(log, TS, "stdout", "F", msg);
+        CHECK(it_wait_metric(e.port, "logagent_lines_read_total", all + (unsigned long long)i, 200));
+    }
+
+    env_stop(&e);
+    free(log);
+    for (int k = 0; k < OTHERS; k++)
+        free(others[k]);
+    env_done(&e);
+}
+
+/* What the interval is for, counted. Ten containers written on a five
+ * millisecond beat for a second -- two thousand lines, and as many changes
+ * for the kernel to report -- with the agent looking every fifty
+ * milliseconds. It sleeps about once for each look. Left listening it is
+ * woken some two hundred times, once a beat; and a descriptor left in the
+ * loop with no events asked of it is worse than either, because each look
+ * empties the queue and the writes that follow wake the agent to find
+ * nothing it may report. The kernel keeps the count. */
+static void scenario_steady_writing_does_not_wake_the_agent(void)
+{
+    enum { FILES = 10, BEATS = 200 };
+    env e;
+    env_init(&e);
+
+    char *logs[FILES];
+    int   fds[FILES];
+    for (int k = 0; k < FILES; k++) {
+        char pod[32];
+        snprintf(pod, sizeof(pod), "web-%d", k);
+        logs[k] = it_make_container_dir(e.root, "prod", pod, UID_A, "app", "0.log");
+        fds[k]  = open(logs[k], O_WRONLY | O_APPEND | O_CREAT, 0o644);
+        CHECK(fds[k] >= 0);
+    }
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  read_interval: 50ms\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    char               msg[160];
+    unsigned long long written = 0, slept = 0;
+    for (int beat = 0; beat < 20 + BEATS; beat++) {
+        /* The first twenty beats are for the agent to see that this is
+         * steady; the count starts after them. */
+        if (beat == 20)
+            slept = voluntary_switches(e.proc.pid);
+        for (int k = 0; k < FILES; k++) {
+            int n = snprintf(msg, sizeof(msg), TS " stdout F beat %d of container %d\n", beat, k);
+            CHECK(write(fds[k], msg, (size_t)n) == n);
+            written++;
+        }
+        it_sleep_ms(5);
+    }
+    slept = voluntary_switches(e.proc.pid) - slept;
+    /* Twenty looks and a few timers come to under thirty; the two ways of
+     * getting it wrong come to two hundred and to five hundred. */
+    CHECK(slept < 80);
+
+    for (int k = 0; k < FILES; k++)
+        close(fds[k]);
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", written, 3000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"file\"}", written, 3000));
+
+    env_stop(&e);
+    for (int k = 0; k < FILES; k++)
+        free(logs[k]);
     env_done(&e);
 }
 
@@ -18161,6 +18370,9 @@ int main(int argc, char **argv)
              scenario_gcp_size_limit_counts_what_the_request_says);
     test_run("a quiet file is read again", scenario_a_quiet_file_is_read_again);
     test_run("interleaved files are counted apart", scenario_interleaved_files_are_counted_apart);
+    test_run("steady writing is read at intervals", scenario_steady_writing_is_read_at_intervals);
+    test_run("steady writing does not wake the agent",
+             scenario_steady_writing_does_not_wake_the_agent);
     test_run("a quiet sink returns its batch buffers",
              scenario_a_quiet_sink_returns_its_batch_buffers);
     test_run("metrics page says how long it is", scenario_metrics_page_says_how_long_it_is);

@@ -59,6 +59,9 @@ typedef struct {
     /* How long a retired file is held open after its last byte; the
      * watcher's default of a minute when zero. */
     uint64_t linger_ms;
+    /* input.read_interval for the watcher; zero, the default here, reads
+     * every line as it is written. */
+    uint64_t read_interval_ms;
     /* Whether the watcher is given an input filter and a routing check to
      * ask: the two below, which answer for the one container there is. */
     bool filtered;
@@ -251,6 +254,7 @@ static void env_open(env *v, bool start_at_end)
         .max_record_bytes  = 16384,
         .iteration_budget  = 1u << 20,
         .rotated_linger_ms = v->linger_ms ? v->linger_ms : 60000,
+        .read_interval_ms  = v->read_interval_ms,
     };
     if (v->filtered) {
         cfg.accept         = verdict_now;
@@ -280,6 +284,27 @@ static void pump(env *v)
         while (watcher_work(v->w))
             ;
     }
+}
+
+/* One pass of the loop that waits for nothing, and whatever reading that
+ * leaves to be done: the smallest step the agent takes. */
+static void pass(env *v)
+{
+    loop_run_once(v->loop, 0);
+    while (watcher_work(v->w))
+        ;
+}
+
+/* Passes for as long as `ms`, or until `want` entries have been read. */
+static uint64_t passes_until(env *v, int want, uint64_t ms)
+{
+    uint64_t start = now_mono_ms();
+    while (v->n < want && now_mono_ms() - start < ms) {
+        loop_run_once(v->loop, 2);
+        while (watcher_work(v->w))
+            ;
+    }
+    return now_mono_ms() - start;
 }
 
 static void env_done(env *v)
@@ -407,6 +432,118 @@ static void test_position_past_the_end_replays_nothing(void)
     CHECK(!has_message(&v, "old-10"));
 
     env_done(&v);
+}
+
+/* input.read_interval. A line after a pause is read at once, and so are
+ * the next few: a burst is not steady writing. The fourth look in a row
+ * that comes inside the interval is, and from then on what is written waits
+ * for the interval to be up, however many lines that is, and is read in one
+ * go. An interval in which nothing is written ends it, and the line after
+ * that is read at once again. */
+static void test_steady_writing_is_read_once_an_interval(void)
+{
+    env v;
+    env_init(&v);
+    v.read_interval_ms = 400;
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+
+    /* Four lines, a look after each, all inside one interval: each is read
+     * by the pass that follows it. */
+    for (int i = 1; i <= 4; i++) {
+        append_lines(v.log, "burst", i, i);
+        CHECK_U64(passes_until(&v, i, 300) < 300, 1);
+        CHECK_U64((uint64_t)v.n, (uint64_t)i);
+    }
+    uint64_t held_at = now_mono_ms();
+
+    /* Now the agent is not listening. What is written is not read by the
+     * passes that follow, as many as fit in a quarter of the interval... */
+    append_lines(v.log, "steady", 1, 3);
+    (void)passes_until(&v, 5, 100);
+    CHECK_U64((uint64_t)v.n, 4);
+    append_lines(v.log, "steady", 4, 6);
+    pass(&v);
+    CHECK_U64((uint64_t)v.n, 4);
+
+    /* ...and all of it is read when the interval is up, not before. */
+    (void)passes_until(&v, 10, 2000);
+    CHECK_U64((uint64_t)v.n, 10);
+    CHECK(now_mono_ms() - held_at >= 350);
+    CHECK_U64((uint64_t)count_message(&v, "steady-1"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "steady-6"), 1);
+
+    /* It found something, so it goes on not listening for another interval. */
+    uint64_t again_at = now_mono_ms();
+    append_lines(v.log, "more", 1, 1);
+    (void)passes_until(&v, 11, 100);
+    CHECK_U64((uint64_t)v.n, 10);
+    (void)passes_until(&v, 11, 2000);
+    CHECK_U64((uint64_t)v.n, 11);
+    CHECK(now_mono_ms() - again_at >= 250);
+
+    /* An interval with nothing written, and one more for the look that
+     * finds that out: the agent listens again. A line is read as it is
+     * written, and so is the one written the moment that one has been read
+     * -- which is the one a watcher still reading on its timer would leave
+     * for a whole interval, having just looked. */
+    (void)passes_until(&v, 99, 1000);
+    CHECK_U64((uint64_t)v.n, 11);
+    append_lines(v.log, "after", 1, 1);
+    (void)passes_until(&v, 12, 1000);
+    CHECK_U64((uint64_t)v.n, 12);
+    append_lines(v.log, "after", 2, 2);
+    CHECK(passes_until(&v, 13, 150) < 150);
+    CHECK_U64((uint64_t)v.n, 13);
+
+    env_done(&v);
+}
+
+/* With the interval off there is no steady writing to speak of: every line
+ * is read by the pass after it, however quickly they come. */
+static void test_without_an_interval_every_line_is_read_at_once(void)
+{
+    env v;
+    env_init(&v);
+    env_open(&v, false);
+    pump(&v);
+
+    for (int i = 1; i <= 12; i++) {
+        append_lines(v.log, "line", i, i);
+        CHECK(passes_until(&v, i, 300) < 300);
+        CHECK_U64((uint64_t)v.n, (uint64_t)i);
+    }
+    env_done(&v);
+}
+
+/* The watcher is freed while it is not listening: the descriptor is not in
+ * the loop to be taken out of it, and the timer that would have read it is
+ * not left to fire into a watcher that is gone. */
+static void test_freed_while_not_listening(void)
+{
+    env v;
+    env_init(&v);
+    v.read_interval_ms = 400;
+    env_open(&v, false);
+    pump(&v);
+    for (int i = 1; i <= 4; i++) {
+        append_lines(v.log, "burst", i, i);
+        (void)passes_until(&v, i, 300);
+    }
+    CHECK_U64((uint64_t)v.n, 4);
+    append_lines(v.log, "unread", 1, 1);
+    pass(&v);
+    CHECK_U64((uint64_t)v.n, 4); /* held */
+
+    watcher_free(v.w);
+    /* The loop outlives the watcher in the agent too, for the drain. */
+    uint64_t until = now_mono_ms() + 500;
+    while (now_mono_ms() < until)
+        loop_run_once(v.loop, 20);
+    checkpoint_close(v.cp);
+    loop_free(v.loop);
+    rmtree(v.root);
 }
 
 static void test_position_past_the_end_still_reads_what_comes_next(void)
@@ -1012,4 +1149,9 @@ void suite_watcher(void)
     test_run("watcher/closed-rotated-position-waits-for-the-ack",
              test_a_closed_rotated_files_position_waits_for_the_ack);
     test_run("watcher/first-run-at-beginning", test_first_run_at_beginning_reads_everything);
+    test_run("watcher/steady-writing-is-read-once-an-interval",
+             test_steady_writing_is_read_once_an_interval);
+    test_run("watcher/no-interval-reads-every-line-at-once",
+             test_without_an_interval_every_line_is_read_at_once);
+    test_run("watcher/freed-while-not-listening", test_freed_while_not_listening);
 }

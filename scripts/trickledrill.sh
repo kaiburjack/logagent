@@ -31,11 +31,18 @@
 #   PROF='valgrind --tool=callgrind --callgrind-out-file=/tmp/t.out' SETTLE=25 sh scripts/trickledrill.sh
 #   PROF='valgrind --tool=callgrind --callgrind-out-file=/tmp/i.out' SETTLE=25 RATE=0.05 sh scripts/trickledrill.sh
 #
-# At present, static binary, in instructions a line: 8,800 with ten files or
-# a hundred and ten taking turns, 7,800 for one file a line at a time, and
-# 6,500 for the same lines read in runs -- which is allocdrill's SHAPE=gke
-# column. A line costs 1.2 read() calls when ten files take turns and 2 when
-# a single file is read a line at a time. CPU seconds are not worth printing
+# At present, static binary, with READ_INTERVAL=0 -- every line read as it
+# lands -- in instructions a line: 8,800 with ten files or a hundred and ten
+# taking turns, 7,800 for one file a line at a time, and 6,500 for the same
+# lines read in runs, which is allocdrill's SHAPE=gke column. A line costs 1.2
+# read() calls when ten files take turns and 2 when a single file is read a
+# line at a time.
+#
+# input.read_interval is what the agent does about it, and is on by default:
+# writing that goes on is read once an interval. At the default 20ms a
+# container writing 2,000 lines a second costs 0.03 wakeups a line instead of
+# 0.99 and 6,400 instructions instead of 8,000; FILES=1 RATE=20, a line every
+# fifty milliseconds, is not steady writing and costs what it did. CPU seconds are not worth printing
 # here: a process that wakes for a few microseconds at a time is timed by
 # the kernel in ways that say more about the machine than about the agent.
 set -e
@@ -46,6 +53,7 @@ RATE=${RATE:-20}     # lines a second, each
 SECS=${SECS:-20}
 BURST=${BURST:-1}    # lines per write()
 SETTLE=${SETTLE:-4}  # seconds for the agent to start; more under valgrind
+READ_INTERVAL=${READ_INTERVAL:-} # input.read_interval; unset is the agent's default, 0 is off
 STUB_PORT=${STUB_PORT:-19701}
 R=/tmp/trickledrill
 
@@ -85,6 +93,7 @@ cat > $R/config.yaml <<YAML
 input:
   pods_dir: $R/pods
   start_position: end
+$([ -n "$READ_INTERVAL" ] && echo "  read_interval: $READ_INTERVAL")
 enrich:
   workload_metrics: true
 parse:

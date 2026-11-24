@@ -169,6 +169,7 @@ static void test_partial_override(void)
 
     /* Everything not mentioned keeps its default. */
     CHECK_U64(c->input.max_open_files, 512);
+    CHECK_U64(c->input.read_interval_ms, 20);
     CHECK_U64(c->sink_count, 1);
 
     config_free(c);
@@ -334,6 +335,46 @@ static void test_type_errors(void)
     reject("input:\n  start_position: middle\n", "start_position");
     reject("telemetry:\n  log_level: shout\n", "log_level");
     reject("input:\n  include: {}\n", "must be a list");
+}
+
+/* input.read_interval: off at zero, and held to a second, past which what it
+ * holds back is the kernel's event queue for longer than that queue is deep
+ * on a busy node. */
+static void test_read_interval(void)
+{
+    config *off = load("input: { pods_dir: /a, read_interval: 0 }\n");
+    CHECK(off != nullptr);
+    if (off) {
+        CHECK_U64(off->input.read_interval_ms, 0);
+        config_free(off);
+    }
+    config *set = load("input: { pods_dir: /a, read_interval: 50ms }\n");
+    CHECK(set != nullptr);
+    if (set) {
+        CHECK_U64(set->input.read_interval_ms, 50);
+        config_free(set);
+    }
+    config *most = load("input: { pods_dir: /a, read_interval: 1s }\n");
+    CHECK(most != nullptr);
+    if (most) {
+        CHECK_U64(most->input.read_interval_ms, 1000);
+        config_free(most);
+    }
+    reject("input:\n  read_interval: 2s\n", "between");
+    reject("input:\n  read_interval: often\n", "duration");
+
+    /* And it is one of the settings a reload applies. */
+    config *base = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n");
+    config *next = load("input: { pods_dir: /a, read_interval: 100ms }\ncheckpoint: { path: /p }\n");
+    CHECK(base != nullptr && next != nullptr);
+    if (base && next) {
+        char err[CONFIG_ERROR_MAX];
+        CHECK(config_reload_ok(base, next, err, sizeof(err)));
+    }
+    if (base)
+        config_free(base);
+    if (next)
+        config_free(next);
 }
 
 static void test_range_checks(void)
@@ -1787,6 +1828,7 @@ void suite_config(void)
     test_run("config/unknown-keys", test_unknown_keys);
     test_run("config/type-errors", test_type_errors);
     test_run("config/range-checks", test_range_checks);
+    test_run("config/read-interval", test_read_interval);
     test_run("config/sink-and-route-errors", test_sink_and_route_errors);
     test_run("config/loki-sink", test_loki_sink);
     test_run("config/text-parsing", test_text_parsing_section);
