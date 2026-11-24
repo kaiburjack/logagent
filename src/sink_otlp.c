@@ -191,6 +191,9 @@ typedef struct {
     bool       groups_full;
     /* The request-size estimate said the next record would not fit. */
     bool       est_full;
+    /* The group the record before went into. Records come a file at a time,
+     * so it is the first place to look for the next one's. */
+    uint32_t   last_group;
     /* What a request may be expected to weigh: OTLP_MAX_REQUEST, or half of
      * the last one that the receiver, or something in front of it, called
      * too large. */
@@ -206,6 +209,12 @@ typedef struct {
     /* The InstrumentationScope block, built once: it is the same bytes in
      * every group of every batch for the life of the process. */
     buf scope;
+    /* log.iostream and log.file.path as attributes, for the file and stream
+     * of the record encoded last; see file_attrs(). */
+    buf           attrs;
+    const source *attrs_src;
+    uint32_t      attrs_serial;
+    log_stream    attrs_stream;
     /* Working memory, reused across groups within a batch: the encoded
      * records of the group being written, and the group's Resource. */
     buf run;
@@ -397,15 +406,26 @@ static bool text_is_utf8(const char *s, size_t n)
     const unsigned char *p = (const unsigned char *)s;
     size_t               i = 0;
 
-    while (i < n && p[i] < 0x80)
-        i++;
-    while (i < n) {
+    for (;;) {
+        /* ASCII, which nearly all of every log is, eight bytes at a look:
+         * none of the eight has its top bit set. Every body is asked this
+         * twice, for its size and for its bytes, and every attribute once. */
+        while (i + 8 <= n) {
+            uint64_t w;
+            memcpy(&w, p + i, sizeof(w));
+            if (w & UINT64_C(0x8080808080808080))
+                break;
+            i += 8;
+        }
+        while (i < n && p[i] < 0x80)
+            i++;
+        if (i >= n)
+            return true;
         size_t seq = utf8_seq_len(p + i, n - i);
         if (seq == 0)
             return false;
         i += seq;
     }
-    return true;
 }
 
 /* The same bytes with every invalid sequence replaced by U+FFFD. Only reached
@@ -556,6 +576,35 @@ static bool put_marks(otlp_sink *os, buf *b, const record *r)
     return true;
 }
 
+/* The two attributes every record carries that are not the line's own: which
+ * stream it was written to and which file it was read from. They are the
+ * same bytes for every record of one file's stream, and the path is a hundred
+ * of them to check and to copy -- so they are encoded when the file or the
+ * stream changes and appended as they are after that. Keyed as a group is,
+ * by the source and its serial, which a source struct reused at the same
+ * address does not share. */
+static bool file_attrs(otlp_sink *os, const record *r)
+{
+    const source *src = r->src;
+    if (os->attrs_src == src && os->attrs_serial == src->serial && os->attrs_stream == r->stream)
+        return true;
+
+    /* Poisoned before it is rebuilt, so that a failure part-way through
+     * cannot leave half a memo looking valid. */
+    os->attrs_src = nullptr;
+    buf_reset(&os->attrs);
+    const char *stream = log_stream_name(r->stream);
+    if (put_attr(os, &os->attrs, OTLP_F_ATTRIBUTES, A_LOG_STREAM, sizeof(A_LOG_STREAM) - 1, stream,
+                 strlen(stream)) != 0)
+        return false;
+    if (PUT_LIT(os, &os->attrs, OTLP_F_ATTRIBUTES, A_LOG_FILE, src->path) != 0)
+        return false;
+    os->attrs_src    = src;
+    os->attrs_serial = src->serial;
+    os->attrs_stream = r->stream;
+    return true;
+}
+
 /* One LogRecord, appended to `b` as an OTLP_F_LOG_RECORDS field.
  *
  * pb_begin_big is right here and nowhere else in this file: a record is a few
@@ -606,10 +655,7 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r)
 
     if (!put_marks(os, b, r))
         return false;
-    if (put_attr(os, b, OTLP_F_ATTRIBUTES, A_LOG_STREAM, sizeof(A_LOG_STREAM) - 1,
-                 log_stream_name(r->stream), strlen(log_stream_name(r->stream))) != 0)
-        return false;
-    if (PUT_LIT(os, b, OTLP_F_ATTRIBUTES, A_LOG_FILE, r->src->path) != 0)
+    if (!file_attrs(os, r) || buf_append(b, os->attrs.p, os->attrs.len) != 0)
         return false;
 
     uint8_t trace[OTLP_TRACE_ID_LEN], span[OTLP_SPAN_ID_LEN];
@@ -697,9 +743,14 @@ static constexpr int GROUP_BATCH_FULL = -1;
  * no record this sink cannot place. */
 static int group_index_for(otlp_sink *os, const record *r)
 {
+    if (os->last_group < os->group_count && os->groups[os->last_group].src == r->src &&
+        os->groups[os->last_group].serial == r->src->serial)
+        return (int)os->last_group;
     for (uint32_t i = 0; i < os->group_count; i++) {
-        if (os->groups[i].src == r->src && os->groups[i].serial == r->src->serial)
+        if (os->groups[i].src == r->src && os->groups[i].serial == r->src->serial) {
+            os->last_group = i;
             return (int)i;
+        }
     }
     if (os->group_count == OTLP_MAX_GROUPS) {
         os->groups_full = true;
@@ -709,6 +760,7 @@ static int group_index_for(otlp_sink *os, const record *r)
     g->src        = r->src;
     g->serial     = r->src->serial;
     g->head = g->tail = -1;
+    os->last_group    = os->group_count;
     return (int)os->group_count++;
 }
 
@@ -1289,6 +1341,7 @@ static void otlp_destroy(sink *s)
     free_headers(os->secret_names, os->secret_values, os->secret_count);
     free_headers(os->attr_names, os->attr_values, os->attr_count);
     buf_free(&os->scope);
+    buf_free(&os->attrs);
     buf_free(&os->run);
     buf_free(&os->resource);
     buf_free(&os->fixup_key);
@@ -1499,6 +1552,7 @@ fail:
     free_headers(os->secret_names, os->secret_values, os->secret_count);
     free_headers(os->attr_names, os->attr_values, os->attr_count);
     buf_free(&os->scope);
+    buf_free(&os->attrs);
     gzip_free(os->gz);
     free(os);
     return nullptr;

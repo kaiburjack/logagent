@@ -17626,6 +17626,151 @@ static void scenario_otlp_groups_by_source(void)
     free(b);
 }
 
+/* The text of a record's body, or false. */
+static bool ot_body(const pb_field *rec, pb_field *text)
+{
+    pb_field any;
+    return pb_first(rec->data, rec->len, OT_BODY, &any) &&
+           pb_first(any.data, any.len, OT_STRING_VALUE, text);
+}
+
+/* Every record says which stream it was written to and which file it was read
+ * from, and says it of itself. The two are the same bytes for a run of
+ * records and are encoded once for the run -- so a run that ends, at the
+ * other stream or at the next file, has to be noticed. */
+static void scenario_otlp_each_record_names_its_own_stream_and_file(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+
+    char *a = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *b = it_make_container_dir(e.root, "demo", "web-0", UID_B, "web", "0.log");
+    otlp_config(&e, port, "    batch_timeout: 1s\n    compression: none\n");
+    env_start_config(&e);
+
+    static const struct {
+        int         file;
+        const char *stream, *msg;
+    } lines[] = {
+        /* Each file begins and ends on stdout, so that whichever is read
+         * first, the run that ends with it ends by the file alone. */
+        { 0, "stdout", "api one" }, { 0, "stderr", "api two" },  { 0, "stdout", "api three" },
+        { 1, "stdout", "web one" }, { 1, "stderr", "web two" },  { 1, "stderr", "web three" },
+        { 1, "stdout", "web four" },
+    };
+    for (size_t i = 0; i < _Countof(lines); i++)
+        CHECK(it_append_cri(lines[i].file ? b : a, TS, lines[i].stream, "F", lines[i].msg) == 0);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", _Countof(lines),
+                         10000));
+
+    CHECK(ot_last_request(&stub, false));
+    CHECK_U64(ot_group_count(), 2);
+    unsigned seen = 0;
+    for (unsigned g = 0; g < ot_group_count(); g++) {
+        pb_field resource, scope_logs;
+        CHECK(ot_group(g, &resource, &scope_logs));
+        for (unsigned n = 0; n < ot_record_count(&scope_logs); n++) {
+            pb_field rec, text, f;
+            CHECK(ot_record(&scope_logs, n, &rec));
+            CHECK(ot_body(&rec, &text));
+            for (size_t i = 0; i < _Countof(lines); i++) {
+                if (!pb_str_is(&text, lines[i].msg))
+                    continue;
+                seen++;
+                CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "log.iostream", &f));
+                CHECK(pb_str_is(&f, lines[i].stream));
+                CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "log.file.path", &f));
+                const char *want = lines[i].file ? b : a;
+                size_t      wlen = strlen(want);
+                /* The agent's path for the file ends as the test's does. */
+                const char *tail = lines[i].file ? "/web/0.log" : "/app/0.log";
+                size_t      tlen = strlen(tail);
+                CHECK(wlen >= tlen && memcmp(want + wlen - tlen, tail, tlen) == 0);
+                CHECK(f.len >= tlen && memcmp((const char *)f.data + f.len - tlen, tail, tlen) == 0);
+            }
+        }
+    }
+    CHECK_U64(seen, _Countof(lines));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(a);
+    free(b);
+}
+
+/* Text that is not UTF-8 is repaired wherever in it the bad byte stands. The
+ * check reads eight bytes at a look where it can, and a byte in any of the
+ * eight places is one it has to see -- as is one behind characters that are
+ * more than a byte long, where it goes back to looking a byte at a time. */
+static void scenario_otlp_repairs_a_bad_byte_wherever_it_stands(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, "    batch_timeout: 1s\n    compression: none\n");
+    env_start_config(&e);
+
+    enum { PLACES = 20 };
+    static const char base[] = "Abcdefgh Ijklmnop Qrstuvwx";
+    for (int at = 0; at < PLACES; at++) {
+        char msg[sizeof(base)];
+        memcpy(msg, base, sizeof(base));
+        msg[at] = '\xff';
+        CHECK(it_append_cri(log, TS, "stdout", "F", msg) == 0);
+    }
+    CHECK(it_append_cri(log, TS, "stdout", "F", "h\xc3\xa9llo w\xc3\xb6rld, twelve more \xff!") == 0);
+    CHECK(it_append_cri(log, TS, "stdout", "F", "h\xc3\xa9llo w\xc3\xb6rld, and nothing wrong") == 0);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", PLACES + 2, 10000));
+
+    CHECK(ot_last_request(&stub, false));
+    pb_field resource, scope_logs;
+    CHECK(ot_group(0, &resource, &scope_logs));
+    CHECK_U64(ot_record_count(&scope_logs), PLACES + 2);
+    for (unsigned at = 0; at < PLACES; at++) {
+        pb_field rec, text;
+        CHECK(ot_record(&scope_logs, at, &rec));
+        CHECK(ot_body(&rec, &text));
+        char   want[sizeof(base) + 2];
+        size_t n = 0;
+        memcpy(want, base, at);
+        n += at;
+        memcpy(want + n, "\xEF\xBF\xBD", 3);
+        n += 3;
+        memcpy(want + n, base + at + 1, sizeof(base) - 1 - at - 1);
+        n += sizeof(base) - 1 - at - 1;
+        want[n] = '\0';
+        /* Not the body itself: what failed to be repaired is not text. */
+        if (!pb_str_is(&text, want))
+            test_failf(__FILE__, __LINE__, "a bad byte at %u: a body of %zu byte(s), want %zu", at,
+                       (size_t)text.len, n);
+        test_checks++;
+    }
+    pb_field rec, text;
+    CHECK(ot_record(&scope_logs, PLACES, &rec));
+    CHECK(ot_body(&rec, &text));
+    CHECK(pb_str_is(&text, "h\xc3\xa9llo w\xc3\xb6rld, twelve more \xEF\xBF\xBD!"));
+    CHECK(ot_record(&scope_logs, PLACES + 1, &rec));
+    CHECK(ot_body(&rec, &text));
+    CHECK(pb_str_is(&text, "h\xc3\xa9llo w\xc3\xb6rld, and nothing wrong"));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
 /* gzip on the wire, and the same message underneath it. */
 static void scenario_otlp_gzip(void)
 {
@@ -20279,6 +20424,10 @@ int main(int argc, char **argv)
              scenario_otlp_a_stop_does_not_acknowledge_what_waits);
     test_run("otlp what waited goes first", scenario_otlp_what_waited_goes_first);
     test_run("otlp sink groups by source", scenario_otlp_groups_by_source);
+    test_run("otlp sink: each record names its own stream and file",
+             scenario_otlp_each_record_names_its_own_stream_and_file);
+    test_run("otlp sink repairs a bad byte wherever it stands",
+             scenario_otlp_repairs_a_bad_byte_wherever_it_stands);
     test_run("otlp sink gzips", scenario_otlp_gzip);
     test_run("otlp sink promotes trace ids", scenario_otlp_trace_ids);
     test_run("otlp sink body message", scenario_otlp_body_message);
