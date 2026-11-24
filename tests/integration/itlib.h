@@ -232,6 +232,12 @@ unsigned it_stub_tokens_issued(const it_stub *s);
  * "reply", not "body": stub.body is where the stub records the *request* it
  * received, for it_stub_last_body. */
 void it_stub_set_reply(const it_stub *s, const char *json);
+/* A _bulk request is answered document by document: `status` and an error
+ * of `type` for each one whose action line or document contains `needle`,
+ * 201 for the others. A status of 0 goes back to the usual reply. The stub
+ * itself must be answering 200. */
+void it_stub_bulk_rule(const it_stub *s, int status, const char *type, const char *needle);
+
 /* A response body of this many bytes and no particular content, for a case
  * about an answer longer than its reader will take. 0 for the usual reply. */
 void it_stub_reply_bytes(const it_stub *s, unsigned long long n);
@@ -365,7 +371,7 @@ unsigned long it_stub_counted(const it_stub *s);
 void it_stub_first_takes(const it_stub *s, int ms);
 /* Keeps the body of every request answered with a 2xx from now on, one after
  * another; it_stub_kept() returns all of them, NUL-terminated, for the caller
- * to free, and their length. */
+ * to free, and their length. The parallel stub and the plain one do. */
 void  it_stub_keep(const it_stub *s);
 char *it_stub_kept(const it_stub *s, size_t *len);
 

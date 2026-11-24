@@ -1278,6 +1278,12 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     bool trailers_only = false;
     grpc_read_reply(gc->s, &code, &trailers_only);
 
+    /* A message past the limit a scenario set is answered as a proxy in
+     * front of the service would: with its HTTP status and nothing else. */
+    unsigned long maxbody = stub_read_count(gc->s, "maxbody");
+    if (maxbody && gc->seen >= 5 && gc->seen - 5 > maxbody)
+        http = (int)stub_read_count(gc->s, "maxstatus");
+
     /* What arrived, not what fitted: the capture buffer is bounded and a
      * scenario that pushes a batch through this still wants the byte count to
      * be the truth. */
@@ -1718,6 +1724,45 @@ static void stub_serve_parallel(const it_stub *s, int lfd)
     }
 }
 
+/* A _bulk answer made from the request and the rule a scenario set; see
+ * it_stub_bulk_rule(). Its length, or 0 when no rule is in force. */
+static int stub_bulk_reply(const it_stub *s, const char *body, size_t len, char *out, size_t cap)
+{
+    char   rule[512];
+    size_t rn = stub_read_file(s, "bulkrule", rule, sizeof(rule) - 1);
+    rule[rn]  = '\0';
+    int  status = 0;
+    char type[128] = "", needle[256] = "";
+    if (rn == 0 || sscanf(rule, "%d %127s %255[^\n]", &status, type, needle) < 3 || status == 0)
+        return 0;
+
+    size_t      n     = (size_t)snprintf(out, cap, "{\"took\":1,\"errors\":true,\"items\":[");
+    const char *p     = body;
+    const char *end   = body + len;
+    bool        first = true;
+    while (p < end && n + 160 < cap) {
+        const char *action_end = memchr(p, '\n', (size_t)(end - p));
+        if (!action_end)
+            break;
+        const char *doc     = action_end + 1;
+        const char *doc_end = doc < end ? memchr(doc, '\n', (size_t)(end - doc)) : nullptr;
+        if (!doc_end)
+            doc_end = end;
+        bool hit = memmem(p, (size_t)(doc_end - p), needle, strlen(needle)) != nullptr;
+        if (hit)
+            n += (size_t)snprintf(out + n, cap - n,
+                                  "%s{\"create\":{\"status\":%d,\"error\":{\"type\":\"%s\"}}}",
+                                  first ? "" : ",", status, type);
+        else
+            n += (size_t)snprintf(out + n, cap - n, "%s{\"create\":{\"status\":201}}",
+                                  first ? "" : ",");
+        first = false;
+        p     = doc_end < end ? doc_end + 1 : end;
+    }
+    n += (size_t)snprintf(out + n, cap - n, "]}");
+    return (int)n;
+}
+
 static void stub_serve(it_stub *s, int lfd)
 {
     /* A client that timed out and hung up must surface as a failed write,
@@ -1841,6 +1886,19 @@ static void stub_serve(it_stub *s, int lfd)
             stub_note(s, (unsigned long long)req.body_len, status);
             stub_save_body(s, body, req.body_have);
             stub_save_headers(s, req.headers);
+            /* The same record of what was taken that the parallel stub
+             * keeps, for a scenario about the order things arrive in. */
+            if (status >= 200 && status < 300 && stub_read_count(s, "keep")) {
+                char kept[600];
+                stub_file(s, "kept", kept, sizeof(kept));
+                FILE *f = fopen(kept, "a");
+                if (f) {
+                    fwrite(body, 1, req.body_have < sizeof(body) ? req.body_have : sizeof(body),
+                           f);
+                    fputc('\n', f);
+                    fclose(f);
+                }
+            }
 
             if (status == IT_STUB_INTERIM) {
                 /* RFC 9110: an interim response is not the answer. */
@@ -2202,7 +2260,12 @@ static void stub_serve(it_stub *s, int lfd)
                 static char msg[512 * 1024];
                 const char *ctype = "application/json";
                 int         mlen;
-                if (refusal[0]) {
+                if (!refusal[0] && status == 200 &&
+                    (mlen = stub_bulk_reply(s, body, req.body_have < sizeof(body) ? req.body_have
+                                                                                   : sizeof(body),
+                                            msg, sizeof(msg))) > 0) {
+                    /* answered document by document */
+                } else if (refusal[0]) {
                     mlen  = snprintf(msg, sizeof(msg), "%s", refusal);
                     ctype = "text/plain";
                 } else if ((mlen = (int)stub_read_file(s, "reply", msg, sizeof(msg))) <= 0) {
@@ -2243,6 +2306,14 @@ static void stub_serve(it_stub *s, int lfd)
         }
         close(fd);
     }
+}
+
+void it_stub_bulk_rule(const it_stub *s, int status, const char *type, const char *needle)
+{
+    char text[512];
+    snprintf(text, sizeof(text), "%d %s %s\n", status, type && *type ? type : "none",
+             needle ? needle : "");
+    stub_write_file(s, "bulkrule", text);
 }
 
 void it_stub_reply_bytes(const it_stub *s, unsigned long long n)

@@ -229,34 +229,87 @@ size_t es_index_render(const es_index *ix, const char **values, char *dst, size_
 
 /* ---------------------------------------------------- the bulk response -- */
 
-es_item es_item_verdict(int status)
+es_item es_item_verdict(int status, const char *type, size_t type_len)
 {
     if (status >= 200 && status < 300)
         return ES_ITEM_ACCEPTED;
-    /* create's answer to a document that is already there. Without an explicit
-     * _id this cannot happen, and if it ever does the outcome is the one we
-     * were asking for. */
-    if (status == 409)
-        return ES_ITEM_ACCEPTED;
+    /* create's answer to a document that is already there, which with an _id
+     * made from the record's place in its file is a document sent before:
+     * the request whose answer never arrived, the batch replayed after a
+     * restart. That is the outcome create was asked for. Any other conflict
+     * is not this document having arrived, and is not counted as if it
+     * were. */
+    if (status == 409) {
+        static const char THERE[] = "version_conflict_engine_exception";
+        return type && type_len == sizeof(THERE) - 1 && memcmp(type, THERE, type_len) == 0
+                   ? ES_ITEM_ACCEPTED
+                   : ES_ITEM_DROP;
+    }
     /* The write queue is full, or a shard is moving. Neither will still be
      * true in a second, which is the whole reason a response is read document
      * by document: these are the ordinary weather of a busy cluster and not a
      * failure. */
     if (status == 429 || status == 502 || status == 503 || status == 504)
         return ES_ITEM_RETRY;
-    /* Not allowed to write this document's index, or the index is blocked.
-     * The same answer a refused credential gets for the whole request, for
-     * the same reason: a role is fixed by a configuration change, and the
-     * records should still be here after it. The index a document lands in
-     * comes from its namespace, so this arrives per document -- 200 for the
-     * request, 403 for the ones the role does not cover -- exactly when the
-     * operator is told to check the user's index privileges. */
+    /* Not allowed to write this document's index. The index a document lands
+     * in comes from its namespace, so this arrives per document -- 200 for
+     * the request, 403 for the ones the role does not cover. Whether that is
+     * a role about to be granted or one that never will be is not something
+     * one response says; see es_refusals_judge(). */
     if (status == 401 || status == 403)
-        return ES_ITEM_RETRY;
+        return ES_ITEM_FORBIDDEN;
+    /* Any other 5xx is the cluster's own trouble far more often than the
+     * document's -- a node that left with the request in its hands answers
+     * 500 for the documents it held -- and the same status for the whole
+     * request would be sent again. But not for ever; see the same place. */
+    if (status >= 500 && status < 600)
+        return ES_ITEM_FAULT;
     /* Anything else is a mapping conflict or a malformed document, and it will
      * be exactly as wrong next time. Retrying it forever would wedge a sink
      * behind one bad line. */
     return ES_ITEM_DROP;
+}
+
+bool es_refusals_judge(es_refusals *st, uint64_t now_ms, uint8_t *verdict, uint32_t n,
+                       es_bulk_result *out)
+{
+    bool drop_forbidden = false;
+    if (out->forbidden) {
+        if (!st->forbidden_since_ms ||
+            now_ms - st->forbidden_last_ms >= ES_FORBIDDEN_FORGET_MS) {
+            st->forbidden_since_ms = now_ms ? now_ms : 1;
+            st->forbidden_mixed    = false;
+            st->forbidden_given_up = false;
+        }
+        st->forbidden_last_ms = now_ms;
+        if (out->accepted)
+            st->forbidden_mixed = true;
+        if (st->forbidden_mixed && now_ms - st->forbidden_since_ms >= ES_FORBIDDEN_HOLD_MS)
+            st->forbidden_given_up = true;
+        drop_forbidden = st->forbidden_given_up;
+    }
+
+    bool drop_faults = false;
+    if (out->faulted) {
+        drop_faults = ++st->fault_tries > ES_FAULT_TRIES;
+        if (drop_faults)
+            st->fault_tries = 0;
+    } else {
+        st->fault_tries = 0;
+    }
+
+    for (uint32_t i = 0; i < n; i++) {
+        if (verdict[i] == ES_ITEM_FORBIDDEN)
+            verdict[i] = drop_forbidden ? ES_ITEM_DROP : ES_ITEM_RETRY;
+        else if (verdict[i] == ES_ITEM_FAULT)
+            verdict[i] = drop_faults ? ES_ITEM_DROP : ES_ITEM_RETRY;
+    }
+    uint32_t held_before = out->retried;
+    *(drop_forbidden ? &out->dropped : &out->retried) += out->forbidden;
+    *(drop_faults ? &out->dropped : &out->retried) += out->faulted;
+
+    return !drop_forbidden && out->forbidden && held_before == 0 &&
+           (drop_faults || !out->faulted);
 }
 
 bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verdict,
@@ -306,21 +359,26 @@ bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verd
         int     status = st->u.num.i > INT32_MAX || st->u.num.i < INT32_MIN
                              ? 0
                              : (int)st->u.num.i;
-        es_item v      = es_item_verdict(status);
-        verdict[i]     = (uint8_t)v;
+        const json_value *err  = status >= 200 && status < 300 ? nullptr
+                                                               : json_object_get(op, "error");
+        jstr              type = jstr_of(err ? json_object_get(err, "type") : nullptr);
+        es_item           v    = es_item_verdict(status, type.s, type.len);
+        verdict[i]             = (uint8_t)v;
         if (v == ES_ITEM_ACCEPTED) {
             out->accepted++;
             continue;
         }
         if (v == ES_ITEM_RETRY)
             out->retried++;
+        else if (v == ES_ITEM_FAULT)
+            out->faulted++;
+        else if (v == ES_ITEM_FORBIDDEN)
+            out->forbidden++;
         else
             out->dropped++;
         if (!out->first_status) {
-            out->first_status      = status;
-            const json_value *err  = json_object_get(op, "error");
-            const json_value *type = err ? json_object_get(err, "type") : nullptr;
-            if (!jstr_copy(out->first_type, sizeof(out->first_type), jstr_of(type)))
+            out->first_status = status;
+            if (!jstr_copy(out->first_type, sizeof(out->first_type), type))
                 str_copy(out->first_type, sizeof(out->first_type), "no type given");
         }
     }

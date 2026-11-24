@@ -171,6 +171,12 @@ typedef struct {
     const char *username;      /* HTTP basic, with password_file */
     const char *password_file;
     const char *api_key_file;  /* Authorization: ApiKey, instead of basic */
+    /* Each document carries an _id made from where its record is -- node,
+     * file, offset -- so that a document sent twice is one document. On
+     * unless turned off: an id of the cluster's own choosing is cheaper to
+     * index, and is what a batch sent again after a lost answer duplicates
+     * under. */
+    bool        document_ids;
 
     /* OpenTelemetry. `url` is the collector or vendor endpoint and is the one
      * required setting; `transport` chooses between OTLP/HTTP and OTLP/gRPC,

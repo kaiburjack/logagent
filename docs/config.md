@@ -587,6 +587,7 @@ of into memory -- see [Backpressure](#backpressure).
 | `pipeline` | elasticsearch | an ingest pipeline to run server-side |
 | `username`, `password_file` | elasticsearch | HTTP basic auth |
 | `api_key_file` | elasticsearch | `Authorization: ApiKey`, instead of basic |
+| `document_ids` | elasticsearch | `true`: every document carries an `_id` made from where its record is, so one sent twice is one document; `false` leaves the ids to Elasticsearch |
 | `headers` | otlp | request headers, from the ConfigMap |
 | `header_file` | otlp | request headers, from a Secret |
 | `resource_attributes` | otlp | attributes added to every record's Resource |
@@ -848,8 +849,27 @@ first record -- whichever comes first, so a busy node batches for throughput and
 an idle one still ships promptly.
 
 The action is always `create`, never `index`. That is the only one a **data
-stream** accepts, and on a plain index with no explicit document id the two do
-the same thing, so one spelling works for both.
+stream** accepts, so one spelling works for both a data stream and a plain
+index.
+
+**Every document carries its own `_id`**, made from where its record is: the
+node, the file's inode and creation time, how often that file has been cut
+back in place, and the record's offset in it. The same record sent again is
+therefore the same document. A request whose answer never arrived, a proxy
+that answered `504` for a write that happened, a batch replayed after a
+restart -- each is a `create` Elasticsearch answers with "already there"
+(`409 version_conflict_engine_exception`, counted as delivered) rather than a
+second copy. The node is `$NODE_NAME`; without it the host's own name stands
+in, which in a pod is the pod's, so a replay by the *next* agent pod is then
+not recognised.
+
+```yaml
+    document_ids: false    # let Elasticsearch assign them
+```
+
+turns it off. An id of the cluster's own choosing is a little cheaper to
+index -- there is no existing document to look for -- and is what every
+request sent twice duplicates under.
 
 #### Name the index so Elastic's own template maps it
 
@@ -997,13 +1017,27 @@ time:
 
 | the server said | |
 |---|---|
-| `200`, `201`, `409` | delivered, and the record is released |
+| `200`, `201` | delivered, and the record is released |
+| `409` `version_conflict_engine_exception` | delivered: the document is already there, which with its own `_id` is a document sent before |
 | `429`, `502`, `503`, `504` | held, and sent again after a backoff |
-| `401`, `403` | held the same way: the role does not cover that document's index, or the index is blocked, and either is fixed by a change the records should still be here after |
-| anything else | dropped and counted, with the error type in the log |
+| any other `5xx` | held and sent again, five times: a node that left with the request in its hands answers `500` for the documents it held. Dropped after that, because it may be the document -- one that breaks an ingest pipeline must not hold the sink |
+| `401`, `403` | the role does not cover that document's index. Held, see below |
+| anything else, any other `409` | dropped and counted, with the error type in the log |
 
 A document refused for load is **not lost and not counted as dropped**; it leads
-the next attempt, alone. That distinction is why there are two counters:
+the next attempt, alone.
+
+**A document refused for a privilege does not keep the others waiting.** The
+index comes from the namespace, so one namespace the role does not cover is
+`403` for its documents in a request whose others are taken. Those documents
+are held and sent again beside whatever follows, at the batch's own pace, for
+five minutes -- long enough for a role that is on its way -- and dropped
+after that, they and every document refused the same way, until none has
+been for an hour. That the others *are* taken is what says the credential
+works: when nothing is taken at all it is the credential, and every document
+is held for as long as it takes, as when the whole request is refused.
+
+That distinction between held and dropped is why there are two counters:
 
 | metric | |
 |---|---|
@@ -1014,9 +1048,17 @@ A rising rejection rate with a flat drop rate is a cluster asking for less load
 and getting it. A rising drop rate is a mapping conflict, and the log names the
 `error.type` that says which.
 
+**A request called too large is halved, not dropped.** A `413` is about the
+request -- a proxy, an ingress, `http.max_content_length` -- and not about
+any document in it, as long as it holds more than one. The same documents go
+again in requests half the size, and half again, until they are taken, and
+the size is remembered for the requests after. Only a document refused on
+its own is too large itself, and is dropped under `reason="too_large"`.
+
 A response that cannot be lined up with the batch at all -- unreadable, or naming
 a different number of documents than were sent -- settles nothing and the whole
-request goes again. That can duplicate, which is the at-least-once contract; the
+request goes again. With document ids that does not duplicate; without them it
+can, which is the at-least-once contract, and the
 alternative is releasing records the server may never have indexed. The retry
 line quotes the first bytes of what came back, because when a `200` is not a
 bulk response the body is the whole clue: a proxy answering in Elasticsearch's
@@ -1533,10 +1575,21 @@ receiver said.
 
 Over gRPC the retryable set is `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`,
 `OUT_OF_RANGE`, `UNAVAILABLE`, `DATA_LOSS`, and `RESOURCE_EXHAUSTED` only when
-the server attached a retry delay — without one that code means the request was
-too large, which the same bytes cannot fix. This is deliberately *not* the set
+the server attached a retry delay. This is deliberately *not* the set
 the Cloud Logging sink uses; the two APIs disagree about several codes and
-each is right about its own.
+each is right about its own. A call that came back with no `grpc-status` at
+all is not on either list because it is not a status: the receiver did not
+say the batch was bad, something between here and it ended the call, and the
+batch is held and sent again.
+
+**A request called too large is halved, not dropped.** An ingress with a
+megabyte's patience in front of a collector that would take four answers
+`413`; a gRPC server says `RESOURCE_EXHAUSTED` with a message about size and
+no time to come back at. Neither is the records' fault as long as there is
+more than one of them: they go again in requests of half the weight, in the
+order they were taken and ahead of anything read since, and the weight is
+remembered. A record refused on its own is the one thing too large, and is
+dropped under `reason="too_large"`.
 
 `401` and `403` are one departure from the specification's list. It calls them
 permanent, and for a request that is genuinely wrong it is right — but the

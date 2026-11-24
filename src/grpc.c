@@ -275,7 +275,8 @@ static void on_h2_done(void *ud, const h2_response *hr)
         return;
     }
 
-    r.ok = true;
+    r.ok          = true;
+    r.http_status = hr->status;
 
     const char *status = h2_header_last(hr, "grpc-status");
     if (hr->status != 200) {

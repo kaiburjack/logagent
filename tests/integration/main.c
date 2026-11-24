@@ -1755,6 +1755,51 @@ static void write_lines(const char *log, int n, const char *msg)
         it_append_cri(log, TS, "stdout", "F", msg);
 }
 
+/* A CRI line of any length; it_append_cri() stops at 64 KB. */
+static void append_long_cri(const char *path, const char *msg, size_t len)
+{
+    static const char head[] = TS " stdout F ";
+    size_t            hlen   = sizeof(head) - 1;
+    char             *line   = malloc(hlen + len + 1);
+    CHECK(line != nullptr);
+    if (!line)
+        return;
+    memcpy(line, head, hlen);
+    memcpy(line + hlen, msg, len);
+    line[hlen + len] = '\n';
+    CHECK(it_append(path, line, hlen + len + 1) == 0);
+    free(line);
+}
+
+static size_t times_in(const char *hay, const char *needle)
+{
+    size_t n = 0, step = strlen(needle);
+    for (const char *at = hay; (at = strstr(at, needle)) != nullptr; at += step)
+        n++;
+    return n;
+}
+
+/* How many lines of the agent's log say this. */
+static size_t lines_saying(const env *e, const char *what)
+{
+    it_lines l = it_read_lines(e->errlog);
+    size_t   n = 0;
+    for (size_t i = 0; i < l.count; i++)
+        n += strstr(l.line[i], what) != nullptr;
+    it_free_lines(&l);
+    return n;
+}
+
+static bool agent_said(const env *e, const char *one, const char *other)
+{
+    it_lines l    = it_read_lines(e->errlog);
+    bool     said = false;
+    for (size_t i = 0; i < l.count; i++)
+        said |= strstr(l.line[i], one) != nullptr && strstr(l.line[i], other) != nullptr;
+    it_free_lines(&l);
+    return said;
+}
+
 /* n lines of `len` bytes that do not compress: each is a fresh run of a
  * generator over the printable alphabet, so a push of them weighs on the
  * wire about what it weighs decoded -- which is what a stub that judges a
@@ -2224,7 +2269,10 @@ static void scenario_es_delivers(void)
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
     /* create, not index: it is the only action a data stream takes, and on a
      * plain index with no _id the two do the same thing. */
-    CHECK(strstr(body, "{\"create\":{\"_index\":\"logs-k8s\"}}\n") != nullptr);
+    CHECK(strstr(body, "{\"create\":{\"_index\":\"logs-k8s\",\"_id\":\"") != nullptr);
+    /* Nobody told this agent its node's name, and the id names one all the
+     * same: the host's own. */
+    CHECK(strstr(body, "\"_id\":\"-") == nullptr);
     CHECK(strstr(body, "\"message\":\"hello from the es sink\"") != nullptr);
 
     unsigned long long dropped = 0;
@@ -2426,6 +2474,327 @@ static void scenario_es_retries_only_the_rejected(void)
      * is compacted in place -- a slip either way is a record released twice or
      * one never released at all, and only the second of those is quiet. */
     CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* The ids of the documents in a captured _bulk body, one a line. */
+static size_t es_ids(const char *body, char ids[][160], size_t cap)
+{
+    size_t n = 0;
+    for (const char *at = body; n < cap && (at = strstr(at, "\"_id\":\"")) != nullptr;) {
+        at += 7;
+        const char *end = strchr(at, '"');
+        if (!end)
+            break;
+        snprintf(ids[n++], 160, "%.*s", (int)(end - at), at);
+        at = end;
+    }
+    return n;
+}
+
+/* Every document says which document it is: an id made from where its record
+ * is -- the node, the file, the offset -- so that the same record sent again
+ * is the same document and not a second copy. A request whose answer never
+ * arrives is the ordinary way that happens: the cluster indexed it, a proxy
+ * answered 504, and the batch goes again. With ids of the cluster's own
+ * choosing that is every document twice. */
+static void scenario_es_documents_carry_their_own_id(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 504);
+
+    char *log   = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *other = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    setenv("NODE_NAME", "it-node", 1);
+    env_start_config(&e);
+    unsetenv("NODE_NAME");
+
+    it_append_cri(log, TS, "stdout", "F", "alpha");
+    it_append_cri(log, TS, "stdout", "F", "bravo");
+    it_append_cri(other, TS, "stdout", "F", "charlie");
+    CHECK(it_stub_wait_requests(&stub, 2, 15000));
+
+    static char body[64 * 1024];
+    char        first[4][160], again[4][160];
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+    CHECK_U64(es_ids(body, first, 4), 3);
+    /* Three records, three ids, and each one names the node. */
+    CHECK(strcmp(first[0], first[1]) != 0 && strcmp(first[0], first[2]) != 0 &&
+          strcmp(first[1], first[2]) != 0);
+    for (int i = 0; i < 3; i++)
+        CHECK(strncmp(first[i], "it-node-", 8) == 0);
+    /* And the file: its inode is in the id of each of its records, and in
+     * no other's. */
+    struct stat st_log, st_other;
+    CHECK(stat(log, &st_log) == 0 && stat(other, &st_other) == 0);
+    char of_log[40], of_other[40];
+    snprintf(of_log, sizeof(of_log), "-%llx-", (unsigned long long)st_log.st_ino);
+    snprintf(of_other, sizeof(of_other), "-%llx-", (unsigned long long)st_other.st_ino);
+    CHECK(strstr(first[0], of_log) != nullptr && strstr(first[1], of_log) != nullptr);
+    CHECK(strstr(first[2], of_other) != nullptr && strstr(first[2], of_log) == nullptr);
+
+    /* Sent again, they are the same three. */
+    unsigned before = it_stub_requests(&stub);
+    it_stub_respond(&stub, 200);
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 20000));
+    CHECK(it_stub_requests(&stub) > before);
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+    CHECK_U64(es_ids(body, again, 4), 3);
+    for (int i = 0; i < 3; i++)
+        CHECK_STR(again[i], first[i]);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    free(other);
+    env_done(&e);
+}
+
+/* And a cluster that would rather choose them is left to: document_ids: false
+ * writes none. */
+static void scenario_es_document_ids_can_be_turned_off(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS "    document_ids: false\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "alpha");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "{\"create\":{\"_index\":\"logs-k8s\"}}\n") != nullptr);
+    CHECK(strstr(body, "\"_id\"") == nullptr);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A document answered with a fault -- a node that left with the request in
+ * its hands answers 500 for the ones it held -- is held and sent again, as
+ * the same status for the whole request would be. Dropped on the spot, a
+ * rolling restart of the cluster was a few documents lost at every node
+ * that went. */
+static void scenario_es_holds_a_document_refused_by_a_fault(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_bulk_rule(&stub, 500, "node_disconnected_exception", "bravo");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "alpha");
+    it_append_cri(log, TS, "stdout", "F", "bravo");
+    it_append_cri(log, TS, "stdout", "F", "charlie");
+
+    CHECK(it_wait_metric(e.port, "logagent_es_items_rejected_total{sink=\"es\"}", 1, 10000));
+    unsigned long long sent = 0, dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", &sent));
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
+    CHECK_U64(sent, 2);
+    CHECK_U64(dropped, 0);
+
+    /* The node is back. */
+    it_stub_bulk_rule(&stub, 0, "", "");
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 15000));
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* One namespace whose index the role does not cover is not what every other
+ * namespace on the node waits behind. Its documents are refused, one by one,
+ * in a request the others of which are taken; they are held, and the others
+ * go on being delivered beside them -- these and the ones that follow.
+ * Held alone and sent again alone, as a document refused for load is, they
+ * were all the sink did from then on: nothing new was taken, the queue
+ * filled, and every file on the node stopped being read. When the role is
+ * granted, what was held arrives. */
+static void scenario_es_a_forbidden_index_does_not_hold_the_others(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_bulk_rule(&stub, 403, "security_exception", "\"_index\":\"logs-k8s-dev\"");
+
+    char *prod = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *dev  = it_make_container_dir(e.root, "dev", "try-0", UID_B, "app", "0.log");
+    es_config(&e, port, "    index: \"logs-k8s-%{namespace}\"\n    batch_timeout: 100ms\n");
+    env_start_config(&e);
+
+    it_append_cri(prod, TS, "stdout", "F", "prod one");
+    it_append_cri(dev, TS, "stdout", "F", "dev one");
+    it_append_cri(dev, TS, "stdout", "F", "dev two");
+    it_append_cri(prod, TS, "stdout", "F", "prod two");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 10000));
+
+    /* What follows is delivered, more than once over, with the two still
+     * held and nothing lost -- and at the pace it would be without them:
+     * a batch's wait each time, not a backoff that doubles. */
+    uint64_t began = now_mono_ms();
+    for (int round = 0; round < 3; round++) {
+        write_lines(prod, 5, "prod and more");
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}",
+                             2 + 5 * (unsigned long long)(round + 1), 10000));
+    }
+    CHECK(now_mono_ms() - began < 3000);
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
+    CHECK_U64(dropped, 0);
+    CHECK(agent_said(&e, "refused 2 for a privilege", "security_exception"));
+
+    /* The role is granted. */
+    it_stub_bulk_rule(&stub, 0, "", "");
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 19, 15000));
+    CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(prod);
+    free(dev);
+    env_done(&e);
+}
+
+/* The same when the first thing the sink sees is the forbidden namespace on
+ * its own: nothing was taken in that request, so nothing yet says the
+ * credential works -- and the attempts that follow take new documents with
+ * them, which is how it comes to be said. */
+static void scenario_es_a_forbidden_index_seen_first_does_not_hold_the_others(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_bulk_rule(&stub, 403, "security_exception", "\"_index\":\"logs-k8s-dev\"");
+
+    char *prod = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *dev  = it_make_container_dir(e.root, "dev", "try-0", UID_B, "app", "0.log");
+    es_config(&e, port, "    index: \"logs-k8s-%{namespace}\"\n    batch_timeout: 100ms\n");
+    env_start_config(&e);
+
+    it_append_cri(dev, TS, "stdout", "F", "dev one");
+    CHECK(it_wait_metric(e.port, "logagent_es_items_rejected_total{sink=\"es\"}", 1, 10000));
+
+    write_lines(prod, 4, "prod, after");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 4, 20000));
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(prod);
+    free(dev);
+    env_done(&e);
+}
+
+/* A request something on the way calls too large is not its documents'
+ * fault: a proxy, an ingress or the cluster's own limit takes less than this
+ * sink sends. The same documents go again in requests half the size, and
+ * half again, until they are taken -- all of them. Dropped as a refusal of
+ * the batch, every batch after it was dropped the same way. */
+static void scenario_es_halves_a_request_called_too_large(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+    /* Forty documents are some thirty kilobytes; ten thousand bytes is
+     * about a quarter of them. */
+    it_stub_max_body(&stub, 10000, 413);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 40, "a line that is one of forty in a request something calls too large");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 40, 20000));
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
+    CHECK_U64(dropped, 0);
+    CHECK(agent_said(&e, "refused as too large", "HTTP 413"));
+
+    /* And what was learned is kept: the next forty are not refused at all. */
+    size_t refusals = lines_saying(&e, "refused as too large");
+    CHECK(refusals >= 1);
+    write_lines(log, 40, "a line that is one of forty in a request something calls too large");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 80, 20000));
+    CHECK_U64(lines_saying(&e, "refused as too large"), refusals);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A document that is too large on its own is the one thing a 413 is the
+ * document's fault for, and is dropped as that -- named, and the ones after
+ * it delivered. */
+static void scenario_es_drops_a_document_too_large_alone(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+    it_stub_max_body(&stub, 6000, 413);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    static char big[9000];
+    memset(big, 'x', sizeof(big) - 1);
+    it_append_cri(log, TS, "stdout", "F", "before it");
+    it_append_cri(log, TS, "stdout", "F", big);
+    it_append_cri(log, TS, "stdout", "F", "after it");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 20000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\",reason=\"too_large\"}", 1,
+                         10000));
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -4492,40 +4861,6 @@ static void scenario_gcp_severity_vocabulary(void)
     gcp_stubs_stop(&g);
     free(log);
     env_done(&e);
-}
-
-/* A CRI line of any length; it_append_cri() stops at 64 KB. */
-static void append_long_cri(const char *path, const char *msg, size_t len)
-{
-    static const char head[] = TS " stdout F ";
-    size_t            hlen   = sizeof(head) - 1;
-    char             *line   = malloc(hlen + len + 1);
-    CHECK(line != nullptr);
-    if (!line)
-        return;
-    memcpy(line, head, hlen);
-    memcpy(line + hlen, msg, len);
-    line[hlen + len] = '\n';
-    CHECK(it_append(path, line, hlen + len + 1) == 0);
-    free(line);
-}
-
-static size_t times_in(const char *hay, const char *needle)
-{
-    size_t n = 0, step = strlen(needle);
-    for (const char *at = hay; (at = strstr(at, needle)) != nullptr; at += step)
-        n++;
-    return n;
-}
-
-static bool agent_said(const env *e, const char *one, const char *other)
-{
-    it_lines l    = it_read_lines(e->errlog);
-    bool     said = false;
-    for (size_t i = 0; i < l.count; i++)
-        said |= strstr(l.line[i], one) != nullptr && strstr(l.line[i], other) != nullptr;
-    it_free_lines(&l);
-    return said;
 }
 
 /* An entry the server would refuse on size is cut to fit here, labelled as
@@ -17615,6 +17950,206 @@ static void scenario_otlp_header_longer_than_a_buffer(void)
     env_done(&e);
 }
 
+/* A request that the receiver, or something in front of it, calls too large
+ * is not its records' fault: an ingress with a megabyte's patience stands
+ * before a collector that would take four. The same records go again in
+ * requests of half the weight, and half again, until they are taken -- all
+ * of them, in both transports -- and the weight is remembered, so the next
+ * batch is not refused at all. Dropped as a refusal of the batch, every
+ * batch of that size after it was dropped the same way. */
+static void scenario_otlp_halves_a_request_called_too_large(void)
+{
+    for (int grpc = 0; grpc < 2; grpc++) {
+#if !LOGAGENT_HAVE_H2
+        if (grpc)
+            break;
+#endif
+        env e;
+        env_init(&e);
+        it_stub stub;
+        int     port = g_next_port++;
+        char    dir[512];
+        snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+        CHECK(it_mkdirs(dir) == 0);
+        CHECK(it_stub_start_mode(&stub, port, dir, 200, grpc ? IT_STUB_GRPC : IT_STUB_HTTP));
+        if (grpc)
+            it_stub_grpc_reply(&stub, 0, nullptr, 0);
+        /* Forty records are some six kilobytes on the wire. */
+        it_stub_max_body(&stub, 2500, 413);
+
+        char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+        write_lines(log, 40, "a line that is one of forty in a request something calls too large");
+        otlp_config(&e, port,
+                    grpc ? OTLP_DEFAULTS "    compression: none\n    transport: grpc\n"
+                         : OTLP_DEFAULTS "    compression: none\n");
+        env_start_config(&e);
+
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 40, 20000));
+        unsigned long long dropped = 1;
+        CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
+        CHECK_U64(dropped, 0);
+        size_t refusals = lines_saying(&e, "refused as too large");
+        CHECK(refusals >= 1);
+
+        write_lines(log, 40, "a line that is one of forty in a request something calls too large");
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 80, 20000));
+        CHECK_U64(lines_saying(&e, "refused as too large"), refusals);
+        CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+
+        env_stop(&e);
+        it_stub_stop(&stub);
+        free(log);
+        env_done(&e);
+    }
+}
+
+/* What a request called too large set aside is still nobody's: stopped with
+ * part of the batch waiting and another part unanswered, the agent has
+ * delivered none of it, and the agent that starts next reads all of it
+ * again. Two files, twenty lines each, so that one of them is wholly among
+ * what waits: released at the stop, its records were acknowledged -- its
+ * position written to its end -- without one of them having reached
+ * anything, and the next agent did not read it. */
+static void scenario_otlp_a_stop_does_not_acknowledge_what_waits(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    /* A request past the limit is refused for its size; one within it is
+     * never answered. */
+    CHECK(it_stub_start(&stub, port, dir, IT_STUB_HANG));
+    it_stub_max_body(&stub, 2500, 413);
+
+    char *one = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *two = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
+    write_lines(one, 20, "a line that is one of forty in a request something calls too large");
+    write_lines(two, 20, "a line that is one of forty in a request something calls too large");
+    otlp_config(&e, port, OTLP_DEFAULTS "    compression: none\n    timeout: 2s\n");
+
+    /* Forty are refused, and so are twenty; ten go, and are not answered,
+     * with thirty waiting behind them. */
+    env_start_config(&e);
+    CHECK(it_stub_wait_requests(&stub, 3, 10000));
+    it_sleep_ms(200);
+    unsigned long long sent = 1;
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", &sent));
+    CHECK_U64(sent, 0);
+    CHECK(lines_saying(&e, "refused as too large") >= 1);
+    it_signal(&e.proc, SIGTERM);
+    CHECK(it_wait(&e.proc, 15000) == 0);
+
+    /* The next agent, and a receiver that answers: all forty. */
+    it_stub_stop(&stub);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+    it_stub_max_body(&stub, 0, 413);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 40, 20000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(one);
+    free(two);
+    env_done(&e);
+}
+
+/* What waited goes before what came after it. Eighty numbered lines from one
+ * container and a batch of forty: the first forty are refused for their
+ * size and wait, with the next forty already in the queue behind them. They
+ * arrive in the order they were written -- the half of a refused batch that
+ * was set aside is not overtaken by lines that were read after it. */
+static void scenario_otlp_what_waited_goes_first(void)
+{
+    enum { LINES = 80 };
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+    it_stub_max_body(&stub, 2500, 413);
+    it_stub_keep(&stub);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    for (int i = 1; i <= LINES; i++) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "numbered line n=%03d, one of eighty written in this order", i);
+        it_append_cri(log, TS, "stdout", "F", msg);
+    }
+    otlp_config(&e, port,
+                OTLP_DEFAULTS "    compression: none\n    batch_entries: 40\n");
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", LINES, 20000));
+    CHECK(lines_saying(&e, "refused as too large") >= 1);
+
+    size_t len  = 0;
+    char  *kept = it_stub_kept(&stub, &len);
+    CHECK(kept != nullptr);
+    int out_of_order = 0, seen = 0;
+    if (kept) {
+        const char *last = kept;
+        for (int i = 1; i <= LINES; i++) {
+            char needle[16];
+            snprintf(needle, sizeof(needle), "n=%03d,", i);
+            const char *at = memmem(kept, len, needle, strlen(needle));
+            if (!at)
+                continue;
+            seen++;
+            out_of_order += at < last;
+            last = at;
+        }
+    }
+    CHECK_U64((uint64_t)seen, LINES);
+    CHECK_U64((uint64_t)out_of_order, 0);
+    free(kept);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A record that is too large on its own is the one thing such an answer is
+ * the record's fault for. It is dropped as that, and named; the ones taken
+ * with it are delivered. */
+static void scenario_otlp_drops_a_record_too_large_alone(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+    it_stub_max_body(&stub, 4000, 413);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    static char big[9000];
+    memset(big, 'x', sizeof(big) - 1);
+    it_append_cri(log, TS, "stdout", "F", "before it");
+    it_append_cri(log, TS, "stdout", "F", big);
+    it_append_cri(log, TS, "stdout", "F", "after it");
+    otlp_config(&e, port, OTLP_DEFAULTS "    compression: none\n");
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 20000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\",reason=\"too_large\"}",
+                         1, 10000));
+    CHECK(agent_said(&e, "too large on its own", "prod"));
+    CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 #if LOGAGENT_HAVE_H2
 /* The same message over OTLP/gRPC, gzipped -- which gRPC declares in its own
  * frame rather than in a Content-Encoding header. Both halves are asserted:
@@ -19604,6 +20139,12 @@ int main(int argc, char **argv)
              scenario_config_check_accepts_good_config);
     test_run("loki sink delivers", scenario_loki_delivers);
     test_run("otlp sink delivers", scenario_otlp_delivers);
+    test_run("otlp halves a request called too large",
+             scenario_otlp_halves_a_request_called_too_large);
+    test_run("otlp drops a record too large alone", scenario_otlp_drops_a_record_too_large_alone);
+    test_run("otlp a stop does not acknowledge what waits",
+             scenario_otlp_a_stop_does_not_acknowledge_what_waits);
+    test_run("otlp what waited goes first", scenario_otlp_what_waited_goes_first);
     test_run("otlp sink groups by source", scenario_otlp_groups_by_source);
     test_run("otlp sink gzips", scenario_otlp_gzip);
     test_run("otlp sink promotes trace ids", scenario_otlp_trace_ids);
@@ -19622,6 +20163,18 @@ int main(int argc, char **argv)
     test_run("es sink promotes label_fields", scenario_es_label_fields);
     test_run("es sink retries only the rejected items",
                  scenario_es_retries_only_the_rejected);
+    test_run("es documents carry their own id", scenario_es_documents_carry_their_own_id);
+    test_run("es document ids can be turned off", scenario_es_document_ids_can_be_turned_off);
+    test_run("es holds a document refused by a fault",
+             scenario_es_holds_a_document_refused_by_a_fault);
+    test_run("es a forbidden index does not hold the others",
+             scenario_es_a_forbidden_index_does_not_hold_the_others);
+    test_run("es a forbidden index seen first does not hold the others",
+             scenario_es_a_forbidden_index_seen_first_does_not_hold_the_others);
+    test_run("es halves a request called too large",
+             scenario_es_halves_a_request_called_too_large);
+    test_run("es drops a document too large alone",
+             scenario_es_drops_a_document_too_large_alone);
     test_run("es sink drops a rejected document", scenario_es_drops_a_rejected_document);
     test_run("es sink retries a 5xx", scenario_es_retries_5xx);
     test_run("es sink holds a redirect", scenario_es_holds_a_redirect);

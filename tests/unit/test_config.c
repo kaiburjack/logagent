@@ -939,7 +939,18 @@ static void test_elasticsearch_sink(void)
              "routes:\n  - { match: {}, sinks: [es] }\n");
     CHECK_STR(c->sinks[0].username, "elastic");
     CHECK_STR(c->sinks[0].password_file, "/var/run/es/password");
+    /* On unless it is turned off: a document sent twice is one document. */
+    CHECK(c->sinks[0].document_ids);
     config_free(c);
+
+    c = load("sinks:\n  - { name: es, type: elasticsearch, url: \"http://es:9200\","
+             " index: logs, document_ids: false }\n"
+             "routes:\n  - { match: {}, sinks: [es] }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK(!c->sinks[0].document_ids);
+        config_free(c);
+    }
 
     reject("sinks:\n  - { name: es, type: elasticsearch, index: logs }\n"
            "routes:\n  - { match: {}, sinks: [es] }\n",
@@ -1116,6 +1127,25 @@ static void test_elasticsearch_reload_rules(void)
             test_failf(__FILE__, __LINE__, "\"%s\" does not name %s", err, CHANGES[i].what);
         config_free(next);
     }
+
+    /* The ids are part of what the sink writes on every action line, and a
+     * sink is not rebuilt under a live batch. */
+    config *with_ids = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
+                            "sinks:\n  - { name: es, type: elasticsearch,"
+                            " url: \"http://es:9200\", index: logs }\n"
+                            "routes:\n  - { match: {}, sinks: [es] }\n");
+    config *without = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
+                           "sinks:\n  - { name: es, type: elasticsearch,"
+                           " url: \"http://es:9200\", index: logs, document_ids: false }\n"
+                           "routes:\n  - { match: {}, sinks: [es] }\n");
+    CHECK(with_ids != nullptr && without != nullptr);
+    if (with_ids && without) {
+        err[0] = '\0';
+        CHECK(!config_reload_ok(with_ids, without, err, sizeof(err)));
+        CHECK(strstr(err, "document_ids") != nullptr);
+    }
+    config_free(with_ids);
+    config_free(without);
 
     /* api_key_file has no place in BASE -- it excludes the username -- so it
      * gets its own pair. */

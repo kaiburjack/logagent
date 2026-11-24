@@ -85,12 +85,19 @@ size_t es_index_render(const es_index *ix, const char **values, char *dst, size_
 /* What the response said about one document. */
 typedef enum {
     ES_ITEM_ACCEPTED = 0,
-    ES_ITEM_RETRY,    /* refused for load, movement or a privilege; not for good */
-    ES_ITEM_DROP,     /* a mapping conflict or a malformed document */
+    ES_ITEM_RETRY,     /* refused for load or movement: not for good */
+    ES_ITEM_DROP,      /* a mapping conflict or a malformed document */
+    /* The two a response alone cannot settle; es_refusals_judge() turns each
+     * into one of the two above. */
+    ES_ITEM_FAULT,     /* a 5xx that is not about load: the cluster's trouble, usually */
+    ES_ITEM_FORBIDDEN, /* 401, 403: this document's index is not ours to write */
 } es_item;
 
 typedef struct {
     uint32_t accepted, retried, dropped;
+    /* How many came back as a fault and how many as forbidden. Counted
+     * here and in neither of the three above until they are judged. */
+    uint32_t faulted, forbidden;
     /* The first thing that went wrong, for the log: everything after it is
      * usually the same thing again, and a line per document is not a log. */
     int  first_status;
@@ -112,8 +119,43 @@ bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verd
                   es_bulk_result *out);
 
 /* What a per-item HTTP status means. Exposed for the tests, which is the only
- * way to state the table in one place and check every row of it. */
-es_item es_item_verdict(int status);
+ * way to state the table in one place and check every row of it. `type` is
+ * the error's type, which is what tells one 409 from another; it need not be
+ * terminated and may be nullptr. */
+es_item es_item_verdict(int status, const char *type, size_t type_len);
+
+/* What a sink remembers between responses about refusals that may pass. All
+ * zero to begin with. */
+typedef struct {
+    uint64_t forbidden_since_ms; /* when documents began to be refused for a privilege */
+    uint64_t forbidden_last_ms;  /* and when one last was */
+    bool     forbidden_mixed;    /* others were taken meanwhile: the credential works */
+    bool     forbidden_given_up; /* refused ones are being dropped */
+    uint32_t fault_tries;        /* responses in a row with a document refused by a fault */
+} es_refusals;
+
+/* A document refused for a privilege is held while that may yet be a role
+ * about to be granted, for this long, and dropped after -- once other
+ * documents have been taken in the meantime, which is what says the
+ * credential is good and it is this index that is not covered. With nothing
+ * taken at all it is the credential, and everything is held, as it is when
+ * the whole request is refused. */
+static constexpr uint64_t ES_FORBIDDEN_HOLD_MS = 5 * 60 * 1000;
+/* With no such refusal for this long, the next one is a new matter and is
+ * held again. */
+static constexpr uint64_t ES_FORBIDDEN_FORGET_MS = 60 * 60 * 1000;
+/* A document refused with a fault is sent again this many times. A node that
+ * left mid-request answers so once or twice; a document that breaks an
+ * ingest pipeline answers so for ever, and must not hold the sink for it. */
+static constexpr uint32_t ES_FAULT_TRIES = 5;
+
+/* Settles the verdicts es_bulk_read() left open: every ES_ITEM_FAULT and
+ * ES_ITEM_FORBIDDEN among the `n` becomes ES_ITEM_RETRY or ES_ITEM_DROP, and
+ * `out`'s retried and dropped are brought up to date. Returns true when what
+ * is now held is held for a privilege and nothing else -- documents that
+ * need not keep others waiting behind them. */
+bool es_refusals_judge(es_refusals *st, uint64_t now_ms, uint8_t *verdict, uint32_t n,
+                       es_bulk_result *out);
 
 /* ----------------------------------------------------- reserved fields -- */
 

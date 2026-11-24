@@ -1463,6 +1463,7 @@ static bool bind_sinks(binder *b, yaml_node *root)
         s->path          = "-";
         s->timeout_ms    = 30000;
         s->structured_metadata = true;
+        s->document_ids        = true;
         /* Stream labels are the expensive part of Loki: every distinct
          * combination is a separate stream with its own index and its own
          * chunks. The default is therefore the smallest set that people
@@ -1579,6 +1580,9 @@ static bool bind_sinks(binder *b, yaml_node *root)
             return false;
         snprintf(sub, sizeof(sub), "%s.api_key_file", path);
         if (!bind_string(b, item, "api_key_file", sub, &s->api_key_file))
+            return false;
+        snprintf(sub, sizeof(sub), "%s.document_ids", path);
+        if (!bind_bool(b, item, "document_ids", sub, &s->document_ids))
             return false;
 
         snprintf(sub, sizeof(sub), "%s.headers", path);
@@ -2189,6 +2193,7 @@ config *config_defaults(void)
     c->sinks[0].max_push_bytes   = 3u << 20;
     c->sinks[0].timeout_ms       = 30000;
     c->sinks[0].structured_metadata = true;
+    c->sinks[0].document_ids        = true;
     c->sinks[0].labels = SINK_LABEL_APP | SINK_LABEL_CONTAINER;
     c->sink_count                = 1;
 
@@ -3215,6 +3220,7 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
              * is a change the running sink cannot make. */
             { differs(a->password_file, b->password_file), "password_file" },
             { differs(a->api_key_file, b->api_key_file), "api_key_file" },
+            { a->document_ids != b->document_ids, "document_ids" },
             /* Same reasoning as password_file: the path, not the contents. */
             { differs(a->header_file, b->header_file), "header_file" },
             { kv_map_differs(a->headers, a->header_count, b->headers, b->header_count),

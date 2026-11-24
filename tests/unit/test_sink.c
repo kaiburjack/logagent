@@ -1,7 +1,12 @@
 /* test_sink.c -- what every sink shares: the counters, and the words a drop is
  * counted under. The concrete sinks are exercised end to end by the
  * integration suite; this is the common floor they stand on. */
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "loop.h"
 #include "metrics.h"
@@ -236,9 +241,129 @@ static void test_teardown_does_not_acknowledge(void)
     }
 }
 
+/* One request read off a connection as far as its blank line, and answered
+ * with a bare status. */
+static bool answer_one(int listener, evloop *l, sink *s, int status)
+{
+    int fd = -1;
+    for (int i = 0; i < 200 && fd < 0; i++) {
+        (void)sink_tick(s, now_mono_ms());
+        (void)loop_run_once(l, 5);
+        fd = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
+    }
+    if (fd < 0)
+        return false;
+    char   req[8192];
+    size_t have = 0;
+    for (int i = 0; i < 200; i++) {
+        (void)loop_run_once(l, 5);
+        ssize_t n = read(fd, req + have, sizeof(req) - 1 - have);
+        if (n > 0)
+            have += (size_t)n;
+        req[have] = '\0';
+        if (strstr(req, "\r\n\r\n"))
+            break;
+    }
+    char   resp[128];
+    int    len  = snprintf(resp, sizeof(resp),
+                           "HTTP/1.1 %d Stub\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                           status);
+    bool   sent = write(fd, resp, (size_t)len) == len;
+    for (int i = 0; i < 20; i++) {
+        (void)loop_run_once(l, 5);
+        (void)sink_tick(s, now_mono_ms());
+    }
+    close(fd);
+    return sent && have > 0;
+}
+
+/* The same for what an OTLP sink has set aside. A request of four records --
+ * two from one file, then two from another -- is called too large; the first
+ * two go again and the other two wait. Torn down then, the sink has
+ * delivered none of the four, and all four are still owed. The second
+ * file is the one that shows it: every record it has was among the ones
+ * waiting, and its position has not moved.
+ */
+static void test_teardown_does_not_acknowledge_what_was_set_aside(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(l != nullptr && listener >= 0);
+    struct sockaddr_in at = { .sin_family = AF_INET };
+    at.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
+    socklen_t alen        = sizeof(at);
+    CHECK(bind(listener, (struct sockaddr *)&at, sizeof(at)) == 0 && listen(listener, 4) == 0 &&
+          getsockname(listener, (struct sockaddr *)&at, &alen) == 0);
+    char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/v1/logs", (int)ntohs(at.sin_port));
+
+    sink_config sc = {
+        .name              = "aside",
+        .type              = "otlp",
+        .url               = url,
+        .queue_records     = 64,
+        .queue_bytes       = 1u << 20,
+        .batch_entries     = 4,
+        .batch_bytes       = 1u << 20,
+        .batch_timeout_ms  = 1000,
+        .batches_in_flight = 1,
+        .timeout_ms        = 5000,
+    };
+    sink *s = l ? sink_otlp_new(&sc, l, "node") : nullptr;
+    CHECK(s != nullptr);
+    source *other = source_new("/var/log/pods/ns_app-1_uid2/app/0.log", 1, 2, 64);
+    CHECK(other != nullptr);
+    if (s && other) {
+        for (uint64_t off = 1; off <= 2; off++) {
+            record *r = make_record(off * 10);
+            CHECK(r != nullptr && sink_submit(s, r));
+        }
+        for (uint64_t off = 1; off <= 2; off++) {
+            uint64_t seq = 0;
+            CHECK(source_track(other, off * 10, &seq));
+            record_spec spec = { .src = other, .seq = seq, .ts_ns = 1, .msg = "y", .msg_len = 1 };
+            record     *r    = record_new(&spec);
+            CHECK(r != nullptr && sink_submit(s, r));
+        }
+        sink_request_flush(s);
+        CHECK(answer_one(listener, l, s, 413));
+        /* The first half is on its way again, unanswered; the second waits. */
+        int half = -1;
+        for (int i = 0; i < 200 && half < 0; i++) {
+            (void)sink_tick(s, now_mono_ms());
+            (void)loop_run_once(l, 5);
+            half = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
+        }
+        CHECK(half >= 0);
+        CHECK(rqueue_empty(&s->q));
+        CHECK(!sink_quiet(s));
+
+        sink_destroy(s);
+        s = nullptr;
+        CHECK_U64(g_src->safe_offset, 0);
+        CHECK_U64(source_inflight(g_src), 2);
+        CHECK_U64(other->safe_offset, 0);
+        CHECK_U64(source_inflight(other), 2);
+        if (half >= 0)
+            close(half);
+    }
+    if (s)
+        sink_destroy(s);
+    if (other)
+        source_release(other);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
 void suite_sink(void)
 {
     test_run("sink/teardown-does-not-acknowledge", test_teardown_does_not_acknowledge);
+    test_run("sink/teardown-does-not-acknowledge-what-was-set-aside",
+             test_teardown_does_not_acknowledge_what_was_set_aside);
     test_run("sink/every-reason-exposed-from-the-start", test_every_reason_is_exposed_from_the_start);
     test_run("sink/drop-counted-under-its-reason", test_a_drop_is_counted_under_its_reason);
     test_run("sink/reasons-are-per-sink", test_reasons_are_per_sink);

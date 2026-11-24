@@ -55,10 +55,23 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (ok) {
         /* Every document got exactly one verdict, and they add up. A document
          * counted twice is a record released twice. */
-        FUZZ_ASSERT(out.accepted + out.retried + out.dropped == expected,
+        FUZZ_ASSERT(out.accepted + out.retried + out.dropped + out.faulted + out.forbidden ==
+                        expected,
                     "the verdicts do not account for the batch");
         for (uint32_t i = 0; i < expected; i++)
-            FUZZ_ASSERT(verdict[i] <= ES_ITEM_DROP, "a verdict outside the vocabulary");
+            FUZZ_ASSERT(verdict[i] <= ES_ITEM_FORBIDDEN, "a verdict outside the vocabulary");
+
+        /* And once the open ones are judged, every document is one of the
+         * three a batch is settled by -- whatever the sink remembered, and
+         * whenever it asks. */
+        es_refusals st = { .forbidden_since_ms = size & 1 ? 1 : 0,
+                           .forbidden_mixed    = (size & 2) != 0,
+                           .fault_tries        = (uint32_t)(size % 7) };
+        (void)es_refusals_judge(&st, (uint64_t)size * 100000u, verdict, expected, &out);
+        FUZZ_ASSERT(out.accepted + out.retried + out.dropped == expected,
+                    "the judged verdicts do not account for the batch");
+        for (uint32_t i = 0; i < expected; i++)
+            FUZZ_ASSERT(verdict[i] <= ES_ITEM_DROP, "a verdict was left open");
         /* first_type is a C string in a fixed buffer whatever the server
          * called its error, including when it called it nothing. */
         FUZZ_ASSERT(memchr(out.first_type, 0, sizeof(out.first_type)) != nullptr,

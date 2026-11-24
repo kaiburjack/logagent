@@ -40,6 +40,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "deflate.h"
 #include "eswire.h"
@@ -147,6 +148,33 @@ typedef struct {
     ino_t         id_ino;
     uint32_t      id_serial;
     log_stream    id_stream;
+    /* With document ids the memo is in two parts, and a record's offset in
+     * its file goes between them: this is where the first ends, and 0 when
+     * no ids are written. What the id is made of is part of what the memo
+     * is for. */
+    size_t   id_split;
+    uint64_t id_birth;
+    uint32_t id_gen;
+    bool     doc_ids;
+    /* The node as an id names it: $NODE_NAME, or without one the host's own
+     * name. */
+    char     id_node[256];
+
+    /* What a request may grow to before the next document waits for the
+     * next request: ES_SOFT_CEILING, or half of the last request something
+     * on the way called too large. */
+    size_t ceiling;
+    /* And how many documents the next request may hold, after one that was
+     * called too large: half as many, which is what makes a refusal that is
+     * one document's doing arrive at that document. 0 for no limit. */
+    uint32_t enc_limit;
+
+    /* Refusals that may pass, and for how long they have been believed to;
+     * see eswire.h. `held_for_privilege` is the last answer's: what is held
+     * is held for a privilege only, and new documents join it. */
+    es_refusals refusals;
+    bool        held_for_privilege;
+    bool        privilege_said;
 
     buf body;
     /* The same bytes gzipped, when the sink was told to. Separate from `body`
@@ -373,7 +401,8 @@ static bool identity_memo(es_sink *es, const record *r)
 {
     const source *src = r->src;
     if (es->id_src == src && es->id_ino == src->ino && es->id_stream == r->stream &&
-        es->id_serial == src->serial)
+        es->id_serial == src->serial && es->id_birth == src->birth_ns &&
+        es->id_gen == r->seek_gen)
         return true;
 
     /* Poisoned before it is rebuilt, so that a failure part-way through
@@ -387,8 +416,35 @@ static bool identity_memo(es_sink *es, const record *r)
     if (idx_len == 0)
         return false;
 
-    if (buf_puts_lit(b, "{\"create\":{\"_index\":\"") != 0 || buf_append(b, idx, idx_len) != 0 ||
-        buf_puts_lit(b, "\"}}\n{\"stream\":\"") != 0 ||
+    if (buf_puts_lit(b, "{\"create\":{\"_index\":\"") != 0 || buf_append(b, idx, idx_len) != 0)
+        return false;
+
+    /* The document's id: where its record is. The node, the file -- its
+     * inode and when it was made, since a filesystem hands a freed inode to
+     * the next file -- how often that file has been cut back in place, and
+     * the record's offset in it, which the encoder writes after this. It is
+     * the identity Cloud Logging's insertId is built from, for the same
+     * purpose: the same record sent again is the same document. A request
+     * whose answer was lost, a batch replayed after a restart, a proxy that
+     * answered 504 for a write that happened -- each is then a create the
+     * cluster answers with "already there" rather than a second copy. */
+    es->id_split = 0;
+    if (es->doc_ids) {
+        char   tail[64];
+        size_t n = 0;
+        tail[n++] = '-';
+        n += hex64_put(tail + n, (uint64_t)src->ino);
+        tail[n++] = '-';
+        n += hex64_put(tail + n, src->birth_ns);
+        n += (size_t)snprintf(tail + n, sizeof(tail) - n, "-%u-", (unsigned)r->seek_gen);
+        if (buf_puts_lit(b, "\",\"_id\":\"") != 0 ||
+            buf_append_json_escaped(b, es->id_node, strlen(es->id_node)) != 0 ||
+            buf_append(b, tail, n) != 0)
+            return false;
+        es->id_split = b->len;
+    }
+
+    if (buf_puts_lit(b, "\"}}\n{\"stream\":\"") != 0 ||
         buf_puts(b, log_stream_name(r->stream)) != 0 || buf_putc(b, '"') != 0)
         return false;
 
@@ -441,6 +497,8 @@ static bool identity_memo(es_sink *es, const record *r)
     es->id_ino    = src->ino;
     es->id_stream = r->stream;
     es->id_serial = src->serial;
+    es->id_birth  = src->birth_ns;
+    es->id_gen    = r->seek_gen;
     return true;
 }
 
@@ -565,8 +623,14 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
 {
     if (!identity_memo(es, r))
         return -1;
-    if (buf_append(b, es->id_memo.p, es->id_memo.len) != 0)
+    if (es->id_split) {
+        if (buf_append(b, es->id_memo.p, es->id_split) != 0 ||
+            put_u64(b, (uint64_t)r->end_offset) != 0 ||
+            buf_append(b, es->id_memo.p + es->id_split, es->id_memo.len - es->id_split) != 0)
+            return -1;
+    } else if (buf_append(b, es->id_memo.p, es->id_memo.len) != 0) {
         return -1;
+    }
 
     char ts[32];
     if (buf_puts_lit(b, ",\"@timestamp\":\"") != 0)
@@ -701,7 +765,8 @@ static bool encode_batch(es_sink *es)
         /* Room is judged on the encoded body: raw bytes say little about
          * escaped size, where one control byte becomes six. What does not fit
          * this request is not dropped -- it stays held and leads the next. */
-        if (written && es->body.len >= ES_SOFT_CEILING) {
+        if (written &&
+            (es->body.len >= es->ceiling || (es->enc_limit && written >= es->enc_limit))) {
             carry_from = i;
             break;
         }
@@ -746,8 +811,10 @@ static void batch_release(es_sink *es)
         record_release(es->recs[i]);
     es->rec_count = 0;
     es->enc_count = 0;
+    es->enc_limit = 0;
     es->rec_bytes = 0;
     es->id_src    = nullptr;
+    es->held_for_privilege = false;
     buf_reset(&es->body);
     buf_reset(&es->packed);
 }
@@ -774,6 +841,7 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
 
     es->rec_count = kept + carry;
     es->enc_count = 0;
+    es->enc_limit = 0;
     es->rec_bytes = 0;
     es->id_src    = nullptr;
     for (uint32_t i = 0; i < es->rec_count; i++)
@@ -931,6 +999,20 @@ static void es_done(void *ud, const http_response *r)
             return;
         }
 
+        /* The verdicts one response cannot settle are settled here, from
+         * what the sink has seen before it. */
+        bool given_up          = es->refusals.forbidden_given_up;
+        es->held_for_privilege = es_refusals_judge(&es->refusals, now, es->verdict, encoded, &out);
+        if (es->refusals.forbidden_given_up && !given_up)
+            log_error("sink %s: Elasticsearch has been refusing documents for a privilege "
+                      "(status %d, %s) for %llus while taking others: the credential works "
+                      "and its role does not cover their index. They are dropped from here "
+                      "on, until none has been refused for an hour",
+                      es->base.name, out.first_status, out.first_type,
+                      (unsigned long long)((now - es->refusals.forbidden_since_ms) / 1000));
+        if (!out.forbidden)
+            es->privilege_said = false;
+
         metric_inc(es->m_bulks);
         metric_add(es->m_bytes, es->gzip ? es->packed.len : es->body.len);
         if (out.accepted)
@@ -952,6 +1034,30 @@ static void es_done(void *ud, const http_response *r)
              * documents is not less. */
             metric_add(es->m_rejected, out.retried);
             batch_settled(es, es->verdict);
+            if (es->held_for_privilege && out.accepted) {
+                /* Refused for a privilege, with others taken beside them:
+                 * the credential works, so what is held is not what the
+                 * rest should wait behind. It stays at the head of the
+                 * batch and goes again with whatever comes next, at the
+                 * batch's own pace -- and is given up when a role has had
+                 * long enough to arrive; see eswire.h. Said once, not once
+                 * a batch. */
+                if (!es->privilege_said) {
+                    es->privilege_said = true;
+                    log_warn("sink %s: Elasticsearch took %u of %u document(s) and refused %u "
+                             "for a privilege (status %d, %s); those are held and sent again "
+                             "beside what follows, for up to %llus -- check the role's index "
+                             "privileges",
+                             es->base.name, out.accepted, encoded, out.retried,
+                             out.first_status, out.first_type,
+                             (unsigned long long)(ES_FORBIDDEN_HOLD_MS / 1000));
+                }
+                es->state          = ES_IDLE;
+                es->attempt        = 0;
+                es->first_added_ms = now;
+                arm_timer(es, es->batch_timeout_ms ? es->batch_timeout_ms : 1);
+                return;
+            }
             log_warn("sink %s: Elasticsearch took %u of %u document(s) and asked for %u again "
                      "(status %d, %s)",
                      es->base.name, out.accepted, encoded, out.retried, out.first_status,
@@ -1033,13 +1139,32 @@ static void es_done(void *ud, const http_response *r)
      * server said about why. A 3xx is not that: it is about the url rather
      * than the batch, so it is held like an outage and the retry line names
      * where the server pointed. */
+    /* Too large is about the request and not about any document in it, as
+     * long as there is more than one: something on the way -- a proxy, an
+     * ingress, http.max_content_length -- takes less than this sink sends.
+     * The documents go again in requests half the size, and the size is
+     * remembered. Only a document refused on its own is too large itself. */
+    if (r->ok && r->status == 413 && es->enc_count > 1) {
+        size_t was    = es->body.len;
+        es->ceiling   = was / 2;
+        es->enc_limit = es->enc_count / 2;
+        log_warn("sink %s: a request of %zu bytes and %u document(s) was refused as too large "
+                 "(HTTP 413); requests are held to %zu bytes from here on",
+                 es->base.name, was, es->enc_count, es->ceiling);
+        es->state       = ES_BACKOFF;
+        es->next_try_ms = now;
+        arm_timer(es, 1);
+        return;
+    }
+
     bool permanent =
         r->ok && r->status >= 400 && r->status < 500 && r->status != 429 && r->status != 408;
     if (permanent) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         log_error("sink %s: Elasticsearch rejected %u document(s) with HTTP %d%s: %.*s",
                   es->base.name, es->enc_count, r->status, rejection_hint(es, r), n, r->body);
-        sink_dropped(&es->base, SINK_DROP_REJECTED, es->enc_count);
+        sink_dropped(&es->base, r->status == 413 ? SINK_DROP_TOO_LARGE : SINK_DROP_REJECTED,
+                     es->enc_count);
         batch_settled(es, nullptr);
         es->state   = ES_IDLE;
         es->attempt = 0;
@@ -1050,6 +1175,21 @@ static void es_done(void *ud, const http_response *r)
 }
 
 /* ------------------------------------------------------------------ tick -- */
+
+/* Documents out of the queue and into the batch, for as many as it has room
+ * for. */
+static void take_more(es_sink *es, uint64_t now_ms)
+{
+    while (es->rec_count < es->batch_entries && es->rec_bytes < es->batch_bytes) {
+        record *r = rqueue_peek(&es->base.q);
+        if (!r)
+            break;
+        if (es->rec_count == 0)
+            es->first_added_ms = now_ms;
+        es->rec_bytes += record_footprint(r);
+        es->recs[es->rec_count++] = rqueue_pop(&es->base.q);
+    }
+}
 
 static bool es_tick(sink *s, uint64_t now_ms)
 {
@@ -1072,17 +1212,15 @@ static bool es_tick(sink *s, uint64_t now_ms)
             arm_timer(es, es->next_try_ms - now_ms);
             return false;
         }
+        /* What is held for a privilege does not keep the rest waiting, here
+         * either: the attempt takes new documents with it, and it is their
+         * being taken that says the credential works. With nothing but
+         * refusals the batch fills and the sink holds, as for an outage. */
+        if (es->held_for_privilege)
+            take_more(es, now_ms);
         /* and fall through to encode and send what is left */
     } else {
-        while (es->rec_count < es->batch_entries && es->rec_bytes < es->batch_bytes) {
-            record *r = rqueue_peek(&s->q);
-            if (!r)
-                break;
-            if (es->rec_count == 0)
-                es->first_added_ms = now_ms;
-            es->rec_bytes += record_footprint(r);
-            es->recs[es->rec_count++] = rqueue_pop(&s->q);
-        }
+        take_more(es, now_ms);
 
         if (es->rec_count == 0) {
             /* Nothing left to take: the flush that was asked for has
@@ -1279,6 +1417,16 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
         goto fail;
     }
     str_copy(es->node, sizeof(es->node), node ? node : "");
+    es->doc_ids = sc->document_ids;
+    es->ceiling = ES_SOFT_CEILING;
+    /* An id has to tell nodes apart whether or not the agent was told its
+     * node's name. Without $NODE_NAME it is the host's own, which in a pod
+     * is the pod's: one per node at a time, and another after the agent's
+     * pod is replaced -- so a document sent again by the agent that sent it
+     * is recognised, and one replayed by its successor is not. */
+    str_copy(es->id_node, sizeof(es->id_node), es->node);
+    if (!es->id_node[0] && gethostname(es->id_node, sizeof(es->id_node) - 1) != 0)
+        es->id_node[0] = '\0';
 
     char why[CONFIG_ERROR_MAX];
     if (!es_index_compile(&es->index, sc->index, why, sizeof(why))) {

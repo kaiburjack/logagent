@@ -70,6 +70,10 @@ typedef struct {
 
     /* The gRPC status. Meaningful only when ok. */
     int         code;
+    /* The HTTP status the call came back under: 200 when the service
+     * answered, and something else when what answered was in front of it,
+     * in which case `code` is this client's reading of that status. */
+    int         http_status;
     const char *message; /* grpc-message, percent-decoded; "" when absent */
 
     /* The response message with its five-byte frame header removed. Empty for

@@ -191,6 +191,15 @@ typedef struct {
     bool       groups_full;
     /* The request-size estimate said the next record would not fit. */
     bool       est_full;
+    /* What a request may be expected to weigh: OTLP_MAX_REQUEST, or half of
+     * the last one that the receiver, or something in front of it, called
+     * too large. */
+    uint64_t   request_ceiling;
+    /* The records of a batch that was called too large, in the order they
+     * were taken: [back_at, back_count) wait to go in the requests after the
+     * one in hand, ahead of anything in the queue. Made when first needed. */
+    record   **back;
+    uint32_t   back_at, back_count;
     bool       flush_now;
     bool       oversized_warned;
 
@@ -942,6 +951,85 @@ static void batch_delivered(otlp_sink *os, uint64_t now_ms)
     (void)now_ms;
 }
 
+/* A request called too large is not its records' fault as long as there is
+ * more than one of them: the receiver, or a proxy or an ingress in front of
+ * it, takes less than this sink sends. The records go back to wait, in the
+ * order they were taken and ahead of the queue, and go again in requests of
+ * half the weight -- which is remembered. False when that cannot be done:
+ * the request was one record, which is then the one thing too large, or
+ * there is no memory to set the rest aside in. */
+static bool batch_halved(otlp_sink *os, const char *why)
+{
+    if (os->rec_count < 2)
+        return false;
+    if (!os->back && !(os->back = calloc(os->batch_entries, sizeof(*os->back))))
+        return false;
+
+    uint32_t waiting = os->back_count - os->back_at;
+    uint32_t n       = os->rec_count;
+    if (waiting + n > os->batch_entries)
+        return false; /* cannot be: what waits and what is in hand were one batch */
+    memmove(os->back + n, os->back + os->back_at, waiting * sizeof(*os->back));
+    memcpy(os->back, os->recs, n * sizeof(*os->back));
+    os->back_at    = 0;
+    os->back_count = n + waiting;
+
+    uint64_t was        = os->est_bytes;
+    os->request_ceiling = was / 2;
+    log_warn("sink %s: a request of %u record(s), about %llu bytes, was refused as too large "
+             "(%s); requests are held to about %llu bytes from here on",
+             os->base.name, n, (unsigned long long)was, why,
+             (unsigned long long)os->request_ceiling);
+
+    /* The batch is emptied without a record being released: they are all
+     * in `back` now. */
+    os->rec_count   = 0;
+    os->rec_bytes   = 0;
+    os->est_bytes   = 0;
+    os->group_count = 0;
+    os->groups_full = false;
+    os->est_full    = false;
+    buf_reset(&os->body);
+    buf_reset(&os->packed);
+    buf_reset(&os->run);
+    os->state   = OTLP_IDLE;
+    os->attempt = 0;
+    arm_timer(os, 1);
+    return true;
+}
+
+/* The one record of a request that was called too large. */
+static void record_too_large(otlp_sink *os, const char *why)
+{
+    char who[SOURCE_DESCRIBE_MAX];
+    log_error("sink %s: a record from %s was refused as too large on its own (%s); it is "
+              "dropped",
+              os->base.name, source_describe(os->recs[0]->src, who, sizeof who), why);
+    sink_dropped(&os->base, SINK_DROP_TOO_LARGE, os->rec_count);
+    batch_release(os);
+    os->state   = OTLP_IDLE;
+    os->attempt = 0;
+    arm_timer(os, 1);
+}
+
+/* Whether a gRPC answer says the request was too large. A proxy says it with
+ * an HTTP 413 and no gRPC status at all. A gRPC server says it with
+ * RESOURCE_EXHAUSTED, which is also what it says for a quota -- so only when
+ * it names no time to come back at and its message is about size, in the
+ * words the common implementations use. */
+static bool grpc_says_too_large(const grpc_response *r)
+{
+    if (!r->ok)
+        return false;
+    if (r->http_status == 413)
+        return true;
+    if (r->code != GRPC_RESOURCE_EXHAUSTED || r->retry_after_ms || !r->message)
+        return false;
+    return strstr(r->message, "larger than max") != nullptr ||
+           strstr(r->message, "exceeds maximum") != nullptr ||
+           strstr(r->message, "too large") != nullptr;
+}
+
 static void batch_refused(otlp_sink *os, const char *why)
 {
     log_error("sink %s: the receiver refused %u record(s): %s", os->base.name, os->rec_count,
@@ -990,6 +1078,11 @@ static void otlp_http_done(void *ud, const http_response *r)
      * ingress that answers http with "go to https" would have thrown away
      * every batch for as long as the url stayed wrong. */
     bool redirect = r->ok && r->status >= 300 && r->status < 400;
+    if (r->ok && r->status == 413) {
+        if (!batch_halved(os, why))
+            record_too_large(os, why);
+        return;
+    }
     if (r->ok && !redirect && !otlp_http_retryable(r->status)) {
         /* The specification names four retryable codes and calls everything
          * else permanent -- 400 in particular means the request will not
@@ -1029,6 +1122,11 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
         return;
     }
 
+    if (grpc_says_too_large(r)) {
+        if (!batch_halved(os, why))
+            record_too_large(os, why);
+        return;
+    }
     if (r->ok && !otlp_grpc_retryable(r->code, r->retry_after_ms != 0)) {
         batch_refused(os, why);
         return;
@@ -1065,12 +1163,15 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
     }
 
     while (os->rec_count < os->batch_entries && os->rec_bytes < os->batch_bytes) {
-        record *r = rqueue_peek(&s->q);
+        /* What a request called too large left waiting goes before anything
+         * in the queue: it was taken first. */
+        bool    waited = os->back_at < os->back_count;
+        record *r      = waited ? os->back[os->back_at] : rqueue_peek(&s->q);
         if (!r)
             break;
 
         uint64_t est = record_estimate(r);
-        if (est > OTLP_MAX_RECORD) {
+        if (!waited && est > OTLP_MAX_RECORD) {
             /* No batch can carry it, so leaving it at the head of the queue
              * stops the sink for good: the queue fills, the tailer is refused,
              * and because the record is never acknowledged the checkpoint
@@ -1092,7 +1193,7 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
          * rather than finding out from a rejection. Resolved before the pop,
          * so a record that does not fit stays in the queue for the next
          * batch. */
-        if (os->rec_count && os->est_bytes + est > OTLP_MAX_REQUEST) {
+        if (os->rec_count && os->est_bytes + est > os->request_ceiling) {
             /* And say so: a batch that cannot take another record has no
              * business waiting out its timeout. */
             os->est_full = true;
@@ -1107,7 +1208,13 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
             os->first_added_ms = now_ms;
         os->rec_bytes += record_footprint(r);
         os->est_bytes += est;
-        batch_append(os, rqueue_pop(&s->q), gi);
+        if (waited) {
+            if (++os->back_at == os->back_count)
+                os->back_at = os->back_count = 0;
+            batch_append(os, r, gi);
+        } else {
+            batch_append(os, rqueue_pop(&s->q), gi);
+        }
     }
 
     if (os->rec_count == 0) {
@@ -1129,7 +1236,7 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
     sink_stirred(s);
 
     bool full = os->rec_count >= os->batch_entries || os->rec_bytes >= os->batch_bytes ||
-                os->est_bytes >= OTLP_MAX_REQUEST || os->est_full || os->groups_full ||
+                os->est_bytes >= os->request_ceiling || os->est_full || os->groups_full ||
                 os->flush_now;
     if (!full && now_ms - os->first_added_ms < os->batch_timeout_ms) {
         arm_timer(os, os->batch_timeout_ms - (now_ms - os->first_added_ms));
@@ -1166,6 +1273,9 @@ static void otlp_destroy(sink *s)
     for (uint32_t i = 0; i < os->rec_count; i++)
         record_abandon(os->recs[i]);
     os->rec_count = 0;
+    for (uint32_t i = os->back_at; i < os->back_count; i++)
+        record_abandon(os->back[i]);
+    free(os->back);
 
     if (os->timer)
         loop_timer_cancel(os->loop, os->timer);
@@ -1198,7 +1308,8 @@ static void otlp_flush(sink *s)
  * left the queue but their offsets have not been checkpointed. */
 static bool otlp_quiet(const sink *s)
 {
-    return ((const otlp_sink *)s)->rec_count == 0;
+    const otlp_sink *os = (const otlp_sink *)s;
+    return os->rec_count == 0 && os->back_at == os->back_count;
 }
 
 static bool otlp_retrying(const sink *s)
@@ -1256,8 +1367,9 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
     if (!os)
         return nullptr;
 
-    os->loop     = l;
-    os->use_grpc = sc->grpc;
+    os->loop            = l;
+    os->use_grpc        = sc->grpc;
+    os->request_ceiling = OTLP_MAX_REQUEST;
     /* On unless it was turned off. An OTLP request repeats every attribute key
      * on every record, and not compressing it costs between three times and
      * twenty -- the spread is how full the batches are, not how good the

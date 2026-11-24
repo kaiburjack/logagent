@@ -247,37 +247,200 @@ static void test_vocabulary_matches_labels(void)
 
 /* The status table, every row of it. Getting one of these wrong is not a
  * crash: it is a document quietly binned, or one retried for ever. */
+static es_item verdict_of(int status)
+{
+    return es_item_verdict(status, nullptr, 0);
+}
+
+static es_item verdict_with(int status, const char *type)
+{
+    return es_item_verdict(status, type, strlen(type));
+}
+
 static void test_item_verdicts(void)
 {
     /* Indexed. 200 is an update, 201 a create; both mean it is in. */
-    CHECK_U64(es_item_verdict(200), ES_ITEM_ACCEPTED);
-    CHECK_U64(es_item_verdict(201), ES_ITEM_ACCEPTED);
-    CHECK_U64(es_item_verdict(299), ES_ITEM_ACCEPTED);
-    /* Already there, which is the outcome create was asking for. */
-    CHECK_U64(es_item_verdict(409), ES_ITEM_ACCEPTED);
+    CHECK_U64(verdict_of(200), ES_ITEM_ACCEPTED);
+    CHECK_U64(verdict_of(201), ES_ITEM_ACCEPTED);
+    CHECK_U64(verdict_of(299), ES_ITEM_ACCEPTED);
+    /* Already there, which is the outcome create was asking for -- when
+     * that is what the conflict is. A 409 that says anything else, or
+     * nothing, is not this document having arrived. */
+    CHECK_U64(verdict_with(409, "version_conflict_engine_exception"), ES_ITEM_ACCEPTED);
+    CHECK_U64(verdict_with(409, "version_conflict_engine_exception_"), ES_ITEM_DROP);
+    CHECK_U64(verdict_with(409, "resource_already_exists_exception"), ES_ITEM_DROP);
+    CHECK_U64(verdict_of(409), ES_ITEM_DROP);
 
     /* Refused for load or movement: true now, not true in a second. */
-    CHECK_U64(es_item_verdict(429), ES_ITEM_RETRY);
-    CHECK_U64(es_item_verdict(502), ES_ITEM_RETRY);
-    CHECK_U64(es_item_verdict(503), ES_ITEM_RETRY);
-    CHECK_U64(es_item_verdict(504), ES_ITEM_RETRY);
+    CHECK_U64(verdict_of(429), ES_ITEM_RETRY);
+    CHECK_U64(verdict_of(502), ES_ITEM_RETRY);
+    CHECK_U64(verdict_of(503), ES_ITEM_RETRY);
+    CHECK_U64(verdict_of(504), ES_ITEM_RETRY);
 
-    /* Refused for who is asking: a role or a credential, which a
-     * configuration change fixes. Held, as the same answer to the whole
-     * request is. */
-    CHECK_U64(es_item_verdict(401), ES_ITEM_RETRY);
-    CHECK_U64(es_item_verdict(403), ES_ITEM_RETRY);
+    /* Refused for who is asking. Whether that passes is not something one
+     * response says. */
+    CHECK_U64(verdict_of(401), ES_ITEM_FORBIDDEN);
+    CHECK_U64(verdict_of(403), ES_ITEM_FORBIDDEN);
+
+    /* The cluster's own trouble, far more often than the document's. */
+    CHECK_U64(verdict_of(500), ES_ITEM_FAULT);
+    CHECK_U64(verdict_with(500, "node_disconnected_exception"), ES_ITEM_FAULT);
+    CHECK_U64(verdict_of(501), ES_ITEM_FAULT);
+    CHECK_U64(verdict_of(599), ES_ITEM_FAULT);
 
     /* Wrong in a way that will still be wrong. */
-    CHECK_U64(es_item_verdict(400), ES_ITEM_DROP);
-    CHECK_U64(es_item_verdict(404), ES_ITEM_DROP);
-    CHECK_U64(es_item_verdict(413), ES_ITEM_DROP);
-    CHECK_U64(es_item_verdict(500), ES_ITEM_DROP);
+    CHECK_U64(verdict_of(400), ES_ITEM_DROP);
+    CHECK_U64(verdict_of(404), ES_ITEM_DROP);
+    CHECK_U64(verdict_of(413), ES_ITEM_DROP);
     /* And nonsense is not accepted, which is the direction that matters: a
      * status nobody recognises must not release a document. */
-    CHECK_U64(es_item_verdict(0), ES_ITEM_DROP);
-    CHECK_U64(es_item_verdict(-1), ES_ITEM_DROP);
-    CHECK_U64(es_item_verdict(99), ES_ITEM_DROP);
+    CHECK_U64(verdict_of(0), ES_ITEM_DROP);
+    CHECK_U64(verdict_of(-1), ES_ITEM_DROP);
+    CHECK_U64(verdict_of(99), ES_ITEM_DROP);
+    CHECK_U64(verdict_of(600), ES_ITEM_DROP);
+}
+
+/* A response read and its open verdicts settled, as the sink does it. */
+static bool judged(es_refusals *st, uint64_t now, const char *body, uint32_t n, uint8_t *v,
+                   es_bulk_result *out, bool *for_privilege)
+{
+    if (!es_bulk_read(body, strlen(body), n, v, out))
+        return false;
+    *for_privilege = es_refusals_judge(st, now, v, n, out);
+    return true;
+}
+
+#define ITEM_OK      "{\"create\":{\"status\":201}}"
+#define ITEM_403     "{\"create\":{\"status\":403,\"error\":{\"type\":\"security_exception\"}}}"
+#define ITEM_500     "{\"create\":{\"status\":500,\"error\":{\"type\":\"node_disconnected_exception\"}}}"
+#define ITEM_429     "{\"create\":{\"status\":429,\"error\":{\"type\":\"es_rejected_execution_exception\"}}}"
+#define BULK(items)  "{\"errors\":true,\"items\":[" items "]}"
+
+/* A document refused for a privilege, with others taken beside it, is held
+ * for as long as a role may be on its way and then given up: one namespace
+ * whose index the role does not cover must not be what every other
+ * namespace on the node waits behind for ever. Until then it does not keep
+ * them waiting either -- that is what the answer says. */
+static void test_forbidden_among_others_is_held_and_then_given_up(void)
+{
+    es_refusals    st = { 0 };
+    uint8_t        v[3];
+    es_bulk_result out;
+    bool           priv = false;
+    uint64_t       t0   = 1000000;
+
+    CHECK(judged(&st, t0, BULK(ITEM_OK "," ITEM_403 "," ITEM_OK), 3, v, &out, &priv));
+    CHECK_U64(v[1], ES_ITEM_RETRY);
+    CHECK_U64(out.retried, 1);
+    CHECK_U64(out.dropped, 0);
+    CHECK(priv);
+
+    /* Sent again alone, refused again: still held, a second short of the
+     * limit. */
+    CHECK(judged(&st, t0 + ES_FORBIDDEN_HOLD_MS - 1000, BULK(ITEM_403), 1, v, &out, &priv));
+    CHECK_U64(v[0], ES_ITEM_RETRY);
+    CHECK(priv);
+
+    /* And at the limit, given up -- it, and whatever is refused the same
+     * way from here on, at once. */
+    CHECK(judged(&st, t0 + ES_FORBIDDEN_HOLD_MS, BULK(ITEM_403), 1, v, &out, &priv));
+    CHECK_U64(v[0], ES_ITEM_DROP);
+    CHECK_U64(out.dropped, 1);
+    CHECK_U64(out.retried, 0);
+    CHECK(!priv);
+    CHECK(judged(&st, t0 + ES_FORBIDDEN_HOLD_MS + 5000, BULK(ITEM_OK "," ITEM_403), 2, v, &out,
+                 &priv));
+    CHECK_U64(v[1], ES_ITEM_DROP);
+
+    /* Responses that refuse nothing do not start the count again: a pod
+     * that logs every ten minutes would otherwise be five minutes of
+     * holding, every ten. */
+    CHECK(judged(&st, t0 + ES_FORBIDDEN_HOLD_MS + 600000, BULK(ITEM_OK "," ITEM_429), 2, v, &out,
+                 &priv));
+    CHECK(judged(&st, t0 + ES_FORBIDDEN_HOLD_MS + 1200000, BULK(ITEM_403), 1, v, &out, &priv));
+    CHECK_U64(v[0], ES_ITEM_DROP);
+
+    /* An hour without one, and the next is a new matter: held. */
+    uint64_t later = t0 + ES_FORBIDDEN_HOLD_MS + 1200000 + ES_FORBIDDEN_FORGET_MS;
+    CHECK(judged(&st, later, BULK(ITEM_OK "," ITEM_403), 2, v, &out, &priv));
+    CHECK_U64(v[1], ES_ITEM_RETRY);
+    CHECK(priv);
+}
+
+/* With nothing taken at all it is the credential and not an index: every
+ * document is held for as long as it takes, as it is when the whole request
+ * is refused. Losing a node's logs because a role was edited while the
+ * agent ran is the worse of the two failures. */
+static void test_forbidden_with_nothing_taken_is_held(void)
+{
+    es_refusals    st = { 0 };
+    uint8_t        v[2];
+    es_bulk_result out;
+    bool           priv = false;
+    uint64_t       t0   = 5000;
+
+    for (uint64_t at = t0; at < t0 + 3 * ES_FORBIDDEN_HOLD_MS; at += 60000) {
+        CHECK(judged(&st, at, BULK(ITEM_403 "," ITEM_403), 2, v, &out, &priv));
+        CHECK_U64(v[0], ES_ITEM_RETRY);
+        CHECK_U64(v[1], ES_ITEM_RETRY);
+        CHECK_U64(out.retried, 2);
+        CHECK(priv);
+    }
+    /* The first document taken is what says the credential works; the
+     * limit has long passed, so the one still refused goes. */
+    CHECK(judged(&st, t0 + 4 * ES_FORBIDDEN_HOLD_MS, BULK(ITEM_OK "," ITEM_403), 2, v, &out,
+                 &priv));
+    CHECK_U64(v[1], ES_ITEM_DROP);
+}
+
+/* A document refused with a fault is sent again a few times -- a node that
+ * left with the request in its hands -- and not for ever, because it may be
+ * the document: one that breaks an ingest pipeline must not hold the sink. */
+static void test_a_fault_is_tried_again_a_few_times(void)
+{
+    es_refusals    st = { 0 };
+    uint8_t        v[2];
+    es_bulk_result out;
+    bool           priv = true;
+
+    for (uint32_t i = 0; i < ES_FAULT_TRIES; i++) {
+        CHECK(judged(&st, 1000 + i, BULK(ITEM_OK "," ITEM_500), 2, v, &out, &priv));
+        CHECK_U64(v[1], ES_ITEM_RETRY);
+        CHECK_U64(out.retried, 1);
+        CHECK_U64(out.dropped, 0);
+        CHECK(!priv); /* held, but not for a privilege */
+    }
+    CHECK(judged(&st, 2000, BULK(ITEM_OK "," ITEM_500), 2, v, &out, &priv));
+    CHECK_U64(v[1], ES_ITEM_DROP);
+    CHECK_U64(out.dropped, 1);
+    CHECK_U64(out.retried, 0);
+    CHECK_U64(out.first_status, 500);
+    CHECK_STR(out.first_type, "node_disconnected_exception");
+
+    /* A response without one ends the run: the next fault is the first. */
+    CHECK(judged(&st, 3000, BULK(ITEM_OK "," ITEM_500), 2, v, &out, &priv));
+    CHECK_U64(v[1], ES_ITEM_RETRY);
+    CHECK(judged(&st, 3001, BULK(ITEM_OK "," ITEM_OK), 2, v, &out, &priv));
+    for (uint32_t i = 0; i < ES_FAULT_TRIES; i++) {
+        CHECK(judged(&st, 4000 + i, BULK(ITEM_500), 1, v, &out, &priv));
+        CHECK_U64(v[0], ES_ITEM_RETRY);
+    }
+}
+
+/* What is held for a privilege need not keep other documents waiting; what
+ * is held because the server asked for less must. Both at once is the
+ * second. */
+static void test_held_for_a_privilege_and_for_load(void)
+{
+    es_refusals    st = { 0 };
+    uint8_t        v[3];
+    es_bulk_result out;
+    bool           priv = true;
+    CHECK(judged(&st, 1000, BULK(ITEM_OK "," ITEM_403 "," ITEM_429), 3, v, &out, &priv));
+    CHECK_U64(v[1], ES_ITEM_RETRY);
+    CHECK_U64(v[2], ES_ITEM_RETRY);
+    CHECK_U64(out.retried, 2);
+    CHECK(!priv);
 }
 
 /* "errors": false is answered without reading the items, which is the common
@@ -436,7 +599,7 @@ static void test_bulk_verdicts_are_exhaustive(void)
 {
     char body[4096];
     int  n = snprintf(body, sizeof(body), "{\"errors\":true,\"items\":[");
-    const int STATUS[] = { 201, 429, 400, 200, 503, 409, 404, 502 };
+    const int STATUS[] = { 201, 429, 400, 200, 503, 204, 404, 502 };
     for (int i = 0; i < 8; i++)
         n += snprintf(body + n, sizeof(body) - (size_t)n, "%s{\"create\":{\"status\":%d}}",
                       i ? "," : "", STATUS[i]);
@@ -446,7 +609,7 @@ static void test_bulk_verdicts_are_exhaustive(void)
     es_bulk_result out;
     CHECK(es_bulk_read(body, strlen(body), 8, v, &out));
     CHECK_U64(out.accepted + out.retried + out.dropped, 8);
-    CHECK_U64(out.accepted, 3); /* 201, 200, 409 */
+    CHECK_U64(out.accepted, 3); /* 201, 200, 204 */
     CHECK_U64(out.retried, 3);  /* 429, 503, 502 */
     CHECK_U64(out.dropped, 2);  /* 400, 404 */
     for (int i = 0; i < 8; i++)
@@ -489,6 +652,11 @@ void suite_es(void)
     test_run("es/index-rejects", test_rejects);
     test_run("es/index-vocabulary-matches-labels", test_vocabulary_matches_labels);
     test_run("es/item-verdicts", test_item_verdicts);
+    test_run("es/forbidden-among-others-is-held-and-then-given-up",
+             test_forbidden_among_others_is_held_and_then_given_up);
+    test_run("es/forbidden-with-nothing-taken-is-held", test_forbidden_with_nothing_taken_is_held);
+    test_run("es/a-fault-is-tried-again-a-few-times", test_a_fault_is_tried_again_a_few_times);
+    test_run("es/held-for-a-privilege-and-for-load", test_held_for_a_privilege_and_for_load);
     test_run("es/bulk-all-accepted", test_bulk_all_accepted);
     test_run("es/bulk-mixed", test_bulk_mixed);
     test_run("es/bulk-action-name-is-not-read", test_bulk_action_name_is_not_read);
