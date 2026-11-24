@@ -68,6 +68,9 @@
 #               and five shapes to mask
 #   TLS=1       with SINK=gcp, entries:write behind TLS, as the real one is
 #
+# SINK is loki, gcp, es or otlp, and EXTRA adds lines to that sink's YAML
+# ('    compression: none').
+#
 # They matter because they are most of the bill. Per 400,000 lines to Cloud
 # Logging (LINES=25000), static binary, in millions of instructions:
 #
@@ -98,7 +101,8 @@ R=/tmp/allocdrill
 N=${N:-16}           # containers
 LINES=${LINES:-4000} # lines per container
 FORMAT=${FORMAT:-json} # json | logfmt | spring -- which parser the corpus exercises
-SINK=${SINK:-loki}     # loki | gcp -- which encoder the delivery path exercises
+SINK=${SINK:-loki}     # loki | gcp | es | otlp -- which encoder the delivery path exercises
+EXTRA=${EXTRA:-}       # more lines of the sink's YAML, e.g. '    compression: none'
 STUB_PORT=${STUB_PORT:-19701}
 SHAPE=${SHAPE:-}       # gke -- the manifest's parse and redact settings, not the bare pipeline
 TLS=${TLS:-}           # 1 -- with SINK=gcp, the write endpoint behind TLS
@@ -181,10 +185,32 @@ fi)
     batch_entries: 1000
     batch_timeout: 500ms
 GCP
+elif [ "$SINK" = es ]; then cat <<ES
+  - name: es
+    type: elasticsearch
+    url: "http://127.0.0.1:$STUB_PORT"
+    index: "logs-k8s-%{namespace}"
+    compression: gzip
+    queue_records: 200000
+    queue_bytes: 16MB
+    batch_entries: 1000
+    batch_bytes: 4MB
+    batch_timeout: 500ms
+ES
+elif [ "$SINK" = otlp ]; then cat <<OTLP
+  - name: otlp
+    type: otlp
+    url: "http://127.0.0.1:$STUB_PORT"
+    queue_records: 200000
+    queue_bytes: 16MB
+    batch_entries: 1000
+    batch_bytes: 4MB
+    batch_timeout: 500ms
+OTLP
 else cat <<LOKI
   - name: loki
     type: loki
-    url: http://loki.loki-dev:3100/loki/api/v1/push
+    url: ${LOKI_URL:-http://127.0.0.1:$STUB_PORT/loki/api/v1/push}
     queue_records: 200000
     queue_bytes: 16MB
     batch_bytes: 8MB
@@ -192,6 +218,7 @@ else cat <<LOKI
     batch_timeout: 500ms
 LOKI
 fi)
+$EXTRA
 routes:
   - { match: {}, sinks: [$SINK] }
 YAML
@@ -199,28 +226,32 @@ YAML
 # The Cloud Logging sink talks to two Google endpoints, so the drill brings
 # its own: one process answering the metadata facts, a token, and an
 # entries:write that always accepts. Nothing is billed and nothing leaves the
-# machine -- what is being measured is the encoder, not the API.
-if [ "$SINK" = gcp ]; then
-  if [ -n "$TLS" ]; then
-    # A certificate for the length of the drill, which the sink is told to
-    # trust by name: the handshake and the record protection are the real
-    # ones, and the verification is of a chain one certificate long.
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-        -keyout $R/key.pem -out $R/cert.pem -days 2 -subj "/CN=127.0.0.1" \
-        -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
-    python3 "$(dirname "$0")/gcp-stub.py" $STUB_PORT $R/cert.pem $R/key.pem &
-  else
-    python3 "$(dirname "$0")/gcp-stub.py" $STUB_PORT &
-  fi
-  STUB_PID=$!
-  trap 'kill $STUB_PID 2>/dev/null || true' EXIT INT TERM
-  waited=0
-  until wget -qO- "http://127.0.0.1:$STUB_PORT/computeMetadata/v1/project/project-id" >/dev/null 2>&1; do
-    waited=$((waited + 1))
-    [ $waited -gt 50 ] && { echo "gcp stub did not come up" >&2; exit 1; }
-    sleep 0.1
-  done
+# machine -- what is being measured is the encoder, not the API. The other
+# sinks are answered by the same process, each in its own protocol's words:
+# a destination that takes everything, at once, every time, so that two runs
+# send the same requests and what differs between them is the agent. (The
+# sink settings are the development fleet's: gzip for Elasticsearch and OTLP,
+# snappy for Loki, which has no other. LOKI_URL points the Loki sink at a
+# real one.)
+if [ -n "$TLS" ]; then
+  # A certificate for the length of the drill, which the sink is told to
+  # trust by name: the handshake and the record protection are the real
+  # ones, and the verification is of a chain one certificate long.
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+      -keyout $R/key.pem -out $R/cert.pem -days 2 -subj "/CN=127.0.0.1" \
+      -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
+  python3 "$(dirname "$0")/gcp-stub.py" $STUB_PORT $R/cert.pem $R/key.pem &
+else
+  python3 "$(dirname "$0")/gcp-stub.py" $STUB_PORT &
 fi
+STUB_PID=$!
+trap 'kill $STUB_PID 2>/dev/null || true' EXIT INT TERM
+waited=0
+until wget -qO- "http://127.0.0.1:$STUB_PORT/computeMetadata/v1/project/project-id" >/dev/null 2>&1; do
+  waited=$((waited + 1))
+  [ $waited -gt 50 ] && { echo "gcp stub did not come up" >&2; exit 1; }
+  sleep 0.1
+done
 
 $PROF $BIN -c $R/config.yaml -p $R/positions -a 127.0.0.1:19621 -l warn \
     >/dev/null 2>$R/err &
@@ -264,6 +295,11 @@ print('allocations       %12.0f' % alloc)
 print('allocations/line  %12.3f' % (alloc / lines if lines else 0))
 print('cpu seconds       %12s' % sys.argv[1])
 print('rss kB            %12s' % sys.argv[2])
+# What the sink did with them, because a drill that measured a sink refusing
+# everything has measured something else.
+sent    = sum(v for k, v in m.items() if k.startswith('logagent_sink_sent_total'))
+dropped = sum(v for k, v in m.items() if k.startswith('logagent_sink_dropped_total'))
+print('sent so far       %12.0f   dropped %.0f%s' % (sent, dropped, '   DROPPED' if dropped else ''))
 PY
 kill -TERM $PID 2>/dev/null || true
 wait $PID 2>/dev/null || true

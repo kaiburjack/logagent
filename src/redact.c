@@ -96,11 +96,6 @@ static bool bearer_char(char c)
     return class_of(c) & C_BEAR;
 }
 
-static bool val_end_char(char c)
-{
-    return class_of(c) & C_VEND;
-}
-
 /* One byte of a key, canonicalised: case folded, and '-' folded onto '_' so
  * that a configured "api_key" covers X-Api-Key -- the header spelling and
  * the logfmt spelling are the same name in different dialects. Exact over

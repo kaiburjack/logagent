@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""A local stand-in for the two Google endpoints the Cloud Logging sink talks to.
+"""A local stand-in for what the agent's sinks talk to.
 
 Serves the GCE metadata facts and a token on the same port as an
-entries:write that always accepts, so a drill can push the sink as hard as it
-likes without touching a billed API. It answers, counts and discards: the
-point is to measure what the agent spends encoding, not what Google does with
-the result.
+entries:write that always accepts, so a drill can push the Cloud Logging sink
+as hard as it likes without touching a billed API. It answers, counts and
+discards: the point is to measure what the agent spends encoding, not what
+Google does with the result.
+
+The same for the other three: a Loki push is answered 204, an Elasticsearch
+_bulk with "errors": false, an OTLP export with an empty 200 -- each what its
+sink takes for "all of it arrived".
 
     python3 scripts/gcp-stub.py 19701 &
     python3 scripts/gcp-stub.py 19701 cert.pem key.pem &
@@ -85,7 +89,16 @@ class Handler(BaseHTTPRequestHandler):
         if OUTAGE_FOR and OUTAGE_FROM <= since < OUTAGE_FROM + OUTAGE_FOR:
             self._send(503, b"the drill says no")
             return
-        self._send(200, b"{}", "application/json")
+        if self.path.startswith("/loki/"):
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif "/_bulk" in self.path:
+            self._send(200, b'{"took":1,"errors":false}', "application/json")
+        elif self.path.startswith("/v1/logs"):
+            self._send(200, b"", "application/x-protobuf")
+        else:
+            self._send(200, b"{}", "application/json")
 
     def log_message(self, *_):
         pass
