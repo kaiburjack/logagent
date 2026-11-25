@@ -16261,6 +16261,128 @@ static bool loki_stream_labels(const char *body, size_t len, buf *labels)
     return ok;
 }
 
+/* Every entry of a push as "labels<TAB>line<NEWLINE>", NUL-terminated. */
+static bool loki_lines_by_stream(const char *body, size_t len, buf *out)
+{
+    buf plain = BUF_INIT;
+    if (!snappy_ref_uncompress(body, len, &plain)) {
+        buf_free(&plain);
+        return false;
+    }
+    pb_reader top;
+    pb_read_init(&top, plain.p, plain.len);
+    pb_field f;
+    bool     ok = true;
+    while (pb_read(&top, &f)) {
+        if (f.field != 1 || f.wire != PB_WIRE_LEN)
+            continue;
+        pb_field labels = { 0 }, sf;
+        pb_reader stream;
+        pb_read_init(&stream, f.data, f.len);
+        while (pb_read(&stream, &sf))
+            if (sf.field == 1 && sf.wire == PB_WIRE_LEN)
+                labels = sf;
+        pb_read_init(&stream, f.data, f.len);
+        while (pb_read(&stream, &sf)) {
+            if (sf.field != 2 || sf.wire != PB_WIRE_LEN)
+                continue;
+            pb_reader entry;
+            pb_read_init(&entry, sf.data, sf.len);
+            pb_field ef;
+            while (pb_read(&entry, &ef)) {
+                if (ef.field != 2 || ef.wire != PB_WIRE_LEN)
+                    continue;
+                MUST_OK(buf_append(out, labels.data, labels.len));
+                MUST_OK(buf_putc(out, '\t'));
+                MUST_OK(buf_append(out, ef.data, ef.len));
+                MUST_OK(buf_putc(out, '\n'));
+            }
+            ok = ok && pb_read_ok(&entry);
+        }
+        ok = ok && pb_read_ok(&stream);
+    }
+    ok = ok && pb_read_ok(&top);
+    MUST_OK(buf_putc(out, '\0'));
+    buf_free(&plain);
+    return ok;
+}
+
+/* A field that is a label, in a file most of whose lines do not have it.
+ * The stream of the line before is the stream of this one only while
+ * neither carries the field: a line that has it goes to the stream its
+ * value names, the line after it that has none goes back, and two values
+ * are two streams -- whichever of them a run of plain lines stands between. */
+static void scenario_loki_a_label_field_among_lines_that_have_none(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    label_fields: [who]\n");
+    env_start_config(&e);
+
+    static const char *const lines[] = {
+        "{\"msg\":\"plain one\"}",          "{\"msg\":\"plain two\"}",
+        "{\"msg\":\"ann one\",\"who\":\"ann\"}", "{\"msg\":\"plain three\"}",
+        "{\"msg\":\"bob one\",\"who\":\"bob\"}", "{\"msg\":\"ann two\",\"who\":\"ann\"}",
+        "{\"msg\":\"plain four\"}",         "{\"msg\":\"nobody\",\"who\":null}",
+        "{\"msg\":\"plain five\"}",
+    };
+    /* In one write, so that they are one read and one push. */
+    static char all[4096];
+    size_t      alen = 0;
+    for (size_t i = 0; i < _Countof(lines); i++)
+        alen += (size_t)snprintf(all + alen, sizeof(all) - alen, TS " stdout F %s\n", lines[i]);
+    CHECK(it_append(log, all, alen) == 0);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", _Countof(lines), 10000));
+    unsigned long long pushes = 0;
+    it_metric(e.port, "logagent_loki_pushes_total{sink=\"loki\"}", &pushes);
+    CHECK_U64(pushes, 1);
+
+    static char body[65536];
+    size_t      blen = it_stub_last_body(&stub, body, sizeof(body));
+    CHECK(blen > 0);
+    buf by = BUF_INIT;
+    CHECK(loki_lines_by_stream(body, blen, &by));
+    static const struct {
+        const char *who, *line;
+    } want[] = {
+        { nullptr, "plain one" }, { nullptr, "plain two" },  { "ann", "ann one" },
+        { nullptr, "plain three" }, { "bob", "bob one" },    { "ann", "ann two" },
+        { nullptr, "plain four" }, { nullptr, "nobody" },    { nullptr, "plain five" },
+    };
+    for (size_t i = 0; i < _Countof(want) && by.p; i++) {
+        /* The entry's line, and the labels of the stream it is in. */
+        char needle[64];
+        snprintf(needle, sizeof(needle), "\t%s\n", want[i].line);
+        const char *at = strstr(by.p, needle);
+        CHECK(at != nullptr);
+        if (!at)
+            continue;
+        const char *row = at;
+        while (row > by.p && row[-1] != '\n')
+            row--;
+        char who[32] = "";
+        if (want[i].who)
+            snprintf(who, sizeof(who), "who=\"%s\"", want[i].who);
+        bool has_who = memmem(row, (size_t)(at - row), "who=", 4) != nullptr;
+        if (want[i].who)
+            CHECK(memmem(row, (size_t)(at - row), who, strlen(who)) != nullptr);
+        else
+            CHECK(!has_who);
+    }
+    buf_free(&by);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A label value holding U+FFFD. It is well-formed UTF-8, and the parser Loki
  * reads a stream's labels with refuses it all the same: it decodes a rune
  * at a time and takes that one for a decoding failure wherever it meets it,
@@ -17726,8 +17848,12 @@ static void scenario_otlp_repairs_a_bad_byte_wherever_it_stands(void)
     otlp_config(&e, port, "    batch_timeout: 1s\n    compression: none\n");
     env_start_config(&e);
 
-    enum { PLACES = 20 };
+    /* Every place: the check looks at whole words and then, once, at the
+     * last eight bytes; and a line of fewer than eight is two looks that
+     * overlap. Each is a place for a bad byte to go unseen. */
+    enum { PLACES = 26, SHORT = 9, SHORTS = SHORT * (SHORT + 1) / 2 };
     static const char base[] = "Abcdefgh Ijklmnop Qrstuvwx";
+    static_assert(sizeof(base) - 1 == PLACES, "a bad byte at every place of the line");
     for (int at = 0; at < PLACES; at++) {
         char msg[sizeof(base)];
         memcpy(msg, base, sizeof(base));
@@ -17736,12 +17862,22 @@ static void scenario_otlp_repairs_a_bad_byte_wherever_it_stands(void)
     }
     CHECK(it_append_cri(log, TS, "stdout", "F", "h\xc3\xa9llo w\xc3\xb6rld, twelve more \xff!") == 0);
     CHECK(it_append_cri(log, TS, "stdout", "F", "h\xc3\xa9llo w\xc3\xb6rld, and nothing wrong") == 0);
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", PLACES + 2, 10000));
+    /* And lines of one byte to nine, the bad byte at each place of each. */
+    for (int n = 1; n <= SHORT; n++) {
+        for (int at = 0; at < n; at++) {
+            char msg[SHORT + 1];
+            memcpy(msg, "Zyxwvutsr", (size_t)n);
+            msg[at] = '\xff';
+            msg[n]  = '\0';
+            CHECK(it_append_cri(log, TS, "stdout", "F", msg) == 0);
+        }
+    }
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", PLACES + 2 + SHORTS, 10000));
 
     CHECK(ot_last_request(&stub, false));
     pb_field resource, scope_logs;
     CHECK(ot_group(0, &resource, &scope_logs));
-    CHECK_U64(ot_record_count(&scope_logs), PLACES + 2);
+    CHECK_U64(ot_record_count(&scope_logs), PLACES + 2 + SHORTS);
     for (unsigned at = 0; at < PLACES; at++) {
         pb_field rec, text;
         CHECK(ot_record(&scope_logs, at, &rec));
@@ -17768,6 +17904,23 @@ static void scenario_otlp_repairs_a_bad_byte_wherever_it_stands(void)
     CHECK(ot_record(&scope_logs, PLACES + 1, &rec));
     CHECK(ot_body(&rec, &text));
     CHECK(pb_str_is(&text, "h\xc3\xa9llo w\xc3\xb6rld, and nothing wrong"));
+    unsigned nth = PLACES + 2;
+    for (unsigned n = 1; n <= SHORT; n++) {
+        for (unsigned at = 0; at < n; at++, nth++) {
+            static const char letters[] = "Zyxwvutsr";
+            char              want[SHORT + 3];
+            memcpy(want, letters, at);
+            memcpy(want + at, "\xEF\xBF\xBD", 3);
+            memcpy(want + at + 3, &letters[at + 1], n - at - 1);
+            want[n + 2] = '\0';
+            CHECK(ot_record(&scope_logs, nth, &rec));
+            CHECK(ot_body(&rec, &text));
+            if (!pb_str_is(&text, want))
+                test_failf(__FILE__, __LINE__, "a line of %u with a bad byte at %u: a body of %zu byte(s)",
+                           n, at, (size_t)text.len);
+            test_checks++;
+        }
+    }
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -17840,9 +17993,12 @@ static void scenario_otlp_trace_ids(void)
         "2026-01-01T00:00:01.000000000Z stdout F "
         "{\"message\":\"short\",\"trace_id\":\"4bf92f\"}\n"
         "2026-01-01T00:00:02.000000000Z stdout F "
-        "{\"message\":\"zeroes\",\"trace_id\":\"00000000000000000000000000000000\"}\n";
+        "{\"message\":\"zeroes\",\"trace_id\":\"00000000000000000000000000000000\"}\n"
+        "2026-01-01T00:00:03.000000000Z stdout F "
+        "{\"message\":\"others\",\"trade_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\","
+        "\"spam_id\":\"00f067aa0ba902b7\"}\n";
     it_append(log, LINES, sizeof(LINES) - 1);
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 4, 10000));
 
     pb_field resource, scope_logs, rec, f;
     if (!ot_last_request(&stub, false) || !ot_group(0, &resource, &scope_logs)) {
@@ -17853,7 +18009,7 @@ static void scenario_otlp_trace_ids(void)
         return;
     }
 
-    CHECK_U64(ot_record_count(&scope_logs), 3);
+    CHECK_U64(ot_record_count(&scope_logs), 4);
 
     /* The good one: sixteen bytes and eight bytes, in the typed fields, and
      * gone from the attributes. */
@@ -17878,6 +18034,15 @@ static void scenario_otlp_trace_ids(void)
     CHECK(ot_record(&scope_logs, 2, &rec));
     CHECK(!pb_first(rec.data, rec.len, OT_TRACE_ID, &f));
     CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "trace_id", &f));
+
+    /* Ids by the look of them, under names as long as the names an id goes
+     * by and no more than that: attributes. */
+    CHECK(ot_record(&scope_logs, 3, &rec));
+    CHECK(!pb_first(rec.data, rec.len, OT_TRACE_ID, &f));
+    CHECK(!pb_first(rec.data, rec.len, OT_SPAN_ID, &f));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "trade_id", &f));
+    CHECK(pb_str_is(&f, "4bf92f3577b34da6a3ce929d0e0e4736"));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "spam_id", &f));
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -20368,6 +20533,8 @@ int main(int argc, char **argv)
              scenario_loki_a_failed_attempt_says_what_the_server_said);
     test_run("loki label value with a replacement character",
              scenario_loki_label_value_with_a_replacement_character);
+    test_run("loki sink: a label field among lines that have none",
+             scenario_loki_a_label_field_among_lines_that_have_none);
     test_run("stdout sink flush failure", scenario_stdout_sink_flush_failure);
     test_run("reload off flushes an open group", scenario_reload_off_flushes_an_open_group);
     test_run("truncation", scenario_truncation);

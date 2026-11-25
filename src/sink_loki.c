@@ -124,6 +124,7 @@ typedef struct {
 
     uint32_t label_mask;
     char    *label_fields[SINK_MAX_LABEL_FIELDS]; /* owned; see sink_loki_new */
+    size_t   label_field_lens[SINK_MAX_LABEL_FIELDS];
     uint32_t label_field_count;
     /* parse.json.lift_nulls. Loki's values are strings by protocol, so a
      * null cannot be sent at all -- when they are lifted, the field is
@@ -183,6 +184,8 @@ typedef struct {
      * answer turns almost every stream lookup into two comparisons. */
     const source *memo_src;
     log_stream    memo_stream;
+    /* No field of the record the answer was for went into its labels. */
+    bool          memo_fieldless;
 
     /* The identity-metadata fragment, encoded once per (file, stream) run:
      * these pairs are the same bytes for every entry of the run. The inode
@@ -281,9 +284,10 @@ static int append_label(char *out, size_t cap, size_t at, bool *first, const cha
 }
 
 static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t cap, size_t *len,
-                         bool *none)
+                         bool *none, bool *from_fields)
 {
-    *none = false;
+    *none        = false;
+    *from_fields = false;
     size_t at    = 0;
     bool   first = true;
     int    v;
@@ -356,7 +360,7 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
         record_field_iter it;
         log_field         lf;
         for (record_fields_begin(r, &it); record_field_next(&it, &lf);) {
-            if (lf.key_len != strlen(ls->label_fields[f]) ||
+            if (lf.key_len != ls->label_field_lens[f] ||
                 memcmp(lf.key, ls->label_fields[f], lf.key_len) != 0)
                 continue;
 
@@ -405,7 +409,8 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
             value[w] = '\0';
             if ((v = append_label(out, cap, at, &first, ls->label_fields[f], value)) < 0)
                 return false;
-            at = (size_t)v;
+            at           = (size_t)v;
+            *from_fields = true;
             break;
         }
     }
@@ -438,21 +443,41 @@ static constexpr int STREAM_BATCH_FULL   = -1; /* no room for another stream in 
 static constexpr int STREAM_UNLABELLABLE = -2; /* this record's labels do not fit, ever */
 static constexpr int STREAM_NO_LABELS    = -3; /* every label resolved to nothing, ever */
 
+/* Whether the record has a field by the name of one of the sink's label
+ * fields -- whatever its value. One that is null, or folds to nothing, may
+ * yet stay out of the labels, and that is build_labels()'s to say. */
+static bool names_a_label_field(const loki_sink *ls, const record *r)
+{
+    record_field_iter it;
+    log_field         lf;
+    for (record_fields_begin(r, &it); record_field_next(&it, &lf);)
+        for (uint32_t f = 0; f < ls->label_field_count; f++)
+            if (lf.key_len == ls->label_field_lens[f] &&
+                memcmp(lf.key, ls->label_fields[f], lf.key_len) == 0)
+                return true;
+    return false;
+}
+
 static int stream_index_for(loki_sink *ls, const record *r)
 {
-    /* The memo holds only while a file's records all share a label set. With
-     * a field as a label they do not: two consecutive lines from the same
+    /* The memo holds while a file's records share a label set. With a field
+     * as a label they need not: two consecutive lines from the same
      * container differ by their status code, and reusing the previous stream
-     * would file one under the other. */
-    if (ls->label_field_count == 0 && ls->memo_src == r->src && ls->memo_stream == r->stream &&
+     * would file one under the other. So it holds between two records that
+     * both have no such field -- which is every line of a container that
+     * does not log that field at all, and those are most containers: a sink
+     * told to index `response_code` was building and looking up a label set
+     * for every line of every application that has none. */
+    if (ls->memo_src == r->src && ls->memo_stream == r->stream &&
         ls->memo_serial == r->src->serial && ls->memo_idx >= 0 &&
-        (uint32_t)ls->memo_idx < ls->stream_count)
+        (uint32_t)ls->memo_idx < ls->stream_count &&
+        (ls->label_field_count == 0 || (ls->memo_fieldless && !names_a_label_field(ls, r))))
         return ls->memo_idx;
 
     char   labels[LOKI_LABELS_MAX];
     size_t len;
-    bool   none;
-    if (!build_labels(ls, r, labels, sizeof(labels), &len, &none))
+    bool   none, from_fields;
+    if (!build_labels(ls, r, labels, sizeof(labels), &len, &none, &from_fields))
         return none ? STREAM_NO_LABELS : STREAM_UNLABELLABLE;
 
     for (uint32_t i = 0; i < ls->stream_count; i++) {
@@ -460,6 +485,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
             ls->memo_src           = r->src;
             ls->memo_stream        = r->stream;
             ls->memo_serial        = r->src->serial;
+            ls->memo_fieldless     = !from_fields;
             ls->memo_idx           = (int)i;
             return (int)i;
         }
@@ -481,6 +507,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
     ls->memo_src          = r->src;
     ls->memo_stream       = r->stream;
     ls->memo_serial       = r->src->serial;
+    ls->memo_fieldless    = !from_fields;
     ls->memo_idx          = (int)ls->stream_count;
     return (int)ls->stream_count++;
 }
@@ -1565,6 +1592,7 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     for (uint32_t i = 0; i < sc->label_field_count; i++) {
         if (!(ls->label_fields[i] = strdup(sc->label_fields[i])))
             goto fail;
+        ls->label_field_lens[i] = strlen(ls->label_fields[i]);
         ls->label_field_count++;
     }
     ls->structured_metadata = sc->structured_metadata;

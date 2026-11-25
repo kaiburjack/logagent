@@ -1148,15 +1148,16 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
 
     static const struct {
         const char  *name;
+        size_t       len;
         log_severity sev;
     } LEVELS[] = {
-        { "debug", LOG_SEV_DEBUG }, { "info", LOG_SEV_INFO },   { "notice", LOG_SEV_NOTICE },
-        { "warn", LOG_SEV_WARN },   { "error", LOG_SEV_ERROR }, { "crit", LOG_SEV_FATAL },
-        { "alert", LOG_SEV_FATAL }, { "emerg", LOG_SEV_FATAL },
+        { "debug", 5, LOG_SEV_DEBUG }, { "info", 4, LOG_SEV_INFO },   { "notice", 6, LOG_SEV_NOTICE },
+        { "warn", 4, LOG_SEV_WARN },   { "error", 5, LOG_SEV_ERROR }, { "crit", 4, LOG_SEV_FATAL },
+        { "alert", 5, LOG_SEV_FATAL }, { "emerg", 5, LOG_SEV_FATAL },
     };
     log_severity sev   = LOG_SEV_UNKNOWN;
     for (size_t k = 0; k < _Countof(LEVELS); k++) {
-        if (lvl_len == strlen(LEVELS[k].name) &&
+        if (lvl_len == LEVELS[k].len &&
             memcmp(line + lvl, LEVELS[k].name, lvl_len) == 0) {
             sev = LEVELS[k].sev;
             break;

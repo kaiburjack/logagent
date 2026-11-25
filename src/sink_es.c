@@ -285,11 +285,17 @@ static const char *or_empty(const char *s)
  * severity enum already carries -- CRITICAL for the level a Java logger calls
  * FATAL, WARNING for what most of them call WARN. An unknown severity is left
  * out rather than guessed at: "info" is a claim, and absence is not. */
-static const char *const SEV_ECS[LOG_SEV_FATAL + 1] = {
-    [LOG_SEV_UNKNOWN] = nullptr,     [LOG_SEV_TRACE] = "trace",
-    [LOG_SEV_DEBUG] = "debug",    [LOG_SEV_INFO] = "info",
-    [LOG_SEV_NOTICE] = "notice",  [LOG_SEV_WARN] = "warning",
-    [LOG_SEV_ERROR] = "error",    [LOG_SEV_FATAL] = "critical",
+/* The level as a document carries it: the whole pair, comma first, and how
+ * long it is. One of seven strings, on every document that has a level. */
+#define ECS_LEVEL(name) { ",\"log.level\":\"" name "\"", sizeof(",\"log.level\":\"" name "\"") - 1 }
+static const struct {
+    const char *pair;
+    size_t      len;
+} SEV_ECS[LOG_SEV_FATAL + 1] = {
+    [LOG_SEV_TRACE] = ECS_LEVEL("trace"),   [LOG_SEV_DEBUG] = ECS_LEVEL("debug"),
+    [LOG_SEV_INFO] = ECS_LEVEL("info"),     [LOG_SEV_NOTICE] = ECS_LEVEL("notice"),
+    [LOG_SEV_WARN] = ECS_LEVEL("warning"),  [LOG_SEV_ERROR] = ECS_LEVEL("error"),
+    [LOG_SEV_FATAL] = ECS_LEVEL("critical"),
 };
 
 /* A field name Elasticsearch will take: a dot in one would nest the value
@@ -311,10 +317,16 @@ static int put_key(buf *b, const char *key, size_t len)
 {
     if (buf_reserve(b, len) != 0)
         return -1;
+    /* Through a pointer of its own, and the length moved once. Moved for
+     * every byte it is loaded and stored for every byte: the bytes written
+     * are chars, and for all the compiler knows the buffer's length is one
+     * of them. */
+    char *out = b->p + b->len;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)key[i];
-        b->p[b->len++] = KEY_BYTE[c] ? (char)c : '_';
+        out[i]          = KEY_BYTE[c] ? (char)c : '_';
     }
+    b->len += len;
     return 0;
 }
 
@@ -626,8 +638,8 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
     b->p[b->len + n] = '"';
     b->len += n + 1;
 
-    const char *level = SEV_ECS[r->severity];
-    if (level && PUT_LIT(b, "log.level", level) != 0)
+    if (SEV_ECS[r->severity].pair &&
+        buf_append(b, SEV_ECS[r->severity].pair, SEV_ECS[r->severity].len) != 0)
         return -1;
 
     /* What the agent had to do to produce this entry, and only when it did
@@ -693,7 +705,7 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
          * ECS puts arbitrary key/values -- and, not coincidentally, the one
          * subtree an index template can map in a single rule. */
         const char *prefix  = promoted ? "" : "labels.";
-        size_t      plen    = strlen(prefix);
+        size_t      plen    = promoted ? 0 : sizeof("labels.") - 1;
         size_t      before  = b->len;
         if (put_lifted(b, prefix, plen, f.key, f.key_len, f.val, vlen, es->lift_nulls) != 0)
             return -1;

@@ -112,8 +112,15 @@ static constexpr int OTLP_ATTR_MAX = 1024;
 
 /* The names a lifted field is read as a trace or span id under. Both spellings
  * because Istio writes one and the W3C header writes the other. */
-static const char *const TRACE_KEYS[] = { "trace_id", "traceId" };
-static const char *const SPAN_KEYS[]  = { "span_id", "spanId" };
+/* A name and its length, so that neither is measured for every field of
+ * every record. */
+typedef struct {
+    const char *name;
+    size_t      len;
+} key_name;
+#define KEY_NAME(s) { "" s, sizeof(s) - 1 }
+static const key_name TRACE_KEYS[] = { KEY_NAME("trace_id"), KEY_NAME("traceId") };
+static const key_name SPAN_KEYS[]  = { KEY_NAME("span_id"), KEY_NAME("spanId") };
 
 typedef enum {
     OTLP_IDLE = 0, /* accumulating */
@@ -401,22 +408,46 @@ static void refresh_grpc_metadata(otlp_sink *os)
  * It has to be asked, and it has to be asked about every field: one invalid
  * byte in one line makes a strict parser reject the entire request, so a
  * single bad log line would take a thousand good ones with it. */
-static bool text_is_utf8(const char *s, size_t n)
+/* Whether s is ASCII from end to end, which nearly everything in a log is:
+ * none of its bytes has the top bit set. Every body is asked this twice, for
+ * its size and for its bytes, and every attribute twice, for its name and
+ * its value -- and those are a dozen bytes or fewer. So there is no loop for
+ * them: a string of any length up to sixteen is two loads that between them
+ * cover all of it, overlapping where it is not a whole number of words. */
+static inline bool text_is_ascii(const char *s, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    if (n >= 8) {
+        uint64_t w, any = 0;
+        for (size_t i = 0; i + 8 <= n; i += 8) {
+            memcpy(&w, p + i, sizeof(w));
+            any |= w;
+        }
+        memcpy(&w, p + n - 8, sizeof(w)); /* the last eight, whatever is left of them */
+        return !((any | w) & UINT64_C(0x8080808080808080));
+    }
+    if (n >= 4) {
+        uint32_t a, b;
+        memcpy(&a, p, sizeof(a));
+        memcpy(&b, p + n - 4, sizeof(b));
+        return !((a | b) & UINT32_C(0x80808080));
+    }
+    if (n >= 2) {
+        uint16_t a, b;
+        memcpy(&a, p, sizeof(a));
+        memcpy(&b, p + n - 2, sizeof(b));
+        return !((a | b) & 0x8080u);
+    }
+    return n == 0 || p[0] < 0x80;
+}
+
+/* Whether text that is not all ASCII is well-formed UTF-8. */
+static bool text_is_utf8_walk(const char *s, size_t n)
 {
     const unsigned char *p = (const unsigned char *)s;
     size_t               i = 0;
 
     for (;;) {
-        /* ASCII, which nearly all of every log is, eight bytes at a look:
-         * none of the eight has its top bit set. Every body is asked this
-         * twice, for its size and for its bytes, and every attribute once. */
-        while (i + 8 <= n) {
-            uint64_t w;
-            memcpy(&w, p + i, sizeof(w));
-            if (w & UINT64_C(0x8080808080808080))
-                break;
-            i += 8;
-        }
         while (i < n && p[i] < 0x80)
             i++;
         if (i >= n)
@@ -426,6 +457,11 @@ static bool text_is_utf8(const char *s, size_t n)
             return false;
         i += seq;
     }
+}
+
+static inline bool text_is_utf8(const char *s, size_t n)
+{
+    return text_is_ascii(s, n) || text_is_utf8_walk(s, n);
 }
 
 /* The same bytes with every invalid sequence replaced by U+FFFD. Only reached
@@ -545,10 +581,10 @@ static bool build_resource(otlp_sink *os, const record *r)
 }
 
 /* Whether a lifted field is one of the names a trace or span id goes by. */
-static bool name_in(const char *const *names, size_t count, const char *key, size_t klen)
+static bool name_in(const key_name *names, size_t count, const char *key, size_t klen)
 {
     for (size_t i = 0; i < count; i++) {
-        if (strlen(names[i]) == klen && memcmp(names[i], key, klen) == 0)
+        if (names[i].len == klen && memcmp(names[i].name, key, klen) == 0)
             return true;
     }
     return false;
