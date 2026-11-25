@@ -18973,7 +18973,10 @@ static void scenario_grpc_gcp_behind_lanes(void)
 
     unsigned before = it_stub_requests(&gg.api);
     write_lines(log, 7, "left when it stops");
-    it_sleep_ms(30);
+    /* Read, which a stop does not do: what it sends is what was read. They
+     * come behind a thousand lines written in one go, so they are read when
+     * the interval is next up and not the moment they are written. */
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 1047, 5000));
     env_stop(&e);
     CHECK(it_stub_requests(&gg.api) > before);
 

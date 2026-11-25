@@ -31,7 +31,7 @@ input:
                              # acknowledged. Left out, it is what the sinks
                              # can have in flight: "One container on its own"
   scan_interval: 10s
-  read_interval: 20ms        # a container that keeps writing is read this
+  read_interval: 100ms       # a container that keeps writing is read this
                              # often rather than line by line; 0 turns it off
   include: []                  # empty means everything
   exclude:
@@ -2597,7 +2597,7 @@ a second for two thousand lines -- and each costs a quarter more to process
 than a line read in a run, because the line before it was some other
 container's and nothing remembered about that one applies.
 
-`input.read_interval` (default `20ms`) is how often such writing is looked at.
+`input.read_interval` (default `100ms`) is how often such writing is looked at.
 When the agent has been brought back for the fourth time running, each time
 inside one interval of the last, it stops listening for changes and reads what
 has been written once an interval instead: a run of lines from each file. An
@@ -2606,21 +2606,38 @@ once again. So a line waits to be read for at most the interval, and only
 while lines are arriving faster than that -- in front of a sink that holds a
 batch for up to `batch_timeout` anyway.
 
-Measured with the settings of `deploy/gke/agent.yaml`, each line a `write()` of
-its own as a container runtime writes them:
+What it saves is processor time more than instructions. Being woken costs the
+agent some twenty-five microseconds before it has looked at a line, and a line
+read as one of a few costs half as much again as a line read in a run: the
+agent's code and data have been pushed out of the caches by whatever ran in
+between. Measured with the settings of `deploy/gke/agent.yaml`, each line a
+`write()` of its own as a container runtime writes them:
 
-| how the lines arrive | | `read_interval: 0` | `20ms` |
+| how the lines arrive | | `read_interval: 0` | `100ms` |
 |---|---|---:|---:|
-| one container, 2,000 lines/s | wakeups a line | 0.99 | 0.03 |
-| | `read()` calls a line | 1.98 | 0.06 |
-| | instructions a line | 7,980 | 6,360 |
-| ten containers, 200 lines/s each | wakeups a line | 0.11 | 0.03 |
-| | `read()` calls a line | 1.20 | 0.26 |
-| | instructions a line | 8,520 | 6,860 |
-| one container, a line every 50 ms | wakeups a line | 1.39 | 1.37 |
+| one container, 2,000 lines/s | wakeups a line | 0.99 | 0.01 |
+| | `read()` calls a line | 1.98 | 0.01 |
+| | instructions a line | 7,630 | 6,090 |
+| | microseconds of processor a line | 18.7 | 1.1 |
+| ten containers, 200 lines/s each | wakeups a line | 0.11 | 0.01 |
+| | `read()` calls a line | 1.22 | 0.06 |
+| | instructions a line | 8,520 | 6,320 |
+| | microseconds of processor a line | 8.1 | 1.8 |
+| one container, a line every 50 ms | wakeups a line | 1.42 | 0.89 |
+| | microseconds of processor a line | 58 | 42 |
+| one container, a line every 250 ms | wakeups a line | 2.69 | 2.89 |
+| | microseconds of processor a line | 137 | 125 |
 
-The last row is the point of the rule about four looks running: a container
-that logs now and then is not what this is for, and is left exactly as it was.
+The microseconds are the scheduler's own count of the time the agent was on a
+processor, on the machine these were taken on; the other rows are the same
+anywhere. The last row is the point of the rule about four looks running: a
+container that logs now and then is not what this is for, and is left as it
+was.
+
+The interval is where the saving levels off. One container writing 3,500
+lines a second, every line to three sinks (`scripts/fleetdrill.sh`), costs
+7.6 thousandths of a core read every 20 ms, 6.5 every 50 ms, 5.3 every 100 ms,
+and no less every 200 ms.
 
 `read_interval: 0` reads every line as it lands. The setting stops at one
 second. What is held back while the agent is not listening is the kernel's

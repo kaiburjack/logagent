@@ -45,12 +45,19 @@
 # the largest of the four, and each small batch is gzipped on its own.
 #
 # input.read_interval is what the agent does about it, and is on by default:
-# writing that goes on is read once an interval. At the default 20ms a
-# container writing 2,000 lines a second costs 0.03 wakeups a line instead of
-# 0.99 and 6,400 instructions instead of 8,000; FILES=1 RATE=20, a line every
-# fifty milliseconds, is not steady writing and costs what it did. CPU seconds are not worth printing
-# here: a process that wakes for a few microseconds at a time is timed by
-# the kernel in ways that say more about the machine than about the agent.
+# writing that goes on is read once an interval. At the default 100ms a
+# container writing 2,000 lines a second costs 0.01 wakeups a line instead of
+# 0.99 and 6,100 instructions instead of 7,600; FILES=1 RATE=4, a line every
+# quarter of a second, is not steady writing and costs what it did.
+#
+# And processor time, which is where the difference really is: 1.1
+# microseconds a line instead of 18.7 for that container. A wakeup costs some
+# twenty-five microseconds before a line has been looked at, and the lines of
+# a short run are processed on caches something else has filled. The time
+# printed is the scheduler's count of nanoseconds on a processor
+# (/proc/<pid>/schedstat) rather than the ticks of utime and stime, which
+# cannot time a process that runs for a hundred microseconds at a go; it is
+# this machine's time, and the counts above it are any machine's.
 set -e
 ulimit -n 4096 2>/dev/null || true
 BIN=${BIN:-./build/logagent}
@@ -151,7 +158,8 @@ counters() {
          "$(wget -qO- http://127.0.0.1:19621/metrics 2>/dev/null |
               awk '/^logagent_lines_read_total/{s+=$2} END{printf "%d", s+0}')" \
          "$(wget -qO- http://127.0.0.1:19621/metrics 2>/dev/null |
-              awk '/^logagent_sink_sent_total/{s+=$2} END{printf "%d", s+0}')"
+              awk '/^logagent_sink_sent_total/{s+=$2} END{printf "%d", s+0}')" \
+         "$(awk '{print $1}' /proc/$PID/schedstat)"
 }
 before=$(counters)
 python3 $R/writer.py $R/pods $FILES $RATE $SECS $BURST
@@ -159,14 +167,17 @@ sleep 3
 after=$(counters)
 
 echo "$before $after" | awk -v k=$FILES -v rate=$RATE -v burst=$BURST '{
-    lines = $7 - $3; sent = $8 - $4
+    lines = $8 - $3; sent = $9 - $4; wakes = $6 - $1; on_us = ($10 - $5) / 1000
     printf "files %d, %g lines/s each, %d to a write\n", k, rate, burst
     printf "lines read        %10d\n", lines
     printf "lines delivered   %10d\n", sent
     if (lines) {
-        printf "wakeups/line      %10.2f\n", ($5 - $1) / lines
-        printf "read calls/line   %10.2f\n", ($6 - $2) / lines
+        printf "wakeups/line      %10.2f\n", wakes / lines
+        printf "read calls/line   %10.2f\n", ($7 - $2) / lines
+        printf "cpu us/line       %10.2f\n", on_us / lines
     }
+    if (wakes)
+        printf "cpu us/wakeup     %10.1f\n", on_us / wakes
 }'
 
 kill $PID 2>/dev/null || true

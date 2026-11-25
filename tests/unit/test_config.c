@@ -169,7 +169,7 @@ static void test_partial_override(void)
 
     /* Everything not mentioned keeps its default. */
     CHECK_U64(c->input.max_open_files, 512);
-    CHECK_U64(c->input.read_interval_ms, 20);
+    CHECK_U64(c->input.read_interval_ms, 100);
     /* One file may have a whole batch unacknowledged, or it could never
      * fill one. */
     CHECK(c->input.inflight_per_file >= c->sinks[0].batch_entries);

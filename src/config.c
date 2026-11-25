@@ -2082,8 +2082,17 @@ config *config_defaults(void)
     c->input.scan_interval_ms  = 10000;
     /* Short against anything a reader of logs would notice -- a sink holds a
      * batch for a second before sending it -- and long against the time
-     * between two lines of a container that is busy. */
-    c->input.read_interval_ms  = 20;
+     * between two lines of a container that is busy.
+     *
+     * And long enough for what it is there to save. Being woken is what
+     * costs: some twenty-five microseconds of processor before the first
+     * line is looked at, and lines read a few at a time cost half as much
+     * again each as lines read in a run, the agent's code and data having
+     * been pushed out of the caches by whatever ran in between. At 3,500
+     * lines a second into three sinks that is 7.6 thousandths of a core
+     * when writing is looked at every 20 ms, 6.5 at 50 ms, 5.3 at 100 ms,
+     * and no less at 200. */
+    c->input.read_interval_ms  = 100;
     c->input.iteration_budget  = 1024u * 1024u;
     /* Long enough for a writer that was mid-line when the kubelet renamed the
      * file, short enough that a node rotating hundreds of files does not hold
