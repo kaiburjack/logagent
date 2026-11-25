@@ -209,10 +209,10 @@ static void test_the_checksum_every_way(void)
     CHECK_U64(gzip_crc32_tables("The quick brown fox jumps over the lazy dog", 43), 0x414FA339u);
     CHECK_U64(gzip_crc32("The quick brown fox jumps over the lazy dog", 43), 0x414FA339u);
 
-    /* Which way this machine takes. On arm64 there is nothing to ask. */
+    /* Which way this machine takes. */
     const char *how = gzip_crc32_method();
 #if defined(__aarch64__)
-    CHECK_STR(how, "crc32");
+    CHECK(strcmp(how, "pmull") == 0 || strcmp(how, "crc32") == 0);
 #else
     CHECK(strcmp(how, "pclmulqdq") == 0 || strcmp(how, "tables") == 0);
 #endif

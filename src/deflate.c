@@ -6,6 +6,10 @@
 
 #if defined(__aarch64__)
 #include <arm_acle.h>
+#include <arm_neon.h>
+#if defined(__linux__)
+#include <sys/auxv.h>
+#endif
 #elif defined(__x86_64__)
 #include <cpuid.h>
 #include <immintrin.h>
@@ -128,7 +132,7 @@ static inline uint64_t load64(const unsigned char *p)
 
 /* ------------------------------------------------------------------ crc -- */
 
-/* CRC-32 as gzip has it, by whichever of three ways the processor allows.
+/* CRC-32 as gzip has it, by whichever of four ways the processor allows.
  * It is over every byte of every body, so after the search has been made
  * cheap it is what is left: from tables it was nearly half of this file's
  * work.
@@ -202,6 +206,79 @@ __attribute__((target("+crc"))) static uint32_t crc_arm(uint32_t c, const unsign
     for (size_t i = 0; i < n; i++)
         c = __crc32b(c, p[i]);
     return c;
+}
+
+/* The same by polynomial multiplication, where the processor has PMULL --
+ * the arrangement of crc_clmul() below, which says how it works, with the
+ * same constants.
+ *
+ * Not for fewer instructions: for instructions that do not wait for one
+ * another. A CRC instruction takes the register the one before it left, so
+ * a body is one chain as long as itself, a word every three cycles however
+ * wide the processor: at that pace the checksum was two fifths of the time
+ * this file takes on a body of records, the instructions of it a twentieth.
+ * Four lanes are four chains.
+ *
+ * What the lanes fold down to is sixteen bytes that have the checksum of
+ * everything before them, and the CRC instruction finishes those and
+ * whatever of the body is left. `n` is at least 64. */
+__attribute__((target("+crc+aes"))) static inline uint64x2_t crc_fold(uint64x2_t x, poly64_t k_lo,
+                                                                      poly64_t k_hi,
+                                                                      uint64x2_t next)
+{
+    poly128_t lo = vmull_p64((poly64_t)vgetq_lane_u64(x, 0), k_lo);
+    poly128_t hi = vmull_p64((poly64_t)vgetq_lane_u64(x, 1), k_hi);
+    return veorq_u64(veorq_u64(vreinterpretq_u64_p128(lo), vreinterpretq_u64_p128(hi)), next);
+}
+
+__attribute__((target("+crc+aes"))) static uint32_t crc_arm_pmull(uint32_t c,
+                                                                  const unsigned char *p, size_t n)
+{
+    const poly64_t k1 = 0x0154442bd4, k2 = 0x01c6e41596; /* x^544, x^480 */
+    const poly64_t k3 = 0x01751997d0, k4 = 0x00ccaa009e; /* x^160, x^96 */
+
+#define LOAD(at) vreinterpretq_u64_u8(vld1q_u8(at))
+    uint64x2_t x1 = veorq_u64(LOAD(p), vsetq_lane_u64(c, vdupq_n_u64(0), 0));
+    uint64x2_t x2 = LOAD(p + 16), x3 = LOAD(p + 32), x4 = LOAD(p + 48);
+    p += 64;
+    n -= 64;
+    for (; n >= 64; n -= 64, p += 64) {
+        x1 = crc_fold(x1, k1, k2, LOAD(p));
+        x2 = crc_fold(x2, k1, k2, LOAD(p + 16));
+        x3 = crc_fold(x3, k1, k2, LOAD(p + 32));
+        x4 = crc_fold(x4, k1, k2, LOAD(p + 48));
+    }
+    x1 = crc_fold(x1, k3, k4, x2);
+    x1 = crc_fold(x1, k3, k4, x3);
+    x1 = crc_fold(x1, k3, k4, x4);
+    for (; n >= 16; n -= 16, p += 16)
+        x1 = crc_fold(x1, k3, k4, LOAD(p));
+#undef LOAD
+
+    c = __crc32d(0, vgetq_lane_u64(x1, 0));
+    c = __crc32d(c, vgetq_lane_u64(x1, 1));
+    for (; n >= 8; n -= 8, p += 8)
+        c = __crc32d(c, load64(p));
+    for (size_t i = 0; i < n; i++)
+        c = __crc32b(c, p[i]);
+    return c;
+}
+
+/* PMULL is in nearly every arm64 core and required of none, so it is asked
+ * after: of the kernel on Linux, by the bit's number, which has been that
+ * since the port; an Apple processor has it. */
+static bool cpu_multiplies_polynomials(void)
+{
+#if defined(__linux__)
+    static int known; /* 0 not asked yet, 1 it does, -1 it does not */
+    if (!known)
+        known = (getauxval(AT_HWCAP) & (1ul << 4)) ? 1 : -1;
+    return known > 0;
+#elif defined(__APPLE__)
+    return true;
+#else
+    return false;
+#endif
 }
 #endif
 
@@ -288,6 +365,8 @@ uint32_t gzip_crc32(const void *data, size_t n)
     const unsigned char *p = data;
     uint32_t             c = 0xFFFFFFFFu;
 #if defined(DF_CRC_ARM)
+    if (n >= 64 && cpu_multiplies_polynomials())
+        return crc_arm_pmull(c, p, n) ^ 0xFFFFFFFFu;
     return crc_arm(c, p, n) ^ 0xFFFFFFFFu;
 #else
 #if defined(DF_CRC_CLMUL)
@@ -305,7 +384,7 @@ uint32_t gzip_crc32(const void *data, size_t n)
 const char *gzip_crc32_method(void)
 {
 #if defined(DF_CRC_ARM)
-    return "crc32";
+    return cpu_multiplies_polynomials() ? "pmull" : "crc32";
 #else
 #if defined(DF_CRC_CLMUL)
     if (cpu_multiplies_without_carries())

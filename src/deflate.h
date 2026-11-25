@@ -72,9 +72,10 @@ int gzip_compress(gzip_ctx *ctx, buf *out, const char *in, size_t n);
 uint32_t gzip_crc32(const void *data, size_t n);
 uint32_t gzip_crc32_tables(const void *data, size_t n);
 
-/* Which of its ways gzip_crc32() goes on this machine: "crc32" for arm64's
- * instruction, "pclmulqdq" for x86-64's carry-less multiplication, "tables"
- * for neither. */
+/* Which of its ways gzip_crc32() goes on this machine for a body of any
+ * size: "pmull" for arm64's polynomial multiplication and "crc32" for its
+ * CRC instruction alone, "pclmulqdq" for x86-64's carry-less multiplication,
+ * "tables" for none of them. */
 const char *gzip_crc32_method(void);
 
 #endif /* LOGAGENT_DEFLATE_H */
