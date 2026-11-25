@@ -800,6 +800,21 @@ int days_in_month(int y, int m)
     return dm[m - 1];
 }
 
+uint64_t rfc3339_dates_worked_out;
+
+/* Whether the nineteen bytes at s are the remembered front of a timestamp,
+ * the separator at byte 10 aside.
+ *
+ * Sixteen bytes and three rather than nineteen at once: a compare of a word
+ * or two the compiler turns into loads, one it cannot becomes a call to the
+ * library, and this is two calls per line of text. */
+static inline bool rfc3339_memo_is(bool ok, const char *prefix, const char *s)
+{
+    return ok && ((memcmp(s, prefix, 16) == 0 && memcmp(s + 16, prefix + 16, 3) == 0) ||
+                  ((s[10] == 'T' || s[10] == 't' || s[10] == ' ') && memcmp(s, prefix, 10) == 0 &&
+                   memcmp(s + 11, prefix + 11, 8) == 0));
+}
+
 bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
 {
     if (len < 20)
@@ -815,20 +830,28 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
      * byte would miss on every call. The memo holds only prefixes that passed
      * validation, and stores wall-clock seconds with no zone applied: the
      * zone is part of the tail and is parsed fresh every time.
+     *
+     * Two of them, the one used last and the one before it. The runtime
+     * writes UTC and an application writes what its TZ says, so the two
+     * timestamps of a line are the same second and, as wall clocks, an hour
+     * or several apart: with one memo each of them evicted the other on
+     * every call, and every line parsed two calendars.
      * Single-threaded, like everything here. */
-    static char    memo_prefix[19];
-    static bool    memo_ok;
-    static int64_t memo_wall;
+    static char     memo_prefix[2][19];
+    static bool     memo_ok[2];
+    static int64_t  memo_wall[2];
+    static unsigned memo_last; /* which of the two was used last */
 
-    int64_t wall;
-    /* Sixteen bytes and three rather than nineteen at once: a compare of a
-     * word or two the compiler turns into loads, one it cannot becomes a
-     * call to the library, and this is two calls per line of text. */
-    if (memo_ok && ((memcmp(s, memo_prefix, 16) == 0 && memcmp(s + 16, memo_prefix + 16, 3) == 0) ||
-                    ((s[10] == 'T' || s[10] == 't' || s[10] == ' ') &&
-                     memcmp(s, memo_prefix, 10) == 0 &&
-                     memcmp(s + 11, memo_prefix + 11, 8) == 0))) {
-        wall = memo_wall;
+    int64_t  wall;
+    unsigned m = memo_last;
+    if (!rfc3339_memo_is(memo_ok[m], memo_prefix[m], s)) {
+        m ^= 1u;
+        if (!rfc3339_memo_is(memo_ok[m], memo_prefix[m], s))
+            m = 2;
+    }
+    if (m < 2) {
+        wall      = memo_wall[m];
+        memo_last = m;
     } else {
         if (!is_digit(s[0]) || !is_digit(s[1]) || !is_digit(s[2]) || !is_digit(s[3]))
             return false;
@@ -852,9 +875,13 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
 
         wall = days_from_civil_cached(year, month, day) * 86400 + hour * 3600 + minute * 60 +
                sec;
-        memcpy(memo_prefix, s, sizeof(memo_prefix));
-        memo_wall = wall;
-        memo_ok   = true;
+        rfc3339_dates_worked_out++;
+        /* Over the one that was not used last. */
+        m = memo_last ^ 1u;
+        memcpy(memo_prefix[m], s, sizeof(memo_prefix[m]));
+        memo_wall[m] = wall;
+        memo_ok[m]   = true;
+        memo_last    = m;
     }
 
     size_t   i    = 19;

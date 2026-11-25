@@ -557,6 +557,63 @@ static void test_rfc3339_format_local(void)
     tzset();
 }
 
+/* Two clocks in turn, which is how a line of text is parsed: the runtime's
+ * timestamp in UTC and then the application's own, in whatever zone it
+ * writes. The front of each is remembered from one call to the next, both
+ * of them, so each must get back its own -- across a change of second on
+ * one of them and not the other, a separator that is a space, a third zone
+ * that puts one of the two out, and a return to one that was put out. */
+static void test_rfc3339_parse_two_clocks(void)
+{
+    static const struct {
+        const char *text;
+        uint64_t    want;
+    } t[] = {
+        { "2026-11-25T09:44:00.486192889Z", UINT64_C(1795599840486192889) },
+        { "2026-11-25T10:44:00.486+01:00", UINT64_C(1795599840486000000) },
+        { "2026-11-25T09:44:00.999999999Z", UINT64_C(1795599840999999999) },
+        { "2026-11-25 10:44:00.999+01:00", UINT64_C(1795599840999000000) },
+        { "2026-11-25T09:44:01.000000001Z", UINT64_C(1795599841000000001) },
+        { "2026-11-25T10:44:00.5+01:00", UINT64_C(1795599840500000000) },
+        { "2026-11-25T10:44:01.25+01:00", UINT64_C(1795599841250000000) },
+        { "2026-11-25T09:44:01.75Z", UINT64_C(1795599841750000000) },
+        { "2026-11-25T09:44:00.1Z", UINT64_C(1795599840100000000) },
+        { "2026-11-25T03:44:01.2-06:00", UINT64_C(1795599841200000000) },
+        { "2026-11-25T10:44:01.3+01:00", UINT64_C(1795599841300000000) },
+        { "2026-11-25T03:44:01.4-06:00", UINT64_C(1795599841400000000) },
+        { "2026-11-25T09:44:01.5Z", UINT64_C(1795599841500000000) },
+    };
+    for (int round = 0; round < 2; round++) {
+        for (size_t i = 0; i < _Countof(t); i++) {
+            uint64_t ns = 0;
+            CHECK(rfc3339_parse(t[i].text, strlen(t[i].text), &ns));
+            CHECK_U64(ns, t[i].want);
+        }
+    }
+    /* And both are remembered: a hundred lines of one second, the two clocks
+     * in turn, are two dates worked out and not two hundred. */
+    uint64_t before = rfc3339_dates_worked_out;
+    for (int i = 0; i < 100; i++) {
+        char     cri[40], app[40];
+        uint64_t a = 0, b = 0;
+        snprintf(cri, sizeof(cri), "2026-11-25T09:50:07.%09dZ", i * 1000 + 17);
+        snprintf(app, sizeof(app), "2026-11-25 10:50:07.%03d+01:00", i);
+        CHECK(rfc3339_parse(cri, strlen(cri), &a));
+        CHECK(rfc3339_parse(app, strlen(app), &b));
+        CHECK_U64(a / 1000000000u, b / 1000000000u);
+    }
+    CHECK_U64(rfc3339_dates_worked_out - before, 2);
+
+    /* What is not a date is not remembered as one, in either place. */
+    uint64_t ns = 7;
+    CHECK(!rfc3339_parse("2026-13-25T09:44:00.5Z", 22, &ns));
+    CHECK(!rfc3339_parse("2026-13-25T09:44:00.5Z", 22, &ns));
+    CHECK(!rfc3339_parse("2026-11-31T10:44:00.5Z", 22, &ns));
+    CHECK(!rfc3339_parse("2026-13-25T09:44:00.5Z", 22, &ns));
+    CHECK(!rfc3339_parse("2026-11-31T10:44:00.5Z", 22, &ns));
+    CHECK_U64(ns, 7);
+}
+
 static void test_rfc3339_roundtrip(void)
 {
     /* Every parse/format pair must agree across a wide span of dates. */
@@ -1231,6 +1288,7 @@ void suite_util(void)
     test_run("rfc3339/parse", test_rfc3339_parse);
     test_run("rfc3339/reject", test_rfc3339_reject);
     test_run("rfc3339/format", test_rfc3339_format);
+    test_run("rfc3339/parse-two-clocks", test_rfc3339_parse_two_clocks);
     test_run("rfc3339/format-second-after-second", test_rfc3339_format_second_after_second);
     test_run("util/u64-decimal", test_u64_decimal);
     test_run("rfc3339/format-local", test_rfc3339_format_local);

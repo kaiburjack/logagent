@@ -245,6 +245,12 @@ uint64_t now_real_ns(void);  /* CLOCK_REALTIME nanoseconds since the epoch */
  * Returns false (leaving *out_ns untouched) if the input is malformed. */
 bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns);
 
+/* How many times rfc3339_parse() has worked a date out of its digits rather
+ * than recognised the front of the timestamp from a call before. It is what
+ * a line of text costs twice over when the remembering does not work, and
+ * nothing else shows it: the answers are the same either way. For the tests. */
+extern uint64_t rfc3339_dates_worked_out;
+
 /* "00" to "99", end to end: two digits for one division. */
 extern const char DIGIT_PAIRS[201];
 
