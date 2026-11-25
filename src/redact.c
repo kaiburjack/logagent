@@ -128,12 +128,14 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
         class_init();
 
     plan->rule = r;
-    memset(plan->by_first, 0, sizeof(plan->by_first));
+    memset(plan->by_last, 0, sizeof(plan->by_last));
     memset(plan->key_len, 0, sizeof(plan->key_len));
     for (uint32_t k = 0; k < r->key_count && k < REDACT_MAX_KEYS; k++) {
         size_t n = strlen(r->keys[k]);
         plan->key_len[k] = n > REDACT_MAX_KEY_LEN ? 255 : (uint8_t)n;
-        plan->by_first[(uint8_t)key_fold(r->keys[k][0]) & 31u] |= (uint16_t)(1u << k);
+        /* A key of no bytes is nobody's tail. */
+        if (n)
+            plan->by_last[(uint8_t)key_fold(r->keys[k][n - 1]) & 31u] |= (uint16_t)(1u << k);
     }
 }
 
@@ -146,15 +148,21 @@ static bool key_names_secret(const redact_plan *pl, const char *tok, size_t tok_
 {
     if (tok_len == 0 || tok_len > REDACT_MAX_KEY_LEN)
         return false;
-    for (size_t p = 0; p < tok_len; p++) {
+    /* A key that is the token or its tail ends where the token ends, so the
+     * token's last byte says which keys it can be at all -- for nearly every
+     * token, none, and that is the answer. This is asked of the name of
+     * every lifted field of every record, and of every word a line has
+     * standing in front of a colon. */
+    for (unsigned ks = pl->by_last[(uint8_t)key_fold(tok[tok_len - 1]) & 31u]; ks; ks &= ks - 1) {
+        unsigned k    = (unsigned)__builtin_ctz(ks);
+        size_t   klen = pl->key_len[k];
+        if (klen > tok_len)
+            continue;
+        size_t p = tok_len - klen;
         if (p != 0 && !(class_of(tok[p - 1]) & C_SEG))
             continue;
-        size_t tail = tok_len - p;
-        for (unsigned ks = pl->by_first[(uint8_t)key_fold(tok[p]) & 31u]; ks; ks &= ks - 1) {
-            unsigned k = (unsigned)__builtin_ctz(ks);
-            if (pl->key_len[k] == tail && tail_is(tok, p, tok_len, pl->rule->keys[k]))
-                return true;
-        }
+        if (tail_is(tok, p, tok_len, pl->rule->keys[k]))
+            return true;
     }
     return false;
 }
@@ -1063,6 +1071,19 @@ static uint32_t scan_masked(const redact_plan *pl, const char *s, size_t len, re
                     j++;
                 if (j == len || (!(class_of(s[j]) & C_KEY) && s[j] != '=' && s[j] != ':' &&
                                  !word_may_be_key(s, len, i, j))) {
+                    i = j;
+                    continue;
+                }
+                /* And a word with its separator right behind it -- the
+                 * "http:" of every URL, the "host:" of every address with a
+                 * port -- is a pair only if the word names a secret, which
+                 * is one look at its last letter. What is not one is left
+                 * as match_pair would leave it, at the separator, without
+                 * being read as the pair it is not. A word behind a
+                 * backslash is the exception: its first letter may be an
+                 * escape's, and match_pair is what knows. */
+                if ((s[j] == '=' || s[j] == ':') && (i == 0 || s[i - 1] != '\\') &&
+                    j - i <= REDACT_MAX_KEY_LEN && !key_names_secret(pl, s + i, j - i)) {
                     i = j;
                     continue;
                 }

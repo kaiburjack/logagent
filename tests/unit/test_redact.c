@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -735,6 +736,77 @@ static void test_spans_are_sorted_whatever_the_order(void)
     CHECK_MASKED(&r, line, "a.[REDACTED]-token : \"[REDACTED]\" k.[REDACTED]_secret=[REDACTED]", 4);
 }
 
+/* A key is the token or the tail of it behind a separator, whichever of the
+ * rule's keys it is and however many of them end in the same letter -- and
+ * a word that only ends like a key, or has one in its middle, is not one.
+ * Every key of the rule, as the whole token and as a tail, in each of the
+ * three spellings of a pair; and its neighbours that must stay. */
+static void test_a_key_is_a_tokens_tail(void)
+{
+    static const char *const keys[] = { "password", "passwd",     "secret",      "token",
+                                        "api_key",  "apikey",     "access_key",  "secret_key",
+                                        "private_key", "authorization", "credential", "cookie",
+                                        "session" };
+    redact_rule r = { .key_count = _Countof(keys) };
+    for (size_t k = 0; k < _Countof(keys); k++)
+        r.keys[k] = keys[k];
+
+    static const char *const before[] = { "", "db_", "user.", "X-", "a.b-c_" };
+    static const char *const seps[]   = { "=", ": ", "=>" };
+    for (size_t k = 0; k < _Countof(keys); k++) {
+        for (size_t b = 0; b < _Countof(before); b++) {
+            for (size_t sp = 0; sp < _Countof(seps); sp++) {
+                char line[160], want[160];
+                snprintf(line, sizeof(line), "at 10:42 %s%s%sv4lue-%zu end", before[b], keys[k],
+                         seps[sp], k);
+                snprintf(want, sizeof(want), "at 10:42 %s%s%s[REDACTED] end", before[b], keys[k],
+                         seps[sp]);
+                CHECK_MASKED(&r, line, want, 1);
+            }
+        }
+        /* The key with a letter in front of it, or behind it, is another
+         * word. */
+        char line[160];
+        snprintf(line, sizeof(line), "x%s=v4lue end", keys[k]);
+        CHECK_MASKED(&r, line, line, 0);
+        snprintf(line, sizeof(line), "%sx: v4lue end", keys[k]);
+        CHECK_MASKED(&r, line, line, 0);
+    }
+    /* Words that end as a key ends, in front of a separator, by the dozen. */
+    CHECK_MASKED(&r, "http://gateway:8080/ok thread: main and: then upstream=logdemo",
+                 "http://gateway:8080/ok thread: main and: then upstream=logdemo", 0);
+    /* The upper case of it, and the dash for the underscore. */
+    CHECK_MASKED(&r, "X-API-KEY: abc123 PASSWORD=hunter2", "X-API-KEY: [REDACTED] PASSWORD=[REDACTED]",
+                 2);
+    /* A token shorter than every key that ends as it does, at the very start
+     * of a text that has nothing in front of it: there is no tail of the
+     * token to look at, and no byte before the token to read. */
+    static const char shorts[] = "d=1 n: 2 y=3 e: 4 t=5 l: 6";
+    char             *exact    = malloc(sizeof(shorts) - 1);
+    CHECK(exact != nullptr);
+    if (exact) {
+        memcpy(exact, shorts, sizeof(shorts) - 1);
+        redact_span sp[REDACT_MAX_SPANS];
+        for (size_t from = 0; from < sizeof(shorts) - 1; from += 4)
+            CHECK_U64(redact_scan(&r, exact + from, sizeof(shorts) - 1 - from, sp, REDACT_MAX_SPANS), 0);
+        /* And as the name of a field, which is asked the same question. */
+        char *key = malloc(1);
+        CHECK(key != nullptr);
+        if (key) {
+            key[0]             = 'd';
+            log_field fields[] = { { .key = key, .key_len = 1, .val = "v", .val_len = 1 } };
+            const char *msg    = "m";
+            size_t      mlen   = 1;
+            CHECK_U64(redact_apply(&r, scratch(), &g_out, &msg, &mlen, fields, 1), 0);
+            free(key);
+        }
+        free(exact);
+    }
+    /* A word behind a backslash may begin with an escape's letter. */
+    CHECK_MASKED(&r, "line one\\ntoken=abc123 x", "line one\\ntoken=[REDACTED] x", 1);
+    CHECK_MASKED(&r, "line one\\nnotes=abc123 x", "line one\\nnotes=abc123 x", 0);
+}
+
 void suite_redact(void)
 {
     test_run("redact/clean_line_untouched", test_clean_line_untouched);
@@ -769,6 +841,7 @@ void suite_redact(void)
     test_run("redact/where_a_key_begins_and_ends", test_where_a_key_begins_and_ends);
     test_run("redact/short_basic_and_pgp_armor", test_short_basic_and_pgp_armor);
     test_run("redact/a_match_hides_nothing", test_a_match_hides_nothing);
+    test_run("redact/a_key_is_a_tokens_tail", test_a_key_is_a_tokens_tail);
     test_run("redact/spans_are_sorted_whatever_the_order", test_spans_are_sorted_whatever_the_order);
     arena_free(&g_scratch);
     buf_free(&g_out);

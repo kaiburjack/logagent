@@ -60,19 +60,18 @@ static inline bool redact_rule_active(const redact_rule *r)
     return r->key_count != 0 || r->shapes != 0;
 }
 
-/* A rule made ready to scan with. At every place a key could begin the
- * scanner asks which of the configured keys open with this byte and are this
- * long, and this is that answer worked out once: by the pipeline when it
- * resolves a file's rule, rather than by the scanner for every record of the
- * file. It borrows the rule and the rule's keys -- good for as long as they
- * are, and to be made again when either changes. */
+/* A rule made ready to scan with. Of every token that could be a key the
+ * scanner asks which of the configured keys end in the byte it ends in, and
+ * this is that answer worked out once: by the pipeline when it resolves a
+ * file's rule, rather than by the scanner for every record of the file. It
+ * borrows the rule and the rule's keys -- good for as long as they are, and
+ * to be made again when either changes. */
 typedef struct {
     const redact_rule *rule;
-    /* For each value the low five bits of a folded first byte can take: the
-     * keys that open with such a byte, as bits of their numbers. A filter,
-     * like the bytes it folds together; the comparison that follows is
-     * exact. */
-    uint16_t by_first[32];
+    /* For each value the low five bits of a folded last byte can take: the
+     * keys that end in such a byte, as bits of their numbers. A filter, like
+     * the bytes it folds together; the comparison that follows is exact. */
+    uint16_t by_last[32];
     /* Each key's length, 255 for one too long ever to be a token's. */
     uint8_t  key_len[REDACT_MAX_KEYS];
 } redact_plan;
