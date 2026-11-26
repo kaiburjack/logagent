@@ -1156,6 +1156,7 @@ static int run_control_plane(agent *a)
         .watch            = a->k8s,
         .overrides        = a->store,
         .logconfigs       = a->lc,
+        .logconfig_watch  = a->lc_watch,
         .max_subscribers  = a->cfg->control_plane.max_subscribers,
         .keepalive_ms     = a->cfg->control_plane.keepalive_ms,
         .max_stream_bytes = (size_t)a->cfg->control_plane.subscriber_buffer,

@@ -266,6 +266,9 @@ void it_stub_set_pods_cached(const it_stub *s, const char *json);
  * and the 409 an operator sees when somebody else saved first, reachable from
  * a test at all. */
 void it_stub_set_configmap(it_stub *s, const char *overrides_yaml);
+/* The resourceVersion the ConfigMap is served at from now on; every write
+ * moves it on by one, as before. */
+void it_stub_set_configmap_version(it_stub *s, unsigned long rv);
 
 /* What the stub currently holds for that key, or an empty string. */
 size_t it_stub_configmap(const it_stub *s, char *out, size_t cap);

@@ -76,6 +76,14 @@ struct cpclient {
     metric *m_synced;
     metric *m_stale;
     metric *m_pods;
+    metric *m_docs_ignored;
+
+    /* The resourceVersion of the override and the LogConfig document in
+     * force, 0 when the one in force carried none. Kept across reconnects,
+     * because a reconnect is exactly when a document from a replica behind
+     * the last one arrives. */
+    uint64_t override_rv;
+    uint64_t logconfig_rv;
 };
 
 /* ------------------------------------------------------------- plumbing -- */
@@ -139,6 +147,38 @@ static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...)
 
 /* ---------------------------------------------------------------- events -- */
 
+/* Whether a pushed document is older than the one in force, by the
+ * resourceVersion it is stamped with. Two control-plane replicas are not at
+ * the same point in what the apiserver has told them, and an agent that
+ * reconnects goes to whichever one the Service picks: a replica behind the
+ * last one sends the rules as they were, and applying them would roll this
+ * node back until that replica caught up. So an older document is left
+ * alone and counted, and `held` moves only forward.
+ *
+ * An unstamped one -- a ConfigMap that does not exist, a CRD that is not
+ * installed, a control plane from before the stamp -- is applied, and leaves
+ * `held` where it was. After a restart nothing is held, and the first
+ * document from anyone is the one in force. */
+static bool document_is_older(cpclient *cc, const json_value *ev, uint64_t *held, const char *what)
+{
+    char rv[24];
+    if (!jstr_copy(rv, sizeof(rv), jstr_of(json_object_get(ev, "resourceVersion"))))
+        return false;
+    char    *end = nullptr;
+    uint64_t v   = strtoull(rv, &end, 10);
+    if (!end || *end != '\0' || v == 0)
+        return false;
+    if (*held && v < *held) {
+        metric_inc(cc->m_docs_ignored);
+        log_info("control plane: not applying the %s document at resourceVersion %llu; the one "
+                 "in force is at %llu, and this replica is behind",
+                 what, (unsigned long long)v, (unsigned long long)*held);
+        return true;
+    }
+    *held = v;
+    return false;
+}
+
 static void handle_event(cpclient *cc, const char *line, size_t len)
 {
     arena_reset(&cc->events);
@@ -168,6 +208,8 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
          * out of step. An absent or empty text is the cleared overlay and is
          * delivered like any other -- silence is what a *missing* frame looks
          * like, and the two must not mean the same thing. */
+        if (document_is_older(cc, ev, &cc->override_rv, "override"))
+            return;
         const json_value *obj = json_object_get(ev, "object");
         jstr              t   = jstr_of(json_object_get(obj, "text"));
         if (cc->on_override)
@@ -179,6 +221,8 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
         /* The compiled LogConfig document: same contract as the overrides,
          * different callback because it is a different document with its own
          * life on the agent. */
+        if (document_is_older(cc, ev, &cc->logconfig_rv, "LogConfig"))
+            return;
         const json_value *obj = json_object_get(ev, "object");
         jstr              t   = jstr_of(json_object_get(obj, "text"));
         if (cc->on_logconfig)
@@ -469,6 +513,12 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
         nullptr);
     cc->m_pods = metrics_series(
         metrics_define("logagent_k8s_pods", METRIC_GAUGE, "Pods on this node in the cache.", nullptr),
+        nullptr);
+    cc->m_docs_ignored = metrics_series(
+        metrics_define("logagent_cp_client_documents_ignored_total", METRIC_COUNTER,
+                       "Pushed override and LogConfig documents older than the one in force, and "
+                       "so not applied: a control-plane replica behind another.",
+                       nullptr),
         nullptr);
 
     podcache_config pcfg = {

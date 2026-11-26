@@ -10334,13 +10334,14 @@ static void scenario_k8s_app_label_first_wins(void)
 
 /* Starts a logagent in --control-plane mode against the stub apiserver.
  * Returns the port its fan-out listens on. */
-static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
-                    const char *cp_extra)
+/* A control plane whose agents subscribe on `fan`: two of them started in
+ * turn on the same port are two replicas behind one Service. */
+static int cp_start_at(env *e, it_proc *proc, int api_port, int *telemetry_port,
+                       const char *cp_extra, int fan)
 {
     char token[PATH_MAX];
     write_token(e, token, sizeof(token));
 
-    int fan = g_next_port++;
     int tel = g_next_port++;
 
     char path[PATH_MAX];
@@ -10390,6 +10391,12 @@ static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
     }
     *telemetry_port = tel;
     return fan;
+}
+
+static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
+                    const char *cp_extra)
+{
+    return cp_start_at(e, proc, api_port, telemetry_port, cp_extra, g_next_port++);
 }
 
 /* Pods fat enough that a page of a hundred is more than a response may be:
@@ -13913,6 +13920,111 @@ static void lc_agent_config(env *e, int fan, const char *other)
                "routes:\n"
                "  - { match: {}, sinks: [out] }\n",
                fan, e->out, other);
+}
+
+#define LC_LIST_AT(rv, items)                                                                      \
+    "{\"kind\":\"LogConfigList\",\"metadata\":{\"resourceVersion\":\"" rv "\"},\"items\":[" items "]}"
+#define LC_APP_ROUTES(routes)                                                                      \
+    "{\"metadata\":{\"uid\":\"lc-app\",\"namespace\":\"prod\",\"name\":\"api\","                 \
+    "\"resourceVersion\":\"61\",\"generation\":1},"                                                \
+    "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},\"routes\":[" routes "]}}"
+
+/* An apiserver stub for one control-plane replica: the pods, the override
+ * ConfigMap and the LogConfigs it has read, at the versions given. */
+static void replica_api(env *e, it_stub *api, int port, const char *name, const char *overrides,
+                        unsigned long cm_version, const char *logconfigs)
+{
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/%s", e->root, name);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(api, CP_TWO_PODS);
+    it_stub_set_configmap(api, overrides);
+    it_stub_set_configmap_version(api, cm_version);
+    it_stub_set_logconfigs(api, logconfigs);
+}
+
+#define REPLICA_CONFIG                                                                             \
+    "  overrides:\n"                                                                               \
+    "    configmap: logagent-overrides\n"                                                          \
+    "    key: overrides.yaml\n"                                                                    \
+    "    poll: 1s\n"                                                                               \
+    "  logconfigs:\n"                                                                              \
+    "    resync: 1s\n"
+
+/* Two replicas of the control plane are not at the same point in what the
+ * apiserver has told them, and an agent reconnects to whichever the Service
+ * picks. Here it leaves one that has read the override ConfigMap and the
+ * LogConfigs at version 70 for one that is still at 50 -- with neither the
+ * override nor the LogConfig rule yet. The documents say which version they
+ * are, and an older one than the agent applied is not applied: it keeps the
+ * rules it has. A newer one, when the lagging replica catches up, is. */
+static void scenario_cp_an_older_document_does_not_roll_an_agent_back(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub ahead, behind;
+    int     api_ahead = g_next_port++, api_behind = g_next_port++;
+    replica_api(&e, &ahead, api_ahead, "ahead",
+                "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n", 70,
+                LC_LIST_AT("70", LC_APP_ROUTES("{\"sinks\":[\"alt\"]}")));
+    replica_api(&e, &behind, api_behind, "behind", "", 50, LC_LIST_AT("50", ""));
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int     fan = g_next_port++;
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    if (cp_start_at(&e, &cp, api_ahead, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    lc_agent_config(&e, fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+    unsigned long long connects = metric_now(e.port, "logagent_cp_client_connects_total");
+
+    /* The Service sends it to the replica behind. */
+    it_kill(&cp);
+    if (cp_start_at(&e, &cp, api_behind, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_connects_total", connects + 1, 15000));
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_documents_ignored_total", 2, 8000));
+    CHECK_U64(metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}"), 1);
+    CHECK_U64(metric_now(e.port, "logagent_overlay_rules"), 1);
+
+    /* It catches up, past where the agent is: two rules now, applied. */
+    it_stub_set_logconfigs(&behind, LC_LIST_AT("80", LC_APP_ROUTES(
+                                                         "{\"match\":{\"container\":\"sidecar\"},"
+                                                         "\"action\":\"drop\"},"
+                                                         "{\"sinks\":[\"alt\"]}")));
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 2, 10000));
+
+    /* And the CRD is uninstalled. The empty document that says so is stamped
+     * with the version the last list reached -- the one the agent holds --
+     * and an equal version is applied: it is the same point in the
+     * apiserver's history, seen by the same replica. */
+    it_stub_set_logconfigs(&behind, "");
+    bool emptied = false;
+    for (int i = 0; i < 150 && !emptied; i++) {
+        emptied = metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}") == 0;
+        if (!emptied)
+            it_sleep_ms(100);
+    }
+    CHECK(emptied);
+
+out:
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&ahead);
+    it_stub_stop(&behind);
+    env_done(&e);
 }
 
 static void scenario_logconfig_routes_by_label(void)
@@ -21207,6 +21319,8 @@ int main(int argc, char **argv)
              scenario_cp_a_logconfig_404_is_believed_when_it_persists);
     test_run("logconfig compiles and writes status", scenario_logconfig_compiles_and_writes_status);
     test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
+    test_run("cp: an older document does not roll an agent back",
+             scenario_cp_an_older_document_does_not_roll_an_agent_back);
     test_run("ui override beats a logconfig rule", scenario_ui_override_beats_logconfig);
     test_run("agent remembers the logconfig document",
              scenario_agent_remembers_logconfig_across_a_restart);

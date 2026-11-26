@@ -72,8 +72,10 @@ typedef struct {
 
     /* The compiled LogConfig document, pushed exactly like the overrides:
      * whole, to everyone, and first thing on a new subscription. nullptr means
-     * the resources are not watched. */
-    lcstore *logconfigs;
+     * the resources are not watched. And the watch it is built from, for the
+     * resourceVersion every LogConfig document is stamped with. */
+    lcstore   *logconfigs;
+    const k8s *logconfig_watch;
 
     uint32_t max_subscribers;
     uint64_t keepalive_ms;

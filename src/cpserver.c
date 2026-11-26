@@ -33,8 +33,9 @@ struct cpserver {
     uint64_t keepalive_ms;
     size_t   max_stream_bytes;
 
-    cpstore *overrides;
-    lcstore *logconfigs;
+    cpstore   *overrides;
+    lcstore   *logconfigs;
+    const k8s *logconfig_watch;
 
     subscriber *subs;
     uint32_t    sub_cap;
@@ -128,16 +129,31 @@ static bool emit_pod(buf *b, const pod_entry *e, const char *type)
  * document means an agent's rules cannot drift from the source's by having
  * missed a message. Whether the frame fits a subscriber's buffer is
  * doc_fits()'s question, asked before it is sent anywhere. */
-static bool emit_doc(buf *b, const char *kind, const char *text, size_t len)
+/* A document, stamped with the resourceVersion of what it was built from:
+ * the override ConfigMap's own, or how far the LogConfig watch has read. Two
+ * replicas are not at the same point in what the apiserver has told them, and
+ * an agent that moves from one to the other is told by the stamp whether what
+ * it is given is older than what it has. Unstamped when there is nothing to
+ * stamp it with -- a ConfigMap that does not exist, a CRD that is not
+ * installed -- and an unstamped document is applied as it comes. */
+static bool emit_doc(buf *b, const char *kind, const char *version, const char *text, size_t len)
 {
     buf_reset(b);
-    TRY(buf_printf(b, "{\"type\":\"ADDED\",\"kind\":\"%s\",\"object\":{\"text\":\"", kind));
+    TRY(buf_printf(b, "{\"type\":\"ADDED\",\"kind\":\"%s\",", kind));
+    if (version && *version)
+        TRY(buf_printf(b, "\"resourceVersion\":\"%s\",", version));
+    TRY(buf_puts(b, "\"object\":{\"text\":\""));
     TRY(buf_append_json_escaped(b, text, len));
     TRY(buf_puts(b, "\"}}\n"));
     return true;
 }
 
 #undef TRY
+
+static const char *logconfig_version(const cpserver *cp)
+{
+    return cp->logconfig_watch ? k8s_resource_version(cp->logconfig_watch) : nullptr;
+}
 
 /* ------------------------------------------------------------ delivering -- */
 
@@ -264,7 +280,7 @@ static void on_override_change(void *ud)
     size_t    n  = 0;
     const char *text = cpstore_text(cp->overrides, &n);
 
-    if (!emit_doc(&cp->scratch, "Override", text, n)) {
+    if (!emit_doc(&cp->scratch, "Override", cpstore_version(cp->overrides), text, n)) {
         /* Nothing resends this. A subscriber that never hears about a change
          * keeps applying the previous rules until it reconnects, which is a
          * fleet split in two by whichever agents happened to be connected. */
@@ -287,7 +303,7 @@ static void on_logconfig_change(void *ud)
     size_t    n  = 0;
     const char *text = lcstore_text(cp->logconfigs, &n);
 
-    if (!emit_doc(&cp->scratch, "LogConfig", text, n)) {
+    if (!emit_doc(&cp->scratch, "LogConfig", logconfig_version(cp), text, n)) {
         log_warn("control plane: could not serialise the LogConfig document (%zu bytes); "
                  "subscribers keep the rules they have until they reconnect", n);
         return;
@@ -463,7 +479,9 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
     {
         size_t      olen = 0;
         const char *otext = cp->overrides ? cpstore_text(cp->overrides, &olen) : "";
-        bool        built = emit_doc(&cp->scratch, "Override", otext, olen);
+        bool        built = emit_doc(&cp->scratch, "Override",
+                                         cp->overrides ? cpstore_version(cp->overrides) : nullptr,
+                                         otext, olen);
         if (built && !doc_fits(cp, "override", olen)) {
             /* Nobody can be sent this one, so hanging up over it would hang
              * up on everybody. The agent goes on with the rules it has. */
@@ -483,7 +501,7 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
     {
         size_t      llen = 0;
         const char *ltext = cp->logconfigs ? lcstore_text(cp->logconfigs, &llen) : "";
-        bool        built = emit_doc(&cp->scratch, "LogConfig", ltext, llen);
+        bool        built = emit_doc(&cp->scratch, "LogConfig", logconfig_version(cp), ltext, llen);
         if (built && !doc_fits(cp, "LogConfig", llen)) {
             /* The same: undeliverable to anyone is not this agent's fault. */
         } else if (!built || !send_to(s, cp->scratch.p, cp->scratch.len)) {
@@ -587,6 +605,7 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     cp->watch        = cfg->watch;
     cp->overrides    = cfg->overrides;
     cp->logconfigs   = cfg->logconfigs;
+    cp->logconfig_watch = cfg->logconfig_watch;
     cp->cache        = k8s_podcache(cfg->watch);
     cp->keepalive_ms = cfg->keepalive_ms ? cfg->keepalive_ms : 20000;
     /* Kept so the snapshot path can say what it did not fit in. Zero means the

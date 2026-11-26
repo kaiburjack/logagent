@@ -2740,6 +2740,11 @@ void it_stub_set_configmap(it_stub *s, const char *overrides_yaml)
     stub_write_u64(s, "cmrv", stub_read_u64(s, "cmrv") + 1);
 }
 
+void it_stub_set_configmap_version(it_stub *s, unsigned long rv)
+{
+    stub_write_u64(s, "cmrv", rv);
+}
+
 size_t it_stub_configmap(const it_stub *s, char *out, size_t cap)
 {
     return stub_read_file(s, "configmap", out, cap);
