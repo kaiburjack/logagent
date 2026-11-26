@@ -106,6 +106,10 @@ typedef struct {
      * identity would then keep one of them. */
     uint64_t   end_offset;
     uint32_t   seek_gen;
+    /* When it was read, in the loop's milliseconds cut to 32 bits: what a
+     * sink's delay is measured from. Compared by difference, which holds for
+     * forty-nine days of waiting. In what was padding. */
+    uint32_t   read_ms;
     source    *src;
     log_stream   stream;
     log_severity severity;
@@ -133,6 +137,7 @@ typedef struct {
     uint64_t     seq;        /* must come from a successful source_track() */
     uint64_t     end_offset; /* file offset just past this record's last byte */
     uint64_t     ts_ns;
+    uint32_t     read_ms;
     log_stream   stream;
     log_severity severity;
     const char  *msg;

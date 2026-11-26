@@ -48,6 +48,7 @@ record *record_new(const record_spec *spec)
     r->reassembled = spec->reassembled;
     r->joined      = spec->joined;
     r->msg_parsed  = spec->msg_parsed;
+    r->read_ms     = spec->read_ms;
     r->lift_incomplete = spec->lift_incomplete;
 
     if (spec->msg_len)

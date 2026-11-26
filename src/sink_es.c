@@ -1356,6 +1356,17 @@ static bool es_retrying(const sink *s)
     return es->rec_count > 0 && es->attempt > 0;
 }
 
+/* The batch is in the order its records left the queue: its first is the
+ * oldest. */
+static bool es_oldest(const sink *s, uint32_t *read_ms)
+{
+    const es_sink *es = (const es_sink *)s;
+    if (es->rec_count == 0)
+        return false;
+    *read_ms = es->recs[0]->read_ms;
+    return true;
+}
+
 static const sink_vtable ES_VTABLE = {
     .type     = "elasticsearch",
     .tick     = es_tick,
@@ -1363,6 +1374,7 @@ static const sink_vtable ES_VTABLE = {
     .quiet    = es_quiet,
     .flush    = es_flush,
     .retrying = es_retrying,
+    .oldest   = es_oldest,
 };
 
 sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)

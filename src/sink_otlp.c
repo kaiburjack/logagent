@@ -1411,6 +1411,23 @@ static bool otlp_retrying(const sink *s)
     return os->rec_count > 0 && os->attempt > 0;
 }
 
+/* The batch in hand, in the order its records left the queue, and what a
+ * request cut in two set aside for the next: the oldest of either. */
+static bool otlp_oldest(const sink *s, uint32_t *read_ms)
+{
+    const otlp_sink *os  = (const otlp_sink *)s;
+    bool             any = false;
+    if (os->back_at < os->back_count) {
+        *read_ms = os->back[os->back_at]->read_ms;
+        any      = true;
+    }
+    if (os->rec_count > 0 && (!any || (int32_t)(os->recs[0]->read_ms - *read_ms) < 0)) {
+        *read_ms = os->recs[0]->read_ms;
+        any      = true;
+    }
+    return any;
+}
+
 static const sink_vtable OTLP_VTABLE = {
     .type     = "otlp",
     .tick     = otlp_tick,
@@ -1418,6 +1435,7 @@ static const sink_vtable OTLP_VTABLE = {
     .quiet    = otlp_quiet,
     .flush    = otlp_flush,
     .retrying = otlp_retrying,
+    .oldest   = otlp_oldest,
 };
 
 /* The gRPC method, which is a path like any other on the wire. */

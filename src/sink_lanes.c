@@ -331,6 +331,23 @@ static bool lanes_retrying(const sink *s)
     return any_retrying((const lanes_sink *)s);
 }
 
+/* Every lane's queue and batch: the lanes are sinks of their own behind this
+ * one's queue, which sink_oldest() has already looked at. */
+static bool lanes_oldest(const sink *s, uint32_t *read_ms)
+{
+    const lanes_sink *ls  = (const lanes_sink *)s;
+    bool              any = false;
+    for (uint32_t i = 0; i < ls->cap; i++) {
+        uint32_t t;
+        if (!ls->lane[i].s || !sink_oldest(ls->lane[i].s, &t))
+            continue;
+        if (!any || (int32_t)(t - *read_ms) < 0)
+            *read_ms = t;
+        any = true;
+    }
+    return any;
+}
+
 static void lanes_sample(sink *s, uint32_t *records, uint64_t *bytes)
 {
     lanes_sink *ls = (lanes_sink *)s;
@@ -365,6 +382,7 @@ static const sink_vtable LANES_VT = {
     .flush    = lanes_flush,
     .sample   = lanes_sample,
     .retrying = lanes_retrying,
+    .oldest   = lanes_oldest,
 };
 
 sink *sink_lanes_new(const sink_config *sc, evloop *l, sink_lane_fn make, void *ud)

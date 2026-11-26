@@ -18325,8 +18325,7 @@ static void refusal_case(refusal_sink which)
         int port = g_next_port++;
         CHECK(it_stub_start(&stub, port, dir, 400));
         if (which == REFUSAL_ES) {
-            es_config(&e, port,
-                      "    index: logs\n    batch_entries: 5\n    batch_timeout: 100ms\n");
+            es_config(&e, port, ES_DEFAULTS "    batch_entries: 5\n");
             name = "es";
             says = "Elasticsearch rejected";
         } else {
@@ -18364,6 +18363,99 @@ static void scenario_refusals_otlp(void)
 static void scenario_refusals_gcp(void)
 {
     refusal_case(REFUSAL_GCP);
+}
+
+/* logagent_sink_delay_seconds through an outage, for each sink, since each
+ * holds the batch it keeps sending in its own way: the gauge climbs while the
+ * destination refuses, and falls to zero once it takes what it was sent. */
+typedef enum { DELAY_LOKI, DELAY_ES, DELAY_OTLP, DELAY_GCP, DELAY_LANES } delay_sink;
+
+static void delay_case(delay_sink which)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    it_stub     stub;
+    gcp_stubs   g;
+    it_stub    *dest = &stub;
+    const char *name = "loki";
+    int         ok   = 204;
+    if (which == DELAY_GCP) {
+        gcp_stubs_start(&g, &e, 503);
+        gcp_config(&e, &g, "");
+        dest = &g.api;
+        name = "gcp";
+        ok   = 200;
+    } else {
+        char dir[320];
+        snprintf(dir, sizeof(dir), "%s/stub", e.root);
+        CHECK(it_mkdirs(dir) == 0);
+        int port = g_next_port++;
+        CHECK(it_stub_start(&stub, port, dir, 503));
+        switch (which) {
+        case DELAY_ES:
+            it_stub_set_reply(&stub, "{\"took\":3,\"errors\":false}");
+            es_config(&e, port, ES_DEFAULTS);
+            name = "es";
+            ok   = 200;
+            break;
+        case DELAY_OTLP:
+            otlp_config(&e, port, "    batch_timeout: 100ms\n    compression: none\n");
+            name = "otlp";
+            ok   = 200;
+            break;
+        case DELAY_LANES:
+            loki_config(&e, port, "    batches_in_flight: 2\n");
+            break;
+        default:
+            loki_config(&e, port, "");
+            break;
+        }
+    }
+    env_start_config(&e);
+    write_lines(log, 5, "waiting");
+
+    char gauge[96];
+    snprintf(gauge, sizeof(gauge), "logagent_sink_delay_seconds{sink=\"%s\"}", name);
+    CHECK(it_wait_metric(e.port, gauge, 3, 15000));
+    /* Seconds since these five were read, and not since the clock began. */
+    unsigned long long waited = 0;
+    CHECK(it_metric(e.port, gauge, &waited) && waited < 60);
+    it_stub_respond(dest, ok);
+    char sent[96];
+    snprintf(sent, sizeof(sent), "logagent_sink_sent_total{sink=\"%s\"}", name);
+    CHECK(it_wait_metric(e.port, sent, 5, 30000));
+    CHECK(it_wait_metric_below(e.port, gauge, 1, 5000));
+
+    env_stop(&e);
+    if (which == DELAY_GCP)
+        gcp_stubs_stop(&g);
+    else
+        it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_delay_loki(void)
+{
+    delay_case(DELAY_LOKI);
+}
+static void scenario_delay_lanes(void)
+{
+    delay_case(DELAY_LANES);
+}
+static void scenario_delay_es(void)
+{
+    delay_case(DELAY_ES);
+}
+static void scenario_delay_otlp(void)
+{
+    delay_case(DELAY_OTLP);
+}
+static void scenario_delay_gcp(void)
+{
+    delay_case(DELAY_GCP);
 }
 
 /* The happy path over OTLP/HTTP, and the shape of the message: one group for
@@ -21357,6 +21449,11 @@ int main(int argc, char **argv)
     test_run("otlp sink gzips", scenario_otlp_gzip);
     test_run("otlp sink promotes trace ids", scenario_otlp_trace_ids);
     test_run("otlp sink body message", scenario_otlp_body_message);
+    test_run("sink delay: loki", scenario_delay_loki);
+    test_run("sink delay: loki in lanes", scenario_delay_lanes);
+    test_run("sink delay: elasticsearch", scenario_delay_es);
+    test_run("sink delay: otlp", scenario_delay_otlp);
+    test_run("sink delay: cloud logging", scenario_delay_gcp);
     test_run("refusals said once a minute: elasticsearch", scenario_refusals_es);
     test_run("refusals said once a minute: otlp", scenario_refusals_otlp);
     test_run("refusals said once a minute: cloud logging", scenario_refusals_gcp);

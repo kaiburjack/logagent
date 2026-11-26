@@ -2573,6 +2573,12 @@ What that looks like from outside:
 
 The last one is the point. Reading stops so that nothing has to be thrown away.
 
+`logagent_sink_delay_seconds{sink}` is the same story told by the sink: how
+long the oldest record it holds -- in its queue, or in a batch it is sending
+and has not had acknowledged -- has waited since it was read, and zero when it
+holds none. A destination that is down, slow, or refusing a batch the agent
+keeps sending shows here first; it is what the `LogagentLogsLate` alert reads.
+
 `logagent_unread_bytes` is how far behind that leaves the agent: the bytes
 that are in the files it is reading and have not been turned into records.
 It is zero on a node that is keeping up, apart from the moment between a line

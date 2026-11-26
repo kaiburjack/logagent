@@ -1399,7 +1399,7 @@ static void sample_gauges(void *ud)
      * the file count is the watcher's own logagent_files_open, which does not
      * exist when there is no watcher to register it. */
     for (unsigned i = 0; i < a->sink_count; i++)
-        sink_sample_gauges(a->sinks[i]);
+        sink_sample_gauges(a->sinks[i], loop_now_ms(a->loop));
     if (a->watcher)
         watcher_sample_gauges(a->watcher);
 
@@ -2032,6 +2032,7 @@ int main(int argc, char **argv)
     a.pipe = pipeline_new();
     if (!a.pipe)
         goto out;
+    pipeline_set_clock(a.pipe, a.loop);
     pipeline_configure(a.pipe, a.cfg, a.sinks, a.sink_count);
     pipeline_set_self(a.pipe, getenv("POD_NAMESPACE"), getenv("POD_NAME"));
 

@@ -115,6 +115,108 @@ data:
               description: >-
                 This agent's pod metadata is frozen. Check whether the control plane is
                 up and whether this node can reach it.
+      # Whether what the containers write gets where it is going. The rules
+      # above are about the agent's picture of the cluster; these are about
+      # the records: lost, late, piling up unread, or no longer safe across a
+      # restart.
+      - name: logagent-delivery
+        rules:
+          # A refusal is final: the destination said the records will never be
+          # taken -- a 4xx about the batch, an entry over its size limit, a
+          # label Loki will not accept -- and they are counted and let go.
+          # "shutdown" is left out: those records were never acknowledged, so
+          # the next start reads them again.
+          - alert: LogagentRecordsDropped
+            expr: sum by (pod, sink, reason) (increase(logagent_sink_dropped_total{reason!="shutdown"}[10m])) > 0
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} dropped {{ $value | humanize }} records for {{ $labels.sink }} in 10 minutes ({{ $labels.reason }})"
+              description: >-
+                The destination refused them for good and they will not be sent again.
+                The pod's log says what was refused and quotes the answer; a reason of
+                too_large or labels_too_long is a record no request can carry, rejected
+                is the destination saying no to the batch.
+
+          # The other way a record is lost: the agent could not allocate one.
+          - alert: LogagentRecordsLostToMemory
+            expr: sum by (pod) (increase(logagent_records_dropped_total{reason="out_of_memory"}[10m])) > 0
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} could not allocate {{ $value | humanize }} records in 10 minutes"
+              description: >-
+                Lines were read and could not be made into records. The pod is at its
+                memory limit; see logagent_heap_* and the container's memory limit.
+
+          # A destination that is down or refusing what it is sent. Every failed
+          # attempt counts, so one blip does not fire: it has to keep failing
+          # for ten minutes.
+          - alert: LogagentSinkFailing
+            expr: sum by (pod, sink) (rate(logagent_sink_errors_total[5m])) > 0
+            for: 10m
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} cannot send to {{ $labels.sink }}"
+              description: >-
+                Every attempt for ten minutes has failed. Nothing is lost yet -- the
+                batch is retried and reading stops when the queue is full -- but the
+                records are as late as the outage is long. The pod's log quotes the
+                destination's answer.
+
+          # How long the oldest record a sink holds has waited since it was read.
+          # Five minutes is well past any batch timeout and any ordinary retry.
+          - alert: LogagentLogsLate
+            expr: logagent_sink_delay_seconds > 300
+            for: 5m
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }}'s records for {{ $labels.sink }} are {{ $value | humanizeDuration }} late"
+              description: >-
+                The oldest record this sink holds was read that long ago and has not been
+                acknowledged. Queries over the last few minutes are missing this node's
+                lines. LogagentSinkFailing usually fires with it; on its own it is a
+                destination that is taking records slower than they arrive.
+
+          # Lines written and not read. A backlog that keeps growing ends with the
+          # kubelet rotating the oldest of it away unread -- five files of 10 MB a
+          # container by default.
+          - alert: LogagentBacklogGrowing
+            expr: logagent_unread_bytes > 64 * 1024 * 1024 and deriv(logagent_unread_bytes[15m]) > 0
+            for: 15m
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} is {{ $value | humanize1024 }}B behind and falling further"
+              description: >-
+                The containers on this node write faster than the agent delivers. Look at
+                LogagentSinkFailing and logagent_backpressure_total first: a sink that
+                cannot keep up stops the reading. Past the kubelet's rotation, lines are
+                lost unread.
+
+          # Logs given up on: the files the kubelet deleted, held open for a
+          # sink that takes nothing, came to more than input.max_deleted_bytes,
+          # and the oldest were closed unread to keep the node's disk.
+          - alert: LogagentBacklogAbandoned
+            expr: increase(logagent_deleted_bytes_abandoned_total[10m]) > 0
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} let go of {{ $value | humanize1024 }}B of deleted logs unread"
+              description: >-
+                A sink has taken nothing for long enough that the rotated files the
+                kubelet deleted, still held open for it, passed input.max_deleted_bytes.
+                The oldest were closed with what was not read of them; those lines are
+                gone from the node. LogagentSinkFailing says which sink.
+
+          # Positions that cannot be written: delivery goes on, but a restart
+          # starts every file from the last position that was written.
+          - alert: LogagentPositionsNotWritten
+            expr: increase(logagent_checkpoint_write_failures_total[10m]) > 0
+            labels: {severity: warning}
+            annotations:
+              summary: "{{ $labels.pod }} cannot write its positions file"
+              description: >-
+                Records are still delivered, but a restart now reads every file from the
+                last position written, and sends again what was delivered since. Check the
+                hostPath volume the positions live on: full, read-only, or gone.
+
 
   prometheus.yml: |
     global:

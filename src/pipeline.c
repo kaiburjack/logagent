@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "log.h"
+#include "loop.h"
 #include "metrics.h"
 #include "multiline.h"
 #include "redact.h"
@@ -46,6 +47,7 @@ struct pipeline {
     bool    cfg_text_needs_meta;
     metric *overlay_matched;
     metric *restamped;
+    const evloop *clock; /* see pipeline_set_clock() */
     metric *logconfig_matched;
     metric *lc_unresolved;
 
@@ -732,6 +734,11 @@ bool pipeline_set_logconfig(pipeline *p, const config_logconfig *doc)
     return false;
 }
 
+void pipeline_set_clock(pipeline *p, const evloop *loop)
+{
+    p->clock = loop;
+}
+
 void pipeline_set_self(pipeline *p, const char *namespace_, const char *pod)
 {
     p->self_namespace = namespace_;
@@ -1229,6 +1236,7 @@ bool pipeline_emit(void *ud, const entry *e)
         .seq         = seq,
         .end_offset  = e->end_offset,
         .ts_ns       = ts_ns,
+        .read_ms     = (uint32_t)(p->clock ? loop_now_ms(p->clock) : now_mono_ms()),
         .stream      = e->stream,
         .severity    = pl.severity,
         .msg         = pl.msg,

@@ -2490,6 +2490,17 @@ static void gcp_adopt(sink *s, sink *first)
     gs->own_meta = false;
 }
 
+/* The batch is in the order its records left the queue: its first is the
+ * oldest. */
+static bool gcp_oldest(const sink *s, uint32_t *read_ms)
+{
+    const gcp_sink *gs = (const gcp_sink *)s;
+    if (gs->rec_count == 0)
+        return false;
+    *read_ms = gs->recs[0]->read_ms;
+    return true;
+}
+
 static const sink_vtable GCP_VTABLE = {
     .type     = "cloud_logging",
     .tick     = gcp_tick,
@@ -2497,6 +2508,7 @@ static const sink_vtable GCP_VTABLE = {
     .quiet    = gcp_quiet,
     .flush    = gcp_flush,
     .retrying = gcp_retrying,
+    .oldest   = gcp_oldest,
     .adopt    = gcp_adopt,
 };
 

@@ -1549,6 +1549,17 @@ static void loki_adopt(sink *s, sink *first)
     metric_set(ls->m_ceiling, ls->max_push_bytes);
 }
 
+/* The batch is in the order its records left the queue: its first is the
+ * oldest. */
+static bool loki_oldest(const sink *s, uint32_t *read_ms)
+{
+    const loki_sink *ls = (const loki_sink *)s;
+    if (ls->rec_count == 0)
+        return false;
+    *read_ms = ls->recs[0]->read_ms;
+    return true;
+}
+
 static const sink_vtable LOKI_VTABLE = {
     .type     = "loki",
     .tick     = loki_tick,
@@ -1556,6 +1567,7 @@ static const sink_vtable LOKI_VTABLE = {
     .quiet    = loki_quiet,
     .flush    = loki_flush,
     .retrying = loki_retrying,
+    .oldest   = loki_oldest,
     .adopt    = loki_adopt,
 };
 

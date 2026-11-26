@@ -75,6 +75,11 @@ typedef struct {
      * again, with a batch in hand, while the others wait. `first` outlives
      * `s`. Optional. */
     void (*adopt)(sink *s, sink *first);
+    /* The oldest record this sink holds outside its queue -- in the batch it
+     * is sending, or set aside for the next one -- by its read_ms. False when
+     * it holds none there. Optional: a sink without it hands each record on
+     * as it takes it. See sink_oldest(). */
+    bool (*oldest)(const sink *s, uint32_t *read_ms);
 } sink_vtable;
 
 struct sink {
@@ -94,6 +99,7 @@ struct sink {
         metric *errors;
         metric *queue_bytes;
         metric *queue_len;
+        metric *delay;
     } m;
 
     /* Nothing to send, and since when: see sink_rest_left(). */
@@ -142,6 +148,11 @@ static inline void sink_stirred(sink *s)
 }
 
 bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, uint64_t max_bytes);
+
+/* The read_ms of the oldest record the sink holds and has not had
+ * acknowledged -- its queue's head, or older in a batch it is sending.
+ * False when it holds nothing. */
+bool sink_oldest(const sink *s, uint32_t *read_ms);
 
 /* Says that the destination refused a push of `records` for good, in the
  * words of `fmt`: in full for the first of them, and for the first after
@@ -209,7 +220,7 @@ bool sink_retrying(const sink *s);
  * unbounded feedback loop, not merely duplicate data. */
 int sink_local_fd(const sink *s);
 void sink_destroy(sink *s);
-void sink_sample_gauges(sink *s);
+void sink_sample_gauges(sink *s, uint64_t now_ms);
 
 /* Concrete sinks. */
 sink *sink_stdout_new(const char *name, const char *path, uint32_t cap, uint64_t max_bytes);

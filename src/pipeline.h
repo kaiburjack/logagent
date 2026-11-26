@@ -29,6 +29,11 @@
 typedef struct pipeline pipeline;
 
 pipeline *pipeline_new(void);
+
+/* The clock records are stamped with as they are read: the loop's, which is
+ * the one the sinks' delay is sampled against. Without it, the monotonic
+ * clock is asked for each record. */
+void pipeline_set_clock(pipeline *p, const evloop *loop);
 void      pipeline_free(pipeline *p);
 
 /* Points the pipeline at a configuration and the live sinks. Both are borrowed

@@ -86,6 +86,10 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
                               "Bytes of records waiting in a sink queue.", s->name);
     s->m.queue_len   = series("logagent_sink_queue_records", METRIC_GAUGE,
                               "Records waiting in a sink queue.", s->name);
+    s->m.delay       = series("logagent_sink_delay_seconds", METRIC_GAUGE,
+                              "How long the oldest record a sink holds, queued or being sent, "
+                              "has waited since it was read; zero when it holds none.",
+                              s->name);
     return true;
 }
 
@@ -160,7 +164,25 @@ bool sink_retrying(const sink *s)
     return s->vt->retrying ? s->vt->retrying(s) : false;
 }
 
-void sink_sample_gauges(sink *s)
+bool sink_oldest(const sink *s, uint32_t *read_ms)
+{
+    bool          any  = false;
+    const record *head = rqueue_peek(&s->q);
+    if (head) {
+        *read_ms = head->read_ms;
+        any      = true;
+    }
+    uint32_t held;
+    if (s->vt->oldest && s->vt->oldest(s, &held)) {
+        /* By difference: the stamps are milliseconds cut to 32 bits. */
+        if (!any || (int32_t)(held - *read_ms) < 0)
+            *read_ms = held;
+        any = true;
+    }
+    return any;
+}
+
+void sink_sample_gauges(sink *s, uint64_t now_ms)
 {
     uint32_t records = rqueue_len(&s->q);
     uint64_t bytes   = rqueue_bytes(&s->q);
@@ -168,6 +190,13 @@ void sink_sample_gauges(sink *s)
         s->vt->sample(s, &records, &bytes);
     metric_set(s->m.queue_bytes, bytes);
     metric_set(s->m.queue_len, records);
+
+    /* What an alert about late logs reads: a destination that is down, or
+     * slow, or refusing a batch it keeps being sent, holds what it was given,
+     * and this is how long the oldest of it has been held. */
+    uint32_t oldest;
+    uint32_t waited = sink_oldest(s, &oldest) ? (uint32_t)now_ms - oldest : 0;
+    metric_set(s->m.delay, waited / 1000);
 }
 
 int sink_local_fd(const sink *s)

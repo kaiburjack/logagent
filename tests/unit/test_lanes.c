@@ -97,6 +97,15 @@ static bool fake_retrying(const sink *s)
     return ((const fake *)s)->attempt > 0;
 }
 
+static bool fake_oldest(const sink *s, uint32_t *read_ms)
+{
+    const fake *f = (const fake *)s;
+    if (!f->held)
+        return false;
+    *read_ms = f->hand[0]->read_ms;
+    return true;
+}
+
 static void fake_destroy(sink *s)
 {
     fake *f = (fake *)s;
@@ -123,6 +132,7 @@ static const sink_vtable FAKE_VT = {
     .flush    = fake_flush,
     .retrying = fake_retrying,
     .adopt    = fake_adopt,
+    .oldest   = fake_oldest,
 };
 
 static sink *fake_make(void *ud)
@@ -201,13 +211,17 @@ static void done(sink *s)
     metrics_reset();
 }
 
+static uint32_t g_read_ms; /* what the records submit() makes say they were read at */
+
 static bool submit(sink *s, unsigned n)
 {
     for (unsigned i = 0; i < n; i++) {
         uint64_t seq;
         if (!source_track(g_src, ++g_offset, &seq))
             return false;
-        record_spec spec = { .src = g_src, .seq = seq, .ts_ns = 1, .msg = "x", .msg_len = 1 };
+        record_spec spec = {
+            .src = g_src, .seq = seq, .ts_ns = 1, .read_ms = g_read_ms, .msg = "x", .msg_len = 1
+        };
         record     *r    = record_new(&spec);
         if (!r)
             return false;
@@ -221,7 +235,7 @@ static bool submit(sink *s, unsigned n)
 
 static uint64_t in_flight_gauge(sink *s)
 {
-    sink_sample_gauges(s);
+    sink_sample_gauges(s, 0);
     return metric_get(metrics_series(
         metrics_define("logagent_sink_batches_in_flight", METRIC_GAUGE, "", "sink"), "x"));
 }
@@ -683,6 +697,84 @@ static void test_a_queue_shallower_than_a_batch(void)
     done(s);
 }
 
+/* The delay is the oldest record's, wherever in the sink it waits: the queue
+ * in front of the lanes, a lane's own queue, or a lane's hand -- and it is
+ * measured by difference, so a clock that has wrapped its 32 bits since the
+ * record was read still says how long ago that was. */
+static void test_the_delay_is_the_oldest_wherever_it_waits(void)
+{
+    sink *s = lanes(2, 4, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    uint32_t t;
+    CHECK(!sink_oldest(s, &t));
+    sink_sample_gauges(s, 90000);
+    CHECK_U64(metric_get(s->m.delay), 0);
+
+    /* In the queue in front of the lanes. */
+    g_read_ms = 10000;
+    CHECK(submit(s, 2));
+    sink_sample_gauges(s, 13500);
+    CHECK_U64(metric_get(s->m.delay), 3);
+
+    /* In a lane's hand, refused; newer ones behind it in the queue. */
+    sink_tick(s, 1000);
+    refuse(g_lane[0]);
+    g_read_ms = 20000;
+    CHECK(submit(s, 3));
+    sink_tick(s, 1001);
+    CHECK(sink_oldest(s, &t));
+    CHECK_U64(t, 10000);
+    sink_sample_gauges(s, 30000);
+    CHECK_U64(metric_get(s->m.delay), 20);
+
+    /* In a lane's own queue and older than anything else. */
+    uint64_t seq = 0;
+    CHECK(source_track(g_src, ++g_offset, &seq));
+    record_spec spec = {
+        .src = g_src, .seq = seq, .ts_ns = 1, .read_ms = 5000, .msg = "x", .msg_len = 1
+    };
+    record *r = record_new(&spec);
+    CHECK(r != nullptr);
+    if (r)
+        CHECK(rqueue_push(&g_lane[0]->base.q, r));
+    sink_sample_gauges(s, 30000);
+    CHECK_U64(metric_get(s->m.delay), 25);
+
+    /* Across the wrap: read at the top of the 32-bit clock, sampled past it. */
+    if (r)
+        r->read_ms = UINT32_MAX - 999;
+    sink_sample_gauges(s, (UINT64_C(1) << 32) + 4000);
+    CHECK_U64(metric_get(s->m.delay), 5);
+    sink_destroy(s);
+    done(nullptr);
+
+    /* Two lanes, each with a batch out: the older of the two, whichever
+     * lane has it. */
+    s = lanes(2, 1, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    g_read_ms = 1000;
+    CHECK(submit(s, 1));
+    sink_tick(s, 1000);
+    g_read_ms = 2000;
+    CHECK(submit(s, 1));
+    sink_tick(s, 1001);
+    CHECK_U64(g_made, 2);
+    CHECK(g_lane[0]->held == 1 && g_lane[1]->held == 1);
+    sink_sample_gauges(s, 10000);
+    CHECK_U64(metric_get(s->m.delay), 9);
+    g_lane[0]->hand[0]->read_ms = 3000;
+    sink_sample_gauges(s, 10000);
+    CHECK_U64(metric_get(s->m.delay), 8);
+
+    sink_destroy(s);
+    done(nullptr);
+    g_read_ms = 0;
+}
+
 /* What is waiting is what the gauges say, wherever in the sink it waits; and
  * a sink torn down with records in its queue, in a lane's queue and in a
  * lane's hand lets go of all of them. */
@@ -702,14 +794,14 @@ static void test_gauges_and_teardown(void)
 
     /* Four in a hand, which no queue gauge has ever counted, and six
      * waiting. */
-    sink_sample_gauges(s);
+    sink_sample_gauges(s, 0);
     CHECK_U64(metric_get(s->m.queue_len), 6);
     CHECK(metric_get(s->m.queue_bytes) == rqueue_bytes(&s->q));
 
     /* One of them in a lane's own queue: still six waiting. */
     record *r = rqueue_pop(&s->q);
     CHECK(r && rqueue_push(&g_lane[0]->base.q, r));
-    sink_sample_gauges(s);
+    sink_sample_gauges(s, 0);
     CHECK_U64(metric_get(s->m.queue_len), 6);
     CHECK_U64(in_flight_gauge(s), 1);
 
@@ -824,6 +916,8 @@ void suite_lanes(void)
     test_run("lanes/a-lane-sends-all-it-is-handed", test_a_lane_sends_all_it_is_handed);
     test_run("lanes/a-queue-shallower-than-a-batch", test_a_queue_shallower_than_a_batch);
     test_run("lanes/gauges-and-teardown", test_gauges_and_teardown);
+    test_run("lanes/the-delay-is-the-oldest-wherever-it-waits",
+             test_the_delay_is_the_oldest_wherever_it_waits);
     test_run("lanes/a-lane-that-cannot-be-made", test_a_lane_that_cannot_be_made);
     test_run("lanes/the-wait-is-timed", test_the_wait_is_timed);
 }
