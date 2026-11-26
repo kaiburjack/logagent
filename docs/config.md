@@ -2444,7 +2444,9 @@ its inode:
 | longer than its position | the position — the ordinary case; the lines written while the agent was down are collected |
 | exactly at its position | its end, and nothing is replayed |
 | **shorter** than its position | **its end** — the position outlived the bytes it describes |
+| shorter than its position, with no birth time recorded or none to be read | byte zero — the inode number and the name are all that matched, and a rotation while the agent was down hands both to a new `0.log` |
 | named by no position, on a node whose position file exists | byte zero, whichever way `start_position` is set: a new container, or one being read when the agent was killed |
+| still waiting on its pod's metadata from the first start | where its backlog ended at that start: under `start_position: end` the place is written down while the file waits, so a restart before the metadata comes does not read the backlog after all |
 | named by no position, on a node with no position file at all | `start_position` decides — `end` leaves the backlog already on the node alone, `beginning` reads it |
 | rotated away — `0.log.<timestamp>` whose inode a position names, with bytes past it | its position to its end, then closed: the tail the agent was owed when the file rotated, whether it rotated while the agent was down or while it was behind |
 | rotated away, and no position names it at all | byte zero — a file written and rotated entirely while nothing was watching, which is what two rotations in one outage leaves behind |
@@ -2480,12 +2482,27 @@ changed, a descriptor table that was full at that moment — holds positions thi
 have. The agent says so at `error`, reads every file from its start rather than skipping to its
 end, and leaves the file as it is, so that a later start can still read it.
 
-`logagent_file_shrinks_total` counts it, and every such file says so at `warn`:
+That holds for a file the position is known to be about, which is what the birth time
+recorded beside the inode says. Without one — a position file from before births were
+recorded, a filesystem that keeps none — the inode number and the name are all that matched,
+and the filesystem hands a freed number to the next file it makes: a rotation while the agent
+was down does that at this very name, and the new `0.log` is shorter than the old one's
+position. Such a file is read from byte zero, which is the half of the trade that loses nothing.
+
+`logagent_file_shrinks_total` counts both, and every such file says so at `warn`:
 
     checkpoint for /var/log/pods/… is 4096 byte(s) past its end: that much was delivered
     and is no longer in the file, resuming at 8473742
+    checkpoint for /var/log/pods/… is 4096 byte(s) past its end and nothing says it is
+    the same file: reading it from the start
 
 A rising count is the node losing writes, not the agent losing records.
+
+The device number is part of what a position is matched by, but not the whole of it: a disk
+that comes back from a reboot under another number would otherwise have every position on it
+name no file, and every file read from its first byte. Where the birth time is known on both
+sides, it says the file is the one recorded whatever its device is called now, and the position
+is written back under the new number. Without a birth, another device is another file.
 
 **The cost is on the other side of the same rule.** A log truncated in place *while the agent is
 running* is noticed as it happens and read again from the start — `logagent_file_truncations_total`.

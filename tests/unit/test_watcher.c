@@ -26,6 +26,7 @@
 #include "suites.h"
 #include "test.h"
 #include "tailer.h"
+#include "util.h"
 #include "watcher.h"
 
 #define TS  "2026-08-21T09:00:00.000000000Z"
@@ -226,6 +227,28 @@ static void record_position(const env *v, const char *log, uint64_t offset)
         fprintf(f, "logagent-positions 1\n");
     fprintf(f, "%llu %llu %llu %s\n", (unsigned long long)st.st_dev,
             (unsigned long long)st.st_ino, (unsigned long long)offset, log);
+    fclose(f);
+}
+
+/* The same, as this version writes it: with the file's birth beside its
+ * inode, which is what tells the file from a later one handed the number. */
+static void record_born_position(const env *v, const char *log, uint64_t offset)
+{
+    struct stat st;
+    CHECK(stat(log, &st) == 0);
+
+    struct stat pos;
+    bool        fresh = stat(v->positions, &pos) != 0 || pos.st_size == 0;
+
+    FILE *f = fopen(v->positions, "ae");
+    CHECK(f != nullptr);
+    if (!f)
+        return;
+    if (fresh)
+        fprintf(f, "logagent-positions 2\n");
+    fprintf(f, "%llu %llu %llu %llu %s\n", (unsigned long long)st.st_dev,
+            (unsigned long long)st.st_ino, (unsigned long long)offset,
+            (unsigned long long)path_birth_ns(log), log);
     fclose(f);
 }
 
@@ -430,6 +453,28 @@ static void test_position_at_the_end_replays_nothing(void)
 
 /* --------------------------------------------------- disagreeing positions -- */
 
+/* A position past the end with no birth on record says nothing about whether
+ * it is this file's: the number and the name are all that matched, and a
+ * rotation while the agent was down hands both to a new 0.log. Its lines are
+ * read from the first. */
+static void test_a_position_past_the_end_without_a_birth_reads_from_the_start(void)
+{
+    env v;
+    env_init(&v);
+
+    uint64_t size = append_lines(v.log, "new", 1, 10);
+    record_position(&v, v.log, size + 4096);
+
+    env_open(&v, true);
+    pump(&v);
+
+    CHECK_U64((uint64_t)v.n, 10);
+    CHECK(has_message(&v, "new-1"));
+    CHECK(has_message(&v, "new-10"));
+
+    env_done(&v);
+}
+
 static void test_position_past_the_end_replays_nothing(void)
 {
     env v;
@@ -440,7 +485,7 @@ static void test_position_past_the_end_replays_nothing(void)
      * it describes, because it was fsynced and they were not. All ten lines
      * were delivered before the position was written, so none of them is owed
      * to anybody. */
-    record_position(&v, v.log, size + 4096);
+    record_born_position(&v, v.log, size + 4096);
 
     env_open(&v, true);
     pump(&v);
@@ -570,7 +615,7 @@ static void test_position_past_the_end_still_reads_what_comes_next(void)
     env_init(&v);
 
     uint64_t size = append_lines(v.log, "old", 1, 10);
-    record_position(&v, v.log, size + 4096);
+    record_born_position(&v, v.log, size + 4096);
 
     env_open(&v, true);
     pump(&v);
@@ -593,7 +638,7 @@ static void test_a_file_shrunk_to_nothing_replays_nothing(void)
     env_init(&v);
 
     uint64_t size = append_lines(v.log, "old", 1, 10);
-    record_position(&v, v.log, size);
+    record_born_position(&v, v.log, size);
     CHECK(truncate(v.log, 0) == 0);
 
     env_open(&v, true);
@@ -618,7 +663,7 @@ static void test_a_shrink_is_counted(void)
 
     uint64_t size  = append_lines(v.log, "old", 1, 10);
     uint64_t before = shrinks();
-    record_position(&v, v.log, size + 1);
+    record_born_position(&v, v.log, size + 1);
 
     env_open(&v, true);
     pump(&v);
@@ -652,7 +697,7 @@ static void test_the_resumed_position_is_written_back(void)
     env_init(&v);
 
     uint64_t size = append_lines(v.log, "old", 1, 10);
-    record_position(&v, v.log, size + 4096);
+    record_born_position(&v, v.log, size + 4096);
 
     env_open(&v, true);
     pump(&v);
@@ -682,11 +727,11 @@ static void test_a_shrink_leaves_other_files_alone(void)
     make_log(&v, "sidecar", other, sizeof(other));
 
     uint64_t shrunk_size = append_lines(v.log, "old", 1, 10);
-    record_position(&v, v.log, shrunk_size + 4096);
+    record_born_position(&v, v.log, shrunk_size + 4096);
 
     uint64_t after_two = append_lines(other, "side", 1, 2);
     append_lines(other, "side", 3, 5);
-    record_position(&v, other, after_two);
+    record_born_position(&v, other, after_two);
 
     env_open(&v, true);
     pump(&v);
@@ -1312,6 +1357,38 @@ static void test_first_run_at_end_skips_the_backlog(void)
     env_done(&v);
 }
 
+/* A file still waiting on its pod's metadata when the agent first starts is
+ * backlog like any other under start_position: end -- and stays backlog
+ * across a restart that comes before the metadata does, when there is a
+ * position file but nothing in memory to say where the file starts. What it
+ * was given while it waited is read; what was there before is not. */
+static void test_a_file_waiting_on_the_first_start_keeps_its_place(void)
+{
+    env v;
+    env_init(&v);
+    v.filtered   = true;
+    g_verdict    = FILTER_UNKNOWN;
+    g_unroutable = false;
+
+    append_lines(v.log, "old", 1, 10);
+    env_open(&v, true);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+    append_lines(v.log, "new", 1, 2);
+
+    env_restart(&v, true);
+    g_verdict = FILTER_ACCEPT;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK(!has_message(&v, "old-1"));
+    CHECK(!has_message(&v, "old-10"));
+    CHECK(has_message(&v, "new-1"));
+    CHECK(has_message(&v, "new-2"));
+
+    env_done(&v);
+}
+
 static void test_first_run_at_beginning_reads_everything(void)
 {
     env v;
@@ -1692,6 +1769,8 @@ void suite_watcher(void)
     test_run("watcher/position-inside-reads-the-rest", test_position_inside_the_file_reads_the_rest);
     test_run("watcher/position-at-the-end-replays-nothing", test_position_at_the_end_replays_nothing);
     test_run("watcher/past-the-end-replays-nothing", test_position_past_the_end_replays_nothing);
+    test_run("watcher/a-position-past-the-end-without-a-birth-reads-from-the-start",
+             test_a_position_past_the_end_without_a_birth_reads_from_the_start);
     test_run("watcher/past-the-end-reads-what-comes-next",
              test_position_past_the_end_still_reads_what_comes_next);
     test_run("watcher/shrunk-to-nothing-replays-nothing", test_a_file_shrunk_to_nothing_replays_nothing);
@@ -1701,6 +1780,8 @@ void suite_watcher(void)
     test_run("watcher/shrink-leaves-others-alone", test_a_shrink_leaves_other_files_alone);
     test_run("watcher/unknown-inode-after-a-crash", test_unknown_inode_after_a_crash_reads_from_zero);
     test_run("watcher/first-run-at-end", test_first_run_at_end_skips_the_backlog);
+    test_run("watcher/a-file-waiting-on-the-first-start-keeps-its-place",
+             test_a_file_waiting_on_the_first_start_keeps_its_place);
     test_run("watcher/rotated-file-position-follows-the-file",
              test_a_rotated_files_position_follows_the_file);
     test_run("watcher/rotated-file-keeps-its-identity", test_a_rotated_file_keeps_its_identity);

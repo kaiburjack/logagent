@@ -61,6 +61,11 @@ static bool same_birth(uint64_t a, uint64_t b)
     return a == 0 || b == 0 || a == b;
 }
 
+/* Nor is the device number an identity across a reboot: a disk can come back
+ * under another one, and every position on it would then name no file, and
+ * every file be read from its first byte. Where the birth is known on both
+ * sides it says the file is the one recorded whatever the device is called
+ * now, and the entry learns the number it goes by. */
 static cp_entry *find(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
 {
     for (uint32_t i = 0; i < cp->count; i++) {
@@ -68,6 +73,11 @@ static cp_entry *find(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth
             same_birth(cp->entries[i].birth, birth))
             return &cp->entries[i];
     }
+    if (birth == 0)
+        return nullptr;
+    for (uint32_t i = 0; i < cp->count; i++)
+        if (cp->entries[i].ino == ino && cp->entries[i].birth == birth)
+            return &cp->entries[i];
     return nullptr;
 }
 
@@ -77,6 +87,16 @@ static void learn_birth(checkpoint *cp, cp_entry *e, uint64_t birth)
 {
     if (e->birth == 0 && birth != 0) {
         e->birth  = birth;
+        cp->dirty = true;
+    }
+}
+
+/* ... and one found on a device under another number, that number. */
+static void learn_identity(checkpoint *cp, cp_entry *e, dev_t dev, uint64_t birth)
+{
+    learn_birth(cp, e, birth);
+    if (e->dev != dev) {
+        e->dev    = dev;
         cp->dirty = true;
     }
 }
@@ -287,6 +307,12 @@ static bool rotated_from(const char *recorded, const char *path)
     return strncmp(recorded, path, n) == 0 && path[n] == '.';
 }
 
+bool checkpoint_birth_confirmed(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
+{
+    const cp_entry *e = find(cp, dev, ino, birth);
+    return e && e->birth != 0 && e->birth == birth;
+}
+
 bool checkpoint_lookup_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                                const char *path, uint64_t *out_offset)
 {
@@ -305,7 +331,7 @@ bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t b
     cp_entry *e = find(cp, dev, ino, birth);
     if (!e || e->skip)
         return false;
-    learn_birth(cp, e, birth);
+    learn_identity(cp, e, dev, birth);
     if (e->offset != offset) {
         e->offset = offset;
         cp->dirty = true;
@@ -328,7 +354,7 @@ void checkpoint_update(checkpoint *cp, const source *src)
 {
     cp_entry *e = find(cp, src->dev, src->ino, src->birth_ns);
     if (e)
-        learn_birth(cp, e, src->birth_ns);
+        learn_identity(cp, e, src->dev, src->birth_ns);
     if (e && e->path && src->path && strcmp(e->path, src->path) != 0) {
         /* The inode is now reachable at a different name. checkpoint_gc()
          * identifies a stale entry by stat()ing its path, so an entry left
@@ -362,6 +388,15 @@ void checkpoint_update(checkpoint *cp, const source *src)
     }
 }
 
+void checkpoint_hold(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset,
+                     const char *path)
+{
+    if (!path || find(cp, dev, ino, birth))
+        return;
+    if (insert(cp, dev, ino, birth, offset, path, false))
+        cp->dirty = true;
+}
+
 void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path)
 {
     if (!path)
@@ -373,7 +408,7 @@ void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
             cp->dirty = true;
         return;
     }
-    learn_birth(cp, e, birth);
+    learn_identity(cp, e, dev, birth);
 
     if (e->skip && e->path && strcmp(e->path, path) == 0)
         return; /* already marked, and at this name: nothing to rewrite */
@@ -494,14 +529,17 @@ void checkpoint_gc(checkpoint *cp, const char *root)
             i++;
             continue;
         }
-        if (found == 0 && st.st_dev == cp->entries[i].dev &&
-            st.st_ino == cp->entries[i].ino) {
+        if (found == 0 && st.st_ino == cp->entries[i].ino) {
             /* The same number at the same name -- and the same file, unless
              * the number was freed and handed to a new one here in between,
-             * which its birth says. */
+             * which its birth says. On a device that now goes by another
+             * number only a birth known on both sides can say it. */
             uint64_t birth = path_birth_ns(cp->entries[i].path);
-            if (same_birth(cp->entries[i].birth, birth)) {
-                learn_birth(cp, &cp->entries[i], birth);
+            bool     same  = st.st_dev == cp->entries[i].dev
+                                 ? same_birth(cp->entries[i].birth, birth)
+                                 : cp->entries[i].birth != 0 && cp->entries[i].birth == birth;
+            if (same) {
+                learn_identity(cp, &cp->entries[i], st.st_dev, birth);
                 i++;
                 continue;
             }

@@ -446,6 +446,22 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth
 {
     uint64_t offset;
     if (checkpoint_lookup(w->cp, st->st_dev, st->st_ino, birth, path, &offset)) {
+        if (offset > (uint64_t)st->st_size &&
+            !checkpoint_birth_confirmed(w->cp, st->st_dev, st->st_ino, birth)) {
+            /* Shorter than its position, and nothing says it is the file the
+             * position was taken from: without a birth time on one side, the
+             * number and the name are all that matched -- and the filesystem
+             * hands a freed number to the next file it makes, which a rotation
+             * while the agent was down does at this very name. Such a file is
+             * unread from its first byte, and reading it from there is the
+             * half of the trade that loses nothing. With the birth on both
+             * sides it is the file, and what follows holds. */
+            log_warn("checkpoint for %s is %llu byte(s) past its end and nothing says it is "
+                     "the same file: reading it from the start",
+                     path, (unsigned long long)(offset - (uint64_t)st->st_size));
+            metric_inc(w->m.shrinks);
+            return 0;
+        }
         if (offset > (uint64_t)st->st_size) {
             /* Shorter than the position taken from it, and it shrank while
              * nothing was watching: a file truncated under a running agent is
@@ -651,6 +667,13 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
             pending->seen = true;
         } else if (deferred_add(w, st->st_dev, st->st_ino, path, offset, false)) {
             log_debug("watcher: %s waiting on pod metadata before being tailed", path);
+            /* Where it is to start lives in this process only, and a file
+             * that is still waiting when the agent restarts is then one no
+             * position names on a node that has positions: read from byte
+             * zero, the backlog start_position: end left alone delivered
+             * after all. Written down, a restart starts where this would. */
+            if (offset > 0)
+                checkpoint_hold(w->cp, st->st_dev, st->st_ino, birth, offset, path);
         } else if (!w->open_limit_warned) {
             w->open_limit_warned = true;
             log_warn("watcher: too many files awaiting pod metadata, ignoring %s (and others)",

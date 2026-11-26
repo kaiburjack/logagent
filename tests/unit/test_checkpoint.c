@@ -142,6 +142,117 @@ static void test_birth_tells_a_reused_inode_apart(void)
     scratch_done(path);
 }
 
+/* A disk that comes back under another device number: its files are the ones
+ * the positions were taken from, which their births say, and the positions
+ * answer for them, survive the collector, and are written back under the
+ * number the device goes by now. Without a birth to say so, another device
+ * is another file. */
+static void test_a_renumbered_device_keeps_its_positions(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+    char log[] = "/tmp/logagent-test-cp-log-XXXXXX";
+    int  fd    = mkstemp(log);
+    CHECK(fd >= 0);
+    close(fd);
+    struct stat st;
+    CHECK(stat(log, &st) == 0);
+    uint64_t born = path_birth_ns(log);
+    CHECK(born != 0);
+    /* And one recorded before births were: under another device number the
+     * number and the name are all it has, and they are not enough. */
+    char unborn[] = "/tmp/logagent-test-cp-log-XXXXXX";
+    fd            = mkstemp(unborn);
+    CHECK(fd >= 0);
+    close(fd);
+    struct stat ust;
+    CHECK(stat(unborn, &ust) == 0);
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    source *s = src_at(log, st.st_dev + 7, st.st_ino, 4096);
+    if (s) {
+        s->birth_ns = born;
+        checkpoint_update(cp, s);
+        source_release(s);
+    }
+    update_at(cp, PATH_A, 64, 100, 77); /* no birth on record */
+    update_at(cp, unborn, ust.st_dev + 7, ust.st_ino, 99);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, born, log, &off));
+    CHECK_U64(off, 4096);
+    CHECK(checkpoint_birth_confirmed(cp, st.st_dev, st.st_ino, born));
+    CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, born + 1, log, &off));
+    CHECK(!checkpoint_lookup(cp, st.st_dev, st.st_ino, 0, log, &off));
+    CHECK(!checkpoint_lookup(cp, 65, 100, 0, PATH_A, &off));
+    CHECK(!checkpoint_lookup(cp, 65, 100, 9, PATH_A, &off));
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    CHECK(!checkpoint_birth_confirmed(cp, 64, 100, 0));
+
+    /* The collector finds the file where it was, under the device's new
+     * number, and keeps its position; PATH_A names nothing and goes. */
+    checkpoint_gc(cp, nullptr);
+    CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, born, log, &off));
+    CHECK_U64(off, 4096);
+    CHECK(!checkpoint_lookup(cp, ust.st_dev, ust.st_ino, path_birth_ns(unborn), unborn, &off));
+    CHECK(!checkpoint_lookup(cp, ust.st_dev, ust.st_ino, 0, unborn, &off));
+    CHECK(checkpoint_update_position(cp, st.st_dev, st.st_ino, born, 5000));
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    char want[128];
+    snprintf(want, sizeof(want), "%llu %llu 5000 ", (unsigned long long)st.st_dev,
+             (unsigned long long)st.st_ino);
+    char *text = slurp(path);
+    CHECK(text && strstr(text, want) != nullptr);
+    unlink(log);
+    unlink(unborn);
+    scratch_done(path);
+}
+
+/* A hold is for a file the table knows nothing of. One it does know -- a
+ * position, a mark -- already says where the file starts, and is left as it
+ * is: one line for the file, saying what it said. */
+static void test_a_hold_leaves_what_is_there(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    checkpoint_skip(cp, 64, 101, 7, PATH_B);
+    checkpoint_hold(cp, 64, 101, 7, 500, PATH_B);
+    update_at(cp, PATH_A, 64, 100, 77);
+    checkpoint_hold(cp, 64, 100, 0, 500, PATH_A);
+    checkpoint_hold(cp, 64, 102, 9, 300, PATH_A ".new");
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    CHECK_U64(line_count(slurp(path)), 4); /* the header and one line each */
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    uint64_t off = 0;
+    CHECK(checkpoint_skipped(cp, 64, 101, 7, PATH_B));
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    CHECK_U64(off, 77);
+    CHECK(checkpoint_lookup(cp, 64, 102, 9, PATH_A ".new", &off));
+    CHECK_U64(off, 300);
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
 static void test_roundtrip(void)
 {
     char path[512];
@@ -933,4 +1044,7 @@ void suite_checkpoint(void)
     test_run("checkpoint/gc_follows_a_rotation", test_gc_follows_a_rotation);
     test_run("checkpoint/forget_drops_a_position", test_forget_drops_a_position);
     test_run("checkpoint/birth_tells_a_reused_inode_apart", test_birth_tells_a_reused_inode_apart);
+    test_run("checkpoint/a-renumbered-device-keeps-its-positions",
+             test_a_renumbered_device_keeps_its_positions);
+    test_run("checkpoint/a-hold-leaves-what-is-there", test_a_hold_leaves_what_is_there);
 }

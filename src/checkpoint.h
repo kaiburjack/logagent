@@ -46,6 +46,12 @@ void        checkpoint_close(checkpoint *cp);
 bool checkpoint_lookup(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                        const char *path, uint64_t *out_offset);
 
+/* Whether the entry for this file is known to be its own: recorded with a
+ * birth time, and the same one this file has. Without that the number and
+ * the name are all that matched, and the file can be a later one that was
+ * handed both. */
+bool checkpoint_birth_confirmed(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth);
+
 /* The position recorded for an inode that now lives at a rotated name: the
  * kubelet renames 0.log to 0.log.<timestamp>, so a position recorded under
  * the first name answers for a file found under the second when the inode
@@ -91,6 +97,12 @@ int checkpoint_flush(checkpoint *cp);
  * means a restart meets an inode it has no record of, and reads it from byte
  * zero, which is the replay the decision was meant to prevent. */
 void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path);
+
+/* A position for a file nothing follows yet: where its reading is to start,
+ * written down so that a restart starts there too. Recorded only where the
+ * file has no entry; one it has already says where it starts. */
+void checkpoint_hold(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset,
+                     const char *path);
 
 /* Whether this file carries a skip mark, and so must be adopted at its end.
  *
