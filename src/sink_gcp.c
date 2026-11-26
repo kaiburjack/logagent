@@ -81,6 +81,11 @@ static constexpr int PB_ENTRY_TIMESTAMP    = 9;
 static constexpr int PB_ENTRY_SEVERITY     = 10;
 static constexpr int PB_ENTRY_LABELS       = 11;
 static constexpr int PB_ENTRY_LOG_NAME     = 12;
+static constexpr int PB_ENTRY_OPERATION       = 15;
+static constexpr int PB_ENTRY_TRACE           = 22;
+static constexpr int PB_ENTRY_SOURCE_LOCATION = 23;
+static constexpr int PB_ENTRY_SPAN_ID         = 27;
+static constexpr int PB_ENTRY_TRACE_SAMPLED   = 30;
 
 static constexpr int PB_RESOURCE_TYPE   = 1;
 static constexpr int PB_RESOURCE_LABELS = 2;
@@ -258,6 +263,9 @@ typedef struct {
      * puts a record's own values in the same object, so the braces cannot be
      * written until the record is in hand. */
     buf              lbl_memo;
+    /* Where a lifted object's members are read into while an entry is being
+     * encoded: see special_members(). */
+    arena            scratch;
 
     /* What the request being encoded says once, for every entry that does not
      * say otherwise: the resource of the file most of the batch came from, and
@@ -675,7 +683,295 @@ static unsigned entry_markers(const record *r, bool cut, gcp_marker *out)
 /* The entry's labels: what is constant for the file, from the memo, what the
  * agent had to do to this record, and whatever the record contributes.
  * Nothing at all if there is none of it. */
-static int encode_labels(gcp_sink *gs, buf *b, const record *r, field_mask mask)
+/* ------------------------------------------- structured-logging members -- */
+
+/* The members of a JSON line that Cloud Logging's own agents lift into the
+ * entry itself, under the names Google documents for structured logging:
+ *
+ *      logging.googleapis.com/trace           trace
+ *      logging.googleapis.com/spanId          spanId
+ *      logging.googleapis.com/trace_sampled   traceSampled
+ *      logging.googleapis.com/sourceLocation  sourceLocation {file, line, function}
+ *      logging.googleapis.com/operation       operation {id, producer, first, last}
+ *      logging.googleapis.com/labels          labels, beside the agent's own
+ *
+ * An application written for GKE's agent writes them and expects its entries
+ * to open their trace and to be found by their labels. Left in the payload
+ * they are strings under a long key, and nothing links to anything.
+ *
+ * A member that is not the shape its name promises -- a sourceLocation that
+ * is not an object, a trace_sampled that is neither true nor false, a value
+ * cut at max_field_bytes -- stays in the payload as the field it is. insertId
+ * is not among them: the agent's own is what makes a replay a duplicate. */
+#define GCP_SPECIAL "logging.googleapis.com/"
+
+typedef enum {
+    SP_TRACE,
+    SP_SPAN,
+    SP_SAMPLED,
+    SP_LOCATION,
+    SP_OPERATION,
+    SP_LABELS,
+    SP_COUNT
+} gcp_special_kind;
+
+typedef struct {
+    const char *val[SP_COUNT];
+    uint32_t    len[SP_COUNT];
+    field_mask  consumed;
+} gcp_special;
+
+static bool special_shape(gcp_special_kind k, const char *v, uint32_t n)
+{
+    if (n == 0)
+        return false;
+    switch (k) {
+    case SP_TRACE:
+    case SP_SPAN:
+        return v[0] != '{' && v[0] != '[';
+    case SP_SAMPLED:
+        return (n == 4 && memcmp(v, "true", 4) == 0) || (n == 5 && memcmp(v, "false", 5) == 0);
+    default:
+        /* A lifted object is its text, whole: one that was cut ends in the
+         * cut marker and not in its brace. */
+        return v[0] == '{' && v[n - 1] == '}';
+    }
+}
+
+static void special_fields(const gcp_sink *gs, const record *r, gcp_special *sp)
+{
+    static const struct {
+        const char *name;
+        uint32_t    len;
+    } NAMES[SP_COUNT] = {
+        [SP_TRACE] = { "trace", 5 },         [SP_SPAN] = { "spanId", 6 },
+        [SP_SAMPLED] = { "trace_sampled", 13 }, [SP_LOCATION] = { "sourceLocation", 14 },
+        [SP_OPERATION] = { "operation", 9 }, [SP_LABELS] = { "labels", 6 },
+    };
+    static constexpr uint32_t PREFIX = sizeof(GCP_SPECIAL) - 1;
+
+    record_field_iter it;
+    log_field         f;
+    unsigned          idx = 0;
+    for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
+        if (idx >= PARSE_MAX_FIELDS)
+            break;
+        /* One byte settles it for nearly every field there is. */
+        if (f.key_len <= PREFIX || f.key[0] != 'l' || memcmp(f.key, GCP_SPECIAL, PREFIX) != 0)
+            continue;
+        if (gs->fit.cut && field_mask_get(gs->fit.left_out, idx))
+            continue;
+        for (unsigned k = 0; k < SP_COUNT; k++) {
+            if (f.key_len - PREFIX != NAMES[k].len ||
+                memcmp(f.key + PREFIX, NAMES[k].name, NAMES[k].len) != 0)
+                continue;
+            if (!sp->val[k] && special_shape((gcp_special_kind)k, f.val, f.val_len)) {
+                sp->val[k] = f.val;
+                sp->len[k] = f.val_len;
+                field_mask_set(&sp->consumed, idx);
+            }
+            break;
+        }
+    }
+}
+
+/* The members of a lifted object named in `want`, each as the scanner read
+ * it; one that is absent, null or itself nested is left with no text. False
+ * when the text is not a well-formed object. What it hands back lives in the
+ * sink's scratch arena until the next call. */
+static bool special_members(gcp_sink *gs, const char *text, size_t len, const char *const *want,
+                            unsigned n, json_scalar *out)
+{
+    json_scan sc;
+    arena_reset(&gs->scratch);
+    memset(out, 0, n * sizeof(*out));
+    if (!json_scan_begin(&sc, &gs->scratch, text, len))
+        return false;
+    const char *key;
+    size_t      klen;
+    json_scalar v;
+    int         rc;
+    while ((rc = json_scan_next(&sc, &key, &klen, &v)) > 0)
+        for (unsigned i = 0; i < n; i++)
+            if (!out[i].s && v.s && v.kind != JSON_NULL && klen == strlen(want[i]) &&
+                memcmp(key, want[i], klen) == 0)
+                out[i] = v;
+    return rc == 0;
+}
+
+/* The trace as the API names one: projects/<project>/traces/<id>. An
+ * application that knows only the id writes only the id, and an id on its
+ * own opens no trace. */
+static size_t special_trace(const gcp_sink *gs, const gcp_special *sp, char *out, size_t cap)
+{
+    const gce_facts *f = gcemeta_facts(gs->meta);
+    const char      *v = sp->val[SP_TRACE];
+    uint32_t         n = sp->len[SP_TRACE];
+    if ((n > 9 && memcmp(v, "projects/", 9) == 0) || !f || !f->project_id)
+        return 0;
+    int w = snprintf(out, cap, "projects/%s/traces/%.*s", f->project_id, (int)n, v);
+    return w > 0 && (size_t)w < cap ? (size_t)w : 0;
+}
+
+static bool all_digits(const json_scalar *v)
+{
+    if (!v->s || v->len == 0 || v->len > 18)
+        return false;
+    for (size_t i = 0; i < v->len; i++)
+        if (v->s[i] < '0' || v->s[i] > '9')
+            return false;
+    return true;
+}
+
+static bool says_true(const json_scalar *v)
+{
+    return v->s && v->len == 4 && memcmp(v->s, "true", 4) == 0;
+}
+
+static const char *const LOCATION_KEYS[]  = { "file", "line", "function" };
+static const char *const OPERATION_KEYS[] = { "id", "producer", "first", "last" };
+
+/* `"key":` and the value as a JSON string, comma first when something came
+ * before it in its object. */
+static int put_member(buf *b, bool *any, const char *key, const json_scalar *v)
+{
+    if (!v->s)
+        return 0;
+    if ((*any && buf_putc(b, ',') != 0) || buf_putc(b, '"') != 0 || buf_puts(b, key) != 0 ||
+        buf_puts_lit(b, "\":") != 0)
+        return -1;
+    *any = true;
+    return put_json_str(b, v->s, v->len);
+}
+
+static int encode_special(gcp_sink *gs, buf *b, const gcp_special *sp)
+{
+    if (sp->val[SP_TRACE]) {
+        char   full[512];
+        size_t n = special_trace(gs, sp, full, sizeof(full));
+        if (buf_puts_lit(b, ",\"trace\":") != 0 ||
+            (n ? put_json_str(b, full, n)
+               : put_json_str(b, sp->val[SP_TRACE], sp->len[SP_TRACE])) != 0)
+            return -1;
+    }
+    if (sp->val[SP_SPAN] && (buf_puts_lit(b, ",\"spanId\":") != 0 ||
+                             put_json_str(b, sp->val[SP_SPAN], sp->len[SP_SPAN]) != 0))
+        return -1;
+    if (sp->val[SP_SAMPLED] && (buf_puts_lit(b, ",\"traceSampled\":") != 0 ||
+                                buf_append(b, sp->val[SP_SAMPLED], sp->len[SP_SAMPLED]) != 0))
+        return -1;
+
+    json_scalar m[4];
+    if (sp->val[SP_LOCATION] && special_members(gs, sp->val[SP_LOCATION], sp->len[SP_LOCATION],
+                                                LOCATION_KEYS, 3, m)) {
+        bool any = false;
+        /* line is an int64, which proto3's JSON spells as a string. */
+        if (!all_digits(&m[1]))
+            m[1].s = nullptr;
+        if (buf_puts_lit(b, ",\"sourceLocation\":{") != 0 || put_member(b, &any, "file", &m[0]) != 0 ||
+            put_member(b, &any, "line", &m[1]) != 0 ||
+            put_member(b, &any, "function", &m[2]) != 0 || buf_putc(b, '}') != 0)
+            return -1;
+    }
+    if (sp->val[SP_OPERATION] &&
+        special_members(gs, sp->val[SP_OPERATION], sp->len[SP_OPERATION], OPERATION_KEYS, 4, m)) {
+        bool any = false;
+        if (buf_puts_lit(b, ",\"operation\":{") != 0 || put_member(b, &any, "id", &m[0]) != 0 ||
+            put_member(b, &any, "producer", &m[1]) != 0)
+            return -1;
+        if (says_true(&m[2])) {
+            if (buf_puts(b, any ? ",\"first\":true" : "\"first\":true") != 0)
+                return -1;
+            any = true;
+        }
+        if (says_true(&m[3]) && buf_puts(b, any ? ",\"last\":true" : "\"last\":true") != 0)
+            return -1;
+        if (buf_putc(b, '}') != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* The application's own labels, which go in the entry's map beside the
+ * agent's. A map holds a key once, and the API refuses a request that
+ * writes one twice -- the whole request, not the entry -- so a label of the
+ * agent's is not the application's to restate: the workload's, a marker's
+ * and a label_fields name each keep the value the agent gave them, and of two
+ * of the application's own the first is the one kept. */
+static constexpr unsigned GCP_APP_LABELS = 32;
+static constexpr size_t   GCP_LABEL_KEY  = 512;
+
+static int pb_map_entry(buf *b, uint32_t field, const char *k, size_t klen, const char *v,
+                        size_t vlen);
+
+static bool label_taken(const gcp_sink *gs, const record *r, field_mask mask, const char *key,
+                        size_t klen)
+{
+    for (unsigned d = 0; d < WL_COUNT; d++)
+        if (r->src->workload[d] && strlen(WORKLOAD_KEYS[d]) == klen &&
+            memcmp(WORKLOAD_KEYS[d], key, klen) == 0)
+            return true;
+    gcp_marker mk[GCP_MAX_MARKERS];
+    unsigned   nmk = entry_markers(r, gs->fit.cut, mk);
+    for (unsigned i = 0; i < nmk; i++)
+        if (strlen(mk[i].key) == klen && memcmp(mk[i].key, key, klen) == 0)
+            return true;
+    if (field_mask_any(mask)) {
+        record_field_iter it;
+        log_field         f;
+        unsigned          idx = 0;
+        for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++)
+            if (field_mask_get(mask, idx) && f.key_len == klen && memcmp(f.key, key, klen) == 0)
+                return true;
+    }
+    return false;
+}
+
+/* Writes them: JSON pairs into an object the caller has open, or complete
+ * protobuf map entries. */
+static int encode_app_labels(gcp_sink *gs, buf *b, const record *r, field_mask mask,
+                             const gcp_special *sp, bool *any, bool pb)
+{
+    json_scan sc;
+    arena_reset(&gs->scratch);
+    if (!json_scan_begin(&sc, &gs->scratch, sp->val[SP_LABELS], sp->len[SP_LABELS]))
+        return 0;
+
+    struct {
+        const char *k;
+        size_t      len;
+    } seen[GCP_APP_LABELS];
+    unsigned    n = 0;
+    const char *key;
+    size_t      klen;
+    json_scalar v;
+    while (n < GCP_APP_LABELS && json_scan_next(&sc, &key, &klen, &v) > 0) {
+        if (!v.s || v.kind == JSON_NULL || klen == 0 || klen > GCP_LABEL_KEY ||
+            label_taken(gs, r, mask, key, klen))
+            continue;
+        bool again = false;
+        for (unsigned i = 0; i < n && !again; i++)
+            again = seen[i].len == klen && memcmp(seen[i].k, key, klen) == 0;
+        if (again)
+            continue;
+        seen[n].k   = key;
+        seen[n].len = klen;
+        n++;
+        if (pb) {
+            if (pb_map_entry(b, PB_ENTRY_LABELS, key, klen, v.s, v.len) != 0)
+                return -1;
+            continue;
+        }
+        if ((*any && buf_putc(b, ',') != 0) || put_json_str(b, key, klen) != 0 ||
+            buf_putc(b, ':') != 0 || put_json_str(b, v.s, v.len) != 0)
+            return -1;
+        *any = true;
+    }
+    return 0;
+}
+
+static int encode_labels(gcp_sink *gs, buf *b, const record *r, field_mask mask,
+                         const gcp_special *sp)
 {
     record_field_iter it;
     log_field         f;
@@ -684,7 +980,7 @@ static int encode_labels(gcp_sink *gs, buf *b, const record *r, field_mask mask)
     gcp_marker mk[GCP_MAX_MARKERS];
     unsigned   nmk = entry_markers(r, gs->fit.cut, mk);
 
-    if (gs->lbl_memo.len == 0 && !field_mask_any(mask) && nmk == 0)
+    if (gs->lbl_memo.len == 0 && !field_mask_any(mask) && nmk == 0 && !sp->val[SP_LABELS])
         return 0;
 
     if (buf_puts_lit(b, ",\"labels\":{") != 0)
@@ -713,6 +1009,8 @@ static int encode_labels(gcp_sink *gs, buf *b, const record *r, field_mask mask)
             return -1;
         any = true;
     }
+    if (sp->val[SP_LABELS] && encode_app_labels(gs, b, r, mask, sp, &any, false) != 0)
+        return -1;
     return buf_puts_lit(b, "}");
 }
 
@@ -1161,12 +1459,64 @@ static int encode_struct_field_pb(buf *b, const char *k, uint32_t klen, const ch
     return pb_end(b, m);
 }
 
-static int encode_labels_pb(gcp_sink *gs, buf *b, const record *r, field_mask mask)
+static int encode_special_pb(gcp_sink *gs, buf *b, const gcp_special *sp)
 {
-    record_field_iter it;
-    log_field         f;
-    unsigned          idx = 0;
+    if (sp->val[SP_TRACE]) {
+        char   full[512];
+        size_t n = special_trace(gs, sp, full, sizeof(full));
+        if ((n ? put_text_pb(b, PB_ENTRY_TRACE, full, (uint32_t)n)
+               : put_text_pb(b, PB_ENTRY_TRACE, sp->val[SP_TRACE], sp->len[SP_TRACE])) != 0)
+            return -1;
+    }
+    if (sp->val[SP_SPAN] &&
+        put_text_pb(b, PB_ENTRY_SPAN_ID, sp->val[SP_SPAN], sp->len[SP_SPAN]) != 0)
+        return -1;
+    /* False is the default, and proto3 leaves a default out. */
+    if (sp->val[SP_SAMPLED] && sp->len[SP_SAMPLED] == 4 &&
+        pb_uint64(b, PB_ENTRY_TRACE_SAMPLED, 1) != 0)
+        return -1;
 
+    json_scalar m[4];
+    size_t      at;
+    if (sp->val[SP_LOCATION] && special_members(gs, sp->val[SP_LOCATION], sp->len[SP_LOCATION],
+                                                LOCATION_KEYS, 3, m)) {
+        if (pb_begin(b, PB_ENTRY_SOURCE_LOCATION, &at) != 0)
+            return -1;
+        if (m[0].s && put_text_pb(b, 1, m[0].s, (uint32_t)m[0].len) != 0)
+            return -1;
+        if (all_digits(&m[1])) {
+            int64_t line = 0;
+            for (size_t i = 0; i < m[1].len; i++)
+                line = line * 10 + (m[1].s[i] - '0');
+            if (line && pb_int64(b, 2, line) != 0)
+                return -1;
+        }
+        if (m[2].s && put_text_pb(b, 3, m[2].s, (uint32_t)m[2].len) != 0)
+            return -1;
+        if (pb_end(b, at) != 0)
+            return -1;
+    }
+    if (sp->val[SP_OPERATION] &&
+        special_members(gs, sp->val[SP_OPERATION], sp->len[SP_OPERATION], OPERATION_KEYS, 4, m)) {
+        if (pb_begin(b, PB_ENTRY_OPERATION, &at) != 0)
+            return -1;
+        if (m[0].s && put_text_pb(b, 1, m[0].s, (uint32_t)m[0].len) != 0)
+            return -1;
+        if (m[1].s && put_text_pb(b, 2, m[1].s, (uint32_t)m[1].len) != 0)
+            return -1;
+        if (says_true(&m[2]) && pb_uint64(b, 3, 1) != 0)
+            return -1;
+        if (says_true(&m[3]) && pb_uint64(b, 4, 1) != 0)
+            return -1;
+        if (pb_end(b, at) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int encode_labels_pb(gcp_sink *gs, buf *b, const record *r, field_mask mask,
+                            const gcp_special *sp)
+{
     /* The memo is already a run of complete map entries, so it goes in
      * verbatim -- no braces to own, which is the one place protobuf is simpler
      * than the JSON it replaces. */
@@ -1179,14 +1529,19 @@ static int encode_labels_pb(gcp_sink *gs, buf *b, const record *r, field_mask ma
         if (pb_map_entry_str(b, PB_ENTRY_LABELS, mk[i].key, mk[i].val) != 0)
             return -1;
 
-    if (!field_mask_any(mask))
-        return 0;
-    for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
-        if (!field_mask_get(mask, idx))
-            continue;
-        if (pb_map_entry(b, PB_ENTRY_LABELS, f.key, f.key_len, f.val, f.val_len) != 0)
-            return -1;
+    if (field_mask_any(mask)) {
+        record_field_iter it;
+        log_field         f;
+        unsigned          idx = 0;
+        for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
+            if (!field_mask_get(mask, idx))
+                continue;
+            if (pb_map_entry(b, PB_ENTRY_LABELS, f.key, f.key_len, f.val, f.val_len) != 0)
+                return -1;
+        }
     }
+    if (sp->val[SP_LABELS])
+        return encode_app_labels(gs, b, r, mask, sp, nullptr, true);
     return 0;
 }
 
@@ -1281,13 +1636,18 @@ static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r)
     if (field_mask_any(consumed) && encode_http_request_pb(b, slot) != 0)
         return -1;
 
-    field_mask labelled = label_field_mask(gs, r);
-    field_mask elsewhere = field_mask_or(consumed, labelled);
+    gcp_special sp = { 0 };
+    special_fields(gs, r, &sp);
+    if (field_mask_any(sp.consumed) && encode_special_pb(gs, b, &sp) != 0)
+        return -1;
+
+    field_mask labelled = field_mask_without(label_field_mask(gs, r), sp.consumed);
+    field_mask elsewhere = field_mask_or(field_mask_or(consumed, labelled), sp.consumed);
     if (gs->fit.cut) {
         labelled  = field_mask_without(labelled, gs->fit.left_out);
         elsewhere = field_mask_or(elsewhere, gs->fit.left_out);
     }
-    if (encode_labels_pb(gs, b, r, labelled) != 0)
+    if (encode_labels_pb(gs, b, r, labelled, &sp) != 0)
         return -1;
 
     if (encode_payload_pb(gs, b, r, elsewhere) != 0)
@@ -1485,13 +1845,21 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
      * It may also be part of the request above -- asking for response_code
      * as a label and having it as httpRequest.status are both true, and
      * neither is the other's answer. */
-    field_mask labelled  = label_field_mask(gs, r);
-    field_mask elsewhere = field_mask_or(consumed, labelled);
+    /* And what an application written for Cloud Logging's own agent says
+     * about itself: its trace, where in its source the line was written, the
+     * labels it wants to be found by. */
+    gcp_special sp = { 0 };
+    special_fields(gs, r, &sp);
+    if (field_mask_any(sp.consumed) && encode_special(gs, b, &sp) != 0)
+        return -1;
+
+    field_mask labelled  = field_mask_without(label_field_mask(gs, r), sp.consumed);
+    field_mask elsewhere = field_mask_or(field_mask_or(consumed, labelled), sp.consumed);
     if (gs->fit.cut) {
         labelled  = field_mask_without(labelled, gs->fit.left_out);
         elsewhere = field_mask_or(elsewhere, gs->fit.left_out);
     }
-    if (encode_labels(gs, b, r, labelled) != 0)
+    if (encode_labels(gs, b, r, labelled, &sp) != 0)
         return -1;
 
     if (buf_puts_lit(b, ",") != 0 || encode_payload(gs, b, r, elsewhere) != 0)
@@ -2450,6 +2818,7 @@ static void gcp_destroy(sink *s)
     buf_free(&gs->body);
     buf_free(&gs->id_memo);
     buf_free(&gs->lbl_memo);
+    arena_free(&gs->scratch);
     buf_free(&gs->name_head);
     buf_free(&gs->res_head);
     for (uint32_t i = 0; i < gs->label_field_count; i++)
@@ -2534,6 +2903,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
     gcp_sink *gs = calloc(1, sizeof(*gs));
     if (!gs)
         return nullptr;
+    arena_init(&gs->scratch, 1024);
 
 
     gs->loop             = l;

@@ -1198,7 +1198,30 @@ Each entry is stored with:
 | `insertId` | `<node>-<inode>-<offset>` |
 | `labels` | the node, as `compute.googleapis.com/resource_name`, whichever of `app`, `instance` and `component` the pod carries, whatever the agent had to do to the entry (`truncated`, `reassembled`, `joined_lines`), and any lifted field named in `label_fields` |
 | `httpRequest` | an access log's method, url, protocol, status, sizes, latency, user agent, remote address and referer -- when the record is one |
+| `trace`, `spanId`, `traceSampled`, `sourceLocation`, `operation` | the line's own `logging.googleapis.com/...` members, when it is JSON and carries them; see below |
 | `textPayload` or `jsonPayload` | the message, or the message plus the fields lifted from it |
+
+**An application's structured-logging members are the entry's.** A service written for
+Cloud Logging's own agent says things about itself in members of its JSON line that Google
+documents for the purpose, and expects them where that agent puts them:
+
+| member of the line | becomes |
+|---|---|
+| `logging.googleapis.com/trace` | `trace`. An id on its own is written as `projects/<project>/traces/<id>`, which is the name that opens the trace; one already written in full is left as it is |
+| `logging.googleapis.com/spanId` | `spanId` |
+| `logging.googleapis.com/trace_sampled` | `traceSampled` |
+| `logging.googleapis.com/sourceLocation` | `sourceLocation`: its `file`, `line` and `function` |
+| `logging.googleapis.com/operation` | `operation`: its `id`, `producer`, `first` and `last` |
+| `logging.googleapis.com/labels` | entry `labels`, beside the agent's own |
+
+Each leaves the payload, so nothing is stored twice. The application's labels do not restate
+one the agent gave the entry: the workload's `app`, `instance` and `component`, a marker like
+`truncated`, and a name in `label_fields` keep the agent's value, since a map holds a key once
+and the API refuses the whole request over a repeat. At most 32 are taken, with keys up to 512
+bytes. A member that is not the shape its name promises -- a `sourceLocation` that is not an
+object, a `trace_sampled` that is neither `true` nor `false`, a value cut at
+`max_field_bytes` -- stays in the payload as the field it is. `logging.googleapis.com/insertId`
+is not among them: the agent's own `insertId` is what makes a line read twice one entry.
 
 **What entries share, the request says once.** `entries.write` takes a log name, a resource
 and labels beside its entries, and gives them to every entry that carries none of its own --

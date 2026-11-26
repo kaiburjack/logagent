@@ -18087,6 +18087,133 @@ static void grpc_gcp_config(env *e, const grpc_gcp *gg, const char *extra)
                gg->api_port, gg->g.meta_port, extra);
 }
 
+#endif /* LOGAGENT_HAVE_H2 */
+
+/* What an application written for Cloud Logging's own agent says about
+ * itself, in the members Google documents for structured logging: its trace,
+ * its span, whether the trace is sampled, where in its source the line was
+ * written, the operation it belongs to and the labels it wants to be found
+ * by. Each becomes the entry's own field and leaves the payload; the
+ * application's labels join the agent's, and do not restate one of them. */
+#define SPECIAL_LINE                                                                      \
+    "{\"message\":\"paid\","                                                              \
+    "\"logging.googleapis.com/trace\":\"0af7651916cd43dd8448eb211c80319c\","              \
+    "\"logging.googleapis.com/spanId\":\"b7ad6b7169203331\","                             \
+    "\"logging.googleapis.com/trace_sampled\":true,"                                      \
+    "\"logging.googleapis.com/sourceLocation\":"                                          \
+    "{\"file\":\"pay.go\",\"line\":42,\"function\":\"pay.Charge\"},"                      \
+    "\"logging.googleapis.com/operation\":"                                               \
+    "{\"id\":\"op-7\",\"producer\":\"checkout\",\"first\":true},"                         \
+    "\"logging.googleapis.com/labels\":"                                                  \
+    "{\"tenant\":\"acme\",\"tier\":\"gold\",\"tenant\":\"twice\"},"                       \
+    "\"tier\":\"from-the-field\",\"order\":\"A-1234\"}"
+
+static void scenario_gcp_lifts_structured_logging_members(void)
+{
+    env e;
+    env_init(&e);
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "    label_fields: [tier]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", SPECIAL_LINE);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+
+    /* The id alone opens no trace: it is named the way the API names one. */
+    CHECK(strstr(body, "\"trace\":\"projects/it-project/traces/"
+                       "0af7651916cd43dd8448eb211c80319c\"") != nullptr);
+    CHECK(strstr(body, "\"spanId\":\"b7ad6b7169203331\"") != nullptr);
+    CHECK(strstr(body, "\"traceSampled\":true") != nullptr);
+    CHECK(strstr(body, "\"sourceLocation\":{\"file\":\"pay.go\",\"line\":\"42\","
+                       "\"function\":\"pay.Charge\"}") != nullptr);
+    CHECK(strstr(body, "\"operation\":{\"id\":\"op-7\",\"producer\":\"checkout\","
+                       "\"first\":true}") != nullptr);
+    /* Its labels beside the agent's: the first of a repeat, and not the one
+     * label_fields already gave the entry. */
+    CHECK(strstr(body, "\"tenant\":\"acme\"") != nullptr);
+    CHECK_U64(count_substr(body, "\"tenant\":"), 1);
+    CHECK(strstr(body, "\"tier\":\"from-the-field\"") != nullptr);
+    CHECK_U64(count_substr(body, "\"tier\":"), 1);
+    /* And none of it in the payload twice, under its long name. */
+    CHECK(strstr(body, "logging.googleapis.com/") == nullptr);
+    CHECK(strstr(body, "\"order\":\"A-1234\"") != nullptr);
+    CHECK(strstr(body, "\"message\":\"paid\"") != nullptr);
+
+    /* A member that is not the shape its name promises stays a field, and a
+     * trace already named in full is left as it was written. */
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"message\":\"odd\","
+                  "\"logging.googleapis.com/trace\":\"projects/other/traces/abc\","
+                  "\"logging.googleapis.com/trace_sampled\":\"maybe\","
+                  "\"logging.googleapis.com/sourceLocation\":\"somewhere\"}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "\"trace\":\"projects/other/traces/abc\"") != nullptr);
+    CHECK(strstr(body, "\"logging.googleapis.com/trace_sampled\":\"maybe\"") != nullptr);
+    CHECK(strstr(body, "\"logging.googleapis.com/sourceLocation\":\"somewhere\"") != nullptr);
+    CHECK(strstr(body, "\"traceSampled\"") == nullptr);
+    CHECK(strstr(body, "\"sourceLocation\":{") == nullptr);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+#if LOGAGENT_HAVE_H2
+/* The same over gRPC, where each is a field of the LogEntry message by its
+ * number: operation 15, trace 22, source_location 23, span_id 27,
+ * trace_sampled 30. */
+static void scenario_gcp_grpc_lifts_structured_logging_members(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    grpc_gcp_config(&e, &gg, "    label_fields: [tier]\n");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", SPECIAL_LINE);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    CHECK(grpc_last_request(&gg.api));
+    pb_field entry, f, m;
+    CHECK(grpc_entry(0, &entry));
+    CHECK(pb_first(entry.data, entry.len, 22, &f) &&
+          pb_str_is(&f, "projects/it-project/traces/0af7651916cd43dd8448eb211c80319c"));
+    CHECK(pb_first(entry.data, entry.len, 27, &f) && pb_str_is(&f, "b7ad6b7169203331"));
+    CHECK(pb_first(entry.data, entry.len, 30, &f) && f.wire == PB_WIRE_VARINT && f.varint == 1);
+
+    CHECK(pb_first(entry.data, entry.len, 23, &f));
+    CHECK(pb_first(f.data, f.len, 1, &m) && pb_str_is(&m, "pay.go"));
+    CHECK(pb_first(f.data, f.len, 2, &m) && m.wire == PB_WIRE_VARINT && m.varint == 42);
+    CHECK(pb_first(f.data, f.len, 3, &m) && pb_str_is(&m, "pay.Charge"));
+
+    CHECK(pb_first(entry.data, entry.len, 15, &f));
+    CHECK(pb_first(f.data, f.len, 1, &m) && pb_str_is(&m, "op-7"));
+    CHECK(pb_first(f.data, f.len, 2, &m) && pb_str_is(&m, "checkout"));
+    CHECK(pb_first(f.data, f.len, 3, &m) && m.wire == PB_WIRE_VARINT && m.varint == 1);
+    CHECK(!pb_first(f.data, f.len, 4, &m));
+
+    CHECK(grpc_entry_label(&entry, "tenant", &f) && pb_str_is(&f, "acme"));
+    CHECK(grpc_entry_label(&entry, "tier", &f) && pb_str_is(&f, "from-the-field"));
+
+    /* The payload keeps what is not one of them, and none of them. */
+    CHECK(pb_first(entry.data, entry.len, 6, &f));
+    CHECK(memmem(f.data, f.len, "logging.googleapis.com/", 23) == nullptr);
+    CHECK(memmem(f.data, f.len, "A-1234", 6) != nullptr);
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
 /* A line as long as a line may be is an entry longer than an entry may be:
  * the two limits are the same figure, and the entry has an envelope. It
  * arrives, short by what it was over, with the label that says so -- here
@@ -21458,6 +21585,8 @@ int main(int argc, char **argv)
     test_run("otlp sink gzips", scenario_otlp_gzip);
     test_run("otlp sink promotes trace ids", scenario_otlp_trace_ids);
     test_run("otlp sink body message", scenario_otlp_body_message);
+    test_run("cloud logging lifts the structured-logging members",
+             scenario_gcp_lifts_structured_logging_members);
     test_run("sink delay: loki", scenario_delay_loki);
     test_run("sink delay: loki in lanes", scenario_delay_lanes);
     test_run("sink delay: elasticsearch", scenario_delay_es);
@@ -21806,6 +21935,8 @@ int main(int argc, char **argv)
     test_run("cloud logging over grpc records what it had to do",
              scenario_grpc_gcp_record_markers);
     test_run("cloud logging over grpc hostile bytes", scenario_grpc_gcp_hostile_bytes);
+    test_run("cloud logging over grpc lifts the structured-logging members",
+             scenario_gcp_grpc_lifts_structured_logging_members);
     test_run("cloud logging over grpc partial success", scenario_grpc_gcp_partial_success);
     test_run("cloud logging over grpc refreshes the token", scenario_grpc_gcp_refreshes_token);
     test_run("cloud logging over grpc drops and retries", scenario_grpc_gcp_drops_and_retries);
