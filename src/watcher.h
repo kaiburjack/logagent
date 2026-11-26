@@ -25,6 +25,17 @@ typedef struct {
     const char *pods_dir;
     bool        start_at_end;      /* pre-existing files with no checkpoint */
     uint32_t    max_open_files;
+    /* The most bytes of files the kubelet has deleted that are kept open.
+     *
+     * A rotated file is held until everything in it has been delivered, and
+     * while a sink is down that is for as long as the outage lasts. The
+     * kubelet deletes rotations past its own budget all the same; one the
+     * agent still has open keeps every byte on the disk, where nothing
+     * accounts for it -- an outage of hours on a busy node is gigabytes of
+     * logs the kubelet believes it removed, and a node in disk pressure
+     * evicts pods. Past this, the oldest of those files is let go with
+     * whatever was not read of it, counted and said. Zero holds them all. */
+    size_t      max_deleted_bytes;
     uint32_t    inflight_per_file; /* in-flight ring size per source */
     uint64_t    scan_interval_ms;
     /* How often files that are being written steadily are read.
@@ -161,6 +172,8 @@ uint64_t watcher_unread_bytes(const watcher *w);
 
 /* Sets the gauges the watcher keeps by looking rather than by counting.
  * Called once a second with everybody else's. */
+/* Sets the watcher's gauges, once a second -- and, having looked at what is
+ * held, lets go of the deleted files past max_deleted_bytes. */
 void watcher_sample_gauges(watcher *w);
 
 /* Retires the metric series of workloads none of this node's files carry any

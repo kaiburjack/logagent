@@ -259,6 +259,7 @@ static void watcher_config_from(const agent *a, const config *cfg, watcher_confi
         .max_record_bytes  = cfg->input.max_record_bytes,
         .iteration_budget  = cfg->input.iteration_budget,
         .rotated_linger_ms = cfg->input.rotated_linger_ms,
+        .max_deleted_bytes = cfg->input.max_deleted_bytes,
         .workload_metrics  = cfg->enrich.workload_metrics,
         .accept            = pipeline_accept_file,
         .accept_ud         = a->pipe,

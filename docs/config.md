@@ -27,6 +27,8 @@ input:
   rotated_linger: 2s         # hold a rotated-away file open this long after
                              # it last produced anything
   max_open_files: 512
+  max_deleted_bytes: 1GB     # most of what the kubelet deleted that is kept
+                             # open for a sink that is down; 0 keeps it all
   inflight_per_file: 1024    # lines one file may have read and not yet
                              # acknowledged. Left out, it is what the sinks
                              # can have in flight: "One container on its own"
@@ -2531,10 +2533,17 @@ nobody is reading when it matters:
   after a restart, and with `start_position: end` and no file at all, a
   restart skips what was written while the agent was down.
 - `logagent_files_held_after_rotation` -- rotated or deleted files the agent
-  still has open because a sink has not taken everything in them. They keep
-  their bytes on disk and count against `input.max_open_files`; a number that
-  climbs through an outage is a node's disk filling with logs the kubelet
-  believes it deleted.
+  still has open because a sink has not taken everything in them. They count
+  against `input.max_open_files`, and a deleted one keeps its bytes on disk:
+  `logagent_deleted_bytes_held` is how many, the logs the kubelet believes it
+  removed.
+- `logagent_deleted_bytes_abandoned_total` -- what was let go of those files
+  unread. `input.max_deleted_bytes` (1GB by default) is the most the deleted
+  files held open may come to; past it the oldest of them, whose lines are
+  furthest behind, is closed with whatever was not read of it, and the agent
+  says so at `warn`. Through an outage of hours that is the choice between
+  the oldest logs and the node's disk: a node in disk pressure evicts pods,
+  the agent among them, and loses the backlog anyway. `0` keeps them all.
 - `logagent_k8s_metadata_cut_total` -- labels and annotations left out of a
   pod's entry in the cache; see [Pod metadata](#pod-metadata).
 

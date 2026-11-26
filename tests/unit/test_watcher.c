@@ -70,6 +70,8 @@ typedef struct {
     bool filtered;
     /* enrich.workload_metrics. */
     bool workload;
+    /* input.max_deleted_bytes; zero, the default here, keeps them all. */
+    uint64_t max_deleted_bytes;
     /* How many entries there is room for downstream, all told; what
      * room_left() answers from, and past which collect() refuses. */
     int room;
@@ -278,11 +280,8 @@ static void record_nothing_v2(const env *v)
     }
 }
 
-static void env_open(env *v, bool start_at_end)
+static watcher_config env_cfg(const env *v, bool start_at_end)
 {
-    v->cp = checkpoint_open(v->positions);
-    CHECK(v->cp != nullptr);
-
     watcher_config cfg = {
         .pods_dir          = v->pods,
         .start_at_end      = start_at_end,
@@ -296,11 +295,21 @@ static void env_open(env *v, bool start_at_end)
         .rotated_linger_ms = v->linger_ms ? v->linger_ms : 60000,
         .read_interval_ms  = v->read_interval_ms,
         .workload_metrics  = v->workload,
+        .max_deleted_bytes = v->max_deleted_bytes,
     };
     if (v->filtered) {
         cfg.accept         = verdict_now;
         cfg.routes_nowhere = unroutable_now;
     }
+    return cfg;
+}
+
+static void env_open(env *v, bool start_at_end)
+{
+    v->cp = checkpoint_open(v->positions);
+    CHECK(v->cp != nullptr);
+
+    watcher_config cfg = env_cfg(v, start_at_end);
     v->w = watcher_new(v->loop, &cfg, v->cp, collect, v);
     CHECK(v->w != nullptr);
 }
@@ -1411,6 +1420,87 @@ static uint32_t room_left(void *ud)
     return v->room > v->n ? (uint32_t)(v->room - v->n) : 0;
 }
 
+static uint64_t gauge_now(const char *name)
+{
+    return metric_get(metrics_series(metrics_define(name, METRIC_GAUGE, "", nullptr), nullptr));
+}
+
+static uint64_t counter_now(const char *name)
+{
+    return metric_get(metrics_series(metrics_define(name, METRIC_COUNTER, "", nullptr), nullptr));
+}
+
+/* A sink that takes nothing holds every file it has not finished, the
+ * kubelet's deleted ones too, and each keeps its bytes on the disk. Past
+ * max_deleted_bytes the oldest deleted file is let go -- closed, its unread
+ * bytes counted -- and the younger kept, until what is held fits; a rotated
+ * file the kubelet has not deleted costs nothing and is kept whatever its
+ * size. */
+static void test_deleted_files_past_the_budget_are_let_go(void)
+{
+    env v;
+    env_init(&v);
+    v.track             = true;
+    v.hold              = true; /* nothing is ever acknowledged */
+    v.room              = 3;    /* and no more than three are taken */
+    v.linger_ms         = 1;
+    v.max_deleted_bytes = 48 * 1024;
+
+    char second[320];
+    make_log(&v, "second", second, sizeof(second));
+    char kept[320];
+    make_log(&v, "kept", kept, sizeof(kept));
+    char line[1100];
+    memset(line, 'x', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\0';
+    const char *files[] = { v.log, second, kept };
+    /* Born apart: a filesystem's birth clock can be as coarse as a tick. */
+    append_lines(v.log, line, 1, 40); /* 44 KB, and the oldest */
+    usleep(30 * 1000);
+    append_lines(second, line, 1, 20); /* 22 KB */
+    usleep(30 * 1000);
+    append_lines(kept, line, 1, 60); /* 66 KB, and never deleted */
+    env_open(&v, false);
+    watcher_set_room(v.w, room_left, &v);
+    pump(&v);
+    int with_all_open = open_fds();
+
+    /* Two of them rotated and deleted, the first before the second; the
+     * third rotated only, and still on disk. */
+    char rotated[400];
+    for (size_t f = 0; f < 2; f++) {
+        snprintf(rotated, sizeof(rotated), "%s.20260821-120000", files[f]);
+        CHECK(rename(files[f], rotated) == 0);
+        CHECK(unlink(rotated) == 0);
+    }
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", kept);
+    CHECK(rename(kept, rotated) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+
+    uint64_t abandoned = counter_now("logagent_deleted_bytes_abandoned_total");
+    watcher_sample_gauges(v.w);
+    CHECK(counter_now("logagent_deleted_bytes_abandoned_total") > abandoned);
+    /* The oldest went, the second is what is held. */
+    CHECK(gauge_now("logagent_deleted_bytes_held") > 20 * 1024);
+    CHECK(gauge_now("logagent_deleted_bytes_held") < 24 * 1024);
+    CHECK_U64((uint64_t)open_fds(), (uint64_t)with_all_open - 1);
+
+    /* Under the budget nothing more goes. */
+    abandoned = counter_now("logagent_deleted_bytes_abandoned_total");
+    watcher_sample_gauges(v.w);
+    CHECK_U64(counter_now("logagent_deleted_bytes_abandoned_total"), abandoned);
+
+    /* A smaller budget on a reload holds from the next look. */
+    v.max_deleted_bytes  = 8 * 1024;
+    watcher_config fewer = env_cfg(&v, false);
+    watcher_reconfigure(v.w, &fewer);
+    watcher_sample_gauges(v.w);
+    CHECK_U64(gauge_now("logagent_deleted_bytes_held"), 0);
+    CHECK_U64((uint64_t)open_fds(), (uint64_t)with_all_open - 2);
+    env_done(&v);
+}
+
 static int said_by(const env *v, const char *container)
 {
     int n = 0;
@@ -1791,6 +1881,8 @@ void suite_watcher(void)
              test_the_kubelets_other_files_are_not_rotations);
     test_run("watcher/a-gone-containers-series-are-retired",
              test_a_gone_containers_series_are_retired);
+    test_run("watcher/deleted-files-past-the-budget-are-let-go",
+             test_deleted_files_past_the_budget_are_let_go);
     test_run("watcher/rotation-from-before-the-first-start",
              test_a_rotation_from_before_the_first_start_stays_unread);
     test_run("watcher/filtered-containers-rotation-is-not-drained",

@@ -2099,6 +2099,57 @@ static void scenario_loki_drops_4xx(void)
     env_done(&e);
 }
 
+/* A sink that says nothing holds a file the kubelet has deleted for as long
+ * as it says nothing, and the file keeps its bytes on the node's disk. Past
+ * input.max_deleted_bytes the agent lets it go: the bytes it had not read
+ * are counted, the gauge of what is held falls back, and it says so. */
+static void scenario_a_deleted_file_past_the_budget_is_let_go(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, IT_STUB_HANG));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  line[1024];
+    memset(line, 'y', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\0';
+    write_lines(log, 200, line);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 200ms\n"
+               "  max_deleted_bytes: 64KB\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    queue_records: 16\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1,
+                         10000));
+
+    char rotated[600];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", log);
+    CHECK(rename(log, rotated) == 0);
+    CHECK(unlink(rotated) == 0);
+
+    CHECK(it_wait_metric(e.port, "logagent_deleted_bytes_abandoned_total", 64 * 1024, 10000));
+    CHECK(it_wait_metric_below(e.port, "logagent_deleted_bytes_held", 1, 5000));
+    CHECK_U64(lines_saying(&e, "deleted with"), 1);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* The backpressure story end to end: a sink that accepts the request and then
  * says nothing at all. The queue fills, the pipeline starts refusing, the
  * tailer stops reading, and memory stops growing -- the unread bytes stay in
@@ -21376,6 +21427,8 @@ int main(int argc, char **argv)
     test_run("loki survives an interim response", scenario_loki_interim_response);
     test_run("loki respects an early rejection", scenario_loki_early_rejection);
     test_run("loki drops a 4xx", scenario_loki_drops_4xx);
+    test_run("a deleted file past the budget is let go",
+             scenario_a_deleted_file_past_the_budget_is_let_go);
     test_run("loki backpressure holds and recovers", scenario_loki_backpressure);
     test_run("loki flushes when reading stalls", scenario_loki_flushes_when_stalled);
     test_run("route with no match drops", scenario_route_no_match_drops);

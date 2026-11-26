@@ -705,6 +705,8 @@ static bool bind_input(binder *b, yaml_node *root)
                    &in->iteration_budget) ||
         !bind_duration(b, n, "rotated_linger", "input.rotated_linger", 0, 300000,
                        &in->rotated_linger_ms) ||
+        !bind_size(b, n, "max_deleted_bytes", "input.max_deleted_bytes", 0, UINT64_C(1) << 40,
+                   &in->max_deleted_bytes) ||
         !bind_u32(b, n, "max_open_files", "input.max_open_files", 1, 65536,
                   &in->max_open_files) ||
         !bind_u32(b, n, "inflight_per_file", "input.inflight_per_file", INFLIGHT_PER_FILE_MIN,
@@ -2098,6 +2100,7 @@ config *config_defaults(void)
      * file, short enough that a node rotating hundreds of files does not hold
      * hundreds of descriptors for long. */
     c->input.rotated_linger_ms = 2000;
+    c->input.max_deleted_bytes = (size_t)1 << 30;
 
     c->checkpoint.path        = "/var/lib/logagent/positions";
     c->checkpoint.interval_ms = 5000;

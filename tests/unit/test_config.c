@@ -50,6 +50,27 @@ static void test_settings_the_runtime_cannot_honour(void)
     CHECK(c != nullptr);
     config_free(c);
 
+    /* What is kept of deleted files: a gigabyte unless said, none at all
+     * when said so. */
+    c = load("input: { max_deleted_bytes: 64KB }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK_U64(c->input.max_deleted_bytes, 64u * 1024u);
+        config_free(c);
+    }
+    c = load("input: { max_deleted_bytes: 0 }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK_U64(c->input.max_deleted_bytes, 0);
+        config_free(c);
+    }
+    c = load("");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK_U64(c->input.max_deleted_bytes, 1u << 30);
+        config_free(c);
+    }
+
     /* JSON parsing reaches as far as a line may be. */
     c = load("input: { max_line_bytes: 512KB, max_record_bytes: 1MB }\n");
     CHECK(c != nullptr);

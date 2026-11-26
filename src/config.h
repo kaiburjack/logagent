@@ -279,6 +279,8 @@ typedef struct {
     size_t      read_chunk;
     size_t      max_line_bytes;
     size_t      max_record_bytes;
+    /* The most bytes of deleted files held open: see watcher.h. 0 is none. */
+    size_t      max_deleted_bytes;
     uint32_t    max_open_files;
     uint32_t    inflight_per_file;
     /* The file did not set it: it is what the sinks can have in flight. */

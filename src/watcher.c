@@ -155,6 +155,8 @@ struct watcher {
         metric *files_open;
         metric *unread_bytes;
         metric *held_rotated;
+        metric *deleted_held;
+        metric *deleted_abandoned;
         metric *files_discovered;
         metric *files_retired;
         metric *scans;
@@ -1651,6 +1653,18 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
                        "against input.max_open_files.",
                        nullptr),
         nullptr);
+    w->m.deleted_held = metrics_series(
+        metrics_define("logagent_deleted_bytes_held", METRIC_GAUGE,
+                       "Bytes of log files the kubelet has deleted that are still held open, "
+                       "because not everything in them has been delivered.",
+                       nullptr),
+        nullptr);
+    w->m.deleted_abandoned = metrics_series(
+        metrics_define("logagent_deleted_bytes_abandoned_total", METRIC_COUNTER,
+                       "Bytes of deleted log files let go unread, because the deleted files "
+                       "held open came to more than input.max_deleted_bytes.",
+                       nullptr),
+        nullptr);
     w->m.unread_bytes = metrics_series(
         metrics_define("logagent_unread_bytes", METRIC_GAUGE,
                        "Bytes written to the files being read that have not been read yet: how "
@@ -1785,6 +1799,7 @@ void watcher_reconfigure(watcher *w, const watcher_config *cfg)
     w->cfg.max_open_files    = cfg->max_open_files;
     w->cfg.iteration_budget  = cfg->iteration_budget;
     w->cfg.rotated_linger_ms = cfg->rotated_linger_ms;
+    w->cfg.max_deleted_bytes = cfg->max_deleted_bytes;
     w->cfg.workload_metrics  = cfg->workload_metrics;
     tailer_set_workload_labels(&w->t, cfg->workload_metrics);
 
@@ -1857,9 +1872,64 @@ uint64_t watcher_unread_bytes(const watcher *w)
     return unread;
 }
 
+/* The size of a file this agent holds open after the kubelet deleted it, or
+ * zero for any other. */
+static uint64_t deleted_size(const source *src)
+{
+    struct stat st;
+    if (!src->retired || src->fd < 0 || fstat(src->fd, &st) != 0 || st.st_nlink != 0)
+        return 0;
+    return (uint64_t)st.st_size;
+}
+
+/* Closes a deleted file with what was not read of it: the bytes go back to
+ * the disk now rather than when a sink comes back. What it gave already is
+ * left to be delivered; its position goes, the file being gone (see
+ * checkpoint_source()), and the reaper takes it once what it gave is done. */
+static void let_go(watcher *w, source *src, uint64_t size)
+{
+    uint64_t unread = size > src->read_offset ? size - src->read_offset : 0;
+    char     who[SOURCE_DESCRIBE_MAX];
+    log_warn("watcher: letting go of %s, deleted with %llu byte(s) unread: the deleted files "
+             "held open came to more than input.max_deleted_bytes (%llu)",
+             source_describe(src, who, sizeof(who)), (unsigned long long)unread,
+             (unsigned long long)w->cfg.max_deleted_bytes);
+    metric_add(w->m.deleted_abandoned, unread);
+    src->unlinked = true;
+    drop_file_watch(w, src);
+    close(src->fd);
+    src->fd = -1;
+}
+
+/* The bytes of deleted files held open once the oldest past the budget --
+ * the earliest born, whose lines are furthest behind -- have been let go. */
+static uint64_t deleted_within_budget(watcher *w)
+{
+    uint64_t held = 0;
+    for (uint32_t i = 0; i < w->count; i++)
+        held += deleted_size(w->sources[i]);
+    while (w->cfg.max_deleted_bytes && held > w->cfg.max_deleted_bytes) {
+        source  *oldest = nullptr;
+        uint64_t size   = 0;
+        for (uint32_t i = 0; i < w->count; i++) {
+            uint64_t n = deleted_size(w->sources[i]);
+            if (n && (!oldest || w->sources[i]->birth_ns < oldest->birth_ns)) {
+                oldest = w->sources[i];
+                size   = n;
+            }
+        }
+        if (!oldest)
+            break;
+        let_go(w, oldest, size);
+        held -= size;
+    }
+    return held;
+}
+
 void watcher_sample_gauges(watcher *w)
 {
     metric_set(w->m.unread_bytes, watcher_unread_bytes(w));
+    metric_set(w->m.deleted_held, deleted_within_budget(w));
     uint32_t held = 0;
     for (uint32_t i = 0; i < w->count; i++)
         held += w->sources[i]->retired && w->sources[i]->fd >= 0;
