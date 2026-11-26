@@ -786,6 +786,25 @@ static void test_long_field_is_cut_on_a_boundary(void)
     arena_free(&a);
 }
 
+/* logfmt names the pair its time came from, as parse.c names the member. */
+static void test_logfmt_names_the_pair_the_time_came_from(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    json_parse_config cfg = limits();
+
+    static const char LINE[] = "t=3 msg=hi";
+    parsed_line       pl     = { 0 };
+    CHECK(text_parse(TEXT_LOGFMT, &a, &cfg, LINE, sizeof(LINE) - 1, &pl));
+    CHECK(pl.has_ts);
+    CHECK(pl.ts_key != nullptr && pl.ts_val != nullptr);
+    if (pl.ts_key && pl.ts_val) {
+        CHECK_MEM(pl.ts_key, pl.ts_key_len, "t");
+        CHECK_MEM(pl.ts_val, pl.ts_val_len, "3");
+    }
+    arena_free(&a);
+}
+
 /* Copied from the logdemo pod in the development cluster, like everything
  * else in this file: Boot 3.4's default layout, application name included. */
 static void test_spring_default_layout(void)
@@ -2270,6 +2289,8 @@ void suite_text(void)
     test_run("text/logfmt-repeated-key", test_logfmt_repeated_key);
     test_run("text/logfmt-a-key-is-a-name", test_logfmt_a_key_is_a_name);
     test_run("text/long-field-cut-on-boundary", test_long_field_is_cut_on_a_boundary);
+    test_run("text/logfmt-names-the-pair-the-time-came-from",
+             test_logfmt_names_the_pair_the_time_came_from);
     test_run("text/logfmt-grafana", test_logfmt_grafana);
     test_run("text/istio-operational", test_istio_operational_line);
     test_run("text/istio-trailing-pairs",

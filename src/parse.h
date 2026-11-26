@@ -154,6 +154,15 @@ typedef struct {
     uint64_t     ts_ns;
     log_severity severity;
 
+    /* The member has_ts was read from, where a key named it -- JSON and
+     * logfmt -- so that a time the pipeline does not believe can go back on
+     * the record as the field it was. Null for a format whose time has a
+     * place in the line rather than a name. */
+    const char *ts_key;
+    const char *ts_val;
+    uint32_t    ts_key_len;
+    uint32_t    ts_val_len;
+
     /* The message. Points into `scratch` or into the caller's input, and stays
      * valid until either is reused. */
     const char *msg;

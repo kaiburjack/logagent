@@ -45,6 +45,7 @@ struct pipeline {
     bool    lc_text_needs_meta;
     bool    cfg_text_needs_meta;
     metric *overlay_matched;
+    metric *restamped;
     metric *logconfig_matched;
     metric *lc_unresolved;
 
@@ -562,6 +563,15 @@ pipeline *pipeline_new(void)
      * differently, a namespace that was renamed -- and without this the
      * difference between "the override is working" and "the override is
      * inert" is invisible from anywhere. */
+    /* A time read out of a line that is not near when the line was written:
+     * see believed_time(). */
+    p->restamped = metrics_series(
+        metrics_define("logagent_records_restamped_total", METRIC_COUNTER,
+                       "Records whose own time was more than a day from the container "
+                       "runtime's, and which carry the runtime's instead.",
+                       nullptr),
+        nullptr);
+
     p->overlay_matched = metrics_series(
         metrics_define("logagent_overlay_matched_total", METRIC_COUNTER,
                        "Records routed by a rule pushed from the control plane rather than by "
@@ -976,6 +986,43 @@ uint32_t pipeline_room(void *ud)
     return p->sink_count ? room : UINT32_MAX;
 }
 
+/* How far a time read out of a line may be from the runtime's stamp on it. */
+static constexpr uint64_t BELIEVED_NS = UINT64_C(24) * 3600 * 1000000000;
+
+/* The record's time: the one a parser read out of the line, unless it is
+ * more than a day from when the container runtime says the line was written.
+ *
+ * A parser takes whatever a time key holds. "t": 3 is the third second of
+ * 1970 to it, a number of milliseconds read as seconds is the year 50000, and
+ * an application whose clock is wrong is believed about it -- where the
+ * runtime's stamp is the node's clock, written as the line arrived. Past the
+ * window the record carries the runtime's stamp, the member goes back on it
+ * as the field it was, so nothing the line said is lost, and the record is
+ * counted. A day is wide enough for a zone written wrong, which is hours,
+ * and for a line that sat in a buffer; what is outside it is not a time this
+ * line happened at.
+ *
+ * Compared with the runtime's stamp rather than with the clock, so a backlog
+ * read days late is judged by when it was written. */
+static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e)
+{
+    if (!pl->has_ts)
+        return e->ts_ns;
+    uint64_t gap = pl->ts_ns > e->ts_ns ? pl->ts_ns - e->ts_ns : e->ts_ns - pl->ts_ns;
+    if (gap <= BELIEVED_NS)
+        return pl->ts_ns;
+    metric_inc(p->restamped);
+    if (pl->ts_key && p->cfg->json.lift_fields && pl->field_count < PARSE_MAX_FIELDS &&
+        pl->field_count < p->cfg->json.max_fields && pl->ts_val_len <= p->cfg->json.max_field_bytes) {
+        log_field *f = &pl->fields[pl->field_count++];
+        f->key       = pl->ts_key;
+        f->key_len   = pl->ts_key_len;
+        f->val       = pl->ts_val;
+        f->val_len   = pl->ts_val_len;
+    }
+    return e->ts_ns;
+}
+
 bool pipeline_emit(void *ud, const entry *e)
 {
     pipeline *p = ud;
@@ -1022,6 +1069,8 @@ bool pipeline_emit(void *ud, const entry *e)
             text_matched = pl.matched;
         }
     }
+
+    uint64_t ts_ns = believed_time(p, &pl, e);
 
     /* A record that opens the way a Go runtime dump does is the process
      * dying, whatever level nobody wrote on it -- checked against the raw
@@ -1177,7 +1226,7 @@ bool pipeline_emit(void *ud, const entry *e)
         .src         = e->src,
         .seq         = seq,
         .end_offset  = e->end_offset,
-        .ts_ns       = pl.has_ts ? pl.ts_ns : e->ts_ns,
+        .ts_ns       = ts_ns,
         .stream      = e->stream,
         .severity    = pl.severity,
         .msg         = pl.msg,

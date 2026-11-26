@@ -1413,6 +1413,75 @@ static void scenario_multiline_over_cri_partials(void)
     env_done(&e);
 }
 
+/* A time read out of a line is believed within a day of when the runtime
+ * says the line was written, and only then. "t": 3 is the third second of
+ * 1970 to the parser, a date four days on is nobody's write time: both
+ * records carry the runtime's stamp instead, the member goes back on them as
+ * the field it was, and they are counted, as is twenty-five hours on. An hour
+ * out and twenty-three and a half hours back are inside the window and are
+ * the records' times. */
+static void scenario_json_an_implausible_time_is_not_believed(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "{\"t\":3,\"msg\":\"epoch\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"time\":\"2026-08-21T10:11:12Z\",\"msg\":\"near\"}");
+    it_append_cri(log, TS, "stdout", "F", "{\"ts\":\"2026-08-25T09:00:00Z\",\"msg\":\"days\"}");
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"time\":\"2026-08-20T09:30:00Z\",\"msg\":\"yesterday\"}");
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"time\":\"2026-08-22T10:00:00Z\",\"msg\":\"tomorrow\"}");
+
+    if (expect_lines(&e, 5, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 5);
+        static const struct {
+            const char *msg, *ts, *field;
+        } want[] = {
+            { "epoch", "2026-08-21T09:00:00", "\"t\":\"3\"" },
+            { "near", "2026-08-21T10:11:12", nullptr },
+            { "days", "2026-08-21T09:00:00", "\"ts\":\"2026-08-25T09:00:00Z\"" },
+            { "yesterday", "2026-08-20T09:30:00", nullptr },
+            { "tomorrow", "2026-08-21T09:00:00", "\"time\":\"2026-08-22T10:00:00Z\"" },
+        };
+        for (size_t i = 0; i < _Countof(want); i++) {
+            const char *rec = find_message(&l, want[i].msg);
+            CHECK(rec != nullptr);
+            if (!rec)
+                continue;
+            char *ts = it_json_str(rec, "ts");
+            CHECK(ts != nullptr && strncmp(ts, want[i].ts, 19) == 0);
+            if (ts && strncmp(ts, want[i].ts, 19) != 0)
+                test_failf(__FILE__, __LINE__, "%s: ts %s, want %s", want[i].msg, ts, want[i].ts);
+            free(ts);
+            if (want[i].field)
+                CHECK(strstr(rec, want[i].field) != nullptr);
+            else
+                CHECK(strstr(rec, "\"fields\"") == nullptr);
+        }
+        it_free_lines(&l);
+    }
+    unsigned long long restamped = 0;
+    CHECK(it_metric(e.port, "logagent_records_restamped_total", &restamped));
+    CHECK_U64(restamped, 3);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_json_lifting(void)
 {
     env e;
@@ -7439,8 +7508,10 @@ static void scenario_json_lift_fields_off(void)
 
     it_append_cri(log, TS, "stdout", "F",
                   "{\"level\":\"error\",\"msg\":\"boom\",\"request_id\":\"abc\"}");
+    /* A time not believed is not put back as a field either: there are none. */
+    it_append_cri(log, TS, "stdout", "F", "{\"t\":3,\"msg\":\"epoch\"}");
 
-    if (expect_lines(&e, 1, 5000)) {
+    if (expect_lines(&e, 2, 5000)) {
         it_lines l = it_read_lines(e.out);
         char    *sev = it_json_str(l.line[0], "severity");
         char    *msg = it_json_str(l.line[0], "message");
@@ -7451,6 +7522,7 @@ static void scenario_json_lift_fields_off(void)
         CHECK(strstr(l.line[0], "request_id") == nullptr);
         free(sev);
         free(msg);
+        CHECK(l.count == 2 && strstr(l.line[1], "\"fields\"") == nullptr);
         it_free_lines(&l);
     }
 
@@ -7477,7 +7549,7 @@ static void scenario_json_custom_keys(void)
 
     it_append_cri(log, TS, "stdout", "F",
                   "{\"sev\":\"warn\",\"text\":\"disk filling\","
-                  "\"at\":\"2020-01-02T03:04:05.000000000Z\"}");
+                  "\"at\":\"2026-08-21T03:04:05.000000000Z\"}");
 
     if (expect_lines(&e, 1, 5000)) {
         it_lines l   = it_read_lines(e.out);
@@ -7488,8 +7560,8 @@ static void scenario_json_custom_keys(void)
         CHECK_STR(msg ? msg : "", "disk filling");
         /* The payload's own timestamp wins over the runtime's: the application
          * knows when the event happened, the runtime knows when it was
-         * written down. */
-        CHECK(ts && strncmp(ts, "2020-01-02T03:04:05", 19) == 0);
+         * written down -- within a day of each other, which these are. */
+        CHECK(ts && strncmp(ts, "2026-08-21T03:04:05", 19) == 0);
         free(sev);
         free(msg);
         free(ts);
@@ -21104,6 +21176,8 @@ int main(int argc, char **argv)
     test_run("multiline flush timeout", scenario_multiline_flush_timeout);
     test_run("multiline over CRI partials", scenario_multiline_over_cri_partials);
     test_run("JSON fields are lifted", scenario_json_lifting);
+    test_run("JSON: an implausible time is not believed",
+             scenario_json_an_implausible_time_is_not_believed);
     test_run("json lift_fields off", scenario_json_lift_fields_off);
     test_run("json custom keys", scenario_json_custom_keys);
     test_run("json field caps", scenario_json_field_caps);

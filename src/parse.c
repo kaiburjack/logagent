@@ -309,9 +309,13 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
             /* Zero is an unset field, not the first instant of 1970: the
              * runtime's own stamp is the one the destination will accept. */
             if (ts_from_scalar(&v, &ns) && ns != 0) {
-                ts_rank     = tr;
-                out->ts_ns  = ns;
-                out->has_ts = true;
+                ts_rank         = tr;
+                out->ts_ns      = ns;
+                out->has_ts     = true;
+                out->ts_key     = key;
+                out->ts_key_len = (uint32_t)key_len;
+                out->ts_val     = v.s;
+                out->ts_val_len = (uint32_t)v.len;
             }
         }
 

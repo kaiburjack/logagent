@@ -289,9 +289,13 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
             /* Zero is an unset field, not the first instant of 1970 -- the
              * same reading parse.c gives it. */
             if (parse_ts_from_text(val, val_len, &ns) && ns != 0) {
-                ts_rank     = tr;
-                out->ts_ns  = ns;
-                out->has_ts = true;
+                ts_rank         = tr;
+                out->ts_ns      = ns;
+                out->has_ts     = true;
+                out->ts_key     = key;
+                out->ts_key_len = (uint32_t)key_len;
+                out->ts_val     = val;
+                out->ts_val_len = (uint32_t)val_len;
                 continue;
             }
         }

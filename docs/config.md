@@ -2327,6 +2327,16 @@ field. Severity understands the spellings that occur in the wild: names (`warn`,
 `err`, `critical`, `panic`), syslog's `0`–`7`, bunyan and pino's `10`–`60`, and Cloud Logging's
 hundreds. Anything else leaves the severity unset rather than guessing `INFO`.
 
+**A time is believed within a day of the runtime's.** The CRI stamp is the node's
+clock as the line arrived, and a time read out of the line — JSON's or logfmt's time
+keys, or a text format's own clock — is the record's only while it is within 24 hours
+of it either way: wide enough for a zone written wrong and for a line that sat in a
+buffer. `"t": 3` is the third second of 1970 to a parser, and milliseconds written
+where seconds were meant are the year 50000; such a record keeps the CRI stamp, the
+member goes back on it as the field it was (when fields are lifted), and it is counted
+in `logagent_records_restamped_total`. The comparison is with the line's own CRI stamp,
+not with the clock, so a backlog read days late is judged by when it was written.
+
 A line that is not JSON passes through untouched, and that path stays cheap — one character
 decides it before the parser is entered.
 

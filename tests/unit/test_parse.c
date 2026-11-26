@@ -80,6 +80,34 @@ static void test_lifts_message_severity_time(void)
     CHECK_U64(pl.field_count, 0);
 }
 
+/* The member a time was read from is named, as it was written, so that the
+ * pipeline can give it back as a field when it does not believe the time;
+ * the one that won is named when several were candidates. */
+static void test_names_the_member_the_time_came_from(void)
+{
+    setup();
+    parsed_line pl;
+    CHECK(run("{\"t\":3,\"msg\":\"x\"}", &pl));
+    CHECK(pl.has_ts);
+    CHECK_U64(pl.ts_ns, 3000000000ULL);
+    CHECK(pl.ts_key != nullptr && pl.ts_val != nullptr);
+    if (pl.ts_key && pl.ts_val) {
+        CHECK_MEM(pl.ts_key, pl.ts_key_len, "t");
+        CHECK_MEM(pl.ts_val, pl.ts_val_len, "3");
+    }
+
+    CHECK(run("{\"ts\":\"2026-08-21T09:00:00Z\",\"time\":\"2026-08-21T10:00:00Z\"}", &pl));
+    CHECK(pl.ts_key != nullptr && pl.ts_val != nullptr);
+    if (pl.ts_key && pl.ts_val) {
+        CHECK_MEM(pl.ts_key, pl.ts_key_len, "time");
+        CHECK_MEM(pl.ts_val, pl.ts_val_len, "2026-08-21T10:00:00Z");
+    }
+
+    CHECK(run("{\"msg\":\"no time\"}", &pl));
+    CHECK(!pl.has_ts);
+    CHECK(pl.ts_key == nullptr);
+}
+
 /* Priority is the order the keys are configured in, not the order the
  * application happened to serialise them in. */
 static void test_key_priority(void)
@@ -705,6 +733,7 @@ void suite_parse(void)
     test_run("parse/severity-from-fields", test_severity_from_fields);
     test_run("parse/not-an-object", test_not_an_object);
     test_run("parse/lifts-core-keys", test_lifts_message_severity_time);
+    test_run("parse/names-the-member-the-time-came-from", test_names_the_member_the_time_came_from);
     test_run("parse/key-priority", test_key_priority);
     test_run("parse/numeric-timestamps", test_numeric_timestamps);
     test_run("parse/numeric-timestamp-overflow", test_numeric_timestamp_overflow);
