@@ -29,6 +29,7 @@ typedef struct {
     bool reassembled[SINK_MAX];
     bool joined[SINK_MAX];
     uint64_t ts_ns[SINK_MAX];
+    uint64_t end[SINK_MAX]; /* end_offset */
     int  n;
     int  refuse; /* refuse this many emits first, like a full queue */
 } sink;
@@ -51,6 +52,7 @@ static bool collect(void *ud, const entry *e)
     s->reassembled[s->n] = e->reassembled;
     s->joined[s->n]      = e->joined;
     s->ts_ns[s->n]       = e->ts_ns;
+    s->end[s->n]         = e->end_offset;
     s->n++;
     return true;
 }
@@ -625,6 +627,106 @@ static void test_node_error_dump_is_one_record(void)
 /* max_lines: 1 means every group closes at its opening line; the cap holds
  * from the first line, not one line late. And a group of one closed by its
  * cap is not a cut -- each line ships whole -- so the counter stays put. */
+/* A line longer than max_line_bytes is cut wherever it is found. Whether its
+ * newline has come yet is a matter of where a read happened to end: a long
+ * line read whole in one go is the same line as one read in two, and shipping
+ * it uncut because it fitted in a read made the cap a cap on reads. */
+static void test_a_long_line_read_whole_is_cut(void)
+{
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, nullptr); /* lines of 256 at most, reads of 4096 */
+
+    char text[2048];
+    int  n = snprintf(text, sizeof(text), TS " stdout F ");
+    memset(text + n, 'a', 1000);
+    n += 1000;
+    n += snprintf(text + n, sizeof(text) - (size_t)n, "\n" TS " stdout F next\n");
+    source *src = feed(&t, text);
+
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK(s.truncated[0]);
+    CHECK(s.msg_len[0] < 256);
+    /* And it ends where the line does: acknowledged, the position is past
+     * all of it, and nothing of its rest is read again as a line. */
+    CHECK_U64(s.end[0], strlen(TS " stdout F ") + 1000 + 1);
+    CHECK_STR(s.msg[1], "next");
+    CHECK(!s.truncated[1]);
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* An empty line opens a group as any other line does, and the lines that
+ * continue it are classified against it. Its text is nothing -- which, for a
+ * buffer that had never held anything, was no buffer at all, and the
+ * classifier took a missing first line for "no group open": what followed
+ * began a record of its own in a file's first group and joined it in any
+ * later one. */
+static void test_an_empty_first_line_is_a_group_like_any_other(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+
+    /* As the file's first group, and again after another. */
+    source *src = feed(&t, TS " stdout F \n" TS " stdout F   indented\n" TS " stdout F head\n" TS
+                           " stdout F   cont\n" TS " stdout F \n" TS " stdout F   again\n" TS
+                           " stdout F last\n");
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 4);
+    CHECK_STR(s.msg[0], "\n  indented");
+    CHECK_STR(s.msg[1], "head\n  cont");
+    CHECK_STR(s.msg[2], "\n  again");
+    CHECK_STR(s.msg[3], "last");
+    source_release(src);
+    tailer_free(&t);
+}
+
+/* The rest of a line cut at max_line_bytes is settled when its newline comes:
+ * acknowledged, so that a restart does not read it as lines of its own. But
+ * the cut head may have gone into a group that is still open, and settling
+ * past that group's first line moves the position over lines nothing has
+ * shipped yet -- a restart before the group's flush would lose them. The
+ * position stays at the open group's start, as it does at an open fragment. */
+static void test_a_discarded_tail_does_not_settle_past_an_open_group(void)
+{
+    multiline_rule r   = multiline_rule_defaults();
+    r.mode             = ML_INDENTED;
+    r.flush_timeout_ms = 60000;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+
+    char text[1024];
+    int  n = snprintf(text, sizeof(text), TS " stdout F head\n" TS " stdout F   ");
+    memset(text + n, 'x', 300); /* the newline has not come yet */
+    text[n + 300] = '\0';
+    char    path[64];
+    source *src = feed_file(&t, text, path);
+    CHECK_U64((uint64_t)s.n, 0);
+
+    char rest[64];
+    memset(rest, 'x', 50);
+    rest[50] = '\n';
+    int fd   = open(path, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    CHECK(write(fd, rest, 51) == 51);
+    close(fd);
+    pump_dry(&t, src);
+
+    CHECK_U64((uint64_t)s.n, 0);      /* the group is still open */
+    CHECK_U64(src->safe_offset, 0);   /* and its first line is still owed */
+
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK(s.truncated[0]);
+    unlink(path);
+    source_release(src);
+    tailer_free(&t);
+}
+
 static void test_group_capped_at_its_first_line(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -988,6 +1090,11 @@ void suite_tailer(void)
     test_run("tailer/auto-go-panic", test_auto_locks_go_on_a_panic_head);
     test_run("tailer/auto-timestamp-outranks-panic", test_auto_timestamp_outranks_a_later_panic);
     test_run("tailer/node-dump-one-record", test_node_error_dump_is_one_record);
+    test_run("tailer/a-long-line-read-whole-is-cut", test_a_long_line_read_whole_is_cut);
+    test_run("tailer/an-empty-first-line-is-a-group-like-any-other",
+             test_an_empty_first_line_is_a_group_like_any_other);
+    test_run("tailer/a-discarded-tail-does-not-settle-past-an-open-group",
+             test_a_discarded_tail_does_not_settle_past_an_open_group);
     test_run("tailer/cap-from-first-line", test_group_capped_at_its_first_line);
     test_run("tailer/record-cap-holds-across-a-group", test_record_cap_holds_across_a_group);
     test_run("tailer/refused-line-once", test_refused_line_arrives_exactly_once);

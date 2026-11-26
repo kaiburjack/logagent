@@ -239,9 +239,10 @@ static bool flush_group(tailer *t, source *src)
         return true;
 
     entry e = {
-        .src         = src,
-        .ts_ns       = src->join_ts_ns,
-        .end_offset  = src->join_end_offset,
+        .src          = src,
+        .ts_ns        = src->join_ts_ns,
+        .start_offset = src->join_start_offset,
+        .end_offset   = src->join_end_offset,
         .stream      = src->join_stream,
         .msg         = src->joined.p,
         .msg_len     = src->joined.len,
@@ -269,8 +270,9 @@ static bool group_open(source *src, const entry *e)
     if (buf_append(&src->joined, e->msg, e->msg_len) != 0)
         return false;
 
-    src->join_first_len   = e->msg_len;
-    src->join_ts_ns       = e->ts_ns;
+    src->join_first_len    = e->msg_len;
+    src->join_start_offset = e->start_offset;
+    src->join_ts_ns        = e->ts_ns;
     src->join_end_offset  = e->end_offset;
     src->join_stream      = e->stream;
     src->join_lines       = 1;
@@ -403,9 +405,11 @@ static bool deliver(tailer *t, source *src, entry *e)
         eff.mode = mode;
         use      = &eff;
     }
-    multiline_action act =
-        multiline_classify(use, src->join_active ? src->joined.p : nullptr, src->join_first_len,
-                           e->msg, e->msg_len);
+    /* An open group whose first line is empty has nothing in its buffer --
+     * no allocation, if it never held anything -- and is still open: what
+     * follows is classified against an empty first line, not against none. */
+    const char *first = src->join_active ? (src->joined.len ? src->joined.p : "") : nullptr;
+    multiline_action act = multiline_classify(use, first, src->join_first_len, e->msg, e->msg_len);
 
     if (act == ML_START) {
         if (!flush_group(t, src))
@@ -553,10 +557,13 @@ size_t tailer_share(const tailer *t, const source *src, uint32_t among)
     return (size_t)lines * mean_line_bytes(src);
 }
 
-static bool handle_line(tailer *t, source *src, const char *line, size_t len, uint64_t end_offset,
-                        bool cut)
+/* One physical line, `len` bytes of it at `line`, which began at file offset
+ * `start` and was consumed up to `end_offset`: its newline, or where it was
+ * cut. `cut` says it is the head of a longer line. */
+static bool handle_line(tailer *t, source *src, const char *line, size_t len, uint64_t start,
+                        uint64_t end_offset, bool cut)
 {
-    entry e = { .src = src, .end_offset = end_offset, .truncated = cut };
+    entry e = { .src = src, .start_offset = start, .end_offset = end_offset, .truncated = cut };
 
     cri_line cl;
     if (!cri_parse(line, len, &cl)) {
@@ -591,9 +598,7 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
             src->partial_active[pi]    = true;
             src->partial_ts_ns[pi]     = cl.ts_ns;
             src->partial_truncated[pi] = false;
-            /* A whole line ends with its newline; a cut one ends where the
-             * cut was made, so end_offset is len past its start exactly. */
-            src->partial_start[pi] = end_offset - len - (cut ? 0 : 1);
+            src->partial_start[pi]     = start;
             buf_reset(&src->partial[pi]);
         }
         /* A fragment the caller cut short leaves bytes missing from the
@@ -614,12 +619,13 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
         if (!partial_append(t, src, pi, cl.msg, cl.msg_len))
             return false;
 
-        e.ts_ns       = src->partial_ts_ns[pi];
-        e.stream      = cl.stream;
-        e.msg         = src->partial[pi].p;
-        e.msg_len     = src->partial[pi].len;
-        e.truncated   = src->partial_truncated[pi] || cut;
-        e.reassembled = true;
+        e.ts_ns        = src->partial_ts_ns[pi];
+        e.start_offset = src->partial_start[pi];
+        e.stream       = cl.stream;
+        e.msg          = src->partial[pi].p;
+        e.msg_len      = src->partial[pi].len;
+        e.truncated    = src->partial_truncated[pi] || cut;
+        e.reassembled  = true;
 
         /* Open through the emit: this entry carries the fragment, so its
          * start must not hold the checkpoint back, and emit_entry is told
@@ -664,13 +670,17 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
  * purpose are acknowledged everywhere else, and it keeps them in order
  * behind the record they follow. False when the ring has no room: the
  * caller leaves the span unconsumed and comes back. A fragment still open
- * on either stream holds the position back here as it does for an entry. */
+ * on either stream holds the position back here as it does for an entry,
+ * and so does a multiline group still open: the head of the cut line may be
+ * in it, and its lines are consumed and shipped by nothing yet. */
 static bool settle_discarded(source *src, uint64_t end)
 {
     uint64_t safe = end;
     for (int pi = 0; pi < 2; pi++)
         if (src->partial_active[pi] && src->partial_start[pi] < safe)
             safe = src->partial_start[pi];
+    if (src->join_active && src->join_start_offset < safe)
+        safe = src->join_start_offset;
     uint64_t seq;
     if (!source_track(src, safe, &seq))
         return false;
@@ -712,8 +722,8 @@ static bool split_lines(tailer *t, source *src, const char *base, size_t len, ui
              * the buffer without bound, so cut it here and discard the rest of
              * the line when the newline eventually shows up. */
             if (!src->skipping && remaining > t->max_line_bytes) {
-                if (!handle_line(t, src, p, t->max_line_bytes, at + off + t->max_line_bytes,
-                                 true)) {
+                if (!handle_line(t, src, p, t->max_line_bytes, at + off,
+                                 at + off + t->max_line_bytes, true)) {
                     ok = false;
                     break;
                 }
@@ -738,7 +748,13 @@ static bool split_lines(tailer *t, source *src, const char *base, size_t len, ui
             continue;
         }
 
-        if (!handle_line(t, src, p, line_len, at + off + consumed, false)) {
+        /* Longer than the cap and here whole, newline and all: the head is
+         * the entry and the rest goes with it, ended where the line ends. It
+         * is the same line as one whose newline came in a later read, and is
+         * cut the same. */
+        bool   cut  = line_len > t->max_line_bytes;
+        size_t keep = cut ? t->max_line_bytes : line_len;
+        if (!handle_line(t, src, p, keep, at + off, at + off + consumed, cut)) {
             ok = false;
             break;
         }
@@ -1049,7 +1065,8 @@ bool tailer_flush(tailer *t, source *src)
             return false;
         src->skipping = false;
         if (src->pending.len > 0) {
-            if (!handle_line(t, src, src->pending.p, src->pending.len, src->read_offset, true))
+            if (!handle_line(t, src, src->pending.p, src->pending.len,
+                             src->read_offset - src->pending.len, src->read_offset, true))
                 return false;
             buf_reset(&src->pending);
         }

@@ -39,7 +39,8 @@
 typedef struct {
     source     *src;
     uint64_t    ts_ns;
-    uint64_t    end_offset; /* file offset just past the last byte of the entry */
+    uint64_t    start_offset; /* file offset of the entry's first byte */
+    uint64_t    end_offset;   /* file offset just past the last byte of the entry */
     /* How far the checkpoint may advance once this entry is acknowledged:
      * end_offset, unless a partial line on the other stream opened before it
      * and is still being assembled -- those bytes have been consumed from the

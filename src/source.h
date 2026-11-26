@@ -233,6 +233,7 @@ struct source {
      * rule classifies subsequent lines against. */
     buf        joined;
     size_t     join_first_len;
+    uint64_t   join_start_offset; /* where the group's first line begins in the file */
     uint64_t   join_ts_ns;
     uint64_t   join_end_offset;
     uint64_t   join_deadline_ms;
