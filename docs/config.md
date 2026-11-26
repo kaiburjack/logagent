@@ -676,6 +676,21 @@ it just does not open a stream of its own.
 `pod` is deliberately not in the default: a pod name changes on every rollout,
 and indexing it means a new stream per deploy, forever.
 
+**A stream is shared across nodes.** With the default labels every replica of an
+application writes to one stream, `{app, container}`, whichever node it runs on,
+and so every agent that collects one of them writes to it too. Loki takes a
+stream's entries out of order only within a window behind the newest entry it
+holds — half of its `max_chunk_age`, an hour by default — and refuses anything
+older with a `400` ("entry too far behind"), which the agent drops like any other
+refusal and counts in `logagent_sink_dropped_total`. Agents that keep up never meet
+it. One that falls more than the window behind while the others go on writing —
+catching up after an outage only it saw, or on a node that was down — has the part
+of its backlog older than that refused. Adding `node` to `labels` gives each node
+streams of its own, at the price of one stream per node for every combination;
+raising Loki's `max_chunk_age` widens the window. The default stays as it is,
+because the shared stream is what makes `{app="checkout"}` one stream rather than
+one per node.
+
 `labels` accepts a closed set rather than anything you like:
 
 | | from |
@@ -1959,6 +1974,16 @@ token crosses the pod network in the clear on every subscription; a NetworkPolic
 the port to the agents, such as `deploy/dev/controlplane-networkpolicy.yaml`, is what stands
 between it and anything else on the network. Without it the endpoint accepts
 anyone who can reach the port, and reaching it is enough to be told which pods run where.
+
+**The agents do not authenticate the control plane in turn.** Whatever answers on the
+address they are given is taken for it, and what it pushes is applied: the overrides, the
+compiled LogConfig rules — what is collected, how it is parsed and joined, which of the
+configured sinks it goes to and what is dropped — and the pod metadata records are enriched
+with. It cannot add a destination: a route names sinks, and the sinks are only ever the
+agent's own configuration. It can drop or misfile what the agents collect, and label records
+with pods that are not theirs. What stands in the way is who can make something answer on
+that address — RBAC on Services, EndpointSlices and pods carrying the control plane's labels
+in its namespace — and the same NetworkPolicy, which keeps the pod network between the two.
 
 **`max_subscribers` × `subscriber_buffer` is a memory number, not just a capacity one.** It is
 what an entirely unresponsive fleet can cost this process: four hundred nodes at the default
