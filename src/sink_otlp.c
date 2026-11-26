@@ -1092,9 +1092,10 @@ static bool batch_halved(otlp_sink *os, const char *why)
 static void record_too_large(otlp_sink *os, const char *why)
 {
     char who[SOURCE_DESCRIBE_MAX];
-    log_error("sink %s: a record from %s was refused as too large on its own (%s); it is "
-              "dropped",
-              os->base.name, source_describe(os->recs[0]->src, who, sizeof who), why);
+    sink_refused(&os->base, loop_now_ms(os->loop), os->rec_count,
+                 "sink %s: a record from %s was refused as too large on its own (%s); it is "
+                 "dropped",
+                 os->base.name, source_describe(os->recs[0]->src, who, sizeof who), why);
     sink_dropped(&os->base, SINK_DROP_TOO_LARGE, os->rec_count);
     batch_release(os);
     os->state   = OTLP_IDLE;
@@ -1122,8 +1123,9 @@ static bool grpc_says_too_large(const grpc_response *r)
 
 static void batch_refused(otlp_sink *os, const char *why)
 {
-    log_error("sink %s: the receiver refused %u record(s): %s", os->base.name, os->rec_count,
-              why);
+    sink_refused(&os->base, loop_now_ms(os->loop), os->rec_count,
+                 "sink %s: the receiver refused %u record(s): %s", os->base.name, os->rec_count,
+                 why);
     sink_dropped(&os->base, SINK_DROP_REJECTED, os->rec_count);
     batch_release(os);
     os->state   = OTLP_IDLE;

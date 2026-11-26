@@ -1019,9 +1019,10 @@ static void es_done(void *ud, const http_response *r)
         if (out.dropped) {
             metric_inc(es->base.m.errors);
             sink_dropped(&es->base, SINK_DROP_REJECTED, out.dropped);
-            log_error("sink %s: Elasticsearch refused %u of %u document(s) for good, the first "
-                      "with status %d (%s); they are lost",
-                      es->base.name, out.dropped, encoded, out.first_status, out.first_type);
+            sink_refused(&es->base, now, out.dropped,
+                         "sink %s: Elasticsearch refused %u of %u document(s) for good, the "
+                         "first with status %d (%s); they are lost",
+                         es->base.name, out.dropped, encoded, out.first_status, out.first_type);
         }
         es->auth_complained = false;
 
@@ -1160,8 +1161,9 @@ static void es_done(void *ud, const http_response *r)
         r->ok && r->status >= 400 && r->status < 500 && r->status != 429 && r->status != 408;
     if (permanent) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
-        log_error("sink %s: Elasticsearch rejected %u document(s) with HTTP %d%s: %.*s",
-                  es->base.name, es->enc_count, r->status, rejection_hint(es, r), n, r->body);
+        sink_refused(&es->base, loop_now_ms(es->loop), es->enc_count,
+                     "sink %s: Elasticsearch rejected %u document(s) with HTTP %d%s: %.*s",
+                     es->base.name, es->enc_count, r->status, rejection_hint(es, r), n, r->body);
         sink_dropped(&es->base, r->status == 413 ? SINK_DROP_TOO_LARGE : SINK_DROP_REJECTED,
                      es->enc_count);
         batch_settled(es, nullptr);

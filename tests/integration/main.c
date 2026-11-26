@@ -2057,7 +2057,8 @@ static void scenario_loki_retries_5xx(void)
 
 /* 400 is the server saying "never". Retrying would fail identically forever
  * and block everything behind it, so the batch is dropped and counted -- and
- * the agent carries on with the next one. */
+ * the agent carries on with the next one, saying so once a minute however
+ * many there are. */
 static void scenario_loki_drops_4xx(void)
 {
     env e;
@@ -2068,7 +2069,7 @@ static void scenario_loki_drops_4xx(void)
     CHECK(it_stub_start(&stub, port, e.root, 400));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    loki_config(&e, port, "");
+    loki_config(&e, port, "    batch_entries: 5\n");
     env_start_config(&e);
 
     write_lines(log, 3, "this one is unacceptable");
@@ -2079,6 +2080,13 @@ static void scenario_loki_drops_4xx(void)
     unsigned long long sent = 0;
     it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent);
     CHECK_U64(sent, 0);
+
+    /* A backlog Loki will not take is refused a push at a time, and said
+     * once: one line for the minute, not one for every push. */
+    write_lines(log, 60, "so is this backlog");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"}",
+                         63, 10000));
+    CHECK_U64(lines_saying(&e, "Loki refused some or all"), 1);
 
     /* Still alive, still reading, and the next batch goes through. */
     it_stub_respond(&stub, 204);
@@ -18240,6 +18248,73 @@ static void otlp_config(env *e, int stub_port, const char *extra)
                stub_port, extra);
 }
 
+/* Every sink says a refused push once a minute, however many it drops: a
+ * destination that refuses a backlog push by push, with the line each sink
+ * writes for it said once and the rest counted. */
+typedef enum { REFUSAL_ES, REFUSAL_OTLP, REFUSAL_GCP } refusal_sink;
+
+static void refusal_case(refusal_sink which)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+
+    it_stub     stub;
+    gcp_stubs   g;
+    const char *name, *says;
+    if (which == REFUSAL_GCP) {
+        gcp_stubs_start(&g, &e, 400);
+        gcp_config(&e, &g, "    batch_entries: 5\n");
+        name = "gcp";
+        says = "Cloud Logging rejected";
+    } else {
+        char dir[320];
+        snprintf(dir, sizeof(dir), "%s/stub", e.root);
+        CHECK(it_mkdirs(dir) == 0);
+        int port = g_next_port++;
+        CHECK(it_stub_start(&stub, port, dir, 400));
+        if (which == REFUSAL_ES) {
+            es_config(&e, port,
+                      "    index: logs\n    batch_entries: 5\n    batch_timeout: 100ms\n");
+            name = "es";
+            says = "Elasticsearch rejected";
+        } else {
+            otlp_config(&e, port, "    batch_entries: 5\n    batch_timeout: 100ms\n");
+            name = "otlp";
+            says = "the receiver refused";
+        }
+    }
+    env_start_config(&e);
+    write_lines(log, 40, "refused");
+
+    char dropped[96];
+    snprintf(dropped, sizeof(dropped), "logagent_sink_dropped_total{sink=\"%s\",reason=\"rejected\"}",
+             name);
+    CHECK(it_wait_metric(e.port, dropped, 40, 15000));
+    CHECK_U64(lines_saying(&e, says), 1);
+
+    env_stop(&e);
+    if (which == REFUSAL_GCP)
+        gcp_stubs_stop(&g);
+    else
+        it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_refusals_es(void)
+{
+    refusal_case(REFUSAL_ES);
+}
+static void scenario_refusals_otlp(void)
+{
+    refusal_case(REFUSAL_OTLP);
+}
+static void scenario_refusals_gcp(void)
+{
+    refusal_case(REFUSAL_GCP);
+}
+
 /* The happy path over OTLP/HTTP, and the shape of the message: one group for
  * one file, the semantic-convention names where they belong, and the body. */
 static void scenario_otlp_delivers(void)
@@ -21231,6 +21306,9 @@ int main(int argc, char **argv)
     test_run("otlp sink gzips", scenario_otlp_gzip);
     test_run("otlp sink promotes trace ids", scenario_otlp_trace_ids);
     test_run("otlp sink body message", scenario_otlp_body_message);
+    test_run("refusals said once a minute: elasticsearch", scenario_refusals_es);
+    test_run("refusals said once a minute: otlp", scenario_refusals_otlp);
+    test_run("refusals said once a minute: cloud logging", scenario_refusals_gcp);
     test_run("otlp sink partial success", scenario_otlp_partial_success);
     test_run("otlp sink status policy", scenario_otlp_status_policy);
     test_run("otlp sink holds a 401 with literal headers",

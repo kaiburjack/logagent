@@ -2106,13 +2106,15 @@ static void gcp_done(void *ud, const http_response *r)
     if (permanent || unread) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         if (unread)
-            log_error("sink %s: Cloud Logging rejected entr(ies) of a batch of %u with HTTP %d "
-                      "and an answer too long to read (%s); all %u are counted as refused",
-                      gs->base.name, gs->enc_count, r->status, why, gs->enc_count);
+            sink_refused(&gs->base, loop_now_ms(gs->loop), gs->enc_count,
+                         "sink %s: Cloud Logging rejected entr(ies) of a batch of %u with HTTP "
+                         "%d and an answer too long to read (%s); all %u are counted as refused",
+                         gs->base.name, gs->enc_count, r->status, why, gs->enc_count);
         else
-            log_error("sink %s: Cloud Logging rejected %u entr(ies) with HTTP %d%s: %.*s",
-                      gs->base.name, gs->enc_count, r->status, rejection_hint(gs, r), n,
-                      r->body);
+            sink_refused(&gs->base, loop_now_ms(gs->loop), gs->enc_count,
+                         "sink %s: Cloud Logging rejected %u entr(ies) with HTTP %d%s: %.*s",
+                         gs->base.name, gs->enc_count, r->status, rejection_hint(gs, r), n,
+                         r->body);
         sink_dropped(&gs->base, SINK_DROP_REJECTED, gs->enc_count);
         batch_settled(gs);
         gs->state   = GCP_IDLE;
@@ -2275,12 +2277,13 @@ static void grpc_done(void *ud, const grpc_response *r)
     bool permanent = r->ok && !grpc_code_retryable(r->code);
 
     if (permanent) {
-        log_error("sink %s: Cloud Logging refused %u entr(ies) with %s: %s%s%s", gs->base.name,
-                  gs->enc_count, grpc_code_name(r->code), r->message,
-                  grpc_rejection_hint(r->code),
-                  r->details_lost ? " (it said which, in more than could be read: all are "
-                                    "counted as refused)"
-                                  : "");
+        sink_refused(&gs->base, loop_now_ms(gs->loop), gs->enc_count,
+                     "sink %s: Cloud Logging refused %u entr(ies) with %s: %s%s%s", gs->base.name,
+                     gs->enc_count, grpc_code_name(r->code), r->message,
+                     grpc_rejection_hint(r->code),
+                     r->details_lost ? " (it said which, in more than could be read: all are "
+                                       "counted as refused)"
+                                     : "");
         sink_dropped(&gs->base, SINK_DROP_REJECTED, gs->enc_count);
         batch_settled(gs);
         gs->state   = GCP_IDLE;

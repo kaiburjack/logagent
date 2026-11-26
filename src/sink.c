@@ -1,5 +1,7 @@
 #include "sink.h"
 
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "log.h"
@@ -96,8 +98,42 @@ bool sink_submit(sink *s, record *r)
     return true;
 }
 
+/* How often a refusal is said in full: see sink_refused(). */
+static constexpr uint64_t SINK_REFUSALS_EVERY_MS = 60000;
+
+static void refusals_told(sink *s)
+{
+    if (s->refused.pushes)
+        log_error("sink %s: %u more push(es) refused for good since, %llu record(s) in all",
+                  s->name, s->refused.pushes, (unsigned long long)s->refused.records);
+    s->refused.pushes  = 0;
+    s->refused.records = 0;
+}
+
+void sink_refused(sink *s, uint64_t now_ms, uint64_t records, const char *fmt, ...)
+{
+    if (s->refused.said && now_ms - s->refused.said_ms < SINK_REFUSALS_EVERY_MS) {
+        s->refused.pushes++;
+        s->refused.records += records;
+        return;
+    }
+    refusals_told(s);
+    char    line[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    log_error("%s", line);
+    s->refused.said    = true;
+    s->refused.said_ms = now_ms;
+}
+
 bool sink_tick(sink *s, uint64_t now_ms)
 {
+    /* The count of a spell that has ended, which no full line is coming to
+     * carry. */
+    if (s->refused.pushes && now_ms - s->refused.said_ms >= SINK_REFUSALS_EVERY_MS)
+        refusals_told(s);
     return s->vt->tick ? s->vt->tick(s, now_ms) : false;
 }
 

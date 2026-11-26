@@ -1326,8 +1326,9 @@ static void loki_done(void *ud, const http_response *r)
          * too far behind, too large -- ingests the rest, and still answers
          * 400, so the count here is what was refused a second try, not what
          * was lost. */
-        log_error("sink %s: Loki refused some or all of %u record(s) with HTTP %d%s: %.*s",
-                  ls->base.name, ls->send_count, r->status, rejection_hint(ls, r), n, r->body);
+        sink_refused(&ls->base, loop_now_ms(ls->loop), ls->send_count,
+                     "sink %s: Loki refused some or all of %u record(s) with HTTP %d%s: %.*s",
+                     ls->base.name, ls->send_count, r->status, rejection_hint(ls, r), n, r->body);
         sink_dropped(&ls->base, too_large ? SINK_DROP_TOO_LARGE : SINK_DROP_REJECTED,
                      ls->send_count);
         batch_settle(ls, ls->send_count);

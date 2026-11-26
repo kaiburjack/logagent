@@ -107,6 +107,43 @@ static void test_a_drop_is_counted_under_its_reason(void)
     teardown();
 }
 
+/* A refusal is said in full once a minute, and counted in between: the first
+ * at once, the ones in the minute after it counted, the first after the
+ * minute said again -- and the count of a spell that ends is said by the
+ * tick once its minute is up, and only once. */
+static void test_refusals_are_said_once_a_minute(void)
+{
+    setup();
+    sink s;
+    memset(&s, 0, sizeof s);
+    CHECK(sink_init(&s, "loki", &inert, 8, 1u << 20));
+
+    sink_refused(&s, 1000, 10, "sink %s: refused %d", s.name, 1);
+    CHECK(s.refused.said);
+    CHECK_U64(s.refused.pushes, 0);
+    for (unsigned i = 0; i < 40; i++)
+        sink_refused(&s, 1000 + 1000 * i, 10, "sink %s: refused %d", s.name, 2);
+    CHECK_U64(s.refused.pushes, 40);
+    CHECK_U64(s.refused.records, 400);
+
+    /* Past the minute: said in full, the count before it. */
+    sink_refused(&s, 61000, 10, "sink %s: refused %d", s.name, 3);
+    CHECK_U64(s.refused.pushes, 0);
+    CHECK_U64(s.refused.said_ms, 61000);
+
+    /* A spell that ends: counted, then told by the tick after its minute. */
+    sink_refused(&s, 62000, 7, "sink %s: refused %d", s.name, 4);
+    CHECK_U64(s.refused.pushes, 1);
+    sink_tick(&s, 100000);
+    CHECK_U64(s.refused.pushes, 1);
+    sink_tick(&s, 121000);
+    CHECK_U64(s.refused.pushes, 0);
+    CHECK_U64(s.refused.records, 0);
+
+    sink_destroy(&s);
+    teardown();
+}
+
 /* Two sinks with the same reason are two series, not one shared counter. */
 static void test_reasons_are_per_sink(void)
 {
@@ -365,6 +402,7 @@ void suite_sink(void)
     test_run("sink/teardown-does-not-acknowledge-what-was-set-aside",
              test_teardown_does_not_acknowledge_what_was_set_aside);
     test_run("sink/every-reason-exposed-from-the-start", test_every_reason_is_exposed_from_the_start);
+    test_run("sink/refusals-are-said-once-a-minute", test_refusals_are_said_once_a_minute);
     test_run("sink/drop-counted-under-its-reason", test_a_drop_is_counted_under_its_reason);
     test_run("sink/reasons-are-per-sink", test_reasons_are_per_sink);
     test_run("sink/teardown-counts-shutdown", test_records_queued_at_teardown_count_as_shutdown);

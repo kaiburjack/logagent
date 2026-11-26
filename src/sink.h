@@ -99,6 +99,15 @@ struct sink {
     /* Nothing to send, and since when: see sink_rest_left(). */
     bool     resting;
     uint64_t resting_since_ms;
+
+    /* The refusals sink_refused() has counted and not said, and when it last
+     * said one in full. */
+    struct {
+        bool     said;
+        uint64_t said_ms;
+        uint32_t pushes;
+        uint64_t records;
+    } refused;
 };
 
 /* A sink keeps room for its next batch -- twice the size of the last one --
@@ -133,6 +142,17 @@ static inline void sink_stirred(sink *s)
 }
 
 bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, uint64_t max_bytes);
+
+/* Says that the destination refused a push of `records` for good, in the
+ * words of `fmt`: in full for the first of them, and for the first after
+ * each minute; in between, it is counted, and the count is said before the
+ * next full line, or by sink_tick() once the minute is up. A backlog the
+ * destination will not take -- entries too far behind a stream, a mapping
+ * that refuses every document -- is refused a batch at a time, many a
+ * second, and a line for each buried everything else the agent had to say.
+ * logagent_sink_dropped_total counts every one either way. */
+LA_PRINTF(4, 5)
+void sink_refused(sink *s, uint64_t now_ms, uint64_t records, const char *fmt, ...);
 
 /* Transfers the caller's reference into the sink's queue. Returns false when
  * the queue is full, leaving the caller's reference untouched. */
