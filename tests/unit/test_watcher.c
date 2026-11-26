@@ -67,6 +67,8 @@ typedef struct {
     /* Whether the watcher is given an input filter and a routing check to
      * ask: the two below, which answer for the one container there is. */
     bool filtered;
+    /* enrich.workload_metrics. */
+    bool workload;
     /* How many entries there is room for downstream, all told; what
      * room_left() answers from, and past which collect() refuses. */
     int room;
@@ -270,6 +272,7 @@ static void env_open(env *v, bool start_at_end)
         .iteration_budget  = 1u << 20,
         .rotated_linger_ms = v->linger_ms ? v->linger_ms : 60000,
         .read_interval_ms  = v->read_interval_ms,
+        .workload_metrics  = v->workload,
     };
     if (v->filtered) {
         cfg.accept         = verdict_now;
@@ -762,6 +765,52 @@ static void test_the_kubelets_other_files_are_not_rotations(void)
     CHECK_U64(watcher_source_count(v.w), 0);
 
     env_done(&v);
+}
+
+static bool rendered_has(const char *needle)
+{
+    buf  out = BUF_INIT;
+    bool has = metrics_render(&out) == 0 && buf_putc(&out, '\0') == 0 && strstr(out.p, needle);
+    buf_free(&out);
+    return has;
+}
+
+/* The series of a container whose file is gone are retired by the sweeps, and
+ * those of one still here are not -- though it has gone quiet and given its
+ * table of them back: what keeps a workload's series is that a file of it is
+ * still followed. */
+static void test_a_gone_containers_series_are_retired(void)
+{
+    metrics_reset();
+    env v;
+    env_init(&v);
+    v.linger_ms = 1;
+    v.workload  = true;
+    char side[320];
+    make_log(&v, "sidecar", side, sizeof(side));
+    append_lines(v.log, "app", 1, 3);
+    append_lines(side, "side", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 6);
+    CHECK(rendered_has("container=\"sidecar\""));
+    CHECK(rendered_has("container=\"app\""));
+
+    CHECK(unlink(side) == 0);
+    for (int i = 0; i < 50 && watcher_source_count(v.w) > 1; i++) {
+        watcher_scan(v.w);
+        pump(&v);
+    }
+    CHECK_U64(watcher_source_count(v.w), 1);
+
+    watcher_checkpoint(v.w); /* the app's file rests */
+    for (int i = 0; i < 5; i++)
+        watcher_sweep_series(v.w);
+    CHECK(!rendered_has("container=\"sidecar\""));
+    CHECK(rendered_has("container=\"app\""));
+
+    env_done(&v);
+    metrics_reset();
 }
 
 /* A rotation that was on the node before anything collected here is backlog,
@@ -1659,6 +1708,8 @@ void suite_watcher(void)
              test_the_discarded_rest_of_a_long_line_is_settled);
     test_run("watcher/kubelet-temp-and-gz-are-not-rotations",
              test_the_kubelets_other_files_are_not_rotations);
+    test_run("watcher/a-gone-containers-series-are-retired",
+             test_a_gone_containers_series_are_retired);
     test_run("watcher/rotation-from-before-the-first-start",
              test_a_rotation_from_before_the_first_start_stays_unread);
     test_run("watcher/filtered-containers-rotation-is-not-drained",

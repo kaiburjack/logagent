@@ -55,16 +55,16 @@ static constexpr int SOURCE_DESCRIBE_MAX = 320;
  * the pod's labels; they are declared together so that the keys and the values
  * cannot drift apart.
  *
- * `pod` is the expensive one: a pod name changes on every rollout and metric
- * series are never retired, so a cluster that deploys hourly accumulates them.
- * That is a large part of why the whole set is off by default. */
+ * `pod` is the expensive one: a pod name changes on every rollout, and the
+ * series of the old pod stay until about five minutes after its last file
+ * leaves the node (watcher_sweep_series()), beside the new pod's. That is
+ * part of why the whole set is off by default. */
 /* namespace, pod, container, app.
  *
- * The other two workload dimensions are deliberately not here. Metric series
- * are never retired, so every dimension multiplies the family by its
- * cardinality for the life of the process -- and instance and component are
- * exactly the dimensions that a rollout churns. They travel on records, where
- * they cost nothing, and stay off the metrics unless somebody asks. */
+ * The other two workload dimensions are deliberately not here. Every label is
+ * one more way for a family's series to multiply, and instance and component
+ * are exactly the dimensions that a rollout churns. They travel on records,
+ * where they cost nothing, and stay off the metrics unless somebody asks. */
 static constexpr int SOURCE_LABEL_COUNT = 4;
 
 extern const char *const SOURCE_LABEL_KEYS[SOURCE_LABEL_COUNT];

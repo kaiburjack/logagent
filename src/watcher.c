@@ -1843,6 +1843,25 @@ void watcher_sample_gauges(watcher *w)
     metric_set(w->m.held_rotated, held);
 }
 
+/* Sweeps in a row a workload may go unnamed before its series are retired:
+ * enough for a scrape or two to see a gone container's last counts. */
+static constexpr unsigned SERIES_GRACE_SWEEPS = 5;
+
+void watcher_sweep_series(watcher *w)
+{
+    /* With the workload dimension off nothing is named, and whatever series
+     * it made while it was on are retired. */
+    if (w->cfg.workload_metrics)
+        for (uint32_t i = 0; i < w->count; i++) {
+            const char *values[SOURCE_LABEL_COUNT];
+            source_label_values(w->sources[i], values);
+            metrics_keep(values, SOURCE_LABEL_COUNT);
+        }
+    size_t gone = metrics_sweep(SOURCE_LABEL_KEYS, SOURCE_LABEL_COUNT, SERIES_GRACE_SWEEPS);
+    if (gone)
+        log_debug("metrics: retired %zu series of workloads no longer on this node", gone);
+}
+
 uint32_t watcher_deferred_count(const watcher *w)
 {
     return w->deferred_count;

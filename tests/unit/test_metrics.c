@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <string.h>
 
 #include "metrics.h"
@@ -298,6 +299,147 @@ static void test_series_index(void)
     metrics_reset();
 }
 
+/* A workload's series go when the workload has: kept at every sweep that is
+ * told it is here, retired at the grace-th sweep in a row that is not, and
+ * nothing else with them -- not a series of no workload in the same family,
+ * not another family's, not the workload still here, which all read back as
+ * they were. A retired series asked for again is made afresh at zero, and the
+ * epoch has moved, so nothing goes on counting into its slot by number. */
+static void test_the_series_of_a_gone_workload_are_retired(void)
+{
+    metrics_reset();
+    static const char *const W[] = { "namespace", "pod", "container", "app" };
+    static const char *const K[] = { "reason", "namespace", "pod", "container", "app" };
+    metric_family *f = metrics_definev("t_dropped_total", METRIC_COUNTER, "by workload", K, 5);
+    metric_family *g = metrics_define("t_sink_total", METRIC_COUNTER, "by sink", "sink");
+    const char    *a[] = { "oom", "prod", "api-0", "server", "checkout" };
+    const char    *b[] = { "oom", "prod", "api-1", "server", "checkout" };
+    const char    *none[] = { "oom" };
+    metric        *ma = metrics_seriesv(f, a, 5);
+    metric        *mb = metrics_seriesv(f, b, 5);
+    metric        *mn = metrics_seriesv(f, none, 1);
+    metric        *ms = metrics_series(g, "loki");
+    CHECK(ma && mb && mn && ms);
+    metric_add(ma, 3);
+    metric_add(mb, 4);
+    metric_add(mn, 6);
+    metric_add(ms, 5);
+
+    uint32_t epoch = metrics_epoch();
+    for (unsigned i = 0; i < 4; i++) {
+        metrics_keep(&a[1], 4);
+        CHECK_U64(metrics_sweep(W, 4, 5), 0);
+    }
+    CHECK(contains(render(), "pod=\"api-1\""));
+    CHECK_U64(metrics_epoch(), epoch);
+
+    metrics_keep(&a[1], 4);
+    CHECK_U64(metrics_sweep(W, 4, 5), 1);
+    char *r = render();
+    CHECK(!contains(r, "pod=\"api-1\""));
+    CHECK(contains(r, "t_dropped_total{reason=\"oom\",namespace=\"prod\",pod=\"api-0\","
+                      "container=\"server\",app=\"checkout\"} 3\n"));
+    CHECK(contains(r, "t_dropped_total{reason=\"oom\"} 6\n"));
+    CHECK(contains(r, "t_sink_total{sink=\"loki\"} 5\n"));
+    CHECK(metrics_epoch() != epoch);
+
+    /* What is left is found again by its values; what went is made afresh. */
+    CHECK(metrics_seriesv(f, a, 5) == ma);
+    CHECK(metrics_seriesv(f, none, 1) == mn);
+    CHECK(metrics_series(g, "loki") == ms);
+    metric *again = metrics_seriesv(f, b, 5);
+    CHECK(again != nullptr);
+    CHECK_U64(again ? again->value : 1, 0);
+
+    /* Named at every sweep, a workload outlives any number of them. */
+    for (unsigned i = 0; i < 20; i++) {
+        metrics_keep(&b[1], 4);
+        metrics_keep(&a[1], 4);
+        CHECK_U64(metrics_sweep(W, 4, 5), 0);
+    }
+    CHECK(metrics_seriesv(f, a, 5) == ma);
+    CHECK_U64(ma->value, 3);
+
+    /* And the sweeps that count are the ones in a row: unnamed four times,
+     * named once, it has four more before it goes. */
+    for (unsigned i = 0; i < 4; i++)
+        CHECK_U64(metrics_sweep(W, 4, 5), 0);
+    metrics_keep(&a[1], 4);
+    metrics_keep(&b[1], 4);
+    CHECK_U64(metrics_sweep(W, 4, 5), 0);
+    for (unsigned i = 0; i < 4; i++)
+        CHECK_U64(metrics_sweep(W, 4, 5), 0);
+    CHECK_U64(metrics_sweep(W, 4, 5), 2); /* the two workloads' series, and not mn */
+    metrics_reset();
+}
+
+/* A node whose pods come and go makes far more series over its life than the
+ * table holds; it is the ones on the node at once that have to fit. Rounds of
+ * fresh workloads, each gone by the next, make four times the series the table
+ * has room for, twice the label values and more bytes of them than the slabs
+ * hold, and every one is made; each round's values read back as written, and
+ * so do those of the workloads here throughout, from the slabs the sweeps
+ * have packed them into. A value whose number was given back is no value: an
+ * empty one made after is one of its own. */
+static void test_workloads_that_come_and_go_fit_in_the_table(void)
+{
+    metrics_reset();
+    static const char *const W[] = { "namespace", "pod", "container", "app" };
+    metric_family *f = metrics_definev("t_lines_total", METRIC_COUNTER, "by workload", W, 4);
+    metric_family *g = metrics_definev("t_bytes_total", METRIC_COUNTER, "by workload", W, 4);
+    const char    *dns[] = { "kube-system", "coredns-0", "coredns", "kube-dns" };
+    metric        *kept  = metrics_seriesv(f, dns, 4);
+    CHECK(kept != nullptr);
+
+    const char    *ops[] = { "ops", "collector-0", "collector", "ops" };
+    metric        *later = nullptr;
+
+    enum { ROUNDS = 30, PODS = 300 };
+    unsigned made = 0;
+    for (unsigned round = 0; round < ROUNDS; round++) {
+        for (unsigned i = 0; i < PODS; i++) {
+            char pod[48];
+            snprintf(pod, sizeof pod, "web-checkout-7d9f8c6b5d-%04u-%04u", round, i);
+            const char *v[] = { "prod", pod, "server", "web" };
+            metric     *a   = metrics_seriesv(f, v, 4);
+            metric     *b   = metrics_seriesv(g, v, 4);
+            made += a && b;
+            metric_add(a, round + 1);
+            metric_add(b, 2 * (round + 1));
+        }
+        metric_add(metrics_seriesv(f, dns, 4), 1);
+        char want[160];
+        snprintf(want, sizeof want,
+                 "t_bytes_total{namespace=\"prod\",pod=\"web-checkout-7d9f8c6b5d-%04u-%04u\","
+                 "container=\"server\",app=\"web\"} %u\n",
+                 round, (unsigned)PODS - 1, 2 * (round + 1));
+        CHECK(contains(render(), want));
+        /* Halfway, a workload that stays: its values are numbered above
+         * those the next sweep gives back. */
+        if (round == ROUNDS / 2)
+            later = metrics_seriesv(g, ops, 4);
+        metric_add(later, 1);
+        metrics_keep(dns, 4);
+        if (later)
+            metrics_keep(ops, 4);
+        metrics_sweep(W, 4, 1);
+    }
+    CHECK_U64(made, ROUNDS * PODS);
+    CHECK(metrics_seriesv(f, dns, 4) == kept);
+    CHECK(later != nullptr && metrics_seriesv(g, ops, 4) == later);
+    char *r = render();
+    CHECK(contains(r, "t_lines_total{namespace=\"kube-system\",pod=\"coredns-0\","
+                      "container=\"coredns\",app=\"kube-dns\"} 30\n"));
+    CHECK(contains(r, "t_bytes_total{namespace=\"ops\",pod=\"collector-0\","
+                      "container=\"collector\",app=\"ops\"} 15\n"));
+
+    const char *empty[] = { "prod", "late", "server", "" };
+    metric_add(metrics_seriesv(f, empty, 4), 1);
+    CHECK(contains(render(), "t_lines_total{namespace=\"prod\",pod=\"late\","
+                             "container=\"server\",app=\"\"} 1\n"));
+    metrics_reset();
+}
+
 /* A series names its label values by their number among the interned ones,
  * so the table of those is a ceiling of its own: when it is full, a series
  * with a value not seen before cannot be made -- it is refused, and nothing
@@ -376,5 +518,9 @@ void suite_metrics(void)
     test_run("metrics/counter-folds-for-float64", test_counter_folds_for_float64);
     test_run("metrics/label-values-run-out-before-series-do",
              test_label_values_run_out_before_series_do);
+    test_run("metrics/the-series-of-a-gone-workload-are-retired",
+             test_the_series_of_a_gone_workload_are_retired);
+    test_run("metrics/workloads-that-come-and-go-fit-in-the-table",
+             test_workloads_that_come_and_go_fit_in_the_table);
     buf_free(&g_rendered);
 }

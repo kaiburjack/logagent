@@ -432,10 +432,9 @@ Whatever it resolves to travels with every record from that pod:
 | Loki | `app` as a stream label by default; `instance` and `component` as structured metadata, and as stream labels if named in `labels` |
 | Cloud Logging | `labels.app`, `labels.instance`, `labels.component` on the entry |
 
-Only `app` becomes a metric label. Metric series are never retired, so every
-dimension multiplies a family by its cardinality for the life of the process --
-and instance and component are exactly what a rollout churns. On records they
-cost nothing, which is where they stay.
+Only `app` becomes a metric label. Every label is one more way for a family's
+series to multiply, and instance and component are exactly what a rollout
+churns. On records they cost nothing, which is where they stay.
 
 A pod without that label contributes nothing -- the field, the label and the
 entry label are all left out rather than sent empty, because an empty label
@@ -473,11 +472,13 @@ stamped once at start-up.
 
 **It is off by default because it is not free.** It multiplies about a dozen
 families by the number of containers on the node, and `pod` is the expensive
-half: a pod name changes on every rollout and metric series are never retired,
-so a cluster that deploys hourly accumulates them. On a node running a dozen
-services this is nothing. On one running two hundred, think first. The series
-table holds 4096; past that the affected counters stop moving and the agent
-says so once.
+half: a pod name changes on every rollout. A container's series are retired
+about five minutes after its last file leaves the node -- long enough for a
+scrape to see its last counts -- so what the table holds is the containers on
+the node now and those of the last few minutes, not every one it has ever
+had. On a node running a dozen services this is nothing. On one running two
+hundred, think first. The series table holds 4096; past that the affected
+counters stop moving and the agent says so once.
 
 ### Routing by content: a worked example
 
@@ -3003,9 +3004,11 @@ out there. It reads lower than glibc on the same drill, 2.8 MB at rest against 4
 
 `enrich.workload_metrics` costs **17 metric series per container**, measured,
 against a table that holds 4096. That is a ceiling of about **240
-containers** -- and series are never retired, so it is 240 containers *ever
-seen*, not 240 at once. A node running sixty pods that redeploy four times a
-day reaches it inside a day.
+containers** on the node at once, counting those whose files left in the last
+five minutes, after which their series are retired and the room is the next
+container's. A rollout of every pod on a node of a hundred and twenty
+containers briefly holds both generations: that is the size of node it
+fits.
 
 When the table fills, the agent says so once and the affected counters stop
 moving. Logs keep shipping; the metrics about them do not. On a node dense

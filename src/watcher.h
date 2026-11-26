@@ -163,6 +163,11 @@ uint64_t watcher_unread_bytes(const watcher *w);
  * Called once a second with everybody else's. */
 void watcher_sample_gauges(watcher *w);
 
+/* Retires the metric series of workloads none of this node's files carry any
+ * more: names each file's workload to the registry and sweeps. A minute
+ * apart, a container's series outlast its last file by about five. */
+void watcher_sweep_series(watcher *w);
+
 /* How many files are held unread because a filter asked about a label the pod
  * cache could not answer. Zero almost always; when it is not, the answer they
  * are waiting for is worth acting on the moment it arrives. */

@@ -19,9 +19,12 @@
  * for: the same call site produces an unlabelled series when the values are
  * nullptr and a labelled one when they are not.
  *
- * Resolving a series is a scan of the family's series list, so callers on the
- * hot path resolve once per *file* and remember the answer -- see the memos in
- * tailer.c and pipeline.c -- rather than once per record.
+ * Resolving a series is a lookup in an index on the family and the values, and
+ * callers on the hot path still resolve once per *file* and remember the answer
+ * -- see the memos in tailer.c and pipeline.c -- rather than once per record.
+ *
+ * A workload's series live as long as the workload is on the node: see
+ * metrics_sweep(). Everything else lives until metrics_reset().
  */
 #ifndef LOGAGENT_METRICS_H
 #define LOGAGENT_METRICS_H
@@ -44,8 +47,7 @@ typedef struct metric_family metric_family;
  * pointer -- the next series of its family, the family, each label value --
  * because all of them live in tables of at most a few thousand entries, and
  * eight pointers made a series eighty bytes where this is thirty-two. A node
- * running a few hundred containers has thousands of them, and they are never
- * retired. */
+ * running a few hundred containers has thousands of them. */
 struct metric {
     uint64_t value;
     uint32_t hash;   /* of the family and the label values; the registry's index key */
@@ -53,6 +55,7 @@ struct metric {
     uint16_t family; /* the family's position in its table */
     uint16_t label[METRIC_MAX_LABELS]; /* each value's number among the interned ones plus one;
                                         * zero where the series has none */
+    uint16_t idle; /* sweeps in a row that found its workload gone; see metrics_sweep() */
 };
 static_assert(sizeof(metric) == 32, "a series is counted in the thousands; see above");
 
@@ -84,6 +87,24 @@ metric *metrics_series(metric_family *family, const char *label_value);
 /* The series for a tuple of label values; any of them may be nullptr. */
 metric *metrics_seriesv(metric_family *family, const char *const *label_values,
                         unsigned label_count);
+
+/* Retiring the series of a workload that has left the node.
+ *
+ * A series whose family has every one of a sweep's keys -- the workload
+ * labels: namespace, pod, container, application -- and which carries a value
+ * for each, belongs to that workload. Before each sweep, metrics_keep() names
+ * the workloads still here, by their values in the order of the keys; the
+ * sweep then retires every such series whose workload has not been named in
+ * `grace` sweeps in a row. Its slot and the label values nothing else uses
+ * are given back for the next series, so a node whose pods come and go holds
+ * the series of the workloads it has, not of every one it has ever had.
+ *
+ * Retiring moves metrics_epoch(), so that nothing remembers a series by its
+ * number past the sweep that gave the number back. The grace is what lets a
+ * scrape see a gone workload's last counts before they leave the exposition.
+ * Returns how many were retired. */
+void   metrics_keep(const char *const *values, unsigned count);
+size_t metrics_sweep(const char *const *keys, unsigned count, unsigned grace);
 
 /* Counters are exported modulo this.
  *

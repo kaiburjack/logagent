@@ -13,6 +13,11 @@ static constexpr int METRICS_MAX_FAMILIES = 128;
  * the agent stopping, and it says so. */
 static constexpr int METRICS_MAX_SERIES = 4096;
 
+/* What a slot a sweep has given back holds in place of a family's position;
+ * a slot past g_series_count has never been used. */
+static constexpr uint16_t SERIES_FREE = UINT16_MAX;
+static_assert(128 < SERIES_FREE, "a family's position must never read as a free slot");
+
 static metric_family g_families[METRICS_MAX_FAMILIES];
 static size_t        g_family_count;
 static metric        g_series[METRICS_MAX_SERIES];
@@ -22,9 +27,9 @@ static bool          g_intern_full_reported;
 
 /* Series are found through an index on their family and label values: open
  * addressing over twice the series table, so it is never more than half
- * full, and never deleted from, because a series lives until metrics_reset()
- * clears the index with everything else. Each family also keeps its list, in
- * the order its series appeared, for the exposition; a lookup does not walk
+ * full. Nothing is deleted from it in place: a sweep that retires series
+ * builds it again from those that are left. Each family also keeps its list,
+ * in the order its series appeared, for the exposition; a lookup does not walk
  * it, which for the fixed set would be a dozen label compares and on a node
  * with hundreds of containers thousands, on every switch between files. */
 static constexpr int METRICS_INDEX_SIZE = METRICS_MAX_SERIES * 2;
@@ -61,13 +66,13 @@ static uint32_t series_hash(const metric_family *family, const char *const *want
     return h;
 }
 
-/* Label values are interned. Series are never retired, so their values live
- * for the life of the registry -- and they repeat: every family a file feeds
+/* Label values are interned, because they repeat: every family a file feeds
  * carries the same namespace, pod, container and application strings. One
- * copy of each value, in slabs that only metrics_reset() returns, holds the
- * whole population; the alternative is one heap block per label per series,
- * which on a busy node is a large share of everything the agent keeps live
- * at rest. */
+ * copy of each value, in slabs, holds the whole population; the alternative
+ * is one heap block per label per series, which on a busy node is a large
+ * share of everything the agent keeps live at rest. A value lives while a
+ * series carries it: a sweep that retires series gives back the numbers of
+ * the values no series is left with, and packs the rest into fresh slabs. */
 static constexpr int INTERN_MAX  = 4096; /* distinct values; matches the series table's scale */
 static constexpr int INTERN_SLAB = 4096; /* bytes per slab; label values are pod-name sized */
 
@@ -79,18 +84,33 @@ static size_t      g_intern_slab_used; /* into the newest slab */
 
 static_assert(INTERN_MAX < 65535, "a value's number plus one must fit a series' label slot");
 
+/* The number of a value already interned, plus one; zero when it is not. */
+static uint16_t intern_find(const char *s)
+{
+    for (size_t i = 0; i < g_interned_count; i++) {
+        if (g_interned[i] && strcmp(g_interned[i], s) == 0)
+            return (uint16_t)(i + 1);
+    }
+    return 0;
+}
+
 /* The value's number among the interned ones plus one, which is how a series
  * names it; zero when there is no room left for a value not seen before. */
 static uint16_t intern(const char *s)
 {
-    for (size_t i = 0; i < g_interned_count; i++) {
-        if (strcmp(g_interned[i], s) == 0)
-            return (uint16_t)(i + 1);
-    }
+    uint16_t known = intern_find(s);
+    if (known)
+        return known;
     /* A series names its values by number, so a value with no number cannot
-     * be one: the table of them fills, and that is the end of new values. */
-    if (g_interned_count == INTERN_MAX)
-        return 0;
+     * be one: the table of them fills, and that is the end of new values --
+     * until a sweep gives some back, which leaves holes below the top. */
+    size_t at = g_interned_count;
+    if (at == INTERN_MAX) {
+        for (at = 0; at < INTERN_MAX && g_interned[at]; at++)
+            ;
+        if (at == INTERN_MAX)
+            return 0;
+    }
     size_t n = strlen(s) + 1;
     if (n > INTERN_SLAB)
         return 0; /* longer than a slab has no business being a label */
@@ -106,8 +126,10 @@ static uint16_t intern(const char *s)
     char *copy = g_intern_slabs[g_intern_slab_count - 1] + g_intern_slab_used;
     memcpy(copy, s, n);
     g_intern_slab_used += n;
-    g_interned[g_interned_count++] = copy;
-    return (uint16_t)g_interned_count;
+    g_interned[at] = copy;
+    if (at == g_interned_count)
+        g_interned_count++;
+    return (uint16_t)(at + 1);
 }
 
 /* A series' i-th label value, or nullptr where it has none. */
@@ -125,7 +147,9 @@ uint16_t metric_number(const metric *m)
 
 metric *metric_at(uint16_t number)
 {
-    return number && number <= g_series_count ? &g_series[number - 1] : nullptr;
+    if (!number || number > g_series_count || g_series[number - 1].family == SERIES_FREE)
+        return nullptr;
+    return &g_series[number - 1];
 }
 
 uint32_t metrics_epoch(void)
@@ -207,7 +231,17 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
             return m;
     }
 
-    if (g_series_count == METRICS_MAX_SERIES) {
+    /* Past the slots ever used, or one a sweep gave back once those ran out. */
+    metric *m     = nullptr;
+    bool    fresh = g_series_count < METRICS_MAX_SERIES;
+    if (fresh)
+        m = &g_series[g_series_count];
+    else
+        for (size_t i = 0; i < METRICS_MAX_SERIES && !m; i++)
+            if (g_series[i].family == SERIES_FREE)
+                m = &g_series[i];
+
+    if (!m) {
         /* Once, not per call: the caller is on a hot path and the log has a
          * rate limiter it would otherwise spend its whole budget on. */
         if (!g_series_full_reported) {
@@ -220,7 +254,6 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
         return nullptr;
     }
 
-    metric *m = &g_series[g_series_count];
     memset(m, 0, sizeof(*m));
     for (unsigned i = 0; i < METRIC_MAX_LABELS; i++) {
         if (!want[i])
@@ -240,11 +273,14 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
                           family->name);
             }
             memset(m, 0, sizeof(*m));
+            if (!fresh)
+                m->family = SERIES_FREE;
             return nullptr;
         }
     }
 
-    g_series_count++;
+    if (fresh)
+        g_series_count++;
     uint16_t self = (uint16_t)(m - g_series + 1);
     m->family     = fam;
     m->value      = 0;
@@ -361,8 +397,197 @@ int metrics_render(buf *out)
     return 0;
 }
 
+/* --- retiring ----------------------------------------------------------- */
+
+/* The workloads metrics_keep() has named since the last sweep, each as its
+ * values' numbers, sixteen bits apiece: four keys fill the word. */
+static constexpr unsigned SWEEP_MAX_KEYS = 4;
+static uint64_t          *g_kept;
+static size_t             g_kept_count, g_kept_cap;
+static bool               g_kept_short; /* one could not be held: this sweep retires nothing */
+
+void metrics_keep(const char *const *values, unsigned count)
+{
+    if (count == 0 || count > SWEEP_MAX_KEYS)
+        return;
+    uint64_t t = 0;
+    for (unsigned i = 0; i < count; i++) {
+        uint16_t v = values[i] ? intern_find(values[i]) : 0;
+        if (!v)
+            return; /* a value no series carries: none of its series to keep */
+        t |= (uint64_t)v << (16 * i);
+    }
+    /* The files of one container usually come one after another. */
+    if (g_kept_count > 0 && g_kept[g_kept_count - 1] == t)
+        return;
+    if (g_kept_count == g_kept_cap) {
+        size_t    cap  = g_kept_cap ? 2 * g_kept_cap : 64;
+        uint64_t *grow = realloc(g_kept, cap * sizeof(*grow));
+        if (!grow) {
+            g_kept_short = true;
+            return;
+        }
+        g_kept     = grow;
+        g_kept_cap = cap;
+    }
+    g_kept[g_kept_count++] = t;
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* Where each of `keys` is among the family's label keys; false when one is
+ * not, and the family's series belong to no workload. */
+static bool key_positions(const metric_family *f, const char *const *keys, unsigned count,
+                          unsigned *pos)
+{
+    for (unsigned k = 0; k < count; k++) {
+        unsigned i = 0;
+        while (i < f->label_count && strcmp(f->label_keys[i], keys[k]) != 0)
+            i++;
+        if (i == f->label_count)
+            return false;
+        pos[k] = i;
+    }
+    return true;
+}
+
+static void index_rebuild(void)
+{
+    memset(g_index, 0, sizeof(g_index));
+    for (size_t fi = 0; fi < g_family_count; fi++)
+        for (const metric *m = g_families[fi].series; m; m = metric_next(m)) {
+            size_t slot = m->hash & (METRICS_INDEX_SIZE - 1);
+            while (g_index[slot])
+                slot = (slot + 1) & (METRICS_INDEX_SIZE - 1);
+            g_index[slot] = metric_number(m);
+        }
+}
+
+/* Gives back the numbers of the values no series carries any more, and packs
+ * the rest into as few slabs as they fit. The new slabs are all had before
+ * anything moves: without them, the numbers are still given back, and the
+ * bytes behind them wait for a sweep that can pack. */
+static void interned_reclaim(void)
+{
+    bool used[INTERN_MAX] = { false };
+    for (size_t fi = 0; fi < g_family_count; fi++)
+        for (const metric *m = g_families[fi].series; m; m = metric_next(m))
+            for (unsigned i = 0; i < METRIC_MAX_LABELS; i++)
+                if (m->label[i])
+                    used[m->label[i] - 1] = true;
+    size_t slabs = 0, fill = INTERN_SLAB;
+    for (size_t i = 0; i < g_interned_count; i++) {
+        if (!g_interned[i])
+            continue;
+        if (!used[i]) {
+            g_interned[i] = nullptr;
+            continue;
+        }
+        size_t n = strlen(g_interned[i]) + 1;
+        if (fill + n > INTERN_SLAB) {
+            slabs++;
+            fill = 0;
+        }
+        fill += n;
+    }
+    while (g_interned_count > 0 && !g_interned[g_interned_count - 1])
+        g_interned_count--;
+
+    char *fresh[_Countof(g_intern_slabs)] = { nullptr };
+    for (size_t k = 0; k < slabs; k++)
+        if (!(fresh[k] = malloc(INTERN_SLAB))) {
+            for (size_t j = 0; j < k; j++)
+                free(fresh[j]);
+            return;
+        }
+    size_t at = 0;
+    fill      = slabs ? 0 : INTERN_SLAB;
+    for (size_t i = 0; i < g_interned_count; i++) {
+        if (!g_interned[i])
+            continue;
+        size_t n = strlen(g_interned[i]) + 1;
+        if (fill + n > INTERN_SLAB) {
+            at++;
+            fill = 0;
+        }
+        memcpy(fresh[at] + fill, g_interned[i], n);
+        g_interned[i] = fresh[at] + fill;
+        fill += n;
+    }
+    for (size_t k = 0; k < g_intern_slab_count; k++)
+        free(g_intern_slabs[k]);
+    memcpy(g_intern_slabs, fresh, sizeof(fresh));
+    g_intern_slab_count = slabs;
+    g_intern_slab_used  = slabs ? fill : 0;
+}
+
+size_t metrics_sweep(const char *const *keys, unsigned count, unsigned grace)
+{
+    bool lost    = g_kept_short;
+    g_kept_short = false;
+    if (count == 0 || count > SWEEP_MAX_KEYS || lost) {
+        g_kept_count = 0;
+        return 0;
+    }
+    if (g_kept_count > 1)
+        qsort(g_kept, g_kept_count, sizeof(*g_kept), cmp_u64);
+
+    size_t retired = 0;
+    for (size_t fi = 0; fi < g_family_count; fi++) {
+        metric_family *f = &g_families[fi];
+        unsigned       pos[SWEEP_MAX_KEYS];
+        if (!key_positions(f, keys, count, pos))
+            continue;
+        metric *prev = nullptr;
+        for (metric *m = f->series; m;) {
+            metric  *next  = m->next ? &g_series[m->next - 1] : nullptr;
+            uint64_t t     = 0;
+            bool     owned = true;
+            for (unsigned k = 0; k < count && owned; k++) {
+                owned = m->label[pos[k]] != 0;
+                t |= (uint64_t)m->label[pos[k]] << (16 * k);
+            }
+            bool named =
+                owned && g_kept_count && bsearch(&t, g_kept, g_kept_count, sizeof(*g_kept), cmp_u64);
+            if (named)
+                m->idle = 0;
+            if (owned && !named && ++m->idle >= grace) {
+                if (prev)
+                    prev->next = m->next;
+                else
+                    f->series = next;
+                memset(m, 0, sizeof(*m));
+                m->family = SERIES_FREE;
+                retired++;
+            } else {
+                prev = m;
+            }
+            m = next;
+        }
+    }
+    g_kept_count = 0;
+
+    if (retired) {
+        index_rebuild();
+        interned_reclaim();
+        g_epoch++;
+        g_series_full_reported = false;
+        g_intern_full_reported = false;
+    }
+    return retired;
+}
+
 void metrics_reset(void)
 {
+    free(g_kept);
+    g_kept       = nullptr;
+    g_kept_count = 0;
+    g_kept_cap   = 0;
+    g_kept_short = false;
     for (size_t i = 0; i < g_intern_slab_count; i++)
         free(g_intern_slabs[i]);
     memset(g_intern_slabs, 0, sizeof(g_intern_slabs));

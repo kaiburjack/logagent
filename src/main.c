@@ -1462,6 +1462,7 @@ static void on_checkpoint_timer(void *ud)
     if (++a->checkpoint_ticks * a->cfg->checkpoint.interval_ms >= 60000) {
         a->checkpoint_ticks = 0;
         checkpoint_gc(a->cp, a->cfg->input.pods_dir);
+        watcher_sweep_series(a->watcher);
 
 #if defined(__GLIBC__)
         /* And give the allocator's free pages back while we are here.

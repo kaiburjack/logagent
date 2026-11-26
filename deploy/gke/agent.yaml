@@ -119,9 +119,9 @@ data:
       # carry only the node and the pod they came from.
       #
       # It costs 17 series per container against a table of 4096 -- about 240
-      # containers, and series are never retired, so that is 240 ever seen
-      # rather than 240 at once. This cluster is one node running about twenty
-      # containers, so the ceiling is years away; on a node dense enough to
+      # containers on the node at once, a gone container's series being
+      # retired about five minutes after its last file leaves. This cluster is
+      # one node running about twenty containers; on a node dense enough to
       # produce fifty thousand lines a second, turn it off again. When the
       # table does fill, the agent says so once and those counters stop moving
       # while the logs carry on shipping.
