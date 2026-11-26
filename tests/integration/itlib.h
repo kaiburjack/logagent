@@ -290,6 +290,25 @@ bool it_stub_configmap_replaced(const it_stub *s);
  * Zero, the default, serves the watch. */
 void it_stub_refuse_watch(const it_stub *s, int status);
 
+/* Apiserver mode: `count` pods with an annotation of `annotation_bytes`
+ * each, served as the apiserver serves a list -- a page of `limit` and a
+ * continue token for a consistent read, all of them at once for
+ * resourceVersion=0. */
+void it_stub_set_fat_pods(const it_stub *s, unsigned count, unsigned annotation_bytes);
+
+/* Apiserver mode: every page of a pod LIST but the first answered with this
+ * status -- a list that fails part of the way through. */
+void it_stub_refuse_continued_lists(const it_stub *s, int status);
+/* Apiserver mode: a pod watch carries only the events newer than the
+ * resourceVersion it was opened at, as the apiserver's does. Off unless
+ * asked for, because most cases set events without minding versions. */
+void it_stub_watch_by_version(const it_stub *s);
+
+/* Apiserver mode: the pod LIST answered with this status while the watch
+ * is still served -- an apiserver failing its lists and not its watches.
+ * Zero, the default, serves the list. */
+void it_stub_refuse_lists(const it_stub *s, int status);
+
 /* Apiserver mode: how many watch requests have been served. */
 unsigned it_stub_watches(const it_stub *s);
 
@@ -302,6 +321,11 @@ unsigned it_stub_connections(const it_stub *s);
  * the CRD-not-installed case; seed a LogConfigList JSON to install it. Status
  * patches are captured verbatim (one per line) and counted. */
 void     it_stub_set_logconfigs(const it_stub *s, const char *json);
+/* The LogConfig LIST answered with this status whatever is seeded -- a role
+ * that has lost the verb, say; zero serves it again. And how many LogConfig
+ * LISTs were asked for, however they were answered. */
+void     it_stub_refuse_logconfig_list(const it_stub *s, int status);
+unsigned it_stub_logconfig_lists(const it_stub *s);
 /* The fast lane for a mid-run change: the client rewatches within 250ms of
  * a stream ending, where a relist waits for the resync timer. Events are
  * served once and consumed. Keep the list in agreement -- a resync can

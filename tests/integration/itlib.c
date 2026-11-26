@@ -2091,6 +2091,18 @@ static void stub_serve(it_stub *s, int lfd)
                     break; /* close, as a real apiserver eventually does */
                 }
 
+                stub_write_u64(s, "lclists", stub_read_count(s, "lclists") + 1);
+                unsigned long lcrefuse = stub_read_count(s, "lcliststatus");
+                if (lcrefuse) {
+                    int rlen = snprintf(payload, sizeof(payload), "stub says %lu", lcrefuse);
+                    n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 %lu %s\r\nConnection: close\r\n"
+                                 "Content-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s",
+                                 lcrefuse, stub_reason((int)lcrefuse), rlen, payload);
+                    if (write(fd, resp, (size_t)n) != n)
+                        break;
+                    continue;
+                }
                 size_t plen = stub_read_file(s, "logconfigs", payload, sizeof(payload));
                 if (plen == 0) {
                     n = snprintf(resp, sizeof(resp),
@@ -2156,14 +2168,84 @@ static void stub_serve(it_stub *s, int lfd)
                         "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},"
                         "\"items\":[]}");
 
-                unsigned long refuse = is_watch ? stub_read_count(s, "watchstatus") : 0;
+                /* Fat pods, made up page by page: "fatpods" of them with an
+                 * annotation of "fatbytes" each, a consistent read honouring
+                 * `limit` and `continue` and the watch-cache read
+                 * (resourceVersion=0) answering with all of them, as the
+                 * apiserver does. */
+                unsigned long fat = is_watch ? 0 : stub_read_count(s, "fatpods");
+                if (fat) {
+                    unsigned long fatbytes = stub_read_count(s, "fatbytes");
+                    unsigned long from = 0, limit = fat;
+                    const char   *c    = strstr(req.path, "continue=o");
+                    if (c)
+                        from = strtoul(c + 10, nullptr, 10);
+                    const char *l = strstr(req.path, "limit=");
+                    if (l && !strstr(req.path, "resourceVersion=0"))
+                        limit = strtoul(l + 6, nullptr, 10);
+                    if (limit == 0)
+                        limit = fat;
+                    unsigned long to = from + limit < fat ? from + limit : fat;
+                    size_t        cap = (to - from + 1) * (fatbytes + 512) + 512;
+                    char         *big = malloc(cap);
+                    char         *pad = malloc(fatbytes + 1);
+                    if (!big || !pad) {
+                        free(big);
+                        free(pad);
+                        break;
+                    }
+                    memset(pad, 'x', fatbytes);
+                    pad[fatbytes] = '\0';
+                    size_t blen   = 0;
+                    blen += (size_t)snprintf(big + blen, cap - blen,
+                                             "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":"
+                                             "\"7\"%s",
+                                             to < fat ? ",\"continue\":\"o" : "}");
+                    if (to < fat)
+                        blen += (size_t)snprintf(big + blen, cap - blen, "%lu\"}", to);
+                    blen += (size_t)snprintf(big + blen, cap - blen, ",\"items\":[");
+                    for (unsigned long i = from; i < to; i++)
+                        blen += (size_t)snprintf(
+                            big + blen, cap - blen,
+                            "%s{\"metadata\":{\"uid\":\"%08lu-0000-0000-0000-0000000000fa\","
+                            "\"namespace\":\"prod\",\"name\":\"fat-%lu\",\"resourceVersion\":\"7\","
+                            "\"labels\":{\"app\":\"fat\"},\"annotations\":{\"note\":\"%s\"}},"
+                            "\"spec\":{\"nodeName\":\"test-node\"},"
+                            "\"status\":{\"podIP\":\"10.0.%lu.%lu\"}}",
+                            i > from ? "," : "", i, i, pad, i / 250, i % 250 + 1);
+                    blen += (size_t)snprintf(big + blen, cap - blen, "]}");
+                    n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
+                                 "Content-Length: %zu\r\n\r\n",
+                                 blen);
+                    bool sent = write(fd, resp, (size_t)n) == n;
+                    for (size_t off = 0; sent && off < blen;) {
+                        ssize_t w = write(fd, big + off, blen - off);
+                        if (w <= 0)
+                            sent = false;
+                        else
+                            off += (size_t)w;
+                    }
+                    free(big);
+                    free(pad);
+                    if (!sent)
+                        break;
+                    continue;
+                }
+
+                unsigned long refuse = stub_read_count(s, is_watch ? "watchstatus" : "liststatus");
+                if (!refuse && !is_watch && strstr(req.path, "continue="))
+                    refuse = stub_read_count(s, "contstatus");
                 if (refuse) {
-                    /* The list is served and the watch is not: a role that
-                     * grants one verb and not the other. Counted like any
+                    /* One verb served and the other not: a role that grants
+                     * list and not watch, or a list the apiserver fails while
+                     * its watches go on. A refused watch is counted like any
                      * other watch request, because how often one is made is
                      * what a case about this is measuring. */
-                    watches++;
-                    stub_note_watch(s, watches);
+                    if (is_watch) {
+                        watches++;
+                        stub_note_watch(s, watches);
+                    }
                     int rlen = snprintf(payload, sizeof(payload), "stub says %lu", refuse);
                     n = snprintf(resp, sizeof(resp),
                                  "HTTP/1.1 %lu %s\r\nConnection: close\r\n"
@@ -2174,6 +2256,26 @@ static void stub_serve(it_stub *s, int lfd)
                     continue;
                 }
 
+                if (is_watch && stub_read_count(s, "watchbyrv")) {
+                    /* As the apiserver does: what happened after the version
+                     * the watch asks to start from, and nothing before. */
+                    const char   *rv   = strstr(req.path, "resourceVersion=");
+                    unsigned long from = rv ? strtoul(rv + 16, nullptr, 10) : 0;
+                    size_t        keep = 0;
+                    for (size_t at = 0; at < plen;) {
+                        const char *nl  = memchr(payload + at, '\n', plen - at);
+                        size_t      end = nl ? (size_t)(nl - payload) + 1 : plen;
+                        const char *v   = strstr(payload + at, "\"resourceVersion\":\"");
+                        unsigned long ev =
+                            v && (size_t)(v - payload) < end ? strtoul(v + 19, nullptr, 10) : 0;
+                        if (ev > from) {
+                            memmove(payload + keep, payload + at, end - at);
+                            keep += end - at;
+                        }
+                        at = end;
+                    }
+                    plen = keep;
+                }
                 if (is_watch) {
                     watches++;
                     stub_note_watch(s, watches);
@@ -2654,6 +2756,37 @@ bool it_stub_configmap_replaced(const it_stub *s)
 void it_stub_refuse_watch(const it_stub *s, int status)
 {
     stub_write_u64(s, "watchstatus", (unsigned long)status);
+}
+
+void it_stub_set_fat_pods(const it_stub *s, unsigned count, unsigned annotation_bytes)
+{
+    stub_write_u64(s, "fatbytes", annotation_bytes);
+    stub_write_u64(s, "fatpods", count);
+}
+
+void it_stub_refuse_continued_lists(const it_stub *s, int status)
+{
+    stub_write_u64(s, "contstatus", (unsigned long)status);
+}
+
+void it_stub_watch_by_version(const it_stub *s)
+{
+    stub_write_u64(s, "watchbyrv", 1);
+}
+
+void it_stub_refuse_lists(const it_stub *s, int status)
+{
+    stub_write_u64(s, "liststatus", (unsigned long)status);
+}
+
+void it_stub_refuse_logconfig_list(const it_stub *s, int status)
+{
+    stub_write_u64(s, "lcliststatus", (unsigned long)status);
+}
+
+unsigned it_stub_logconfig_lists(const it_stub *s)
+{
+    return (unsigned)stub_read_count(s, "lclists");
 }
 
 void it_stub_set_logconfigs(const it_stub *s, const char *json)

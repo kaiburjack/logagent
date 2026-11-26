@@ -9567,6 +9567,14 @@ static void scenario_cri_unknown_tag(void)
     "\"resourceVersion\":\"1\",\"labels\":{\"app\":\"" app_value "\",\"tier\":\"backend\"},"   \
     "\"annotations\":{\"logagent.dev/note\":\"hello\"}}}]}"
 
+/* What a metric reads now, or 0 when the agent does not export it. */
+static unsigned long long metric_now(int port, const char *name)
+{
+    unsigned long long v = 0;
+    it_metric(port, name, &v);
+    return v;
+}
+
 /* The projected service-account token, as a file the test owns. An empty
  * setting is refused by the configuration binder -- deliberately -- so the way
  * to have a token is to have one. */
@@ -9925,6 +9933,162 @@ static void scenario_k8s_refused_watch_backs_off(void)
     env_done(&e);
 }
 
+/* A watch the apiserver expires the moment it is opened -- an HTTP 410, or a
+ * 200 whose first event is an ERROR with code 410 -- after a list that
+ * answers. Relisting is the documented recovery, and a watch that worked for
+ * a while before it expired is relisted at once. One that never delivered
+ * anything is a strike, as a refused watch is: relisting at once from there
+ * is a full list a few milliseconds, for as long as the apiserver keeps
+ * doing it, aimed at the control plane. So the relists back off -- one, two,
+ * four seconds -- and in five and a half seconds there are a handful. */
+static void expiring_watch_case(bool as_event)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+    if (as_event)
+        it_stub_set_watch(&api, "{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\","
+                                "\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\","
+                                "\"reason\":\"Expired\",\"code\":410}}\n");
+    else
+        it_stub_refuse_watch(&api, 410);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    k8s_config_for(&e, port, "");
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    for (int waited = 0; waited < 15000 && it_stub_watches(&api) < 1; waited += 50)
+        it_sleep_ms(50);
+    CHECK(it_stub_watches(&api) >= 1);
+    it_sleep_ms(5500);
+    unsigned long long lists = metric_now(e.port, "logagent_k8s_lists_total");
+    CHECK(lists >= 2); /* it does relist */
+    if (lists > 6)
+        test_failf(__FILE__, __LINE__, "%llu lists in five and a half seconds", lists);
+    test_checks++;
+
+    /* And what the lists bring is in use throughout. */
+    write_lines(log, 1, "still labelled");
+    if (expect_lines(&e, 1, 8000)) {
+        it_lines l   = it_read_lines(e.out);
+        char    *app = it_json_str(l.line[0], "app");
+        CHECK_STR(app ? app : "", "checkout");
+        free(app);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_k8s_a_watch_refused_as_expired_relists_with_a_backoff(void)
+{
+    expiring_watch_case(false);
+}
+
+static void scenario_k8s_a_watch_that_expires_at_once_relists_with_a_backoff(void)
+{
+    expiring_watch_case(true);
+}
+
+/* And a node of them, which an agent lists in one response from the
+ * apiserver's watch cache -- the read that costs etcd nothing, and the one
+ * that cannot be paged: it ignores `limit`. Past eight megabytes it is listed
+ * as the control plane lists, a page at a time from a consistent read, and
+ * the page is halved until it fits. */
+static void scenario_k8s_lists_a_node_of_fat_pods_in_pages(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    /* A hundred and ten of these are ten megabytes, a hundred nine. */
+    it_stub_set_fat_pods(&api, 110, 90 * 1024);
+
+    k8s_config_for(&e, port, "");
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 110, 20000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
+/* A resync is a list made while a watch is working. One that fails -- the
+ * apiserver failing its lists for a while and not its watches -- is a resync
+ * that did not happen, and nothing more: the watch is taken up again from
+ * where it was and the next resync is tried after a backoff. Backing off with
+ * no watch at all would leave the cache as it was at the last good list for
+ * as long as the lists keep failing, with every change in the meantime
+ * delivered to nobody. */
+static void scenario_k8s_a_failed_resync_keeps_the_watch(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+    it_stub_set_watch(&api, ""); /* accept the watch, then hang up */
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    k8s_config_for(&e, port, "");
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 10000));
+    for (int waited = 0; waited < 10000 && it_stub_watches(&api) < 1; waited += 50)
+        it_sleep_ms(50);
+
+    /* The lists fail from here on; a resync comes within the second. */
+    it_stub_refuse_lists(&api, 500);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_errors_total", 1, 8000));
+
+    /* A change, which only a watch can bring now. */
+    it_stub_set_watch(&api, "{\"type\":\"MODIFIED\",\"object\":{\"metadata\":{\"uid\":\"" UID_A
+                            "\",\"namespace\":\"prod\",\"name\":\"api-0\","
+                            "\"resourceVersion\":\"2\",\"labels\":{\"app\":\"payments\"}}}}\n");
+    CHECK(it_wait_metric(e.port, "logagent_k8s_events_total", 1, 8000));
+
+    write_lines(log, 1, "after the relabel");
+    if (expect_lines(&e, 1, 8000)) {
+        it_lines l   = it_read_lines(e.out);
+        char    *app = it_json_str(l.line[0], "app");
+        CHECK_STR(app ? app : "", "payments");
+        free(app);
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 /* Which label names the application is configuration, because the convention
  * is not universal: the recommended label set spells it differently. */
 static void scenario_k8s_custom_app_label(void)
@@ -10217,6 +10381,92 @@ static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
     }
     *telemetry_port = tel;
     return fan;
+}
+
+/* Pods fat enough that a page of a hundred is more than a response may be:
+ * two megabytes, for the control plane's paginated list. The page is halved
+ * until it fits, and the whole cluster is listed -- where asking for the same
+ * page again would be a list that fails, the same way, for ever. */
+static void scenario_cp_lists_fat_pods_in_smaller_pages(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    /* A hundred of these are three megabytes; fifty are one and a half. */
+    it_stub_set_fat_pods(&api, 130, 30 * 1024);
+
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    if (cp_start(&e, &cp, api_port, &tel, "") < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+    CHECK(it_wait_metric(tel, "logagent_cp_pods", 130, 15000));
+
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
+#define CP_PAGE(rv, cont, uid, name, label)                                                     \
+    "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"" rv "\"" cont "},\"items\":[{"     \
+    "\"metadata\":{\"uid\":\"" uid "\",\"namespace\":\"prod\",\"name\":\"" name "\","             \
+    "\"resourceVersion\":\"90\",\"labels\":{\"app\":\"" label "\"}},"                             \
+    "\"spec\":{\"nodeName\":\"node-a\"},\"status\":{\"podIP\":\"10.0.0." name "\"}}]}"
+
+/* A resync whose first page is answered and whose second is not. The first
+ * page moved the version the client holds to the snapshot it came from, and
+ * resuming the watch from there would skip whatever changed between where
+ * the watch stood and that snapshot -- for the pods on the page that never
+ * arrived, nothing would ever bring it. The watch is resumed from where it
+ * was when the resync began, and the change comes. */
+static void scenario_cp_a_resync_failing_part_way_resumes_the_watch_where_it_was(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = g_next_port++;
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_watch_by_version(&api);
+    it_stub_set_pods(&api, CP_PAGE("100", ",\"continue\":\"t1\"", UID_A, "1", "first"));
+    it_stub_set_pods_next(&api, CP_PAGE("100", "", UID_B, "2", "second"));
+    it_stub_set_watch(&api, "");
+
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    if (cp_start(&e, &cp, api_port, &tel, "") < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+    CHECK(it_wait_metric(tel, "logagent_cp_pods", 2, 8000));
+
+    /* From now on the first page is a newer snapshot and the second fails. */
+    it_stub_set_pods(&api, CP_PAGE("110", ",\"continue\":\"t1\"", UID_A, "1", "first"));
+    it_stub_refuse_continued_lists(&api, 500);
+    CHECK(it_wait_metric(tel, "logagent_k8s_errors_total", 1, 8000));
+
+    /* A change between the two versions, to the pod on the second page. */
+    it_stub_set_watch(&api, "{\"type\":\"MODIFIED\",\"object\":{\"metadata\":{\"uid\":\"" UID_B
+                            "\",\"namespace\":\"prod\",\"name\":\"2\",\"resourceVersion\":\"105\","
+                            "\"labels\":{\"app\":\"changed\"}},\"spec\":{\"nodeName\":\"node-a\"},"
+                            "\"status\":{\"podIP\":\"10.0.0.2\"}}}\n");
+    CHECK(it_wait_metric(tel, "logagent_k8s_events_total", 1, 8000));
+
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
 }
 
 /* An agent that never speaks to the apiserver at all, fed by a control plane
@@ -14635,6 +14885,135 @@ static void scenario_logconfig_crd_absent(void)
     CHECK_U64(v, 0);
 
     cp_env_stop(&ce);
+    env_done(&e);
+}
+
+#define LC_LIST_ONE                                                                                \
+    "{\"kind\":\"LogConfigList\",\"metadata\":{\"resourceVersion\":\"60\"},\"items\":["            \
+    "{\"metadata\":{\"uid\":\"lc-one\",\"namespace\":\"prod\",\"name\":\"default\","             \
+    "\"resourceVersion\":\"51\",\"generation\":1},"                                                \
+    "\"spec\":{\"routes\":[{\"match\":{\"minSeverity\":\"error\"},\"sinks\":[\"loki\"]}]}}]}"
+
+/* A control plane holding one LogConfig, for the cases about what happens to
+ * it when the apiserver stops agreeing. Returns the telemetry port, or 0. */
+static int cp_holding_one_logconfig(env *e, it_stub *api, it_proc *cp)
+{
+    int  api_port = g_next_port++;
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e->root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(api, CP_TWO_PODS);
+    it_stub_set_logconfigs(api, LC_LIST_ONE);
+
+    /* The control plane's own namespace is the cluster tier's, and without
+     * one it does not watch LogConfigs at all. */
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int tel = 0;
+    /* Relisted every second, so that what the apiserver says next is heard
+     * within the second. */
+    int fan = cp_start(e, cp, api_port, &tel, "  logconfigs:\n    resync: 1s\n");
+    unsetenv("POD_NAMESPACE");
+    if (fan < 0)
+        return 0;
+    CHECK(it_wait_metric(tel, "logagent_cp_logconfigs", 1, 8000));
+    return tel;
+}
+
+/* A LogConfig list refused with a 403 after it has been answered: a role
+ * that lost the verb in a rollout, an authorization webhook that failed for
+ * a moment. What the control plane holds is what it was last told, and it
+ * keeps holding it -- every agent's parsers and routes stay as they were --
+ * while the staleness gauge climbs, which is what says something is wrong.
+ * Adopting the empty set instead would strip every application of its
+ * configuration for as long as the refusal lasted, and on the strength of
+ * an answer that says nothing about what exists. */
+static void scenario_cp_a_refused_logconfig_list_keeps_what_is_held(void)
+{
+    env e;
+    env_init(&e);
+    it_stub api;
+    it_proc cp  = { 0 };
+    int     tel = cp_holding_one_logconfig(&e, &api, &cp);
+    if (!tel) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+
+    unsigned before = it_stub_logconfig_lists(&api);
+    it_stub_refuse_logconfig_list(&api, 403);
+    for (int waited = 0; waited < 15000 && it_stub_logconfig_lists(&api) < before + 3; waited += 50)
+        it_sleep_ms(50);
+    CHECK(it_stub_logconfig_lists(&api) >= before + 3); /* refused, and asked again */
+
+    CHECK_U64(metric_now(tel, "logagent_cp_logconfigs"), 1);
+    CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 1);
+    CHECK(metric_now(tel, "logagent_cp_logconfig_stale_seconds") >= 2);
+    CHECK(metric_now(tel, "logagent_cp_logconfig_errors_total") >= 1);
+
+    /* And once the list is answered again, it is the truth again. */
+    it_stub_refuse_logconfig_list(&api, 0);
+    bool fresh = false;
+    for (int i = 0; i < 100 && !fresh; i++) {
+        fresh = metric_now(tel, "logagent_cp_logconfig_stale_seconds") <= 1;
+        if (!fresh)
+            it_sleep_ms(100);
+    }
+    CHECK(fresh);
+    CHECK_U64(metric_now(tel, "logagent_cp_logconfigs"), 1);
+
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
+/* The same list answered 404 after it has been answered with resources. That
+ * is what an uninstalled CRD looks like -- and also what an apiserver says for
+ * a moment while it restarts and has not yet registered the CRDs it serves.
+ * The first does not need to be believed at once and the second must not be,
+ * so a 404 is believed when it has persisted: three answers in a row, which
+ * the error backoff spreads over two seconds and more. Then the empty set is
+ * adopted, as it would have been had the CRD never been there. */
+static void scenario_cp_a_logconfig_404_is_believed_when_it_persists(void)
+{
+    env e;
+    env_init(&e);
+    it_stub api;
+    it_proc cp  = { 0 };
+    int     tel = cp_holding_one_logconfig(&e, &api, &cp);
+    if (!tel) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+
+    unsigned before = it_stub_logconfig_lists(&api);
+    it_stub_set_logconfigs(&api, ""); /* an unseeded list is a 404 */
+    for (int waited = 0; waited < 10000 && it_stub_logconfig_lists(&api) < before + 1; waited += 20)
+        it_sleep_ms(20);
+    CHECK(it_stub_logconfig_lists(&api) >= before + 1);
+    /* The first 404 is in, and changes nothing -- as seen past the store's
+     * debounce, and before a third 404 could have come: the retries are a
+     * second and two apart, a quarter either way. */
+    it_sleep_ms(700);
+    CHECK_U64(metric_now(tel, "logagent_cp_logconfigs"), 1);
+    CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 1);
+
+    bool gone = false;
+    for (int i = 0; i < 200 && !gone; i++) {
+        gone = metric_now(tel, "logagent_cp_logconfigs") == 0;
+        if (!gone)
+            it_sleep_ms(100);
+    }
+    CHECK(gone);
+    CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 0);
+    /* Three answers at least, and none of the waiting was taken for a cluster
+     * without the CRD. */
+    CHECK(it_stub_logconfig_lists(&api) >= before + 3);
+
+    it_kill(&cp);
+    it_stub_stop(&api);
     env_done(&e);
 }
 
@@ -20712,6 +21091,15 @@ int main(int argc, char **argv)
     test_run("k8s unavailable degrades gracefully", scenario_k8s_unavailable_degrades);
     test_run("k8s re-establishes the watch", scenario_k8s_rewatches);
     test_run("k8s backs off a refused watch", scenario_k8s_refused_watch_backs_off);
+    test_run("k8s: a watch refused as expired relists with a backoff",
+             scenario_k8s_a_watch_refused_as_expired_relists_with_a_backoff);
+    test_run("k8s: a watch that expires at once relists with a backoff",
+             scenario_k8s_a_watch_that_expires_at_once_relists_with_a_backoff);
+    test_run("k8s: a failed resync keeps the watch", scenario_k8s_a_failed_resync_keeps_the_watch);
+    test_run("cp: lists fat pods in smaller pages", scenario_cp_lists_fat_pods_in_smaller_pages);
+    test_run("cp: a resync failing part way resumes the watch where it was",
+             scenario_cp_a_resync_failing_part_way_resumes_the_watch_where_it_was);
+    test_run("k8s: lists a node of fat pods in pages", scenario_k8s_lists_a_node_of_fat_pods_in_pages);
     test_run("k8s custom app label", scenario_k8s_custom_app_label);
     test_run("k8s app label fallbacks", scenario_k8s_app_label_fallback);
     test_run("k8s app label first wins", scenario_k8s_app_label_first_wins);
@@ -20759,6 +21147,10 @@ int main(int argc, char **argv)
     test_run("ui explains a pod", scenario_cp_ui_explains_a_pod);
     test_run("control plane survives SIGHUP", scenario_cp_survives_sighup);
     test_run("logconfig crd absent", scenario_logconfig_crd_absent);
+    test_run("cp: a refused logconfig list keeps what is held",
+             scenario_cp_a_refused_logconfig_list_keeps_what_is_held);
+    test_run("cp: a logconfig 404 is believed when it persists",
+             scenario_cp_a_logconfig_404_is_believed_when_it_persists);
     test_run("logconfig compiles and writes status", scenario_logconfig_compiles_and_writes_status);
     test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
     test_run("ui override beats a logconfig rule", scenario_ui_override_beats_logconfig);

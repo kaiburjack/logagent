@@ -24,9 +24,6 @@ static constexpr int K8S_DEFAULT_PORT = 443;
 static constexpr unsigned K8S_BACKOFF_BASE = 1000u;
 static constexpr unsigned K8S_BACKOFF_MAX  = 60000u;
 
-/* One page of a list. A node's worth of pods arrives in a single page and the
- * pagination never engages; a cluster's does not, and 16 MB of response is
- * about 25 nodes' worth before the cap below refuses it outright. */
 /* Pods per LIST page. The page is what the parse peaks at -- a pod is about
  * 11 KB of JSON and something like four times that as a value tree -- so this
  * is the knob that decides the control plane's high-water mark, and it is set
@@ -46,10 +43,9 @@ static constexpr unsigned K8S_LIST_PAGE = 100u;
  *
  * Eight is several times either, and small enough to be a number a memory
  * budget can be written against: two buffers of this is the whole of what the
- * apiserver connection can cost. It was sixty-four while the control plane's
- * list was one unpaginated response and had to be able to hold a cluster --
- * which is the thing that could not work, rather than the reason for a
- * ceiling this high. */
+ * apiserver connection can cost. A node whose pods are heavier than that
+ * altogether is listed as the control plane lists, a page at a time: see
+ * list_too_large(). */
 static constexpr unsigned K8S_MAX_LIST_BYTES = 8u * 1024 * 1024;
 
 /* And the tighter one a paginated list can afford, which is the control
@@ -58,8 +54,8 @@ static constexpr unsigned K8S_MAX_LIST_BYTES = 8u * 1024 * 1024;
  * control plane's memory budget is written against, because the parse is
  * about four times the bytes it parses and the two receive buffers are two
  * times, so the whole apiserver connection costs six times this and no more.
- * A cluster whose pods are fat enough to hit it wants a smaller page, and the
- * refusal says which resource ran out. */
+ * A cluster whose pods are fat enough to fill it is asked for smaller pages:
+ * see list_too_large(). */
 static constexpr unsigned K8S_MAX_PAGE_BYTES = 2u * 1024 * 1024;
 
 /* A watch is silent between events. What has to be noticed is a connection
@@ -82,6 +78,14 @@ static constexpr uint64_t K8S_WATCH_PROVEN_MS = 30000u;
  * Installing a CRD is a rare, human-paced event; five minutes is prompt
  * enough and costs one request. */
 static constexpr unsigned K8S_ABSENT_RECHECK_MS = 5u * 60u * 1000u;
+
+/* When a 404 for a resource that has been listed is believed: this many in a
+ * row. An uninstalled CRD answers 404 from then on; an apiserver that is
+ * restarting answers 404 for the CRDs it serves until it has registered them
+ * again, which is seconds. The answers are asked for on the error backoff --
+ * one second and then two, a quarter either way -- so three of them span two
+ * and a quarter seconds at the least. */
+static constexpr unsigned K8S_ABSENT_CONFIRMATIONS = 3u;
 
 typedef enum {
     K8S_START = 0, /* nothing yet: LIST */
@@ -109,10 +113,20 @@ struct k8s {
     char   path[256];
     char   what[32];
     size_t max_bytes;
+    /* Objects per page, which a page too large for max_bytes halves. And
+     * whether a node's list is paged at all: it is read whole from the watch
+     * cache until a response says it is too large to be. */
+    unsigned page_limit;
+    bool     paged;
 
-    /* 404/403 means "treat the resource as absent" rather than an error. */
+    /* 404/403 means "treat the resource as absent" rather than an error --
+     * when nothing has been listed yet, or a 404 has persisted. */
     bool absent_ok;
     bool absent;
+    /* 404s in a row for a resource that has been listed, and when the first
+     * of them came, for saying so. */
+    unsigned absent_strikes;
+    uint64_t absent_since_ms;
 
     uint64_t resync_ms;
 
@@ -125,6 +139,17 @@ struct k8s {
      * succeeds is not the end of the trouble. */
     unsigned  watch_strikes;
     uint64_t  watch_started_ms;
+    /* The watch open now has delivered an event: it worked, whatever ends it. */
+    bool      watch_delivered;
+
+    /* A resync is under way: a list made while a watch was working, from
+     * resync_from. One that fails takes the watch up again from there, and
+     * resync_attempt is its backoff -- a counter of its own, because a watch
+     * that goes on delivering events would put the shared one back at the
+     * floor between two failed resyncs. */
+    bool      resyncing;
+    char      resync_from[32];
+    unsigned  resync_attempt;
 
     char resource_version[32];
     /* The resourceVersion the sink is whole up to: where the last list that
@@ -177,6 +202,7 @@ struct k8s {
 /* ------------------------------------------------------------- plumbing -- */
 
 LA_PRINTF(3, 4) static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...);
+static void start_watch(k8s *k, uint64_t now_ms);
 
 static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...)
 {
@@ -186,6 +212,36 @@ static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...)
     va_end(ap);
 
     metric_inc(k->m_errors);
+
+    /* A resync that failed is a resync that did not happen, and nothing
+     * more: the watch it interrupted was working, so it is taken up again
+     * from where it stood and the resync is tried again later. Backing off
+     * with no watch instead would leave everything as the last good list
+     * had it for as long as the lists kept failing, with each change in the
+     * meantime delivered to nobody. */
+    if (k->resyncing) {
+        k->resyncing         = false;
+        k->continue_token[0] = '\0';
+        k->list_kept         = 0;
+        k->list_seen         = 0;
+        unsigned shift       = k->resync_attempt > 6 ? 6 : k->resync_attempt;
+        uint64_t delay       = (uint64_t)K8S_BACKOFF_BASE << shift;
+        if (delay > K8S_BACKOFF_MAX)
+            delay = K8S_BACKOFF_MAX;
+        delay = jitter_ms(delay);
+        k->resync_attempt++;
+        k->resync_at_ms = now_ms + delay;
+        if (!k->have_err)
+            log_warn("kubernetes: %s (a resync failed; the watch goes on, and the next resync "
+                     "is in %llums)",
+                     k->err, (unsigned long long)delay);
+        else
+            log_debug("kubernetes: %s (resync attempt %u)", k->err, k->resync_attempt);
+        k->have_err = true;
+        memcpy(k->resource_version, k->resync_from, sizeof(k->resource_version));
+        start_watch(k, now_ms);
+        return;
+    }
 
     /* Start the next attempt from the beginning. A continue token belongs to
      * one snapshot; resuming a half-walked list after an error would sweep
@@ -250,7 +306,7 @@ static void cache_sweep(void *ud, uint64_t below)
  * newer than its resourceVersion is not something its silence speaks to. */
 static uint64_t list_watermark(const k8s *k)
 {
-    if (k->all_nodes)
+    if (k->all_nodes || k->paged)
         return UINT64_MAX;
     return strtoull(k->resource_version, nullptr, 10);
 }
@@ -268,7 +324,6 @@ static void cache_set_synced(void *ud)
 /* -------------------------------------------------------------- listing -- */
 
 static void start_list(k8s *k, uint64_t now_ms);
-static void start_watch(k8s *k, uint64_t now_ms);
 
 static bool read_token(k8s *k)
 {
@@ -317,6 +372,8 @@ static void list_absent(k8s *k, uint64_t now_ms, int status)
     k->continue_token[0] = '\0';
     k->list_kept         = 0;
     k->list_seen         = 0;
+    k->resyncing         = false;
+    k->absent_strikes    = 0;
 
     k->sink.mark_unseen(k->sink.ud);
     k->sink.sweep(k->sink.ud, UINT64_MAX);
@@ -341,17 +398,82 @@ static void list_absent(k8s *k, uint64_t now_ms, int status)
     k->next_ms      = now_ms + jitter_ms(K8S_ABSENT_RECHECK_MS);
 }
 
+/* A list response was larger than max_bytes. Asking for the same again is a
+ * list that fails the same way for ever, so the page is made smaller first.
+ * A node's list read whole from the watch cache, which ignores `limit`,
+ * becomes a paged consistent read -- etcd's cost, which is what has to be
+ * paid for a node of pods this heavy. A paged one asks for half as many at a
+ * time. Both are kept: the pods that were too heavy are still there next
+ * time. Returns false when the page is already a single object, which no
+ * smaller page can help. */
+static bool list_too_large(k8s *k)
+{
+    if (!k->all_nodes && !k->paged) {
+        k->paged = true;
+        log_warn("kubernetes: this node's %s are more than %zu bytes in one response; listing "
+                 "them %u at a time",
+                 k->what, k->max_bytes, k->page_limit);
+        return true;
+    }
+    if (k->page_limit <= 1)
+        return false;
+    k->page_limit /= 2;
+    log_warn("kubernetes: a page of %s was more than %zu bytes; asking for %u at a time", k->what,
+             k->max_bytes, k->page_limit);
+    return true;
+}
+
 static void list_done(void *ud, const http_response *r)
 {
     k8s     *k   = ud;
     uint64_t now = now_mono_ms();
 
     if (!r->ok) {
+        /* Not a failure of the apiserver's, and not one to back off from:
+         * the walk starts again at once, with smaller pages. */
+        if (r->oversize && list_too_large(k)) {
+            k->continue_token[0] = '\0';
+            k->list_kept         = 0;
+            k->list_seen         = 0;
+            start_list(k, now);
+            return;
+        }
         fail(k, now, "listing %s: %s", k->what, r->error);
         return;
     }
     if (k->absent_ok && (r->status == 404 || r->status == 403)) {
-        list_absent(k, now, r->status);
+        /* Nothing listed yet, or already taken for absent: the empty set is
+         * the answer, as it is for a cluster that never had the resource. */
+        if (k->absent || !k->sink.synced(k->sink.ud)) {
+            list_absent(k, now, r->status);
+            return;
+        }
+        /* Something is held, and a refusal says nothing about what exists:
+         * a role that lost the verb in a rollout, an authorization webhook
+         * that failed for a moment. What is held is kept -- every agent's
+         * parsers and routes stay as they were -- and the staleness gauge
+         * says how long it has been since the apiserver agreed. */
+        if (r->status == 403) {
+            fail(k, now,
+                 "listing %s: HTTP 403 -- the service account lacks list on them; keeping "
+                 "the %s held as they were",
+                 k->what, k->what);
+            return;
+        }
+        /* A 404 is what an uninstalled CRD answers, and what a restarting
+         * apiserver answers for a moment for the CRDs it has not registered
+         * yet. Believed when it persists. */
+        if (k->absent_strikes++ == 0)
+            k->absent_since_ms = now;
+        if (k->absent_strikes >= K8S_ABSENT_CONFIRMATIONS) {
+            log_info("kubernetes: the %s API has answered 404 %u times over %llums; it is gone",
+                     k->what, k->absent_strikes,
+                     (unsigned long long)(now - k->absent_since_ms));
+            list_absent(k, now, r->status);
+            return;
+        }
+        fail(k, now, "listing %s: HTTP 404 -- keeping the %s held until the answer persists",
+             k->what, k->what);
         return;
     }
     if (r->status == 401 || r->status == 403) {
@@ -436,7 +558,10 @@ static void list_done(void *ud, const http_response *r)
         k->attempt  = 0;
         k->have_err = false;
     }
-    k->absent = false;
+    k->absent         = false;
+    k->absent_strikes = 0;
+    k->resyncing      = false;
+    k->resync_attempt = 0;
     if (!k->sink.synced(k->sink.ud))
         log_info("kubernetes: %u %s %s", kept, k->what,
                  k->all_nodes ? "in the cluster" : "on this node");
@@ -491,7 +616,7 @@ static void start_list(k8s *k, uint64_t now_ms)
      * A continue request carries neither: the token encodes the position
      * *and* the resourceVersion of the snapshot being walked, and sending our
      * own alongside it is an error. */
-    int n = snprintf(path, sizeof(path), "%s?limit=%u", k->path, K8S_LIST_PAGE);
+    int n = snprintf(path, sizeof(path), "%s?limit=%u", k->path, k->page_limit);
     if (!k->all_nodes)
         n += snprintf(path + n, sizeof(path) - (size_t)n, "&fieldSelector=spec.nodeName=%s",
                       k->node);
@@ -502,7 +627,7 @@ static void start_list(k8s *k, uint64_t now_ms)
             return;
         }
         snprintf(path + n, sizeof(path) - (size_t)n, "&continue=%s", esc);
-    } else if (!k->all_nodes) {
+    } else if (!k->all_nodes && !k->paged) {
         snprintf(path + n, sizeof(path) - (size_t)n, "&resourceVersion=0");
     }
 
@@ -515,6 +640,41 @@ static void start_list(k8s *k, uint64_t now_ms)
 }
 
 /* --------------------------------------------------------------- watch -- */
+
+/* The apiserver expired the watch: its resourceVersion is too old to resume
+ * from, and relisting is the documented recovery. A watch that worked --
+ * that delivered an event, or held for K8S_WATCH_PROVEN_MS -- is relisted at
+ * once. One that expired as it opened is a strike, as a refused watch is,
+ * and the relist waits: one, two, four seconds. Relisting at once from there
+ * is a full list every few milliseconds for as long as the apiserver goes on
+ * doing it, aimed at the control plane. */
+static void watch_expired(k8s *k, uint64_t now_ms)
+{
+    k->resource_version[0] = '\0';
+    bool young = !k->watch_delivered && now_ms - k->watch_started_ms < K8S_WATCH_PROVEN_MS;
+    if (!young) {
+        log_debug("kubernetes: the watch was expired by the apiserver; relisting");
+        k->watch_strikes = 0;
+        k->state         = K8S_START;
+        k->next_ms       = now_ms;
+        return;
+    }
+    k->watch_strikes++;
+    unsigned shift = k->watch_strikes - 1 > 6 ? 6 : k->watch_strikes - 1;
+    uint64_t delay = (uint64_t)K8S_BACKOFF_BASE << shift;
+    if (delay > K8S_BACKOFF_MAX)
+        delay = K8S_BACKOFF_MAX;
+    delay = jitter_ms(delay);
+    if (k->watch_strikes == 3)
+        log_warn("kubernetes: every watch of %s is expired as it opens; relisting with a "
+                 "backoff, %llums now",
+                 k->what, (unsigned long long)delay);
+    else
+        log_debug("kubernetes: the watch was expired as it opened; relisting in %llums",
+                  (unsigned long long)delay);
+    k->state   = K8S_BACKOFF;
+    k->next_ms = now_ms + delay;
+}
 
 /* One watch event: {"type":"ADDED","object":{...a Pod...}}. */
 static void handle_event(k8s *k, const char *line, size_t len)
@@ -531,12 +691,23 @@ static void handle_event(k8s *k, const char *line, size_t len)
         return;
 
     metric_inc(k->m_events);
+
+    if (JSTR_IS(type, "ERROR")) {
+        /* Usually 410 Gone: the resourceVersion is too old to resume from.
+         * It says nothing true about what the sink holds, and nothing about
+         * whether watching works. */
+        http_disconnect(k->http);
+        watch_expired(k, now_mono_ms());
+        return;
+    }
+
     k->last_good_ms = now_mono_ms();
     /* A watch that says anything is a watch that works: whatever fails next
      * is a new outage, said once out loud and retried from the floor. */
-    k->watch_strikes = 0;
-    k->attempt       = 0;
-    k->have_err      = false;
+    k->watch_strikes   = 0;
+    k->attempt         = 0;
+    k->have_err        = false;
+    k->watch_delivered = true;
 
     /* Every object carries the resourceVersion to resume from, bookmarks
      * included -- that is the entire point of asking for bookmarks. */
@@ -544,24 +715,12 @@ static void handle_event(k8s *k, const char *line, size_t len)
     bool              moved = jstr_copy(k->resource_version, sizeof(k->resource_version),
                                         jstr_of(json_object_get(meta, "resourceVersion")));
     /* An event is applied below before anything else can ask, and a bookmark
-     * says the stream is whole up to where it stands; an expiry says nothing
-     * about what the sink holds. */
-    if (moved && !JSTR_IS(type, "ERROR"))
+     * says the stream is whole up to where it stands. */
+    if (moved)
         memcpy(k->watermark, k->resource_version, sizeof(k->watermark));
 
     if (JSTR_IS(type, "BOOKMARK"))
         return;
-
-    if (JSTR_IS(type, "ERROR")) {
-        /* Usually 410 Gone: the resourceVersion is too old to resume from.
-         * Relisting is the documented recovery. */
-        log_debug("kubernetes: the watch was expired by the apiserver; relisting");
-        k->resource_version[0] = '\0';
-        http_disconnect(k->http);
-        k->state   = K8S_START;
-        k->next_ms = 0;
-        return;
-    }
 
     if (JSTR_IS(type, "DELETED")) {
         char uid[PODCACHE_UID_MAX];
@@ -619,11 +778,14 @@ static void watch_done(void *ud, const http_response *r)
         k->next_ms       = now + K8S_REWATCH_MIN_MS;
         return;
     }
-    if (r->ok && (r->status == 410 || (k->absent_ok && r->status == 404))) {
-        /* 410: the resourceVersion expired; relisting is the documented
-         * recovery. 404 on a watch means the resource's API went away under
-         * us -- a CRD being uninstalled -- and the LIST that follows will
-         * find that out and adopt the empty set. */
+    if (r->ok && r->status == 410) {
+        watch_expired(k, now);
+        return;
+    }
+    if (r->ok && k->absent_ok && r->status == 404) {
+        /* The resource's API went away under the watch -- a CRD being
+         * uninstalled, or an apiserver restarting -- and the lists that
+         * follow find out which. */
         k->resource_version[0] = '\0';
         k->state               = K8S_START;
         k->next_ms             = now;
@@ -678,6 +840,7 @@ static void start_watch(k8s *k, uint64_t now_ms)
     buf_reset(&k->stream);
     k->state            = K8S_WATCHING;
     k->watch_started_ms = now_ms;
+    k->watch_delivered  = false;
     metric_inc(k->m_watches);
     if (!http_request_stream(k->http, "GET", path, hdrs, nh, nullptr, 0, watch_chunk, watch_done, k))
         fail(k, now_ms, "could not start watching %s", k->what);
@@ -738,6 +901,8 @@ uint64_t k8s_tick(k8s *k, uint64_t now_ms)
          * an event leaves the cache wrong until something reconciles it. */
         if (k->resync_ms && now_ms >= k->resync_at_ms) {
             http_disconnect(k->http);
+            k->resyncing = true;
+            memcpy(k->resync_from, k->resource_version, sizeof(k->resync_from));
             start_list(k, now_ms);
             return 100;
         }
@@ -792,6 +957,7 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
     k->max_bytes = cfg->max_response_bytes  ? cfg->max_response_bytes
                    : cfg->all_nodes         ? K8S_MAX_PAGE_BYTES
                                             : K8S_MAX_LIST_BYTES;
+    k->page_limit = K8S_LIST_PAGE;
     str_copy(k->path, sizeof(k->path), cfg->path ? cfg->path : "/api/v1/pods");
     str_copy(k->what, sizeof(k->what), cfg->what ? cfg->what : "pods");
     if (cfg->node)
