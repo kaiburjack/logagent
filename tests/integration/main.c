@@ -5657,9 +5657,18 @@ static void outage_behind_lanes(const char *type, const char *url_path, const ch
     CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1,
                          10000));
 
+    /* What is held is the batch being tried again and a full queue behind
+     * it, and nothing more. The batch is however much of its thousand lines
+     * had been read when its timeout cut it -- all of them on an idle
+     * machine, a few hundred on a loaded one -- and the queue is 1023. */
     unsigned long long read_then = 0, read_now = 0, sent = 0;
     CHECK(it_metric(e.port, "logagent_lines_read_total", &read_then));
-    CHECK_U64(read_then, 300 + 1000 + 1023);
+    CHECK(read_then > 300 + 1023);
+    if (read_then > 300 + 1000 + 1023)
+        test_failf(__FILE__, __LINE__, "%llu lines read into an outage, past the batch and the "
+                                       "queue",
+                   read_then);
+    test_checks++;
     it_sleep_ms(1500);
     CHECK(it_metric(e.port, "logagent_lines_read_total", &read_now));
     CHECK_U64(read_now, read_then);
