@@ -2229,6 +2229,12 @@ duplicate default, the compiled document at its ceiling. One team's broken resou
 with its reason on it; every other team's stays in force. `logagent_cp_logconfigs_rejected`
 counts them, and the web interface lists them with their reasons.
 
+The compiled document has room for 512 routes, 512 rules in each other section and 256 KB.
+When the resources together want more, the cluster tier is served first, then the namespace
+defaults, then the applications, in name order within each; a resource that does not fit is
+left out with `Overflow` on its status, and every one that does fit stays in force, whatever
+order they are in.
+
 **What the agents do with it.** The compiled document is pushed whole beside the override
 document, with the same rules: an agent that cannot apply it keeps the previous one and counts
 `logagent_logconfig_errors_total`; the document in force is remembered beside the checkpoint

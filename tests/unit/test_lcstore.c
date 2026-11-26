@@ -7,6 +7,7 @@
  * always survives the agents' own parser.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "config.h"
@@ -217,6 +218,100 @@ static void collect_verdicts(void *ud, const lcstore_item *it)
     v->seen++;
     if (!it->accepted && strcmp(it->name, "zz-later") == 0)
         str_copy(v->reason_of_loser, sizeof(v->reason_of_loser), it->reason);
+}
+
+/* A resource of the application tier with `routes` routes, in `ns`. */
+static char *app_with_routes(const char *ns, const char *name, unsigned routes)
+{
+    buf b = BUF_INIT;
+    MUST_OK(buf_printf(&b,
+                       "{\"metadata\":{\"uid\":\"u-%s\",\"namespace\":\"%s\",\"name\":\"%s\","
+                       "\"resourceVersion\":\"7\",\"generation\":1},"
+                       "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"%s\"}},\"routes\":[",
+                       name, ns, name, name));
+    for (unsigned i = 0; i < routes; i++)
+        MUST_OK(buf_printf(&b, "%s{\"match\":{\"container\":\"c%u\"},\"sinks\":[\"loki\"]}",
+                           i ? "," : "", i));
+    MUST_OK(buf_puts(&b, "]}}"));
+    MUST_OK(buf_putc(&b, '\0')); /* read with strlen */
+    return b.p;
+}
+
+struct budget_verdicts {
+    char reason[8][64];
+    char name[8][64];
+    uint32_t n;
+};
+
+static void collect_budget(void *ud, const lcstore_item *it)
+{
+    struct budget_verdicts *v = ud;
+    if (v->n < 8) {
+        str_copy(v->name[v->n], sizeof(v->name[v->n]), it->name);
+        str_copy(v->reason[v->n], sizeof(v->reason[v->n]), it->accepted ? "Accepted" : it->reason);
+        v->n++;
+    }
+}
+
+static const char *budget_reason(const struct budget_verdicts *v, const char *name)
+{
+    for (uint32_t i = 0; i < v->n; i++)
+        if (strcmp(v->name[i], name) == 0)
+            return v->reason[i];
+    return "(absent)";
+}
+
+/* The compiled document has room for 512 routes, and the teams' resources
+ * here want more than that. What is left out is decided by privilege: the
+ * cluster default the platform's operators wrote is in force before any
+ * team's resource is, and a team's resource is left out only for not fitting
+ * -- whichever comes after the one that did not fit, in the order resources
+ * are compiled in (by tier, then namespace), is admitted if it does.
+ * Spending the room in canonical order instead, which puts the application
+ * tier first, left the operators' own default out once the teams had used
+ * it up; and leaving out everything after the first that did not fit left
+ * out resources there was room for. */
+static void test_the_budget_serves_the_cluster_tier_first(void)
+{
+    lcstore *s = store_new();
+    if (!s)
+        return;
+
+    /* By name the applications come in this order, and 200 + 200 + 112 of
+     * them are exactly the 512 there is room for: served first, they would
+     * leave none for the cluster default's one route. */
+    char *a = app_with_routes("alpha", "a-first", 200);
+    char *b = app_with_routes("beta", "b-second", 200);
+    char *c = app_with_routes("gamma", "c-third", 200);  /* 1 + 400 + 200: no room */
+    char *d = app_with_routes("zeta", "d-fourth", 112);  /* 1 + 400 + 112: no room */
+    char *f = app_with_routes("zz", "e-fifth", 10);      /* 1 + 400 + 10: room */
+    const char *docs[] = { a, b, c, d, f, CR_CLUSTER };
+    list_and_compile(s, docs, 6);
+
+    struct budget_verdicts v = { 0 };
+    lcstore_walk(s, collect_budget, &v);
+    CHECK_U64(v.n, 6);
+    CHECK_STR(budget_reason(&v, "default"), "Accepted");
+    CHECK_STR(budget_reason(&v, "a-first"), "Accepted");
+    CHECK_STR(budget_reason(&v, "b-second"), "Accepted");
+    CHECK_STR(budget_reason(&v, "c-third"), "Overflow");
+    CHECK_STR(budget_reason(&v, "d-fourth"), "Overflow");
+    CHECK_STR(budget_reason(&v, "e-fifth"), "Accepted");
+    CHECK_U64(lcstore_rejected(s), 2);
+
+    /* And the document holds exactly those, in the order the agents rank
+     * them: the application tier first, the cluster default last. */
+    const route_table *t = lcstore_routes(s);
+    CHECK_U64(t->count, 200 + 200 + 10 + 1);
+    if (t->count == 411)
+        CHECK_U64(t->rules[410].priority, LC_BAND_CLUSTER);
+
+    free(a);
+    free(b);
+    free(c);
+    free(d);
+    free(f);
+    lcstore_free(s);
 }
 
 static void test_duplicate_default_loses_deterministically(void)
@@ -588,6 +683,8 @@ void suite_lcstore(void)
     test_run("lcstore/one-broken-resource-stays-one", test_one_broken_resource_stays_one);
     test_run("lcstore/duplicate-default-loses-deterministically",
              test_duplicate_default_loses_deterministically);
+    test_run("lcstore/the-budget-serves-the-cluster-tier-first",
+             test_the_budget_serves_the_cluster_tier_first);
     test_run("lcstore/status-echo-does-not-recompile", test_status_echo_does_not_recompile);
     test_run("lcstore/demoted-resource-returns-whole", test_a_demoted_resource_returns_whole);
     test_run("lcstore/sink-names-listed-once", test_sink_names_are_listed_once);

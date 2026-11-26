@@ -1000,32 +1000,43 @@ static void compile(lcstore *s)
                 entry_demote(e, "UnknownSink", "no agent has a sink named \"%s\"", e->sinks[k]);
     }
 
-    /* Ceilings. Whole resources, in canonical order: the same ones are
-     * skipped everywhere, and each is told so. */
+    /* Ceilings. Whole resources, served by privilege: the cluster tier the
+     * platform's operators write first, then the namespace defaults, then
+     * the applications -- canonical order within each, so the same ones are
+     * left out on every replica. A resource is left out for not fitting and
+     * for nothing else: one that comes after it and fits is in force, and
+     * each that is left out is told so. The document itself is emitted in
+     * canonical order below, which is the order the agents rank it in. */
     uint32_t routes = 0, collect = 0, mline = 0, text = 0;
-    size_t   bytes    = 0;
-    bool     overflow = false;
-    for (uint32_t i = 0; i < n; i++) {
-        lc_entry *e = list[i];
-        if (!e->accepted)
-            continue;
-        size_t fb = (e->frag_routes ? strlen(e->frag_routes) : 0) +
-                    (e->frag_collect ? strlen(e->frag_collect) : 0) +
-                    (e->frag_multiline ? strlen(e->frag_multiline) : 0) +
-                    (e->frag_text ? strlen(e->frag_text) : 0);
-        if (overflow || routes + e->n_routes > LC_MAX_ROUTES ||
-            collect + e->n_collect > LC_MAX_SECTION || mline + e->n_multiline > LC_MAX_SECTION ||
-            text + e->n_text > LC_MAX_SECTION || bytes + fb > LC_DOC_MAX_BYTES) {
-            overflow = true;
-            entry_demote(e, "Overflow", "the compiled document is at its ceiling; this "
-                                        "resource and later ones are not in force");
-            continue;
+    size_t   bytes  = 0;
+    for (uint32_t end = n; end > 0;) {
+        /* The list is sorted by band, lowest first: backwards, band by band,
+         * is the cluster tier first, and forwards within one is canonical. */
+        uint32_t start = end - 1;
+        while (start > 0 && list[start - 1]->band == list[end - 1]->band)
+            start--;
+        for (uint32_t i = start; i < end; i++) {
+            lc_entry *e = list[i];
+            if (!e->accepted)
+                continue;
+            size_t fb = (e->frag_routes ? strlen(e->frag_routes) : 0) +
+                        (e->frag_collect ? strlen(e->frag_collect) : 0) +
+                        (e->frag_multiline ? strlen(e->frag_multiline) : 0) +
+                        (e->frag_text ? strlen(e->frag_text) : 0);
+            if (routes + e->n_routes > LC_MAX_ROUTES || collect + e->n_collect > LC_MAX_SECTION ||
+                mline + e->n_multiline > LC_MAX_SECTION || text + e->n_text > LC_MAX_SECTION ||
+                bytes + fb > LC_DOC_MAX_BYTES) {
+                entry_demote(e, "Overflow", "the compiled document is at its ceiling; this "
+                                            "resource is not in force");
+                continue;
+            }
+            routes += e->n_routes;
+            collect += e->n_collect;
+            mline += e->n_multiline;
+            text += e->n_text;
+            bytes += fb;
         }
-        routes += e->n_routes;
-        collect += e->n_collect;
-        mline += e->n_multiline;
-        text += e->n_text;
-        bytes += fb;
+        end = start;
     }
 
     /* Emit. Sections appear only when something is in them. */
