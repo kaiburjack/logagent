@@ -123,6 +123,8 @@ typedef struct {
      * key is matched, lifted, and still has the whole line as its message --
      * which is precisely the case worth telling apart. */
     bool       msg_parsed;
+    /* The fields are not the whole line: see parsed_line.lift_incomplete. */
+    bool       lift_incomplete;
     char       msg[];
 } record;
 
@@ -139,6 +141,7 @@ typedef struct {
     bool         reassembled;
     bool         joined;
     bool         msg_parsed;
+    bool         lift_incomplete;
     uint32_t     line_count;
 
     const log_field *fields;

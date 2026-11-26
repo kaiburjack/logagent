@@ -259,6 +259,7 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
     const char *msg      = nullptr;
     size_t      msg_len  = 0;
     uint32_t    msg_rank = UINT32_MAX, ts_rank = UINT32_MAX, sev_rank = UINT32_MAX;
+    uint32_t    role_members = 0; /* members that were a candidate for one of the three */
 
     bool       lifting = cfg->lift_fields && cfg->max_fields != 0;
     uint32_t   max     = cfg->max_fields < PARSE_MAX_FIELDS ? cfg->max_fields : PARSE_MAX_FIELDS;
@@ -326,11 +327,17 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
                 out->severity = sev;
             }
         }
+        role_members += mr != UINT32_MAX || tr != UINT32_MAX || sr != UINT32_MAX;
 
-        if (!lifting || out->field_count >= max)
+        if (!lifting)
             continue;
-        if (key_len == 0 || key_len > MAX_KEY_BYTES)
+        if (out->field_count >= max || key_len == 0 || key_len > MAX_KEY_BYTES) {
+            /* Left out, and the record says so -- unless it is a member
+             * that would not have been a field anyway: see the two below. */
+            out->lift_incomplete |= !(v.kind == JSON_NULL && !cfg->lift_nulls) &&
+                                    mr == UINT32_MAX && tr == UINT32_MAX && sr == UINT32_MAX;
             continue;
+        }
         /* A null is the line saying it has nothing here, and by default that
          * is not worth a field. Decided here rather than in the sinks because
          * this is the one place the *type* is still known: further down a null
@@ -358,8 +365,10 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
             for (uint32_t d = 0; d < out->field_count && !repeat; d++)
                 repeat = out->fields[d].key_len == key_len &&
                          memcmp(out->fields[d].key, key, key_len) == 0;
-            if (repeat)
+            if (repeat) {
+                out->lift_incomplete = true;
                 continue;
+            }
         }
         out->key_bloom |= bit;
 
@@ -380,11 +389,13 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
             size_t off = rendered->len;
             if (v.s) {
                 if (buf_append(rendered, v.s, v.len) != 0) {
-                    lifting = false; /* out of memory: keep the fields already collected */
+                    lifting              = false; /* out of memory: keep the fields already collected */
+                    out->lift_incomplete = true;
                     continue;
                 }
             } else if (json_write(rendered, v.nested) != 0) {
-                lifting = false;
+                lifting              = false;
+                out->lift_incomplete = true;
                 continue;
             }
 
@@ -397,6 +408,7 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
                 size_t keep = mark ? cap - CUT_MARKER_LEN : cap;
                 n             = utf8_cut(rendered->p + off, n, keep);
                 rendered->len = off + n;
+                out->lift_incomplete = true;
                 if (mark) {
                     if (buf_append(rendered, CUT_MARKER, CUT_MARKER_LEN) != 0) {
                         lifting = false;
@@ -414,6 +426,13 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
         }
         out->field_count++;
     }
+
+    /* A candidate for a role that is not the one that took it -- a second
+     * "msg", a "time" nothing could read -- is consumed, and is in neither the
+     * fields nor the role. */
+    out->lift_incomplete |= role_members > (uint32_t)(msg_rank != UINT32_MAX) +
+                                               (uint32_t)(ts_rank != UINT32_MAX) +
+                                               (uint32_t)(sev_rank != UINT32_MAX);
 
     out->matched = true;
     /* The line is the message until a message key said otherwise. */

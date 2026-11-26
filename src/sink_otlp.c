@@ -667,13 +667,15 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r)
      * does not also travel as the text of those same fields. */
     /* `message` drops the body only when keeping it would say the same thing
      * twice: a line whose fields were lifted and whose message no parser
-     * named *is* those fields written out again.
+     * named *is* those fields written out again -- when they hold all of it.
+     * A value cut at the cap, a member past the last field, a repeated key:
+     * the line is then the only place the rest is, and it stays.
      *
      * A line nobody parsed is the other case entirely -- its text is the only
      * thing it has -- and an earlier version of this dropped that too, which
      * turned "send less" into "lose the record". A record with no fields keeps
      * its body whatever the mode. */
-    bool redundant = r->field_count > 0 && !r->msg_parsed;
+    bool redundant = r->field_count > 0 && !r->msg_parsed && !r->lift_incomplete;
     bool want_body = os->body_mode == SINK_BODY_LINE ||
                      (os->body_mode == SINK_BODY_MESSAGE && !redundant);
     if (want_body && r->msg_len) {

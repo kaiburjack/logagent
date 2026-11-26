@@ -163,6 +163,13 @@ typedef struct {
     uint32_t    ts_key_len;
     uint32_t    ts_val_len;
 
+    /* Something the line holds is in neither the fields nor a role in full:
+     * a value cut at max_field_bytes, a member past max_fields, a key that is
+     * empty, too long or a repeat, a second candidate for the message, the
+     * time or the level. The fields are then not the whole line, and a sink
+     * that would leave the line out as their repetition must not. */
+    bool lift_incomplete;
+
     /* The message. Points into `scratch` or into the caller's input, and stays
      * valid until either is reused. */
     const char *msg;

@@ -18666,7 +18666,8 @@ static void scenario_otlp_trace_ids(void)
 }
 
 /* body: message sends the text only when a parser named one, so a line lifted
- * entirely into fields does not travel twice. */
+ * entirely into fields does not travel twice -- and only entirely: a line
+ * whose fields hold less than it does keeps its text. */
 static void scenario_otlp_body_message(void)
 {
     env e;
@@ -18685,9 +18686,10 @@ static void scenario_otlp_body_message(void)
     static const char LINES[] =
         "2026-01-01T00:00:00.000000000Z stdout F {\"message\":\"named\",\"a\":\"1\"}\n"
         "2026-01-01T00:00:01.000000000Z stdout F {\"status\":\"200\",\"method\":\"GET\"}\n"
-        "2026-01-01T00:00:02.000000000Z stdout F not json at all\n";
+        "2026-01-01T00:00:02.000000000Z stdout F not json at all\n"
+        "2026-01-01T00:00:03.000000000Z stdout F {\"status\":\"200\",\"status\":\"503\"}\n";
     it_append(log, LINES, sizeof(LINES) - 1);
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 4, 10000));
 
     pb_field resource, scope_logs, rec, f, sv;
     if (!ot_last_request(&stub, false) || !ot_group(0, &resource, &scope_logs)) {
@@ -18698,8 +18700,8 @@ static void scenario_otlp_body_message(void)
         return;
     }
 
-    /* All three in one request, or the indices below mean nothing. */
-    CHECK_U64(ot_record_count(&scope_logs), 3);
+    /* All four in one request, or the indices below mean nothing. */
+    CHECK_U64(ot_record_count(&scope_logs), 4);
 
     /* A parser named this one. */
     CHECK(ot_record(&scope_logs, 0, &rec));
@@ -18721,6 +18723,13 @@ static void scenario_otlp_body_message(void)
     CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
     CHECK(pb_first(f.data, f.len, OT_STRING_VALUE, &sv));
     CHECK(pb_str_is(&sv, "not json at all"));
+
+    /* Lifted, named no message -- and its fields are not all of it: the
+     * second status is in no attribute, so the line is where it still is. */
+    CHECK(ot_record(&scope_logs, 3, &rec));
+    CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
+    CHECK(pb_first(f.data, f.len, OT_STRING_VALUE, &sv));
+    CHECK(pb_str_is(&sv, "{\"status\":\"200\",\"status\":\"503\"}"));
 
     env_stop(&e);
     it_stub_stop(&stub);

@@ -1504,9 +1504,12 @@ twice — once as the body and once as thirty attributes.
 | `none` | no body at all |
 
 `message` is careful about the case that matters: it drops the body only when
-fields were lifted *and* no parser named a message. A line nobody recognised
-keeps its text, because that text is the only thing it has — dropping it there
-would turn "send less" into "lose the record".
+fields were lifted *and* no parser named a message *and* the fields hold all of
+the line. A line nobody recognised keeps its text, because that text is the
+only thing it has — dropping it there would turn "send less" into "lose the
+record". So does a line whose fields hold less than it says: a value cut at
+`max_field_bytes`, members past `max_fields`, a key that is repeated, empty or
+over 128 bytes, a second `msg` or `time`.
 
 #### Compression
 

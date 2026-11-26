@@ -333,6 +333,55 @@ static void test_field_limits(void)
     }
 }
 
+/* Whether the fields hold all of the line: everything lifted as it was, or
+ * something left out, cut or set aside. A line whose role members are each
+ * the one that took the role, and whose nulls are skipped as nothing, is
+ * whole; each way of leaving something out is not. */
+static void test_says_when_the_fields_are_not_the_whole_line(void)
+{
+    static const struct {
+        const char *line;
+        uint32_t    max_fields;
+        size_t      max_field_bytes;
+        bool        incomplete;
+    } t[] = {
+        { "{\"a\":\"1\",\"b\":{\"c\":2},\"msg\":\"m\",\"level\":\"info\",\"time\":3}", 0, 0, false },
+        { "{\"a\":\"1\",\"n\":null}", 0, 0, false },
+        { "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\"}", 2, 0, true },        /* past the cap */
+        { "{\"a\":\"1\",\"b\":\"2\",\"msg\":\"m\"}", 2, 0, false },     /* a role at the cap */
+        { "{\"a\":\"1\",\"b\":\"2\",\"n\":null}", 2, 0, false },        /* a null at the cap */
+        { "{\"k\":\"0123456789abcdef\"}", 0, 8, true },                  /* cut */
+        { "{\"k\":{\"deep\":\"0123456789\"}}", 0, 8, true },             /* cut, rendered */
+        { "{\"a\":\"1\",\"a\":\"2\"}", 0, 0, true },                     /* a repeat */
+        { "{\"\":\"1\"}", 0, 0, true },                                  /* an empty key */
+        { "{\"msg\":\"m\",\"message\":\"n\"}", 0, 0, true },             /* a second message */
+        { "{\"time\":\"yesterday\",\"a\":\"1\"}", 0, 0, true },          /* a time nothing read */
+        { "{\"level\":\"loud\",\"a\":\"1\"}", 0, 0, true },            /* a level nothing read */
+    };
+    for (size_t i = 0; i < _Countof(t); i++) {
+        setup();
+        if (t[i].max_fields)
+            g_cfg.max_fields = t[i].max_fields;
+        if (t[i].max_field_bytes)
+            g_cfg.max_field_bytes = t[i].max_field_bytes;
+        parsed_line pl;
+        CHECK(run(t[i].line, &pl));
+        if (pl.lift_incomplete != t[i].incomplete)
+            test_failf(__FILE__, __LINE__, "%s: incomplete %d, want %d", t[i].line,
+                       pl.lift_incomplete, t[i].incomplete);
+    }
+
+    /* A key longer than any field may have. */
+    setup();
+    char long_key[300];
+    int  n = snprintf(long_key, sizeof(long_key), "{\"");
+    memset(long_key + n, 'k', 200);
+    snprintf(long_key + n + 200, sizeof(long_key) - (size_t)n - 200, "\":\"v\",\"a\":\"1\"}");
+    parsed_line pl;
+    CHECK(run(long_key, &pl));
+    CHECK(pl.lift_incomplete);
+}
+
 static void test_disabled_and_oversized(void)
 {
     setup();
@@ -742,6 +791,8 @@ void suite_parse(void)
     test_run("parse/lift-nulls", test_lift_nulls);
     test_run("parse/duplicate-keys-lift-once", test_duplicate_keys_lift_once);
     test_run("parse/field-limits", test_field_limits);
+    test_run("parse/says-when-the-fields-are-not-the-whole-line",
+             test_says_when_the_fields_are_not_the_whole_line);
     test_run("parse/disabled", test_disabled_and_oversized);
     test_run("parse/declining-resets-the-scratch", test_declining_still_resets_the_scratch);
     test_run("parse/wrong-typed-keys", test_wrong_typed_keys);

@@ -805,6 +805,42 @@ static void test_logfmt_names_the_pair_the_time_came_from(void)
     arena_free(&a);
 }
 
+/* logfmt says when its fields are not the whole line, as parse.c does: a
+ * value cut, a pair past the cap, a repeated key, a second time or message
+ * displacing the first. */
+static void test_logfmt_says_when_the_fields_are_not_the_whole_line(void)
+{
+    static const struct {
+        const char *line;
+        uint32_t    max_fields;
+        size_t      max_field_bytes;
+        bool        incomplete;
+    } t[] = {
+        { "msg=hi a=1 b=2", 0, 0, false },
+        { "msg=hi a=1 b=2 c=3", 2, 0, true },
+        { "msg=hi a=0123456789abcdef", 0, 8, true },
+        { "msg=hi a=1 a=2", 0, 0, true },
+        { "message=first msg=second a=1", 0, 0, true },
+        { "ts=2026-08-21T09:00:00Z time=2026-08-21T10:00:00Z a=1", 0, 0, true },
+        { "severity=warn level=info a=1", 0, 0, true },
+    };
+    for (size_t i = 0; i < _Countof(t); i++) {
+        arena a;
+        arena_init(&a, 8192);
+        json_parse_config cfg = limits();
+        if (t[i].max_fields)
+            cfg.max_fields = t[i].max_fields;
+        if (t[i].max_field_bytes)
+            cfg.max_field_bytes = t[i].max_field_bytes;
+        parsed_line pl = { 0 };
+        CHECK(text_parse(TEXT_LOGFMT, &a, &cfg, t[i].line, strlen(t[i].line), &pl));
+        if (pl.lift_incomplete != t[i].incomplete)
+            test_failf(__FILE__, __LINE__, "%s: incomplete %d, want %d", t[i].line,
+                       pl.lift_incomplete, t[i].incomplete);
+        arena_free(&a);
+    }
+}
+
 /* Copied from the logdemo pod in the development cluster, like everything
  * else in this file: Boot 3.4's default layout, application name included. */
 static void test_spring_default_layout(void)
@@ -2291,6 +2327,8 @@ void suite_text(void)
     test_run("text/long-field-cut-on-boundary", test_long_field_is_cut_on_a_boundary);
     test_run("text/logfmt-names-the-pair-the-time-came-from",
              test_logfmt_names_the_pair_the_time_came_from);
+    test_run("text/logfmt-says-when-the-fields-are-not-the-whole-line",
+             test_logfmt_says_when_the_fields_are_not_the_whole_line);
     test_run("text/logfmt-grafana", test_logfmt_grafana);
     test_run("text/istio-operational", test_istio_operational_line);
     test_run("text/istio-trailing-pairs",

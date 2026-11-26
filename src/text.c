@@ -14,13 +14,16 @@ typedef struct {
     size_t      len;
 } token;
 
+/* Every way of not adding the field, and of adding less than the value, marks
+ * the line's lift incomplete: see parsed_line. */
 static bool add_field(arena *scratch, parsed_line *out, const json_parse_config *cfg,
                       const char *key, size_t key_len, const char *val, size_t val_len)
 {
-    if (out->field_count >= PARSE_MAX_FIELDS || out->field_count >= cfg->max_fields)
+    if (out->field_count >= PARSE_MAX_FIELDS || out->field_count >= cfg->max_fields ||
+        key_len == 0) {
+        out->lift_incomplete = true;
         return false;
-    if (key_len == 0)
-        return false;
+    }
 
     /* One field per name, and the first one is what it keeps -- the same rule
      * the JSON lifter applies (parse.c), for the same reason and with the same
@@ -45,8 +48,10 @@ static bool add_field(arena *scratch, parsed_line *out, const json_parse_config 
     if (out->key_bloom & bit)
         for (uint32_t i = 0; i < out->field_count; i++)
             if (out->fields[i].key_len == key_len &&
-                memcmp(out->fields[i].key, key, key_len) == 0)
+                memcmp(out->fields[i].key, key, key_len) == 0) {
+                out->lift_incomplete = true;
                 return false;
+            }
 
     if (val_len > cfg->max_field_bytes) {
         /* Cut on a code-point boundary, then say it was cut -- the same two
@@ -61,6 +66,7 @@ static bool add_field(arena *scratch, parsed_line *out, const json_parse_config 
         size_t keep = cap > CUT_MARKER_LEN ? cap - CUT_MARKER_LEN : 0;
         size_t n    = utf8_cut(val, val_len, keep);
         char  *cut  = arena_calloc(scratch, n + CUT_MARKER_LEN);
+        out->lift_incomplete = true;
         if (!cut)
             return false;
         memcpy(cut, val, n);
@@ -289,6 +295,7 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
             /* Zero is an unset field, not the first instant of 1970 -- the
              * same reading parse.c gives it. */
             if (parse_ts_from_text(val, val_len, &ns) && ns != 0) {
+                out->lift_incomplete |= ts_rank != UINT32_MAX; /* the one it displaces */
                 ts_rank         = tr;
                 out->ts_ns      = ns;
                 out->has_ts     = true;
@@ -303,6 +310,7 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
         if (sr < sev_rank) {
             log_severity sev;
             if (log_severity_parse(val, val_len, &sev)) {
+                out->lift_incomplete |= sev_rank != UINT32_MAX;
                 sev_rank      = sr;
                 out->severity = sev;
                 continue;
@@ -310,6 +318,7 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
         }
         uint32_t mr = parse_key_rank(cfg->message_keys, cfg->message_key_count, key, key_len);
         if (mr < msg_rank) {
+            out->lift_incomplete |= msg_rank != UINT32_MAX;
             msg_rank = mr;
             msg      = val;
             msg_len  = val_len;
