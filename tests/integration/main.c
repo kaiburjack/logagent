@@ -9590,7 +9590,7 @@ static unsigned long long metric_now(int port, const char *name)
 static void write_token(env *e, char *out, size_t cap)
 {
     snprintf(out, cap, "%s/sa-token", e->root);
-    it_append(out, "test-token\n", 11);
+    it_write_file(out, "test-token\n");
 }
 
 static void k8s_config_for(env *e, int port, const char *extra)
@@ -10568,6 +10568,50 @@ static void cp_env_stop(cp_env *ce)
     it_kill(&ce->cp);
     it_stub_stop(&ce->api);
     unsetenv("POD_NAMESPACE");
+}
+
+/* A token file with something after its first line -- a second token, a
+ * comment somebody added by hand. The first line is the token, for every
+ * client of the apiserver: the override store took the whole file, carried
+ * the line break into its Authorization header, had every request refused
+ * by the HTTP client before it was sent, and kept the control plane out of
+ * readiness for ever without a line in the log. */
+static void scenario_cp_reads_the_first_line_of_its_token(void)
+{
+    env e;
+    env_init(&e);
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, "overrides: []\n", "1s")) {
+        env_done(&e);
+        return;
+    }
+    char token[PATH_MAX];
+    snprintf(token, sizeof(token), "%s/sa-token", e.root);
+    CHECK(it_write_file(token, "test-token\nan afterthought\n") == 0);
+
+    unsigned long long reads  = metric_now(ce.tel, "logagent_cp_override_reads_total");
+    unsigned long long errors = metric_now(ce.tel, "logagent_cp_override_errors_total");
+    CHECK(it_wait_metric(ce.tel, "logagent_cp_override_reads_total", reads + 2, 8000));
+    CHECK_U64(metric_now(ce.tel, "logagent_cp_override_errors_total"), errors);
+    CHECK(it_wait_ready(ce.tel, 2000));
+
+    /* And a token that cannot be used is said in the log, once for the
+     * spell of it however many polls it lasts. (Its end is said too, at
+     * info, which is below what this control plane logs.) */
+    CHECK(it_write_file(token, "\n") == 0);
+    CHECK(it_wait_metric(ce.tel, "logagent_cp_override_errors_total", errors + 3, 8000));
+    CHECK(it_write_file(token, "test-token\n") == 0);
+    reads = metric_now(ce.tel, "logagent_cp_override_reads_total");
+    CHECK(it_wait_metric(ce.tel, "logagent_cp_override_reads_total", reads + 1, 8000));
+    char *log = it_read_file(e.errlog);
+    CHECK(log != nullptr);
+    if (log) {
+        CHECK_U64(times_in(log, "overrides: cannot read the service-account token"), 1);
+        free(log);
+    }
+
+    cp_env_stop(&ce);
+    env_done(&e);
 }
 
 /* The agent for these: subscribed, two containers, everything to one sink. */
@@ -21108,6 +21152,7 @@ int main(int argc, char **argv)
     test_run("cp: lists fat pods in smaller pages", scenario_cp_lists_fat_pods_in_smaller_pages);
     test_run("cp: a resync failing part way resumes the watch where it was",
              scenario_cp_a_resync_failing_part_way_resumes_the_watch_where_it_was);
+    test_run("cp: reads the first line of its token", scenario_cp_reads_the_first_line_of_its_token);
     test_run("k8s: lists a node of fat pods in pages", scenario_k8s_lists_a_node_of_fat_pods_in_pages);
     test_run("k8s custom app label", scenario_k8s_custom_app_label);
     test_run("k8s app label fallbacks", scenario_k8s_app_label_fallback);

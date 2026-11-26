@@ -1144,15 +1144,7 @@ static bool read_token_file(lcstore *s)
         s->token[0] = '\0';
         return true;
     }
-    FILE *f = fopen(s->token_file, "re");
-    if (!f)
-        return false;
-    size_t n    = fread(s->token, 1, sizeof(s->token) - 1, f);
-    s->token[n] = '\0';
-    fclose(f);
-    while (n > 0 && (s->token[n - 1] == '\n' || s->token[n - 1] == '\r'))
-        s->token[--n] = '\0';
-    return n > 0;
+    return token_file_read(s->token_file, s->token, sizeof(s->token));
 }
 
 static void patch_done(void *ud, const http_response *r)

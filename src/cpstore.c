@@ -48,6 +48,8 @@ struct cpstore {
     bool     insecure;
     bool     plaintext;
     char     token[8192];
+    /* note_error() has said so, and nothing has been read since. */
+    bool     erring;
     char     auth[8192 + 16];
 
     char ns[256];
@@ -108,15 +110,7 @@ static bool read_token(cpstore *s)
      * token is rotated in place, and one cached at startup stops working an
      * hour later -- at which point the page would report that saving does not
      * work, with everything else about the process perfectly healthy. */
-    FILE *f = fopen(s->token_file, "re");
-    if (!f)
-        return false;
-    size_t n    = fread(s->token, 1, sizeof(s->token) - 1, f);
-    s->token[n] = '\0';
-    fclose(f);
-    while (n > 0 && (s->token[n - 1] == '\n' || s->token[n - 1] == '\r'))
-        s->token[--n] = '\0';
-    return n > 0;
+    return token_file_read(s->token_file, s->token, sizeof(s->token));
 }
 
 /* `body_type` is the Content-Type of what is being sent, or nullptr for a
@@ -139,6 +133,10 @@ static size_t auth_headers(cpstore *s, http_header *hdrs, size_t cap, const char
 
 LA_PRINTF(2, 3) static void note_error(cpstore *s, const char *fmt, ...);
 
+/* Recorded for the page and counted, and said in the log once for each
+ * spell of them: a control plane whose override store cannot read its
+ * ConfigMap is a control plane that never becomes ready, and that has to be
+ * findable without a debugger. */
 static void note_error(cpstore *s, const char *fmt, ...)
 {
     va_list ap;
@@ -146,6 +144,21 @@ static void note_error(cpstore *s, const char *fmt, ...)
     vsnprintf(s->err, sizeof(s->err), fmt, ap);
     va_end(ap);
     metric_inc(s->m_errors);
+    if (!s->erring)
+        log_warn("overrides: %s; trying again every %llus", s->err,
+                 (unsigned long long)(s->poll_ms / 1000));
+    else
+        log_debug("overrides: %s", s->err);
+    s->erring = true;
+}
+
+/* The ConfigMap was read: whatever was going wrong is over. */
+static void note_read(cpstore *s)
+{
+    if (s->erring)
+        log_info("overrides: %s/%s is read again", s->ns, s->name);
+    s->erring = false;
+    s->err[0] = '\0';
 }
 
 /* Takes on what the apiserver says the object is. The only way anything here
@@ -197,8 +210,8 @@ static bool adopt(cpstore *s, const char *body, size_t len)
                    (text.len && memcmp(text.s, s->text.p, text.len) != 0);
 
     str_copy(s->rv, sizeof(s->rv), rv);
-    s->ready  = true;
-    s->err[0] = '\0';
+    s->ready = true;
+    note_read(s);
 
     if (!changed)
         return true;
@@ -248,7 +261,7 @@ static void take_read(cpstore *s, const http_response *r)
             if (s->observer)
                 s->observer(s->observer_ud);
         }
-        s->err[0] = '\0';
+        note_read(s);
         return;
     }
     if (r->status != 200) {

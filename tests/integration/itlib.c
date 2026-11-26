@@ -236,6 +236,43 @@ size_t it_file_size(const char *path)
     return stat(path, &st) == 0 ? (size_t)st.st_size : 0;
 }
 
+char *it_read_file(const char *path)
+{
+    FILE *f = fopen(path, "re");
+    if (!f)
+        return nullptr;
+    size_t cap = 4096, len = 0;
+    char  *p   = malloc(cap);
+    for (size_t n; p && (n = fread(p + len, 1, cap - len - 1, f)) > 0;) {
+        len += n;
+        if (cap - len < 2) {
+            char *q = realloc(p, cap * 2);
+            if (!q) {
+                free(p);
+                p = nullptr;
+                break;
+            }
+            p = q;
+            cap *= 2;
+        }
+    }
+    fclose(f);
+    if (p)
+        p[len] = '\0';
+    return p;
+}
+
+int it_write_file(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+    if (fd < 0)
+        return -1;
+    size_t len = strlen(text);
+    bool   ok  = write(fd, text, len) == (ssize_t)len;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
 int it_append_cri(const char *path, const char *ts, const char *stream, const char *tag,
                   const char *msg)
 {

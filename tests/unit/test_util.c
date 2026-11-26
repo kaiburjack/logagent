@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "suites.h"
 #include "test.h"
@@ -524,6 +525,65 @@ static void test_u64_decimal(void)
         CHECK(len == (size_t)wlen && memcmp(got + 2, want, len) == 0);
         CHECK(got[0] == '#' && got[1] == '#' && got[22] == '#' && got[23] == '#');
     }
+}
+
+/* A token file, as a projected service-account token or a mounted secret
+ * arrives: the first line and nothing after a line break, which would ride
+ * into an Authorization header; and no token at all from a file that holds
+ * nothing, cannot be read, or holds more than fits. */
+static void test_token_file_read(void)
+{
+    char path[] = "/tmp/logagent-test-token-XXXXXX";
+    int  fd     = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0)
+        return;
+    close(fd);
+
+    static const struct {
+        const char *file;
+        bool        ok;
+        const char *token;
+    } t[] = {
+        { "eyJhbGciOi.x.y", true, "eyJhbGciOi.x.y" },
+        { "abc\n", true, "abc" },
+        { "abc\r\n", true, "abc" },
+        { "abc\ndef\n", true, "abc" },
+        { "abc\n\n", true, "abc" },
+        { "", false, "" },
+        { "\nabc\n", false, "" },
+    };
+    for (size_t i = 0; i < _Countof(t); i++) {
+        FILE *f = fopen(path, "w");
+        CHECK(f != nullptr);
+        if (!f)
+            break;
+        fputs(t[i].file, f);
+        fclose(f);
+        char out[16] = "unchanged";
+        CHECK(token_file_read(path, out, sizeof(out)) == t[i].ok);
+        CHECK_STR(out, t[i].token);
+    }
+
+    /* Fifteen bytes fit in sixteen with the terminator; sixteen do not. */
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fputs("0123456789abcde", f);
+        fclose(f);
+    }
+    char out[16];
+    CHECK(token_file_read(path, out, sizeof(out)));
+    CHECK_STR(out, "0123456789abcde");
+    f = fopen(path, "w");
+    if (f) {
+        fputs("0123456789abcdef", f);
+        fclose(f);
+    }
+    CHECK(!token_file_read(path, out, sizeof(out)));
+    CHECK_STR(out, "");
+
+    unlink(path);
+    CHECK(!token_file_read(path, out, sizeof(out)));
 }
 
 /* The local variant follows TZ -- across a DST boundary -- and renders the
@@ -1291,6 +1351,7 @@ void suite_util(void)
     test_run("rfc3339/parse-two-clocks", test_rfc3339_parse_two_clocks);
     test_run("rfc3339/format-second-after-second", test_rfc3339_format_second_after_second);
     test_run("util/u64-decimal", test_u64_decimal);
+    test_run("util/token-file-read", test_token_file_read);
     test_run("rfc3339/format-local", test_rfc3339_format_local);
     test_run("rfc3339/roundtrip", test_rfc3339_roundtrip);
     test_run("glob", test_glob);

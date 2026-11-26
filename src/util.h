@@ -359,6 +359,16 @@ bool parse_duration(const char *s, uint64_t *out_ms);
 /* strlcpy semantics: always NUL-terminates, returns strlen(src). */
 size_t str_copy(char *dst, size_t dst_size, const char *src);
 
+/* The first line of a token file -- a projected service-account token, a
+ * mounted secret -- into `out`. Nothing after a line break: it would ride into
+ * an Authorization header, which the HTTP client refuses as header injection,
+ * and every request made with it would fail without reaching the server.
+ * False when the file cannot be read, when its first line is empty, and when
+ * the file holds more than fits: a token cut short is a wrong token, not a
+ * shorter one. Read afresh on every call, because a projected token is
+ * rotated in place. */
+bool token_file_read(const char *path, char *out, size_t cap);
+
 /* ---------------------------------------------------------------- errno -- */
 
 /* POSIX permits EAGAIN and EWOULDBLOCK to be the same value, and on Linux they

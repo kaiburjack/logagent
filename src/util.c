@@ -1266,6 +1266,30 @@ bool parse_duration(const char *s, uint64_t *out_ms)
     return true;
 }
 
+bool token_file_read(const char *path, char *out, size_t cap)
+{
+    if (cap < 2)
+        return false;
+    /* Cleared first, so that whatever is read is terminated by the zeroes
+     * behind it -- the last byte is never read into -- and nothing indexes
+     * the buffer by a count that came out of the file. */
+    memset(out, 0, cap);
+    FILE *f = fopen(path, "re");
+    if (!f)
+        return false;
+    size_t n    = fread(out, 1, cap - 1, f);
+    bool   more = n == cap - 1 && fgetc(f) != EOF;
+    fclose(f);
+    if (more) {
+        out[0] = '\0';
+        return false;
+    }
+    char *br = strpbrk(out, "\r\n");
+    if (br)
+        *br = '\0';
+    return out[0] != '\0';
+}
+
 size_t str_copy(char *dst, size_t dst_size, const char *src)
 {
     size_t len = strlen(src);

@@ -27,6 +27,10 @@ char *it_make_container_dir(const char *root, const char *ns, const char *pod, c
 /* --------------------------------------------------------------- files -- */
 
 int    it_append(const char *path, const void *data, size_t len);
+/* The file holding exactly `text`, made or replaced. */
+int    it_write_file(const char *path, const char *text);
+/* The whole of a file, NUL-terminated, to free(); nullptr if it cannot be read. */
+char  *it_read_file(const char *path);
 int    it_truncate(const char *path, off_t len);
 size_t it_file_size(const char *path);
 
