@@ -105,6 +105,13 @@ data:
       chunk_encoding: snappy
       chunk_idle_period: 2m
       max_chunk_age: 30m
+      # The volume is a directory on the podman machine's one disk, which the
+      # image store and every other volume share, and which runs near 90%
+      # full. At the default of 0.90 the ingester refuses every push past it,
+      # in the words "Ingester is shutting down", and every agent holds what
+      # it has for as long as the disk stays there.
+      wal:
+        disk_full_threshold: 0.98
 
     # Retention is the compactor's job, and it only does it when asked.
     compactor:
