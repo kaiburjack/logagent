@@ -77,13 +77,13 @@ data:
       #   50,000 lines/s   -> ~220 GB/day
       #
       # against a node with 52 GB free. A week of retention was already more
-      # than the 10Gi volume could hold at the rate this cluster actually runs
+      # than a 10Gi volume could hold at the rate this cluster actually runs
       # at, and at fifty thousand a second nothing this node can offer is a
       # week.
       #
       # An hour is what makes the volume the right size rather than a hope:
       # ~90 MB at the load this cluster really runs, ~9 GB at the fifty
-      # thousand it is now tuned for, against 10Gi. There is no size-based
+      # thousand it is now tuned for, against 50Gi. There is no size-based
       # retention in OSS Loki, so time is the only lever there is, and it has
       # to be set against the rate rather than against what feels generous.
       retention_period: 1h
@@ -220,4 +220,4 @@ spec:
   accessModes: [ReadWriteOnce]
   resources:
     requests:
-      storage: 10Gi
+      storage: 50Gi
