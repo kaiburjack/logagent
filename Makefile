@@ -345,7 +345,7 @@ override NGHTTP2_CFLAGS += -ffunction-sections -fdata-sections
 
 .PHONY: all test itest analyze analyze-all analyze-gcc analyze-clang analyze-cppcheck \
         analyze-tidy fuzz fuzz-build fuzz-regress valgrind leakdrill \
-        static static-amd64 static-arm64 test-amd64 test-arm64 native-static clean
+        static static-amd64 static-arm64 test-amd64 test-arm64 test-noh2 native-static clean
 
 all: $(BIN)
 
@@ -816,6 +816,13 @@ test-amd64:
 test-arm64:
 	$(MAKE) BUILD=$(BUILD)/arm64 CC="$(call cross-cc,aarch64)" \
 	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" test
+
+# The build without HTTP/2, which nothing else compiles: the agent, and both
+# suites built and the unit suite run, in a tree of their own. H2=0 leaves
+# out nghttp2 and with it gRPC, and what is left has to build without the
+# parts of the tests that speak it.
+test-noh2:
+	$(MAKE) BUILD=$(BUILD)/noh2 H2=0 $(BUILD)/noh2/logagent $(BUILD)/noh2/itest test
 
 clean:
 	rm -rf $(BUILD)

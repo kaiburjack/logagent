@@ -2806,7 +2806,9 @@ static void scenario_es_a_forbidden_index_does_not_hold_the_others(void)
     unsigned long long dropped = 1;
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
     CHECK_U64(dropped, 0);
-    CHECK(agent_said(&e, "refused 2 for a privilege", "security_exception"));
+    /* Said, with the reason Elasticsearch gave -- of however many of the two
+     * the first request that was refused happened to carry. */
+    CHECK(agent_said(&e, "for a privilege", "security_exception"));
 
     /* The role is granted. */
     it_stub_bulk_rule(&stub, 0, "", "");
@@ -17901,7 +17903,6 @@ static void scenario_reload_off_flushes_an_open_group(void)
 
 /* --------------------------------------------- Cloud Logging over gRPC -- */
 
-#if LOGAGENT_HAVE_H2
 
 /* The same sink, the same entries, the other transport.
  *
@@ -17933,6 +17934,7 @@ static bool pb_first(const void *data, size_t len, uint32_t field, pb_field *out
     return false;
 }
 
+#if LOGAGENT_HAVE_H2
 /* One entry of a map<string, X>, found by key. `out` is the value field. */
 static bool pb_map_find(const void *data, size_t len, uint32_t field, const char *key,
                         pb_field *out)
@@ -17964,6 +17966,7 @@ static bool pb_map_find(const void *data, size_t len, uint32_t field, const char
     }
     return false;
 }
+#endif
 
 static bool pb_str_is(const pb_field *f, const char *want)
 {
@@ -17971,6 +17974,7 @@ static bool pb_str_is(const pb_field *f, const char *want)
            memcmp(f->data, want, f->len) == 0;
 }
 
+#if LOGAGENT_HAVE_H2
 /* Bit-exact, and deliberately so. Every value compared here is one a double
  * represents exactly, and a tolerance would hide the failure this is looking
  * for -- a number that arrived through the wrong wire type, or not at all. */
@@ -17980,12 +17984,14 @@ static bool pb_double_is(const pb_field *f, double want)
     memcpy(&got, &f->varint, sizeof(got));
     return memcmp(&got, &want, sizeof(got)) == 0;
 }
+#endif
 
 /* The request the stub last captured. Static because it is up to nine
  * megabytes in production and a scenario's stack is not. */
 static char  g_pb_body[512 * 1024];
 static size_t g_pb_len;
 
+#if LOGAGENT_HAVE_H2
 static bool grpc_last_request(const it_stub *api)
 {
     g_pb_len = it_stub_last_body(api, g_pb_body, sizeof(g_pb_body));
@@ -18135,6 +18141,8 @@ static void scenario_gcp_grpc_cuts_a_line_at_the_limit(void)
         env_done(&e);
     }
 }
+
+#endif /* LOGAGENT_HAVE_H2 */
 
 /* ------------------------------------------------------------ otlp sink -- */
 
@@ -19699,6 +19707,7 @@ static void scenario_otlp_grpc_holds_unauthenticated_with_literal_headers(void)
 }
 #endif /* LOGAGENT_HAVE_H2 */
 
+#if LOGAGENT_HAVE_H2
 /* The whole shape of one write, in protobuf: the request says
  * partial_success, and every entry carries the identity Cloud Logging needs to
  * file it -- which is the same list the REST scenario asserts, differently
@@ -20398,8 +20407,6 @@ static void scenario_grpc_gcp_counts_a_long_list_of_refusals(void)
     env_done(&e);
 }
 
-#endif /* LOGAGENT_HAVE_H2 */
-
 /* Bytes that are no UTF-8 sequence, which a log line is entirely free to
  * contain. Over REST they are escaped; here they would be a proto3 string that
  * is not valid UTF-8, and Cloud Logging refuses such a request whole -- at the
@@ -20452,6 +20459,8 @@ static void scenario_grpc_gcp_hostile_bytes(void)
     free(log);
     env_done(&e);
 }
+
+#endif /* LOGAGENT_HAVE_H2 */
 
 /* What the two transports actually cost.
  *

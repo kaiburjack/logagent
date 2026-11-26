@@ -1165,6 +1165,26 @@ static int stub_metadata_body(const it_stub *s, const char *path, unsigned token
 
 /* --------------------------------------------------------------- gRPC -- */
 
+/* How the parent tells the child what to answer: "<grpc-status> <trailers
+ * only>", written by it_stub_grpc_reply and re-read per request so a scenario
+ * can change it mid-run. */
+static void grpc_read_reply(const it_stub *s, int *code, bool *trailers_only)
+{
+    char   text[64];
+    size_t n = stub_read_file(s, "grpc", text, sizeof(text));
+
+    *code          = 0;
+    *trailers_only = false;
+    if (n == 0)
+        return;
+
+    int c = 0, t = 0;
+    if (sscanf(text, "%d %d", &c, &t) >= 1) {
+        *code          = c;
+        *trailers_only = t != 0;
+    }
+}
+
 #if LOGAGENT_HAVE_H2
 
 /* A gRPC server, from the same nghttp2 the agent links. It exists because
@@ -1228,26 +1248,6 @@ static int stub_grpc_pad(const it_stub *s)
     char   text[32];
     size_t n = stub_read_file(s, "grpcpad", text, sizeof(text));
     return n ? atoi(text) : 0;
-}
-
-/* How the parent tells the child what to answer: "<grpc-status> <trailers
- * only>", written by it_stub_grpc_reply and re-read per request so a scenario
- * can change it mid-run. */
-static void grpc_read_reply(const it_stub *s, int *code, bool *trailers_only)
-{
-    char   text[64];
-    size_t n = stub_read_file(s, "grpc", text, sizeof(text));
-
-    *code          = 0;
-    *trailers_only = false;
-    if (n == 0)
-        return;
-
-    int c = 0, t = 0;
-    if (sscanf(text, "%d %d", &c, &t) >= 1) {
-        *code          = c;
-        *trailers_only = t != 0;
-    }
 }
 
 static nghttp2_ssize grpc_body_read(nghttp2_session *sess, int32_t stream_id, uint8_t *out,

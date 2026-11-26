@@ -1864,6 +1864,21 @@ static void test_redact_reload_is_live(void)
     config_free(base);
 }
 
+#if !LOGAGENT_HAVE_H2
+/* gRPC is HTTP/2, and a build without it says so when a configuration asks
+ * for it, rather than starting a sink that can never send. */
+static void test_grpc_needs_http2(void)
+{
+    reject("sinks:\n  - { name: gcp, type: cloud_logging, transport: grpc }\n"
+           "routes:\n  - { match: {}, sinks: [gcp] }\n",
+           "cannot speak");
+    reject("sinks:\n  - { name: otlp, type: otlp, url: \"http://collector:4317\", "
+           "transport: grpc }\nroutes:\n  - { match: {}, sinks: [otlp] }\n",
+           "cannot speak");
+}
+#endif
+
+#if LOGAGENT_HAVE_H2
 /* Which of the two spellings of the Cloud Logging API a sink speaks. Named
  * rather than a flag, so a configuration says which transport it means and a
  * typo is refused rather than read as "not grpc". */
@@ -1910,7 +1925,9 @@ static void test_gcp_transport(void)
            "routes:\n  - { match: {}, sinks: [gcp] }\n",
            "transport");
 }
+#endif /* LOGAGENT_HAVE_H2 */
 
+#if LOGAGENT_HAVE_H2
 /* A sink is never rebuilt under a live batch, and the transport decides which
  * client it was built with -- so changing it needs a restart, and a reload has
  * to say so rather than pretend. */
@@ -1934,6 +1951,7 @@ static void test_reload_refuses_transport(void)
     config_free(a);
     config_free(b);
 }
+#endif /* LOGAGENT_HAVE_H2 */
 
 /* The push ceiling is read once, when the sink is built, like every other
  * batch setting -- so a reload that moves it is refused by name. */
@@ -1958,6 +1976,7 @@ static void test_reload_refuses_max_push_bytes(void)
     config_free(b);
 }
 
+#if LOGAGENT_HAVE_H2
 /* An OTLP sink needs a url and nothing else. What is worth checking is the two
  * settings no other sink has: an arbitrary map of headers -- the first
  * configuration in the agent whose keys are not known before the file is read
@@ -2035,6 +2054,7 @@ static void test_otlp_sink(void)
            "routes:\n  - { match: {}, sinks: [o] }\n",
            "\"http\" and \"grpc\" are");
 }
+#endif /* LOGAGENT_HAVE_H2 */
 
 /* A header name or value carrying a newline splits one request into two.
  * http.c refuses it again when the request is built; refusing it here is what
@@ -2191,7 +2211,9 @@ void suite_config(void)
     test_run("config/cloud-logging-sink", test_cloud_logging_sink);
     test_run("config/elasticsearch-sink", test_elasticsearch_sink);
     test_run("config/elasticsearch-reload-rules", test_elasticsearch_reload_rules);
+#if LOGAGENT_HAVE_H2
     test_run("config/otlp-sink", test_otlp_sink);
+#endif
     test_run("config/otlp-header-hygiene", test_otlp_header_hygiene);
     test_run("config/otlp-reload-rules", test_otlp_reload_rules);
     test_run("config/telemetry-instructions", test_telemetry_instructions);
@@ -2204,8 +2226,15 @@ void suite_config(void)
     test_run("config/duplicate-label-names", test_duplicate_label_names);
     test_run("config/reload-refuses-kubernetes", test_reload_refuses_kubernetes);
     test_run("config/gcp-label-fields", test_gcp_label_fields);
+#if !LOGAGENT_HAVE_H2
+    test_run("config/grpc-needs-http2", test_grpc_needs_http2);
+#endif
+#if LOGAGENT_HAVE_H2
     test_run("config/gcp-transport", test_gcp_transport);
+#endif
+#if LOGAGENT_HAVE_H2
     test_run("config/reload-refuses-transport", test_reload_refuses_transport);
+#endif
     test_run("config/reload-refuses-max-push-bytes", test_reload_refuses_max_push_bytes);
     test_run("config/redact-section", test_redact_section);
     test_run("config/redact-errors", test_redact_errors);
