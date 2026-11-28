@@ -807,6 +807,215 @@ static void test_a_key_is_a_tokens_tail(void)
     CHECK_MASKED(&r, "line one\\nnotes=abc123 x", "line one\\nnotes=abc123 x", 0);
 }
 
+/* ------------------------------------------------- the proof before the scan -- */
+
+static uint32_t g_rng = 2463534242u;
+
+static uint32_t rnd(uint32_t n)
+{
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 17;
+    g_rng ^= g_rng << 5;
+    return n ? g_rng % n : 0;
+}
+
+/* Appends what fits of `str`, always leaving room for nothing more than cap
+ * allows. */
+static void app(char *out, size_t cap, size_t *n, const char *str)
+{
+    for (size_t i = 0; str[i] && *n + 1 < cap; i++)
+        out[(*n)++] = str[i];
+}
+
+/* A piece of a line: a key in some spelling, a separator, a value, a shape
+ * whole or cut short, something that looks like one and is not, or bytes. */
+static size_t put_piece(char *out, size_t cap, const redact_rule *r)
+{
+    static const char *const SEPS[]   = { "=", ":", " = ", " : ", "=>", "\":\"", ": ", "'='", "]=" };
+    static const char *const VALUES[] = { "hunter2", "\"quoted value\"", "'single'", "\\\"esc\\\"",
+                                          "Bearer abcdefghijklmnopqrstu", "Basic cm9vdDpyb290",
+                                          "x", "", "[REDACTED]", "a,b;c&d" };
+    static const char *const SHAPES[] = {
+        "Bearer abcdefghijklmnopqrstuvwxyz", "bearer 0123456789abcdef", "BASIC cm9vdDpyb290",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln", "eyJhbGciOiJIUzI1NiJ9.",
+        "AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOPQ", "AIzaSyA-0123456789abcdefghijklmnopqrstu",
+        "ya29.a0AfH6SMBxxxxxxxxxxxxxxxxxxxxx", "GOOG1ABCDEFGHIJKLMNOPQRSTU",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----", "-----BEGIN CERTIFICATE-----",
+    };
+    static const char *const NEAR[] = { "pass", "tok", "AKI", "eyX", "----", "Bear", "ya2", "GOO",
+                                        "AIz", "oauth", "secre", "--- ", "basicly", "eyJ" };
+    size_t n = 0;
+    switch (rnd(7)) {
+    case 0:
+    case 1: { /* a key, spelled any way, with something round it */
+        if (!r->key_count)
+            break;
+        const char *k = r->keys[rnd(r->key_count)];
+        static const char *const PRE[] = { "", "", "X-", "db_", "user.", "\"", "'", "[", "\\n" };
+        const char *pre = PRE[rnd(_Countof(PRE))];
+        app(out, cap, &n, pre);
+        for (size_t i = 0; k[i] && n + 1 < cap; i++) {
+            char c = k[i];
+            if (rnd(2) && c >= 'a' && c <= 'z')
+                c = (char)(c - 32);
+            if (c == '_' && rnd(2))
+                c = '-';
+            else if (c == '-' && rnd(2))
+                c = '_';
+            out[n++] = c;
+        }
+        if (*pre == '"' && n + 1 < cap)
+            out[n++] = '"';
+        app(out, cap, &n, SEPS[rnd(_Countof(SEPS))]);
+        app(out, cap, &n, VALUES[rnd(_Countof(VALUES))]);
+        break;
+    }
+    case 2:
+        app(out, cap, &n, SHAPES[rnd(_Countof(SHAPES))]);
+        break;
+    case 3:
+        app(out, cap, &n, NEAR[rnd(_Countof(NEAR))]);
+        break;
+    case 4: { /* printable */
+        unsigned len = rnd(24);
+        for (unsigned i = 0; i < len && n + 1 < cap; i++)
+            out[n++] = (char)(' ' + rnd(95));
+        break;
+    }
+    case 5: { /* anything at all */
+        unsigned len = rnd(12);
+        for (unsigned i = 0; i < len && n + 1 < cap; i++)
+            out[n++] = (char)rnd(256);
+        break;
+    }
+    default: { /* words */
+        static const char *const WORDS[] = { "upstream", "http://logdemo:8080/ok", "answered",
+                                             "2026-11-28T17:48:02.602+01:00", "INFO", "[nio-8080-exec-7]",
+                                             "dev.logagent.logdemo.Gateway", "GET", "/api/v1/items",
+                                             "\"level\":\"info\"", "{", "}", "\\" };
+        app(out, cap, &n, WORDS[rnd(_Countof(WORDS))]);
+        break;
+    }
+    }
+    if (n + 1 < cap && rnd(3))
+        out[n++] = rnd(4) ? ' ' : (char)",;&\t\n"[rnd(5)];
+    return n;
+}
+
+/* The proof is a filter in front of the scanner, so the scanner is its
+ * oracle: over lines made of every kind of piece, under rules of every
+ * shape, whatever the full walk masks the proof must not clear -- and the
+ * scan the agent makes, proof and all, must come to the same spans. */
+static void test_the_proof_never_clears_what_is_masked(void)
+{
+    static const char *const POOL[] = { "password", "passwd",      "secret",     "token",
+                                        "api_key",  "apikey",      "access_key", "secret_key",
+                                        "private_key", "authorization", "credential", "cookie",
+                                        "session",  "pw",          "sid",        "x.y-z_9" };
+    static const char *const WAYS[] = { "scalar", "neon", "ssse3" };
+    char        line[512] = { 0 };
+    redact_span a[REDACT_MAX_SPANS], b[REDACT_MAX_SPANS];
+    unsigned    lines = 0, masked = 0, cleared = 0, wrong = 0, differ = 0, ways_differ = 0;
+    unsigned    ways = 0;
+    for (unsigned round = 0; round < 40; round++) {
+        redact_rule r = { 0 };
+        unsigned    nk = rnd(6);
+        for (unsigned i = 0; i < nk; i++)
+            r.keys[r.key_count++] = POOL[rnd(_Countof(POOL))];
+        r.shapes = rnd(32);
+        if (!r.key_count && !r.shapes)
+            r.shapes = REDACT_SHAPE_PEM;
+        redact_plan plan;
+        redact_plan_init(&plan, &r);
+        for (unsigned l = 0; l < 2500; l++) {
+            size_t n = 0, want = 1 + rnd(sizeof(line) - 1);
+            while (n + 1 < want)
+                n += put_piece(line + n, want - n, &r);
+            lines++;
+            uint32_t na = redact_scan_all(&r, line, n, a, REDACT_MAX_SPANS);
+            uint32_t nb = redact_scan(&r, line, n, b, REDACT_MAX_SPANS);
+            bool     may = redact_may_mask(&plan, line, n);
+            masked += na > 0;
+            cleared += !may;
+            if (na && !may)
+                wrong++;
+            if (na != nb || memcmp(a, b, na * sizeof(*a)) != 0)
+                differ++;
+            /* Every way the machine has comes to the same answer, at every
+             * length -- the short ones included, which the agent never asks. */
+            unsigned had = 0;
+            bool     first = false;
+            for (size_t w = 0; w < _Countof(WAYS); w++) {
+                bool got = false;
+                if (!redact_may_mask_by(&plan, WAYS[w], line, n, &got))
+                    continue;
+                if (had++ == 0)
+                    first = got;
+                else if (got != first)
+                    ways_differ++;
+                if (na && !got)
+                    wrong++;
+            }
+            ways = had;
+        }
+    }
+    CHECK(lines == 100000);
+    CHECK(masked > 10000); /* the generator does make secrets */
+    CHECK(cleared > 1000); /* and lines the proof can clear */
+    CHECK(ways >= 2);      /* the scalar way and this machine's own */
+    CHECK_U64(wrong, 0);
+    CHECK_U64(differ, 0);
+    CHECK_U64(ways_differ, 0);
+}
+
+/* What a node writes, cleared without a walk; and each opening, wherever it
+ * stands in a text -- either side of every sixteen-byte step and in the
+ * tail the last step reads from a copy -- not cleared. */
+static void test_the_proof_clears_clean_lines(void)
+{
+    redact_rule r = std_rule();
+    r.keys[r.key_count++] = "access_key";
+    r.keys[r.key_count++] = "x.y";
+    redact_plan plan;
+    redact_plan_init(&plan, &r);
+
+    static const char *const CLEAN[] = {
+        "2026-11-28T17:48:02.602+01:00  INFO 1 --- [gateway] [nio-8080-exec-7] "
+        "dev.logagent.logdemo.Gateway             : upstream http://logdemo:8080/ok answered 200 in 0ms",
+        "upstream http://logdemo:8080/missing answered 404 in 0ms",
+        "10.244.3.9 - - [28/Nov/2026:17:48:02 +0000] \"GET /api/v1/items?page=2 HTTP/1.1\" 200 512 "
+        "\"-\" \"oha/1.4.6\"",
+        "{\"level\":\"info\",\"ts\":\"2026-11-28T17:48:02.602Z\",\"msg\":\"request served\","
+        "\"status\":200,\"duration_ms\":3}",
+        "I1128 17:48:02.602903       1 controller.go:42] \"Observed a change\" pod=\"demo/web-1\"",
+    };
+    for (size_t i = 0; i < _Countof(CLEAN); i++) {
+        CHECK(!redact_may_mask(&plan, CLEAN[i], strlen(CLEAN[i])));
+        redact_span sp[REDACT_MAX_SPANS];
+        CHECK_U64(redact_scan_all(&r, CLEAN[i], strlen(CLEAN[i]), sp, REDACT_MAX_SPANS), 0);
+    }
+
+    static const char *const OPENINGS[] = { "PASSWORD", "Token",  "api-key", "auth", "secret",
+                                            "ACCESS_KEY", "x.y", "Bearer ", "basic ", "eyJ",
+                                            "AKIA", "AIza", "ya29.", "GOOG1", "-----BEGIN " };
+    char text[96];
+    int  missed = 0;
+    for (size_t o = 0; o < _Countof(OPENINGS); o++) {
+        size_t ol = strlen(OPENINGS[o]);
+        for (size_t at = 0; at + ol <= 70; at++) {
+            for (size_t total = at + ol; total <= 72; total += 7) {
+                memset(text, 'z', sizeof(text));
+                memcpy(text + at, OPENINGS[o], ol);
+                if (total < 16)
+                    continue; /* shorter than a step is never cleared */
+                missed += !redact_may_mask(&plan, text, total);
+            }
+        }
+    }
+    CHECK_U64(missed, 0);
+}
+
 void suite_redact(void)
 {
     test_run("redact/clean_line_untouched", test_clean_line_untouched);
@@ -843,6 +1052,9 @@ void suite_redact(void)
     test_run("redact/a_match_hides_nothing", test_a_match_hides_nothing);
     test_run("redact/a_key_is_a_tokens_tail", test_a_key_is_a_tokens_tail);
     test_run("redact/spans_are_sorted_whatever_the_order", test_spans_are_sorted_whatever_the_order);
+    test_run("redact/the_proof_never_clears_what_is_masked",
+             test_the_proof_never_clears_what_is_masked);
+    test_run("redact/the_proof_clears_clean_lines", test_the_proof_clears_clean_lines);
     arena_free(&g_scratch);
     buf_free(&g_out);
 }

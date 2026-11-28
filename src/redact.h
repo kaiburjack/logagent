@@ -74,6 +74,23 @@ typedef struct {
     uint16_t by_last[32];
     /* Each key's length, 255 for one too long ever to be a token's. */
     uint8_t  key_len[REDACT_MAX_KEYS];
+    /* What redact_may_mask() looks for: everything a masked span can begin
+     * with -- each key the rule names, each opening of a shape it asks for.
+     * Each is found by four of its bytes, the ones least like common text,
+     * in eight groups: tables of which groups take each value of a byte's
+     * low and of its high four bits, one pair of tables a byte. A place the
+     * tables pass is then compared with each opening of its groups whole,
+     * the way the scanner compares it. */
+    uint8_t open_lo[4][16];
+    uint8_t open_hi[4][16];
+    struct {
+        const char *lit;
+        uint8_t     len;
+        uint8_t     at;  /* where in it the four bytes are */
+        uint8_t     how; /* compared as a key, case-blind, or exactly */
+    } open[REDACT_MAX_KEYS + 9];
+    uint8_t  open_count;
+    uint32_t group_open[8]; /* each group's openings, as bits of their numbers */
 } redact_plan;
 
 static_assert(REDACT_MAX_KEYS <= 16, "redact_plan numbers a rule's keys in sixteen bits");
@@ -91,6 +108,29 @@ typedef struct {
  * static) for the unit suite and the fuzz target's invariants. */
 uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_span *spans,
                      uint32_t cap);
+
+/* Whether `s` holds anything the plan's rule could mask. Everything a span
+ * is found from -- a key, folded as keys are; "bearer " or "basic "; eyJ,
+ * AKIA, AIza, ya29., GOOG1; -----BEGIN -- is a run of bytes in the text, and
+ * the text is searched for all of them at once, sixteen places at a time, and
+ * each place that might hold one compared with it. So false is a proof that
+ * nothing in `s` is masked and the scan need not be made; true says that one
+ * of them is there, which is no more than "look". Text too short for a step
+ * to pay is always true. Exposed for the tests, which hold the proof to the
+ * scanner. */
+bool redact_may_mask(const redact_plan *plan, const char *s, size_t len);
+
+/* The proof by the way named -- "scalar", which every machine has, "neon" on
+ * arm64, "ssse3" on an x86-64 that has it -- at every length, for the tests
+ * to hold each way to the others: false, and nothing written, for a way this
+ * machine does not have. */
+bool redact_may_mask_by(const redact_plan *plan, const char *way, const char *s, size_t len,
+                        bool *out);
+
+/* redact_scan() without the proof in front of it: every byte walked. For
+ * the tests and the fuzz target, which compare the two. */
+uint32_t redact_scan_all(const redact_rule *r, const char *s, size_t len, redact_span *spans,
+                         uint32_t cap);
 
 /* Masks one record's message and lifted fields. Never modifies input bytes.
  *

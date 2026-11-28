@@ -90,6 +90,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     redact_span spans[REDACT_MAX_SPANS];
     uint32_t    n = redact_scan(&r, subj, len, spans, REDACT_MAX_SPANS);
+
+    /* The proof in front of the scan is a shortcut, not a second opinion:
+     * the full walk is what decides, and the scan the agent makes must come
+     * to exactly its spans -- which it can only fail to do by being cleared
+     * where the walk finds something. */
+    redact_span all[REDACT_MAX_SPANS];
+    uint32_t    n_all = redact_scan_all(&r, subj, len, all, REDACT_MAX_SPANS);
+    FUZZ_ASSERT(n == n_all && memcmp(spans, all, n * sizeof(*spans)) == 0,
+                "the scan with the proof and the scan without it disagree");
+    redact_plan plan;
+    redact_plan_init(&plan, &r);
+    FUZZ_ASSERT(n_all == 0 || redact_may_mask(&plan, subj, len),
+                "the proof cleared a text the scan masks");
     FUZZ_ASSERT(n <= REDACT_MAX_SPANS, "span count over cap");
     FUZZ_ASSERT(n <= len, "more spans than bytes");
     for (uint32_t i = 0; i < n; i++) {

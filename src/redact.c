@@ -10,8 +10,13 @@
  * word byte in front of it, which is a token's first byte or the one behind a
  * separator inside it. Everything between those places is stepped over a
  * class lookup at a time (token_next, and the skip at the foot of
- * scan_masked), and every such place is visited: there is no length of token
+ * scan_all), and every such place is visited: there is no length of token
  * past which the scanner stops looking inside it.
+ *
+ * And most lines are not walked at all. Each of those places is the first
+ * byte of a key or of a shape's opening, so a text that holds none of them
+ * holds nothing to mask; redact_may_mask() looks for them sixteen bytes at a
+ * time before the walk is begun.
  *
  * And it is linear in the line, whatever the line says. A detector that
  * gives up after reading a long run either cannot be asked again about the
@@ -20,6 +25,13 @@
  * near-misses costs a walk too.
  */
 #include <string.h>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__x86_64__)
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
 
 #include "redact.h"
 
@@ -118,10 +130,148 @@ static bool tail_is(const char *tok, size_t p, size_t tok_len, const char *key)
     return p + j == tok_len && key[j] == '\0';
 }
 
+/* One opening of a masked span into the tables redact_may_mask() reads:
+ * four of its bytes, or as many as it has, in a group. The text is read with
+ * every byte's 0x20 bit set, so an opening's bytes are entered the same way:
+ * that is case folded for the letters, and a false alarm or two among the
+ * rest, which the comparison behind the tables settles. Past an opening
+ * shorter than four bytes, anything at all will do. */
+enum { OPEN_KEY, OPEN_CASELESS, OPEN_EXACT };
+
+static void open_byte(redact_plan *pl, unsigned k, uint8_t bit, unsigned char c)
+{
+    pl->open_lo[k][c & 15u] |= bit;
+    pl->open_hi[k][c >> 4] |= bit;
+}
+
+static void open_put(redact_plan *pl, unsigned group, const unsigned char *b, size_t n)
+{
+    uint8_t bit = (uint8_t)(1u << group);
+    for (unsigned k = 0; k < 4; k++) {
+        if (k < n) {
+            open_byte(pl, k, bit, b[k]);
+            continue;
+        }
+        for (unsigned v = 0; v < 16; v++) {
+            pl->open_lo[k][v] |= bit;
+            pl->open_hi[k][v] |= bit;
+        }
+    }
+}
+
+/* How often a byte turns up in what a node writes, very roughly: English
+ * letter frequencies, and the punctuation of logs. Only for choosing which
+ * four bytes of an opening to look for, so only the order matters. */
+static unsigned commonness(unsigned char c)
+{
+    static const uint8_t LETTER[26] = {
+        /* a */ 8, 2, 3, 4, 13, 2, 2, 6, 7, 0, 1, 4, 2,
+        /* n */ 7, 8, 2, 0, 6, 6, 9, 3, 1, 2, 0, 2, 0,
+    };
+    c |= 0x20u;
+    if (c >= 'a' && c <= 'z')
+        return LETTER[c - 'a'];
+    if (c >= '0' && c <= '9')
+        return 3;
+    if (c == '-' || c == '.' || c == (('_' | 0x20) & 0xff) || c == ' ')
+        return 4;
+    return 1;
+}
+
+/* Two halves standing for a byte let a group take what none of its openings
+ * has, wherever two of them, or two spellings of one, differ in both halves
+ * at the same place -- the comparison behind the tables is what makes that
+ * only a false alarm. Every spelling of a key's '-' and '_' is entered, since
+ * the scanner takes either for either; an opening shorter than four bytes,
+ * which takes anything at all after it and would lend that to every opening
+ * in its group, goes in the last group with the other short ones, and the
+ * rest take turns in the first seven. */
+static void open_add(redact_plan *pl, unsigned *turn, const char *lit, size_t n, unsigned how)
+{
+    if (pl->open_count >= _Countof(pl->open))
+        return;
+    size_t m  = n < 4 ? n : 4;
+    size_t at = 0;
+    if (n > 4) {
+        unsigned best = ~0u;
+        for (size_t w = 0; w + 4 <= n; w++) {
+            unsigned score = 0;
+            for (size_t k = 0; k < 4; k++)
+                score += commonness((unsigned char)lit[w + k]);
+            if (score < best) {
+                best = score;
+                at   = w;
+            }
+        }
+    }
+    unsigned group = m < 4 ? 7u : (*turn)++ % 7u;
+    unsigned id    = pl->open_count++;
+    pl->open[id].lit  = lit;
+    pl->open[id].len  = (uint8_t)n;
+    pl->open[id].at   = (uint8_t)at;
+    pl->open[id].how  = (uint8_t)how;
+    pl->group_open[group] |= 1u << id;
+
+    unsigned char b[4] = { 0 };
+    unsigned      seps = 0;
+    for (size_t k = 0; k < m; k++) {
+        char c = lit[at + k];
+        b[k]   = (unsigned char)c | 0x20u;
+        seps += how == OPEN_KEY && (c == '-' || c == '_');
+    }
+    for (unsigned spell = 0; spell < (1u << seps); spell++) {
+        unsigned bit = 0;
+        for (size_t k = 0; k < m; k++)
+            if (how == OPEN_KEY && (lit[at + k] == '-' || lit[at + k] == '_'))
+                b[k] = (spell >> bit++ & 1u) ? (unsigned char)('_' | 0x20) : (unsigned char)'-';
+        open_put(pl, group, b, m);
+    }
+}
+
+/* Whether opening `o` stands in `s` with its four looked-for bytes at `pos`,
+ * compared as the scanner compares it: a key folded by key_fold(), a scheme
+ * by lit_ci()'s rule, the rest byte for byte. */
+static bool open_at(const redact_plan *pl, unsigned o, const char *s, size_t len, size_t pos)
+{
+    size_t at = pl->open[o].at, n = pl->open[o].len;
+    if (pos < at || len - (pos - at) < n)
+        return false;
+    const char *t = s + (pos - at), *lit = pl->open[o].lit;
+    switch (pl->open[o].how) {
+    case OPEN_KEY:
+        for (size_t i = 0; i < n; i++)
+            if (key_fold(t[i]) != key_fold(lit[i]))
+                return false;
+        return true;
+    case OPEN_CASELESS:
+        for (size_t i = 0; i < n; i++)
+            if ((char)(t[i] | 0x20) != lit[i])
+                return false;
+        return true;
+    default:
+        return memcmp(t, lit, n) == 0;
+    }
+}
+
+/* A place the tables passed, with the groups that passed it: whether any of
+ * those groups' openings is really there. */
+static bool open_found(const redact_plan *pl, const char *s, size_t len, size_t pos,
+                       unsigned groups)
+{
+    for (; groups; groups &= groups - 1) {
+        unsigned g = (unsigned)__builtin_ctz(groups);
+        for (uint32_t os = pl->group_open[g]; os; os &= os - 1)
+            if (open_at(pl, (unsigned)__builtin_ctz(os), s, len, pos))
+                return true;
+    }
+    return false;
+}
+
 /* The configured keys by the byte they open with, and how long each is, so
  * that a place a key could begin is settled by one lookup when no key opens
  * with that letter, and by a comparison with only the keys that do -- and of
- * those, only the ones as long as what is left of the token. */
+ * those, only the ones as long as what is left of the token. And what every
+ * span can begin with, for redact_may_mask(). */
 void redact_plan_init(redact_plan *plan, const redact_rule *r)
 {
     if (!g_class_ready)
@@ -130,13 +280,252 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
     plan->rule = r;
     memset(plan->by_last, 0, sizeof(plan->by_last));
     memset(plan->key_len, 0, sizeof(plan->key_len));
+    memset(plan->open_lo, 0, sizeof(plan->open_lo));
+    memset(plan->open_hi, 0, sizeof(plan->open_hi));
+    memset(plan->group_open, 0, sizeof(plan->group_open));
+    plan->open_count = 0;
+    unsigned turn = 0;
     for (uint32_t k = 0; k < r->key_count && k < REDACT_MAX_KEYS; k++) {
         size_t n = strlen(r->keys[k]);
         plan->key_len[k] = n > REDACT_MAX_KEY_LEN ? 255 : (uint8_t)n;
         /* A key of no bytes is nobody's tail. */
         if (n)
             plan->by_last[(uint8_t)key_fold(r->keys[k][n - 1]) & 31u] |= (uint16_t)(1u << k);
+        if (n && n <= REDACT_MAX_KEY_LEN)
+            open_add(plan, &turn, r->keys[k], n, OPEN_KEY);
     }
+    /* Each shape by what its scanner compares first: lit_ci for the two
+     * schemes, memcmp for the rest. */
+    if (r->shapes & REDACT_SHAPE_BEARER) {
+        open_add(plan, &turn, "bearer ", 7, OPEN_CASELESS);
+        open_add(plan, &turn, "basic ", 6, OPEN_CASELESS);
+    }
+    if (r->shapes & REDACT_SHAPE_JWT)
+        open_add(plan, &turn, "eyJ", 3, OPEN_EXACT);
+    if (r->shapes & REDACT_SHAPE_AWS_KEY)
+        open_add(plan, &turn, "AKIA", 4, OPEN_EXACT);
+    if (r->shapes & REDACT_SHAPE_GCP_KEY) {
+        open_add(plan, &turn, "AIza", 4, OPEN_EXACT);
+        open_add(plan, &turn, "ya29.", 5, OPEN_EXACT);
+        open_add(plan, &turn, "GOOG1", 5, OPEN_EXACT);
+    }
+    if (r->shapes & REDACT_SHAPE_PEM)
+        open_add(plan, &turn, "-----BEGIN ", 11, OPEN_EXACT);
+}
+
+/* ----------------------------------------------------------------- proof -- */
+
+/* Which groups' openings may have their four looked-for bytes in each of
+ * the sixteen places of `a`, the byte at each place and the three after it
+ * read on into `b`, the next sixteen. The tables split every byte in two, so
+ * a group says yes where each of its four bytes has one of its openings' low
+ * halves and one of their high halves -- every opening that is there, and
+ * some pairings of halves that are none, for open_found() to turn away. Each
+ * argument is a text's bytes with 0x20 set, split: `al` its low halves, `ah`
+ * its high ones. (Geoff Langdale's "Teddy", as Hyperscan names it.) */
+#if defined(__aarch64__)
+static inline uint8x16_t open_mask_neon(const uint8x16_t t[8], uint8x16_t al, uint8x16_t ah,
+                                        uint8x16_t bl, uint8x16_t bh)
+{
+    uint8x16_t m = vandq_u8(vqtbl1q_u8(t[0], al), vqtbl1q_u8(t[4], ah));
+    m = vandq_u8(m, vandq_u8(vqtbl1q_u8(t[1], vextq_u8(al, bl, 1)),
+                             vqtbl1q_u8(t[5], vextq_u8(ah, bh, 1))));
+    m = vandq_u8(m, vandq_u8(vqtbl1q_u8(t[2], vextq_u8(al, bl, 2)),
+                             vqtbl1q_u8(t[6], vextq_u8(ah, bh, 2))));
+    m = vandq_u8(m, vandq_u8(vqtbl1q_u8(t[3], vextq_u8(al, bl, 3)),
+                             vqtbl1q_u8(t[7], vextq_u8(ah, bh, 3))));
+    return m;
+}
+
+/* The places of a step the tables passed, each compared whole. `base` is
+ * where in `s` the step's first place is; a place at or past `len` is one of
+ * the blanks a tail is read from. */
+static bool step_found_neon(const redact_plan *pl, const char *s, size_t len, size_t base,
+                            uint8x16_t m)
+{
+    if (vmaxvq_u8(m) == 0)
+        return false;
+    uint8_t groups[16];
+    vst1q_u8(groups, m);
+    for (size_t j = 0; j < 16 && base + j < len; j++)
+        if (groups[j] && open_found(pl, s, len, base + j, groups[j]))
+            return true;
+    return false;
+}
+
+static bool may_mask_neon(const redact_plan *pl, const char *s, size_t len)
+{
+    const uint8x16_t t[8] = {
+        vld1q_u8(pl->open_lo[0]), vld1q_u8(pl->open_lo[1]), vld1q_u8(pl->open_lo[2]),
+        vld1q_u8(pl->open_lo[3]), vld1q_u8(pl->open_hi[0]), vld1q_u8(pl->open_hi[1]),
+        vld1q_u8(pl->open_hi[2]), vld1q_u8(pl->open_hi[3]),
+    };
+    const uint8x16_t fold = vdupq_n_u8(0x20), low = vdupq_n_u8(0x0f);
+    const uint8_t   *u    = (const uint8_t *)s;
+
+    uint8x16_t x  = vorrq_u8(vld1q_u8(u), fold);
+    uint8x16_t al = vandq_u8(x, low), ah = vshrq_n_u8(x, 4);
+    size_t     i  = 0;
+    for (; i + 32 <= len; i += 16) {
+        x             = vorrq_u8(vld1q_u8(u + i + 16), fold);
+        uint8x16_t bl = vandq_u8(x, low), bh = vshrq_n_u8(x, 4);
+        if (step_found_neon(pl, s, len, i, open_mask_neon(t, al, ah, bl, bh)))
+            return true;
+        al = bl;
+        ah = bh;
+    }
+
+    /* The last sixteen to thirty-one places, from a copy that blanks go on
+     * from: an opening in the text is in the text's own bytes, and the
+     * comparison reads those, so the blanks can hide none. */
+    uint8_t tail[48];
+    memset(tail, ' ', sizeof(tail));
+    memcpy(tail, u + i, len - i);
+    uint8x16_t t0 = vorrq_u8(vld1q_u8(tail), fold), t1 = vorrq_u8(vld1q_u8(tail + 16), fold),
+               t2 = vorrq_u8(vld1q_u8(tail + 32), fold);
+    uint8x16_t l0 = vandq_u8(t0, low), h0 = vshrq_n_u8(t0, 4);
+    uint8x16_t l1 = vandq_u8(t1, low), h1 = vshrq_n_u8(t1, 4);
+    uint8x16_t l2 = vandq_u8(t2, low), h2 = vshrq_n_u8(t2, 4);
+    return step_found_neon(pl, s, len, i, open_mask_neon(t, l0, h0, l1, h1)) ||
+           step_found_neon(pl, s, len, i + 16, open_mask_neon(t, l1, h1, l2, h2));
+}
+#elif defined(__x86_64__)
+/* The same with SSSE3's byte shuffle, which is a lookup in a sixteen-byte
+ * table by the low four bits of each index -- in every x86-64 processor
+ * since 2006, and asked after rather than assumed. */
+__attribute__((target("ssse3"))) static inline __m128i open_mask_ssse3(const __m128i t[8],
+                                                                     __m128i al, __m128i ah,
+                                                                     __m128i bl, __m128i bh)
+{
+    __m128i m = _mm_and_si128(_mm_shuffle_epi8(t[0], al), _mm_shuffle_epi8(t[4], ah));
+    m = _mm_and_si128(m, _mm_and_si128(_mm_shuffle_epi8(t[1], _mm_alignr_epi8(bl, al, 1)),
+                                       _mm_shuffle_epi8(t[5], _mm_alignr_epi8(bh, ah, 1))));
+    m = _mm_and_si128(m, _mm_and_si128(_mm_shuffle_epi8(t[2], _mm_alignr_epi8(bl, al, 2)),
+                                       _mm_shuffle_epi8(t[6], _mm_alignr_epi8(bh, ah, 2))));
+    m = _mm_and_si128(m, _mm_and_si128(_mm_shuffle_epi8(t[3], _mm_alignr_epi8(bl, al, 3)),
+                                       _mm_shuffle_epi8(t[7], _mm_alignr_epi8(bh, ah, 3))));
+    return m;
+}
+
+__attribute__((target("ssse3"))) static bool step_found_ssse3(const redact_plan *pl,
+                                                              const char *s, size_t len,
+                                                              size_t base, __m128i m)
+{
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(m, _mm_setzero_si128())) == 0xffff)
+        return false;
+    uint8_t groups[16];
+    _mm_storeu_si128((__m128i *)(void *)groups, m);
+    for (size_t j = 0; j < 16 && base + j < len; j++)
+        if (groups[j] && open_found(pl, s, len, base + j, groups[j]))
+            return true;
+    return false;
+}
+
+__attribute__((target("ssse3"))) static bool may_mask_ssse3(const redact_plan *pl,
+                                                            const char *s, size_t len)
+{
+#define LOAD(at) _mm_loadu_si128((const __m128i *)(const void *)(at))
+    const __m128i t[8] = {
+        LOAD(pl->open_lo[0]), LOAD(pl->open_lo[1]), LOAD(pl->open_lo[2]), LOAD(pl->open_lo[3]),
+        LOAD(pl->open_hi[0]), LOAD(pl->open_hi[1]), LOAD(pl->open_hi[2]), LOAD(pl->open_hi[3]),
+    };
+    const __m128i fold = _mm_set1_epi8(0x20), low = _mm_set1_epi8(0x0f);
+#define LO(x) _mm_and_si128((x), low)
+#define HI(x) _mm_and_si128(_mm_srli_epi16((x), 4), low)
+
+    __m128i x  = _mm_or_si128(LOAD(s), fold);
+    __m128i al = LO(x), ah = HI(x);
+    size_t  i  = 0;
+    for (; i + 32 <= len; i += 16) {
+        x          = _mm_or_si128(LOAD(s + i + 16), fold);
+        __m128i bl = LO(x), bh = HI(x);
+        if (step_found_ssse3(pl, s, len, i, open_mask_ssse3(t, al, ah, bl, bh)))
+            return true;
+        al = bl;
+        ah = bh;
+    }
+
+    unsigned char tail[48];
+    memset(tail, ' ', sizeof(tail));
+    memcpy(tail, s + i, len - i);
+    __m128i t0 = _mm_or_si128(LOAD(tail), fold), t1 = _mm_or_si128(LOAD(tail + 16), fold),
+            t2 = _mm_or_si128(LOAD(tail + 32), fold);
+    bool found =
+        step_found_ssse3(pl, s, len, i, open_mask_ssse3(t, LO(t0), HI(t0), LO(t1), HI(t1))) ||
+        step_found_ssse3(pl, s, len, i + 16, open_mask_ssse3(t, LO(t1), HI(t1), LO(t2), HI(t2)));
+#undef HI
+#undef LO
+#undef LOAD
+    return found;
+}
+
+static bool cpu_shuffles_bytes(void)
+{
+    static int known; /* 0 not asked yet, 1 it does, -1 it does not */
+    if (!known) {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        /* Leaf 1, ECX bit 9: SSSE3. */
+        known = __get_cpuid(1, &a, &b, &c, &d) && (c & (1u << 9)) ? 1 : -1;
+    }
+    return known > 0;
+}
+#endif
+
+/* The same tables a place at a time, for a processor with neither: what the
+ * vector ways compute, said plainly, and what the tests hold them to. */
+static bool may_mask_scalar(const redact_plan *pl, const char *s, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        unsigned groups = 0xffu;
+        for (unsigned k = 0; k < 4 && groups; k++) {
+            unsigned char c = (unsigned char)((i + k < len ? s[i + k] : ' ') | 0x20);
+            groups &= (unsigned)(pl->open_lo[k][c & 15u] & pl->open_hi[k][c >> 4]);
+        }
+        if (groups && open_found(pl, s, len, i, groups))
+            return true;
+    }
+    return false;
+}
+
+/* Sixteen places a step is what the step is for: a text shorter than that is
+ * one the scanner walks in less than it takes to ask. */
+static constexpr size_t PROOF_MIN = 16;
+
+bool redact_may_mask(const redact_plan *plan, const char *s, size_t len)
+{
+    if (len < PROOF_MIN)
+        return true;
+#if defined(__aarch64__)
+    return may_mask_neon(plan, s, len);
+#else
+#if defined(__x86_64__)
+    if (cpu_shuffles_bytes())
+        return may_mask_ssse3(plan, s, len);
+#endif
+    return may_mask_scalar(plan, s, len);
+#endif
+}
+
+bool redact_may_mask_by(const redact_plan *plan, const char *way, const char *s, size_t len,
+                        bool *out)
+{
+    if (strcmp(way, "scalar") == 0) {
+        *out = may_mask_scalar(plan, s, len);
+        return true;
+    }
+#if defined(__aarch64__)
+    if (strcmp(way, "neon") == 0) {
+        *out = len >= PROOF_MIN ? may_mask_neon(plan, s, len) : may_mask_scalar(plan, s, len);
+        return true;
+    }
+#endif
+#if defined(__x86_64__)
+    if (strcmp(way, "ssse3") == 0 && cpu_shuffles_bytes()) {
+        *out = len >= PROOF_MIN ? may_mask_ssse3(plan, s, len) : may_mask_scalar(plan, s, len);
+        return true;
+    }
+#endif
+    return false;
 }
 
 /* Whether a key token names a secret: the whole token, or its tail after a
@@ -1000,8 +1389,8 @@ static inline bool word_may_be_key(const char *s, size_t len, size_t i, size_t j
     return i > 0 && ((n == '\'' && s[i - 1] == '\'') || (n == ']' && s[i - 1] == '['));
 }
 
-static uint32_t scan_masked(const redact_plan *pl, const char *s, size_t len, redact_span *spans,
-                            uint32_t cap)
+static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redact_span *spans,
+                         uint32_t cap)
 {
     const redact_rule *r = pl->rule;
     uint32_t n = 0;
@@ -1121,12 +1510,30 @@ static uint32_t scan_masked(const redact_plan *pl, const char *s, size_t len, re
     return n;
 }
 
+/* What the agent scans with: the proof first, and the walk only for a text
+ * the proof cannot clear. Nearly every line a node writes is cleared by it. */
+static uint32_t scan_masked(const redact_plan *pl, const char *s, size_t len, redact_span *spans,
+                            uint32_t cap)
+{
+    if (!redact_may_mask(pl, s, len))
+        return 0;
+    return scan_all(pl, s, len, spans, cap);
+}
+
 uint32_t redact_scan(const redact_rule *r, const char *s, size_t len, redact_span *spans,
                      uint32_t cap)
 {
     redact_plan plan;
     redact_plan_init(&plan, r);
     return scan_masked(&plan, s, len, spans, cap);
+}
+
+uint32_t redact_scan_all(const redact_rule *r, const char *s, size_t len, redact_span *spans,
+                         uint32_t cap)
+{
+    redact_plan plan;
+    redact_plan_init(&plan, r);
+    return scan_all(&plan, s, len, spans, cap);
 }
 
 /* ----------------------------------------------------------------- apply -- */
