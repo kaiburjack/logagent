@@ -63,6 +63,10 @@ struct pipeline {
     route_table merged;
     route_rule *merge_buf;
     uint32_t    merge_cap;
+    /* Moved on every rebuild of `merged`, and by a change of pod metadata
+     * source: what each file's memo of the rules its records can match is
+     * good for. Never 0, which a file with no memo yet carries. */
+    uint32_t    merged_gen;
 
     /* Our own pod, from the Downward API. */
     const char *self_namespace;
@@ -650,6 +654,11 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
  * out of two arenas. */
 static bool rebuild_merged(pipeline *p)
 {
+    /* Whatever happens below, the table each file's memo was made from is
+     * gone: every path out of here installs another. */
+    if (++p->merged_gen == 0)
+        p->merged_gen = 1;
+
     const route_table *lct = config_logconfig_routes(p->lc);
 
     uint32_t n_cfg = p->cfg ? p->cfg->routes.count : 0;
@@ -875,6 +884,10 @@ filter_result pipeline_accept_file(void *ud, const pod_identity *id)
 void pipeline_set_pod_meta(pipeline *p, const pod_meta *meta)
 {
     p->meta = *meta;
+    /* A different cache, whose generations mean nothing to the memos made
+     * against the one before. */
+    if (++p->merged_gen == 0)
+        p->merged_gen = 1;
 }
 
 bool pipeline_needs_pod_metadata(const pipeline *p)
@@ -966,6 +979,68 @@ static void settle_dropped(const entry *e)
     uint64_t seq;
     if (source_track(e->src, e->safe_end, &seq))
         source_ack(e->src, seq);
+}
+
+/* Which rules one of this file's records can match, in table order, made
+ * from what the file alone decides -- its path and its pod's metadata, which
+ * are the same for every line -- with match_rule_applies. A rule that can
+ * never match is left out; one that matches every record ends the list,
+ * since nothing behind it can be reached. */
+static void route_memo_build(pipeline *p, source *src, uint32_t meta_gen)
+{
+    const route_table *t = &p->merged;
+
+    src->route_tables   = p->merged_gen;
+    src->route_meta_gen = meta_gen;
+    src->route_count    = 0;
+    src->route_always   = 0;
+    src->route_more     = false;
+    src->route_resume   = t->count;
+
+    for (uint32_t i = 0; i < t->count; i++) {
+        match_applies a = match_rule_applies(&t->rules[i].match, &src->pod, &p->meta);
+        if (a == APPLIES_NEVER)
+            continue;
+        if (src->route_count == SOURCE_ROUTE_MEMO || i > UINT16_MAX) {
+            /* Out of room: the rest of the table is tried as it stands. */
+            src->route_more   = true;
+            src->route_resume = i;
+            return;
+        }
+        if (a == APPLIES_ALWAYS)
+            src->route_always |= (uint8_t)(1u << src->route_count);
+        src->route_rule[src->route_count++] = (uint16_t)i;
+        if (a == APPLIES_ALWAYS)
+            return;
+    }
+}
+
+/* The memo is remade when the table is rebuilt or the pod cache changes;
+ * between those, what it rules out for the file it rules out for every
+ * record, and a rule it says matches always does -- so the only conditions
+ * tried here are the ones about the record itself: stream, severity, lifted
+ * fields and the message. */
+const route_rule *pipeline_route(pipeline *p, source *src, const route_input *in)
+{
+    const route_table *t        = &p->merged;
+    uint32_t           meta_gen = p->meta.generation ? p->meta.generation(p->meta.ud) : 0;
+    if (src->route_tables != p->merged_gen || src->route_meta_gen != meta_gen)
+        route_memo_build(p, src, meta_gen);
+
+    for (unsigned k = 0; k < src->route_count; k++) {
+        const route_rule *r = &t->rules[src->route_rule[k]];
+        if (src->route_always & (1u << k))
+            return r;
+        if (match_rule_matches(&r->match, in, &p->meta))
+            return r;
+    }
+    if (!src->route_more)
+        return nullptr;
+    for (uint32_t i = src->route_resume; i < t->count; i++) {
+        if (match_rule_matches(&t->rules[i].match, in, &p->meta))
+            return &t->rules[i];
+    }
+    return nullptr;
 }
 
 /* Which document a matched rule came from, counted once per record that
@@ -1166,7 +1241,7 @@ bool pipeline_emit(void *ud, const entry *e)
     if (e->src->has_sink_override) {
         sinks = e->src->sink_override;
     } else {
-        r = route_lookup(&p->merged, &in, &p->meta);
+        r = pipeline_route(p, e->src, &in);
         if (!r) {
             metric_inc(pml(p, e->src, PM_DROPPED_UNROUTED, pl.severity));
             char who[SOURCE_DESCRIBE_MAX];

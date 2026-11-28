@@ -145,6 +145,15 @@ static void test_generation_moves_only_on_change(void)
                                nullptr)));
     CHECK(m.generation(m.ud) != g1);
 
+    /* Being synced is a change: every pod the cache does not hold goes from
+     * unknown to absent. Saying so again is not. */
+    uint32_t g2 = m.generation(m.ud);
+    podcache_set_synced(pc, true);
+    uint32_t g3 = m.generation(m.ud);
+    CHECK(g3 != g2);
+    podcache_set_synced(pc, true);
+    CHECK_U64(m.generation(m.ud), g3);
+
     podcache_free(pc);
     arena_free(&a);
 }

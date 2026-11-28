@@ -50,9 +50,9 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
  * an agent quietly running a different rule set from the rest of the fleet is
  * the failure worth seeing.
  *
- * The change takes effect on the next record: routing is looked up per record
- * and nothing memoises the answer, so an override reaches a file that is
- * already open rather than only the next one. */
+ * The change takes effect on the next record. What each file remembers of the
+ * table -- see pipeline_route() -- is made again for a new one, so an override
+ * reaches a file that is already open rather than only the next one. */
 bool pipeline_set_overlay(pipeline *p, const route_table *overlay);
 
 /* The compiled LogConfig document, with exactly pipeline_set_overlay's
@@ -64,6 +64,15 @@ bool pipeline_set_logconfig(pipeline *p, const config_logconfig *doc);
 
 /* tailer_emit_fn: the entry point for everything the tailer assembles. */
 bool pipeline_emit(void *ud, const entry *e);
+
+/* The rule a record of `src` settles on, first match wins in the merged
+ * table: route_lookup()'s answer, or nullptr for none. What only the file
+ * decides -- its path, its pod's labels and annotations -- is decided once
+ * per file and remembered in the source, for as long as the table and the
+ * pod cache's generation stay as they were; a record is tried only against
+ * the rules that can match one of the file's records, and only on what
+ * varies by record. */
+const route_rule *pipeline_route(pipeline *p, source *src, const route_input *in);
 
 /* How many more records the pipeline would accept before it starts refusing.
  *

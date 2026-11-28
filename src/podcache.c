@@ -676,6 +676,11 @@ void podcache_set_observer(podcache *pc, podcache_observer_fn fn, void *ud)
 
 void podcache_set_synced(podcache *pc, bool synced)
 {
+    /* Being synced changes what the cache says about every pod it does not
+     * hold -- unknown before, absent after -- and a memo made before it
+     * would otherwise keep the first answer until some pod changed. */
+    if (synced != pc->synced)
+        pc->generation++;
     pc->synced = synced;
 }
 

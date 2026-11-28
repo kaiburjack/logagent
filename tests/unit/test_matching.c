@@ -13,11 +13,13 @@
  *   - and the proof that a container's every record is discarded, which is the
  *     only part of this machinery whose being wrong loses logs silently.
  */
+#include <stdio.h>
 #include <string.h>
 
 #include "config.h"
 #include "pipeline.h"
 #include "route.h"
+#include "source.h"
 #include "suites.h"
 #include "test.h"
 
@@ -29,6 +31,7 @@ typedef struct {
     const char *ann_key;
     const char *ann_value;
     bool        known;
+    uint32_t    generation; /* moved by a test that changes any of the above */
 } fake_cache;
 
 static bool fake_known(void *ud, const pod_identity *id)
@@ -51,11 +54,18 @@ static const char *fake_annotation(void *ud, const pod_identity *id, const char 
     return (c->ann_key && strcmp(c->ann_key, key) == 0) ? c->ann_value : nullptr;
 }
 
+static uint32_t fake_generation(void *ud)
+{
+    return ((fake_cache *)ud)->generation;
+}
+
 static pod_meta meta_for(fake_cache *c)
 {
-    return (pod_meta){
-        .known = fake_known, .label = fake_label, .annotation = fake_annotation, .ud = c
-    };
+    return (pod_meta){ .known      = fake_known,
+                       .label      = fake_label,
+                       .annotation = fake_annotation,
+                       .generation = fake_generation,
+                       .ud         = c };
 }
 
 static pod_identity ID = {
@@ -579,6 +589,214 @@ static void test_text_for_meta_honors_labels(void)
     config_free(c);
 }
 
+/* ------------------------------------------ what each file remembers of it -- */
+
+/* Every kind of condition in one table, in an order where each can be the
+ * one that decides: the path, a label (and so a pod the cache may not know),
+ * an annotation, a file-scoped expression, and then everything that varies by
+ * record -- severity, stream, a lifted field, the message, a record-scoped
+ * expression -- ahead of a catch-all. */
+static const char *MEMO_ROUTES =
+    "routes:\n"
+    "  - { match: {namespace: \"kube-*\"}, sinks: [other] }\n"
+    "  - { match: {container: app, min_severity: error}, sinks: [other] }\n"
+    "  - { match: {label: \"tier=edge\"}, action: drop }\n"
+    "  - { match: {namespace: prod, annotation: \"team=core\"}, sinks: [out] }\n"
+    "  - { match: {where: 'label[tier] == \"web\" && namespace == \"prod\"'}, sinks: [other] }\n"
+    "  - { match: {stream: stderr}, sinks: [out] }\n"
+    "  - { match: {field: \"code=5*\"}, action: drop }\n"
+    "  - { match: {message: \"*panic*\"}, sinks: [other] }\n"
+    "  - { match: {where: 'severity >= warn || field[user] == \"root\"'}, sinks: [out] }\n"
+    "  - { match: {pod: \"batch-*\"}, action: drop }\n"
+    "  - { match: {}, sinks: [out, other] }\n";
+
+static source *memo_source(const char *path)
+{
+    source *src = source_new(path, 1, 1, 64);
+    CHECK(src != nullptr);
+    return src;
+}
+
+/* The memo is an optimisation of route_lookup, so the table itself is the
+ * oracle: for every file, every state of its pod and every record, the two
+ * must name the same rule. With only configured rules the pipeline routes on
+ * the configured table itself, which is what makes the pointers comparable. */
+static void test_route_memo_agrees_with_the_table(void)
+{
+    char yaml[4096];
+    snprintf(yaml, sizeof(yaml), "%s%s", SINKS, MEMO_ROUTES);
+    fake_cache cache = { .generation = 1 };
+    rig        r;
+    if (!rig_up(&r, yaml, &cache))
+        return;
+    pod_meta meta = meta_for(&cache);
+
+    static const char *PATHS[] = {
+        "/var/log/pods/prod_api-7d9f_11111111-1111-1111-1111-111111111111/app/0.log",
+        "/var/log/pods/kube-system_proxy-1_22222222-2222-2222-2222-222222222222/proxy/0.log",
+        "/var/log/pods/prod_batch-9_33333333-3333-3333-3333-333333333333/worker/0.log",
+        "/var/log/pods/dev_web-1_44444444-4444-4444-4444-444444444444/app/0.log",
+        "/nonsense/path.log",
+    };
+    static const char *TIERS[] = { nullptr, "edge", "web", "db" };
+    static const char *TEAMS[] = { nullptr, "core" };
+    static const log_severity SEVS[] = { LOG_SEV_UNKNOWN, LOG_SEV_INFO, LOG_SEV_WARN,
+                                         LOG_SEV_ERROR };
+    static const log_stream STREAMS[] = { LOG_STREAM_STDOUT, LOG_STREAM_STDERR };
+    static const char *MSGS[] = { "all is well", "kernel panic now", "" };
+    log_field fields[2][2] = {
+        { { .key = "code", .key_len = 4, .val = "503", .val_len = 3 },
+          { .key = "user", .key_len = 4, .val = "bob", .val_len = 3 } },
+        { { .key = "code", .key_len = 4, .val = "200", .val_len = 3 },
+          { .key = "user", .key_len = 4, .val = "root", .val_len = 4 } },
+    };
+
+    unsigned compared = 0, wrong = 0;
+    for (size_t pi = 0; pi < _Countof(PATHS); pi++) {
+        source *src = memo_source(PATHS[pi]);
+        if (!src)
+            continue;
+        /* One file through every state of its pod, the cache's generation
+         * moving with each, as the real one's does. */
+        for (int known = 0; known <= 1; known++)
+            for (size_t ti = 0; ti < _Countof(TIERS); ti++)
+                for (size_t ai = 0; ai < _Countof(TEAMS); ai++) {
+                    cache.known       = known;
+                    cache.label_key   = TIERS[ti] ? "tier" : nullptr;
+                    cache.label_value = TIERS[ti];
+                    cache.ann_key     = TEAMS[ai] ? "team" : nullptr;
+                    cache.ann_value   = TEAMS[ai];
+                    cache.generation++;
+                    for (size_t si = 0; si < _Countof(SEVS); si++)
+                        for (size_t st = 0; st < _Countof(STREAMS); st++)
+                            for (size_t mi = 0; mi < _Countof(MSGS); mi++)
+                                for (unsigned fi = 0; fi <= 2; fi++) {
+                                    route_input in = {
+                                        .id          = &src->pod,
+                                        .stream      = STREAMS[st],
+                                        .severity    = SEVS[si],
+                                        .fields      = fi < 2 ? fields[fi] : nullptr,
+                                        .field_count = fi < 2 ? 2 : 0,
+                                        .msg         = MSGS[mi],
+                                        .msg_len     = strlen(MSGS[mi]),
+                                    };
+                                    const route_rule *want =
+                                        route_lookup(&r.cfg->routes, &in, &meta);
+                                    const route_rule *got = pipeline_route(r.pipe, src, &in);
+                                    compared++;
+                                    if (got != want)
+                                        wrong++;
+                                }
+                }
+        source_release(src);
+    }
+    CHECK(compared > 1000);
+    CHECK_U64(wrong, 0);
+    rig_down(&r);
+}
+
+/* A label that changes under an open file is seen by its next record: the
+ * pod cache's generation is what the memo is good for. */
+static void test_route_memo_follows_the_pod(void)
+{
+    char yaml[2048];
+    snprintf(yaml, sizeof(yaml),
+             "%sroutes:\n"
+             "  - { match: {label: \"tier=edge\"}, sinks: [other] }\n"
+             "  - { match: {}, sinks: [out] }\n",
+             SINKS);
+    fake_cache cache = { .label_key = "tier", .label_value = "web", .known = true,
+                         .generation = 1 };
+    rig r;
+    if (!rig_up(&r, yaml, &cache))
+        return;
+    source *src = memo_source(
+        "/var/log/pods/prod_api-7d9f_11111111-1111-1111-1111-111111111111/app/0.log");
+    if (src) {
+        route_input       in  = { .id = &src->pod, .msg = "x", .msg_len = 1 };
+        const route_rule *r1  = pipeline_route(r.pipe, src, &in);
+        CHECK(r1 == &r.cfg->routes.rules[1]);
+        CHECK(pipeline_route(r.pipe, src, &in) == r1);
+
+        cache.label_value = "edge";
+        cache.generation++;
+        CHECK(pipeline_route(r.pipe, src, &in) == &r.cfg->routes.rules[0]);
+
+        /* Gone from the cache: unknown, and routing does not wait for it. */
+        cache.known = false;
+        cache.generation++;
+        CHECK(pipeline_route(r.pipe, src, &in) == &r.cfg->routes.rules[1]);
+        source_release(src);
+    }
+    rig_down(&r);
+}
+
+/* An override pushed while a file is open reaches its next record, ahead of
+ * the rule the file had settled on -- which is no longer where the file
+ * remembers it: the override moves every rule behind it one place on. */
+static void test_route_memo_sees_an_override(void)
+{
+    char yaml[2048];
+    snprintf(yaml, sizeof(yaml),
+             "%sroutes:\n"
+             "  - { match: {namespace: \"kube-*\"}, sinks: [other] }\n"
+             "  - { match: {}, sinks: [out] }\n",
+             SINKS);
+    fake_cache cache = { .known = true, .generation = 1 };
+    rig        r;
+    if (!rig_up(&r, yaml, &cache))
+        return;
+    source *src = memo_source(
+        "/var/log/pods/prod_api-7d9f_11111111-1111-1111-1111-111111111111/app/0.log");
+    if (src) {
+        route_input       in = { .id = &src->pod, .msg = "x", .msg_len = 1 };
+        const route_rule *r1 = pipeline_route(r.pipe, src, &in);
+        CHECK(r1 == &r.cfg->routes.rules[1]);
+
+        route_rule  over[] = { { .match = { .namespace_ = "prod" }, .drop = true,
+                                 .source = ROUTE_FROM_OVERRIDE } };
+        route_table ot     = { over, 1 };
+        CHECK(pipeline_set_overlay(r.pipe, &ot));
+        const route_rule *r2 = pipeline_route(r.pipe, src, &in);
+        CHECK(r2 != nullptr && r2->drop);
+
+        CHECK(pipeline_set_overlay(r.pipe, nullptr));
+        CHECK(pipeline_route(r.pipe, src, &in) == &r.cfg->routes.rules[1]);
+        source_release(src);
+    }
+    rig_down(&r);
+}
+
+/* More rules that might match than a file has room to remember: the rest of
+ * the table is still tried, in order, and the answer is the table's. */
+static void test_route_memo_overflows_into_the_table(void)
+{
+    char yaml[4096];
+    int  n = snprintf(yaml, sizeof(yaml), "%sroutes:\n", SINKS);
+    for (int i = 0; i < 12; i++)
+        n += snprintf(yaml + n, sizeof(yaml) - (size_t)n,
+                      "  - { match: {field: \"k%d=v\"}, sinks: [%s] }\n", i,
+                      i % 2 ? "out" : "other");
+    snprintf(yaml + n, sizeof(yaml) - (size_t)n, "  - { match: {}, action: drop }\n");
+    rig r;
+    if (!rig_up(&r, yaml, nullptr))
+        return;
+    source *src = memo_source(
+        "/var/log/pods/prod_api-7d9f_11111111-1111-1111-1111-111111111111/app/0.log");
+    if (src) {
+        for (int i = 0; i <= 12; i++) {
+            char      key[8];
+            int       kl = snprintf(key, sizeof(key), "k%d", i);
+            log_field f  = { .key = key, .key_len = (uint32_t)kl, .val = "v", .val_len = 1 };
+            route_input in = { .id = &src->pod, .fields = &f, .field_count = 1,
+                               .msg = "x", .msg_len = 1 };
+            CHECK(pipeline_route(r.pipe, src, &in) == &r.cfg->routes.rules[i]);
+        }
+        source_release(src);
+    }
+    rig_down(&r);
+}
+
 void suite_matching(void)
 {
     arena_init(&g_arena, 32 * 1024);
@@ -597,5 +815,9 @@ void suite_matching(void)
     test_run("unrouted/follows-the-annotation", test_proof_follows_the_sink_annotation);
     test_run("unrouted/sees-overrides", test_proof_sees_overrides);
     test_run("unrouted/respects-priority", test_proof_respects_priority);
+    test_run("route/memo-agrees-with-the-table", test_route_memo_agrees_with_the_table);
+    test_run("route/memo-follows-the-pod", test_route_memo_follows_the_pod);
+    test_run("route/memo-sees-an-override", test_route_memo_sees_an_override);
+    test_run("route/memo-overflows-into-the-table", test_route_memo_overflows_into_the_table);
     arena_free(&g_arena);
 }

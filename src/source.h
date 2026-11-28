@@ -95,6 +95,12 @@ static constexpr unsigned SOURCE_SERIES          = SOURCE_SERIES_TAILER + SOURCE
  * every line. */
 static constexpr uint16_t SOURCE_SERIES_NONE = UINT16_MAX;
 
+/* How many routing rules a file remembers as the ones its records can match:
+ * see route_rule below. A file in a table of a few dozen rules has one or
+ * two -- a catch-all, behind a severity rule for its container -- and eight
+ * bits say which of them match every record. */
+static constexpr unsigned SOURCE_ROUTE_MEMO = 6;
+
 struct metric_family;
 struct metric;
 
@@ -190,6 +196,23 @@ struct source {
     bool     has_sink_override;
     uint32_t sink_gen;     /* pod-cache generation */
     uint32_t sink_cfg_gen; /* ... and configuration generation */
+
+    /* Which rules of the pipeline's routing table one of this file's records
+     * can match at all, by index in the order they are tried, and which of
+     * them matches every record: what the file's path and its pod say, which
+     * is the same for every line. A record is tried against these and no
+     * others, and the first that always matches ends the list. When more
+     * candidates are possible than there is room for, the table is walked as
+     * a whole from route_resume. Good for the table generation and the
+     * pod-cache generation it was made at; route_tables 0 is none made. See
+     * route_for() in pipeline.c. */
+    uint32_t route_tables;
+    uint32_t route_meta_gen;
+    uint32_t route_resume;
+    uint16_t route_rule[SOURCE_ROUTE_MEMO];
+    uint8_t  route_count;
+    uint8_t  route_always; /* bit i: route_rule[i] matches every record */
+    bool     route_more;
 
     /* io state */
     int      fd;
