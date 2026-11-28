@@ -733,6 +733,16 @@ static void test_golden(void)
     buf_free(&out);
 }
 
+/* An empty candidate matches nothing, and is not read past its end: a key
+ * that starts with a decoded NUL matches its first byte. */
+static void test_empty_candidate_matches_nothing(void)
+{
+    static const char *const keys[] = { "", "level" };
+    CHECK_U64(parse_key_rank(keys, 2, "\0x", 2), UINT32_MAX);
+    CHECK_U64(parse_key_rank(keys, 2, "\0", 1), UINT32_MAX);
+    CHECK_U64(parse_key_rank(keys, 2, "level", 5), 1);
+}
+
 static void test_key_candidates_by_prefix(void)
 {
     /* A candidate is matched on its whole length and not a byte more or
@@ -800,6 +810,7 @@ void suite_parse(void)
     test_run("parse/indexed-config-agrees", test_indexed_config_agrees);
     test_run("parse/golden", test_golden);
     test_run("parse/key-candidates-by-prefix", test_key_candidates_by_prefix);
+    test_run("parse/empty-candidate-matches-nothing", test_empty_candidate_matches_nothing);
 
     arena_free(&g_arena);
     buf_free(&g_rendered);

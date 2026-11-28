@@ -186,8 +186,11 @@ uint32_t parse_key_rank(const char *const *keys, uint32_t count, const char *key
          * always follows the key -- a key borrowed from the line is followed
          * by its closing quote, a decoded one by the arena's terminator -- so
          * a zero-length key reads that byte, matches nothing, and a one-byte
-         * key is compared on its one byte and the candidate's end. */
-        if (k[0] != key[0] || (key_len > 1 && k[1] != key[1]))
+         * key is compared on its one byte and the candidate's end. An empty
+         * candidate matches nothing either, and is never read past its
+         * terminator: a key that starts with a decoded NUL would otherwise
+         * match its first byte and send the second compare beyond it. */
+        if (k[0] != key[0] || k[0] == '\0' || (key_len > 1 && k[1] != key[1]))
             continue;
         size_t j = 1;
         while (j < key_len && k[j] != '\0' && k[j] == key[j])
