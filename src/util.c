@@ -674,6 +674,17 @@ void buf_shrink(buf *b, size_t keep)
         buf_free(b);
 }
 
+size_t buf_recent_most(buf_recent *r, size_t len)
+{
+    r->held[r->at] = len;
+    r->at          = (uint8_t)((r->at + 1u) % _Countof(r->held));
+    size_t most    = 0;
+    for (size_t i = 0; i < _Countof(r->held); i++)
+        if (r->held[i] > most)
+            most = r->held[i];
+    return most;
+}
+
 void buf_compact(buf *b, size_t keep)
 {
     size_t want = b->len > keep ? b->len : keep;

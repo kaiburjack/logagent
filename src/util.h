@@ -172,6 +172,21 @@ void buf_shrink(buf *b, size_t keep);
  * larger, and only when the capacity is more than twice that: a buffer within
  * a factor of two of its contents is not worth a realloc. */
 void buf_compact(buf *b, size_t keep);
+
+/* The room a buffer that is filled and emptied once a push keeps between
+ * pushes: twice the most it held in any of the last four, which is what the
+ * next push is likely to need again. A push smaller than the one before it --
+ * a quiet pod's lone line between two of the busy pod's batches -- does not
+ * take that room away from the push after it, and a one-off spike is
+ * forgotten four pushes later. */
+typedef struct {
+    size_t  held[4];
+    uint8_t at;
+} buf_recent;
+
+/* Records `len` as the latest push's and returns the most of the last four. */
+size_t buf_recent_most(buf_recent *r, size_t len);
+
 /* Drops the first n bytes, shifting the remainder down. */
 void buf_consume(buf *b, size_t n);
 

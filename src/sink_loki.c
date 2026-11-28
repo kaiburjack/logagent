@@ -206,8 +206,9 @@ typedef struct {
     uint32_t      memo_serial;
     int           memo_idx;
 
-    buf raw;    /* the protobuf */
-    buf packed; /* snappy of the above; borrowed by http while in flight */
+    buf        raw;    /* the protobuf */
+    buf        packed; /* snappy of the above; borrowed by http while in flight */
+    buf_recent pushed; /* raw's length in the last pushes */
 
     uint32_t    attempt;
     uint64_t    sent_at;     /* when the in-flight push left, for its round trip */
@@ -1160,18 +1161,21 @@ static void loki_done(void *ud, const http_response *r)
             log_info("sink %s: recovered after %u attempt(s), %u record(s) delivered",
                      ls->base.name, ls->attempt, ls->send_count);
 
-        /* Dropping the last reference is what acknowledges each record to its
-         * source file, which is what lets the checkpoint move. */
-        /* Both lengths are read before the release below, because releasing
-         * the batch resets both buffers. Read after, they are zero -- and a
-         * buf_shrink of an empty buffer with a keep of zero frees it outright,
-         * so the two lines meant to keep room for the next push were instead
-         * freeing both buffers on every push and paying to grow them back. */
-        size_t raw_keep    = 2 * ls->raw.len;
-        size_t packed_keep = 2 * ls->packed.len;
+        /* The room each buffer keeps, measured before the release below,
+         * which resets both: measured after, it is zero, and a keep of zero
+         * frees. Both follow the largest of the last few pushes (see
+         * buf_recent). The compressed copy keeps twice what snappy reserves
+         * for that much, not twice what it wrote: the reserve is the worst
+         * case, a sixth more than the body, and log lines compressing three
+         * or four to one leave most of it unwritten. */
+        size_t most        = buf_recent_most(&ls->pushed, ls->raw.len);
+        size_t raw_keep    = 2 * most;
+        size_t packed_keep = 2 * snappy_max_compressed_len(most);
 
         /* The push, which is the batch unless the ceiling cut it; what it
-         * did not cover leads the next one. */
+         * did not cover leads the next one. Dropping the last reference is
+         * what acknowledges each record to its source file, which is what
+         * lets the checkpoint move. */
         batch_settle(ls, ls->send_count);
 
         /* These two are the largest allocations the agent makes, and left to
@@ -1180,11 +1184,12 @@ static void loki_done(void *ud, const http_response *r)
          * doubles them to fit it: 4 MB of address space each and 3.1 MB
          * resident on a node whose steady-state batch needs about 600 KB.
          *
-         * Same reasoning as the tailer's `pending`. Keep room for twice the
-         * batch actually sent and return the rest: a following batch near the
-         * recent size finds its capacity already there and does not
-         * reallocate, while a one-off spike decays away over the next few
-         * pushes rather than pinning the memory for the life of the process.
+         * So each keeps the room the recent pushes needed and returns the
+         * rest. A buffer returned is mapped again by the next push that needs
+         * it and faulted in a page at a time, which is why the keep follows
+         * the recent pushes rather than the last one; a spike is still
+         * forgotten a few pushes on, rather than pinning the memory for the
+         * life of the process.
          *
          * Only on this path. The retry path below sends `packed` again, and a
          * buffer freed underneath a retry would be sending freed memory. Here

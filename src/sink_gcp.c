@@ -219,8 +219,9 @@ typedef struct {
     uint64_t first_added_ms;
     bool     flush_now;
 
-    buf  body; /* the encoded request; borrowed by the transport in flight */
-    char auth[2304];
+    buf        body; /* the encoded request; borrowed by the transport in flight */
+    buf_recent sent; /* body's length in the last requests */
+    char       auth[2304];
 
     uint32_t    attempt;
     uint64_t    sent_at;
@@ -2206,11 +2207,12 @@ static void batch_settled(gcp_sink *gs)
     gs->rec_bytes = 0;
     for (uint32_t i = 0; i < carry; i++)
         gs->rec_bytes += record_footprint(gs->recs[i]);
-    /* Room for twice the batch just settled, and the rest returned: one
-     * large batch -- a backlog drained after an outage -- must not pin its
+    /* Room for the recent requests, and the rest returned: a smaller
+     * request in between does not take the room the next one needs, and one
+     * large batch -- a backlog drained after an outage -- does not pin its
      * capacity for the life of the process, as the other sinks' bodies do
-     * not. */
-    size_t keep = 2 * gs->body.len;
+     * not (see buf_recent). */
+    size_t keep = 2 * buf_recent_most(&gs->sent, gs->body.len);
     buf_reset(&gs->body);
     buf_shrink(&gs->body, keep);
 }

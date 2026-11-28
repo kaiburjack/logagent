@@ -1371,6 +1371,110 @@ static void scenario_multiline_flush_timeout(void)
     env_done(&e);
 }
 
+static unsigned long long minor_faults(pid_t pid);
+
+/* A push of the size of the recent ones finds its buffers where they left
+ * them. Each buffer a push returns is mapped again by the next push and
+ * faulted in a page at a time, so pushes of one size, one sink at a time, cost
+ * the agent no new pages from the third on -- with a quiet pod's line in each
+ * batch after the busy pod's, and the same pod's lone line pushed on its own
+ * between two batches. The compressed copy keeps the worst case its
+ * compressor reserves, which a body that compresses well leaves mostly
+ * unwritten; OTLP's run of one group's records keeps the batch's largest
+ * group, not its last; and no buffer gives up its room to the small push in
+ * between. */
+static void retention_for(const char *type, const char *path, const char *extra, const char *reply)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 200));
+    if (reply)
+        it_stub_set_reply(&stub, reply);
+
+    char *log   = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *quiet = it_make_container_dir(e.root, "prod", "cron-0", UID_B, "job", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  inflight_per_file: 4096\n"
+               "sinks:\n"
+               "  - name: s\n"
+               "    type: %s\n"
+               "    url: \"http://127.0.0.1:%d%s\"\n"
+               "    batch_entries: 5000\n"
+               "    batch_bytes: 8MB\n"
+               "    batch_timeout: 200ms\n"
+               "%s"
+               "routes:\n"
+               "  - { match: {}, sinks: [s] }\n",
+               type, port, path, extra);
+    env_start_config(&e);
+
+    /* Half of each line random, half repeated: about two to one, which is
+     * what log lines do and what leaves the reserve mostly unwritten. The
+     * busy pod's lines go in one write, so that all of them are read well
+     * inside the batch's timeout. */
+    enum { LINES = 2000, WIDTH = 240 };
+    size_t             cap  = (size_t)LINES * (sizeof(TS) + 16 + WIDTH);
+    char              *text = malloc(cap);
+    static uint32_t    x    = 0x2545f491u;
+    unsigned long long faults[7]   = { 0 };
+    unsigned long long sent_before = 0;
+    CHECK(text != nullptr);
+    for (unsigned push = 1; text && push <= 6; push++) {
+        if (push == 6)
+            sent_before = it_stub_body_bytes(&stub);
+        size_t len = 0;
+        for (int i = 0; i < LINES; i++) {
+            len += (size_t)snprintf(text + len, cap - len, "%s stdout F ", TS);
+            for (size_t k = 0; k < WIDTH; k++) {
+                x           = x * 1103515245u + 12345u;
+                text[len++] = k < WIDTH / 2 ? (char)('!' + (x >> 16) % 90u) : (char)('a' + k % 26);
+            }
+            text[len++] = '\n';
+        }
+        CHECK(it_append(log, text, len) == 0);
+        /* Read after the busy pod's lines, into the same batch: its group
+         * is the batch's last. */
+        it_sleep_ms(50);
+        it_append_cri(quiet, TS, "stdout", "F", "tick");
+        CHECK(it_stub_wait_requests(&stub, 2 * push - 1, 10000));
+        CHECK_U64(it_stub_requests(&stub), 2 * push - 1);
+        /* And the quiet pod's next line in a push of its own. */
+        it_append_cri(quiet, TS, "stdout", "F", "tock");
+        CHECK(it_stub_wait_requests(&stub, 2 * push, 10000));
+        it_sleep_ms(100); /* past the push's completion and the release after it */
+        faults[push] = minor_faults(e.proc.pid);
+    }
+    free(text);
+    /* A buffer returned after each push costs every page the next one
+     * writes: three pushes, three compressed bodies of faults. */
+    unsigned long long pages = (it_stub_body_bytes(&stub) - sent_before) /
+                               (unsigned long long)sysconf(_SC_PAGESIZE);
+    unsigned long long late  = faults[6] - faults[3];
+    if (pages < 16 || late * 4 > pages)
+        test_failf(__FILE__, __LINE__,
+                   "%s: the last three pushes faulted in %llu pages, one compressed push is %llu",
+                   type, late, pages);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    free(quiet);
+    env_done(&e);
+}
+
+static void scenario_a_push_keeps_its_room(void)
+{
+    retention_for("loki", "/loki/api/v1/push", "", nullptr);
+    retention_for("otlp", "", "    compression: gzip\n", nullptr);
+    retention_for("elasticsearch", "", "    index: logs\n    compression: gzip\n",
+                  "{\"took\":3,\"errors\":false}");
+}
+
 static unsigned long long voluntary_switches(pid_t pid);
 
 /* A node with nothing to say costs the agent nothing: no pass of the loop
@@ -6337,6 +6441,27 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
     gcp_stubs_stop(&g);
     free(log);
     env_done(&e);
+}
+
+/* The agent's minor page faults so far: each one is a page it touched for the
+ * first time since the kernel gave it -- or gave it again. */
+static unsigned long long minor_faults(pid_t pid)
+{
+    char path[64], text[1024];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    FILE *f = fopen(path, "re");
+    if (!f)
+        return 0;
+    size_t n = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[n] = '\0';
+    /* After the name in parentheses, which may hold anything, the fields are
+     * state, ppid, pgrp, session, tty, tpgid, flags and then minflt. */
+    const char        *p      = strrchr(text, ')');
+    unsigned long long faults = 0;
+    if (!p || sscanf(p + 1, " %*c %*d %*d %*d %*d %*d %*u %llu", &faults) != 1)
+        return 0;
+    return faults;
 }
 
 /* How many times a process has gone to sleep of its own accord: the
@@ -21589,6 +21714,7 @@ int main(int argc, char **argv)
     test_run("multiline joins a java trace", scenario_multiline_java);
     test_run("multiline flush timeout", scenario_multiline_flush_timeout);
     test_run("an idle agent sleeps", scenario_an_idle_agent_sleeps);
+    test_run("a push keeps its room", scenario_a_push_keeps_its_room);
     test_run("multiline over CRI partials", scenario_multiline_over_cri_partials);
     test_run("JSON fields are lifted", scenario_json_lifting);
     test_run("JSON: an implausible time is not believed",

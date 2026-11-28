@@ -223,9 +223,14 @@ typedef struct {
     uint32_t      attrs_serial;
     log_stream    attrs_stream;
     /* Working memory, reused across groups within a batch: the encoded
-     * records of the group being written, and the group's Resource. */
-    buf run;
-    buf resource;
+     * records of the group being written, and the group's Resource. The
+     * largest group's run in the batch is what `run` keeps room for after
+     * it: the last group is as often a quiet pod's line or two as the busy
+     * pod's thousands. */
+    buf        run;
+    size_t     run_most;
+    buf_recent run_recent; /* run_most in the last exports */
+    buf        resource;
     /* An attribute's key and value, when either had to be repaired before it
      * could go into a proto3 string. Two buffers because one attribute can
      * need both at once, and the second would otherwise overwrite the first. */
@@ -235,9 +240,10 @@ typedef struct {
     /* The encoded request, and its gzipped form. Both are kept across a retry
      * because the retry path re-sends the same bytes rather than encoding
      * again -- a buffer freed underneath one would be sending freed memory. */
-    buf body;
-    buf packed;
-    bool gzip;
+    buf        body;
+    buf        packed;
+    buf_recent exported; /* body's length in the last exports */
+    bool       gzip;
     /* The compressor's match tables, made once. See deflate.h: they are a
      * hundred and twenty-eight kilobytes and rebuilding them per batch was
      * measurable against the compression itself. */
@@ -740,6 +746,7 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r)
 static bool encode_batch(otlp_sink *os)
 {
     buf_reset(&os->body);
+    os->run_most = 0;
 
     for (uint32_t gi = 0; gi < os->group_count; gi++) {
         otlp_group *g = &os->groups[gi];
@@ -754,6 +761,8 @@ static bool encode_batch(otlp_sink *os)
             if (!encode_record(os, &os->run, os->recs[i]))
                 return false;
         }
+        if (os->run.len > os->run_most)
+            os->run_most = os->run.len;
 
         if (otlp_put_group(&os->body, os->scope.p, os->scope.len, os->resource.p,
                            os->resource.len, os->run.p, os->run.len) != 0)
@@ -1025,10 +1034,16 @@ static void batch_delivered(otlp_sink *os, uint64_t now_ms)
                  os->base.name, os->attempt, os->rec_count);
 
     /* Read before the release, which resets the buffer: read after, it is
-     * zero, and buf_shrink with a keep of zero frees outright. */
-    size_t keep        = 2 * os->body.len;
-    size_t packed_keep = 2 * os->packed.len;
-    size_t run_keep    = 2 * os->run.len; /* the last group's records, about a body's worth */
+     * zero, and buf_shrink with a keep of zero frees outright. Each keeps the
+     * room the recent exports needed (see buf_recent). The compressed copy
+     * keeps twice what gzip reserves for that much rather than twice what it
+     * wrote, because the reserve is the worst case for the body and a body
+     * that compresses well leaves most of it unwritten. Without compression
+     * it was never allocated, and there is nothing to keep. */
+    size_t most        = buf_recent_most(&os->exported, os->body.len);
+    size_t keep        = 2 * most;
+    size_t packed_keep = os->gzip ? 2 * gzip_max_compressed_len(most) : 0;
+    size_t run_keep    = 2 * buf_recent_most(&os->run_recent, os->run_most);
 
     batch_release(os);
     buf_shrink(&os->body, keep);

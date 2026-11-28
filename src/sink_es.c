@@ -180,9 +180,10 @@ typedef struct {
     /* The same bytes gzipped, when the sink was told to. Separate from `body`
      * because a retry re-encodes rather than re-sending, so both are rebuilt
      * together and neither outlives the other. */
-    buf       packed;
-    bool      gzip;
-    gzip_ctx *gz; /* the NDJSON; borrowed by http while in flight */
+    buf        packed;
+    buf_recent sent; /* body's length in the last requests */
+    bool       gzip;
+    gzip_ctx  *gz; /* the NDJSON; borrowed by http while in flight */
 
     uint32_t    attempt;
     uint64_t    sent_at;
@@ -1076,20 +1077,22 @@ static void es_done(void *ud, const http_response *r)
             log_info("sink %s: recovered after %u attempt(s), %u document(s) delivered",
                      es->base.name, es->attempt, out.accepted);
 
-        /* Room for twice the batch just sent, and the rest handed back: a
-         * following batch of about the same size finds its capacity already
-         * there, while a one-off spike -- a backlog drained at startup -- decays
-         * over the next few requests instead of pinning the memory for the
-         * life of the process. Safe on this path and no other, because http
-         * clears its borrow of the body before calling back.
+        /* Room for the recent requests, and the rest handed back: a
+         * following batch of about their size -- or one after a smaller
+         * request in between -- finds its capacity already there, while a
+         * one-off spike, a backlog drained at startup, is forgotten a few
+         * requests on instead of pinning the memory for the life of the
+         * process (see buf_recent). Safe on this path and no other, because
+         * http clears its borrow of the body before calling back.
          *
-         * Measured *before* the batch is settled, because settling resets the
-         * buffer. Read after, it is always zero, and buf_shrink of a
-         * zero-length buffer with a keep of zero frees it outright -- so the
-         * line that was meant to keep room for the next batch was freeing the
-         * buffer on every single request and paying to grow it back. */
-        size_t keep_bytes   = 2 * es->body.len;
-        size_t keep_packed  = 2 * es->packed.len;
+         * Measured before the batch is settled, because settling resets the
+         * buffer: measured after, it is zero, and a keep of zero frees. The
+         * compressed copy keeps twice what gzip reserves for that much, not
+         * twice what it wrote. The reserve is the worst case, an eighth more
+         * than the body, and a bulk body compresses ten to one and better. */
+        size_t most         = buf_recent_most(&es->sent, es->body.len);
+        size_t keep_bytes   = 2 * most;
+        size_t keep_packed  = 2 * gzip_max_compressed_len(most);
 
         /* Dropping the last reference is what acknowledges each record to its
          * source file, which is what lets the checkpoint move. */
