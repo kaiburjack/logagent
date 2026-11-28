@@ -312,6 +312,19 @@ ifeq ($(WRAP),1)
   override LDFLAGS += $(WRAP_LDFLAGS)
 endif
 
+# Records are sealed by src/aesgcm.c where it can, in front of the library's
+# own AEAD driver: see __wrap_mbedtls_psa_aead_encrypt in src/conn.c. The
+# driver is called from another of the library's objects, which is what lets
+# the link redirect the call. The define and the flag agree for the reason
+# WRAP's do: the wrapper names __real_mbedtls_psa_aead_encrypt, which only
+# the wrapping link defines. `override` for the same reason as there, since
+# the static targets pass LDFLAGS on the command line.
+ifeq ($(TLS),1)
+  AEAD_WRAP := -Wl,--wrap=mbedtls_psa_aead_encrypt
+  override CPPFLAGS += -DLOGAGENT_WRAP_AEAD
+  override LDFLAGS += $(AEAD_WRAP)
+endif
+
 # Drops every section nothing references, which is only possible because the
 # objects were compiled one section per function. See the CFLAGS above.
 override LDFLAGS += -Wl,--gc-sections

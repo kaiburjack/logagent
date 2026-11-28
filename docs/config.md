@@ -1249,8 +1249,8 @@ entry states its own log or resource only where it differs from the request's. W
 Logging stores is the entry in the table either way -- it is how Google's own client
 libraries send a batch -- and the request is smaller for it: 265 bytes an entry rather than
 571 when the batch is one busy container's Spring Boot lines, 423 rather than 536 when it is
-drawn evenly from a hundred and ten containers. Every byte not sent is a byte not encrypted,
-and over TLS that is where half of this sink's work is. An entry is still held to the API's
+drawn evenly from a hundred and ten containers. Every byte not sent is a byte not encrypted
+as well. An entry is still held to the API's
 256 KB limit as the entry that is stored, not as the bytes it was written in.
 
 **The transport is `rest` or `grpc`, and the entries are the same either way.**

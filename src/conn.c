@@ -26,6 +26,8 @@
 #  include <mbedtls/ssl.h>
 #  include <mbedtls/x509_crt.h>
 #  include <psa/crypto.h>
+
+#  include "aesgcm.h"
 #endif
 
 static constexpr int CONN_HOST_MAX             = 256;
@@ -319,6 +321,63 @@ static bool crypto_init(char *err, size_t errcap)
     g_crypto_ready = true;
     return true;
 }
+
+#if defined(LOGAGENT_WRAP_AEAD)
+/* Every record the agent sends is sealed here first. The link puts this in
+ * front of the library's own AEAD driver (see AEAD_WRAP in the Makefile):
+ * psa_aead_encrypt() calls the driver from another object, so --wrap reaches
+ * the call, and __real_ is the library's own. What aesgcm.c can seal -- AES
+ * with GCM's full tag and a 96-bit nonce, which is every GCM record of TLS
+ * 1.2 and 1.3, on a processor with the instructions -- it seals, in place or
+ * into another buffer as asked, and writes the tag behind the text where the
+ * driver would; anything else, including a request that would make it write
+ * ahead of what it has read, goes on to the library untouched. */
+/* NOLINTBEGIN(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,misc-use-internal-linkage)
+ * The linker's names, which these have to be: --wrap redirects a call to
+ * mbedtls_psa_aead_encrypt to __wrap_ and names the original __real_, and the
+ * wrapper is external because the link is what calls it. */
+psa_status_t __real_mbedtls_psa_aead_encrypt(const psa_key_attributes_t *attributes,
+                                             const uint8_t *key_buffer, size_t key_buffer_size,
+                                             psa_algorithm_t alg, const uint8_t *nonce,
+                                             size_t nonce_length, const uint8_t *additional_data,
+                                             size_t additional_data_length,
+                                             const uint8_t *plaintext, size_t plaintext_length,
+                                             uint8_t *ciphertext, size_t ciphertext_size,
+                                             size_t *ciphertext_length);
+psa_status_t __wrap_mbedtls_psa_aead_encrypt(const psa_key_attributes_t *attributes,
+                                             const uint8_t *key_buffer, size_t key_buffer_size,
+                                             psa_algorithm_t alg, const uint8_t *nonce,
+                                             size_t nonce_length, const uint8_t *additional_data,
+                                             size_t additional_data_length,
+                                             const uint8_t *plaintext, size_t plaintext_length,
+                                             uint8_t *ciphertext, size_t ciphertext_size,
+                                             size_t *ciphertext_length);
+
+psa_status_t __wrap_mbedtls_psa_aead_encrypt(const psa_key_attributes_t *attributes,
+                                             const uint8_t *key_buffer, size_t key_buffer_size,
+                                             psa_algorithm_t alg, const uint8_t *nonce,
+                                             size_t nonce_length, const uint8_t *additional_data,
+                                             size_t additional_data_length,
+                                             const uint8_t *plaintext, size_t plaintext_length,
+                                             uint8_t *ciphertext, size_t ciphertext_size,
+                                             size_t *ciphertext_length)
+{
+    bool ahead = ciphertext > plaintext && ciphertext < plaintext + plaintext_length;
+    if (psa_get_key_type(attributes) == PSA_KEY_TYPE_AES && alg == PSA_ALG_GCM &&
+        nonce_length == 12 && ciphertext_size >= 16 &&
+        plaintext_length <= ciphertext_size - 16 && !ahead &&
+        aesgcm_seal(key_buffer, key_buffer_size, nonce, additional_data, additional_data_length,
+                    plaintext, plaintext_length, ciphertext, ciphertext + plaintext_length)) {
+        *ciphertext_length = plaintext_length + 16;
+        return PSA_SUCCESS;
+    }
+    return __real_mbedtls_psa_aead_encrypt(attributes, key_buffer, key_buffer_size, alg, nonce,
+                                           nonce_length, additional_data,
+                                           additional_data_length, plaintext, plaintext_length,
+                                           ciphertext, ciphertext_size, ciphertext_length);
+}
+/* NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,misc-use-internal-linkage) */
+#endif /* LOGAGENT_WRAP_AEAD */
 
 /* mbedTLS calls these instead of touching the socket, which is the whole
  * trick: a would-block from the kernel becomes WANT_READ/WANT_WRITE, and the
