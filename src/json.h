@@ -140,6 +140,11 @@ typedef struct {
     json_value *pending;
     bool        open;  /* between the braces */
     bool        first; /* no member handed over yet */
+    /* The last sixteen bytes of the text, from pad_at, and zeros after them:
+     * what the scan's sixteen-byte loads read instead of the text where the
+     * text has fewer than sixteen left. See json_scan_begin(). */
+    size_t pad_at;
+    char   pad[32];
 } json_scan;
 
 typedef struct {
@@ -161,6 +166,21 @@ bool json_scan_begin(json_scan *sc, arena *a, const char *text, size_t len);
 /* The next member: 1 with the key and value filled in; 0 at the closing brace
  * of a well-formed object with nothing after it; -1 for malformed input. */
 int json_scan_next(json_scan *sc, const char **key, size_t *key_len, json_scalar *val);
+
+/* A member as a batch hands it over. */
+typedef struct {
+    const char *key;
+    size_t      key_len;
+    json_scalar val;
+} json_scan_member;
+
+/* Up to `max` members at once, max at least one, and *count says how many:
+ * one pass of the scan's loop for all of them, its place in the text held in
+ * a register from member to member rather than stored and loaded again for
+ * each, which is what the log-line path wants. 1 when the batch filled and
+ * more may follow; 0 when the object closed with nothing after it; -1 for
+ * malformed input, met after the *count members before it. */
+int json_scan_batch(json_scan *sc, json_scan_member *restrict out, uint32_t max, uint32_t *count);
 
 /* A number's text as a double; see json_number_double. */
 double json_number_text_double(const char *raw, size_t raw_len);

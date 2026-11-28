@@ -9,9 +9,54 @@ static arena             g_arena;
 static buf               g_rendered;
 static json_parse_config g_cfg;
 
+/* A parse as text: everything a parsed_line says, by content rather than by
+ * pointer, so that two parses of one line can be held up against each other
+ * after the second has reset the arena the first one's strings were in. */
+static void describe(buf *b, bool ok, const parsed_line *pl, const char *line)
+{
+    buf_reset(b);
+    (void)buf_printf(b, "ok=%d matched=%d ts=%d/%llu sev=%d incomplete=%d bloom=%llx fields=%u\n",
+                     ok, pl->matched, pl->has_ts, (unsigned long long)pl->ts_ns, (int)pl->severity,
+                     pl->lift_incomplete, (unsigned long long)pl->key_bloom, pl->field_count);
+    (void)buf_printf(b, "msg%s=", pl->msg == line ? "(the line)" : "");
+    if (pl->msg)
+        (void)buf_append(b, pl->msg, pl->msg_len);
+    (void)buf_puts(b, "\nts member=");
+    if (pl->ts_key)
+        (void)buf_append(b, pl->ts_key, pl->ts_key_len);
+    (void)buf_putc(b, ':');
+    if (pl->ts_val)
+        (void)buf_append(b, pl->ts_val, pl->ts_val_len);
+    for (uint32_t i = 0; i < pl->field_count; i++) {
+        (void)buf_puts(b, "\nfield ");
+        (void)buf_append(b, pl->fields[i].key, pl->fields[i].key_len);
+        (void)buf_putc(b, '=');
+        (void)buf_append(b, pl->fields[i].val, pl->fields[i].val_len);
+    }
+}
+
+/* Every line is parsed twice: with the lists as they were left, unindexed --
+ * the way these tests set them up, so the lists are walked for every key --
+ * and indexed, where a key's role comes from the slots. The two must agree to
+ * the byte, because the index is a shortcut to what the lists say and never
+ * a different answer. The indexed parse is the one handed back. */
 static bool run(const char *line, parsed_line *out)
 {
-    return parse_line(&g_arena, &g_rendered, &g_cfg, line, strlen(line), out);
+    static buf             walked_text, indexed_text;
+    static parsed_line     walked;
+    json_parse_config      cfg = g_cfg;
+    cfg.indexed                = false;
+    bool ok = parse_line(&g_arena, &g_rendered, &cfg, line, strlen(line), &walked);
+    describe(&walked_text, ok, &walked, line);
+
+    parse_config_index(&cfg);
+    ok = parse_line(&g_arena, &g_rendered, &cfg, line, strlen(line), out);
+    describe(&indexed_text, ok, out, line);
+    if (indexed_text.len != walked_text.len ||
+        memcmp(indexed_text.p, walked_text.p, walked_text.len) != 0)
+        test_failf(__FILE__, __LINE__, "indexed and walked parses differ:\n%.*s\n--- against ---\n%.*s",
+                   (int)indexed_text.len, indexed_text.p, (int)walked_text.len, walked_text.p);
+    return ok;
 }
 
 static const log_field *field(const parsed_line *pl, const char *key)
@@ -743,6 +788,47 @@ static void test_empty_candidate_matches_nothing(void)
     CHECK_U64(parse_key_rank(keys, 2, "level", 5), 1);
 }
 
+/* Names whose fingerprints file them in one slot. Three of them are more
+ * than a slot holds, and keys in that slot are walked through the lists
+ * instead: the answers have to be the lists' either way, which run() holds
+ * every parse to. */
+static void test_role_slots_that_overflow(void)
+{
+    static char names[3][3];
+    unsigned    found = 0;
+    for (char a = 'a'; a <= 'z' && found < 3; a++)
+        for (char b = 'a'; b <= 'z' && found < 3; b++) {
+            char n[3] = { a, b, 0 };
+            if (found && key_bloom_bit(n, 2) != key_bloom_bit(names[0], 2))
+                continue;
+            memcpy(names[found++], n, sizeof(n));
+        }
+    CHECK_U64(found, 3);
+
+    setup();
+    g_cfg.message_keys[0]    = names[0];
+    g_cfg.message_key_count  = 1;
+    g_cfg.time_keys[0]       = names[1];
+    g_cfg.time_key_count     = 1;
+    g_cfg.severity_keys[0]   = names[2];
+    g_cfg.severity_keys[1]   = names[2]; /* repeated: its rank is its first place */
+    g_cfg.severity_keys[2]   = names[0]; /* and a message name as a severity too */
+    g_cfg.severity_key_count = 3;
+    parse_config_index(&g_cfg);
+    CHECK(g_cfg.role_slot[__builtin_ctzll(key_bloom_bit(names[0], 2))].count == PARSE_SLOT_WALK);
+
+    char line[160];
+    snprintf(line, sizeof(line), "{\"%s\":\"warn\",\"%s\":1756000000,\"%s\":\"error\",\"other\":1}",
+             names[0], names[1], names[2]);
+    parsed_line pl;
+    CHECK(run(line, &pl));
+    CHECK_MEM(pl.msg, pl.msg_len, "warn");
+    CHECK(pl.has_ts);
+    CHECK(pl.severity == LOG_SEV_ERROR); /* names[2] ranks first */
+    check_field(&pl, "other", "1");
+    CHECK_U64(pl.field_count, 1);
+}
+
 static void test_key_candidates_by_prefix(void)
 {
     /* A candidate is matched on its whole length and not a byte more or
@@ -811,6 +897,7 @@ void suite_parse(void)
     test_run("parse/golden", test_golden);
     test_run("parse/key-candidates-by-prefix", test_key_candidates_by_prefix);
     test_run("parse/empty-candidate-matches-nothing", test_empty_candidate_matches_nothing);
+    test_run("parse/role-slots-that-overflow", test_role_slots_that_overflow);
 
     arena_free(&g_arena);
     buf_free(&g_rendered);

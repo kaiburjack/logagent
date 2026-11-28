@@ -4,6 +4,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__x86_64__)
+#include <emmintrin.h>
+#endif
+
 /* The parser's state is the scanner's: one struct, declared in json.h so
  * that a scan can live on a caller's stack. */
 typedef json_scan jparser;
@@ -659,58 +665,136 @@ json_value *json_parse_object(arena *a, const char *text, size_t len)
 
 /* ---------------------------------------------------------------- scan -- */
 
-/* One value as the scanner hands it over: a scalar as spans, anything nested
- * as a tree of its own, parsed by the same code the tree parser runs. */
-static bool scan_value(jparser *p, json_scalar *out)
-{
-    skip_ws(p);
-    if (p->i >= p->len)
-        return false;
+/* The scan is the tree's grammar without the tree, and it reads every JSON
+ * line the node writes, so it is written for that: one pass a member over
+ * locals, a string found sixteen bytes at a time, and an integer -- most of
+ * the numbers a log line holds -- added up where it is met. Anything rarer is
+ * handed to the tree's own code from where it starts: a string carrying an
+ * escape, a number with a fraction or an exponent or more digits than an
+ * int64 is sure to hold, a nested value. So the scan agrees with the tree on
+ * every input by construction where it borrows the tree's code, and the fuzz
+ * target holds it to that everywhere else.
+ *
+ * The sixteen-byte loads never read past the text. Where fewer than sixteen
+ * bytes are left they read the pad instead: the text's last sixteen bytes
+ * and zeros after them, copied at json_scan_begin(). A zero is a control
+ * byte to every search below, and one at or past the end means the string
+ * ran out before it closed -- which is what reaching the end means anyway. */
 
-    out->nested = nullptr;
-    out->b      = false;
-    out->is_int = false;
-    out->i      = 0;
-    switch (p->s[p->i]) {
-    case '{':
-    case '[': {
-        const json_value *v = parse_value(p, 1);
-        if (!v)
+/* The offset of the first quote, backslash or control byte among sixteen, or
+ * sixteen when there is none. */
+#if defined(__aarch64__)
+static inline unsigned special16(const char *p)
+{
+    uint8x16_t v = vld1q_u8((const uint8_t *)p);
+    uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(v, vdupq_n_u8('"')), vceqq_u8(v, vdupq_n_u8('\\'))),
+                            vcltq_u8(v, vdupq_n_u8(0x20)));
+    /* Four bits a byte, narrowed out of the compare's lanes. */
+    uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0);
+    return bits ? (unsigned)__builtin_ctzll(bits) >> 2 : 16u;
+}
+#elif defined(__x86_64__)
+static inline unsigned special16(const char *p)
+{
+    __m128i v = _mm_loadu_si128((const __m128i *)p);
+    /* Unsigned: a byte is below 0x20 when its minimum with 0x1f is itself. */
+    __m128i m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')),
+                                          _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'))),
+                             _mm_cmpeq_epi8(_mm_min_epu8(v, _mm_set1_epi8(0x1f)), v));
+    unsigned bits = (unsigned)_mm_movemask_epi8(m);
+    return bits ? (unsigned)__builtin_ctz(bits) : 16u;
+}
+#else
+static inline unsigned special16(const char *p)
+{
+    for (unsigned k = 0; k < 16; k++) {
+        unsigned char c = (unsigned char)p[k];
+        if (c == '"' || c == '\\' || c < 0x20)
+            return k;
+    }
+    return 16u;
+}
+#endif
+
+/* A string from its opening quote at s[at], and where the text goes on after
+ * it. Borrowed when nothing in it needs decoding; one carrying an escape is
+ * the tree's to decode. The byte that stopped the search is
+ * read from the window that found it: a quote there is inside the text,
+ * because the pad holds none past the text's end, and anything else that is
+ * not a backslash ends the string with an error, the end of the text
+ * included. */
+static inline __attribute__((always_inline)) bool scan_string(json_scan *sc, size_t at,
+                                                              const char **out, size_t *out_len,
+                                                              size_t *next)
+{
+    size_t start = at + 1;
+    for (size_t pos = start;; pos += 16) {
+        const char *w = pos + 16 <= sc->len ? sc->s + pos : sc->pad + (pos - sc->pad_at);
+        unsigned    k = special16(w);
+        if (k == 16)
+            continue;
+        if (w[k] == '"') {
+            *out     = sc->s + start;
+            *out_len = pos + k - start;
+            *next    = pos + k + 1;
+            return true;
+        }
+        if (w[k] != '\\')
+            return false; /* a raw control byte, or the end of the text */
+        /* The tree's decoding walk, which a backslash always comes to: from
+         * the start, as parse_string() would after a window that met it. */
+        if (!parse_string_rest(sc, start, pos + k, pos + k + 1, false, out, out_len))
             return false;
-        out->kind   = v->kind;
-        out->nested = v;
-        out->s      = nullptr;
-        out->len    = 0;
+        *next = sc->i;
         return true;
     }
-    case '"':
-        out->kind = JSON_STRING;
-        return parse_string(p, &out->s, &out->len);
-    case 't':
-        if (!literal(p, "true", 4))
+}
+
+/* A number from its first byte at s[at]. An integer of eighteen digits or
+ * fewer is settled here; anything else is the tree's scan_number, from the
+ * start, so that what it accepts and what it makes of it cannot differ. */
+static inline __attribute__((always_inline)) bool scan_number_at(json_scan *sc, size_t at,
+                                                                 json_scalar *out, size_t *next)
+{
+    const char *s   = sc->s;
+    size_t      len = sc->len;
+    size_t      q   = at;
+    bool        neg = s[q] == '-';
+    q += neg;
+    if (q >= len || (unsigned char)(s[q] - '0') > 9)
+        return false;
+    size_t   digits = q;
+    uint64_t whole  = 0;
+    if (s[q] == '0')
+        q++;
+    else
+        while (q < len && (unsigned char)(s[q] - '0') <= 9)
+            whole = whole * 10 + (uint64_t)(s[q++] - '0');
+    digits = q - digits;
+    if (digits > 18 || (q < len && (s[q] == '.' || s[q] == 'e' || s[q] == 'E'))) {
+        sc->i = at;
+        if (!scan_number(sc, out))
             return false;
-        out->kind = JSON_BOOL;
-        out->b    = true;
-        out->s    = "true";
-        out->len  = 4;
+        *next = sc->i;
         return true;
-    case 'f':
-        if (!literal(p, "false", 5))
-            return false;
-        out->kind = JSON_BOOL;
-        out->s    = "false";
-        out->len  = 5;
-        return true;
-    case 'n':
-        if (!literal(p, "null", 4))
-            return false;
-        out->kind = JSON_NULL;
-        out->s    = "null";
-        out->len  = 4;
-        return true;
-    default:
-        return scan_number(p, out);
     }
+    out->kind   = JSON_NUMBER;
+    out->s      = s + at;
+    out->len    = q - at;
+    out->is_int = true;
+    out->i      = neg ? -(int64_t)whole : (int64_t)whole;
+    *next       = q;
+    return true;
+}
+
+/* What follows a blank, as skip_ws() does it, over locals. */
+static inline size_t blanks(const char *s, size_t len, size_t i)
+{
+    if (i < len && (unsigned char)s[i] > ' ')
+        return i;
+    while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r'))
+        i++;
+    return i;
 }
 
 bool json_scan_begin(json_scan *sc, arena *a, const char *text, size_t len)
@@ -723,60 +807,165 @@ bool json_scan_begin(json_scan *sc, arena *a, const char *text, size_t len)
     if (i >= len || text[i] != '{')
         return false;
 
-    *sc = (json_scan){ .a = a, .s = text, .len = len, .i = i + 1, .open = true, .first = true };
+    sc->a       = a;
+    sc->s       = text;
+    sc->len     = len;
+    sc->i       = i + 1;
+    sc->failed  = false;
+    sc->pending = nullptr;
+    sc->open    = true;
+    sc->first   = true;
+    sc->pad_at  = len > 16 ? len - 16 : 0;
+    memset(sc->pad, 0, sizeof(sc->pad));
+    memcpy(sc->pad, text + sc->pad_at, len - sc->pad_at);
     return true;
 }
 
-/* The closing brace was consumed: what follows it decides, as it does for
- * json_parse, whether this was JSON at all. */
-static int scan_finish(json_scan *sc)
+/* A member's value from its first byte at s[at], and where the text goes on
+ * after it. */
+static inline __attribute__((always_inline)) bool scan_value_at(json_scan *sc, size_t at,
+                                                                json_scalar *val, size_t *next)
 {
-    sc->open = false;
-    skip_ws(sc);
-    return sc->i == sc->len ? 0 : -1;
+    const char *s   = sc->s;
+    size_t      len = sc->len;
+    val->nested     = nullptr;
+    val->b          = false;
+    val->is_int     = false;
+    val->i          = 0;
+    switch (s[at]) {
+    case '"':
+        val->kind = JSON_STRING;
+        return scan_string(sc, at, &val->s, &val->len, next);
+    case 't':
+        if (len - at < 4 || memcmp(s + at, "true", 4) != 0)
+            return false;
+        val->kind = JSON_BOOL;
+        val->b    = true;
+        val->s    = "true";
+        val->len  = 4;
+        *next     = at + 4;
+        return true;
+    case 'f':
+        if (len - at < 5 || memcmp(s + at, "false", 5) != 0)
+            return false;
+        val->kind = JSON_BOOL;
+        val->s    = "false";
+        val->len  = 5;
+        *next     = at + 5;
+        return true;
+    case 'n':
+        if (len - at < 4 || memcmp(s + at, "null", 4) != 0)
+            return false;
+        val->kind = JSON_NULL;
+        val->s    = "null";
+        val->len  = 4;
+        *next     = at + 4;
+        return true;
+    case '{':
+    case '[': {
+        sc->i               = at;
+        const json_value *v = parse_value(sc, 1);
+        if (!v)
+            return false;
+        val->kind   = v->kind;
+        val->nested = v;
+        val->s      = nullptr;
+        val->len    = 0;
+        *next       = sc->i;
+        return true;
+    }
+    default:
+        return scan_number_at(sc, at, val, next);
+    }
+}
+
+/* The byte at s[i], or zero past the end -- which is no byte the grammar
+ * accepts anywhere, so every test below fails on it as it would on the end. */
+static inline unsigned char byte_at(const char *s, size_t len, size_t i)
+{
+    return i < len ? (unsigned char)s[i] : 0;
+}
+
+/* The next byte that is not a blank, from s[*i]: one test when there is
+ * none, which is every boundary of compact JSON. */
+static inline __attribute__((always_inline)) unsigned char token(const char *s, size_t len,
+                                                                 size_t *i)
+{
+    unsigned char c = byte_at(s, len, *i);
+    if (c > ' ')
+        return c;
+    *i = blanks(s, len, *i);
+    return byte_at(s, len, *i);
+}
+
+int json_scan_batch(json_scan *sc, json_scan_member *restrict out, uint32_t max, uint32_t *count)
+{
+    *count = 0;
+    if (!sc->open)
+        return -1;
+
+    /* The grammar parse_object walks: a member, then a comma and the next or
+     * the brace and the end -- over locals, for as many members as fit. */
+    const char *s     = sc->s;
+    size_t      len   = sc->len;
+    size_t      i     = sc->i;
+    bool        first = sc->first;
+    uint32_t    n     = 0;
+    int         rc    = 1;
+    while (n < max) {
+        unsigned char c = token(s, len, &i);
+        if (c == '}') {
+            /* What follows the closing brace decides, as it does for
+             * json_parse, whether this was JSON at all. */
+            i        = blanks(s, len, i + 1);
+            rc       = i == len ? 0 : -1;
+            sc->open = false;
+            break;
+        }
+        if (!first) {
+            if (c != ',')
+                goto malformed;
+            i++;
+            c = token(s, len, &i);
+        }
+        first = false;
+
+        json_scan_member *m = &out[n];
+        size_t            next;
+        if (c != '"' || !scan_string(sc, i, &m->key, &m->key_len, &next))
+            goto malformed;
+        i = next;
+        if (token(s, len, &i) != ':')
+            goto malformed;
+        i++;
+        if (!token(s, len, &i) || !scan_value_at(sc, i, &m->val, &next))
+            goto malformed;
+        i = next;
+        n++;
+    }
+    sc->i     = i;
+    sc->first = first;
+    *count    = n;
+    return rc;
+
+malformed:
+    sc->open  = false;
+    sc->i     = i;
+    sc->first = first;
+    *count    = n;
+    return -1;
 }
 
 int json_scan_next(json_scan *sc, const char **key, size_t *key_len, json_scalar *val)
 {
-    if (!sc->open)
-        return -1;
-
-    /* The same grammar parse_object walks: a member, then a comma and the
-     * next or the brace and the end. */
-    skip_ws(sc);
-    if (sc->first) {
-        if (sc->i < sc->len && sc->s[sc->i] == '}') {
-            sc->i++;
-            return scan_finish(sc);
-        }
-        sc->first = false;
-    } else {
-        if (sc->i < sc->len && sc->s[sc->i] == '}') {
-            sc->i++;
-            return scan_finish(sc);
-        }
-        if (sc->i >= sc->len || sc->s[sc->i] != ',') {
-            sc->open = false;
-            return -1;
-        }
-        sc->i++;
-        skip_ws(sc);
-    }
-
-    if (!parse_string(sc, key, key_len)) {
-        sc->open = false;
-        return -1;
-    }
-    skip_ws(sc);
-    if (sc->i >= sc->len || sc->s[sc->i] != ':') {
-        sc->open = false;
-        return -1;
-    }
-    sc->i++;
-    if (!scan_value(sc, val)) {
-        sc->open = false;
-        return -1;
-    }
+    json_scan_member m;
+    uint32_t         n;
+    int              rc = json_scan_batch(sc, &m, 1, &n);
+    if (!n)
+        return rc;
+    *key     = m.key;
+    *key_len = m.key_len;
+    *val     = m.val;
     return 1;
 }
 

@@ -127,7 +127,10 @@ bool parse_ts_from_text(const char *s, size_t len, uint64_t *out_ns)
     return ts_from_number(&v, out_ns);
 }
 
-static bool ts_from_scalar(const json_scalar *v, uint64_t *out_ns)
+/* Out of line: the floating point an epoch number can need is the only
+ * floating point on the lifting path, and inlined it had every line save the
+ * registers and load the constants for it whether a time key came or not. */
+[[gnu::noinline]] static bool ts_from_scalar(const json_scalar *v, uint64_t *out_ns)
 {
     switch (v->kind) {
     case JSON_STRING:
@@ -210,12 +213,49 @@ static uint32_t first_bytes(const char *const *keys, uint32_t count)
     return mask;
 }
 
+/* The slot a key's fingerprint files it under: the bit key_bloom_bit() picks. */
+static unsigned role_slot_of(const char *key, size_t key_len)
+{
+    return (unsigned)__builtin_ctzll(key_bloom_bit(key, key_len));
+}
+
+/* Files a list's names in the role slots. An empty name is left out -- an
+ * empty key is never ranked, so it can match none -- and a name repeated in
+ * its list is filed at its first place only, which is the rank a walk would
+ * have found. */
+static void file_roles(json_parse_config *cfg, const char *const *keys, uint32_t count,
+                       uint8_t role)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        size_t n = strlen(keys[i]);
+        if (n == 0 || parse_key_rank(keys, i, keys[i], n) != UINT32_MAX)
+            continue;
+        unsigned         h    = role_slot_of(keys[i], n);
+        parse_role_slot *slot = &cfg->role_slot[h];
+        if (slot->count == PARSE_SLOT_WALK)
+            continue;
+        if (slot->count == 2 || n > UINT8_MAX || i > UINT8_MAX) {
+            slot->count = PARSE_SLOT_WALK;
+            continue;
+        }
+        slot->name[slot->count] = keys[i];
+        slot->len[slot->count]  = (uint8_t)n;
+        slot->role[slot->count] = role;
+        slot->rank[slot->count] = (uint8_t)i;
+        slot->count++;
+    }
+}
+
 void parse_config_index(json_parse_config *cfg)
 {
     cfg->severity_first = first_bytes(cfg->severity_keys, cfg->severity_key_count);
     cfg->time_first     = first_bytes(cfg->time_keys, cfg->time_key_count);
     cfg->message_first  = first_bytes(cfg->message_keys, cfg->message_key_count);
-    cfg->indexed        = true;
+    memset(cfg->role_slot, 0, sizeof(cfg->role_slot));
+    file_roles(cfg, cfg->message_keys, cfg->message_key_count, PARSE_ROLE_MESSAGE);
+    file_roles(cfg, cfg->time_keys, cfg->time_key_count, PARSE_ROLE_TIME);
+    file_roles(cfg, cfg->severity_keys, cfg->severity_key_count, PARSE_ROLE_SEVERITY);
+    cfg->indexed = true;
 }
 
 /* ------------------------------------------------------------------ lift -- */
@@ -227,6 +267,96 @@ typedef struct {
     uint32_t field;
     size_t   off;
 } copied_ref;
+
+/* Members taken off the scanner at once: every member of nearly every line. */
+static constexpr uint32_t SCAN_BATCH = 32;
+
+/* What the three roles have taken on a line so far. */
+typedef struct {
+    const char *msg;
+    size_t      msg_len;
+    uint32_t    msg_rank, ts_rank, sev_rank;
+    uint32_t    members; /* members that were a candidate for one of the three */
+} role_state;
+
+/* A member that is a candidate for at least one role, ranked mr, tr and sr in
+ * the three lists: it takes each role it ranks better in than what holds it,
+ * and is consumed whether it takes one or not, so a malformed "time" does not
+ * quietly reappear as a field. Out of line: a couple of members a line are
+ * this, and its locals would otherwise be the whole loop's. */
+[[gnu::noinline]] static void take_role(role_state *rs, parsed_line *out, const char *key,
+                                        size_t key_len, const json_scalar *v, uint32_t mr,
+                                        uint32_t tr, uint32_t sr)
+{
+    if (mr < rs->msg_rank && v->kind == JSON_STRING) {
+        rs->msg      = v->s;
+        rs->msg_len  = v->len;
+        rs->msg_rank = mr;
+    }
+
+    if (tr < rs->ts_rank) {
+        uint64_t ns;
+        /* Zero is an unset field, not the first instant of 1970: the runtime's
+         * own stamp is the one the destination will accept. */
+        if (ts_from_scalar(v, &ns) && ns != 0) {
+            rs->ts_rank     = tr;
+            out->ts_ns      = ns;
+            out->has_ts     = true;
+            out->ts_key     = key;
+            out->ts_key_len = (uint32_t)key_len;
+            out->ts_val     = v->s;
+            out->ts_val_len = (uint32_t)v->len;
+        }
+    }
+
+    if (sr < rs->sev_rank) {
+        log_severity sev;
+        if (sev_from_scalar(v, &sev)) {
+            rs->sev_rank  = sr;
+            out->severity = sev;
+        }
+    }
+    rs->members++;
+}
+
+/* A value that is not a short run of bytes already -- too long for the cap,
+ * or nested -- rendered into the shared buffer and cut to the cap there. Its
+ * place is recorded for after the walk. False when the buffer could not
+ * grow; whatever was collected before stays. */
+[[gnu::noinline]] static bool render_value(buf *rendered, const json_scalar *v, size_t cap,
+                                           parsed_line *out, log_field *f, copied_ref *ref)
+{
+    size_t off = rendered->len;
+    if (v->s) {
+        if (buf_append(rendered, v->s, v->len) != 0)
+            return false;
+    } else if (json_write(rendered, v->nested) != 0) {
+        return false;
+    }
+
+    size_t n = rendered->len - off;
+    if (n > cap) {
+        /* A cap smaller than the marker cannot carry one: appending it anyway
+         * made the value longer than the cap it was being held to. Under
+         * that, the value is cut and says nothing. */
+        bool   mark = cap > CUT_MARKER_LEN;
+        size_t keep = mark ? cap - CUT_MARKER_LEN : cap;
+        n             = utf8_cut(rendered->p + off, n, keep);
+        rendered->len = off + n;
+        out->lift_incomplete = true;
+        if (mark) {
+            if (buf_append(rendered, CUT_MARKER, CUT_MARKER_LEN) != 0)
+                return false;
+            n += CUT_MARKER_LEN;
+        }
+    }
+
+    ref->field = out->field_count;
+    ref->off   = off;
+    f->val     = nullptr; /* patched below, once the buffer stops moving */
+    f->val_len = (uint32_t)n;
+    return true;
+}
 
 bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out)
@@ -249,20 +379,14 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
     if (!json_scan_begin(&sc, scratch, line, len))
         return false;
 
-    /* One pass. The members come off the scanner in document order and are
-     * ranked for the three roles and lifted as they arrive, which is what a
-     * walk over a tree did before, less the tree: a node per value and a
-     * slot per member, allocated, linked and read back in the same order.
-     * The answers are the same either way -- a member's role does not depend
-     * on what any later member turns out to be -- and the one thing that
-     * changes is what a malformed line costs: it is found where it is met,
-     * after members may have been lifted, so they are cleared on the way out
-     * and matched is set only once the scan has reached the closing brace and
-     * found nothing after it. */
-    const char *msg      = nullptr;
-    size_t      msg_len  = 0;
-    uint32_t    msg_rank = UINT32_MAX, ts_rank = UINT32_MAX, sev_rank = UINT32_MAX;
-    uint32_t    role_members = 0; /* members that were a candidate for one of the three */
+    /* One pass. The members come off the scanner in document order, a batch
+     * at a time, and each is ranked for the three roles and lifted in that
+     * order -- a member's role does not depend on what any later member turns
+     * out to be. A malformed line is found where it is met, after members may
+     * have been lifted, so they are cleared on the way out and matched is set
+     * only once the scan has reached the closing brace and found nothing
+     * after it. */
+    role_state rs = { .msg_rank = UINT32_MAX, .ts_rank = UINT32_MAX, .sev_rank = UINT32_MAX };
 
     bool       lifting = cfg->lift_fields && cfg->max_fields != 0;
     uint32_t   max     = cfg->max_fields < PARSE_MAX_FIELDS ? cfg->max_fields : PARSE_MAX_FIELDS;
@@ -270,177 +394,144 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
     copied_ref refs[PARSE_MAX_FIELDS];
     uint32_t   ref_count = 0;
 
-    /* The first bytes of each candidate list, as bits: most members of most
-     * objects are ordinary fields, and one AND per list spares its walk. */
+    /* The first bytes of each candidate list, as bits, for a key whose role
+     * the slots cannot settle: one AND per list spares its walk. Without an
+     * index every key is one of those. */
+    bool     walk  = !cfg->indexed;
     uint32_t mmask = cfg->message_first, tmask = cfg->time_first, smask = cfg->severity_first;
-    if (!cfg->indexed) {
+    if (walk) {
         mmask = first_bytes(cfg->message_keys, cfg->message_key_count);
         tmask = first_bytes(cfg->time_keys, cfg->time_key_count);
         smask = first_bytes(cfg->severity_keys, cfg->severity_key_count);
     }
 
-    for (;;) {
-        const char *key;
-        size_t      key_len;
-        json_scalar v;
-        int         rc = json_scan_next(&sc, &key, &key_len, &v);
-        if (rc < 0) {
+    json_scan_member batch[SCAN_BATCH];
+    for (int more = 1; more > 0;) {
+        uint32_t n;
+        more = json_scan_batch(&sc, batch, SCAN_BATCH, &n);
+        if (more < 0) {
             parsed_line_reset(out);
             return false;
         }
-        if (rc == 0)
-            break;
 
-        uint32_t mr = UINT32_MAX, tr = UINT32_MAX, sr = UINT32_MAX;
-        if (key_len) {
-            uint32_t kbit = 1u << ((uint8_t)key[0] & 31u);
-            if (mmask & kbit)
-                mr = parse_key_rank(cfg->message_keys, cfg->message_key_count, key, key_len);
-            if (tmask & kbit)
-                tr = parse_key_rank(cfg->time_keys, cfg->time_key_count, key, key_len);
-            if (smask & kbit)
-                sr = parse_key_rank(cfg->severity_keys, cfg->severity_key_count, key, key_len);
-        }
+        for (uint32_t b = 0; b < n; b++) {
+            const char        *key     = batch[b].key;
+            size_t             key_len = batch[b].key_len;
+            const json_scalar *v       = &batch[b].val;
 
-        if (mr < msg_rank && v.kind == JSON_STRING) {
-            msg      = v.s;
-            msg_len  = v.len;
-            msg_rank = mr;
-        }
-
-        if (tr < ts_rank) {
-            uint64_t ns;
-            /* Zero is an unset field, not the first instant of 1970: the
-             * runtime's own stamp is the one the destination will accept. */
-            if (ts_from_scalar(&v, &ns) && ns != 0) {
-                ts_rank         = tr;
-                out->ts_ns      = ns;
-                out->has_ts     = true;
-                out->ts_key     = key;
-                out->ts_key_len = (uint32_t)key_len;
-                out->ts_val     = v.s;
-                out->ts_val_len = (uint32_t)v.len;
+            /* A role first: its slot says whether the key can be one, and
+             * nearly every key's slot is empty. A role member is consumed
+             * whatever it takes, and is never a field. */
+            uint64_t bit = 0;
+            if (key_len) {
+                bit                         = key_bloom_bit(key, key_len);
+                const parse_role_slot *slot = &cfg->role_slot[__builtin_ctzll(bit)];
+                bool                   slow = walk || slot->count == PARSE_SLOT_WALK;
+                if (slot->count || slow) {
+                    uint32_t mr = UINT32_MAX, tr = UINT32_MAX, sr = UINT32_MAX;
+                    if (slow) {
+                        uint32_t kbit = 1u << ((uint8_t)key[0] & 31u);
+                        if (mmask & kbit)
+                            mr = parse_key_rank(cfg->message_keys, cfg->message_key_count, key,
+                                                key_len);
+                        if (tmask & kbit)
+                            tr = parse_key_rank(cfg->time_keys, cfg->time_key_count, key, key_len);
+                        if (smask & kbit)
+                            sr = parse_key_rank(cfg->severity_keys, cfg->severity_key_count, key,
+                                                key_len);
+                    } else {
+                        for (uint8_t r = 0; r < slot->count; r++) {
+                            if (slot->len[r] != key_len ||
+                                memcmp(slot->name[r], key, key_len) != 0)
+                                continue;
+                            if (slot->role[r] == PARSE_ROLE_MESSAGE)
+                                mr = slot->rank[r];
+                            else if (slot->role[r] == PARSE_ROLE_TIME)
+                                tr = slot->rank[r];
+                            else
+                                sr = slot->rank[r];
+                        }
+                    }
+                    if ((mr & tr & sr) != UINT32_MAX) {
+                        take_role(&rs, out, key, key_len, v, mr, tr, sr);
+                        continue;
+                    }
+                }
             }
-        }
 
-        if (sr < sev_rank) {
-            log_severity sev;
-            if (sev_from_scalar(&v, &sev)) {
-                sev_rank      = sr;
-                out->severity = sev;
-            }
-        }
-        role_members += mr != UINT32_MAX || tr != UINT32_MAX || sr != UINT32_MAX;
-
-        if (!lifting)
-            continue;
-        if (out->field_count >= max || key_len == 0 || key_len > MAX_KEY_BYTES) {
-            /* Left out, and the record says so -- unless it is a member
-             * that would not have been a field anyway: see the two below. */
-            out->lift_incomplete |= !(v.kind == JSON_NULL && !cfg->lift_nulls) &&
-                                    mr == UINT32_MAX && tr == UINT32_MAX && sr == UINT32_MAX;
-            continue;
-        }
-        /* A null is the line saying it has nothing here, and by default that
-         * is not worth a field. Decided here rather than in the sinks because
-         * this is the one place the *type* is still known: further down a null
-         * and the string "null" are the same four bytes, and a sink guessing
-         * between them has to guess wrong for one of the two. */
-        if (v.kind == JSON_NULL && !cfg->lift_nulls)
-            continue;
-        /* Any key that is a candidate for one of the three roles is consumed,
-         * even when it was not usable (wrong type, unparseable value), so a
-         * malformed "time" does not quietly reappear as a field. */
-        if (mr != UINT32_MAX || tr != UINT32_MAX || sr != UINT32_MAX)
-            continue;
-
-        /* One field per name. Routing already reads the first, and a sink
-         * that maps fields onto a keyed namespace would have a whole batch
-         * refused over a repeat.
-         *
-         * Gated on the same fingerprint bloom the text parsers use, and for
-         * the same reason: a repeated key is rare, so the scan behind it is
-         * nearly always wasted, and a document with many keys pays it once per
-         * key it adds. */
-        const uint64_t bit = key_bloom_bit(key, key_len);
-        if (out->key_bloom & bit) {
-            bool repeat = false;
-            for (uint32_t d = 0; d < out->field_count && !repeat; d++)
-                repeat = out->fields[d].key_len == key_len &&
-                         memcmp(out->fields[d].key, key, key_len) == 0;
-            if (repeat) {
-                out->lift_incomplete = true;
+            if (!lifting)
+                continue;
+            bool null = v->kind == JSON_NULL;
+            if (out->field_count >= max || key_len == 0 || key_len > MAX_KEY_BYTES) {
+                /* Left out, and the record says so -- unless it is a null,
+                 * which would not have been a field anyway: see below. */
+                out->lift_incomplete |= !(null && !cfg->lift_nulls);
                 continue;
             }
-        }
-        out->key_bloom |= bit;
+            /* A null is the line saying it has nothing here, and by default
+             * that is not worth a field. Decided here rather than in the sinks
+             * because this is the one place the *type* is still known: further
+             * down a null and the string "null" are the same four bytes, and a
+             * sink guessing between them has to guess wrong for one of the
+             * two. */
+            if (null && !cfg->lift_nulls)
+                continue;
 
-        log_field *f = &out->fields[out->field_count];
-        f->key       = key;
-        f->key_len   = (uint32_t)key_len;
-
-        if (v.s && v.len <= cap) {
-            /* The common case: the value is already a contiguous run of bytes
-             * -- borrowed from the line itself, or in the scratch arena if it
-             * had escapes to decode -- so the record can copy straight from
-             * it. Either way it lives until the record is built, which is the
-             * same rule the text parsers beside this one have always relied
-             * on: they have never copied a field value either. */
-            f->val     = v.s;
-            f->val_len = (uint32_t)v.len;
-        } else {
-            size_t off = rendered->len;
-            if (v.s) {
-                if (buf_append(rendered, v.s, v.len) != 0) {
-                    lifting              = false; /* out of memory: keep the fields already collected */
+            /* One field per name. Routing already reads the first, and a sink
+             * that maps fields onto a keyed namespace would have a whole batch
+             * refused over a repeat.
+             *
+             * Gated on the same fingerprint bloom the text parsers use, and
+             * for the same reason: a repeated key is rare, so the scan behind
+             * it is nearly always wasted, and a document with many keys pays
+             * it once per key it adds. */
+            if (out->key_bloom & bit) {
+                bool repeat = false;
+                for (uint32_t d = 0; d < out->field_count && !repeat; d++)
+                    repeat = out->fields[d].key_len == key_len &&
+                             memcmp(out->fields[d].key, key, key_len) == 0;
+                if (repeat) {
                     out->lift_incomplete = true;
                     continue;
                 }
-            } else if (json_write(rendered, v.nested) != 0) {
-                lifting              = false;
+            }
+            out->key_bloom |= bit;
+
+            log_field *f = &out->fields[out->field_count];
+            f->key       = key;
+            f->key_len   = (uint32_t)key_len;
+            if (v->s && v->len <= cap) {
+                /* The common case: the value is already a contiguous run of
+                 * bytes -- borrowed from the line itself, or in the scratch
+                 * arena if it had escapes to decode -- so the record can copy
+                 * straight from it. Either way it lives until the record is
+                 * built, which is the same rule the text parsers beside this
+                 * one have always relied on: they have never copied a field
+                 * value either. */
+                f->val     = v->s;
+                f->val_len = (uint32_t)v->len;
+            } else if (render_value(rendered, v, cap, out, f, &refs[ref_count])) {
+                ref_count++;
+            } else {
+                lifting              = false; /* out of memory: keep the fields already collected */
                 out->lift_incomplete = true;
                 continue;
             }
-
-            size_t n = rendered->len - off;
-            if (n > cap) {
-                /* A cap smaller than the marker cannot carry one: appending it
-                 * anyway made the value longer than the cap it was being held
-                 * to. Under that, the value is cut and says nothing. */
-                bool   mark = cap > CUT_MARKER_LEN;
-                size_t keep = mark ? cap - CUT_MARKER_LEN : cap;
-                n             = utf8_cut(rendered->p + off, n, keep);
-                rendered->len = off + n;
-                out->lift_incomplete = true;
-                if (mark) {
-                    if (buf_append(rendered, CUT_MARKER, CUT_MARKER_LEN) != 0) {
-                        lifting = false;
-                        continue;
-                    }
-                    n += CUT_MARKER_LEN;
-                }
-            }
-
-            refs[ref_count].field = out->field_count;
-            refs[ref_count].off   = off;
-            ref_count++;
-            f->val     = nullptr; /* patched below, once the buffer stops moving */
-            f->val_len = (uint32_t)n;
+            out->field_count++;
         }
-        out->field_count++;
     }
 
     /* A candidate for a role that is not the one that took it -- a second
      * "msg", a "time" nothing could read -- is consumed, and is in neither the
      * fields nor the role. */
-    out->lift_incomplete |= role_members > (uint32_t)(msg_rank != UINT32_MAX) +
-                                               (uint32_t)(ts_rank != UINT32_MAX) +
-                                               (uint32_t)(sev_rank != UINT32_MAX);
+    out->lift_incomplete |= rs.members > (uint32_t)(rs.msg_rank != UINT32_MAX) +
+                                             (uint32_t)(rs.ts_rank != UINT32_MAX) +
+                                             (uint32_t)(rs.sev_rank != UINT32_MAX);
 
     out->matched = true;
     /* The line is the message until a message key said otherwise. */
-    out->msg     = msg ? msg : line;
-    out->msg_len = msg ? msg_len : len;
+    out->msg     = rs.msg ? rs.msg : line;
+    out->msg_len = rs.msg ? rs.msg_len : len;
 
     for (uint32_t i = 0; i < ref_count; i++)
         out->fields[refs[i].field].val = rendered->p + refs[i].off;

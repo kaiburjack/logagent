@@ -95,6 +95,19 @@ static inline field_mask field_mask_without(field_mask a, field_mask b)
     return a;
 }
 
+enum { PARSE_ROLE_MESSAGE, PARSE_ROLE_TIME, PARSE_ROLE_SEVERITY };
+static constexpr uint8_t PARSE_SLOT_WALK = 0xff;
+
+/* Up to two names of the role lists that share a fingerprint; see
+ * json_parse_config.role_slot. */
+typedef struct {
+    const char *name[2];
+    uint8_t     len[2];
+    uint8_t     role[2]; /* PARSE_ROLE_* */
+    uint8_t     rank[2];
+    uint8_t     count; /* names filed; PARSE_SLOT_WALK when they did not fit */
+} parse_role_slot;
+
 typedef struct {
     bool enabled;
 
@@ -113,7 +126,16 @@ typedef struct {
      * for every line, which is the same answer at a hundred instructions a
      * line. Whoever changes a list afterwards indexes again. */
     uint32_t severity_first, time_first, message_first;
-    bool     indexed;
+    /* And every name in the three lists filed by its fingerprint, the bit
+     * key_bloom_bit() picks, which the lifting loop takes of each key anyway:
+     * a key whose slot is empty is none of them -- nearly every key of nearly
+     * every line -- and one whose slot is not is told apart by its length and
+     * its bytes, with no list walked. A first byte cannot settle as much:
+     * "status", "service", "method" and "trace_id" start like the names they
+     * are not. A slot that would need more than two names, or a name too long
+     * to file, says so, and its keys are walked through the lists instead. */
+    parse_role_slot role_slot[64];
+    bool            indexed;
 
     /* Whether the remaining top-level members become record fields. Keys
      * consumed as message, time or severity are never lifted again. */

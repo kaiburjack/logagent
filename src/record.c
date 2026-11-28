@@ -166,15 +166,15 @@ const char *log_severity_name(log_severity s)
 
 /* Compares len bytes case-insensitively against want, whose length the caller
  * has already established. */
+/* Whether s is `want` in any case. Every name it is asked about is lower case
+ * letters only, and for those folding is setting one bit: a byte with bit 5
+ * set is a lower-case letter exactly when the byte was that letter in either
+ * case, and no other byte comes out as one. */
 static bool ieq(const char *s, size_t len, const char *want)
 {
-    for (size_t i = 0; i < len; i++) {
-        char c = s[i];
-        if (c >= 'A' && c <= 'Z')
-            c = (char)(c - 'A' + 'a');
-        if (c != want[i])
+    for (size_t i = 0; i < len; i++)
+        if (((unsigned char)s[i] | 0x20u) != (unsigned char)want[i])
             return false;
-    }
     return true;
 }
 

@@ -290,6 +290,148 @@ static void test_writer(void)
     buf_free(&b);
 }
 
+/* Whether the scan and the tree agree on a text: the same members in the
+ * same order, the same keys and scalar bytes, and a refusal for exactly what
+ * the tree refuses. The fuzz target asks the same of every input it makes;
+ * these are the inputs the scan's sixteen-byte windows and its pad make
+ * interesting, kept so that a change to either is held to them by name. */
+static bool scan_agrees(const char *text, size_t len)
+{
+    arena_reset(&g_arena);
+    const json_value *obj = json_parse_object(&g_arena, text, len);
+    json_scan         sc;
+    if (!json_scan_begin(&sc, &g_arena, text, len))
+        return obj == nullptr;
+    const json_member *m = obj ? obj->u.obj.first : nullptr;
+    for (;;) {
+        const char *key;
+        size_t      key_len;
+        json_scalar v;
+        int         rc = json_scan_next(&sc, &key, &key_len, &v);
+        if (rc < 0)
+            return obj == nullptr;
+        if (rc == 0)
+            return obj != nullptr && m == nullptr;
+        if (!obj)
+            continue;
+        if (!m || m->key_len != key_len || memcmp(m->key, key, key_len) != 0 ||
+            m->value->kind != v.kind)
+            return false;
+        if (v.kind == JSON_STRING &&
+            (m->value->u.str.len != v.len || memcmp(m->value->u.str.s, v.s, v.len) != 0))
+            return false;
+        if (v.kind == JSON_NUMBER &&
+            (m->value->u.num.raw_len != v.len || memcmp(m->value->u.num.raw, v.s, v.len) != 0 ||
+             m->value->u.num.is_int != v.is_int || (v.is_int && m->value->u.num.i != v.i)))
+            return false;
+        m = m->next;
+    }
+}
+
+static void test_scan_windows_and_pad(void)
+{
+    char text[256];
+    /* A value and a key of every length up to past two windows, closed,
+     * unterminated, escaped at the end, and broken by a control byte -- so
+     * that the byte that stops the search falls at every place a window or
+     * the pad puts it, the text's end included. */
+    for (unsigned len = 0; len <= 40; len++) {
+        char run[48];
+        memset(run, 'x', len);
+        run[len] = '\0';
+        size_t n = (size_t)snprintf(text, sizeof(text), "{\"a\":\"%s\"}", run);
+        CHECK(scan_agrees(text, n));
+        n = (size_t)snprintf(text, sizeof(text), "{\"%s\":1}", run);
+        CHECK(scan_agrees(text, n));
+        n = (size_t)snprintf(text, sizeof(text), "{\"a\":\"%s", run);
+        CHECK(scan_agrees(text, n));
+        n = (size_t)snprintf(text, sizeof(text), "{\"a\":\"%s\\\"\"}", run);
+        CHECK(scan_agrees(text, n));
+        n = (size_t)snprintf(text, sizeof(text), "{\"a\":\"%s\\", run);
+        CHECK(scan_agrees(text, n));
+        n = (size_t)snprintf(text, sizeof(text), "{\"a\":\"%s\"} ", run);
+        CHECK(scan_agrees(text, n));
+        n = (size_t)snprintf(text, sizeof(text), "{\"a\":\"%s\"}x", run);
+        CHECK(scan_agrees(text, n));
+        n = (size_t)snprintf(text, sizeof(text), "{\"a\":%u%s}", len, len % 2 ? ".5" : "");
+        CHECK(scan_agrees(text, n));
+        if (len) {
+            n = (size_t)snprintf(text, sizeof(text), "{\"a\":\"%s\"}", run);
+            text[6 + len / 2] = '\t'; /* a raw control byte inside the string */
+            CHECK(scan_agrees(text, n));
+            text[6 + len / 2] = '\0';
+            CHECK(scan_agrees(text, n));
+        }
+    }
+    static const char *const SHORT[] = {
+        "{}", "{ }", "{\"\":1}", "{\"a\":1", "{\"a\"", "{\"a\":", "{\"a\":t", "{\"a\":tru",
+        "{\"a\":true}", "{\"a\":nul}", "{\"a\":-}", "{\"a\":01}", "{\"a\":[1]}", "{\"a\":1,}",
+    };
+    for (size_t i = 0; i < _Countof(SHORT); i++)
+        CHECK(scan_agrees(SHORT[i], strlen(SHORT[i])));
+}
+
+static void test_scan_batch_boundaries(void)
+{
+    /* Seventy members read a batch at a time come out as they do one by one,
+     * whatever the batch: one, seven, or the thirty-two parse_line asks for. */
+    char   text[2048];
+    size_t n = 0;
+    text[n++] = '{';
+    for (int i = 0; i < 70; i++)
+        n += (size_t)snprintf(text + n, sizeof(text) - n, "%s\"k%d\":%s", i ? "," : "", i,
+                              i % 3 == 0 ? "\"v\"" : i % 3 == 1 ? "12" : "null");
+    text[n++] = '}';
+
+    static const uint32_t SIZES[] = { 1, 7, 32 };
+    for (size_t s = 0; s < _Countof(SIZES); s++) {
+        json_scan        sc;
+        json_scan_member got[32];
+        uint32_t         seen = 0, count;
+        int              rc;
+        arena_reset(&g_arena);
+        CHECK(json_scan_begin(&sc, &g_arena, text, n));
+        do {
+            rc = json_scan_batch(&sc, got, SIZES[s], &count);
+            CHECK(rc >= 0);
+            CHECK(count <= SIZES[s]);
+            for (uint32_t i = 0; i < count; i++) {
+                char want[8];
+                int  wn = snprintf(want, sizeof(want), "k%u", seen + i);
+                CHECK_MEM(got[i].key, got[i].key_len, want);
+                CHECK(got[i].val.kind == ((seen + i) % 3 == 0   ? JSON_STRING
+                                          : (seen + i) % 3 == 1 ? JSON_NUMBER
+                                                                : JSON_NULL));
+                (void)wn;
+            }
+            seen += count;
+        } while (rc > 0);
+        CHECK_U64(seen, 70);
+        CHECK(rc == 0);
+        CHECK(json_scan_batch(&sc, got, 1, &count) == -1 && count == 0); /* closed */
+    }
+
+    /* A malformed member after two good ones: the two are handed over and
+     * the batch says the line is not JSON. */
+    json_scan        sc;
+    json_scan_member got[8];
+    uint32_t         count;
+    const char      *bad = "{\"a\":1,\"b\":\"x\",\"c\":tru}";
+    CHECK(json_scan_begin(&sc, &g_arena, bad, strlen(bad)));
+    CHECK(json_scan_batch(&sc, got, 8, &count) == -1);
+    CHECK_U64(count, 2);
+
+    const char *empty = "{}";
+    CHECK(json_scan_begin(&sc, &g_arena, empty, 2));
+    CHECK(json_scan_batch(&sc, got, 8, &count) == 0);
+    CHECK_U64(count, 0);
+
+    const char *trailing = "{\"a\":1} x";
+    CHECK(json_scan_begin(&sc, &g_arena, trailing, strlen(trailing)));
+    CHECK(json_scan_batch(&sc, got, 8, &count) == -1);
+    CHECK_U64(count, 1);
+}
+
 void suite_json(void)
 {
     arena_init(&g_arena, 16 * 1024);
@@ -304,6 +446,8 @@ void suite_json(void)
     test_run("json/object-only", test_parse_object_only);
     test_run("json/depth-limit", test_depth_limit);
     test_run("json/writer", test_writer);
+    test_run("json/scan-windows-and-pad", test_scan_windows_and_pad);
+    test_run("json/scan-batch-boundaries", test_scan_batch_boundaries);
 
     arena_free(&g_arena);
 }
