@@ -1372,6 +1372,7 @@ static void scenario_multiline_flush_timeout(void)
 }
 
 static unsigned long long minor_faults(pid_t pid);
+static bool               maps_glibc(pid_t pid);
 
 /* A push of the size of the recent ones finds its buffers where they left
  * them. Each buffer a push returns is mapped again by the next push and
@@ -1451,11 +1452,19 @@ static void retention_for(const char *type, const char *path, const char *extra,
     }
     free(text);
     /* A buffer returned after each push costs every page the next one
-     * writes: three pushes, three compressed bodies of faults. */
+     * writes: three pushes, three compressed bodies of faults.
+     *
+     * Counted where the agent's malloc is glibc's, as in the dev build. musl's
+     * -- the static binary's -- unmaps a group of slots once all of them are
+     * free, so there each wave of records, one block a line, is faulted in
+     * again by the next wave whatever the sinks keep, and the count says
+     * more about the records than about the buffers this is about. */
     unsigned long long pages = (it_stub_body_bytes(&stub) - sent_before) /
                                (unsigned long long)sysconf(_SC_PAGESIZE);
     unsigned long long late  = faults[6] - faults[3];
-    if (pages < 16 || late * 4 > pages)
+    if (!maps_glibc(e.proc.pid))
+        fprintf(stderr, "    %s: not counted, the agent's malloc is not glibc's\n", type);
+    else if (pages < 16 || late * 4 > pages)
         test_failf(__FILE__, __LINE__,
                    "%s: the last three pushes faulted in %llu pages, one compressed push is %llu",
                    type, late, pages);
@@ -6441,6 +6450,22 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
     gcp_stubs_stop(&g);
     free(log);
     env_done(&e);
+}
+
+/* Whether a process has glibc's libc mapped: the dev build, not the static
+ * one. */
+static bool maps_glibc(pid_t pid)
+{
+    char path[64], line[512];
+    snprintf(path, sizeof(path), "/proc/%d/maps", (int)pid);
+    FILE *f = fopen(path, "re");
+    bool  found = false;
+    if (!f)
+        return false;
+    while (!found && fgets(line, sizeof(line), f))
+        found = strstr(line, "/libc.so.6") != nullptr;
+    fclose(f);
+    return found;
 }
 
 /* The agent's minor page faults so far: each one is a page it touched for the
