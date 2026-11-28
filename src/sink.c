@@ -187,7 +187,7 @@ void sink_sample_gauges(sink *s, uint64_t now_ms)
     uint32_t records = rqueue_len(&s->q);
     uint64_t bytes   = rqueue_bytes(&s->q);
     if (s->vt->sample)
-        s->vt->sample(s, &records, &bytes);
+        s->vt->sample(s, now_ms, &records, &bytes);
     metric_set(s->m.queue_bytes, bytes);
     metric_set(s->m.queue_len, records);
 

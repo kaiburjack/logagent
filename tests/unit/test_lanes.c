@@ -233,9 +233,10 @@ static bool submit(sink *s, unsigned n)
     return true;
 }
 
-static uint64_t in_flight_gauge(sink *s)
+/* As a scrape at `now` reads it: the most out at once in the second before. */
+static uint64_t in_flight_gauge(sink *s, uint64_t now)
 {
-    sink_sample_gauges(s, 0);
+    sink_sample_gauges(s, now);
     return metric_get(metrics_series(
         metrics_define("logagent_sink_batches_in_flight", METRIC_GAUGE, "", "sink"), "x"));
 }
@@ -303,7 +304,9 @@ static void test_one_lane_while_it_keeps_up(void)
     accept(g_lane[0]);
 
     CHECK_U64(g_made, 1);
-    CHECK_U64(in_flight_gauge(s), 1);
+    CHECK_U64(in_flight_gauge(s, 7900), 1);
+    /* And a second later, with nothing out since, none. */
+    CHECK_U64(in_flight_gauge(s, 8900), 0);
     done(s);
 }
 
@@ -338,7 +341,7 @@ static void test_a_ready_batch_takes_the_next_lane(void)
     sink_tick(s, 1003);
     CHECK_U64(rqueue_len(&s->q), 8);
     CHECK_U64(g_made, 3);
-    CHECK_U64(in_flight_gauge(s), 3);
+    CHECK_U64(in_flight_gauge(s, 1003), 3);
     if (g_made != 3) {
         done(s);
         return;
@@ -803,7 +806,7 @@ static void test_gauges_and_teardown(void)
     CHECK(r && rqueue_push(&g_lane[0]->base.q, r));
     sink_sample_gauges(s, 0);
     CHECK_U64(metric_get(s->m.queue_len), 6);
-    CHECK_U64(in_flight_gauge(s), 1);
+    CHECK_U64(in_flight_gauge(s, 1001), 1);
 
     /* A second lane, so that there is an order to tear them down in: the
      * first goes last, since the others may be using what is its. */

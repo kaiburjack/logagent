@@ -129,7 +129,7 @@ struct agent {
     uint64_t    start_mono_ms;
 #if defined(__GLIBC__)
     /* Whether the sink queues have been deep since the last drain-triggered
-     * trim, and when that trim last ran -- see sample_gauges. Glibc only,
+     * trim, and when that trim last ran -- see trim_after_drain. Glibc only,
      * like the trim itself: musl returns memory on its own. */
     bool     queues_were_deep;
     uint64_t last_drain_trim_ms;
@@ -1172,6 +1172,8 @@ static int run_control_plane(agent *a)
         .ready_ud = a,
         .live     = is_live,
         .live_ud  = a,
+        .sample    = sample_gauges,
+        .sample_ud = a,
         .what     = "/metrics, /healthz and /readyz",
     };
     a->server = http_server_start_cfg(a->loop, &tcfg);
@@ -1196,13 +1198,6 @@ static int run_control_plane(agent *a)
         if (!(a->ui = cpui_new(a->loop, &ucfg)))
             return 1;
     }
-
-    /* The same once-a-second sampler the agent runs. Without it the control
-     * plane reports zero resident bytes and zero uptime, which reads as a
-     * broken exporter rather than a role that has no files to count. */
-    if (!loop_timer_add(a->loop, 1000, 1000, sample_gauges, a))
-        return 1;
-    sample_gauges(a);
 
     if (!loop_timer_add(a->loop, 60000, 60000, on_cp_housekeeping, a))
         return 1;
@@ -1403,18 +1398,24 @@ static void sample_gauges(void *ud)
     if (a->watcher)
         watcher_sample_gauges(a->watcher);
 
+}
+
+/* A drained backlog is handed back soon rather than at the minute. The
+ * records a sink outage held are freed in one burst when the sink recovers,
+ * and the pages under them would otherwise sit resident until the next
+ * housekeeping trim -- which is exactly the minute in which someone watches
+ * the graph to see whether the memory comes back. A megabyte of records held
+ * and then next to none is the signature of that burst; the spacing keeps a
+ * busy sink that legitimately cycles what it holds from paying for a trim at
+ * every look.
+ *
+ * Every record there is, wherever it is held: a queue is a batch deep and
+ * most of what an outage holds is in the hands of the sinks. Looked at on the
+ * checkpoint timer, which runs whatever is read. Glibc only, like the trim:
+ * musl returns memory on its own. */
+static void trim_after_drain(agent *a)
+{
 #if defined(__GLIBC__)
-    /* A drained backlog is handed back at once rather than at the minute.
-     * The records a sink outage held are freed in one burst when the sink
-     * recovers, and the pages under them would otherwise sit resident until
-     * the next housekeeping trim -- which is exactly the minute in which
-     * someone watches the graph to see whether the memory comes back. A
-     * megabyte of records held and then next to none is the signature of
-     * that burst; the spacing keeps a busy sink that legitimately cycles
-     * what it holds from paying for a trim every second.
-     *
-     * Every record there is, wherever it is held: a queue is a batch deep
-     * and most of what an outage holds is in the hands of the sinks. */
     enum { HELD_DEEP_BYTES = 1u << 20 };
     uint64_t held = record_live_bytes();
     if (held > HELD_DEEP_BYTES) {
@@ -1427,6 +1428,8 @@ static void sample_gauges(void *ud)
             malloc_trim(0);
         }
     }
+#else
+    (void)a;
 #endif
 }
 
@@ -1494,6 +1497,7 @@ static void on_checkpoint_timer(void *ud)
 #endif
     }
 
+    trim_after_drain(a);
     watcher_checkpoint(a->watcher);
 }
 
@@ -2160,15 +2164,21 @@ int main(int argc, char **argv)
      * seconds after start still resumes instead of skipping ahead. */
     watcher_checkpoint(a.watcher);
 
-    a.server = http_server_start(a.loop, a.cfg->telemetry.listen, is_ready, &a);
+    const http_server_config tcfg = {
+        .listen    = a.cfg->telemetry.listen,
+        .ready     = is_ready,
+        .ready_ud  = &a,
+        .sample    = sample_gauges,
+        .sample_ud = &a,
+        .what      = "/metrics, /healthz and /readyz",
+    };
+    a.server = http_server_start_cfg(a.loop, &tcfg);
     if (!a.server)
         goto out;
 
     if (a.config_from_file)
         setup_config_watch(&a);
 
-    if (!loop_timer_add(a.loop, 1000, 1000, sample_gauges, &a))
-        goto out;
     a.checkpoint_timer = loop_timer_add(a.loop, a.cfg->checkpoint.interval_ms,
                                         a.cfg->checkpoint.interval_ms, on_checkpoint_timer, &a);
     if (!a.checkpoint_timer)
@@ -2176,7 +2186,6 @@ int main(int argc, char **argv)
 
     a.tick_bound = loop_timer_new(a.loop, nullptr, nullptr);
     loop_set_work(a.loop, agent_work, &a);
-    sample_gauges(&a);
 
     a.ready = true;
     log_info("tracking %u file(s)", watcher_source_count(a.watcher));

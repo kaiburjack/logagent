@@ -1371,6 +1371,57 @@ static void scenario_multiline_flush_timeout(void)
     env_done(&e);
 }
 
+static unsigned long long voluntary_switches(pid_t pid);
+
+/* A node with nothing to say costs the agent nothing: no pass of the loop
+ * comes round on a clock while nothing is joined, rotating or being asked
+ * for. The group below is closed by its own timeout -- which is the timer
+ * that runs because it is owed -- and then the agent sleeps until the
+ * checkpoint, five seconds on, or a write, a scrape, a probe. */
+static void scenario_an_idle_agent_sleeps(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  multiline: { default: indented, flush_timeout: 300ms }\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "event");
+    it_append_cri(log, TS, "stdout", "F", "  detail");
+    if (expect_lines(&e, 1, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "event\n  detail"));
+        it_free_lines(&l);
+
+        /* Past the startup checkpoint and the probe that saw the port open,
+         * and past the read interval's last look. */
+        it_sleep_ms(1500);
+        unsigned long long before = voluntary_switches(e.proc.pid);
+        it_sleep_ms(3000);
+        unsigned long long after = voluntary_switches(e.proc.pid);
+        CHECK(after >= before);
+        /* A clock at 250ms and a sampler at a second were fifteen. The
+         * checkpoint may fall in the window. */
+        if (after - before > 3)
+            test_failf(__FILE__, __LINE__, "an idle agent was woken %llu times in 3s",
+                       after - before);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 /* Splitting a stack trace across CRI partial lines must not change the result:
  * the two layers of reassembly have to compose. */
 static void scenario_multiline_over_cri_partials(void)
@@ -21537,6 +21588,7 @@ int main(int argc, char **argv)
     test_run("input filters skip containers", scenario_input_filters);
     test_run("multiline joins a java trace", scenario_multiline_java);
     test_run("multiline flush timeout", scenario_multiline_flush_timeout);
+    test_run("an idle agent sleeps", scenario_an_idle_agent_sleeps);
     test_run("multiline over CRI partials", scenario_multiline_over_cri_partials);
     test_run("JSON fields are lifted", scenario_json_lifting);
     test_run("JSON: an implausible time is not believed",

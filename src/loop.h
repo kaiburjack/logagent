@@ -50,6 +50,9 @@ void        loop_timer_cancel(evloop *l, loop_timer *t);
  * is all a component needs when its work happens in a tick function. */
 loop_timer *loop_timer_new(evloop *l, loop_timer_fn cb, void *ud);
 void        loop_timer_set(evloop *l, loop_timer *t, uint64_t delay_ms);
+/* Takes an owned timer out of the reckoning until it is set again: no
+ * firing, and no bound on the loop's sleep. */
+void        loop_timer_disarm(evloop *l, loop_timer *t);
 
 void loop_set_work(evloop *l, loop_work_fn fn, void *ud);
 

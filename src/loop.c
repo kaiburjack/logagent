@@ -205,6 +205,13 @@ void loop_timer_set(evloop *l, loop_timer *t, uint64_t delay_ms)
     t->active      = true;
 }
 
+void loop_timer_disarm(evloop *l, loop_timer *t)
+{
+    (void)l;
+    if (t && t->manual)
+        t->active = false;
+}
+
 void loop_timer_cancel(evloop *l, loop_timer *t)
 {
     (void)l;

@@ -90,7 +90,10 @@ typedef struct {
 
     /* The most lanes that had a batch out at once since the gauge was last
      * sampled. */
+    /* The most batches out at once, and when that was: a peak a second old
+     * gives way to whatever comes next. */
     uint32_t most_out;
+    uint64_t most_out_ms;
     metric  *m_in_flight;
 } lanes_sink;
 
@@ -290,8 +293,10 @@ static bool lanes_tick(sink *s, uint64_t now_ms)
     }
 
     uint32_t out = busy_lanes(ls);
-    if (out > ls->most_out)
-        ls->most_out = out;
+    if (out >= ls->most_out || now_ms - ls->most_out_ms >= 1000) {
+        ls->most_out    = out;
+        ls->most_out_ms = now_ms;
+    }
 
     /* Read before it is cleared: a hand that took everything there was has
      * still made room in a queue that reading had stopped for. */
@@ -348,7 +353,7 @@ static bool lanes_oldest(const sink *s, uint32_t *read_ms)
     return any;
 }
 
-static void lanes_sample(sink *s, uint32_t *records, uint64_t *bytes)
+static void lanes_sample(sink *s, uint64_t now_ms, uint32_t *records, uint64_t *bytes)
 {
     lanes_sink *ls = (lanes_sink *)s;
     for (uint32_t i = 0; i < ls->cap; i++) {
@@ -357,8 +362,12 @@ static void lanes_sample(sink *s, uint32_t *records, uint64_t *bytes)
         *records += rqueue_len(&ls->lane[i].s->q);
         *bytes += rqueue_bytes(&ls->lane[i].s->q);
     }
-    metric_set(ls->m_in_flight, ls->most_out);
-    ls->most_out = busy_lanes(ls);
+    /* Sampled when it is read, so the peak is the last second's by its age
+     * rather than by a sampler resetting it. */
+    uint32_t out = busy_lanes(ls);
+    if (now_ms - ls->most_out_ms < 1000 && ls->most_out > out)
+        out = ls->most_out;
+    metric_set(ls->m_in_flight, out);
 }
 
 static void lanes_destroy(sink *s)

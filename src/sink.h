@@ -64,7 +64,7 @@ typedef struct {
      * keeps queues of its own behind that one, so that the queue gauges say
      * what is waiting and not where -- and sets whatever gauges the sink
      * keeps for itself. Optional. */
-    void (*sample)(sink *s, uint32_t *records, uint64_t *bytes);
+    void (*sample)(sink *s, uint64_t now_ms, uint32_t *records, uint64_t *bytes);
     /* Whether the batch in hand has failed or been refused and is being
      * tried again. Optional. See sink_retrying(). */
     bool (*retrying)(const sink *s);

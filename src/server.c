@@ -58,6 +58,9 @@ struct http_server {
     int                listen_fd;
     http_server_config cfg;
     loop_timer        *reaper;
+    /* The reaper runs while there is something for it to reap or put back:
+     * a connection, or a listener paused for want of descriptors. */
+    bool               reaper_armed;
     bool               listen_paused; /* descriptors ran out; see on_accept */
     http_conn         *conns;
     uint32_t           conn_cap;
@@ -517,6 +520,8 @@ static void handle_request(http_conn *c, size_t body_at, size_t body_len, bool *
     }
 
     if (strcmp(path, "/metrics") == 0) {
+        if (cfg->sample)
+            cfg->sample(cfg->sample_ud);
         /* Rendered where it is sent from: see respond_open. */
         size_t mark = c->out.len, length_at = 0, page_at = 0;
         if (respond_open(&c->out, "text/plain; version=0.0.4; charset=utf-8", &length_at,
@@ -761,6 +766,16 @@ static void conn_event(void *ud, uint32_t events)
 
 static http_conn *oldest_silent(http_server *srv);
 
+/* Arms the reaper unless it already is: set again on every accept, it would
+ * never come round on a listener that is asked often enough. */
+static void reaper_wanted(http_server *srv)
+{
+    if (srv->reaper_armed || !srv->reaper)
+        return;
+    loop_timer_set(srv->loop, srv->reaper, HTTP_REAP_MS);
+    srv->reaper_armed = true;
+}
+
 static void on_accept(void *ud, uint32_t events)
 {
     http_server *srv = ud;
@@ -792,6 +807,7 @@ static void on_accept(void *ud, uint32_t events)
                     log_warn("server: out of file descriptors; not accepting for now (%s)",
                              strerror(errno));
                 }
+                reaper_wanted(srv);
                 return;
             }
             if (!errno_would_block(errno))
@@ -859,7 +875,9 @@ static void on_accept(void *ud, uint32_t events)
         if (loop_add_fd(srv->loop, fd, EPOLLIN, conn_event, c) != 0) {
             close(fd);
             c->in_use = false;
+            continue;
         }
+        reaper_wanted(srv);
     }
 }
 
@@ -883,6 +901,7 @@ static void reap_idle(void *ud)
 {
     http_server *srv = ud;
     uint64_t     now = loop_now_ms(srv->loop);
+    srv->reaper_armed = false;
     for (uint32_t i = 0; i < srv->conn_cap; i++) {
         http_conn *c = &srv->conns[i];
         if (!c->in_use)
@@ -912,6 +931,13 @@ static void reap_idle(void *ud)
         srv->listen_paused = false;
         loop_mod_fd(srv->loop, srv->listen_fd, EPOLLIN);
         log_info("server: accepting connections again");
+    }
+
+    for (uint32_t i = 0; i < srv->conn_cap; i++) {
+        if (srv->conns[i].in_use) {
+            reaper_wanted(srv);
+            break;
+        }
     }
 }
 
@@ -957,7 +983,7 @@ http_server *http_server_start_cfg(evloop *loop, const http_server_config *cfg)
         return nullptr;
     }
 
-    srv->reaper = loop_timer_add(loop, HTTP_REAP_MS, HTTP_REAP_MS, reap_idle, srv);
+    srv->reaper = loop_timer_new(loop, reap_idle, srv);
     if (!srv->reaper) {
         /* Without it no deadline is enforced, no stalled stream is dropped,
          * and a listener paused on EMFILE never resumes: not a server. */
@@ -968,18 +994,6 @@ http_server *http_server_start_cfg(evloop *loop, const http_server_config *cfg)
     }
     log_info("serving %s on %s", cfg->what ? cfg->what : "HTTP", cfg->listen);
     return srv;
-}
-
-http_server *http_server_start(evloop *loop, const char *listen_addr, http_ready_fn ready,
-                               void *ready_ud)
-{
-    http_server_config cfg = {
-        .listen   = listen_addr,
-        .ready    = ready,
-        .ready_ud = ready_ud,
-        .what     = "/metrics, /healthz and /readyz",
-    };
-    return http_server_start_cfg(loop, &cfg);
 }
 
 void http_server_stop(http_server *srv)

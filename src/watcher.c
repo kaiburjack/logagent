@@ -26,10 +26,10 @@ static constexpr uint32_t DIR_WATCH_MASK =
 /* A tracked file only needs to say "there are new bytes". */
 static constexpr uint32_t FILE_WATCH_MASK = IN_MODIFY;
 
-/* How often the loop is woken to look for multiline groups whose flush timeout
- * has passed, and for retired files whose last entry could not be handed over
- * straight away. Four wake-ups a second on an idle node costs nothing and puts
- * a bound on how long a finished stack trace can sit unshipped. */
+/* How soon a pass comes back for work that was turned away -- a multiline
+ * group or a last entry a full sink would not take -- when nothing else will
+ * bring it back. Everything else that is owed a pass at a time of its own is
+ * owed it at that time: see arm_due(). */
 static constexpr int WATCHER_TICK_MS = 250;
 
 /* How many looks at the kernel's queue in a row, each inside read_interval of
@@ -132,7 +132,9 @@ struct watcher {
     uint32_t    scan_collect_off;
     uint32_t    scan_deferred;
     loop_timer *scan_timer;
-    loop_timer *tick_timer;
+    /* Armed for the soonest time a pass is owed that no event announces --
+     * see arm_due() -- and not armed at all while there is none. */
+    loop_timer *due_timer;
 
     /* cfg.read_interval_ms at work: when the kernel's queue of file events
      * was last read, how many times running it has been read again inside
@@ -1336,14 +1338,37 @@ static void on_scan_timer(void *ud)
     w->rescan_pending = true;
 }
 
-/* Nothing to do here: the point is only to bring the loop back so that the
- * work function runs and can notice expired multiline groups. */
-static void on_tick_timer(void *ud)
-{
-    (void)ud;
-}
 
 /* ---------------------------------------------------------------- work -- */
+
+/* When the next pass is owed something no event will bring: a multiline
+ * group's flush timeout, the end of a rotated file's linger, another try at a
+ * last entry or a group that a full sink turned away. Everything else a pass
+ * does -- reading, retiring, letting go of a drained file -- follows from a
+ * write, a rename, an answer from a sink, each of which wakes the loop and
+ * runs the pass anyway. So the timer is set for the soonest of these, and not
+ * at all when there is none: a node with nothing joined and nothing rotating
+ * sleeps until something happens. */
+static void arm_due(watcher *w, uint64_t now)
+{
+    uint64_t due = UINT64_MAX;
+    for (uint32_t i = 0; i < w->count; i++) {
+        const source *src = w->sources[i];
+        if (src->join_active && src->join_deadline_ms < due)
+            due = src->join_deadline_ms;
+        if (src->retired && src->fd >= 0 && !src->excluded && src->eof && !src->maybe_more &&
+            src->idle_since_ms + w->cfg.rotated_linger_ms < due)
+            due = src->idle_since_ms + w->cfg.rotated_linger_ms;
+        if (src->fd < 0 && tailer_has_buffered(src) && now + WATCHER_TICK_MS < due)
+            due = now + WATCHER_TICK_MS;
+    }
+    if (due == UINT64_MAX) {
+        loop_timer_disarm(w->loop, w->due_timer);
+        return;
+    }
+    /* A time already past is work this pass was turned away from. */
+    loop_timer_set(w->loop, w->due_timer, due > now ? due - now : WATCHER_TICK_MS);
+}
 
 /* Retires sources that are drained, and frees the ones whose records have all
  * been acknowledged. */
@@ -1587,6 +1612,7 @@ bool watcher_work(void *ud)
     if (w->count > 0)
         w->cursor = ((first != UINT32_MAX ? first : w->cursor) + 1) % w->count;
     reap(w);
+    arm_due(w, now);
     return more;
 }
 
@@ -1739,7 +1765,7 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     watcher_scan(w);
     w->scan_timer =
         loop_timer_add(loop, cfg->scan_interval_ms, cfg->scan_interval_ms, on_scan_timer, w);
-    w->tick_timer = loop_timer_add(loop, WATCHER_TICK_MS, WATCHER_TICK_MS, on_tick_timer, w);
+    w->due_timer = loop_timer_new(loop, nullptr, nullptr);
     /* Without this one there is nothing to read the queue while the agent is
      * not listening, and on_inotify() never stops listening. */
     w->hold_timer = loop_timer_new(loop, on_hold_timer, w);
@@ -1771,8 +1797,8 @@ void watcher_free(watcher *w)
 
     if (w->scan_timer)
         loop_timer_cancel(w->loop, w->scan_timer);
-    if (w->tick_timer)
-        loop_timer_cancel(w->loop, w->tick_timer);
+    if (w->due_timer)
+        loop_timer_cancel(w->loop, w->due_timer);
     if (w->hold_timer)
         loop_timer_cancel(w->loop, w->hold_timer);
     while (w->count > 0)

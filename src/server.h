@@ -15,8 +15,7 @@
  * thirty-second deadline is exactly the failure the caps exist to prevent, so
  * a process that wants both runs *two* servers, each configured for its own
  * job, rather than one with an exception flag that will eventually be set on
- * the wrong connection. That is what http_server_config is for;
- * http_server_start is the telemetry shorthand.
+ * the wrong connection. That is what http_server_config is for.
  */
 #ifndef LOGAGENT_SERVER_H
 #define LOGAGENT_SERVER_H
@@ -124,15 +123,18 @@ typedef struct {
     http_ready_fn live;
     void         *live_ud;
 
+    /* Called just before /metrics is rendered. What a page reports that is
+     * measured rather than counted -- resident memory, time on a processor,
+     * bytes not yet read -- is measured then, for the reader, rather than on
+     * a timer whether anybody reads it or not. nullptr for nothing to do. */
+    void (*sample)(void *ud);
+    void  *sample_ud;
+
     /* Named in the startup log line, e.g. "/metrics, /healthz and /readyz". */
     const char *what;
 } http_server_config;
 
 http_server *http_server_start_cfg(evloop *loop, const http_server_config *cfg);
-
-/* The telemetry shorthand: the defaults above, no extra routes. */
-http_server *http_server_start(evloop *loop, const char *listen_addr, http_ready_fn ready,
-                               void *ready_ud);
 
 void http_server_stop(http_server *srv);
 
