@@ -209,30 +209,48 @@ static void test_the_checksum_every_way(void)
     CHECK_U64(gzip_crc32_tables("The quick brown fox jumps over the lazy dog", 43), 0x414FA339u);
     CHECK_U64(gzip_crc32("The quick brown fox jumps over the lazy dog", 43), 0x414FA339u);
 
-    /* Which way this machine takes. */
+    /* Which way this machine takes, and that it is one of the ways it can. */
     const char *how = gzip_crc32_method();
+    uint32_t    got = 0;
 #if defined(__aarch64__)
-    CHECK(strcmp(how, "pmull") == 0 || strcmp(how, "crc32") == 0);
+    CHECK(strcmp(how, "pmull-eor3") == 0 || strcmp(how, "pmull") == 0 ||
+          strcmp(how, "crc32") == 0);
+    /* Every arm64 this runs on has the CRC instruction. */
+    CHECK(gzip_crc32_by("crc32", "123456789", 9, &got));
 #else
     CHECK(strcmp(how, "pclmulqdq") == 0 || strcmp(how, "tables") == 0);
 #endif
+    CHECK(gzip_crc32_by(how, "123456789", 9, &got));
+    CHECK_U64(got, 0xCBF43926u);
+    CHECK(!gzip_crc32_by("abacus", "123456789", 9, &got));
 
-    static unsigned char bytes[720];
-    uint32_t             s = 7;
+    /* Every way this machine has, at every length up to a few of the widest
+     * step and from every alignment: the steps, their setup, the folding of
+     * the lanes into one and the tail behind it. */
+    static const char *const WAYS[] = { "tables", "crc32", "pmull", "pmull-eor3", "pclmulqdq" };
+    static unsigned char     bytes[720];
+    uint32_t                 s = 7;
     for (size_t i = 0; i < sizeof(bytes); i++) {
         s        = s * 1103515245u + 12345u;
         bytes[i] = (unsigned char)(s >> 16);
     }
-    int wrong = 0, wrong_tables = 0;
-    for (size_t from = 0; from < 16; from++) {
-        for (size_t len = 0; from + len <= sizeof(bytes); len++) {
-            uint32_t want = crc_bit_by_bit(bytes + from, len);
-            wrong += gzip_crc32(bytes + from, len) != want;
-            wrong_tables += gzip_crc32_tables(bytes + from, len) != want;
+    int wrong = 0, wrong_default = 0, ways = 0;
+    for (size_t w = 0; w < _Countof(WAYS); w++) {
+        if (!gzip_crc32_by(WAYS[w], "", 0, &got))
+            continue;
+        ways++;
+        for (size_t from = 0; from < 16; from++) {
+            for (size_t len = 0; from + len <= sizeof(bytes); len++) {
+                uint32_t want = crc_bit_by_bit(bytes + from, len);
+                wrong += !gzip_crc32_by(WAYS[w], bytes + from, len, &got) || got != want;
+                if (w == 0)
+                    wrong_default += gzip_crc32(bytes + from, len) != want;
+            }
         }
     }
+    CHECK(ways >= 2);
     CHECK_U64((uint64_t)wrong, 0);
-    CHECK_U64((uint64_t)wrong_tables, 0);
+    CHECK_U64((uint64_t)wrong_default, 0);
 
     /* And a body's worth, where the steps run for longer than their setup. */
     size_t         n   = 300007;
@@ -244,10 +262,18 @@ static void test_the_checksum_every_way(void)
         s      = s * 1103515245u + 12345u;
         big[i] = (unsigned char)(s >> 16);
     }
-    uint32_t want = crc_bit_by_bit(big, n);
+    uint32_t want  = crc_bit_by_bit(big, n);
+    uint32_t want3 = crc_bit_by_bit(big + 3, n - 3);
     CHECK_U64(gzip_crc32(big, n), want);
     CHECK_U64(gzip_crc32_tables(big, n), want);
-    CHECK_U64(gzip_crc32(big + 3, n - 3), crc_bit_by_bit(big + 3, n - 3));
+    CHECK_U64(gzip_crc32(big + 3, n - 3), want3);
+    for (size_t w = 0; w < _Countof(WAYS); w++) {
+        if (!gzip_crc32_by(WAYS[w], big, n, &got))
+            continue;
+        CHECK_U64(got, want);
+        CHECK(gzip_crc32_by(WAYS[w], big + 3, n - 3, &got));
+        CHECK_U64(got, want3);
+    }
     free(big);
 }
 

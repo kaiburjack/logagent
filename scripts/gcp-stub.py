@@ -33,7 +33,9 @@ metadata server stays in the clear, as it is on a node.
 
 KEEP is a directory the first eight request bodies are written to, as they
 arrived, for looking at what a sink sends -- or for measuring something on
-exactly that.
+exactly that. KEEP_FROM=N keeps the eight from the Nth on instead, which are
+the batches of a sink that has settled into its stride rather than the first
+few of a start.
 
 The token is a fake string. Nothing here validates anything, because nothing
 here is a security boundary -- it listens on loopback and exists for the
@@ -46,6 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DELAY = float(os.environ.get("DELAY_MS", "0")) / 1000.0
 KEEP = os.environ.get("KEEP")
+KEEP_FROM = int(os.environ.get("KEEP_FROM", "0"))
 OUTAGE_FROM, OUTAGE_FOR = (float(x) for x in os.environ.get("OUTAGE", "0:0").split(":"))
 FIRST_WRITE = []
 
@@ -85,7 +88,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
-        keep = KEEP and self.server.entries < 8
+        keep = KEEP and KEEP_FROM <= self.server.entries < KEEP_FROM + 8
         body = []
         while n > 0:  # read, and drop unless it is one to keep
             chunk = self.rfile.read(min(n, 65536))

@@ -65,17 +65,23 @@ size_t gzip_max_compressed_len(size_t n);
  * so every member stands alone and can be decompressed alone. */
 int gzip_compress(gzip_ctx *ctx, buf *out, const char *in, size_t n);
 
-/* The checksum a member ends in. It is computed by one instruction a word
- * where the processor has that instruction and from tables where it has not,
- * so on any one machine only one of the two ever runs: both are exposed, for
- * the tests to hold them to each other and to the RFC's own figures. */
+/* The checksum a member ends in. It is computed by the processor's own
+ * instructions where it has them and from tables where it has not, so on any
+ * one machine only one way ever runs: the others are reached through
+ * gzip_crc32_by(), for the tests to hold every way a machine can take to the
+ * others and to the RFC's own figures. */
 uint32_t gzip_crc32(const void *data, size_t n);
 uint32_t gzip_crc32_tables(const void *data, size_t n);
 
 /* Which of its ways gzip_crc32() goes on this machine for a body of any
- * size: "pmull" for arm64's polynomial multiplication and "crc32" for its
- * CRC instruction alone, "pclmulqdq" for x86-64's carry-less multiplication,
- * "tables" for none of them. */
+ * size: "pmull-eor3" for arm64's polynomial multiplication with SHA3's
+ * three-way addition, "pmull" for the multiplication alone, "crc32" for its
+ * CRC instruction alone; "pclmulqdq" for x86-64's carry-less
+ * multiplication; "tables" for none of them. */
 const char *gzip_crc32_method(void);
+
+/* The checksum by the way named, which may be any of the above: false, and
+ * nothing written, when this machine or this build cannot go that way. */
+bool gzip_crc32_by(const char *way, const void *data, size_t n, uint32_t *out);
 
 #endif /* LOGAGENT_DEFLATE_H */

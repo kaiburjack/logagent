@@ -215,70 +215,111 @@ __attribute__((target("+crc"))) static uint32_t crc_arm(uint32_t c, const unsign
  * Not for fewer instructions: for instructions that do not wait for one
  * another. A CRC instruction takes the register the one before it left, so
  * a body is one chain as long as itself, a word every three cycles however
- * wide the processor: at that pace the checksum was two fifths of the time
- * this file takes on a body of records, the instructions of it a twentieth.
- * Four lanes are four chains.
+ * wide the processor. A lane is a chain too -- a fold is two multiplications
+ * and the additions behind them, five to seven cycles -- so the lanes are as
+ * many as it takes for the processor's width, and not their latency, to be
+ * what bounds the step: eight, a hundred and twenty-eight bytes. On an M4
+ * that is 67 GB/s, against 34 for four lanes; and 83 when a fold's two
+ * additions are one three-way EOR3, which the SHA3 extension has and which
+ * the kernel reports (an Apple processor has it). A body of records
+ * compresses at five to six gigabytes a second, so at four lanes the
+ * checksum was a fifth of what gzip took.
  *
  * What the lanes fold down to is sixteen bytes that have the checksum of
  * everything before them, and the CRC instruction finishes those and
- * whatever of the body is left. `n` is at least 64. */
-__attribute__((target("+crc+aes"))) static inline uint64x2_t crc_fold(uint64x2_t x, poly64_t k_lo,
-                                                                      poly64_t k_hi,
-                                                                      uint64x2_t next)
-{
-    poly128_t lo = vmull_p64((poly64_t)vgetq_lane_u64(x, 0), k_lo);
-    poly128_t hi = vmull_p64((poly64_t)vgetq_lane_u64(x, 1), k_hi);
-    return veorq_u64(veorq_u64(vreinterpretq_u64_p128(lo), vreinterpretq_u64_p128(hi)), next);
-}
+ * whatever of the body is left. `n` is at least 128.
+ *
+ * The constants, each a power of x mod P as crc_clmul() describes them,
+ * name how far a fold moves a lane: 1024 bits in the loop, 512 to bring
+ * eight lanes to four, 128 to bring four to one. */
+#define DF_PMULL_LO(x, k) vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64((x), 0), (k)))
+#define DF_PMULL_HI(x, k) vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64((x), 1), (k)))
+#define DF_FOLD_EOR(x, k_lo, k_hi, next)                                                          \
+    veorq_u64(veorq_u64(DF_PMULL_LO(x, k_lo), DF_PMULL_HI(x, k_hi)), (next))
+#define DF_FOLD_EOR3(x, k_lo, k_hi, next)                                                         \
+    veor3q_u64(DF_PMULL_LO(x, k_lo), DF_PMULL_HI(x, k_hi), (next))
+#define DF_LOAD(at) vreinterpretq_u64_u8(vld1q_u8(at))
+#define DF_CRC_PMULL(FOLD)                                                                        \
+    const poly64_t k1024_lo = 0x01e88ef372, k1024_hi = 0x014a7fe880; /* x^1056, x^992 */          \
+    const poly64_t k512_lo = 0x0154442bd4, k512_hi = 0x01c6e41596;   /* x^544, x^480 */           \
+    const poly64_t k128_lo = 0x01751997d0, k128_hi = 0x00ccaa009e;   /* x^160, x^96 */            \
+    uint64x2_t     x1      = veorq_u64(DF_LOAD(p), vsetq_lane_u64(c, vdupq_n_u64(0), 0));         \
+    uint64x2_t     x2 = DF_LOAD(p + 16), x3 = DF_LOAD(p + 32), x4 = DF_LOAD(p + 48);              \
+    uint64x2_t     x5 = DF_LOAD(p + 64), x6 = DF_LOAD(p + 80), x7 = DF_LOAD(p + 96);              \
+    uint64x2_t     x8 = DF_LOAD(p + 112);                                                         \
+    p += 128;                                                                                     \
+    n -= 128;                                                                                     \
+    for (; n >= 128; n -= 128, p += 128) {                                                        \
+        x1 = FOLD(x1, k1024_lo, k1024_hi, DF_LOAD(p));                                            \
+        x2 = FOLD(x2, k1024_lo, k1024_hi, DF_LOAD(p + 16));                                       \
+        x3 = FOLD(x3, k1024_lo, k1024_hi, DF_LOAD(p + 32));                                       \
+        x4 = FOLD(x4, k1024_lo, k1024_hi, DF_LOAD(p + 48));                                       \
+        x5 = FOLD(x5, k1024_lo, k1024_hi, DF_LOAD(p + 64));                                       \
+        x6 = FOLD(x6, k1024_lo, k1024_hi, DF_LOAD(p + 80));                                       \
+        x7 = FOLD(x7, k1024_lo, k1024_hi, DF_LOAD(p + 96));                                       \
+        x8 = FOLD(x8, k1024_lo, k1024_hi, DF_LOAD(p + 112));                                      \
+    }                                                                                             \
+    x1 = FOLD(x1, k512_lo, k512_hi, x5);                                                          \
+    x2 = FOLD(x2, k512_lo, k512_hi, x6);                                                          \
+    x3 = FOLD(x3, k512_lo, k512_hi, x7);                                                          \
+    x4 = FOLD(x4, k512_lo, k512_hi, x8);                                                          \
+    x1 = FOLD(x1, k128_lo, k128_hi, x2);                                                          \
+    x1 = FOLD(x1, k128_lo, k128_hi, x3);                                                          \
+    x1 = FOLD(x1, k128_lo, k128_hi, x4);                                                          \
+    for (; n >= 16; n -= 16, p += 16)                                                             \
+        x1 = FOLD(x1, k128_lo, k128_hi, DF_LOAD(p));                                              \
+    c = __crc32d(0, vgetq_lane_u64(x1, 0));                                                       \
+    c = __crc32d(c, vgetq_lane_u64(x1, 1));                                                       \
+    return crc_arm(c, p, n)
 
 __attribute__((target("+crc+aes"))) static uint32_t crc_arm_pmull(uint32_t c,
                                                                   const unsigned char *p, size_t n)
 {
-    const poly64_t k1 = 0x0154442bd4, k2 = 0x01c6e41596; /* x^544, x^480 */
-    const poly64_t k3 = 0x01751997d0, k4 = 0x00ccaa009e; /* x^160, x^96 */
-
-#define LOAD(at) vreinterpretq_u64_u8(vld1q_u8(at))
-    uint64x2_t x1 = veorq_u64(LOAD(p), vsetq_lane_u64(c, vdupq_n_u64(0), 0));
-    uint64x2_t x2 = LOAD(p + 16), x3 = LOAD(p + 32), x4 = LOAD(p + 48);
-    p += 64;
-    n -= 64;
-    for (; n >= 64; n -= 64, p += 64) {
-        x1 = crc_fold(x1, k1, k2, LOAD(p));
-        x2 = crc_fold(x2, k1, k2, LOAD(p + 16));
-        x3 = crc_fold(x3, k1, k2, LOAD(p + 32));
-        x4 = crc_fold(x4, k1, k2, LOAD(p + 48));
-    }
-    x1 = crc_fold(x1, k3, k4, x2);
-    x1 = crc_fold(x1, k3, k4, x3);
-    x1 = crc_fold(x1, k3, k4, x4);
-    for (; n >= 16; n -= 16, p += 16)
-        x1 = crc_fold(x1, k3, k4, LOAD(p));
-#undef LOAD
-
-    c = __crc32d(0, vgetq_lane_u64(x1, 0));
-    c = __crc32d(c, vgetq_lane_u64(x1, 1));
-    for (; n >= 8; n -= 8, p += 8)
-        c = __crc32d(c, load64(p));
-    for (size_t i = 0; i < n; i++)
-        c = __crc32b(c, p[i]);
-    return c;
+    DF_CRC_PMULL(DF_FOLD_EOR);
 }
 
+__attribute__((target("+crc+aes+sha3"))) static uint32_t crc_arm_pmull_eor3(uint32_t c,
+                                                                           const unsigned char *p,
+                                                                           size_t n)
+{
+    DF_CRC_PMULL(DF_FOLD_EOR3);
+}
+#undef DF_CRC_PMULL
+#undef DF_LOAD
+#undef DF_FOLD_EOR3
+#undef DF_FOLD_EOR
+#undef DF_PMULL_HI
+#undef DF_PMULL_LO
+
 /* PMULL is in nearly every arm64 core and required of none, so it is asked
- * after: of the kernel on Linux, by the bit's number, which has been that
- * since the port; an Apple processor has it. */
+ * after, and so is SHA3, which Neoverse N1 for one lacks: of the kernel on
+ * Linux, by the bits' numbers, which have been those since the port; an
+ * Apple processor has both. */
+static unsigned cpu_arm_features(void)
+{
+    enum { HAS_PMULL = 1u, HAS_SHA3 = 2u, KNOWN = 4u };
+    static unsigned known;
+    if (!known) {
+#if defined(__linux__)
+        unsigned long hw = getauxval(AT_HWCAP);
+        known = KNOWN | ((hw & (1ul << 4)) ? HAS_PMULL : 0u) | ((hw & (1ul << 17)) ? HAS_SHA3 : 0u);
+#elif defined(__APPLE__)
+        known = KNOWN | HAS_PMULL | HAS_SHA3;
+#else
+        known = KNOWN;
+#endif
+    }
+    return known;
+}
+
 static bool cpu_multiplies_polynomials(void)
 {
-#if defined(__linux__)
-    static int known; /* 0 not asked yet, 1 it does, -1 it does not */
-    if (!known)
-        known = (getauxval(AT_HWCAP) & (1ul << 4)) ? 1 : -1;
-    return known > 0;
-#elif defined(__APPLE__)
-    return true;
-#else
-    return false;
-#endif
+    return cpu_arm_features() & 1u;
+}
+
+static bool cpu_adds_three_ways(void)
+{
+    return (cpu_arm_features() & 3u) == 3u;
 }
 #endif
 
@@ -289,12 +330,16 @@ static bool cpu_multiplies_polynomials(void)
  * others, "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ
  * Instruction", Intel 2009; this is the arrangement zlib's forks use).
  *
- * The register is four lanes of 128 bits. A step takes sixty-four bytes: each
- * lane is multiplied by x^544 and x^480 mod P -- which is what moving it 512
- * bits further along the message does to it -- and the next sixteen bytes
- * are added. At the end the four lanes are folded into one, 128 bits at a
- * time, the one into 64 bits, and those reduced to 32 by Barrett's method,
- * which is two more multiplications, by P's inverse and by P.
+ * The register is eight lanes of 128 bits. A step takes a hundred and
+ * twenty-eight bytes: each lane is multiplied by x^1056 and x^992 mod P --
+ * which is what moving it 1024 bits further along the message does to it --
+ * and the next sixteen bytes are added. At the end the eight lanes are
+ * folded into four by 512 bits and those into one, 128 bits at a time, the
+ * one into 64 bits, and those reduced to 32 by Barrett's method, which is two
+ * more multiplications, by P's inverse and by P. Eight lanes rather than
+ * four because a lane is a chain of a multiplication and two additions,
+ * about nine cycles where the multiplier takes one product a cycle: four
+ * lanes leave it idle part of the time, eight do not.
  *
  * The constants are those powers of x mod P, bit-reflected like everything
  * else in this checksum and shifted up one, since a carry-less product of two
@@ -302,14 +347,15 @@ static bool cpu_multiplies_polynomials(void)
  * polynomial in a dozen lines, and the tests hold what this computes to the
  * tables at every length and alignment.
  *
- * `n` is at least 64 and a multiple of 16; the caller takes the rest from
+ * `n` is at least 128 and a multiple of 16; the caller takes the rest from
  * the tables. PCLMULQDQ is in every x86-64 processor since 2010 and is asked
  * for once; only this function is compiled for it. */
 __attribute__((target("pclmul"))) static uint32_t crc_clmul(uint32_t c, const unsigned char *p,
                                                             size_t n)
 {
-    const __m128i k1k2  = _mm_set_epi64x(0x01c6e41596, 0x0154442bd4); /* x^480, x^544 */
-    const __m128i k3k4  = _mm_set_epi64x(0x00ccaa009e, 0x01751997d0); /* x^96, x^160 */
+    const __m128i k1024 = _mm_set_epi64x(0x014a7fe880, 0x01e88ef372); /* x^992, x^1056 */
+    const __m128i k512  = _mm_set_epi64x(0x01c6e41596, 0x0154442bd4); /* x^480, x^544 */
+    const __m128i k128  = _mm_set_epi64x(0x00ccaa009e, 0x01751997d0); /* x^96, x^160 */
     const __m128i k5    = _mm_set_epi64x(0, 0x0163cd6124);            /* x^64 */
     const __m128i poly  = _mm_set_epi64x(0x01f7011641, 0x01db710641); /* 1/P, P */
     const __m128i low32 = _mm_set_epi32(0, -1, 0, -1);
@@ -321,24 +367,33 @@ __attribute__((target("pclmul"))) static uint32_t crc_clmul(uint32_t c, const un
                   (next))
     __m128i x1 = _mm_xor_si128(LOAD(p), _mm_cvtsi32_si128((int)c));
     __m128i x2 = LOAD(p + 16), x3 = LOAD(p + 32), x4 = LOAD(p + 48);
-    p += 64;
-    n -= 64;
-    for (; n >= 64; n -= 64, p += 64) {
-        x1 = FOLD(x1, k1k2, LOAD(p));
-        x2 = FOLD(x2, k1k2, LOAD(p + 16));
-        x3 = FOLD(x3, k1k2, LOAD(p + 32));
-        x4 = FOLD(x4, k1k2, LOAD(p + 48));
+    __m128i x5 = LOAD(p + 64), x6 = LOAD(p + 80), x7 = LOAD(p + 96), x8 = LOAD(p + 112);
+    p += 128;
+    n -= 128;
+    for (; n >= 128; n -= 128, p += 128) {
+        x1 = FOLD(x1, k1024, LOAD(p));
+        x2 = FOLD(x2, k1024, LOAD(p + 16));
+        x3 = FOLD(x3, k1024, LOAD(p + 32));
+        x4 = FOLD(x4, k1024, LOAD(p + 48));
+        x5 = FOLD(x5, k1024, LOAD(p + 64));
+        x6 = FOLD(x6, k1024, LOAD(p + 80));
+        x7 = FOLD(x7, k1024, LOAD(p + 96));
+        x8 = FOLD(x8, k1024, LOAD(p + 112));
     }
-    x1 = FOLD(x1, k3k4, x2);
-    x1 = FOLD(x1, k3k4, x3);
-    x1 = FOLD(x1, k3k4, x4);
+    x1 = FOLD(x1, k512, x5);
+    x2 = FOLD(x2, k512, x6);
+    x3 = FOLD(x3, k512, x7);
+    x4 = FOLD(x4, k512, x8);
+    x1 = FOLD(x1, k128, x2);
+    x1 = FOLD(x1, k128, x3);
+    x1 = FOLD(x1, k128, x4);
     for (; n >= 16; n -= 16, p += 16)
-        x1 = FOLD(x1, k3k4, LOAD(p));
+        x1 = FOLD(x1, k128, LOAD(p));
 #undef FOLD
 #undef LOAD
 
     /* 128 bits to 64, and 64 to 32 with the bits to reduce below them. */
-    x1 = _mm_xor_si128(_mm_srli_si128(x1, 8), _mm_clmulepi64_si128(x1, k3k4, 0x10));
+    x1 = _mm_xor_si128(_mm_srli_si128(x1, 8), _mm_clmulepi64_si128(x1, k128, 0x10));
     x1 = _mm_xor_si128(_mm_srli_si128(x1, 4),
                        _mm_clmulepi64_si128(_mm_and_si128(x1, low32), k5, 0x00));
     /* Barrett: the quotient by P, times P, taken away. */
@@ -360,30 +415,53 @@ static bool cpu_multiplies_without_carries(void)
 }
 #endif
 
-uint32_t gzip_crc32(const void *data, size_t n)
+/* The ways there are, by the names gzip_crc32_method() gives them. Each is
+ * the register carried over the bytes, with the inversions left to the
+ * caller; false is a way this machine or this build does not have. */
+static bool crc_by(const char *way, uint32_t c, const unsigned char *p, size_t n, uint32_t *out)
 {
-    const unsigned char *p = data;
-    uint32_t             c = 0xFFFFFFFFu;
+    if (strcmp(way, "tables") == 0) {
+        *out = crc_tables(c, p, n);
+        return true;
+    }
 #if defined(DF_CRC_ARM)
-    if (n >= 64 && cpu_multiplies_polynomials())
-        return crc_arm_pmull(c, p, n) ^ 0xFFFFFFFFu;
-    return crc_arm(c, p, n) ^ 0xFFFFFFFFu;
-#else
-#if defined(DF_CRC_CLMUL)
-    if (n >= 64 && cpu_multiplies_without_carries()) {
-        size_t whole = n & ~(size_t)15;
-        c            = crc_clmul(c, p, whole);
-        p += whole;
-        n -= whole;
+    if (strcmp(way, "crc32") == 0) {
+        *out = crc_arm(c, p, n);
+        return true;
+    }
+    if (strcmp(way, "pmull") == 0 || strcmp(way, "pmull-eor3") == 0) {
+        bool three = way[5] != '\0';
+        if (!cpu_multiplies_polynomials() || (three && !cpu_adds_three_ways()))
+            return false;
+        if (n < 128)
+            *out = crc_arm(c, p, n);
+        else
+            *out = three ? crc_arm_pmull_eor3(c, p, n) : crc_arm_pmull(c, p, n);
+        return true;
     }
 #endif
-    return crc_tables(c, p, n) ^ 0xFFFFFFFFu;
+#if defined(DF_CRC_CLMUL)
+    if (strcmp(way, "pclmulqdq") == 0) {
+        if (!cpu_multiplies_without_carries())
+            return false;
+        if (n >= 128) {
+            size_t whole = n & ~(size_t)15;
+            c            = crc_clmul(c, p, whole);
+            p += whole;
+            n -= whole;
+        }
+        *out = crc_tables(c, p, n);
+        return true;
+    }
 #endif
+    return false;
 }
 
 const char *gzip_crc32_method(void)
 {
 #if defined(DF_CRC_ARM)
+    if (cpu_adds_three_ways())
+        return "pmull-eor3";
     return cpu_multiplies_polynomials() ? "pmull" : "crc32";
 #else
 #if defined(DF_CRC_CLMUL)
@@ -392,6 +470,25 @@ const char *gzip_crc32_method(void)
 #endif
     return "tables";
 #endif
+}
+
+uint32_t gzip_crc32(const void *data, size_t n)
+{
+    static const char *way;
+    if (!way)
+        way = gzip_crc32_method();
+    uint32_t c = 0;
+    (void)crc_by(way, 0xFFFFFFFFu, data, n, &c);
+    return c ^ 0xFFFFFFFFu;
+}
+
+bool gzip_crc32_by(const char *way, const void *data, size_t n, uint32_t *out)
+{
+    uint32_t c = 0;
+    if (!crc_by(way, 0xFFFFFFFFu, data, n, &c))
+        return false;
+    *out = c ^ 0xFFFFFFFFu;
+    return true;
 }
 
 /* ----------------------------------------------------------- bit writer -- */
