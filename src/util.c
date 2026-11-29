@@ -859,75 +859,48 @@ static inline bool rfc3339_memo_is(bool ok, const char *prefix, const char *s)
                    memcmp(s + 11, prefix + 11, 8) == 0));
 }
 
-bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
+/* The calendar seconds of the nineteen bytes at s, validated, or false: what
+ * the memo below spares nearly every call. Out of line, so that a call the
+ * memo answers needs no frame. */
+[[gnu::noinline]] static bool rfc3339_wall(const char *s, int64_t *out)
 {
-    if (len < 20)
+    if (!is_digit(s[0]) || !is_digit(s[1]) || !is_digit(s[2]) || !is_digit(s[3]))
+        return false;
+    int year = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+
+    int month, day, hour, minute, sec;
+    if (s[4] != '-' || !two_digits(s + 5, &month) || s[7] != '-' || !two_digits(s + 8, &day))
+        return false;
+    if (s[10] != 'T' && s[10] != 't' && s[10] != ' ')
+        return false;
+    if (!two_digits(s + 11, &hour) || s[13] != ':' || !two_digits(s + 14, &minute) ||
+        s[16] != ':' || !two_digits(s + 17, &sec))
         return false;
 
-    /* Consecutive lines land within the same second, so the civil front of
-     * the timestamp -- "2026-08-27T14:21:02" -- repeats for hundreds of lines
-     * while only the fraction moves. A compare against the last prefix
-     * replaces six field parses and their validation. The memo keys on the
-     * digits and punctuation but not on the separator at byte 10: a text
-     * line's own timestamp writes a space where the runtime's writes a T,
-     * and the two are parsed in turn for every line of it, so keying on that
-     * byte would miss on every call. The memo holds only prefixes that passed
-     * validation, and stores wall-clock seconds with no zone applied: the
-     * zone is part of the tail and is parsed fresh every time.
-     *
-     * Two of them, the one used last and the one before it. The runtime
-     * writes UTC and an application writes what its TZ says, so the two
-     * timestamps of a line are the same second and, as wall clocks, an hour
-     * or several apart: with one memo each of them evicted the other on
-     * every call, and every line parsed two calendars.
-     * Single-threaded, like everything here. */
-    static char     memo_prefix[2][19];
-    static bool     memo_ok[2];
-    static int64_t  memo_wall[2];
-    static unsigned memo_last; /* which of the two was used last */
+    if (month < 1 || month > 12 || day < 1 || day > days_in_month(year, month))
+        return false;
+    if (hour > 23 || minute > 59 || sec > 60)
+        return false;
+    if (sec == 60) /* leap second: clamp rather than reject */
+        sec = 59;
 
-    int64_t  wall;
-    unsigned m = memo_last;
-    if (!rfc3339_memo_is(memo_ok[m], memo_prefix[m], s)) {
-        m ^= 1u;
-        if (!rfc3339_memo_is(memo_ok[m], memo_prefix[m], s))
-            m = 2;
-    }
-    if (m < 2) {
-        wall      = memo_wall[m];
-        memo_last = m;
-    } else {
-        if (!is_digit(s[0]) || !is_digit(s[1]) || !is_digit(s[2]) || !is_digit(s[3]))
-            return false;
-        int year = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+    *out = days_from_civil_cached(year, month, day) * 86400 + hour * 3600 + minute * 60 + sec;
+    rfc3339_dates_worked_out++;
+    return true;
+}
 
-        int month, day, hour, minute, sec;
-        if (s[4] != '-' || !two_digits(s + 5, &month) || s[7] != '-' || !two_digits(s + 8, &day))
-            return false;
-        if (s[10] != 'T' && s[10] != 't' && s[10] != ' ')
-            return false;
-        if (!two_digits(s + 11, &hour) || s[13] != ':' || !two_digits(s + 14, &minute) ||
-            s[16] != ':' || !two_digits(s + 17, &sec))
-            return false;
+/* The memo rfc3339_parse keeps; see there. Single-threaded, like
+ * everything here. */
+static char     rfc_memo_prefix[2][19];
+static bool     rfc_memo_ok[2];
+static int64_t  rfc_memo_wall[2];
+static unsigned rfc_memo_last; /* which of the two was used last */
+static unsigned rfc_memo_next; /* which of the two to try first */
 
-        if (month < 1 || month > 12 || day < 1 || day > days_in_month(year, month))
-            return false;
-        if (hour > 23 || minute > 59 || sec > 60)
-            return false;
-        if (sec == 60) /* leap second: clamp rather than reject */
-            sec = 59;
-
-        wall = days_from_civil_cached(year, month, day) * 86400 + hour * 3600 + minute * 60 +
-               sec;
-        rfc3339_dates_worked_out++;
-        /* Over the one that was not used last. */
-        m = memo_last ^ 1u;
-        memcpy(memo_prefix[m], s, sizeof(memo_prefix[m]));
-        memo_wall[m] = wall;
-        memo_ok[m]   = true;
-        memo_last    = m;
-    }
-
+/* Everything after the nineteen bytes the memo covers: the fraction, the
+ * zone, and the bounds, given the wall-clock seconds of the front. */
+static inline bool rfc3339_tail(const char *s, size_t len, int64_t wall, uint64_t *out_ns)
+{
     size_t   i    = 19;
     uint32_t frac = 0;
     if (s[i] == '.') { /* s[19] exists: len >= 20 was checked at entry */
@@ -1010,6 +983,63 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
 
     *out_ns = (uint64_t)secs * 1000000000u + frac;
     return true;
+}
+
+/* A front the memo does not have: worked out, remembered over the memo that
+ * was not used last, and the rest read as for any other. A call of its own,
+ * reached as the last thing rfc3339_parse does, so that a call the memo
+ * answers needs no frame for it. */
+[[gnu::noinline]] static bool rfc3339_parse_new_front(const char *s, size_t len,
+                                                     uint64_t *out_ns)
+{
+    int64_t wall;
+    if (!rfc3339_wall(s, &wall))
+        return false;
+    unsigned m = rfc_memo_last ^ 1u;
+    memcpy(rfc_memo_prefix[m], s, sizeof(rfc_memo_prefix[m]));
+    rfc_memo_wall[m] = wall;
+    rfc_memo_ok[m]   = true;
+    rfc_memo_next    = m ^ 1u;
+    rfc_memo_last    = m;
+    return rfc3339_tail(s, len, wall, out_ns);
+}
+
+bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
+{
+    if (len < 20)
+        return false;
+
+    /* Consecutive lines land within the same second, so the civil front of
+     * the timestamp -- "2026-08-27T14:21:02" -- repeats for hundreds of lines
+     * while only the fraction moves. A compare against the last prefix
+     * replaces six field parses and their validation. The memo keys on the
+     * digits and punctuation but not on the separator at byte 10: a text
+     * line's own timestamp writes a space where the runtime's writes a T,
+     * and the two are parsed in turn for every line of it, so keying on that
+     * byte would miss on every call. The memo holds only prefixes that passed
+     * validation, and stores wall-clock seconds with no zone applied: the
+     * zone is part of the tail and is parsed fresh every time.
+     *
+     * Two of them, the one used last and the one before it. The runtime
+     * writes UTC and an application writes what its TZ says, so the two
+     * timestamps of a line are the same second and, as wall clocks, an hour
+     * or several apart: with one memo each of them evicted the other on
+     * every call, and every line parsed two calendars.
+     *
+     * And which to try first follows from the last two calls: the two
+     * timestamps of a text line are asked in turn, and when the last two
+     * answers came from different memos the next is the other one's again --
+     * tried first, it spares every call of such a line a failed compare.
+     * Single-threaded, like everything here. */
+    unsigned m = rfc_memo_next;
+    if (!rfc3339_memo_is(rfc_memo_ok[m], rfc_memo_prefix[m], s)) {
+        m ^= 1u;
+        if (!rfc3339_memo_is(rfc_memo_ok[m], rfc_memo_prefix[m], s))
+            return rfc3339_parse_new_front(s, len, out_ns);
+    }
+    rfc_memo_next = m == rfc_memo_last ? m : m ^ 1u;
+    rfc_memo_last = m;
+    return rfc3339_tail(s, len, rfc_memo_wall[m], out_ns);
 }
 
 const char DIGIT_PAIRS[201] = "00010203040506070809101112131415161718192021222324"
