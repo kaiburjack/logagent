@@ -213,19 +213,18 @@ data:
       # collector to talk to and so the fleet exercises the sink continuously
       # rather than only when a check runs.
       #
-      # gzip, which is the default and is spelled out because this sink was
-      # briefly configured the other way. An OTLP request repeats every
-      # attribute key on every record, so it is bulky raw and compresses
-      # extremely well: on this cluster's own traffic, 450 bytes a record
-      # becomes a fraction of that.
+      # lz4, which the collector takes: an OTLP request repeats every attribute
+      # key on every record, and compressing it is most of what this sink
+      # costs. On this cluster's captured requests lz4 is two to three times
+      # quicker than gzip for a fifth to a third more bytes (docs/config.md).
+      # gzip, the default, is what a receiver that names no other gets.
       #
-      # The uncompressed path is still covered -- scripts/otel-check.sh runs
-      # both and asserts the ratio between them -- so having the fleet
-      # exercise it too bought nothing that a check does not.
+      # The other two are still covered -- scripts/otel-check.sh runs gzip,
+      # lz4 and none through this collector and asserts on what comes out.
       - name: otlp
         type: otlp
         url: http://otelcol.otel-dev:4318
-        compression: gzip
+        compression: lz4
         batch_entries: 1000
         batch_bytes: 4MB
         batch_timeout: 500ms
