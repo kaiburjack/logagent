@@ -909,12 +909,20 @@ bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns)
         uint32_t eight;
         /* A runtime's timestamp carries nine digits, so the fraction is a
          * word of digits and one more: the word is converted in one go and
-         * the loop takes the ninth. Anything shorter, or with a byte in the
-         * word that is not a digit, is read a digit at a time. */
+         * the loop takes the ninth. An application's carries three --
+         * milliseconds, as Java and most loggers write them -- which are
+         * taken at once when a byte that is not a digit follows. Anything
+         * else is read a digit at a time. */
         if (len - i >= 8 && swar_digits8(s + i, &eight)) {
             frac  = eight * 10u;
             digit = 8;
             i += 8;
+        } else if (len - i >= 4 && is_digit(s[i]) && is_digit(s[i + 1]) && is_digit(s[i + 2]) &&
+                   !is_digit(s[i + 3])) {
+            frac = (uint32_t)(s[i] - '0') * 100000000u + (uint32_t)(s[i + 1] - '0') * 10000000u +
+                   (uint32_t)(s[i + 2] - '0') * 1000000u;
+            digit = 3;
+            i += 3;
         }
         while (i < len && is_digit(s[i])) {
             if (digit < 9)

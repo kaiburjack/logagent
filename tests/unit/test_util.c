@@ -407,6 +407,44 @@ static void test_rfc3339_parse(void)
     CHECK(!rfc3339_parse("2026-08-21T00:00:00.1234x678Z", 29, &ns));
     CHECK(!rfc3339_parse("2026-08-21T00:00:00.1234\xC3" "678Z", 29, &ns));
     CHECK(!rfc3339_parse("2026-08-21T00:00:00.12345678", 28, &ns)); /* no zone after the word */
+
+    /* Three digits are milliseconds and taken at once, when what follows is
+     * not a digit; at the very end there is no zone, and a fourth digit
+     * sends it a digit at a time. */
+    CHECK(rfc3339_parse("2026-08-21T00:00:00.602+01:00", 29, &ns));
+    CHECK_U64(ns, (T_20260821 - 3600) * 1000000000u + 602000000u);
+    CHECK(rfc3339_parse("2026-08-21T00:00:00.009Z", 24, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u + 9000000u);
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00.602", 23, &ns));
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00.602x", 24, &ns));
+    CHECK(!rfc3339_parse("2026-08-21T00:00:00.60x2Z", 25, &ns));
+    CHECK(rfc3339_parse("2026-08-21T00:00:00.6025Z", 25, &ns));
+    CHECK_U64(ns, T_20260821 * 1000000000u + 602500000u);
+    /* And every length of fraction, one to twelve digits, against the value
+     * its first nine are worth. */
+    {
+        unsigned wrong = 0;
+        uint32_t seed  = 7;
+        for (size_t n = 1; n <= 12; n++) {
+            for (unsigned k = 0; k < 200; k++) {
+                char     t[48];
+                uint64_t want = 0, scale = 100000000u;
+                memcpy(t, "2026-08-21T00:00:00.", 20);
+                for (size_t d = 0; d < n; d++) {
+                    seed       = seed * 1103515245u + 12345u;
+                    unsigned v = (seed >> 16) % 10;
+                    t[20 + d]  = (char)('0' + v);
+                    if (d < 9) {
+                        want += v * scale;
+                        scale /= 10;
+                    }
+                }
+                t[20 + n] = 'Z';
+                wrong += !rfc3339_parse(t, 21 + n, &ns) || ns != T_20260821 * 1000000000u + want;
+            }
+        }
+        CHECK_U64(wrong, 0);
+    }
     CHECK(!rfc3339_parse("2026-08-21T00:00:00.123456789", 29, &ns));
 }
 
