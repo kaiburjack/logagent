@@ -182,14 +182,17 @@ static void test_json_escape(void)
 /* The escaper decides first whether a string needs escaping at all, and how
  * it reads and copies one depends on the string's length: under a word in
  * overlapping halves, a word or more with the last word read from the end,
+ * sixteen or more a block at a time with the last block read from the end,
  * and the copy in halves again up to thirty-two bytes. So every length that
  * crosses one of those lines, with nothing to escape and with one byte of
- * each kind at every position -- from a heap block of exactly that length,
+ * each kind at every position -- the bytes either side of the control range
+ * and of ASCII's end among them -- from a heap block of exactly that length,
  * so the address sanitizer objects to a read past it, and into a buffer that
  * already holds something, so a copy that lands in the wrong place shows. */
 static void test_json_escape_every_length(void)
 {
-    static const unsigned char SPECIAL[] = { 'x', '"', '\\', '\n', 0x01, 0x80, 0x7f };
+    static const unsigned char SPECIAL[] = { 'x', '"', '\\', '\n', 0x01, 0x1f, ' ', 0x80, 0x7f,
+                                             0xff };
     for (size_t n = 0; n <= 70; n++) {
         char *in = malloc(n + 1);
         CHECK(in != nullptr);
@@ -215,7 +218,7 @@ static void test_json_escape_every_length(void)
                         ok = buf_puts(&want, "\\n") == 0;
                     else if (c < 0x20)
                         ok = buf_printf(&want, "\\u%04x", c) == 0;
-                    else if (c == 0x80) /* a lone continuation byte is not UTF-8 */
+                    else if (c == 0x80 || c == 0xff) /* neither begins a character */
                         ok = buf_puts(&want, "\xEF\xBF\xBD") == 0;
                     else
                         ok = buf_putc(&want, (char)c) == 0;

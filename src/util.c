@@ -428,13 +428,46 @@ static inline uint64_t json_special(uint64_t v)
            (v & SWAR_HIGHS);
 }
 
+/* The same of sixteen bytes at once, a lane each. Below 0x20 and at 0x80 or
+ * above is one unsigned compare once 0x20 is taken away: the control bytes
+ * wrap round to the top. */
+static inline block16 json_special16(const unsigned char *p)
+{
+    static const lanes16 SPACE = { 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+                                   0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20 };
+    static const lanes16 PAST  = { 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f,
+                                   0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f };
+    static const lanes16 QUOTE = { '"', '"', '"', '"', '"', '"', '"', '"',
+                                   '"', '"', '"', '"', '"', '"', '"', '"' };
+    static const lanes16 BACK  = { '\\', '\\', '\\', '\\', '\\', '\\', '\\', '\\',
+                                   '\\', '\\', '\\', '\\', '\\', '\\', '\\', '\\' };
+    block16 in, hit;
+    memcpy(in.b, p, sizeof(in.b));
+    hit.v = (lanes16)((in.v - SPACE) > PAST) | (lanes16)(in.v == QUOTE) |
+            (lanes16)(in.v == BACK);
+    return hit;
+}
+
 /* How much of the front of p[0..n) is known to need no escaping: n when
- * none of it does. A word at a time, and the last word read from the end
- * rather than a byte loop over what is left of it. A string with something
- * in its tail gets back only the words before it, which is all the caller
- * needs: the rest is the slow path's to walk. */
+ * none of it does. Sixteen bytes at a time while sixteen are left, else a
+ * word, and the last block or word read from the end rather than a byte loop
+ * over what is left of it. A string with something in its tail gets back
+ * only the blocks before it, which is all the caller needs: the rest is the
+ * slow path's to walk. */
 static inline size_t json_clean_prefix(const unsigned char *p, size_t n)
 {
+    if (n >= sizeof(block16)) {
+        size_t i = 0;
+        for (; n - i >= sizeof(block16); i += sizeof(block16)) {
+            block16 m = json_special16(p + i);
+            if (m.w[0] | m.w[1])
+                return i + (m.w[0] ? swar_first(m.w[0]) : 8 + swar_first(m.w[1]));
+        }
+        if (i == n)
+            return n;
+        block16 m = json_special16(p + n - sizeof(block16));
+        return (m.w[0] | m.w[1]) ? i : n;
+    }
     if (n >= sizeof(uint64_t)) {
         size_t   i = 0;
         uint64_t v;
