@@ -131,6 +131,48 @@ static void test_incompressible(void)
     free(noise);
 }
 
+/* The worst case into exactly the room the bound promises, with a guard past
+ * it, at every length to six hundred and some beyond: bytes that fixed codes
+ * spend nine bits on, with nothing to match -- random bytes are not the worst
+ * case, being mostly eight-bit literals. The bit writer stores several bytes
+ * at a time, and none of its stores may reach past the room either. */
+static void test_stays_inside_its_reserve(void)
+{
+    enum { GUARD = 16 };
+    char *noise = malloc(70000);
+    CHECK(noise != nullptr);
+    if (!noise)
+        return;
+    uint32_t s = 777;
+    for (size_t i = 0; i < 70000; i++) {
+        s        = s * 1103515245u + 12345u;
+        noise[i] = (char)(144 + (s >> 16) % 112);
+    }
+    unsigned trampled = 0, wrong = 0;
+    for (size_t n = 0; n <= 70000; n = n < 600 ? n + 1 : n * 3 + 1) {
+        size_t room = gzip_max_compressed_len(n);
+        buf    gz   = { .p = malloc(room + GUARD), .len = 0, .cap = room };
+        if (!gz.p) {
+            CHECK(gz.p != nullptr);
+            break;
+        }
+        memset(gz.p + room, 0xA5, GUARD);
+        buf back = BUF_INIT;
+        if (gzip_compress(g_ctx, &gz, noise, n) != 0 || gz.cap != room)
+            wrong++;
+        for (size_t i = 0; i < GUARD; i++)
+            trampled += (unsigned char)gz.p[room + i] != 0xA5;
+        if (!gzip_ref_uncompress(gz.p, gz.len, &back) || back.len != n ||
+            (n && memcmp(back.p, noise, n) != 0))
+            wrong++;
+        free(gz.p);
+        buf_free(&back);
+    }
+    CHECK_U64(trampled, 0);
+    CHECK_U64(wrong, 0);
+    free(noise);
+}
+
 /* Past the window, so a match has to be refused for being too far back and the
  * position arithmetic has to survive wrapping. */
 static void test_past_the_window(void)
@@ -420,6 +462,7 @@ void suite_deflate(void)
     test_run("deflate/every-byte-value", test_every_byte_value);
     test_run("deflate/runs", test_runs);
     test_run("deflate/incompressible", test_incompressible);
+    test_run("deflate/stays-inside-its-reserve", test_stays_inside_its_reserve);
     test_run("deflate/past-the-window", test_past_the_window);
     test_run("deflate/repetitive-records", test_repetitive_records);
     test_run("deflate/the-checksum-every-way", test_the_checksum_every_way);
