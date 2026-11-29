@@ -696,7 +696,7 @@ static inline unsigned special16(const char *p)
 #elif defined(__x86_64__)
 static inline unsigned special16(const char *p)
 {
-    __m128i v = _mm_loadu_si128((const __m128i *)p);
+    __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
     /* Unsigned: a byte is below 0x20 when its minimum with 0x1f is itself. */
     __m128i m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')),
                                           _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'))),
