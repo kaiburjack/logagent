@@ -35,6 +35,21 @@
 
 #include "redact.h"
 
+/* The sixteen to thirty-one bytes a proof's tail is read from, into blanks:
+ * the first sixteen and the last sixteen, which overlap, at fixed widths the
+ * compiler copies in two loads and two stores rather than calling memcpy. No
+ * byte past the text is read -- n is at least sixteen, because the step loop
+ * that comes before stops with sixteen or more to go and no text shorter than
+ * sixteen gets this far. */
+#if defined(__aarch64__) || defined(__x86_64__)
+static inline void tail_copy(void *tail, const void *from, size_t n)
+{
+    memcpy(tail, from, 16);
+    memcpy((char *)tail + n - 16, (const char *)from + n - 16, 16);
+}
+#endif
+
+
 /* Every character class the scanner asks about, as bits in one table, so the
  * hot loops classify a byte with one load instead of a chain of range
  * compares -- this runs on every byte of every line the fleet writes. Filled
@@ -380,7 +395,7 @@ static bool may_mask_neon(const redact_plan *pl, const char *s, size_t len)
      * comparison reads those, so the blanks can hide none. */
     uint8_t tail[48];
     memset(tail, ' ', sizeof(tail));
-    memcpy(tail, u + i, len - i);
+    tail_copy(tail, u + i, len - i);
     uint8x16_t t0 = vorrq_u8(vld1q_u8(tail), fold), t1 = vorrq_u8(vld1q_u8(tail + 16), fold),
                t2 = vorrq_u8(vld1q_u8(tail + 32), fold);
     uint8x16_t l0 = vandq_u8(t0, low), h0 = vshrq_n_u8(t0, 4);
@@ -447,7 +462,7 @@ __attribute__((target("ssse3"))) static bool may_mask_ssse3(const redact_plan *p
 
     unsigned char tail[48];
     memset(tail, ' ', sizeof(tail));
-    memcpy(tail, s + i, len - i);
+    tail_copy(tail, s + i, len - i);
     __m128i t0 = _mm_or_si128(LOAD(tail), fold), t1 = _mm_or_si128(LOAD(tail + 16), fold),
             t2 = _mm_or_si128(LOAD(tail + 32), fold);
     bool found =
@@ -488,13 +503,16 @@ static bool may_mask_scalar(const redact_plan *pl, const char *s, size_t len)
 }
 
 /* Sixteen places a step is what the step is for: a text shorter than that is
- * one the scanner walks in less than it takes to ask. */
+ * asked a place at a time. Not passed straight to the scanner: short texts
+ * are most field values -- a status, a duration, a level -- and the scanner
+ * spends on one what the scalar proof spends on a few places, which is a
+ * lookup each for a digit. */
 static constexpr size_t PROOF_MIN = 16;
 
 bool redact_may_mask(const redact_plan *plan, const char *s, size_t len)
 {
     if (len < PROOF_MIN)
-        return true;
+        return may_mask_scalar(plan, s, len);
 #if defined(__aarch64__)
     return may_mask_neon(plan, s, len);
 #else

@@ -1452,7 +1452,10 @@ static void retention_for(const char *type, const char *path, const char *extra,
     }
     free(text);
     /* A buffer returned after each push costs every page the next one
-     * writes: three pushes, three compressed bodies of faults.
+     * writes: three pushes, three compressed bodies of faults. The bar is one
+     * body, which leaves room for a growth that happens once -- the scratch
+     * arena taking another block, twenty pages or so -- and is still a third
+     * of what the least of the failures it is for costs.
      *
      * Counted where the agent's malloc is glibc's, as in the dev build. musl's
      * -- the static binary's -- unmaps a group of slots once all of them are
@@ -1464,7 +1467,7 @@ static void retention_for(const char *type, const char *path, const char *extra,
     unsigned long long late  = faults[6] - faults[3];
     if (!maps_glibc(e.proc.pid))
         fprintf(stderr, "    %s: not counted, the agent's malloc is not glibc's\n", type);
-    else if (pages < 16 || late * 4 > pages)
+    else if (pages < 16 || late > pages)
         test_failf(__FILE__, __LINE__,
                    "%s: the last three pushes faulted in %llu pages, one compressed push is %llu",
                    type, late, pages);

@@ -463,6 +463,33 @@ static void test_mask_idempotent(void)
                  "password=[REDACTED] x Bearer [REDACTED]", 0);
 }
 
+/* Short values, on both sides of the line. A value under a secret's name is
+ * masked however short it is -- a password of "200" included -- because the
+ * name decides before the value is looked at. A short value under any other
+ * name is scanned for what it holds, and one holding a secret of its own is
+ * masked like a long one; the rest, a status or a duration, stay as they are. */
+static void test_short_values(void)
+{
+    redact_rule r = std_rule();
+    log_field   f[6];
+    f[0] = (log_field){ .key = "password", .key_len = 8, .val = "200", .val_len = 3 };
+    f[1] = (log_field){ .key = "token", .key_len = 5, .val = "1", .val_len = 1 };
+    f[2] = (log_field){ .key = "note", .key_len = 4, .val = "password=200", .val_len = 12 };
+    f[3] = (log_field){ .key = "note", .key_len = 4, .val = "token: 7", .val_len = 8 };
+    f[4] = (log_field){ .key = "status", .key_len = 6, .val = "200", .val_len = 3 };
+    f[5] = (log_field){ .key = "duration", .key_len = 8, .val = "12", .val_len = 2 };
+    const char *msg = "ok";
+    size_t      len = 2;
+    uint32_t    n   = redact_apply(&r, scratch(), &g_out, &msg, &len, f, 6);
+    CHECK_U64(n, 4);
+    CHECK_MEM(f[0].val, f[0].val_len, "[REDACTED]");
+    CHECK_MEM(f[1].val, f[1].val_len, "[REDACTED]");
+    CHECK_MEM(f[2].val, f[2].val_len, "password=[REDACTED]");
+    CHECK_MEM(f[3].val, f[3].val_len, "token: [REDACTED]");
+    CHECK_MEM(f[4].val, f[4].val_len, "200");
+    CHECK_MEM(f[5].val, f[5].val_len, "12");
+}
+
 static void test_fields_masking(void)
 {
     redact_rule r = std_rule();
@@ -1036,6 +1063,7 @@ void suite_redact(void)
     test_run("redact/pem_as_a_keyed_value", test_pem_as_a_keyed_value);
     test_run("redact/mask_idempotent", test_mask_idempotent);
     test_run("redact/fields_masking", test_fields_masking);
+    test_run("redact/short_values", test_short_values);
     test_run("redact/span_overflow_fails_closed", test_span_overflow_fails_closed);
     test_run("redact/utf8_value_whole", test_utf8_value_whole);
     test_run("redact/shape_after_a_long_token", test_shape_after_a_long_token);

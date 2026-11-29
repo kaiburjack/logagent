@@ -481,8 +481,11 @@ static int put_hr_field(buf *b, bool *any, const char *key, size_t key_len, cons
     return put_json_str(b, v->v, v->len);
 }
 /* The key is always a literal, whose length the compiler knows; measured at
- * run time it is a strlen for every field of every access-log line. */
-#define put_hr_str(b, any, key, v) put_hr_field((b), (any), "" key, sizeof(key) - 1, (v))
+ * run time it is a strlen for every field of every access-log line. Whether
+ * the field is there at all is asked here, at the call: most of an entry's
+ * are not, and a call that returns at once still pays its whole prologue. */
+#define put_hr_str(b, any, key, val)                                                      \
+    ((val)->v ? put_hr_field((b), (any), "" key, sizeof(key) - 1, (val)) : 0)
 
 static int encode_http_request(buf *b, const httplog_val *slot)
 {

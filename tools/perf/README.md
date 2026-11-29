@@ -64,3 +64,7 @@ compare them only with each other.
 - `fleetcpu.sh [secs]` -- every agent's CPU, wakeups, faults, I/O and memory.
 - `prof.sh '<command>'` -- perf, strace or bpftrace in the podman VM's PID
   namespace; the image is built from `Containerfile.prof`.
+
+## experiments/
+
+Changes measured but not taken, each with what it is waiting on.
