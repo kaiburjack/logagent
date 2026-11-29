@@ -5,6 +5,7 @@
 # cflags can set deflate.c's tunables (-DDF_MAX_CHAIN=4 ...). Runs in the
 # builder too (scripts/devpod.sh run 'sh tools/perf/bench/gzip/run.sh'), whose
 # compiler is the one that ships -- judge a change of code there.
+# BENCH_SNAPPY=1 times the snappy encoder on the same bodies instead.
 set -e
 ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
 SRC=${1:-$ROOT/src}
@@ -14,5 +15,5 @@ OUT=$ROOT/tools/perf/data/work/gzbench-$(echo "$SRC $EXTRA" | cksum | cut -d' ' 
 U=$(sh "$ROOT/tools/perf/bench/pure-util.sh" "$SRC")
 ${CC:-clang} -D_GNU_SOURCE -std=c2y -O3 -g -I"$SRC" $EXTRA -o "$OUT" \
     "$ROOT/tools/perf/bench/gzip/bench.c" \
-    "$SRC/deflate.c" "$U"
+    "$SRC/deflate.c" "$SRC/snappy.c" "$U"
 "$OUT" "$ROUNDS" "$ROOT"/tools/perf/data/bodies/*
