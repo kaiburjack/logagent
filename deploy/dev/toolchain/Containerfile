@@ -1,8 +1,8 @@
 # The development toolchain, built from source at the commits named below.
 #
 #   podman build -f deploy/dev/toolchain/Containerfile \
-#       -t localhost/logagent-toolchain:2026-11-23 deploy/dev/toolchain
-#   podman save --format docker-archive localhost/logagent-toolchain:2026-11-23 \
+#       -t localhost/logagent-toolchain:2026-11-29 deploy/dev/toolchain
+#   podman save --format docker-archive localhost/logagent-toolchain:2026-11-29 \
 #       | podman exec -i <kind node> ctr -n k8s.io images import -
 #
 # Why from source: the tree is built as C2y, and what C2y is on any given day
@@ -14,21 +14,22 @@
 # Pinned to a commit each, not to a branch. "Latest" is resolved by whoever
 # edits this file, so that a build done twice is the same build; to move
 # forward, put the new hashes here and rebuild, and the date in the tag says
-# when. LLVM's and cppcheck's hashes below are the branch heads of 2026-11-23.
+# when. LLVM's and cppcheck's hashes below are the branch heads of 2026-11-29.
 #
-# GCC's is ten days short of its branch head, at the last commit before
-# r17-6214. GCC is here for its analyzer and nothing else, so its pin is the
-# newest commit whose analyzer is right about the tree, and master's is not:
-# analyzer-probe.c, beside this file, holds the two idioms it misreads and
-# says how to tell when the pin can move. The last step below compiles it.
+# GCC's is at the last commit before r17-6214, of 2026-11-13. GCC is here for
+# its analyzer and nothing else, so its pin is the newest commit whose
+# analyzer is right about the tree, and master's is not, its head of
+# 2026-11-29 included: analyzer-probe.c, beside this file, holds the two
+# idioms it misreads and says how to tell when the pin can move. The last step
+# below compiles it.
 #
 # The result is the dev builder's image (deploy/dev/builder.yaml). It is not
 # small -- two compilers and their runtimes -- and it is on no registry: it is
 # built here, imported into the kind node, and that is where it lives.
 
 ARG GCC_COMMIT=104f7f7d145d1d6e8a773c31442fdc782b44f681
-ARG LLVM_COMMIT=3b0fe137e78f4ee30379f44b8e261ee57352c7f4
-ARG CPPCHECK_COMMIT=21459e9c4fb9972797c9191f48806ce46bf4216e
+ARG LLVM_COMMIT=a26d5a8f530d4e1ae0b99306ef4566410591e80d
+ARG CPPCHECK_COMMIT=59d717fb61fba067816078cd594e3f9c3280a899
 
 FROM docker.io/library/debian:trixie AS base
 ENV DEBIAN_FRONTEND=noninteractive

@@ -43,7 +43,7 @@ spec:
   # host, apart from the source tree.
   containers:
     - name: builder
-      image: localhost/logagent-toolchain:2026-11-23
+      image: localhost/logagent-toolchain:2026-11-29
       imagePullPolicy: Never
       command: ["sh", "-c"]
       args:
