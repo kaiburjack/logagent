@@ -544,6 +544,36 @@ static inline bool mem_eq(const char *a, const char *b, size_t n)
     return true;
 }
 
+/* memcpy for the short runs a record is made of -- a field's name, a status,
+ * a thread -- which are under sixteen bytes nearly always: the first and last
+ * eight, or four, overlapping when n is not twice that, and up to three a
+ * byte at a time. musl's memcpy is a call, and for a dozen bytes the call is
+ * most of the cost. Longer runs are handed to it. */
+static inline void mem_copy(char *dst, const char *src, size_t n)
+{
+    if (n >= 8) {
+        if (n > 16) {
+            memcpy(dst, src, n);
+            return;
+        }
+        uint64_t a, b;
+        memcpy(&a, src, sizeof(a));
+        memcpy(&b, src + n - sizeof(b), sizeof(b));
+        memcpy(dst, &a, sizeof(a));
+        memcpy(dst + n - sizeof(b), &b, sizeof(b));
+    } else if (n >= 4) {
+        uint32_t a, b;
+        memcpy(&a, src, sizeof(a));
+        memcpy(&b, src + n - sizeof(b), sizeof(b));
+        memcpy(dst, &a, sizeof(a));
+        memcpy(dst + n - sizeof(b), &b, sizeof(b));
+    } else if (n) {
+        dst[0]     = src[0];
+        dst[n / 2] = src[n / 2];
+        dst[n - 1] = src[n - 1];
+    }
+}
+
 /* Sixteen bytes as one value, for the scanners that want to ask something
  * of sixteen at once. Compared or combined lane by lane the answer is exact
  * in every lane, and read back as two words it is a bit count away from a

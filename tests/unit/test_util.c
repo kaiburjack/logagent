@@ -336,6 +336,29 @@ static void test_swar_helpers(void)
     }
 }
 
+/* mem_copy at every length to forty, from and to every offset in a word,
+ * against memcpy, with the bytes on either side of the destination left as
+ * they were. */
+static void test_mem_copy(void)
+{
+    char     src[64], dst[96], want[96];
+    unsigned wrong = 0;
+    for (size_t i = 0; i < sizeof(src); i++)
+        src[i] = (char)(i * 37 + 11);
+    for (size_t n = 0; n <= 40; n++) {
+        for (size_t from = 0; from < 8; from++) {
+            for (size_t to = 8; to < 16; to++) {
+                memset(dst, 0x5a, sizeof(dst));
+                memset(want, 0x5a, sizeof(want));
+                memcpy(want + to, src + from, n);
+                mem_copy(dst + to, src + from, n);
+                wrong += memcmp(dst, want, sizeof(dst)) != 0;
+            }
+        }
+    }
+    CHECK_U64(wrong, 0);
+}
+
 static void test_rfc3339_parse(void)
 {
     uint64_t ns = 0;
@@ -1384,6 +1407,7 @@ void suite_util(void)
     test_run("json/escape-every-length", test_json_escape_every_length);
     test_run("swar/helpers", test_swar_helpers);
     test_run("rfc3339/parse", test_rfc3339_parse);
+    test_run("util/mem-copy", test_mem_copy);
     test_run("rfc3339/reject", test_rfc3339_reject);
     test_run("rfc3339/format", test_rfc3339_format);
     test_run("rfc3339/parse-two-clocks", test_rfc3339_parse_two_clocks);

@@ -730,11 +730,11 @@ static bool put_metadata_raw_to(buf *b, const char *key, size_t key_len, const c
     p += pb_varint_put(p, body);
     *p++ = (char)((PB_LABELPAIR_NAME << 3) | PB_WIRE_LEN);
     p += pb_varint_put(p, key_len);
-    memcpy(p, key, key_len);
+    mem_copy(p, key, key_len);
     p += key_len;
     *p++ = (char)((PB_LABELPAIR_VALUE << 3) | PB_WIRE_LEN);
     p += pb_varint_put(p, val_len);
-    memcpy(p, val, val_len);
+    mem_copy(p, val, val_len);
     b->len += need;
     return true;
 }

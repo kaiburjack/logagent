@@ -427,6 +427,53 @@ static void test_kv_multibyte_lengths(void)
     buf_free(&b);
 }
 
+/* Every pair whose lengths fit one byte each is written as stores and every
+ * other one by sizing each part: on either side of that edge, and at every
+ * length of key and of value around it, the bytes are protobuf's, as a
+ * plain encoder built here from the varint helpers says. */
+static size_t ref_kv(char *o, uint32_t field, const char *k, size_t kl, const char *v, size_t vl)
+{
+    size_t any = 1 + pb_varint_size(vl) + vl;
+    size_t kv  = 1 + pb_varint_size(kl) + kl + 1 + pb_varint_size(any) + any;
+    char  *p   = o;
+    *p++       = (char)((field << 3) | PB_WIRE_LEN);
+    p += pb_varint_put(p, kv);
+    *p++ = (char)((OTLP_F_KEY << 3) | PB_WIRE_LEN);
+    p += pb_varint_put(p, kl);
+    memcpy(p, k, kl);
+    p += kl;
+    *p++ = (char)((OTLP_F_VALUE << 3) | PB_WIRE_LEN);
+    p += pb_varint_put(p, any);
+    *p++ = (char)((OTLP_F_STRING_VALUE << 3) | PB_WIRE_LEN);
+    p += pb_varint_put(p, vl);
+    memcpy(p, v, vl);
+    return (size_t)(p + vl - o);
+}
+
+static void test_kv_every_length_at_the_edge(void)
+{
+    static char key[200], val[200], want[512];
+    for (size_t i = 0; i < sizeof(key); i++) {
+        key[i] = (char)('a' + i % 26);
+        val[i] = (char)('0' + i % 10);
+    }
+    buf      b     = BUF_INIT;
+    unsigned wrong = 0, cases = 0;
+    for (size_t kl = 0; kl <= 140; kl++) {
+        for (size_t vl = 0; vl <= 140; vl += (kl + vl > 100 && kl + vl < 140) ? 1 : 7) {
+            buf_reset(&b);
+            size_t n = ref_kv(want, OTLP_F_ATTRIBUTES, key, kl, val, vl);
+            cases++;
+            if (otlp_put_kv(&b, OTLP_F_ATTRIBUTES, key, kl, val, vl) != 0 || b.len != n ||
+                memcmp(b.p, want, n) != 0)
+                wrong++;
+        }
+    }
+    CHECK(cases > 3000);
+    CHECK_U64(wrong, 0);
+    buf_free(&b);
+}
+
 /* Walks an ExportLogsServiceRequest and reports what it found, so a test can
  * assert on the structure rather than on bytes. Returns false the moment
  * anything does not parse. */
@@ -652,6 +699,7 @@ void suite_otlp(void)
              test_response_ignores_what_it_does_not_know);
     test_run("otlp/kv-golden", test_kv_golden);
     test_run("otlp/kv-multibyte-lengths", test_kv_multibyte_lengths);
+    test_run("otlp/kv-every-length-at-the-edge", test_kv_every_length_at_the_edge);
     test_run("otlp/scope", test_scope);
     test_run("otlp/group-round-trip", test_group_round_trip);
     test_run("otlp/group-past-the-varint-boundary", test_group_past_the_varint_boundary);

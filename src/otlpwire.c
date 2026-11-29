@@ -187,11 +187,8 @@ static char *put_header(char *p, uint32_t field, size_t body)
  * a group whose resource resolved to nothing, a scope with no version. */
 static char *put_run(char *p, const char *src, size_t len)
 {
-    if (len) {
-        memcpy(p, src, len);
-        p += len;
-    }
-    return p;
+    mem_copy(p, src, len);
+    return p + len;
 }
 
 int otlp_put_kv(buf *b, uint32_t field, const char *key, size_t klen, const char *val,
@@ -200,6 +197,30 @@ int otlp_put_kv(buf *b, uint32_t field, const char *key, size_t klen, const char
     /* An empty value is still written as a string. AnyValue is a oneof, so
      * leaving it out would say "this attribute has no value at all", which is
      * a different thing from an attribute whose value is the empty string. */
+    /* Nearly every pair is short enough that each of its four lengths is one
+     * byte -- the outer one, kv, is the largest, at the two names and six
+     * framing bytes -- and every tag here is one byte too: then it is stores,
+     * with nothing to size. */
+    if (field < 16 && klen + vlen <= 127 - 6) {
+        size_t any = 2 + vlen, kv = 2 + klen + 2 + any, all = 2 + kv;
+        if (buf_reserve(b, all) != 0)
+            return -1;
+        char *p = b->p + b->len;
+        p[0]    = (char)((field << 3) | PB_WIRE_LEN);
+        p[1]    = (char)kv;
+        p[2]    = (char)((OTLP_F_KEY << 3) | PB_WIRE_LEN);
+        p[3]    = (char)klen;
+        mem_copy(p + 4, key, klen);
+        p += 4 + klen;
+        p[0] = (char)((OTLP_F_VALUE << 3) | PB_WIRE_LEN);
+        p[1] = (char)any;
+        p[2] = (char)((OTLP_F_STRING_VALUE << 3) | PB_WIRE_LEN);
+        p[3] = (char)vlen;
+        mem_copy(p + 4, val, vlen);
+        b->len += all;
+        return 0;
+    }
+
     size_t any = field_size(OTLP_F_STRING_VALUE, vlen);
     size_t kv  = field_size(OTLP_F_KEY, klen) + field_size(OTLP_F_VALUE, any);
     size_t all = field_size(field, kv);

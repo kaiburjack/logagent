@@ -1,5 +1,6 @@
 #include "record.h"
 
+#include "util.h"
 #include "workload.h"
 
 const char *const WORKLOAD_KEYS[WL_COUNT] = { "app", "instance",
@@ -61,9 +62,9 @@ record *record_new(const record_spec *spec)
         memcpy(p, &f->key_len, sizeof(f->key_len));
         memcpy(p + sizeof(f->key_len), &f->val_len, sizeof(f->val_len));
         p += FIELD_HEADER;
-        memcpy(p, f->key, f->key_len);
+        mem_copy(p, f->key, f->key_len);
         p += f->key_len;
-        memcpy(p, f->val, f->val_len);
+        mem_copy(p, f->val, f->val_len);
         p += f->val_len;
     }
 
