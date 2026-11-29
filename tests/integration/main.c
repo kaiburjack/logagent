@@ -24,6 +24,7 @@
 #include "itlib.h"
 #include "grpc.h"
 #include "loop.h"
+#include "lz4_ref.h"
 #include "proto.h"
 #include "test.h"
 #include "util.h"
@@ -18658,6 +18659,28 @@ static bool ot_last_request(const it_stub *api, bool expect_gzip)
     return true;
 }
 
+/* The captured request, decoded from an LZ4 frame by the reference decoder. */
+static bool ot_last_request_lz4(const it_stub *api)
+{
+    static char raw[256 * 1024];
+    size_t      n = it_stub_last_body(api, raw, sizeof(raw));
+    if (n == 0)
+        return false;
+    buf out = BUF_INIT;
+    if (!lz4_ref_uncompress(raw, n, &out)) {
+        test_failf(__FILE__, __LINE__, "the captured body is not a readable LZ4 frame");
+        buf_free(&out);
+        return false;
+    }
+    bool fits = out.len <= sizeof(g_pb_body);
+    if (fits) {
+        memcpy(g_pb_body, out.p, out.len);
+        g_pb_len = out.len;
+    }
+    buf_free(&out);
+    return fits;
+}
+
 /* The batching lives in `extra` rather than here, for the reason es_config
  * gives: a YAML map cannot carry the same key twice, and the cases below
  * disagree about how long a batch should wait. OTLP_DEFAULTS is what a case
@@ -19167,6 +19190,41 @@ static void scenario_otlp_gzip(void)
     /* Inflated with the reference decoder, then read as protobuf: the sink is
      * only correct if both halves are. */
     CHECK(ot_last_request(&stub, true));
+    pb_field resource, scope_logs, f;
+    CHECK(ot_group(0, &resource, &scope_logs));
+    CHECK_U64(ot_record_count(&scope_logs), 5);
+    CHECK(ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.pod.name", &f));
+    CHECK(pb_str_is(&f, "api-0"));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+/* lz4 when asked, said in the header, and the same message underneath it. */
+static void scenario_otlp_lz4(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, OTLP_DEFAULTS "    compression: lz4\n");
+    env_start_config(&e);
+
+    write_lines(log, 5, "compress me faster");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 5, 10000));
+
+    char enc[64];
+    CHECK(it_stub_last_header(&stub, "Content-Encoding", enc, sizeof(enc)));
+    CHECK_STR(enc, "lz4");
+
+    CHECK(ot_last_request_lz4(&stub));
     pb_field resource, scope_logs, f;
     CHECK(ot_group(0, &resource, &scope_logs));
     CHECK_U64(ot_record_count(&scope_logs), 5);
@@ -21830,6 +21888,7 @@ int main(int argc, char **argv)
     test_run("otlp sink repairs a bad byte wherever it stands",
              scenario_otlp_repairs_a_bad_byte_wherever_it_stands);
     test_run("otlp sink gzips", scenario_otlp_gzip);
+    test_run("otlp sink lz4", scenario_otlp_lz4);
     test_run("otlp sink promotes trace ids", scenario_otlp_trace_ids);
     test_run("otlp sink body message", scenario_otlp_body_message);
     test_run("cloud logging lifts the structured-logging members",

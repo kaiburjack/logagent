@@ -263,6 +263,25 @@ has "[grpc] k8s.pod.name"                "$parsed" '"k8s_pod_name": "api-0"'
 has "[grpc] trace id was promoted"       "$parsed" '"trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"'
 has "[grpc] stack trace joined"          "$parsed" "at com.example.Main.main"
 
+# --- lz4 ---------------------------------------------------------------------
+#
+# The other Content-Encoding, which the collector has to decode before Loki
+# sees anything: the frame is ours, the decoder is Go's.
+
+NS_LZ4="otelcheck-lz4-$$"
+echo "otel-check: $NS_LZ4 -> $OTLP_HTTP (lz4)"
+run_one "$NS_LZ4" "$OTLP_HTTP" "    compression: lz4" 127.0.0.1:9567
+lz4_bytes=$last_bytes
+
+parsed=$(read_back "$NS_LZ4" 5)
+
+entries=$(printf '%s' "$parsed" | grep -c '^ENTRY' || true)
+check "[lz4] records read back from Loki" "$entries" "5"
+has "[lz4] the plain line arrived"       "$parsed" "plain line one"
+has "[lz4] json message was lifted"      "$parsed" '"line": "disk full"'
+has "[lz4] k8s.pod.name"                 "$parsed" '"k8s_pod_name": "api-0"'
+has "[lz4] stack trace joined"           "$parsed" "at com.example.Main.main"
+
 # --- uncompressed, for the comparison --------------------------------------
 #
 # The point of the deflate encoder in one number. It is asserted rather than
@@ -281,6 +300,15 @@ if [ -n "$gz_bytes" ] && [ -n "$raw_bytes" ] && [ "$gz_bytes" -gt 0 ]; then
         echo "  ok   gzip is doing something"
     else
         echo "  FAIL gzip saved almost nothing: ${raw_bytes} -> ${gz_bytes}"
+        fails=$((fails + 1))
+    fi
+fi
+if [ -n "$lz4_bytes" ] && [ -n "$raw_bytes" ] && [ "$lz4_bytes" -gt 0 ]; then
+    echo "  --   $raw_bytes byte(s) uncompressed against $lz4_bytes in lz4"
+    if [ "$lz4_bytes" -lt "$raw_bytes" ]; then
+        echo "  ok   lz4 is doing something"
+    else
+        echo "  FAIL lz4 saved nothing: ${raw_bytes} -> ${lz4_bytes}"
         fails=$((fails + 1))
     fi
 fi

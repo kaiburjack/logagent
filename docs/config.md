@@ -600,7 +600,7 @@ of into memory -- see [Backpressure](#backpressure).
 | `header_file` | otlp | request headers, from a Secret |
 | `resource_attributes` | otlp | attributes added to every record's Resource |
 | `body` | otlp | `line` (default), `message` or `none` |
-| `compression` | otlp | `gzip` (default) or `none` |
+| `compression` | otlp | `gzip` (default), `lz4` (HTTP only, for a receiver that takes it) or `none` |
 | `compression` | elasticsearch | `gzip` or `none` (default) |
 
 ### Loki
@@ -1591,10 +1591,27 @@ setting to reach for, not this one.
 For comparison the Loki sink, whose format writes labels once per stream and is
 already dense, manages 56 bytes a record with snappy on the first workload.
 
-It has to be gzip: an OTLP receiver accepts it, the specification names no
-other, and Loki's OTLP endpoint answers 400 to a snappy body. `compression:
-none` turns it off, which is worth doing only when something between here and
-the receiver is already compressing.
+gzip is the default because every OTLP receiver accepts it: the specification
+names no other. `compression: lz4` is the one worth asking for when the
+receiver takes it -- the OpenTelemetry Collector does, and so does Loki's OTLP
+endpoint -- because the compressor is most of what this sink costs. On the
+development cluster's captured requests, measured with the compiler the
+release is built with:
+
+| | of the request | per second |
+|---|---|---|
+| gzip, mixed workloads | 6.4 -- 8.1% | 2.6 -- 3.4 GB |
+| lz4, mixed workloads | 7.8 -- 9.7% | 7.4 -- 9.1 GB |
+| gzip, one workload | 3.2% | 6.1 GB |
+| lz4, one workload | 4.3% | 14.7 GB |
+
+Two to three times quicker for a fifth to a third more bytes. It is a
+Content-Encoding, so it is OTLP/HTTP's alone: over gRPC the compression is
+named in gRPC's own frames, where receivers take gzip, and `transport: grpc`
+with `lz4` is refused at load, as is `lz4` on any other sink. Loki's OTLP
+endpoint answers 400 to a snappy body, which is why the Loki sink's codec is
+not offered here. `compression: none` turns it off, which is worth doing only
+when something between here and the receiver is already compressing.
 
 #### Credentials
 

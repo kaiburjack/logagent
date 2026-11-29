@@ -25,6 +25,7 @@ int main(void)
         { "parse", suite_parse },   { "route", suite_route },
         { "config", suite_config },   { "proto", suite_proto },
         { "snappy", suite_snappy },
+        { "lz4", suite_lz4 },
         { "deflate", suite_deflate }, { "text", suite_text },
         { "podcache", suite_podcache },
         { "overlay", suite_overlay },

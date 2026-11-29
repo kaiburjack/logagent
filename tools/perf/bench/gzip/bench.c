@@ -1,7 +1,8 @@
 /* gzip_compress on captured request bodies, natively: per body the bytes in
  * and out, and the best of several timed rounds in microseconds and GB/s,
  * with the checksum's own share. Built by run.sh against any src/ tree.
- * BENCH_SNAPPY=1 times snappy_compress instead, the Loki sink's codec.
+ * BENCH_SNAPPY=1 times snappy_compress instead, the Loki sink's codec, and
+ * BENCH_LZ4=1 lz4_compress, the OTLP sink's other one.
  *   bench <rounds> <body>...                                               */
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +10,7 @@
 #include <time.h>
 
 #include "deflate.h"
+#include "lz4.h"
 #include "snappy.h"
 #include "util.h"
 
@@ -46,6 +48,8 @@ int main(int argc, char **argv)
     int       rounds = atoi(argv[1]);
     const char *sn     = getenv("BENCH_SNAPPY");
     bool        snappy = sn && *sn;
+    const char *l4     = getenv("BENCH_LZ4");
+    bool        lz4    = l4 && *l4;
     gzip_ctx *gz     = gzip_new();
     buf       out    = BUF_INIT;
     double    tin = 0, tout = 0, tus = 0, tcrc = 0;
@@ -61,7 +65,9 @@ int main(int argc, char **argv)
         for (int r = 0; r < rounds; r++) {
             buf_reset(&out);
             double t0 = now_us();
-            if ((snappy ? snappy_compress(&out, in, n) : gzip_compress(gz, &out, in, n)) != 0)
+            if ((lz4      ? lz4_compress(&out, in, n)
+                 : snappy ? snappy_compress(&out, in, n)
+                          : gzip_compress(gz, &out, in, n)) != 0)
                 return 1;
             double t1 = now_us();
             sink ^= gzip_crc32(in, n);

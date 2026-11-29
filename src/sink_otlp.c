@@ -46,6 +46,7 @@
 
 #include "cri.h"
 #include "deflate.h"
+#include "lz4.h"
 #include "grpc.h"
 #include "http.h"
 #include "log.h"
@@ -241,13 +242,16 @@ typedef struct {
     buf fixup_key;
     buf fixup_val;
 
-    /* The encoded request, and its gzipped form. Both are kept across a retry
-     * because the retry path re-sends the same bytes rather than encoding
-     * again -- a buffer freed underneath one would be sending freed memory. */
+    /* The encoded request, and its compressed form. Both are kept across a
+     * retry because the retry path re-sends the same bytes rather than
+     * encoding again -- a buffer freed underneath one would be sending freed
+     * memory. */
     buf        body;
     buf        packed;
     buf_recent exported; /* body's length in the last exports */
-    bool       gzip;
+    /* What the request goes out as: gzip, lz4 (OTLP/HTTP only, which the
+     * config holds it to) or as it is. */
+    sink_compression codec;
     /* The compressor's match tables, made once. See deflate.h: they are a
      * hundred and twenty-eight kilobytes and rebuilding them per batch was
      * measurable against the compression itself. */
@@ -792,9 +796,12 @@ static bool encode_batch(otlp_sink *os)
     /* Compressed once, here, rather than in send_batch: a retry re-sends the
      * same bytes without re-encoding, and compressing on every attempt would
      * pay for the same result each time an outage lasted. */
-    if (os->gzip) {
+    if (os->codec != SINK_COMPRESS_NONE) {
         buf_reset(&os->packed);
-        if (gzip_compress(os->gz, &os->packed, os->body.p, os->body.len) != 0)
+        int rc = os->codec == SINK_COMPRESS_LZ4
+                     ? lz4_compress(&os->packed, os->body.p, os->body.len)
+                     : gzip_compress(os->gz, &os->packed, os->body.p, os->body.len);
+        if (rc != 0)
             return false;
     }
     return true;
@@ -894,15 +901,21 @@ static void arm_timer(otlp_sink *os, uint64_t delay_ms)
 static void otlp_http_done(void *ud, const http_response *r);
 static void otlp_grpc_done(void *ud, const grpc_response *r);
 
+/* How a debug line says what a request went out as. */
+static const char *codec_said(sink_compression c)
+{
+    return c == SINK_COMPRESS_GZIP ? " gzipped" : c == SINK_COMPRESS_LZ4 ? " lz4" : "";
+}
+
 static void send_batch(otlp_sink *os, uint64_t now_ms)
 {
     os->state   = OTLP_INFLIGHT;
     os->sent_at = now_ms;
-    const char *wire     = os->gzip ? os->packed.p : os->body.p;
-    size_t      wire_len = os->gzip ? os->packed.len : os->body.len;
+    bool        packed   = os->codec != SINK_COMPRESS_NONE;
+    const char *wire     = packed ? os->packed.p : os->body.p;
+    size_t      wire_len = packed ? os->packed.len : os->body.len;
     log_debug("sink %s: exporting %u record(s) in %u group(s), %zu byte(s)%s", os->base.name,
-              os->rec_count, os->group_count, wire_len,
-              os->gzip ? " gzipped" : "");
+              os->rec_count, os->group_count, wire_len, codec_said(os->codec));
     /* Wake while the request is outstanding so the transport's tick can
      * enforce its own deadline against a server that never answers. */
     arm_timer(os, 1000);
@@ -920,8 +933,9 @@ static void send_batch(otlp_sink *os, uint64_t now_ms)
     size_t      nh = 0;
 
     hdrs[nh++] = (http_header){ "Content-Type", "application/x-protobuf" };
-    if (os->gzip)
-        hdrs[nh++] = (http_header){ "Content-Encoding", "gzip" };
+    if (packed)
+        hdrs[nh++] = (http_header){ "Content-Encoding",
+                                    os->codec == SINK_COMPRESS_LZ4 ? "lz4" : "gzip" };
     for (uint32_t i = 0; i < os->header_count; i++)
         hdrs[nh++] = (http_header){ os->header_names[i], os->header_values[i] };
     for (uint32_t i = 0; i < os->secret_count; i++)
@@ -1050,7 +1064,7 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
 static void batch_delivered(otlp_sink *os, uint64_t now_ms)
 {
     metric_inc(os->m_exports);
-    metric_add(os->m_bytes, os->gzip ? os->packed.len : os->body.len);
+    metric_add(os->m_bytes, os->codec != SINK_COMPRESS_NONE ? os->packed.len : os->body.len);
     if (os->attempt)
         log_info("sink %s: recovered after %u attempt(s), %u record(s) delivered",
                  os->base.name, os->attempt, os->rec_count);
@@ -1058,13 +1072,15 @@ static void batch_delivered(otlp_sink *os, uint64_t now_ms)
     /* Read before the release, which resets the buffer: read after, it is
      * zero, and buf_shrink with a keep of zero frees outright. Each keeps the
      * room the recent exports needed (see buf_recent). The compressed copy
-     * keeps twice what gzip reserves for that much rather than twice what it
-     * wrote, because the reserve is the worst case for the body and a body
-     * that compresses well leaves most of it unwritten. Without compression
-     * it was never allocated, and there is nothing to keep. */
+     * keeps twice what its compressor reserves for that much rather than
+     * twice what it wrote, because the reserve is the worst case for the body
+     * and a body that compresses well leaves most of it unwritten. Without
+     * compression it was never allocated, and there is nothing to keep. */
     size_t most        = buf_recent_most(&os->exported, os->body.len);
     size_t keep        = 2 * most;
-    size_t packed_keep = os->gzip ? 2 * gzip_max_compressed_len(most) : 0;
+    size_t packed_keep = os->codec == SINK_COMPRESS_GZIP  ? 2 * gzip_max_compressed_len(most)
+                         : os->codec == SINK_COMPRESS_LZ4 ? 2 * lz4_max_compressed_len(most)
+                                                          : 0;
     size_t run_keep    = 2 * buf_recent_most(&os->run_recent, os->run_most);
 
     batch_release(os);
@@ -1525,8 +1541,8 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
      * twenty -- the spread is how full the batches are, not how good the
      * compressor is; see docs/config.md. A default that has to be discovered
      * is a default that is wrong. */
-    os->gzip             = sc->compression != SINK_COMPRESS_NONE;
-    if (os->gzip && !(os->gz = gzip_new()))
+    os->codec = sc->compression == SINK_COMPRESS_DEFAULT ? SINK_COMPRESS_GZIP : sc->compression;
+    if (os->codec == SINK_COMPRESS_GZIP && !(os->gz = gzip_new()))
         goto fail;
     os->body_mode        = sc->body_mode;
     os->lift_nulls       = sc->lift_nulls;
@@ -1584,7 +1600,7 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
         /* gRPC carries the same gzip, but says so in its own frame rather than
          * in a Content-Encoding header. The message is compressed here either
          * way; this only tells the client to declare it. */
-        if (os->gzip)
+        if (os->codec == SINK_COMPRESS_GZIP)
             grpc_set_encoding(os->grpc, "gzip");
     } else {
         http_config hcfg = {
@@ -1633,7 +1649,10 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
         os->base.name);
 
     log_info("sink %s: exporting to %s over OTLP/%s%s%s", sc->name, sc->url,
-             os->use_grpc ? "gRPC" : "HTTP", os->gzip ? ", gzipped" : "",
+             os->use_grpc ? "gRPC" : "HTTP",
+             os->codec == SINK_COMPRESS_GZIP  ? ", gzipped"
+             : os->codec == SINK_COMPRESS_LZ4 ? ", lz4"
+                                              : "",
              tls ? "" : " (plain HTTP)");
     return &os->base;
 

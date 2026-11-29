@@ -1635,12 +1635,14 @@ static bool bind_sinks(binder *b, yaml_node *root)
         if (compression) {
             if (strcmp(compression, "gzip") == 0) {
                 s->compression = SINK_COMPRESS_GZIP;
+            } else if (strcmp(compression, "lz4") == 0) {
+                s->compression = SINK_COMPRESS_LZ4;
             } else if (strcmp(compression, "none") == 0) {
                 s->compression = SINK_COMPRESS_NONE;
             } else {
                 berr(b, item->line,
-                     "%s.compression \"%s\" is not known; \"gzip\" and \"none\" are", path,
-                     compression);
+                     "%s.compression \"%s\" is not known; \"gzip\", \"lz4\" and \"none\" are",
+                     path, compression);
                 return false;
             }
         }
@@ -1671,6 +1673,22 @@ static bool bind_sinks(binder *b, yaml_node *root)
 
         if (!s->name || !s->type) {
             berr(b, item->line, "%s needs both a name and a type", path);
+            return false;
+        }
+        /* lz4 is a Content-Encoding an OTLP/HTTP receiver may take. gRPC
+         * names its compression in its own frames, where receivers take gzip,
+         * and Elasticsearch decompresses gzip and deflate and nothing else:
+         * either would refuse every request, so neither is let start. */
+        if (s->compression == SINK_COMPRESS_LZ4 && strcmp(s->type, "otlp") != 0) {
+            berr(b, item->line, "%s.compression lz4 is for an otlp sink; this one takes \"gzip\" "
+                                "or \"none\"",
+                 path);
+            return false;
+        }
+        if (s->compression == SINK_COMPRESS_LZ4 && s->grpc) {
+            berr(b, item->line,
+                 "%s.compression lz4 is for transport http; over gRPC it is \"gzip\" or \"none\"",
+                 path);
             return false;
         }
         if (strlen(s->name) >= CONFIG_NAME_MAX) {

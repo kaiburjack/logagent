@@ -44,7 +44,7 @@ SRC      := $(sort $(wildcard src/*.c))
 OBJ      := $(patsubst src/%.c,$(BUILD)/%.o,$(SRC))
 OBJ_LIB  := $(filter-out $(BUILD)/main.o,$(OBJ))
 
-HARNESS_OBJ := $(BUILD)/tests/harness.o $(BUILD)/tests/snappy_ref.o
+HARNESS_OBJ := $(BUILD)/tests/harness.o $(BUILD)/tests/snappy_ref.o $(BUILD)/tests/lz4_ref.o
 
 # TLS comes from a vendored Mbed TLS, which is two trees: the TLS and X.509
 # library, and under tf-psa-crypto the cryptography it sits on. Each has a
@@ -674,6 +674,12 @@ $(FUZZ_DIR)/fuzz_snappy: tests/fuzz/fuzz_snappy.c tests/fuzz/fuzz_sink.c tests/s
 	@mkdir -p $(@D)
 	$(FUZZ_CC) $(FUZZ_CPPFLAGS) $(FUZZ_CFLAGS) $(FUZZ_SAN_BIN) -Itests -o $@ \
 	    $< tests/fuzz/fuzz_sink.c tests/snappy_ref.c $(FUZZ_LIB_OBJ)
+
+$(FUZZ_DIR)/fuzz_lz4: tests/fuzz/fuzz_lz4.c tests/fuzz/fuzz_sink.c tests/lz4_ref.c \
+                      $(FUZZ_LIB_OBJ)
+	@mkdir -p $(@D)
+	$(FUZZ_CC) $(FUZZ_CPPFLAGS) $(FUZZ_CFLAGS) $(FUZZ_SAN_BIN) -Itests -o $@ \
+	    $< tests/fuzz/fuzz_sink.c tests/lz4_ref.c $(FUZZ_LIB_OBJ)
 
 # The response framing is file-static and has no caller outside the client, so
 # its target includes http.c instead of linking it -- and leaves the object out

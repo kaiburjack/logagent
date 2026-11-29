@@ -5,6 +5,8 @@
 # other container every QUIET seconds.
 #   sh tools/perf/replica/devdrill.sh                  # schedstat CPU over SECS
 #   PROF='valgrind --tool=callgrind --callgrind-out-file=/tmp/dd.out' sh tools/perf/replica/devdrill.sh
+# COMPRESSION sets the Elasticsearch and OTLP sinks' (gzip), OTLP_COMPRESSION
+# the OTLP sink's alone (lz4, say, which Elasticsearch does not take).
 set -e
 ulimit -n 4096 2>/dev/null || true
 D=$(cd "$(dirname "$0")" && pwd)
@@ -100,7 +102,7 @@ sinks:
   - name: otlp
     type: otlp
     url: http://127.0.0.1:$STUB_PORT
-    compression: ${COMPRESSION:-gzip}
+    compression: ${OTLP_COMPRESSION:-${COMPRESSION:-gzip}}
     batch_entries: 1000
     batch_bytes: 4MB
     batch_timeout: 500ms

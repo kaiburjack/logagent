@@ -91,13 +91,14 @@ typedef enum {
  *
  * OTLP repeats every attribute key on every record, so this is worth more here
  * than anywhere else in the tree: measured on a real export, gzip takes 647
- * bytes a record down to about 31. Named rather than a bool because there is
- * an obvious third one -- zstd, which some receivers take -- and adding it
- * should not rename the key. */
+ * bytes a record down to about 31. lz4 is the OTLP sink's other one, over
+ * HTTP, for a receiver that takes it: two to three times quicker than gzip on
+ * such bodies, for a fifth to a third more bytes. */
 typedef enum {
     SINK_COMPRESS_DEFAULT = 0, /* whatever the sink and transport prefer */
     SINK_COMPRESS_NONE,
     SINK_COMPRESS_GZIP,
+    SINK_COMPRESS_LZ4,
 } sink_compression;
 
 /* What Cloud Logging's entries.write takes in one request, whatever a sink

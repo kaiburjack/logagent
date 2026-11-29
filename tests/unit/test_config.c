@@ -2056,6 +2056,44 @@ static void test_otlp_sink(void)
 }
 #endif /* LOGAGENT_HAVE_H2 */
 
+/* gzip by default, lz4 or none when asked; lz4 only for an OTLP sink over
+ * HTTP, because gRPC receivers and Elasticsearch would refuse every request. */
+static void test_sink_compression(void)
+{
+    static const struct {
+        const char      *spelled;
+        sink_compression want;
+    } OK[] = {
+        { "", SINK_COMPRESS_DEFAULT },
+        { ", compression: gzip", SINK_COMPRESS_GZIP },
+        { ", compression: lz4", SINK_COMPRESS_LZ4 },
+        { ", compression: none", SINK_COMPRESS_NONE },
+    };
+    for (size_t i = 0; i < _Countof(OK); i++) {
+        char text[256];
+        snprintf(text, sizeof(text),
+                 "sinks:\n  - { name: o, type: otlp, url: \"http://c:4318\"%s }\n"
+                 "routes:\n  - { match: {}, sinks: [o] }\n",
+                 OK[i].spelled);
+        config *c = load(text);
+        CHECK(c != nullptr);
+        if (c) {
+            CHECK_U64(c->sinks[0].compression, OK[i].want);
+            config_free(c);
+        }
+    }
+    reject("sinks:\n  - { name: o, type: otlp, url: \"http://c:4318\", compression: zstd }\n"
+           "routes:\n  - { match: {}, sinks: [o] }\n",
+           "\"gzip\", \"lz4\" and \"none\" are");
+    reject("sinks:\n  - { name: e, type: elasticsearch, url: \"http://es:9200\", compression: lz4 }\n"
+           "routes:\n  - { match: {}, sinks: [e] }\n",
+           "lz4 is for an otlp sink");
+    reject("sinks:\n  - { name: o, type: otlp, url: \"http://c:4317\", transport: grpc, "
+           "compression: lz4 }\n"
+           "routes:\n  - { match: {}, sinks: [o] }\n",
+           "lz4 is for transport http");
+}
+
 /* A header name or value carrying a newline splits one request into two.
  * http.c refuses it again when the request is built; refusing it here is what
  * makes `logagent -t` say so before anything is deployed. */
@@ -2215,6 +2253,7 @@ void suite_config(void)
     test_run("config/otlp-sink", test_otlp_sink);
 #endif
     test_run("config/otlp-header-hygiene", test_otlp_header_hygiene);
+    test_run("config/sink-compression", test_sink_compression);
     test_run("config/otlp-reload-rules", test_otlp_reload_rules);
     test_run("config/telemetry-instructions", test_telemetry_instructions);
     test_run("config/scope-errors", test_scope_errors);
