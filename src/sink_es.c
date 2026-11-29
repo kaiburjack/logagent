@@ -314,31 +314,22 @@ static const unsigned char KEY_BYTE[256] = {
     ['4'] = 1, ['5'] = 1, ['6'] = 1, ['7'] = 1, ['8'] = 1, ['9'] = 1, ['_'] = 1, ['-'] = 1,
 };
 
-static int put_key(buf *b, const char *key, size_t len)
+/* Into room already reserved, through a pointer of its own: the bytes written
+ * are chars, and for all the compiler knows the buffer's length is one of
+ * them, which it would then load and store for every byte. */
+static void fold_key(char *out, const char *key, size_t len)
 {
-    if (buf_reserve(b, len) != 0)
-        return -1;
-    /* Through a pointer of its own, and the length moved once. Moved for
-     * every byte it is loaded and stored for every byte: the bytes written
-     * are chars, and for all the compiler knows the buffer's length is one
-     * of them. */
-    char *out = b->p + b->len;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)key[i];
         out[i]          = KEY_BYTE[c] ? (char)c : '_';
     }
-    b->len += len;
-    return 0;
 }
 
 /* A plain name (record.keys_plain) is in the alphabet already: copied as the
  * one or two words that cover it, or a byte at a time below four -- memcpy is
  * a call, and for "thread" it costs what folding it did. */
-static int put_plain_key(buf *b, const char *key, size_t len)
+static void copy_plain_key(char *out, const char *key, size_t len)
 {
-    if (buf_reserve(b, len) != 0)
-        return -1;
-    char *out = b->p + b->len;
     if (len >= 8 && len <= 16) {
         memcpy(out, key, 8);
         memcpy(out + len - 8, key + len - 8, 8);
@@ -351,8 +342,6 @@ static int put_plain_key(buf *b, const char *key, size_t len)
     } else {
         memcpy(out, key, len);
     }
-    b->len += len;
-    return 0;
 }
 
 /* One "key":"value" pair, comma first. Every pair in a document has one,
@@ -371,15 +360,29 @@ static int put_plain_key(buf *b, const char *key, size_t len)
          ? -1                                                                                 \
          : buf_putc((b), '"'))
 
-/* And one whose name an application chose: `prefix` is the ECS parent it goes
- * under, or nothing when the sink was told to promote it. */
-static int put_lifted(buf *b, const char *prefix, size_t plen, const char *key, size_t klen,
-                      bool plain, const char *val, size_t vlen, bool lift_nulls)
+/* And one whose name an application chose, under labels -- or at the top
+ * level when the sink was told to promote it. Everything before the value is
+ * of a known length, so it is one reserve and stores: the comma and the
+ * quote, the parent, the name, the closing quote, the colon and the value's
+ * opening quote, which a null then goes without. */
+static constexpr size_t LABELS_LEN = sizeof("labels.") - 1;
+
+static int put_lifted(buf *b, bool promoted, const char *key, size_t klen, bool plain,
+                      const char *val, size_t vlen, bool lift_nulls)
 {
-    if (buf_puts_lit(b, ",\"") != 0 || buf_append(b, prefix, plen) != 0 ||
-        (plain ? put_plain_key(b, key, klen) : put_key(b, key, klen)) != 0 ||
-        buf_puts_lit(b, "\":") != 0)
+    size_t plen = promoted ? 0 : LABELS_LEN;
+    size_t head = 2 + plen + klen + 3;
+    if (buf_reserve(b, head) != 0)
         return -1;
+    char *o = b->p + b->len;
+    memcpy(o, ",\"", 2);
+    if (!promoted)
+        memcpy(o + 2, "labels.", LABELS_LEN);
+    if (plain)
+        copy_plain_key(o + 2 + plen, key, klen);
+    else
+        fold_key(o + 2 + plen, key, klen);
+    memcpy(o + 2 + plen + klen, "\":\"", 3);
 
     /* null, not the text of it. This is a document rather than a string map,
      * so the value the line stated can be stated back.
@@ -389,10 +392,13 @@ static int put_lifted(buf *b, const char *prefix, size_t plen, const char *key, 
      * for the life of the index. A null fixes nothing: Elasticsearch does not
      * infer a mapping from it and does not index it, so a field that is null
      * today and a string tomorrow is the string. */
-    if (lift_nulls && log_field_is_null(val, vlen))
+    if (lift_nulls && log_field_is_null(val, vlen)) {
+        b->len += head - 1;
         return buf_puts_lit(b, "null");
+    }
 
-    if (buf_putc(b, '"') != 0 || buf_append_json_escaped(b, val, vlen) != 0)
+    b->len += head;
+    if (buf_append_json_escaped(b, val, vlen) != 0)
         return -1;
     return buf_putc(b, '"');
 }
@@ -731,16 +737,14 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         /* Everything not asked for by name lives under labels, which is where
          * ECS puts arbitrary key/values -- and, not coincidentally, the one
          * subtree an index template can map in a single rule. */
-        const char *prefix  = promoted ? "" : "labels.";
-        size_t      plen    = promoted ? 0 : sizeof("labels.") - 1;
-        size_t      before  = b->len;
-        if (put_lifted(b, prefix, plen, f.key, f.key_len, plain, f.val, vlen, es->lift_nulls) != 0)
+        size_t before = b->len;
+        if (put_lifted(b, promoted, f.key, f.key_len, plain, f.val, vlen, es->lift_nulls) != 0)
             return -1;
 
         /* The name sits between the quotes put_lifted opened with, and
          * sanitising a key never changes its length. */
         size_t at   = before + 2;
-        size_t nlen = plen + f.key_len;
+        size_t nlen = (promoted ? 0 : LABELS_LEN) + f.key_len;
         bool   dup  = false;
         for (unsigned k = 0; k < nseen && !dup; k++)
             dup = seen_len[k] == nlen && memcmp(b->p + seen_at[k], b->p + at, nlen) == 0;
