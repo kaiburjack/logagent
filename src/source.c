@@ -163,11 +163,11 @@ source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap)
      * has nothing in flight has nothing to keep a ring for. */
     src->ring_max = round_up_pow2(ring_cap);
 
-    if (!source_parse_path(path, &src->pod)) {
-        /* Still tracked: shipping a log without pod metadata beats dropping
-         * it, and the caller counts this. */
-        log_warn("source: cannot derive pod identity from %s", path);
-    }
+    /* A path that says no pod is still tracked: shipping a log without pod
+     * metadata beats dropping it. Not said here: a rotated file's name says
+     * none, and the caller gives it the identity of the log it was before
+     * deciding whether there is anything to say (watcher.c). */
+    (void)source_parse_path(path, &src->pod);
 
     src->dev    = dev;
     src->ino    = ino;

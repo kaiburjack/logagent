@@ -527,6 +527,13 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth
     return 0;
 }
 
+/* Said once a source has every identity the watcher can give it. */
+static void warn_if_unidentified(const source *src)
+{
+    if (!src->pod.namespace_)
+        log_warn("source: cannot derive pod identity from %s", src->path);
+}
+
 static void adopt_file(watcher *w, const char *path, const struct stat *st)
 {
     source *existing = find_source(w, st->st_dev, st->st_ino, path);
@@ -734,6 +741,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     src->fd       = fd;
     src->seen     = true;
     src->birth_ns = file_birth_ns(fd);
+    warn_if_unidentified(src);
 
     deferred_remove(w, st->st_dev, st->st_ino);
     source_seek(src, offset);
@@ -946,6 +954,7 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
     src->seen     = true;
     src->birth_ns = file_birth_ns(fd);
     adopt_identity_of_the_log_it_was(src, path);
+    warn_if_unidentified(src);
     source_seek(src, offset);
     if (!push_source(w, src)) {
         source_release(src);

@@ -206,6 +206,21 @@ static bool agent_logged(env *e, const char *needle, int timeout_ms)
     }
 }
 
+/* That no line of the agent's log so far contains `needle`. */
+static bool agent_never_logged(env *e, const char *needle)
+{
+    it_lines l     = it_read_lines(e->errlog);
+    bool     found = false;
+    for (size_t i = 0; i < l.count && !found; i++)
+        found = strstr(l.line[i], needle) != nullptr;
+    it_free_lines(&l);
+    if (found) {
+        fprintf(stderr, "       expected the agent not to log: %s\n", needle);
+        show_agent_log(e);
+    }
+    return !found;
+}
+
 static bool expect_lines(env *e, size_t want, int timeout_ms)
 {
     if (it_wait_lines(e->out, want, timeout_ms))
@@ -723,6 +738,9 @@ static void scenario_restart_drains_a_file_rotated_while_down(void)
         CHECK_U64(count_message(&l, "pre-5"), 1);
         it_free_lines(&l);
     }
+    /* The rotated file is the pod's log by another name, and its records go
+     * out as the pod's: nothing about it is worth a warning. */
+    CHECK(agent_never_logged(&e, "cannot derive pod identity"));
 
     /* Drained, closed, and its position dropped: the next restart finds
      * nothing owed on the rotated file and resumes the successor exactly. */
