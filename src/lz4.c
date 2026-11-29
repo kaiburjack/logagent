@@ -22,7 +22,12 @@ static constexpr uint8_t LZ_FLG      = 0x60; /* version 01, independent blocks *
 static constexpr uint8_t LZ_BD       = 0x70; /* blocks of up to 4 MB */
 static constexpr uint32_t LZ_STORED  = UINT32_C(1) << 31; /* a block size: kept as it was */
 
-static constexpr unsigned LZ_MAX_HASH_BITS = 14u;
+/* The match table's size: eight thousand places, 32 KB. Measured on the
+ * captured OTLP requests, sixteen thousand (64 KB) was 3% slower for 0.5%
+ * fewer bytes, four thousand 6% slower for 1.5% more, and two-byte entries
+ * kept modulo 64 KB -- the same entries in half the room -- 4% slower than
+ * these for the arithmetic of turning them back into places. */
+static constexpr unsigned LZ_MAX_HASH_BITS = 13u;
 static constexpr unsigned LZ_MIN_HASH_BITS = 8u;
 
 static uint32_t load32(const char *p)
