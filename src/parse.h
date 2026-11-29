@@ -209,6 +209,12 @@ typedef struct {
      * over-approximate but never miss: a stale bit costs the scan it was there
      * to avoid, and a missing one would cost a rejected batch. */
     uint64_t  key_bloom;
+    /* Every field text.c added was under a plain name of its own
+     * (record_name_is_plain), which is record_spec.keys_plain. Set again with
+     * key_bloom when field_count is seen at zero, and cleared by any field
+     * added under another name, here or by the pipeline; the JSON lifter
+     * leaves it as parsed_line_reset() left it, false. */
+    bool      keys_plain;
     /* Kept last, and deliberately outside parsed_line_reset()'s memset:
      * entries are written before field_count admits them, so the four
      * kilobytes here never need zeroing -- which was the single largest

@@ -16,11 +16,12 @@ typedef struct {
 
 /* Every way of not adding the field, and of adding less than the value, marks
  * the line's lift incomplete: see parsed_line. */
-static void put_field(parsed_line *out, const char *key, size_t key_len, const char *val,
-                      size_t val_len, uint64_t bit)
+static void put_field(parsed_line *out, const char *key, size_t key_len, bool plain,
+                      const char *val, size_t val_len, uint64_t bit)
 {
     out->fields[out->field_count].key     = key;
     out->fields[out->field_count].key_len = (uint32_t)key_len;
+    out->keys_plain &= plain;
     out->fields[out->field_count].val     = val;
     out->fields[out->field_count].val_len = (uint32_t)val_len;
     out->field_count++;
@@ -31,8 +32,8 @@ static void put_field(parsed_line *out, const char *key, size_t key_len, const c
  * is too long to keep whole. */
 [[gnu::noinline]] static bool add_field_rest(arena *scratch, parsed_line *out,
                                              const json_parse_config *cfg, const char *key,
-                                             size_t key_len, const char *val, size_t val_len,
-                                             uint64_t bit)
+                                             size_t key_len, bool plain, const char *val,
+                                             size_t val_len, uint64_t bit)
 {
     if (out->key_bloom & bit)
         for (uint32_t i = 0; i < out->field_count; i++)
@@ -64,7 +65,7 @@ static void put_field(parsed_line *out, const char *key, size_t key_len, const c
         val_len = n + CUT_MARKER_LEN;
     }
 
-    put_field(out, key, key_len, val, val_len, bit);
+    put_field(out, key, key_len, plain, val, val_len, bit);
     return true;
 }
 
@@ -73,8 +74,8 @@ static void put_field(parsed_line *out, const char *key, size_t key_len, const c
  * known -- for a parser's literal names, by the compiler (add_field below). */
 [[gnu::noinline]] static bool add_field_bit(arena *scratch, parsed_line *out,
                                             const json_parse_config *cfg, const char *key,
-                                            size_t key_len, const char *val, size_t val_len,
-                                            uint64_t bit)
+                                            size_t key_len, bool plain, const char *val,
+                                            size_t val_len, uint64_t bit)
 {
     if (out->field_count >= PARSE_MAX_FIELDS || out->field_count >= cfg->max_fields ||
         key_len == 0) {
@@ -99,11 +100,13 @@ static void put_field(parsed_line *out, const char *key, size_t key_len, const c
      * been collected so far costs an envoy line -- twenty-odd fields -- about a
      * fifth of its parse, and a repeat is rare; the bloom turns the ordinary
      * line into one hash and one bit test. */
-    if (out->field_count == 0)
-        out->key_bloom = 0;
+    if (out->field_count == 0) {
+        out->key_bloom  = 0;
+        out->keys_plain = true;
+    }
     if ((out->key_bloom & bit) || val_len > cfg->max_field_bytes)
-        return add_field_rest(scratch, out, cfg, key, key_len, val, val_len, bit);
-    put_field(out, key, key_len, val, val_len, bit);
+        return add_field_rest(scratch, out, cfg, key, key_len, plain, val, val_len, bit);
+    put_field(out, key, key_len, plain, val, val_len, bit);
     return true;
 }
 
@@ -112,9 +115,18 @@ static void put_field(parsed_line *out, const char *key, size_t key_len, const c
                                                     size_t key_len, const char *val,
                                                     size_t val_len)
 {
-    return add_field_bit(scratch, out, cfg, key, key_len, val, val_len,
+    return add_field_bit(scratch, out, cfg, key, key_len, false, val, val_len,
                          key_len ? key_bloom_bit(key, key_len) : 0);
 }
+
+/* A field under one of the parser's own names, which must be a string literal
+ * ("" name does not compile with anything else). The compiler works out both
+ * the fingerprint and whether the name is plain, which is then known without a
+ * byte of it being looked at again, here or in any sink. */
+#define add_named(scratch, out, cfg, name, val, val_len)                                     \
+    add_field_bit((scratch), (out), (cfg), "" name, sizeof(name) - 1,                        \
+                  record_name_is_plain("" name, sizeof(name) - 1), (val), (val_len),         \
+                  key_bloom_bit("" name, sizeof(name) - 1))
 
 /* What a key is made of, looked up rather than range-compared: the pair
  * walkers run this on nearly every byte of every logfmt line the fleet
@@ -495,7 +507,7 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
      * scope -- keeping the content as the message beats guessing. */
     uint32_t first = 0;
     if (n >= 2) {
-        add_field(scratch, out, cfg, "scope", 5, chunk[0].s, chunk[0].len);
+        add_named(scratch, out, cfg, "scope", chunk[0].s, chunk[0].len);
         first = 1;
     }
 
@@ -612,7 +624,7 @@ static bool parse_go_std_line(arena *scratch, const json_parse_config *cfg, cons
     while (at + tlen < len && line[at + tlen] != ' ')
         tlen++;
     if (go_std_caller(line + tok, tlen)) {
-        add_field(scratch, out, cfg, "caller", 6, line + tok,
+        add_named(scratch, out, cfg, "caller", line + tok,
                   line[tok + tlen - 1] == ':' ? tlen - 1 : tlen);
         at = tok + tlen;
         while (at < len && line[at] == ' ')
@@ -636,7 +648,7 @@ static bool parse_go_std_line(arena *scratch, const json_parse_config *cfg, cons
         while (at + tlen < len && line[at + tlen] != ' ')
             tlen++;
         if (go_std_caller(line + tok, tlen)) {
-            add_field(scratch, out, cfg, "caller", 6, line + tok,
+            add_named(scratch, out, cfg, "caller", line + tok,
                       line[tok + tlen - 1] == ':' ? tlen - 1 : tlen);
             at = tok + tlen;
             while (at < len && line[at] == ' ')
@@ -795,7 +807,7 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
                 m++;
             if (m < end && *m == ' ')
                 m++;
-            add_field(scratch, out, cfg, "component", 9, tok[3].s, tok[3].len);
+            add_named(scratch, out, cfg, "component", tok[3].s, tok[3].len);
             if (has_ts) {
                 out->ts_ns  = ts_ns;
                 out->has_ts = true;
@@ -1111,12 +1123,12 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
             ok = false;
         }
         if (ok) {
-            add_field(scratch, out, cfg, "request_count", 13, line + rc, rc_len);
+            add_named(scratch, out, cfg, "request_count", line + rc, rc_len);
             if (!(router.len == 1 && router.s[0] == '-'))
-                add_field(scratch, out, cfg, "router", 6, router.s, router.len);
+                add_named(scratch, out, cfg, "router", router.s, router.len);
             if (!(svc.len == 1 && svc.s[0] == '-'))
-                add_field(scratch, out, cfg, "service_url", 11, svc.s, svc.len);
-            add_field(scratch, out, cfg, "duration_ms", 11, line + dur, dur_len);
+                add_named(scratch, out, cfg, "service_url", svc.s, svc.len);
+            add_named(scratch, out, cfg, "duration_ms", line + dur, dur_len);
             i = len;
         } else {
             i = save;
@@ -1125,31 +1137,31 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
 
     out->ts_ns  = ts_ns;
     out->has_ts = true;
-    add_field(scratch, out, cfg, "remote_addr", 11, line, addr_len);
+    add_named(scratch, out, cfg, "remote_addr", line, addr_len);
     if (!(user_len == 1 && line[user] == '-'))
-        add_field(scratch, out, cfg, "user", 4, line + user, user_len);
+        add_named(scratch, out, cfg, "user", line + user, user_len);
 
     /* "GET /path HTTP/1.1" split into what people route on. */
     const char *m1 = mem_find(req.s, ' ', req.len);
     if (m1) {
-        add_field(scratch, out, cfg, "method", 6, req.s, (size_t)(m1 - req.s));
+        add_named(scratch, out, cfg, "method", req.s, (size_t)(m1 - req.s));
         const char *path     = m1 + 1;
         size_t      path_len = req.len - (size_t)(path - req.s);
         const char *m2       = mem_find(path, ' ', path_len);
         if (m2) {
-            add_field(scratch, out, cfg, "protocol", 8, m2 + 1,
+            add_named(scratch, out, cfg, "protocol", m2 + 1,
                       path_len - (size_t)(m2 + 1 - path));
             path_len = (size_t)(m2 - path);
         }
-        add_field(scratch, out, cfg, "path", 4, path, path_len);
+        add_named(scratch, out, cfg, "path", path, path_len);
     }
-    add_field(scratch, out, cfg, "response_code", 13, line + st, st_len);
+    add_named(scratch, out, cfg, "response_code", line + st, st_len);
     if (!(by_len == 1 && line[by] == '-'))
-        add_field(scratch, out, cfg, "bytes", 5, line + by, by_len);
+        add_named(scratch, out, cfg, "bytes", line + by, by_len);
     if (ref.len && !(ref.len == 1 && ref.s[0] == '-'))
-        add_field(scratch, out, cfg, "referer", 7, ref.s, ref.len);
+        add_named(scratch, out, cfg, "referer", ref.s, ref.len);
     if (ua.len && !(ua.len == 1 && ua.s[0] == '-'))
-        add_field(scratch, out, cfg, "user_agent", 10, ua.s, ua.len);
+        add_named(scratch, out, cfg, "user_agent", ua.s, ua.len);
 
     /* Derived, exactly as the envoy parser derives it and for the same
      * reason: an access log reports no severity of its own. */
@@ -1410,11 +1422,11 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
 
     /* Everything is decided; only now may `out` be touched, or a declined
      * line would leave fields behind for whatever parses it next. */
-    add_field(scratch, out, cfg, "pid", 3, line + pid, pid_end - pid);
+    add_named(scratch, out, cfg, "pid", line + pid, pid_end - pid);
     if (nb == 2)
-        add_field(scratch, out, cfg, "application", 11, braced[0].s, braced[0].len);
-    add_field(scratch, out, cfg, "thread", 6, braced[nb - 1].s, braced[nb - 1].len);
-    add_field(scratch, out, cfg, "logger", 6, line + logger, logger_end - logger);
+        add_named(scratch, out, cfg, "application", braced[0].s, braced[0].len);
+    add_named(scratch, out, cfg, "thread", braced[nb - 1].s, braced[nb - 1].len);
+    add_named(scratch, out, cfg, "logger", line + logger, logger_end - logger);
     out->ts_ns    = ts_ns;
     out->severity = sev;
     out->has_ts   = zoned;
@@ -1685,7 +1697,7 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
             tok++;
         if (tok + 2 < len && line[tok + 1] == '>' && line[tok + 2] == ' ' &&
             caller_shaped(line + i, tok - i)) {
-            add_field(scratch, out, cfg, "caller", 6, line + i, tok - i);
+            add_named(scratch, out, cfg, "caller", line + i, tok - i);
             i = tok + 3;
         }
     }
@@ -1851,7 +1863,7 @@ static bool node_nest(arena *scratch, const json_parse_config *cfg, const char *
     if (i < len && line[i] == '[') {
         const char *close = mem_find(line + i, ']', len - i);
         if (close) {
-            add_field(scratch, out, cfg, "context", 7, line + i + 1,
+            add_named(scratch, out, cfg, "context", line + i + 1,
                       (size_t)(close - (line + i + 1)));
             i = (size_t)(close - line) + 1;
             if (i < len && line[i] == ' ')
@@ -1866,7 +1878,7 @@ static bool node_nest(arena *scratch, const json_parse_config *cfg, const char *
         while (d > i && line[d - 1] >= '0' && line[d - 1] <= '9')
             d--;
         if (d > i + 1 && d < end - 2 && line[d - 1] == '+' && line[d - 2] == ' ') {
-            add_field(scratch, out, cfg, "diff_ms", 7, line + d, end - 2 - d);
+            add_named(scratch, out, cfg, "diff_ms", line + d, end - 2 - d);
             end = d - 2;
         }
     }
@@ -1947,7 +1959,7 @@ static bool node_pino_pretty(arena *scratch, const json_parse_config *cfg, const
     else
         return false;
     if (proc)
-        add_field(scratch, out, cfg, "process", 7, proc, proc_len);
+        add_named(scratch, out, cfg, "process", proc, proc_len);
 
     out->severity = sev;
     out->msg      = line + i;
@@ -2022,14 +2034,14 @@ static bool node_morgan_dev(arena *scratch, const json_parse_config *cfg, const 
                     : status >= 500   ? LOG_SEV_ERROR
                     : status >= 400   ? LOG_SEV_WARN
                                       : LOG_SEV_INFO;
-    add_field(scratch, out, cfg, "method", 6, line, m);
-    add_field(scratch, out, cfg, "path", 4, line + url, url_len);
+    add_named(scratch, out, cfg, "method", line, m);
+    add_named(scratch, out, cfg, "path", line + url, url_len);
     if (!no_status)
-        add_field(scratch, out, cfg, "response_code", 13, line + st, st_len);
-    add_field(scratch, out, cfg, "duration_ms", 11, line + tm, tm_len);
+        add_named(scratch, out, cfg, "response_code", line + st, st_len);
+    add_named(scratch, out, cfg, "duration_ms", line + tm, tm_len);
     /* morgan writes "-" for a response with no Content-Length. */
     if (!(i - by == 1 && line[by] == '-'))
-        add_field(scratch, out, cfg, "bytes", 5, line + by, i - by);
+        add_named(scratch, out, cfg, "bytes", line + by, i - by);
     out->msg     = line;
     out->msg_len = len;
     out->matched = true;
@@ -2127,7 +2139,7 @@ static bool parse_node_line(arena *scratch, const json_parse_config *cfg, const 
             while (i < len && line[i] != ' ')
                 i++;
             if (i > ns && i < len && mem_find(line + ns, ':', i - ns)) {
-                add_field(scratch, out, cfg, "namespace", 9, line + ns, i - ns);
+                add_named(scratch, out, cfg, "namespace", line + ns, i - ns);
                 out->ts_ns    = ts_ns;
                 out->has_ts   = true;
                 out->severity = LOG_SEV_DEBUG;
@@ -2366,12 +2378,12 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
         sev = status < 0 || status >= 500 ? LOG_SEV_ERROR
               : status >= 400            ? LOG_SEV_WARN
                                          : LOG_SEV_INFO;
-        add_field(scratch, out, cfg, "response_code", 13, line + st, st_len);
+        add_named(scratch, out, cfg, "response_code", line + st, st_len);
         i++;
         size_t by = i;
         while (i < len && line[i] != ' ')
             i++;
-        add_field(scratch, out, cfg, "bytes", 5, line + by, i - by);
+        add_named(scratch, out, cfg, "bytes", line + by, i - by);
 
         /* The request is the final quoted token; everything between the
          * bytes and it -- cookies, termination state, queues, header
@@ -2399,24 +2411,24 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
                     size_t      rrest = rlen - (size_t)(s1 - req) - 1;
                     const char *s2    = mem_find(rest, ' ', rrest);
                     if (s2) {
-                        add_field(scratch, out, cfg, "path", 4, rest, (size_t)(s2 - rest));
-                        add_field(scratch, out, cfg, "protocol", 8, s2 + 1,
+                        add_named(scratch, out, cfg, "path", rest, (size_t)(s2 - rest));
+                        add_named(scratch, out, cfg, "protocol", s2 + 1,
                                   rrest - (size_t)(s2 - rest) - 1);
                     } else {
-                        add_field(scratch, out, cfg, "path", 4, rest, rrest);
+                        add_named(scratch, out, cfg, "path", rest, rrest);
                     }
-                    add_field(scratch, out, cfg, "method", 6, req, (size_t)(s1 - req));
+                    add_named(scratch, out, cfg, "method", req, (size_t)(s1 - req));
                 }
             }
         }
     }
 
-    add_field(scratch, out, cfg, "frontend", 8, line + fe, fe_len);
-    add_field(scratch, out, cfg, "backend", 7, line + be, (size_t)(slash - (line + be)));
+    add_named(scratch, out, cfg, "frontend", line + fe, fe_len);
+    add_named(scratch, out, cfg, "backend", line + be, (size_t)(slash - (line + be)));
     size_t sv     = (size_t)(slash - line) + 1;
     size_t sv_len = be + be_len - sv;
     if (sv_len)
-        add_field(scratch, out, cfg, "server", 6, line + sv, sv_len);
+        add_named(scratch, out, cfg, "server", line + sv, sv_len);
 
     out->severity = sev;
     out->msg      = line + client;
@@ -2469,7 +2481,7 @@ static bool haproxy_controller(arena *scratch, const json_parse_config *cfg, con
     while (tok < len && line[tok] != ' ')
         tok++;
     if (tok > i && tok < len && caller_shaped(line + i, tok - i)) {
-        add_field(scratch, out, cfg, "caller", 6, line + i, tok - i);
+        add_named(scratch, out, cfg, "caller", line + i, tok - i);
         i = tok;
         while (i < len && line[i] == ' ')
             i++;
@@ -2852,7 +2864,7 @@ static bool parse_klog_line(arena *scratch, const json_parse_config *cfg, const 
         while (pre < n && p[pre] != ' ')
             pre++;
         if (pre && pre + 2 < n && p[pre + 1] == '"' && !mem_find(p, '=', pre)) {
-            add_field(scratch, out, cfg, "logger", 6, p, pre);
+            add_named(scratch, out, cfg, "logger", p, pre);
             klog_quoted_pairs(scratch, out, cfg, p + pre + 1, n - pre - 1);
             if (out->msg == p + pre + 1) {
                 /* No "msg" key after all: the whole payload is the message. */
@@ -3286,9 +3298,9 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
         if (at && !mem_find(at + 1, '@', n - (size_t)(at - t) - 1)) {
             size_t ul = (size_t)(at - t);
             if (pg_known(t, ul))
-                add_field(scratch, out, cfg, "user", 4, t, ul);
+                add_named(scratch, out, cfg, "user", t, ul);
             if (pg_known(at + 1, n - ul - 1))
-                add_field(scratch, out, cfg, "db", 2, at + 1, n - ul - 1);
+                add_named(scratch, out, cfg, "db", at + 1, n - ul - 1);
             continue;
         }
         if (nbare < _Countof(bare)) {
@@ -3299,11 +3311,11 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
         last_bare = true;
     }
     if (pid.s)
-        add_field(scratch, out, cfg, "pid", 3, pid.s, pid.len);
+        add_named(scratch, out, cfg, "pid", pid.s, pid.len);
     if (process.s)
-        add_field(scratch, out, cfg, "process", 7, process.s, process.len);
+        add_named(scratch, out, cfg, "process", process.s, process.len);
     if (nbare)
-        add_field(scratch, out, cfg, "prefix", 6, bare[0].s,
+        add_named(scratch, out, cfg, "prefix", bare[0].s,
                   (size_t)(bare[nbare - 1].s + bare[nbare - 1].len - bare[0].s));
 
     /* A part keeps its name; a message stands alone. */
@@ -3318,7 +3330,7 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
         while (i < mn && ((m[i] >= '0' && m[i] <= '9') || m[i] == '.'))
             i++;
         if (i > ds && i + 3 <= mn && memcmp(m + i, " ms", 3) == 0)
-            add_field(scratch, out, cfg, "duration", 8, m + ds, i - ds);
+            add_named(scratch, out, cfg, "duration", m + ds, i - ds);
     }
 
     if (mem_find(m, '\n', mn))

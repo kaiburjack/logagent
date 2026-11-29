@@ -50,6 +50,7 @@ record *record_new(const record_spec *spec)
     r->msg_parsed  = spec->msg_parsed;
     r->read_ms     = spec->read_ms;
     r->lift_incomplete = spec->lift_incomplete;
+    r->keys_plain      = spec->keys_plain;
 
     if (spec->msg_len)
         memcpy(r->msg, spec->msg, spec->msg_len);

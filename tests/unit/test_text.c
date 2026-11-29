@@ -861,6 +861,48 @@ static void test_spring_default_layout(void)
     CHECK(memcmp(pl.msg, "order 8411 accepted for customer cust-4", pl.msg_len) == 0);
 }
 
+/* A parser's own names are marked plain, so that no sink looks at them
+ * again; a name that came out of the line is not, however plain it looks;
+ * and whatever is marked is plain in fact. */
+static void test_literal_names_are_plain(void)
+{
+    parsed_line pl =
+        run(TEXT_SPRING,
+            "2026-08-24T09:55:33.242Z  INFO 1 --- [logdemo] [      log-noise] "
+            "dev.logagent.logdemo.LogNoise            : order 8411 accepted");
+    CHECK(pl.matched);
+    CHECK_U64(pl.field_count, 4);
+    CHECK(pl.keys_plain);
+
+    pl = run(TEXT_LOGFMT, "starting up component=pilot version=1.30.3");
+    CHECK(pl.matched);
+    CHECK(pl.field_count > 0);
+    CHECK(!pl.keys_plain);
+
+    static const struct {
+        text_mode   mode;
+        const char *line;
+    } LINES[] = {
+        { TEXT_SPRING, "2026-08-24T09:55:33.242Z  WARN 7 --- [main] c.e.App : started" },
+        { TEXT_NGINX, "10.244.3.9 - - [28/Nov/2026:17:48:02 +0000] \"GET /a?b=2 HTTP/1.1\" "
+                      "200 512 \"-\" \"oha/1.4.6\"" },
+        { TEXT_KLOG, "I0203 21:49:52.049002       1 util.go:96] \"owning resource not found\" "
+                     "logger=\"cert-manager.controller\" resource_name=\"tls-1\"" },
+        { TEXT_LOGFMT, "level=info ts=2026-08-23T10:00:00Z caller=flush.go:224 msg=done" },
+    };
+    unsigned all_plain = 0;
+    for (size_t l = 0; l < _Countof(LINES); l++) {
+        pl = run(LINES[l].mode, LINES[l].line);
+        CHECK(pl.matched);
+        if (pl.field_count == 0 || !pl.keys_plain)
+            continue;
+        all_plain++;
+        for (uint32_t i = 0; i < pl.field_count; i++)
+            CHECK(record_name_is_plain(pl.fields[i].key, pl.fields[i].key_len));
+    }
+    CHECK(all_plain >= 2); /* the Spring Boot line and the access log */
+}
+
 /* Before Boot 3.4 -- or without spring.application.name -- there is one
  * bracketed token, and it is the thread. */
 static void test_spring_single_bracket(void)
@@ -2289,6 +2331,7 @@ static void test_varnishncsa_reads_as_nginx(void)
 void suite_text(void)
 {
     test_run("text/spring-default-layout", test_spring_default_layout);
+    test_run("text/literal-names-are-plain", test_literal_names_are_plain);
     test_run("text/spring-single-bracket", test_spring_single_bracket);
     test_run("text/spring-joined-trace", test_spring_joined_trace);
     test_run("text/klog-console", test_klog_console);

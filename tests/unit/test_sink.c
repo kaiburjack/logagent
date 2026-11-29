@@ -396,9 +396,48 @@ static void test_teardown_does_not_acknowledge_what_was_set_aside(void)
     teardown();
 }
 
+/* A record made with its keys said to be plain says so, and one made without
+ * does not. The fields come back as they went in either way. */
+static void test_a_record_keeps_its_plain_mark(void)
+{
+    setup();
+    const log_field in[] = {
+        { .key = "thread", .key_len = 6, .val = "main", .val_len = 4 },
+        { .key = "logger", .key_len = 6, .val = "c.e.App", .val_len = 7 },
+        { .key = "a.b", .key_len = 3, .val = "x", .val_len = 1 },
+    };
+    for (uint32_t count = 2; count <= 3; count++) {
+        uint64_t seq;
+        CHECK(source_track(g_src, count, &seq));
+        record_spec spec = { .src = g_src, .seq = seq, .ts_ns = 1, .msg = "x", .msg_len = 1,
+                             .fields = in, .field_count = count, .keys_plain = count == 2 };
+        record     *r    = record_new(&spec);
+        CHECK(r != nullptr);
+        if (!r)
+            continue;
+        CHECK(r->keys_plain == (count == 2));
+        record_field_iter it;
+        log_field         f;
+        size_t            n = 0;
+        for (record_fields_begin(r, &it); record_field_next(&it, &f); n++) {
+            CHECK(n < count);
+            if (n >= count)
+                break;
+            CHECK_U64(f.key_len, in[n].key_len);
+            CHECK(memcmp(f.key, in[n].key, f.key_len) == 0);
+            CHECK_U64(f.val_len, in[n].val_len);
+            CHECK(memcmp(f.val, in[n].val, f.val_len) == 0);
+        }
+        CHECK_U64(n, count);
+        record_abandon(r);
+    }
+    teardown();
+}
+
 void suite_sink(void)
 {
     test_run("sink/teardown-does-not-acknowledge", test_teardown_does_not_acknowledge);
+    test_run("sink/a-record-keeps-its-plain-mark", test_a_record_keeps_its_plain_mark);
     test_run("sink/teardown-does-not-acknowledge-what-was-set-aside",
              test_teardown_does_not_acknowledge_what_was_set_aside);
     test_run("sink/every-reason-exposed-from-the-start", test_every_reason_is_exposed_from_the_start);

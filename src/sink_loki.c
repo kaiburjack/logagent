@@ -923,11 +923,13 @@ static bool encode_entry(loki_sink *ls, const record *r)
          * repeat rather than on anything it promises. */
         record_field_iter it;
         log_field         f;
+        const bool        plain = r->keys_plain; /* label names already */
         for (record_fields_begin(r, &it); record_field_next(&it, &f);)
             /* Structured metadata is a string map like the labels above, so a
              * null has nowhere to go but into text. Left out instead. */
             if (!(ls->lift_nulls && log_field_is_null(f.val, f.val_len)) &&
-                !put_metadata(ls, f.key, f.key_len, f.val, f.val_len))
+                !(plain ? put_metadata_raw(ls, f.key, f.key_len, f.val, f.val_len)
+                        : put_metadata(ls, f.key, f.key_len, f.val, f.val_len)))
                 return false;
 
         /* Every fact that is *not* a stream label goes here instead, so that

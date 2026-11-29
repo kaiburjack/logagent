@@ -331,6 +331,30 @@ static int put_key(buf *b, const char *key, size_t len)
     return 0;
 }
 
+/* A plain name (record.keys_plain) is in the alphabet already: copied as the
+ * one or two words that cover it, or a byte at a time below four -- memcpy is
+ * a call, and for "thread" it costs what folding it did. */
+static int put_plain_key(buf *b, const char *key, size_t len)
+{
+    if (buf_reserve(b, len) != 0)
+        return -1;
+    char *out = b->p + b->len;
+    if (len >= 8 && len <= 16) {
+        memcpy(out, key, 8);
+        memcpy(out + len - 8, key + len - 8, 8);
+    } else if (len >= 4 && len < 8) {
+        memcpy(out, key, 4);
+        memcpy(out + len - 4, key + len - 4, 4);
+    } else if (len < 4) {
+        for (size_t i = 0; i < len; i++)
+            out[i] = key[i];
+    } else {
+        memcpy(out, key, len);
+    }
+    b->len += len;
+    return 0;
+}
+
 /* One "key":"value" pair, comma first. Every pair in a document has one,
  * because the identity block always opens with a field that is always known
  * -- so nothing downstream has to track whether it is first.
@@ -350,10 +374,11 @@ static int put_key(buf *b, const char *key, size_t len)
 /* And one whose name an application chose: `prefix` is the ECS parent it goes
  * under, or nothing when the sink was told to promote it. */
 static int put_lifted(buf *b, const char *prefix, size_t plen, const char *key, size_t klen,
-                      const char *val, size_t vlen, bool lift_nulls)
+                      bool plain, const char *val, size_t vlen, bool lift_nulls)
 {
     if (buf_puts_lit(b, ",\"") != 0 || buf_append(b, prefix, plen) != 0 ||
-        put_key(b, key, klen) != 0 || buf_puts_lit(b, "\":") != 0)
+        (plain ? put_plain_key(b, key, klen) : put_key(b, key, klen)) != 0 ||
+        buf_puts_lit(b, "\":") != 0)
         return -1;
 
     /* null, not the text of it. This is a document rather than a string map,
@@ -690,6 +715,7 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
     uint32_t seen_len[PARSE_MAX_FIELDS];
     unsigned nseen = 0;
 
+    const bool        plain = r->keys_plain;
     record_field_iter it;
     log_field         f;
     unsigned          idx = 0;
@@ -708,7 +734,7 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         const char *prefix  = promoted ? "" : "labels.";
         size_t      plen    = promoted ? 0 : sizeof("labels.") - 1;
         size_t      before  = b->len;
-        if (put_lifted(b, prefix, plen, f.key, f.key_len, f.val, vlen, es->lift_nulls) != 0)
+        if (put_lifted(b, prefix, plen, f.key, f.key_len, plain, f.val, vlen, es->lift_nulls) != 0)
             return -1;
 
         /* The name sits between the quotes put_lifted opened with, and

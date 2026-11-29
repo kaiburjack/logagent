@@ -1101,6 +1101,7 @@ static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e)
         f->key_len   = pl->ts_key_len;
         f->val       = pl->ts_val;
         f->val_len   = pl->ts_val_len;
+        pl->keys_plain = false; /* a name out of the line */
     } else if (pl->ts_key) {
         pl->lift_incomplete = true;
     }
@@ -1321,6 +1322,7 @@ bool pipeline_emit(void *ud, const entry *e)
         .joined      = e->joined,
         .msg_parsed  = msg_parsed,
         .lift_incomplete = pl.lift_incomplete,
+        .keys_plain  = pl.keys_plain,
         .line_count  = e->line_count,
         .fields      = pl.fields,
         .field_count = pl.field_count,

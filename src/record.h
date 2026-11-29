@@ -92,6 +92,22 @@ typedef struct {
     uint32_t    val_len;
 } log_field;
 
+/* A plain name: a lowercase letter, then lowercase letters, digits and
+ * underscores, at most RECORD_PLAIN_MAX bytes. Every sink takes one as it is
+ * -- a label name, a field name, valid UTF-8 -- so a record whose keys are all
+ * plain (record.keys_plain) has none of them looked at again. */
+static constexpr size_t RECORD_PLAIN_MAX = 64;
+
+static inline bool record_name_is_plain(const char *k, size_t len)
+{
+    if (len == 0 || len > RECORD_PLAIN_MAX || k[0] < 'a' || k[0] > 'z')
+        return false;
+    for (size_t i = 1; i < len; i++)
+        if (!((k[i] >= 'a' && k[i] <= 'z') || (k[i] >= '0' && k[i] <= '9') || k[i] == '_'))
+            return false;
+    return true;
+}
+
 typedef struct {
     uint32_t   refs;
     uint32_t   msg_len;
@@ -129,6 +145,10 @@ typedef struct {
     bool       msg_parsed;
     /* The fields are not the whole line: see parsed_line.lift_incomplete. */
     bool       lift_incomplete;
+    /* Every field's key is a plain name (record_name_is_plain): a line a text
+     * parser lifted under its own names (record_spec.keys_plain). In what
+     * was padding. */
+    bool       keys_plain;
     char       msg[];
 } record;
 
@@ -147,6 +167,9 @@ typedef struct {
     bool         joined;
     bool         msg_parsed;
     bool         lift_incomplete;
+    /* Every key in `fields` is a plain name, proven where it was written:
+     * parsed_line.keys_plain. False is always correct. */
+    bool         keys_plain;
     uint32_t     line_count;
 
     const log_field *fields;

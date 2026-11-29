@@ -721,6 +721,7 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair)
 
     record_field_iter it;
     log_field         f;
+    const bool        plain = r->keys_plain;
     record_fields_begin(r, &it);
     while (record_field_next(&it, &f)) {
         if (f.key_len == 0)
@@ -745,7 +746,12 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair)
             continue;
         }
 
-        if (put_attr(os, b, OTLP_F_ATTRIBUTES, f.key, f.key_len, f.val, f.val_len) != 0)
+        /* A plain name (record.keys_plain) is ASCII and short, and needs
+         * nothing done to it. */
+        int rc = plain
+                     ? put_named_attr(os, b, OTLP_F_ATTRIBUTES, f.key, f.key_len, f.val, f.val_len)
+                     : put_attr(os, b, OTLP_F_ATTRIBUTES, f.key, f.key_len, f.val, f.val_len);
+        if (rc != 0)
             return false;
     }
 

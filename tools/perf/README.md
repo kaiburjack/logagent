@@ -16,6 +16,11 @@ list, request bodies, build products -- goes to `data/`, which git ignores.
 - `cgsinks.sh <bin> <tag> [sinks] [formats]` -- SHAPE=gke to Loki,
   Elasticsearch and OTLP for both corpora; PROFILE=1 adds self cost per
   function.
+- `cgdiff.sh <bin a> <bin b> [n]` -- one shape (FORMAT, SINK, SHAPE pass
+  through) under both unstripped binaries, and the functions whose self cost
+  moved most. gzip's share of an Elasticsearch or OTLP run moves by a few
+  tenths of a per cent with where batches were cut; read the code's share
+  from the other lines.
 - `ddprof.sh <unstripped static bin> <tag>` -- the dev-node replica under
   callgrind, attributed by address.
 - `instr.py`, `lines.py` (self cost by source line, optionally of one
