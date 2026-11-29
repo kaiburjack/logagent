@@ -618,6 +618,13 @@ when `batch_timeout` has passed since its first record -- whichever comes
 first, so a busy node batches for throughput and an idle one still ships
 promptly.
 
+The push is compressed as it is encoded, and is never held whole
+uncompressed: a stream's entries go as StreamAdapters of about 16 KB each,
+every one carrying the stream's labels -- Loki appends them all to the one
+stream -- and every 64 KB of them is compressed and the buffer emptied. What
+the sink holds for a push is the compressed push and at most about 80 KB of
+protobuf.
+
 It also goes, whatever `batch_bytes` says, when the encoded push would reach
 `max_push_bytes`, 3 MB by default. Loki refuses a push larger than its gRPC
 message limit -- `server.grpc_server_max_recv_msg_size`, 4 MiB unless you
@@ -3086,16 +3093,17 @@ mostly free. Reads sized to what can be emitted do not make those blocks, so
 there is much less for either mechanism to hand back. Throughput is unaffected
 by either: nothing dropped, no retries, no read pauses.
 
-**Trimming the sink's batch buffers.** The Loki sink's protobuf and its snappy
-output grow to fit the largest batch sent, so one unusual batch -- a backlog
-drained at startup, or the queue emptying after Loki has been away -- would pin
-that size for the life of the process: 4 MB of address space each and 3.1 MB
-resident on a node whose steady-state batch needs 600 KB. They are trimmed to
-twice the batch actually sent after every push, so a spike decays over the
-following few rather than persisting. And a sink that has had nothing to send
-for five seconds returns them altogether: the last batch of a burst is as large
-as any, and a node that then falls quiet would otherwise hold it for as long as
-the quiet lasts. Every batching sink does both.
+**Trimming the sink's batch buffers.** A sink's request is compressed as it
+is encoded, so what grows with a batch is the compressed request -- and, for
+a sink sending uncompressed, the request itself. Left alone it grows to fit
+the largest batch sent, so one unusual batch -- a backlog drained at startup,
+or the queue emptying after the destination has been away -- would pin that
+size for the life of the process. It is trimmed to twice what recent pushes
+needed after every push, so a spike decays over the following few rather than
+persisting. And a sink that has had nothing to send for five seconds returns
+its buffers altogether, the compressor's window with them: the last batch of a
+burst is as large as any, and a node that then falls quiet would otherwise
+hold it for as long as the quiet lasts. Every batching sink does both.
 
 **A quiet file holds nothing for records.** A file's in-flight ring is made by
 its first record, grows towards `inflight_per_file` while its records wait on a

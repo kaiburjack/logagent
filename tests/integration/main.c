@@ -17356,6 +17356,82 @@ static bool loki_lines_by_stream(const char *body, size_t len, buf *out)
     return ok;
 }
 
+/* One stream far larger than the piece the sink encodes a stream in
+ * (LOKI_PIECE, 16 KB): it goes as several StreamAdapters with the same
+ * labels, in one push, every entry in the order it was written. The push is
+ * written into the compressor as it is encoded, and a stream is never held
+ * whole. */
+static void scenario_loki_a_large_stream_goes_in_pieces(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    enum { LINES = 600 };
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    for (int i = 0; i < LINES; i++) {
+        char msg[200];
+        snprintf(msg, sizeof(msg),
+                 "line %04d of a stream several pieces long, the same words over and over so "
+                 "that it compresses",
+                 i);
+        it_append_cri(log, TS, "stdout", "F", msg);
+    }
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", LINES, 15000));
+    unsigned long long pushes = 0;
+    it_metric(e.port, "logagent_loki_pushes_total{sink=\"loki\"}", &pushes);
+    CHECK_U64(pushes, 1);
+
+    static char body[1024 * 1024];
+    size_t      blen = it_stub_last_body(&stub, body, sizeof(body));
+    CHECK(blen > 0);
+
+    buf labels = BUF_INIT;
+    CHECK(loki_stream_labels(body, blen, &labels));
+    unsigned    adapters = 0, differ = 0;
+    const char *first    = labels.p;
+    size_t      first_len = first ? strcspn(first, "\n") : 0;
+    for (const char *at = labels.p; at && *at;) {
+        size_t n = strcspn(at, "\n");
+        adapters++;
+        differ += n != first_len || memcmp(at, first, n) != 0;
+        at += n + (at[n] == '\n');
+    }
+    CHECK(adapters >= 4);
+    CHECK_U64(differ, 0);
+
+    buf by = BUF_INIT;
+    CHECK(loki_lines_by_stream(body, blen, &by));
+    unsigned missing = 0;
+    for (const char *at = by.p; at && missing == 0;) {
+        for (int i = 0; i < LINES; i++) {
+            char want[24];
+            snprintf(want, sizeof(want), "\tline %04d ", i);
+            const char *hit = strstr(at, want);
+            if (!hit) {
+                missing++;
+                continue;
+            }
+            at = hit + strlen(want);
+        }
+        break;
+    }
+    CHECK_U64(missing, 0);
+
+    buf_free(&labels);
+    buf_free(&by);
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A field that is a label, in a file most of whose lines do not have it.
  * The stream of the line before is the stream of this one only while
  * neither carries the field: a line that has it goes to the stream its
@@ -22014,6 +22090,7 @@ int main(int argc, char **argv)
              scenario_restart_drains_a_file_rotated_while_down);
     test_run("restart reads a file rotated twice while down",
              scenario_restart_reads_a_file_rotated_twice_while_down);
+    test_run("loki a large stream goes in pieces", scenario_loki_a_large_stream_goes_in_pieces);
     test_run("loki label set too long", scenario_loki_label_set_too_long);
     test_run("filter stops a live file", scenario_filter_stops_a_live_file);
     test_run("reload keeps borrowed config alive", scenario_reload_keeps_borrowed_config_alive);

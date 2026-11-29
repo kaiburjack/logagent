@@ -108,9 +108,10 @@ typedef enum {
 } loki_state;
 
 typedef struct {
-    char   labels[LOKI_LABELS_MAX];
-    size_t labels_len;
-    int    head, tail; /* indices into recs[], singly linked through next[] */
+    char     labels[LOKI_LABELS_MAX];
+    size_t   labels_len;
+    int      head, tail; /* indices into recs[], singly linked through next[] */
+    uint64_t est;        /* what its entries were admitted at, together */
 } loki_stream;
 
 typedef struct {
@@ -206,9 +207,22 @@ typedef struct {
     uint32_t      memo_serial;
     int           memo_idx;
 
-    buf        raw;    /* the protobuf */
-    buf        packed; /* snappy of the above; borrowed by http while in flight */
-    buf_recent pushed; /* raw's length in the last pushes */
+    /* The push as it goes on the wire. The protobuf is written into `raw` and
+     * compressed from there into `packed` a block at a time, `raw` emptied
+     * each time, so it is never held whole uncompressed. `packed` is borrowed
+     * by http while in flight and kept across a retry, which sends it again. */
+    snappy_stream  sn;
+    buf            raw;
+    size_t         raw_most;   /* the most `raw` held at once, this push */
+    buf_recent     raw_held;   /* raw_most in the last pushes */
+    buf            packed;
+    size_t         raw_len;    /* the push's length uncompressed */
+    /* What the last push came to against what its records were admitted at,
+     * in 1024ths: how much to make of an estimate when guessing how long a
+     * piece will be (see piece_open). */
+    uint32_t       fit;
+    buf_recent     pushed;     /* packed's length in the last pushes */
+    buf_recent     raw_recent; /* raw_len in the last pushes */
 
     uint32_t    attempt;
     uint64_t    sent_at;     /* when the in-flight push left, for its round trip */
@@ -501,6 +515,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
     memcpy(st->labels, labels, len + 1);
     st->labels_len = len;
     st->head = st->tail = -1;
+    st->est             = 0;
     /* A stream's label set is written once per push, and counts once. */
     ls->est_bytes += len + 8;
     ls->label_bytes += len + 8;
@@ -527,6 +542,7 @@ static void batch_append(loki_sink *ls, record *r, int si, uint32_t est)
     else
         ls->next[st->tail] = (int)i;
     st->tail = (int)i;
+    st->est += est;
 
     ls->rec_bytes += record_footprint(r);
     ls->est_bytes += est;
@@ -552,7 +568,6 @@ static void batch_release(loki_sink *ls)
      * address with the same inode number, and would inherit the old pod's
      * identity metadata. Forget it, as the ES sink does. */
     ls->id_src       = nullptr;
-    buf_reset(&ls->raw);
     buf_reset(&ls->packed);
 }
 
@@ -604,7 +619,6 @@ static void batch_settle(loki_sink *ls, uint32_t n)
     ls->memo_src   = nullptr;
     ls->memo_idx   = -1;
     ls->id_src     = nullptr; /* as in batch_release: a release may free a source */
-    buf_reset(&ls->raw);
     buf_reset(&ls->packed);
 }
 
@@ -959,32 +973,109 @@ static bool encode_entry(loki_sink *ls, const record *r)
     return (big ? pb_end_big(&ls->raw, e) : pb_end(&ls->raw, e)) == 0;
 }
 
+/* How much of a stream's entries go out as one StreamAdapter of their own. A
+ * push may name the same label set in any number of them -- Loki appends each
+ * to the one stream -- so a stream of thousands of entries goes as several,
+ * each repeating its labels, a hundred bytes or so against sixteen kilobytes,
+ * and none of it is ever held whole. */
+static constexpr size_t LOKI_PIECE = (size_t)16 << 10;
+
+/* A StreamAdapter begun: its tag, room for its length, and its labels. The
+ * length is not known until the entries are written, so the room is a guess,
+ * from `left`, what the stream's entries still to come were admitted at:
+ * scaled by how the last push came out against its own (ls->fit), and no more
+ * than a piece. piece_close() settles it. */
+static bool piece_open(loki_sink *ls, const loki_stream *st, uint64_t left, size_t *start,
+                       unsigned *width)
+{
+    buf     *w      = &ls->raw;
+    size_t   labels = 1 + pb_varint_size(st->labels_len) + st->labels_len;
+    uint64_t expect = left * ls->fit / 1024;
+    *width = (unsigned)pb_varint_size(labels + (expect < LOKI_PIECE ? expect : LOKI_PIECE));
+    *start        = w->len;
+    if (buf_reserve(w, 1 + *width + labels) != 0)
+        return false;
+    char *p = w->p + w->len;
+    *p++    = (char)((PB_PUSH_STREAMS << 3) | PB_WIRE_LEN);
+    p += *width;
+    *p++ = (char)((PB_STREAM_LABELS << 3) | PB_WIRE_LEN);
+    p += pb_varint_put(p, st->labels_len);
+    memcpy(p, st->labels, st->labels_len);
+    w->len += 1 + *width + labels;
+    return true;
+}
+
+/* The StreamAdapter's length written into its room, and the piece given to
+ * the stream. Estimates are generous, so a guess is now and then a byte too
+ * wide -- a stream whose entries come to just under 128 bytes or 16 KB -- and
+ * the entries then move down by it: the one copy this path makes. */
+static bool piece_close(loki_sink *ls, size_t start, unsigned width)
+{
+    buf     *w       = &ls->raw;
+    size_t   body_at = start + 1 + width;
+    size_t   body    = w->len - body_at;
+    unsigned need    = (unsigned)pb_varint_size(body);
+    if (need != width) {
+        if (need > width && buf_reserve(w, need - width) != 0)
+            return false;
+        memmove(w->p + start + 1 + need, w->p + body_at, body);
+        w->len = start + 1 + need + body;
+    }
+    pb_varint_put(w->p + start + 1, body);
+    ls->raw_len += w->len - start;
+    if (w->len > ls->raw_most)
+        ls->raw_most = w->len;
+    return snappy_stream_take(&ls->sn, &ls->packed, w) == 0;
+}
+
 /* Encodes the first send_count records of the batch. A stream's entries are
  * threaded in arrival order, so each list is walked until it reaches the
  * cut, and a stream that starts past it is left out altogether. */
 static bool encode_push(loki_sink *ls)
 {
+    buf_reset(&ls->packed);
+    ls->raw_len    = 0;
+    uint64_t total = ls->label_bytes;
+    for (uint32_t i = 0; i < ls->send_count; i++)
+        total += ls->est[i];
     buf_reset(&ls->raw);
+    ls->raw_most = 0;
+    if (snappy_stream_begin(&ls->sn, &ls->packed, (size_t)total) != 0)
+        return false;
 
     for (uint32_t si = 0; si < ls->stream_count; si++) {
         loki_stream *st = &ls->streams[si];
-        size_t       m;
-
         if (st->head < 0 || (uint32_t)st->head >= ls->send_count)
             continue;
-        if (pb_begin(&ls->raw, PB_PUSH_STREAMS, &m) != 0)
+        /* What the stream's entries were admitted at, and so about what they
+         * come to; less, as they are written. A push the ceiling cut to a
+         * prefix of the batch carries fewer of them than that, and a piece's
+         * length guessed from it is then a byte wide at most. */
+        uint64_t left = st->est;
+
+        size_t   start;
+        unsigned width;
+        if (!piece_open(ls, st, left, &start, &width))
             return false;
-        if (pb_bytes(&ls->raw, PB_STREAM_LABELS, st->labels, st->labels_len) != 0)
-            return false;
-        for (int i = st->head; i >= 0 && (uint32_t)i < ls->send_count; i = ls->next[i])
+        for (int i = st->head; i >= 0 && (uint32_t)i < ls->send_count; i = ls->next[i]) {
             if (!encode_entry(ls, ls->recs[i]))
                 return false;
-        if (pb_end(&ls->raw, m) != 0)
+            left    = left > ls->est[i] ? left - ls->est[i] : 0;
+            int nx  = ls->next[i];
+            if (nx >= 0 && (uint32_t)nx < ls->send_count &&
+                ls->raw.len - (start + 1 + width) >= LOKI_PIECE &&
+                (!piece_close(ls, start, width) ||
+                 !piece_open(ls, st, left, &start, &width)))
+                return false;
+        }
+        if (!piece_close(ls, start, width))
             return false;
     }
-
-    buf_reset(&ls->packed);
-    return snappy_compress(&ls->packed, ls->raw.p, ls->raw.len) == 0;
+    if (total) {
+        uint64_t fit = (uint64_t)ls->raw_len * 1024 / total;
+        ls->fit      = fit < 64 ? 64 : fit > 1024 ? 1024 : (uint32_t)fit;
+    }
+    return snappy_stream_end(&ls->sn, &ls->packed, &ls->raw) == 0;
 }
 
 /* Decides what the next push carries and encodes it: the longest prefix of
@@ -1034,7 +1125,7 @@ static void send_batch(loki_sink *ls, uint64_t now_ms)
     ls->state    = LOKI_INFLIGHT;
     ls->sent_at  = now_ms;
     log_debug("sink %s: pushing %u of %u record(s), %zu byte(s) -> %zu compressed",
-              ls->base.name, ls->send_count, ls->rec_count, ls->raw.len, ls->packed.len);
+              ls->base.name, ls->send_count, ls->rec_count, ls->raw_len, ls->packed.len);
     /* Wake up while the request is outstanding so http_tick() can enforce its
      * own deadline even if the server never says anything at all. */
     arm_timer(ls, 1000);
@@ -1163,16 +1254,15 @@ static void loki_done(void *ud, const http_response *r)
             log_info("sink %s: recovered after %u attempt(s), %u record(s) delivered",
                      ls->base.name, ls->attempt, ls->send_count);
 
-        /* The room each buffer keeps, measured before the release below,
-         * which resets both: measured after, it is zero, and a keep of zero
-         * frees. Both follow the largest of the last few pushes (see
-         * buf_recent). The compressed copy keeps twice what snappy reserves
-         * for that much, not twice what it wrote: the reserve is the worst
-         * case, a sixth more than the body, and log lines compressing three
-         * or four to one leave most of it unwritten. */
-        size_t most        = buf_recent_most(&ls->pushed, ls->raw.len);
-        size_t raw_keep    = 2 * most;
-        size_t packed_keep = 2 * snappy_max_compressed_len(most);
+        /* The room `packed` keeps, measured before the release below, which
+         * resets it: measured after, it is zero, and a keep of zero frees. It
+         * follows the largest of the last few pushes (see buf_recent), and is
+         * twice what was asked of it, because a buffer grows by doubling to
+         * the first power of two that holds that: what went out, and the room
+         * the stream asks for past it (snappy_stream_slack). */
+        size_t most = buf_recent_most(&ls->pushed, ls->packed.len) +
+                      snappy_stream_slack(buf_recent_most(&ls->raw_recent, ls->raw_len));
+        size_t held = buf_recent_most(&ls->raw_held, ls->raw_most);
 
         /* The push, which is the batch unless the ceiling cut it; what it
          * did not cover leads the next one. Dropping the last reference is
@@ -1180,27 +1270,24 @@ static void loki_done(void *ud, const http_response *r)
          * lets the checkpoint move. */
         batch_settle(ls, ls->send_count);
 
-        /* These two are the largest allocations the agent makes, and left to
-         * themselves they only grow. One unusually large batch -- a backlog
-         * drained at startup, or the queue emptying after Loki has been away --
-         * doubles them to fit it: 4 MB of address space each and 3.1 MB
-         * resident on a node whose steady-state batch needs about 600 KB.
-         *
-         * So each keeps the room the recent pushes needed and returns the
-         * rest. A buffer returned is mapped again by the next push that needs
-         * it and faulted in a page at a time, which is why the keep follows
-         * the recent pushes rather than the last one; a spike is still
-         * forgotten a few pushes on, rather than pinning the memory for the
-         * life of the process.
+        /* Left to itself `packed` only grows: one unusually large batch -- a
+         * backlog drained at startup, or the queue emptying after Loki has
+         * been away -- doubles it to fit, and it would stay that size. So it
+         * keeps the room the recent pushes needed and returns the rest. A
+         * buffer returned is mapped again by the next push that needs it and
+         * faulted in a page at a time, which is why the keep follows the
+         * recent pushes rather than the last one; a spike is still forgotten
+         * a few pushes on, rather than pinning the memory for the life of the
+         * process.
          *
          * Only on this path. The retry path below sends `packed` again, and a
          * buffer freed underneath a retry would be sending freed memory. Here
          * the exchange is over -- http clears its borrow of the body before
-         * calling this back -- so both buffers are ours again. */
-        buf_reset(&ls->raw);
+         * calling this back -- so it is ours again. */
         buf_reset(&ls->packed);
-        buf_shrink(&ls->raw, raw_keep);
-        buf_shrink(&ls->packed, packed_keep);
+        buf_reset(&ls->raw);
+        buf_shrink(&ls->packed, 2 * most);
+        buf_shrink(&ls->raw, 2 * held);
 
         ls->state           = LOKI_IDLE;
         ls->attempt         = 0;
@@ -1278,7 +1365,7 @@ static void loki_done(void *ud, const http_response *r)
         if (limit)
             ls->max_push_said = limit;
         ls->last_refusal_ms = now;
-        uint64_t push       = ls->raw.len;
+        uint64_t push       = ls->raw_len;
         uint64_t was   = ls->max_push_bytes;
         uint64_t next  = limit ? limit - limit / 4 : push / 2;
         if (next >= push)
@@ -1641,6 +1728,7 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
     ls->sidx = calloc(sc->batch_entries, sizeof(*ls->sidx));
     if (!ls->recs || !ls->next || !ls->est || !ls->sidx)
         goto fail;
+    ls->fit = 1024;
 
     http_config hcfg = {
         .host               = host,

@@ -193,7 +193,23 @@ static char *emit_copy(char *op, size_t offset, size_t len)
     return emit_copy64(op, offset, len);
 }
 
-static char *compress_block(char *op, const char *base, size_t n, uint16_t *table, uint32_t shift)
+/* The farthest back a copy reaches: its two-byte form's offset. Also the
+ * mask a position is kept to in the table, below. */
+static constexpr size_t SN_MAX_OFFSET = 65535u;
+static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than a power of two");
+
+/* `far` is for a region longer than a block, which a stream compresses whole
+ * (see SN_RUN_AT). The table holds positions modulo 65536 either way, and
+ * `far` reads a candidate as that far back, modulo 65536 -- never further than
+ * a two-byte offset reaches. In a block it is the position the table names;
+ * past one, an entry older than that is read as some position within reach
+ * instead, which the four bytes compared next either bear out, as a match as
+ * good as any, or not. Only a distance of nothing is no candidate at all.
+ * Inlined into both callers, so a block of the one-shot pays nothing for
+ * it. */
+[[gnu::always_inline]] static inline char *compress_block(char *op, const char *base, size_t n,
+                                                          uint16_t *table, uint32_t shift,
+                                                          bool far)
 {
     const char *ip        = base;
     const char *next_emit = base;
@@ -223,9 +239,10 @@ static char *compress_block(char *op, const char *base, size_t n, uint16_t *tabl
                 if (next_ip > ip_limit)
                     goto remainder;
                 next_hash = hash4(load32(next_ip), shift);
-                candidate = base + table[h];
-                table[h]  = (uint16_t)(ip - base);
-            } while (load32(ip) != load32(candidate));
+                uint32_t at = (uint32_t)(ip - base);
+                candidate   = far ? ip - ((at - table[h]) & SN_MAX_OFFSET) : base + table[h];
+                table[h]    = (uint16_t)at;
+            } while ((far && candidate == ip) || load32(ip) != load32(candidate));
 
             op = emit_literal(op, next_emit, (size_t)(ip - next_emit), true);
 
@@ -244,9 +261,10 @@ static char *compress_block(char *op, const char *base, size_t n, uint16_t *tabl
 
                 table[hash4(load32(ip - 1), shift)] = (uint16_t)(ip - 1 - base);
                 uint32_t cur = hash4(load32(ip), shift);
-                candidate    = base + table[cur];
-                table[cur]   = (uint16_t)(ip - base);
-            } while (load32(ip) == load32(candidate));
+                uint32_t at  = (uint32_t)(ip - base);
+                candidate    = far ? ip - ((at - table[cur]) & SN_MAX_OFFSET) : base + table[cur];
+                table[cur]   = (uint16_t)at;
+            } while (!(far && candidate == ip) && load32(ip) == load32(candidate));
 
             next_hash = hash4(load32(++ip), shift);
         }
@@ -283,9 +301,97 @@ int snappy_compress(buf *out, const char *in, size_t n)
             bits++;
         memset(table, 0, ((size_t)1 << bits) * sizeof(table[0]));
 
-        op = compress_block(op, in + off, len, table, 32 - bits);
+        op = compress_block(op, in + off, len, table, 32 - bits, false);
     }
 
     out->len = (size_t)(op - out->p);
     return 0;
+}
+
+/* -------------------------------------------------------------- stream -- */
+
+/* A stream compresses from the caller's own buffer, once a block's worth has
+ * been written to it, and empties it; nothing of one run is named by the
+ * next, so a stream keeps no history and owns no buffer.
+ *
+ * What is there goes as one region, a block and up to a piece -- the
+ * format's blocks are only an encoder's, and what a decoder holds a copy to
+ * is its offset, which `far` keeps inside sixteen bits. A run is never
+ * shorter than one of the one-shot's blocks, and given a quarter-block at a
+ * time it is exactly one, which makes the stream the one-shot byte for byte. */
+static constexpr size_t SN_RUN_AT = SN_BLOCK;
+
+static unsigned varint_width(uint64_t v)
+{
+    unsigned n = 1;
+    while (v >= 0x80) {
+        v >>= 7;
+        n++;
+    }
+    return n;
+}
+
+int snappy_stream_begin(snappy_stream *ss, buf *out, size_t hint)
+{
+    /* The length the format begins with, which is the whole input's: room
+     * for as many bytes as `hint` takes, settled at the end, where a guess
+     * of the wrong width moves what was written by the difference. */
+    ss->width = varint_width(hint);
+    ss->at    = out->len;
+    ss->total = 0;
+    if (buf_reserve(out, ss->width) != 0)
+        return -1;
+    memset(out->p + out->len, 0, ss->width);
+    out->len += ss->width;
+    return 0;
+}
+
+/* All of `in`, as one region, and `in` emptied. */
+static int stream_run(snappy_stream *ss, buf *out, buf *in)
+{
+    size_t n = in->len;
+    if (n == 0)
+        return 0;
+    if (buf_reserve(out, snappy_max_compressed_len(n)) != 0)
+        return -1;
+    uint16_t table[1u << SN_MAX_HASH_BITS];
+    uint32_t bits = SN_MIN_HASH_BITS;
+    while (bits < SN_MAX_HASH_BITS && ((size_t)1 << bits) < n)
+        bits++;
+    memset(table, 0, ((size_t)1 << bits) * sizeof(table[0]));
+    char *op = compress_block(out->p + out->len, in->p, n, table, 32 - bits, true);
+    out->len = (size_t)(op - out->p);
+    ss->total += n;
+    in->len = 0;
+    return 0;
+}
+
+int snappy_stream_take(snappy_stream *ss, buf *out, buf *in)
+{
+    return in->len >= SN_RUN_AT ? stream_run(ss, out, in) : 0;
+}
+
+int snappy_stream_end(snappy_stream *ss, buf *out, buf *in)
+{
+    if (stream_run(ss, out, in) != 0)
+        return -1;
+    unsigned need = varint_width(ss->total);
+    if (need != ss->width) {
+        if (need > ss->width && buf_reserve(out, need - ss->width) != 0)
+            return -1;
+        char *from = out->p + ss->at + ss->width;
+        memmove(out->p + ss->at + need, from, (size_t)(out->p + out->len - from));
+        out->len = out->len + need - ss->width;
+    }
+    put_varint(out->p + ss->at, (size_t)ss->total);
+    return 0;
+}
+
+size_t snappy_stream_slack(size_t n)
+{
+    /* stream_run's reserve, past what it writes: the worst case of the most
+     * it compresses at once, which pieces under a quarter of a block keep to
+     * a block and a quarter -- and the length's widening. */
+    size_t m = n < SN_BLOCK + SN_BLOCK / 4 ? n : SN_BLOCK + SN_BLOCK / 4;
+    return snappy_max_compressed_len(m) + 5;
 }

@@ -4,7 +4,7 @@
  * BENCH_SNAPPY=1 times snappy_compress instead, the Loki sink's codec, and
  * BENCH_LZ4=1 lz4_compress, the OTLP sink's other one. BENCH_STREAM=1 times
  * gzip's or lz4's stream instead, fed 16 KB at a time as the OTLP sink feeds
- * it, against a tree that has one (run.sh says).
+ * it, or snappy's, against a tree that has one (run.sh says).
  *   bench <rounds> <body>...                                               */
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,7 +56,12 @@ int main(int argc, char **argv)
     bool        stream = st && *st;
 #ifdef BENCH_HAVE_STREAM
     lz4_ctx *lz = lz4_new();
-#else
+#endif
+#ifdef BENCH_HAVE_SNAPPY_STREAM
+    snappy_stream sns;
+    buf           sn_in = BUF_INIT;
+#endif
+#ifndef BENCH_HAVE_STREAM
     if (stream) {
         fprintf(stderr, "this tree has no stream to time\n");
         return 2;
@@ -79,6 +84,21 @@ int main(int argc, char **argv)
             double t0 = now_us();
             if (stream) {
 #ifdef BENCH_HAVE_STREAM
+#ifdef BENCH_HAVE_SNAPPY_STREAM
+                if (snappy) {
+                    if (snappy_stream_begin(&sns, &out, n) != 0)
+                        return 1;
+                    for (size_t at = 0; at < n; at += 16384) {
+                        size_t take = n - at < 16384 ? n - at : 16384;
+                        if (buf_append(&sn_in, in + at, take) != 0 ||
+                            snappy_stream_take(&sns, &out, &sn_in) != 0)
+                            return 1;
+                    }
+                    if (snappy_stream_end(&sns, &out, &sn_in) != 0)
+                        return 1;
+                    goto timed;
+                }
+#endif
                 if ((lz4 ? lz4_stream_begin(lz, &out, n) : gzip_stream_begin(gz, &out, n)) != 0)
                     return 1;
                 for (size_t at = 0; at < n; at += 16384) {
@@ -95,6 +115,9 @@ int main(int argc, char **argv)
                                  : gzip_compress(gz, &out, in, n)) != 0) {
                 return 1;
             }
+#ifdef BENCH_HAVE_SNAPPY_STREAM
+        timed:;
+#endif
             double t1 = now_us();
             sink ^= gzip_crc32(in, n);
             double t2 = now_us();

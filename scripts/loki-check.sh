@@ -53,8 +53,11 @@ trap cleanup EXIT
 
 mkdir -p "$ROOT/pods/${NS}_api-0_${UID_A}/api"
 mkdir -p "$ROOT/pods/${NS}_worker-0_${UID_A}/worker"
+mkdir -p "$ROOT/pods/${NS}_bulk-0_${UID_A}/bulk"
 API="$ROOT/pods/${NS}_api-0_${UID_A}/api/0.log"
 WRK="$ROOT/pods/${NS}_worker-0_${UID_A}/worker/0.log"
+BULK="$ROOT/pods/${NS}_bulk-0_${UID_A}/bulk/0.log"
+BULK_LINES=600
 
 ts() { date -u +%Y-%m-%dT%H:%M:%S.%N | sed 's/\(\.[0-9]\{9\}\).*/\1Z/'; }
 
@@ -102,6 +105,21 @@ YAML
     printf '%s stdout F after the trace\n' "$(ts)"
 } > "$WRK"
 
+# A stream far longer than the piece the sink writes a stream in, so that it
+# goes as several StreamAdapters with the same labels in one push: Loki has to
+# put every one of them in the one stream.
+python3 - "$BULK" "$BULK_LINES" <<'PY'
+import sys, time
+path, n = sys.argv[1], int(sys.argv[2])
+base = time.time() - 60
+with open(path, "w") as f:
+    for i in range(n):
+        t = base + i / 1000
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%09dZ" % int((t % 1) * 1e9)
+        f.write("%s stdout F bulk line %04d, the same words over and over so that it compresses\n" % (stamp, i))
+PY
+WANT=$((6 + BULK_LINES))
+
 # --- run -------------------------------------------------------------------
 
 echo "loki-check: namespace $NS -> $LOKI"
@@ -119,13 +137,13 @@ i=0
 while [ "$i" -lt 100 ]; do
     sent=$(curl -s "http://$ADDR/metrics" 2>/dev/null |
         sed -n 's/^logagent_sink_sent_total{[^}]*sink="loki"[^}]*} \([0-9]*\)$/\1/p')
-    [ -n "$sent" ] && [ "$sent" -ge 6 ] && break
+    [ -n "$sent" ] && [ "$sent" -ge "$WANT" ] && break
     i=$((i + 1))
     sleep 0.1
 done
 
-check "records acknowledged by Loki" "$sent" "6"
-if [ "$sent" != "6" ]; then
+check "records acknowledged by Loki" "$sent" "$WANT"
+if [ "$sent" != "$WANT" ]; then
     echo "--- agent log ---"
     tail -30 "$ROOT/agent.log"
 fi
@@ -153,7 +171,7 @@ while [ "$i" -lt 60 ]; do
         --data-urlencode "query={namespace=\"$NS\"}" \
         --data-urlencode "start=$((now - 600))000000000" \
         --data-urlencode "end=$((now + 60))000000000" \
-        --data-urlencode "limit=100")
+        --data-urlencode "limit=1000")
     printf '%s' "$body" | grep -q '"values":\[\[' && break
     i=$((i + 1))
     sleep 0.1
@@ -174,7 +192,11 @@ PY
 
 parsed=$(cat "$ROOT/parsed")
 entries=$(grep -c '^ENTRY' "$ROOT/parsed" || true)
-check "entries returned by Loki" "$entries" "6"
+check "entries returned by Loki" "$entries" "$WANT"
+bulk=$(grep '"pod": "bulk-0"' "$ROOT/parsed" | sed -n 's/.*"line": "bulk line \([0-9]*\),.*/\1/p' | sort -u | wc -l | tr -d ' ')
+check "a stream in pieces came back whole" "$bulk" "$BULK_LINES"
+bstreams=$(grep -c '"pod": "bulk-0"' "$ROOT/parsed" | tr -d ' ')
+check "and every entry of it once" "$bstreams" "$BULK_LINES"
 
 has "the plain line came back"      "$parsed" "plain line one"
 has "the stderr line came back"     "$parsed" "written to stderr"
