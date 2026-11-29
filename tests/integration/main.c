@@ -19236,6 +19236,91 @@ static void scenario_otlp_lz4(void)
     free(log);
 }
 
+/* One pod's batch far larger than the piece the sink encodes a group in
+ * (OTLP_PIECE_*, 24 to 48 KB): it goes as several ResourceLogs, each with the
+ * pod's Resource and the records in the order they were written, in one
+ * request -- gzip, lz4 or as it is. The request is compressed as it is
+ * encoded, and a group is never held whole. */
+static void otlp_big_group(const char *compression)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+
+    enum { LINES = 1000 };
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    for (int i = 0; i < LINES; i++) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "line %04d of a pod that logs a great deal, the same words over "
+                                   "and over, so that it compresses",
+                 i);
+        it_append_cri(log, TS, "stdout", "F", msg);
+    }
+    char extra[160];
+    snprintf(extra, sizeof(extra),
+             "    batch_timeout: 2s\n    batch_entries: %d\n    compression: %s\n", LINES,
+             compression);
+    otlp_config(&e, port, extra);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", LINES, 15000));
+    CHECK(it_wait_metric(e.port, "logagent_otlp_exports_total{sink=\"otlp\"}", 1, 5000));
+    CHECK(!it_wait_metric(e.port, "logagent_otlp_exports_total{sink=\"otlp\"}", 2, 300));
+
+    bool read = strcmp(compression, "lz4") == 0 ? ot_last_request_lz4(&stub)
+                                                : ot_last_request(&stub, strcmp(compression, "gzip") == 0);
+    CHECK(read);
+    if (read) {
+        unsigned groups = ot_group_count(), seen = 0, out_of_order = 0, foreign = 0;
+        /* A quarter of a megabyte of records is several pieces at any
+         * codec's size. */
+        CHECK(groups >= 4);
+        for (unsigned g = 0; g < groups; g++) {
+            pb_field resource, scope_logs, f, rec, text;
+            CHECK(ot_group(g, &resource, &scope_logs));
+            if (!ot_attr(resource.data, resource.len, OT_RES_ATTRS, "k8s.pod.name", &f) ||
+                !pb_str_is(&f, "api-0"))
+                foreign++;
+            unsigned n = ot_record_count(&scope_logs);
+            CHECK(n > 0);
+            for (unsigned i = 0; i < n; i++, seen++) {
+                char want[16];
+                snprintf(want, sizeof(want), "line %04u ", seen);
+                if (!ot_record(&scope_logs, i, &rec) || !ot_body(&rec, &text) ||
+                    text.len < strlen(want) || memcmp(text.data, want, strlen(want)) != 0)
+                    out_of_order++;
+            }
+        }
+        CHECK_U64(seen, LINES);
+        CHECK_U64(out_of_order, 0);
+        CHECK_U64(foreign, 0);
+    }
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+}
+
+static void scenario_otlp_big_group_gzip(void)
+{
+    otlp_big_group("gzip");
+}
+
+static void scenario_otlp_big_group_lz4(void)
+{
+    otlp_big_group("lz4");
+}
+
+static void scenario_otlp_big_group_none(void)
+{
+    otlp_big_group("none");
+}
+
 /* A lifted trace id becomes the typed field, which is what makes a log line
  * clickable from a trace. One that is not a trace id stays an attribute. */
 static void scenario_otlp_trace_ids(void)
@@ -21889,6 +21974,9 @@ int main(int argc, char **argv)
              scenario_otlp_repairs_a_bad_byte_wherever_it_stands);
     test_run("otlp sink gzips", scenario_otlp_gzip);
     test_run("otlp sink lz4", scenario_otlp_lz4);
+    test_run("otlp sink big group, gzip", scenario_otlp_big_group_gzip);
+    test_run("otlp sink big group, lz4", scenario_otlp_big_group_lz4);
+    test_run("otlp sink big group, none", scenario_otlp_big_group_none);
     test_run("otlp sink promotes trace ids", scenario_otlp_trace_ids);
     test_run("otlp sink body message", scenario_otlp_body_message);
     test_run("cloud logging lifts the structured-logging members",

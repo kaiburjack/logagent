@@ -1,6 +1,7 @@
 #include "lz4.h"
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "util.h"
@@ -166,7 +167,18 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
     return op + lit_len;
 }
 
-static char *compress_block(char *op, const char *base, size_t n, uint32_t *table, uint32_t shift)
+/* The block of n bytes at `base`, which sits in `win`: win[i] is stream
+ * position win_base + i, and the table holds stream positions. A match may
+ * name any byte from `lo` on -- the block itself when blocks are independent,
+ * the stream's last 64 KB when they are linked -- and goes back at most
+ * LZ_MAX_DISTANCE. The end rules are the block's own.
+ *
+ * Inlined into both callers, so that an independent block -- the window its
+ * own start, at position nothing -- pays nothing for the stream's arithmetic. */
+[[gnu::always_inline]] static inline char *compress_block(char *op, const char *win,
+                                                          uint64_t win_base, const char *base,
+                                                          size_t n, const char *lo,
+                                                          uint32_t *table, uint32_t shift)
 {
     const char *anchor = base;
     const char *iend   = base + n;
@@ -178,6 +190,9 @@ static char *compress_block(char *op, const char *base, size_t n, uint32_t *tabl
     const char *mflimit    = iend - LZ_MF_LIMIT;
     const char *matchlimit = iend - LZ_LAST_LITERALS;
     const char *ip         = base + 1;
+#define POS(x) ((uint32_t)((uint64_t)((x) - win) + win_base))
+#define PTR(t) (win + (size_t)((uint64_t)(t) - win_base))
+    const uint32_t lo_pos = POS(lo);
 
     for (;;) {
         /* The next match: every position while they come, and further apart
@@ -188,17 +203,21 @@ static char *compress_block(char *op, const char *base, size_t n, uint32_t *tabl
         for (;;) {
             if (ip > mflimit)
                 return emit_last(op, anchor, (size_t)(iend - anchor));
-            uint32_t h = hash4(load32(ip), shift);
-            cand       = base + table[h];
-            table[h]   = (uint32_t)(ip - base);
-            if (cand < ip && (size_t)(ip - cand) <= LZ_MAX_DISTANCE && load32(cand) == load32(ip))
-                break;
+            uint32_t h  = hash4(load32(ip), shift);
+            uint32_t t  = table[h];
+            uint32_t at = POS(ip);
+            table[h]    = at;
+            if (t >= lo_pos && t < at && at - t <= LZ_MAX_DISTANCE) {
+                cand = PTR(t);
+                if (load32(cand) == load32(ip))
+                    break;
+            }
             ip += tries++ >> 6;
         }
 
         /* Back over the literals as far as the two still agree: the hash found
          * the match where it found it, not where it begins. */
-        while (ip > anchor && cand > base && ip[-1] == cand[-1]) {
+        while (ip > anchor && cand > lo && ip[-1] == cand[-1]) {
             ip--;
             cand--;
         }
@@ -216,16 +235,21 @@ static char *compress_block(char *op, const char *base, size_t n, uint32_t *tabl
             /* Two back from here goes in too, and the next position is asked at
              * once: a record's structure repeats a field at a time, and a match
              * that follows a match needs no literals between them. */
-            table[hash4(load32(ip - 2), shift)] = (uint32_t)(ip - 2 - base);
+            table[hash4(load32(ip - 2), shift)] = POS(ip - 2);
             uint32_t h                          = hash4(load32(ip), shift);
-            cand                                = base + table[h];
-            table[h]                            = (uint32_t)(ip - base);
-            if (!(cand < ip && (size_t)(ip - cand) <= LZ_MAX_DISTANCE &&
-                  load32(cand) == load32(ip)))
+            uint32_t t                          = table[h];
+            uint32_t at                         = POS(ip);
+            table[h]                            = at;
+            if (!(t >= lo_pos && t < at && at - t <= LZ_MAX_DISTANCE))
+                break;
+            cand = PTR(t);
+            if (load32(cand) != load32(ip))
                 break;
         }
         ip++;
     }
+#undef POS
+#undef PTR
 }
 
 size_t lz4_max_compressed_len(size_t n)
@@ -267,7 +291,8 @@ int lz4_compress(buf *out, const char *in, size_t n)
 
         char  *size_at = op;
         char  *data    = op + 4;
-        char  *end     = compress_block(data, in + off, len, table, 32 - bits);
+        const char *blk = in + off;
+        char       *end = compress_block(data, blk, 0, blk, len, blk, table, 32 - bits);
         size_t packed  = (size_t)(end - data);
         if (packed >= len) {
             /* Nothing gained: the block goes as it is, which the size says. */
@@ -284,4 +309,149 @@ int lz4_compress(buf *out, const char *in, size_t n)
     op += 4;
     out->len = (size_t)(op - out->p);
     return 0;
+}
+
+/* -------------------------------------------------------------- stream -- */
+
+/* A stream's blocks: linked, so a match may name the 64 KB before the block
+ * it is in, and 64 KB each, the most a linked block's descriptor here allows.
+ * The window is the 64 KB a match can reach back to, a block of what has
+ * arrived since, and a block's room to take more in: 192 KB, which a slide
+ * moves about as much of as it makes room for. Against blocks of half the
+ * size in a window of two thirds, measured on the captured requests: a
+ * twentieth fewer instructions spent in the stream and half a per cent fewer
+ * bytes. */
+static constexpr size_t   LZ_SBLOCK = (size_t)64 << 10;
+static constexpr size_t   LZ_HISTORY = (size_t)64 << 10;
+static constexpr size_t   LZ_SWIN   = LZ_HISTORY + 2 * LZ_SBLOCK;
+static constexpr uint8_t  LZ_SFLG   = 0x40; /* version 01, linked blocks */
+static constexpr uint8_t  LZ_SBD    = 0x40; /* blocks of up to 64 KB */
+
+struct lz4_ctx {
+    uint32_t       table[1u << LZ_MAX_HASH_BITS];
+    unsigned       shift;
+    unsigned char *win;
+    uint64_t       win_base; /* the stream position of win[0] */
+    size_t         win_len;
+    uint64_t       done; /* everything before this position is in a block */
+};
+
+lz4_ctx *lz4_new(void)
+{
+    return calloc(1, sizeof(lz4_ctx));
+}
+
+void lz4_free(lz4_ctx *ctx)
+{
+    if (!ctx)
+        return;
+    free(ctx->win);
+    free(ctx);
+}
+
+size_t lz4_rest(lz4_ctx *ctx)
+{
+    if (!ctx || !ctx->win)
+        return 0;
+    free(ctx->win);
+    ctx->win = nullptr;
+    return LZ_SWIN;
+}
+
+int lz4_stream_begin(lz4_ctx *ctx, buf *out, size_t hint)
+{
+    if (!ctx)
+        return -1;
+    if (!ctx->win && !(ctx->win = malloc(LZ_SWIN)))
+        return -1;
+    if (buf_reserve(out, 7) != 0)
+        return -1;
+    char               *op  = out->p + out->len;
+    const unsigned char d[] = { LZ_SFLG, LZ_SBD };
+    put32le(op, 0x184D2204u);
+    op[4] = (char)LZ_SFLG;
+    op[5] = (char)LZ_SBD;
+    op[6] = (char)((xxh32_under4(d, sizeof(d)) >> 8) & 0xff);
+    out->len += 7;
+
+    uint32_t bits = LZ_MIN_HASH_BITS;
+    while (bits < LZ_MAX_HASH_BITS && ((size_t)1 << bits) < hint)
+        bits++;
+    ctx->shift = 32 - bits;
+    memset(ctx->table, 0, ((size_t)1 << bits) * sizeof(ctx->table[0]));
+    ctx->win_base = 0;
+    ctx->win_len  = 0;
+    ctx->done     = 0;
+    return 0;
+}
+
+/* The block from `done` to `upto`, which the window holds with the 64 KB
+ * before it. */
+static int stream_block(lz4_ctx *ctx, buf *out, uint64_t upto)
+{
+    size_t len = (size_t)(upto - ctx->done);
+    if (len == 0)
+        return 0;
+    if (buf_reserve(out, 4 + len + len / 255 + 16) != 0)
+        return -1;
+    const char *win  = (const char *)ctx->win;
+    const char *base = win + (size_t)(ctx->done - ctx->win_base);
+    char       *data = out->p + out->len + 4;
+    char       *end  = compress_block(data, win, ctx->win_base, base, len, win, ctx->table,
+                                      ctx->shift);
+    size_t      packed = (size_t)(end - data);
+    if (packed >= len) {
+        memcpy(data, base, len);
+        put32le(data - 4, (uint32_t)len | LZ_STORED);
+        out->len += 4 + len;
+    } else {
+        put32le(data - 4, (uint32_t)packed);
+        out->len += 4 + packed;
+    }
+    ctx->done = upto;
+    return 0;
+}
+
+int lz4_stream_feed(lz4_ctx *ctx, buf *out, const void *data, size_t n)
+{
+    const unsigned char *in = data;
+    while (n > 0) {
+        if (ctx->win_len == LZ_SWIN) {
+            /* Down to the 64 KB a match in the next block may reach. */
+            uint64_t keep = ctx->done > LZ_HISTORY ? ctx->done - LZ_HISTORY : 0;
+            size_t   drop = (size_t)(keep - ctx->win_base);
+            memmove(ctx->win, ctx->win + drop, ctx->win_len - drop);
+            ctx->win_base = keep;
+            ctx->win_len -= drop;
+        }
+        size_t take = LZ_SWIN - ctx->win_len;
+        if (take > n)
+            take = n;
+        memcpy(ctx->win + ctx->win_len, in, take);
+        ctx->win_len += take;
+        in += take;
+        n -= take;
+        uint64_t end = ctx->win_base + ctx->win_len;
+        while (end - ctx->done >= LZ_SBLOCK)
+            if (stream_block(ctx, out, ctx->done + LZ_SBLOCK) != 0)
+                return -1;
+    }
+    return 0;
+}
+
+int lz4_stream_end(lz4_ctx *ctx, buf *out)
+{
+    if (stream_block(ctx, out, ctx->win_base + ctx->win_len) != 0 || buf_reserve(out, 4) != 0)
+        return -1;
+    put32le(out->p + out->len, 0); /* the end mark */
+    out->len += 4;
+    return 0;
+}
+
+size_t lz4_stream_slack(size_t n)
+{
+    /* stream_block's reserve, for a block that cannot be longer than
+     * LZ_SBLOCK. */
+    size_t m = n < LZ_SBLOCK ? n : LZ_SBLOCK;
+    return 4 + m + m / 255 + 16;
 }

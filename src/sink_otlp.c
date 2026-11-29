@@ -228,34 +228,42 @@ typedef struct {
     uint32_t      attrs_serial;
     log_stream    attrs_stream;
     /* Working memory, reused across groups within a batch: the encoded
-     * records of the group being written, and the group's Resource. The
-     * largest group's run in the batch is what `run` keeps room for after
-     * it: the last group is as often a quiet pod's line or two as the busy
-     * pod's thousands. */
+     * records of the group being written, a piece at a time (OTLP_PIECE_*),
+     * and the group's Resource. The largest run in the batch is what `run`
+     * keeps room for after it: the last group is as often a quiet pod's line
+     * or two as a busy pod's piece. */
     buf        run;
     size_t     run_most;
     buf_recent run_recent; /* run_most in the last exports */
     buf        resource;
+    /* What a ResourceLogs has before its records, for one piece of the
+     * request; see put_piece(). */
+    buf        head;
     /* An attribute's key and value, when either had to be repaired before it
      * could go into a proto3 string. Two buffers because one attribute can
      * need both at once, and the second would otherwise overwrite the first. */
     buf fixup_key;
     buf fixup_val;
 
-    /* The encoded request, and its compressed form. Both are kept across a
-     * retry because the retry path re-sends the same bytes rather than
-     * encoding again -- a buffer freed underneath one would be sending freed
-     * memory. */
+    /* The request as it goes on the wire: compressed into `packed` as it is
+     * encoded, so that it is never held whole uncompressed, or, sent as it
+     * is, written whole into `body`. Either is kept across a retry because
+     * the retry path re-sends the same bytes rather than encoding again -- a
+     * buffer freed underneath one would be sending freed memory. */
     buf        body;
     buf        packed;
-    buf_recent exported; /* body's length in the last exports */
+    size_t     raw_len;  /* the request's length uncompressed */
+    buf_recent exported; /* the wire's length in the last exports */
+    buf_recent raw_recent; /* raw_len in the last exports */
     /* What the request goes out as: gzip, lz4 (OTLP/HTTP only, which the
      * config holds it to) or as it is. */
     sink_compression codec;
-    /* The compressor's match tables, made once. See deflate.h: they are a
-     * hundred and twenty-eight kilobytes and rebuilding them per batch was
-     * measurable against the compression itself. */
+    size_t           piece; /* see OTLP_PIECE_LZ4 */
+    /* The compressor, made once: its match tables, and the window a stream
+     * keeps of what it was given. See deflate.h and lz4.h -- rebuilding the
+     * tables per batch was measurable against the compression itself. */
     gzip_ctx *gz;
+    lz4_ctx  *lz;
 
     uint32_t    attempt;
     uint64_t    sent_at;
@@ -767,10 +775,64 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair)
     return pb_end_big(b, m) == 0;
 }
 
+/* How much of a group's records `run` gathers before they go out as one
+ * ResourceLogs of their own (otlp_sink.piece). A request may hold any number
+ * of ResourceLogs with the same Resource -- a receiver reads them as it would
+ * one -- so a group of thousands of records goes as several, and neither it
+ * nor the request is ever held whole. Each piece repeats the Resource and
+ * breaks the compressor's run of matches, so a piece is as large as it can be
+ * with the Resource before it still in the compressor's reach: 64 KB back for
+ * lz4, 32 KB for gzip. On the captured requests, against one ResourceLogs a
+ * group, that comes to 0.8 per cent more bytes for lz4 and none for gzip --
+ * gzip at 48 KB would be 3 per cent, the Resource then out of reach.
+ * Uncompressed, a piece costs its Resource and bounds `run`, nothing else. */
+static constexpr size_t OTLP_PIECE_LZ4  = (size_t)48 << 10;
+static constexpr size_t OTLP_PIECE_GZIP = (size_t)24 << 10;
+static constexpr size_t OTLP_PIECE_NONE = (size_t)48 << 10;
+
+static bool put_bytes(otlp_sink *os, const char *p, size_t n)
+{
+    os->raw_len += n;
+    return os->codec == SINK_COMPRESS_LZ4 ? lz4_stream_feed(os->lz, &os->packed, p, n) == 0
+                                          : gzip_stream_feed(os->gz, &os->packed, p, n) == 0;
+}
+
+/* The group's records gathered in `run`, as one ResourceLogs. */
+static bool put_piece(otlp_sink *os)
+{
+    if (os->run.len > os->run_most)
+        os->run_most = os->run.len;
+    if (os->codec == SINK_COMPRESS_NONE) {
+        if (otlp_put_group(&os->body, os->scope.p, os->scope.len, os->resource.p,
+                           os->resource.len, os->run.p, os->run.len) != 0)
+            return false;
+    } else {
+        buf_reset(&os->head);
+        if (otlp_put_group_head(&os->head, os->scope.p, os->scope.len, os->resource.p,
+                                os->resource.len, os->run.len) != 0 ||
+            !put_bytes(os, os->head.p, os->head.len) || !put_bytes(os, os->run.p, os->run.len))
+            return false;
+    }
+    buf_reset(&os->run);
+    return true;
+}
+
+/* Compressed once, here, rather than in send_batch: a retry re-sends the same
+ * bytes without re-encoding, and compressing on every attempt would pay for
+ * the same result each time an outage lasted. */
 static bool encode_batch(otlp_sink *os)
 {
     buf_reset(&os->body);
+    buf_reset(&os->packed);
     os->run_most = 0;
+    os->raw_len  = 0;
+    /* The estimate is about what the request comes to, which sizes how much
+     * of its match table a compressor clears and uses. */
+    size_t hint = (size_t)os->est_bytes;
+    if (os->codec == SINK_COMPRESS_LZ4 ? lz4_stream_begin(os->lz, &os->packed, hint) != 0
+        : os->codec == SINK_COMPRESS_GZIP ? gzip_stream_begin(os->gz, &os->packed, hint) != 0
+                                          : false)
+        return false;
 
     for (uint32_t gi = 0; gi < os->group_count; gi++) {
         otlp_group *g = &os->groups[gi];
@@ -784,27 +846,19 @@ static bool encode_batch(otlp_sink *os)
         for (int i = g->head; i >= 0; i = os->next[i]) {
             if (!encode_record(os, &os->run, os->recs[i], os->repair[i]))
                 return false;
+            if (os->run.len >= os->piece && !put_piece(os))
+                return false;
         }
-        if (os->run.len > os->run_most)
-            os->run_most = os->run.len;
-
-        if (otlp_put_group(&os->body, os->scope.p, os->scope.len, os->resource.p,
-                           os->resource.len, os->run.p, os->run.len) != 0)
+        if (os->run.len && !put_piece(os))
             return false;
     }
 
-    /* Compressed once, here, rather than in send_batch: a retry re-sends the
-     * same bytes without re-encoding, and compressing on every attempt would
-     * pay for the same result each time an outage lasted. */
-    if (os->codec != SINK_COMPRESS_NONE) {
-        buf_reset(&os->packed);
-        int rc = os->codec == SINK_COMPRESS_LZ4
-                     ? lz4_compress(&os->packed, os->body.p, os->body.len)
-                     : gzip_compress(os->gz, &os->packed, os->body.p, os->body.len);
-        if (rc != 0)
-            return false;
+    if (os->codec == SINK_COMPRESS_NONE) {
+        os->raw_len = os->body.len;
+        return true;
     }
-    return true;
+    return os->codec == SINK_COMPRESS_LZ4 ? lz4_stream_end(os->lz, &os->packed) == 0
+                                          : gzip_stream_end(os->gz, &os->packed) == 0;
 }
 
 /* ----------------------------------------------------------------- batch -- */
@@ -1071,21 +1125,25 @@ static void batch_delivered(otlp_sink *os, uint64_t now_ms)
 
     /* Read before the release, which resets the buffer: read after, it is
      * zero, and buf_shrink with a keep of zero frees outright. Each keeps the
-     * room the recent exports needed (see buf_recent). The compressed copy
-     * keeps twice what its compressor reserves for that much rather than
-     * twice what it wrote, because the reserve is the worst case for the body
-     * and a body that compresses well leaves most of it unwritten. Without
-     * compression it was never allocated, and there is nothing to keep. */
-    size_t most        = buf_recent_most(&os->exported, os->body.len);
-    size_t keep        = 2 * most;
-    size_t packed_keep = os->codec == SINK_COMPRESS_GZIP  ? 2 * gzip_max_compressed_len(most)
-                         : os->codec == SINK_COMPRESS_LZ4 ? 2 * lz4_max_compressed_len(most)
-                                                          : 0;
-    size_t run_keep    = 2 * buf_recent_most(&os->run_recent, os->run_most);
+     * room the recent exports needed (see buf_recent) -- twice it, because a
+     * buffer grows by doubling to the first power of two that holds what was
+     * asked of it. What the buffer the request went out from was asked for is
+     * what went out, and for a compressed one the room its stream asks for
+     * past that as well (*_stream_slack): leave that out and the buffer is
+     * freed after every export and made again for the next. The other of the
+     * two was never written, and there is nothing to keep. */
+    bool   packed   = os->codec != SINK_COMPRESS_NONE;
+    size_t most     = buf_recent_most(&os->exported, packed ? os->packed.len : os->body.len);
+    size_t raw_most = buf_recent_most(&os->raw_recent, os->raw_len);
+    size_t run_keep = 2 * buf_recent_most(&os->run_recent, os->run_most);
+    if (os->codec == SINK_COMPRESS_GZIP)
+        most += gzip_stream_slack(raw_most);
+    else if (os->codec == SINK_COMPRESS_LZ4)
+        most += lz4_stream_slack(raw_most);
+    size_t keep = 2 * most;
 
     batch_release(os);
-    buf_shrink(&os->body, keep);
-    buf_shrink(&os->packed, packed_keep);
+    buf_shrink(packed ? &os->packed : &os->body, keep);
     buf_shrink(&os->run, run_keep);
 
     os->state           = OTLP_IDLE;
@@ -1370,11 +1428,14 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
             if (left) {
                 arm_timer(os, left);
             } else {
+                size_t held = os->body.cap + os->packed.cap + os->run.cap + os->head.cap +
+                              gzip_rest(os->gz) + lz4_rest(os->lz);
                 log_debug("sink %s: nothing to send; returning the %zu bytes of batch buffers",
-                          s->name, os->body.cap + os->packed.cap + os->run.cap);
+                          s->name, held);
                 buf_free(&os->body);
                 buf_free(&os->packed);
                 buf_free(&os->run);
+                buf_free(&os->head);
             }
         }
         return false;
@@ -1439,11 +1500,13 @@ static void otlp_destroy(sink *s)
     buf_free(&os->attrs);
     buf_free(&os->run);
     buf_free(&os->resource);
+    buf_free(&os->head);
     buf_free(&os->fixup_key);
     buf_free(&os->fixup_val);
     buf_free(&os->body);
     buf_free(&os->packed);
     gzip_free(os->gz);
+    lz4_free(os->lz);
     free(os);
 }
 
@@ -1544,6 +1607,11 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
     os->codec = sc->compression == SINK_COMPRESS_DEFAULT ? SINK_COMPRESS_GZIP : sc->compression;
     if (os->codec == SINK_COMPRESS_GZIP && !(os->gz = gzip_new()))
         goto fail;
+    if (os->codec == SINK_COMPRESS_LZ4 && !(os->lz = lz4_new()))
+        goto fail;
+    os->piece = os->codec == SINK_COMPRESS_LZ4    ? OTLP_PIECE_LZ4
+                : os->codec == SINK_COMPRESS_GZIP ? OTLP_PIECE_GZIP
+                                                  : OTLP_PIECE_NONE;
     os->body_mode        = sc->body_mode;
     os->lift_nulls       = sc->lift_nulls;
     os->batch_entries    = sc->batch_entries;
@@ -1672,6 +1740,7 @@ fail:
     buf_free(&os->scope);
     buf_free(&os->attrs);
     gzip_free(os->gz);
+    lz4_free(os->lz);
     free(os);
     return nullptr;
 }

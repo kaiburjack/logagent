@@ -1595,23 +1595,35 @@ gzip is the default because every OTLP receiver accepts it: the specification
 names no other. `compression: lz4` is the one worth asking for when the
 receiver takes it -- the OpenTelemetry Collector does, and so does Loki's OTLP
 endpoint -- because the compressor is most of what this sink costs. On the
-development cluster's captured requests, measured with the compiler the
-release is built with:
+development cluster's captured requests, compressed as the sink compresses
+them and measured with the compiler the release is built with:
 
 | | of the request | per second |
 |---|---|---|
-| gzip, mixed workloads | 6.4 -- 8.1% | 2.6 -- 3.4 GB |
-| lz4, mixed workloads | 7.8 -- 9.7% | 7.4 -- 9.1 GB |
-| gzip, one workload | 3.2% | 6.1 GB |
-| lz4, one workload | 4.3% | 14.7 GB |
+| gzip, mixed workloads | 6.4 -- 8.1% | 1.9 -- 2.9 GB |
+| lz4, mixed workloads | 7.7 -- 9.7% | 6.3 -- 7.4 GB |
+| gzip, one workload | 3.2% | 5.0 -- 5.2 GB |
+| lz4, one workload | 4.2 -- 4.4% | 10.6 -- 11.0 GB |
 
-Two to three times quicker for a fifth to a third more bytes. It is a
+Two to three times quicker for a fifth to two fifths more bytes. It is a
 Content-Encoding, so it is OTLP/HTTP's alone: over gRPC the compression is
 named in gRPC's own frames, where receivers take gzip, and `transport: grpc`
 with `lz4` is refused at load, as is `lz4` on any other sink. Loki's OTLP
 endpoint answers 400 to a snappy body, which is why the Loki sink's codec is
 not offered here. `compression: none` turns it off, which is worth doing only
 when something between here and the receiver is already compressing.
+
+The request is compressed as it is encoded, and is never held whole
+uncompressed. A group's records go as ResourceLogs of 24 KB each with gzip
+and 48 KB with lz4, every one carrying the group's Resource -- a receiver reads
+several with the same Resource exactly as it reads one -- and each goes into
+the compressor as soon as it is written. Each is as large as it can be with
+the Resource before it still in the compressor's reach, which keeps the cost
+on the wire to under one per cent with lz4 and nothing measurable with gzip. So what the sink holds for a request is the compressed
+request, one piece, and the compressor's window onto what it has been given:
+128 KB for gzip, and 192 KB for lz4, whose blocks are linked so that each
+one's matches reach into the 64 KB before it. With `compression: none` the
+request is held whole, because that is what goes on the wire.
 
 #### Credentials
 

@@ -270,32 +270,57 @@ int otlp_put_scope(buf *b, const char *name, const char *version)
     return 0;
 }
 
-int otlp_put_group(buf *out, const char *scope, size_t scope_len, const char *resource,
-                   size_t resource_len, const char *records, size_t records_len)
+/* The lengths of a ResourceLogs around records_len bytes of records: its two
+ * nested messages', the whole field's, and what comes before the records. */
+typedef struct {
+    size_t scope_logs, res_logs, all, head;
+} group_size;
+
+static group_size group_size_of(size_t scope_len, size_t resource_len, size_t records_len)
 {
-    size_t scope_logs = field_size(OTLP_F_SCOPE, scope_len) + records_len;
-    size_t res_logs =
-        field_size(OTLP_F_RESOURCE, resource_len) + field_size(OTLP_F_SCOPE_LOGS, scope_logs);
-    size_t all = field_size(OTLP_F_RESOURCE_LOGS, res_logs);
+    group_size z;
+    z.scope_logs = field_size(OTLP_F_SCOPE, scope_len) + records_len;
+    z.res_logs   = field_size(OTLP_F_RESOURCE, resource_len) +
+                 field_size(OTLP_F_SCOPE_LOGS, z.scope_logs);
+    z.all  = field_size(OTLP_F_RESOURCE_LOGS, z.res_logs);
+    z.head = z.all - records_len;
+    return z;
+}
 
-    if (buf_reserve(out, all) != 0)
-        return -1;
-
-    char *p = out->p + out->len;
-
-    p = put_header(p, OTLP_F_RESOURCE_LOGS, res_logs);
+static char *put_group_head(char *p, const group_size *z, const char *scope, size_t scope_len,
+                            const char *resource, size_t resource_len)
+{
+    p = put_header(p, OTLP_F_RESOURCE_LOGS, z->res_logs);
 
     p = put_header(p, OTLP_F_RESOURCE, resource_len);
     p = put_run(p, resource, resource_len);
 
-    p = put_header(p, OTLP_F_SCOPE_LOGS, scope_logs);
+    p = put_header(p, OTLP_F_SCOPE_LOGS, z->scope_logs);
     p = put_header(p, OTLP_F_SCOPE, scope_len);
-    p = put_run(p, scope, scope_len);
+    return put_run(p, scope, scope_len);
+}
 
+int otlp_put_group(buf *out, const char *scope, size_t scope_len, const char *resource,
+                   size_t resource_len, const char *records, size_t records_len)
+{
+    group_size z = group_size_of(scope_len, resource_len, records_len);
+    if (buf_reserve(out, z.all) != 0)
+        return -1;
+    char *p = put_group_head(out->p + out->len, &z, scope, scope_len, resource, resource_len);
     /* The log records are already a run of OTLP_F_LOG_RECORDS fields, so they
      * are the tail of the ScopeLogs body with nothing to wrap them in. */
     put_run(p, records, records_len);
+    out->len += z.all;
+    return 0;
+}
 
-    out->len += all;
+int otlp_put_group_head(buf *out, const char *scope, size_t scope_len, const char *resource,
+                        size_t resource_len, size_t records_len)
+{
+    group_size z = group_size_of(scope_len, resource_len, records_len);
+    if (buf_reserve(out, z.head) != 0)
+        return -1;
+    put_group_head(out->p + out->len, &z, scope, scope_len, resource, resource_len);
+    out->len += z.head;
     return 0;
 }

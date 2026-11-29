@@ -675,6 +675,20 @@ static inline void emit_match(bitw *w, unsigned len, unsigned dist)
 struct gzip_ctx {
     uint16_t *head;
     uint16_t *prev;
+
+    /* A member written a piece at a time (gzip_stream_*): the last stretch of
+     * the stream, matches looked for in it, made at the first stream; where
+     * the finder has got to in it; and the bit writer, the checksum and the
+     * length, which go on from one piece to the next. */
+    unsigned char *win;
+    size_t         win_len;
+    size_t         pos, anchor;
+    unsigned       rep;
+    unsigned       shift;
+    uint64_t       acc;
+    unsigned       nbits;
+    uint32_t       crc;
+    uint64_t       total;
 };
 
 /* What a head holds that has no position: every byte 0xff, which is what the
@@ -724,18 +738,158 @@ static inline unsigned same_bytes(const unsigned char *a, const unsigned char *b
     return l;
 }
 
-static inline void insert(gzip_ctx *c, const unsigned char *p, size_t pos, unsigned shift)
+/* `at` is where the bytes at position `pos` are. */
+static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *at, size_t pos,
+                          unsigned shift)
 {
-    unsigned h                     = hash4(load32(p + pos), shift);
-    c->prev[pos & (DF_WINDOW - 1)] = c->head[h];
-    c->head[h]                     = (uint16_t)(pos & (DF_WINDOW - 1));
+    unsigned h                  = hash4(load32(at), shift);
+    prev[pos & (DF_WINDOW - 1)] = head[h];
+    head[h]                     = (uint16_t)(pos & (DF_WINDOW - 1));
+}
+
+/* The match finder, over win[0..end): every position from ctx->pos up to
+ * `limit` is looked at, and each match written with the literals before it. A
+ * stream asks for less than all it has, keeping a longest match's worth back,
+ * so that each position is looked at with as much ahead of it as one call over
+ * the whole input would have given it; one call over the whole input asks for
+ * everything.
+ *
+ * Positions are offsets into win[]. The tables keep them modulo the window,
+ * and a stream's win[] begins at a multiple of the window -- see
+ * stream_slide() -- so an offset has the low bits of the stream position it
+ * stands for, which are all the tables hold, and nothing needs translating
+ * when the window moves. A match reaches back at most the window, so win[]
+ * need hold no more than the window before the first position looked at.
+ *
+ * Inlined into both callers, so that one call over a whole input -- its limit
+ * at the end -- costs nothing for the stream it is not; and the bit writer,
+ * the tables and where the finder is are locals for the loop's duration, so
+ * that nothing of them goes back to memory per byte. */
+[[gnu::always_inline]] static inline void df_find(gzip_ctx *ctx, bitw *wp,
+                                                  const unsigned char *win, size_t end,
+                                                  size_t limit, unsigned shift)
+{
+#define AT(x) (win + (x))
+    size_t    pos    = ctx->pos;
+    size_t    anchor = ctx->anchor;
+    unsigned  rep    = ctx->rep;
+    uint16_t *head   = ctx->head;
+    uint16_t *prev   = ctx->prev;
+    bitw      lw     = *wp;
+    bitw     *w      = &lw;
+
+    while (pos + DF_MIN_MATCH <= end && pos < limit) {
+        unsigned maxlen = end - pos > DF_MAX_MATCH ? DF_MAX_MATCH : (unsigned)(end - pos);
+        uint32_t here   = load32(AT(pos));
+        unsigned best = 0, best_dist = 0;
+
+        /* How far back the last match was. A body of records repeats itself
+         * a record apart, so where one match ended the next is very often to
+         * be had at the same distance: that is looked at first, and a match
+         * found there that is as long as a match can be is taken without a
+         * search. */
+        if (rep && load32(AT(pos - rep)) == here) {
+            best      = same_bytes(AT(pos), AT(pos - rep), maxlen);
+            best_dist = rep;
+        }
+
+        unsigned h    = hash4(here, shift);
+        uint16_t slot = head[h];
+        if (best < maxlen) {
+            unsigned last = 0;
+            /* The bound, stated rather than relied upon. Every value in
+             * these tables is a position masked into the window or
+             * DF_NIL, so a slot at or past the window can only be the
+             * empty one -- but that is an invariant this file keeps in
+             * four places and declares in none, and the last line of
+             * this loop indexes a heap array with it. */
+            for (unsigned chain = 0; chain < DF_MAX_CHAIN && slot < DF_WINDOW; chain++) {
+                /* 1 to DF_WINDOW back. A chain goes back in time; an entry
+                 * that does not is one the window has since written over,
+                 * and nothing behind it is this chain's any more. */
+                unsigned dist = (((unsigned)pos - slot - 1u) & (DF_WINDOW - 1)) + 1u;
+                if (dist <= last || dist > pos)
+                    break;
+                last                     = dist;
+                const unsigned char *cand = AT(pos - dist);
+                /* The four bytes that were hashed, and the byte that would
+                 * make this candidate longer than the best so far: most
+                 * fail on one of them, and failing there is two compares
+                 * rather than a walk. */
+                if (load32(cand) == here && cand[best] == AT(pos)[best]) {
+                    unsigned l = same_bytes(AT(pos), cand, maxlen);
+                    if (l > best) {
+                        best      = l;
+                        best_dist = dist;
+                        if (best >= maxlen)
+                            break;
+                    }
+                }
+                slot = prev[slot];
+            }
+        }
+
+        prev[pos & (DF_WINDOW - 1)] = head[h];
+        head[h]                     = (uint16_t)(pos & (DF_WINDOW - 1));
+
+        if (best < DF_MIN_MATCH) {
+            pos++;
+            continue;
+        }
+
+        /* The match, begun as far back as it goes. It was found where the
+         * chains had a position to offer, which inside an earlier long
+         * match is one in DF_INSERT_STRIDE: the bytes before it that are
+         * the same at the same distance are the match's too, and are
+         * waiting as literals that have not been written. */
+        size_t from = pos;
+        unsigned len  = best;
+        while (from > anchor && from > best_dist && len < DF_MAX_MATCH &&
+               *AT(from - 1) == *AT(from - 1 - best_dist)) {
+            from--;
+            len++;
+        }
+        for (size_t i = anchor; i < from; i++)
+            emit_literal(w, *AT(i));
+        emit_match(w, len, best_dist);
+        rep = best_dist;
+
+        /* The positions the match covers go into the chains -- see
+         * DF_INSERT_LONG for which -- as far as there are four bytes
+         * left to hash. */
+        size_t mend = pos + best;
+        size_t stop = mend + DF_MIN_MATCH <= end ? mend : end - DF_MIN_MATCH + 1;
+        size_t k    = pos + 1;
+        if (best >= DF_INSERT_LONG) {
+            size_t lead = pos + 1 + DF_INSERT_EDGE;
+            size_t tail = mend - DF_INSERT_EDGE;
+            if (lead > stop)
+                lead = stop;
+            if (tail > stop)
+                tail = stop;
+            for (; k < lead; k++)
+                insert(head, prev, AT(k), k, shift);
+            for (; k < tail; k += DF_INSERT_STRIDE)
+                insert(head, prev, AT(k), k, shift);
+            k = tail;
+        }
+        for (; k < stop; k++)
+            insert(head, prev, AT(k), k, shift);
+        pos    = mend;
+        anchor = mend;
+    }
+#undef AT
+    ctx->pos    = pos;
+    ctx->anchor = anchor;
+    ctx->rep    = rep;
+    *wp         = lw;
 }
 
 /* ------------------------------------------------------------------ gzip -- */
 
 gzip_ctx *gzip_new(void)
 {
-    gzip_ctx *ctx = malloc(sizeof(*ctx));
+    gzip_ctx *ctx = calloc(1, sizeof(*ctx));
     if (!ctx)
         return nullptr;
     ctx->head = malloc(DF_HASH_SIZE * sizeof(*ctx->head));
@@ -756,6 +910,7 @@ void gzip_free(gzip_ctx *ctx)
         return;
     free(ctx->head);
     free(ctx->prev);
+    free(ctx->win);
     free(ctx);
 }
 
@@ -792,11 +947,11 @@ int gzip_compress(gzip_ctx *ctx, buf *out, const char *in, size_t n)
     bw_put(&w, 1, 2);
 
     const unsigned char *p = (const unsigned char *)in;
-    /* Where the literals not yet written begin. A literal is written when the
-     * match behind it is known, because that match may turn out to have begun
-     * before the place it was found at. */
-    size_t anchor = 0;
-
+    /* Where the literals not yet written begin (ctx->anchor). A literal is
+     * written when the match behind it is known, because that match may turn
+     * out to have begun before the place it was found at. */
+    ctx->pos = ctx->anchor = 0;
+    ctx->rep                = 0;
     if (n >= DF_MIN_MATCH) {
         /* As many heads as the input has bytes, up to all there are: a body
          * of three kilobytes neither clears nor spreads itself over the
@@ -812,112 +967,9 @@ int gzip_compress(gzip_ctx *ctx, buf *out, const char *in, size_t n)
             bits++;
         const unsigned shift = 32u - bits;
         memset(ctx->head, 0xff, ((size_t)1 << bits) * sizeof(*ctx->head));
-
-        /* How far back the last match was. A body of records repeats itself
-         * a record apart, so where one match ended the next is very often to
-         * be had at the same distance: that is looked at first, and a match
-         * found there that is as long as a match can be is taken without a
-         * search. */
-        unsigned rep = 0;
-
-        size_t pos = 0;
-        while (pos + DF_MIN_MATCH <= n) {
-            unsigned maxlen = n - pos > DF_MAX_MATCH ? DF_MAX_MATCH : (unsigned)(n - pos);
-            uint32_t here   = load32(p + pos);
-            unsigned best = 0, best_dist = 0;
-
-            if (rep && load32(p + pos - rep) == here) {
-                best      = same_bytes(p + pos, p + pos - rep, maxlen);
-                best_dist = rep;
-            }
-
-            unsigned h    = hash4(here, shift);
-            uint16_t slot = ctx->head[h];
-            if (best < maxlen) {
-                unsigned last = 0;
-                /* The bound, stated rather than relied upon. Every value in
-                 * these tables is a position masked into the window or
-                 * DF_NIL, so a slot at or past the window can only be the
-                 * empty one -- but that is an invariant this file keeps in
-                 * four places and declares in none, and the last line of
-                 * this loop indexes a heap array with it. */
-                for (unsigned chain = 0; chain < DF_MAX_CHAIN && slot < DF_WINDOW; chain++) {
-                    /* 1 to DF_WINDOW back. A chain goes back in time; an entry
-                     * that does not is one the window has since written over,
-                     * and nothing behind it is this chain's any more. */
-                    unsigned dist = (((unsigned)pos - slot - 1u) & (DF_WINDOW - 1)) + 1u;
-                    if (dist <= last || dist > pos)
-                        break;
-                    last = dist;
-                    const unsigned char *cand = p + pos - dist;
-                    /* The four bytes that were hashed, and the byte that would
-                     * make this candidate longer than the best so far: most
-                     * fail on one of them, and failing there is two compares
-                     * rather than a walk. */
-                    if (load32(cand) == here && cand[best] == p[pos + best]) {
-                        unsigned l = same_bytes(p + pos, cand, maxlen);
-                        if (l > best) {
-                            best      = l;
-                            best_dist = dist;
-                            if (best >= maxlen)
-                                break;
-                        }
-                    }
-                    slot = ctx->prev[slot];
-                }
-            }
-
-            ctx->prev[pos & (DF_WINDOW - 1)] = ctx->head[h];
-            ctx->head[h]                     = (uint16_t)(pos & (DF_WINDOW - 1));
-
-            if (best < DF_MIN_MATCH) {
-                pos++;
-                continue;
-            }
-
-            /* The match, begun as far back as it goes. It was found where the
-             * chains had a position to offer, which inside an earlier long
-             * match is one in DF_INSERT_STRIDE: the bytes before it that are
-             * the same at the same distance are the match's too, and are
-             * waiting as literals that have not been written. */
-            size_t   from = pos;
-            unsigned len   = best;
-            while (from > anchor && from > best_dist && len < DF_MAX_MATCH &&
-                   p[from - 1] == p[from - 1 - best_dist]) {
-                from--;
-                len++;
-            }
-            for (size_t i = anchor; i < from; i++)
-                emit_literal(&w, p[i]);
-            emit_match(&w, len, best_dist);
-            rep = best_dist;
-
-            /* The positions the match covers go into the chains -- see
-             * DF_INSERT_LONG for which -- as far as there are four bytes
-             * left to hash. */
-            size_t end  = pos + best;
-            size_t stop = end + DF_MIN_MATCH <= n ? end : n - DF_MIN_MATCH + 1;
-            size_t k    = pos + 1;
-            if (best >= DF_INSERT_LONG) {
-                size_t head = pos + 1 + DF_INSERT_EDGE;
-                size_t tail = end - DF_INSERT_EDGE;
-                if (head > stop)
-                    head = stop;
-                if (tail > stop)
-                    tail = stop;
-                for (; k < head; k++)
-                    insert(ctx, p, k, shift);
-                for (; k < tail; k += DF_INSERT_STRIDE)
-                    insert(ctx, p, k, shift);
-                k = tail;
-            }
-            for (; k < stop; k++)
-                insert(ctx, p, k, shift);
-            pos    = end;
-            anchor = end;
-        }
+        df_find(ctx, &w, p, n, n, shift);
     }
-    for (size_t i = anchor; i < n; i++)
+    for (size_t i = ctx->anchor; i < n; i++)
         emit_literal(&w, p[i]);
 
     bw_put(&w, g_end_of_block & 0xffffffu, g_end_of_block >> 24);
@@ -932,4 +984,169 @@ int gzip_compress(gzip_ctx *ctx, buf *out, const char *in, size_t n)
 
     out->len = (size_t)(w.out - (unsigned char *)out->p);
     return 0;
+}
+
+/* -------------------------------------------------------------- stream -- */
+
+/* The window a stream keeps: at least the last DF_WINDOW of what it was
+ * given, which is as far back as a match can name, and room for what arrives
+ * next. A slide drops whole windows' worth (stream_slide), so what it keeps is
+ * one to two of them; at four, a slide moves about as much as it makes room
+ * for. */
+static constexpr size_t DF_STREAM_WIN = 4 * (size_t)DF_WINDOW;
+
+/* What a stream keeps back from the finder until more has come or the stream
+ * ends: a longest match's worth, so that a position is never looked at with
+ * less ahead of it than it would have had in one call over everything. */
+static constexpr size_t DF_LOOKAHEAD = DF_MAX_MATCH;
+
+static uint32_t crc_update(uint32_t c, const void *data, size_t n)
+{
+    static const char *way;
+    if (!way)
+        way = gzip_crc32_method();
+    uint32_t out = c;
+    (void)crc_by(way, c, data, n, &out);
+    return out;
+}
+
+int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint)
+{
+    if (!ctx)
+        return -1;
+    if (!g_tables_ready)
+        tables_init();
+    if (!ctx->win && !(ctx->win = malloc(DF_STREAM_WIN)))
+        return -1;
+    static const unsigned char HDR[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff };
+    if (buf_append(out, HDR, sizeof(HDR)) != 0)
+        return -1;
+    /* One fixed-Huffman block for the whole member: BFINAL=1, BTYPE=01. */
+    ctx->acc   = 1u | 1u << 1;
+    ctx->nbits = 3;
+
+    unsigned bits = DF_HASH_BITS_MIN;
+    while (bits < DF_HASH_BITS && ((size_t)1 << bits) < hint)
+        bits++;
+    ctx->shift = 32u - bits;
+    memset(ctx->head, 0xff, ((size_t)1 << bits) * sizeof(*ctx->head));
+
+    ctx->win_len = 0;
+    ctx->pos = ctx->anchor = 0;
+    ctx->rep                = 0;
+    ctx->crc                = 0xFFFFFFFFu;
+    ctx->total              = 0;
+    return 0;
+}
+
+/* The finder over what the window holds, up to what it may look at; with
+ * `final`, everything, and the literals after the last match too. */
+static int stream_run(gzip_ctx *ctx, buf *out, bool final)
+{
+    size_t end   = ctx->win_len;
+    size_t limit = final ? end : end > DF_LOOKAHEAD ? end - DF_LOOKAHEAD : 0;
+    if (!final && limit <= ctx->pos)
+        return 0;
+    /* Room for every byte from the anchor on as a nine-bit literal -- a
+     * match is never longer than the literals it stands for -- and for the
+     * bits still waiting and the end of the block. */
+    if (buf_reserve(out, (end - ctx->anchor) * 9 / 8 + 32) != 0)
+        return -1;
+    bitw w = { .out = (unsigned char *)out->p + out->len, .acc = ctx->acc, .nbits = ctx->nbits };
+    df_find(ctx, &w, ctx->win, end, limit, ctx->shift);
+    if (final) {
+        for (size_t i = ctx->anchor; i < end; i++)
+            emit_literal(&w, ctx->win[i]);
+        ctx->anchor = end;
+    }
+    out->len   = (size_t)(w.out - (unsigned char *)out->p);
+    ctx->acc   = w.acc;
+    ctx->nbits = w.nbits;
+    return 0;
+}
+
+/* Makes room by dropping what no match can name any more, in whole windows'
+ * worth, so that what is kept still begins at a multiple of the window in the
+ * stream (see df_find). Literals not yet written from before that point are
+ * written first, so that nothing dropped is still owed. */
+static int stream_slide(gzip_ctx *ctx, buf *out)
+{
+    size_t keep = ctx->pos > DF_WINDOW ? (ctx->pos - DF_WINDOW) & ~((size_t)DF_WINDOW - 1) : 0;
+    if (keep == 0)
+        return 0;
+    if (ctx->anchor < keep) {
+        if (buf_reserve(out, (keep - ctx->anchor) * 9 / 8 + 32) != 0)
+            return -1;
+        bitw w = { .out = (unsigned char *)out->p + out->len, .acc = ctx->acc, .nbits = ctx->nbits };
+        for (size_t i = ctx->anchor; i < keep; i++)
+            emit_literal(&w, ctx->win[i]);
+        ctx->anchor = keep;
+        out->len    = (size_t)(w.out - (unsigned char *)out->p);
+        ctx->acc    = w.acc;
+        ctx->nbits  = w.nbits;
+    }
+    memmove(ctx->win, ctx->win + keep, ctx->win_len - keep);
+    ctx->win_len -= keep;
+    ctx->pos -= keep;
+    ctx->anchor -= keep;
+    return 0;
+}
+
+int gzip_stream_feed(gzip_ctx *ctx, buf *out, const void *data, size_t n)
+{
+    const unsigned char *in = data;
+    ctx->crc                = crc_update(ctx->crc, in, n);
+    ctx->total += n;
+    while (n > 0) {
+        /* A full window always has whole windows' worth behind the finder,
+         * which has been run to within a match of its end; a slide that
+         * freed nothing would be a loop with no way out. */
+        if (ctx->win_len == DF_STREAM_WIN &&
+            (stream_slide(ctx, out) != 0 || ctx->win_len == DF_STREAM_WIN))
+            return -1;
+        size_t take = DF_STREAM_WIN - ctx->win_len;
+        if (take > n)
+            take = n;
+        memcpy(ctx->win + ctx->win_len, in, take);
+        ctx->win_len += take;
+        in += take;
+        n -= take;
+        if (stream_run(ctx, out, false) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+int gzip_stream_end(gzip_ctx *ctx, buf *out)
+{
+    if (stream_run(ctx, out, true) != 0 || buf_reserve(out, 16) != 0)
+        return -1;
+    bitw w = { .out = (unsigned char *)out->p + out->len, .acc = ctx->acc, .nbits = ctx->nbits };
+    bw_put(&w, g_end_of_block & 0xffffffu, g_end_of_block >> 24);
+    bw_flush(&w);
+    uint32_t crc   = ctx->crc ^ 0xFFFFFFFFu;
+    uint32_t isize = (uint32_t)(ctx->total & 0xffffffffu);
+    for (int i = 0; i < 4; i++)
+        *w.out++ = (unsigned char)(crc >> (8 * i));
+    for (int i = 0; i < 4; i++)
+        *w.out++ = (unsigned char)(isize >> (8 * i));
+    out->len = (size_t)(w.out - (unsigned char *)out->p);
+    return 0;
+}
+
+size_t gzip_rest(gzip_ctx *ctx)
+{
+    if (!ctx || !ctx->win)
+        return 0;
+    free(ctx->win);
+    ctx->win = nullptr;
+    return DF_STREAM_WIN;
+}
+
+size_t gzip_stream_slack(size_t n)
+{
+    /* stream_run's and stream_slide's reserve: every byte not yet written as
+     * a nine-bit literal, which the window bounds. */
+    size_t m = n < DF_STREAM_WIN ? n : DF_STREAM_WIN;
+    return m * 9 / 8 + 32;
 }

@@ -2,7 +2,9 @@
  * and out, and the best of several timed rounds in microseconds and GB/s,
  * with the checksum's own share. Built by run.sh against any src/ tree.
  * BENCH_SNAPPY=1 times snappy_compress instead, the Loki sink's codec, and
- * BENCH_LZ4=1 lz4_compress, the OTLP sink's other one.
+ * BENCH_LZ4=1 lz4_compress, the OTLP sink's other one. BENCH_STREAM=1 times
+ * gzip's or lz4's stream instead, fed 16 KB at a time as the OTLP sink feeds
+ * it, against a tree that has one (run.sh says).
  *   bench <rounds> <body>...                                               */
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +52,16 @@ int main(int argc, char **argv)
     bool        snappy = sn && *sn;
     const char *l4     = getenv("BENCH_LZ4");
     bool        lz4    = l4 && *l4;
+    const char *st     = getenv("BENCH_STREAM");
+    bool        stream = st && *st;
+#ifdef BENCH_HAVE_STREAM
+    lz4_ctx *lz = lz4_new();
+#else
+    if (stream) {
+        fprintf(stderr, "this tree has no stream to time\n");
+        return 2;
+    }
+#endif
     gzip_ctx *gz     = gzip_new();
     buf       out    = BUF_INIT;
     double    tin = 0, tout = 0, tus = 0, tcrc = 0;
@@ -65,10 +77,24 @@ int main(int argc, char **argv)
         for (int r = 0; r < rounds; r++) {
             buf_reset(&out);
             double t0 = now_us();
-            if ((lz4      ? lz4_compress(&out, in, n)
-                 : snappy ? snappy_compress(&out, in, n)
-                          : gzip_compress(gz, &out, in, n)) != 0)
+            if (stream) {
+#ifdef BENCH_HAVE_STREAM
+                if ((lz4 ? lz4_stream_begin(lz, &out, n) : gzip_stream_begin(gz, &out, n)) != 0)
+                    return 1;
+                for (size_t at = 0; at < n; at += 16384) {
+                    size_t take = n - at < 16384 ? n - at : 16384;
+                    if ((lz4 ? lz4_stream_feed(lz, &out, in + at, take)
+                             : gzip_stream_feed(gz, &out, in + at, take)) != 0)
+                        return 1;
+                }
+                if ((lz4 ? lz4_stream_end(lz, &out) : gzip_stream_end(gz, &out)) != 0)
+                    return 1;
+#endif
+            } else if ((lz4      ? lz4_compress(&out, in, n)
+                        : snappy ? snappy_compress(&out, in, n)
+                                 : gzip_compress(gz, &out, in, n)) != 0) {
                 return 1;
+            }
             double t1 = now_us();
             sink ^= gzip_crc32(in, n);
             double t2 = now_us();

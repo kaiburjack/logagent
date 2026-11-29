@@ -65,6 +65,27 @@ size_t gzip_max_compressed_len(size_t n);
  * so every member stands alone and can be decompressed alone. */
 int gzip_compress(gzip_ctx *ctx, buf *out, const char *in, size_t n);
 
+/* One member written a piece at a time, as its input is made: begin, feed any
+ * number of pieces, end. The member is the one gzip_compress() would write
+ * for all the pieces as one input, but the input is never held whole -- the
+ * stream keeps a window of what it was given, 128 KB, made at the first stream
+ * and kept with the context. `hint` is about how much input is coming, which
+ * sizes the match table as gzip_compress() sizes it by the input's length.
+ * Each returns 0, or -1 if `out` could not grow; `out` holds the member once
+ * gzip_stream_end() has returned 0. */
+int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint);
+int gzip_stream_feed(gzip_ctx *ctx, buf *out, const void *data, size_t n);
+int gzip_stream_end(gzip_ctx *ctx, buf *out);
+
+/* The most a stream over n bytes of input asks `out` for past what it has
+ * written by its end: room a buffer kept for the next stream needs beyond the
+ * member itself. */
+size_t gzip_stream_slack(size_t n);
+
+/* Gives back the stream's window, for a sink with nothing to send, and says
+ * how many bytes that was; the next stream makes it again. */
+size_t gzip_rest(gzip_ctx *ctx);
+
 /* The checksum a member ends in. It is computed by the processor's own
  * instructions where it has them and from tables where it has not, so on any
  * one machine only one way ever runs: the others are reached through

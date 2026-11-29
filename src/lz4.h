@@ -4,15 +4,16 @@
  *
  * Why it is here at all: an OTLP request repeats itself so heavily that the
  * compressor is most of what an OTLP sink costs, and on such bodies LZ4 is two
- * to three times quicker than this tree's gzip for a fifth to a third more
+ * to three times quicker than this tree's gzip for a fifth to two fifths more
  * bytes on the wire. The OTLP specification names only gzip, so this is a
  * receiver's to accept and the sink's to be told: gzip stays the default.
  *
- * The frame (lz4_Frame_format.md): magic, a descriptor saying independent
- * blocks of up to 4 MB and no checksums but the descriptor's own, the blocks,
- * an end mark. No content checksum: it is optional, the receiver parses what
- * comes out as protobuf, and xxHash over every byte would cost about as much
- * as the compression it is there to check. There is no decompressor, for the
+ * The frame (lz4_Frame_format.md): magic, a descriptor saying how the blocks
+ * are made and no checksums but the descriptor's own, the blocks, an end
+ * mark -- independent blocks of up to 4 MB from lz4_compress(), linked ones
+ * of 64 KB from a stream. No content checksum: it is optional, the receiver
+ * parses what comes out as protobuf, and xxHash over every byte would cost
+ * about as much as the compression it is there to check. There is no decompressor, for the
  * reason snappy.h gives; tests/lz4_ref.c is one written from the format
  * description, and the real lz4 decodes what this writes too.
  */
@@ -30,5 +31,30 @@ size_t lz4_max_compressed_len(size_t n);
 /* Appends a frame holding in[0..n) to out. Returns 0, or -1 if the buffer
  * could not grow. */
 int lz4_compress(buf *out, const char *in, size_t n);
+
+/* One frame written a piece at a time, as its input is made: begin, feed any
+ * number of pieces, end. Its blocks are linked -- each may name the 64 KB
+ * before it -- and 64 KB each, so the input is never held whole: the stream
+ * keeps a window of 192 KB, made at the first stream and kept with the
+ * context with the match table's 32 KB. `hint` is about how much input is
+ * coming, which sizes the part of the table a stream clears. Each returns 0,
+ * or -1 if `out` could not grow; `out` holds the frame once
+ * lz4_stream_end() has returned 0. */
+typedef struct lz4_ctx lz4_ctx;
+
+lz4_ctx *lz4_new(void);
+void     lz4_free(lz4_ctx *ctx);
+int      lz4_stream_begin(lz4_ctx *ctx, buf *out, size_t hint);
+int      lz4_stream_feed(lz4_ctx *ctx, buf *out, const void *data, size_t n);
+int      lz4_stream_end(lz4_ctx *ctx, buf *out);
+
+/* The most a stream over n bytes of input asks `out` for past what it has
+ * written by its end: room a buffer kept for the next stream needs beyond the
+ * frame itself. */
+size_t lz4_stream_slack(size_t n);
+
+/* Gives back the stream's window, for a sink with nothing to send, and says
+ * how many bytes that was; the next stream makes it again. */
+size_t lz4_rest(lz4_ctx *ctx);
 
 #endif /* LOGAGENT_LZ4_H */

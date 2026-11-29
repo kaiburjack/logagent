@@ -59,9 +59,11 @@ uint32_t lz4_ref_xxh32(const void *data, size_t n)
     return h;
 }
 
-/* One block, appended to out; `from` is where the block's output begins, for
- * an independent block nothing before it may be named. */
-static bool block(const unsigned char *p, size_t n, buf *out, size_t from)
+/* One block, appended to out; `from` is where the block's output begins, and
+ * `reach` the first byte a match may name: `from` itself for an independent
+ * block, the frame's first byte for a linked one, whose matches may name what
+ * the blocks before it decoded to. */
+static bool block(const unsigned char *p, size_t n, buf *out, size_t from, size_t reach)
 {
     size_t i = 0;
     for (;;) {
@@ -104,7 +106,7 @@ static bool block(const unsigned char *p, size_t n, buf *out, size_t from)
             } while (more == 255);
         }
         match += 4;
-        if (offset == 0 || offset > out->len - from)
+        if (offset == 0 || offset > out->len - reach)
             return false;
         /* No match may start in the block's last twelve bytes, nor end in its
          * last five: what is left of the input says where that is, and the
@@ -167,6 +169,7 @@ bool lz4_ref_uncompress(const char *in, size_t n, buf *out)
     if (bmax_code < 4)
         return false;
     size_t block_max = (size_t)1 << (2 * bmax_code + 8); /* 4: 64 KB ... 7: 4 MB */
+    bool   indep = flg & 0x20;
     bool   bchk = flg & 0x10, csize = flg & 0x08, cchk = flg & 0x04, dict = flg & 0x01;
     size_t hdr  = 6 + (csize ? 8 : 0) + (dict ? 4 : 0);
     if (n < hdr + 1)
@@ -195,7 +198,7 @@ bool lz4_ref_uncompress(const char *in, size_t n, buf *out)
             if (buf_append(out, p + i, len) != 0)
                 return false;
         } else {
-            if (!block(p + i, len, out, from))
+            if (!block(p + i, len, out, from, indep ? from : 0))
                 return false;
             if (out->len - from > block_max || !ends_by_the_rules(p + i, len, out->len - from))
                 return false;

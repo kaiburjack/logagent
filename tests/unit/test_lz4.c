@@ -262,6 +262,192 @@ static void test_mixtures(void)
     free(b);
 }
 
+/* A frame written in pieces: begin, feed, end. Whatever the cuts, it decodes
+ * to the input -- linked blocks of 64 KB, whose matches reach back into the
+ * blocks before them, which is what keeps a frame written this way nearly as
+ * small as one block of everything. */
+static lz4_ctx *g_lctx;
+
+static bool stream_pieces(const char *in, size_t n, size_t hint, buf *out)
+{
+    buf_reset(out);
+    if (lz4_stream_begin(g_lctx, out, hint) != 0)
+        return false;
+    for (size_t at = 0; at < n;) {
+        size_t piece = rnd(4) == 0 ? 1 + rnd(8) : 1 + rnd(50000);
+        if (piece > n - at)
+            piece = n - at;
+        if (lz4_stream_feed(g_lctx, out, in + at, piece) != 0)
+            return false;
+        at += piece;
+    }
+    return lz4_stream_end(g_lctx, out) == 0;
+}
+
+static void stream_round_trip(const char *in, size_t n, int line)
+{
+    buf z = BUF_INIT, back = BUF_INIT;
+    test_checks++;
+    if (!stream_pieces(in, n, n, &z)) {
+        test_failf(__FILE__, line, "the stream failed for %zu byte(s)", n);
+    } else if (!lz4_ref_uncompress(z.p, z.len, &back)) {
+        test_failf(__FILE__, line, "the reference decoder refused a stream of %zu byte(s)", n);
+    } else if (back.len != n || (n && memcmp(back.p, in, n) != 0)) {
+        test_failf(__FILE__, line, "the stream changed the bytes: %zu in, %zu out", n, back.len);
+    }
+    buf_free(&z);
+    buf_free(&back);
+}
+
+static void test_stream_header(void)
+{
+    buf z = BUF_INIT;
+    g_lctx = lz4_new();
+    CHECK(g_lctx != nullptr);
+    CHECK_U64(lz4_stream_begin(g_lctx, &z, 0), 0);
+    CHECK_U64(lz4_stream_end(g_lctx, &z), 0);
+    /* Version 01 with linked blocks, blocks of up to 64 KB. */
+    static const unsigned char d[] = { 0x40, 0x40 };
+    unsigned char want[] = { 0x04, 0x22, 0x4D, 0x18, 0x40, 0x40,
+                             (unsigned char)((lz4_ref_xxh32(d, 2) >> 8) & 0xff), 0, 0, 0, 0 };
+    CHECK(z.len == sizeof(want) && memcmp(z.p, want, sizeof(want)) == 0);
+    buf_free(&z);
+}
+
+static void test_stream_round_trips(void)
+{
+    char *b = malloc(600000);
+    CHECK(b != nullptr);
+    if (!b)
+        return;
+    /* Short, every length a block's end rules care about. */
+    for (size_t n = 0; n <= 64; n++) {
+        for (size_t i = 0; i < n; i++)
+            b[i] = (char)('a' + i % 3);
+        stream_round_trip(b, n, __LINE__);
+    }
+    /* Mixtures, long enough to slide the window several times over. */
+    for (unsigned round = 0; round < 60; round++) {
+        size_t n = 0, want = 1 + rnd(round < 50 ? 70000 : 600000);
+        while (n < want) {
+            size_t piece = 1 + rnd(300);
+            if (piece > want - n)
+                piece = want - n;
+            switch (rnd(4)) {
+            case 0:
+                for (size_t i = 0; i < piece; i++)
+                    b[n + i] = (char)rnd(256);
+                break;
+            case 1:
+                memset(b + n, (char)rnd(256), piece);
+                break;
+            default:
+                if (n > 0) {
+                    /* Often from far back: across blocks, and past the
+                     * window, where nothing may be named. */
+                    size_t from = n > 70000 && rnd(2) ? n - 60000 - rnd(10000) : rnd((unsigned)n);
+                    for (size_t i = 0; i < piece; i++)
+                        b[n + i] = b[from + i % (n - from)];
+                } else {
+                    memset(b + n, 'x', piece);
+                }
+                break;
+            }
+            n += piece;
+        }
+        stream_round_trip(b, n, __LINE__);
+    }
+    /* Incompressible, past the window: blocks go stored, and say so. */
+    for (size_t i = 0; i < 300000; i++)
+        b[i] = (char)rnd(256);
+    stream_round_trip(b, 300000, __LINE__);
+    free(b);
+}
+
+/* What the sink sends, a request of many blocks: written in pieces it is
+ * within a few per cent of one block of everything, because each block's
+ * matches reach into the 64 KB before it. */
+static void test_stream_records(void)
+{
+    buf b = BUF_INIT, whole = BUF_INIT, z = BUF_INIT;
+    for (unsigned i = 0; i < 6000; i++)
+        CHECK_U64(buf_printf(&b, "{\"k8s.pod.name\":\"gateway-6b7f\",\"seq\":%u,\"msg\":\"upstream "
+                                 "http://logdemo:8080/ok answered %u in %ums\"}\n",
+                             i, 200 + i % 3, i % 17),
+                  0);
+    stream_round_trip(b.p, b.len, __LINE__);
+    CHECK_U64(lz4_compress(&whole, b.p, b.len), 0);
+    CHECK(stream_pieces(b.p, b.len, b.len, &z));
+    CHECK(z.len <= whole.len + whole.len / 20);
+    buf_free(&b);
+    buf_free(&whole);
+    buf_free(&z);
+    lz4_free(g_lctx);
+    g_lctx = nullptr;
+}
+
+/* What a stream asks of `out` past what it writes is lz4_stream_slack(): a
+ * buffer with exactly the frame and that much room is never grown -- which is
+ * what the OTLP sink's keep rests on, so that the buffer is not freed and made
+ * again around every export. */
+static void test_stream_slack_is_enough(void)
+{
+    g_lctx = lz4_new();
+    CHECK(g_lctx != nullptr);
+    char *b = malloc(400000);
+    CHECK(b != nullptr);
+    if (!b || !g_lctx)
+        return;
+    unsigned grew = 0, cases = 0;
+    for (int kind = 0; kind < 2; kind++) {
+        size_t n = 0;
+        while (n < 400000) {
+            int k = snprintf(b + n, 400000 - n, "{\"seq\":%zu,\"msg\":\"answered in %zums\"}\n", n,
+                             n % 17);
+            if (k <= 0 || (size_t)k >= 400000 - n)
+                break;
+            n += (size_t)k;
+        }
+        if (kind)
+            for (size_t i = 0; i < 400000; i++)
+                b[i] = (char)rnd(256);
+        for (size_t len = 0; len <= 400000; len = len < 64 ? len + 1 : len * 3 / 2 + 7) {
+            buf z = BUF_INIT;
+            if (lz4_stream_begin(g_lctx, &z, len) != 0 || lz4_stream_feed(g_lctx, &z, b, len) != 0 ||
+                lz4_stream_end(g_lctx, &z) != 0) {
+                grew++;
+                buf_free(&z);
+                continue;
+            }
+            size_t room = z.len + lz4_stream_slack(len);
+            buf    w    = { .p = malloc(room), .len = 0, .cap = room };
+            CHECK(w.p != nullptr);
+            if (!w.p) {
+                buf_free(&z);
+                break;
+            }
+            if (lz4_stream_begin(g_lctx, &w, len) != 0)
+                grew++;
+            for (size_t at = 0, piece = 1; at < len; at += piece, piece = piece * 2 + 1) {
+                if (piece > len - at)
+                    piece = len - at;
+                if (lz4_stream_feed(g_lctx, &w, b + at, piece) != 0)
+                    grew++;
+            }
+            if (lz4_stream_end(g_lctx, &w) != 0 || w.cap != room || w.len != z.len)
+                grew++;
+            cases++;
+            free(w.p);
+            buf_free(&z);
+        }
+    }
+    CHECK(cases > 100);
+    CHECK_U64(grew, 0);
+    free(b);
+    lz4_free(g_lctx);
+    g_lctx = nullptr;
+}
+
 void suite_lz4(void)
 {
     test_run("lz4/xxh32-vectors", test_xxh32_vectors);
@@ -276,4 +462,8 @@ void suite_lz4(void)
     test_run("lz4/several-blocks", test_several_blocks);
     test_run("lz4/stays-inside-its-reserve", test_stays_inside_its_reserve);
     test_run("lz4/mixtures", test_mixtures);
+    test_run("lz4/stream-header", test_stream_header);
+    test_run("lz4/stream-round-trips", test_stream_round_trips);
+    test_run("lz4/stream-records", test_stream_records);
+    test_run("lz4/stream-slack-is-enough", test_stream_slack_is_enough);
 }

@@ -10,7 +10,8 @@
 /* Undoes what src/lz4.c did, decoded from lz4_Frame_format.md and
  * lz4_Block_format.md rather than from that encoder: one frame, every rule a
  * strict decoder holds a block to, and the descriptor's checksum and any
- * other the frame declares verified. Returns false on anything malformed. */
+ * other the frame declares verified; blocks independent or linked, as the
+ * descriptor says. Returns false on anything malformed. */
 bool lz4_ref_uncompress(const char *in, size_t n, buf *out);
 
 /* xxHash32, seed 0, of all of data[0..n): written here from the specification,

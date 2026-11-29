@@ -1,7 +1,7 @@
 #!/bin/sh
-# Whether the real lz4 decodes what src/lz4.c writes, byte for byte: every
-# captured body in tools/perf/data/bodies and generated inputs at the format's
-# edges (workstation; needs the lz4 command).
+# Whether the real lz4 decodes what src/lz4.c writes, byte for byte, in one
+# call and as a stream: every captured body in tools/perf/data/bodies and
+# generated inputs at the format's edges (workstation; needs the lz4 command).
 #   sh tools/perf/bench/lz4/interop.sh [src dir]
 set -e
 ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
@@ -29,10 +29,12 @@ PY
 "$W/frames" "$W/out" "$W"/in/*
 bad=0; n=0
 for f in "$W"/in/*; do
-    name=$(basename "$f"); n=$((n + 1))
-    if ! lz4 -q -t "$W/out/$name.lz4" 2>/dev/null || ! lz4 -q -d -c "$W/out/$name.lz4" | cmp -s - "$f"; then
-        echo "MISMATCH $name"; bad=$((bad + 1))
-    fi
+    for kind in "" .s; do
+        name=$(basename "$f")$kind; n=$((n + 1))
+        if ! lz4 -q -t "$W/out/$name.lz4" 2>/dev/null || ! lz4 -q -d -c "$W/out/$name.lz4" | cmp -s - "$f"; then
+            echo "MISMATCH $name"; bad=$((bad + 1))
+        fi
+    done
 done
 echo "lz4 decoded $((n - bad)) of $n frames to their input"
 [ $bad -eq 0 ]

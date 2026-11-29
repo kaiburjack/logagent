@@ -158,6 +158,64 @@ static bool inflate_member(const char *in, size_t n, buf *out)
 
 /* ------------------------------------------------------------------------- */
 
+/* Where a stream's pieces end: from the input itself, so a mutator steers
+ * them, and anything from one byte to more than a window. */
+static size_t next_cut(uint32_t *state, size_t left)
+{
+    *state      = *state * 1103515245u + 12345u;
+    uint32_t r  = *state >> 8;
+    size_t   n  = (r & 3) == 0 ? 1 + (r >> 2) % 7 : 1 + (r >> 2) % 70000;
+    return n < left ? n : left;
+}
+
+static uint32_t seed_of(const uint8_t *data, size_t size)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < size && i < 16; i++)
+        h = (h ^ data[i]) * 16777619u;
+    return h ^ (uint32_t)size;
+}
+
+/* The input, and the input again and again with one byte changing, until it
+ * is past every window a stream keeps: the slides are where a stream can lose
+ * a byte, and a mutator's inputs are a few kilobytes. */
+static uint8_t *stretched(const uint8_t *data, size_t size, size_t *out_len)
+{
+    size_t   n = size == 0 ? 0 : ((size_t)300000 / size + 1) * size;
+    uint8_t *p = malloc(n ? n : 1);
+    if (!p)
+        return nullptr;
+    for (size_t at = 0, k = 0; at < n; at += size, k++) {
+        memcpy(p + at, data, size);
+        p[at] ^= (uint8_t)k;
+    }
+    *out_len = n;
+    return p;
+}
+
+/* The same bytes as a stream, cut where the input says. Within the window it
+ * keeps, a stream writes the member gzip_compress() does, byte for byte. */
+static void stream_check(gzip_ctx *ctx, const uint8_t *data, size_t size, const buf *whole)
+{
+    buf      gz = BUF_INIT, back = BUF_INIT;
+    uint32_t st = seed_of(data, size);
+    FUZZ_ASSERT(gzip_stream_begin(ctx, &gz, size) == 0, "the stream would not begin");
+    for (size_t at = 0; at < size;) {
+        size_t n = next_cut(&st, size - at);
+        FUZZ_ASSERT(gzip_stream_feed(ctx, &gz, data + at, n) == 0, "a feed failed");
+        at += n;
+    }
+    FUZZ_ASSERT(gzip_stream_end(ctx, &gz) == 0, "the stream would not end");
+    if (whole)
+        FUZZ_ASSERT(gz.len == whole->len && memcmp(gz.p, whole->p, gz.len) == 0,
+                    "the stream differs from the member written whole");
+    FUZZ_ASSERT(inflate_member(gz.p, gz.len, &back), "the stream did not inflate");
+    FUZZ_ASSERT(back.len == size && (size == 0 || memcmp(back.p, data, size) == 0),
+                "the stream's round trip changed the bytes");
+    buf_free(&gz);
+    buf_free(&back);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
@@ -190,6 +248,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     FUZZ_ASSERT(back.len == size, "the round trip changed the length");
     FUZZ_ASSERT(size == 0 || memcmp(back.p, data, size) == 0,
                 "the round trip changed the bytes");
+
+    stream_check(ctx, data, size, size <= 128 * 1024 ? &gz : nullptr);
+    size_t   long_len = 0;
+    uint8_t *longer   = stretched(data, size, &long_len);
+    if (longer) {
+        stream_check(ctx, longer, long_len, nullptr);
+        free(longer);
+    }
 
     buf_free(&gz);
     buf_free(&back);

@@ -1,5 +1,6 @@
-/* Writes src/lz4.c's frame of each input file to <out dir>/<name>.lz4, for the
- * real lz4 to decode (interop.sh).   frames <out dir> <file>...            */
+/* Writes src/lz4.c's frames of each input file, for the real lz4 to decode
+ * (interop.sh): <out dir>/<name>.lz4 in one call, and <name>.s.lz4 as a
+ * stream fed in pieces of 1 to 40000 bytes.   frames <out dir> <file>...   */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,17 +21,38 @@ int main(int argc, char **argv)
         if (!in || fread(in, 1, (size_t)n, f) != (size_t)n)
             return 1;
         fclose(f);
-        buf z = BUF_INIT;
+        buf z = BUF_INIT, s = BUF_INIT;
         if (lz4_compress(&z, in, (size_t)n) != 0)
             return 1;
-        const char *name = strrchr(argv[a], '/') ? strrchr(argv[a], '/') + 1 : argv[a];
-        char        path[1024];
-        snprintf(path, sizeof(path), "%s/%s.lz4", argv[1], name);
-        FILE *o = fopen(path, "wb");
-        if (!o || fwrite(z.p, 1, z.len, o) != z.len)
+        static lz4_ctx *ctx;
+        if (!ctx && !(ctx = lz4_new()))
             return 1;
-        fclose(o);
+        static uint32_t seed = 1;
+        if (lz4_stream_begin(ctx, &s, (size_t)n) != 0)
+            return 1;
+        for (size_t at = 0; at < (size_t)n;) {
+            seed        = seed * 1103515245u + 12345u;
+            size_t take = 1 + (seed >> 8) % 40000;
+            if (take > (size_t)n - at)
+                take = (size_t)n - at;
+            if (lz4_stream_feed(ctx, &s, in + at, take) != 0)
+                return 1;
+            at += take;
+        }
+        if (lz4_stream_end(ctx, &s) != 0)
+            return 1;
+        const char *name = strrchr(argv[a], '/') ? strrchr(argv[a], '/') + 1 : argv[a];
+        const buf  *which[2] = { &z, &s };
+        for (int k = 0; k < 2; k++) {
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/%s%s.lz4", argv[1], name, k ? ".s" : "");
+            FILE *o = fopen(path, "wb");
+            if (!o || fwrite(which[k]->p, 1, which[k]->len, o) != which[k]->len)
+                return 1;
+            fclose(o);
+        }
         buf_free(&z);
+        buf_free(&s);
         free(in);
     }
     return 0;

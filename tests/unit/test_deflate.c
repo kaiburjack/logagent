@@ -452,6 +452,151 @@ static void test_odd_sizes(void)
     free(src);
 }
 
+/* A member written in pieces: begin, feed, end. Up to the stream's window,
+ * however the input is cut, it is the member gzip_compress() writes for it
+ * whole, byte for byte -- the finder holds a longest match back at every cut,
+ * so it decides everything as it would have; past the window it is one that
+ * decodes to the input, a hair longer at most for the literals a slide writes
+ * early. And the context goes back and forth between the two. */
+static uint32_t g_dseed = 99;
+static unsigned drnd(unsigned n)
+{
+    g_dseed = g_dseed * 1103515245u + 12345u;
+    return (g_dseed >> 16) % n;
+}
+
+static bool stream_in_pieces(const char *in, size_t n, size_t hint, buf *out)
+{
+    buf_reset(out);
+    if (gzip_stream_begin(g_ctx, out, hint) != 0)
+        return false;
+    for (size_t at = 0; at < n;) {
+        size_t piece = drnd(4) == 0 ? 1 + drnd(8) : 1 + drnd(40000);
+        if (piece > n - at)
+            piece = n - at;
+        if (gzip_stream_feed(g_ctx, out, in + at, piece) != 0)
+            return false;
+        at += piece;
+    }
+    return gzip_stream_end(g_ctx, out) == 0;
+}
+
+static void test_a_stream_is_the_member_whole(void)
+{
+    buf body = BUF_INIT, whole = BUF_INIT, pieces = BUF_INIT, back = BUF_INIT;
+    for (unsigned i = 0; i < 4000; i++)
+        CHECK_U64(buf_printf(&body, "{\"pod\":\"gateway-6b7f\",\"seq\":%u,\"msg\":\"answered %u in %ums\"}\n",
+                             i, 200 + i % 3, i % 17),
+                  0);
+    unsigned differ = 0, bad = 0, rounds = 0;
+    for (size_t n = 0; n <= body.len; n = n < 300 ? n + 7 : n * 2 + 1) {
+        size_t len = n < body.len ? n : body.len;
+        for (unsigned r = 0; r < 4; r++, rounds++) {
+            buf_reset(&whole);
+            if (gzip_compress(g_ctx, &whole, body.p, len) != 0 ||
+                !stream_in_pieces(body.p, len, len, &pieces)) {
+                bad++;
+                continue;
+            }
+            buf_reset(&back);
+            if (!gzip_ref_uncompress(pieces.p, pieces.len, &back) || back.len != len ||
+                (len && memcmp(back.p, body.p, len) != 0))
+                bad++;
+            if (len <= 128 * 1024) {
+                differ += pieces.len != whole.len || memcmp(pieces.p, whole.p, whole.len) != 0;
+            } else {
+                differ += pieces.len > whole.len + whole.len / 100;
+            }
+        }
+        if (len == body.len)
+            break;
+    }
+    CHECK(rounds > 100);
+    CHECK_U64(bad, 0);
+    CHECK_U64(differ, 0);
+
+    /* Bytes with nothing to match, past the window several times over: the
+     * slide writes the literals it passes, and nothing is lost. */
+    char *noise = malloc(400000);
+    CHECK(noise != nullptr);
+    if (noise) {
+        for (size_t i = 0; i < 400000; i++)
+            noise[i] = (char)drnd(256);
+        CHECK(stream_in_pieces(noise, 400000, 400000, &pieces));
+        buf_reset(&back);
+        CHECK(gzip_ref_uncompress(pieces.p, pieces.len, &back) && back.len == 400000 &&
+              memcmp(back.p, noise, 400000) == 0);
+        free(noise);
+    }
+    /* An empty stream is an empty member. */
+    CHECK(stream_in_pieces("", 0, 0, &pieces));
+    buf_reset(&back);
+    CHECK(gzip_ref_uncompress(pieces.p, pieces.len, &back) && back.len == 0);
+
+    buf_free(&body);
+    buf_free(&whole);
+    buf_free(&pieces);
+    buf_free(&back);
+}
+
+/* What a stream asks of `out` past what it writes is gzip_stream_slack(): a
+ * buffer with exactly the member and that much room is never grown -- which is
+ * what the OTLP sink's keep rests on, so that the buffer is not freed and made
+ * again around every export. */
+static void test_stream_slack_is_enough(void)
+{
+    char *b = malloc(400000);
+    CHECK(b != nullptr);
+    if (!b)
+        return;
+    unsigned grew = 0, cases = 0;
+    for (int kind = 0; kind < 2; kind++) {
+        size_t n = 0;
+        while (n < 400000) {
+            int k = snprintf(b + n, 400000 - n, "{\"seq\":%zu,\"msg\":\"answered in %zums\"}\n", n,
+                             n % 17);
+            if (k <= 0 || (size_t)k >= 400000 - n)
+                break;
+            n += (size_t)k;
+        }
+        if (kind)
+            for (size_t i = 0; i < 400000; i++)
+                b[i] = (char)drnd(256);
+        for (size_t len = 0; len <= 400000; len = len < 64 ? len + 1 : len * 3 / 2 + 7) {
+            buf z = BUF_INIT;
+            if (gzip_stream_begin(g_ctx, &z, len) != 0 || gzip_stream_feed(g_ctx, &z, b, len) != 0 ||
+                gzip_stream_end(g_ctx, &z) != 0) {
+                grew++;
+                buf_free(&z);
+                continue;
+            }
+            size_t room = z.len + gzip_stream_slack(len);
+            buf    w    = { .p = malloc(room), .len = 0, .cap = room };
+            CHECK(w.p != nullptr);
+            if (!w.p) {
+                buf_free(&z);
+                break;
+            }
+            if (gzip_stream_begin(g_ctx, &w, len) != 0)
+                grew++;
+            for (size_t at = 0, piece = 1; at < len; at += piece, piece = piece * 2 + 1) {
+                if (piece > len - at)
+                    piece = len - at;
+                if (gzip_stream_feed(g_ctx, &w, b + at, piece) != 0)
+                    grew++;
+            }
+            if (gzip_stream_end(g_ctx, &w) != 0 || w.cap != room || w.len != z.len)
+                grew++;
+            cases++;
+            free(w.p);
+            buf_free(&z);
+        }
+    }
+    CHECK(cases > 100);
+    CHECK_U64(grew, 0);
+    free(b);
+}
+
 void suite_deflate(void)
 {
     g_ctx = gzip_new();
@@ -470,6 +615,8 @@ void suite_deflate(void)
     test_run("deflate/a-body-of-documents", test_a_body_of_documents);
     test_run("deflate/all-match-lengths", test_all_match_lengths);
     test_run("deflate/odd-sizes", test_odd_sizes);
+    test_run("deflate/a-stream-is-the-member-whole", test_a_stream_is_the_member_whole);
+    test_run("deflate/stream-slack-is-enough", test_stream_slack_is_enough);
     gzip_free(g_ctx);
     g_ctx = nullptr;
 }

@@ -205,4 +205,11 @@ int otlp_put_scope(buf *b, const char *name, const char *version);
 int otlp_put_group(buf *out, const char *scope, size_t scope_len, const char *resource,
                    size_t resource_len, const char *records, size_t records_len);
 
+/* What otlp_put_group() writes before the records, for records_len bytes of
+ * them: so that a ResourceLogs can be written in two pieces, this and then the
+ * records, to somewhere that takes bytes in order -- a compressor -- without
+ * the two ever being put side by side first. */
+int otlp_put_group_head(buf *out, const char *scope, size_t scope_len, const char *resource,
+                        size_t resource_len, size_t records_len);
+
 #endif /* LOGAGENT_OTLPWIRE_H */
