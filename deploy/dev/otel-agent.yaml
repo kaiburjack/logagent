@@ -1,0 +1,301 @@
+# The OpenTelemetry Collector as a node agent, beside logagent, configured to
+# do the same work, so that the two can be compared on the same nodes and the
+# same traffic: CPU and memory per node, with tools/perf/live/compare.sh.
+#
+#   kubectl apply -f deploy/dev/otel-agent.yaml
+#   sh tools/perf/live/compare.sh 60
+#
+# The same work, as far as the collector's components can say it, against
+# logagent's dev config (deploy/dev/agent.yaml):
+#
+#   input      /var/log/pods, CRI read and partial lines joined, pod identity
+#              from the path, positions kept on the node; its own logs left
+#              out (logagent leaves out its own the same way)
+#   enrich     pod labels from the apiserver (k8sattributes); logagent has
+#              them streamed by its control plane instead
+#   parse      JSON objects lifted, Spring Boot's default layout by a regex,
+#              logfmt for the rest; level to severity, msg to the body; stack
+#              traces joined onto the line before them, flushed after 1s
+#   redact     the thirteen keys and the five shapes of logagent's redact:
+#              list, in the body and in lifted fields
+#   sinks      Loki, Elasticsearch gzipped and OTLP gzipped to the collector
+#              in otel-dev, batches of up to a thousand or 500ms; documents
+#              in the exporter's own (OTel) layout, which since 0.12x is
+#              chosen per request and not in the config, where logagent
+#              writes ECS
+#
+# What differs, and is meant to: this starts at the end of each file, since
+# what is compared is the steady state and logagent's history is already
+# delivered; Loki is written through its OTLP endpoint, the collector having
+# no Loki push exporter, so its streams carry OTLP's label names and not
+# logagent's; documents go to their own data stream; and every record carries
+# deployment.environment=dev-otel-agent. None of logagent's checks reads
+# anything this writes. logagent's auto-detected formats (nginx, klog,
+# Envoy, ...) have no counterpart here beyond the three named above.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: otel-agent
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: otel-agent
+  namespace: otel-agent
+---
+# What k8sattributes reads: pods for the labels, replica sets and namespaces
+# for the workload behind a pod.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: otel-agent
+rules:
+  - apiGroups: [""]
+    resources: [pods, namespaces, nodes]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: otel-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: otel-agent
+subjects:
+  - kind: ServiceAccount
+    name: otel-agent
+    namespace: otel-agent
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-agent
+  namespace: otel-agent
+data:
+  config.yaml: |
+    extensions:
+      file_storage:
+        directory: /var/lib/otel-agent
+      health_check:
+        endpoint: 0.0.0.0:13133
+
+    receivers:
+      filelog:
+        include: [/var/log/pods/*/*/*.log]
+        exclude: [/var/log/pods/otel-agent_*/*/*.log]
+        start_at: end
+        include_file_path: true
+        include_file_name: false
+        storage: file_storage
+        operators:
+          # CRI's timestamp, stream and P/F flag; partial lines joined; and
+          # namespace, pod, uid and container from the path.
+          - type: container
+            id: container
+          # A line that starts with blank space goes on the one before it:
+          # a stack trace's frames, which is what logagent's multiline joins.
+          - type: recombine
+            id: multiline
+            combine_field: body
+            combine_with: "\n"
+            is_first_entry: 'body matches "^[^\\s]"'
+            source_identifier: attributes["log.file.path"]
+            force_flush_period: 1s
+          - type: router
+            id: shape
+            routes:
+              - output: json
+                expr: 'body matches "^\\s*\\{"'
+              - output: spring
+                expr: 'body matches "^\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}"'
+            default: logfmt
+          - type: json_parser
+            id: json
+            parse_from: body
+            on_error: send_quiet
+            output: level
+          - type: regex_parser
+            id: spring
+            parse_from: body
+            on_error: send_quiet
+            regex: '^(?P<ts>\S+(?: \S+)?)\s+(?P<level>TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\s+(?P<pid>\d+)\s+---\s+(?:\[(?P<application>[^\]]*)\]\s+)?\[\s*(?P<thread>[^\]]*)\]\s+(?P<logger>\S+)\s*:\s(?P<msg>.*)$'
+            output: level
+          - type: key_value_parser
+            id: logfmt
+            parse_from: body
+            delimiter: "="
+            pair_delimiter: " "
+            on_error: send_quiet
+            output: level
+          - type: severity_parser
+            id: level
+            if: 'attributes.level != nil'
+            parse_from: attributes.level
+            on_error: send_quiet
+            output: drop_level
+          - type: remove
+            id: drop_level
+            if: 'attributes.level != nil'
+            field: attributes.level
+            output: msg
+          - type: move
+            id: msg
+            if: 'attributes.msg != nil'
+            from: attributes.msg
+            to: body
+            output: drop_ts
+          - type: remove
+            id: drop_ts
+            if: 'attributes.ts != nil'
+            field: attributes.ts
+
+    processors:
+      k8sattributes:
+        auth_type: serviceAccount
+        filter:
+          node_from_env_var: K8S_NODE_NAME
+        extract:
+          metadata: [k8s.namespace.name, k8s.pod.name, k8s.pod.uid, k8s.node.name, k8s.deployment.name]
+          labels:
+            - {tag_name: app, key: app, from: pod}
+            - {tag_name: k8s-app, key: k8s-app, from: pod}
+            - {tag_name: component, key: component, from: pod}
+            - {tag_name: app.kubernetes.io/name, key: app.kubernetes.io/name, from: pod}
+            - {tag_name: app.kubernetes.io/instance, key: app.kubernetes.io/instance, from: pod}
+            - {tag_name: app.kubernetes.io/component, key: app.kubernetes.io/component, from: pod}
+        pod_association:
+          - sources: [{from: resource_attribute, name: k8s.pod.uid}]
+      # logagent's redact: keys and shapes, in the body and in lifted fields.
+      # $$ is a literal $ in the collector's config.
+      transform/redact:
+        error_mode: ignore
+        log_statements:
+          - context: log
+            statements:
+              - replace_pattern(body, "(?i)\\b(password|passwd|secret|token|api_key|apikey|access_key|secret_key|private_key|authorization|credential|cookie|session)(\\s*[=:]\\s*)(\"[^\"]*\"|\\S+)", "$$1$$2[REDACTED]") where IsString(body)
+              - replace_pattern(body, "(?i)\\b(bearer|basic)\\s+[A-Za-z0-9._~+/=-]+", "$$1 [REDACTED]") where IsString(body)
+              - replace_pattern(body, "eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+", "[REDACTED]") where IsString(body)
+              - replace_pattern(body, "\\b(AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|ya29\\.[0-9A-Za-z_-]+|GOOG1[0-9A-Z]{20,})\\b", "[REDACTED]") where IsString(body)
+              - replace_pattern(body, "-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----", "[REDACTED]") where IsString(body)
+              - replace_all_patterns(attributes, "value", "(?i)\\b(bearer|basic)\\s+[A-Za-z0-9._~+/=-]+", "$$1 [REDACTED]")
+              - replace_all_patterns(attributes, "value", "eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+", "[REDACTED]")
+              - replace_all_patterns(attributes, "value", "\\b(AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|ya29\\.[0-9A-Za-z_-]+|GOOG1[0-9A-Z]{20,})\\b", "[REDACTED]")
+              - set(attributes["password"], "[REDACTED]") where attributes["password"] != nil
+              - set(attributes["passwd"], "[REDACTED]") where attributes["passwd"] != nil
+              - set(attributes["secret"], "[REDACTED]") where attributes["secret"] != nil
+              - set(attributes["token"], "[REDACTED]") where attributes["token"] != nil
+              - set(attributes["api_key"], "[REDACTED]") where attributes["api_key"] != nil
+              - set(attributes["apikey"], "[REDACTED]") where attributes["apikey"] != nil
+              - set(attributes["access_key"], "[REDACTED]") where attributes["access_key"] != nil
+              - set(attributes["secret_key"], "[REDACTED]") where attributes["secret_key"] != nil
+              - set(attributes["private_key"], "[REDACTED]") where attributes["private_key"] != nil
+              - set(attributes["authorization"], "[REDACTED]") where attributes["authorization"] != nil
+              - set(attributes["credential"], "[REDACTED]") where attributes["credential"] != nil
+              - set(attributes["cookie"], "[REDACTED]") where attributes["cookie"] != nil
+              - set(attributes["session"], "[REDACTED]") where attributes["session"] != nil
+      resource:
+        attributes:
+          - {key: deployment.environment, value: dev-otel-agent, action: upsert}
+      batch:
+        send_batch_size: 1000
+        send_batch_max_size: 10000
+        timeout: 500ms
+
+    exporters:
+      # lz4: Loki's OTLP endpoint takes gzip, lz4 and zstd, and lz4 is the one
+      # in the class of the snappy logagent's Loki sink sends.
+      otlp_http/loki:
+        logs_endpoint: http://loki.loki-dev:3100/otlp/v1/logs
+        compression: lz4
+        tls: {insecure: true}
+      elasticsearch:
+        endpoints: [http://elasticsearch.es-dev:9200]
+        logs_index: logs-otelagent-dev
+        compression: gzip
+      otlp_http/otelcol:
+        endpoint: http://otelcol.otel-dev:4318
+        compression: gzip
+        tls: {insecure: true}
+
+    service:
+      extensions: [file_storage, health_check]
+      telemetry:
+        logs: {level: info}
+        metrics:
+          readers:
+            - pull:
+                exporter:
+                  prometheus: {host: 0.0.0.0, port: 8888}
+      pipelines:
+        logs:
+          receivers: [filelog]
+          processors: [k8sattributes, transform/redact, resource, batch]
+          exporters: [otlp_http/loki, elasticsearch, otlp_http/otelcol]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: otel-agent
+  namespace: otel-agent
+spec:
+  selector:
+    matchLabels:
+      app: otel-agent
+  template:
+    metadata:
+      labels:
+        app: otel-agent
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8888"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: otel-agent
+      tolerations:
+        - {operator: Exists}
+      # Root, as logagent is: the runtime writes /var/log/pods as root, 0640.
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: otel-agent
+          # The newest release when this was written (2026-11-24).
+          image: otel/opentelemetry-collector-contrib:0.166.0
+          imagePullPolicy: IfNotPresent
+          args: ["--config=/etc/otel-agent/config.yaml"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          env:
+            - name: K8S_NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            - {name: TZ, value: Europe/Berlin}
+          ports:
+            - {name: metrics, containerPort: 8888}
+            - {name: health, containerPort: 13133}
+          readinessProbe:
+            httpGet: {path: /, port: health}
+          livenessProbe:
+            httpGet: {path: /, port: health}
+          # logagent's requests and limits, so neither is given more room.
+          resources:
+            requests: {cpu: "25m", memory: "48Mi"}
+            limits: {cpu: "1"}
+          volumeMounts:
+            - {name: varlog, mountPath: /var/log, readOnly: true}
+            - {name: positions, mountPath: /var/lib/otel-agent}
+            - {name: config, mountPath: /etc/otel-agent}
+      volumes:
+        - name: varlog
+          hostPath: {path: /var/log, type: Directory}
+        - name: positions
+          hostPath: {path: /var/lib/otel-agent, type: DirectoryOrCreate}
+        - name: config
+          configMap: {name: otel-agent}

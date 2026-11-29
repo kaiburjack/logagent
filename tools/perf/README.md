@@ -85,6 +85,9 @@ compare them only with each other.
 - `fleetcpu.sh [secs]` -- every agent's CPU, wakeups, faults, I/O and memory.
 - `prof.sh '<command>'` -- perf, strace or bpftrace in the podman VM's PID
   namespace; the image is built from `Containerfile.prof`.
+- `compare.sh [secs]` -- logagent against the OpenTelemetry Collector of
+  `deploy/dev/otel-agent.yaml` on every node: CPU summed over threads,
+  wakeups, resident and peak memory, and the lines each read in the window.
 
 ## verify.sh -- before a commit (builder)
 
