@@ -418,43 +418,73 @@ static bool cpu_multiplies_without_carries(void)
 /* The ways there are, by the names gzip_crc32_method() gives them. Each is
  * the register carried over the bytes, with the inversions left to the
  * caller; false is a way this machine or this build does not have. */
-static bool crc_by(const char *way, uint32_t c, const unsigned char *p, size_t n, uint32_t *out)
-{
-    if (strcmp(way, "tables") == 0) {
-        *out = crc_tables(c, p, n);
-        return true;
-    }
+/* Each way as one signature, so that a way is chosen once and called through
+ * a pointer after: the choice is string compares and a look at the processor,
+ * which over a stream fed a document at a time would be paid per document. */
+typedef uint32_t crc_fn(uint32_t c, const unsigned char *p, size_t n);
+
 #if defined(DF_CRC_ARM)
-    if (strcmp(way, "crc32") == 0) {
-        *out = crc_arm(c, p, n);
-        return true;
+__attribute__((target("+crc+aes"))) static uint32_t crc_arm_pmull_any(uint32_t c,
+                                                                     const unsigned char *p,
+                                                                     size_t n)
+{
+    return n < 128 ? crc_arm(c, p, n) : crc_arm_pmull(c, p, n);
+}
+
+__attribute__((target("+crc+aes+sha3"))) static uint32_t crc_arm_pmull_eor3_any(uint32_t c,
+                                                                               const unsigned char *p,
+                                                                               size_t n)
+{
+    return n < 128 ? crc_arm(c, p, n) : crc_arm_pmull_eor3(c, p, n);
+}
+#endif
+
+#if defined(DF_CRC_CLMUL)
+static uint32_t crc_clmul_any(uint32_t c, const unsigned char *p, size_t n)
+{
+    if (n >= 128) {
+        size_t whole = n & ~(size_t)15;
+        c            = crc_clmul(c, p, whole);
+        p += whole;
+        n -= whole;
     }
-    if (strcmp(way, "pmull") == 0 || strcmp(way, "pmull-eor3") == 0) {
-        bool three = way[5] != '\0';
-        if (!cpu_multiplies_polynomials() || (three && !cpu_adds_three_ways()))
-            return false;
-        if (n < 128)
-            *out = crc_arm(c, p, n);
-        else
-            *out = three ? crc_arm_pmull_eor3(c, p, n) : crc_arm_pmull(c, p, n);
-        return true;
-    }
+    return crc_tables(c, p, n);
+}
+#endif
+
+/* The way named, or nothing when this machine or this build cannot go it. */
+static crc_fn *crc_for(const char *way)
+{
+    if (strcmp(way, "tables") == 0)
+        return crc_tables;
+#if defined(DF_CRC_ARM)
+    if (strcmp(way, "crc32") == 0)
+        return crc_arm;
+    if (strcmp(way, "pmull") == 0)
+        return cpu_multiplies_polynomials() ? crc_arm_pmull_any : nullptr;
+    if (strcmp(way, "pmull-eor3") == 0)
+        return cpu_multiplies_polynomials() && cpu_adds_three_ways() ? crc_arm_pmull_eor3_any
+                                                                     : nullptr;
 #endif
 #if defined(DF_CRC_CLMUL)
-    if (strcmp(way, "pclmulqdq") == 0) {
-        if (!cpu_multiplies_without_carries())
-            return false;
-        if (n >= 128) {
-            size_t whole = n & ~(size_t)15;
-            c            = crc_clmul(c, p, whole);
-            p += whole;
-            n -= whole;
-        }
-        *out = crc_tables(c, p, n);
-        return true;
-    }
+    if (strcmp(way, "pclmulqdq") == 0)
+        return cpu_multiplies_without_carries() ? crc_clmul_any : nullptr;
 #endif
-    return false;
+    return nullptr;
+}
+
+/* This machine's way, chosen once. gzip_crc32_method() names only a way the
+ * machine has, but the tables are what every machine has, and what a way that
+ * turned out not to be there falls back on rather than a call through
+ * nothing. */
+static crc_fn *crc_here(void)
+{
+    static crc_fn *fn;
+    if (!fn) {
+        crc_fn *way = crc_for(gzip_crc32_method());
+        fn          = way ? way : crc_tables;
+    }
+    return fn;
 }
 
 const char *gzip_crc32_method(void)
@@ -474,20 +504,15 @@ const char *gzip_crc32_method(void)
 
 uint32_t gzip_crc32(const void *data, size_t n)
 {
-    static const char *way;
-    if (!way)
-        way = gzip_crc32_method();
-    uint32_t c = 0;
-    (void)crc_by(way, 0xFFFFFFFFu, data, n, &c);
-    return c ^ 0xFFFFFFFFu;
+    return crc_here()(0xFFFFFFFFu, data, n) ^ 0xFFFFFFFFu;
 }
 
 bool gzip_crc32_by(const char *way, const void *data, size_t n, uint32_t *out)
 {
-    uint32_t c = 0;
-    if (!crc_by(way, 0xFFFFFFFFu, data, n, &c))
+    crc_fn *fn = crc_for(way);
+    if (!fn)
         return false;
-    *out = c ^ 0xFFFFFFFFu;
+    *out = fn(0xFFFFFFFFu, data, n) ^ 0xFFFFFFFFu;
     return true;
 }
 
@@ -680,8 +705,9 @@ struct gzip_ctx {
      * the stream, matches looked for in it, made at the first stream; where
      * the finder has got to in it; and the bit writer, the checksum and the
      * length, which go on from one piece to the next. */
-    unsigned char *win;
-    size_t         win_len;
+    buf            win;
+    size_t         taken; /* written and given to the stream */
+    size_t         ran;   /* checksummed and looked at */
     size_t         pos, anchor;
     unsigned       rep;
     unsigned       shift;
@@ -910,7 +936,7 @@ void gzip_free(gzip_ctx *ctx)
         return;
     free(ctx->head);
     free(ctx->prev);
-    free(ctx->win);
+    buf_free(&ctx->win);
     free(ctx);
 }
 
@@ -988,27 +1014,32 @@ int gzip_compress(gzip_ctx *ctx, buf *out, const char *in, size_t n)
 
 /* -------------------------------------------------------------- stream -- */
 
-/* The window a stream keeps: at least the last DF_WINDOW of what it was
- * given, which is as far back as a match can name, and room for what arrives
- * next. A slide drops whole windows' worth (stream_slide), so what it keeps is
- * one to two of them; at four, a slide moves about as much as it makes room
- * for. */
+/* A stream's window is a buffer the input is written into -- copied there by
+ * gzip_stream_feed(), or encoded there in the first place by a caller of
+ * gzip_stream_room() -- and that the finder reads where it lies.
+ *
+ * It keeps at least the last DF_WINDOW of what it was given, which is as far
+ * back as a match can name. Once the finder is DF_SLIDE_AT in, a slide drops
+ * whole windows' worth (stream_slide), which keeps one to two of them: a slide
+ * moves at most half what it makes room for, and the window holds a little
+ * over DF_SLIDE_AT and what was written since the finder last ran -- inside
+ * DF_STREAM_WIN while that is under two runs' worth, which is what
+ * gzip_stream_feed() keeps it to. */
 static constexpr size_t DF_STREAM_WIN = 4 * (size_t)DF_WINDOW;
+static constexpr size_t DF_SLIDE_AT   = 3 * (size_t)DF_WINDOW;
 
 /* What a stream keeps back from the finder until more has come or the stream
  * ends: a longest match's worth, so that a position is never looked at with
  * less ahead of it than it would have had in one call over everything. */
 static constexpr size_t DF_LOOKAHEAD = DF_MAX_MATCH;
 
-static uint32_t crc_update(uint32_t c, const void *data, size_t n)
-{
-    static const char *way;
-    if (!way)
-        way = gzip_crc32_method();
-    uint32_t out = c;
-    (void)crc_by(way, c, data, n, &out);
-    return out;
-}
+/* How much is gathered before the finder runs over it. A run is a call, a
+ * reserve and a checksum begun, which at a document of a kilobyte a time
+ * would be measurable against the compression. */
+static constexpr size_t DF_RUN_EVERY = (size_t)DF_WINDOW / 4;
+
+static_assert(DF_SLIDE_AT + DF_LOOKAHEAD + 2 * DF_RUN_EVERY <= DF_STREAM_WIN,
+              "a stream fed through gzip_stream_feed() has to stay inside its window");
 
 int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint)
 {
@@ -1016,7 +1047,12 @@ int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint)
         return -1;
     if (!g_tables_ready)
         tables_init();
-    if (!ctx->win && !(ctx->win = malloc(DF_STREAM_WIN)))
+    /* Made at its working size once. One a document larger than that grew
+     * is given back here, rather than kept for a size it may not see again. */
+    buf_reset(&ctx->win);
+    if (ctx->win.cap > DF_STREAM_WIN)
+        buf_free(&ctx->win);
+    if (buf_reserve(&ctx->win, DF_STREAM_WIN) != 0)
         return -1;
     static const unsigned char HDR[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff };
     if (buf_append(out, HDR, sizeof(HDR)) != 0)
@@ -1031,7 +1067,7 @@ int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint)
     ctx->shift = 32u - bits;
     memset(ctx->head, 0xff, ((size_t)1 << bits) * sizeof(*ctx->head));
 
-    ctx->win_len = 0;
+    ctx->taken = ctx->ran = 0;
     ctx->pos = ctx->anchor = 0;
     ctx->rep                = 0;
     ctx->crc                = 0xFFFFFFFFu;
@@ -1039,30 +1075,9 @@ int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint)
     return 0;
 }
 
-/* The finder over what the window holds, up to what it may look at; with
- * `final`, everything, and the literals after the last match too. */
-static int stream_run(gzip_ctx *ctx, buf *out, bool final)
+buf *gzip_stream_room(gzip_ctx *ctx)
 {
-    size_t end   = ctx->win_len;
-    size_t limit = final ? end : end > DF_LOOKAHEAD ? end - DF_LOOKAHEAD : 0;
-    if (!final && limit <= ctx->pos)
-        return 0;
-    /* Room for every byte from the anchor on as a nine-bit literal -- a
-     * match is never longer than the literals it stands for -- and for the
-     * bits still waiting and the end of the block. */
-    if (buf_reserve(out, (end - ctx->anchor) * 9 / 8 + 32) != 0)
-        return -1;
-    bitw w = { .out = (unsigned char *)out->p + out->len, .acc = ctx->acc, .nbits = ctx->nbits };
-    df_find(ctx, &w, ctx->win, end, limit, ctx->shift);
-    if (final) {
-        for (size_t i = ctx->anchor; i < end; i++)
-            emit_literal(&w, ctx->win[i]);
-        ctx->anchor = end;
-    }
-    out->len   = (size_t)(w.out - (unsigned char *)out->p);
-    ctx->acc   = w.acc;
-    ctx->nbits = w.nbits;
-    return 0;
+    return &ctx->win;
 }
 
 /* Makes room by dropping what no match can name any more, in whole windows'
@@ -1074,51 +1089,83 @@ static int stream_slide(gzip_ctx *ctx, buf *out)
     size_t keep = ctx->pos > DF_WINDOW ? (ctx->pos - DF_WINDOW) & ~((size_t)DF_WINDOW - 1) : 0;
     if (keep == 0)
         return 0;
+    const unsigned char *win = (const unsigned char *)ctx->win.p;
     if (ctx->anchor < keep) {
         if (buf_reserve(out, (keep - ctx->anchor) * 9 / 8 + 32) != 0)
             return -1;
         bitw w = { .out = (unsigned char *)out->p + out->len, .acc = ctx->acc, .nbits = ctx->nbits };
         for (size_t i = ctx->anchor; i < keep; i++)
-            emit_literal(&w, ctx->win[i]);
+            emit_literal(&w, win[i]);
         ctx->anchor = keep;
         out->len    = (size_t)(w.out - (unsigned char *)out->p);
         ctx->acc    = w.acc;
         ctx->nbits  = w.nbits;
     }
-    memmove(ctx->win, ctx->win + keep, ctx->win_len - keep);
-    ctx->win_len -= keep;
+    memmove(ctx->win.p, ctx->win.p + keep, ctx->win.len - keep);
+    ctx->win.len -= keep;
+    ctx->taken -= keep;
+    ctx->ran -= keep;
     ctx->pos -= keep;
     ctx->anchor -= keep;
     return 0;
 }
 
+/* Everything taken, checksummed and counted, then looked at: up to a longest
+ * match from its end, or with `final` all of it and the literals after the
+ * last match; then a slide, when the finder is far enough in. */
+static int stream_run(gzip_ctx *ctx, buf *out, bool final)
+{
+    if (ctx->taken > ctx->ran) {
+        ctx->crc = crc_here()(ctx->crc, (const unsigned char *)ctx->win.p + ctx->ran,
+                              ctx->taken - ctx->ran);
+        ctx->total += ctx->taken - ctx->ran;
+        ctx->ran = ctx->taken;
+    }
+    const unsigned char *win   = (const unsigned char *)ctx->win.p;
+    size_t               end   = ctx->ran;
+    size_t               limit = final ? end : end > DF_LOOKAHEAD ? end - DF_LOOKAHEAD : 0;
+    if (final || limit > ctx->pos) {
+        /* Room for every byte from the anchor on as a nine-bit literal -- a
+         * match is never longer than the literals it stands for -- and for
+         * the bits still waiting and the end of the block. */
+        if (buf_reserve(out, (end - ctx->anchor) * 9 / 8 + 32) != 0)
+            return -1;
+        bitw w = { .out = (unsigned char *)out->p + out->len, .acc = ctx->acc, .nbits = ctx->nbits };
+        df_find(ctx, &w, win, end, limit, ctx->shift);
+        if (final) {
+            for (size_t i = ctx->anchor; i < end; i++)
+                emit_literal(&w, win[i]);
+            ctx->anchor = end;
+        }
+        out->len   = (size_t)(w.out - (unsigned char *)out->p);
+        ctx->acc   = w.acc;
+        ctx->nbits = w.nbits;
+    }
+    return !final && ctx->pos >= DF_SLIDE_AT ? stream_slide(ctx, out) : 0;
+}
+
+int gzip_stream_take(gzip_ctx *ctx, buf *out)
+{
+    ctx->taken = ctx->win.len;
+    return ctx->taken - ctx->ran >= DF_RUN_EVERY ? stream_run(ctx, out, false) : 0;
+}
+
 int gzip_stream_feed(gzip_ctx *ctx, buf *out, const void *data, size_t n)
 {
-    const unsigned char *in = data;
-    ctx->crc                = crc_update(ctx->crc, in, n);
-    ctx->total += n;
+    const char *in = data;
     while (n > 0) {
-        /* A full window always has whole windows' worth behind the finder,
-         * which has been run to within a match of its end; a slide that
-         * freed nothing would be a loop with no way out. */
-        if (ctx->win_len == DF_STREAM_WIN &&
-            (stream_slide(ctx, out) != 0 || ctx->win_len == DF_STREAM_WIN))
+        size_t piece = n < DF_RUN_EVERY ? n : DF_RUN_EVERY;
+        if (buf_append(&ctx->win, in, piece) != 0 || gzip_stream_take(ctx, out) != 0)
             return -1;
-        size_t take = DF_STREAM_WIN - ctx->win_len;
-        if (take > n)
-            take = n;
-        memcpy(ctx->win + ctx->win_len, in, take);
-        ctx->win_len += take;
-        in += take;
-        n -= take;
-        if (stream_run(ctx, out, false) != 0)
-            return -1;
+        in += piece;
+        n -= piece;
     }
     return 0;
 }
 
 int gzip_stream_end(gzip_ctx *ctx, buf *out)
 {
+    ctx->taken = ctx->win.len;
     if (stream_run(ctx, out, true) != 0 || buf_reserve(out, 16) != 0)
         return -1;
     bitw w = { .out = (unsigned char *)out->p + out->len, .acc = ctx->acc, .nbits = ctx->nbits };
@@ -1136,11 +1183,11 @@ int gzip_stream_end(gzip_ctx *ctx, buf *out)
 
 size_t gzip_rest(gzip_ctx *ctx)
 {
-    if (!ctx || !ctx->win)
+    if (!ctx)
         return 0;
-    free(ctx->win);
-    ctx->win = nullptr;
-    return DF_STREAM_WIN;
+    size_t held = ctx->win.cap;
+    buf_free(&ctx->win);
+    return held;
 }
 
 size_t gzip_stream_slack(size_t n)

@@ -67,15 +67,28 @@ int gzip_compress(gzip_ctx *ctx, buf *out, const char *in, size_t n);
 
 /* One member written a piece at a time, as its input is made: begin, feed any
  * number of pieces, end. The member is the one gzip_compress() would write
- * for all the pieces as one input, but the input is never held whole -- the
- * stream keeps a window of what it was given, 128 KB, made at the first stream
- * and kept with the context. `hint` is about how much input is coming, which
- * sizes the match table as gzip_compress() sizes it by the input's length.
- * Each returns 0, or -1 if `out` could not grow; `out` holds the member once
+ * for all the pieces as one input, byte for byte while the input is inside
+ * the window, but the input is never held whole -- the stream keeps a window
+ * of what it was given, 128 KB, made at the first stream and kept with the
+ * context. `hint` is about how much input is coming, which sizes the match
+ * table as gzip_compress() sizes it by the input's length. Each returns 0, or
+ * -1 if `out` or the window could not grow; `out` holds the member once
  * gzip_stream_end() has returned 0. */
 int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint);
 int gzip_stream_feed(gzip_ctx *ctx, buf *out, const void *data, size_t n);
 int gzip_stream_end(gzip_ctx *ctx, buf *out);
+
+/* The input written where the stream reads it, rather than copied there: the
+ * window itself, to append to -- an encoder's output buffer -- and then
+ * gzip_stream_take() to give the stream what was appended. Until then it is
+ * the caller's still, and may be cut back: a document that turned out to be
+ * one not to send. gzip_stream_end() takes what is left. The window is the
+ * stream's to move between calls, so the buffer is asked for again each time
+ * rather than kept. More than about thirty kilobytes written between takes
+ * grows the window for the rest of the stream, and gzip_stream_slack() no
+ * longer bounds it. */
+buf *gzip_stream_room(gzip_ctx *ctx);
+int  gzip_stream_take(gzip_ctx *ctx, buf *out);
 
 /* The most a stream over n bytes of input asks `out` for past what it has
  * written by its end: room a buffer kept for the next stream needs beyond the

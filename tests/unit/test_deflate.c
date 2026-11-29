@@ -539,6 +539,83 @@ static void test_a_stream_is_the_member_whole(void)
     buf_free(&back);
 }
 
+/* Written in the stream's own window and taken from there, some documents
+ * cut back before they were taken, takes now after one document and now after
+ * several, and now and then a document far larger than the window: the member
+ * is the one gzip_compress() writes for what was kept -- byte for byte inside
+ * the window -- and decodes to it. The same documents are made twice from one
+ * seed, once to learn what is kept, so that the stream is given the hint the
+ * whole call sizes its table by. */
+static unsigned written_in_place(buf *kept, buf *z)
+{
+    unsigned docs = 1 + drnd(2000), bad = 0;
+    for (unsigned d = 0; d < docs; d++) {
+        buf   *room   = z ? gzip_stream_room(g_ctx) : kept;
+        size_t before = room->len;
+        size_t pad    = drnd(50) == 0 ? 20000 + drnd(120000) : drnd(200);
+        if (buf_printf(room, "{\"seq\":%u,\"msg\":\"document %u of %u\",\"pad\":\"", d, d, docs) != 0)
+            bad++;
+        for (size_t i = 0; i < pad; i++)
+            if (buf_putc(room, (char)('a' + (i * 7 + d) % 23)) != 0)
+                bad++;
+        if (buf_puts(room, "\"}\n") != 0)
+            bad++;
+        if (drnd(5) == 0) {
+            room->len = before; /* one not to send */
+            continue;
+        }
+        bool take_now = drnd(3) != 0; /* drawn either way, for both makings to agree */
+        if (z) {
+            if (buf_append(kept, room->p + before, room->len - before) != 0)
+                bad++;
+            if (take_now && gzip_stream_take(g_ctx, z) != 0)
+                bad++;
+        }
+    }
+    return bad;
+}
+
+static void test_a_stream_written_in_place(void)
+{
+    buf      plan = BUF_INIT, kept = BUF_INIT, whole = BUF_INIT, z = BUF_INIT, back = BUF_INIT;
+    unsigned bad = 0, differ = 0, rounds = 0;
+    for (unsigned round = 0; round < 24; round++, rounds++) {
+        uint32_t seed = g_dseed;
+        buf_reset(&plan);
+        bad += written_in_place(&plan, nullptr);
+        g_dseed = seed;
+        buf_reset(&kept);
+        buf_reset(&z);
+        if (gzip_stream_begin(g_ctx, &z, plan.len) != 0) {
+            bad++;
+            continue;
+        }
+        bad += written_in_place(&kept, &z);
+        if (gzip_stream_end(g_ctx, &z) != 0 || kept.len != plan.len) {
+            bad++;
+            continue;
+        }
+        buf_reset(&back);
+        if (!gzip_ref_uncompress(z.p, z.len, &back) || back.len != kept.len ||
+            memcmp(back.p, kept.p, kept.len) != 0)
+            bad++;
+        if (kept.len <= 128 * 1024) {
+            buf_reset(&whole);
+            if (gzip_compress(g_ctx, &whole, kept.p, kept.len) != 0)
+                bad++;
+            differ += whole.len != z.len || memcmp(whole.p, z.p, z.len) != 0;
+        }
+    }
+    CHECK_U64(rounds, 24);
+    CHECK_U64(bad, 0);
+    CHECK_U64(differ, 0);
+    buf_free(&plan);
+    buf_free(&kept);
+    buf_free(&whole);
+    buf_free(&z);
+    buf_free(&back);
+}
+
 /* What a stream asks of `out` past what it writes is gzip_stream_slack(): a
  * buffer with exactly the member and that much room is never grown -- which is
  * what the OTLP sink's keep rests on, so that the buffer is not freed and made
@@ -616,6 +693,7 @@ void suite_deflate(void)
     test_run("deflate/all-match-lengths", test_all_match_lengths);
     test_run("deflate/odd-sizes", test_odd_sizes);
     test_run("deflate/a-stream-is-the-member-whole", test_a_stream_is_the_member_whole);
+    test_run("deflate/a-stream-written-in-place", test_a_stream_written_in_place);
     test_run("deflate/stream-slack-is-enough", test_stream_slack_is_enough);
     gzip_free(g_ctx);
     g_ctx = nullptr;

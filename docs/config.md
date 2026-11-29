@@ -1133,6 +1133,11 @@ Turning it on is a saving somebody chose; defaulting it on would be a batch
 somebody never sees again. A rejection while compression is on says so in the
 log rather than leaving the cause to be guessed at.
 
+Compressed, the request is also never held whole: each document is encoded
+straight into the compressor's 128 KB window and compressed where it lies, so
+what the sink holds is the compressed request and that window. Uncompressed,
+the request is held whole, because that is what goes on the wire.
+
 #### Credentials
 
 ```yaml

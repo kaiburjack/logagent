@@ -216,6 +216,38 @@ static void stream_check(gzip_ctx *ctx, const uint8_t *data, size_t size, const 
     buf_free(&back);
 }
 
+/* The input as documents written in the stream's own window: cut where the
+ * input says, every one whose first byte is odd cut back again before it is
+ * taken, takes after some documents and not others. What comes out is what
+ * was kept. */
+static void in_place_check(gzip_ctx *ctx, const uint8_t *data, size_t size)
+{
+    buf      gz = BUF_INIT, back = BUF_INIT, kept = BUF_INIT;
+    uint32_t st = seed_of(data, size) ^ 0x9e3779b9u;
+    FUZZ_ASSERT(gzip_stream_begin(ctx, &gz, size) == 0, "the stream would not begin");
+    for (size_t at = 0; at < size;) {
+        size_t n      = next_cut(&st, size - at);
+        buf   *room   = gzip_stream_room(ctx);
+        size_t before = room->len;
+        FUZZ_ASSERT(buf_append(room, data + at, n) == 0, "the window would not grow");
+        if (data[at] & 1) {
+            room->len = before;
+        } else {
+            FUZZ_ASSERT(buf_append(&kept, data + at, n) == 0, "out of memory");
+            if ((st >> 3) & 1)
+                FUZZ_ASSERT(gzip_stream_take(ctx, &gz) == 0, "a take failed");
+        }
+        at += n;
+    }
+    FUZZ_ASSERT(gzip_stream_end(ctx, &gz) == 0, "the stream would not end");
+    FUZZ_ASSERT(inflate_member(gz.p, gz.len, &back), "the in-place stream did not inflate");
+    FUZZ_ASSERT(back.len == kept.len && (kept.len == 0 || memcmp(back.p, kept.p, kept.len) == 0),
+                "the in-place stream is not what was kept");
+    buf_free(&gz);
+    buf_free(&back);
+    buf_free(&kept);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
@@ -250,10 +282,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 "the round trip changed the bytes");
 
     stream_check(ctx, data, size, size <= 128 * 1024 ? &gz : nullptr);
+    in_place_check(ctx, data, size);
     size_t   long_len = 0;
     uint8_t *longer   = stretched(data, size, &long_len);
     if (longer) {
         stream_check(ctx, longer, long_len, nullptr);
+        in_place_check(ctx, longer, long_len);
         free(longer);
     }
 

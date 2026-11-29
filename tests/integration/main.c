@@ -3121,6 +3121,145 @@ static void scenario_es_drops_a_document_too_large_alone(void)
     env_done(&e);
 }
 
+/* The last request the ES stub took, inflated when it was gzipped. */
+static bool es_last_ndjson(const it_stub *stub, bool gzipped, buf *out)
+{
+    static char raw[2 * 1024 * 1024];
+    size_t      n = it_stub_last_body(stub, raw, sizeof(raw));
+    buf_reset(out);
+    if (n == 0)
+        return false;
+    if (gzipped)
+        return gzip_ref_uncompress(raw, n, out) && buf_putc(out, '\0') == 0;
+    return buf_append(out, raw, n) == 0 && buf_putc(out, '\0') == 0;
+}
+
+/* A document past the sink's own limit -- a line of control bytes, which JSON
+ * spells in six characters each -- is dropped and named, gzipped or not.
+ * Compressing, it is found out before it goes into the stream, which cannot
+ * give it back: the request holds the documents either side of it and nothing
+ * of it. */
+static void es_drops_a_document_past_its_limit(const char *compression)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *ctl = malloc(200000);
+    CHECK(ctl != nullptr);
+    if (ctl) {
+        memset(ctl, 1, 200000);
+        it_append_cri(log, TS, "stdout", "F", "before it");
+        append_long_cri(log, ctl, 200000);
+        it_append_cri(log, TS, "stdout", "F", "after it");
+        free(ctl);
+    }
+    char extra[160];
+    snprintf(extra, sizeof(extra),
+             "    index: logs-k8s\n    batch_timeout: 1s\n    compression: %s\n", compression);
+    es_config(&e, port, extra);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 20000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\",reason=\"too_large\"}", 1,
+                         10000));
+    CHECK(agent_said(&e, "dropping a", "the limit is"));
+    unsigned long long bulks = 0;
+    CHECK(it_metric(e.port, "logagent_es_bulks_total{sink=\"es\"}", &bulks));
+    CHECK_U64(bulks, 1);
+
+    buf body = BUF_INIT;
+    CHECK(es_last_ndjson(&stub, strcmp(compression, "gzip") == 0, &body));
+    if (body.len) {
+        CHECK(strstr(body.p, "before it") != nullptr);
+        CHECK(strstr(body.p, "after it") != nullptr);
+        CHECK(strstr(body.p, "\\u0001") == nullptr);
+        unsigned lines = 0;
+        for (size_t i = 0; i < body.len; i++)
+            lines += body.p[i] == '\n';
+        CHECK_U64(lines, 4);
+    }
+    buf_free(&body);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_es_drops_a_document_past_its_limit_gzip(void)
+{
+    es_drops_a_document_past_its_limit("gzip");
+}
+
+static void scenario_es_drops_a_document_past_its_limit_none(void)
+{
+    es_drops_a_document_past_its_limit("none");
+}
+
+/* A bulk request several times the gzip stream's window, which slides under
+ * it: every document arrives, once, in the order it was written. */
+static void scenario_es_gzips_a_large_request(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    es_stub_start(&stub, port, &e, 200);
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+
+    enum { LINES = 1000 };
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    for (int i = 0; i < LINES; i++) {
+        char msg[200];
+        snprintf(msg, sizeof(msg),
+                 "line %04d of a request several times the window, the same words over and "
+                 "over so that it compresses, and the number so that it is told apart",
+                 i);
+        it_append_cri(log, TS, "stdout", "F", msg);
+    }
+    es_config(&e, port,
+              "    index: logs-k8s\n    batch_timeout: 2s\n    batch_entries: 1000\n"
+              "    compression: gzip\n");
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", LINES, 20000));
+    unsigned long long bulks = 0;
+    CHECK(it_metric(e.port, "logagent_es_bulks_total{sink=\"es\"}", &bulks));
+    CHECK_U64(bulks, 1);
+
+    buf body = BUF_INIT;
+    CHECK(es_last_ndjson(&stub, true, &body));
+    CHECK(body.len > 4 * 128 * 1024);
+    if (body.len) {
+        const char *at      = body.p;
+        unsigned    missing = 0;
+        for (int i = 0; i < LINES; i++) {
+            char want[16];
+            snprintf(want, sizeof(want), "line %04d ", i);
+            const char *hit = strstr(at, want);
+            if (!hit) {
+                missing++;
+                continue;
+            }
+            at = hit + strlen(want);
+        }
+        CHECK_U64(missing, 0);
+    }
+    buf_free(&body);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* The other half of a partial success: a document Elasticsearch will never
  * accept. A mapping conflict is exactly as wrong next time, so retrying it
  * would wedge the sink behind one bad line -- it is dropped, counted and
@@ -22015,6 +22154,11 @@ int main(int argc, char **argv)
              scenario_es_halves_a_request_called_too_large);
     test_run("es drops a document too large alone",
              scenario_es_drops_a_document_too_large_alone);
+    test_run("es drops a document past its limit, gzip",
+             scenario_es_drops_a_document_past_its_limit_gzip);
+    test_run("es drops a document past its limit, none",
+             scenario_es_drops_a_document_past_its_limit_none);
+    test_run("es gzips a large request", scenario_es_gzips_a_large_request);
     test_run("es sink drops a rejected document", scenario_es_drops_a_rejected_document);
     test_run("es sink retries a 5xx", scenario_es_retries_5xx);
     test_run("es sink holds a redirect", scenario_es_holds_a_redirect);

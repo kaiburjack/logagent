@@ -144,6 +144,8 @@ kill $WRITER 2>/dev/null || true
 wait $WRITER 2>/dev/null || true
 awk '/^logagent_otlp_sent_bytes_total/ {b += $NF} /^logagent_sink_sent_total\{.*sink="otlp"/ {n += $NF}
      END {if (n) printf "otlp %.1f bytes/record over %d records\n", b / n, n}' $R/m.txt
+awk '/^logagent_es_sent_bytes_total/ {b += $NF} /^logagent_sink_sent_total\{.*sink="es"/ {n += $NF}
+     END {if (n) printf "es %.1f bytes/record over %d records\n", b / n, n}' $R/m.txt
 grep -E "^logagent_(sink_dropped|sink_errors)" $R/m.txt | awk '$NF>0' | head -5
 kill -TERM $PID 2>/dev/null || true
 wait $PID 2>/dev/null || true

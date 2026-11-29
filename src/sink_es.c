@@ -176,14 +176,19 @@ typedef struct {
     bool        held_for_privilege;
     bool        privilege_said;
 
-    buf body;
-    /* The same bytes gzipped, when the sink was told to. Separate from `body`
-     * because a retry re-encodes rather than re-sending, so both are rebuilt
-     * together and neither outlives the other. */
+    /* The request as it goes on the wire: the NDJSON in `body`, or, when the
+     * sink was told to gzip, the same bytes compressed into `packed` -- each
+     * document encoded straight into the compressor's window and taken from
+     * there, `body` then unwritten, so that the request is never held whole
+     * uncompressed. Either is borrowed by http while in flight, and rebuilt by
+     * a retry, which re-encodes rather than re-sends. */
+    buf        body;
     buf        packed;
-    buf_recent sent; /* body's length in the last requests */
+    size_t     raw_len;    /* the request's length uncompressed */
+    buf_recent sent;       /* the wire's length in the last requests */
+    buf_recent raw_recent; /* raw_len in the last requests */
     bool       gzip;
-    gzip_ctx  *gz; /* the NDJSON; borrowed by http while in flight */
+    gzip_ctx  *gz;
 
     uint32_t    attempt;
     uint64_t    sent_at;
@@ -790,26 +795,42 @@ static bool encode_gave_up(es_sink *es, uint32_t written, uint32_t from)
     return false;
 }
 
+/* Encoded -- and compressed, when it is -- before every send, here rather
+ * than in send_batch, because this is the one place every send passes
+ * through: a retry arrives back here rather than re-sending what it had. */
 static bool encode_batch(es_sink *es)
 {
     buf_reset(&es->body);
+    buf_reset(&es->packed);
+    es->raw_len = 0;
+    /* About what the request comes to, the records and an action line each,
+     * which sizes how much of its match table the compressor clears and
+     * uses. */
+    if (es->gzip &&
+        gzip_stream_begin(es->gz, &es->packed,
+                          (size_t)es->rec_bytes + (size_t)es->rec_count * 128) != 0)
+        return encode_gave_up(es, 0, 0);
 
     uint32_t written    = 0;
     uint32_t carry_from = es->rec_count;
     for (uint32_t i = 0; i < es->rec_count; i++) {
-        size_t before = es->body.len;
-
         /* Room is judged on the encoded body: raw bytes say little about
          * escaped size, where one control byte becomes six. What does not fit
          * this request is not dropped -- it stays held and leads the next. */
         if (written &&
-            (es->body.len >= es->ceiling || (es->enc_limit && written >= es->enc_limit))) {
+            (es->raw_len >= es->ceiling || (es->enc_limit && written >= es->enc_limit))) {
             carry_from = i;
             break;
         }
 
-        if (encode_entry(es, &es->body, es->recs[i]) != 0)
+        /* Compressing, a document is encoded into the stream's own window
+         * and given to it only once it is known to be one the server will
+         * take: what has been given cannot be taken back. */
+        buf   *b      = es->gzip ? gzip_stream_room(es->gz) : &es->body;
+        size_t before = b->len;
+        if (encode_entry(es, b, es->recs[i]) != 0)
             return encode_gave_up(es, written, i);
+        size_t len = b->len - before;
 
         /* A document the server would refuse on size is dropped here, where we
          * can say which one it was, rather than costing the whole batch a
@@ -817,19 +838,23 @@ static bool encode_batch(es_sink *es)
          * batch: leaving it would count it again as sent when the response
          * came back, and hold its in-flight slot for ever so the checkpoint
          * could never pass bytes we had deliberately discarded. */
-        if (es->body.len - before > ES_MAX_DOC) {
+        if (len > ES_MAX_DOC) {
             log_warn("sink %s: dropping a %zu-byte document from %s/%s/%s; the limit is %u",
-                     es->base.name, es->body.len - before,
-                     or_empty(es->recs[i]->src->pod.namespace_),
+                     es->base.name, len, or_empty(es->recs[i]->src->pod.namespace_),
                      or_empty(es->recs[i]->src->pod.pod),
                      or_empty(es->recs[i]->src->pod.container), ES_MAX_DOC);
             sink_dropped(&es->base, SINK_DROP_TOO_LARGE, 1);
-            es->body.len = before;
+            b->len = before;
             record_release(es->recs[i]);
             continue;
         }
+        if (es->gzip && gzip_stream_take(es->gz, &es->packed) != 0)
+            return encode_gave_up(es, written, i);
+        es->raw_len += len;
         es->recs[written++] = es->recs[i];
     }
+    if (es->gzip && gzip_stream_end(es->gz, &es->packed) != 0)
+        return encode_gave_up(es, written, carry_from);
 
     uint32_t held = written;
     for (uint32_t j = carry_from; j < es->rec_count; j++)
@@ -1123,13 +1148,16 @@ static void es_done(void *ud, const http_response *r)
          * http clears its borrow of the body before calling back.
          *
          * Measured before the batch is settled, because settling resets the
-         * buffer: measured after, it is zero, and a keep of zero frees. The
-         * compressed copy keeps twice what gzip reserves for that much, not
-         * twice what it wrote. The reserve is the worst case, an eighth more
-         * than the body, and a bulk body compresses ten to one and better. */
-        size_t most         = buf_recent_most(&es->sent, es->body.len);
-        size_t keep_bytes   = 2 * most;
-        size_t keep_packed  = 2 * gzip_max_compressed_len(most);
+         * buffer: measured after, it is zero, and a keep of zero frees. Twice
+         * what each was asked for, because a buffer grows by doubling to the
+         * first power of two that holds it: the buffer the request went out
+         * from was asked for what went out, and a compressed one the room its
+         * stream asks for past that as well (gzip_stream_slack). The other of
+         * the two was never written, and there is nothing to keep. */
+        size_t most     = buf_recent_most(&es->sent, es->gzip ? es->packed.len : es->body.len);
+        size_t raw_most = buf_recent_most(&es->raw_recent, es->raw_len);
+        if (es->gzip)
+            most += gzip_stream_slack(raw_most);
 
         /* Dropping the last reference is what acknowledges each record to its
          * source file, which is what lets the checkpoint move. */
@@ -1137,8 +1165,7 @@ static void es_done(void *ud, const http_response *r)
 
         buf_reset(&es->body);
         buf_reset(&es->packed);
-        buf_shrink(&es->body, keep_bytes);
-        buf_shrink(&es->packed, keep_packed);
+        buf_shrink(es->gzip ? &es->packed : &es->body, 2 * most);
 
         es->state   = ES_IDLE;
         es->attempt = 0;
@@ -1185,7 +1212,7 @@ static void es_done(void *ud, const http_response *r)
      * The documents go again in requests half the size, and the size is
      * remembered. Only a document refused on its own is too large itself. */
     if (r->ok && r->status == 413 && es->enc_count > 1) {
-        size_t was    = es->body.len;
+        size_t was    = es->raw_len;
         es->ceiling   = was / 2;
         es->enc_limit = es->enc_count / 2;
         log_warn("sink %s: a request of %zu bytes and %u document(s) was refused as too large "
@@ -1272,9 +1299,10 @@ static bool es_tick(sink *s, uint64_t now_ms)
                 if (left) {
                     arm_timer(es, left);
                 } else {
+                    size_t held = es->body.cap + es->packed.cap + gzip_rest(es->gz);
                     log_debug("sink %s: nothing to send; returning the %zu bytes of batch "
                               "buffers",
-                              s->name, es->body.cap + es->packed.cap);
+                              s->name, held);
                     buf_free(&es->body);
                     buf_free(&es->packed);
                 }
@@ -1317,23 +1345,6 @@ static bool es_tick(sink *s, uint64_t now_ms)
         es->attempt = 0;
         return false;
     }
-    /* Compressed here rather than in send_batch, because this is the one place
-     * every send passes through -- a retry arrives back at this encode rather
-     * than re-sending what it had. */
-    if (es->gzip) {
-        buf_reset(&es->packed);
-        if (gzip_compress(es->gz, &es->packed, es->body.p, es->body.len) != 0) {
-            log_error("sink %s: could not compress %u document(s); dropping them", s->name,
-                      es->enc_count);
-            metric_inc(s->m.errors);
-            sink_dropped(s, SINK_DROP_UNENCODABLE, es->rec_count);
-            batch_release(es);
-            es->state   = ES_IDLE;
-            es->attempt = 0;
-            return false;
-        }
-    }
-
     /* Cleared where the flush it asked for actually happens. Clearing it only
      * on the queue-empty path above left it set for ever on a sink whose queue
      * is never empty at a tick boundary -- a busy one -- and a permanently set
