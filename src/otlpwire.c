@@ -314,13 +314,14 @@ int otlp_put_group(buf *out, const char *scope, size_t scope_len, const char *re
     return 0;
 }
 
-int otlp_put_group_head(buf *out, const char *scope, size_t scope_len, const char *resource,
-                        size_t resource_len, size_t records_len)
+size_t otlp_group_head_size(size_t scope_len, size_t resource_len, size_t records_len)
+{
+    return group_size_of(scope_len, resource_len, records_len).head;
+}
+
+void otlp_group_head_write(char *at, const char *scope, size_t scope_len, const char *resource,
+                           size_t resource_len, size_t records_len)
 {
     group_size z = group_size_of(scope_len, resource_len, records_len);
-    if (buf_reserve(out, z.head) != 0)
-        return -1;
-    put_group_head(out->p + out->len, &z, scope, scope_len, resource, resource_len);
-    out->len += z.head;
-    return 0;
+    put_group_head(at, &z, scope, scope_len, resource, resource_len);
 }

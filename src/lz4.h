@@ -35,10 +35,10 @@ int lz4_compress(buf *out, const char *in, size_t n);
 /* One frame written a piece at a time, as its input is made: begin, feed any
  * number of pieces, end. Its blocks are linked -- each may name the 64 KB
  * before it -- and 64 KB each, so the input is never held whole: the stream
- * keeps a window of 192 KB, made at the first stream and kept with the
+ * keeps a window of it, 256 KB, made at the first stream and kept with the
  * context with the match table's 32 KB. `hint` is about how much input is
  * coming, which sizes the part of the table a stream clears. Each returns 0,
- * or -1 if `out` could not grow; `out` holds the frame once
+ * or -1 if `out` or the window could not grow; `out` holds the frame once
  * lz4_stream_end() has returned 0. */
 typedef struct lz4_ctx lz4_ctx;
 
@@ -47,6 +47,16 @@ void     lz4_free(lz4_ctx *ctx);
 int      lz4_stream_begin(lz4_ctx *ctx, buf *out, size_t hint);
 int      lz4_stream_feed(lz4_ctx *ctx, buf *out, const void *data, size_t n);
 int      lz4_stream_end(lz4_ctx *ctx, buf *out);
+
+/* The input written where the stream reads it, rather than copied there: the
+ * window itself, to append to -- an encoder's output buffer -- and then
+ * lz4_stream_take() to give the stream what was appended. Until then it is
+ * the caller's still, and may be cut back. lz4_stream_end() takes what is
+ * left. The window is the stream's to move between calls, so the buffer is
+ * asked for again each time rather than kept. A block or more written between
+ * takes grows the window for the rest of the stream. */
+buf *lz4_stream_room(lz4_ctx *ctx);
+int  lz4_stream_take(lz4_ctx *ctx, buf *out);
 
 /* The most a stream over n bytes of input asks `out` for past what it has
  * written by its end: room a buffer kept for the next stream needs beyond the

@@ -1626,16 +1626,18 @@ not offered here. `compression: none` turns it off, which is worth doing only
 when something between here and the receiver is already compressing.
 
 The request is compressed as it is encoded, and is never held whole
-uncompressed. A group's records go as ResourceLogs of 24 KB each with gzip
-and 48 KB with lz4, every one carrying the group's Resource -- a receiver reads
-several with the same Resource exactly as it reads one -- and each goes into
-the compressor as soon as it is written. Each is as large as it can be with
-the Resource before it still in the compressor's reach, which keeps the cost
-on the wire to under one per cent with lz4 and nothing measurable with gzip. So what the sink holds for a request is the compressed
-request, one piece, and the compressor's window onto what it has been given:
-128 KB for gzip, and 192 KB for lz4, whose blocks are linked so that each
-one's matches reach into the 64 KB before it. With `compression: none` the
-request is held whole, because that is what goes on the wire.
+uncompressed. Records are encoded straight into the compressor's window and
+compressed where they lie, a group's records going as ResourceLogs of 24 KB
+each with gzip and 48 KB with lz4, every one carrying the group's Resource --
+a receiver reads several with the same Resource exactly as it reads one. Each
+is as large as it can be with the Resource before it still in the
+compressor's reach, which keeps the cost on the wire to under one per cent
+with lz4 and nothing measurable with gzip. So what the sink holds for a
+request is the compressed request and the window: 128 KB for gzip, and
+256 KB for lz4, whose blocks are linked so that each one's matches reach into
+the 64 KB before it. With `compression: none` the records are encoded into
+the request itself, which is held whole, because that is what goes on the
+wire.
 
 #### Credentials
 

@@ -386,6 +386,53 @@ static void test_stream_records(void)
     g_lctx = nullptr;
 }
 
+/* Written in the stream's own window and taken from there: some pieces cut
+ * back before they were taken, takes now after one piece and now after
+ * several, and now and then a piece past a block. What decodes is what was
+ * kept. */
+static void test_stream_written_in_place(void)
+{
+    g_lctx = lz4_new();
+    CHECK(g_lctx != nullptr);
+    if (!g_lctx)
+        return;
+    buf      z = BUF_INIT, back = BUF_INIT, kept = BUF_INIT;
+    unsigned bad = 0;
+    for (unsigned round = 0; round < 30; round++) {
+        buf_reset(&z);
+        buf_reset(&kept);
+        bad += lz4_stream_begin(g_lctx, &z, 1u << 20) != 0;
+        unsigned pieces = 1 + rnd(round < 20 ? 300 : 3000);
+        for (unsigned d = 0; d < pieces; d++) {
+            buf   *room   = lz4_stream_room(g_lctx);
+            size_t before = room->len;
+            size_t pad    = rnd(40) == 0 ? 30000 + rnd(150000) : rnd(300);
+            bad += buf_printf(room, "{\"seq\":%u,\"msg\":\"piece %u of %u\",\"pad\":\"", d, d,
+                              pieces) != 0;
+            for (size_t i = 0; i < pad; i++)
+                bad += buf_putc(room, (char)('a' + (i * 7 + d) % 23)) != 0;
+            bad += buf_puts(room, "\"}\n") != 0;
+            if (rnd(5) == 0) {
+                room->len = before;
+                continue;
+            }
+            bad += buf_append(&kept, room->p + before, room->len - before) != 0;
+            if (rnd(3))
+                bad += lz4_stream_take(g_lctx, &z) != 0;
+        }
+        bad += lz4_stream_end(g_lctx, &z) != 0;
+        if (!lz4_ref_uncompress(z.p, z.len, &back) || back.len != kept.len ||
+            (kept.len && memcmp(back.p, kept.p, kept.len) != 0))
+            bad++;
+    }
+    CHECK_U64(bad, 0);
+    buf_free(&z);
+    buf_free(&back);
+    buf_free(&kept);
+    lz4_free(g_lctx);
+    g_lctx = nullptr;
+}
+
 /* What a stream asks of `out` past what it writes is lz4_stream_slack(): a
  * buffer with exactly the frame and that much room is never grown -- which is
  * what the OTLP sink's keep rests on, so that the buffer is not freed and made
@@ -465,5 +512,6 @@ void suite_lz4(void)
     test_run("lz4/stream-header", test_stream_header);
     test_run("lz4/stream-round-trips", test_stream_round_trips);
     test_run("lz4/stream-records", test_stream_records);
+    test_run("lz4/stream-written-in-place", test_stream_written_in_place);
     test_run("lz4/stream-slack-is-enough", test_stream_slack_is_enough);
 }
