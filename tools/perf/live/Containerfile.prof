@@ -1,0 +1,5 @@
+# The profiling image for the podman VM: perf, strace, bpftrace and friends,
+# run privileged in the VM's PID namespace by prof.sh. Build it once with
+#   podman build -t localhost/logagent-prof:41 -f tools/perf/live/Containerfile.prof tools/perf/live
+FROM registry.fedoraproject.org/fedora:41
+RUN dnf -y install perf strace bpftrace procps-ng sysstat python3 binutils elfutils gdb && dnf clean all

@@ -166,6 +166,10 @@ metric() {
 
 out_from=${OUTAGE%:*}; out_for=${OUTAGE#*:}; out_end=$((out_from + out_for))
 python3 $R/writer.py $R/pods $FILES $RATE $SECS $BUSY $QUIET_EVERY > $R/written &
+# The agent's processor time and minor page faults over the writing, from
+# the second second to the one before the last: what it cost to keep up.
+snap() { echo "$(awk '{print $1}' /proc/$PID/schedstat) $(awk '{print $10}' /proc/$PID/stat)"; }
+s0=; s1=
 t=0; behind=0; peak=0; at_stop_read=0; at_stop_sent=0; out_mark=0; out_read=; out_peak=0
 while [ $t -lt $((SECS + 120)) ]; do
     sleep 1; t=$((t + 1))
@@ -176,6 +180,8 @@ while [ $t -lt $((SECS + 120)) ]; do
         [ $t -eq $((out_end - 6)) ] && out_mark=$(metric logagent_lines_read_total)
         [ $t -eq $((out_end - 1)) ] && out_read=$(($(metric logagent_lines_read_total) - out_mark)) && out_peak=$peak
     fi
+    [ $t -eq 2 ] && s0=$(snap)
+    [ $t -eq $((SECS - 1)) ] && s1=$(snap)
     if [ $t -le $SECS ]; then
         lag=$((RATE * t - sent)); [ $lag -gt $behind ] && behind=$lag
         at_stop_read=$(metric logagent_lines_read_total); at_stop_sent=$sent
@@ -195,6 +201,8 @@ echo "furthest behind       $behind lines"
 echo "all delivered         $((t - SECS))s after the writing stopped"
 echo "dropped               $(metric logagent_sink_dropped_total)"
 echo "peak rss kB           $peak"
+[ -n "$s0" ] && [ -n "$s1" ] && echo "$s0 $s1" | awk -v n=$((SECS - 3)) '{
+    printf "cpu while writing     %.2f ms/s, %.0f page faults/s\n", ($3 - $1) / 1e6 / n, ($4 - $2) / n }'
 if [ -n "$out_read" ]; then
     echo "outage                ${out_for}s, from ${out_from}s in"
     echo "read in its last 5s   $out_read lines"

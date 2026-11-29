@@ -1,0 +1,66 @@
+# Performance tools
+
+What the agent's CPU and memory are measured with. Run from the repository's
+root; "builder" means `scripts/devpod.sh run '...'`, "workstation" the macOS
+checkout. Whatever the tools collect -- corpora taken from pods, a node's pod
+list, request bodies, build products -- goes to `data/`, which git ignores.
+
+## callgrind/ -- instructions, the referee for a code path (builder)
+
+- `cg.sh <tag> [callgrind flags]` -- `scripts/allocdrill.sh` under callgrind;
+  BIN, FORMAT, SINK, SHAPE, TLS, LINES pass through. Prints the total.
+- `cgprof.sh <unstripped bin> <tag>` -- the same with `--dump-instr=yes` and
+  self cost per function, by address (`instr.py`).
+- `cgset.sh <bin> <tag>`, `cgtable.sh [bin]` -- the production-shaped runs, and
+  the two tables in `scripts/allocdrill.sh`'s header.
+- `ddprof.sh <unstripped static bin> <tag>` -- the dev-node replica under
+  callgrind, attributed by address.
+- `instr.py`, `lines.py` (self cost by source line, optionally of one
+  function), `callers.py` (a function's callers), `annot.py` (one function's
+  disassembly with each instruction's count), `massif_top.py`.
+
+Under LTO callgrind's call tree is not to be trusted; self costs by address
+are. `instr.py` files glibc's own code under the symbol `data_start`.
+Unstripped static musl build: `make static-arm64 BUILD=build-muslg
+RELEASE_OPT="-O3 -g -flto=thin" CROSS_LDFLAGS="-static-pie -fuse-ld=lld
+-rtlib=libgcc --unwindlib=none"`; with `-fno-omit-frame-pointer
+-mno-omit-leaf-frame-pointer` added for perf call graphs.
+
+## replica/ -- one dev node, reproducibly (builder)
+
+`devdrill.sh` runs the dev config against `scripts/gcp-stub.py`, a stand-in
+control plane (`cpstub.py`, carrying the LogConfig) and apiserver, with the
+gateway's real lines at RATE a second; prints CPU, wakeups, faults and RSS.
+BIN, RATE, SECS, PROF pass through. `snapshot.sh` (workstation) collects its
+data from the kind cluster into `data/replica/`. Alternate an old and a new
+binary on it: absolute numbers move with the workstation's load.
+
+## bench/ -- pure modules, natively (workstation)
+
+- `parse/run.sh [src dir] [tag] [arch]` -- instructions per `parse_line` for
+  five line shapes; `parse/cg.sh` is the same under callgrind (builder).
+- `redact/run.sh [src dir] [tag] [arch]` -- the masking of allocdrill's JSON
+  line, and its parts.
+- `parse-diff/run.sh [rev] [arch] [secs]` -- differential fuzzer: `parse_line`
+  at a revision against the tree's, every field compared, under ASan.
+- `oldsrc.sh <rev>` (an older revision's `src/` for any of these),
+  `pure-util.sh` (`util.c` without its statx part), `misc/` (cpuid, musl's
+  size classes measured by slot stride).
+
+x86_64 runs under Rosetta, whose instruction counts are of translated code:
+compare them only with each other.
+
+## drills/ -- the shapes production has (builder)
+
+- `gkemem.sh` -- 110 containers' backlogs over TLS to Cloud Logging: peak and
+  resting RSS. `scrapecost.sh` -- what one /metrics scrape costs at rest.
+- `mixdrill.sh`, `tlssuite/run.sh` (every TLS suite against OpenSSL),
+  `mutate-memo.sh` (mutations the routing memo's tests must catch),
+  `ab-build.sh` (a baseline worktree's binaries).
+- `scripts/ratedrill.sh` itself reports CPU and page faults while writing.
+
+## live/ -- the dev fleet (workstation)
+
+- `fleetcpu.sh [secs]` -- every agent's CPU, wakeups, faults, I/O and memory.
+- `prof.sh '<command>'` -- perf, strace or bpftrace in the podman VM's PID
+  namespace; the image is built from `Containerfile.prof`.
