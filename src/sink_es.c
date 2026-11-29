@@ -741,6 +741,13 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         if (put_lifted(b, promoted, f.key, f.key_len, plain, f.val, vlen, es->lift_nulls) != 0)
             return -1;
 
+        /* A record whose names are all plain has no repeat to find: a text
+         * parser keeps one field per name (text.c's add_field_bit), a plain
+         * name is written as it is, and one under labels has a dot where a
+         * promoted one has none. */
+        if (plain)
+            continue;
+
         /* The name sits between the quotes put_lifted opened with, and
          * sanitising a key never changes its length. */
         size_t at   = before + 2;
