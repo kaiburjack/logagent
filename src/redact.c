@@ -35,18 +35,77 @@
 
 #include "redact.h"
 
-/* The sixteen to thirty-one bytes a proof's tail is read from, into blanks:
- * the first sixteen and the last sixteen, which overlap, at fixed widths the
- * compiler copies in two loads and two stores rather than calling memcpy. No
- * byte past the text is read -- n is at least sixteen, because the step loop
- * that comes before stops with sixteen or more to go and no text shorter than
- * sixteen gets this far. */
 #if defined(__aarch64__) || defined(__x86_64__)
-static inline void tail_copy(void *tail, const void *from, size_t n)
+/* A text of one to fifteen bytes as the sixteen places of one step, without
+ * reading past it and without a copy: its first and its last w bytes -- eight,
+ * four, two or one, the widest that fit, the two overlapping unless the length
+ * is twice that -- in the low and high halves of a vector, and for each place
+ * the lane its byte is in, or X past the end, which the byte shuffle turns
+ * into a zero and the fold into a blank. */
+static inline void short_halves(const char *s, size_t len, uint64_t *lo, uint64_t *hi)
 {
-    memcpy(tail, from, 16);
-    memcpy((char *)tail + n - 16, (const char *)from + n - 16, 16);
+    *hi = 0;
+    if (len >= 8) {
+        memcpy(lo, s, 8);
+        memcpy(hi, s + len - 8, 8);
+    } else if (len >= 4) {
+        uint32_t a, b;
+        memcpy(&a, s, 4);
+        memcpy(&b, s + len - 4, 4);
+        *lo = a | (uint64_t)b << 32;
+    } else if (len >= 2) {
+        uint16_t a, b;
+        memcpy(&a, s, 2);
+        memcpy(&b, s + len - 2, 2);
+        *lo = a | (uint64_t)b << 16;
+    } else {
+        *lo = (unsigned char)s[0];
+    }
 }
+
+#define X 0xff
+alignas(16) static const uint8_t SHORT_PLACE[16][16] = {
+    { X, X, X, X, X, X, X, X, X, X, X, X, X, X, X, X },  /* 0 */
+    { 0, X, X, X, X, X, X, X, X, X, X, X, X, X, X, X },  /* 1 */
+    { 0, 1, X, X, X, X, X, X, X, X, X, X, X, X, X, X },  /* 2 */
+    { 0, 1, 3, X, X, X, X, X, X, X, X, X, X, X, X, X },  /* 3 */
+    { 0, 1, 2, 3, X, X, X, X, X, X, X, X, X, X, X, X },  /* 4 */
+    { 0, 1, 2, 3, 7, X, X, X, X, X, X, X, X, X, X, X },  /* 5 */
+    { 0, 1, 2, 3, 6, 7, X, X, X, X, X, X, X, X, X, X },  /* 6 */
+    { 0, 1, 2, 3, 5, 6, 7, X, X, X, X, X, X, X, X, X },  /* 7 */
+    { 0, 1, 2, 3, 4, 5, 6, 7, X, X, X, X, X, X, X, X },  /* 8 */
+    { 0, 1, 2, 3, 4, 5, 6, 7, 15, X, X, X, X, X, X, X }, /* 9 */
+    { 0, 1, 2, 3, 4, 5, 6, 7, 14, 15, X, X, X, X, X, X }, /* 10 */
+    { 0, 1, 2, 3, 4, 5, 6, 7, 13, 14, 15, X, X, X, X, X }, /* 11 */
+    { 0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, X, X, X, X }, /* 12 */
+    { 0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 14, 15, X, X, X }, /* 13 */
+    { 0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, X, X }, /* 14 */
+    { 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, X }, /* 15 */
+};
+
+/* The last step of a longer text, whose sixteen places begin at i and whose
+ * next sixteen hold the r = len - i - 16 bytes left after them: those are the
+ * last r of the sixteen that end the text, moved down to the front, and
+ * blanks after them. */
+alignas(16) static const uint8_t TAIL_PLACE[16][16] = {
+    { X, X, X, X, X, X, X, X, X, X, X, X, X, X, X, X }, /* 0 */
+    { 15, X, X, X, X, X, X, X, X, X, X, X, X, X, X, X }, /* 1 */
+    { 14, 15, X, X, X, X, X, X, X, X, X, X, X, X, X, X }, /* 2 */
+    { 13, 14, 15, X, X, X, X, X, X, X, X, X, X, X, X, X }, /* 3 */
+    { 12, 13, 14, 15, X, X, X, X, X, X, X, X, X, X, X, X }, /* 4 */
+    { 11, 12, 13, 14, 15, X, X, X, X, X, X, X, X, X, X, X }, /* 5 */
+    { 10, 11, 12, 13, 14, 15, X, X, X, X, X, X, X, X, X, X }, /* 6 */
+    { 9, 10, 11, 12, 13, 14, 15, X, X, X, X, X, X, X, X, X }, /* 7 */
+    { 8, 9, 10, 11, 12, 13, 14, 15, X, X, X, X, X, X, X, X }, /* 8 */
+    { 7, 8, 9, 10, 11, 12, 13, 14, 15, X, X, X, X, X, X, X }, /* 9 */
+    { 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, X, X, X, X, X, X }, /* 10 */
+    { 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, X, X, X, X, X }, /* 11 */
+    { 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, X, X, X, X }, /* 12 */
+    { 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, X, X, X }, /* 13 */
+    { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, X, X }, /* 14 */
+    { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, X }, /* 15 */
+};
+#undef X
 #endif
 
 
@@ -221,6 +280,8 @@ static void open_add(redact_plan *pl, unsigned *turn, const char *lit, size_t n,
     }
     unsigned group = m < 4 ? 7u : (*turn)++ % 7u;
     unsigned id    = pl->open_count++;
+    if (n < pl->open_min)
+        pl->open_min = (uint8_t)n;
     pl->open[id].lit  = lit;
     pl->open[id].len  = (uint8_t)n;
     pl->open[id].at   = (uint8_t)at;
@@ -299,6 +360,7 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
     memset(plan->open_hi, 0, sizeof(plan->open_hi));
     memset(plan->group_open, 0, sizeof(plan->group_open));
     plan->open_count = 0;
+    plan->open_min   = UINT8_MAX;
     unsigned turn = 0;
     for (uint32_t k = 0; k < r->key_count && k < REDACT_MAX_KEYS; k++) {
         size_t n = strlen(r->keys[k]);
@@ -354,12 +416,12 @@ static inline uint8x16_t open_mask_neon(const uint8x16_t t[8], uint8x16_t al, ui
 
 /* The places of a step the tables passed, each compared whole. `base` is
  * where in `s` the step's first place is; a place at or past `len` is one of
- * the blanks a tail is read from. */
-static bool step_found_neon(const redact_plan *pl, const char *s, size_t len, size_t base,
-                            uint8x16_t m)
+ * the blanks a tail is read from. Out of line and asked only when some place
+ * passed, which in clean text is seldom: a call on every step makes the
+ * caller keep its tables and halves in memory across it. */
+[[gnu::noinline]] static bool step_verify_neon(const redact_plan *pl, const char *s, size_t len,
+                                               size_t base, uint8x16_t m)
 {
-    if (vmaxvq_u8(m) == 0)
-        return false;
     uint8_t groups[16];
     vst1q_u8(groups, m);
     for (size_t j = 0; j < 16 && base + j < len; j++)
@@ -368,13 +430,35 @@ static bool step_found_neon(const redact_plan *pl, const char *s, size_t len, si
     return false;
 }
 
+static inline bool step_found_neon(const redact_plan *pl, const char *s, size_t len, size_t base,
+                                   uint8x16_t m)
+{
+    return __builtin_expect(vmaxvq_u8(m) != 0, 0) && step_verify_neon(pl, s, len, base, m);
+}
+
+#define TABLES_NEON(pl)                                                                     \
+    {                                                                                       \
+        vld1q_u8((pl)->open_lo[0]), vld1q_u8((pl)->open_lo[1]), vld1q_u8((pl)->open_lo[2]), \
+        vld1q_u8((pl)->open_lo[3]), vld1q_u8((pl)->open_hi[0]), vld1q_u8((pl)->open_hi[1]), \
+        vld1q_u8((pl)->open_hi[2]), vld1q_u8((pl)->open_hi[3]),                             \
+    }
+
+/* A text shorter than a step: its places in one vector, blanks after them. */
+static bool may_mask_neon_short(const redact_plan *pl, const char *s, size_t len)
+{
+    const uint8x16_t t[8] = TABLES_NEON(pl);
+    uint64_t         lo, hi;
+    short_halves(s, len, &lo, &hi);
+    uint8x16_t x = vcombine_u8(vcreate_u8(lo), vcreate_u8(hi));
+    x            = vorrq_u8(vqtbl1q_u8(x, vld1q_u8(SHORT_PLACE[len])), vdupq_n_u8(0x20));
+    return step_found_neon(pl, s, len, 0,
+                           open_mask_neon(t, vandq_u8(x, vdupq_n_u8(0x0f)), vshrq_n_u8(x, 4),
+                                          vdupq_n_u8(0x20 & 0x0f), vdupq_n_u8(0x20 >> 4)));
+}
+
 static bool may_mask_neon(const redact_plan *pl, const char *s, size_t len)
 {
-    const uint8x16_t t[8] = {
-        vld1q_u8(pl->open_lo[0]), vld1q_u8(pl->open_lo[1]), vld1q_u8(pl->open_lo[2]),
-        vld1q_u8(pl->open_lo[3]), vld1q_u8(pl->open_hi[0]), vld1q_u8(pl->open_hi[1]),
-        vld1q_u8(pl->open_hi[2]), vld1q_u8(pl->open_hi[3]),
-    };
+    const uint8x16_t t[8] = TABLES_NEON(pl);
     const uint8x16_t fold = vdupq_n_u8(0x20), low = vdupq_n_u8(0x0f);
     const uint8_t   *u    = (const uint8_t *)s;
 
@@ -390,20 +474,23 @@ static bool may_mask_neon(const redact_plan *pl, const char *s, size_t len)
         ah = bh;
     }
 
-    /* The last sixteen to thirty-one places, from a copy that blanks go on
-     * from: an opening in the text is in the text's own bytes, and the
-     * comparison reads those, so the blanks can hide none. */
-    uint8_t tail[48];
-    memset(tail, ' ', sizeof(tail));
-    tail_copy(tail, u + i, len - i);
-    uint8x16_t t0 = vorrq_u8(vld1q_u8(tail), fold), t1 = vorrq_u8(vld1q_u8(tail + 16), fold),
-               t2 = vorrq_u8(vld1q_u8(tail + 32), fold);
-    uint8x16_t l0 = vandq_u8(t0, low), h0 = vshrq_n_u8(t0, 4);
-    uint8x16_t l1 = vandq_u8(t1, low), h1 = vshrq_n_u8(t1, 4);
-    uint8x16_t l2 = vandq_u8(t2, low), h2 = vshrq_n_u8(t2, 4);
-    return step_found_neon(pl, s, len, i, open_mask_neon(t, l0, h0, l1, h1)) ||
-           step_found_neon(pl, s, len, i + 16, open_mask_neon(t, l1, h1, l2, h2));
+    /* The last sixteen to thirty-one places: the sixteen at i, already split,
+     * and after them what is left, taken from the sixteen bytes that end the
+     * text, with blanks past its end. An opening in the text is in the text's
+     * own bytes, and the comparison reads those, so the blanks can hide none,
+     * and no byte past the text is read. */
+    x = vqtbl1q_u8(vld1q_u8(u + len - 16), vld1q_u8(TAIL_PLACE[len - i - 16]));
+    x = vorrq_u8(x, fold);
+    uint8x16_t bl = vandq_u8(x, low), bh = vshrq_n_u8(x, 4);
+    /* Both steps before either is looked into, so that nothing but their
+     * masks is live across a call that is seldom made. */
+    uint8x16_t m0 = open_mask_neon(t, al, ah, bl, bh);
+    uint8x16_t m1 = open_mask_neon(t, bl, bh, vdupq_n_u8(0x20 & 0x0f), vdupq_n_u8(0x20 >> 4));
+    if (__builtin_expect(vmaxvq_u8(vorrq_u8(m0, m1)) == 0, 1))
+        return false;
+    return step_found_neon(pl, s, len, i, m0) || step_found_neon(pl, s, len, i + 16, m1);
 }
+#undef TABLES_NEON
 #elif defined(__x86_64__)
 /* The same with SSSE3's byte shuffle, which is a lookup in a sixteen-byte
  * table by the low four bits of each index -- in every x86-64 processor
@@ -422,18 +509,24 @@ __attribute__((target("ssse3"))) static inline __m128i open_mask_ssse3(const __m
     return m;
 }
 
-__attribute__((target("ssse3"))) static bool step_found_ssse3(const redact_plan *pl,
-                                                              const char *s, size_t len,
-                                                              size_t base, __m128i m)
+[[gnu::noinline]] __attribute__((target("ssse3"))) static bool
+step_verify_ssse3(const redact_plan *pl, const char *s, size_t len, size_t base, __m128i m)
 {
-    if (_mm_movemask_epi8(_mm_cmpeq_epi8(m, _mm_setzero_si128())) == 0xffff)
-        return false;
     uint8_t groups[16];
     _mm_storeu_si128((__m128i *)(void *)groups, m);
     for (size_t j = 0; j < 16 && base + j < len; j++)
         if (groups[j] && open_found(pl, s, len, base + j, groups[j]))
             return true;
     return false;
+}
+
+__attribute__((target("ssse3"))) static inline bool step_found_ssse3(const redact_plan *pl,
+                                                                     const char *s, size_t len,
+                                                                     size_t base, __m128i m)
+{
+    return __builtin_expect(_mm_movemask_epi8(_mm_cmpeq_epi8(m, _mm_setzero_si128())) != 0xffff,
+                            0) &&
+           step_verify_ssse3(pl, s, len, base, m);
 }
 
 __attribute__((target("ssse3"))) static bool may_mask_ssse3(const redact_plan *pl,
@@ -460,18 +553,38 @@ __attribute__((target("ssse3"))) static bool may_mask_ssse3(const redact_plan *p
         ah = bh;
     }
 
-    unsigned char tail[48];
-    memset(tail, ' ', sizeof(tail));
-    tail_copy(tail, s + i, len - i);
-    __m128i t0 = _mm_or_si128(LOAD(tail), fold), t1 = _mm_or_si128(LOAD(tail + 16), fold),
-            t2 = _mm_or_si128(LOAD(tail + 32), fold);
-    bool found =
-        step_found_ssse3(pl, s, len, i, open_mask_ssse3(t, LO(t0), HI(t0), LO(t1), HI(t1))) ||
-        step_found_ssse3(pl, s, len, i + 16, open_mask_ssse3(t, LO(t1), HI(t1), LO(t2), HI(t2)));
+    x = _mm_shuffle_epi8(LOAD(s + len - 16), LOAD(TAIL_PLACE[len - i - 16]));
+    x = _mm_or_si128(x, fold);
+    __m128i bl = LO(x), bh = HI(x);
+    __m128i m0 = open_mask_ssse3(t, al, ah, bl, bh);
+    __m128i m1 = open_mask_ssse3(t, bl, bh, _mm_set1_epi8(0x20 & 0x0f), _mm_set1_epi8(0x20 >> 4));
+    bool    found =
+        _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(m0, m1), _mm_setzero_si128())) != 0xffff &&
+        (step_found_ssse3(pl, s, len, i, m0) || step_found_ssse3(pl, s, len, i + 16, m1));
 #undef HI
 #undef LO
 #undef LOAD
     return found;
+}
+
+__attribute__((target("ssse3"))) static bool may_mask_ssse3_short(const redact_plan *pl,
+                                                                  const char *s, size_t len)
+{
+#define LOAD(at) _mm_loadu_si128((const __m128i *)(const void *)(at))
+    const __m128i t[8] = {
+        LOAD(pl->open_lo[0]), LOAD(pl->open_lo[1]), LOAD(pl->open_lo[2]), LOAD(pl->open_lo[3]),
+        LOAD(pl->open_hi[0]), LOAD(pl->open_hi[1]), LOAD(pl->open_hi[2]), LOAD(pl->open_hi[3]),
+    };
+    const __m128i low = _mm_set1_epi8(0x0f);
+    uint64_t      lo, hi;
+    short_halves(s, len, &lo, &hi);
+    __m128i x = _mm_set_epi64x((long long)hi, (long long)lo);
+    x         = _mm_or_si128(_mm_shuffle_epi8(x, LOAD(SHORT_PLACE[len])), _mm_set1_epi8(0x20));
+    return step_found_ssse3(pl, s, len, 0,
+                            open_mask_ssse3(t, _mm_and_si128(x, low),
+                                            _mm_and_si128(_mm_srli_epi16(x, 4), low),
+                                            _mm_set1_epi8(0x20 & 0x0f), _mm_set1_epi8(0x20 >> 4)));
+#undef LOAD
 }
 
 static bool cpu_shuffles_bytes(void)
@@ -502,23 +615,24 @@ static bool may_mask_scalar(const redact_plan *pl, const char *s, size_t len)
     return false;
 }
 
-/* Sixteen places a step is what the step is for: a text shorter than that is
- * asked a place at a time. Not passed straight to the scanner: short texts
- * are most field values -- a status, a duration, a level -- and the scanner
- * spends on one what the scalar proof spends on a few places, which is a
- * lookup each for a digit. */
+/* A text of sixteen bytes or more is stepped through; a shorter one is one
+ * step, from its halves. Short texts are most field values -- a status, a
+ * duration, a thread's name -- and they are proven too, not passed straight
+ * to the scanner, which spends on one what the proof spends on a step. One
+ * shorter than every opening holds none and is not looked at. */
 static constexpr size_t PROOF_MIN = 16;
 
 bool redact_may_mask(const redact_plan *plan, const char *s, size_t len)
 {
-    if (len < PROOF_MIN)
-        return may_mask_scalar(plan, s, len);
+    if (len < plan->open_min)
+        return false;
 #if defined(__aarch64__)
-    return may_mask_neon(plan, s, len);
+    return len >= PROOF_MIN ? may_mask_neon(plan, s, len) : may_mask_neon_short(plan, s, len);
 #else
 #if defined(__x86_64__)
     if (cpu_shuffles_bytes())
-        return may_mask_ssse3(plan, s, len);
+        return len >= PROOF_MIN ? may_mask_ssse3(plan, s, len)
+                                : may_mask_ssse3_short(plan, s, len);
 #endif
     return may_mask_scalar(plan, s, len);
 #endif
@@ -533,13 +647,17 @@ bool redact_may_mask_by(const redact_plan *plan, const char *way, const char *s,
     }
 #if defined(__aarch64__)
     if (strcmp(way, "neon") == 0) {
-        *out = len >= PROOF_MIN ? may_mask_neon(plan, s, len) : may_mask_scalar(plan, s, len);
+        *out = len >= PROOF_MIN      ? may_mask_neon(plan, s, len)
+               : len >= plan->open_min ? may_mask_neon_short(plan, s, len)
+                                       : false;
         return true;
     }
 #endif
 #if defined(__x86_64__)
     if (strcmp(way, "ssse3") == 0 && cpu_shuffles_bytes()) {
-        *out = len >= PROOF_MIN ? may_mask_ssse3(plan, s, len) : may_mask_scalar(plan, s, len);
+        *out = len >= PROOF_MIN      ? may_mask_ssse3(plan, s, len)
+               : len >= plan->open_min ? may_mask_ssse3_short(plan, s, len)
+                                       : false;
         return true;
     }
 #endif

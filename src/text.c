@@ -16,35 +16,24 @@ typedef struct {
 
 /* Every way of not adding the field, and of adding less than the value, marks
  * the line's lift incomplete: see parsed_line. */
-static bool add_field(arena *scratch, parsed_line *out, const json_parse_config *cfg,
-                      const char *key, size_t key_len, const char *val, size_t val_len)
+static void put_field(parsed_line *out, const char *key, size_t key_len, const char *val,
+                      size_t val_len, uint64_t bit)
 {
-    if (out->field_count >= PARSE_MAX_FIELDS || out->field_count >= cfg->max_fields ||
-        key_len == 0) {
-        out->lift_incomplete = true;
-        return false;
-    }
+    out->fields[out->field_count].key     = key;
+    out->fields[out->field_count].key_len = (uint32_t)key_len;
+    out->fields[out->field_count].val     = val;
+    out->fields[out->field_count].val_len = (uint32_t)val_len;
+    out->field_count++;
+    out->key_bloom |= bit;
+}
 
-    /* One field per name, and the first one is what it keeps -- the same rule
-     * the JSON lifter applies (parse.c), for the same reason and with the same
-     * answer.
-     *
-     * Text formats produce repeats where JSON documents rarely do. A logged
-     * command line is the ordinary case: `--source=a --source=b` is two
-     * perfectly good logfmt pairs with one key. Cloud Logging's payload is a
-     * protobuf Struct, whose fields are a map, and the parser in front of it
-     * refuses a repeated key outright -- 400 "Repeated map key", which fails
-     * the whole request rather than the entry that caused it, and is not
-     * retried. One command line in a batch takes every other entry with it;
-     * seen at 264 records for a single line.
-     *
-     * Gated on a fingerprint rather than scanning every time. Walking what has
-     * been collected so far costs an envoy line -- twenty-odd fields -- about a
-     * fifth of its parse, and a repeat is rare; the bloom turns the ordinary
-     * line into one hash and one bit test. */
-    if (out->field_count == 0)
-        out->key_bloom = 0;
-    const uint64_t bit = key_bloom_bit(key, key_len);
+/* A field whose name may have been seen on this line already, or whose value
+ * is too long to keep whole. */
+[[gnu::noinline]] static bool add_field_rest(arena *scratch, parsed_line *out,
+                                             const json_parse_config *cfg, const char *key,
+                                             size_t key_len, const char *val, size_t val_len,
+                                             uint64_t bit)
+{
     if (out->key_bloom & bit)
         for (uint32_t i = 0; i < out->field_count; i++)
             if (out->fields[i].key_len == key_len &&
@@ -75,13 +64,56 @@ static bool add_field(arena *scratch, parsed_line *out, const json_parse_config 
         val_len = n + CUT_MARKER_LEN;
     }
 
-    out->fields[out->field_count].key     = key;
-    out->fields[out->field_count].key_len = (uint32_t)key_len;
-    out->fields[out->field_count].val     = val;
-    out->fields[out->field_count].val_len = (uint32_t)val_len;
-    out->field_count++;
-    out->key_bloom |= bit;
+    put_field(out, key, key_len, val, val_len, bit);
     return true;
+}
+
+/* Nearly every field is a name not seen before with a value that fits: four
+ * stores. `bit` is the name's fingerprint, worked out where the name is
+ * known -- for a parser's literal names, by the compiler (add_field below). */
+[[gnu::noinline]] static bool add_field_bit(arena *scratch, parsed_line *out,
+                                            const json_parse_config *cfg, const char *key,
+                                            size_t key_len, const char *val, size_t val_len,
+                                            uint64_t bit)
+{
+    if (out->field_count >= PARSE_MAX_FIELDS || out->field_count >= cfg->max_fields ||
+        key_len == 0) {
+        out->lift_incomplete = true;
+        return false;
+    }
+
+    /* One field per name, and the first one is what it keeps -- the same rule
+     * the JSON lifter applies (parse.c), for the same reason and with the same
+     * answer.
+     *
+     * Text formats produce repeats where JSON documents rarely do. A logged
+     * command line is the ordinary case: `--source=a --source=b` is two
+     * perfectly good logfmt pairs with one key. Cloud Logging's payload is a
+     * protobuf Struct, whose fields are a map, and the parser in front of it
+     * refuses a repeated key outright -- 400 "Repeated map key", which fails
+     * the whole request rather than the entry that caused it, and is not
+     * retried. One command line in a batch takes every other entry with it;
+     * seen at 264 records for a single line.
+     *
+     * Gated on a fingerprint rather than scanning every time. Walking what has
+     * been collected so far costs an envoy line -- twenty-odd fields -- about a
+     * fifth of its parse, and a repeat is rare; the bloom turns the ordinary
+     * line into one hash and one bit test. */
+    if (out->field_count == 0)
+        out->key_bloom = 0;
+    if ((out->key_bloom & bit) || val_len > cfg->max_field_bytes)
+        return add_field_rest(scratch, out, cfg, key, key_len, val, val_len, bit);
+    put_field(out, key, key_len, val, val_len, bit);
+    return true;
+}
+
+[[gnu::always_inline]] static inline bool add_field(arena *scratch, parsed_line *out,
+                                                    const json_parse_config *cfg, const char *key,
+                                                    size_t key_len, const char *val,
+                                                    size_t val_len)
+{
+    return add_field_bit(scratch, out, cfg, key, key_len, val, val_len,
+                         key_len ? key_bloom_bit(key, key_len) : 0);
 }
 
 /* What a key is made of, looked up rather than range-compared: the pair

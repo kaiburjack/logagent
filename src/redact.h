@@ -90,6 +90,7 @@ typedef struct {
         uint8_t     how; /* compared as a key, case-blind, or exactly */
     } open[REDACT_MAX_KEYS + 9];
     uint8_t  open_count;
+    uint8_t  open_min;      /* the shortest opening's length: a shorter text holds none */
     uint32_t group_open[8]; /* each group's openings, as bits of their numbers */
 } redact_plan;
 

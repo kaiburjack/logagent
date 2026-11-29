@@ -13,10 +13,15 @@ list, request bodies, build products -- goes to `data/`, which git ignores.
   self cost per function, by address (`instr.py`).
 - `cgset.sh <bin> <tag>`, `cgtable.sh [bin]` -- the production-shaped runs, and
   the two tables in `scripts/allocdrill.sh`'s header.
+- `cgsinks.sh <bin> <tag> [sinks] [formats]` -- SHAPE=gke to Loki,
+  Elasticsearch and OTLP for both corpora; PROFILE=1 adds self cost per
+  function.
 - `ddprof.sh <unstripped static bin> <tag>` -- the dev-node replica under
   callgrind, attributed by address.
 - `instr.py`, `lines.py` (self cost by source line, optionally of one
-  function), `callers.py` (a function's callers), `annot.py` (one function's
+  function), `fnlines.py` (one function's self cost by source line and the
+  chain of inlined calls each line came through, by address -- the one to use
+  under LTO), `callers.py` (a function's callers), `annot.py` (one function's
   disassembly with each instruction's count), `massif_top.py`.
 
 Under LTO callgrind's call tree is not to be trusted; self costs by address
@@ -64,6 +69,12 @@ compare them only with each other.
 - `fleetcpu.sh [secs]` -- every agent's CPU, wakeups, faults, I/O and memory.
 - `prof.sh '<command>'` -- perf, strace or bpftrace in the podman VM's PID
   namespace; the image is built from `Containerfile.prof`.
+
+## verify.sh -- before a commit (builder)
+
+Build, unit suite plain, under ASan, as static arm64 and as amd64 under the
+emulator, the analyzers, the fuzz replay, and the integration suite against the
+glibc and the static musl agent; one line a pass.
 
 ## experiments/
 

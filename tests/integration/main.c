@@ -3594,7 +3594,9 @@ static void scenario_es_hostile_bytes(void)
      * control character. The dotted key is the other half -- a dot in a field
      * name is a nesting instruction to Elasticsearch, not a character. */
     it_append_cri(log, TS, "stdout", "F",
-                  "{\"msg\":\"line one\\nline two\",\"a.b\":\"dotted\",\"c\":\"x\\u0001y\"}");
+                  "{\"msg\":\"line one\\nline two\",\"a.b\":\"dotted\",\"c\":\"x\\u0001y\","
+                  "\"a.bc\":\"4\",\"user.name\":\"9\",\"kube.pod.name.x\":\"15\","
+                  "\"zz.response.status_cd\":\"21\",\"ok-key_9\":\"8\",\"abc\\u00e9\":\"5\"}");
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 10000));
 
@@ -3622,6 +3624,14 @@ static void scenario_es_hostile_bytes(void)
     /* And the dot in the key is gone, so "a" cannot become an object here and
      * a string somewhere else. */
     CHECK(strstr(body, "\"labels.a_b\":\"dotted\"") != nullptr);
+    /* At every length, a dot or a byte past ASCII anywhere in a name is
+     * folded, and a dash is kept. */
+    CHECK(strstr(body, "\"labels.a_bc\":\"4\"") != nullptr);
+    CHECK(strstr(body, "\"labels.user_name\":\"9\"") != nullptr);
+    CHECK(strstr(body, "\"labels.kube_pod_name_x\":\"15\"") != nullptr);
+    CHECK(strstr(body, "\"labels.zz_response_status_cd\":\"21\"") != nullptr);
+    CHECK(strstr(body, "\"labels.ok-key_9\":\"8\"") != nullptr);
+    CHECK(strstr(body, "\"labels.abc__\":\"5\"") != nullptr);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -17454,10 +17464,12 @@ static void scenario_loki_structured_metadata_keys(void)
     memset(k128, 'j', 128);
     k128[128] = '\0';
 
-    char line[512];
+    char line[640];
     int  n = snprintf(line, sizeof(line),
                       "{\"level\":\"info\",\"msg\":\"keys\",\"response_code\":200,"
                       "\"resp-code\":1,\"9lives\":2,\"a b\":3,\"absent\":null,"
+                      "\"abcd-\":6,\"user.name.x\":7,\"q234567890123456-\":8,"
+                      "\"q23456789012345.x\":9,\"Ok_Name42\":10,"
                       "\"%s\":4,\"%s\":5}",
                       k127, k128);
     CHECK(n > 0 && (size_t)n < sizeof(line));
@@ -17483,6 +17495,17 @@ static void scenario_loki_structured_metadata_keys(void)
     CHECK(has_key(&keys, "a_b"));
     CHECK(!has_key(&keys, "resp-code"));
     CHECK(!has_key(&keys, "9lives"));
+    /* Past the first byte a name of eight bytes or more is asked about a
+     * word at a time, the last word overlapping the one before: a byte to
+     * fold at either end of a word, or only in the last, is found, and so is
+     * one in a rest too short for a word. */
+    CHECK(has_key(&keys, "abcd_"));
+    CHECK(has_key(&keys, "user_name_x"));
+    CHECK(has_key(&keys, "q234567890123456_"));
+    CHECK(has_key(&keys, "q23456789012345_x"));
+    CHECK(has_key(&keys, "Ok_Name42"));
+    CHECK(!has_key(&keys, "abcd-"));
+    CHECK(!has_key(&keys, "user.name.x"));
 
     /* A null is left out rather than sent as the text of one. Structured
      * metadata is a string map, so "null" there would be a real, queryable

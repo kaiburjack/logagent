@@ -970,7 +970,7 @@ static void test_the_proof_never_clears_what_is_masked(void)
             if (na != nb || memcmp(a, b, na * sizeof(*a)) != 0)
                 differ++;
             /* Every way the machine has comes to the same answer, at every
-             * length -- the short ones included, which the agent never asks. */
+             * length. */
             unsigned had = 0;
             bool     first = false;
             for (size_t w = 0; w < _Countof(WAYS); w++) {
@@ -997,8 +997,9 @@ static void test_the_proof_never_clears_what_is_masked(void)
 }
 
 /* What a node writes, cleared without a walk; and each opening, wherever it
- * stands in a text -- either side of every sixteen-byte step and in the
- * tail the last step reads from a copy -- not cleared. */
+ * stands in a text -- either side of every sixteen-byte step, in the tail the
+ * last step reads moved down from the text's end, and in a text shorter than
+ * a step -- not cleared. */
 static void test_the_proof_clears_clean_lines(void)
 {
     redact_rule r = std_rule();
@@ -1016,6 +1017,7 @@ static void test_the_proof_clears_clean_lines(void)
         "{\"level\":\"info\",\"ts\":\"2026-11-28T17:48:02.602Z\",\"msg\":\"request served\","
         "\"status\":200,\"duration_ms\":3}",
         "I1128 17:48:02.602903       1 controller.go:42] \"Observed a change\" pod=\"demo/web-1\"",
+        "nio-8080-exec-7", "gateway", "200", "1", "0ms", "INFO",
     };
     for (size_t i = 0; i < _Countof(CLEAN); i++) {
         CHECK(!redact_may_mask(&plan, CLEAN[i], strlen(CLEAN[i])));
@@ -1034,13 +1036,70 @@ static void test_the_proof_clears_clean_lines(void)
             for (size_t total = at + ol; total <= 72; total += 7) {
                 memset(text, 'z', sizeof(text));
                 memcpy(text + at, OPENINGS[o], ol);
-                if (total < 16)
-                    continue; /* shorter than a step is never cleared */
                 missed += !redact_may_mask(&plan, text, total);
             }
         }
     }
     CHECK_U64(missed, 0);
+}
+
+/* A text shorter than a step is one step from its two halves, and a longer
+ * one ends in a step whose second half is moved down from the text's end: at
+ * every length up to four steps, so every length of that last half, with
+ * bytes of the openings in every place, the same answer as the proof a place
+ * at a time. And a text shorter than every opening is cleared without a look,
+ * which is exact: none fits in it. */
+static void test_texts_proven_alike_at_every_length(void)
+{
+    static const char *const WAYS[]  = { "neon", "ssse3" };
+    static const char        ALPHA[] = "pPwWaAsSoOrRdDtTkKeEnNyYjJiIbBuUhHcC-_. =:\"0129GgZz";
+    static const char *const OPENINGS[] = { "PASSWORD", "Token", "api-key", "auth", "secret",
+                                            "pw", "Bearer ", "basic ", "eyJ", "AKIA",
+                                            "AIza", "ya29.", "GOOG1", "-----BEGIN " };
+    redact_rule r = std_rule();
+    r.keys[r.key_count++] = "pw";
+    redact_plan plan;
+    redact_plan_init(&plan, &r);
+    CHECK_U64(plan.open_min, 2);
+
+    char     text[64];
+    unsigned differ = 0, tried = 0, found = 0;
+    for (size_t len = 1; len <= sizeof(text); len++) {
+        for (unsigned n = 0; n < (len < 16 ? 20000u : 4000u); n++) {
+            for (size_t i = 0; i < len; i++)
+                text[i] = ALPHA[rnd(sizeof(ALPHA) - 1)];
+            /* Half of them with an opening, or the first bytes of one -- the
+             * near misses -- somewhere in them, cut off where the text ends. */
+            if (rnd(2)) {
+                const char *o  = OPENINGS[rnd(_Countof(OPENINGS))];
+                size_t      at = rnd((uint32_t)len), ol = 1 + rnd((uint32_t)strlen(o));
+                for (size_t i = 0; i < ol && at + i < len; i++)
+                    text[at + i] = o[i];
+            }
+            bool want = false;
+            differ += !redact_may_mask_by(&plan, "scalar", text, len, &want);
+            found += want;
+            for (size_t w = 0; w < _Countof(WAYS); w++) {
+                bool got = false;
+                if (!redact_may_mask_by(&plan, WAYS[w], text, len, &got))
+                    continue;
+                tried++;
+                differ += got != want;
+            }
+            differ += redact_may_mask(&plan, text, len) != want;
+        }
+    }
+    CHECK(tried >= 15 * 20000 + 49 * 4000); /* this machine has a vector way */
+    CHECK(found > 30000);
+    CHECK_U64(differ, 0);
+
+    redact_rule one = { 0 };
+    one.keys[one.key_count++] = "token";
+    redact_plan_init(&plan, &one);
+    CHECK_U64(plan.open_min, 5);
+    CHECK(!redact_may_mask(&plan, "toke", 4));
+    CHECK(redact_may_mask(&plan, "token", 5));
+    CHECK(redact_may_mask(&plan, "a TOKEN", 7));
 }
 
 void suite_redact(void)
@@ -1064,6 +1123,8 @@ void suite_redact(void)
     test_run("redact/mask_idempotent", test_mask_idempotent);
     test_run("redact/fields_masking", test_fields_masking);
     test_run("redact/short_values", test_short_values);
+    test_run("redact/texts_proven_alike_at_every_length",
+             test_texts_proven_alike_at_every_length);
     test_run("redact/span_overflow_fails_closed", test_span_overflow_fails_closed);
     test_run("redact/utf8_value_whole", test_utf8_value_whole);
     test_run("redact/shape_after_a_long_token", test_shape_after_a_long_token);

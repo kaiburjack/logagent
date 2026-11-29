@@ -186,6 +186,10 @@ typedef struct {
 
     record   **recs;
     int       *next;
+    /* Whether each record's text needs repairing before it is a proto3
+     * string: asked once, by the estimate that admitted it, and read by the
+     * encoder, rather than walked again there. */
+    bool      *repair;
     uint32_t   rec_count;
     uint64_t   rec_bytes;
     /* What the encoded request is expected to weigh. Admission stops on this
@@ -501,45 +505,49 @@ static bool text_repair(buf *out, const char *s, size_t n)
     return true;
 }
 
-/* One attribute, with both halves made safe for a proto3 string first. */
-static int put_attr(otlp_sink *os, buf *b, uint32_t field, const char *key, size_t klen,
-                    const char *val, size_t vlen)
+/* An attribute the agent names: only its value came from outside, and only
+ * the value is made safe for a proto3 string -- repaired into a buffer of its
+ * own, because one bad byte makes a strict parser reject the whole request. */
+static int put_named_attr(otlp_sink *os, buf *b, uint32_t field, const char *key, size_t klen,
+                          const char *val, size_t vlen)
 {
     if (vlen > OTLP_ATTR_MAX)
         vlen = utf8_cut(val, vlen, OTLP_ATTR_MAX);
-    if (klen > OTLP_ATTR_MAX)
-        klen = utf8_cut(key, klen, OTLP_ATTR_MAX);
-
-    /* Both halves are repaired, into buffers of their own, because both land
-     * in proto3 `string` fields and one bad byte in either makes a strict
-     * parser reject the whole request.
-     *
-     * The key gets a buffer rather than being dropped for the reason the rest
-     * of this agent drops nothing quietly: a lifted key comes from a log line,
-     * a log line can hold any byte, and an attribute that vanished is one
-     * nobody will go looking for. It arrives with the bad bytes marked
-     * instead. */
     if (!text_is_utf8(val, vlen)) {
         if (!text_repair(&os->fixup_val, val, vlen))
             return -1;
         val  = os->fixup_val.p;
         vlen = os->fixup_val.len;
     }
+    return otlp_put_kv(b, field, key, klen, val, vlen);
+}
+
+/* One attribute, with both halves made safe for a proto3 string first.
+ *
+ * The key gets a buffer rather than being dropped for the reason the rest of
+ * this agent drops nothing quietly: a lifted key comes from a log line, a log
+ * line can hold any byte, and an attribute that vanished is one nobody will
+ * go looking for. It arrives with the bad bytes marked instead. */
+static int put_attr(otlp_sink *os, buf *b, uint32_t field, const char *key, size_t klen,
+                    const char *val, size_t vlen)
+{
+    if (klen > OTLP_ATTR_MAX)
+        klen = utf8_cut(key, klen, OTLP_ATTR_MAX);
     if (!text_is_utf8(key, klen)) {
         if (!text_repair(&os->fixup_key, key, klen))
             return -1;
         key  = os->fixup_key.p;
         klen = os->fixup_key.len;
     }
-    return otlp_put_kv(b, field, key, klen, val, vlen);
+    return put_named_attr(os, b, field, key, klen, val, vlen);
 }
 
 /* Shorthand for an attribute whose key is a literal and whose value is a C
  * string. Empty values are left out: an absent attribute and one set to ""
  * are different claims, and "" is almost never the one meant. */
 #define PUT_LIT(os, b, field, key, val)                                                        \
-    (((val) && *(val)) ? put_attr((os), (b), (field), "" key, sizeof(key) - 1, (val),           \
-                                  strlen(val))                                                 \
+    (((val) && *(val)) ? put_named_attr((os), (b), (field), "" key, sizeof(key) - 1, (val),     \
+                                        strlen(val))                                           \
                        : 0)
 
 /* The Resource for one group: everything true of the file rather than of the
@@ -596,23 +604,27 @@ static bool name_in(const key_name *names, size_t count, const char *key, size_t
     return false;
 }
 
-static bool put_marks(otlp_sink *os, buf *b, const record *r)
+/* The marks are pairs the agent writes itself -- its own names, "true" and a
+ * count in decimal -- ASCII by construction, so they go straight into the
+ * request with nothing to repair or cut. */
+static bool put_marks(buf *b, const record *r)
 {
     const uint32_t F = OTLP_F_ATTRIBUTES;
 
-    if (r->truncated && put_attr(os, b, F, A_LOG_RECORD_ RECORD_MARK_TRUNCATED,
-                                 sizeof(A_LOG_RECORD_ RECORD_MARK_TRUNCATED) - 1, "true", 4) != 0)
+    if (r->truncated && otlp_put_kv(b, F, A_LOG_RECORD_ RECORD_MARK_TRUNCATED,
+                                    sizeof(A_LOG_RECORD_ RECORD_MARK_TRUNCATED) - 1, "true",
+                                    4) != 0)
         return false;
-    if (r->reassembled &&
-        put_attr(os, b, F, A_LOG_RECORD_ RECORD_MARK_REASSEMBLED,
-                 sizeof(A_LOG_RECORD_ RECORD_MARK_REASSEMBLED) - 1, "true", 4) != 0)
+    if (r->reassembled && otlp_put_kv(b, F, A_LOG_RECORD_ RECORD_MARK_REASSEMBLED,
+                                      sizeof(A_LOG_RECORD_ RECORD_MARK_REASSEMBLED) - 1, "true",
+                                      4) != 0)
         return false;
     if (r->line_count > 1) {
         char n[24];
         int  len = snprintf(n, sizeof(n), "%u", r->line_count);
-        if (len > 0 && put_attr(os, b, F, A_LOG_RECORD_ RECORD_MARK_JOINED,
-                                sizeof(A_LOG_RECORD_ RECORD_MARK_JOINED) - 1, n,
-                                (size_t)len) != 0)
+        if (len > 0 && otlp_put_kv(b, F, A_LOG_RECORD_ RECORD_MARK_JOINED,
+                                   sizeof(A_LOG_RECORD_ RECORD_MARK_JOINED) - 1, n,
+                                   (size_t)len) != 0)
             return false;
     }
     return true;
@@ -635,9 +647,11 @@ static bool file_attrs(otlp_sink *os, const record *r)
      * cannot leave half a memo looking valid. */
     os->attrs_src = nullptr;
     buf_reset(&os->attrs);
+    /* The stream's name is the agent's own, and so is the attribute's; the
+     * path is the filesystem's, and is made safe like a line's text. */
     const char *stream = log_stream_name(r->stream);
-    if (put_attr(os, &os->attrs, OTLP_F_ATTRIBUTES, A_LOG_STREAM, sizeof(A_LOG_STREAM) - 1, stream,
-                 strlen(stream)) != 0)
+    if (otlp_put_kv(&os->attrs, OTLP_F_ATTRIBUTES, A_LOG_STREAM, sizeof(A_LOG_STREAM) - 1, stream,
+                    strlen(stream)) != 0)
         return false;
     if (PUT_LIT(os, &os->attrs, OTLP_F_ATTRIBUTES, A_LOG_FILE, src->path) != 0)
         return false;
@@ -653,7 +667,7 @@ static bool file_attrs(otlp_sink *os, const record *r)
  * hundred bytes to a few kilobytes, so two length bytes covers almost all of
  * them and the rare long one costs one memmove of itself. What it must not be
  * used for is the groups above it, whose bodies are the whole batch. */
-static bool encode_record(otlp_sink *os, buf *b, const record *r)
+static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair)
 {
     size_t m;
     if (pb_begin_big(b, OTLP_F_LOG_RECORDS, &m) != 0)
@@ -687,7 +701,7 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r)
     if (want_body && r->msg_len) {
         const char *msg  = r->msg;
         size_t      mlen = r->msg_len;
-        if (!text_is_utf8(msg, mlen)) {
+        if (repair) {
             if (!text_repair(&os->fixup_val, msg, mlen))
                 return false;
             msg  = os->fixup_val.p;
@@ -697,7 +711,7 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r)
             return false;
     }
 
-    if (!put_marks(os, b, r))
+    if (!put_marks(b, r))
         return false;
     if (!file_attrs(os, r) || buf_append(b, os->attrs.p, os->attrs.len) != 0)
         return false;
@@ -758,7 +772,7 @@ static bool encode_batch(otlp_sink *os)
 
         buf_reset(&os->run);
         for (int i = g->head; i >= 0; i = os->next[i]) {
-            if (!encode_record(os, &os->run, os->recs[i]))
+            if (!encode_record(os, &os->run, os->recs[i], os->repair[i]))
                 return false;
         }
         if (os->run.len > os->run_most)
@@ -811,13 +825,14 @@ static int group_index_for(otlp_sink *os, const record *r)
     return (int)os->group_count++;
 }
 
-static void batch_append(otlp_sink *os, record *r, int gi)
+static void batch_append(otlp_sink *os, record *r, int gi, bool repair)
 {
     otlp_group *g = &os->groups[gi];
     uint32_t    i = os->rec_count++;
 
-    os->recs[i] = r;
-    os->next[i] = -1;
+    os->recs[i]   = r;
+    os->next[i]   = -1;
+    os->repair[i] = repair;
     if (g->tail < 0)
         g->head = (int)i;
     else
@@ -831,7 +846,7 @@ static void batch_append(otlp_sink *os, record *r, int gi)
  * limit, which is refused whole; over-estimating means a slightly smaller
  * batch, which costs nothing but a round trip. The field term is the per-
  * attribute framing -- four nested messages and their lengths. */
-static uint64_t record_estimate(const record *r)
+static uint64_t record_estimate(const record *r, bool *repair)
 {
     uint64_t est = record_footprint(r) + (uint64_t)r->field_count * 24 + 256;
     /* Bytes that are not UTF-8 are repaired on the way out, and a repair
@@ -840,7 +855,8 @@ static uint64_t record_estimate(const record *r)
      * receiver's request limit, which refuses it whole -- good records and
      * all. Attribute values are cut to OTLP_ATTR_MAX before repair, so the
      * body is where the difference lives. */
-    if (!text_is_utf8(r->msg, r->msg_len))
+    *repair = !text_is_utf8(r->msg, r->msg_len);
+    if (*repair)
         est += 2 * (uint64_t)r->msg_len;
     return est;
 }
@@ -1277,7 +1293,8 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
         if (!r)
             break;
 
-        uint64_t est = record_estimate(r);
+        bool     repair;
+        uint64_t est = record_estimate(r, &repair);
         if (!waited && est > OTLP_MAX_RECORD) {
             /* No batch can carry it, so leaving it at the head of the queue
              * stops the sink for good: the queue fills, the tailer is refused,
@@ -1318,9 +1335,9 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
         if (waited) {
             if (++os->back_at == os->back_count)
                 os->back_at = os->back_count = 0;
-            batch_append(os, r, gi);
+            batch_append(os, r, gi, repair);
         } else {
-            batch_append(os, rqueue_pop(&s->q), gi);
+            batch_append(os, rqueue_pop(&s->q), gi, repair);
         }
     }
 
@@ -1390,6 +1407,7 @@ static void otlp_destroy(sink *s)
     grpc_free(os->grpc);
     free(os->recs);
     free(os->next);
+    free(os->repair);
     free(os->cluster);
     free(os->header_file);
     free_headers(os->header_names, os->header_values, os->header_count);
@@ -1532,9 +1550,10 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
                    sc->resource_attr_count))
         goto fail;
 
-    os->recs = calloc(sc->batch_entries, sizeof(*os->recs));
-    os->next = calloc(sc->batch_entries, sizeof(*os->next));
-    if (!os->recs || !os->next)
+    os->recs   = calloc(sc->batch_entries, sizeof(*os->recs));
+    os->next   = calloc(sc->batch_entries, sizeof(*os->next));
+    os->repair = calloc(sc->batch_entries, sizeof(*os->repair));
+    if (!os->recs || !os->next || !os->repair)
         goto fail;
 
     if (otlp_put_scope(&os->scope, "logagent", LOGAGENT_VERSION) != 0)
@@ -1619,6 +1638,7 @@ fail:
     grpc_free(os->grpc);
     free(os->recs);
     free(os->next);
+    free(os->repair);
     free(os->cluster);
     free(os->header_file);
     free_headers(os->header_names, os->header_values, os->header_count);
