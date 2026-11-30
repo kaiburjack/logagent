@@ -2285,6 +2285,35 @@ static void scenario_loki_drops_4xx(void)
     env_done(&e);
 }
 
+/* Loki's 400s say which refusal they are, and the agent's line says what to
+ * change: "timestamp too new" is a clock that is ahead, or logs that carry
+ * future timestamps, not anything about the batch. */
+static void scenario_loki_says_what_a_refusal_means(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 400));
+    it_stub_set_reply(&stub, "entry for stream '{app=\"api\"}' has timestamp too new: "
+                             "2027-01-01T00:00:00Z");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    batch_entries: 5\n");
+    env_start_config(&e);
+
+    write_lines(log, 1, "from a node whose clock runs ahead");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"}", 1,
+                         5000));
+    CHECK(agent_said(&e, "Loki refused", "this node's clock is ahead of Loki's"));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A sink that says nothing holds a file the kubelet has deleted for as long
  * as it says nothing, and the file keeps its bytes on the node's disk. Past
  * input.max_deleted_bytes the agent lets it go: the bytes it had not read
@@ -22393,6 +22422,7 @@ int main(int argc, char **argv)
     test_run("loki survives an interim response", scenario_loki_interim_response);
     test_run("loki respects an early rejection", scenario_loki_early_rejection);
     test_run("loki drops a 4xx", scenario_loki_drops_4xx);
+    test_run("loki says what a refusal means", scenario_loki_says_what_a_refusal_means);
     test_run("a deleted file past the budget is let go",
              scenario_a_deleted_file_past_the_budget_is_let_go);
     test_run("loki backpressure holds and recovers", scenario_loki_backpressure);
