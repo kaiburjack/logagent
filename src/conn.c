@@ -39,8 +39,8 @@ static constexpr unsigned CONN_DEFAULT_TIMEOUT = 10000u;
  * getaddrinfo() is the one call in the whole agent that blocks the event
  * loop, so it is worth going out of the way to make it rare: resolve only
  * when a connection is actually being established, and remember the answer
- * for a minute. A failure is remembered too, for less long, because a
- * failure is the expensive answer: a resolver that is down is a lookup that
+ * for a minute. A resolver's failure is remembered too, for less long,
+ * because a failure is the expensive answer: a resolver that is down is a lookup that
  * blocks for its full timeout across every search domain, and a sink
  * reconnecting on its backoff would otherwise pay that on every attempt --
  * with the tailer, the listener and every other sink stopped for the
@@ -172,10 +172,14 @@ static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage 
         if (res)
             freeaddrinfo(res);
         /* Remembered with the words it failed with, so the next attempt
-         * inside the window is told the same thing without asking again. */
+         * inside the window is told the same thing without asking again --
+         * when the words are a resolver's. A lookup that failed before it
+         * reached one, for memory or a descriptor, cost nothing and says
+         * nothing about the name, so the next attempt asks again. */
+        bool local = rc == EAI_MEMORY || rc == EAI_SYSTEM;
         str_copy(e->err, sizeof(e->err), err);
         e->addr_len   = 0;
-        e->expires_ms = now_mono_ms() + DNS_NEGATIVE_TTL_MS;
+        e->expires_ms = now_mono_ms() + (local ? 0 : DNS_NEGATIVE_TTL_MS);
         return false;
     }
     metric_inc(g_dns_metrics.miss);
