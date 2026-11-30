@@ -7,6 +7,8 @@
 #   PROF='valgrind --tool=callgrind --callgrind-out-file=/tmp/dd.out' sh tools/perf/replica/devdrill.sh
 # COMPRESSION sets the Elasticsearch and OTLP sinks' (gzip), OTLP_COMPRESSION
 # the OTLP sink's alone (lz4, say, which Elasticsearch does not take).
+# DRAIN=secs waits for every sink to settle after the writing stops (see the
+# end), which with the stub's OUTAGE=from:for makes an outage drill.
 set -e
 ulimit -n 4096 2>/dev/null || true
 D=$(cd "$(dirname "$0")" && pwd)
@@ -147,5 +149,25 @@ awk '/^logagent_otlp_sent_bytes_total/ {b += $NF} /^logagent_sink_sent_total\{.*
 awk '/^logagent_es_sent_bytes_total/ {b += $NF} /^logagent_sink_sent_total\{.*sink="es"/ {n += $NF}
      END {if (n) printf "es %.1f bytes/record over %d records\n", b / n, n}' $R/m.txt
 grep -E "^logagent_(sink_dropped|sink_errors)" $R/m.txt | awk '$NF>0' | head -5
+# DRAIN=secs: once the writing has stopped, wait up to that long for every
+# sink to have settled what it was given -- sent or dropped, as many as were
+# submitted -- and say how each ended. An outage drill (OUTAGE=from:for, which
+# the stub reads) is judged by this: everything delivered, nothing dropped.
+settled() {
+  metrics
+  awk '/^logagent_sink_submitted_total\{/ {match($0, /sink="[^"]*"/); s[substr($0, RSTART+6, RLENGTH-7)] += $NF}
+       /^logagent_sink_sent_total\{/ {match($0, /sink="[^"]*"/); d[substr($0, RSTART+6, RLENGTH-7)] += $NF}
+       /^logagent_sink_dropped_total\{/ {match($0, /sink="[^"]*"/); x[substr($0, RSTART+6, RLENGTH-7)] += $NF}
+       END {left = 0; for (k in s) {left += s[k] - d[k] - x[k]; if (v) printf "%-5s submitted %d sent %d dropped %d\n", k, s[k], d[k], x[k]}
+            if (!v) print left}' v=$1 $R/m.txt
+}
+if [ -n "${DRAIN:-}" ]; then
+  t=0
+  while [ "$(settled)" != 0 ] && [ $t -lt $DRAIN ]; do sleep 1; t=$((t + 1)); done
+  echo "settled after ${t}s of $DRAIN:"
+  settled 1
+fi
 kill -TERM $PID 2>/dev/null || true
 wait $PID 2>/dev/null || true
+# What a sanitizer build said, if this was one.
+grep -E "ERROR: (Address|Leak|Undefined)Sanitizer|runtime error:" $R/err 2>/dev/null | head -5
