@@ -705,7 +705,8 @@ struct gzip_ctx {
      * the stream, matches looked for in it, made at the first stream; where
      * the finder has got to in it; and the bit writer, the checksum and the
      * length, which go on from one piece to the next. */
-    buf            win;
+    buf           *win;  /* own, or the process's: see gzip_shared() */
+    buf            own;
     size_t         taken; /* written and given to the stream */
     size_t         ran;   /* checksummed and looked at */
     size_t         pos, anchor;
@@ -918,6 +919,7 @@ gzip_ctx *gzip_new(void)
     gzip_ctx *ctx = calloc(1, sizeof(*ctx));
     if (!ctx)
         return nullptr;
+    ctx->win  = &ctx->own;
     ctx->head = malloc(DF_HASH_SIZE * sizeof(*ctx->head));
     ctx->prev = malloc(DF_WINDOW * sizeof(*ctx->prev));
     if (!ctx->head || !ctx->prev) {
@@ -930,13 +932,24 @@ gzip_ctx *gzip_new(void)
     return ctx;
 }
 
+gzip_ctx *gzip_shared(void)
+{
+    static gzip_ctx *shared;
+    if (!shared) {
+        shared = gzip_new();
+        if (shared)
+            shared->win = stream_window();
+    }
+    return shared;
+}
+
 void gzip_free(gzip_ctx *ctx)
 {
     if (!ctx)
         return;
     free(ctx->head);
     free(ctx->prev);
-    buf_free(&ctx->win);
+    buf_free(&ctx->own);
     free(ctx);
 }
 
@@ -1026,6 +1039,8 @@ int gzip_compress(gzip_ctx *ctx, buf *out, const char *in, size_t n)
  * DF_STREAM_WIN while that is under two runs' worth, which is what
  * gzip_stream_feed() keeps it to. */
 static constexpr size_t DF_STREAM_WIN = 4 * (size_t)DF_WINDOW;
+static_assert(DF_STREAM_WIN <= STREAM_WINDOW_KEEP,
+              "a window kept smaller than its working size is made again every stream");
 static constexpr size_t DF_SLIDE_AT   = 3 * (size_t)DF_WINDOW;
 
 /* What a stream keeps back from the finder until more has come or the stream
@@ -1049,10 +1064,10 @@ int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint)
         tables_init();
     /* Made at its working size once. One a document larger than that grew
      * is given back here, rather than kept for a size it may not see again. */
-    buf_reset(&ctx->win);
-    if (ctx->win.cap > DF_STREAM_WIN)
-        buf_free(&ctx->win);
-    if (buf_reserve(&ctx->win, DF_STREAM_WIN) != 0)
+    buf_reset(ctx->win);
+    if (ctx->win->cap > STREAM_WINDOW_KEEP)
+        buf_free(ctx->win);
+    if (buf_reserve(ctx->win, DF_STREAM_WIN) != 0)
         return -1;
     static const unsigned char HDR[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff };
     if (buf_append(out, HDR, sizeof(HDR)) != 0)
@@ -1077,7 +1092,7 @@ int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint)
 
 buf *gzip_stream_room(gzip_ctx *ctx)
 {
-    return &ctx->win;
+    return ctx->win;
 }
 
 /* Makes room by dropping what no match can name any more, in whole windows'
@@ -1089,7 +1104,7 @@ static int stream_slide(gzip_ctx *ctx, buf *out)
     size_t keep = ctx->pos > DF_WINDOW ? (ctx->pos - DF_WINDOW) & ~((size_t)DF_WINDOW - 1) : 0;
     if (keep == 0)
         return 0;
-    const unsigned char *win = (const unsigned char *)ctx->win.p;
+    const unsigned char *win = (const unsigned char *)ctx->win->p;
     if (ctx->anchor < keep) {
         if (buf_reserve(out, (keep - ctx->anchor) * 9 / 8 + 32) != 0)
             return -1;
@@ -1101,8 +1116,8 @@ static int stream_slide(gzip_ctx *ctx, buf *out)
         ctx->acc    = w.acc;
         ctx->nbits  = w.nbits;
     }
-    memmove(ctx->win.p, ctx->win.p + keep, ctx->win.len - keep);
-    ctx->win.len -= keep;
+    memmove(ctx->win->p, ctx->win->p + keep, ctx->win->len - keep);
+    ctx->win->len -= keep;
     ctx->taken -= keep;
     ctx->ran -= keep;
     ctx->pos -= keep;
@@ -1116,12 +1131,12 @@ static int stream_slide(gzip_ctx *ctx, buf *out)
 static int stream_run(gzip_ctx *ctx, buf *out, bool final)
 {
     if (ctx->taken > ctx->ran) {
-        ctx->crc = crc_here()(ctx->crc, (const unsigned char *)ctx->win.p + ctx->ran,
+        ctx->crc = crc_here()(ctx->crc, (const unsigned char *)ctx->win->p + ctx->ran,
                               ctx->taken - ctx->ran);
         ctx->total += ctx->taken - ctx->ran;
         ctx->ran = ctx->taken;
     }
-    const unsigned char *win   = (const unsigned char *)ctx->win.p;
+    const unsigned char *win   = (const unsigned char *)ctx->win->p;
     size_t               end   = ctx->ran;
     size_t               limit = final ? end : end > DF_LOOKAHEAD ? end - DF_LOOKAHEAD : 0;
     if (final || limit > ctx->pos) {
@@ -1146,7 +1161,7 @@ static int stream_run(gzip_ctx *ctx, buf *out, bool final)
 
 int gzip_stream_take(gzip_ctx *ctx, buf *out)
 {
-    ctx->taken = ctx->win.len;
+    ctx->taken = ctx->win->len;
     return ctx->taken - ctx->ran >= DF_RUN_EVERY ? stream_run(ctx, out, false) : 0;
 }
 
@@ -1155,7 +1170,7 @@ int gzip_stream_feed(gzip_ctx *ctx, buf *out, const void *data, size_t n)
     const char *in = data;
     while (n > 0) {
         size_t piece = n < DF_RUN_EVERY ? n : DF_RUN_EVERY;
-        if (buf_append(&ctx->win, in, piece) != 0 || gzip_stream_take(ctx, out) != 0)
+        if (buf_append(ctx->win, in, piece) != 0 || gzip_stream_take(ctx, out) != 0)
             return -1;
         in += piece;
         n -= piece;
@@ -1165,7 +1180,7 @@ int gzip_stream_feed(gzip_ctx *ctx, buf *out, const void *data, size_t n)
 
 int gzip_stream_end(gzip_ctx *ctx, buf *out)
 {
-    ctx->taken = ctx->win.len;
+    ctx->taken = ctx->win->len;
     if (stream_run(ctx, out, true) != 0 || buf_reserve(out, 16) != 0)
         return -1;
     bitw w = { .out = (unsigned char *)out->p + out->len, .acc = ctx->acc, .nbits = ctx->nbits };
@@ -1185,8 +1200,8 @@ size_t gzip_rest(gzip_ctx *ctx)
 {
     if (!ctx)
         return 0;
-    size_t held = ctx->win.cap;
-    buf_free(&ctx->win);
+    size_t held = ctx->win->cap;
+    buf_free(ctx->win);
     return held;
 }
 

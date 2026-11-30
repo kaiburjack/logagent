@@ -622,8 +622,9 @@ The push is compressed as it is encoded, and is never held whole
 uncompressed: a stream's entries go as StreamAdapters of about 16 KB each,
 every one carrying the stream's labels -- Loki appends them all to the one
 stream -- and every 64 KB of them is compressed and the buffer emptied. What
-the sink holds for a push is the compressed push and at most about 80 KB of
-protobuf.
+the sink holds for a push is the compressed push; the protobuf is written
+into the process's stream window, at most about 80 KB of it at a time (see
+[What is left is the allocator](#what-is-left-is-the-allocator-not-the-settings)).
 
 It also goes, whatever `batch_bytes` says, when the encoded push would reach
 `max_push_bytes`, 3 MB by default. Loki refuses a push larger than its gRPC
@@ -1142,8 +1143,10 @@ log rather than leaving the cause to be guessed at.
 
 Compressed, the request is also never held whole: each document is encoded
 straight into the compressor's 128 KB window and compressed where it lies, so
-what the sink holds is the compressed request and that window. Uncompressed,
-the request is held whole, because that is what goes on the wire.
+what the sink holds is the compressed request -- the window is the process's,
+shared with every other sink (see [What is left is the
+allocator](#what-is-left-is-the-allocator-not-the-settings)). Uncompressed, the request is held
+whole, because that is what goes on the wire.
 
 #### Credentials
 
@@ -1633,11 +1636,12 @@ a receiver reads several with the same Resource exactly as it reads one. Each
 is as large as it can be with the Resource before it still in the
 compressor's reach, which keeps the cost on the wire to under one per cent
 with lz4 and nothing measurable with gzip. So what the sink holds for a
-request is the compressed request and the window: 128 KB for gzip, and
-256 KB for lz4, whose blocks are linked so that each one's matches reach into
-the 64 KB before it. With `compression: none` the records are encoded into
-the request itself, which is held whole, because that is what goes on the
-wire.
+request is the compressed request. The window -- 128 KB for gzip, and 256 KB
+for lz4, whose blocks are linked so that each one's matches reach into the 64
+KB before it -- is the process's, shared with every other sink (see [What is left is
+the allocator](#what-is-left-is-the-allocator-not-the-settings)). With
+`compression: none` the records are encoded into the request itself, which is
+held whole, because that is what goes on the wire.
 
 #### Credentials
 
@@ -3106,6 +3110,17 @@ persisting. And a sink that has had nothing to send for five seconds returns
 its buffers altogether, the compressor's window with them: the last batch of a
 burst is as large as any, and a node that then falls quiet would otherwise
 hold it for as long as the quiet lasts. Every batching sink does both.
+
+**One compressor for the process.** A request is encoded and compressed in
+one go, on the agent's one thread, so
+the parts of a compressor that matter only while that happens -- gzip's match
+tables and lz4's, and the window a request's bytes are written into, which
+the Loki sink's protobuf uses as well -- are made once and shared by every
+sink and every lane of one (see `batches_in_flight`). What a sink keeps of its
+own is what outlives an encode: the compressed request, which is in flight
+and is what a retry sends again. On a replica of a development node, with
+Loki, Elasticsearch gzipped and OTLP gzipped, that took the heap's peak from
+1.84 MB to 1.49 MB.
 
 **A quiet file holds nothing for records.** A file's in-flight ring is made by
 its first record, grows towards `inflight_per_file` while its records wait on a

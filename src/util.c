@@ -707,6 +707,13 @@ void buf_shrink(buf *b, size_t keep)
         buf_free(b);
 }
 
+static buf g_stream_window;
+
+buf *stream_window(void)
+{
+    return &g_stream_window;
+}
+
 size_t buf_recent_most(buf_recent *r, size_t len)
 {
     r->held[r->at] = len;

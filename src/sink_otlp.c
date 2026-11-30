@@ -255,9 +255,9 @@ typedef struct {
      * at, in 1024ths: how much to make of an estimate when guessing how long
      * a piece will be (see piece_open). */
     uint32_t         fit;
-    /* The compressor, made once: its match tables, and the window a stream
-     * keeps of what it was given. See deflate.h and lz4.h -- rebuilding the
-     * tables per batch was measurable against the compression itself. */
+    /* The compressor: the process's, which every sink and lane shares (see
+     * gzip_shared() and lz4_shared()), so its tables and window are made once
+     * for all of them. */
     gzip_ctx *gz;
     lz4_ctx  *lz;
 
@@ -1525,8 +1525,6 @@ static void otlp_destroy(sink *s)
     buf_free(&os->fixup_val);
     buf_free(&os->body);
     buf_free(&os->packed);
-    gzip_free(os->gz);
-    lz4_free(os->lz);
     free(os);
 }
 
@@ -1625,9 +1623,9 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
      * compressor is; see docs/config.md. A default that has to be discovered
      * is a default that is wrong. */
     os->codec = sc->compression == SINK_COMPRESS_DEFAULT ? SINK_COMPRESS_GZIP : sc->compression;
-    if (os->codec == SINK_COMPRESS_GZIP && !(os->gz = gzip_new()))
+    if (os->codec == SINK_COMPRESS_GZIP && !(os->gz = gzip_shared()))
         goto fail;
-    if (os->codec == SINK_COMPRESS_LZ4 && !(os->lz = lz4_new()))
+    if (os->codec == SINK_COMPRESS_LZ4 && !(os->lz = lz4_shared()))
         goto fail;
     os->piece = os->codec == SINK_COMPRESS_LZ4    ? OTLP_PIECE_LZ4
                 : os->codec == SINK_COMPRESS_GZIP ? OTLP_PIECE_GZIP
@@ -1760,8 +1758,6 @@ fail:
     free_headers(os->attr_names, os->attr_values, os->attr_count);
     buf_free(&os->scope);
     buf_free(&os->attrs);
-    gzip_free(os->gz);
-    lz4_free(os->lz);
     free(os);
     return nullptr;
 }

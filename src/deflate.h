@@ -49,6 +49,14 @@ typedef struct gzip_ctx gzip_ctx;
 gzip_ctx *gzip_new(void);
 void      gzip_free(gzip_ctx *ctx);
 
+/* The process's context, for the sinks: its tables, and a stream's window in
+ * stream_window(), which the other compressors use as well. A sink encodes
+ * and compresses a request in one go on the one thread, so no two of them --
+ * sinks, or lanes of one -- are ever in it at once, and one context serves
+ * every gzip sink where one each would be a quarter of a megabyte each. Made
+ * at the first call and never freed; null if it could not be made. */
+gzip_ctx *gzip_shared(void);
+
 /* An upper bound on what gzip_compress() appends for `n` bytes of input.
  *
  * Fixed-Huffman codes every byte in eight or nine bits, so the stream can grow

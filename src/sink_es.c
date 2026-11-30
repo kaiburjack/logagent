@@ -188,7 +188,7 @@ typedef struct {
     buf_recent sent;       /* the wire's length in the last requests */
     buf_recent raw_recent; /* raw_len in the last requests */
     bool       gzip;
-    gzip_ctx  *gz;
+    gzip_ctx  *gz; /* the process's: see gzip_shared() */
 
     uint32_t    attempt;
     uint64_t    sent_at;
@@ -1384,7 +1384,6 @@ static void es_destroy(sink *s)
         free(es->label_fields[i]);
     buf_free(&es->body);
     buf_free(&es->packed);
-    gzip_free(es->gz);
     buf_free(&es->id_memo);
     free(es);
 }
@@ -1553,7 +1552,7 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
      * difference between a saving somebody chose and a batch nobody sees
      * again. */
     es->gzip = sc->compression == SINK_COMPRESS_GZIP;
-    if (es->gzip && !(es->gz = gzip_new()))
+    if (es->gzip && !(es->gz = gzip_shared()))
         goto fail;
 
     if (!sink_init(&es->base, sc->name, &ES_VTABLE, sc->queue_records, sc->queue_bytes))
@@ -1586,7 +1585,6 @@ fail:
     if (es->timer)
         loop_timer_cancel(l, es->timer);
     http_free(es->http);
-    gzip_free(es->gz);
     es_index_free(&es->index);
     free(es->recs);
     free(es->verdict);

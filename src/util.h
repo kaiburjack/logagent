@@ -187,6 +187,18 @@ typedef struct {
 /* Records `len` as the latest push's and returns the most of the last four. */
 size_t buf_recent_most(buf_recent *r, size_t len);
 
+/* The window the sinks' streams take their input in -- gzip's and lz4's, and
+ * the buffer the Loki sink encodes into for snappy -- one for the process. A
+ * request is encoded and compressed in one go, on the one thread, so no two
+ * ever have it at once, and one window serves them all where one each would
+ * be a window for every sink and every lane of one. */
+buf *stream_window(void);
+
+/* The most it is kept at between requests: one a large record grew past that
+ * is given back when a stream next begins with it, rather than kept for a
+ * size it may not see again. */
+static constexpr size_t STREAM_WINDOW_KEEP = (size_t)256 << 10;
+
 /* Drops the first n bytes, shifting the remainder down. */
 void buf_consume(buf *b, size_t n);
 

@@ -19536,6 +19536,121 @@ static void scenario_otlp_big_group_none(void)
     otlp_big_group("none");
 }
 
+/* Three sinks in one agent -- Loki, Elasticsearch gzipped and OTLP in lz4 --
+ * every one of whose requests is written into the one stream window the
+ * process has (stream_window()), and is several of that window long. Each is
+ * encoded and compressed in one go, so they take turns with it; each request
+ * still reads back as every line, once, in order. */
+static void scenario_sinks_share_one_stream_window(void)
+{
+    env e;
+    env_init(&e);
+
+    char dirs[3][512];
+    it_stub stubs[3];
+    int     ports[3];
+    for (int i = 0; i < 3; i++) {
+        ports[i] = g_next_port++;
+        snprintf(dirs[i], sizeof(dirs[i]), "%s/stub%d", e.root, i);
+        CHECK(it_mkdirs(dirs[i]) == 0);
+        CHECK(it_stub_start(&stubs[i], ports[i], dirs[i], i == 0 ? 204 : 200));
+    }
+    it_stub_set_reply(&stubs[1], "{\"took\":1,\"errors\":false}");
+
+    enum { LINES = 1000 };
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    for (int i = 0; i < LINES; i++) {
+        char msg[200];
+        snprintf(msg, sizeof(msg),
+                 "line %04d of three requests sharing a window, the same words over and over "
+                 "so that it compresses",
+                 i);
+        it_append_cri(log, TS, "stdout", "F", msg);
+    }
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 2s\n"
+               "    batch_entries: 1000\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: logs-k8s\n"
+               "    batch_timeout: 2s\n"
+               "    batch_entries: 1000\n"
+               "    compression: gzip\n"
+               "  - name: otlp\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    batch_timeout: 2s\n"
+               "    batch_entries: 1000\n"
+               "    compression: lz4\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki, es, otlp] }\n",
+               ports[0], ports[1], ports[2]);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", LINES, 20000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", LINES, 20000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", LINES, 20000));
+    unsigned long long n = 0;
+    CHECK(it_metric(e.port, "logagent_loki_pushes_total{sink=\"loki\"}", &n));
+    CHECK_U64(n, 1);
+    CHECK(it_metric(e.port, "logagent_es_bulks_total{sink=\"es\"}", &n));
+    CHECK_U64(n, 1);
+    CHECK(it_metric(e.port, "logagent_otlp_exports_total{sink=\"otlp\"}", &n));
+    CHECK_U64(n, 1);
+
+    /* Every line once, in order, in what each of them sent. */
+    buf texts[3] = { BUF_INIT, BUF_INIT, BUF_INIT };
+    static char body[1024 * 1024];
+    size_t      blen = it_stub_last_body(&stubs[0], body, sizeof(body));
+    CHECK(blen > 0 && loki_lines_by_stream(body, blen, &texts[0]));
+    CHECK(es_last_ndjson(&stubs[1], true, &texts[1]));
+    if (ot_last_request_lz4(&stubs[2])) {
+        for (unsigned g = 0; g < ot_group_count(); g++) {
+            pb_field resource, scope_logs, rec, text;
+            if (!ot_group(g, &resource, &scope_logs))
+                continue;
+            for (unsigned i = 0; i < ot_record_count(&scope_logs); i++)
+                if (ot_record(&scope_logs, i, &rec) && ot_body(&rec, &text)) {
+                    CHECK_U64(buf_append(&texts[2], text.data, text.len), 0);
+                    CHECK_U64(buf_putc(&texts[2], '\n'), 0);
+                }
+        }
+        CHECK_U64(buf_putc(&texts[2], '\0'), 0);
+    } else {
+        CHECK(false);
+    }
+    for (int t = 0; t < 3; t++) {
+        unsigned    missing = 0;
+        const char *at      = texts[t].p;
+        for (int i = 0; at && i < LINES; i++) {
+            char want[16];
+            snprintf(want, sizeof(want), "line %04d ", i);
+            const char *hit = strstr(at, want);
+            if (!hit) {
+                missing++;
+                continue;
+            }
+            at = hit + strlen(want);
+        }
+        if (missing)
+            test_failf(__FILE__, __LINE__, "sink %d's request is missing %u line(s)", t, missing);
+        buf_free(&texts[t]);
+    }
+
+    env_stop(&e);
+    for (int i = 0; i < 3; i++)
+        it_stub_stop(&stubs[i]);
+    free(log);
+    env_done(&e);
+}
+
 /* A lifted trace id becomes the typed field, which is what makes a log line
  * clickable from a trace. One that is not a trace id stays an attribute. */
 static void scenario_otlp_trace_ids(void)
@@ -22193,6 +22308,7 @@ int main(int argc, char **argv)
     test_run("otlp sink big group, gzip", scenario_otlp_big_group_gzip);
     test_run("otlp sink big group, lz4", scenario_otlp_big_group_lz4);
     test_run("otlp sink big group, none", scenario_otlp_big_group_none);
+    test_run("sinks share one stream window", scenario_sinks_share_one_stream_window);
     test_run("otlp sink promotes trace ids", scenario_otlp_trace_ids);
     test_run("otlp sink body message", scenario_otlp_body_message);
     test_run("cloud logging lifts the structured-logging members",

@@ -331,27 +331,43 @@ static constexpr size_t  LZ_SBLOCK   = (size_t)64 << 10;
 static constexpr size_t  LZ_HISTORY  = (size_t)64 << 10;
 static constexpr size_t  LZ_SLIDE_AT = LZ_HISTORY + 2 * LZ_SBLOCK;
 static constexpr size_t  LZ_SWIN     = LZ_SLIDE_AT + LZ_SBLOCK;
+static_assert(LZ_SWIN <= STREAM_WINDOW_KEEP, "a window kept smaller than its working size is made again every stream");
 static constexpr uint8_t LZ_SFLG     = 0x40; /* version 01, linked blocks */
 static constexpr uint8_t LZ_SBD      = 0x40; /* blocks of up to 64 KB */
 
 struct lz4_ctx {
     uint32_t table[1u << LZ_MAX_HASH_BITS];
     unsigned shift;
-    buf      win;
-    uint64_t win_base; /* the stream position of win.p[0] */
+    buf     *win; /* own, or the process's: see lz4_shared() */
+    buf      own;
+    uint64_t win_base; /* the stream position of win->p[0] */
     size_t   done;     /* everything in the window before this is in a block */
 };
 
 lz4_ctx *lz4_new(void)
 {
-    return calloc(1, sizeof(lz4_ctx));
+    lz4_ctx *ctx = calloc(1, sizeof(lz4_ctx));
+    if (ctx)
+        ctx->win = &ctx->own;
+    return ctx;
+}
+
+lz4_ctx *lz4_shared(void)
+{
+    static lz4_ctx *shared;
+    if (!shared) {
+        shared = lz4_new();
+        if (shared)
+            shared->win = stream_window();
+    }
+    return shared;
 }
 
 void lz4_free(lz4_ctx *ctx)
 {
     if (!ctx)
         return;
-    buf_free(&ctx->win);
+    buf_free(&ctx->own);
     free(ctx);
 }
 
@@ -359,8 +375,8 @@ size_t lz4_rest(lz4_ctx *ctx)
 {
     if (!ctx)
         return 0;
-    size_t held = ctx->win.cap;
-    buf_free(&ctx->win);
+    size_t held = ctx->win->cap;
+    buf_free(ctx->win);
     return held;
 }
 
@@ -370,10 +386,10 @@ int lz4_stream_begin(lz4_ctx *ctx, buf *out, size_t hint)
         return -1;
     /* Made at its working size once. One a piece larger than that grew is
      * given back here, rather than kept for a size it may not see again. */
-    buf_reset(&ctx->win);
-    if (ctx->win.cap > LZ_SWIN)
-        buf_free(&ctx->win);
-    if (buf_reserve(&ctx->win, LZ_SWIN) != 0 || buf_reserve(out, 7) != 0)
+    buf_reset(ctx->win);
+    if (ctx->win->cap > STREAM_WINDOW_KEEP)
+        buf_free(ctx->win);
+    if (buf_reserve(ctx->win, LZ_SWIN) != 0 || buf_reserve(out, 7) != 0)
         return -1;
     char               *op  = out->p + out->len;
     const unsigned char d[] = { LZ_SFLG, LZ_SBD };
@@ -395,7 +411,7 @@ int lz4_stream_begin(lz4_ctx *ctx, buf *out, size_t hint)
 
 buf *lz4_stream_room(lz4_ctx *ctx)
 {
-    return &ctx->win;
+    return ctx->win;
 }
 
 /* The block from `done` to `upto`, which the window holds with the 64 KB
@@ -407,7 +423,7 @@ static int stream_block(lz4_ctx *ctx, buf *out, size_t upto)
         return 0;
     if (buf_reserve(out, 4 + len + len / 255 + 16) != 0)
         return -1;
-    const char *win    = ctx->win.p;
+    const char *win    = ctx->win->p;
     const char *base   = win + ctx->done;
     char       *data   = out->p + out->len + 4;
     char       *end    = compress_block(data, win, ctx->win_base, base, len, win, ctx->table,
@@ -427,14 +443,14 @@ static int stream_block(lz4_ctx *ctx, buf *out, size_t upto)
 
 int lz4_stream_take(lz4_ctx *ctx, buf *out)
 {
-    while (ctx->win.len - ctx->done >= LZ_SBLOCK)
+    while (ctx->win->len - ctx->done >= LZ_SBLOCK)
         if (stream_block(ctx, out, ctx->done + LZ_SBLOCK) != 0)
             return -1;
-    if (ctx->win.len >= LZ_SLIDE_AT && ctx->done > LZ_HISTORY) {
+    if (ctx->win->len >= LZ_SLIDE_AT && ctx->done > LZ_HISTORY) {
         /* Down to the 64 KB a match in the next block may reach. */
         size_t drop = ctx->done - LZ_HISTORY;
-        memmove(ctx->win.p, ctx->win.p + drop, ctx->win.len - drop);
-        ctx->win.len -= drop;
+        memmove(ctx->win->p, ctx->win->p + drop, ctx->win->len - drop);
+        ctx->win->len -= drop;
         ctx->done -= drop;
         ctx->win_base += drop;
     }
@@ -446,7 +462,7 @@ int lz4_stream_feed(lz4_ctx *ctx, buf *out, const void *data, size_t n)
     const char *in = data;
     while (n > 0) {
         size_t piece = n < LZ_SBLOCK / 2 ? n : LZ_SBLOCK / 2;
-        if (buf_append(&ctx->win, in, piece) != 0 || lz4_stream_take(ctx, out) != 0)
+        if (buf_append(ctx->win, in, piece) != 0 || lz4_stream_take(ctx, out) != 0)
             return -1;
         in += piece;
         n -= piece;
@@ -456,7 +472,7 @@ int lz4_stream_feed(lz4_ctx *ctx, buf *out, const void *data, size_t n)
 
 int lz4_stream_end(lz4_ctx *ctx, buf *out)
 {
-    if (lz4_stream_take(ctx, out) != 0 || stream_block(ctx, out, ctx->win.len) != 0 ||
+    if (lz4_stream_take(ctx, out) != 0 || stream_block(ctx, out, ctx->win->len) != 0 ||
         buf_reserve(out, 4) != 0)
         return -1;
     put32le(out->p + out->len, 0); /* the end mark */

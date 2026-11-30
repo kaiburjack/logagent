@@ -207,14 +207,12 @@ typedef struct {
     uint32_t      memo_serial;
     int           memo_idx;
 
-    /* The push as it goes on the wire. The protobuf is written into `raw` and
-     * compressed from there into `packed` a block at a time, `raw` emptied
-     * each time, so it is never held whole uncompressed. `packed` is borrowed
-     * by http while in flight and kept across a retry, which sends it again. */
+    /* The push as it goes on the wire. The protobuf is written into the
+     * process's stream window (stream_window()) and compressed from there into
+     * `packed` a block at a time, the window emptied each time, so it is never
+     * held whole uncompressed. `packed` is borrowed by http while in flight
+     * and kept across a retry, which sends it again. */
     snappy_stream  sn;
-    buf            raw;
-    size_t         raw_most;   /* the most `raw` held at once, this push */
-    buf_recent     raw_held;   /* raw_most in the last pushes */
     buf            packed;
     size_t         raw_len;    /* the push's length uncompressed */
     /* What the last push came to against what its records were admitted at,
@@ -753,12 +751,6 @@ static bool put_metadata_raw_to(buf *b, const char *key, size_t key_len, const c
     return true;
 }
 
-static bool put_metadata_raw(loki_sink *ls, const char *key, size_t key_len, const char *val,
-                             size_t val_len)
-{
-    return put_metadata_raw_to(&ls->raw, key, key_len, val, val_len);
-}
-
 /* Whether a name has a letter or a digit in it. One that has none -- "_",
  * "__", or anything that folds to that -- is in the label alphabet and is
  * not a name: Loki refuses the whole push that carries it, with a 500, and
@@ -773,7 +765,7 @@ static bool name_says_something(const char *k, size_t len)
     return false;
 }
 
-static bool put_metadata(loki_sink *ls, const char *key, size_t key_len, const char *val,
+static bool put_metadata(buf *w, const char *key, size_t key_len, const char *val,
                          size_t val_len)
 {
     char safe[128];
@@ -787,13 +779,13 @@ static bool put_metadata(loki_sink *ls, const char *key, size_t key_len, const c
     if (key_len < sizeof(safe) && key_is_label(key, key_len)) {
         if (key[0] == '_' && !name_says_something(key, key_len))
             return true;
-        return put_metadata_raw(ls, key, key_len, val, val_len);
+        return put_metadata_raw_to(w, key, key_len, val, val_len);
     }
 
     size_t safe_len = sanitize_key(key, key_len, safe, sizeof(safe));
     if (safe_len == 0 || !name_says_something(safe, safe_len))
         return true;
-    return put_metadata_raw(ls, safe, safe_len, val, val_len);
+    return put_metadata_raw_to(w, safe, safe_len, val, val_len);
 }
 
 /* The identity facts, whose keys are string literals in this file: "namespace",
@@ -801,13 +793,12 @@ static bool put_metadata(loki_sink *ls, const char *key, size_t key_len, const c
  * folding them through sanitize_key() on every single entry -- a scan and a
  * copy into a 128-byte buffer, seven times per record -- was 9% of this sink's
  * profile for an answer that never changes. Lifted field keys still go through
- * put_metadata(), because those come out of a log line. */
-static bool put_identity_str(loki_sink *ls, const char *key, const char *val)
-{
-    return put_metadata_raw(ls, key, strlen(key), val, strlen(val));
-}
+ * put_metadata(), because those come out of a log line. A key and value that
+ * are both literals have lengths that are the compiler's to know. */
+#define put_identity_lit(w, key, val)                                                         \
+    put_metadata_raw_to((w), "" key, sizeof(key) - 1, "" val, sizeof(val) - 1)
 
-static bool put_severity(loki_sink *ls, log_severity sev)
+static bool put_severity(loki_sink *ls, buf *w, log_severity sev)
 {
     buf *m = &ls->sev_memo[sev];
     if (m->len == 0) {
@@ -815,13 +806,13 @@ static bool put_severity(loki_sink *ls, log_severity sev)
         if (!put_metadata_raw_to(m, "severity", sizeof("severity") - 1, name, strlen(name)))
             return false;
     }
-    return buf_append(&ls->raw, m->p, m->len) == 0;
+    return buf_append(w, m->p, m->len) == 0;
 }
 
 /* The identity facts the label set left out. Sending them as metadata costs a
  * few dozen bytes per entry and keeps "which pod was that" answerable without
  * multiplying the number of streams by the number of pods. */
-static bool identity_metadata(loki_sink *ls, const record *r)
+static bool identity_metadata(loki_sink *ls, buf *w, const record *r)
 {
     /* The key lengths are compile-time constants -- these are literals in this
      * file, and WORKLOAD_KEY_LENS holds the other three -- so they are carried
@@ -864,10 +855,10 @@ static bool identity_metadata(loki_sink *ls, const record *r)
         ls->id_serial = r->src->serial;
         ls->id_stream = r->stream;
     }
-    return buf_append(&ls->raw, ls->id_memo.p, ls->id_memo.len) == 0;
+    return buf_append(w, ls->id_memo.p, ls->id_memo.len) == 0;
 }
 
-static bool encode_entry(loki_sink *ls, const record *r)
+static bool encode_entry(loki_sink *ls, buf *w, const record *r)
 {
     /* Sized ahead like the metadata pairs: the timestamp's two varints and
      * the line, whose widths are all known, written with one reserve and no
@@ -898,13 +889,13 @@ static bool encode_entry(loki_sink *ls, const record *r)
     const bool big = at_least >= 128;
 
     size_t e;
-    if ((big ? pb_begin_big(&ls->raw, PB_STREAM_ENTRIES, &e)
-             : pb_begin(&ls->raw, PB_STREAM_ENTRIES, &e)) != 0)
+    if ((big ? pb_begin_big(w, PB_STREAM_ENTRIES, &e)
+             : pb_begin(w, PB_STREAM_ENTRIES, &e)) != 0)
         return false;
 
-    if (buf_reserve(&ls->raw, head) != 0)
+    if (buf_reserve(w, head) != 0)
         return false;
-    char *p = ls->raw.p + ls->raw.len;
+    char *p = w->p + w->len;
     *p++ = (char)((PB_ENTRY_TIMESTAMP << 3) | PB_WIRE_LEN);
     p += pb_varint_put(p, tsb);
     *p++ = (char)((PB_TIMESTAMP_SECONDS << 3) | PB_WIRE_VARINT);
@@ -914,7 +905,7 @@ static bool encode_entry(loki_sink *ls, const record *r)
     *p++ = (char)((PB_ENTRY_LINE << 3) | PB_WIRE_LEN);
     p += pb_varint_put(p, r->msg_len);
     memcpy(p, r->msg, r->msg_len);
-    ls->raw.len += head;
+    w->len += head;
 
     if (ls->structured_metadata) {
         /* The log line's own fields first, and everything the agent knows
@@ -942,35 +933,36 @@ static bool encode_entry(loki_sink *ls, const record *r)
             /* Structured metadata is a string map like the labels above, so a
              * null has nowhere to go but into text. Left out instead. */
             if (!(ls->lift_nulls && log_field_is_null(f.val, f.val_len)) &&
-                !(plain ? put_metadata_raw(ls, f.key, f.key_len, f.val, f.val_len)
-                        : put_metadata(ls, f.key, f.key_len, f.val, f.val_len)))
+                !(plain ? put_metadata_raw_to(w, f.key, f.key_len, f.val, f.val_len)
+                        : put_metadata(w, f.key, f.key_len, f.val, f.val_len)))
                 return false;
 
         /* Every fact that is *not* a stream label goes here instead, so that
          * narrowing `labels` narrows the index rather than losing information.
          * That is what makes a small default label set safe: the pod name is
          * still on every entry, it just does not open a stream of its own. */
-        if (!identity_metadata(ls, r))
+        if (!identity_metadata(ls, w, r))
             return false;
 
-        if (r->severity != LOG_SEV_UNKNOWN && !put_severity(ls, r->severity))
+        if (r->severity != LOG_SEV_UNKNOWN && !put_severity(ls, w, r->severity))
             return false;
         /* Only when true, and only because they explain a surprising line:
          * a truncated message, one rebuilt from CRI partials, or a stack trace
          * joined out of forty. */
-        if (r->truncated && !put_identity_str(ls, RECORD_MARK_TRUNCATED, "true"))
+        if (r->truncated && !put_identity_lit(w, RECORD_MARK_TRUNCATED, "true"))
             return false;
-        if (r->reassembled && !put_identity_str(ls, RECORD_MARK_REASSEMBLED, "true"))
+        if (r->reassembled && !put_identity_lit(w, RECORD_MARK_REASSEMBLED, "true"))
             return false;
         if (r->joined) {
             char lines[16];
-            snprintf(lines, sizeof(lines), "%u", r->line_count);
-            if (!put_identity_str(ls, RECORD_MARK_JOINED, lines))
+            int  n = snprintf(lines, sizeof(lines), "%u", r->line_count);
+            if (n < 0 || !put_metadata_raw_to(w, "" RECORD_MARK_JOINED,
+                                              sizeof(RECORD_MARK_JOINED) - 1, lines, (size_t)n))
                 return false;
         }
     }
 
-    return (big ? pb_end_big(&ls->raw, e) : pb_end(&ls->raw, e)) == 0;
+    return (big ? pb_end_big(w, e) : pb_end(w, e)) == 0;
 }
 
 /* How much of a stream's entries go out as one StreamAdapter of their own. A
@@ -985,10 +977,9 @@ static constexpr size_t LOKI_PIECE = (size_t)16 << 10;
  * from `left`, what the stream's entries still to come were admitted at:
  * scaled by how the last push came out against its own (ls->fit), and no more
  * than a piece. piece_close() settles it. */
-static bool piece_open(loki_sink *ls, const loki_stream *st, uint64_t left, size_t *start,
+static bool piece_open(loki_sink *ls, buf *w, const loki_stream *st, uint64_t left, size_t *start,
                        unsigned *width)
 {
-    buf     *w      = &ls->raw;
     size_t   labels = 1 + pb_varint_size(st->labels_len) + st->labels_len;
     uint64_t expect = left * ls->fit / 1024;
     *width = (unsigned)pb_varint_size(labels + (expect < LOKI_PIECE ? expect : LOKI_PIECE));
@@ -1009,9 +1000,8 @@ static bool piece_open(loki_sink *ls, const loki_stream *st, uint64_t left, size
  * the stream. Estimates are generous, so a guess is now and then a byte too
  * wide -- a stream whose entries come to just under 128 bytes or 16 KB -- and
  * the entries then move down by it: the one copy this path makes. */
-static bool piece_close(loki_sink *ls, size_t start, unsigned width)
+static bool piece_close(loki_sink *ls, buf *w, size_t start, unsigned width)
 {
-    buf     *w       = &ls->raw;
     size_t   body_at = start + 1 + width;
     size_t   body    = w->len - body_at;
     unsigned need    = (unsigned)pb_varint_size(body);
@@ -1023,8 +1013,6 @@ static bool piece_close(loki_sink *ls, size_t start, unsigned width)
     }
     pb_varint_put(w->p + start + 1, body);
     ls->raw_len += w->len - start;
-    if (w->len > ls->raw_most)
-        ls->raw_most = w->len;
     return snappy_stream_take(&ls->sn, &ls->packed, w) == 0;
 }
 
@@ -1038,8 +1026,12 @@ static bool encode_push(loki_sink *ls)
     uint64_t total = ls->label_bytes;
     for (uint32_t i = 0; i < ls->send_count; i++)
         total += ls->est[i];
-    buf_reset(&ls->raw);
-    ls->raw_most = 0;
+    /* The process's window, which no other stream has while this one is
+     * written: see stream_window(). */
+    buf *const w = stream_window();
+    buf_reset(w);
+    if (w->cap > STREAM_WINDOW_KEEP)
+        buf_free(w);
     if (snappy_stream_begin(&ls->sn, &ls->packed, (size_t)total) != 0)
         return false;
 
@@ -1055,27 +1047,27 @@ static bool encode_push(loki_sink *ls)
 
         size_t   start;
         unsigned width;
-        if (!piece_open(ls, st, left, &start, &width))
+        if (!piece_open(ls, w, st, left, &start, &width))
             return false;
         for (int i = st->head; i >= 0 && (uint32_t)i < ls->send_count; i = ls->next[i]) {
-            if (!encode_entry(ls, ls->recs[i]))
+            if (!encode_entry(ls, w, ls->recs[i]))
                 return false;
             left    = left > ls->est[i] ? left - ls->est[i] : 0;
             int nx  = ls->next[i];
             if (nx >= 0 && (uint32_t)nx < ls->send_count &&
-                ls->raw.len - (start + 1 + width) >= LOKI_PIECE &&
-                (!piece_close(ls, start, width) ||
-                 !piece_open(ls, st, left, &start, &width)))
+                w->len - (start + 1 + width) >= LOKI_PIECE &&
+                (!piece_close(ls, w, start, width) ||
+                 !piece_open(ls, w, st, left, &start, &width)))
                 return false;
         }
-        if (!piece_close(ls, start, width))
+        if (!piece_close(ls, w, start, width))
             return false;
     }
     if (total) {
         uint64_t fit = (uint64_t)ls->raw_len * 1024 / total;
         ls->fit      = fit < 64 ? 64 : fit > 1024 ? 1024 : (uint32_t)fit;
     }
-    return snappy_stream_end(&ls->sn, &ls->packed, &ls->raw) == 0;
+    return snappy_stream_end(&ls->sn, &ls->packed, w) == 0;
 }
 
 /* Decides what the next push carries and encodes it: the longest prefix of
@@ -1262,7 +1254,6 @@ static void loki_done(void *ud, const http_response *r)
          * the stream asks for past it (snappy_stream_slack). */
         size_t most = buf_recent_most(&ls->pushed, ls->packed.len) +
                       snappy_stream_slack(buf_recent_most(&ls->raw_recent, ls->raw_len));
-        size_t held = buf_recent_most(&ls->raw_held, ls->raw_most);
 
         /* The push, which is the batch unless the ceiling cut it; what it
          * did not cover leads the next one. Dropping the last reference is
@@ -1285,9 +1276,7 @@ static void loki_done(void *ud, const http_response *r)
          * the exchange is over -- http clears its borrow of the body before
          * calling this back -- so it is ours again. */
         buf_reset(&ls->packed);
-        buf_reset(&ls->raw);
         buf_shrink(&ls->packed, 2 * most);
-        buf_shrink(&ls->raw, 2 * held);
 
         ls->state           = LOKI_IDLE;
         ls->attempt         = 0;
@@ -1539,14 +1528,15 @@ static bool loki_tick(sink *s, uint64_t now_ms)
          * needed two batches sat out a full batch_timeout waiting for the
          * second one, having already been told not to wait. */
         ls->flush_now = false;
-        if (ls->raw.cap || ls->packed.cap) {
+        if (ls->packed.cap) {
             uint64_t left = sink_rest_left(s, now_ms);
             if (left) {
                 arm_timer(ls, left);
             } else {
+                size_t held = ls->packed.cap + stream_window()->cap;
                 log_debug("sink %s: nothing to send; returning the %zu bytes of batch buffers",
-                          s->name, ls->raw.cap + ls->packed.cap);
-                buf_free(&ls->raw);
+                          s->name, held);
+                buf_free(stream_window());
                 buf_free(&ls->packed);
             }
         }
@@ -1603,7 +1593,6 @@ static void loki_destroy(sink *s)
     free(ls->tenant);
     for (uint32_t i = 0; i < ls->label_field_count; i++)
         free(ls->label_fields[i]);
-    buf_free(&ls->raw);
     buf_free(&ls->packed);
     buf_free(&ls->id_memo);
     for (size_t i = 0; i < _Countof(ls->sev_memo); i++)
