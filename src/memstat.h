@@ -28,6 +28,7 @@
 #ifndef LOGAGENT_MEMSTAT_H
 #define LOGAGENT_MEMSTAT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* Call counts since the process started. Free-running and never reset:
@@ -95,5 +96,19 @@ typedef struct {
 } memstat_heap;
 
 void memstat_heap_read(memstat_heap *out);
+
+/* Allocations made to fail, for the unit tests: they link this file built
+ * with LOGAGENT_ALLOC_FAULTS, and the agent does not, so in the agent these do
+ * nothing and memstat_can_fail() is false -- as it is in a build that does not
+ * wrap the allocator. A failed allocation returns nullptr and leaves errno
+ * as it was; a realloc that fails leaves its block where it was. */
+bool memstat_can_fail(void);
+/* The n-th allocation from now fails, counting from 1; 0 stops it. */
+void memstat_fail_nth(uint64_t n);
+/* The next allocation of exactly `bytes` bytes fails -- a calloc's by its
+ * product, a strdup's by the string's length and its terminator; 0 stops it. */
+void memstat_fail_size(size_t bytes);
+/* How many allocations have been made to fail. */
+uint64_t memstat_failed(void);
 
 #endif /* LOGAGENT_MEMSTAT_H */

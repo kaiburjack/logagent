@@ -74,7 +74,8 @@ ITEST_SRC := $(sort $(wildcard tests/integration/*.c))
 ITEST_OBJ := $(patsubst tests/%.c,$(BUILD)/tests/%.o,$(ITEST_SRC))
 ITEST_BIN := $(BUILD)/itest
 
-DEP      := $(OBJ:.o=.d) $(UNIT_OBJ:.o=.d) $(ITEST_OBJ:.o=.d) $(HARNESS_OBJ:.o=.d)
+DEP      := $(OBJ:.o=.d) $(UNIT_OBJ:.o=.d) $(ITEST_OBJ:.o=.d) $(HARNESS_OBJ:.o=.d) \
+            $(BUILD)/tests/memstat_faults.d
 
 CPPFLAGS += -D_GNU_SOURCE -DLOGAGENT_VERSION='"$(VERSION)"' -Isrc -MMD -MP
 
@@ -407,7 +408,15 @@ $(BUILD)/tests/%.o: tests/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(TEST_CFLAGS) -Itests -c -o $@ $<
 
-$(UNIT_BIN): $(UNIT_OBJ) $(HARNESS_OBJ) $(OBJ_LIB) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ)
+# The unit tests link src/memstat.c built once more, with allocation failures
+# on demand (see memstat.h); the agent's own build has none.
+UNIT_LIB := $(filter-out $(BUILD)/memstat.o,$(OBJ_LIB)) $(BUILD)/tests/memstat_faults.o
+
+$(BUILD)/tests/memstat_faults.o: src/memstat.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DLOGAGENT_ALLOC_FAULTS -c -o $@ $<
+
+$(UNIT_BIN): $(UNIT_OBJ) $(HARNESS_OBJ) $(UNIT_LIB) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 

@@ -51,6 +51,35 @@ static uint64_t g_frees;
  * thread. */
 static unsigned g_depth;
 
+/* Allocation failures on demand, for the unit tests, which link a copy of
+ * this file built with LOGAGENT_ALLOC_FAULTS: what the agent does when an
+ * allocation fails is otherwise done nowhere but on a node out of memory. The
+ * agent's own build has none of it -- fails() is false there and folds away.
+ * Only the outermost call fails, as only it is counted. See memstat.h. */
+#if defined(LOGAGENT_ALLOC_FAULTS)
+static uint64_t g_fail_in;   /* allocations until the one that fails; 0: none */
+static size_t   g_fail_size; /* or the next of exactly this many bytes; 0: none */
+static uint64_t g_failed;
+
+static bool fails(size_t n)
+{
+    if (g_depth)
+        return false;
+    bool now = (g_fail_size && n == g_fail_size) || (g_fail_in && --g_fail_in == 0);
+    if (now) {
+        g_fail_size = 0;
+        g_failed++;
+    }
+    return now;
+}
+#else
+static inline bool fails(size_t n)
+{
+    (void)n;
+    return false;
+}
+#endif
+
 /* NOLINTBEGIN(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,misc-use-internal-linkage)
  *
  * These names are not ours to choose. `--wrap=malloc` makes the linker rewrite
@@ -70,6 +99,8 @@ void  __wrap_free(void *p);
 
 void *__wrap_malloc(size_t n)
 {
+    if (fails(n))
+        return nullptr;
     bool outer = g_depth++ == 0;
     void *p    = __real_malloc(n);
     g_depth--;
@@ -80,6 +111,8 @@ void *__wrap_malloc(size_t n)
 
 void *__wrap_calloc(size_t n, size_t size)
 {
+    if (fails(n * size))
+        return nullptr;
     bool  outer = g_depth++ == 0;
     void *p     = __real_calloc(n, size);
     g_depth--;
@@ -100,6 +133,8 @@ void *__wrap_realloc(void *p, size_t n)
      * that already exists, which creates nothing and destroys nothing -- so
      * counting it as an allocation makes the live-block count climb by one
      * per resize and report a leak the process does not have. */
+    if (n && fails(n))
+        return nullptr;
     bool  outer = g_depth++ == 0;
     void *q     = __real_realloc(p, n);
     g_depth--;
@@ -138,6 +173,8 @@ char *__wrap_strndup(const char *s, size_t n);
 
 char *__wrap_strdup(const char *s)
 {
+    if (fails(strlen(s) + 1))
+        return nullptr;
     bool  outer = g_depth++ == 0;
     char *p     = __real_strdup(s);
     g_depth--;
@@ -148,6 +185,8 @@ char *__wrap_strdup(const char *s)
 
 char *__wrap_strndup(const char *s, size_t n)
 {
+    if (fails(strnlen(s, n) + 1))
+        return nullptr;
     bool  outer = g_depth++ == 0;
     char *p     = __real_strndup(s, n);
     g_depth--;
@@ -230,6 +269,48 @@ bool memstat_counting(void)
     return false;
 }
 
+#endif
+
+#if defined(LOGAGENT_WRAP_MALLOC) && defined(LOGAGENT_ALLOC_FAULTS)
+bool memstat_can_fail(void)
+{
+    return true;
+}
+
+void memstat_fail_nth(uint64_t n)
+{
+    g_fail_in = n;
+}
+
+void memstat_fail_size(size_t bytes)
+{
+    g_fail_size = bytes;
+}
+
+uint64_t memstat_failed(void)
+{
+    return g_failed;
+}
+#else
+bool memstat_can_fail(void)
+{
+    return false;
+}
+
+void memstat_fail_nth(uint64_t n)
+{
+    (void)n;
+}
+
+void memstat_fail_size(size_t bytes)
+{
+    (void)bytes;
+}
+
+uint64_t memstat_failed(void)
+{
+    return 0;
+}
 #endif
 
 void memstat_heap_read(memstat_heap *out)

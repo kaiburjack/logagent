@@ -80,6 +80,12 @@ typedef struct {
      * it holds none there. Optional: a sink without it hands each record on
      * as it takes it. See sink_oldest(). */
     bool (*oldest)(const sink *s, uint32_t *read_ms);
+    /* What must hold between the sink's own fields, the first that does not
+     * said in `why`: for the tests and the fuzz targets, which call it after
+     * every step, so that a field left stale fails at the step that left it
+     * rather than as a wrong answer later on. The agent never calls it.
+     * Optional. See sink_check(). */
+    bool (*check)(const sink *s, char *why, size_t why_len);
 } sink_vtable;
 
 struct sink {
@@ -153,6 +159,10 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
  * acknowledged -- its queue's head, or older in a batch it is sending.
  * False when it holds nothing. */
 bool sink_oldest(const sink *s, uint32_t *read_ms);
+
+/* The sink's own consistency, by its vtable's check: true, with nothing said,
+ * for a sink without one. For tests and fuzz targets; see sink_vtable. */
+bool sink_check(const sink *s, char *why, size_t why_len);
 
 /* Says that the destination refused a push of `records` for good, in the
  * words of `fmt`: in full for the first of them, and for the first after

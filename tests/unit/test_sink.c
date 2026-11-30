@@ -2,13 +2,17 @@
  * counted under. The concrete sinks are exercised end to end by the
  * integration suite; this is the common floor they stand on. */
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "deflate.h"
 #include "loop.h"
+#include "memstat.h"
 #include "metrics.h"
 #include "record.h"
 #include "sink.h"
@@ -16,6 +20,17 @@
 #include "suites.h"
 #include "test.h"
 #include "util.h"
+
+#if defined(__SANITIZE_ADDRESS__)
+#  define TEST_LSAN 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define TEST_LSAN 1
+#  endif
+#endif
+#if defined(TEST_LSAN)
+#  include <sanitizer/lsan_interface.h>
+#endif
 
 /* A sink with no behaviour: it takes what it is given and does nothing with
  * it, which is all these tests need. */
@@ -280,7 +295,18 @@ static void test_teardown_does_not_acknowledge(void)
 
 /* One request read off a connection as far as its blank line, and answered
  * with a bare status. */
+static bool answer_with(int listener, evloop *l, sink *s, int status, const char *body);
+
+/* The Content-Length of the request answer_with() answered last. */
+static size_t g_request_len;
+
 static bool answer_one(int listener, evloop *l, sink *s, int status)
+{
+    return answer_with(listener, l, s, status, "");
+}
+
+/* The next request, answered with `status` and `body`. */
+static bool answer_with(int listener, evloop *l, sink *s, int status, const char *body)
 {
     int fd = -1;
     for (int i = 0; i < 200 && fd < 0; i++) {
@@ -301,10 +327,12 @@ static bool answer_one(int listener, evloop *l, sink *s, int status)
         if (strstr(req, "\r\n\r\n"))
             break;
     }
-    char   resp[128];
+    const char *cl = strstr(req, "Content-Length: ");
+    g_request_len  = cl ? strtoul(cl + 16, nullptr, 10) : 0;
+    char   resp[512];
     int    len  = snprintf(resp, sizeof(resp),
-                           "HTTP/1.1 %d Stub\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                           status);
+                           "HTTP/1.1 %d Stub\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                           status, strlen(body), body);
     bool   sent = write(fd, resp, (size_t)len) == len;
     for (int i = 0; i < 20; i++) {
         (void)loop_run_once(l, 5);
@@ -396,6 +424,576 @@ static void test_teardown_does_not_acknowledge_what_was_set_aside(void)
     teardown();
 }
 
+/* A lane of the Loki sink loki_at() made, as main.c makes one. */
+static sink_config g_loki_sc;
+static evloop     *g_loki_loop;
+
+static sink *make_loki_lane(void *ud)
+{
+    (void)ud;
+    sink_config one = sink_lane_config(&g_loki_sc);
+    return sink_loki_new(&one, g_loki_loop, "node");
+}
+
+/* A Loki sink against a listener on the loopback, labelled by what a path
+ * alone tells: the namespace and the container. */
+static sink *loki_at(evloop *l, int listener, uint32_t batch_entries, uint32_t in_flight,
+                     uint64_t timeout_ms)
+{
+    struct sockaddr_in at   = { 0 };
+    socklen_t          alen = sizeof(at);
+    if (getsockname(listener, (struct sockaddr *)&at, &alen) != 0)
+        return nullptr;
+    static char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/loki/api/v1/push", (int)ntohs(at.sin_port));
+    g_loki_sc = (sink_config){
+        .name              = "loki",
+        .type              = "loki",
+        .url               = url,
+        .labels            = SINK_LABEL_NAMESPACE | SINK_LABEL_CONTAINER,
+        .queue_records     = 64,
+        .queue_bytes       = 1u << 20,
+        .batch_entries     = batch_entries,
+        .batch_bytes       = 1u << 20,
+        .batch_timeout_ms  = timeout_ms,
+        .batches_in_flight = in_flight,
+        .max_push_bytes    = 1u << 20,
+        .timeout_ms        = 5000,
+    };
+    g_loki_loop = l;
+    return in_flight > 1 ? sink_lanes_new(&g_loki_sc, l, make_loki_lane, nullptr)
+                         : sink_loki_new(&g_loki_sc, l, "node");
+}
+
+static int listen_loopback(void)
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        return -1;
+    struct sockaddr_in at = { .sin_family = AF_INET };
+    at.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&at, sizeof(at)) != 0 || listen(fd, 8) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* A record of `len` bytes of message from `src`. */
+static record *sized_record(source *src, uint64_t end_offset, size_t len)
+{
+    static char text[32768];
+    memset(text, 'x', sizeof(text));
+    uint64_t seq;
+    if (len > sizeof(text) || !source_track(src, end_offset, &seq))
+        return nullptr;
+    record_spec spec = { .src = src, .seq = seq, .ts_ns = 1, .msg = text, .msg_len = len };
+    return record_new(&spec);
+}
+
+static void check_sink(sink *s, int line)
+{
+    char why[256];
+    test_checks++;
+    if (!sink_check(s, why, sizeof(why)))
+        test_failf(__FILE__, line, "the sink is inconsistent: %s", why);
+}
+
+/* A push refused as too large is cut to a prefix of the batch, the prefix
+ * goes, and the rest is kept and the streams rebuilt around it: each stream
+ * then accounts for the records it still holds, and for no others. */
+static void test_loki_streams_hold_what_a_prefix_left(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_at(l, listener, 6, 1, 60000) : nullptr;
+    source *other    = source_new("/var/log/pods/web_web-0_uid2/web/0.log", 1, 2, 64);
+    CHECK(s != nullptr && other != nullptr);
+    if (s && other) {
+        for (uint64_t i = 1; i <= 6; i++) {
+            record *r = sized_record(i % 2 ? g_src : other, i * 10, 2000);
+            CHECK(r != nullptr && sink_submit(s, r));
+        }
+        sink_request_flush(s);
+        CHECK(answer_one(listener, l, s, 413)); /* the whole batch: too large */
+        check_sink(s, __LINE__);
+        CHECK(answer_one(listener, l, s, 204)); /* the prefix it was cut to */
+        check_sink(s, __LINE__);
+        CHECK(answer_one(listener, l, s, 204)); /* and the rest */
+        check_sink(s, __LINE__);
+    }
+    if (s)
+        sink_destroy(s);
+    if (other)
+        source_release(other);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+/* A lane made after Loki has named the most it takes knows it too, as the
+ * first lane does: a record no push under that limit can carry is dropped as
+ * it is taken, rather than sent alone to be refused while every lane waits.
+ * The first lane learns the limit from a refusal; its re-cut push goes, and
+ * its next is left unanswered, so that the record, in a whole batch, can
+ * only go to a new lane. */
+static void test_loki_lane_adopts_the_named_limit(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_at(l, listener, 4, 2, 60000) : nullptr;
+    source *other    = source_new("/var/log/pods/web_web-0_uid2/web/0.log", 1, 2, 64);
+    CHECK(s != nullptr && other != nullptr);
+    if (s && other) {
+        for (uint64_t i = 1; i <= 4; i++) {
+            record *r = sized_record(i % 2 ? g_src : other, i * 10, 2000);
+            CHECK(r != nullptr && sink_submit(s, r));
+        }
+        sink_request_flush(s);
+        CHECK(answer_with(listener, l, s, 413,
+                          "grpc: received message larger than max (8400 vs. 6000)"));
+        CHECK(answer_one(listener, l, s, 204)); /* the prefix it was cut to */
+        check_sink(s, __LINE__);
+
+        /* Past what Loki takes, inside what this sink is configured for, and
+         * three more to make a batch. */
+        record *big = sized_record(g_src, 100, 7000);
+        CHECK(big != nullptr && sink_submit(s, big));
+        for (uint64_t i = 1; i <= 3; i++) {
+            record *r = sized_record(other, 100 + i * 10, 2000);
+            CHECK(r != nullptr && sink_submit(s, r));
+        }
+        for (int i = 0; i < 100; i++) {
+            (void)sink_tick(s, now_mono_ms());
+            (void)loop_run_once(l, 2);
+        }
+        check_sink(s, __LINE__);
+        const char *m = render();
+        CHECK(m && contains(m, "logagent_sink_dropped_total{sink=\"loki\",reason=\"too_large\"} 1"));
+    }
+    if (s)
+        sink_destroy(s);
+    if (other)
+        source_release(other);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+/* An Elasticsearch sink against a listener on the loopback, uncompressed, so
+ * that a request's length is what the sink counted it as. */
+static sink *es_at(evloop *l, int listener, sink_compression codec)
+{
+    struct sockaddr_in at   = { 0 };
+    socklen_t          alen = sizeof(at);
+    if (getsockname(listener, (struct sockaddr *)&at, &alen) != 0)
+        return nullptr;
+    static char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d", (int)ntohs(at.sin_port));
+    sink_config sc = {
+        .name              = "es",
+        .type              = "elasticsearch",
+        .url               = url,
+        .index             = "logs",
+        .compression       = codec,
+        .queue_records     = 64,
+        .queue_bytes       = 1u << 20,
+        .batch_entries     = 8,
+        .batch_bytes       = 1u << 20,
+        .batch_timeout_ms  = 20,
+        .batches_in_flight = 1,
+        .timeout_ms        = 5000,
+    };
+    return sink_es_new(&sc, l, "node");
+}
+
+static bool submit_sized(sink *s, uint64_t *offset, uint32_t n, size_t len)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        record *r = sized_record(g_src, *offset += 10, len);
+        if (!r || !sink_submit(s, r))
+            return false;
+    }
+    return true;
+}
+
+/* A refusal of a request as too large only ever lowers what requests are
+ * held to. A request is cut once it reaches the ceiling, so it carries one
+ * document past it, and when that one is larger than the ceiling, half the
+ * refused request is more than the ceiling was: requests of small documents
+ * after it must be held as they were before it. */
+static void test_es_ceiling_only_comes_down(void)
+{
+    static constexpr char ok[] = "{\"errors\":false}";
+    setup();
+    evloop  *l        = loop_new();
+    int      listener = listen_loopback();
+    sink    *s        = l && listener >= 0 ? es_at(l, listener, SINK_COMPRESS_NONE) : nullptr;
+    uint64_t offset   = 0;
+    CHECK(s != nullptr);
+    if (s) {
+        CHECK(submit_sized(s, &offset, 4, 2000));
+        CHECK(answer_one(listener, l, s, 413)); /* four: the ceiling is two of them */
+        CHECK(answer_with(listener, l, s, 200, ok));
+        size_t held = g_request_len;
+        CHECK(answer_with(listener, l, s, 200, ok));
+
+        /* A small document, then one many times the ceiling. */
+        CHECK(submit_sized(s, &offset, 1, 2000) && submit_sized(s, &offset, 1, 30000));
+        CHECK(answer_one(listener, l, s, 413));
+        CHECK(answer_with(listener, l, s, 200, ok)); /* the small one */
+        CHECK(answer_with(listener, l, s, 200, ok)); /* the large one */
+
+        CHECK(submit_sized(s, &offset, 6, 2000));
+        CHECK(answer_with(listener, l, s, 200, ok));
+        test_checks++;
+        if (g_request_len >= 2 * held)
+            test_failf(__FILE__, __LINE__,
+                       "a request of %zu bytes after the second refusal, of %zu before it",
+                       g_request_len, held);
+    }
+    if (s)
+        sink_destroy(s);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+/* A request called too large goes again in halves, which takes a list of
+ * the batch's records set aside. When that list cannot be had, the batch is
+ * dropped as one that could not be sent, which is what it is -- not as a
+ * record too large on its own, which none of them was shown to be. The list
+ * is the only allocation of its size: one record pointer per batch entry, and
+ * a batch of 37. */
+static void test_otlp_batch_not_halved_for_want_of_memory(void)
+{
+    if (!memstat_can_fail())
+        return;
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = nullptr;
+    if (l && listener >= 0) {
+        struct sockaddr_in at   = { 0 };
+        socklen_t          alen = sizeof(at);
+        char               url[64];
+        CHECK(getsockname(listener, (struct sockaddr *)&at, &alen) == 0);
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d/v1/logs", (int)ntohs(at.sin_port));
+        sink_config sc = {
+            .name              = "halves",
+            .type              = "otlp",
+            .url               = url,
+            .queue_records     = 64,
+            .queue_bytes       = 1u << 20,
+            .batch_entries     = 37,
+            .batch_bytes       = 1u << 20,
+            .batch_timeout_ms  = 1000,
+            .batches_in_flight = 1,
+            .timeout_ms        = 5000,
+        };
+        s = sink_otlp_new(&sc, l, "node");
+    }
+    CHECK(s != nullptr);
+    if (s) {
+        for (uint64_t off = 1; off <= 4; off++) {
+            record *r = make_record(off * 10);
+            CHECK(r != nullptr && sink_submit(s, r));
+        }
+        sink_request_flush(s);
+        uint64_t failed = memstat_failed();
+        memstat_fail_size(37 * sizeof(record *));
+        CHECK(answer_one(listener, l, s, 413));
+        memstat_fail_size(0);
+        CHECK_U64(memstat_failed() - failed, 1);
+        const char *m = render();
+        CHECK(m && contains(m, "logagent_sink_dropped_total{sink=\"halves\",reason=\"unencodable\"} 4"));
+        CHECK(m && contains(m, "logagent_sink_dropped_total{sink=\"halves\",reason=\"too_large\"} 0"));
+        CHECK(sink_quiet(s));
+    }
+    if (s)
+        sink_destroy(s);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+/* An OTLP/HTTP sink against a listener on the loopback. */
+static sink *otlp_at(evloop *l, int listener, sink_compression codec)
+{
+    struct sockaddr_in at   = { 0 };
+    socklen_t          alen = sizeof(at);
+    if (getsockname(listener, (struct sockaddr *)&at, &alen) != 0)
+        return nullptr;
+    static char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/v1/logs", (int)ntohs(at.sin_port));
+    sink_config sc = {
+        .name              = "otlp",
+        .type              = "otlp",
+        .url               = url,
+        .compression       = codec,
+        .queue_records     = 64,
+        .queue_bytes       = 1u << 20,
+        .batch_entries     = 8,
+        .batch_bytes       = 1u << 20,
+        .batch_timeout_ms  = 20,
+        .batches_in_flight = 1,
+        .timeout_ms        = 5000,
+    };
+    return sink_otlp_new(&sc, l, "node");
+}
+
+/* What a sink has settled, by its own count: sent, or dropped for a reason. */
+static uint64_t settled(const sink *s)
+{
+    uint64_t n = metric_get(s->m.sent);
+    for (int r = 0; r < SINK_DROP_REASONS; r++)
+        n += metric_get(s->m.dropped[r]);
+    return n;
+}
+
+typedef struct {
+    int    fd;
+    size_t have;
+    bool   answered;
+    char   req[65536];
+} peer;
+
+/* What a request is answered with. A scenario is a list of them, the n-th
+ * for the n-th request and the last for every one after. */
+typedef struct {
+    int         status;
+    const char *body;
+} answer;
+
+/* Reads what a peer has sent; answers once the request is whole -- its
+ * head, and the body its Content-Length says -- and then waits for the
+ * close. False once the peer is done with. */
+static bool serve(peer *p, const answer *with, size_t answers, size_t *served)
+{
+    for (;;) {
+        ssize_t n = read(p->fd, p->req + p->have, sizeof(p->req) - 1 - p->have);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK))
+            return false;
+        if (n < 0)
+            break;
+        p->have += (size_t)n;
+        if (p->have == sizeof(p->req) - 1)
+            p->have = 0; /* a body past the buffer: only its length matters */
+    }
+    p->req[p->have] = '\0';
+    const char *end = strstr(p->req, "\r\n\r\n");
+    const char *cl  = strstr(p->req, "Content-Length: ");
+    if (p->answered || !end || (cl && p->have < (size_t)(end + 4 - p->req) +
+                                                    strtoul(cl + 16, nullptr, 10)))
+        return true;
+    const answer *a = &with[*served < answers ? *served : answers - 1];
+    char          resp[512];
+    int           len =
+        snprintf(resp, sizeof(resp),
+                 "HTTP/1.1 %d Stub\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 a->status, strlen(a->body), a->body);
+    p->answered = true;
+    (*served)++;
+    return write(p->fd, resp, (size_t)len) == len;
+}
+
+/* Drives a sink until it has settled `want` records and is quiet, answering
+ * the requests it makes as `with` says and checking it after every step, or
+ * until `ms` have passed. */
+static bool drive(sink *s, evloop *l, int listener, const answer *with, size_t answers,
+                  uint64_t want, uint64_t ms, char *why, size_t why_len)
+{
+    static peer peers[4];
+    size_t      served = 0;
+    for (int i = 0; i < 4; i++)
+        peers[i].fd = -1;
+    uint64_t end  = now_mono_ms() + ms;
+    bool     done = false;
+    while (!done && now_mono_ms() < end) {
+        (void)sink_tick(s, now_mono_ms());
+        (void)loop_run_once(l, 1);
+        if (!sink_check(s, why, why_len))
+            break;
+        int fd = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
+        for (int i = 0; fd >= 0 && i < 4; i++) {
+            if (peers[i].fd < 0) {
+                peers[i] = (peer){ .fd = fd };
+                fd       = -1;
+            }
+        }
+        if (fd >= 0)
+            close(fd);
+        bool open = false;
+        for (int i = 0; i < 4; i++) {
+            if (peers[i].fd >= 0 && !serve(&peers[i], with, answers, &served)) {
+                close(peers[i].fd);
+                peers[i].fd = -1;
+            }
+            open = open || peers[i].fd >= 0;
+        }
+        done = settled(s) == want && sink_quiet(s) && !open;
+    }
+    for (int i = 0; i < 4; i++)
+        if (peers[i].fd >= 0)
+            close(peers[i].fd);
+    if (!done && !why[0])
+        snprintf(why, why_len, "%llu of %llu record(s) settled after %llu ms%s",
+                 (unsigned long long)settled(s), (unsigned long long)want,
+                 (unsigned long long)ms, sink_retrying(s) ? ", retrying" : "");
+    return done;
+}
+
+/* A batch delivered with each allocation the sink makes for it made to fail
+ * in turn: the first, then the second, and so on until one the delivery
+ * does not get to. Whatever fails, the sink stays consistent after every
+ * step, and every record ends sent -- the try again after a failure that
+ * can be tried again -- or counted as dropped, and none leaks. */
+static void fail_each_allocation(const char *what, sink *(*make)(evloop *, int),
+                                 const answer *with, size_t answers)
+{
+    if (!memstat_can_fail())
+        return;
+
+    /* Made, first: a sink that cannot be made frees what it had. */
+    uint64_t k = 1;
+    for (; k < 5000; k++) {
+        setup();
+        evloop *l        = loop_new();
+        int     listener = listen_loopback();
+        CHECK(l != nullptr && listener >= 0);
+        uint64_t before = memstat_failed();
+        memstat_fail_nth(k);
+        sink *s = l && listener >= 0 ? make(l, listener) : nullptr;
+        memstat_fail_nth(0);
+        bool fired = memstat_failed() != before;
+        if (s)
+            sink_destroy(s);
+        if (listener >= 0)
+            close(listener);
+        if (l)
+            loop_free(l);
+        teardown();
+#if defined(TEST_LSAN)
+        test_checks++;
+        if (__lsan_do_recoverable_leak_check())
+            test_failf(__FILE__, __LINE__, "%s made, allocation %llu failing: a leak", what,
+                       (unsigned long long)k);
+#endif
+        if (!fired)
+            break;
+    }
+    uint64_t making = k - 1;
+
+    for (k = 1; k < 5000; k++) {
+        setup();
+        evloop *l        = loop_new();
+        int     listener = listen_loopback();
+        sink   *s        = l && listener >= 0 ? make(l, listener) : nullptr;
+        source *other    = source_new("/var/log/pods/web_web-0_uid2/web/0.log", 1, 2, 64);
+        bool    made     = s != nullptr && other != nullptr;
+        for (uint64_t i = 1; made && i <= 6; i++) {
+            record *r = sized_record(i % 2 ? g_src : other, i * 10, 300 * i);
+            made      = r != nullptr && sink_submit(s, r);
+        }
+        CHECK(made);
+        bool fired = false;
+        if (made) {
+            uint64_t before = memstat_failed();
+            char     why[256] = "";
+            /* The window every sink writes its requests into is the
+             * process's, and made by whichever needs it first; freed, it is
+             * made in this pass too. */
+            (void)gzip_rest(gzip_shared());
+            memstat_fail_nth(k);
+            sink_request_flush(s);
+            bool ok = drive(s, l, listener, with, answers, 6, 4000, why, sizeof(why));
+            memstat_fail_nth(0);
+            fired = memstat_failed() != before;
+            test_checks++;
+            if (!ok)
+                test_failf(__FILE__, __LINE__, "%s, allocation %llu failing: %s", what,
+                           (unsigned long long)k, why);
+        }
+        if (s)
+            sink_destroy(s);
+        if (other)
+            source_release(other);
+        if (listener >= 0)
+            close(listener);
+        if (l)
+            loop_free(l);
+        teardown();
+#if defined(TEST_LSAN)
+        test_checks++;
+        if (__lsan_do_recoverable_leak_check())
+            test_failf(__FILE__, __LINE__, "%s, allocation %llu failing: a leak", what,
+                       (unsigned long long)k);
+#endif
+        if (!fired || !made)
+            break;
+    }
+    fprintf(stderr, "       %s: %llu allocation(s) made to fail in the making, %llu after\n",
+            what, (unsigned long long)making, (unsigned long long)(k - 1));
+}
+
+static sink *loki_one(evloop *l, int listener)
+{
+    return loki_at(l, listener, 8, 1, 20);
+}
+
+static sink *otlp_gzip(evloop *l, int listener)
+{
+    return otlp_at(l, listener, SINK_COMPRESS_GZIP);
+}
+
+static sink *otlp_lz4(evloop *l, int listener)
+{
+    return otlp_at(l, listener, SINK_COMPRESS_LZ4);
+}
+
+static sink *es_gzip(evloop *l, int listener)
+{
+    return es_at(l, listener, SINK_COMPRESS_GZIP);
+}
+
+static void test_loki_fails_each_allocation(void)
+{
+    static const answer ok[]  = { { 204, "" } };
+    static const answer cut[] = {
+        { 413, "grpc: received message larger than max (9000 vs. 8000)" },
+        { 204, "" },
+    };
+    fail_each_allocation("loki", loki_one, ok, 1);
+    fail_each_allocation("loki cut", loki_one, cut, 2);
+}
+
+static void test_otlp_fails_each_allocation(void)
+{
+    static const answer ok[]     = { { 200, "" } };
+    static const answer halved[] = { { 413, "" }, { 200, "" } };
+    fail_each_allocation("otlp gzip", otlp_gzip, ok, 1);
+    fail_each_allocation("otlp lz4", otlp_lz4, ok, 1);
+    fail_each_allocation("otlp halved", otlp_gzip, halved, 2);
+}
+
+static void test_es_fails_each_allocation(void)
+{
+    static const answer ok[]     = { { 200, "{\"errors\":false}" } };
+    static const answer halved[] = { { 413, "" }, { 200, "{\"errors\":false}" } };
+    fail_each_allocation("es gzip", es_gzip, ok, 1);
+    fail_each_allocation("es halved", es_gzip, halved, 2);
+}
+
 /* A record made with its keys said to be plain says so, and one made without
  * does not. The fields come back as they went in either way. */
 static void test_a_record_keeps_its_plain_mark(void)
@@ -438,6 +1036,14 @@ void suite_sink(void)
 {
     test_run("sink/teardown-does-not-acknowledge", test_teardown_does_not_acknowledge);
     test_run("sink/a-record-keeps-its-plain-mark", test_a_record_keeps_its_plain_mark);
+    test_run("sink/loki-streams-hold-what-a-prefix-left", test_loki_streams_hold_what_a_prefix_left);
+    test_run("sink/loki-lane-adopts-the-named-limit", test_loki_lane_adopts_the_named_limit);
+    test_run("sink/es-ceiling-only-comes-down", test_es_ceiling_only_comes_down);
+    test_run("sink/otlp-batch-not-halved-for-want-of-memory",
+             test_otlp_batch_not_halved_for_want_of_memory);
+    test_run("sink/loki-fails-each-allocation", test_loki_fails_each_allocation);
+    test_run("sink/otlp-fails-each-allocation", test_otlp_fails_each_allocation);
+    test_run("sink/es-fails-each-allocation", test_es_fails_each_allocation);
     test_run("sink/teardown-does-not-acknowledge-what-was-set-aside",
              test_teardown_does_not_acknowledge_what_was_set_aside);
     test_run("sink/every-reason-exposed-from-the-start", test_every_reason_is_exposed_from_the_start);

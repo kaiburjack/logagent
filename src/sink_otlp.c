@@ -1239,6 +1239,29 @@ static void record_too_large(otlp_sink *os, const char *why)
     arm_timer(os, 1);
 }
 
+/* A request called too large: sent again in halves, or, one record on its
+ * own, dropped as too large. A batch of more than one that cannot be set
+ * aside to be halved -- memory, in practice -- is dropped as one that could
+ * not be sent, which is what it is: none of its records was shown too large. */
+static void request_too_large(otlp_sink *os, const char *why)
+{
+    if (os->rec_count < 2) {
+        record_too_large(os, why);
+        return;
+    }
+    if (batch_halved(os, why))
+        return;
+    log_error("sink %s: a request of %u record(s) was refused as too large (%s), and could "
+              "not be set aside to go again in halves; dropping them",
+              os->base.name, os->rec_count, why);
+    metric_inc(os->base.m.errors);
+    sink_dropped(&os->base, SINK_DROP_UNENCODABLE, os->rec_count);
+    batch_release(os);
+    os->state   = OTLP_IDLE;
+    os->attempt = 0;
+    arm_timer(os, 1);
+}
+
 /* Whether a gRPC answer says the request was too large. A proxy says it with
  * an HTTP 413 and no gRPC status at all. A gRPC server says it with
  * RESOURCE_EXHAUSTED, which is also what it says for a quota -- so only when
@@ -1307,8 +1330,7 @@ static void otlp_http_done(void *ud, const http_response *r)
      * every batch for as long as the url stayed wrong. */
     bool redirect = r->ok && r->status >= 300 && r->status < 400;
     if (r->ok && r->status == 413) {
-        if (!batch_halved(os, why))
-            record_too_large(os, why);
+        request_too_large(os, why);
         return;
     }
     if (r->ok && !redirect && !otlp_http_retryable(r->status)) {
@@ -1351,8 +1373,7 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
     }
 
     if (grpc_says_too_large(r)) {
-        if (!batch_halved(os, why))
-            record_too_large(os, why);
+        request_too_large(os, why);
         return;
     }
     if (r->ok && !otlp_grpc_retryable(r->code, r->retry_after_ms != 0)) {
@@ -1564,6 +1585,61 @@ static bool otlp_oldest(const sink *s, uint32_t *read_ms)
     return any;
 }
 
+/* See sink_vtable.check. */
+static bool otlp_check(const sink *s, char *why, size_t why_len)
+{
+    const otlp_sink *os = (const otlp_sink *)s;
+#define FAIL(...)                                                                              \
+    do {                                                                                       \
+        snprintf(why, why_len, __VA_ARGS__);                                                   \
+        return false;                                                                          \
+    } while (0)
+    uint32_t waiting = os->back_count - os->back_at;
+    if (os->rec_count > os->batch_entries || os->back_at > os->back_count ||
+        os->back_count > os->batch_entries || waiting + os->rec_count > os->batch_entries)
+        FAIL("%u record(s) in hand and [%u, %u) set aside, in a batch of %u", os->rec_count,
+             os->back_at, os->back_count, os->batch_entries);
+    if (os->group_count > OTLP_MAX_GROUPS)
+        FAIL("%u groups", os->group_count);
+
+    uint64_t est = 0, footprint = 0;
+    uint32_t threaded = 0;
+    for (uint32_t gi = 0; gi < os->group_count; gi++) {
+        const otlp_group *g    = &os->groups[gi];
+        int               last = -1;
+        for (int i = g->head; i >= 0; i = os->next[i]) {
+            if ((uint32_t)i >= os->rec_count || i <= last)
+                FAIL("group %u threads record %d after %d of %u", gi, i, last, os->rec_count);
+            if (os->recs[i]->src != g->src)
+                FAIL("group %u threads record %d, of another file", gi, i);
+            last = i;
+            threaded++;
+        }
+        if (last != g->tail)
+            FAIL("group %u ends at %d, its tail says %d", gi, last, g->tail);
+        est += g->est;
+    }
+    for (uint32_t i = 0; i < os->rec_count; i++)
+        footprint += record_footprint(os->recs[i]);
+    if (threaded != os->rec_count)
+        FAIL("%u record(s) threaded of %u", threaded, os->rec_count);
+    if (est != os->est_bytes)
+        FAIL("est_bytes %llu, the groups' %llu", (unsigned long long)os->est_bytes,
+             (unsigned long long)est);
+    if (footprint != os->rec_bytes)
+        FAIL("rec_bytes %llu, the records' %llu", (unsigned long long)os->rec_bytes,
+             (unsigned long long)footprint);
+    if (os->request_ceiling > OTLP_MAX_REQUEST)
+        FAIL("request ceiling %llu", (unsigned long long)os->request_ceiling);
+    if (os->rec_count > 1 && os->est_bytes > os->request_ceiling)
+        FAIL("%u record(s) at %llu bytes past the ceiling of %llu", os->rec_count,
+             (unsigned long long)os->est_bytes, (unsigned long long)os->request_ceiling);
+    if (os->fit < 64 || os->fit > 1024)
+        FAIL("fit %u", os->fit);
+#undef FAIL
+    return true;
+}
+
 static const sink_vtable OTLP_VTABLE = {
     .type     = "otlp",
     .tick     = otlp_tick,
@@ -1572,6 +1648,7 @@ static const sink_vtable OTLP_VTABLE = {
     .flush    = otlp_flush,
     .retrying = otlp_retrying,
     .oldest   = otlp_oldest,
+    .check    = otlp_check,
 };
 
 /* The gRPC method, which is a path like any other on the wire. */

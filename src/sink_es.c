@@ -1210,10 +1210,14 @@ static void es_done(void *ud, const http_response *r)
      * long as there is more than one: something on the way -- a proxy, an
      * ingress, http.max_content_length -- takes less than this sink sends.
      * The documents go again in requests half the size, and the size is
-     * remembered. Only a document refused on its own is too large itself. */
+     * remembered. Only a document refused on its own is too large itself.
+     * Remembered as the smaller of the two: a request is cut once it reaches
+     * the ceiling, so it carries one document past it, and half of one whose
+     * last document is larger than the ceiling is more than the ceiling. */
     if (r->ok && r->status == 413 && es->enc_count > 1) {
         size_t was    = es->raw_len;
-        es->ceiling   = was / 2;
+        if (was / 2 < es->ceiling)
+            es->ceiling = was / 2;
         es->enc_limit = es->enc_count / 2;
         log_warn("sink %s: a request of %zu bytes and %u document(s) was refused as too large "
                  "(HTTP 413); requests are held to %zu bytes from here on",
@@ -1417,6 +1421,31 @@ static bool es_oldest(const sink *s, uint32_t *read_ms)
     return true;
 }
 
+/* See sink_vtable.check. */
+static bool es_check(const sink *s, char *why, size_t why_len)
+{
+    const es_sink *es        = (const es_sink *)s;
+    uint64_t       footprint = 0;
+    if (es->rec_count > es->batch_entries || es->enc_count > es->rec_count ||
+        es->enc_limit > es->batch_entries) {
+        snprintf(why, why_len, "%u record(s), %u encoded, %u at most, in a batch of %u",
+                 es->rec_count, es->enc_count, es->enc_limit, es->batch_entries);
+        return false;
+    }
+    for (uint32_t i = 0; i < es->rec_count; i++)
+        footprint += record_footprint(es->recs[i]);
+    if (footprint != es->rec_bytes) {
+        snprintf(why, why_len, "rec_bytes %llu, the records' %llu",
+                 (unsigned long long)es->rec_bytes, (unsigned long long)footprint);
+        return false;
+    }
+    if (es->ceiling > ES_SOFT_CEILING) {
+        snprintf(why, why_len, "ceiling %zu", es->ceiling);
+        return false;
+    }
+    return true;
+}
+
 static const sink_vtable ES_VTABLE = {
     .type     = "elasticsearch",
     .tick     = es_tick,
@@ -1425,6 +1454,7 @@ static const sink_vtable ES_VTABLE = {
     .flush    = es_flush,
     .retrying = es_retrying,
     .oldest   = es_oldest,
+    .check    = es_check,
 };
 
 sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)

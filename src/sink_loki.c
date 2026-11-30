@@ -603,6 +603,7 @@ static void batch_settle(loki_sink *ls, uint32_t n)
         if (kept != s)
             ls->streams[kept] = ls->streams[s];
         ls->streams[kept].head = ls->streams[kept].tail = -1;
+        ls->streams[kept].est                         = 0;
         ls->label_bytes += ls->streams[kept].labels_len + 8;
         map[s] = (uint8_t)kept++;
     }
@@ -1002,9 +1003,10 @@ static bool piece_open(loki_sink *ls, buf *w, const loki_stream *st, uint64_t le
 }
 
 /* The StreamAdapter's length written into its room, and the piece given to
- * the stream. Estimates are generous, so a guess is now and then a byte too
- * wide -- a stream whose entries come to just under 128 bytes or 16 KB -- and
- * the entries then move down by it: the one copy this path makes. */
+ * the stream. A guess that was off -- a stream whose entries come to just
+ * either side of 128 bytes or 16 KB, or a push cut to a prefix of the batch,
+ * whose entries come to less than the stream's estimate -- moves the entries
+ * by the difference, a byte or two: the one copy this path makes. */
 static bool piece_close(loki_sink *ls, buf *w, size_t start, unsigned width)
 {
     size_t   body_at = start + 1 + width;
@@ -1051,7 +1053,8 @@ static bool encode_push(loki_sink *ls)
         /* What the stream's entries were admitted at, and so about what they
          * come to; less, as they are written. A push the ceiling cut to a
          * prefix of the batch carries fewer of them than that, and a piece's
-         * length guessed from it is then a byte wide at most. */
+         * length guessed from it can then be too wide, which piece_close()
+         * puts right. */
         uint64_t left = st->est;
 
         size_t   start;
@@ -1630,18 +1633,87 @@ static bool loki_retrying(const sink *s)
     return ls->rec_count > 0 && ls->attempt > 0;
 }
 
-/* One of several: the ceiling the first has learned. A Loki that takes less
- * than max_push_bytes has said so to the first lane, with a refusal; a lane
- * that starts from the configured figure has to be refused in its turn, and
- * while it is every lane waits. The gauge is the sink's, not the lane's, so
- * it goes back to what the first set it to. */
+/* One of several: what the first has learned of the ceiling. A Loki that
+ * takes less than max_push_bytes has said so to the first lane, with a
+ * refusal; a lane that starts from the configured figure has to be refused
+ * in its turn, and while it is every lane waits. The limit Loki named goes
+ * with it, which is what a record is held to as it is taken and what the
+ * ceiling climbs back towards, and so do the times the climb is paced by.
+ * The gauge is the sink's, not the lane's, so it goes back to what the first
+ * set it to. */
 static void loki_adopt(sink *s, sink *first)
 {
     loki_sink       *ls = (loki_sink *)s;
     const loki_sink *of = (const loki_sink *)first;
     ls->max_push_bytes  = of->max_push_bytes;
+    ls->max_push_said   = of->max_push_said;
     ls->last_refusal_ms = of->last_refusal_ms;
+    ls->last_climb_ms   = of->last_climb_ms;
     metric_set(ls->m_ceiling, ls->max_push_bytes);
+}
+
+/* See sink_vtable.check. */
+static bool loki_check(const sink *s, char *why, size_t why_len)
+{
+    const loki_sink *ls = (const loki_sink *)s;
+#define FAIL(...)                                                                              \
+    do {                                                                                       \
+        snprintf(why, why_len, __VA_ARGS__);                                                   \
+        return false;                                                                          \
+    } while (0)
+    if (ls->rec_count > ls->batch_entries || ls->send_count > ls->rec_count)
+        FAIL("%u record(s), %u to send, in a batch of %u", ls->rec_count, ls->send_count,
+             ls->batch_entries);
+    if (ls->stream_count > LOKI_MAX_STREAMS)
+        FAIL("%u streams", ls->stream_count);
+
+    uint64_t labels = 0, est_sum = 0, footprint = 0;
+    uint32_t threaded = 0;
+    for (uint32_t si = 0; si < ls->stream_count; si++) {
+        const loki_stream *st  = &ls->streams[si];
+        uint64_t           est = 0;
+        int                last = -1;
+        labels += st->labels_len + 8;
+        for (int i = st->head; i >= 0; i = ls->next[i]) {
+            if ((uint32_t)i >= ls->rec_count || i <= last)
+                FAIL("stream %u threads record %d after %d of %u", si, i, last, ls->rec_count);
+            if (ls->sidx[i] != si)
+                FAIL("stream %u threads record %d, which is stream %u's", si, i, ls->sidx[i]);
+            est += ls->est[i];
+            last = i;
+            threaded++;
+        }
+        if (last != st->tail)
+            FAIL("stream %u ends at %d, its tail says %d", si, last, st->tail);
+        if (est != st->est)
+            FAIL("stream %u's estimate is %llu, its records' %llu", si,
+                 (unsigned long long)st->est, (unsigned long long)est);
+        est_sum += est;
+    }
+    for (uint32_t i = 0; i < ls->rec_count; i++)
+        footprint += record_footprint(ls->recs[i]);
+    if (threaded != ls->rec_count)
+        FAIL("%u record(s) threaded of %u", threaded, ls->rec_count);
+    if (labels != ls->label_bytes)
+        FAIL("label_bytes %llu, the streams' %llu", (unsigned long long)ls->label_bytes,
+             (unsigned long long)labels);
+    if (ls->est_bytes != labels + est_sum)
+        FAIL("est_bytes %llu, the labels' and records' %llu", (unsigned long long)ls->est_bytes,
+             (unsigned long long)(labels + est_sum));
+    if (ls->rec_bytes != footprint)
+        FAIL("rec_bytes %llu, the records' %llu", (unsigned long long)ls->rec_bytes,
+             (unsigned long long)footprint);
+    /* A limit Loki names is followed down to LOKI_PUSH_MIN and no further. */
+    if (ls->max_push_bytes > ls->max_push_cfg ||
+        (ls->max_push_said && ls->max_push_bytes > ls->max_push_said &&
+         ls->max_push_said - ls->max_push_said / 4 >= LOKI_PUSH_MIN))
+        FAIL("ceiling %llu past the configured %llu or the %llu Loki named",
+             (unsigned long long)ls->max_push_bytes, (unsigned long long)ls->max_push_cfg,
+             (unsigned long long)ls->max_push_said);
+    if (ls->fit < 64 || ls->fit > 1024)
+        FAIL("fit %u", ls->fit);
+#undef FAIL
+    return true;
 }
 
 /* The batch is in the order its records left the queue: its first is the
@@ -1664,6 +1736,7 @@ static const sink_vtable LOKI_VTABLE = {
     .retrying = loki_retrying,
     .oldest   = loki_oldest,
     .adopt    = loki_adopt,
+    .check    = loki_check,
 };
 
 sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)

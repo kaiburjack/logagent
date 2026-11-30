@@ -44,6 +44,7 @@
  * The lanes share the sink's name, and so its metric series: what each one
  * sends, drops and retries is counted where it always was.
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -353,6 +354,20 @@ static bool lanes_oldest(const sink *s, uint32_t *read_ms)
     return any;
 }
 
+/* Each lane's own, the first that fails named by its index. */
+static bool lanes_check(const sink *s, char *why, size_t why_len)
+{
+    const lanes_sink *ls = (const lanes_sink *)s;
+    for (uint32_t i = 0; i < ls->cap; i++) {
+        char said[192];
+        if (ls->lane[i].s && !sink_check(ls->lane[i].s, said, sizeof(said))) {
+            snprintf(why, why_len, "lane %u: %s", i, said);
+            return false;
+        }
+    }
+    return true;
+}
+
 static void lanes_sample(sink *s, uint64_t now_ms, uint32_t *records, uint64_t *bytes)
 {
     lanes_sink *ls = (lanes_sink *)s;
@@ -392,6 +407,7 @@ static const sink_vtable LANES_VT = {
     .sample   = lanes_sample,
     .retrying = lanes_retrying,
     .oldest   = lanes_oldest,
+    .check    = lanes_check,
 };
 
 sink *sink_lanes_new(const sink_config *sc, evloop *l, sink_lane_fn make, void *ud)

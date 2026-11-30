@@ -824,7 +824,7 @@ vocabulary is the same on every sink:
 | `rejected` | the destination said no, for good: a `4xx` about the batch, a mapping conflict, the refusals in a partial success; the log has the server's words |
 | `too_large` | a record, or a batch, that no request can carry: past `max_push_bytes`, Elasticsearch's document ceiling, Cloud Logging's entry ceiling, OTLP's record ceiling |
 | `labels_too_long` | a Loki stream label set past the cap, or one in which every label resolved to nothing; shorten `labels` or `label_fields`, or name one the pod carries |
-| `unencodable` | the request body could not be built, which is memory |
+| `unencodable` | the request body could not be built, or a batch refused as too large could not be set aside to go again in halves: memory, either way |
 | `unwritable` | the stdout sink's write or flush failed |
 | `shutdown` | still queued when the sink was torn down |
 
@@ -1093,8 +1093,9 @@ and getting it. A rising drop rate is a mapping conflict, and the log names the
 request -- a proxy, an ingress, `http.max_content_length` -- and not about
 any document in it, as long as it holds more than one. The same documents go
 again in requests half the size, and half again, until they are taken, and
-the size is remembered for the requests after. Only a document refused on
-its own is too large itself, and is dropped under `reason="too_large"`.
+the size is remembered for the requests after -- lowered by a refusal, never
+raised by one. Only a document refused on its own is too large itself, and is
+dropped under `reason="too_large"`.
 
 A response that cannot be lined up with the batch at all -- unreadable, or naming
 a different number of documents than were sent -- settles nothing and the whole
@@ -2887,8 +2888,9 @@ the setting. When a batch is ready and every connection there is has one out,
 another is opened -- up to the number given -- and the batch goes at once.
 One that has had nothing to send for half a minute is closed. A connection
 opened later starts with what the first one already has -- Cloud Logging's
-access token, the push ceiling a Loki has taught it, the address the name
-resolved to -- so it sends at once, without asking for any of them again.
+access token, the push ceiling a Loki has taught it and the limit it named,
+the address the name resolved to -- so it sends at once, without asking for
+any of them again.
 
 So a node that is not in a hurry cannot tell the setting is there, a node
 that is gets what its lines need, and when the hurry is over it is back to

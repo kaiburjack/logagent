@@ -164,6 +164,13 @@ bool sink_retrying(const sink *s)
     return s->vt->retrying ? s->vt->retrying(s) : false;
 }
 
+bool sink_check(const sink *s, char *why, size_t why_len)
+{
+    if (why_len)
+        why[0] = '\0';
+    return !s->vt->check || s->vt->check(s, why, why_len);
+}
+
 bool sink_oldest(const sink *s, uint32_t *read_ms)
 {
     bool          any  = false;
