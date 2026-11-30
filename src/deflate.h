@@ -90,11 +90,11 @@ int gzip_stream_end(gzip_ctx *ctx, buf *out);
  * window itself, to append to -- an encoder's output buffer -- and then
  * gzip_stream_take() to give the stream what was appended. Until then it is
  * the caller's still, and may be cut back: a document that turned out to be
- * one not to send. gzip_stream_end() takes what is left. The window is the
- * stream's to move between calls, so the buffer is asked for again each time
- * rather than kept. More than about thirty kilobytes written between takes
- * grows the window for the rest of the stream, and gzip_stream_slack() no
- * longer bounds it. */
+ * one not to send. gzip_stream_end() takes what is left. The buffer is the
+ * same one for the life of the context, but its bytes are the stream's to
+ * move between calls: a place in it is kept as an offset, never a pointer.
+ * More than about thirty kilobytes written between takes grows the window
+ * for the rest of the stream, and gzip_stream_slack() no longer bounds it. */
 buf *gzip_stream_room(gzip_ctx *ctx);
 int  gzip_stream_take(gzip_ctx *ctx, buf *out);
 

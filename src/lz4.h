@@ -57,9 +57,10 @@ int      lz4_stream_end(lz4_ctx *ctx, buf *out);
  * window itself, to append to -- an encoder's output buffer -- and then
  * lz4_stream_take() to give the stream what was appended. Until then it is
  * the caller's still, and may be cut back. lz4_stream_end() takes what is
- * left. The window is the stream's to move between calls, so the buffer is
- * asked for again each time rather than kept. A block or more written between
- * takes grows the window for the rest of the stream. */
+ * left. The buffer is the same one for the life of the context, but its bytes
+ * are the stream's to move between calls: a place in it is kept as an
+ * offset, never a pointer. A block or more written between takes grows the
+ * window for the rest of the stream. */
 buf *lz4_stream_room(lz4_ctx *ctx);
 int  lz4_stream_take(lz4_ctx *ctx, buf *out);
 
