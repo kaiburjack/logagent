@@ -387,11 +387,13 @@ int snappy_stream_end(snappy_stream *ss, buf *out, buf *in)
     return 0;
 }
 
-size_t snappy_stream_slack(size_t n)
+size_t snappy_stream_slack(size_t n, size_t between)
 {
     /* stream_run's reserve, past what it writes: the worst case of the most
-     * it compresses at once, which pieces under a quarter of a block keep to
-     * a block and a quarter -- and the length's widening. */
-    size_t m = n < SN_BLOCK + SN_BLOCK / 4 ? n : SN_BLOCK + SN_BLOCK / 4;
+     * it compresses at once -- a take runs once a block is waiting, so a
+     * block less a byte and what was written after it -- and the length's
+     * widening. */
+    size_t run = between < SIZE_MAX - SN_RUN_AT ? SN_RUN_AT - 1 + between : SIZE_MAX;
+    size_t m   = n < run ? n : run;
     return snappy_max_compressed_len(m) + 5;
 }

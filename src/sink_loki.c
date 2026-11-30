@@ -221,6 +221,11 @@ typedef struct {
     uint32_t       fit;
     buf_recent     pushed;     /* packed's length in the last pushes */
     buf_recent     raw_recent; /* raw_len in the last pushes */
+    /* The longest piece given to the stream in the push, and in the last
+     * pushes: what is written between takes, which the room the stream asks
+     * for follows (see snappy_stream_slack). */
+    size_t         piece_most;
+    buf_recent     piece_recent;
 
     uint32_t    attempt;
     uint64_t    sent_at;     /* when the in-flight push left, for its round trip */
@@ -1012,7 +1017,10 @@ static bool piece_close(loki_sink *ls, buf *w, size_t start, unsigned width)
         w->len = start + 1 + need + body;
     }
     pb_varint_put(w->p + start + 1, body);
-    ls->raw_len += w->len - start;
+    size_t piece = w->len - start;
+    ls->raw_len += piece;
+    if (piece > ls->piece_most)
+        ls->piece_most = piece;
     return snappy_stream_take(&ls->sn, &ls->packed, w) == 0;
 }
 
@@ -1023,6 +1031,7 @@ static bool encode_push(loki_sink *ls)
 {
     buf_reset(&ls->packed);
     ls->raw_len    = 0;
+    ls->piece_most = 0;
     uint64_t total = ls->label_bytes;
     for (uint32_t i = 0; i < ls->send_count; i++)
         total += ls->est[i];
@@ -1251,9 +1260,12 @@ static void loki_done(void *ud, const http_response *r)
          * follows the largest of the last few pushes (see buf_recent), and is
          * twice what was asked of it, because a buffer grows by doubling to
          * the first power of two that holds that: what went out, and the room
-         * the stream asks for past it (snappy_stream_slack). */
+         * the stream asks for past it (snappy_stream_slack), which follows the
+         * longest piece -- an entry a stack trace long crosses the line by
+         * as much as it is long. */
         size_t most = buf_recent_most(&ls->pushed, ls->packed.len) +
-                      snappy_stream_slack(buf_recent_most(&ls->raw_recent, ls->raw_len));
+                      snappy_stream_slack(buf_recent_most(&ls->raw_recent, ls->raw_len),
+                                          buf_recent_most(&ls->piece_recent, ls->piece_most));
 
         /* The push, which is the batch unless the ceiling cut it; what it
          * did not cover leads the next one. Dropping the last reference is

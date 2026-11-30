@@ -224,6 +224,20 @@ static bool sn_feed(snappy_stream *ss, buf *out, buf *in, const char *data, size
     return true;
 }
 
+/* As sn_feed(), in pieces of `piece` bytes. */
+static bool sn_feed_by(snappy_stream *ss, buf *out, buf *in, const char *data, size_t n,
+                       size_t piece)
+{
+    while (n > 0) {
+        size_t k = n < piece ? n : piece;
+        if (buf_append(in, data, k) != 0 || snappy_stream_take(ss, out, in) != 0)
+            return false;
+        data += k;
+        n -= k;
+    }
+    return true;
+}
+
 static void test_stream_round_trips(void)
 {
     char *b = malloc(400000);
@@ -345,6 +359,49 @@ static void test_stream_is_the_one_shot(void)
     buf_free(&in);
 }
 
+/* The same when more than a quarter of a block is written between takes, as
+ * the Loki sink writes it: pieces it closes once they reach 16 KB, so each
+ * one past that by the entry that crossed the line -- 32 KB here, a stack
+ * trace joined into one -- after the short last pieces of other streams have
+ * left a block less a byte waiting. Log lines, which compress well, so that
+ * the output of the run does not pay for its own reserve. */
+static void test_stream_slack_holds_past_a_quarter_block(void)
+{
+    static constexpr size_t PIECES[] = { 16896, 16896, 16896, 14847, 16384 + 32768 };
+    buf b = BUF_INIT, in = BUF_INIT, z = BUF_INIT;
+    for (unsigned i = 0; b.len < 200000; i++)
+        CHECK_U64(buf_printf(&b, "{\"seq\":%u,\"msg\":\"answered %u in %ums\"}\n", i,
+                             200 + i % 3, i % 17),
+                  0);
+    size_t len = 0;
+    for (size_t i = 0; i < _Countof(PIECES); i++)
+        len += PIECES[i];
+    snappy_stream ss;
+    bool          ok = snappy_stream_begin(&ss, &z, len) == 0;
+    for (size_t i = 0, at = 0; ok && i < _Countof(PIECES); at += PIECES[i++])
+        ok = sn_feed_by(&ss, &z, &in, b.p + at, PIECES[i], PIECES[i]);
+    CHECK(ok && snappy_stream_end(&ss, &z, &in) == 0);
+
+    size_t room = z.len + snappy_stream_slack(len, PIECES[_Countof(PIECES) - 1]);
+    buf    w    = { .p = malloc(room), .len = 0, .cap = room };
+    CHECK(w.p != nullptr);
+    if (w.p) {
+        buf_reset(&in);
+        ok = snappy_stream_begin(&ss, &w, len) == 0;
+        for (size_t i = 0, at = 0; ok && i < _Countof(PIECES); at += PIECES[i++])
+            ok = sn_feed_by(&ss, &w, &in, b.p + at, PIECES[i], PIECES[i]);
+        CHECK(ok && snappy_stream_end(&ss, &w, &in) == 0);
+        test_checks++;
+        if (w.cap != room)
+            test_failf(__FILE__, __LINE__, "grew from %zu to %zu for %zu bytes in", room, w.cap,
+                       len);
+        free(w.p);
+    }
+    buf_free(&b);
+    buf_free(&in);
+    buf_free(&z);
+}
+
 /* What a stream asks of `out` past what it writes is snappy_stream_slack(): a
  * buffer with exactly the output and that much room is never grown -- which
  * is what the Loki sink's keep rests on, so that the buffer is not freed and
@@ -369,7 +426,7 @@ static void test_stream_slack_is_enough(void)
             buf_free(&z);
             continue;
         }
-        size_t room = z.len + snappy_stream_slack(len);
+        size_t room = z.len + snappy_stream_slack(len, 16384);
         buf    w    = { .p = malloc(room), .len = 0, .cap = room };
         if (!w.p) {
             buf_free(&z);
@@ -408,4 +465,6 @@ void suite_snappy(void)
     test_run("snappy/stream-region-reach", test_stream_region_reach);
     test_run("snappy/stream-is-the-one-shot", test_stream_is_the_one_shot);
     test_run("snappy/stream-slack-is-enough", test_stream_slack_is_enough);
+    test_run("snappy/stream-slack-holds-past-a-quarter-block",
+             test_stream_slack_holds_past_a_quarter_block);
 }

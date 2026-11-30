@@ -42,8 +42,8 @@ int snappy_stream_take(snappy_stream *ss, buf *out, buf *in);
 int snappy_stream_end(snappy_stream *ss, buf *out, buf *in);
 
 /* The most a stream over n bytes asks `out` for past what it has written by
- * its end, while what is written between takes stays under a quarter of a
- * block: room a buffer kept for the next stream needs beyond the output. */
-size_t snappy_stream_slack(size_t n);
+ * its end, when at most `between` bytes are written between takes: room a
+ * buffer kept for the next stream needs beyond the output. */
+size_t snappy_stream_slack(size_t n, size_t between);
 
 #endif /* LOGAGENT_SNAPPY_H */
