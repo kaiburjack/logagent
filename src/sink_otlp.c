@@ -441,19 +441,19 @@ static inline bool text_is_ascii(const char *s, size_t n)
             memcpy(&w, p + i, sizeof(w));
             any |= w;
         }
-        memcpy(&w, p + n - 8, sizeof(w)); /* the last eight, whatever is left of them */
+        memcpy(&w, p + (n - 8), sizeof(w)); /* the last eight, whatever is left of them */
         return !((any | w) & UINT64_C(0x8080808080808080));
     }
     if (n >= 4) {
         uint32_t a, b;
         memcpy(&a, p, sizeof(a));
-        memcpy(&b, p + n - 4, sizeof(b));
+        memcpy(&b, p + (n - 4), sizeof(b));
         return !((a | b) & UINT32_C(0x80808080));
     }
     if (n >= 2) {
         uint16_t a, b;
         memcpy(&a, p, sizeof(a));
-        memcpy(&b, p + n - 2, sizeof(b));
+        memcpy(&b, p + (n - 2), sizeof(b));
         return !((a | b) & 0x8080u);
     }
     return n == 0 || p[0] < 0x80;

@@ -526,16 +526,16 @@ static inline bool mem_eq(const char *a, const char *b, size_t n)
         }
         if (i == n)
             return true;
-        memcpy(&x, a + n - sizeof(x), sizeof(x));
-        memcpy(&y, b + n - sizeof(y), sizeof(y));
+        memcpy(&x, a + (n - sizeof(x)), sizeof(x));
+        memcpy(&y, b + (n - sizeof(y)), sizeof(y));
         return x == y;
     }
     if (n >= sizeof(uint32_t)) {
         uint32_t x, y, xe, ye;
         memcpy(&x, a, sizeof(x));
         memcpy(&y, b, sizeof(y));
-        memcpy(&xe, a + n - sizeof(xe), sizeof(xe));
-        memcpy(&ye, b + n - sizeof(ye), sizeof(ye));
+        memcpy(&xe, a + (n - sizeof(xe)), sizeof(xe));
+        memcpy(&ye, b + (n - sizeof(ye)), sizeof(ye));
         return x == y && xe == ye;
     }
     for (size_t i = 0; i < n; i++)
@@ -558,15 +558,15 @@ static inline void mem_copy(char *dst, const char *src, size_t n)
         }
         uint64_t a, b;
         memcpy(&a, src, sizeof(a));
-        memcpy(&b, src + n - sizeof(b), sizeof(b));
+        memcpy(&b, src + (n - sizeof(b)), sizeof(b));
         memcpy(dst, &a, sizeof(a));
-        memcpy(dst + n - sizeof(b), &b, sizeof(b));
+        memcpy(dst + (n - sizeof(b)), &b, sizeof(b));
     } else if (n >= 4) {
         uint32_t a, b;
         memcpy(&a, src, sizeof(a));
-        memcpy(&b, src + n - sizeof(b), sizeof(b));
+        memcpy(&b, src + (n - sizeof(b)), sizeof(b));
         memcpy(dst, &a, sizeof(a));
-        memcpy(dst + n - sizeof(b), &b, sizeof(b));
+        memcpy(dst + (n - sizeof(b)), &b, sizeof(b));
     } else if (n) {
         dst[0]     = src[0];
         dst[n / 2] = src[n / 2];
@@ -598,13 +598,13 @@ static inline uint64_t swar_load_short(const unsigned char *p, size_t n)
     if (n >= 4) {
         uint32_t head, tail;
         memcpy(&head, p, sizeof(head));
-        memcpy(&tail, p + n - sizeof(tail), sizeof(tail));
+        memcpy(&tail, p + (n - sizeof(tail)), sizeof(tail));
         return (uint64_t)head << 32 | tail;
     }
     if (n >= 2) {
         uint16_t head, tail;
         memcpy(&head, p, sizeof(head));
-        memcpy(&tail, p + n - sizeof(tail), sizeof(tail));
+        memcpy(&tail, p + (n - sizeof(tail)), sizeof(tail));
         return 0x3030303000000000u | (uint64_t)head << 16 | tail;
     }
     return 0x3030303030303000u | p[0];

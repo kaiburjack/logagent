@@ -47,16 +47,16 @@ static inline void short_halves(const char *s, size_t len, uint64_t *lo, uint64_
     *hi = 0;
     if (len >= 8) {
         memcpy(lo, s, 8);
-        memcpy(hi, s + len - 8, 8);
+        memcpy(hi, s + (len - 8), 8);
     } else if (len >= 4) {
         uint32_t a, b;
         memcpy(&a, s, 4);
-        memcpy(&b, s + len - 4, 4);
+        memcpy(&b, s + (len - 4), 4);
         *lo = a | (uint64_t)b << 32;
     } else if (len >= 2) {
         uint16_t a, b;
         memcpy(&a, s, 2);
-        memcpy(&b, s + len - 2, 2);
+        memcpy(&b, s + (len - 2), 2);
         *lo = a | (uint64_t)b << 16;
     } else {
         *lo = (unsigned char)s[0];
@@ -479,7 +479,7 @@ static bool may_mask_neon(const redact_plan *pl, const char *s, size_t len)
      * text, with blanks past its end. An opening in the text is in the text's
      * own bytes, and the comparison reads those, so the blanks can hide none,
      * and no byte past the text is read. */
-    x = vqtbl1q_u8(vld1q_u8(u + len - 16), vld1q_u8(TAIL_PLACE[len - i - 16]));
+    x = vqtbl1q_u8(vld1q_u8(u + (len - 16)), vld1q_u8(TAIL_PLACE[len - i - 16]));
     x = vorrq_u8(x, fold);
     uint8x16_t bl = vandq_u8(x, low), bh = vshrq_n_u8(x, 4);
     /* Both steps before either is looked into, so that nothing but their
@@ -553,7 +553,7 @@ __attribute__((target("ssse3"))) static bool may_mask_ssse3(const redact_plan *p
         ah = bh;
     }
 
-    x = _mm_shuffle_epi8(LOAD(s + len - 16), LOAD(TAIL_PLACE[len - i - 16]));
+    x = _mm_shuffle_epi8(LOAD(s + (len - 16)), LOAD(TAIL_PLACE[len - i - 16]));
     x = _mm_or_si128(x, fold);
     __m128i bl = LO(x), bh = HI(x);
     __m128i m0 = open_mask_ssse3(t, al, ah, bl, bh);

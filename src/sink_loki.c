@@ -713,7 +713,7 @@ static bool key_is_label(const char *k, size_t len)
         }
         if (i < len) {
             uint64_t v;
-            memcpy(&v, k + len - sizeof(v), sizeof(v));
+            memcpy(&v, k + (len - sizeof(v)), sizeof(v));
             if (!swar_all_label_bytes(v))
                 return false;
         }

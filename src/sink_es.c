@@ -337,10 +337,10 @@ static void copy_plain_key(char *out, const char *key, size_t len)
 {
     if (len >= 8 && len <= 16) {
         memcpy(out, key, 8);
-        memcpy(out + len - 8, key + len - 8, 8);
+        memcpy(out + (len - 8), key + (len - 8), 8);
     } else if (len >= 4 && len < 8) {
         memcpy(out, key, 4);
-        memcpy(out + len - 4, key + len - 4, 4);
+        memcpy(out + (len - 4), key + (len - 4), 4);
     } else if (len < 4) {
         for (size_t i = 0; i < len; i++)
             out[i] = key[i];
