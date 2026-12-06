@@ -1392,7 +1392,7 @@ static void scenario_multiline_flush_timeout(void)
 }
 
 static unsigned long long minor_faults(pid_t pid);
-static bool               maps_glibc(pid_t pid);
+static bool               malloc_is_glibcs(pid_t pid);
 
 /* A push of the size of the recent ones finds its buffers where they left
  * them. Each buffer a push returns is mapped again by the next push and
@@ -1485,7 +1485,7 @@ static void retention_for(const char *type, const char *path, const char *extra,
     unsigned long long pages = (it_stub_body_bytes(&stub) - sent_before) /
                                (unsigned long long)sysconf(_SC_PAGESIZE);
     unsigned long long late  = faults[6] - faults[3];
-    if (!maps_glibc(e.proc.pid))
+    if (!malloc_is_glibcs(e.proc.pid))
         fprintf(stderr, "    %s: not counted, the agent's malloc is not glibc's\n", type);
     else if (pages < 16 || late > pages)
         test_failf(__FILE__, __LINE__,
@@ -6763,8 +6763,28 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
 
 /* Whether a process has glibc's libc mapped: the dev build, not the static
  * one. */
-static bool maps_glibc(pid_t pid)
+/* Whether the agent's malloc is glibc's own: glibc is mapped, and the agent is
+ * not an AddressSanitizer build, whose allocator stands in for it and holds
+ * freed blocks in quarantine rather than handing them out again. `make ASAN=1
+ * itest` builds this harness with the agent's flags, so the harness's own
+ * build says which one the agent is. */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define ITEST_SANITIZED 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#undef ITEST_SANITIZED
+#define ITEST_SANITIZED 1
+#endif
+#ifndef ITEST_SANITIZED
+#define ITEST_SANITIZED 0
+#endif
+
+static bool malloc_is_glibcs(pid_t pid)
 {
+    if (ITEST_SANITIZED)
+        return false;
     char path[64], line[512];
     snprintf(path, sizeof(path), "/proc/%d/maps", (int)pid);
     FILE *f = fopen(path, "re");
