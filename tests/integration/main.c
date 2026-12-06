@@ -6157,16 +6157,21 @@ static void scenario_an_outage_behind_several_batches(void)
     CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1,
                          10000));
 
-    /* The queue is as deep as a batch, which is 1023 records in 1024
-     * slots, and one lane holds its thousand. */
-    unsigned long long read_then = 0, read_now = 0, live = 0, sent = 0;
+    /* What is held is the batch being tried again and, behind it, a queue
+     * as deep as a batch: 1023 records in 1024 slots. The batch is however
+     * much of its thousand lines had been read when its timeout cut it --
+     * all of them when they arrive faster than the timeout, a few dozen
+     * when they do not, as under a sanitizer. */
+    unsigned long long read_then = 0, read_now = 0, live = 0, queued = 0, sent = 0;
     CHECK(it_metric(e.port, "logagent_lines_read_total", &read_then));
-    CHECK_U64(read_then, 300 + 1000 + 1023);
+    CHECK(read_then > 300 + 1023 && read_then <= 300 + 1000 + 1023);
     it_sleep_ms(1500);
     CHECK(it_metric(e.port, "logagent_lines_read_total", &read_now));
     CHECK_U64(read_now, read_then);
+    CHECK(it_metric(e.port, "logagent_sink_queue_records{sink=\"gcp\"}", &queued));
+    CHECK_U64(queued, 1023);
     CHECK(it_metric(e.port, "logagent_records_live", &live));
-    CHECK_U64(live, 1000 + 1023);
+    CHECK_U64(live, read_then - 300);
     CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
     CHECK_U64(sent, 300);
     /* One request at a time, all of them the same batch. */
