@@ -18,6 +18,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1778,6 +1779,114 @@ static void scenario_reload_changes_routing(void)
     it_free_lines(&l);
 
     env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* The value of one "Name:\tvalue" line of /proc/<pid>/status, or -1. */
+static long proc_status_field(pid_t pid, const char *name)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+    char *text = it_read_file(path);
+    if (!text)
+        return -1;
+    long        v = -1;
+    const char *at;
+    size_t      n = strlen(name);
+    for (at = text; (at = strstr(at, name)) != nullptr; at += n) {
+        if ((at == text || at[-1] == '\n') && at[n] == ':') {
+            v = strtol(at + n + 1, nullptr, 10);
+            break;
+        }
+    }
+    free(text);
+    return v;
+}
+
+/* The sandbox, laid out the way a DaemonSet mounts things: the logs, the
+ * position file and the configuration each in a directory of its own. What
+ * the agent does after startup -- read new lines, write positions, reload,
+ * report its memory -- has to keep working with only the policy's paths
+ * reachable, and the process has to be in both layers. */
+static void scenario_sandbox_in_force(void)
+{
+    env e;
+    env_init(&e);
+    char state[320];
+    snprintf(state, sizeof(state), "%s/state", e.root);
+    it_mkdirs(state);
+    snprintf(e.positions, sizeof(e.positions), "%s/positions", state);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "checkpoint: { interval: 200ms }\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    const char *level = g_agent_level;
+    g_agent_level     = "info";
+    env_start_config(&e);
+    g_agent_level = level;
+
+    /* The builder this runs in offers both layers; a kernel without
+     * Landlock still gets the filter. */
+    bool landlock = syscall(444 /* landlock_create_ruleset */, nullptr, 0, 1u) > 0;
+    CHECK(agent_logged(&e, "sandbox: ", 3000));
+    char *said = it_read_file(e.errlog);
+    CHECK(said && strstr(said, landlock ? "sandbox: landlock:v" : "sandbox: seccomp"));
+    CHECK(said && strstr(said, landlock ? "+seccomp" : "sandbox: seccomp"));
+    free(said);
+    CHECK(proc_status_field(e.proc.pid, "NoNewPrivs") == 1);
+    CHECK(proc_status_field(e.proc.pid, "Seccomp") == 2);
+
+    it_append_cri(log, TS, "stdout", "F", "before-reload");
+    bool ok = expect_lines(&e, 1, 5000);
+
+    /* Positions are written beside the position file, and only there. */
+    it_sleep_ms(500);
+    CHECK(it_file_size(e.positions) > 0);
+
+    /* Memory is still reported: the pseudo-files are held, not reopened. */
+    unsigned long long rss = 0;
+    CHECK(it_metric(e.port, "logagent_resident_memory_bytes", &rss));
+    CHECK(rss > 0);
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "checkpoint: { interval: 200ms }\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: { container: app }, action: drop }\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(agent_logged(&e, "configuration reloaded", 3000));
+    it_append_cri(log, TS, "stdout", "F", "after-reload");
+    it_wait_settled(e.out, 600, 4000);
+
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 1);
+    CHECK(has_message(&l, "before-reload"));
+    CHECK(!has_message(&l, "after-reload"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+
+    /* Nothing the policy refused along the way, the final positions
+     * included. */
+    said = it_read_file(e.errlog);
+    CHECK(said && !strstr(said, "Permission denied"));
+    CHECK(said && !strstr(said, "Operation not permitted"));
+    free(said);
+    if (!ok)
+        show_agent_log(&e);
     free(log);
     env_done(&e);
 }
@@ -22314,6 +22423,7 @@ int main(int argc, char **argv)
     test_run("severity from a lifted status", scenario_severity_from_lifted_status);
     test_run("SIGHUP reload changes routing", scenario_reload_changes_routing);
     test_run("reload rejects a bad config", scenario_reload_rejects_bad_config);
+    test_run("the sandbox is in force and the agent works in it", scenario_sandbox_in_force);
     test_run("does not tail its own output", scenario_does_not_tail_its_own_output);
     test_run("bad config refuses to start", scenario_bad_config_refuses_to_start);
     test_run("metadata filter defers files", scenario_metadata_filter_defers);

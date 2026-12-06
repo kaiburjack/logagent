@@ -835,6 +835,18 @@ static bool bind_shutdown(binder *b, yaml_node *root)
                          &b->c->shutdown.drain_timeout_ms);
 }
 
+static bool bind_security(binder *b, yaml_node *root)
+{
+    yaml_node *n = yaml_map_get(root, "security");
+    if (!n)
+        return true;
+    if (!want_kind(b, n, YAML_MAP, "security"))
+        return false;
+
+    return bind_bool(b, n, "landlock", "security.landlock", &b->c->security.landlock) &&
+           bind_bool(b, n, "seccomp", "security.seccomp", &b->c->security.seccomp);
+}
+
 static bool bind_pod_source(binder *b, yaml_node *k, enrich_config *en)
 {
     yaml_node *n = yaml_map_get(k, "source");
@@ -2206,6 +2218,9 @@ config *config_defaults(void)
     c->telemetry.level  = LOG_INFO;
     c->telemetry.instructions = true;
 
+    c->security.landlock = true;
+    c->security.seccomp  = true;
+
     parse_config_defaults(&c->json);
     parse_config_index(&c->json);
 
@@ -2310,7 +2325,8 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
     /* Order matters: buffer defaults feed the sinks, and the sinks have to
      * exist before routes can name them. */
     bool ok = bind_input(&b, root) && bind_checkpoint(&b, root) && bind_buffer(&b, root) &&
-              bind_telemetry(&b, root) && bind_shutdown(&b, root) && bind_enrich(&b, root) &&
+              bind_telemetry(&b, root) && bind_shutdown(&b, root) && bind_security(&b, root) &&
+              bind_enrich(&b, root) &&
               bind_control_plane(&b, root) &&
               bind_parse(&b, root) && bind_redact(&b, root) &&
               bind_sinks(&b, root) && bind_routes(&b, root);
@@ -3122,6 +3138,9 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
          * ever writes to. */
         { cur->telemetry.instructions != next->telemetry.instructions,
           "telemetry.instructions" },
+        /* Put in force once, at startup, and never undone. */
+        { cur->security.landlock != next->security.landlock, "security.landlock" },
+        { cur->security.seccomp != next->security.seccomp, "security.seccomp" },
         { cur->input.read_chunk != next->input.read_chunk, "input.read_chunk" },
         { cur->input.max_line_bytes != next->input.max_line_bytes, "input.max_line_bytes" },
         { cur->input.max_record_bytes != next->input.max_record_bytes,

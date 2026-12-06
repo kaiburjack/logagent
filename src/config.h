@@ -337,6 +337,14 @@ typedef struct {
     uint64_t drain_timeout_ms;
 } shutdown_config;
 
+/* The layers of the sandbox the process puts itself in once it has started
+ * (sandbox.h). Both on by default; off is allowed and said at startup. Fixed
+ * for the life of the process: neither can be undone, nor added to later. */
+typedef struct {
+    bool landlock; /* file system, TCP bind, IPC scopes: what the kernel offers */
+    bool seccomp;  /* no programs, processes, listeners, and the rest */
+} security_config;
+
 
 
 /* Where pod metadata comes from. */
@@ -513,6 +521,7 @@ typedef struct config {
     buffer_config     buffer;
     telemetry_config  telemetry;
     shutdown_config   shutdown;
+    security_config   security;
     enrich_config     enrich;
     json_parse_config json;
     multiline_config  multiline;

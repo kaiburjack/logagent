@@ -122,6 +122,10 @@ telemetry:
   listen: 0.0.0.0:9550
   log_level: info
   instructions: true          # count instructions retired, where the CPU lets us
+
+security:                     # see "Sandbox"
+  landlock: true
+  seccomp: true
 ```
 
 ## The YAML subset
@@ -3286,7 +3290,7 @@ is refused whole, naming the setting:
 `input.pods_dir` · `input.read_chunk` · `input.max_line_bytes` · `input.max_record_bytes` ·
 `input.inflight_per_file` · `input.skip_unrouted` · `parse.json.lift_nulls` · `checkpoint.path` ·
 `telemetry.listen` ·
-`telemetry.instructions`, and the whole of each sink — every one of its settings, from `type`,
+`telemetry.instructions` · `security.landlock` · `security.seccomp`, and the whole of each sink — every one of its settings, from `type`,
 `url`, `labels` and `label_fields` through `tenant`, `insecure`, `batch_bytes`, `batch_entries`
 and the rest; the `buffer.*` sizes seed a sink's queue, so they are refused the same way
 
@@ -3317,6 +3321,82 @@ also `input.collect_self`, `input.scan_interval`, `input.read_interval`, `input.
 
 There is no third category. A setting that is neither refused by name nor applied would be a
 setting the agent accepts and ignores, which is the failure mode that costs an afternoon.
+
+## Sandbox
+
+Once everything the agent sets up at startup exists — the configuration read, the position file
+open, every sink built, every listener bound, the files already under the pods directory
+adopted — and before it starts its work, the agent puts itself in a sandbox it cannot leave.
+Two layers, both on by default:
+
+```yaml
+security:
+  landlock: true
+  seccomp: true
+```
+
+Either can be turned off, which the agent says as a warning at startup; neither can be changed
+by a reload. A layer the kernel or the container runtime does not offer is skipped with a
+warning naming why, and the agent runs without it. Any other failure stops the agent before it
+reads anything. The startup log says what is in force, as `sandbox: landlock:v5+seccomp`, or
+the part of that there is, or `off`.
+
+**Landlock** (Linux 5.13 and later, with `landlock` in the kernel's `lsm=` list) restricts the
+file system
+to what the configuration needs after startup. Every file system right the kernel knows is
+handled, so whatever no rule grants is refused, whatever the process's uid:
+
+| access | path | why |
+|---|---|---|
+| read, list | `input.pods_dir` | log files appear, rotate and are listed for the whole life of the agent |
+| read, list, write | the directory of `checkpoint.path` | the position file and the documents kept beside it are written to a temporary and renamed over it |
+| read | the directory of the configuration file | reloads; a ConfigMap replaces its files by swapping a `..data` symlink |
+| read | the directories of every sink's `ca_file`, `password_file`, `api_key_file` and `header_file` | trust anchors are loaded per connection, credentials re-read so that a rotated Secret is picked up |
+| read | the directories of `enrich.kubernetes.ca_file` and `token_file`, or the pod's service-account mount | the apiserver watch; the projected token rotates |
+| read | `/etc/resolv.conf`, `/etc/hosts`, `/etc/services`, `/etc/nsswitch.conf`, `/etc/host.conf`, `/etc/gai.conf` | name resolution reads them again on lookups |
+
+A rule on a file's directory also covers where the file's symlink leads, when that is somewhere
+else: the directory of the target gets the same rule. "Write" is writing, truncating, creating
+and deleting regular files, and renaming them within the directory. Nothing is ever granted to
+execute, to make a directory, a link, a device, a fifo or a socket, to remove a directory, to
+rename between directories, or to issue device ioctls. A path that does not exist gets no rule,
+except the checkpoint's directory, which must.
+
+The control plane gets the configuration's directory, the resolver's files and the apiserver's
+trust anchors and token, and writes nothing at all.
+
+On kernels with Landlock ABI 4 or later, binding a TCP port is refused: every listener is bound
+before. With ABI 6 or later, and the kernel's fix for its signal-scoping erratum, the agent can
+neither connect to an abstract unix socket outside its sandbox nor signal a process outside it.
+Outgoing TCP and UDP are not restricted: sinks, the apiserver and DNS are wherever the
+configuration says.
+
+The memory gauges read `/proc/self/statm` and the cgroup's `memory.current` and `memory.stat`
+through descriptors opened at startup, so `/proc` and `/sys` are not on the list.
+
+Log files the container runtime writes as symlinks to somewhere outside `input.pods_dir`, as
+cri-dockerd does into `/var/lib/docker/containers`, are not readable inside the sandbox. Such a
+node needs `security.landlock: false`.
+
+**seccomp** installs a filter that refuses, with `EPERM`, the system calls the agent never makes
+once it runs: `execve` and `execveat`; `fork`, `vfork`, `clone` and `clone3`, so no process and
+no thread; `ptrace`, `process_vm_readv` and `process_vm_writev`; `unshare` and `setns`;
+`listen`, since `listen` on an unbound socket would bind it to a port the Landlock rule does not
+see; `io_uring_setup`, since io_uring acts without system calls a filter sees; `bpf`,
+`perf_event_open` (the instruction counter is opened before), `userfaultfd`, `add_key`,
+`request_key` and `keyctl`; and `socket` or `socketpair` with `IPPROTO_MPTCP`, which Landlock's
+TCP rules do not cover. A system call made through another architecture's convention — i386 on
+amd64, AArch32 on arm64, and the x32 ABI — is refused too: its numbers are not the ones the
+filter judges. Everything else is allowed. The filter is built for amd64 and arm64.
+
+Both layers need the process to have no way of gaining privileges, so the agent sets
+`no_new_privs` itself; `allowPrivilegeEscalation: false` in the pod spec already does. A
+container runtime's own seccomp profile is applied first, and the agent's filter only narrows
+it. Under `RuntimeDefault` the profile must allow the three Landlock calls; containerd 2.3's
+does.
+
+A sanitizer build keeps the write rules and leaves reading, executing and starting processes
+open, because the sanitizer's own reports need them; it says so at startup.
 
 ## Log levels
 

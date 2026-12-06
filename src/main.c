@@ -11,6 +11,7 @@
 #include <sys/signalfd.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Out of the sorted block above because it is not portable: glibc only,
@@ -36,6 +37,7 @@
 #include "phase.h"
 #include "pipeline.h"
 #include "record.h"
+#include "sandbox.h"
 #include "server.h"
 #include "sink.h"
 #include "util.h"
@@ -979,6 +981,32 @@ static bool is_ready(void *ud);
 static bool is_live(void *ud);
 static void sample_gauges(void *ud);
 
+/* Last thing before the loop runs: every file, socket and descriptor the
+ * startup needed exists, and what is left is what the policy allows. */
+static bool enter_sandbox(const agent *a)
+{
+    /* Read lazily by the C library on the first conversion, so made here:
+     * the zone file is not on the policy. */
+    time_t    now = time(nullptr);
+    struct tm tm;
+    (void)localtime_r(&now, &tm);
+
+    sandbox_policy p;
+    sandbox_policy_from_config(&p, a->cfg, a->config_path, a->control_plane);
+    sandbox_result r;
+    char           err[512] = { 0 };
+    bool           ok       = sandbox_apply(&p, &r, err, sizeof(err));
+    sandbox_policy_free(&p);
+    if (!ok) {
+        log_error("sandbox: %s", err);
+        return false;
+    }
+    char what[48];
+    sandbox_describe(&r, what, sizeof(what));
+    log_info("sandbox: %s", what);
+    return true;
+}
+
 /* The two rules that are about which role the binary was started in rather
  * than about the file, so config_load cannot know them. Shared between the
  * check that -t runs and the one startup runs, because a check that does not
@@ -1204,6 +1232,8 @@ static int run_control_plane(agent *a)
 
     a->tick_bound = loop_timer_new(a->loop, nullptr, nullptr);
     loop_set_work(a->loop, cp_work, a);
+    if (!enter_sandbox(a))
+        return 1;
     log_info("logagent %s control plane started", LOGAGENT_VERSION);
     int rc = loop_run(a->loop) == 0 ? 0 : 1;
     log_info("logagent control plane stopped");
@@ -1280,18 +1310,50 @@ static bool agent_work(void *ud)
 
 /* --------------------------------------------------------------- gauges -- */
 
+/* The pseudo-files the gauges read, opened once at startup and read from
+ * offset zero on every scrape, which has the kernel produce them afresh.
+ * Nothing under /proc or /sys is on the sandbox's policy. -1 where a file is
+ * not there to open: cgroup v1, or no /proc. */
+static struct {
+    int statm;
+    int memory_current;
+    int memory_stat;
+} g_gauge_fd = { -1, -1, -1 };
+
+static void gauge_files_open(void)
+{
+    g_gauge_fd.statm          = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    g_gauge_fd.memory_current = open("/sys/fs/cgroup/memory.current", O_RDONLY | O_CLOEXEC);
+    g_gauge_fd.memory_stat    = open("/sys/fs/cgroup/memory.stat", O_RDONLY | O_CLOEXEC);
+}
+
+static void gauge_files_close(void)
+{
+    int *fds[] = { &g_gauge_fd.statm, &g_gauge_fd.memory_current, &g_gauge_fd.memory_stat };
+    for (size_t i = 0; i < _Countof(fds); i++) {
+        if (*fds[i] >= 0)
+            close(*fds[i]);
+        *fds[i] = -1;
+    }
+}
+
+/* One small pseudo-file, whole. Returns the byte count, or -1. */
+static ssize_t read_small(int fd, char *out, size_t cap)
+{
+    if (fd < 0)
+        return -1;
+    ssize_t n = pread(fd, out, cap - 1, 0);
+    if (n <= 0)
+        return -1;
+    out[n] = '\0';
+    return n;
+}
+
 static uint64_t read_rss_bytes(void)
 {
-    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
+    char tmp[128];
+    if (read_small(g_gauge_fd.statm, tmp, sizeof(tmp)) < 0)
         return 0;
-
-    char    tmp[128];
-    ssize_t n = read(fd, tmp, sizeof(tmp) - 1);
-    close(fd);
-    if (n <= 0)
-        return 0;
-    tmp[n] = '\0';
 
     /* fields: size resident shared text lib data dt */
     const char *p = strchr(tmp, ' ');
@@ -1302,20 +1364,6 @@ static uint64_t read_rss_bytes(void)
     if (page <= 0)
         return 0;
     return (uint64_t)pages * (uint64_t)page;
-}
-
-/* Reads one small pseudo-file whole. Returns the byte count, or -1. */
-static ssize_t read_small(const char *path, char *out, size_t cap)
-{
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-        return -1;
-    ssize_t n = read(fd, out, cap - 1);
-    close(fd);
-    if (n <= 0)
-        return -1;
-    out[n] = '\0';
-    return n;
 }
 
 /* What the kubelet charges this container: cgroup v2 usage minus the file
@@ -1329,11 +1377,11 @@ static uint64_t read_working_set_bytes(void)
 {
     char tmp[8192];
 
-    if (read_small("/sys/fs/cgroup/memory.current", tmp, sizeof(tmp)) < 0)
+    if (read_small(g_gauge_fd.memory_current, tmp, sizeof(tmp)) < 0)
         return 0;
     uint64_t current = strtoull(tmp, nullptr, 10);
 
-    if (read_small("/sys/fs/cgroup/memory.stat", tmp, sizeof(tmp)) < 0)
+    if (read_small(g_gauge_fd.memory_stat, tmp, sizeof(tmp)) < 0)
         return 0;
     uint64_t          inactive_file = 0;
     static const char KEY[]         = "inactive_file ";
@@ -2003,6 +2051,7 @@ int main(int argc, char **argv)
     int rc = 1;
     if (setup_signals(&a) != 0)
         goto out;
+    gauge_files_open();
 
     a.cfg = load_config(a.config_path, explicit_config, &a.config_from_file, err, sizeof(err));
     if (!a.cfg) {
@@ -2187,6 +2236,9 @@ int main(int argc, char **argv)
     a.tick_bound = loop_timer_new(a.loop, nullptr, nullptr);
     loop_set_work(a.loop, agent_work, &a);
 
+    if (!enter_sandbox(&a))
+        goto out;
+
     a.ready = true;
     log_info("tracking %u file(s)", watcher_source_count(a.watcher));
     rc = loop_run(a.loop) == 0 ? 0 : 1;
@@ -2225,6 +2277,7 @@ out:
         close(a.sigfd);
     }
     loop_free(a.loop);
+    gauge_files_close();
     cpustat_free();
     config_free(a.cfg);
     metrics_reset();

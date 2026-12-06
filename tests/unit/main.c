@@ -39,6 +39,7 @@ int main(void)
         { "otlp", suite_otlp },
         { "httplog", suite_httplog },
         { "cpustat", suite_cpustat },
+        { "sandbox", suite_sandbox },
     };
 
     for (size_t i = 0; i < _Countof(suites); i++) {
