@@ -5,34 +5,26 @@ container log files the kubelet writes, and ships them to Grafana Loki, Elastics
 Google Cloud Logging and/or anything that speaks OpenTelemetry.
 
 It exists because the usual agents bring a runtime, a plugin system and a dependency tree far
-larger than the job needs. logagent is one statically linked binary — **1.3 MB**, of which
-450 KB is the vendored TLS library — with no libc on the host and nothing to CVE-scan but
-itself. It is
-designed to hold ~32 MB RSS while moving ~10 MB/s per node.
+larger than the job needs. logagent is one statically linked binary of about 1.4 MB, TLS library
+included, with no libc on the host and nothing to CVE-scan but itself. It is designed to hold
+~32 MB RSS while moving ~10 MB/s per node.
 
-## Status
+## What it does
 
-| Milestone | | |
-|---|---|---|
-| M0 | event loop, metrics, health endpoints, signals | ✅ done |
-| M1 | discovery, tailing, CRI parsing, checkpoints, stdout sink | ✅ done |
-| M2 | YAML config, routing, filters, multiline, JSON lifting, reload | ✅ done |
-| M3 | non-blocking TLS, HTTP client, Loki sink (protobuf + snappy) | ✅ done |
-| M4 | Cloud Logging sink, Workload Identity | ✅ done |
-| M5 | pod labels/annotations from the apiserver, or from a control plane | ✅ done |
-| M5.1 | control-plane web interface: routing overrides pushed to the fleet | ✅ done |
-| M6 | image, manifests, soak and perf against the budget | |
-| M7 | Elasticsearch sink: ECS documents, `_bulk`, per-document settling | ✅ done |
-| M8 | OTLP sink: resource grouping, both transports, gzip | ✅ done |
+The agent discovers every container log file under `/var/log/pods` and applies include/exclude
+filters before it opens anything. It tails what is left, parses the CRI format and reassembles
+partial lines. It joins multiline events, lifts structure out of JSON payloads and out of the
+common text formats, and masks the secrets it is told about. Each record is routed by an
+ordered rule list, or by an annotation on its pod, and enriched with the pod's labels from an apiserver watch or from a
+control plane. It is then batched to Loki (protobuf, snappy), Elasticsearch (`_bulk`, ECS field
+names), Google Cloud Logging (Workload Identity) or an OTLP collector (HTTP or gRPC), or written
+as NDJSON.
 
-What works end to end today: the agent discovers every container log file under
-`/var/log/pods`, applies include/exclude filters, tails what is left, parses the CRI format,
-reassembles partial lines, joins multiline events, lifts structure out of JSON payloads, routes
-each record by an ordered rule list, enriches it with the pod's labels from an apiserver watch,
-batches it into a Loki push (protobuf, snappy, over HTTP or TLS), an Elasticsearch `_bulk` (ECS
-field names, one verdict per document) or a Cloud Logging write (JSON, TLS, Workload Identity) or
-writes it as NDJSON, retries what fails, and resumes exactly where it left off across restarts — reloading its configuration on SIGHUP or a ConfigMap change without
-dropping a position.
+What fails is retried, and a restart resumes exactly where the last acknowledged byte was. The
+configuration reloads on SIGHUP or a ConfigMap change without dropping a position. The optional
+control plane adds a web page for routing overrides pushed to the whole fleet, and per-application
+settings from `LogConfig` custom resources. Once started, the process sandboxes itself with
+Landlock and seccomp.
 
 See [docs/config.md](docs/config.md) for the configuration reference.
 
@@ -72,7 +64,7 @@ watcher ──> tailer ──> pipeline ──> queue ──> sink_loki ──> 
   └─ filter   include/exclude, before a descriptor is ever opened
 ```
 
-Five things are worth understanding before changing anything:
+A few things are worth understanding before changing anything:
 
 **Files are identified by (device, inode), never by path.** A path is reused by every rotation;
 an inode is not. When the kubelet renames `0.log` aside and creates a new one, the old inode
@@ -143,6 +135,14 @@ the file and records the offset it *would* have started from, so waiting costs n
 file still begins in the right place whenever the answer arrives. Routing makes the opposite
 choice and never waits — see [docs/config.md](docs/config.md#metadata-that-is-not-known-yet).
 
+**Once it runs, it can do only what it needs.** The agent applies Landlock and a seccomp filter
+to itself after startup, when everything it opens up front is open and every listener is bound.
+After that it can read the pods directory, write only beside its position file, re-read its
+configuration, secrets and trust anchors, and nothing else. It cannot execute anything, start a
+process or thread, bind or listen, or use a handful of kernel interfaces it has no use for. When
+the agent starts opening something new at run time, the policy in `src/sandbox.c` has to grow
+with it — see [docs/config.md](docs/config.md#sandbox).
+
 ## Building
 
 The tree is C2y, and every compiler that reads it is built from source at a pinned commit by
@@ -164,7 +164,7 @@ make test            # unit tests
 make itest           # integration tests: the real binary against a synthetic pod tree
 make ASAN=1 test     # AddressSanitizer + UBSan
 make static          # stripped static musl binaries for amd64 and arm64, cross-compiled
-make TLS=0           # no TLS: 830 KB, and https:// urls are refused rather than downgraded
+make TLS=0           # no TLS: https:// urls are refused rather than downgraded
 ```
 
 `make static` cross-compiles both architectures with the toolchain image's clang against each
@@ -175,8 +175,8 @@ puts the result in an empty image.
 ### Developing without a Linux machine
 
 This is Linux-only code, which is inconvenient when the workstation is not. `scripts/devpod.sh`
-stands up a single-node [kind](https://kind.sigs.k8s.io) cluster — on Docker or podman — with a
-builder pod and a disposable Loki in it, and compiles there:
+stands up a [kind](https://kind.sigs.k8s.io) cluster on podman with a builder pod and a
+disposable Loki in it, and compiles there:
 
 ```sh
 scripts/devpod.sh up             # cluster + builder + Loki, idempotent
@@ -215,8 +215,7 @@ scripts/devpod.sh run scripts/springboot-check.sh
 
 `springboot-check.sh` asserts on what comes back out of Loki: that the logs arrived with their
 labels, that reading began at byte zero, and that a Java stack trace arrives as the single event
-it is — attached to the line that reported it, `Caused by:` and all. That last assertion is
-there because the first run of this exercise found the opposite.
+it is — attached to the line that reported it, `Caused by:` and all.
 
 ```sh
 kubectl -n monitoring port-forward svc/prometheus 9090:9090   # http://localhost:9090/targets
@@ -246,48 +245,39 @@ output file, `-b end|beginning`, `-a` listen address, `-l` log level. `GET /metr
 ## Layout
 
 ```
-src/     loop, util, log, metrics, server      the runtime
-         watcher, tailer, cri, source          reading files into entries
-         multiline, parse, json, text, redact  turning entries into records
-         yaml, config, route, expr             deciding what happens to them
-         pipeline, record, queue, sink         getting them out again
-         conn, http, h2, grpc, proto, snappy   the wire
-         gcemeta, cacerts                      who we are, and who we trust
-         k8s, podcache                         pod labels, from a watch
-         cpserver, cpclient, cpstore           the control plane's fan-out
-         lcstore                               LogConfig resources, compiled
-         cpui                                  the web interface
-         sink_stdout, sink_loki, sink_gcp,     the destinations
-         sink_es, eswire, httplog,
-         sink_otlp, otlpwire, deflate
-         checkpoint, memstat, cpustat, phase   remembering, and accounting
-third_party/ mbedtls/ + logagent_mbedtls_config.h
-tests/   unit/        parsers, ring, queue, config, routing, protobuf, snappy
-         integration/ the real binary against real files, plus a stub server
-         fuzz/        the parsers under a fuzzer, with a regression corpus
-docs/    config.md
-deploy/  dev/  kind.yaml, builder.yaml, loki.yaml, elasticsearch.yaml
-               otelcol.yaml
-               kibana.yaml + kibana-dashboards.ndjson, prometheus.yaml
-               agent.yaml
-               controlplane.yaml + controlplane-networkpolicy.yaml (not applied)
-               crds.yaml, logconfig-examples.yaml
-               grafana.yaml + dashboards/, metrics-server.yaml, istio.yaml
-               probes.yaml, chaos-mesh.yaml + chaos/    fault injection
-               nginx.yaml, haproxy.yaml, traefik.yaml, varnish.yaml
-               springapp/, springnoise/, nodeapp/, nextapp/, loadgen/
-                                                   workloads to read the logs of
-         gke/  agent.yaml                          the DaemonSet on a real cluster
-               demo.yaml, istio.yaml, prometheus.yaml, grafana.yaml
-scripts/ devpod.sh, repro.sh, mkcacerts.sh, soak.sh
-         loki-check.sh, es-check.sh, otel-check.sh, tls-check.sh
-         springboot-check.sh, gcp-stub.py
-         kibana-load.sh, grafana-lan.sh, gcp-token.sh
-         memdrill.sh, allocdrill.sh, leakdrill.sh, churndrill.sh
+src/          loop, util, log, metrics, server      the runtime
+              watcher, tailer, cri, source          reading files into entries
+              multiline, parse, json, text, redact  turning entries into records
+              yaml, config, route, expr             deciding what happens to them
+              pipeline, record, queue, sink         getting them out again
+              conn, http, h2, grpc, proto, snappy   the wire
+              gcemeta, cacerts                      who we are, and who we trust
+              k8s, podcache                         pod labels, from a watch
+              cpserver, cpclient, cpstore           the control plane's fan-out
+              lcstore                               LogConfig resources, compiled
+              cpui                                  the web interface
+              sink_stdout, sink_loki, sink_gcp,     the destinations
+              sink_es, eswire, httplog,
+              sink_otlp, otlpwire, deflate, lz4
+              checkpoint, memstat, cpustat, phase   remembering, and accounting
+              sandbox                               Landlock and seccomp
+third_party/  mbedtls/ with logagent's two configuration headers, nghttp2/
+tests/        unit/         one suite per module
+              integration/  the real binary against real files, plus stub servers
+              fuzz/         the parsers under a fuzzer, with a regression corpus
+docs/         config.md
+deploy/       dev/          the kind cluster, the builder and its toolchain image, the
+                            agent and control plane, Loki, Elasticsearch, Prometheus,
+                            Grafana, an OTel collector, and workloads to read the logs of
+              gke/          the DaemonSet on a real cluster, and its monitoring
+scripts/      devpod.sh, the end-to-end checks (*-check.sh), the drills (*drill.sh),
+              repro.sh, soak.sh and helpers
+tools/perf/   benches, callgrind helpers, drills and profiling, see its README
 ```
 
-`make` and `make static` build our own sources warning-free under `-Wall -Wextra` and a further
-six warning flags. The vendored mbedTLS is built with its own, gentler set: turning a
+`make` and `make static` build our own sources warning-free under the Makefile's `WARNINGS`,
+`-Wall -Wextra -Wconversion` and more besides, and `make analyze` keeps them clean under GCC's
+analyzer, clang's analyzer, clang-tidy and cppcheck. The vendored mbedTLS is built with its own, gentler set: turning a
 third-party library's style choices into build errors just means patching it on every upgrade.
 
 The editor may report every system header as missing: this is Linux-only code (`epoll`,
