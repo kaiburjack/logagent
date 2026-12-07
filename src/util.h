@@ -194,6 +194,10 @@ size_t buf_recent_most(buf_recent *r, size_t len);
  * be a window for every sink and every lane of one. */
 buf *stream_window(void);
 
+/* Gives the window back, on the way out (after gzip_shared_free() and
+ * lz4_shared_free(), whose streams point at it). */
+void stream_window_free(void);
+
 /* The most it is kept at between requests: one a large record grew past that
  * is given back when a stream next begins with it, rather than kept for a
  * size it may not see again. */

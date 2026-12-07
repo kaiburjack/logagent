@@ -352,15 +352,22 @@ lz4_ctx *lz4_new(void)
     return ctx;
 }
 
+static lz4_ctx *g_lz4_shared;
+
 lz4_ctx *lz4_shared(void)
 {
-    static lz4_ctx *shared;
-    if (!shared) {
-        shared = lz4_new();
-        if (shared)
-            shared->win = stream_window();
+    if (!g_lz4_shared) {
+        g_lz4_shared = lz4_new();
+        if (g_lz4_shared)
+            g_lz4_shared->win = stream_window();
     }
-    return shared;
+    return g_lz4_shared;
+}
+
+void lz4_shared_free(void)
+{
+    lz4_free(g_lz4_shared);
+    g_lz4_shared = nullptr;
 }
 
 void lz4_free(lz4_ctx *ctx)

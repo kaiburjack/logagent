@@ -932,15 +932,22 @@ gzip_ctx *gzip_new(void)
     return ctx;
 }
 
+static gzip_ctx *g_gzip_shared;
+
 gzip_ctx *gzip_shared(void)
 {
-    static gzip_ctx *shared;
-    if (!shared) {
-        shared = gzip_new();
-        if (shared)
-            shared->win = stream_window();
+    if (!g_gzip_shared) {
+        g_gzip_shared = gzip_new();
+        if (g_gzip_shared)
+            g_gzip_shared->win = stream_window();
     }
-    return shared;
+    return g_gzip_shared;
+}
+
+void gzip_shared_free(void)
+{
+    gzip_free(g_gzip_shared);
+    g_gzip_shared = nullptr;
 }
 
 void gzip_free(gzip_ctx *ctx)

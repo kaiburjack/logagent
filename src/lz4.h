@@ -46,9 +46,10 @@ lz4_ctx *lz4_new(void);
 void     lz4_free(lz4_ctx *ctx);
 
 /* The process's context, for the sinks, as gzip_shared() is gzip's: its
- * stream's window is stream_window(). Never freed; null if it could not be
- * made. */
+ * stream's window is stream_window(). Freed by lz4_shared_free(), on the way
+ * out; null if it could not be made. */
 lz4_ctx *lz4_shared(void);
+void     lz4_shared_free(void);
 int      lz4_stream_begin(lz4_ctx *ctx, buf *out, size_t hint);
 int      lz4_stream_feed(lz4_ctx *ctx, buf *out, const void *data, size_t n);
 int      lz4_stream_end(lz4_ctx *ctx, buf *out);

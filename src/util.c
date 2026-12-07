@@ -714,6 +714,11 @@ buf *stream_window(void)
     return &g_stream_window;
 }
 
+void stream_window_free(void)
+{
+    buf_free(&g_stream_window);
+}
+
 size_t buf_recent_most(buf_recent *r, size_t len)
 {
     r->held[r->at] = len;

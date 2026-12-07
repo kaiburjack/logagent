@@ -1,6 +1,8 @@
 #include <stdio.h>
 
+#include "deflate.h"
 #include "log.h"
+#include "lz4.h"
 #include "metrics.h"
 #include "suites.h"
 #include "test.h"
@@ -52,5 +54,8 @@ int main(void)
      * way out. */
     metrics_reset();
     log_shutdown(); /* the logger's line buffer, same reasoning as above */
+    gzip_shared_free(); /* the sinks' compressors, which the agent frees too */
+    lz4_shared_free();
+    stream_window_free();
     return test_report();
 }

@@ -28,10 +28,12 @@
 #include "cpui.h"
 #include "config.h"
 #include "cpustat.h"
+#include "deflate.h"
 #include "k8s.h"
 #include "lcstore.h"
 #include "log.h"
 #include "loop.h"
+#include "lz4.h"
 #include "memstat.h"
 #include "metrics.h"
 #include "phase.h"
@@ -2280,6 +2282,9 @@ out:
     gauge_files_close();
     cpustat_free();
     config_free(a.cfg);
+    gzip_shared_free();
+    lz4_shared_free();
+    stream_window_free();
     metrics_reset();
     log_shutdown();
     return rc;

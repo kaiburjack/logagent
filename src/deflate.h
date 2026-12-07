@@ -54,8 +54,10 @@ void      gzip_free(gzip_ctx *ctx);
  * and compresses a request in one go on the one thread, so no two of them --
  * sinks, or lanes of one -- are ever in it at once, and one context serves
  * every gzip sink where one each would be a quarter of a megabyte each. Made
- * at the first call and never freed; null if it could not be made. */
+ * at the first call and freed by gzip_shared_free(), on the way out; null if
+ * it could not be made. */
 gzip_ctx *gzip_shared(void);
+void      gzip_shared_free(void);
 
 /* An upper bound on what gzip_compress() appends for `n` bytes of input.
  *
