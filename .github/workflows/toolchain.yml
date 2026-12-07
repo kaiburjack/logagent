@@ -1,0 +1,280 @@
+name: Toolchain
+
+# The image every C job runs in: deploy/dev/toolchain/Containerfile, LLVM,
+# GCC and cppcheck built from source at the commits pinned there, plus the
+# Alpine sysroots the release binaries are cross-compiled against. It is the
+# development builder's image too, so CI compiles, tests and analyses with
+# exactly the compilers a developer does.
+#
+# Tagged by content: ghcr.io/<owner>/logagent-toolchain:<tree>, <tree> being
+# the git tree hash of deploy/dev/toolchain/. Any change to that directory is
+# a new tag, and a tag that exists is never rebuilt. Building one takes hours
+# (LLVM on a four-core runner), so it happens only when the directory changes,
+# per architecture on a native runner, with BuildKit's cache in the registry
+# (mode=max: a cppcheck bump does not rebuild LLVM).
+#
+# Only main publishes (`publish: true`: pushes to main and manual runs on
+# main). Everywhere else the image is looked up, never pushed. A pull request
+# that changes the directory runs its C jobs in the base commit's image, with
+# a warning, and CI builds the new image beside them as a check (`check:
+# true`: built, its self-test run, then discarded); main publishes it once
+# the change is merged.
+#
+# Called by ci.yml, release.yml and nightly.yml (workflow_call), and by hand.
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: Build and push a missing image (main only)
+        type: boolean
+        default: false
+      check:
+        description: Build a missing image without pushing it (a pull request that changes the toolchain)
+        type: boolean
+        default: false
+    outputs:
+      image:
+        description: The toolchain image to run in (ghcr.io/<owner>/logagent-toolchain:<tree>@<digest>)
+        value: ${{ jobs.result.outputs.image }}
+  workflow_dispatch:
+
+permissions: {}
+
+# Per calling workflow and ref, and apart for the check build, which CI runs
+# beside the lookup in the same run. A pull request's newer push cancels the
+# older one's; on main a run is never cancelled, only a pending one replaced.
+concurrency:
+  group: toolchain-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}-${{ inputs.check }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  resolve:
+    name: Resolve the toolchain image
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read # look the tag up in ghcr.io
+    outputs:
+      repo: ${{ steps.ref.outputs.repo }}
+      tree: ${{ steps.ref.outputs.tree }}
+      exists: ${{ steps.lookup.outputs.exists }}
+      publish: ${{ steps.ref.outputs.publish }}
+      fallback: ${{ steps.lookup.outputs.fallback }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag of this commit's toolchain
+        id: ref
+        env:
+          PUBLISH: ${{ inputs.publish || github.event_name == 'workflow_dispatch' }}
+        run: |
+          tree=$(git rev-parse HEAD:deploy/dev/toolchain)
+          repo=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/logagent-toolchain
+          # Only main may publish, whatever the caller asked for.
+          publish=false
+          if [ "$PUBLISH" = true ] && [ "$GITHUB_REF" = refs/heads/main ]; then publish=true; fi
+          printf 'repo=%s\ntree=%s\npublish=%s\n' "$repo" "$tree" "$publish" | tee -a "$GITHUB_OUTPUT"
+      - name: Published already?
+        id: lookup
+        env:
+          REPO: ${{ steps.ref.outputs.repo }}
+          TREE: ${{ steps.ref.outputs.tree }}
+          PUBLISH: ${{ steps.ref.outputs.publish }}
+          CHECK: ${{ inputs.check }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin >/dev/null
+          if docker manifest inspect "$REPO:$TREE" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "$REPO:$TREE is published"
+            exit 0
+          fi
+          echo "exists=false" >> "$GITHUB_OUTPUT"
+          if [ "$PUBLISH" = true ] || [ "$CHECK" = true ]; then
+            echo "$REPO:$TREE is not published yet: building it"
+            exit 0
+          fi
+          # A pull request (or the merge queue) that changes the toolchain:
+          # its jobs run in the base commit's image.
+          [ -n "$BASE_SHA" ] || { echo "::error::$REPO:$TREE is not published, and only main publishes it (run the Toolchain workflow on main)"; exit 1; }
+          base=$(gh api "repos/$GITHUB_REPOSITORY/contents/deploy/dev?ref=$BASE_SHA" --jq '.[] | select(.name == "toolchain") | .sha')
+          docker manifest inspect "$REPO:$base" >/dev/null 2>&1 || {
+            echo "::error::neither this change's toolchain ($TREE) nor the base commit's ($base) is published"
+            exit 1
+          }
+          echo "fallback=$REPO:$base" >> "$GITHUB_OUTPUT"
+          echo "::warning::This change modifies deploy/dev/toolchain/: CI builds its image as a check (toolchain-check), and the C jobs run in the base commit's toolchain ($base). main publishes the new one once this is merged."
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: resolve
+    if: needs.resolve.outputs.exists != 'true' && (needs.resolve.outputs.publish == 'true' || inputs.check)
+    runs-on: ${{ matrix.runner }}
+    # LLVM from source on a four-core runner, from a cold cache.
+    timeout-minutes: 350
+    # One build per tree and architecture at a time: CI and Release on the
+    # same push both get here, and the second finds the image published.
+    concurrency:
+      group: toolchain-${{ needs.resolve.outputs.tree }}-${{ matrix.arch }}-${{ needs.resolve.outputs.publish }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write # push the image and its build cache (only when publishing)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    env:
+      REPO: ${{ needs.resolve.outputs.repo }}
+      TREE: ${{ needs.resolve.outputs.tree }}
+      PUBLISH: ${{ needs.resolve.outputs.publish }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to ghcr.io
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      # A concurrent run (see concurrency) may have published it meanwhile.
+      - name: Published meanwhile?
+        id: again
+        run: |
+          if [ "$PUBLISH" = true ] && docker manifest inspect "$REPO:$TREE" >/dev/null 2>&1; then
+            echo "done=true" >> "$GITHUB_OUTPUT"
+          fi
+      # The compiler build trees and the image's layers need more than the
+      # runner image leaves free.
+      - name: Free disk space
+        if: steps.again.outputs.done != 'true'
+        run: |
+          df -h /
+          for d in /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/julia* /usr/share/swift; do
+            [ -e "$d" ] && sudo rm -rf "$d"
+          done
+          docker system prune -af >/dev/null
+          df -h /
+      - uses: ./.github/actions/pins
+        if: steps.again.outputs.done != 'true'
+        id: pins
+      # The sysroot stages run the other architecture's apk.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: steps.again.outputs.done != 'true'
+        with:
+          image: ${{ steps.pins.outputs.binfmt }}
+          cache-image: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.again.outputs.done != 'true'
+        with:
+          driver-opts: image=${{ steps.pins.outputs.buildkit }}
+      # Published by digest here and assembled into one tag by the merge job.
+      # Without publish: built (and its last step's self-test run), then
+      # discarded; the cache is read, never written.
+      - name: Build
+        if: steps.again.outputs.done != 'true'
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: deploy/dev/toolchain
+          file: deploy/dev/toolchain/Containerfile
+          platforms: linux/${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=logagent's toolchain (deploy/dev/toolchain, tree ${{ needs.resolve.outputs.tree }})
+          provenance: false
+          outputs: ${{ needs.resolve.outputs.publish == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.resolve.outputs.repo) || 'type=cacheonly' }}
+          cache-from: type=registry,ref=${{ needs.resolve.outputs.repo }}:cache-${{ matrix.arch }}
+          cache-to: ${{ needs.resolve.outputs.publish == 'true' && format('type=registry,ref={0}:cache-{1},mode=max,image-manifest=true', needs.resolve.outputs.repo, matrix.arch) || '' }}
+      - name: Record the digest
+        if: steps.again.outputs.done != 'true' && env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          echo "$DIGEST" > "$RUNNER_TEMP/digests/$ARCH"
+      - if: steps.again.outputs.done != 'true' && env.PUBLISH == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: toolchain-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish the multi-arch tag
+    needs: [resolve, build]
+    if: needs.resolve.outputs.exists != 'true' && needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    concurrency:
+      group: toolchain-${{ needs.resolve.outputs.tree }}-merge
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write # create the tag
+    env:
+      REPO: ${{ needs.resolve.outputs.repo }}
+      TREE: ${{ needs.resolve.outputs.tree }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: toolchain-digest-*
+          path: digests
+          merge-multiple: true
+      - name: Create the tag
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$REPO:$TREE" >/dev/null 2>&1; then
+            echo "$REPO:$TREE was published by a concurrent run"
+            exit 0
+          fi
+          refs=()
+          for f in digests/amd64 digests/arm64; do
+            [ -s "$f" ] || { echo "::error::no digest for ${f#digests/} (was it published by a concurrent run?)"; exit 1; }
+            refs+=("$REPO@$(cat "$f")")
+          done
+          docker buildx imagetools create -t "$REPO:$TREE" "${refs[@]}"
+          docker buildx imagetools inspect "$REPO:$TREE"
+
+  # The image by digest, so that every job of the run gets the same one
+  # whatever happens to the tag meanwhile.
+  result:
+    name: Toolchain image
+    needs: [resolve, build, merge]
+    if: ${{ !cancelled() && !inputs.check && needs.resolve.result == 'success' && needs.build.result != 'failure' && needs.merge.result != 'failure' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      packages: read # read the tag's digest
+    outputs:
+      image: ${{ steps.out.outputs.image }}
+    steps:
+      - id: out
+        env:
+          REPO: ${{ needs.resolve.outputs.repo }}
+          TREE: ${{ needs.resolve.outputs.tree }}
+          FALLBACK: ${{ needs.resolve.outputs.fallback }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          ref=${FALLBACK:-$REPO:$TREE}
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin >/dev/null
+          digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ $digest == sha256:* ]] || { echo "::error::$ref has no digest"; exit 1; }
+          echo "image=$ref@$digest" | tee -a "$GITHUB_OUTPUT"

@@ -1,0 +1,204 @@
+name: Dependabot auto-merge
+
+# Approves Dependabot's patch and minor updates, and digest-only refreshes of
+# container images (same tag, new digest: Dependabot reports no update type
+# for those). With the GitHub App (docs/repository-setup.md section 6) it
+# also enables auto-merge (squash; with a merge queue it enqueues the PR):
+# GitHub merges them once the required checks (ci-ok, lint-ok, pr-title, ...)
+# pass. Without the App it only approves and asks a maintainer to enqueue the
+# PR: a merge-queue entry made with GITHUB_TOKEN triggers no merge_group
+# workflows, so the required checks would never report there. Majors and
+# anything else wait for a human. Repository settings this needs:
+# docs/repository-setup.md, sections 3, 3a and 6.
+#
+# Every later commit is judged again: when the PR's new head is not eligible
+# (Dependabot updated a grouped PR in place with a major, say, or someone
+# else pushed to the branch), the run turns auto-merge off again (and takes
+# the PR out of the merge queue) and dismisses this workflow's approvals, so
+# nothing approved for an earlier commit merges the new one.
+#
+# Runs on pull_request, not pull_request_target: for Dependabot's PRs
+# GitHub grants the permissions below; for anyone else's the job is skipped.
+# Approval and auto-merge need both the PR's author and the event's actor to
+# be Dependabot: a human pushing to a Dependabot branch triggers a run as
+# themselves, which must not approve or auto-merge their own commits (that
+# run only revokes). The approval and the merge are bound to the commit this
+# run was triggered for (the head SHA of the event), so a re-run of an older
+# Dependabot run cannot approve or merge a commit pushed after it (stale
+# approvals are dismissed, docs/repository-setup.md). Nothing of the PR is
+# checked out or run.
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  auto-merge:
+    name: Approve and auto-merge
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # enable and disable auto-merge
+      pull-requests: write # approve, dismiss the approval, comment
+    steps:
+      # Only for Dependabot's own pushes: every step that approves or merges
+      # depends on this one. zizmor flags github.actor as spoofable on its
+      # own; here it only narrows the PR-author check of the job, and the
+      # steps pin the head commit (see the header).
+      - uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        id: metadata
+        if: github.actor == 'dependabot[bot]' # zizmor: ignore[bot-conditions]
+      # No update type: a digest refresh of an image (e.g. distroless's
+      # `latest`), or a version Dependabot could not compare. Only the former
+      # qualifies: every changed line of the diff must differ in nothing but
+      # sha256 digests. Reads the diff through the API.
+      - name: Digest-only update?
+        id: digest
+        if: steps.metadata.outcome == 'success' && steps.metadata.outputs.update-type == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          diff=$(gh pr diff "$PR_URL")
+          changed() {
+            grep -E "^[$1]" <<< "$diff" | grep -vE '^(--- |\+\+\+ )' | cut -c2- \
+              | sed -E 's/sha256:[0-9a-f]{64}/sha256:<digest>/g' | sort || true
+          }
+          removed=$(changed -)
+          added=$(changed +)
+          if [ -n "$added" ] && [ "$removed" = "$added" ] && grep -q 'sha256:<digest>' <<< "$added"; then
+            echo "only=true" >> "$GITHUB_OUTPUT"
+            echo "Digest-only update."
+          else
+            echo "Not a digest-only update."
+          fi
+      - name: Eligible?
+        id: eligible
+        if: steps.metadata.outcome == 'success'
+        env:
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          DIGEST_ONLY: ${{ steps.digest.outputs.only }}
+        run: |
+          case "$UPDATE_TYPE" in
+            version-update:semver-patch | version-update:semver-minor) ok=true ;;
+            "") ok=${DIGEST_ONLY:-false} ;;
+            *) ok=false ;;
+          esac
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+          echo "update type: ${UPDATE_TYPE:-none}, digest-only: ${DIGEST_ONLY:-false}, eligible: $ok"
+      # An approval of this run's commit only: a later push makes it stale.
+      # If GitHub Actions may not approve (docs/repository-setup.md section
+      # 1), a warning; the ruleset's required approval then needs a human.
+      - name: Approve (patch and minor updates, digest refreshes)
+        if: steps.eligible.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if ! gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+            -f event=APPROVE -f commit_id="$HEAD_SHA" --silent; then
+            echo "::warning::Could not approve (is \"Allow GitHub Actions to create and approve pull requests\" on?): a human review is needed."
+          fi
+      # The GitHub App (the release workflow's, docs/repository-setup.md
+      # section 6). Auto-merge is only enabled with its token: a merge queue
+      # entry and a merge made for GITHUB_TOKEN trigger no workflows, neither
+      # the merge_group checks nor the push workflows on main (CI, Lint,
+      # Release). Dependabot-triggered runs only see Dependabot secrets, so
+      # CI_APP_PRIVATE_KEY must be one too.
+      - name: GitHub App token
+        id: app-token
+        if: steps.eligible.outputs.ok == 'true' && vars.CI_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write # merge PRs that change .github/workflows/
+      - name: Enable auto-merge (squash)
+        if: steps.eligible.outputs.ok == 'true' && steps.app-token.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
+      # Without the App: approved only. A comment (once per PR) and the job
+      # summary tell the maintainers to enqueue it themselves.
+      - name: Ask a maintainer to enqueue (no GitHub App)
+        if: steps.eligible.outputs.ok == 'true' && vars.CI_APP_CLIENT_ID == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          marker='<!-- dependabot-auto-merge: enqueue by hand -->'
+          body="$marker
+          Eligible for auto-merge (patch, minor or digest-only update), but this repository has no GitHub App configured (\`CI_APP_CLIENT_ID\`, docs/repository-setup.md section 6), so the workflow only approves: a merge-queue entry made with \`GITHUB_TOKEN\` would trigger no \`merge_group\` checks. A maintainer must add this PR to the merge queue once its checks pass."
+          {
+            echo "### Enqueue by hand"
+            echo
+            sed 1d <<< "$body"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::No GitHub App: approved only; a maintainer must add the PR to the merge queue."
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id")
+          if [ -z "$existing" ]; then
+            gh pr comment "$PR_URL" --body "$body"
+          fi
+      # This commit is not eligible (a major, an unclassified version, a push
+      # by someone else, or the checks above failed): turn auto-merge off
+      # that an earlier commit's run enabled, take the PR out of the merge
+      # queue, and dismiss this workflow's earlier approvals. The ruleset's
+      # "dismiss stale approvals" dismisses them as well; a failed dismissal
+      # here (e.g. missing rights on a protected branch) is only a warning.
+      - name: Revoke auto-merge and approvals (not eligible)
+        if: ${{ !cancelled() && steps.eligible.outputs.ok != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NODE_ID: ${{ github.event.pull_request.node_id }}
+        run: |
+          # shellcheck disable=SC2016 # GraphQL variables, not shell
+          state() {
+            gh api graphql -f id="$PR_NODE_ID" -f query='
+              query($id: ID!) { node(id: $id) { ... on PullRequest {
+                autoMergeRequest { enabledAt } isInMergeQueue } } }' \
+              --jq ".data.node | $1"
+          }
+          if [ "$(state '.autoMergeRequest != null')" = true ]; then
+            # Tolerates a race with someone else turning it off.
+            gh pr merge --disable-auto "$PR_URL" ||
+              [ "$(state '.autoMergeRequest != null')" = false ]
+            echo "Auto-merge disabled."
+          else
+            echo "Auto-merge was not enabled."
+          fi
+          if [ "$(state '.isInMergeQueue')" = true ]; then
+            # shellcheck disable=SC2016
+            gh api graphql -f id="$PR_NODE_ID" -f query='
+              mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }' --silent ||
+              [ "$(state '.isInMergeQueue')" = false ]
+            echo "Removed from the merge queue."
+          fi
+          reviews=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and .state == "APPROVED") | .id')
+          for id in $reviews; do
+            if gh api --method PUT "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews/$id/dismissals" \
+              -f message="The PR's new head is not eligible for auto-merge: a human review is needed." \
+              -f event=DISMISS --silent; then
+              echo "Dismissed approval $id."
+            else
+              echo "::warning::Could not dismiss approval $id; the ruleset's \"dismiss stale approvals\" covers it."
+            fi
+          done

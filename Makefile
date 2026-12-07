@@ -12,7 +12,10 @@
 #   make TLS=0           build without TLS (https sinks then refuse to start)
 #   make clean
 
-VERSION  := 0.1.0-dev
+# What a build calls itself: the release it follows, from release-please's
+# manifest, marked -dev. A release is built with its own -- `make
+# VERSION=1.2.3`, which .github/workflows/release.yml passes from the tag.
+VERSION  := $(shell sed -nE 's/^ *"\.": *"([^"]+)".*/\1/p' .release-please-manifest.json)-dev
 # clang builds everything: the agent, the tests, the fuzzers and the release
 # binaries. GCC is in the toolchain image for one thing, its analyzer, which
 # `make analyze` runs beside clang's; see GCC below. Assigned on make's own

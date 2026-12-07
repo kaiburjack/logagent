@@ -1,0 +1,29 @@
+# yamllint for the workflows, the deployment manifests and the chart's values
+# (relaxed: long lines and GitHub's `on:` key are fine).
+extends: default
+
+ignore: |
+  build/
+  build-*/
+  tools/perf/data/
+  third_party/
+  # The upstream release manifest verbatim but for one flag, so that it can
+  # be diffed against the next release.
+  deploy/dev/metrics-server.yaml
+  # Go templates, not YAML: linted as rendered output (helm lint, kubeconform,
+  # kube-linter in scripts/chart-lint.sh).
+  charts/logagent/templates/
+
+rules:
+  line-length: disable
+  document-start: disable
+  truthy:
+    allowed-values: ["true", "false"]
+    check-keys: false
+  comments:
+    min-spaces-from-content: 1
+  comments-indentation: disable
+  braces:
+    max-spaces-inside: 1
+  brackets:
+    max-spaces-inside: 1

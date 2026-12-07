@@ -1,0 +1,45 @@
+name: Setup
+description: >-
+  Go (tools/go.mod's version, see the pins action) for the CI tools that
+  scripts/tool builds from tools/go.mod and tools/kube-linter/go.mod, with a
+  module and build cache. The cache is restored always and saved only when
+  `save-cache` is 'true'.
+inputs:
+  save-cache:
+    description: "'true' to save the cache at the end of the job"
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/pins
+      id: pins
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: ${{ steps.pins.outputs.go-version }}
+        cache: false # its single key would be raced for by every job; see below
+    # One entry per Go version and set of tool modules: saved once (the cache
+    # action skips the save on an exact hit), so pushes to main don't add an
+    # entry each. A new go.sum or Go version starts from the newest entry.
+    # actions/cache directly, not through ./.github/actions/cache: the runner
+    # does not pass inputs to the post step (the save) of an action nested in
+    # a composite inside a composite, so the nested form would never save.
+    - if: inputs.save-cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/go/pkg/mod
+          ~/.cache/go-build
+        key: go-tools-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-${{ hashFiles('tools/**/go.sum') }}
+        restore-keys: |
+          go-tools-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-
+          go-tools-${{ runner.os }}-${{ runner.arch }}-
+    - if: inputs.save-cache != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/go/pkg/mod
+          ~/.cache/go-build
+        key: go-tools-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-${{ hashFiles('tools/**/go.sum') }}
+        restore-keys: |
+          go-tools-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-
+          go-tools-${{ runner.os }}-${{ runner.arch }}-

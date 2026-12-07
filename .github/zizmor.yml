@@ -1,0 +1,9 @@
+# zizmor (https://docs.zizmor.sh/configuration/), found here by the CLI and
+# by zizmor-action.
+rules:
+  # Wants `uses: $/.github/actions/...` instead of `./.github/actions/...`.
+  # actionlint 1.7.12 rejects that syntax (rhysd/actionlint#711), and the
+  # local actions run only after actions/checkout of the same commit, so
+  # there is nothing to pin differently. Re-enable once actionlint parses it.
+  self-repository:
+    disable: true

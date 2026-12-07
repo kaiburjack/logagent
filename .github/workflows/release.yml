@@ -1,0 +1,510 @@
+name: Release
+
+# On every push to main:
+#   1. release-please updates the release PR, or - when the release PR was just
+#      merged - creates the vX.Y.Z tag and a DRAFT GitHub release.
+#   2. The image job publishes ghcr.io/<owner>/logagent:edge and :sha-<short>,
+#      plus :X.Y.Z, :X.Y, :X (from 1.0) and :latest when a release was created.
+#   3. Only for a release: the static musl binaries for amd64 and arm64 are
+#      built in the toolchain image, archived, and with the Helm chart package
+#      checksummed, signed and uploaded into the draft; they get a build
+#      provenance attestation; the chart is also pushed to
+#      oci://ghcr.io/<owner>/charts/logagent (signed and attested by digest),
+#      and the draft release is published last.
+#
+# Everything happens in this one workflow because tags and releases created
+# with the default GITHUB_TOKEN do not trigger other workflows. Every job
+# builds the commit the release is tagged at (release-please's `sha`, the
+# release-please job's `revision` output); a manual run builds only a tag
+# whose commit is on main.
+#
+# Recovery: run the workflow manually (on main) with `tag: vX.Y.Z` to build
+# and publish that still-drafted release again, e.g. after its run failed
+# and later commits have landed (docs/repository-setup.md, section 7).
+#
+# No job in this workflow restores or saves a cache (setup-go's caching off,
+# no BuildKit cache, no actions/cache): a poisoned cache could otherwise end
+# up inside signed release artifacts. The one thing built ahead of time is the
+# toolchain image the binaries are compiled with, which only main's workflows
+# publish (toolchain.yml) and which every job here names by digest.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Draft release to build and publish again (vX.Y.Z)"
+        required: true
+        type: string
+
+permissions: {}
+
+# One run at a time per event type, queued, never cancelled mid-release.
+# A queue holds one pending run, which a newer one replaces: pushes replace
+# pushes (the newest push still sees every merged release PR), but a manual
+# recovery run gets its own group so it cannot replace a pending push's
+# release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+# The image and chart go to the repository owner's GHCR namespace
+# (lowercased): the "Registry names" step of each publishing job sets IMAGE,
+# CHART_REPO and CHART_NAME.
+
+jobs:
+  release-please:
+    name: release-please
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    # Holds the optional App private key as an environment secret; restrict the
+    # environment to the main branch (docs/repository-setup.md).
+    environment: release
+    permissions:
+      contents: write # create the release commit's tag and the draft release
+      pull-requests: write # open and update the release PR
+      issues: write # create and set the release PR's labels
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created || steps.rebuild.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name || steps.rebuild.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version || steps.rebuild.outputs.version }}
+      # The commit to build: the release's, else (edge image) the push's.
+      # Always a commit on main (the rebuild step checks a manual run's tag).
+      revision: ${{ steps.release.outputs.sha || steps.rebuild.outputs.revision || github.sha }}
+    steps:
+      # Optional GitHub App: its token makes the release PR trigger CI (PRs
+      # opened with GITHUB_TOKEN do not). Configure the variable
+      # CI_APP_CLIENT_ID (repository) and the secret CI_APP_PRIVATE_KEY (in the
+      # "release" environment), see docs/repository-setup.md; without them
+      # GITHUB_TOKEN is used.
+      - name: GitHub App token (optional)
+        id: app-token
+        if: github.event_name == 'push' && vars.CI_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        id: release
+        if: github.event_name == 'push'
+        with:
+          token: ${{ steps.app-token.outputs.token || github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      - name: Release to rebuild (manual run)
+        id: rebuild
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag must look like v1.2.3"; exit 1; }
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          [ "$draft" = true ] || { echo "::error::$TAG is not a draft release"; exit 1; }
+          # Run on main (the signing identity, release.yml@refs/heads/main), and
+          # only for a tag whose commit is on main: reviewed and tested, like
+          # every release. A tag can name any commit, an unmerged one too.
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::run this workflow on main"; exit 1; }
+          rev=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot resolve $TAG"; exit 1; }
+          rel=$(gh api "repos/$GITHUB_REPOSITORY/compare/$rev...$GITHUB_SHA" --jq .status)
+          [[ "$rel" = ahead || "$rel" = identical ]] || { echo "::error::$TAG ($rev) is not on main" ; exit 1; }
+          printf 'release_created=true\ntag_name=%s\nversion=%s\nrevision=%s\n' "$TAG" "${TAG#v}" "$rev" | tee -a "$GITHUB_OUTPUT"
+
+  # The image the binaries and the container image are built with; built and
+  # published here when this commit's toolchain is new (CI does the same on
+  # the same push, and whichever comes second finds it published).
+  toolchain:
+    name: Toolchain
+    uses: ./.github/workflows/toolchain.yml
+    with:
+      publish: true
+    permissions:
+      contents: read
+      packages: write # publish a missing toolchain image (main only)
+
+  # The static musl binaries, cross-compiled in the toolchain image, with a
+  # read-only token: `make static` at the release's version, the runner's own
+  # run once (`-V`), each archived with the licences of what it is made of
+  # (the image's /licenses), reproducibly (the commit's time, sorted, no
+  # owners).
+  binaries:
+    name: Binaries
+    needs: [release-please, toolchain]
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read # pull the toolchain image
+    container:
+      image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.revision }}
+          persist-credentials: false
+      - name: Build
+        env:
+          VERSION: ${{ needs.release-please.outputs.version }}
+        run: |
+          make -j"$(nproc)" static VERSION="$VERSION"
+          for arch in amd64 arm64; do
+            readelf -h "build/$arch/logagent" | grep -E 'Class|Machine'
+          done
+          got=$("build/$(dpkg --print-architecture)/logagent" -V)
+          [ "$got" = "$VERSION" ] || { echo "::error::-V says $got, not $VERSION"; exit 1; }
+      - name: Archives
+        env:
+          VERSION: ${{ needs.release-please.outputs.version }}
+        run: |
+          git config --global --add safe.directory "$PWD"
+          epoch=$(git log -1 --format=%ct)
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            name="logagent-$VERSION-linux-$arch"
+            mkdir -p "stage/$name/licenses/logagent" "stage/$name/licenses/mbedtls" \
+                     "stage/$name/licenses/nghttp2" "stage/$name/licenses/musl"
+            cp "build/$arch/logagent" README.md "stage/$name/"
+            cp LICENSE "stage/$name/licenses/logagent/"
+            cp third_party/mbedtls/LICENSE "stage/$name/licenses/mbedtls/"
+            cp third_party/nghttp2/COPYING "stage/$name/licenses/nghttp2/"
+            cp third_party/musl/COPYRIGHT "stage/$name/licenses/musl/"
+            tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
+              -C stage -cf - "$name" | gzip -9n > "dist/$name.tar.gz"
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-binaries
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The chart package (the helm pinned in tools/go.mod), checksums.txt over it
+  # and the archives, signed keylessly (checksums.txt.sigstore.json); all of it
+  # uploaded into release-please's draft, with a build provenance
+  # attestation for every file in checksums.txt.
+  assets:
+    name: Sign and upload the release assets
+    needs: [release-please, binaries]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # upload assets to the draft release
+      id-token: write # keyless signing (Sigstore) and attestations
+      attestations: write # store the build provenance attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-binaries
+          path: dist
+      - uses: ./.github/actions/pins
+        id: pins
+      # No cache (see the header).
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.pins.outputs.go-version }}
+          cache: false
+      - name: Chart package
+        env:
+          VERSION: ${{ needs.release-please.outputs.version }}
+        run: |
+          chart=$(sed -nE 's/^version: *([^ #]+).*/\1/p' charts/logagent/Chart.yaml)
+          [ "$chart" = "$VERSION" ] || { echo "::error::Chart.yaml says $chart, the release is $VERSION"; exit 1; }
+          scripts/tool helm package charts/logagent --destination dist
+          test -f "dist/logagent-$VERSION.tgz"
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz *.tgz > checksums.txt
+          cat checksums.txt
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign checksums.txt (keyless)
+        working-directory: dist
+        run: cosign sign-blob --yes --bundle checksums.txt.sigstore.json checksums.txt
+      - name: Build provenance for every archive and the chart package
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/checksums.txt
+      - name: Upload into the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-chart
+          path: |
+            dist/checksums.txt
+            dist/logagent-${{ needs.release-please.outputs.version }}.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  # The shipping image (Containerfile: static musl, FROM scratch) for
+  # linux/amd64 and linux/arm64, cross-compiled in the toolchain image (the
+  # build stage runs each binary once, the foreign one under QEMU), pushed by
+  # digest-pinned tags, signed by digest, with BuildKit SBOM + provenance
+  # attestations and a GitHub build provenance attestation.
+  image:
+    name: Container image
+    needs: [release-please, toolchain]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+      id-token: write # keyless signing (Sigstore) and attestations
+      attestations: write # store the build provenance attestation
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Registry names
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          {
+            echo "IMAGE=ghcr.io/$owner/logagent"
+            echo "CHART_REPO=oci://ghcr.io/$owner/charts"
+            echo "CHART_NAME=ghcr.io/$owner/charts/logagent"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.revision }}
+          persist-credentials: false
+      - name: Version
+        id: version
+        env:
+          CREATED: ${{ needs.release-please.outputs.release_created }}
+          RELEASE_VERSION: ${{ needs.release-please.outputs.version }}
+          SHA: ${{ needs.release-please.outputs.revision }}
+        run: |
+          # A release's version, or (edge) the release it follows, -dev, and
+          # the commit: what `make` would call it, plus where it came from.
+          if [ "$CREATED" = true ]; then
+            v=$RELEASE_VERSION
+          else
+            v="$(sed -nE 's/^ *"\.": *"([^"]+)".*/\1/p' .release-please-manifest.json)-dev-${SHA::7}"
+          fi
+          echo "version=$v" | tee -a "$GITHUB_OUTPUT"
+          echo "short-sha=${SHA::7}" | tee -a "$GITHUB_OUTPUT"
+          # The commit time, not the build time, for reproducible images.
+          epoch=$(git log -1 --format=%ct)
+          echo "epoch=$epoch" | tee -a "$GITHUB_OUTPUT"
+          echo "created=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$GITHUB_OUTPUT"
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        id: meta
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          # The commit built is release-please's `revision`, not necessarily
+          # github.sha (the action's default for type=sha and the revision
+          # label): edge only moves when the build is the head of main.
+          tags: |
+            type=raw,value=edge,enable=${{ github.event_name == 'push' && needs.release-please.outputs.revision == github.sha }}
+            type=raw,value=sha-${{ steps.version.outputs.short-sha }},enable=${{ github.event_name == 'push' }}
+            type=semver,pattern={{version}},value=${{ needs.release-please.outputs.tag_name }},enable=${{ needs.release-please.outputs.release_created == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.release-please.outputs.tag_name }},enable=${{ needs.release-please.outputs.release_created == 'true' }}
+            type=semver,pattern={{major}},value=${{ needs.release-please.outputs.tag_name }},enable=${{ needs.release-please.outputs.release_created == 'true' && !startsWith(needs.release-please.outputs.tag_name, 'v0.') }}
+            type=raw,value=latest,enable=${{ needs.release-please.outputs.release_created == 'true' }}
+          # Override the action's defaults: created is the commit time (the
+          # default is the build time), revision the commit built (the default
+          # is github.sha), version matches `logagent -V`, and
+          # description/licenses don't depend on the repository settings.
+          labels: |
+            org.opencontainers.image.created=${{ steps.version.outputs.created }}
+            org.opencontainers.image.revision=${{ needs.release-please.outputs.revision }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.description=A Kubernetes log agent in C: one static binary, run as a DaemonSet
+            org.opencontainers.image.licenses=MIT AND (Apache-2.0 OR GPL-2.0-or-later)
+          annotations: |
+            org.opencontainers.image.created=${{ steps.version.outputs.created }}
+            org.opencontainers.image.revision=${{ needs.release-please.outputs.revision }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.description=A Kubernetes log agent in C: one static binary, run as a DaemonSet
+            org.opencontainers.image.licenses=MIT AND (Apache-2.0 OR GPL-2.0-or-later)
+      # cache-binary off: no cache in this publishing job (see the header).
+      # BuildKit and binfmt pinned by digest (the same as CI's).
+      - uses: ./.github/actions/pins
+        id: pins
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: ${{ steps.pins.outputs.binfmt }}
+          cache-image: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
+          driver-opts: image=${{ steps.pins.outputs.buildkit }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # No cache-from/cache-to here (cache poisoning): see the header.
+      # SOURCE_DATE_EPOCH (buildx passes it as a build arg) fixes the config
+      # and history timestamps, and rewrite-timestamp clamps the layer's file
+      # times to it: the per-platform image manifests are reproducible from
+      # the commit and the toolchain.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.version.outputs.epoch }}
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            TOOLCHAIN=${{ needs.toolchain.outputs.image }}
+            VERSION=${{ steps.version.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          outputs: type=image,push=true,rewrite-timestamp=true
+          provenance: mode=max
+          sbom: true
+          no-cache: true
+          pull: true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the image by digest (keyless, index and platform images)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes --recursive "$IMAGE@$DIGEST"
+      - name: Build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  # Pushes the chart package from the assets job (the same bytes as the
+  # release asset, checked against the signed checksums.txt) to GHCR as an
+  # OCI artifact with the pinned helm, then signs and attests it by digest.
+  chart:
+    name: Helm chart (OCI)
+    needs: [release-please, assets]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+      id-token: write # keyless signing (Sigstore) and attestations
+      attestations: write # store the build provenance attestation
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Registry names
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          {
+            echo "IMAGE=ghcr.io/$owner/logagent"
+            echo "CHART_REPO=oci://ghcr.io/$owner/charts"
+            echo "CHART_NAME=ghcr.io/$owner/charts/logagent"
+          } >> "$GITHUB_ENV"
+      # For the pinned helm (tools/go.mod); no cache (see the header).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.revision }}
+          persist-credentials: false
+      - uses: ./.github/actions/pins
+        id: pins
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.pins.outputs.go-version }}
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-chart
+          path: dist
+      - name: Verify the chart package
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.release-please.outputs.version }}
+        run: grep "  logagent-$VERSION.tgz\$" checksums.txt | sha256sum -c -
+      - name: Push to GHCR
+        id: push
+        env:
+          VERSION: ${{ needs.release-please.outputs.version }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          HELM_CONFIG_HOME: ${{ runner.temp }}/helm-config
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | scripts/tool helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          # errexit would end the step at a failed assignment without
+          # showing helm's error: print it first.
+          if ! out=$(scripts/tool helm push "dist/logagent-$VERSION.tgz" "$CHART_REPO" 2>&1); then
+            echo "$out"
+            echo "::error::helm push failed"
+            exit 1
+          fi
+          echo "$out"
+          scripts/tool helm registry logout ghcr.io
+          digest=$(sed -nE 's/^Digest: (sha256:[0-9a-f]{64})$/\1/p' <<< "$out")
+          [ -n "$digest" ] || { echo "::error::no digest in the helm push output"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the chart by digest (keyless)
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | cosign login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          cosign sign --yes "$CHART_NAME@$DIGEST"
+      - name: Build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.CHART_NAME }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  # Last step of a release: un-draft it once binaries, image and chart are
+  # published.
+  publish-release:
+    name: Publish the GitHub release
+    needs: [release-please, assets, image, chart]
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # publish (un-draft) the release
+    steps:
+      - name: Registry names
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          {
+            echo "IMAGE=ghcr.io/$owner/logagent"
+            echo "CHART_REPO=oci://ghcr.io/$owner/charts"
+            echo "CHART_NAME=ghcr.io/$owner/charts/logagent"
+          } >> "$GITHUB_ENV"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
+          CHART_DIGEST: ${{ needs.chart.outputs.digest }}
+        run: |
+          notes=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+          fence='```'
+          {
+            printf '%s\n\n### Container image\n\n%s\n' "$notes" "$fence"
+            printf '%s:%s\n%s@%s\n' "$IMAGE" "${TAG#v}" "$IMAGE" "$IMAGE_DIGEST"
+            printf '%s\n\n### Helm chart\n\n%s\n' "$fence" "$fence"
+            printf 'helm install logagent %s/logagent --version %s --namespace logagent --create-namespace\n' "$CHART_REPO" "${TAG#v}"
+            printf '# %s@%s\n' "$CHART_NAME" "$CHART_DIGEST"
+            printf '%s\n\nVerify signatures and provenance: see docs/repository-setup.md, "Verifying releases".\n' "$fence"
+          } > notes.md
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md --draft=false --latest

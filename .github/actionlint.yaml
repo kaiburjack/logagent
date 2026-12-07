@@ -1,0 +1,6 @@
+# actionlint (tools/go.mod) 1.7.12 predates the ubuntu-26.04 GitHub-hosted
+# runner labels; declare them so the runner-label check accepts them.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - ubuntu-26.04-arm

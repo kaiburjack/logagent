@@ -1,0 +1,35 @@
+name: Cache
+description: >-
+  actions/cache that only saves when `save` is 'true' (pushes to main and
+  scheduled runs) and only restores otherwise (pull requests and the merge
+  queue), so PR runs cannot evict main's entries. Saving is skipped on an
+  exact key hit. Use it from a job's steps only: nested in another composite
+  action, its save (a post step) gets no inputs and silently does nothing.
+inputs:
+  path:
+    description: Paths to cache (newline separated)
+    required: true
+  key:
+    description: Cache key
+    required: true
+  restore-prefix:
+    description: Fallback key prefixes (newline separated) for a restore without an exact hit; the newest match wins
+    default: ""
+  save:
+    description: "'true' to save the cache at the end of the job"
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - if: inputs.save == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
+        restore-keys: ${{ inputs.restore-prefix }}
+    - if: inputs.save != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
+        restore-keys: ${{ inputs.restore-prefix }}

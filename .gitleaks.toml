@@ -1,0 +1,25 @@
+# gitleaks (https://github.com/gitleaks/gitleaks): the repository-wide secret
+# scan of the Lint workflow, over the whole git history. The built-in rules
+# apply; each allowlist below covers one documented group of false positives,
+# the rules that fire on it and the files it lives in (all conditions must
+# hold). For a new false positive, add the narrowest entry that covers it.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Redaction fixtures: made-up credentials in every shape the agent masks (AWS keys, GCP keys, JWTs, PEM blocks), which the tests and fuzz seeds feed it and check come out masked"
+condition = "AND"
+targetRules = ["aws-access-token", "gcp-api-key", "jwt", "private-key", "generic-api-key"]
+paths = ['''^tests/(unit/test_redact|fuzz/fuzz_redact|integration/main)\.c$''']
+
+[[allowlists]]
+description = "The dev cluster's secret generator: a pod that logs made-up credentials for the agent to mask, the redaction demo"
+condition = "AND"
+targetRules = ["private-key", "generic-api-key", "aws-access-token", "gcp-api-key", "jwt"]
+paths = ['''^deploy/dev/secretgen\.yaml$''']
+
+[[allowlists]]
+description = "Vendored Mbed TLS: the PEM header and footer strings its parser looks for, not keys"
+condition = "AND"
+targetRules = ["private-key"]
+paths = ['''^third_party/mbedtls/''']

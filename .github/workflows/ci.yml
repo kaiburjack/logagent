@@ -1,0 +1,516 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+env:
+  # Only pushes to main write caches; pull requests and the merge queue read
+  # them. Otherwise every PR run would save superseded entries that evict
+  # main's useful ones under the repository's 10 GB cache limit.
+  SAVE_CACHE: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+
+# Every C job runs in the toolchain image (toolchain.yml): the compilers,
+# analyzers and sysroots a developer builds with, so a result here is a
+# result there. Its jobs need only `make`; the targets are the Makefile's.
+# The image is named by digest (toolchain.yml's output), which zizmor cannot
+# see in an expression: hence its ignore comments on `container.image`.
+
+jobs:
+  # Which areas a pull request touches; pushes and the merge queue run all.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read # list the PR's changed files
+    outputs:
+      c: ${{ github.event_name != 'pull_request' || steps.filter.outputs.c == 'true' }}
+      image: ${{ github.event_name != 'pull_request' || steps.filter.outputs.image == 'true' }}
+      chart: ${{ github.event_name != 'pull_request' || steps.filter.outputs.chart == 'true' }}
+      toolchain: ${{ github.event_name != 'pull_request' || steps.filter.outputs.toolchain == 'true' }}
+    steps:
+      # The C jobs read the sources and tests, the vendored libraries, the
+      # Makefile and what it reads (the analyzers' settings, the version
+      # from release-please's manifest), and the toolchain they run in. The
+      # images build all of that; the chart's kind test runs the image.
+      - if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            all: &all
+              - .github/workflows/ci.yml
+              - .github/workflows/toolchain.yml
+              - .github/actions/**
+            toolchain: &toolchain
+              - deploy/dev/toolchain/**
+            c: &c
+              - *all
+              - *toolchain
+              - src/**
+              - tests/**
+              - third_party/**
+              - Makefile
+              - .clang-tidy
+              - .cppcheck-suppressions
+              - .release-please-manifest.json
+              - scripts/leakdrill.sh
+            image: &image
+              - *c
+              - Containerfile
+              - Containerfile.glibc
+              - .dockerignore
+              - tools/images.Dockerfile # BuildKit, binfmt, Trivy
+            chart:
+              - *image
+              - charts/**
+              - .kube-linter.yaml
+              - tools/**
+              - scripts/chart-lint.sh
+              - scripts/chart-smoke.sh
+              - scripts/tool
+
+  # The image every job below runs in. A push to main publishes it when this
+  # commit's toolchain is new (hours, once); everything else looks it up.
+  toolchain:
+    name: Toolchain
+    needs: changes
+    if: needs.changes.outputs.c == 'true' || needs.changes.outputs.image == 'true' || needs.changes.outputs.chart == 'true'
+    uses: ./.github/workflows/toolchain.yml
+    with:
+      publish: ${{ github.event_name == 'push' }}
+    permissions:
+      contents: read
+      packages: write # toolchain.yml pushes only on main; a fork's token cannot
+
+  # A pull request that changes the toolchain: its image built as a check,
+  # beside the jobs, which run in the base commit's (see toolchain.yml).
+  toolchain-check:
+    name: Toolchain (check)
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.toolchain == 'true'
+    uses: ./.github/workflows/toolchain.yml
+    with:
+      check: true
+    permissions:
+      contents: read
+      packages: write # declared by toolchain.yml's build job; a check never pushes
+
+  # The agent, natively on each architecture: the development build with its
+  # unit, integration and smoke tests, then the static musl release binary
+  # with its own unit tests and the integration suite run against it.
+  build:
+    name: Build and test (${{ matrix.arch }})
+    needs: [changes, toolchain]
+    if: needs.changes.outputs.c == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read # pull the toolchain image
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    container:
+      image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+      options: --ulimit nofile=4096:4096
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: make -j"$(nproc)"
+      - name: Unit tests
+        run: make test
+      - name: Integration tests
+        if: success() || failure()
+        run: make itest
+      - name: Smoke test
+        if: success() || failure()
+        run: sh tests/smoke.sh ./build/logagent
+      - name: Static release binary, its unit tests and the integration suite against it
+        if: success() || failure()
+        run: |
+          make -j"$(nproc)" "static-$ARCH" "test-$ARCH"
+          ./build/itest "build/$ARCH/logagent"
+          "build/$ARCH/logagent" -V
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logagent-linux-${{ matrix.arch }}
+          path: build/${{ matrix.arch }}/logagent
+          if-no-files-found: error
+          retention-days: 7
+
+  # AddressSanitizer and UBSan over the unit and integration suites.
+  sanitizers:
+    name: ASan and UBSan (${{ matrix.arch }})
+    needs: [changes, toolchain]
+    if: needs.changes.outputs.c == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read # pull the toolchain image
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    container:
+      image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+      options: --ulimit nofile=4096:4096
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: make -j"$(nproc)" ASAN=1 build-asan/logagent build-asan/unit_tests build-asan/itest
+      - name: Unit tests
+        run: make ASAN=1 test
+      - name: Integration tests
+        if: success() || failure()
+        run: make ASAN=1 itest
+
+  # GCC's analyzer, clang's, cppcheck and clang-tidy, each with findings as
+  # errors (`make analyze`).
+  analyze:
+    name: Static analysis
+    needs: [changes, toolchain]
+    if: needs.changes.outputs.c == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read # pull the toolchain image
+    container:
+      image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: make analyze
+        run: make analyze
+
+  # The unit tests under memcheck, every leak kind and descriptor counted,
+  # and the lifecycle drill: one agent under valgrind through configuration
+  # changes (scripts/leakdrill.sh).
+  memcheck:
+    name: Valgrind
+    needs: [changes, toolchain]
+    if: needs.changes.outputs.c == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read # pull the toolchain image
+    container:
+      image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+      options: --ulimit nofile=4096:4096
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: make -j"$(nproc)" all build/unit_tests
+      - name: Unit tests under memcheck
+        run: make valgrind
+      - name: Lifecycle drill
+        if: success() || failure()
+        run: make leakdrill
+
+  # The builds with a part left out, which the Makefile supports and nothing
+  # else would compile: without TLS, and without HTTP/2 (and so gRPC).
+  variants:
+    name: Build variants (TLS=0, H2=0)
+    needs: [changes, toolchain]
+    if: needs.changes.outputs.c == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read # pull the toolchain image
+    container:
+      image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+      options: --ulimit nofile=4096:4096
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Without TLS
+        run: |
+          make -j"$(nproc)" TLS=0
+          make TLS=0 test
+      - name: Without HTTP/2
+        if: success() || failure()
+        run: make -j"$(nproc)" test-noh2
+
+  # The fuzz targets: every input in tests/fuzz/regressions replayed, then a
+  # short run each from the corpus that main's runs have grown (cached; a run
+  # that finds something is not saved). A finding is uploaded: libFuzzer
+  # writes it beside the corpus (-artifact_prefix).
+  fuzz:
+    name: Fuzz
+    needs: [changes, toolchain]
+    if: needs.changes.outputs.c == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read # pull the toolchain image
+    container:
+      image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/cache
+        with:
+          path: tests/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-prefix: fuzz-corpus-
+          save: ${{ env.SAVE_CACHE }}
+      - name: Build the fuzz targets
+        run: make -j"$(nproc)" fuzz-build
+      - name: Replay the regressions and the corpus
+        run: make fuzz-regress
+      - name: Fuzz (10 s a target)
+        run: make fuzz FUZZ_SECONDS=10
+      - name: Upload what a crash left
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes
+          path: |
+            tests/fuzz/corpus/*/crash-*
+            tests/fuzz/corpus/*/leak-*
+            tests/fuzz/corpus/*/timeout-*
+            tests/fuzz/corpus/*/oom-*
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The two images, natively per architecture: Containerfile (static musl,
+  # FROM scratch) and Containerfile.glibc (distroless). Each must run, check
+  # a configuration, and the glibc one pass Trivy (the scratch image holds
+  # one binary and nothing a scanner knows).
+  image:
+    name: Images (${{ matrix.arch }})
+    needs: [changes, toolchain]
+    if: needs.changes.outputs.image == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read # the build pulls the toolchain image
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pins
+        id: pins
+      - name: Log in to ghcr.io (the toolchain image)
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ steps.pins.outputs.buildkit }}
+      - name: Build (scratch, static musl)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            TOOLCHAIN=${{ needs.toolchain.outputs.image }}
+            VERSION=0.0.0-ci
+          tags: logagent:ci
+          load: true
+          push: false
+      - name: Build (distroless, glibc)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile.glibc
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            TOOLCHAIN=${{ needs.toolchain.outputs.image }}
+            VERSION=0.0.0-ci
+          tags: logagent:ci-glibc
+          load: true
+          push: false
+      - name: The images run and check a configuration
+        run: |
+          printf '%s\n' \
+            'sinks:' \
+            '  - { name: out, type: stdout }' \
+            'routes:' \
+            '  - { match: {}, sinks: [out] }' > "$RUNNER_TEMP/config.yaml"
+          for image in logagent:ci logagent:ci-glibc; do
+            got=$(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges "$image" -V)
+            echo "$image: $got"
+            test "$got" = "0.0.0-ci"
+            docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+              -v "$RUNNER_TEMP/config.yaml:/etc/logagent/config.yaml:ro" "$image" -t -c /etc/logagent/config.yaml
+          done
+          docker image ls logagent
+      # The action's own caches (DB, binary) would also save on pull requests.
+      - name: Trivy DB cache key (one per day)
+        id: trivy-day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/cache
+        with:
+          path: .cache/trivy
+          key: trivy-db-${{ runner.arch }}-${{ steps.trivy-day.outputs.day }}
+          restore-prefix: trivy-db-${{ runner.arch }}-
+          save: ${{ env.SAVE_CACHE }}
+      - name: Trivy (glibc image; HIGH/CRITICAL with a fix available)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          cache: false # see above
+          version: v${{ steps.pins.outputs.trivy-version }} # the image tag has no v
+          scan-type: image
+          image-ref: logagent:ci-glibc
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  # The Helm chart: scripts/chart-lint.sh (helm lint, kubeconform for three
+  # Kubernetes minors, kube-linter, helm-unittest, helm-docs, and every
+  # configuration the chart renders checked by the agent itself), then a kind
+  # install of the image built here with scripts/chart-smoke.sh, with pod
+  # metadata from the apiserver and then from the control plane: the pods
+  # come up, helm test passes, a pod's line arrives with its app label, and
+  # an upgrade to a new chart version alone rolls no pod. kind and kubectl
+  # are the runner's.
+  chart:
+    name: Helm chart (lint, unit tests, kind install)
+    needs: [changes, toolchain]
+    if: needs.changes.outputs.chart == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: read # the build pulls the toolchain image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          save-cache: ${{ env.SAVE_CACHE }}
+      - uses: ./.github/actions/pins
+        id: pins
+      - name: Log in to ghcr.io (the toolchain image)
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ steps.pins.outputs.buildkit }}
+      - name: Build the image (linux/amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          build-args: |
+            TOOLCHAIN=${{ needs.toolchain.outputs.image }}
+            VERSION=0.0.0-ci
+          tags: logagent:ci
+          load: true
+          push: false
+      # Schemas, pinned by commit in scripts/chart-lint.sh. The rendered
+      # configurations are checked by the image's own `-t`.
+      - uses: ./.github/actions/cache
+        with:
+          path: ~/.cache/kubeconform
+          key: kubeconform-${{ hashFiles('scripts/chart-lint.sh') }}
+          save: ${{ env.SAVE_CACHE }}
+      - name: Lint and unit-test the chart
+        env:
+          LOGAGENT_IMAGE: logagent:ci
+        run: KUBECONFORM_CACHE=~/.cache/kubeconform scripts/chart-lint.sh
+      - name: kind cluster with the image
+        run: |
+          kind create cluster --name logagent-ci --wait 3m
+          kind load docker-image logagent:ci --name logagent-ci
+          kubectl get nodes -o wide
+      - name: Install, helm test, a log line delivered, an upgrade (apiserver, then control plane)
+        run: |
+          for values in charts/logagent/ci/kind-values.yaml charts/logagent/ci/kind-controlplane-values.yaml; do
+            scripts/chart-smoke.sh "$values" --set image.repository=logagent --set image.tag=ci --set image.pullPolicy=Never
+          done
+      - name: kind logs
+        if: ${{ failure() }}
+        run: kind export logs "$RUNNER_TEMP/kind-logs" --name logagent-ci
+      - name: Upload kind logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kind-logs
+          path: ${{ runner.temp }}/kind-logs/
+          retention-days: 14
+
+  # The one check to require in branch protection: green when every job above
+  # succeeded or was skipped because its area did not change.
+  ci-ok:
+    name: ci-ok
+    if: ${{ always() }}
+    needs: [changes, toolchain, toolchain-check, build, sanitizers, analyze, memcheck, variants, fuzz, image, chart]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: A job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

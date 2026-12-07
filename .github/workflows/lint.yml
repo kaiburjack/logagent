@@ -1,0 +1,150 @@
+name: Lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+env:
+  # Only pushes to main write caches; PRs and the merge queue read them.
+  SAVE_CACHE: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+
+jobs:
+  # Workflow security audit. PRs and the merge queue get inline annotations;
+  # main uploads SARIF to code scanning (needs security-events: write).
+  zizmor:
+    name: zizmor
+    if: github.event_name != 'push'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pins
+        id: pins
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: ${{ steps.pins.outputs.zizmor-version }}
+          persona: pedantic
+          advanced-security: false
+          annotations: true
+
+  zizmor-sarif:
+    name: zizmor (code scanning)
+    if: github.event_name == 'push'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write # upload the SARIF report to code scanning
+      actions: read # the upload reads the workflow run (private repositories)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pins
+        id: pins
+      # Private repositories without GitHub Code Security have no code
+      # scanning: there zizmor reports as annotations instead (findings
+      # still fail the job). Any other API answer takes the upload path.
+      - name: Code scanning available?
+        id: code-scanning
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          enabled=true
+          if ! out=$(gh api "repos/$GITHUB_REPOSITORY/code-scanning/alerts?per_page=1" 2>&1); then
+            if grep -qE 'Code scanning is not enabled|Advanced Security must be enabled' <<<"$out"; then
+              enabled=false
+              echo "::notice::Code scanning is not enabled for this repository: zizmor reports as annotations"
+            fi
+          fi
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+      - if: steps.code-scanning.outputs.enabled == 'true'
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: ${{ steps.pins.outputs.zizmor-version }}
+          persona: pedantic
+          advanced-security: true
+      - if: steps.code-scanning.outputs.enabled != 'true'
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: ${{ steps.pins.outputs.zizmor-version }}
+          persona: pedantic
+          advanced-security: false
+          annotations: true
+
+  # Every check runs even when an earlier one failed, to report all findings.
+  lint:
+    name: actionlint, shellcheck, hadolint, yamllint, version sync, gitleaks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # gitleaks scans the whole history
+      # Go for the tools in tools/go.mod (actionlint, gitleaks), which
+      # scripts/tool builds and runs.
+      - uses: ./.github/actions/setup
+        with:
+          save-cache: ${{ env.SAVE_CACHE }}
+      - uses: ./.github/actions/pins
+        id: pins
+      # With the runner's shellcheck for the run: scripts.
+      - name: actionlint
+        run: scripts/tool actionlint -color
+      # Warnings and errors. The style and info findings below that are
+      # nearly all SC2086 in the drills and tools/perf/, whose flag lists
+      # and PID lists are split on purpose.
+      - name: shellcheck
+        if: success() || failure()
+        run: git ls-files -z -- '*.sh' scripts/tool | xargs -0 --no-run-if-empty shellcheck --severity=warning
+      - name: hadolint
+        if: success() || failure()
+        env:
+          HADOLINT: ${{ steps.pins.outputs.hadolint }}
+        run: |
+          git ls-files -z -- '*Containerfile*' '*Dockerfile' | xargs -0 --no-run-if-empty \
+            docker run --rm --network none -v "$PWD:/src:ro" -w /src "$HADOLINT" hadolint
+      - name: yamllint
+        if: success() || failure()
+        run: yamllint --strict --format github .
+      # Versions pinned in more than one place must agree.
+      - name: Version pins in sync
+        if: success() || failure()
+        run: scripts/check-version-sync.sh
+      # Secrets in any commit (.gitleaks.toml: built-in rules plus the
+      # documented allowlists).
+      - name: gitleaks (full history)
+        if: success() || failure()
+        run: scripts/tool gitleaks git --no-banner --redact --verbose .
+
+  # The check to require in branch protection.
+  lint-ok:
+    name: lint-ok
+    if: ${{ always() }}
+    needs: [zizmor, zizmor-sarif, lint]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: A job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

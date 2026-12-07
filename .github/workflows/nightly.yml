@@ -1,0 +1,170 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "41 2 * * *" # daily, 02:41 UTC
+  workflow_dispatch:
+    inputs:
+      fuzz-seconds:
+        description: "Fuzzing time per target (seconds)"
+        default: "300"
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+# What a pull request has no time for: each fuzz target for minutes instead
+# of CI's ten seconds, from a corpus that grows night after night; the
+# integration suite under the sanitizers several times over, for what only
+# shows up now and then; and Trivy over the tree. The C jobs run in the
+# toolchain image, as in CI (ci.yml); scheduled and manual runs run on main
+# and save their caches.
+
+jobs:
+  toolchain:
+    name: Toolchain
+    uses: ./.github/workflows/toolchain.yml
+    permissions:
+      contents: read
+      packages: write # declared by toolchain.yml's build job; without `publish` it never pushes
+
+  fuzz-targets:
+    name: List fuzz targets
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # tests/fuzz/fuzz_<target>.c, as the Makefile's FUZZ_SRC (fuzz_sink.c
+      # is shared code, not a target).
+      - name: Every tests/fuzz/fuzz_*.c
+        id: list
+        run: |
+          matrix=$(find tests/fuzz -maxdepth 1 -name 'fuzz_*.c' ! -name fuzz_sink.c \
+            | sed -E 's|.*/fuzz_(.*)\.c$|\1|' | sort \
+            | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "$matrix" | jq .
+          [ "$(jq length <<< "$matrix")" -gt 0 ] || { echo "::error::no fuzz targets found"; exit 1; }
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: [toolchain, fuzz-targets]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read # pull the toolchain image
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.fuzz-targets.outputs.matrix) }}
+    container:
+      image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    env:
+      TARGET: ${{ matrix.target }}
+      FUZZ_SECONDS: ${{ inputs.fuzz-seconds || '300' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Rolling, per target: each night starts from the last night's corpus.
+      # A prefix of its own, so CI's restore (fuzz-corpus-) never picks one.
+      - uses: ./.github/actions/cache
+        with:
+          path: tests/fuzz/corpus/${{ matrix.target }}
+          key: nightly-fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-prefix: nightly-fuzz-corpus-${{ matrix.target }}-
+          save: "true"
+      - name: Build the fuzz targets
+        run: make -j"$(nproc)" fuzz-build
+      - name: Fuzz
+        run: make fuzz FUZZ_TARGET="$TARGET" FUZZ_SECONDS="$FUZZ_SECONDS"
+      # A find is a corpus entry that reproduces it: commit it to
+      # tests/fuzz/regressions/<target>/ with the fix (Makefile, "fuzz").
+      - name: Upload what a crash left
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes-${{ matrix.target }}
+          path: |
+            tests/fuzz/corpus/${{ matrix.target }}/crash-*
+            tests/fuzz/corpus/${{ matrix.target }}/leak-*
+            tests/fuzz/corpus/${{ matrix.target }}/timeout-*
+            tests/fuzz/corpus/${{ matrix.target }}/oom-*
+          if-no-files-found: ignore
+          retention-days: 30
+
+  sanitizers-repeat:
+    name: Integration tests under ASan and UBSan, 3x (${{ matrix.arch }})
+    needs: toolchain
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read # pull the toolchain image
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    container:
+      image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+      options: --ulimit nofile=4096:4096
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: make -j"$(nproc)" ASAN=1 build-asan/logagent build-asan/itest
+      - name: Integration tests, three runs
+        run: |
+          for run in 1 2 3; do
+            echo "::group::run $run"
+            make ASAN=1 itest
+            echo "::endgroup::"
+          done
+
+  trivy:
+    name: Trivy (Containerfiles, chart, secrets)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pins
+        id: pins
+      # trivy.yaml scopes the scan to what ships and fails on HIGH and
+      # CRITICAL (vulnerabilities with a fix available).
+      - name: Filesystem
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v${{ steps.pins.outputs.trivy-version }} # the image tag has no v
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: HIGH,CRITICAL

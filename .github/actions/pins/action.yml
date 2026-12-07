@@ -1,0 +1,41 @@
+name: Pins
+description: >-
+  Images and tool versions from tools/images.Dockerfile, where Dependabot
+  keeps them up to date, and the Go version of tools/go.mod. Fails when one
+  is missing, so nothing ever falls back to "latest".
+outputs:
+  go-version:
+    description: Go version for the CI tools in tools/go.mod (its `go` line)
+    value: ${{ steps.read.outputs.go-version }}
+  buildkit:
+    description: BuildKit image (tag and digest) for docker/setup-buildx-action
+    value: ${{ steps.read.outputs.buildkit }}
+  binfmt:
+    description: binfmt image (tag and digest) for docker/setup-qemu-action
+    value: ${{ steps.read.outputs.binfmt }}
+  hadolint:
+    description: hadolint image (tag and digest)
+    value: ${{ steps.read.outputs.hadolint }}
+  trivy-version:
+    description: Trivy version for aquasecurity/trivy-action
+    value: ${{ steps.read.outputs.trivy-version }}
+  zizmor-version:
+    description: zizmor version for zizmorcore/zizmor-action
+    value: ${{ steps.read.outputs.zizmor-version }}
+runs:
+  using: composite
+  steps:
+    # Every `FROM <image>:<tag>[@<digest>] AS <name>` line becomes the outputs
+    # <name> (the image reference) and <name>-version (the tag).
+    - id: read
+      shell: bash
+      run: |
+        pins=$(
+          sed -nE 's/^FROM (([^ @]+):([^ :@]+)(@sha256:[0-9a-f]{64})?) AS ([a-z-]+)$/\5=\1\n\5-version=\3/p' tools/images.Dockerfile
+          sed -nE 's/^go ([0-9.]+)$/go-version=\1/p' tools/go.mod
+        )
+        echo "$pins"
+        for name in go-version buildkit binfmt hadolint trivy-version zizmor-version; do
+          grep -qE "^$name=.+" <<< "$pins" || { echo "::error::pins: $name not found (tools/images.Dockerfile, tools/go.mod)"; exit 1; }
+        done
+        echo "$pins" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,93 @@
+# Dependabot version updates. Commit messages are Conventional Commits, so
+# release-please picks them up: what ships in the image as fix(deps) (a
+# patch release), tooling as chore(deps) (no release). Every ecosystem waits
+# a cooldown before proposing a new version, so a compromised release has
+# time to be caught and yanked upstream. Groups take minor and patch updates
+# only: a major gets a PR of its own (and a review, see
+# dependabot-auto-merge.yml), instead of riding along with routine bumps.
+#
+# Not covered, and updated by hand:
+#   - the toolchain image (deploy/dev/toolchain/Containerfile): its compilers
+#     follow their branch heads, pinned by commit, and any change to it, a
+#     base image digest included, rebuilds LLVM and GCC from source (hours);
+#     it moves when the compilers do
+#   - the vendored libraries in third_party/ (Mbed TLS, nghttp2, musl's
+#     licence text), which no ecosystem tracks
+#   - the kubeconform schema commits in scripts/chart-lint.sh (bumped with a
+#     new Kubernetes minor)
+#   - the tools preinstalled on the runner image (kind, kubectl, jq), which
+#     GitHub updates
+version: 2
+
+updates:
+  # CI tools, run with scripts/tool (tools/kube-linter has its own module):
+  # never shipped, hence chore(deps).
+  - package-ecosystem: gomod
+    directories: [/tools, /tools/*]
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      go-tools:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # Workflows and the composite actions in .github/actions/.
+  - package-ecosystem: github-actions
+    directories: [/, /.github/actions/*]
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      github-actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # The base of the glibc image (distroless), which ships in it, hence
+  # fix(deps). The static image is FROM scratch; both build stages run in the
+  # toolchain image, named by a build argument.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: fix
+      include: scope
+    groups:
+      docker-base-images:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # tools/images.Dockerfile: the images CI runs (BuildKit, binfmt, hadolint)
+  # and the versions of the tools that actions download (Trivy, zizmor); and
+  # the chart's `helm test` image (test.image in charts/logagent/values.yaml:
+  # Dependabot's docker parser reads values*.yaml image maps and rewrites
+  # `tag: X@sha256:...`, tag and digest together).
+  - package-ecosystem: docker
+    directories: [/tools, /charts/logagent]
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      tool-images:
+        patterns: ["*"]
+        update-types: [minor, patch]

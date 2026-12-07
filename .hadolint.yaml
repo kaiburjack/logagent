@@ -1,0 +1,11 @@
+# hadolint (https://github.com/hadolint/hadolint), run by the Lint workflow
+# over every Containerfile and Dockerfile. Exceptions for one instruction are
+# `# hadolint ignore=` comments beside it, with the reason.
+ignored:
+  # Version pins for distribution packages (apt-get, apk, dnf). The base
+  # images are pinned by digest; their packages come from the distribution's
+  # current point release, whose mirrors drop a superseded version, so an
+  # exact pin would break the build rather than reproduce it.
+  - DL3008
+  - DL3018
+  - DL3041

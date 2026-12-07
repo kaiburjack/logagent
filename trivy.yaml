@@ -1,0 +1,24 @@
+# Trivy (https://trivy.dev/latest/docs/references/configuration/config-file/).
+# trivy-action and the trivy CLI load this file from the repository root, so
+# it applies to every scan; the CI image scan and the nightly scan set their
+# own scanners and severities explicitly.
+#
+# What is scanned is what ships: the Containerfiles and the Helm chart, and
+# the rest of the tree for secrets (gitleaks covers the history). The agent
+# is C with its libraries vendored in third_party/, which Trivy has no
+# package metadata for.
+scan:
+  skip-dirs:
+    - .cache # Trivy's own database, in CI (trivy-action's cache-dir)
+    - build # the developer's build trees (ignored by git)
+    - build-asan
+    - tools # CI tools (tools/go.mod, tools/kube-linter), never shipped; and
+            # tools/perf: benchmark harnesses and their data
+    # The development and test rigs: the demo applications, third-party
+    # backends and monitoring they log into, and the toolchain image. What
+    # users deploy is the chart.
+    - deploy
+severity: [HIGH, CRITICAL]
+exit-code: 1
+vulnerability:
+  ignore-unfixed: true

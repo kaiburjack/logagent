@@ -1,0 +1,60 @@
+name: Bug report
+description: Something in logagent (the agent, the control plane, the image or the Helm chart) does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report! **Security vulnerabilities do not belong here**: report them
+        privately via [Security → Report a vulnerability](https://github.com/kaiburjack/logagent/security/advisories/new).
+        Never paste credentials, tokens, sink passwords or log lines with personal data into an issue.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Agent (tailing, parsing, enrichment)
+        - Sink (Loki, Elasticsearch, Cloud Logging, OTLP, stdout)
+        - Control plane (LogConfigs, overrides, web interface)
+        - Container image
+        - Helm chart
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `logagent -V`, or the image tag/digest, and the chart version if you use it.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The configuration (credentials removed) and, for a parsing problem, a sample of the log lines.
+      placeholder: |
+        1. Configure a loki sink with ...
+        2. A pod logs ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Kubernetes version and distribution, container runtime, node OS and architecture, the sink's server and version.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Agent log and metrics
+      description: The agent's own log lines around the problem, and relevant `/metrics` samples (remove anything sensitive).
+      render: text
