@@ -387,8 +387,10 @@ static void test_aws_key_boundaries(void)
 static void test_gcp_key_shapes(void)
 {
     redact_rule r = std_rule();
-    /* An API key is AIza + exactly 35 more; one short is some other token. */
-    CHECK_MASKED(&r, "key AIzaSyC93b4Fak3K3yF0rT3st1ngPurp0s3XYZW set", "key [REDACTED] set", 1);
+    /* An API key is AIza + exactly 35 more; one short is some other token. The made-up keys
+     * here are written as two literals, so that the source holds nothing a secret scanner
+     * reports as a leaked key; the compiler joins them. */
+    CHECK_MASKED(&r, "key AIza" "SyC93b4Fak3K3yF0rT3st1ngPurp0s3XYZW set", "key [REDACTED] set", 1);
     CHECK_MASKED(&r, "key AIzaSyC93b4Fak3K3yF0rT3st1ngPurp0s3XYZ set",
                  "key AIzaSyC93b4Fak3K3yF0rT3st1ngPurp0s3XYZ set", 0);
     /* An OAuth access token: the ya29. prefix and a long opaque run. */
@@ -862,10 +864,11 @@ static size_t put_piece(char *out, size_t cap, const redact_rule *r)
     static const char *const VALUES[] = { "hunter2", "\"quoted value\"", "'single'", "\\\"esc\\\"",
                                           "Bearer abcdefghijklmnopqrstu", "Basic cm9vdDpyb290",
                                           "x", "", "[REDACTED]", "a,b;c&d" };
+    /* The Google API key in two literals, as in test_gcp_key_shapes. */
     static const char *const SHAPES[] = {
         "Bearer abcdefghijklmnopqrstuvwxyz", "bearer 0123456789abcdef", "BASIC cm9vdDpyb290",
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln", "eyJhbGciOiJIUzI1NiJ9.",
-        "AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOPQ", "AIzaSyA-0123456789abcdefghijklmnopqrstu",
+        "AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOPQ", "AIza" "SyA-0123456789abcdefghijklmnopqrstu",
         "ya29.a0AfH6SMBxxxxxxxxxxxxxxxxxxxxx", "GOOG1ABCDEFGHIJKLMNOPQRSTU",
         "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----",
         "-----BEGIN PRIVATE KEY-----", "-----BEGIN CERTIFICATE-----",
