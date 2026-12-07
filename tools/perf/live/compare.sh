@@ -59,13 +59,17 @@ for n in $NODES; do
 done
 la0=$(lines logagent); oc0=$(lines other)
 for n in $NODES; do
+  # shellcheck disable=SC2046 # PID lists, split on purpose
   sample $n $(cat $W/la.$n) > $W/la.a.$n
+  # shellcheck disable=SC2046 # PID lists, split on purpose
   sample $n $(cat $W/oc.$n) > $W/oc.a.$n
 done
 t0=$(date +%s)
 while [ $(($(date +%s) - t0)) -lt $SECS ]; do sleep 1; done
 for n in $NODES; do
+  # shellcheck disable=SC2046 # PID lists, split on purpose
   sample $n $(cat $W/la.$n) > $W/la.b.$n
+  # shellcheck disable=SC2046 # PID lists, split on purpose
   sample $n $(cat $W/oc.$n) > $W/oc.b.$n
 done
 la1=$(lines logagent); oc1=$(lines other)

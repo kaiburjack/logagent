@@ -68,7 +68,7 @@ get() {
 
 peak=0
 sent=0
-for i in $(seq 1 600); do
+for _ in $(seq 1 600); do
     m=$(curl -s "http://$ADDR/metrics" 2>/dev/null || true)
     sent=$(get 'logagent_sink_sent_total{sink="loki"}')
     rss=$(get 'logagent_resident_memory_bytes')

@@ -47,6 +47,10 @@ body=$(curl -sG "$LOKI/loki/api/v1/query_range" \
 
 # One python pass over the response, printing "key value" lines for the shell
 # to check, because the interesting properties are all about entry contents.
+# What it assigns:
+app_labelled='' has_info='' labelled='' n_entries='' n_streams='' n_traces=''
+orphan_traces='' trace_has_frames='' trace_joined='' trace_severity=''
+trace_starts_with_message=''
 eval "$(printf '%s' "$body" | python3 -c '
 import json, sys
 

@@ -25,14 +25,14 @@ export CLANG GCC CLANG_FLAGS GCC_FLAGS CPP_FLAGS OUT
 CHECKERS=alpha.core,alpha.deadcode,alpha.security,alpha.unix,optin.core,optin.portability,optin.taint
 
 # Clang: every file on its own, the way the analyze target runs it.
-ls src/*.c | xargs -P "$NPROC" -I{} sh -c '
+printf '%s\n' src/*.c | xargs -P "$NPROC" -I{} sh -c '
   eval "set -- $CLANG_FLAGS"
   "$CLANG" "$@" --analyze -Xanalyzer -analyzer-output=text \
     -Xanalyzer -analyzer-checker='"$CHECKERS"' "{}" -o /dev/null 2>&1' \
   | grep -E "^src/.*: warning: .*\[[a-zA-Z.]+\]$" | sort -u > $OUT/clang.txt
 
 # GCC: the taint checker alone, the others being the analyze target's.
-ls src/*.c | xargs -P "$NPROC" -I{} sh -c '
+printf '%s\n' src/*.c | xargs -P "$NPROC" -I{} sh -c '
   eval "set -- $CPP_FLAGS $GCC_FLAGS"
   "$GCC" "$@" -fanalyzer -fanalyzer-checker=taint -fdiagnostics-plain-output \
     -c -o /dev/null "{}" 2>&1' \
@@ -49,7 +49,7 @@ cppcheck --quiet --std=c2y --enable=all --inconclusive --addon=misc \
 # so a path from where bytes are read to where they are parsed is one path.
 CTU=$(pwd)/$OUT/ctu
 mkdir -p $CTU/ast
-ls src/*.c | xargs -P "$NPROC" -I{} sh -c '
+printf '%s\n' src/*.c | xargs -P "$NPROC" -I{} sh -c '
   eval "set -- $CLANG_FLAGS"
   "$CLANG" "$@" -emit-ast -o "'"$CTU"'/ast/$(basename {}).ast" "{}" 2>/dev/null'
 EXTDEF=$(dirname "$CLANG")/clang-extdef-mapping
@@ -57,7 +57,7 @@ for f in src/*.c; do
   eval "set -- $CLANG_FLAGS"
   "$EXTDEF" "$f" -- "$@" 2>/dev/null | sed "s| [^ ]*$| ast/$(basename $f).ast|"
 done | sort -u -k1,1 > $CTU/externalDefMap.txt
-ls src/*.c | xargs -P "$NPROC" -I{} sh -c '
+printf '%s\n' src/*.c | xargs -P "$NPROC" -I{} sh -c '
   eval "set -- $CLANG_FLAGS"
   "$CLANG" "$@" --analyze -Xanalyzer -analyzer-output=text \
     -Xanalyzer -analyzer-checker='"$CHECKERS"' \

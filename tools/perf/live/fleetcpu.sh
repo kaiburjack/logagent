@@ -12,9 +12,11 @@ sample() { # node pid -> "sched vol invol minflt rss hwm syscr syscw"
 for n in $NODES; do
   podman exec $n sh -c 'for p in $(pgrep -x logagent); do tr "\0" " " < /proc/$p/cmdline | grep -q control-plane || echo $p; done' > $W/pid.$n 2>/dev/null
 done
+# shellcheck disable=SC2046 # PID lists, split on purpose
 for n in $NODES; do sample $n $(cat $W/pid.$n) > $W/a.$n; done
 sleep $SECS
 for n in $NODES; do
+  # shellcheck disable=SC2046
   sample $n $(cat $W/pid.$n) > $W/b.$n
   paste -d' ' $W/a.$n $W/b.$n | awk -v n=$n -v t=$SECS '{
     printf "%-24s cpu_us/s=%5d wakeups/s=%3d faults/s=%4d reads/s=%3d writes/s=%3d rssKB=%5d hwmKB=%5d\n",

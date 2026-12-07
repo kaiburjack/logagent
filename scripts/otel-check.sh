@@ -183,7 +183,6 @@ read_back() {
             --data-urlencode "start=$((now - 900))000000000" \
             --data-urlencode "end=$((now + 60))000000000" \
             --data-urlencode "limit=100")
-        got=$(printf '%s' "$body" | grep -o '"values":\[\[' | wc -l)
         lines=$(printf '%s' "$body" | grep -o '\[\"[0-9]\{19\}\"' | wc -l)
         [ "$lines" -ge "$want" ] && break
         i=$((i + 1))

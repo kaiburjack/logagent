@@ -3,7 +3,7 @@
 # with the stub keeping bodies: what a mixed node's batches look like.
 ulimit -n 4096
 R=/tmp/mixdrill; rm -rf $R; mkdir -p $R/pods
-cp -r tools/perf/data/mixcorpus/* $R/pods/
+cp -R tools/perf/data/mixcorpus/* $R/pods/
 cat > $R/config.yaml <<YAML
 input: { pods_dir: $R/pods, start_position: beginning }
 parse:

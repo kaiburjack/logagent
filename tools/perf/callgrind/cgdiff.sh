@@ -4,7 +4,7 @@
 # usage: FORMAT=json SINK=loki SHAPE=gke sh tools/perf/callgrind/cgdiff.sh <bin a> <bin b> [n]
 A=$1; B=$2; N=${3:-20}
 for x in a b; do
-  eval bin=\$$(echo $x | tr ab AB)
+  if [ $x = a ]; then bin=$A; else bin=$B; fi
   BIN=$bin sh tools/perf/callgrind/cg.sh diff-$x --dump-instr=yes > /dev/null
   /usr/lib/llvm-24/bin/llvm-nm -n $bin > /tmp/nm.diff-$x.txt
   python3 tools/perf/callgrind/instr.py /tmp/cg.diff-$x.out /tmp/nm.diff-$x.txt 100000 > /tmp/prof.diff-$x.txt

@@ -15,6 +15,7 @@ clang -D_GNU_SOURCE -std=c2y -O3 -g -I"$SRC" $X -o $OUT tools/perf/bench/gzip/be
 B=tools/perf/data/bodies
 for mode in gzip lz4 snappy gzip-stream lz4-stream snappy-stream; do
     case $mode in snappy-stream) echo "$X" | grep -q SNAPPY || continue ;; *stream) [ -n "$X" ] || continue ;; esac
+    # shellcheck disable=SC2046 # the variables to set, or none, split on purpose
     env $(case $mode in lz4*) echo BENCH_LZ4=1 ;; snappy*) echo BENCH_SNAPPY=1 ;; esac) \
         $(case $mode in *stream) echo BENCH_STREAM=1 ;; esac) \
         valgrind --tool=callgrind --dump-instr=yes --callgrind-out-file=$OUT.$mode.cg $OUT 1 $B/* > $OUT.$mode.txt 2>/dev/null
