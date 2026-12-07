@@ -2308,7 +2308,8 @@ spec:
     - {container: istio-proxy, mode: istio}
 ```
 
-The CRD and examples live in `deploy/dev/crds.yaml` and `deploy/dev/logconfig-examples.yaml`.
+The CRD lives in `charts/logagent/crds/logconfigs.yaml`, which the Helm chart installs, and the
+examples in `deploy/dev/logconfig-examples.yaml`.
 `kubectl get logconfigs -A` (short name `lc`) shows every resource with its tier and verdict.
 
 **Placement is the whole precedence story.** A LogConfig in the control plane's own namespace

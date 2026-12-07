@@ -1,11 +1,11 @@
 # Grafana for the GKE cluster, reading the Prometheus beside it.
 #
-# Dashboards are provisioned from deploy/dev/dashboards/, which is the source of
+# Dashboards are provisioned from charts/logagent/files/dashboards/, which is the source of
 # truth for them -- they are in git, they come back with the cluster, and they do
 # not depend on anyone having clicked Save. Apply both:
 #
 #   kubectl create configmap grafana-dashboards -n monitoring \
-#       --from-file=deploy/dev/dashboards/ --dry-run=client -o yaml | kubectl apply -f -
+#       --from-file=charts/logagent/files/dashboards/ --dry-run=client -o yaml | kubectl apply -f -
 #   kubectl apply -f deploy/gke/grafana.yaml
 #
 #   kubectl -n monitoring port-forward svc/grafana 3000:3000
@@ -39,7 +39,7 @@
 #
 # allowUiUpdates is on, so a dashboard can still be edited in the browser; that
 # edit lands in Grafana's database, which is a volume. To keep it, export the
-# JSON back into deploy/dev/dashboards/.
+# JSON back into charts/logagent/files/dashboards/.
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -159,7 +159,7 @@ spec:
           configMap: {name: grafana-datasources}
         - name: dashboard-provider
           configMap: {name: grafana-dashboard-provider}
-        # Generated from deploy/dev/dashboards/; see the header. Optional so
+        # Generated from charts/logagent/files/dashboards/; see the header. Optional so
         # that Grafana still starts on a cluster where it has not been created.
         - name: dashboards
           configMap: {name: grafana-dashboards, optional: true}

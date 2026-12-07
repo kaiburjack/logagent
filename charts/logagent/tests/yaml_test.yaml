@@ -1,0 +1,94 @@
+suite: the agent's YAML subset, as the chart writes it
+templates:
+  - configmap.yaml
+release:
+  name: rel
+  namespace: ns
+tests:
+  - it: quotes what a plain scalar cannot hold, escapes what it must, and nothing else
+    set:
+      config:
+        input:
+          pods_dir: /var/log/pods
+        sinks:
+          - name: es
+            type: elasticsearch
+            url: http://es:9200/a?b=c
+            index: "logs-%{namespace}"
+            batch_entries: 10000
+            batch_bytes: 8MB
+          - {name: out, type: stdout, path: "-"}
+        parse:
+          json:
+            time_keys: ["@timestamp", ts]
+            lift_nulls: false
+        routes:
+          - match: {label: "tier=debug", field: "msg=a: b #c"}
+            action: drop
+          - {match: {}, sinks: [es, out]}
+        redact:
+          keys: ["on", "yes", "1.5", "quote\"back\\slash", "tab\there"]
+          shapes: []
+    asserts:
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            checkpoint:
+              path: /var/lib/logagent/positions
+            enrich:
+              kubernetes:
+                enabled: true
+            input:
+              pods_dir: /var/log/pods
+              start_position: end
+            parse:
+              json:
+                lift_nulls: false
+                time_keys:
+                  - "@timestamp"
+                  - ts
+            redact:
+              keys:
+                - "on"
+                - "yes"
+                - 1.5
+                - "quote\"back\\slash"
+                - "tab\there"
+              shapes: []
+            routes:
+              - action: drop
+                match:
+                  field: "msg=a: b #c"
+                  label: "tier=debug"
+              - match: {}
+                sinks:
+                  - es
+                  - out
+            sinks:
+              - batch_bytes: 8MB
+                batch_entries: 10000
+                index: "logs-%{namespace}"
+                name: es
+                type: elasticsearch
+                url: "http://es:9200/a?b=c"
+              - name: out
+                path: "-"
+                type: stdout
+            telemetry:
+              listen: 0.0.0.0:9550
+              log_level: info
+  - it: drops a key set to null
+    set:
+      config.input.start_position: null
+    asserts:
+      - notMatchRegex: {path: 'data["config.yaml"]', pattern: start_position}
+  - it: refuses a sequence inside a sequence
+    set:
+      config.routes: [[a, b]]
+    asserts:
+      - failedTemplate: {errorPattern: "a sequence inside a sequence"}
+  - it: refuses a control character it cannot escape
+    set:
+      config.telemetry.log_level: "a\u0001b"
+    asserts:
+      - failedTemplate: {errorPattern: "control character"}

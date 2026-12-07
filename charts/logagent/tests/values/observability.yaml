@@ -1,0 +1,22 @@
+# ServiceMonitors, the PrometheusRule and the dashboard, with the knobs a
+# platform team sets: common labels, pull secrets, a namespace override.
+commonLabels:
+  team: observability
+imagePullSecrets:
+  - name: regcred
+namespaceOverride: logging
+serviceMonitor:
+  enabled: true
+  labels: {release: prometheus}
+  metricRelabelings:
+    - sourceLabels: [__name__]
+      regex: logagent_instructions_total
+      action: drop
+prometheusRule:
+  enabled: true
+  labels: {release: prometheus}
+grafanaDashboard:
+  enabled: true
+  annotations: {grafana_folder: Logging}
+controlPlane:
+  enabled: true

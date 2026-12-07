@@ -1,0 +1,88 @@
+suite: configurations the chart refuses, each with what to do instead
+templates:
+  - configmap.yaml
+  - controlplane-configmap.yaml
+  - servicemonitor.yaml
+release:
+  name: rel
+  namespace: ns
+tests:
+  - it: refuses checkpoint.path
+    template: configmap.yaml
+    set:
+      config.checkpoint.path: /tmp/positions
+    asserts:
+      - failedTemplate: {errorPattern: "config.checkpoint.path is set by the chart"}
+  - it: refuses telemetry.listen
+    template: configmap.yaml
+    set:
+      config.telemetry.listen: 0.0.0.0:9000
+    asserts:
+      - failedTemplate: {errorPattern: "use telemetry.port"}
+  - it: refuses a control_plane block in the agents' config
+    template: configmap.yaml
+    set:
+      config.control_plane.listen: 0.0.0.0:9551
+    asserts:
+      - failedTemplate: {errorPattern: "put it under controlPlane.config"}
+  - it: refuses choosing the metadata source by hand
+    template: configmap.yaml
+    set:
+      config.enrich.kubernetes.source: control_plane
+    asserts:
+      - failedTemplate: {errorPattern: "use controlPlane.enabled"}
+  - it: refuses a log tree the agent could not see
+    template: configmap.yaml
+    set:
+      config.input.pods_dir: /srv/pods
+    asserts:
+      - failedTemplate: {errorPattern: "config.input.pods_dir \\(/srv/pods\\) is not below hostPaths.logs"}
+  - it: takes a log tree on an extra mount
+    template: configmap.yaml
+    set:
+      config.input.pods_dir: /srv/pods
+      extraVolumeMounts: [{name: srv, mountPath: /srv, readOnly: true}]
+    asserts:
+      - matchRegex: {path: 'data["config.yaml"]', pattern: "pods_dir: /srv/pods"}
+  - it: refuses a drain the grace period cannot hold
+    template: configmap.yaml
+    set:
+      config.shutdown.drain_timeout: 30s
+    asserts:
+      - failedTemplate: {errorPattern: "terminationGracePeriodSeconds \\(30\\) must exceed config.shutdown.drain_timeout \\(30s\\)"}
+  - it: refuses the control plane without pod metadata
+    template: configmap.yaml
+    set:
+      controlPlane.enabled: true
+      config.enrich.kubernetes.enabled: false
+    asserts:
+      - failedTemplate: {errorPattern: "must not be false"}
+  - it: refuses the control plane's chart-managed keys
+    template: controlplane-configmap.yaml
+    set:
+      controlPlane.enabled: true
+      controlPlane.config.control_plane.token_file: /x
+    asserts:
+      - failedTemplate: {errorPattern: "control_plane.token_file is set by the chart"}
+  - it: refuses the control plane's agent ConfigMap name
+    template: controlplane-configmap.yaml
+    set:
+      controlPlane.enabled: true
+      controlPlane.config.control_plane.agent_config.configmap: other
+    asserts:
+      - failedTemplate: {errorPattern: "control_plane.agent_config.configmap is set by the chart"}
+  - it: refuses ui settings with the web interface off
+    template: controlplane-configmap.yaml
+    set:
+      controlPlane.enabled: true
+      controlPlane.ui.enabled: false
+      controlPlane.config.control_plane.ui: {}
+    asserts:
+      - failedTemplate: {errorPattern: "remove one"}
+  - it: refuses a ServiceMonitor without its Service
+    template: servicemonitor.yaml
+    set:
+      serviceMonitor.enabled: true
+      service.enabled: false
+    asserts:
+      - failedTemplate: {errorPattern: "needs service.enabled"}

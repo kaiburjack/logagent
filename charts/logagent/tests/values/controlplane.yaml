@@ -1,0 +1,19 @@
+# The control plane, with the web interface, LogConfigs and a fleet-sized
+# subscription.
+controlPlane:
+  enabled: true
+  config:
+    enrich:
+      kubernetes:
+        resync: 10m
+        max_pods: 5000
+    control_plane:
+      max_subscribers: 128
+      keepalive: 20s
+      subscriber_buffer: 512KB
+      overrides:
+        poll: 5s
+      logconfigs:
+        enabled: true
+    telemetry:
+      log_level: info

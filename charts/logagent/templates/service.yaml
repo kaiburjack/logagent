@@ -1,0 +1,25 @@
+{{- if .Values.service.enabled }}
+# Headless: the endpoints are every agent, one per node, which is what a
+# ServiceMonitor scrapes; a virtual IP in front of them would mean nothing.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "logagent.fullname" . }}
+  namespace: {{ include "logagent.namespace" . }}
+  labels:
+    {{- include "logagent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: agent
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "logagent.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: telemetry
+      port: {{ .Values.telemetry.port }}
+      targetPort: telemetry
+      protocol: TCP
+{{- end }}

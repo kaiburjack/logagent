@@ -1,0 +1,13 @@
+# scripts/chart-smoke.sh (CI's kind install) and scripts/chart-lint.sh: pod
+# metadata from the control plane (two replicas), the agents without RBAC.
+# No NetworkPolicy: on kind in a Podman machine VM it cuts the control
+# plane's own connections (deploy/dev/controlplane-networkpolicy.yaml).
+# Only the smoke test's own namespace is read (the script sets the one it
+# creates).
+config:
+  input:
+    start_position: beginning
+    include:
+      - {namespace: logagent-smoke}
+controlPlane:
+  enabled: true

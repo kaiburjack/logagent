@@ -1,0 +1,13 @@
+{{- if .Values.controlPlane.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "logagent.cpName" . }}
+  namespace: {{ include "logagent.namespace" . }}
+  labels:
+    {{- include "logagent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control-plane
+data:
+  config.yaml: |
+    {{- include "logagent.cpConfig" . | nindent 4 }}
+{{- end }}

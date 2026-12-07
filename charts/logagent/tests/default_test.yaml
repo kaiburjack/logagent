@@ -1,0 +1,208 @@
+suite: default (agents ask the apiserver, one stdout sink)
+templates:
+  - daemonset.yaml
+  - configmap.yaml
+  - rbac.yaml
+  - serviceaccount.yaml
+  - service.yaml
+  - resourcequota.yaml
+  - servicemonitor.yaml
+  - tests/test-telemetry.yaml
+release:
+  name: rel
+  namespace: ns
+# A fixed appVersion: release-please bumps Chart.yaml, and the image tag
+# default must not tie this suite to the current release.
+chart:
+  appVersion: 9.9.9
+tests:
+  - it: runs as root with nothing else, and a token to list pods with
+    template: daemonset.yaml
+    asserts:
+      - equal: {path: spec.template.spec.automountServiceAccountToken, value: true}
+      - equal: {path: spec.template.spec.serviceAccountName, value: rel-logagent}
+      - equal: {path: spec.template.spec.priorityClassName, value: system-node-critical}
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsUser: 0
+            runAsGroup: 0
+            seccompProfile: {type: RuntimeDefault}
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      - equal: {path: 'spec.template.spec.containers[0].image', value: ghcr.io/kaiburjack/logagent:9.9.9}
+      - equal: {path: 'spec.template.spec.containers[0].args', value: ["-c", "/etc/logagent/config.yaml"]}
+      - equal: {path: spec.template.spec.tolerations, value: [{operator: Exists}]}
+      - notExists: {path: 'spec.template.spec.containers[0].resources.limits.memory'}
+  - it: names its own pod to the agent, which never reads its own log
+    template: daemonset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: POD_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+  - it: mounts the logs read-only and keeps the positions on the node, per release
+    template: daemonset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: logs, hostPath: {path: /var/log, type: Directory}}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: positions, hostPath: {path: /var/lib/logagent/ns-rel-logagent, type: DirectoryOrCreate}}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: logs, mountPath: /var/log, readOnly: true}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: positions, mountPath: /var/lib/logagent}
+  - it: probes /readyz (startup, readiness) and /healthz (liveness)
+    template: daemonset.yaml
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.httpGet.path', value: /readyz}
+      - equal: {path: 'spec.template.spec.containers[0].readinessProbe.httpGet.path', value: /readyz}
+      - equal: {path: 'spec.template.spec.containers[0].livenessProbe.httpGet.path', value: /healthz}
+  - it: selects by name, instance and component only, never a version
+    template: daemonset.yaml
+    asserts:
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: logagent
+            app.kubernetes.io/instance: rel
+            app.kubernetes.io/component: agent
+  - it: labels its pods with nothing that follows the chart
+    template: daemonset.yaml
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels
+          value:
+            app.kubernetes.io/name: logagent
+            app.kubernetes.io/instance: rel
+            app.kubernetes.io/managed-by: Helm
+            app.kubernetes.io/part-of: logagent
+            app.kubernetes.io/component: agent
+            app.kubernetes.io/version: "9.9.9"
+  - it: rolls on a config change, and not without rollOnConfigChange
+    template: daemonset.yaml
+    asserts:
+      - exists: {path: 'spec.template.metadata.annotations["checksum/config"]'}
+      - equal: {path: 'spec.template.metadata.annotations["prometheus.io/port"]', value: "9550"}
+  - it: keeps the checksum off with rollOnConfigChange false
+    template: daemonset.yaml
+    set:
+      rollOnConfigChange: false
+      metrics.podAnnotations: false
+    asserts:
+      - notExists: {path: spec.template.metadata.annotations}
+  - it: renders the config in the agent's subset, with the chart's keys
+    template: configmap.yaml
+    asserts:
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            checkpoint:
+              path: /var/lib/logagent/positions
+            enrich:
+              kubernetes:
+                enabled: true
+            input:
+              pods_dir: /var/log/pods
+              start_position: end
+            routes:
+              - match: {}
+                sinks:
+                  - stdout
+            sinks:
+              - name: stdout
+                path: "-"
+                type: stdout
+            telemetry:
+              listen: 0.0.0.0:9550
+              log_level: info
+  - it: lets the agents read pods, cluster-wide, and nothing else
+    template: rbac.yaml
+    asserts:
+      - hasDocuments: {count: 2}
+      - equal: {path: metadata.name, value: ns-rel-logagent-pods}
+        documentIndex: 0
+      - equal:
+          path: rules
+          value: [{apiGroups: [""], resources: [pods], verbs: [get, list, watch]}]
+        documentIndex: 0
+      - equal: {path: subjects, value: [{kind: ServiceAccount, name: rel-logagent, namespace: ns}]}
+        documentIndex: 1
+  - it: creates no RBAC with rbac.create false
+    template: rbac.yaml
+    set:
+      rbac.create: false
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: creates no RBAC and mounts no token without pod metadata
+    set:
+      config.enrich.kubernetes.enabled: false
+    asserts:
+      - hasDocuments: {count: 0}
+        template: rbac.yaml
+      - equal: {path: spec.template.spec.automountServiceAccountToken, value: false}
+        template: daemonset.yaml
+  - it: has a headless Service that selects the agents without a version
+    template: service.yaml
+    asserts:
+      - equal: {path: spec.clusterIP, value: None}
+      - equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/name: logagent
+            app.kubernetes.io/instance: rel
+            app.kubernetes.io/component: agent
+  - it: admits system-node-critical into its namespace with a quota
+    template: resourcequota.yaml
+    asserts:
+      - equal:
+          path: spec.scopeSelector.matchExpressions[0]
+          value: {operator: In, scopeName: PriorityClass, values: [system-node-critical]}
+  - it: needs no quota in kube-system
+    template: resourcequota.yaml
+    release:
+      namespace: kube-system
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: needs no quota without a critical class
+    template: resourcequota.yaml
+    set:
+      priorityClassName: ""
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: creates no ServiceMonitor by default
+    template: servicemonitor.yaml
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: selects the agents' Service with a ServiceMonitor, without a version
+    template: servicemonitor.yaml
+    set:
+      serviceMonitor.enabled: true
+      serviceMonitor.labels: {release: prometheus}
+    asserts:
+      - hasDocuments: {count: 1}
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: logagent
+            app.kubernetes.io/instance: rel
+            app.kubernetes.io/component: agent
+      - equal: {path: metadata.labels.release, value: prometheus}
+  - it: tests the agents through the Service with the pinned busybox
+    template: tests/test-telemetry.yaml
+    asserts:
+      - matchRegex: {path: 'spec.containers[0].image', pattern: '^docker\.io/library/busybox:[0-9.]+@sha256:[0-9a-f]{64}$'}
+      - contains:
+          path: spec.containers[0].env
+          content: {name: AGENTS, value: "http://rel-logagent.ns.svc:9550"}

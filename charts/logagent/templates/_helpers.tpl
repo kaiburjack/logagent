@@ -1,0 +1,403 @@
+{{/* Names and labels */}}
+{{- define "logagent.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "logagent.fullname" -}}
+{{- if .Values.fullnameOverride }}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
+{{- else }}
+{{- $name := default .Chart.Name .Values.nameOverride }}
+{{- if contains $name .Release.Name }}
+{{- .Release.Name | trunc 63 | trimSuffix "-" }}
+{{- else }}
+{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* The namespace of every namespaced object */}}
+{{- define "logagent.namespace" -}}
+{{- default .Release.Namespace .Values.namespaceOverride | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/* The control plane's objects: <fullname>-control-plane */}}
+{{- define "logagent.cpName" -}}
+{{- printf "%s-control-plane" (include "logagent.fullname" . | trunc 49 | trimSuffix "-") }}
+{{- end }}
+
+{{/* Cluster-scoped objects carry the namespace: one release name may be used in two */}}
+{{- define "logagent.clusterName" -}}
+{{- printf "%s-%s" (include "logagent.namespace" .root) .name | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "logagent.chart" -}}
+{{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "logagent.labels" -}}
+helm.sh/chart: {{ include "logagent.chart" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{ include "logagent.stableLabels" . }}
+{{- with .Values.commonLabels }}
+{{ toYaml . }}
+{{- end }}
+{{- end }}
+
+{{/* Labels of a pod template: the stable ones, commonLabels and the image's version */}}
+{{- define "logagent.podLabels" -}}
+{{ include "logagent.stableLabels" . }}
+{{- with .Values.commonLabels }}
+{{ toYaml . }}
+{{- end }}
+{{- include "logagent.podVersionLabel" . }}
+{{- end }}
+
+{{/*
+Labels that do not change with the chart, for pod templates: a changed label
+in a pod template restarts the pods. The pods add logagent.podVersionLabel.
+*/}}
+{{- define "logagent.stableLabels" -}}
+app.kubernetes.io/name: {{ include "logagent.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/part-of: logagent
+{{- end }}
+
+{{- define "logagent.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "logagent.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: agent
+{{- end }}
+
+{{- define "logagent.cpSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "logagent.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: control-plane
+{{- end }}
+
+{{- define "logagent.cpServiceAccountName" -}}
+{{- if .Values.controlPlane.serviceAccount.create }}
+{{- default (include "logagent.cpName" .) .Values.controlPlane.serviceAccount.name }}
+{{- else }}
+{{- default "default" .Values.controlPlane.serviceAccount.name }}
+{{- end }}
+{{- end }}
+
+{{/* imagePullSecrets, from `{name: ...}` entries or bare names */}}
+{{- define "logagent.imagePullSecrets" -}}
+{{- if .Values.imagePullSecrets -}}
+imagePullSecrets:
+{{- range .Values.imagePullSecrets }}
+  - name: {{ if kindIs "map" . }}{{ .name }}{{ else }}{{ . }}{{ end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "logagent.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create }}
+{{- default (include "logagent.fullname" .) .Values.serviceAccount.name }}
+{{- else }}
+{{- default "default" .Values.serviceAccount.name }}
+{{- end }}
+{{- end }}
+
+{{/*
+The tag an image is pulled by: image.tag; else, without a digest, `default`
+(the chart's appVersion); else none, so that a pinned digest stays the
+whole reference and a new chart version does not rewrite it. The tag may
+carry the digest itself ("1.38.0@sha256:...", the form Dependabot's docker
+ecosystem updates in values.yaml).
+*/}}
+{{- define "logagent.imageTag" -}}
+{{- $tag := toString (.image.tag | default "") }}
+{{- if and (not $tag) (not .image.digest) }}{{ $tag = toString .default }}{{ end }}
+{{- $tag }}
+{{- end }}
+
+{{/* repository[:tag][@digest] */}}
+{{- define "logagent.imageRef" -}}
+{{- $tag := include "logagent.imageTag" . }}
+{{- $ref := .image.repository }}
+{{- if $tag }}{{ $ref = printf "%s:%s" $ref $tag }}{{ end }}
+{{- if .image.digest }}
+{{- if contains "@" $tag }}{{ fail (printf "%s: the tag %q already has a digest; unset the digest" .image.repository $tag) }}{{ end }}
+{{- $ref = printf "%s@%s" $ref .image.digest }}
+{{- end }}
+{{- $ref }}
+{{- end }}
+
+{{/*
+The pods' app.kubernetes.io/version: the tag of the image they run, without
+a digest, so it changes exactly when the image does, and only if it is a
+valid label value. Never the chart's own version or appVersion: anything in
+a pod template that follows the chart rather than what the pod runs would
+roll every pod on a chart upgrade that changed nothing (scripts/chart-lint.sh
+checks that it does not).
+*/}}
+{{- define "logagent.podVersionLabel" -}}
+{{- $tag := include "logagent.imageTag" (dict "image" .Values.image "default" .Chart.AppVersion) | splitList "@" | first }}
+{{- if regexMatch "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" $tag }}
+app.kubernetes.io/version: {{ $tag | quote }}
+{{- end }}
+{{- end }}
+
+{{/* The agent's duration ("250ms", "5s", "10m", "2h") in milliseconds; "" for anything else */}}
+{{- define "logagent.ms" -}}
+{{- $d := toString . }}
+{{- if regexMatch "^[0-9]+(ms|s|m|h)$" $d }}
+{{- $n := regexFind "^[0-9]+" $d | int64 }}
+{{- $u := trimPrefix (toString $n) $d }}
+{{- mul $n (get (dict "ms" 1 "s" 1000 "m" 60000 "h" 3600000) $u) }}
+{{- end }}
+{{- end }}
+
+{{/* "true" when the agents ask the apiserver for pod metadata themselves */}}
+{{- define "logagent.agentsReadPods" -}}
+{{- $on := dig "enrich" "kubernetes" "enabled" true (.Values.config | default dict) }}
+{{- if and (ne (toString $on) "false") (not .Values.controlPlane.enabled) }}true{{ end }}
+{{- end }}
+
+{{/* Node directory of the position file */}}
+{{- define "logagent.positionsHostPath" -}}
+{{- $p := .Values.hostPaths.positions | default (printf "/var/lib/logagent/%s-%s" (include "logagent.namespace" .) (include "logagent.fullname" .)) }}
+{{- if or (not (hasPrefix "/" $p)) (ne (clean $p) $p) }}
+{{- fail (printf "hostPaths.positions (%s) must be an absolute, clean path" $p) }}
+{{- end }}
+{{- $p }}
+{{- end }}
+
+{{/* Where the position file lives in the container, and the control plane token */}}
+{{- define "logagent.positionsDir" -}}/var/lib/logagent{{- end }}
+{{- define "logagent.tokenDir" -}}/etc/logagent-cp{{- end }}
+
+{{/* The Secret holding the control plane token, and its key */}}
+{{- define "logagent.cpTokenSecretName" -}}
+{{- .Values.controlPlane.token.existingSecret | default (printf "%s-token" (include "logagent.cpName" .)) }}
+{{- end }}
+{{- define "logagent.cpTokenKey" -}}
+{{- ternary .Values.controlPlane.token.key "token" (not (empty .Values.controlPlane.token.existingSecret)) }}
+{{- end }}
+
+{{/*
+The control plane token when the chart generates it: the live Secret's
+(lookup, on upgrades), else a new random one. `helm template` cannot look up
+and gets a new one on every render: use controlPlane.token.existingSecret
+there. Kept for the rest of the render, so the Secret and the pods' checksums
+see the same token.
+*/}}
+{{- define "logagent.cpToken" -}}
+{{- if not (hasKey .Values "__logagentCpToken") }}
+{{- $live := lookup "v1" "Secret" (include "logagent.namespace" .) (include "logagent.cpTokenSecretName" .) }}
+{{- $t := "" }}
+{{- if and $live $live.data (hasKey $live.data "token") }}
+{{- $t = index $live.data "token" | b64dec }}
+{{- else }}
+{{- $t = randAlphaNum 48 }}
+{{- end }}
+{{- $_ := set .Values "__logagentCpToken" $t }}
+{{- end }}
+{{- get .Values "__logagentCpToken" }}
+{{- end }}
+
+{{/* What a token rotation changes, for the pods' checksum annotations ("" with an existingSecret) */}}
+{{- define "logagent.cpTokenChecksum" -}}
+{{- if and .Values.controlPlane.enabled (not .Values.controlPlane.token.existingSecret) }}
+{{- printf "logagent-chart-checksum:%s" (include "logagent.cpToken" .) | sha256sum }}
+{{- end }}
+{{- end }}
+
+{{/* The critical priority classes this release's pods use, for the ResourceQuota */}}
+{{- define "logagent.criticalClasses" -}}
+{{- $critical := list "system-node-critical" "system-cluster-critical" }}
+{{- $used := list }}
+{{- if has .Values.priorityClassName $critical }}{{ $used = append $used .Values.priorityClassName }}{{ end }}
+{{- if and .Values.controlPlane.enabled (has .Values.controlPlane.priorityClassName $critical) }}
+{{- $used = append $used .Values.controlPlane.priorityClassName }}
+{{- end }}
+{{- $used | uniq | toJson }}
+{{- end }}
+
+{{/*
+The agent's YAML subset (docs/config.md, "The YAML subset"): maps and
+sequences by indentation, a sequence indented under its key (toYaml puts it
+at the key's indent, which the agent refuses), an empty map or sequence as
+`{}` or `[]`, strings plain where the agent reads them as typed and double
+quoted otherwise, with only the escapes it decodes. A null drops the key, as
+it does in Helm's own value merging.
+*/}}
+{{- define "logagent.yaml" -}}
+{{- include "logagent.yaml.map" (dict "v" . "i" 0) | trimPrefix "\n" }}
+{{- end }}
+
+{{- define "logagent.yaml.map" -}}
+{{- $i := int .i }}
+{{- range $k, $v := .v }}
+{{- if not (kindIs "invalid" $v) }}
+{{- printf "\n%s%s:%s" (repeat $i " ") (include "logagent.yaml.scalar" $k) (include "logagent.yaml.value" (dict "v" $v "i" $i)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "logagent.yaml.value" -}}
+{{- $i := int .i }}
+{{- if kindIs "map" .v }}
+{{- $body := include "logagent.yaml.map" (dict "v" .v "i" (add $i 2)) }}
+{{- if $body }}{{ $body }}{{ else }}{{ " {}" }}{{ end }}
+{{- else if kindIs "slice" .v }}
+{{- if .v }}{{ include "logagent.yaml.seq" (dict "v" .v "i" (add $i 2)) }}{{ else }}{{ " []" }}{{ end }}
+{{- else }}
+{{- printf " %s" (include "logagent.yaml.scalar" .v) }}
+{{- end }}
+{{- end }}
+
+{{- define "logagent.yaml.seq" -}}
+{{- $i := int .i }}
+{{- $pad := repeat $i " " }}
+{{- $inner := printf "\n%s" (repeat (int (add $i 2)) " ") }}
+{{- range .v }}
+{{- if kindIs "map" . }}
+{{- $body := include "logagent.yaml.map" (dict "v" . "i" (add $i 2)) }}
+{{- if $body }}
+{{- printf "\n%s- %s" $pad (trimPrefix $inner $body) }}
+{{- else }}
+{{- printf "\n%s- {}" $pad }}
+{{- end }}
+{{- else if kindIs "slice" . }}
+{{- fail (printf "a sequence inside a sequence (%v): the agent's configuration has none" .) }}
+{{- else if kindIs "invalid" . }}
+{{- fail "a null in a sequence: the agent's configuration has none" }}
+{{- else }}
+{{- printf "\n%s- %s" $pad (include "logagent.yaml.scalar" .) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "logagent.yaml.scalar" -}}
+{{- if kindIs "bool" . }}
+{{- . }}
+{{- else if or (kindIs "int" .) (kindIs "int64" .) (kindIs "int32" .) (kindIs "uint64" .) }}
+{{- . }}
+{{- else if kindIs "float64" . }}
+{{- if eq . (floor .) }}{{ int64 . }}{{ else }}{{ . }}{{ end }}
+{{- else }}
+{{- $s := toString . }}
+{{- $words := list "true" "false" "yes" "no" "on" "off" "null" "~" }}
+{{- if and (regexMatch "^[A-Za-z0-9_./][A-Za-z0-9_./:@%+-]*$" $s) (not (hasSuffix ":" $s)) (not (has (lower $s) $words)) }}
+{{- $s }}
+{{- else }}
+{{- $q := $s | replace "\\" "\\\\" | replace "\"" "\\\"" | replace "\n" "\\n" | replace "\t" "\\t" | replace "\r" "\\r" | replace "\b" "\\b" | replace "\f" "\\f" }}
+{{- if regexMatch "[\\x00-\\x1f\\x7f]" $q }}
+{{- fail (printf "%q has a control character the agent's YAML cannot carry" $s) }}
+{{- end }}
+{{- printf "\"%s\"" $q }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* Ensures .m[.k] is a map and returns nothing; read it back with get */}}
+{{- define "logagent.ensureMap" -}}
+{{- if not (kindIs "map" (get .m .k)) }}{{ $_ := set .m .k dict }}{{ end }}
+{{- end }}
+
+{{/*
+The agents' config.yaml: .Values.config plus the chart-managed keys. Every
+check that refuses a configuration lives here, so any rendered manifest
+triggers it. The agent checks the rest at startup (`logagent -t` in CI).
+*/}}
+{{- define "logagent.agentConfig" -}}
+{{- $c := deepCopy (.Values.config | default dict) }}
+{{- if dig "checkpoint" "path" "" $c }}
+{{- fail "config.checkpoint.path is set by the chart, on the hostPaths.positions volume: remove it" }}
+{{- end }}
+{{- if dig "telemetry" "listen" "" $c }}
+{{- fail "config.telemetry.listen is set by the chart: use telemetry.port" }}
+{{- end }}
+{{- if hasKey $c "control_plane" }}
+{{- fail "config.control_plane configures the control plane: put it under controlPlane.config" }}
+{{- end }}
+{{- $k8s := dig "enrich" "kubernetes" dict $c }}
+{{- if or (hasKey $k8s "source") (hasKey $k8s "control_plane") }}
+{{- fail "config.enrich.kubernetes.source and .control_plane are set by the chart: use controlPlane.enabled" }}
+{{- end }}
+{{- /* the log tree must be on the hostPaths.logs mount, or on one of extraVolumeMounts */}}
+{{- $pods := toString (dig "input" "pods_dir" "/var/log/pods" $c) }}
+{{- $mounts := list (clean .Values.hostPaths.logs) }}
+{{- range (.Values.extraVolumeMounts | default list) }}{{ $mounts = append $mounts (clean (toString .mountPath)) }}{{ end }}
+{{- $found := false }}
+{{- range $mounts }}
+{{- if or (eq $pods .) (hasPrefix (printf "%s/" (trimSuffix "/" .)) $pods) }}{{ $found = true }}{{ end }}
+{{- end }}
+{{- if not $found }}
+{{- fail (printf "config.input.pods_dir (%s) is not below hostPaths.logs (%s) or an extraVolumeMounts path: the agent could not see it" $pods .Values.hostPaths.logs) }}
+{{- end }}
+{{- /* shutdown: the drain must fit in the grace period */}}
+{{- $drain := include "logagent.ms" (dig "shutdown" "drain_timeout" "5s" $c) }}
+{{- if and $drain (ge (int64 $drain) (mul (int64 .Values.terminationGracePeriodSeconds) 1000)) }}
+{{- fail (printf "terminationGracePeriodSeconds (%v) must exceed config.shutdown.drain_timeout (%s)" .Values.terminationGracePeriodSeconds (dig "shutdown" "drain_timeout" "" $c)) }}
+{{- end }}
+{{- /* chart-managed keys */}}
+{{- include "logagent.ensureMap" (dict "m" $c "k" "checkpoint") }}
+{{- $_ := set $c.checkpoint "path" (printf "%s/positions" (include "logagent.positionsDir" .)) }}
+{{- include "logagent.ensureMap" (dict "m" $c "k" "telemetry") }}
+{{- $_ := set $c.telemetry "listen" (printf "0.0.0.0:%d" (int .Values.telemetry.port)) }}
+{{- if .Values.controlPlane.enabled }}
+{{- if eq (toString (dig "enrich" "kubernetes" "enabled" true $c)) "false" }}
+{{- fail "controlPlane.enabled serves the agents pod metadata: config.enrich.kubernetes.enabled must not be false" }}
+{{- end }}
+{{- include "logagent.ensureMap" (dict "m" $c "k" "enrich") }}
+{{- include "logagent.ensureMap" (dict "m" $c.enrich "k" "kubernetes") }}
+{{- $_ := set $c.enrich.kubernetes "source" "control_plane" }}
+{{- $_ := set $c.enrich.kubernetes "control_plane" (dict
+      "endpoint" (printf "%s.%s:%d" (include "logagent.cpName" .) (include "logagent.namespace" .) (int .Values.controlPlane.ports.fanout))
+      "token_file" (printf "%s/token" (include "logagent.tokenDir" .))) }}
+{{- end }}
+{{- include "logagent.yaml" $c }}
+{{- end }}
+
+{{/* The control plane's config.yaml: .Values.controlPlane.config plus the chart-managed keys */}}
+{{- define "logagent.cpConfig" -}}
+{{- $c := deepCopy (.Values.controlPlane.config | default dict) }}
+{{- if dig "telemetry" "listen" "" $c }}
+{{- fail "controlPlane.config.telemetry.listen is set by the chart: use controlPlane.ports.telemetry" }}
+{{- end }}
+{{- $k8s := dig "enrich" "kubernetes" dict $c }}
+{{- if hasKey $k8s "source" }}
+{{- fail "controlPlane.config.enrich.kubernetes.source: a control plane watches the apiserver itself; remove it" }}
+{{- end }}
+{{- if eq (toString (get $k8s "enabled")) "false" }}
+{{- fail "controlPlane.config.enrich.kubernetes.enabled: false leaves the control plane nothing to serve" }}
+{{- end }}
+{{- include "logagent.ensureMap" (dict "m" $c "k" "control_plane") }}
+{{- $cp := $c.control_plane }}
+{{- range list "listen" "token_file" }}
+{{- if hasKey $cp . }}{{ fail (printf "controlPlane.config.control_plane.%s is set by the chart: remove it" .) }}{{ end }}
+{{- end }}
+{{- range $block, $keys := dict "agent_config" (list "configmap" "key") "overrides" (list "configmap" "key") "ui" (list "listen") }}
+{{- range $keys }}
+{{- if hasKey (get $cp $block | default dict) . }}
+{{- fail (printf "controlPlane.config.control_plane.%s.%s is set by the chart: remove it" $block .) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $_ := set $cp "listen" (printf "0.0.0.0:%d" (int .Values.controlPlane.ports.fanout)) }}
+{{- $_ := set $cp "token_file" (printf "%s/token" (include "logagent.tokenDir" .)) }}
+{{- if .Values.controlPlane.ui.enabled }}
+{{- include "logagent.ensureMap" (dict "m" $cp "k" "ui") }}
+{{- $_ := set $cp.ui "listen" (printf "0.0.0.0:%d" (int .Values.controlPlane.ports.ui)) }}
+{{- else if hasKey $cp "ui" }}
+{{- fail "controlPlane.config.control_plane.ui with controlPlane.ui.enabled: false: remove one" }}
+{{- end }}
+{{- include "logagent.ensureMap" (dict "m" $cp "k" "agent_config") }}
+{{- $_ := set $cp.agent_config "configmap" (include "logagent.fullname" .) }}
+{{- $_ := set $cp.agent_config "key" "config.yaml" }}
+{{- include "logagent.ensureMap" (dict "m" $cp "k" "overrides") }}
+{{- $_ := set $cp.overrides "configmap" (printf "%s-overrides" (include "logagent.fullname" .)) }}
+{{- $_ := set $cp.overrides "key" "overrides.yaml" }}
+{{- include "logagent.ensureMap" (dict "m" $c "k" "enrich") }}
+{{- include "logagent.ensureMap" (dict "m" $c.enrich "k" "kubernetes") }}
+{{- $_ := set $c.enrich.kubernetes "enabled" true }}
+{{- include "logagent.ensureMap" (dict "m" $c "k" "telemetry") }}
+{{- $_ := set $c.telemetry "listen" (printf "0.0.0.0:%d" (int .Values.controlPlane.ports.telemetry)) }}
+{{- include "logagent.yaml" $c }}
+{{- end }}

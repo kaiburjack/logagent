@@ -1,0 +1,18 @@
+{{- if and .Values.controlPlane.enabled .Values.controlPlane.podDisruptionBudget.enabled (gt (int .Values.controlPlane.replicas) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "logagent.cpName" . }}
+  namespace: {{ include "logagent.namespace" . }}
+  labels:
+    {{- include "logagent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control-plane
+spec:
+  minAvailable: {{ .Values.controlPlane.podDisruptionBudget.minAvailable }}
+  # A replica that is not ready (its first list of the cluster has not
+  # completed) protects nothing: let a drain evict it.
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "logagent.cpSelectorLabels" . | nindent 6 }}
+{{- end }}

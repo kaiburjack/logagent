@@ -1,0 +1,12 @@
+# Not part of the packaged chart: unit tests, chart-testing values and the
+# helm-docs template.
+.DS_Store
+.git/
+*.swp
+*.bak
+*.tmp
+*.orig
+*~
+/tests/
+/ci/
+/README.md.gotmpl

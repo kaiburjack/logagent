@@ -1,0 +1,216 @@
+suite: control plane (one cluster-wide watch; the agents hold no grant)
+templates:
+  - daemonset.yaml
+  - configmap.yaml
+  - rbac.yaml
+  - controlplane-rbac.yaml
+  - controlplane-configmap.yaml
+  - controlplane-secret.yaml
+  - controlplane-service.yaml
+  - controlplane-deployment.yaml
+  - controlplane-pdb.yaml
+  - controlplane-networkpolicy.yaml
+  - servicemonitor.yaml
+  - resourcequota.yaml
+  - tests/test-telemetry.yaml
+release:
+  name: rel
+  namespace: ns
+chart:
+  appVersion: 9.9.9
+set:
+  controlPlane.enabled: true
+tests:
+  - it: gives the agents no RBAC and no token, and the control plane's secret
+    asserts:
+      - hasDocuments: {count: 0}
+        template: rbac.yaml
+      - equal: {path: spec.template.spec.automountServiceAccountToken, value: false}
+        template: daemonset.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: control-plane-token
+            secret:
+              secretName: rel-logagent-control-plane-token
+              items: [{key: token, path: token}]
+        template: daemonset.yaml
+      - exists: {path: 'spec.template.metadata.annotations["checksum/token"]'}
+        template: daemonset.yaml
+  - it: points the agents at the control plane
+    template: configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^  kubernetes:\n    control_plane:\n      endpoint: rel-logagent-control-plane.ns:9551\n      token_file: /etc/logagent-cp/token\n    enabled: true\n    source: control_plane$"
+  - it: renders the control plane's config with the chart's keys
+    template: controlplane-configmap.yaml
+    asserts:
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            control_plane:
+              agent_config:
+                configmap: rel-logagent
+                key: config.yaml
+              listen: 0.0.0.0:9551
+              overrides:
+                configmap: rel-logagent-overrides
+                key: overrides.yaml
+              token_file: /etc/logagent-cp/token
+              ui:
+                listen: 0.0.0.0:9552
+            enrich:
+              kubernetes:
+                enabled: true
+            telemetry:
+              listen: 0.0.0.0:9550
+              log_level: info
+  - it: runs the control plane unprivileged, twice, selected without a version
+    template: controlplane-deployment.yaml
+    asserts:
+      - equal: {path: spec.replicas, value: 2}
+      - equal: {path: 'spec.template.spec.containers[0].args', value: ["--control-plane", "-c", "/etc/logagent/config.yaml"]}
+      - equal: {path: spec.template.spec.automountServiceAccountToken, value: true}
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile: {type: RuntimeDefault}
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: logagent
+            app.kubernetes.io/instance: rel
+            app.kubernetes.io/component: control-plane
+      - equal:
+          path: spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].podAffinityTerm.labelSelector.matchLabels
+          value:
+            app.kubernetes.io/name: logagent
+            app.kubernetes.io/instance: rel
+            app.kubernetes.io/component: control-plane
+  - it: puts a virtual IP in front of the replicas, selected without a version
+    template: controlplane-service.yaml
+    asserts:
+      - equal: {path: spec.type, value: ClusterIP}
+      - equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/name: logagent
+            app.kubernetes.io/instance: rel
+            app.kubernetes.io/component: control-plane
+      - equal: {path: 'spec.ports[2].name', value: web}
+  - it: keeps one replica through a drain, but not a broken one
+    template: controlplane-pdb.yaml
+    asserts:
+      - equal: {path: spec.minAvailable, value: 1}
+      - equal: {path: spec.unhealthyPodEvictionPolicy, value: AlwaysAllow}
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: logagent
+            app.kubernetes.io/instance: rel
+            app.kubernetes.io/component: control-plane
+  - it: has no PDB with one replica
+    template: controlplane-pdb.yaml
+    set:
+      controlPlane.replicas: 1
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: grants pods and LogConfigs cluster-wide, the overrides ConfigMap by name
+    template: controlplane-rbac.yaml
+    asserts:
+      - hasDocuments: {count: 7}
+      - equal: {path: metadata.name, value: ns-rel-logagent-control-plane-pods}
+        documentIndex: 1
+      - equal:
+          path: rules
+          value:
+            - {apiGroups: [logagent.dev], resources: [logconfigs], verbs: [get, list, watch]}
+            - {apiGroups: [logagent.dev], resources: [logconfigs/status], verbs: [patch]}
+        documentIndex: 3
+      - equal:
+          path: rules
+          value:
+            - {apiGroups: [""], resources: [configmaps], verbs: [create]}
+            - {apiGroups: [""], resources: [configmaps], resourceNames: [rel-logagent-overrides], verbs: [get, patch]}
+            - {apiGroups: [""], resources: [configmaps], resourceNames: [rel-logagent], verbs: [get]}
+        documentIndex: 5
+  - it: generates the token Secret
+    template: controlplane-secret.yaml
+    asserts:
+      - hasDocuments: {count: 1}
+      - exists: {path: data.token}
+  - it: takes an existing token Secret instead, by key, without a checksum
+    set:
+      controlPlane.token.existingSecret: cp
+      controlPlane.token.key: bearer
+    asserts:
+      - hasDocuments: {count: 0}
+        template: controlplane-secret.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: token, secret: {secretName: cp, items: [{key: bearer, path: token}]}}
+        template: controlplane-deployment.yaml
+      - notExists: {path: 'spec.template.metadata.annotations["checksum/token"]'}
+        template: controlplane-deployment.yaml
+  - it: drops the web interface's port and listener with ui.enabled false
+    set:
+      controlPlane.ui.enabled: false
+    asserts:
+      - notMatchRegex: {path: 'data["config.yaml"]', pattern: "ui:"}
+        template: controlplane-configmap.yaml
+      - lengthEqual: {path: spec.ports, count: 2}
+        template: controlplane-service.yaml
+  - it: admits the agents' fan-out, telemetry from metricsFrom and the test, no web interface
+    template: controlplane-networkpolicy.yaml
+    set:
+      controlPlane.networkPolicy.enabled: true
+      controlPlane.networkPolicy.metricsFrom:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: logagent
+                      app.kubernetes.io/instance: rel
+                      app.kubernetes.io/component: agent
+              ports: [{port: fanout, protocol: TCP}]
+            - ports: [{port: telemetry, protocol: TCP}]
+              from:
+                - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: logagent
+                      app.kubernetes.io/instance: rel
+                      app.kubernetes.io/component: test
+  - it: monitors both, each Service selected without a version
+    template: servicemonitor.yaml
+    set:
+      serviceMonitor.enabled: true
+    asserts:
+      - hasDocuments: {count: 2}
+      - equal: {path: 'spec.selector.matchLabels["app.kubernetes.io/component"]', value: control-plane}
+        documentIndex: 1
+      - notExists: {path: 'spec.selector.matchLabels["app.kubernetes.io/version"]'}
+        documentIndex: 1
+  - it: admits a critical control plane in the same quota
+    template: resourcequota.yaml
+    set:
+      controlPlane.priorityClassName: system-cluster-critical
+    asserts:
+      - equal:
+          path: spec.scopeSelector.matchExpressions[0].values
+          value: [system-node-critical, system-cluster-critical]
+  - it: tests the control plane too
+    template: tests/test-telemetry.yaml
+    asserts:
+      - contains:
+          path: spec.containers[0].env
+          content: {name: CONTROL_PLANE, value: "http://rel-logagent-control-plane.ns.svc:9550"}

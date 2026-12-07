@@ -1,0 +1,22 @@
+{{- if .Values.grafanaDashboard.enabled }}
+# The agent's dashboard, files/dashboards/logagent.json, for Grafana's
+# dashboard sidecar: its panels pointed at grafanaDashboard.datasourceUid, its
+# times in the viewer's timezone.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "logagent.fullname" . }}-dashboard
+  namespace: {{ include "logagent.namespace" . }}
+  labels:
+    {{- include "logagent.labels" . | nindent 4 }}
+    {{- with .Values.grafanaDashboard.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.grafanaDashboard.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  logagent.json: |-
+    {{- .Files.Get "files/dashboards/logagent.json" | replace "\"uid\": \"prometheus\"" (printf "\"uid\": %s" (toJson .Values.grafanaDashboard.datasourceUid)) | replace "\"timezone\": \"Europe/Berlin\"" "\"timezone\": \"browser\"" | nindent 4 }}
+{{- end }}

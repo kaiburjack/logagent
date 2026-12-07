@@ -1,0 +1,22 @@
+{{- $classes := include "logagent.criticalClasses" . | fromJsonArray }}
+{{- if and .Values.criticalPodsQuota.create $classes (ne (include "logagent.namespace" .) "kube-system") }}
+# Outside kube-system, Kubernetes admits a pod of a critical priority class
+# only into a namespace with a quota whose scope names the class: the guard
+# that keeps the classes from being available everywhere.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ include "logagent.fullname" . }}-critical-pods
+  namespace: {{ include "logagent.namespace" . }}
+  labels:
+    {{- include "logagent.labels" . | nindent 4 }}
+spec:
+  hard:
+    pods: {{ .Values.criticalPodsQuota.pods | quote }}
+  scopeSelector:
+    matchExpressions:
+      - operator: In
+        scopeName: PriorityClass
+        values:
+          {{- toYaml $classes | nindent 10 }}
+{{- end }}

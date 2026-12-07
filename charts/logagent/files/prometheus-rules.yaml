@@ -1,0 +1,165 @@
+# What a counter cannot tell you.
+#
+# These all watch the same shape of failure: a cache the agents enrich
+# from that has quietly stopped being true. logagent_k8s_errors_total says
+# a request failed, which is normal and self-healing; only elapsed time
+# says the answer has been wrong for half an hour, which is not.
+#
+# It happened. A control plane lost the apiserver, retried correctly for
+# thirty minutes -- twenty-six attempts, each a fresh connection timing out
+# -- and logged one line about it, because the log is deliberately loud the
+# first time and quiet after. Its pod cache stayed frozen at the snapshot
+# from before, six agents went on enriching from it, and every pod created
+# in that window reached the sinks with no labels at all.
+groups:
+  - name: logagent-enrichment
+    rules:
+      # Five minutes. The watch asks for bookmarks and the apiserver sends
+      # about one a minute whether or not pods change, and each one moves
+      # this back to zero -- so a healthy watch sits near zero even on a
+      # cluster where nothing is happening, and five minutes is five missed
+      # bookmarks rather than a quiet afternoon. It is also inside the ten
+      # minute resync that would repair the cache by itself, so a firing
+      # rule means the repair is not happening either.
+      #
+      # `for` covers the restart: a process that has just started has a
+      # staleness of zero, so there is nothing to suppress there, but a
+      # scrape landing mid-relist should not page anyone.
+      - alert: LogagentEnrichmentStale
+        expr: logagent_k8s_stale_seconds > 300
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} has not heard from the apiserver in {{ $value | humanizeDuration }}"
+          description: >-
+            Its pod cache is frozen at whatever it last knew. Records still ship --
+            the paths give namespace, pod and container -- but every label-derived
+            field is stale, and pods created since are enriched with nothing at all.
+            Check the pod's log for "listing pods" and whether it can reach the
+            apiserver Service.
+
+      - alert: LogagentLogConfigStale
+        expr: logagent_cp_logconfig_stale_seconds > 300
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} has not heard from the apiserver about LogConfigs in {{ $value | humanizeDuration }}"
+          description: >-
+            The compiled rule document the fleet routes by is frozen. A LogConfig
+            edited since has not reached any agent, so what the cluster collects is
+            what it collected before the change.
+
+      # The other hop. An agent that has lost its control plane keeps the
+      # slice it was last given, which goes stale the same way and for the
+      # same reasons -- and this gauge already existed, which is where the
+      # one above came from.
+      - alert: LogagentControlPlaneStale
+        expr: logagent_cp_client_stale_seconds > 300
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} has not heard from the control plane in {{ $value | humanizeDuration }}"
+          description: >-
+            This agent's pod metadata is frozen. Check whether the control plane is
+            up and whether this node can reach it.
+  # Whether what the containers write gets where it is going. The rules
+  # above are about the agent's picture of the cluster; these are about
+  # the records: lost, late, piling up unread, or no longer safe across a
+  # restart.
+  - name: logagent-delivery
+    rules:
+      # A refusal is final: the destination said the records will never be
+      # taken -- a 4xx about the batch, an entry over its size limit, a
+      # label Loki will not accept -- and they are counted and let go.
+      # "shutdown" is left out: those records were never acknowledged, so
+      # the next start reads them again.
+      - alert: LogagentRecordsDropped
+        expr: sum by (pod, sink, reason) (increase(logagent_sink_dropped_total{reason!="shutdown"}[10m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} dropped {{ $value | humanize }} records for {{ $labels.sink }} in 10 minutes ({{ $labels.reason }})"
+          description: >-
+            The destination refused them for good and they will not be sent again.
+            The pod's log says what was refused and quotes the answer; a reason of
+            too_large or labels_too_long is a record no request can carry, rejected
+            is the destination saying no to the batch.
+
+      # The other way a record is lost: the agent could not allocate one.
+      - alert: LogagentRecordsLostToMemory
+        expr: sum by (pod) (increase(logagent_records_dropped_total{reason="out_of_memory"}[10m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} could not allocate {{ $value | humanize }} records in 10 minutes"
+          description: >-
+            Lines were read and could not be made into records. The pod is at its
+            memory limit; see logagent_heap_* and the container's memory limit.
+
+      # A destination that is down or refusing what it is sent. Every failed
+      # attempt counts, so one blip does not fire: it has to keep failing
+      # for ten minutes.
+      - alert: LogagentSinkFailing
+        expr: sum by (pod, sink) (rate(logagent_sink_errors_total[5m])) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} cannot send to {{ $labels.sink }}"
+          description: >-
+            Every attempt for ten minutes has failed. Nothing is lost yet -- the
+            batch is retried and reading stops when the queue is full -- but the
+            records are as late as the outage is long. The pod's log quotes the
+            destination's answer.
+
+      # How long the oldest record a sink holds has waited since it was read.
+      # Five minutes is well past any batch timeout and any ordinary retry.
+      - alert: LogagentLogsLate
+        expr: logagent_sink_delay_seconds > 300
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }}'s records for {{ $labels.sink }} are {{ $value | humanizeDuration }} late"
+          description: >-
+            The oldest record this sink holds was read that long ago and has not been
+            acknowledged. Queries over the last few minutes are missing this node's
+            lines. LogagentSinkFailing usually fires with it; on its own it is a
+            destination that is taking records slower than they arrive.
+
+      # Lines written and not read. A backlog that keeps growing ends with the
+      # kubelet rotating the oldest of it away unread -- five files of 10 MB a
+      # container by default.
+      - alert: LogagentBacklogGrowing
+        expr: logagent_unread_bytes > 64 * 1024 * 1024 and deriv(logagent_unread_bytes[15m]) > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} is {{ $value | humanize1024 }}B behind and falling further"
+          description: >-
+            The containers on this node write faster than the agent delivers. Look at
+            LogagentSinkFailing and logagent_backpressure_total first: a sink that
+            cannot keep up stops the reading. Past the kubelet's rotation, lines are
+            lost unread.
+
+      # Logs given up on: the files the kubelet deleted, held open for a
+      # sink that takes nothing, came to more than input.max_deleted_bytes,
+      # and the oldest were closed unread to keep the node's disk.
+      - alert: LogagentBacklogAbandoned
+        expr: increase(logagent_deleted_bytes_abandoned_total[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} let go of {{ $value | humanize1024 }}B of deleted logs unread"
+          description: >-
+            A sink has taken nothing for long enough that the rotated files the
+            kubelet deleted, still held open for it, passed input.max_deleted_bytes.
+            The oldest were closed with what was not read of them; those lines are
+            gone from the node. LogagentSinkFailing says which sink.
+
+      # Positions that cannot be written: delivery goes on, but a restart
+      # starts every file from the last position that was written.
+      - alert: LogagentPositionsNotWritten
+        expr: increase(logagent_checkpoint_write_failures_total[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} cannot write its positions file"
+          description: >-
+            Records are still delivered, but a restart now reads every file from the
+            last position written, and sends again what was delivered since. Check the
+            hostPath volume the positions live on: full, read-only, or gone.

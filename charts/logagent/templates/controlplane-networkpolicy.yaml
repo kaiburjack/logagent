@@ -1,0 +1,40 @@
+{{- if and .Values.controlPlane.enabled .Values.controlPlane.networkPolicy.enabled }}
+# The control plane's ingress: the fan-out from this release's agents only
+# (the token crosses the pod network in the clear), telemetry from
+# metricsFrom and the chart's test pod, and the web interface from nothing:
+# no rule names its port. `kubectl port-forward` reaches it through the
+# kubelet, which is not ingress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "logagent.cpName" . }}
+  namespace: {{ include "logagent.namespace" . }}
+  labels:
+    {{- include "logagent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control-plane
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "logagent.cpSelectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "logagent.selectorLabels" . | nindent 14 }}
+      ports:
+        - port: fanout
+          protocol: TCP
+    - ports:
+        - port: telemetry
+          protocol: TCP
+      {{- with .Values.controlPlane.networkPolicy.metricsFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "logagent.name" $ }}
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+              app.kubernetes.io/component: test
+      {{- end }}
+{{- end }}

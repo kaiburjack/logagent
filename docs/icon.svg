@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="logagent">
+  <rect width="128" height="128" rx="24" fill="#1f2937"/>
+  <g fill="#93c5fd">
+    <rect x="22" y="34" width="52" height="10" rx="5"/>
+    <rect x="22" y="59" width="38" height="10" rx="5"/>
+    <rect x="22" y="84" width="46" height="10" rx="5"/>
+  </g>
+  <path d="M82 38 L106 64 L82 90" fill="none" stroke="#34d399" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

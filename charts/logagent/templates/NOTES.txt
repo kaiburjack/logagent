@@ -1,0 +1,21 @@
+logagent runs on every node as the DaemonSet {{ include "logagent.fullname" . }} in {{ include "logagent.namespace" . }}.
+
+  kubectl -n {{ include "logagent.namespace" . }} rollout status daemonset/{{ include "logagent.fullname" . }}
+  kubectl -n {{ include "logagent.namespace" . }} logs -l app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=agent --tail=20
+{{- if .Values.service.enabled }}
+  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+{{- end }}
+
+Pod metadata comes from {{ ternary "the control plane, which alone may read pods" "the apiserver, which each agent asks for its own node's pods" .Values.controlPlane.enabled }}.
+{{- if and .Values.controlPlane.enabled .Values.controlPlane.ui.enabled }}
+
+The overrides web interface (unauthenticated: keep it off the pod network):
+
+  kubectl -n {{ include "logagent.namespace" . }} port-forward svc/{{ include "logagent.cpName" . }} {{ .Values.controlPlane.ports.ui }}
+{{- end }}
+{{- $sinks := dig "sinks" list (.Values.config | default dict) }}
+{{- if and (eq (len $sinks) 1) (eq (toString (dig "type" "" (first $sinks))) "stdout") }}
+
+The only sink is the agents' standard output: set config.sinks and config.routes
+to ship somewhere (docs/config.md in https://github.com/kaiburjack/logagent).
+{{- end }}

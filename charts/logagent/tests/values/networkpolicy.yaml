@@ -1,0 +1,13 @@
+# The control plane behind its NetworkPolicy, scraped from the monitoring
+# namespace only; the web interface off.
+controlPlane:
+  enabled: true
+  ui:
+    enabled: false
+  priorityClassName: system-cluster-critical
+  networkPolicy:
+    enabled: true
+    metricsFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: monitoring

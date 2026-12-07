@@ -1,0 +1,47 @@
+suite: a pod rolls when what it runs changes, never for the chart alone
+templates:
+  - daemonset.yaml
+  - controlplane-deployment.yaml
+release:
+  name: rel
+  namespace: ns
+chart:
+  version: 9.9.9
+  appVersion: 9.9.9
+set:
+  controlPlane.enabled: true
+  controlPlane.token.existingSecret: cp-token
+tests:
+  - it: labels the pods with the tag they run, not the chart's appVersion
+    set:
+      image.tag: 1.2.3
+    asserts:
+      - hasDocuments: {count: 1}
+      - equal: {path: 'spec.template.spec.containers[0].image', value: ghcr.io/kaiburjack/logagent:1.2.3}
+      - equal: {path: 'spec.template.metadata.labels["app.kubernetes.io/version"]', value: "1.2.3"}
+      - notExists: {path: 'spec.template.metadata.labels["helm.sh/chart"]'}
+  - it: pulls a pinned digest by itself, without the chart's appVersion as a tag
+    set:
+      image.digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].image', value: "ghcr.io/kaiburjack/logagent@sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+      - notExists: {path: 'spec.template.metadata.labels["app.kubernetes.io/version"]'}
+  - it: keeps a tag beside a digest
+    set:
+      image.tag: 1.2.3
+      image.digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].image', value: "ghcr.io/kaiburjack/logagent:1.2.3@sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+      - equal: {path: 'spec.template.metadata.labels["app.kubernetes.io/version"]', value: "1.2.3"}
+  - it: leaves out a version label that is no label value
+    set:
+      image.tag: main_build+7
+    asserts:
+      - notExists: {path: 'spec.template.metadata.labels["app.kubernetes.io/version"]'}
+  - it: refuses a digest twice
+    template: daemonset.yaml
+    set:
+      image.tag: 1.2.3@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      image.digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    asserts:
+      - failedTemplate: {errorPattern: "already has a digest"}

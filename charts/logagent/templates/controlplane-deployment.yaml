@@ -1,0 +1,169 @@
+{{- if .Values.controlPlane.enabled }}
+{{- $cp := .Values.controlPlane }}
+{{- $tokenChecksum := include "logagent.cpTokenChecksum" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "logagent.cpName" . }}
+  namespace: {{ include "logagent.namespace" . }}
+  labels:
+    {{- include "logagent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control-plane
+  annotations:
+    ignore-check.kube-linter.io/unset-memory-requirements: "no memory limit on purpose: the bound is max_subscribers x subscriber_buffer, and a limit would only decide what happens when that arithmetic is wrong"
+spec:
+  # They do not coordinate and need not: read-only fan-out has nothing to
+  # elect a leader for. Every entry carries the resourceVersion it was built
+  # from, and an agent refuses one older than it holds, so a reconnect to the
+  # replica further behind cannot walk a label backwards.
+  replicas: {{ $cp.replicas }}
+  revisionHistoryLimit: {{ $cp.revisionHistoryLimit }}
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "logagent.cpSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "logagent.podLabels" . | nindent 8 }}
+        app.kubernetes.io/component: control-plane
+        {{- with $cp.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- if .Values.metrics.podAnnotations }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $cp.ports.telemetry | quote }}
+        prometheus.io/path: /metrics
+        {{- end }}
+        checksum/config: {{ include "logagent.cpConfig" . | sha256sum }}
+        {{- with $tokenChecksum }}
+        checksum/token: {{ . }}
+        {{- end }}
+        {{- with $cp.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "logagent.cpServiceAccountName" . }}
+      # It watches the apiserver.
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      {{- with $cp.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ $cp.terminationGracePeriodSeconds }}
+      {{- with include "logagent.imagePullSecrets" . }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- with $cp.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: logagent
+          image: {{ include "logagent.imageRef" (dict "image" .Values.image "default" .Chart.AppVersion) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --control-plane
+            - -c
+            - /etc/logagent/config.yaml
+            {{- with $cp.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with $cp.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            {{- with $cp.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: fanout
+              containerPort: {{ $cp.ports.fanout }}
+              protocol: TCP
+            - name: telemetry
+              containerPort: {{ $cp.ports.telemetry }}
+              protocol: TCP
+            {{- if $cp.ui.enabled }}
+            - name: web
+              containerPort: {{ $cp.ports.ui }}
+              protocol: TCP
+            {{- end }}
+          {{- with $cp.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $cp.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $cp.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $cp.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/logagent
+              readOnly: true
+            - name: token
+              mountPath: {{ include "logagent.tokenDir" . }}
+              readOnly: true
+            {{- with $cp.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "logagent.cpName" . }}
+        - name: token
+          secret:
+            secretName: {{ include "logagent.cpTokenSecretName" . }}
+            items:
+              - key: {{ include "logagent.cpTokenKey" . }}
+                path: token
+        {{- with $cp.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with $cp.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+        {{- if $cp.affinity }}
+        {{- toYaml $cp.affinity | nindent 8 }}
+        {{- else }}
+        # Two replicas on one node are one replica with extra steps.
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "logagent.cpSelectorLabels" . | nindent 20 }}
+        {{- end }}
+      {{- with $cp.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $cp.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

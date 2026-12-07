@@ -1,0 +1,68 @@
+{{- if .Values.service.enabled }}
+# `helm test`: an agent answers /readyz with "ok" and serves its metrics
+# through the headless Service (DNS returns the agents; wget asks the first),
+# and so does the control plane when there is one.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "logagent.fullname" . }}-test
+  namespace: {{ include "logagent.namespace" . }}
+  labels:
+    {{- include "logagent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    # A run-to-completion check (restartPolicy Never) has nothing to probe.
+    ignore-check.kube-linter.io/no-liveness-probe: "helm test pod: runs its requests and exits"
+    ignore-check.kube-linter.io/no-readiness-probe: "helm test pod: never receives traffic"
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: test
+      image: {{ include "logagent.imageRef" (dict "image" .Values.test.image "default" "latest") }}
+      imagePullPolicy: {{ .Values.test.image.pullPolicy }}
+      env:
+        - name: AGENTS
+          value: http://{{ include "logagent.fullname" . }}.{{ include "logagent.namespace" . }}.svc:{{ .Values.telemetry.port }}
+        {{- if .Values.controlPlane.enabled }}
+        - name: CONTROL_PLANE
+          value: http://{{ include "logagent.cpName" . }}.{{ include "logagent.namespace" . }}.svc:{{ .Values.controlPlane.ports.telemetry }}
+        {{- end }}
+      command: [/bin/sh, -ec]
+      args:
+        - |
+          check() {
+            ready=$(wget -q -T 10 -O - "$1/readyz")
+            echo "$1/readyz: $ready"
+            [ "$ready" = ok ]
+            wget -q -T 10 -O - "$1/metrics" | grep -q '^logagent_'
+            echo "$1/metrics: ok"
+          }
+          check "$AGENTS"
+          if [ -n "${CONTROL_PLANE:-}" ]; then check "$CONTROL_PLANE"; fi
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        privileged: false
+        capabilities:
+          drop: [ALL]
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 100m
+          memory: 32Mi
+{{- end }}

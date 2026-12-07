@@ -1,0 +1,398 @@
+# Default values for the logagent chart. The chart README (generated from the
+# "# --" comments below with helm-docs) explains the two ways pod metadata
+# reaches the agents, the configuration and what the chart checks in it.
+
+image:
+  # -- Image repository (the static musl build, `FROM scratch`)
+  repository: ghcr.io/kaiburjack/logagent
+  # -- Image tag (default: the chart's appVersion, unless `digest` is set)
+  tag: ""
+  # -- Image digest (`sha256:...`, the one `cosign verify` reported). When set,
+  # the image is pulled as `repository@digest`, or `repository:tag@digest`
+  # with a `tag`: a chart upgrade alone then changes no pod.
+  digest: ""
+  # -- Image pull policy
+  pullPolicy: IfNotPresent
+
+# -- Image pull secrets, as `{name: ...}` entries (a bare name works too)
+imagePullSecrets: []
+# -- Override the chart name used in resource names
+nameOverride: ""
+# -- Override the full resource name prefix
+fullnameOverride: ""
+# -- Install into this namespace instead of the release's (for an umbrella
+# chart)
+namespaceOverride: ""
+# -- Labels added to every object and pod (never to a selector)
+commonLabels: {}
+
+# -- The agent's configuration file, `config.yaml` (docs/config.md in the
+# repository), rendered into a ConfigMap in the YAML subset the agent reads.
+# Every key has a working default, so this only has to name what differs:
+# the sinks and the routes, as a rule. The agent refuses unknown keys at
+# startup, with the line. The chart sets `checkpoint.path` (on the
+# `hostPaths.positions` volume), `telemetry.listen` (from `telemetry.port`)
+# and, with `controlPlane.enabled`, `enrich.kubernetes.source` and
+# `enrich.kubernetes.control_plane.endpoint`/`token_file`, and refuses them
+# here; `control_plane` belongs under `controlPlane.config`.
+# `input.pods_dir` must be below `hostPaths.logs`. Credentials do not belong
+# here: mount a Secret with `extraVolumes`/`extraVolumeMounts` and name the
+# file (`password_file`, `api_key_file`, `header_file`).
+# @default -- one stdout sink, every container routed to it
+config:
+  input:
+    pods_dir: /var/log/pods
+    # A first install starts at the end of what is already on the node;
+    # `beginning` would replay every node's whole rotation window into the
+    # sinks.
+    start_position: end
+  enrich:
+    kubernetes:
+      enabled: true
+  # Records as JSON lines on the agent's own standard output (`kubectl logs`),
+  # which the agent does not read back: it skips its own pod. Replace it with
+  # a real destination.
+  sinks:
+    - name: stdout
+      type: stdout
+      path: "-"
+  routes:
+    - match: {}
+      sinks: [stdout]
+  telemetry:
+    log_level: info
+
+# -- Roll the agents when `config` changes (`checksum/config`). The agent also
+# reloads its file in place when the ConfigMap changes, but refuses a reload
+# that changes a setting it cannot apply without a restart (every sink
+# setting among them; docs/config.md, "Reload"), so with this off such a
+# change waits for the next restart.
+rollOnConfigChange: true
+
+telemetry:
+  # -- Port of the telemetry listener: `/metrics`, `/healthz`, `/readyz`
+  port: 9550
+
+hostPaths:
+  # -- Node directory holding the container logs, mounted read-only at the
+  # same path (`config.input.pods_dir` must be below it)
+  logs: /var/log
+  # -- Node directory for the agent's read positions, which survive restarts
+  # and upgrades (default: `/var/lib/logagent/<namespace>-<fullname>`, so two
+  # releases on one node never share a position file)
+  positions: ""
+
+serviceAccount:
+  # -- Create the agents' ServiceAccount
+  create: true
+  # -- Its name (default: the full name)
+  name: ""
+  # -- Its annotations
+  annotations: {}
+
+rbac:
+  # -- Create the ClusterRole (pods: get, list, watch) and binding the agents
+  # need to ask the apiserver for pod metadata. Not created, and no token
+  # mounted, with `controlPlane.enabled` or `config.enrich.kubernetes.enabled:
+  # false`.
+  create: true
+
+# -- The agents' priority class. A log agent should be the last pod a node
+# under pressure evicts: the one that records why.
+priorityClassName: system-node-critical
+
+criticalPodsQuota:
+  # -- Outside `kube-system`, Kubernetes admits pods of `system-node-critical`
+  # and `system-cluster-critical` only into a namespace with a ResourceQuota
+  # that names the class. Create one for the classes this release uses.
+  create: true
+  # -- The quota's pod count: one agent per node (plus the control plane's
+  # replicas), so the ceiling on the cluster's size, not a budget
+  pods: 10000
+
+# -- DaemonSet update strategy
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+# -- Old DaemonSet revisions kept for `kubectl rollout undo`
+revisionHistoryLimit: 10
+
+# -- Grace period on shutdown. The agent drains its sinks for
+# `config.shutdown.drain_timeout` (default 5s) first; the chart refuses a
+# grace period that is not longer.
+terminationGracePeriodSeconds: 30
+
+# -- Annotations of the DaemonSet
+daemonSetAnnotations: {}
+# -- Annotations of the agent pods
+podAnnotations: {}
+# -- Labels of the agent pods
+podLabels: {}
+
+# -- The agent pods' security context. Root, because the kubelet writes
+# `/var/log/pods` as root with mode 0640; everything else is off (see
+# `securityContext`), and the agent sandboxes itself after startup
+# (Landlock and seccomp; docs/config.md, "Sandbox").
+podSecurityContext:
+  runAsUser: 0
+  runAsGroup: 0
+  seccompProfile:
+    type: RuntimeDefault
+# -- The agent container's security context
+securityContext:
+  allowPrivilegeEscalation: false
+  privileged: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+# -- Startup probe: every second until the first success, so Ready follows
+# startup within a second instead of a probe period later
+startupProbe:
+  httpGet:
+    path: /readyz
+    port: telemetry
+  periodSeconds: 1
+  failureThreshold: 60
+# -- Readiness probe
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: telemetry
+# -- Liveness probe
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: telemetry
+
+# -- Tolerations: every node, tainted or not, has logs to collect
+tolerations:
+  - operator: Exists
+# -- Node selector
+nodeSelector: {}
+# -- Affinity
+affinity: {}
+
+# -- The agent's resources. No memory limit on purpose: the agent holds
+# itself to fixed ceilings, and a limit would end the node's log collection
+# mid-batch instead of showing a regression on the memory graphs.
+resources:
+  requests:
+    cpu: 25m
+    memory: 48Mi
+  limits:
+    cpu: "1"
+
+# -- Extra command-line arguments (docs/config.md, "Command-line overrides")
+extraArgs: []
+# -- Extra environment variables of the agent container
+extraEnv: []
+# -- Extra volumes of the agent pods (e.g. a Secret with a sink's credentials)
+extraVolumes: []
+# -- Extra volume mounts of the agent container
+extraVolumeMounts: []
+
+service:
+  # -- A headless Service over the agents' telemetry port, for `helm test`
+  # and the ServiceMonitor
+  enabled: true
+  # -- Its annotations
+  annotations: {}
+
+metrics:
+  # -- `prometheus.io/scrape`, `port` and `path` annotations on the pods, for
+  # a Prometheus that discovers pods by annotation
+  podAnnotations: true
+
+serviceMonitor:
+  # -- Create Prometheus Operator ServiceMonitors (the agents', and the
+  # control plane's with `controlPlane.enabled`). Needs `service.enabled`.
+  enabled: false
+  # -- Scrape interval
+  interval: 30s
+  # -- Scrape timeout
+  scrapeTimeout: 10s
+  # -- Extra labels, e.g. the one your Prometheus selects ServiceMonitors by
+  labels: {}
+  # -- Relabelings of the targets
+  relabelings: []
+  # -- Relabelings of the samples
+  metricRelabelings: []
+
+prometheusRule:
+  # -- Create a Prometheus Operator PrometheusRule with the agent's alerts
+  # (files/prometheus-rules.yaml): stale pod metadata, records dropped or
+  # late, a failing sink, a growing backlog, positions not written
+  enabled: false
+  # -- Extra labels, e.g. the one your Prometheus selects rules by
+  labels: {}
+
+grafanaDashboard:
+  # -- A ConfigMap with the agent's Grafana dashboard
+  # (files/dashboards/logagent.json), for Grafana's dashboard sidecar
+  enabled: false
+  # -- Labels the sidecar looks for
+  labels:
+    grafana_dashboard: "1"
+  # -- Annotations, e.g. `grafana_folder` for the sidecar's folder
+  annotations: {}
+  # -- The uid of the Prometheus datasource the panels query
+  # (kube-prometheus-stack provisions `prometheus`)
+  datasourceUid: prometheus
+
+controlPlane:
+  # -- Run the control plane: one cluster-wide pod watch, streamed to each
+  # agent as its node's slice, so the agents need no RBAC and mount no
+  # token; also LogConfigs, the overrides and their web interface. See the
+  # chart README.
+  enabled: false
+  # -- Replicas. Two keep the fleet subscribed through a rolling restart;
+  # they do not coordinate and need no leader.
+  replicas: 2
+  # -- Old ReplicaSets kept for `kubectl rollout undo`
+  revisionHistoryLimit: 10
+  # -- The control plane's `config.yaml`. Only `enrich.kubernetes` and
+  # `control_plane` are read in this role. The chart sets
+  # `control_plane.listen`, `token_file`, `ui.listen`, `agent_config` (this
+  # release's agent ConfigMap) and `overrides.configmap`/`key`, and
+  # `telemetry.listen`, and refuses them here. Size the memory request from
+  # `max_subscribers` × `subscriber_buffer`: it is what a fleet that stopped
+  # reading can cost.
+  # @default -- the agent's defaults, `info` logging
+  config:
+    telemetry:
+      log_level: info
+  ports:
+    # -- Where agents subscribe
+    fanout: 9551
+    # -- Telemetry: `/metrics`, `/healthz`, `/readyz`
+    telemetry: 9550
+    # -- The web interface (`controlPlane.ui.enabled`)
+    ui: 9552
+  ui:
+    # -- Serve the web interface for overrides. Nothing authenticates it:
+    # reaching the port is authority over what the whole cluster collects.
+    # Reach it with `kubectl port-forward`; `controlPlane.networkPolicy`
+    # keeps the pod network away from it.
+    enabled: true
+  token:
+    # -- An existing Secret holding the bearer token agents present. Default:
+    # the chart generates one into `<fullname>-control-plane-token` and keeps
+    # it across upgrades (`lookup`; tools that render with `helm template`
+    # get a new one on every render and should set this).
+    existingSecret: ""
+    # -- The key of the token in `existingSecret`
+    key: token
+  serviceAccount:
+    # -- Create the control plane's ServiceAccount
+    create: true
+    # -- Its name (default: `<fullname>-control-plane`)
+    name: ""
+    # -- Its annotations
+    annotations: {}
+  service:
+    # -- Annotations of the control plane's Service
+    annotations: {}
+  podDisruptionBudget:
+    # -- Keep a replica through voluntary disruptions (only with more than
+    # one replica)
+    enabled: true
+    # -- Replicas that must stay up
+    minAvailable: 1
+  # -- Annotations of the control plane pods
+  podAnnotations: {}
+  # -- Labels of the control plane pods
+  podLabels: {}
+  # -- The control plane pods' security context: nothing here needs the host
+  # or root; fsGroup lets the non-root uid read its projected token
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  # -- The control plane container's security context
+  securityContext:
+    allowPrivilegeEscalation: false
+    privileged: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
+  # -- Startup probe. /readyz waits for the first list of the cluster and
+  # the overrides: a replica that answered before would tell every agent its
+  # node has no pods.
+  startupProbe:
+    httpGet:
+      path: /readyz
+      port: telemetry
+    periodSeconds: 1
+    failureThreshold: 60
+  # -- Readiness probe
+  readinessProbe:
+    httpGet:
+      path: /readyz
+      port: telemetry
+    periodSeconds: 5
+  # -- Liveness probe. /healthz fails only past
+  # `control_plane.restart_when_stale` (off by default); six failures in a
+  # row before a restart.
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: telemetry
+    periodSeconds: 10
+    failureThreshold: 6
+  # -- Priority class of the control plane pods
+  priorityClassName: ""
+  # -- Node selector
+  nodeSelector: {}
+  # -- Tolerations
+  tolerations: []
+  # -- Affinity (default: replicas prefer different nodes)
+  affinity: {}
+  # -- Topology spread constraints
+  topologySpreadConstraints: []
+  # -- Resources. As the agent's, no memory limit.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: "2"
+  # -- Grace period on shutdown
+  terminationGracePeriodSeconds: 30
+  # -- Extra command-line arguments
+  extraArgs: []
+  # -- Extra environment variables
+  extraEnv: []
+  # -- Extra volumes
+  extraVolumes: []
+  # -- Extra volume mounts
+  extraVolumeMounts: []
+  networkPolicy:
+    # -- An ingress NetworkPolicy for the control plane: the fan-out from
+    # this release's agents only, telemetry from `metricsFrom`, the web
+    # interface from nothing on the pod network. Needs a CNI that enforces
+    # policies statefully (Calico, Cilium, GKE Dataplane V2): where replies
+    # to the pod's own connections are judged by these ingress rules, as on
+    # kind in a Podman machine VM, the control plane loses the apiserver.
+    enabled: false
+    # -- Peers allowed to scrape telemetry (NetworkPolicy `from` entries);
+    # empty: any. The chart's test pod is always allowed.
+    metricsFrom: []
+
+# -- Further objects to install with the release (maps or YAML strings,
+# rendered with `tpl`): a Secret with a sink's credentials, an
+# ExternalSecret, a NetworkPolicy of your own
+extraObjects: []
+
+test:
+  image:
+    # -- Image of the `helm test` pod (busybox's wget)
+    repository: docker.io/library/busybox
+    # -- Its tag, with the digest (Dependabot updates both)
+    tag: 1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
+    # -- Its pull policy
+    pullPolicy: IfNotPresent

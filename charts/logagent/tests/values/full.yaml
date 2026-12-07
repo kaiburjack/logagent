@@ -1,0 +1,86 @@
+# Every sink type and most of the file's sections, as deploy/dev/agent.yaml
+# configures them, with the strings the emitter must quote (`-`, `%{...}`,
+# `@timestamp`, a glob): scripts/chart-lint.sh has the agent check the
+# rendered file.
+config:
+  input:
+    pods_dir: /var/log/pods
+    start_position: beginning
+    exclude:
+      - {namespace: kube-system, container: istio-proxy}
+  checkpoint:
+    interval: 5s
+  enrich:
+    workload_metrics: true
+    kubernetes:
+      enabled: true
+      resync: 10m
+  parse:
+    json:
+      enabled: true
+      max_fields: 128
+      time_keys: [time, ts, timestamp, "@timestamp", t]
+    text:
+      default: auto
+      rules:
+        - {match: {container: istio-proxy}, mode: istio}
+    multiline:
+      default: auto
+      flush_timeout: 1s
+  redact:
+    keys: [password, secret, token, authorization, cookie]
+    shapes: [bearer, jwt, aws_key, gcp_key, pem]
+  sinks:
+    - {name: debug, type: stdout, path: "-"}
+    - name: loki
+      type: loki
+      url: http://loki.loki:3100/loki/api/v1/push
+      tenant: team-a
+      batch_entries: 10000
+      batch_bytes: 8MB
+      batch_timeout: 500ms
+      labels: [app, container]
+      label_fields: [response_code]
+    - name: es
+      type: elasticsearch
+      url: https://elasticsearch.es:9200
+      compression: gzip
+      index: "logs-k8s-%{namespace}"
+      username: logagent
+      password_file: /etc/logagent-secrets/es-password
+      batch_entries: 1000
+      batch_bytes: 4MB
+    - name: gcp
+      type: cloud_logging
+      transport: rest
+      project: my-project
+      cluster: my-cluster
+      location: europe-west3
+      label_fields: [response_code]
+      batches_in_flight: 4
+    - name: otlp
+      type: otlp
+      url: http://otelcol.otel:4318
+      compression: lz4
+      header_file: /etc/logagent-secrets/otlp-headers
+      resource_attributes:
+        deployment.environment: production
+  routes:
+    - {match: {namespace: kube-system}, action: drop}
+    - match: {namespace: payments}
+      sinks: [loki, es]
+    - match: {}
+      sinks: [loki, gcp, otlp]
+  shutdown:
+    drain_timeout: 20s
+  telemetry:
+    log_level: info
+    instructions: false
+extraVolumes:
+  - name: sink-secrets
+    secret:
+      secretName: logagent-sinks
+extraVolumeMounts:
+  - name: sink-secrets
+    mountPath: /etc/logagent-secrets
+    readOnly: true

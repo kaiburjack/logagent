@@ -1,0 +1,36 @@
+{{- if .Values.controlPlane.enabled }}
+# A virtual IP, not headless: an agent resolves the name once a minute and
+# connects to the first address, so headless would pin each agent to
+# whichever replica DNS returned first. The ClusterIP spreads connections.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "logagent.cpName" . }}
+  namespace: {{ include "logagent.namespace" . }}
+  labels:
+    {{- include "logagent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control-plane
+  {{- with .Values.controlPlane.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "logagent.cpSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: fanout
+      port: {{ .Values.controlPlane.ports.fanout }}
+      targetPort: fanout
+      protocol: TCP
+    - name: telemetry
+      port: {{ .Values.controlPlane.ports.telemetry }}
+      targetPort: telemetry
+      protocol: TCP
+    {{- if .Values.controlPlane.ui.enabled }}
+    - name: web
+      port: {{ .Values.controlPlane.ports.ui }}
+      targetPort: web
+      protocol: TCP
+    {{- end }}
+{{- end }}

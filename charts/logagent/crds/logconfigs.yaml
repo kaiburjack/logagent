@@ -1,7 +1,10 @@
 # The LogConfig custom resource: how an application team configures logging
 # for its own pods without touching the central ConfigMap.
 #
-#   kubectl apply -f deploy/dev/crds.yaml
+#   kubectl apply -f charts/logagent/crds/logconfigs.yaml
+#
+# The chart installs it from here (Helm installs a chart's crds/ once, and
+# never upgrades or deletes them: apply a changed one yourself).
 #
 # Where a LogConfig lives decides how far it reaches:
 #

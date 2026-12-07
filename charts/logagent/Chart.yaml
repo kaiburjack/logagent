@@ -1,0 +1,43 @@
+apiVersion: v2
+name: logagent
+description: A Kubernetes log agent in C, run as a DaemonSet, shipping container logs to Loki, Elasticsearch, Google Cloud Logging or an OpenTelemetry collector
+type: application
+# version and appVersion are both the logagent release; release-please sets
+# them (x-release-please-version). 0.0.0 means "unreleased".
+version: 0.0.0 # x-release-please-version
+appVersion: "0.0.0" # x-release-please-version
+kubeVersion: ">=1.30.0-0"
+home: https://github.com/kaiburjack/logagent
+icon: https://raw.githubusercontent.com/kaiburjack/logagent/main/docs/icon.svg
+sources:
+  - https://github.com/kaiburjack/logagent
+maintainers:
+  - name: Kai Burjack
+    url: https://github.com/kaiburjack
+keywords:
+  - logging
+  - logs
+  - daemonset
+  - loki
+  - elasticsearch
+  - opentelemetry
+  - cloud-logging
+annotations:
+  artifacthub.io/license: MIT
+  # The images the chart runs, for Artifact Hub's security report. The tag is
+  # the release (x-release-please-version); scripts/check-version-sync.sh
+  # checks it.
+  artifacthub.io/images: |
+    - name: logagent
+      image: ghcr.io/kaiburjack/logagent:0.0.0 # x-release-please-version
+  artifacthub.io/links: |
+    - name: Configuration
+      url: https://github.com/kaiburjack/logagent/blob/main/docs/config.md
+    - name: Design
+      url: https://github.com/kaiburjack/logagent/blob/main/docs/design.md
+  artifacthub.io/crds: |
+    - kind: LogConfig
+      version: v1alpha1
+      name: logconfigs.logagent.dev
+      displayName: LogConfig
+      description: Per-application logging configuration, read by the control plane

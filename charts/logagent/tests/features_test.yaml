@@ -1,0 +1,150 @@
+suite: the knobs every chart is expected to have
+templates:
+  - daemonset.yaml
+  - service.yaml
+  - configmap.yaml
+  - prometheusrule.yaml
+  - grafana-dashboard.yaml
+  - controlplane-rbac.yaml
+  - controlplane-deployment.yaml
+  - controlplane-service.yaml
+  - controlplane-pdb.yaml
+  - servicemonitor.yaml
+  - extra-objects.yaml
+release:
+  name: rel
+  namespace: ns
+chart:
+  appVersion: 9.9.9
+tests:
+  - it: takes pull secrets as {name} entries and as bare names
+    template: daemonset.yaml
+    set:
+      imagePullSecrets: [{name: regcred}, plain]
+    asserts:
+      - equal: {path: spec.template.spec.imagePullSecrets, value: [{name: regcred}, {name: plain}]}
+  - it: has no pull secrets by default
+    template: daemonset.yaml
+    asserts:
+      - notExists: {path: spec.template.spec.imagePullSecrets}
+  - it: puts commonLabels on objects and pods, never on a selector
+    set:
+      commonLabels: {team: observability}
+      controlPlane.enabled: true
+    asserts:
+      - equal: {path: metadata.labels.team, value: observability}
+        template: daemonset.yaml
+      - equal: {path: spec.template.metadata.labels.team, value: observability}
+        template: daemonset.yaml
+      - notExists: {path: spec.selector.matchLabels.team}
+        template: daemonset.yaml
+      - notExists: {path: spec.selector.team}
+        template: service.yaml
+      - notExists: {path: spec.selector.team}
+        template: controlplane-service.yaml
+      - notExists: {path: spec.selector.matchLabels.team}
+        template: controlplane-deployment.yaml
+  - it: installs into namespaceOverride
+    set:
+      namespaceOverride: logging
+    asserts:
+      - equal: {path: metadata.namespace, value: logging}
+        template: daemonset.yaml
+      - equal: {path: metadata.namespace, value: logging}
+        template: configmap.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: positions, hostPath: {path: /var/lib/logagent/logging-rel-logagent, type: DirectoryOrCreate}}
+        template: daemonset.yaml
+  - it: takes its security contexts and probes from values
+    template: daemonset.yaml
+    set:
+      securityContext.readOnlyRootFilesystem: true
+      securityContext.seLinuxOptions: {type: spc_t}
+      livenessProbe.periodSeconds: 30
+      extraArgs: [--log-level, debug]
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].securityContext.seLinuxOptions', value: {type: spc_t}}
+      - equal: {path: 'spec.template.spec.containers[0].livenessProbe.periodSeconds', value: 30}
+      - equal: {path: 'spec.template.spec.containers[0].args', value: [-c, /etc/logagent/config.yaml, --log-level, debug]}
+      - equal: {path: spec.revisionHistoryLimit, value: 10}
+  - it: ships the alerts as a PrometheusRule, their templates untouched
+    template: prometheusrule.yaml
+    set:
+      prometheusRule.enabled: true
+      prometheusRule.labels: {release: prometheus}
+    asserts:
+      - isKind: {of: PrometheusRule}
+      - equal: {path: metadata.labels.release, value: prometheus}
+      - equal: {path: 'spec.groups[0].rules[0].alert', value: LogagentEnrichmentStale}
+      - matchRegex: {path: 'spec.groups[0].rules[0].annotations.summary', pattern: '^\{\{ \$labels\.pod \}\} has not heard'}
+      - lengthEqual: {path: spec.groups, count: 2}
+  - it: creates no PrometheusRule or dashboard by default
+    asserts:
+      - hasDocuments: {count: 0}
+        template: prometheusrule.yaml
+      - hasDocuments: {count: 0}
+        template: grafana-dashboard.yaml
+  - it: ships the dashboard for Grafana's sidecar, on the configured datasource
+    template: grafana-dashboard.yaml
+    set:
+      grafanaDashboard.enabled: true
+      grafanaDashboard.datasourceUid: mimir
+      grafanaDashboard.annotations: {grafana_folder: Logging}
+    asserts:
+      - equal: {path: metadata.labels.grafana_dashboard, value: "1"}
+      - equal: {path: metadata.annotations.grafana_folder, value: Logging}
+      - matchRegex: {path: 'data["logagent.json"]', pattern: '"uid": "mimir"'}
+      - notMatchRegex: {path: 'data["logagent.json"]', pattern: '"uid": "prometheus"'}
+      - matchRegex: {path: 'data["logagent.json"]', pattern: '"timezone": "browser"'}
+  - it: binds the control plane's roles to an existing ServiceAccount
+    set:
+      controlPlane.enabled: true
+      controlPlane.serviceAccount.create: false
+      controlPlane.serviceAccount.name: platform-cp
+    asserts:
+      - hasDocuments: {count: 6}
+        template: controlplane-rbac.yaml
+      - equal: {path: 'subjects[0].name', value: platform-cp}
+        template: controlplane-rbac.yaml
+        documentIndex: 1
+      - equal: {path: spec.template.spec.serviceAccountName, value: platform-cp}
+        template: controlplane-deployment.yaml
+  - it: drops the PDB on request
+    template: controlplane-pdb.yaml
+    set:
+      controlPlane.enabled: true
+      controlPlane.podDisruptionBudget.enabled: false
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: scrapes with the labels the alerts and the dashboard read
+    template: servicemonitor.yaml
+    set:
+      serviceMonitor.enabled: true
+      serviceMonitor.relabelings: [{targetLabel: cluster, replacement: prod}]
+    asserts:
+      - equal:
+          path: 'spec.endpoints[0].relabelings'
+          value:
+            - {sourceLabels: [__meta_kubernetes_pod_node_name], targetLabel: node}
+            - {action: labeldrop, regex: container}
+            - {targetLabel: cluster, replacement: prod}
+  - it: installs extraObjects, maps and strings, through tpl
+    template: extra-objects.yaml
+    set:
+      extraObjects:
+        - apiVersion: v1
+          kind: Secret
+          metadata: {name: '{{ .Release.Name }}-sinks'}
+          stringData: {es-password: hunter2}
+        - |
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: {{ .Release.Name }}-extra
+    asserts:
+      - hasDocuments: {count: 2}
+      - equal: {path: metadata.name, value: rel-sinks}
+        documentIndex: 0
+      - equal: {path: metadata.name, value: rel-extra}
+        documentIndex: 1

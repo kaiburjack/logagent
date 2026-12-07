@@ -1,6 +1,6 @@
 # Example LogConfigs for the dev cluster, one per tier.
 #
-#   kubectl apply -f deploy/dev/crds.yaml            # the CRD first
+#   kubectl apply -f charts/logagent/crds/logconfigs.yaml   # the CRD first
 #   kubectl apply -f deploy/dev/logconfig-examples.yaml
 #   kubectl get lc -A                                # tier, accepted, reason
 #
