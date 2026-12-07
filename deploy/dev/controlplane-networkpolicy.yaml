@@ -68,5 +68,6 @@ spec:
     # goes through the apiserver and the kubelet rather than over the pod
     # network, and is therefore not ingress at all.
     #
-    # An empty `from` would mean *everything*; the way to allow nothing is to
-    # name the port with no peers at all, which is what this is.
+    # So no rule names it. A rule with the port and no `from` would admit
+    # every peer; the way to allow nothing is to leave the port out of every
+    # rule, which is what this does.
