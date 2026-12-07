@@ -1880,10 +1880,16 @@ static void scenario_sandbox_in_force(void)
     env_stop(&e);
 
     /* Nothing the policy refused along the way, the final positions
-     * included. */
+     * included. Only what the agent said once the sandbox was in force
+     * counts: before it, the instruction counter is probed, and under a
+     * container runtime's default seccomp profile -- Docker's, podman's,
+     * containerd's RuntimeDefault -- that probe is answered "Operation not
+     * permitted", which is the runtime's refusal and not this policy's. */
     said = it_read_file(e.errlog);
-    CHECK(said && !strstr(said, "Permission denied"));
-    CHECK(said && !strstr(said, "Operation not permitted"));
+    const char *since = said ? strstr(said, landlock ? "sandbox: landlock:v" : "sandbox: seccomp")
+                             : nullptr;
+    CHECK(since && !strstr(since, "Permission denied"));
+    CHECK(since && !strstr(since, "Operation not permitted"));
     free(said);
     if (!ok)
         show_agent_log(&e);
@@ -13209,6 +13215,9 @@ static void scenario_sinks_none_is_not_read(void)
                      "\"annotations\":{\"logagent.dev/sinks\":\"none\"}},"
                      "\"spec\":{\"nodeName\":\"test-node\"}}]}");
 
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines(log, 2, "asked to go nowhere");
 
@@ -13220,12 +13229,13 @@ static void scenario_sinks_none_is_not_read(void)
                "    enabled: true\n"
                "    plaintext: true\n"
                "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
                "    startup_grace: 3s\n"
                "sinks:\n"
                "  - { name: out, type: stdout, path: \"%s\" }\n"
                "routes:\n"
                "  - { match: {}, sinks: [out] }\n",
-               api_port, e.out);
+               api_port, token, e.out);
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 

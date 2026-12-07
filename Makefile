@@ -781,9 +781,16 @@ valgrind: $(UNIT_BIN)
 	@#
 	@# --track-fds catches a descriptor left open, which on a log agent that
 	@# opens a file per container is the leak that actually takes a node down.
+	@#
+	@# A child a test forks (the sandbox's, which valgrind cannot sandbox:
+	@# it has no Landlock or seccomp) leaves with _exit and with what it
+	@# inherited -- the parent's live heap and descriptors -- which is not a
+	@# leak of anything's, so it is not reported on. Its exit status still
+	@# counts those; the test reads the child's result from a pipe instead.
 	ulimit -n 1024 2>/dev/null || true; \
 	$(VALGRIND) --error-exitcode=1 --leak-check=full --show-leak-kinds=all \
 	    --errors-for-leak-kinds=all --track-origins=yes --track-fds=yes \
+	    --child-silent-after-fork=yes \
 	    --num-callers=40 --expensive-definedness-checks=yes \
 	    --partial-loads-ok=no $(UNIT_BIN)
 

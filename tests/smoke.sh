@@ -43,15 +43,20 @@ series() {
 }
 
 # A real configuration file, so that SIGHUP exercises an actual reload rather
-# than the "nothing to reload" path.
+# than the "nothing to reload" path. The position file goes beside the pods
+# rather than in the default /var/lib/logagent, which exists on a node the
+# DaemonSet has run on and nowhere else: without it the sandbox refuses to
+# start, and every check below fails for that reason alone.
 CONF=/tmp/logagent-smoke.yaml
 cat > "$CONF" <<'YAML'
 input:
   pods_dir: /tmp/logagent-smoke-pods
+checkpoint:
+  path: /tmp/logagent-smoke-state/positions
 telemetry:
   log_level: debug
 YAML
-mkdir -p /tmp/logagent-smoke-pods
+mkdir -p /tmp/logagent-smoke-pods /tmp/logagent-smoke-state
 
 "$BIN" -c "$CONF" -a "$ADDR" -l debug 2>/tmp/logagent-smoke.log &
 pid=$!
@@ -112,6 +117,8 @@ series "reload applied" "$(curl -s "http://$ADDR/metrics")" \
 cat > "$CONF" <<'YAML'
 input:
   pods_dir: /tmp/somewhere-else
+checkpoint:
+  path: /tmp/logagent-smoke-state/positions
 YAML
 kill -HUP $pid
 sleep 0.3
@@ -129,7 +136,7 @@ check "clean exit code" "$rc" "0"
 contains "shutdown logged" "$(cat /tmp/logagent-smoke.log)" "logagent stopped"
 contains "logs are JSON" "$(head -1 /tmp/logagent-smoke.log)" '"level":"info"'
 
-rm -rf /tmp/logagent-smoke-pods "$CONF"
+rm -rf /tmp/logagent-smoke-pods /tmp/logagent-smoke-state "$CONF"
 
 # The configuration reference opens with a complete example, which is the first
 # thing anyone copies. Check that it still parses, so the docs cannot drift away

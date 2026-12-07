@@ -40,9 +40,12 @@ static void describe(buf *b, bool ok, const parsed_line *pl, const char *line)
  * and indexed, where a key's role comes from the slots. The two must agree to
  * the byte, because the index is a shortcut to what the lists say and never
  * a different answer. The indexed parse is the one handed back. */
+/* run()'s descriptions of the two parses, kept between calls and freed with
+ * the suite. */
+static buf walked_text, indexed_text;
+
 static bool run(const char *line, parsed_line *out)
 {
-    static buf             walked_text, indexed_text;
     static parsed_line     walked;
     json_parse_config      cfg = g_cfg;
     cfg.indexed                = false;
@@ -901,4 +904,6 @@ void suite_parse(void)
 
     arena_free(&g_arena);
     buf_free(&g_rendered);
+    buf_free(&walked_text);
+    buf_free(&indexed_text);
 }

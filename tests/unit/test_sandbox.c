@@ -194,6 +194,14 @@ static unsigned writable_rules(const sandbox_policy *p)
     return n;
 }
 
+/* The CA file is read whichever scheme the url has; a build without TLS
+ * refuses an https one. */
+#if LOGAGENT_HAVE_TLS
+#define ES_URL "https://es:9200"
+#else
+#define ES_URL "http://es:9200"
+#endif
+
 static const char AGENT_YAML[] = "input:\n"
                                  "  pods_dir: /var/log/pods\n"
                                  "checkpoint:\n"
@@ -204,7 +212,7 @@ static const char AGENT_YAML[] = "input:\n"
                                  "sinks:\n"
                                  "  - name: es\n"
                                  "    type: elasticsearch\n"
-                                 "    url: https://es:9200\n"
+                                 "    url: " ES_URL "\n"
                                  "    index: logs\n"
                                  "    ca_file: /etc/es-ca/ca.crt\n"
                                  "    username: shipper\n"
@@ -398,8 +406,11 @@ static void test_policy_follows_symlinks_out(void)
 
 /* ---------------------------------------------------------------- in force -- */
 
-/* What the child found wrong, one line each, read by the parent. */
+/* What the child found wrong, one line each, read by the parent, and then
+ * CHILD_DONE to say it got to the end. */
 static int g_report = -1;
+
+#define CHILD_DONE "-- done --"
 
 [[gnu::format(printf, 1, 2)]] static void wrong(const char *fmt, ...)
 {
@@ -433,8 +444,17 @@ static int g_report = -1;
         long rc_ = (long)(call);                                                           \
         if (rc_ < 0)                                                                       \
             wrong("%s: %s", #call, strerror(errno));                                       \
-        else if (rc_ > 2)                                                                  \
-            close((int)rc_);                                                               \
+    } while (0)
+
+/* ALLOWED for a call that returns a descriptor, which is closed again. */
+#define ALLOWED_FD(call)                                                                   \
+    do {                                                                                   \
+        errno   = 0;                                                                       \
+        int fd_ = (call);                                                                  \
+        if (fd_ < 0)                                                                       \
+            wrong("%s: %s", #call, strerror(errno));                                       \
+        else                                                                               \
+            close(fd_);                                                                    \
     } while (0)
 
 static void in_child(const char *root, int held)
@@ -469,8 +489,8 @@ static void in_child(const char *root, int held)
     if (r.landlock_abi > 0) {
         char q[PATH_MAX + 32];
         snprintf(p, sizeof(p), "%s/file", ro);
-        ALLOWED(open(p, O_RDONLY | O_CLOEXEC));
-        ALLOWED(open(ro, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        ALLOWED_FD(open(p, O_RDONLY | O_CLOEXEC));
+        ALLOWED_FD(open(ro, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         REFUSED(open(p, O_WRONLY | O_CLOEXEC), EACCES);
         snprintf(p, sizeof(p), "%s/new", ro);
         REFUSED(open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0o600), EACCES);
@@ -485,8 +505,8 @@ static void in_child(const char *root, int held)
         else if (write(fd, "x\n", 2) != 2 || close(fd) != 0)
             wrong("write %s: %s", p, strerror(errno));
         ALLOWED(rename(p, q));
-        ALLOWED(open(q, O_WRONLY | O_TRUNC | O_CLOEXEC));
-        ALLOWED(open(rw, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        ALLOWED_FD(open(q, O_WRONLY | O_TRUNC | O_CLOEXEC));
+        ALLOWED_FD(open(rw, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         ALLOWED(unlink(q));
         snprintf(p, sizeof(p), "%s/dir", rw);
         REFUSED(mkdir(p, 0o700), EACCES);
@@ -506,7 +526,7 @@ static void in_child(const char *root, int held)
 
         snprintf(p, sizeof(p), "%s/file", out);
         if (sandbox_relaxed())
-            ALLOWED(open(p, O_RDONLY | O_CLOEXEC));
+            ALLOWED_FD(open(p, O_RDONLY | O_CLOEXEC));
         else
             REFUSED(open(p, O_RDONLY | O_CLOEXEC), EACCES);
         REFUSED(open(p, O_WRONLY | O_CLOEXEC), EACCES);
@@ -571,6 +591,7 @@ static void test_in_force(void)
         g_report = pipefd[1];
         log_set_level(LOG_ERROR);
         in_child(root, held);
+        (void)!write(g_report, CHILD_DONE "\n", sizeof(CHILD_DONE));
         _exit(0);
     }
     close(pipefd[1]);
@@ -583,17 +604,26 @@ static void test_in_force(void)
         have += (size_t)n;
     buf[have] = '\0';
     close(pipefd[0]);
+    /* Whether the child got through is CHILD_DONE, not its exit status: a
+     * tool it runs under may exit it with a status of its own -- valgrind
+     * does, for the parent's heap and descriptors that it inherited and that
+     * _exit leaves as they are. A signal is a crash whatever ran it. */
     int status = 0;
     CHECK(waitpid(pid, &status, 0) == pid);
-    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(WIFEXITED(status));
 
+    bool done = false;
     for (char *line = buf, *nl; *line; line = nl + 1) {
         nl = strchr(line, '\n');
         if (!nl)
             break;
         *nl = '\0';
-        test_failf(__FILE__, __LINE__, "in the sandbox: %s", line);
+        if (strcmp(line, CHILD_DONE) == 0)
+            done = true;
+        else
+            test_failf(__FILE__, __LINE__, "in the sandbox: %s", line);
     }
+    CHECK(done);
 
     snprintf(p, sizeof(p), "rm -rf %s", root);
     CHECK(system(p) == 0);

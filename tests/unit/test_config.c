@@ -590,11 +590,13 @@ static void test_queue_follows_the_batch(void)
         /* One made no deeper than a batch has not been deepened. */
         { LOKI_SINK(", queue_records: 256"), 1u << 20 },
         { LOKI_SINK(", queue_records: 1001"), 1u << 20 },
+#if LOGAGENT_HAVE_TLS
         /* Cloud Logging takes four and a half megabytes of batch, whatever
          * it is told. */
         { "sinks:\n  - { name: g, type: cloud_logging, batch_bytes: 32MB }\n"
           "routes:\n  - { match: {}, sinks: [g] }\n",
           CLOUD_LOGGING_MAX_REQUEST / 2 },
+#endif
     };
     for (size_t i = 0; i < _Countof(bytes); i++) {
         config *c = load(bytes[i].text);
@@ -605,6 +607,7 @@ static void test_queue_follows_the_batch(void)
         config_free(c);
     }
 
+#if LOGAGENT_HAVE_TLS
     /* What a batch is, for a destination with a limit of its own: a Cloud
      * Logging sink told five thousand entries sends a thousand, and its
      * queue, and what a file may have in flight for it, are sized for that. */
@@ -619,6 +622,7 @@ static void test_queue_follows_the_batch(void)
         CHECK_U64(g->input.inflight_per_file, 4000);
         config_free(g);
     }
+#endif
     config *l = load(LOKI_SINK(", batch_entries: 5000"));
     CHECK(l != nullptr);
     if (l) {
@@ -706,6 +710,7 @@ static void test_sink_and_route_errors(void)
     reject("sinks:\n  - { type: stdout }\n", "name and a type");
     reject("sinks:\n  - { name: a, type: stdout }\n  - { name: a, type: stdout }\n",
            "two sinks are named");
+#if LOGAGENT_HAVE_TLS
     /* A promoted field cannot land on a label this sink already writes. The
      * entry labels carry the workload and what the agent had to do to the
      * entry, and label_fields promotes a lifted field in beside them: two of
@@ -731,6 +736,7 @@ static void test_sink_and_route_errors(void)
                       "routes:\n  - { match: {}, sinks: [gcp] }\n");
     CHECK(ok != nullptr);
     config_free(ok);
+#endif
 
     reject("sinks:\n  - { name: a, type: kafka }\n", "not implemented");
     reject("routes: []\n", "must not be empty");
@@ -896,6 +902,7 @@ static void test_auto_yields_to_configured_rules(void)
 
 static void test_cloud_logging_sink(void)
 {
+#if LOGAGENT_HAVE_TLS
     /* Unlike Loki, the endpoint has a correct default -- there is exactly one
      * Cloud Logging -- so a sink with nothing but a type is valid. */
     config *c = load("sinks:\n  - { name: gcp, type: cloud_logging }\n"
@@ -923,6 +930,7 @@ static void test_cloud_logging_sink(void)
     CHECK_U64(c->sinks[0].batch_entries, 500);
     CHECK_U64(c->sinks[0].batch_timeout_ms, 2000);
     config_free(c);
+#endif
 
     reject("sinks:\n  - { name: a, type: kafka }\n",
            "\"stdout\", \"loki\", \"cloud_logging\", \"elasticsearch\" and \"otlp\" are "
@@ -1522,6 +1530,7 @@ static void test_duplicate_label_names(void)
         config_free(c);
     }
 
+#if LOGAGENT_HAVE_TLS
     /* The collision is a Loki stream's: the other sinks write the built-in
      * names elsewhere than a promoted field lands, so a Cloud Logging sink
      * may promote a field called container, and the check does not reach it
@@ -1537,6 +1546,7 @@ static void test_duplicate_label_names(void)
         test_failf(__FILE__, __LINE__, "cloud_logging label_fields refused: %s", g_err);
     else
         config_free(c);
+#endif
 }
 
 /* The whole enrich.kubernetes block, one setting per field, so that a document
@@ -1748,6 +1758,7 @@ static void test_text_rules_honor_labels(void)
     config_free(c);
 }
 
+#if LOGAGENT_HAVE_TLS
 /* label_fields is not a Loki setting that Cloud Logging borrows: both sinks
  * have an indexed space and a cheaper one, and this is the line between them
  * either way. The validation is shared, so what matters here is that a
@@ -1782,6 +1793,7 @@ static void test_gcp_label_fields(void)
            "routes:\n  - { match: {}, sinks: [gcp] }\n",
            "at most");
 }
+#endif /* LOGAGENT_HAVE_TLS */
 
 static void test_redact_section(void)
 {
@@ -1864,21 +1876,50 @@ static void test_redact_reload_is_live(void)
     config_free(base);
 }
 
+#if !LOGAGENT_HAVE_TLS
+/* A build without TLS refuses what would need it when the configuration is
+ * read, so -t says so too: an https endpoint, which it must never quietly
+ * reach in the clear, and a Cloud Logging sink at its own endpoint, which is
+ * https and nothing else. The Cloud Logging tests above run only where such a
+ * sink can exist. */
+static void test_no_tls(void)
+{
+    reject("sinks:\n  - { name: gcp, type: cloud_logging }\n"
+           "routes:\n  - { match: {}, sinks: [gcp] }\n",
+           "needs TLS");
+    reject("sinks:\n  - { name: l, type: loki, url: \"https://loki:3100\" }\n"
+           "routes:\n  - { match: {}, sinks: [l] }\n",
+           "no TLS support");
+    reject("sinks:\n  - { name: gcp, type: cloud_logging, url: \"https://logging.googleapis.com\" }\n"
+           "routes:\n  - { match: {}, sinks: [gcp] }\n",
+           "no TLS support");
+
+    /* Pointed at a plain-http endpoint -- an emulator -- it is a sink like
+     * any other. */
+    config *c = load("sinks:\n  - { name: gcp, type: cloud_logging, url: \"http://127.0.0.1:8085\" }\n"
+                     "routes:\n  - { match: {}, sinks: [gcp] }\n");
+    CHECK(c != nullptr);
+    config_free(c);
+}
+#endif /* !LOGAGENT_HAVE_TLS */
+
 #if !LOGAGENT_HAVE_H2
 /* gRPC is HTTP/2, and a build without it says so when a configuration asks
  * for it, rather than starting a sink that can never send. */
 static void test_grpc_needs_http2(void)
 {
+#if LOGAGENT_HAVE_TLS
     reject("sinks:\n  - { name: gcp, type: cloud_logging, transport: grpc }\n"
            "routes:\n  - { match: {}, sinks: [gcp] }\n",
            "cannot speak");
+#endif
     reject("sinks:\n  - { name: otlp, type: otlp, url: \"http://collector:4317\", "
            "transport: grpc }\nroutes:\n  - { match: {}, sinks: [otlp] }\n",
            "cannot speak");
 }
 #endif
 
-#if LOGAGENT_HAVE_H2
+#if LOGAGENT_HAVE_H2 && LOGAGENT_HAVE_TLS
 /* Which of the two spellings of the Cloud Logging API a sink speaks. Named
  * rather than a flag, so a configuration says which transport it means and a
  * typo is refused rather than read as "not grpc". */
@@ -1925,9 +1966,9 @@ static void test_gcp_transport(void)
            "routes:\n  - { match: {}, sinks: [gcp] }\n",
            "transport");
 }
-#endif /* LOGAGENT_HAVE_H2 */
+#endif /* LOGAGENT_HAVE_H2 && LOGAGENT_HAVE_TLS */
 
-#if LOGAGENT_HAVE_H2
+#if LOGAGENT_HAVE_H2 && LOGAGENT_HAVE_TLS
 /* A sink is never rebuilt under a live batch, and the transport decides which
  * client it was built with -- so changing it needs a restart, and a reload has
  * to say so rather than pretend. */
@@ -2264,14 +2305,16 @@ void suite_config(void)
     test_run("config/empty-sink-annotation", test_empty_sink_annotation);
     test_run("config/duplicate-label-names", test_duplicate_label_names);
     test_run("config/reload-refuses-kubernetes", test_reload_refuses_kubernetes);
+#if LOGAGENT_HAVE_TLS
     test_run("config/gcp-label-fields", test_gcp_label_fields);
+#else
+    test_run("config/no-tls", test_no_tls);
+#endif
 #if !LOGAGENT_HAVE_H2
     test_run("config/grpc-needs-http2", test_grpc_needs_http2);
 #endif
-#if LOGAGENT_HAVE_H2
+#if LOGAGENT_HAVE_H2 && LOGAGENT_HAVE_TLS
     test_run("config/gcp-transport", test_gcp_transport);
-#endif
-#if LOGAGENT_HAVE_H2
     test_run("config/reload-refuses-transport", test_reload_refuses_transport);
 #endif
     test_run("config/reload-refuses-max-push-bytes", test_reload_refuses_max_push_bytes);

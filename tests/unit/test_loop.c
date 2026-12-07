@@ -87,8 +87,11 @@ static void test_the_sleep_is_bounded_by_a_high_slot(void)
         loop_timer_cancel(l, low[i]);
 
     /* One pass allowed to sleep for a second: it comes back when the timer
-     * in the thirteenth slot is due, not when the second is up. */
-    uint64_t before = now_mono_ms();
+     * in the thirteenth slot is due, not when the second is up. Timed from
+     * the loop's own clock, which the deadline counts from: it was read when
+     * the loop was made, and getting from there to here takes a while under
+     * valgrind. */
+    uint64_t before = loop_now_ms(l);
     CHECK(loop_run_once(l, 1000) == 0);
     uint64_t took = now_mono_ms() - before;
     CHECK(took >= 15);
