@@ -1,0 +1,37 @@
+#!/bin/sh
+# Everything CI's C jobs run, in the builder, after the toolchain image moved:
+#   scripts/devpod.sh run 'sh tools/perf/verify-toolchain.sh'
+# A clean build first (new compiler, so nothing old is reused), then each
+# step with its time and result, and a summary line. Stops at nothing: every
+# step runs, so one failure does not hide another.
+cd "$(dirname "$0")/../.." || exit 1
+arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+fail=0
+step() {
+  s=$(date +%s)
+  if "$@" > "/tmp/verify-step.log" 2>&1; then r=ok; else r=FAIL; fail=1; tail -30 /tmp/verify-step.log; fi
+  printf '%-5s %4ss  %s\n' "$r" "$(( $(date +%s) - s ))" "$*"
+}
+rm -rf build/analyze build/fuzz build-asan
+make clean >/dev/null 2>&1
+step make -j"$(nproc)" -B
+step make test
+step make itest
+step sh tests/smoke.sh ./build/logagent
+step make -j"$(nproc)" "static-$arch" "test-$arch"
+step ./build/itest "build/$arch/logagent"
+step make -j"$(nproc)" static-amd64 static-arm64
+step make -j"$(nproc)" ASAN=1 build-asan/logagent build-asan/unit_tests build-asan/itest
+step make ASAN=1 test
+step make ASAN=1 itest
+step make analyze
+step make valgrind
+step make leakdrill
+step make -j"$(nproc)" TLS=0
+step make TLS=0 test
+step make -j"$(nproc)" test-noh2
+step make -j"$(nproc)" fuzz-build
+step make fuzz-regress
+step make fuzz FUZZ_SECONDS=10
+[ $fail -eq 0 ] && echo "verify-toolchain: all passed" || echo "verify-toolchain: FAILURES above"
+exit $fail

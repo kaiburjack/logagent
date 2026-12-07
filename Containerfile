@@ -14,7 +14,7 @@
 # first, built or pulled. The result links against musl, statically, which is
 # what makes a FROM scratch image possible at all -- and takes seconds where a
 # compile under emulation took a quarter of an hour.
-ARG TOOLCHAIN=localhost/logagent-toolchain:2026-11-29
+ARG TOOLCHAIN=localhost/logagent-toolchain:2026-12-07
 FROM --platform=$BUILDPLATFORM $TOOLCHAIN AS build
 WORKDIR /src
 COPY . .

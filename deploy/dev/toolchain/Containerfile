@@ -1,8 +1,8 @@
 # The development toolchain, built from source at the commits named below.
 #
 #   podman build -f deploy/dev/toolchain/Containerfile \
-#       -t localhost/logagent-toolchain:2026-11-29 deploy/dev/toolchain
-#   podman save --format docker-archive localhost/logagent-toolchain:2026-11-29 \
+#       -t localhost/logagent-toolchain:2026-12-07 deploy/dev/toolchain
+#   podman save --format docker-archive localhost/logagent-toolchain:2026-12-07 \
 #       | podman exec -i <kind node> ctr -n k8s.io images import -
 #
 # Why from source: the tree is built as C2y, and what C2y is on any given day
@@ -16,26 +16,26 @@
 # forward, put the new hashes here and rebuild, and the date in the tag says
 # when. The base images are pinned by digest for the same reason and one more:
 # a moved tag misses every cached stage built on it, and the stage it misses
-# is LLVM's. LLVM's and cppcheck's hashes below are the branch heads of 2026-11-29.
+# is LLVM's. LLVM's and cppcheck's hashes below are the branch heads of 2026-12-07.
 #
 # GCC's is at the last commit before r17-6214, of 2026-11-13. GCC is here for
 # its analyzer and nothing else, so its pin is the newest commit whose
 # analyzer is right about the tree, and master's is not, its head of
-# 2026-11-29 included: analyzer-probe.c, beside this file, holds the two
+# 2026-12-07 (446837d) included: analyzer-probe.c, beside this file, holds the two
 # idioms it misreads and says how to tell when the pin can move. The last step
 # below compiles it.
 #
 # The result is the dev builder's image (deploy/dev/builder.yaml) and the one
 # CI builds, tests and analyses in. It is not small -- two compilers and their
-# runtimes. CI publishes it as ghcr.io/<owner>/logagent-toolchain:<tree>, the
+# runtimes -- and every CI job pulls it, so what it holds is what runs. CI publishes it as ghcr.io/<owner>/logagent-toolchain:<tree>, the
 # tree being this directory's git tree hash (git rev-parse HEAD:deploy/dev/toolchain),
 # so any change here is a new image (.github/workflows/toolchain.yml); a
 # developer builds it as above, or pulls that one, and imports it into the
 # kind node.
 
 ARG GCC_COMMIT=104f7f7d145d1d6e8a773c31442fdc782b44f681
-ARG LLVM_COMMIT=a26d5a8f530d4e1ae0b99306ef4566410591e80d
-ARG CPPCHECK_COMMIT=59d717fb61fba067816078cd594e3f9c3280a899
+ARG LLVM_COMMIT=742858279df62f3134fee493457292e7bb18cfdc
+ARG CPPCHECK_COMMIT=0a679cf007e86930d31894d08b5655b76d171bbf
 
 FROM docker.io/library/debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 AS base
 ENV DEBIAN_FRONTEND=noninteractive
@@ -47,66 +47,82 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # A shallow fetch of the one commit: the history is not needed, and GCC's is
 # large. GitHub serves a fetch by hash; gcc.gnu.org's own server does not.
+#
+# Each compiler stage fetches, builds, installs and deletes its source and
+# build trees in one step, so that its only layer is what it installed: that
+# layer is what CI's registry cache stores and a later build pulls, and the
+# trees are gigabytes nothing reads again.
 FROM base AS gcc
 ARG GCC_COMMIT
-# hadolint ignore=DL3003
-RUN git init -q gcc && cd gcc \
-    && git remote add origin https://github.com/gcc-mirror/gcc.git \
-    && git fetch -q --depth 1 origin "$GCC_COMMIT" && git checkout -q FETCH_HEAD
 # C only, and no bootstrap: the host compiler builds it once, which is what a
 # tool rebuilt whenever the pin moves wants. No libsanitizer: the sanitizers
 # this tree runs are clang's, in the fuzz build, and it is the part of a
 # development branch most often found broken on a given day.
 # hadolint ignore=DL3003
-RUN mkdir gcc-build && cd gcc-build \
+RUN git init -q gcc && cd gcc \
+    && git remote add origin https://github.com/gcc-mirror/gcc.git \
+    && git fetch -q --depth 1 origin "$GCC_COMMIT" && git checkout -q FETCH_HEAD \
+    && mkdir ../gcc-build && cd ../gcc-build \
     && ../gcc/configure --prefix=/opt/gcc --enable-languages=c --disable-multilib \
            --disable-bootstrap --disable-nls --disable-libsanitizer \
            --enable-checking=release \
-    && make -j"$(nproc)" && make install-strip
+    && make -j"$(nproc)" && make install-strip \
+    && cd / && rm -rf /gcc /gcc-build
 
 FROM base AS llvm
 ARG LLVM_COMMIT
-# hadolint ignore=DL3003
-RUN git init -q llvm-project && cd llvm-project \
-    && git remote add origin https://github.com/llvm/llvm-project.git \
-    && git fetch -q --depth 1 origin "$LLVM_COMMIT" && git checkout -q FETCH_HEAD
 # clang and clang-tidy for the analyzers, lld to link with, compiler-rt for
 # the fuzz build's sanitizers and its libFuzzer. Two targets: the builder's
 # own and the other one the release image is built for.
-RUN cmake -S llvm-project/llvm -B llvm-build -G Ninja \
+#
+# Every tool links against one shared libLLVM and libclang-cpp, the way
+# distributions ship LLVM, rather than carrying its own copy of both: the
+# install is a fifth of the size, and every CI job pulls this image. The C++
+# headers, CMake files and static libraries it installs are for building
+# against LLVM, which nothing here does, and are left out; compiler-rt's
+# libraries are under lib/clang/ and stay.
+# hadolint ignore=DL3003
+RUN git init -q llvm-project && cd llvm-project \
+    && git remote add origin https://github.com/llvm/llvm-project.git \
+    && git fetch -q --depth 1 origin "$LLVM_COMMIT" && git checkout -q FETCH_HEAD \
+    && cd / && cmake -S llvm-project/llvm -B llvm-build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/llvm \
         -DLLVM_ENABLE_PROJECTS="clang;clang-tools-extra;lld" \
         -DLLVM_ENABLE_RUNTIMES="compiler-rt" \
         -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
+        -DLLVM_BUILD_LLVM_DYLIB=ON -DLLVM_LINK_LLVM_DYLIB=ON -DCLANG_LINK_CLANG_DYLIB=ON \
         -DLLVM_ENABLE_ASSERTIONS=OFF -DLLVM_USE_LINKER=lld -DLLVM_PARALLEL_LINK_JOBS=4 \
         -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
         -DLLVM_INCLUDE_DOCS=OFF -DCLANG_INCLUDE_TESTS=OFF \
         -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_ZSTD=OFF \
         -DCOMPILER_RT_BUILD_XRAY=OFF -DCOMPILER_RT_BUILD_MEMPROF=OFF \
         -DCOMPILER_RT_BUILD_ORC=OFF -DCOMPILER_RT_BUILD_CTX_PROFILE=OFF \
-    && ninja -C llvm-build -j"$(nproc)" install
+    && ninja -C llvm-build -j"$(nproc)" install \
+    && rm -rf /llvm-project /llvm-build /opt/llvm/include /opt/llvm/lib/cmake \
+    && rm -f /opt/llvm/lib/*.a
 
 FROM base AS cppcheck
 ARG CPPCHECK_COMMIT
 # hadolint ignore=DL3003
 RUN git init -q cppcheck && cd cppcheck \
     && git remote add origin https://github.com/danmar/cppcheck.git \
-    && git fetch -q --depth 1 origin "$CPPCHECK_COMMIT" && git checkout -q FETCH_HEAD
-RUN cmake -S cppcheck -B cppcheck-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    && git fetch -q --depth 1 origin "$CPPCHECK_COMMIT" && git checkout -q FETCH_HEAD \
+    && cd / && cmake -S cppcheck -B cppcheck-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/opt/cppcheck -DUSE_MATCHCOMPILER=ON -DHAVE_RULES=OFF \
-    && ninja -C cppcheck-build -j"$(nproc)" install
+    && ninja -C cppcheck-build -j"$(nproc)" install \
+    && rm -rf /cppcheck /cppcheck-build
 
 # What the release binaries link against. They are static musl binaries for
 # x86_64 and aarch64, and clang cross-compiles both from this one image if it
 # has each target's libc to link against: musl's headers and libc.a, the crt
 # objects, and libgcc, which Alpine's musl-dev and gcc packages provide and
 # which are what Alpine's own GCC links the same binary against natively. So
-# the sysroot for each architecture is Alpine 3.24's own, taken from its image.
+# the sysroot for each architecture is Alpine 3.25's own, taken from its image.
 # hadolint ignore=DL3029
-FROM --platform=linux/amd64 docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS sysroot-amd64
+FROM --platform=linux/amd64 docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS sysroot-amd64
 RUN apk add --no-cache musl-dev gcc
 # hadolint ignore=DL3029
-FROM --platform=linux/arm64 docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS sysroot-arm64
+FROM --platform=linux/arm64 docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS sysroot-arm64
 RUN apk add --no-cache musl-dev gcc
 
 # The builder itself: the three tools on a plain trixie, plus what they need
