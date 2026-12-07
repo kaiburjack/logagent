@@ -102,7 +102,8 @@ Types: `feat`, `fix`, `perf`, `revert`, `deps` (released) and `docs`, `refactor`
 Dependabot proposes updates weekly (with a cooldown): actions (also in `.github/actions/`),
 the glibc image's base, the CI tools in `tools/go.mod`, the images and tool versions in
 `tools/images.Dockerfile`, yamllint in `tools/python/` and the chart's `helm test` image. Groups
-bundle minor and patch updates; a major gets a PR of its own. Patch and minor updates, and
+bundle minor and patch updates, and security fixes in groups of their own (one PR per entry of
+`.github/dependabot.yml`, not one per dependency); a major gets a PR of its own. Patch and minor updates, and
 digest-only refreshes of an image, are approved by the "Dependabot auto-merge" workflow
 ([docs/repository-setup.md](docs/repository-setup.md), section 3a); majors need a review.
 

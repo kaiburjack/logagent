@@ -2,9 +2,12 @@
 # release-please picks them up: what ships in the image as fix(deps) (a
 # patch release), tooling as chore(deps) (no release). Every ecosystem waits
 # a cooldown before proposing a new version, so a compromised release has
-# time to be caught and yanked upstream. Groups take minor and patch updates
-# only: a major gets a PR of its own (and a review, see
-# dependabot-auto-merge.yml), instead of riding along with routine bumps.
+# time to be caught and yanked upstream. Each entry has two groups: one for
+# its version updates and one for its security updates, which come when an
+# advisory names a pinned version, skip the cooldown, and would otherwise
+# arrive as one PR per dependency. Both take minor and patch updates only: a
+# major gets a PR of its own (and a review, see dependabot-auto-merge.yml),
+# instead of riding along with routine bumps.
 #
 # Not covered, and updated by hand:
 #   - the toolchain image (deploy/dev/toolchain/Containerfile): its compilers
@@ -35,6 +38,11 @@ updates:
       include: scope
     groups:
       go-tools:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+      go-tools-security:
+        applies-to: security-updates
         patterns: ["*"]
         update-types: [minor, patch]
 
@@ -59,6 +67,11 @@ updates:
         update-types: [version-update:semver-major, version-update:semver-minor]
     groups:
       kube-linter:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+      kube-linter-security:
+        applies-to: security-updates
         patterns: ["*"]
         update-types: [minor, patch]
 
@@ -75,6 +88,11 @@ updates:
       include: scope
     groups:
       github-actions:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+      github-actions-security:
+        applies-to: security-updates
         patterns: ["*"]
         update-types: [minor, patch]
 
@@ -93,6 +111,11 @@ updates:
       include: scope
     groups:
       docker-base-images:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+      docker-base-images-security:
+        applies-to: security-updates
         patterns: ["*"]
         update-types: [minor, patch]
 
@@ -114,6 +137,11 @@ updates:
       include: scope
     groups:
       tool-images:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+      tool-images-security:
+        applies-to: security-updates
         patterns: ["*"]
         update-types: [minor, patch]
 
@@ -131,5 +159,10 @@ updates:
       include: scope
     groups:
       python-tools:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+      python-tools-security:
+        applies-to: security-updates
         patterns: ["*"]
         update-types: [minor, patch]
