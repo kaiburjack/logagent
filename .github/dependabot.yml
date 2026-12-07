@@ -72,8 +72,9 @@ updates:
         patterns: ["*"]
         update-types: [minor, patch]
 
-  # tools/images.Dockerfile: the images CI runs (BuildKit, binfmt, hadolint)
-  # and the versions of the tools that actions download (Trivy, zizmor); and
+  # tools/images.Dockerfile: the images CI runs (BuildKit, binfmt, hadolint,
+  # shellcheck) and the versions of the tools that actions download (Trivy,
+  # zizmor); and
   # the chart's `helm test` image (test.image in charts/logagent/values.yaml:
   # Dependabot's docker parser reads values*.yaml image maps and rewrites
   # `tag: X@sha256:...`, tag and digest together).
@@ -89,5 +90,22 @@ updates:
       include: scope
     groups:
       tool-images:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # yamllint for the Lint workflow (tools/python: requirements.in, compiled
+  # with every hash into requirements.txt): never shipped, hence chore(deps).
+  - package-ecosystem: pip
+    directory: /tools/python
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      python-tools:
         patterns: ["*"]
         update-types: [minor, patch]

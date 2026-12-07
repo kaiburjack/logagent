@@ -107,7 +107,27 @@ jobs:
           save-cache: ${{ env.SAVE_CACHE }}
       - uses: ./.github/actions/pins
         id: pins
-      # With the runner's shellcheck for the run: scripts.
+      # The linters that are not Go tools, at the versions this repository
+      # pins, never the runner image's: shellcheck (tools/images.Dockerfile;
+      # a static binary, copied out of its image) and yamllint
+      # (tools/python/requirements.txt, every hash checked).
+      - name: shellcheck and yamllint, the pinned versions
+        env:
+          SHELLCHECK: ${{ steps.pins.outputs.shellcheck }}
+        run: |
+          bin=$RUNNER_TEMP/bin
+          mkdir -p "$bin"
+          id=$(docker create "$SHELLCHECK")
+          docker cp "$id:/bin/shellcheck" "$bin/shellcheck"
+          docker rm "$id" >/dev/null
+          python3 -m venv "$RUNNER_TEMP/yamllint"
+          "$RUNNER_TEMP/yamllint/bin/pip" install --quiet --disable-pip-version-check \
+            --require-hashes --no-deps -r tools/python/requirements.txt
+          ln -s "$RUNNER_TEMP/yamllint/bin/yamllint" "$bin/yamllint"
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/shellcheck" --version
+          "$bin/yamllint" --version
+      # With that shellcheck for the run: scripts.
       - name: actionlint
         run: scripts/tool actionlint -color
       # Warnings and errors. The style and info findings below that are

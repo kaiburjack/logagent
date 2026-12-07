@@ -23,9 +23,9 @@ For the rest you need:
   helm-unittest, helm-docs, kubeconform, kube-linter) are pinned there (kube-linter in
   `tools/kube-linter/go.mod`) and run with `scripts/tool <name>`: no install step, and the same
   versions as CI;
-- for the linters CI does not pin as Go tools: shellcheck and yamllint (CI uses the versions on
-  its runner image), hadolint and [zizmor](https://docs.zizmor.sh/) (CI's versions are in
-  `tools/images.Dockerfile`);
+- the linters that are not Go tools, at the versions CI pins: shellcheck, hadolint and
+  [zizmor](https://docs.zizmor.sh/) in `tools/images.Dockerfile`, and yamllint in
+  `tools/python/requirements.txt` (`pip install --require-hashes -r` it into a venv);
 - Docker or Podman for the images, and kind and kubectl for the chart's cluster test.
 
 ## Tests and linters
@@ -101,9 +101,9 @@ Types: `feat`, `fix`, `perf`, `revert`, `deps` (released) and `docs`, `refactor`
 
 Dependabot proposes updates weekly (with a cooldown): actions (also in `.github/actions/`),
 the glibc image's base, the CI tools in `tools/go.mod`, the images and tool versions in
-`tools/images.Dockerfile` and the chart's `helm test` image. Groups bundle minor and patch
-updates; a major gets a PR of its own. Patch and minor updates, and digest-only refreshes of an
-image, are approved by the "Dependabot auto-merge" workflow
+`tools/images.Dockerfile`, yamllint in `tools/python/` and the chart's `helm test` image. Groups
+bundle minor and patch updates; a major gets a PR of its own. Patch and minor updates, and
+digest-only refreshes of an image, are approved by the "Dependabot auto-merge" workflow
 ([docs/repository-setup.md](docs/repository-setup.md), section 3a); majors need a review.
 
 What Dependabot can't bump:

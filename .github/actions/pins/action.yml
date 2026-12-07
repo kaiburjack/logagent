@@ -16,6 +16,9 @@ outputs:
   hadolint:
     description: hadolint image (tag and digest)
     value: ${{ steps.read.outputs.hadolint }}
+  shellcheck:
+    description: shellcheck image (tag and digest), whose /bin/shellcheck CI runs
+    value: ${{ steps.read.outputs.shellcheck }}
   trivy-version:
     description: Trivy version for aquasecurity/trivy-action
     value: ${{ steps.read.outputs.trivy-version }}
@@ -35,7 +38,7 @@ runs:
           sed -nE 's/^go ([0-9.]+)$/go-version=\1/p' tools/go.mod
         )
         echo "$pins"
-        for name in go-version buildkit binfmt hadolint trivy-version zizmor-version; do
+        for name in go-version buildkit binfmt hadolint shellcheck trivy-version zizmor-version; do
           grep -qE "^$name=.+" <<< "$pins" || { echo "::error::pins: $name not found (tools/images.Dockerfile, tools/go.mod)"; exit 1; }
         done
         echo "$pins" >> "$GITHUB_OUTPUT"

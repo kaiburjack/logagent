@@ -1,0 +1,4 @@
+# yamllint, for the Lint workflow and local runs. requirements.txt is this
+# compiled with every hash: pip-compile --generate-hashes requirements.in
+# (Dependabot, pip ecosystem, keeps both current).
+yamllint

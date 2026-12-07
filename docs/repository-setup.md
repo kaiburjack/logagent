@@ -309,7 +309,8 @@ These cannot be tested locally; check them after the first pushes:
 - the merge queue: the squash commit's message is the PR title, and the required checks report
   on `merge_group`;
 - Dependabot picking up `tools/go.mod`, `tools/kube-linter/go.mod`, `tools/images.Dockerfile`,
-  the Containerfiles, the chart's test image and the composite actions in `.github/actions/`;
+  `tools/python/requirements.txt` (hashes included), the Containerfiles, the chart's test image
+  and the composite actions in `.github/actions/`;
 - a manual Release run with `tag` (recovery);
 - `dorny/paths-filter` on pull requests (docs-only PRs skip every CI job and `ci-ok` passes);
 - attestations (`gh attestation verify`);
