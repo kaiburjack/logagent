@@ -2,6 +2,8 @@
 #
 #   podman build --platform linux/amd64 -t <ref> -f Containerfile.glibc .
 #
+# TOOLCHAIN and VERSION as in Containerfile.
+#
 # Containerfile is the smaller image and this is the one that can be measured.
 # Both build the same source; they differ in which libc the binary is linked
 # against, and that turns out to decide two things the agent says about itself.
@@ -43,20 +45,34 @@
 # built by deploy/dev/toolchain/Containerfile, on trixie -- so the binary here
 # and the binary `scripts/devpod.sh run make` produces come off the same
 # compiler and the same glibc as the runtime base below.
-ARG TOOLCHAIN=localhost/logagent-toolchain:2026-11-23
+ARG TOOLCHAIN=localhost/logagent-toolchain:2026-11-29
 FROM $TOOLCHAIN AS build
 WORKDIR /src
 COPY . .
+ARG VERSION
 # Only glibc may be needed at runtime: the base below has no libgcc_s, which
 # clang would otherwise link for its builtins.
-RUN make -j"$(nproc)" LDFLAGS=-static-libgcc && ./build/logagent -V && \
-    ! readelf -d ./build/logagent | grep NEEDED | grep -vE 'libc\.so|ld-linux'
+RUN make -j"$(nproc)" LDFLAGS=-static-libgcc ${VERSION:+VERSION=$VERSION} && \
+    ./build/logagent -V && \
+    readelf -dW ./build/logagent > /tmp/dynamic-section && \
+    grep NEEDED /tmp/dynamic-section > /tmp/needed && \
+    ! grep -vE 'libc\.so|ld-linux' /tmp/needed
 
 # base rather than static: static-debian carries no libc, and this binary needs
 # one. It brings glibc, its loader and the NSS modules getaddrinfo dlopens.
 # Nothing else is needed -- the TLS trust anchors are compiled into the binary
 # (src/cacerts.pem, embedded by src/cacerts.c), so there is no ca-certificates
 # to keep current either.
-FROM gcr.io/distroless/base-debian13
+FROM gcr.io/distroless/base-debian13:latest@sha256:c2a088eab6618548f6f9077d9db72fe5a8ddc4829e20c7d4a93d1e1bd3105cec
 COPY --from=build /src/build/logagent /logagent
+# The licences of the agent and of the libraries linked into it (glibc's are
+# the base image's own, under /usr/share/doc).
+COPY LICENSE /licenses/logagent/LICENSE
+COPY third_party/mbedtls/LICENSE /licenses/mbedtls/LICENSE
+COPY third_party/nghttp2/COPYING /licenses/nghttp2/COPYING
+# Unprivileged unless told otherwise, which is all the control plane and a
+# configuration check (-t) need. The agents read the kubelet's /var/log/pods
+# (root, mode 0640), so their pods ask for uid 0 (runAsUser: 0, as the Helm
+# chart and deploy/ do), with every capability dropped.
+USER 65532:65532
 ENTRYPOINT ["/logagent"]
