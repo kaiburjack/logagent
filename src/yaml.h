@@ -11,6 +11,10 @@
  *   "quoted"  'quoted'         quoted scalars, with \-escapes in double quotes
  *   # comment                  to end of line, outside quotes
  *
+ * A quoted scalar is read exactly as the same text unquoted would be: quoting
+ * lets a scalar hold what a plain one cannot (a ` #`, a `: `, a leading quote,
+ * `{` or `[`), and nothing more. "true" is true where a boolean is asked for.
+ *
  * Deliberately absent: anchors and aliases, tags, multiple documents, block
  * scalars (| and >), complex keys, and multi-line flow collections. Tabs are
  * rejected outright rather than guessed at, because a tab-indented file that
@@ -52,7 +56,6 @@ struct yaml_node {
         struct {
             const char *s;
             size_t      len;
-            bool        quoted; /* "null"/"true" only have meaning unquoted */
         } scalar;
         struct {
             yaml_pair *first;

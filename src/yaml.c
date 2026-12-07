@@ -62,14 +62,13 @@ static yaml_node *node_new(yparser *p, yaml_kind kind, int line)
     return n;
 }
 
-static yaml_node *scalar_new(yparser *p, const char *s, size_t len, bool quoted, int line)
+static yaml_node *scalar_new(yparser *p, const char *s, size_t len, int line)
 {
     yaml_node *n = node_new(p, YAML_SCALAR, line);
     if (!n)
         return nullptr;
-    n->u.scalar.s      = s;
-    n->u.scalar.len    = len;
-    n->u.scalar.quoted = quoted;
+    n->u.scalar.s   = s;
+    n->u.scalar.len = len;
     return n;
 }
 
@@ -285,7 +284,7 @@ static yaml_node *flow_dquote(flow *f)
             }
             out[w] = '\0';
             f->i   = k + 1;
-            return scalar_new(p, out, w, true, f->line);
+            return scalar_new(p, out, w, f->line);
         } else {
             n++;
         }
@@ -324,7 +323,7 @@ static yaml_node *flow_squote(flow *f)
         }
         out[w] = '\0';
         f->i   = k + 1;
-        return scalar_new(p, out, w, true, f->line);
+        return scalar_new(p, out, w, f->line);
     }
     fail(p, f->line, "unterminated single-quoted scalar");
     return nullptr;
@@ -356,7 +355,7 @@ static yaml_node *flow_plain(flow *f)
         fail(f->p, f->line, "out of memory");
         return nullptr;
     }
-    return scalar_new(f->p, s, end - start, false, f->line);
+    return scalar_new(f->p, s, end - start, f->line);
 }
 
 static const char *flow_key(flow *f)
@@ -533,7 +532,7 @@ static yaml_node *parse_inline(yparser *p, const char *s, size_t len, int line, 
             fail(p, line, "out of memory");
             return nullptr;
         }
-        return scalar_new(p, v, end - f.i, false, line);
+        return scalar_new(p, v, end - f.i, line);
     }
     }
     if (!n)
@@ -608,7 +607,7 @@ static yaml_node *parse_value_after(yparser *p, const char *rest, size_t rest_le
         return parse_block(p, p->lines[p->pos].indent, depth + 1);
 
     /* "key:" with nothing under it is an explicit empty value. */
-    return scalar_new(p, "", 0, false, line);
+    return scalar_new(p, "", 0, line);
 }
 
 static yaml_node *parse_map(yparser *p, int indent, int depth)
