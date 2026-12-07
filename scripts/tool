@@ -1,0 +1,26 @@
+#!/bin/sh
+# Runs one of the CI tools pinned in tools/go.mod (kube-linter: in
+# tools/kube-linter/go.mod, whose dependencies would conflict with helm's):
+#
+#   scripts/tool actionlint -color
+#   scripts/tool helm lint --strict charts/logagent
+#
+# Each is built into build/tools/ from the pinned module, which Go's build
+# cache makes a no-op after the first time, and run in the current directory.
+# Dependabot keeps the versions current (gomod ecosystem). There is no go.mod
+# at the root -- this is a C tree -- so `go tool -modfile=...` cannot be used.
+set -e
+[ $# -gt 0 ] || { echo "usage: scripts/tool NAME [ARGS...]" >&2; exit 2; }
+root=$(cd "$(dirname "$0")/.." && pwd)
+name=$1
+shift
+case "$name" in
+    kube-linter) mod=$root/tools/kube-linter ;;
+    *) mod=$root/tools ;;
+esac
+# The package whose last path element, without a /vN suffix, is the name.
+pkg=$(go -C "$mod" list tool | awk -v n="$name" '{ p = $0; sub(/\/v[0-9]+$/, "", p); sub(/.*\//, "", p); if (p == n) print }')
+[ -n "$pkg" ] || { echo "scripts/tool: $name is not a tool of $mod/go.mod" >&2; exit 2; }
+mkdir -p "$root/build/tools"
+go -C "$mod" build -o "$root/build/tools/$name" "$pkg"
+exec "$root/build/tools/$name" "$@"
