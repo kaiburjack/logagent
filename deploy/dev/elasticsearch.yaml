@@ -126,7 +126,7 @@ spec:
           # crashed rather than coped. The JDK in 9.5 copes -- it warns and
           # disables SVE -- and the flag below says so up front rather than
           # leaving that warning in the log of every start.
-          image: docker.elastic.co/elasticsearch/elasticsearch-wolfi:9.5.6
+          image: docker.elastic.co/elasticsearch/elasticsearch-wolfi:9.6.0
           imagePullPolicy: IfNotPresent
           env:
             # A gigabyte each way. The JVM wants the two equal, and this
