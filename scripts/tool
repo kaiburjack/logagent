@@ -4,23 +4,47 @@
 #
 #   scripts/tool actionlint -color
 #   scripts/tool helm lint --strict charts/logagent
+#   scripts/tool --build helm kube-linter     build them, run nothing
 #
-# Each is built into build/tools/ from the pinned module, which Go's build
-# cache makes a no-op after the first time, and run in the current directory.
-# Dependabot keeps the versions current (gomod ecosystem). There is no go.mod
-# at the root -- this is a C tree -- so `go tool -modfile=...` cannot be used.
+# Each is built into build/tools/ from the pinned module and rebuilt when that
+# module's go.mod or go.sum changes, or the machine does (the checkout is
+# shared with the Linux builder pod): build/tools/NAME.stamp records what it
+# was built from. An up-to-date tool runs without Go at all, which is what
+# lets CI cache the binaries. Dependabot keeps the versions current (gomod
+# ecosystem). There is no go.mod at the root -- this is a C tree -- so
+# `go tool -modfile=...` cannot be used.
 set -e
-[ $# -gt 0 ] || { echo "usage: scripts/tool NAME [ARGS...]" >&2; exit 2; }
+usage="usage: scripts/tool NAME [ARGS...] | scripts/tool --build NAME..."
+[ $# -gt 0 ] || { echo "$usage" >&2; exit 2; }
 root=$(cd "$(dirname "$0")/.." && pwd)
+
+# build NAME: make build/tools/NAME current.
+build() {
+    case "$1" in
+        kube-linter) mod=$root/tools/kube-linter ;;
+        *) mod=$root/tools ;;
+    esac
+    bin=$root/build/tools/$1
+    stamp="$(uname -s) $(uname -m) $(cat "$mod/go.mod" "$mod/go.sum" | cksum)"
+    if [ -x "$bin" ] && [ "$(cat "$bin.stamp" 2>/dev/null)" = "$stamp" ]; then
+        return 0
+    fi
+    # The package whose last path element, without a /vN suffix, is the name.
+    pkg=$(go -C "$mod" list tool | awk -v n="$1" '{ p = $0; sub(/\/v[0-9]+$/, "", p); sub(/.*\//, "", p); if (p == n) print }')
+    [ -n "$pkg" ] || { echo "scripts/tool: $1 is not a tool of $mod/go.mod" >&2; exit 2; }
+    mkdir -p "$root/build/tools"
+    rm -f "$bin.stamp"
+    go -C "$mod" build -o "$bin" "$pkg"
+    echo "$stamp" > "$bin.stamp"
+}
+
+if [ "$1" = --build ]; then
+    shift
+    [ $# -gt 0 ] || { echo "$usage" >&2; exit 2; }
+    for name in "$@"; do build "$name"; done
+    exit 0
+fi
 name=$1
 shift
-case "$name" in
-    kube-linter) mod=$root/tools/kube-linter ;;
-    *) mod=$root/tools ;;
-esac
-# The package whose last path element, without a /vN suffix, is the name.
-pkg=$(go -C "$mod" list tool | awk -v n="$name" '{ p = $0; sub(/\/v[0-9]+$/, "", p); sub(/.*\//, "", p); if (p == n) print }')
-[ -n "$pkg" ] || { echo "scripts/tool: $name is not a tool of $mod/go.mod" >&2; exit 2; }
-mkdir -p "$root/build/tools"
-go -C "$mod" build -o "$root/build/tools/$name" "$pkg"
+build "$name"
 exec "$root/build/tools/$name" "$@"

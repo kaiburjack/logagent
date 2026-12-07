@@ -26,6 +26,12 @@ defaults:
 # shows up now and then; and Trivy over the tree. The C jobs run in the
 # toolchain image, as in CI (ci.yml); scheduled and manual runs run on main
 # and save their caches.
+#
+# The fuzz corpus is one cache entry, fuzz-corpus-<run>, which CI's fuzz job
+# reads too: each target's job starts from the newest one, fuzzes, and cuts
+# its part down to what adds coverage (make fuzz-merge); the corpus job puts
+# the parts back together and saves the next entry. A target whose job failed
+# keeps its part of the last one.
 
 jobs:
   toolchain:
@@ -83,18 +89,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Rolling, per target: each night starts from the last night's corpus.
-      # A prefix of its own, so CI's restore (fuzz-corpus-) never picks one.
+      # The last night's corpus (see the header); saved by the corpus job.
       - uses: ./.github/actions/cache
         with:
-          path: tests/fuzz/corpus/${{ matrix.target }}
-          key: nightly-fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
-          restore-prefix: nightly-fuzz-corpus-${{ matrix.target }}-
-          save: "true"
+          path: tests/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-prefix: fuzz-corpus-
+          save: "false"
       - name: Build the fuzz targets
         run: make -j"$(nproc)" fuzz-build
       - name: Fuzz
         run: make fuzz FUZZ_TARGET="$TARGET" FUZZ_SECONDS="$FUZZ_SECONDS"
+      - name: Minimize the corpus
+        run: make fuzz-merge FUZZ_TARGET="$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: tests/fuzz/corpus/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 1
       # A find is a corpus entry that reproduces it: commit it to
       # tests/fuzz/regressions/<target>/ with the fix (Makefile, "fuzz").
       - name: Upload what a crash left
@@ -109,6 +122,47 @@ jobs:
             tests/fuzz/corpus/${{ matrix.target }}/oom-*
           if-no-files-found: ignore
           retention-days: 30
+
+  # The corpus for the next night and for CI: the last one, with each part a
+  # target's job minimized in place of the old one.
+  corpus:
+    name: Save the fuzz corpus
+    needs: [fuzz-targets, fuzz]
+    if: ${{ !cancelled() && needs.fuzz-targets.result == 'success' && needs.fuzz.result != 'skipped' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      TARGETS: ${{ needs.fuzz-targets.outputs.matrix }}
+    steps:
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fuzz-corpus-*
+          path: ${{ runner.temp }}/parts
+      - name: Put the parts together
+        run: |
+          mkdir -p tests/fuzz/corpus
+          for target in $(jq -r '.[]' <<< "$TARGETS"); do
+            part=$RUNNER_TEMP/parts/fuzz-corpus-$target
+            if [ -d "$part" ]; then
+              rm -rf "tests/fuzz/corpus/$target"
+              mv "$part" "tests/fuzz/corpus/$target"
+              echo "$target: $(find "tests/fuzz/corpus/$target" -type f | wc -l) inputs, tonight's"
+            else
+              echo "$target: $(find "tests/fuzz/corpus/$target" -type f 2>/dev/null | wc -l) inputs, the last night's (its job failed)"
+            fi
+          done
+          du -sh tests/fuzz/corpus
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
 
   sanitizers-repeat:
     name: Integration tests under ASan and UBSan, 3x (${{ matrix.arch }})
@@ -158,11 +212,23 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/pins
         id: pins
+      # The vulnerability database, one entry a day, shared with CI's image
+      # scan (ci.yml); this job usually runs first and saves the day's.
+      - name: Trivy DB cache key (one per day)
+        id: trivy-day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/cache
+        with:
+          path: .cache/trivy
+          key: trivy-db-${{ runner.arch }}-${{ steps.trivy-day.outputs.day }}
+          restore-prefix: trivy-db-${{ runner.arch }}-
+          save: "true"
       # trivy.yaml scopes the scan to what ships and fails on HIGH and
       # CRITICAL (vulnerabilities with a fix available).
       - name: Filesystem
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          cache: false # the cache above
           version: v${{ steps.pins.outputs.trivy-version }} # the image tag has no v
           scan-type: fs
           scan-ref: .

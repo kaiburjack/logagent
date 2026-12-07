@@ -1,45 +1,81 @@
 name: Setup
 description: >-
-  Go (tools/go.mod's version, see the pins action) for the CI tools that
-  scripts/tool builds from tools/go.mod and tools/kube-linter/go.mod, with a
-  module and build cache. The cache is restored always and saved only when
-  `save-cache` is 'true'.
+  The CI tools a job runs with scripts/tool (tools/go.mod, and
+  tools/kube-linter/go.mod for kube-linter), built into build/tools/ and
+  cached as binaries, one cache entry per set of tools, Go version and tool
+  modules. A hit installs nothing, not even Go: scripts/tool runs an
+  up-to-date binary directly. A miss (a new go.mod or go.sum) installs Go
+  (tools/go.mod's version), builds the tools from the Go module and build
+  caches of the last miss, and, when `save-cache` is 'true', saves the
+  binaries and those caches. Saved here, right after the build, not by a post
+  step: a post step of an action nested in a composite action gets no inputs.
 inputs:
+  tools:
+    description: The tools the job runs, separated by spaces (names as for scripts/tool)
+    required: true
   save-cache:
-    description: "'true' to save the cache at the end of the job"
+    description: "'true' to save the caches (pushes to main; pull requests only restore)"
     default: "false"
 runs:
   using: composite
   steps:
     - uses: ./.github/actions/pins
       id: pins
-    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+    - name: Cache keys
+      id: key
+      shell: bash
+      env:
+        TOOLS: ${{ inputs.tools }}
+        GO_VERSION: ${{ steps.pins.outputs.go-version }}
+        MODULES: ${{ hashFiles('tools/**/go.mod', 'tools/**/go.sum', 'scripts/tool') }}
+      run: |
+        set -euo pipefail
+        set=$(tr -s ' \n' '\n\n' <<< "$TOOLS" | sed '/^$/d' | sort -u | paste -sd+ -)
+        [ -n "$set" ] || { echo "::error::setup: no tools named"; exit 1; }
+        prefix=$RUNNER_OS-$RUNNER_ARCH-go$GO_VERSION-$set
+        {
+          echo "bin=tools-$prefix-$MODULES"
+          echo "go=go-$prefix-$MODULES"
+          echo "go-prefix=go-$prefix-"
+        } | tee -a "$GITHUB_OUTPUT"
+    - id: bin
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        go-version: ${{ steps.pins.outputs.go-version }}
-        cache: false # its single key would be raced for by every job; see below
-    # One entry per Go version and set of tool modules: saved once (the cache
-    # action skips the save on an exact hit), so pushes to main don't add an
-    # entry each. A new go.sum or Go version starts from the newest entry.
-    # actions/cache directly, not through ./.github/actions/cache: the runner
-    # does not pass inputs to the post step (the save) of an action nested in
-    # a composite inside a composite, so the nested form would never save.
-    - if: inputs.save-cache == 'true'
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/go/pkg/mod
-          ~/.cache/go-build
-        key: go-tools-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-${{ hashFiles('tools/**/go.sum') }}
-        restore-keys: |
-          go-tools-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-
-          go-tools-${{ runner.os }}-${{ runner.arch }}-
-    - if: inputs.save-cache != 'true'
+        path: build/tools
+        key: ${{ steps.key.outputs.bin }}
+    # A miss: the module and build caches of the newest earlier build of this
+    # set of tools, which leaves little to download or compile.
+    - if: steps.bin.outputs.cache-hit != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/go/pkg/mod
           ~/.cache/go-build
-        key: go-tools-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-${{ hashFiles('tools/**/go.sum') }}
-        restore-keys: |
-          go-tools-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-
-          go-tools-${{ runner.os }}-${{ runner.arch }}-
+        key: ${{ steps.key.outputs.go }}
+        restore-keys: ${{ steps.key.outputs.go-prefix }}
+    - if: steps.bin.outputs.cache-hit != 'true'
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: ${{ steps.pins.outputs.go-version }}
+        cache: false # this action's own caches, which only main saves
+    - if: steps.bin.outputs.cache-hit != 'true'
+      name: Build the tools
+      shell: bash
+      env:
+        TOOLS: ${{ inputs.tools }}
+      run: |
+        set -euo pipefail
+        read -r -a tools <<< "$TOOLS"
+        scripts/tool --build "${tools[@]}"
+    - if: steps.bin.outputs.cache-hit != 'true' && inputs.save-cache == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: build/tools
+        key: ${{ steps.key.outputs.bin }}
+    - if: steps.bin.outputs.cache-hit != 'true' && inputs.save-cache == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/go/pkg/mod
+          ~/.cache/go-build
+        key: ${{ steps.key.outputs.go }}

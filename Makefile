@@ -361,7 +361,7 @@ endif
 override NGHTTP2_CFLAGS += -ffunction-sections -fdata-sections
 
 .PHONY: all test itest analyze analyze-all analyze-gcc analyze-clang analyze-cppcheck \
-        analyze-tidy fuzz fuzz-build fuzz-regress valgrind leakdrill \
+        analyze-tidy fuzz fuzz-build fuzz-merge fuzz-regress valgrind leakdrill \
         static static-amd64 static-arm64 test-amd64 test-arm64 test-noh2 native-static clean
 
 all: $(BIN)
@@ -595,6 +595,7 @@ $(ANALYZE_DIR)/compile_commands.json: Makefile
 #   make fuzz                       ten seconds per target, which is a smoke test
 #   make fuzz FUZZ_SECONDS=600      ten minutes per target, which is a real run
 #   make fuzz FUZZ_TARGET=text      one target
+#   make fuzz-merge                 the corpus cut down to what adds coverage
 #
 # A find is written into tests/fuzz/corpus/<target>/ as a file named for its
 # hash, so a crash arrives as a corpus entry that reproduces it on the next
@@ -704,6 +705,29 @@ $(FUZZ_DIR)/fuzz_httpresp: tests/fuzz/fuzz_httpresp.c tests/fuzz/fuzz_sink.c src
 	@mkdir -p $(@D)
 	$(FUZZ_CC) $(FUZZ_CPPFLAGS) $(FUZZ_CFLAGS) $(FUZZ_SAN_BIN) -o $@ \
 	    $< tests/fuzz/fuzz_sink.c $(filter-out $(HTTP_OBJ),$(FUZZ_LIB_OBJ))
+
+# Cuts each target's working corpus down to the inputs that add coverage
+# (libFuzzer's -merge=1), as the nightly workflow does before it keeps the
+# corpus for the next night and for CI. A corpus that holds a finding is left
+# alone: the merge would drop the crash with everything else that adds no
+# coverage, and a finding belongs in tests/fuzz/regressions/ first.
+fuzz-merge: fuzz-build
+	@test -n "$(HAVE_FUZZ_CC)" || { echo "fuzz-merge: no $(FUZZ_CC); skipping"; exit 0; }
+	@set -e; for b in $(if $(FUZZ_TARGET),$(FUZZ_DIR)/fuzz_$(FUZZ_TARGET),$(FUZZ_BIN)); do \
+	    name=$${b##*/fuzz_}; \
+	    dir=$(FUZZ_CORPUS)/$$name; \
+	    [ -d $$dir ] || continue; \
+	    if find $$dir -name 'crash-*' -o -name 'leak-*' -o -name 'timeout-*' -o -name 'oom-*' \
+	        | grep . >/dev/null; then \
+	        echo "fuzz-merge: $$dir holds a finding; move it to $(FUZZ_REGRESS)/$$name first"; exit 1; \
+	    fi; \
+	    rm -rf $$dir.merge; mkdir -p $$dir.merge; \
+	    out=$$($$b -merge=1 -max_len=65536 -print_funcs=0 $$dir.merge $$dir 2>&1) \
+	        || { echo "$$out" | tail -40; rm -rf $$dir.merge; exit 1; }; \
+	    before=$$(find $$dir -type f | wc -l); \
+	    rm -rf $$dir; mv $$dir.merge $$dir; \
+	    echo "fuzz-merge: $$name -- $$before input(s), $$(find $$dir -type f | wc -l) kept"; \
+	done
 
 # Replays the corpus and exits: no mutation, no time limit, just every input
 # ever kept run once. Cheap enough for `devpod.sh check`, which is the point --

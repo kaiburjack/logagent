@@ -201,7 +201,11 @@ jobs:
         run: make ASAN=1 itest
 
   # GCC's analyzer, clang's, cppcheck and clang-tidy, each with findings as
-  # errors (`make analyze`).
+  # errors (`make analyze`). cppcheck's build directory is cached: it keys
+  # each file's results by a hash of its content and configuration, re-reads
+  # only what changed, and reports a stored finding again. The other
+  # analyzers' stamps are not: make trusts a stamp by its time, and a
+  # restored one would pass over a changed file.
   analyze:
     name: Static analysis
     needs: [changes, toolchain]
@@ -220,6 +224,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/cache
+        with:
+          path: build/analyze/cppcheck
+          key: cppcheck-${{ needs.toolchain.outputs.image }}-${{ hashFiles('src/**', 'tests/**', '.cppcheck-suppressions', 'Makefile', '.release-please-manifest.json') }}
+          restore-prefix: cppcheck-${{ needs.toolchain.outputs.image }}-
+          save: ${{ env.SAVE_CACHE }}
       - name: make analyze
         run: make analyze
 
@@ -282,10 +292,11 @@ jobs:
         if: success() || failure()
         run: make -j"$(nproc)" test-noh2
 
-  # The fuzz targets: every input in tests/fuzz/regressions replayed, then a
-  # short run each from the corpus that main's runs have grown (cached; a run
-  # that finds something is not saved). A finding is uploaded: libFuzzer
-  # writes it beside the corpus (-artifact_prefix).
+  # The fuzz targets: every input in tests/fuzz/regressions and in the corpus
+  # replayed, then a short run each from that corpus. The corpus is the one
+  # the nightly runs grow and minimize (nightly.yml), read and never saved
+  # here: ten seconds a target add little to it. A finding is uploaded:
+  # libFuzzer writes it beside the corpus (-artifact_prefix).
   fuzz:
     name: Fuzz
     needs: [changes, toolchain]
@@ -309,7 +320,7 @@ jobs:
           path: tests/fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
           restore-prefix: fuzz-corpus-
-          save: ${{ env.SAVE_CACHE }}
+          save: "false"
       - name: Build the fuzz targets
         run: make -j"$(nproc)" fuzz-build
       - name: Replay the regressions and the corpus
@@ -403,6 +414,7 @@ jobs:
           done
           docker image ls logagent
       # The action's own caches (DB, binary) would also save on pull requests.
+      # One entry a day, shared with the nightly scan (nightly.yml).
       - name: Trivy DB cache key (one per day)
         id: trivy-day
         run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
@@ -447,6 +459,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
+          tools: helm helm-unittest helm-docs kubeconform kube-linter
           save-cache: ${{ env.SAVE_CACHE }}
       - uses: ./.github/actions/pins
         id: pins

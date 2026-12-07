@@ -13,6 +13,11 @@ name: Toolchain
 # per architecture on a native runner, with BuildKit's cache in the registry
 # (mode=max: a cppcheck bump does not rebuild LLVM).
 #
+# Every C job of every run pulls the image, so it is pushed for pulling: its
+# layers zstd-compressed at the highest level, which downloads less than gzip
+# and unpacks several times faster (Docker, containerd, BuildKit and Podman
+# all read it), at a one-off cost when it is built.
+#
 # Only main publishes (`publish: true`: pushes to main and manual runs on
 # main). Everywhere else the image is looked up, never pushed. A pull request
 # that changes the directory runs its C jobs in the base commit's image, with
@@ -36,7 +41,9 @@ on:
     outputs:
       image:
         description: The toolchain image to run in (ghcr.io/<owner>/logagent-toolchain:<tree>@<digest>)
-        value: ${{ jobs.result.outputs.image }}
+        # resolve's when the image was published already (nearly every run),
+        # result's after this run built it
+        value: ${{ jobs.resolve.outputs.image || jobs.result.outputs.image }}
   workflow_dispatch:
 
 permissions: {}
@@ -65,7 +72,7 @@ jobs:
       tree: ${{ steps.ref.outputs.tree }}
       exists: ${{ steps.lookup.outputs.exists }}
       publish: ${{ steps.ref.outputs.publish }}
-      fallback: ${{ steps.lookup.outputs.fallback }}
+      image: ${{ steps.lookup.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,9 +100,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin >/dev/null
+          # The image by digest, so that every job of the run gets the same
+          # one whatever happens to the tag meanwhile.
+          by_digest() {
+            local digest
+            digest=$(docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -r .digest)
+            [[ $digest == sha256:* ]] || { echo "::error::$1 has no digest"; exit 1; }
+            echo "image=$1@$digest" | tee -a "$GITHUB_OUTPUT"
+          }
           if docker manifest inspect "$REPO:$TREE" >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "$REPO:$TREE is published"
+            [ "$CHECK" = true ] || by_digest "$REPO:$TREE"
             exit 0
           fi
           echo "exists=false" >> "$GITHUB_OUTPUT"
@@ -111,7 +127,7 @@ jobs:
             echo "::error::neither this change's toolchain ($TREE) nor the base commit's ($base) is published"
             exit 1
           }
-          echo "fallback=$REPO:$base" >> "$GITHUB_OUTPUT"
+          by_digest "$REPO:$base"
           echo "::warning::This change modifies deploy/dev/toolchain/: CI builds its image as a check (toolchain-check), and the C jobs run in the base commit's toolchain ($base). main publishes the new one once this is merged."
 
   build:
@@ -197,9 +213,9 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.description=logagent's toolchain (deploy/dev/toolchain, tree ${{ needs.resolve.outputs.tree }})
           provenance: false
-          outputs: ${{ needs.resolve.outputs.publish == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.resolve.outputs.repo) || 'type=cacheonly' }}
+          outputs: ${{ needs.resolve.outputs.publish == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true,compression=zstd,compression-level=19,force-compression=true', needs.resolve.outputs.repo) || 'type=cacheonly' }}
           cache-from: type=registry,ref=${{ needs.resolve.outputs.repo }}:cache-${{ matrix.arch }}
-          cache-to: ${{ needs.resolve.outputs.publish == 'true' && format('type=registry,ref={0}:cache-{1},mode=max,image-manifest=true', needs.resolve.outputs.repo, matrix.arch) || '' }}
+          cache-to: ${{ needs.resolve.outputs.publish == 'true' && format('type=registry,ref={0}:cache-{1},mode=max,image-manifest=true,oci-mediatypes=true,compression=zstd', needs.resolve.outputs.repo, matrix.arch) || '' }}
       - name: Record the digest
         if: steps.again.outputs.done != 'true' && env.PUBLISH == 'true'
         env:
@@ -253,12 +269,11 @@ jobs:
           docker buildx imagetools create -t "$REPO:$TREE" "${refs[@]}"
           docker buildx imagetools inspect "$REPO:$TREE"
 
-  # The image by digest, so that every job of the run gets the same one
-  # whatever happens to the tag meanwhile.
+  # The image this run built, by digest (see resolve).
   result:
     name: Toolchain image
     needs: [resolve, build, merge]
-    if: ${{ !cancelled() && !inputs.check && needs.resolve.result == 'success' && needs.build.result != 'failure' && needs.merge.result != 'failure' }}
+    if: ${{ !cancelled() && !inputs.check && needs.resolve.result == 'success' && needs.resolve.outputs.image == '' && needs.build.result != 'failure' && needs.merge.result != 'failure' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -270,10 +285,9 @@ jobs:
         env:
           REPO: ${{ needs.resolve.outputs.repo }}
           TREE: ${{ needs.resolve.outputs.tree }}
-          FALLBACK: ${{ needs.resolve.outputs.fallback }}
           REGISTRY_TOKEN: ${{ github.token }}
         run: |
-          ref=${FALLBACK:-$REPO:$TREE}
+          ref=$REPO:$TREE
           printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin >/dev/null
           digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)
           [[ $digest == sha256:* ]] || { echo "::error::$ref has no digest"; exit 1; }

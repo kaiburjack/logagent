@@ -100,10 +100,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0 # gitleaks scans the whole history
-      # Go for the tools in tools/go.mod (actionlint, gitleaks), which
-      # scripts/tool builds and runs.
+      # The tools in tools/go.mod that this job runs with scripts/tool.
       - uses: ./.github/actions/setup
         with:
+          tools: actionlint gitleaks
           save-cache: ${{ env.SAVE_CACHE }}
       - uses: ./.github/actions/pins
         id: pins

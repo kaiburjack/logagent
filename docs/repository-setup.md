@@ -299,7 +299,11 @@ These cannot be tested locally; check them after the first pushes:
 - the chart job's kind cluster on the runner (scripts/chart-smoke.sh is verified on a local
   kind cluster on a Podman machine);
 - the cache split: pull requests and the merge queue only restore, pushes to `main` (and
-  nightly runs) save; the fuzz corpora survive (*Actions → Caches*);
+  nightly runs) save (*Actions → Caches*): one `tools-…` entry per set of tools and tool
+  modules, whose hit installs no Go; one `fuzz-corpus-…` entry a night, which CI's fuzz job
+  reads; one `trivy-db-…` entry a day; `cppcheck-…` entries per toolchain;
+- the toolchain image's zstd layers pulled by the C jobs' containers and by BuildKit in the
+  image and chart jobs;
 - Dependabot auto-merge: the approval counting for the ruleset; with the App token, auto-merge
   enqueueing the PR in the merge queue after the checks, the `merge_group` checks reporting for
   that entry, a digest-only refresh being auto-merged, and push workflows running after the
