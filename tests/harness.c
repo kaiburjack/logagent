@@ -65,8 +65,16 @@ typedef struct {
     bool  reaped;
 } pending;
 
-static pending  g_pending[TEST_MAX_JOBS];
+/* Every case started and not yet printed, in submission order: the ones still
+ * running, and the finished ones waiting for an earlier one to finish. Only
+ * the running ones take a job. A finished case behind a slow one waits to be
+ * printed, not to give up its job: were it to keep the job until printed, one
+ * case of twenty seconds at the head would leave every other job idle behind
+ * it. */
+static pending *g_pending;
 static unsigned g_pending_count;
+static unsigned g_pending_cap;
+static unsigned g_running;
 
 void test_set_jobs(unsigned jobs)
 {
@@ -130,10 +138,7 @@ unsigned test_cpus(void)
     return n;
 }
 
-/* Waits for whichever child finishes next and marks its slot. Reaping in
- * completion order rather than in submission order is what keeps one slow case
- * from idling the whole pool behind it; the *printing* stays in order, which
- * is the part anybody reading the output cares about. */
+/* Waits for whichever child finishes next and marks its entry. */
 static bool reap_one(void)
 {
     int   status = 0;
@@ -142,9 +147,10 @@ static bool reap_one(void)
         return false;
 
     for (unsigned i = 0; i < g_pending_count; i++) {
-        if (g_pending[i].pid == pid) {
+        if (g_pending[i].pid == pid && !g_pending[i].reaped) {
             g_pending[i].status = status;
             g_pending[i].reaped = true;
+            g_running--;
             return true;
         }
     }
@@ -185,6 +191,54 @@ static void collect(pending *p)
                WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         test_failures++;
     }
+}
+
+/* Prints what the head of the queue has finished, in order, as far as the
+ * first case still running. */
+static void print_finished(void)
+{
+    unsigned n = 0;
+    while (n < g_pending_count && g_pending[n].reaped)
+        collect(&g_pending[n++]);
+    memmove(g_pending, g_pending + n, (g_pending_count - n) * sizeof(*g_pending));
+    g_pending_count -= n;
+}
+
+/* The queue entry for the next case, once a job is free: nullptr when there
+ * is no memory for the entry, and the case is then run where it is. */
+static pending *next_slot(void)
+{
+    while (g_running >= g_jobs) {
+        if (!reap_one())
+            break;
+        print_finished();
+    }
+    if (g_pending_count == g_pending_cap) {
+        unsigned cap  = g_pending_cap ? g_pending_cap * 2 : 64;
+        pending *grow = realloc(g_pending, cap * sizeof(*grow));
+        if (!grow)
+            return nullptr;
+        g_pending     = grow;
+        g_pending_cap = cap;
+    }
+    pending *slot = &g_pending[g_pending_count];
+    slot->reaped  = false;
+    slot->status  = 0;
+    snprintf(slot->path, sizeof(slot->path), "/tmp/logagent-case-%d-%u", (int)getpid(),
+             g_case_index - 1);
+
+    /* Empty the parent's stdio buffer first. A child inherits it and writes
+     * it out again when it reopens stdout, so whatever the parent had printed
+     * and not yet flushed would appear once more for every child forked. */
+    fflush(nullptr);
+    return slot;
+}
+
+static void mark_running(pending *slot, pid_t pid)
+{
+    slot->pid = pid;
+    g_pending_count++;
+    g_running++;
 }
 
 /* Milliseconds, for the "ok" line. A case that takes seconds is worth seeing
@@ -229,36 +283,8 @@ void test_run(const char *name, void (*fn)(void))
         return;
     }
 
-    /* At capacity: wait for *a* child to finish, then print from the head for
-     * as long as the head is one of the finished ones. A slow case delays its
-     * own output and nothing else. */
-    if (g_pending_count == g_jobs) {
-        reap_one();
-        while (g_pending_count > 0 && g_pending[0].reaped) {
-            collect(&g_pending[0]);
-            memmove(&g_pending[0], &g_pending[1], (g_pending_count - 1) * sizeof(g_pending[0]));
-            g_pending_count--;
-        }
-        /* Still full: the oldest is genuinely still running, so wait for it. */
-        if (g_pending_count == g_jobs) {
-            collect(&g_pending[0]);
-            memmove(&g_pending[0], &g_pending[1], (g_pending_count - 1) * sizeof(g_pending[0]));
-            g_pending_count--;
-        }
-    }
-
-    pending *slot = &g_pending[g_pending_count];
-    slot->reaped  = false;
-    slot->status  = 0;
-    snprintf(slot->path, sizeof(slot->path), "/tmp/logagent-case-%d-%u", (int)getpid(), index);
-
-    /* Empty the parent's stdio buffer first. A child inherits it, and the
-     * freopen below flushes it -- into the child's own output file, once per
-     * child, which is how every finished case ends up printed again by
-     * whoever forks next. */
-    fflush(nullptr);
-
-    pid_t pid = fork();
+    pending *slot = next_slot();
+    pid_t    pid  = slot ? fork() : -1;
     if (pid < 0) {
         run_inline(name, fn); /* no children available: still run the case */
         return;
@@ -285,17 +311,17 @@ void test_run(const char *name, void (*fn)(void))
         _exit(test_failures ? 1 : 0);
     }
 
-    slot->pid = pid;
-    g_pending_count++;
+    mark_running(slot, pid);
 }
 
 int test_report(void)
 {
-    while (g_pending_count > 0) {
-        collect(&g_pending[0]);
-        memmove(&g_pending[0], &g_pending[1], (g_pending_count - 1) * sizeof(g_pending[0]));
-        g_pending_count--;
-    }
+    for (unsigned i = 0; i < g_pending_count; i++)
+        collect(&g_pending[i]);
+    g_pending_count = 0;
+    free(g_pending);
+    g_pending     = nullptr;
+    g_pending_cap = 0;
 
     printf("\n%u checks, %u failures\n", test_checks, test_failures);
     return test_failures == 0 ? 0 : 1;
