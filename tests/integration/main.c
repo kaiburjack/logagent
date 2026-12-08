@@ -2125,6 +2125,26 @@ static void write_lines(const char *log, int n, const char *msg)
         it_append_cri(log, TS, "stdout", "F", msg);
 }
 
+/* The same lines in one write, for a load that has to arrive as one while
+ * the agent is reading. Line by line, the writer is this harness, slowed by
+ * a sanitizer and the rest of the suite beside it, and the agent keeps up
+ * with what trickles in on fewer lanes than the load would need. */
+static void write_lines_at_once(const char *log, int n, const char *msg)
+{
+    char line[256];
+    int  len = snprintf(line, sizeof(line), TS " stdout F %s\n", msg);
+    CHECK(len > 0 && (size_t)len < sizeof(line));
+    size_t size = (size_t)len * (size_t)n;
+    char  *all  = malloc(size);
+    CHECK(all != nullptr);
+    if (!all)
+        return;
+    for (int i = 0; i < n; i++)
+        memcpy(all + (size_t)i * (size_t)len, line, (size_t)len);
+    CHECK(it_append(log, all, size) == 0);
+    free(all);
+}
+
 /* A CRI line of any length; it_append_cri() stops at 64 KB. */
 static void append_long_cri(const char *path, const char *msg, size_t len)
 {
@@ -2942,19 +2962,43 @@ static void scenario_es_retries_only_the_rejected(void)
     env_done(&e);
 }
 
-/* The ids of the documents in a captured _bulk body, one a line. */
-static size_t es_ids(const char *body, char ids[][160], size_t cap)
+/* How many documents in a captured _bulk body carry an id. */
+static size_t es_id_count(const char *body)
 {
     size_t n = 0;
-    for (const char *at = body; n < cap && (at = strstr(at, "\"_id\":\"")) != nullptr;) {
-        at += 7;
-        const char *end = strchr(at, '"');
-        if (!end)
-            break;
-        snprintf(ids[n++], 160, "%.*s", (int)(end - at), at);
-        at = end;
-    }
+    for (const char *at = body; (at = strstr(at, "\"_id\":\"")) != nullptr; at += 7)
+        n++;
     return n;
+}
+
+/* The id of the document whose message is `message`: the one on the action
+ * line just before it. Found by the record, not by its place in the request:
+ * records of different files arrive in the order the agent read the files,
+ * and that is the directory's order, which differs from one filesystem to
+ * the next. Empty when there is no such document or it has no id. */
+static void es_id_of(const char *body, const char *message, char out[160])
+{
+    out[0] = '\0';
+    char needle[96];
+    snprintf(needle, sizeof(needle), "\"message\":\"%s\"", message);
+    const char *doc = strstr(body, needle);
+    if (!doc)
+        return;
+    while (doc > body && doc[-1] != '\n')
+        doc--;
+    if (doc == body)
+        return;
+    const char *action = doc - 1;
+    while (action > body && action[-1] != '\n')
+        action--;
+    const char *id = strstr(action, "\"_id\":\"");
+    if (!id || id >= doc)
+        return;
+    id += 7;
+    const char *end = strchr(id, '"');
+    if (!end || end >= doc)
+        return;
+    snprintf(out, 160, "%.*s", (int)(end - id), id);
 }
 
 /* Every document says which document it is: an id made from where its record
@@ -2984,10 +3028,13 @@ static void scenario_es_documents_carry_their_own_id(void)
     it_append_cri(other, TS, "stdout", "F", "charlie");
     CHECK(it_stub_wait_requests(&stub, 2, 15000));
 
-    static char body[64 * 1024];
-    char        first[4][160], again[4][160];
+    static const char *const records[3] = { "alpha", "bravo", "charlie" };
+    static char              body[64 * 1024];
+    char                     first[3][160], again[3][160];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
-    CHECK_U64(es_ids(body, first, 4), 3);
+    CHECK_U64(es_id_count(body), 3);
+    for (int i = 0; i < 3; i++)
+        es_id_of(body, records[i], first[i]);
     /* Three records, three ids, and each one names the node. */
     CHECK(strcmp(first[0], first[1]) != 0 && strcmp(first[0], first[2]) != 0 &&
           strcmp(first[1], first[2]) != 0);
@@ -3010,9 +3057,11 @@ static void scenario_es_documents_carry_their_own_id(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 20000));
     CHECK(it_stub_requests(&stub) > before);
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
-    CHECK_U64(es_ids(body, again, 4), 3);
-    for (int i = 0; i < 3; i++)
+    CHECK_U64(es_id_count(body), 3);
+    for (int i = 0; i < 3; i++) {
+        es_id_of(body, records[i], again[i]);
         CHECK_STR(again[i], first[i]);
+    }
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -6060,7 +6109,7 @@ static void scenario_lanes_opened_after_a_reload(void)
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
 
-    write_lines(log, 8000, "after the reload");
+    write_lines_at_once(log, 8000, "after the reload");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 8100, 15000));
     CHECK_U64(it_stub_counted(&g.api), 8100);
     CHECK_U64(it_stub_most_at_once(&g.api), 4);
