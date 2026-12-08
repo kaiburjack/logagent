@@ -868,7 +868,7 @@ static size_t put_piece(char *out, size_t cap, const redact_rule *r)
     static const char *const SHAPES[] = {
         "Bearer abcdefghijklmnopqrstuvwxyz", "bearer 0123456789abcdef", "BASIC cm9vdDpyb290",
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln", "eyJhbGciOiJIUzI1NiJ9.",
-        "AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOPQ", "AIza" "SyA-0123456789abcdefghijklmnopqrstu",
+        "AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOPQ", ("AIza" "SyA-0123456789abcdefghijklmnopqrstu"),
         "ya29.a0AfH6SMBxxxxxxxxxxxxxxxxxxxxx", "GOOG1ABCDEFGHIJKLMNOPQRSTU",
         "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----",
         "-----BEGIN PRIVATE KEY-----", "-----BEGIN CERTIFICATE-----",
