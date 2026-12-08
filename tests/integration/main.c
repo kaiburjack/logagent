@@ -22582,16 +22582,23 @@ int main(int argc, char **argv)
      * is minutes of an idle machine. Each gets a process and a port range of
      * its own; the temporary directories were always separate.
      *
-     * Well past the core count on purpose: these processes sleep, they do not
-     * compute, and the wall clock keeps falling until the longest single case
-     * is all that is left.
+     * Well past the processor count on purpose: these processes sleep, they
+     * do not compute, and the wall clock keeps falling until the longest
+     * single case is all that is left.
      *
-     * Not higher than this, though: past about fifty concurrent agents the
-     * machine is contended enough that cases with real deadlines in them --
-     * rotation, batch timeouts -- start failing on timing rather than on
-     * behaviour, and a suite that is fast and occasionally wrong is worse than
-     * one that is slower and right. LOGAGENT_ITEST_JOBS overrides it. */
-    unsigned    jobs    = 48;
+     * Not further past it than ITEST_JOBS_PER_CPU, though, and never more
+     * than ITEST_JOBS_MAX: beyond that the machine is contended enough that
+     * cases with real deadlines in them -- rotation, batch timeouts -- start
+     * failing on timing rather than on behaviour, and a suite that is fast and
+     * occasionally wrong is worse than one that is slower and right. The
+     * processors are the ones there are to run on (test_cpus()), so a CI
+     * runner with four gets fewer than a workstation. LOGAGENT_ITEST_JOBS
+     * overrides it. */
+    constexpr unsigned ITEST_JOBS_PER_CPU = 8;
+    constexpr unsigned ITEST_JOBS_MAX     = 48;
+    unsigned           jobs               = test_cpus() * ITEST_JOBS_PER_CPU;
+    if (jobs > ITEST_JOBS_MAX)
+        jobs = ITEST_JOBS_MAX;
     const char *jobs_env = getenv("LOGAGENT_ITEST_JOBS");
     if (jobs_env && *jobs_env)
         jobs = (unsigned)strtoul(jobs_env, nullptr, 10);

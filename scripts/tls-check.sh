@@ -280,7 +280,7 @@ echo "tls-check: 5. a build without TLS refuses rather than downgrading"
 # Running $BIN here -- which has TLS -- and asserting the https config is
 # accepted is the opposite assertion under the same name, and it stayed green
 # however the no-TLS path behaved.
-if make TLS=0 -j8 build-notls/logagent > "$ROOT/notls-build.log" 2>&1; then
+if make TLS=0 -j"$(sh "$(dirname "$0")/cpus.sh")" build-notls/logagent > "$ROOT/notls-build.log" 2>&1; then
     # In the condition, not before it: set -e is on, and a refusal is the
     # outcome this case is looking for.
     if notls_out=$(build-notls/logagent -t -c "$ROOT/c4/config.yaml" 2>&1); then

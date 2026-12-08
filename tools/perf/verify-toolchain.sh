@@ -6,6 +6,7 @@
 # step runs, so one failure does not hide another.
 cd "$(dirname "$0")/../.." || exit 1
 arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+jobs=$(sh scripts/cpus.sh)
 fail=0
 step() {
   s=$(date +%s)
@@ -14,23 +15,23 @@ step() {
 }
 rm -rf build/analyze build/fuzz build-asan
 make clean >/dev/null 2>&1
-step make -j"$(nproc)" -B
+step make -j"$jobs" -B
 step make test
 step make itest
 step sh tests/smoke.sh ./build/logagent
-step make -j"$(nproc)" "static-$arch" "test-$arch"
+step make -j"$jobs" "static-$arch" "test-$arch"
 step ./build/itest "build/$arch/logagent"
-step make -j"$(nproc)" static-amd64 static-arm64
-step make -j"$(nproc)" ASAN=1 build-asan/logagent build-asan/unit_tests build-asan/itest
+step make -j"$jobs" static-amd64 static-arm64
+step make -j"$jobs" ASAN=1 build-asan/logagent build-asan/unit_tests build-asan/itest
 step make ASAN=1 test
 step make ASAN=1 itest
 step make analyze
 step make valgrind
 step make leakdrill
-step make -j"$(nproc)" TLS=0
+step make -j"$jobs" TLS=0
 step make TLS=0 test
-step make -j"$(nproc)" test-noh2
-step make -j"$(nproc)" fuzz-build
+step make -j"$jobs" test-noh2
+step make -j"$jobs" fuzz-build
 step make fuzz-regress
 step make fuzz FUZZ_SECONDS=10
 [ $fail -eq 0 ] && echo "verify-toolchain: all passed" || echo "verify-toolchain: FAILURES above"

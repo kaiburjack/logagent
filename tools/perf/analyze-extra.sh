@@ -12,7 +12,7 @@ cd "$(dirname "$0")/../.." || exit 1
 OUT=tools/perf/data/analyze-extra
 rm -rf $OUT
 mkdir -p $OUT
-NPROC=$(nproc 2>/dev/null || echo 4)
+NPROC=$(sh scripts/cpus.sh)
 
 var() { make --no-print-directory -pn analyze-clang 2>/dev/null | sed -n "s/^$1 := //p" | head -1; }
 CLANG_FLAGS=$(var CLANG_ANALYZE_FLAGS)

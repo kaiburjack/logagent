@@ -29,6 +29,12 @@ void test_filter(const char *substring);
  * what the unit suites want and what a debugger wants. */
 void test_set_jobs(unsigned jobs);
 
+/* The processors there are to run on: what the affinity mask allows, and no
+ * more than the CPU quota of this process's cgroup or of any cgroup above it
+ * -- a container's CPU limit, which neither the mask nor sysconf() knows
+ * about. scripts/cpus.sh answers the same for make and the scripts. */
+unsigned test_cpus(void);
+
 /* Called in each child before its case runs, with the case's index. The
  * integration suite uses it to give every case a port range of its own. */
 void test_set_child_init(void (*fn)(unsigned index));

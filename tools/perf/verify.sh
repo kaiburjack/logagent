@@ -16,7 +16,7 @@ pass() {
         /tmp/v-$name.log | grep -v 'jobserver' | tail -4 | tr '\n' ' ')"
 }
 
-pass build    make -j8 build/logagent build/unit_tests build/itest static-arm64
+pass build    make -j"$(sh scripts/cpus.sh)" build/logagent build/unit_tests build/itest static-arm64
 pass unit     make test
 pass asan     make ASAN=1 test
 pass arm64    make test-arm64

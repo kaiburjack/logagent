@@ -1,6 +1,8 @@
 #include "test.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <sched.h>
 #include <time.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -74,6 +76,58 @@ void test_set_jobs(unsigned jobs)
 void test_set_child_init(void (*fn)(unsigned index))
 {
     g_child_init = fn;
+}
+
+unsigned test_cpus(void)
+{
+    long     online = sysconf(_SC_NPROCESSORS_ONLN);
+    unsigned n      = online > 0 ? (unsigned)online : 1;
+#ifdef __linux__
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0 && CPU_COUNT(&set) > 0)
+        n = (unsigned)CPU_COUNT(&set);
+
+    /* The cgroup this process is in, and each one above it as far as the
+     * root this process can see. cgroup v2 only. */
+    char  dir[PATH_MAX] = "/sys/fs/cgroup";
+    FILE *f             = fopen("/proc/self/cgroup", "re");
+    if (f) {
+        char line[PATH_MAX];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "0::", 3) != 0)
+                continue;
+            line[strcspn(line, "\n")] = '\0';
+            size_t len = strlen(dir);
+            snprintf(dir + len, sizeof(dir) - len, "%s", line + 3);
+            break;
+        }
+        fclose(f);
+    }
+    for (;;) {
+        size_t len = strlen(dir);
+        while (len > 1 && dir[len - 1] == '/')
+            dir[--len] = '\0';
+        char quota_file[PATH_MAX + 16];
+        snprintf(quota_file, sizeof(quota_file), "%s/cpu.max", dir);
+        FILE *q = fopen(quota_file, "re");
+        if (q) {
+            /* "max 100000" where this level sets no quota, which does not
+             * parse as two numbers. */
+            unsigned long long quota = 0, period = 0;
+            if (fscanf(q, "%llu %llu", &quota, &period) == 2 && period > 0) {
+                unsigned long long limit = (quota + period - 1) / period;
+                if (limit >= 1 && limit < n)
+                    n = (unsigned)limit;
+            }
+            fclose(q);
+        }
+        char *slash = strrchr(dir, '/');
+        if (strcmp(dir, "/sys/fs/cgroup") == 0 || !slash || slash == dir)
+            break;
+        *slash = '\0';
+    }
+#endif
+    return n;
 }
 
 /* Waits for whichever child finishes next and marks its slot. Reaping in

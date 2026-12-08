@@ -461,8 +461,9 @@ ANALYZE_DEP := $(ANALYZE_GCC:.gcc=.gcc.d) $(ANALYZE_CLANG:.clang=.clang.d) \
 
 # Recursive on purpose: the analyzers are independent and everything under
 # them is a per-file rule, so one -j here is the whole difference between a
-# serial minute and a busy machine.
-NPROC := $(shell nproc 2>/dev/null || echo 4)
+# serial minute and a busy machine. NPROC is the processors there are to run
+# on, a container's CPU limit included (scripts/cpus.sh), which nproc is not.
+NPROC := $(shell sh scripts/cpus.sh 2>/dev/null || echo 4)
 analyze:
 	@$(MAKE) --no-print-directory -j$(NPROC) analyze-all
 
@@ -539,7 +540,7 @@ analyze-cppcheck:
 	    --suppress=missingIncludeSystem --suppress=checkersReport \
 	    --suppress=unmatchedSuppression --suppressions-list=.cppcheck-suppressions \
 	    -D_GNU_SOURCE -DLOGAGENT_HAVE_TLS=1 -DLOGAGENT_HAVE_H2=1 -DLOGAGENT_VERSION='"$(VERSION)"' \
-	    -Isrc -Itests -isystem $(NGHTTP2_DIR)/lib/includes -j$(shell nproc 2>/dev/null || echo 4) src/ tests/
+	    -Isrc -Itests -isystem $(NGHTTP2_DIR)/lib/includes -j$(NPROC) src/ tests/
 	@echo "analyze-cppcheck: clean"
 
 # clang-tidy, whose check list lives in .clang-tidy with a reason beside every

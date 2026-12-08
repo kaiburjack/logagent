@@ -199,7 +199,7 @@ check)
     # everything is done, because eight interleaved streams are unreadable.
     pid_limit
     builder_exec '
-        make -j8 build/logagent build/unit_tests build/itest > /tmp/build.log 2>&1 ||
+        make -j"$(sh scripts/cpus.sh)" build/logagent build/unit_tests build/itest > /tmp/build.log 2>&1 ||
             { cat /tmp/build.log; exit 1; }
 
         ./build/unit_tests            > /tmp/c-unit.log  2>&1 & p1=$!
