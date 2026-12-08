@@ -22567,13 +22567,68 @@ out:
 
 #endif /* LOGAGENT_HAVE_H2 */
 
+/* The binary under test, copied into a directory of its own under /tmp and
+ * run from there. Executing a file on a FUSE mount -- the repository shared
+ * into the dev builder over virtiofs -- drops the pages of it that every
+ * running copy has mapped, so with cases starting agents all the time, every
+ * agent running would be faulting its own code back in all the time: delays
+ * no deadline here allows for, and page faults that the cases counting them
+ * would take for the agent's. A file on a local filesystem is what a node
+ * runs anyway, from an image layer. Run where it is if it cannot be copied. */
+static char g_copy_dir[64];
+static char g_copy[96];
+
+static const char *private_copy(const char *binary)
+{
+    snprintf(g_copy_dir, sizeof(g_copy_dir), "/tmp/logagent-itest-XXXXXX");
+    if (!mkdtemp(g_copy_dir)) {
+        fprintf(stderr, "itest: no directory for a copy of %s (%s); running it where it is\n",
+                binary, strerror(errno));
+        g_copy_dir[0] = '\0';
+        return binary;
+    }
+    snprintf(g_copy, sizeof(g_copy), "%s/logagent", g_copy_dir);
+    int  in  = open(binary, O_RDONLY | O_CLOEXEC);
+    int  out = in >= 0 ? open(g_copy, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0755) : -1;
+    bool ok  = in >= 0 && out >= 0;
+    char chunk[65536];
+    while (ok) {
+        ssize_t n = read(in, chunk, sizeof(chunk));
+        if (n == 0)
+            break;
+        ok = n > 0 && write(out, chunk, (size_t)n) == n;
+    }
+    int saved = errno;
+    if (in >= 0)
+        close(in);
+    if (out >= 0 && close(out) != 0)
+        ok = false;
+    if (!ok) {
+        fprintf(stderr, "itest: cannot copy %s to %s (%s); running it where it is\n", binary,
+                g_copy, strerror(saved));
+        unlink(g_copy);
+        rmdir(g_copy_dir);
+        g_copy_dir[0] = '\0';
+        return binary;
+    }
+    return g_copy;
+}
+
+static void remove_copy(void)
+{
+    if (!g_copy_dir[0])
+        return;
+    unlink(g_copy);
+    rmdir(g_copy_dir);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <path-to-logagent>\n", argv[0]);
         return 2;
     }
-    g_binary = argv[1];
+    g_binary = private_copy(argv[1]);
     if (argc > 2)
         test_filter(argv[2]);
 
@@ -23112,5 +23167,7 @@ int main(int argc, char **argv)
     test_run("grpc reuses the connection", scenario_grpc_reuses_the_connection);
 #endif
 
-    return test_report();
+    int rc = test_report();
+    remove_copy();
+    return rc;
 }
