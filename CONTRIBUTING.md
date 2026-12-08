@@ -48,11 +48,12 @@ scripts/chart-smoke.sh charts/logagent/ci/kind-values.yaml \
 scripts/check-version-sync.sh
 ```
 
-The unit suites and the integration cases run side by side, sized by the processors there are
-to run on (`scripts/cpus.sh`, which counts a container's CPU limit too): a unit suite to a
-processor, each in a process of its own, and eight integration cases to a processor, at most 48.
-`LOGAGENT_TEST_JOBS` and `LOGAGENT_ITEST_JOBS` set the numbers instead; `LOGAGENT_TEST_JOBS=1`
-runs every unit suite in one process, one after another, which is what a debugger wants.
+The unit suites, the integration cases and the fuzz targets run side by side, sized by the
+processors there are to run on (`scripts/cpus.sh`, which counts a container's CPU limit too): a
+unit suite to a processor, each in a process of its own, eight integration cases to a processor,
+at most 48, and a fuzz target to a processor. `LOGAGENT_TEST_JOBS`, `LOGAGENT_ITEST_JOBS` and
+`FUZZ_JOBS` set the numbers instead; `LOGAGENT_TEST_JOBS=1` runs every unit suite in one process,
+one after another, which is what a debugger wants.
 
 CI runs all of these on every pull request that touches what they cover, and the nightly
 workflow runs each fuzz target for minutes and the integration tests under the sanitizers

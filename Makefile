@@ -640,28 +640,37 @@ FUZZ_SAN_BIN  := -fsanitize=fuzzer,address,undefined
 # 19 millisecond run of two thousand inputs into ninety-eight seconds, all of
 # it spent printing lines nobody reads. Coverage is still tracked; only the
 # announcement is gone.
+#
+# A target is one process on one core for the whole of its time, so the
+# targets run side by side, as many as there are processors (FUZZ_JOBS):
+# FUZZ_SECONDS is what each of them gets, not a share of it. -O keeps each
+# target's lines together; they come in the order the targets finish.
+FUZZ_NAMES := $(patsubst $(FUZZ_DIR)/fuzz_%,%,$(FUZZ_BIN))
+FUZZ_JOBS  ?= $(NPROC)
+
 fuzz: fuzz-build
 	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz: no $(FUZZ_CC); skipping"; exit 0; }
-	@rc=0; for b in $(if $(FUZZ_TARGET),$(FUZZ_DIR)/fuzz_$(FUZZ_TARGET),$(FUZZ_BIN)); do \
-	    name=$${b##*/fuzz_}; \
-	    mkdir -p $(FUZZ_CORPUS)/$$name $(FUZZ_REGRESS)/$$name; \
-	    printf 'fuzz: %-10s ' "$$name"; \
-	    if out=$$(ASAN_SYMBOLIZER_PATH=$(LLVM_SYMBOLIZER) \
-	              UBSAN_SYMBOLIZER_PATH=$(LLVM_SYMBOLIZER) \
-	              $$b $(FUZZ_CORPUS)/$$name $(FUZZ_REGRESS)/$$name \
-	              -max_total_time=$(FUZZ_SECONDS) \
-	              -max_len=65536 -print_funcs=0 -print_final_stats=1 \
-	              -artifact_prefix=$(FUZZ_CORPUS)/$$name/ 2>&1); then \
-	        echo "$$out" | sed -nE 's/^#([0-9]+).*DONE.*cov: ([0-9]+).*corp: ([0-9]+).*/\1 execs, \2 edges, \3 inputs/p' \
-	            | tail -1; \
-	    else \
-	        echo "FOUND SOMETHING"; \
-	        echo "$$out" | tail -40; \
-	        rc=1; \
-	    fi; \
-	done; \
-	[ $$rc -eq 0 ] && echo "fuzz: nothing found"; \
-	exit $$rc
+	@$(MAKE) --no-print-directory -k -j$(FUZZ_JOBS) -Otarget \
+	    $(addprefix fuzz-one-,$(if $(FUZZ_TARGET),$(FUZZ_TARGET),$(FUZZ_NAMES))) && \
+	    echo "fuzz: nothing found"
+
+fuzz-one-%:
+	@name=$*; \
+	mkdir -p $(FUZZ_CORPUS)/$$name $(FUZZ_REGRESS)/$$name; \
+	if out=$$(ASAN_SYMBOLIZER_PATH=$(LLVM_SYMBOLIZER) \
+	          UBSAN_SYMBOLIZER_PATH=$(LLVM_SYMBOLIZER) \
+	          $(FUZZ_DIR)/fuzz_$$name $(FUZZ_CORPUS)/$$name $(FUZZ_REGRESS)/$$name \
+	          -max_total_time=$(FUZZ_SECONDS) \
+	          -max_len=65536 -print_funcs=0 -print_final_stats=1 \
+	          -artifact_prefix=$(FUZZ_CORPUS)/$$name/ 2>&1); then \
+	    printf 'fuzz: %-10s %s\n' "$$name" "$$(echo "$$out" | \
+	        sed -nE 's/^#([0-9]+).*DONE.*cov: ([0-9]+).*corp: ([0-9]+).*/\1 execs, \2 edges, \3 inputs/p' | \
+	        tail -1)"; \
+	else \
+	    printf 'fuzz: %-10s FOUND SOMETHING\n' "$$name"; \
+	    echo "$$out" | tail -40; \
+	    exit 1; \
+	fi
 
 # Gated on the prerequisite list, not inside the recipe. make builds
 # prerequisites before it enters a recipe, so a guard in the body could never
@@ -736,17 +745,18 @@ fuzz-merge: fuzz-build
 # in July.
 fuzz-regress: fuzz-build
 	@test -n "$(HAVE_FUZZ_CC)" || { echo "fuzz-regress: no $(FUZZ_CC); skipping"; exit 0; }
-	@set -e; for b in $(FUZZ_BIN); do \
-	    name=$${b##*/fuzz_}; \
-	    dirs=""; \
-	    [ -d $(FUZZ_REGRESS)/$$name ] && dirs="$$dirs $(FUZZ_REGRESS)/$$name"; \
-	    [ -d $(FUZZ_CORPUS)/$$name ] && dirs="$$dirs $(FUZZ_CORPUS)/$$name"; \
-	    [ -n "$$dirs" ] || continue; \
-	    out=$$(ASAN_SYMBOLIZER_PATH=$(LLVM_SYMBOLIZER) $$b -runs=0 -print_funcs=0 \
-	           $$dirs 2>&1) || { echo "$$out" | tail -40; exit 1; }; \
-	    echo "fuzz-regress: $$name -- $$(find $$dirs -type f | wc -l) input(s) replayed"; \
-	done
-	@echo "fuzz-regress: clean"
+	@$(MAKE) --no-print-directory -k -j$(FUZZ_JOBS) -Otarget \
+	    $(addprefix fuzz-replay-,$(FUZZ_NAMES)) && \
+	    echo "fuzz-regress: clean"
+
+fuzz-replay-%:
+	@name=$*; dirs=""; \
+	[ -d $(FUZZ_REGRESS)/$$name ] && dirs="$$dirs $(FUZZ_REGRESS)/$$name"; \
+	[ -d $(FUZZ_CORPUS)/$$name ] && dirs="$$dirs $(FUZZ_CORPUS)/$$name"; \
+	[ -n "$$dirs" ] || exit 0; \
+	out=$$(ASAN_SYMBOLIZER_PATH=$(LLVM_SYMBOLIZER) $(FUZZ_DIR)/fuzz_$$name -runs=0 \
+	       -print_funcs=0 $$dirs 2>&1) || { echo "$$out" | tail -40; exit 1; }; \
+	echo "fuzz-regress: $$name -- $$(find $$dirs -type f | wc -l) input(s) replayed"
 
 DEP += $(FUZZ_LIB_OBJ:.o=.d)
 
