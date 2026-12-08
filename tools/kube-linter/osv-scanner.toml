@@ -1,0 +1,16 @@
+# Read by osv-scanner for the go.mod beside it, and so by OpenSSF Scorecard's
+# Vulnerabilities check, which runs it. Each entry is a finding that does not
+# apply to how CI uses kube-linter, with the reason, until a date by which it
+# is looked at again.
+
+[[IgnoredVulns]]
+id = "GO-2026-5932"
+effectiveUntil = 2027-06-08
+reason = """\
+golang.org/x/crypto/openpgp has no fixed version. kube-linter links it through \
+Helm v3's provenance package (lintcontext, k8s-manifests-lib's Helm renderer, \
+helm/v3/pkg/action), and every kube-linter, its main branch included, is built \
+on Helm v3. govulncheck reaches nothing in it but the packages' init functions \
+and StructuralError.Error, through an error interface it cannot rule out: no \
+key is read, nothing is verified or signed. CI runs kube-linter on manifests \
+helm template has rendered, not on a chart."""

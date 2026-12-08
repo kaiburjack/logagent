@@ -132,7 +132,9 @@ workflow*).
 - **Secret scanning** and **Push protection**: enable.
 - **Code scanning**: CodeQL runs from `.github/workflows/codeql.yml` (do *not* enable "default
   setup", it conflicts with the workflow). zizmor and OpenSSF Scorecard upload SARIF into code
-  scanning as well.
+  scanning as well. Scorecard's Vulnerabilities check runs osv-scanner over the dependency
+  manifests; an advisory that does not apply is recorded, with its reason and a date to look
+  again, in an `osv-scanner.toml` beside the manifest (`tools/kube-linter` has one).
 - Optional: **Immutable releases**. They are compatible with the release flow: release-please
   creates a *draft*, the workflow uploads every asset and publishes the release last.
 
