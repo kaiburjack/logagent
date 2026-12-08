@@ -59,6 +59,14 @@
 #
 #   EXTRA='    batches_in_flight: 4' RATE=20000 SECS=40 OUTAGE=5:25 sh scripts/ratedrill.sh
 #
+# ROTATE_BYTES rotates each busy container's log the way the kubelet does
+# once it is past that size: the rotation before is put away (as .gz, which
+# nothing reads, five of them kept), the log is renamed 0.log.<stamp>, and the
+# writing goes on in a new 0.log. A container's next file is not read until
+# the one before it has been delivered, and this is where that wait is paid:
+#
+#   ROTATE_BYTES=2000000 RATE=30000 DELAY_MS=50 sh scripts/ratedrill.sh
+#
 # The last five seconds of it are reported on their own: the lines read in
 # them, which should be none -- the agent has what its queue and its lanes
 # hold and reads no more -- and the most memory it had by then. At the end,
@@ -86,11 +94,31 @@ import os, sys, time
 root, k, rate, secs = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
 busy = int(sys.argv[5]) if len(sys.argv) > 5 else k
 quiet_every = float(sys.argv[6]) if len(sys.argv) > 6 else 0
-fds = []
+fds, dirs = [], []
 for i in range(1, k + 1):
     d = "%s/ns%d_pod%d_%08d-0000-0000-0000-000000000000/app" % (root, i % 7, i, i)
     os.makedirs(d, exist_ok=True)
+    dirs.append(d)
     fds.append(os.open(d + "/0.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644))
+rotate_bytes = int(os.environ.get("ROTATE_BYTES", "0"))
+written = [0] * k
+rotations = 0
+def rotate(i):
+    # The kubelet's order: the newest rotation so far is put away, the live
+    # log becomes the newest, and the runtime reopens the live name.
+    global rotations
+    d = dirs[i]
+    plain = sorted(f for f in os.listdir(d) if f.startswith("0.log.") and not f.endswith(".gz"))
+    for f in plain:
+        os.rename(d + "/" + f, d + "/" + f + ".gz")
+    put_away = sorted(f for f in os.listdir(d) if f.endswith(".gz"))
+    for f in put_away[:-5]:
+        os.unlink(d + "/" + f)
+    rotations += 1
+    os.rename(d + "/0.log", d + "/0.log.20260823-%06d" % rotations)
+    os.close(fds[i])
+    fds[i] = os.open(d + "/0.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    written[i] = 0
 pad = int(os.environ.get("LINE_BYTES", "0"))
 tail = b'","response_code":200,"duration":12,"path":"/api/v1/items/42","user":"u-8812701"}\n'
 trace = b" at com.example.Service.handle(Service.java:42)" * (pad // 47) + b"\n"
@@ -114,7 +142,10 @@ while True:
         break
     due = int(now * rate)
     while n < due:
-        os.write(fds[n % busy], line(n))
+        i = n % busy
+        written[i] += os.write(fds[i], line(n))
+        if rotate_bytes and written[i] >= rotate_bytes:
+            rotate(i)
         n += 1
     if quiet_every and busy < k and now - said >= quiet_every:
         # Every other one of the rest says a line now and then.
@@ -123,6 +154,8 @@ while True:
             os.write(fd, line(extra)); extra += 1
     time.sleep(0.001)
 print(n + extra)
+with open(os.path.join(os.path.dirname(root), "rotations"), "w") as f:
+    f.write("%d\n" % rotations)
 PY
 python3 $R/writer.py $R/pods $FILES 1 0.01 >/dev/null   # the files, with next to nothing in them
 
@@ -199,6 +232,7 @@ echo "read when it stopped  $at_stop_read"
 echo "delivered by then     $at_stop_sent  ($((at_stop_sent / SECS)) a second)"
 echo "furthest behind       $behind lines"
 echo "all delivered         $((t - SECS))s after the writing stopped"
+[ "${ROTATE_BYTES:-0}" -gt 0 ] && echo "rotations             $(cat $R/rotations 2>/dev/null)"
 echo "dropped               $(metric logagent_sink_dropped_total)"
 echo "peak rss kB           $peak"
 [ -n "$s0" ] && [ -n "$s1" ] && echo "$s0 $s1" | awk -v n=$((SECS - 3)) '{
