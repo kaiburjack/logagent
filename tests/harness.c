@@ -1,6 +1,7 @@
 #include "test.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <sched.h>
 #include <time.h>
@@ -49,8 +50,11 @@ void test_filter(const char *substring)
  * cases were submitted. A test suite whose output order depends on scheduling
  * is a test suite nobody can diff.
  *
- * Unit cases are cheap and share no external state worth isolating, so they
- * stay in-process: the default is one job.
+ * The unit suites wait too -- for inotify, for a timer -- and run a process a
+ * suite: the test binary started again for each (test_run_program) rather
+ * than forked, so that what a sanitizer or valgrind checks at a process's exit
+ * is checked for each. Within a suite the cases run one after another, in
+ * that process.
  */
 #define TEST_MAX_JOBS 256
 
@@ -167,7 +171,9 @@ static void collect(pending *p)
     }
     int status = p->status;
 
-    FILE *f = fopen(p->path, "r");
+    bool     reported = false;
+    unsigned failed   = 0;
+    FILE    *f        = fopen(p->path, "r");
     if (f) {
         char line[4096];
         while (fgets(line, sizeof(line), f)) {
@@ -175,6 +181,8 @@ static void collect(pending *p)
             if (sscanf(line, "#counts %u %u", &checks, &failures) == 2) {
                 test_checks += checks;
                 test_failures += failures;
+                failed += failures;
+                reported = true;
                 continue;
             }
             fputs(line, stdout);
@@ -183,12 +191,20 @@ static void collect(pending *p)
     }
     unlink(p->path);
 
-    /* A child that died without reporting still counts as a failure, or a
-     * crashing case would pass by saying nothing. */
-    if (!WIFEXITED(status) || WEXITSTATUS(status) > 1) {
-        printf("  FAIL (the case died: signal %d, exit %d)\n",
-               WIFSIGNALED(status) ? WTERMSIG(status) : 0,
-               WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    /* A case that ended without reporting still counts as a failure, or a
+     * crashing case would pass by saying nothing. So does one whose exit
+     * status its checks do not account for: a sanitizer or valgrind, at the
+     * process's exit, and what it found is in the output above. */
+    if (WIFSIGNALED(status)) {
+        printf("  FAIL (the case was killed by signal %d)\n", WTERMSIG(status));
+        test_failures++;
+    } else if (!reported) {
+        printf("  FAIL (the case exited %d without reporting its checks)\n",
+               WEXITSTATUS(status));
+        test_failures++;
+    } else if (WEXITSTATUS(status) != (failed ? 1 : 0)) {
+        printf("  FAIL (the case exited %d after %u failed check(s))\n", WEXITSTATUS(status),
+               failed);
         test_failures++;
     }
 }
@@ -311,6 +327,35 @@ void test_run(const char *name, void (*fn)(void))
         _exit(test_failures ? 1 : 0);
     }
 
+    mark_running(slot, pid);
+}
+
+void test_run_program(const char *name, char *const argv[])
+{
+    if (g_filter && !strstr(name, g_filter))
+        return;
+    g_case_index++;
+
+    pending *slot = next_slot();
+    pid_t    pid  = slot ? fork() : -1;
+    if (pid < 0) {
+        printf("  FAIL %s: no process to run it in (%s)\n", name, strerror(errno));
+        test_failures++;
+        return;
+    }
+    if (pid == 0) {
+        int out = open(slot->path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (out < 0 || dup2(out, STDOUT_FILENO) < 0 || dup2(out, STDERR_FILENO) < 0)
+            _exit(2);
+        if (out > STDERR_FILENO)
+            close(out);
+        if (strchr(argv[0], '/'))
+            execv(argv[0], argv);
+        else
+            execvp(argv[0], argv);
+        dprintf(STDOUT_FILENO, "  FAIL %s: cannot run %s: %s\n", name, argv[0], strerror(errno));
+        _exit(2);
+    }
     mark_running(slot, pid);
 }
 

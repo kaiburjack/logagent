@@ -815,10 +815,16 @@ valgrind: $(UNIT_BIN)
 	@# inherited -- the parent's live heap and descriptors -- which is not a
 	@# leak of anything's, so it is not reported on. Its exit status still
 	@# counts those; the test reads the child's result from a pipe instead.
+	@#
+	@# Each suite is the unit binary started again (tests/unit/main.c), and
+	@# valgrind goes with it into every one, so each is checked at its own
+	@# exit. Not into what a test runs through system(): a shell and rm are
+	@# not this program.
 	ulimit -n 1024 2>/dev/null || true; \
 	$(VALGRIND) --error-exitcode=1 --leak-check=full --show-leak-kinds=all \
 	    --errors-for-leak-kinds=all --track-origins=yes --track-fds=yes \
 	    --child-silent-after-fork=yes \
+	    --trace-children=yes --trace-children-skip='/bin/*,/sbin/*,/usr/*' \
 	    --num-callers=40 --expensive-definedness-checks=yes \
 	    --partial-loads-ok=no $(UNIT_BIN)
 

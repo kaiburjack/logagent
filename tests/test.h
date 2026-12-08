@@ -26,8 +26,16 @@ void test_filter(const char *substring);
 
 /* Runs up to `jobs` cases at once, each in a child process, with output kept
  * in submission order. One -- the default -- runs them in process, which is
- * what the unit suites want and what a debugger wants. */
+ * what a debugger wants. */
 void test_set_jobs(unsigned jobs);
+
+/* Runs `argv` -- this program again, asked for one part of the work -- as a
+ * case of its own, in a process of its own once a job is free, its output
+ * printed in submission order with every other case's. The program reports
+ * with a "#counts <checks> <failures>" line, as a case run in a child does,
+ * and exits 1 if any failed, 0 if none did; any other ending is a failure of
+ * its own -- a crash, or what a sanitizer or valgrind found at its exit. */
+void test_run_program(const char *name, char *const argv[]);
 
 /* The processors there are to run on: what the affinity mask allows, and no
  * more than the CPU quota of this process's cgroup or of any cgroup above it
