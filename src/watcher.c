@@ -145,6 +145,16 @@ struct watcher {
     bool        holding;
     loop_timer *hold_timer;
 
+    /* See watcher_set_stall(). */
+    void (*stall)(void *ud);
+    void *stall_ud;
+
+    /* How many files have been adopted, for source.adopted; and whether a
+     * container's files are ordered by name even where birth times would do
+     * (watcher_order_by_name()). */
+    uint64_t adoptions;
+    bool     order_by_name;
+
     /* Resolved from cfg.self_fds at startup: the files the agent writes to
      * itself, which must never be tailed no matter what the tree says. */
     struct {
@@ -420,6 +430,7 @@ static bool push_source(watcher *w, source *src)
         w->sources = s;
         w->cap     = cap;
     }
+    src->adopted           = ++w->adoptions;
     w->sources[w->count++] = src;
     return true;
 }
@@ -559,8 +570,10 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
          * number -- which is only free because the old file was closed --
          * and reviving a source that cannot read it would leave it unread.
          * It is left to finish, and the next scan adopts the file afresh. */
-        if (!existing->excluded && existing->fd >= 0)
+        if (!existing->excluded && existing->fd >= 0) {
             existing->retired = false;
+            existing->stamp   = 0;
+        }
 
         /* A file with no watch is invisible to inotify, and IN_MODIFY on its
          * own watch is the only thing that ever clears `eof` for a live file --
@@ -857,10 +870,19 @@ static bool is_rotated_log(const char *name)
  * lets it back in, and one whose records the rules discard trades its
  * position for a mark, because what the file holds was thrown away on
  * purpose and stays thrown away. */
+static uint64_t rotation_stamp(const char *path);
+
 static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
 {
-    if (find_source(w, st->st_dev, st->st_ino, nullptr))
-        return; /* being drained through the descriptor already held */
+    source *held = find_source(w, st->st_dev, st->st_ino, nullptr);
+    if (held) {
+        /* Being drained through the descriptor already held -- which is what
+         * makes the inode number this file's -- and this is the name it was
+         * rotated to: its place among its container's rotations. */
+        if (held->fd >= 0)
+            held->stamp = rotation_stamp(path);
+        return;
+    }
 
     uint64_t birth = path_birth_ns(path);
 
@@ -967,6 +989,218 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
     metric_inc(w->m.files_discovered);
     log_info("watcher: draining %s from offset %llu: it rotated with %llu byte(s) still owed",
              path, (unsigned long long)offset, (unsigned long long)((uint64_t)st->st_size - offset));
+}
+
+/* ------------------------------------------------- order in a container -- */
+
+/* A container's files go out in the order they were written.
+ *
+ * One container writes several files over its life: each instance its own,
+ * N.log after its restart count, and each of those rotated now and then to
+ * N.log.<stamp>. They are all one stream to a destination that keys streams
+ * on the workload -- Loki -- and Loki refuses for good an entry further
+ * behind the newest of its stream than its out-of-order window, an hour by
+ * default. Read side by side, what an earlier file still owes arrives behind
+ * the first lines of the later one; that is harmless while the two are
+ * seconds apart, and every line of the backlog lost once they are not: the
+ * node was down, the agent was, and the container started again with its
+ * old file still owing what it wrote before.
+ *
+ * So a file is not read while the one its container wrote before it still
+ * owes anything: bytes not read, a multiline group not closed, records not
+ * acknowledged. Read in order is not enough on its own -- batches in flight
+ * at once can be answered out of it. The wait is short, the earlier file's
+ * last batch in the common case, and a long one is a backlog that would be
+ * lost without it.
+ *
+ * The order is the restart count each name begins with, and within an
+ * instance when each file was created: its birth time, which a rename leaves
+ * alone, so a file has the same place whatever name it is known by -- the
+ * live one it was adopted at, the one it was rotated to, or none once the
+ * kubelet has compressed it away. Where the filesystem keeps no birth times
+ * the names have to do: the rotations by their stamps, then the live file. A
+ * file rotated while it was being read is known by the live name, and the
+ * scan after the rotation finds it under the rotated one and keeps the
+ * stamp; one whose rotated name no scan saw -- two rotations between two
+ * looks -- goes after the stamped ones. What still ties goes in the order the
+ * files were adopted. */
+
+/* Where a file stands among its container's files. */
+typedef struct {
+    source  *src;
+    size_t   dir;      /* the length of its directory, which is its container */
+    bool     ranked;   /* a name of the kubelet's, which the rest is read from */
+    uint64_t instance; /* the restart count the name begins with */
+    unsigned kind;     /* by name: 0 rotated, 1 rotated to a name no scan saw, 2 live */
+    uint64_t when;     /* its birth time, or by name the stamp it was rotated at */
+} file_place;
+
+/* The stamp of a rotated name -- 0.log.20260821-120000 -- as a number, its
+ * digits in order: 20260821120000. The kubelet's stamps are all of one
+ * width, so the numbers are in the order of the times. */
+static uint64_t rotation_stamp(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    const char *dot   = strstr(slash ? slash + 1 : path, ".log.");
+    uint64_t    v     = 0;
+    for (const char *p = dot ? dot + 5 : ""; *p; p++) {
+        if (*p < '0' || *p > '9')
+            continue;
+        if (v > (UINT64_MAX - 9) / 10)
+            return UINT64_MAX;
+        v = v * 10 + (uint64_t)(*p - '0');
+    }
+    return v;
+}
+
+/* A file's place by its name: order_containers() puts the birth times in
+ * where there are any. */
+static void place_of(source *src, file_place *f)
+{
+    const char *slash = strrchr(src->path, '/');
+    const char *p     = slash ? slash + 1 : src->path;
+    *f = (file_place){ .src = src, .dir = slash ? (size_t)(slash - src->path) : 0 };
+    if (*p < '0' || *p > '9')
+        return;
+    for (; *p >= '0' && *p <= '9'; p++)
+        f->instance = f->instance * 10 + (uint64_t)(*p - '0');
+    if (strncmp(p, ".log", 4) != 0)
+        return;
+    if (p[4] == '.') {
+        f->when = rotation_stamp(src->path);
+    } else if (p[4] != '\0') {
+        return;
+    } else if (!src->retired) {
+        f->kind = 2;
+    } else {
+        f->kind = src->stamp ? 0 : 1;
+        f->when = src->stamp;
+    }
+    f->ranked = true;
+}
+
+static bool same_container(const file_place *a, const file_place *b)
+{
+    return a->dir == b->dir && memcmp(a->src->path, b->src->path, a->dir) == 0;
+}
+
+/* Container by container, and each container's files oldest first. What
+ * nothing else tells apart goes in the order it was adopted, so the order
+ * is total: every file but the first of its container has one before it. */
+static int place_cmp(const void *pa, const void *pb)
+{
+    const file_place *a = pa, *b = pb;
+    int               c = memcmp(a->src->path, b->src->path, a->dir < b->dir ? a->dir : b->dir);
+    if (c != 0)
+        return c;
+    if (a->dir != b->dir)
+        return a->dir < b->dir ? -1 : 1;
+    if (a->ranked != b->ranked)
+        return a->ranked ? 1 : -1;
+    if (!a->ranked)
+        return 0;
+    if (a->instance != b->instance)
+        return a->instance < b->instance ? -1 : 1;
+    if (a->kind != b->kind)
+        return a->kind < b->kind ? -1 : 1;
+    if (a->when != b->when)
+        return a->when < b->when ? -1 : 1;
+    if (a->src->adopted != b->src->adopted)
+        return a->src->adopted < b->src->adopted ? -1 : 1;
+    return 0;
+}
+
+/* Nothing more will come out of it: read to its end, no multiline group
+ * open, nothing waiting to be handed over. Its unterminated last bytes are
+ * not waited on while it is open: they are let go when the file is closed,
+ * and an earlier instance's file is not closed while it is there. */
+static bool spent(const source *src)
+{
+    if (src->fd < 0 || src->excluded)
+        return !tailer_has_buffered(src);
+    return src->eof && !src->maybe_more && !src->join_active;
+}
+
+/* Nothing left that a later file of its container could overtake: spent,
+ * and every record it gave acknowledged. */
+static bool delivered(const source *src)
+{
+    return spent(src) && source_inflight(src) == 0;
+}
+
+static void set_ahead(source *src, source *ahead)
+{
+    if (src->ahead == ahead)
+        return;
+    source_ref(ahead);
+    source_release(src->ahead);
+    src->ahead   = ahead;
+    src->told_at = 0;
+}
+
+/* After a scan: each file's `ahead`, the latest file of its container written
+ * before it that still owes anything, and whether a later instance has
+ * started. A scan is where files are found, and a file found after a later
+ * one of its container -- the directory listed them the other way round, or
+ * its pod's labels came late -- still goes first. */
+static void order_containers(watcher *w)
+{
+    if (w->count == 0)
+        return;
+    file_place *by = malloc(w->count * sizeof(*by));
+    if (!by)
+        return; /* the order is kept as it was until the next scan */
+
+    /* By birth time when every file with a place has one -- on a node that
+     * is all of them or none, being one filesystem. */
+    bool by_birth = !w->order_by_name;
+    for (uint32_t i = 0; i < w->count; i++) {
+        place_of(w->sources[i], &by[i]);
+        if (by[i].ranked && by[i].src->birth_ns == 0)
+            by_birth = false;
+    }
+    for (uint32_t i = 0; by_birth && i < w->count; i++) {
+        by[i].kind = 0;
+        by[i].when = by[i].src->birth_ns;
+    }
+    qsort(by, w->count, sizeof(*by), place_cmp);
+
+    for (uint32_t i = 0, end; i < w->count; i = end) {
+        for (end = i + 1; end < w->count && same_container(&by[i], &by[end]); end++)
+            ;
+        uint64_t latest = by[end - 1].instance; /* the named sort last, by instance */
+        source  *owing  = nullptr;              /* the latest earlier file still owing */
+        for (uint32_t k = i; k < end; k++) {
+            source *src = by[k].src;
+            if (!by[k].ranked) {
+                set_ahead(src, nullptr);
+                src->superseded = false;
+                continue;
+            }
+            /* Newly superseded, a file is read once more to whatever end it
+             * has: a last line inotify has not reported yet is part of what
+             * the next instance waits for, and a read that failed before
+             * fails again as the file's end. */
+            bool superseded = by[k].instance < latest;
+            if (superseded && !src->superseded && !src->retired && src->fd >= 0)
+                src->maybe_more = true;
+            src->superseded = superseded;
+            set_ahead(src, owing);
+            if (!delivered(src))
+                owing = src;
+        }
+    }
+    free(by);
+}
+
+/* Whether src waits for the file its container wrote before it. Lets go of
+ * that one once it has been delivered, and of the one before it the same
+ * way: a file that owes nothing holds nobody back. */
+static bool held_back(source *src)
+{
+    while (src->ahead && delivered(src->ahead))
+        set_ahead(src, src->ahead->ahead);
+    return src->ahead != nullptr;
 }
 
 /* A directory the scan could not read for a reason other than its absence:
@@ -1170,6 +1404,8 @@ void watcher_scan(watcher *w)
      * reach loses the offset it was recorded at, and with it its place. */
     if (!w->scan_incomplete)
         deferred_sweep(w);
+
+    order_containers(w);
 
     w->initial_scan_done = true;
     metric_set(w->m.files_open, w->count);
@@ -1447,8 +1683,13 @@ static void reap(watcher *w)
          * cut counter would claim a cut that never was. The linger below
          * still holds the *file* open: a write racing the rename appends
          * complete lines, which open a new group and are closed here again
-         * on a later pass. A refused flush is retried the same way. */
-        if (src->retired && src->fd >= 0 && src->eof && !src->maybe_more && src->join_active)
+         * on a later pass. A refused flush is retried the same way.
+         *
+         * So is an earlier instance's file, once the next instance has one:
+         * a container that died in the middle of a stack trace writes no more
+         * of it, and the next instance's file waits for this one's end. */
+        if ((src->retired || src->superseded) && src->fd >= 0 && src->eof && !src->maybe_more &&
+            src->join_active)
             tailer_flush_eof(&w->t, src);
 
         /* `eof` means the last read came back empty, which is not the same as
@@ -1557,8 +1798,9 @@ bool watcher_work(void *ud)
      * downstream is shared among them. */
     uint32_t waiting = 0;
     for (uint32_t i = 0; i < w->count; i++) {
-        const source *src = w->sources[i];
-        waiting += !(src->fd < 0 || src->excluded || (src->eof && !src->maybe_more));
+        source *src  = w->sources[i];
+        bool    held = held_back(src);
+        waiting += !held && !(src->fd < 0 || src->excluded || (src->eof && !src->maybe_more));
     }
 
     /* The first file this pass had anything to read from: the next pass
@@ -1570,6 +1812,11 @@ bool watcher_work(void *ud)
         source  *src = w->sources[at];
         if (src->fd < 0 || src->excluded || (src->eof && !src->maybe_more))
             continue;
+        if (held_back(src)) {
+            /* Waiting for the file its container wrote before it; see below. */
+            w->blocked = true;
+            continue;
+        }
         if (budget == 0) {
             more = true;
             break;
@@ -1621,11 +1868,45 @@ bool watcher_work(void *ud)
     if (w->count > 0)
         w->cursor = ((first != UINT32_MAX ? first : w->cursor) + 1) % w->count;
     reap(w);
+
+    /* The files that wait for the one their container wrote before them, as
+     * this pass leaves those. One whose wait has ended since it was passed
+     * over -- that file read to its end with nothing left in flight, or
+     * closed by reap() -- has nothing else coming to bring the pass that
+     * reads it. And once that file is spent, its last records may be sitting
+     * in a batch that waits to fill, and nothing more from this container
+     * will come to fill it: the sinks are told, once, and again if a write
+     * after the rename gave that file more. The release of those records is
+     * what brings the next pass, as it does for a full ring. */
+    bool tell = false;
+    for (uint32_t i = 0; i < w->count; i++) {
+        source *src = w->sources[i];
+        if (!src->ahead || src->fd < 0 || src->excluded || (src->eof && !src->maybe_more))
+            continue;
+        if (!held_back(src)) {
+            more = true;
+            continue;
+        }
+        const source *ahead = src->ahead;
+        if (spent(ahead) && src->told_at != ahead->read_offset + 1) {
+            src->told_at = ahead->read_offset + 1;
+            tell         = true;
+            log_debug("watcher: %s waits for %s, which its container wrote before it", src->path,
+                      ahead->path);
+        }
+    }
+    if (tell && w->stall)
+        w->stall(w->stall_ud);
     arm_due(w, now);
     return more;
 }
 
 /* ---------------------------------------------------------- public API -- */
+
+void watcher_order_by_name(watcher *w)
+{
+    w->order_by_name = true;
+}
 
 watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, tailer_emit_fn emit,
                      void *emit_ud)
@@ -1779,6 +2060,12 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
      * not listening, and on_inotify() never stops listening. */
     w->hold_timer = loop_timer_new(loop, on_hold_timer, w);
     return w;
+}
+
+void watcher_set_stall(watcher *w, void (*fn)(void *ud), void *ud)
+{
+    w->stall    = fn;
+    w->stall_ud = ud;
 }
 
 void watcher_set_room(watcher *w, tailer_room_fn fn, void *ud)

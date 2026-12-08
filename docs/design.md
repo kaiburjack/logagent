@@ -42,6 +42,13 @@ keeps draining through the fd we already hold — even after it is unlinked — 
 becomes a separate source. Rotated names (`0.log.20260821-120000`, `*.gz`) are never opened by
 name.
 
+**A container's files go out in the order they were written.** Over its life, a container
+writes one `N.log` per instance and that instance's rotations, and a destination that keys
+streams on the workload sees them all as one stream. A file is not read until the one its
+container wrote before it has been read to its end and every record of it acknowledged. That way,
+what an earlier instance still owed after an outage is not overtaken by the next instance's
+first lines, which in Loki would leave the backlog refused as too far behind.
+
 **At-least-once is enforced by an in-flight ring per file.** Records leave a file in increasing
 offset order but are acknowledged out of order, because one record can go to two sinks that
 drain at different speeds. Each record takes a ring slot; the *safe offset* — the only thing

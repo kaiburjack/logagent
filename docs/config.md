@@ -355,14 +355,27 @@ the rename itself loses nothing.
 Reaching the end of that file is not the same as nobody writing to it again.
 The process that owns it still has the descriptor, and a line written a moment
 after the rename is ordinary. `input.rotated_linger` (default 2s) is how long a
-rotated-away file is held open after it last produced anything; before it
-existed, an empty read closed the file immediately, and closing drops the
-inotify watch along with the descriptor. Anything written afterwards landed on
-an inode nothing was watching and no scan would find again, because the rotated
-name is not a `*.log`.
+rotated-away file is held open after it last produced anything. Closing it on
+the first empty read would drop the inotify watch along with the descriptor,
+and anything written afterwards would land on an inode nothing watches and no
+scan finds again, because the rotated name is not a `*.log`.
 
 The cost of waiting is one descriptor and one inotify watch per rotated file,
 for that long after it goes quiet.
+
+A container's files are read one after another, in the order they were
+written: each instance's `N.log` (`N` is its restart count) after the instance
+before it, and a log after its own rotations. Within an instance the order is
+when each file was created, which a rename does not change, so a file keeps its
+place whatever name it has by then; on a filesystem that records no creation
+time, the stamps in the rotated names decide. A file waits until the one before
+it has been read to its end and every record of it acknowledged. Reading in
+order is not enough on its own, because several batches in flight can be
+answered out of order. At that point the sinks are asked to send what they hold
+rather than wait out `batch_timeout`. On a busy container the cost is about one
+round trip at each rotation. After an outage, the wait keeps the backlog ahead
+of what the container wrote since; see *A stream is shared across nodes* under
+the Loki sink.
 
 ### The application name
 
@@ -698,10 +711,12 @@ refusal and counts in `logagent_sink_dropped_total`. Agents that keep up never m
 it. One that falls more than the window behind while the others go on writing —
 catching up after an outage only it saw, or on a node that was down — has the part
 of its backlog older than that refused. Adding `node` to `labels` gives each node
-streams of its own, at the price of one stream per node for every combination;
-raising Loki's `max_chunk_age` widens the window. The default stays as it is,
-because the shared stream is what makes `{app="checkout"}` one stream rather than
-one per node.
+streams of its own, at the price of one stream per node for every combination.
+A node that was down then delivers its backlog in full: the containers that
+started again on it write new files, and a container's files go out in the order
+they were written (see *Rotation*). Raising Loki's `max_chunk_age` widens the
+window. The default stays as it is, because the shared stream is what makes
+`{app="checkout"}` one stream rather than one per node.
 
 `labels` accepts a closed set rather than anything you like:
 
@@ -2511,8 +2526,10 @@ parse:
 A group is normally closed by the next line that starts one. `flush_timeout` closes it when a
 container falls silent instead, and `max_lines` / `max_bytes` close it when something runs
 away. A file that rotates away closes its last group the moment the drain reaches end of
-file — the next line lives in the successor file, so there is nothing to wait for. Groups
-never span the boundary between `stdout` and `stderr`.
+file — the next line lives in the successor file, so there is nothing to wait for. So does
+a crashed container's file once its next instance has a file of its own: the trace it died
+in is shipped whole, at once, and the new instance's lines follow it. Groups never span the
+boundary between `stdout` and `stderr`.
 
 `logagent_multiline_cut_total` counts the joins these limits end: a group of more than one
 line closed by the timeout or by a cap rather than by its next entry. A group of one line

@@ -2129,10 +2129,10 @@ static void write_lines(const char *log, int n, const char *msg)
  * the agent is reading. Line by line, the writer is this harness, slowed by
  * a sanitizer and the rest of the suite beside it, and the agent keeps up
  * with what trickles in on fewer lanes than the load would need. */
-static void write_lines_at_once(const char *log, int n, const char *msg)
+static void write_lines_stamped(const char *log, const char *ts, int n, const char *msg)
 {
     char line[256];
-    int  len = snprintf(line, sizeof(line), TS " stdout F %s\n", msg);
+    int  len = snprintf(line, sizeof(line), "%s stdout F %s\n", ts, msg);
     CHECK(len > 0 && (size_t)len < sizeof(line));
     size_t size = (size_t)len * (size_t)n;
     char  *all  = malloc(size);
@@ -2143,6 +2143,11 @@ static void write_lines_at_once(const char *log, int n, const char *msg)
         memcpy(all + (size_t)i * (size_t)len, line, (size_t)len);
     CHECK(it_append(log, all, size) == 0);
     free(all);
+}
+
+static void write_lines_at_once(const char *log, int n, const char *msg)
+{
+    write_lines_stamped(log, TS, n, msg);
 }
 
 /* A CRI line of any length; it_append_cri() stops at 64 KB. */
@@ -17654,6 +17659,185 @@ static void scenario_loki_a_large_stream_goes_in_pieces(void)
     env_done(&e);
 }
 
+/* A day before TS: what an earlier instance of a container wrote before the
+ * node it ran on went down. */
+#define TS_EARLIER "2026-08-20T09:00:00.000000000Z"
+
+/* What a Loki stub took, in the order it took it, every kept body decoded:
+ * how many lines said `old` and how many `fresh`, and how many of the `old`
+ * ones came after the first `fresh` one -- each an entry Loki refuses as too
+ * far behind, once the two are further apart than its out-of-order window. */
+static unsigned loki_old_after_new(const it_stub *stub, const char *old, const char *fresh,
+                                   unsigned *olds, unsigned *news)
+{
+    unsigned late     = 0;
+    bool     seen_new = false;
+    *olds = *news = 0;
+    for (unsigned n = 0;; n++) {
+        size_t len  = 0;
+        char  *body = it_stub_kept_body(stub, n, &len);
+        if (!body)
+            break;
+        buf by = BUF_INIT;
+        CHECK(loki_lines_by_stream(body, len, &by));
+        /* "labels<TAB>line<NEWLINE>", one an entry. */
+        for (const char *at = by.p; at && *at;) {
+            const char *tab = strchr(at, '\t');
+            const char *nl  = tab ? strchr(tab, '\n') : nullptr;
+            if (!nl)
+                break;
+            size_t span = (size_t)(nl - tab);
+            if (memmem(tab, span, fresh, strlen(fresh))) {
+                seen_new = true;
+                (*news)++;
+            } else if (memmem(tab, span, old, strlen(old))) {
+                (*olds)++;
+                late += seen_new;
+            }
+            at = nl + 1;
+        }
+        buf_free(&by);
+        free(body);
+    }
+    return late;
+}
+
+/* The container's log directory with its next instance's file beside the
+ * first: 0.log and 1.log, the names the kubelet gives them. */
+static char *next_instance(const char *first)
+{
+    size_t len = strlen(first);
+    CHECK(len > 5 && strcmp(first + len - 5, "0.log") == 0);
+    char *next = strdup(first);
+    CHECK(next != nullptr);
+    if (next)
+        next[len - 5] = '1';
+    return next;
+}
+
+/* A container's next instance writes a file of its own, 1.log beside 0.log,
+ * and both are one Loki stream. What the earlier instance still owed when
+ * the agent last stopped -- the node was down, say -- is older than anything
+ * in the new file by however long that lasted, and Loki refuses for good an
+ * entry further behind the newest of its stream than its out-of-order
+ * window. Read side by side, the backlog arrives behind the new instance's
+ * first lines, and every line of it is refused. A container's files go out
+ * in the order they were written: the earlier one read to its end and
+ * delivered before the next is read at all.
+ *
+ * The earlier file ends in a partial batch, and a held file is a stop like a
+ * full queue: the sinks are told, and that batch goes at once rather than
+ * after its batch_timeout. */
+static void scenario_loki_a_containers_earlier_instance_goes_first(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    it_stub_keep(&stub);
+
+    enum { OLD = 1250, NEW = 100 };
+    char *before = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *after  = next_instance(before);
+    write_lines_stamped(before, TS_EARLIER, OLD, "old: written by the instance before");
+    write_lines_stamped(after, TS, NEW, "new: written by the instance after");
+
+    /* A small read, so that the two files are read in many slices and,
+     * side by side, are interleaved whichever the directory lists first. */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  read_chunk: 1024\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 500\n"
+               "    batch_timeout: 30s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", OLD, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", OLD + NEW, 10000));
+    env_stop(&e);
+
+    unsigned olds = 0, news = 0;
+    CHECK_U64(loki_old_after_new(&stub, "old: ", "new: ", &olds, &news), 0);
+    CHECK_U64(olds, OLD);
+    CHECK_U64(news, NEW);
+
+    it_stub_stop(&stub);
+    free(before);
+    free(after);
+    env_done(&e);
+}
+
+/* The same with four batches out at once and a destination slow to answer
+ * the first of them. Read in order is not enough when batches can be
+ * answered out of it: the next file waits for the earlier one's last record
+ * to be acknowledged, not merely read.
+ *
+ * The in-flight ring is made to hold the whole earlier file, so that it is
+ * read to its end while its first batch is still out. The ring the sinks
+ * would size holds less, and a full ring stops the reading behind that
+ * batch -- which keeps the order here whether the wait is for the records
+ * or only for the reading. */
+static void scenario_loki_an_earlier_instance_is_delivered_before_the_next_is_read(void)
+{
+    env e;
+    env_init(&e);
+
+    char stubdir[320];
+    snprintf(stubdir, sizeof(stubdir), "%s/stub", e.root);
+    CHECK(it_mkdirs(stubdir) == 0);
+    int     port = g_next_port++;
+    it_stub stub;
+    CHECK(it_stub_start_mode(&stub, port, stubdir, 204, IT_STUB_PARALLEL));
+    it_stub_answer_after(&stub, 50);
+    it_stub_first_takes(&stub, 1500);
+    it_stub_keep(&stub);
+
+    enum { OLD = 3000, NEW = 100 };
+    char *before = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *after  = next_instance(before);
+    write_lines_stamped(before, TS_EARLIER, OLD, "old: written by the instance before");
+    write_lines_stamped(after, TS, NEW, "new: written by the instance after");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  read_chunk: 1024\n"
+               "  inflight_per_file: 8192\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 500\n"
+               "    batch_timeout: 100ms\n"
+               "    batches_in_flight: 4\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", OLD + NEW, 20000));
+
+    unsigned olds = 0, news = 0;
+    CHECK_U64(loki_old_after_new(&stub, "old: ", "new: ", &olds, &news), 0);
+    CHECK_U64(olds, OLD);
+    CHECK_U64(news, NEW);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(before);
+    free(after);
+    env_done(&e);
+}
+
 /* A field that is a label, in a file most of whose lines do not have it.
  * The stream of the line before is the stream of this one only while
  * neither carries the field: a line that has it goes to the stream its
@@ -22428,6 +22612,10 @@ int main(int argc, char **argv)
     test_run("restart reads a file rotated twice while down",
              scenario_restart_reads_a_file_rotated_twice_while_down);
     test_run("loki a large stream goes in pieces", scenario_loki_a_large_stream_goes_in_pieces);
+    test_run("loki a container's earlier instance goes first",
+             scenario_loki_a_containers_earlier_instance_goes_first);
+    test_run("loki an earlier instance is delivered before the next is read",
+             scenario_loki_an_earlier_instance_is_delivered_before_the_next_is_read);
     test_run("loki label set too long", scenario_loki_label_set_too_long);
     test_run("filter stops a live file", scenario_filter_stops_a_live_file);
     test_run("reload keeps borrowed config alive", scenario_reload_keeps_borrowed_config_alive);

@@ -271,6 +271,7 @@ void source_release(source *src)
 
     if (src->fd >= 0)
         close(src->fd);
+    source_release(src->ahead);
     buf_free(&src->pending);
     buf_free(&src->partial[0]);
     buf_free(&src->partial[1]);

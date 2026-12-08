@@ -901,6 +901,35 @@ static void stub_file(const it_stub *s, const char *what, char *out, size_t cap)
     snprintf(out, cap, "%s/stub.%s", s->dir, what);
 }
 
+static void stub_write_u64(const it_stub *s, const char *what, unsigned long v);
+static unsigned long stub_read_count(const it_stub *s, const char *what);
+
+/* A body taken while it_stub_keep() is on: appended to stub.kept, which a
+ * case searches whole, and written alone to stub.kept.<n>, numbered in the
+ * order the bodies were taken, for a case that has to take each apart --
+ * a compressed one, say. */
+static void stub_keep(const it_stub *s, const char *body, size_t len)
+{
+    char path[600];
+    stub_file(s, "kept", path, sizeof(path));
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fwrite(body, 1, len, f);
+        fputc('\n', f);
+        fclose(f);
+    }
+    unsigned long n = stub_read_count(s, "keptn");
+    char          what[32];
+    snprintf(what, sizeof(what), "kept.%lu", n);
+    stub_file(s, what, path, sizeof(path));
+    f = fopen(path, "w");
+    if (f) {
+        fwrite(body, 1, len, f);
+        fclose(f);
+    }
+    stub_write_u64(s, "keptn", n + 1);
+}
+
 /* The header block of the request just read, so a case can ask what was sent
  * without the stub having to understand it. */
 static void stub_save_headers(const it_stub *s, const char *head)
@@ -1616,16 +1645,8 @@ static void par_answer(const it_stub *s, par_conn *c)
 
     stub_note(s, (unsigned long long)blen, status);
     stub_save_body(s, body, blen);
-    if (taken && stub_read_count(s, "keep")) {
-        char path[600];
-        stub_file(s, "kept", path, sizeof(path));
-        FILE *f = fopen(path, "a");
-        if (f) {
-            fwrite(body, 1, blen, f);
-            fputc('\n', f);
-            fclose(f);
-        }
-    }
+    if (taken && stub_read_count(s, "keep"))
+        stub_keep(s, body, blen);
     if (taken) {
         char needle[128];
         if (stub_read_file(s, "needle", needle, sizeof(needle)))
@@ -1925,17 +1946,8 @@ static void stub_serve(it_stub *s, int lfd)
             stub_save_headers(s, req.headers);
             /* The same record of what was taken that the parallel stub
              * keeps, for a scenario about the order things arrive in. */
-            if (status >= 200 && status < 300 && stub_read_count(s, "keep")) {
-                char kept[600];
-                stub_file(s, "kept", kept, sizeof(kept));
-                FILE *f = fopen(kept, "a");
-                if (f) {
-                    fwrite(body, 1, req.body_have < sizeof(body) ? req.body_have : sizeof(body),
-                           f);
-                    fputc('\n', f);
-                    fclose(f);
-                }
-            }
+            if (status >= 200 && status < 300 && stub_read_count(s, "keep"))
+                stub_keep(s, body, req.body_have < sizeof(body) ? req.body_have : sizeof(body));
 
             if (status == IT_STUB_INTERIM) {
                 /* RFC 9110: an interim response is not the answer. */
@@ -2495,11 +2507,18 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
     /* And what a parallel stub keeps, for the same reason. */
     for (const char *const *what = (const char *const[]){ "delay", "atonce", "needle", "counted",
                                                           "conns", "firstms", "keep", "kept",
-                                                          "reply", nullptr };
+                                                          "keptn", "reply", nullptr };
          *what; what++) {
         char path[600];
         stub_file(s, *what, path, sizeof(path));
         unlink(path);
+    }
+    for (unsigned long n = 0;; n++) {
+        char what[32], path[600];
+        snprintf(what, sizeof(what), "kept.%lu", n);
+        stub_file(s, what, path, sizeof(path));
+        if (unlink(path) != 0)
+            break;
     }
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -2916,10 +2935,24 @@ void it_stub_keep(const it_stub *s)
     stub_write_u64(s, "keep", 1);
 }
 
+static char *stub_read_kept(const it_stub *s, const char *what, size_t *len);
+
 char *it_stub_kept(const it_stub *s, size_t *len)
 {
+    return stub_read_kept(s, "kept", len);
+}
+
+char *it_stub_kept_body(const it_stub *s, unsigned n, size_t *len)
+{
+    char what[32];
+    snprintf(what, sizeof(what), "kept.%u", n);
+    return stub_read_kept(s, what, len);
+}
+
+static char *stub_read_kept(const it_stub *s, const char *what, size_t *len)
+{
     char path[600];
-    stub_file(s, "kept", path, sizeof(path));
+    stub_file(s, what, path, sizeof(path));
     *len    = 0;
     FILE *f = fopen(path, "rb");
     if (!f)

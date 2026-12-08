@@ -214,6 +214,25 @@ struct source {
     uint8_t  route_always; /* bit i: route_rule[i] matches every record */
     bool     route_more;
 
+    /* The file of the same container written before this one that still owes
+     * something -- an earlier instance's log, or this one's rotation -- or
+     * nullptr. While there is one, this file is not read. A reference, given
+     * back with this source; see order_containers() in watcher.c. `told_at`
+     * is that file's read offset, plus one, when the sinks were last asked to
+     * send what they hold for it, and zero before they have been. */
+    struct source *ahead;
+    uint64_t       told_at;
+    /* Its place among its container's files, where a birth time cannot give
+     * one: the watcher's count of the files it has adopted, when it adopted
+     * this one; and for a file rotated while it was being read, and so known
+     * by the live name, the stamp of the name it was rotated to, as a number,
+     * once a scan has seen it there -- zero until then. */
+    uint64_t       adopted;
+    uint64_t       stamp;
+    /* A later instance of its container has a file: nothing will be written
+     * to this one again. */
+    bool           superseded;
+
     /* io state */
     int      fd;
     uint64_t read_offset;

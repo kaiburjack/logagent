@@ -1282,7 +1282,9 @@ static void test_unknown_inode_after_a_crash_reads_from_zero(void)
  * everything is acknowledged the position has no consumer and goes: left in
  * the table it would answer for the next file the filesystem gives the inode
  * number to, at the same path the next 0.log. Kept or not, the new 0.log is
- * another inode and is read from its first byte. */
+ * another inode and is read from its first byte -- once the rotated file has
+ * been delivered, since a container's files go out in the order they were
+ * written. */
 static void test_a_rotated_files_position_follows_the_file(void)
 {
     env v;
@@ -1317,20 +1319,25 @@ static void test_a_rotated_files_position_follows_the_file(void)
     CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
     CHECK_U64(off, end); /* kept, at the last byte a sink confirmed */
 
-    /* Whatever inode the new 0.log gets, it is read from its first byte. */
+    /* The new 0.log is not read while the late lines are unconfirmed: what
+     * the rotated file holds goes first. */
     v.hold = false;
     append_lines(v.log, "new", 1, 3);
     watcher_scan(v.w);
     pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+    CHECK(!has_message(&v, "new-1"));
+
+    /* The sink confirms the late lines, and the new 0.log is read -- from
+     * its first byte, whatever inode it got. The position stays, now at the
+     * end of the rotated file: its absence is what tells a later start that a
+     * rotation was never read at all, so a drained one has to be on the
+     * record. It goes when the file does, which checkpoint_gc decides. */
+    ack_held(&v);
+    pump(&v);
     CHECK_U64((uint64_t)v.n, 11);
     CHECK(has_message(&v, "new-1"));
     CHECK(has_message(&v, "new-3"));
-
-    /* The sink confirms the late lines. The position stays, now at the end
-     * of the file: its absence is what tells a later start that a rotation
-     * was never read at all, so a drained one has to be on the record. It
-     * goes when the file does, which checkpoint_gc decides. */
-    ack_held(&v);
     watcher_checkpoint(v.w);
     CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
     struct stat rst;
@@ -1854,6 +1861,369 @@ static void test_how_far_behind(void)
     env_done(&x);
 }
 
+/* ------------------------------------------------- order in a container -- */
+
+/* The file the container's next instance writes, after a restart: 1.log
+ * beside 0.log. */
+static void next_instance(const env *v, char *out, size_t cap)
+{
+    snprintf(out, cap, "%.*s1.log", (int)(strlen(v->log) - strlen("0.log")), v->log);
+}
+
+static int g_stalls;
+
+static void count_stall(void *ud)
+{
+    (void)ud;
+    g_stalls++;
+}
+
+static const multiline_rule *rule_of(void *ud, source *src)
+{
+    (void)src;
+    return ud;
+}
+
+/* A sink is down. The file being read rotates with its records unconfirmed,
+ * and the file the container goes on writing waits for it. Then that one
+ * rotates too, and the first rotation is compressed away, leaving the first
+ * file in the directory under no name at all. The three still go out in
+ * the order they were written: each waits for the one before it, whichever
+ * name it is known by now. By when the file was created -- or, on a
+ * filesystem that keeps no birth times, by the stamp of the name it was
+ * rotated to, which the scan after the rotation saw. */
+static void rotated_while_waiting(bool by_name)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.hold  = true;
+
+    append_lines(v.log, "a", 1, 3);
+    env_open(&v, false);
+    if (by_name)
+        watcher_order_by_name(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    char first[400], second[400];
+    snprintf(first, sizeof(first), "%s.20260821-120000", v.log);
+    snprintf(second, sizeof(second), "%s.20260821-120010", v.log);
+    CHECK(rename(v.log, first) == 0);
+    append_lines(v.log, "b", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    CHECK(rename(v.log, second) == 0);
+    CHECK(unlink(first) == 0);
+    append_lines(v.log, "c", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    /* The first is delivered: the second is read, and the third waits on. */
+    ack_held(&v);
+    pump(&v);
+    CHECK(has_message(&v, "b-3"));
+    CHECK(!has_message(&v, "c-1"));
+
+    ack_held(&v);
+    pump(&v);
+    CHECK(has_message(&v, "c-3"));
+    CHECK_U64((uint64_t)v.n, 9);
+    env_done(&v);
+}
+
+static void test_a_file_rotated_while_it_waits_keeps_its_place(void)
+{
+    rotated_while_waiting(false);
+}
+
+static void test_by_name_a_file_rotated_while_it_waits_keeps_its_place(void)
+{
+    rotated_while_waiting(true);
+}
+
+/* The container rotates twice between two looks: the file being read is
+ * renamed, the next one is written and renamed in its turn, and the first
+ * rotation is compressed away. The middle file is found by its rotated name
+ * and was never read; it still goes after the file written before it, and
+ * the live file after both. Birth times are what can tell: the name of the
+ * file written first is gone. */
+static void test_a_rotation_found_by_its_name_keeps_its_place(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.hold  = true;
+
+    append_lines(v.log, "a", 1, 3);
+    if (path_birth_ns(v.log) == 0) {
+        printf("    no birth times on this filesystem: skipped\n");
+        env_done(&v);
+        return;
+    }
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    char first[400], second[400];
+    snprintf(first, sizeof(first), "%s.20260821-120000", v.log);
+    snprintf(second, sizeof(second), "%s.20260821-120010", v.log);
+    CHECK(rename(v.log, first) == 0);
+    append_lines(v.log, "b", 1, 3);
+    /* A birth time is as fine as the kernel's coarse clock; the kubelet's
+     * rotations are seconds apart at the least. */
+    usleep(20 * 1000);
+    CHECK(rename(v.log, second) == 0);
+    CHECK(unlink(first) == 0);
+    append_lines(v.log, "c", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    ack_held(&v);
+    pump(&v);
+    CHECK(has_message(&v, "b-3"));
+    CHECK(!has_message(&v, "c-1"));
+
+    ack_held(&v);
+    pump(&v);
+    CHECK(has_message(&v, "c-3"));
+    CHECK_U64((uint64_t)v.n, 9);
+    env_done(&v);
+}
+
+/* A file waiting for one whose records a sink has not confirmed sets no
+ * timer of its own. The confirmation is what lets it go, and that brings a
+ * pass with it; a timer would wake an idle agent four times a second for as
+ * long as the sink is down. */
+static void test_a_wait_sets_no_timer(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.hold  = true;
+
+    append_lines(v.log, "a", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    char next[400];
+    next_instance(&v, next, sizeof(next));
+    append_lines(next, "b", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    uint64_t start = now_mono_ms();
+    loop_run_once(v.loop, 600);
+    CHECK(now_mono_ms() - start >= 500);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    ack_held(&v);
+    pump(&v);
+    CHECK(has_message(&v, "b-3"));
+    env_done(&v);
+}
+
+/* The file waited for is delivered in the pass that passes the waiting one
+ * over: its last line is read and confirmed at once, and nothing is left in
+ * flight to bring another pass. The waiting file is read before the pass is
+ * done, whichever of the two the pass came to first: `idle` passes that read
+ * nothing start the next one file further on. */
+static void wait_ends_in_its_pass(int idle)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.hold  = true;
+
+    append_lines(v.log, "a", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    char next[400];
+    next_instance(&v, next, sizeof(next));
+    append_lines(next, "b", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    for (int i = 0; i < idle; i++)
+        (void)watcher_work(v.w);
+    append_lines(v.log, "a", 4, 4);
+    loop_run_once(v.loop, 50); /* inotify reports the line; nothing reads it yet */
+    ack_held(&v);
+    v.hold = false;
+
+    while (watcher_work(v.w))
+        ;
+    CHECK(has_message(&v, "a-4"));
+    CHECK(has_message(&v, "b-3"));
+    CHECK_U64((uint64_t)v.n, 7);
+    env_done(&v);
+}
+
+static void test_a_wait_ends_in_the_pass_that_ends_it(void)
+{
+    wait_ends_in_its_pass(0);
+    wait_ends_in_its_pass(1);
+}
+
+/* A container that died in the middle of a stack trace: its file ends in an
+ * open multiline group. Once the next instance has a file, nothing will be
+ * written to the old one again, so the group is closed at the end of it, as
+ * a rotated file's is -- and the new instance is read now, not after the
+ * flush timeout. (Its own last line waits for that, as any live file's
+ * does: the next line could continue it.) */
+static void test_a_dead_instances_open_group_is_closed_at_its_end(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+
+    multiline_rule r   = multiline_rule_defaults();
+    r.mode             = ML_INDENTED;
+    r.flush_timeout_ms = 10000;
+
+    FILE *f = fopen(v.log, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fprintf(f, TS " stdout F boom\n" TS " stdout F   at one\n" TS " stdout F   at two\n");
+        fclose(f);
+    }
+    env_open(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0); /* open: the next line may be a frame of it */
+
+    char next[400];
+    next_instance(&v, next, sizeof(next));
+    append_lines(next, "after", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3); /* the new file's last line is open in its turn */
+    CHECK(v.n > 0 && strncmp(v.msg[0], "boom", 4) == 0);
+    CHECK(has_message(&v, "after-2"));
+    env_done(&v);
+}
+
+/* The sinks are told to send what they hold once the file waited for is
+ * spent -- once a wait. A line written to that file after the rename, and
+ * read after the sinks were told, is part of what the wait is for: they are
+ * told again. */
+static void test_a_late_line_is_asked_for_too(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.hold  = true;
+
+    append_lines(v.log, "a", 1, 3);
+    env_open(&v, false);
+    g_stalls = 0;
+    watcher_set_stall(v.w, count_stall, nullptr);
+    pump(&v);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(v.log, "b", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)g_stalls, 1);
+    pump(&v);
+    CHECK_U64((uint64_t)g_stalls, 1);
+
+    append_lines(rotated, "late", 1, 1);
+    pump(&v);
+    CHECK(has_message(&v, "late-1"));
+    CHECK_U64((uint64_t)g_stalls, 2);
+
+    ack_held(&v);
+    pump(&v);
+    CHECK(has_message(&v, "b-3"));
+    env_done(&v);
+}
+
+/* The sinks are told in the pass that spends the file waited for, whichever
+ * of the two the pass came to first: `idle` passes that read nothing start
+ * the next one file further on. */
+static void told_in_its_pass(int idle)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.hold  = true;
+
+    append_lines(v.log, "a", 1, 3);
+    env_open(&v, false);
+    watcher_set_stall(v.w, count_stall, nullptr);
+    pump(&v);
+    char next[400];
+    next_instance(&v, next, sizeof(next));
+    append_lines(next, "b", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    for (int i = 0; i < idle; i++)
+        (void)watcher_work(v.w);
+    append_lines(v.log, "a", 4, 4);
+    loop_run_once(v.loop, 50); /* inotify reports the line; nothing reads it yet */
+    g_stalls = 0;
+    while (watcher_work(v.w))
+        ;
+    CHECK(has_message(&v, "a-4"));
+    CHECK_U64((uint64_t)g_stalls, 1);
+    env_done(&v);
+}
+
+static void test_the_sinks_are_told_in_the_pass_that_spends_the_file(void)
+{
+    told_in_its_pass(0);
+    told_in_its_pass(1);
+}
+
+/* An earlier instance's file that cannot be read holds nobody back. While
+ * its container runs, a failed read is asked again when the file next
+ * changes; once the next instance has a file, the old one never changes
+ * again, and what could not be read of it is as read as it will ever be. */
+static void test_an_earlier_instance_that_cannot_be_read_holds_nobody(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+
+    append_lines(v.log, "a", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(v.last_src != nullptr);
+    if (!v.last_src) {
+        env_done(&v);
+        return;
+    }
+
+    /* From here the descriptor answers every read with an error, as a
+     * directory's does, and the container's last lines cannot be read. */
+    int dir = open(v.pods, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dir >= 0 && dup2(dir, v.last_src->fd) == v.last_src->fd);
+    close(dir);
+    append_lines(v.log, "a", 4, 5);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    char next[400];
+    next_instance(&v, next, sizeof(next));
+    append_lines(next, "b", 1, 3);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK(has_message(&v, "b-3"));
+    CHECK_U64((uint64_t)v.n, 6);
+    env_done(&v);
+}
+
 void suite_watcher(void)
 {
     test_run("watcher/position-inside-reads-the-rest", test_position_inside_the_file_reads_the_rest);
@@ -1911,4 +2281,19 @@ void suite_watcher(void)
     test_run("watcher/the-mean-line-is-a-recent-one", test_the_mean_line_is_a_recent_one);
     test_run("watcher/no-room-for-others-is-not-a-read-a-line",
              test_no_room_for_others_is_not_a_read_a_line);
+    test_run("watcher/a-file-rotated-while-it-waits-keeps-its-place",
+             test_a_file_rotated_while_it_waits_keeps_its_place);
+    test_run("watcher/by-name-a-file-rotated-while-it-waits-keeps-its-place",
+             test_by_name_a_file_rotated_while_it_waits_keeps_its_place);
+    test_run("watcher/a-rotation-found-by-its-name-keeps-its-place",
+             test_a_rotation_found_by_its_name_keeps_its_place);
+    test_run("watcher/a-wait-sets-no-timer", test_a_wait_sets_no_timer);
+    test_run("watcher/a-wait-ends-in-the-pass-that-ends-it", test_a_wait_ends_in_the_pass_that_ends_it);
+    test_run("watcher/a-dead-instances-open-group-is-closed-at-its-end",
+             test_a_dead_instances_open_group_is_closed_at_its_end);
+    test_run("watcher/a-late-line-is-asked-for-too", test_a_late_line_is_asked_for_too);
+    test_run("watcher/the-sinks-are-told-in-the-pass-that-spends-the-file",
+             test_the_sinks_are_told_in_the_pass_that_spends_the_file);
+    test_run("watcher/an-earlier-instance-that-cannot-be-read-holds-nobody",
+             test_an_earlier_instance_that_cannot_be_read_holds_nobody);
 }

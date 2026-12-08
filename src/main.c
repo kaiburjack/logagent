@@ -2209,6 +2209,7 @@ int main(int argc, char **argv)
         goto out;
     watcher_set_multiline(a.watcher, pipeline_multiline, a.pipe);
     watcher_set_room(a.watcher, pipeline_room, a.pipe);
+    watcher_set_stall(a.watcher, pipeline_stall, a.pipe);
     watcher_set_pod_meta(a.watcher, &a.meta, a.cfg->enrich.workload, a.cfg->generation);
 
     /* Record the starting positions before serving anything, so that a crash

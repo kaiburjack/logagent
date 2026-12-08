@@ -405,6 +405,9 @@ void it_stub_first_takes(const it_stub *s, int ms);
  * to free, and their length. The parallel stub and the plain one do. */
 void  it_stub_keep(const it_stub *s);
 char *it_stub_kept(const it_stub *s, size_t *len);
+/* The nth body it kept (from 0), alone, in the order they were taken; for
+ * the caller to free. nullptr past the last. */
+char *it_stub_kept_body(const it_stub *s, unsigned n, size_t *len);
 
 /* Requests fully received so far, and the total body bytes in them. */
 unsigned it_stub_requests(const it_stub *s);

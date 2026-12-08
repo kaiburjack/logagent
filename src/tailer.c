@@ -478,7 +478,7 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
      * drain ends, so reaching the deadline here means only that the emission
      * was refused then. Either way the file ended; no limit acted. */
     uint32_t lines      = src->join_lines;
-    bool     file_ended = src->retired && src->eof && !src->maybe_more;
+    bool     file_ended = (src->retired || src->superseded) && src->eof && !src->maybe_more;
     if (!flush_group(t, src))
         return true; /* refused: the group survives and we try again */
     if (lines > 1 && !file_ended)
@@ -925,9 +925,11 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
              * This is its end as far as this descriptor goes. It is closed
              * at the position it was read to, and a file that is still on
              * the node then is found by a later scan and read on from
-             * there. */
-            if (src->retired) {
-                log_error("%s cannot be read to its end (%s); closing it at offset %llu",
+             * there. An earlier instance's file never changes again either,
+             * once the next has started; its end is where the next one's
+             * reading waits for it, and this is that end. */
+            if (src->retired || src->superseded) {
+                log_error("%s cannot be read to its end (%s); stopping at offset %llu",
                           src->path, strerror(errno), (unsigned long long)src->read_offset);
                 src->eof = true;
             }

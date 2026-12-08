@@ -1054,6 +1054,11 @@ static void count_matched(pipeline *p, const route_rule *r)
         metric_inc(p->logconfig_matched);
 }
 
+void pipeline_stall(void *ud)
+{
+    stalled(ud);
+}
+
 uint32_t pipeline_room(void *ud)
 {
     pipeline *p    = ud;

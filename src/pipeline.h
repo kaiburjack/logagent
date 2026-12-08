@@ -83,6 +83,11 @@ const route_rule *pipeline_route(pipeline *p, source *src, const route_input *in
  * refuse is the one that stops it. */
 uint32_t pipeline_room(void *ud);
 
+/* Reading has stopped for a reason outside the pipeline -- the watcher holding
+ * a file back -- and the sinks should send what they hold rather than wait
+ * for more: see watcher_set_stall(). */
+void pipeline_stall(void *ud);
+
 /* tailer_rule_fn: which multiline rule a file gets, cached per source. */
 const multiline_rule *pipeline_multiline(void *ud, source *src);
 

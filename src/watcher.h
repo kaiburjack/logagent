@@ -137,6 +137,15 @@ void watcher_set_multiline(watcher *w, tailer_rule_fn fn, void *ud);
  * sized to what can be delivered rather than to what a chunk holds. */
 void watcher_set_room(watcher *w, tailer_room_fn fn, void *ud);
 
+/* Who to tell that reading has stopped for a reason of the watcher's own: a
+ * file waiting for the one its container wrote before it. The pipeline asks
+ * the sinks to send what they hold, which is what lets that one finish. */
+void watcher_set_stall(watcher *w, void (*fn)(void *ud), void *ud);
+
+/* Orders each container's files by their names from the next scan on, as on
+ * a filesystem that keeps no birth times. Exposed for the tests. */
+void watcher_order_by_name(watcher *w);
+
 /* The pod cache, for resolving each file's application. Forwarded to the
  * tailer, which needs it before the first byte is counted. */
 void watcher_set_pod_meta(watcher *w, const pod_meta *meta,
