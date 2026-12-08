@@ -39,9 +39,11 @@ start=$(($(date -u +%s) - WINDOW * 60))000000000
 # The namespace is structured metadata, not a stream label -- the agent's
 # label set is [app, container], deliberately small -- so it is matched with a
 # metadata filter behind an any-app selector rather than in the selector
-# itself, where it would silently select nothing.
+# itself, where it would silently select nothing. The dev Fluent Bit writes to
+# the same Loki with agent=fluentbit-dev, a label this agent never sets: it is
+# required absent, in this query and the next.
 body=$(curl -sG "$LOKI/loki/api/v1/query_range" \
-    --data-urlencode "query={app=~\".+\"} | namespace=\"$NS\"" \
+    --data-urlencode "query={app=~\".+\", agent=\"\"} | namespace=\"$NS\"" \
     --data-urlencode "limit=5000" \
     --data-urlencode "start=$start")
 
@@ -107,8 +109,11 @@ out("orphan_traces", sum(1 for _, _, l in entries
                          if l.startswith("java.lang.") or l.startswith("Caused by:")))
 ')"
 
-[ "$n_entries" -gt 0 ] && check "the application's logs reached Loki" ok ok ||
+if [ "$n_entries" -gt 0 ]; then
+    check "the application's logs reached Loki" ok ok
+else
     check "the application's logs reached Loki" "0 entries" ok
+fi
 check "every stream carries the expected labels"    "$labelled"     1
 check "the app label came from the apiserver"      "$app_labelled" 1
 check "ordinary INFO lines are there"               "$has_info"     1
@@ -117,10 +122,11 @@ check "ordinary INFO lines are there"               "$has_info"     1
 # not about the last few minutes, so it gets its own query over all of history.
 # Asking it inside WINDOW would fail for no better reason than the application
 # having been up for a while.
-startup=$(curl -sG "$LOKI/loki/api/v1/query_range" \
-    --data-urlencode "query={app=\"logdemo\"} |= \"Started LogdemoApplication\"" \
+oldest=$(curl -sG "$LOKI/loki/api/v1/query_range" \
+    --data-urlencode "query={app=\"logdemo\", agent=\"\"} |= \"Started LogdemoApplication\"" \
     --data-urlencode "limit=5" \
-    --data-urlencode "start=$(($(date -u +%s) - 86400))000000000" |
+    --data-urlencode "start=$(($(date -u +%s) - 86400))000000000")
+startup=$(printf '%s' "$oldest" |
     python3 -c 'import json,sys; print(sum(len(s["values"]) for s in json.load(sys.stdin)["data"]["result"]))')
 if [ "$startup" -gt 0 ]; then
     check "startup lines are there (read from byte 0)" 1 1
@@ -138,15 +144,22 @@ check "the trace begins with the message that logged it" "$trace_starts_with_mes
 check "the agent parsed the severity off the line"  "$trace_severity" ERROR
 check "the join is recorded in metadata"            "$([ "${trace_joined:-0}" -ge 8 ] && echo 1 || echo 0)" 1
 
-# The same run, seen through the thing that will actually watch it.
-if prom=$(curl -sfG "$PROM/api/v1/query" --data-urlencode \
-        'query=sum(logagent_sink_errors_total)+sum(logagent_sink_dropped_total)' 2>/dev/null); then
-    bad=$(printf '%s' "$prom" | python3 -c '
+# The same run, seen through the thing that will actually watch it. An error
+# is an attempt that will be made again, and an agent that starts before its
+# destinations can resolve has a few: they count within WINDOW, like the rest.
+# A drop is a record lost, and counts however long ago it was.
+prom_value() {
+    prom=$(curl -sfG "$PROM/api/v1/query" --data-urlencode "query=$1" 2>/dev/null) || return 1
+    printf '%s' "$prom" | python3 -c '
 import json,sys
 r = json.load(sys.stdin)["data"]["result"]
-print(r[0]["value"][1] if r else "no-data")')
-    check "Prometheus is scraping the agent"        "$([ "$bad" = "no-data" ] && echo 0 || echo 1)" 1
-    check "no sink errors or drops"                 "$bad" 0
+print(r[0]["value"][1] if r else "no-data")'
+}
+if errors=$(prom_value "sum(increase(logagent_sink_errors_total[${WINDOW}m]))") &&
+    drops=$(prom_value 'sum(logagent_sink_dropped_total)'); then
+    check "Prometheus is scraping the agent"        "$([ "$drops" = "no-data" ] && echo 0 || echo 1)" 1
+    check "no sink errors in the last $WINDOW minutes" "$errors" 0
+    check "no record dropped since the agents started" "$drops" 0
 else
     echo "  --   Prometheus not reachable at $PROM, skipping its checks"
 fi
