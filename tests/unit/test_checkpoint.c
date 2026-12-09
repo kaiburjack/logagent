@@ -876,14 +876,24 @@ static void test_an_unreadable_file_is_not_a_first_run(void)
     /* A link to itself: there, and impossible to open, whoever asks. */
     CHECK(symlink(path, path) == 0);
 
+    metrics_reset();
     checkpoint *cp = checkpoint_open(path);
     CHECK(cp != nullptr);
     if (!cp)
         return;
     CHECK(checkpoint_existed(cp));
 
+    /* And every checkpoint that leaves it so is one whose positions were
+     * not kept: counted as a write that failed, which is what it costs. */
     update_at(cp, PATH_A, 64, 100, 4096);
     CHECK(checkpoint_flush(cp) != 0);
+    CHECK(checkpoint_flush(cp) != 0);
+    CHECK_U64(metric_get(metrics_series(
+                  metrics_define("logagent_checkpoint_write_failures_total", METRIC_COUNTER, "",
+                                 nullptr),
+                  nullptr)),
+              2);
+    metrics_reset();
     struct stat st;
     CHECK(lstat(path, &st) == 0 && S_ISLNK(st.st_mode)); /* left as it was */
     checkpoint_close(cp);

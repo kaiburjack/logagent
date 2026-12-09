@@ -647,13 +647,20 @@ int checkpoint_flush(checkpoint *cp)
     if (!cp->dirty)
         return 0;
     /* What was loaded is not what the file holds, so writing it out would
-     * discard the difference. Said once: the load already explained it. */
-    if (cp->load_incomplete)
+     * discard the difference -- and the positions taken since are not kept,
+     * which is a write that failed. The load said why, once. */
+    if (cp->load_incomplete) {
+        metric_inc(cp->m_write_failures);
         return -1;
+    }
 
     buf tmp_path = BUF_INIT;
-    if (buf_printf(&tmp_path, "%s.tmp", cp->path) != 0)
+    if (buf_printf(&tmp_path, "%s.tmp", cp->path) != 0) {
+        log_error("checkpoint: cannot write %s: out of memory", cp->path);
+        metric_inc(cp->m_write_failures);
+        buf_free(&tmp_path);
         return -1;
+    }
 
     FILE *f = fopen(tmp_path.p, "we");
     if (!f) {

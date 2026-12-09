@@ -89,7 +89,9 @@ void checkpoint_update(checkpoint *cp, const source *src);
 bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                                 uint64_t offset);
 
-/* Writes the table out if anything changed. Returns 0 on success. */
+/* Writes the table out if anything changed. Returns 0 on success. A failure
+ * is counted, and says why in the log -- for a file that was there and could
+ * not be read, which is never written over, the load said it. */
 int checkpoint_flush(checkpoint *cp);
 
 /* Replaces one inode's position with a skip mark.

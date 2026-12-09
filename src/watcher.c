@@ -2214,8 +2214,7 @@ void watcher_checkpoint(watcher *w)
         source_rest(w->sources[i]);
     }
     tailer_rest(&w->t);
-    if (checkpoint_flush(w->cp) != 0)
-        log_warn("checkpoint: flush failed");
+    (void)checkpoint_flush(w->cp); /* a failure counts itself and says why */
 }
 
 uint32_t watcher_flush(watcher *w)

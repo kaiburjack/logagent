@@ -368,6 +368,17 @@ static size_t count_containing(const it_lines *l, const char *needle)
     return n;
 }
 
+/* How many lines of a file say something. */
+static size_t count_lines_saying(const char *path, const char *what)
+{
+    it_lines l = it_read_lines(path);
+    size_t   n = 0;
+    for (size_t i = 0; i < l.count; i++)
+        n += strstr(l.line[i], what) != nullptr;
+    it_free_lines(&l);
+    return n;
+}
+
 static size_t count_message(const it_lines *l, const char *msg)
 {
     size_t n = 0;
@@ -1156,6 +1167,46 @@ static void scenario_a_position_without_a_birth_is_not_vouched_for(void)
         CHECK(has_message(&l, "new-3"));
         it_free_lines(&l);
     }
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
+/* A positions file that is there and cannot be read is left as it is for as
+ * long as the agent runs: it holds the positions a later start can still
+ * read. So nothing this run delivers is kept, and a restart sends it again --
+ * the failure the write-failure count is for, counted at every checkpoint
+ * that could not write. The reason is said once, when the file is read. Every
+ * checkpoint said "flush failed" and nothing more, and the count stayed at
+ * zero. */
+static void scenario_unreadable_positions_are_counted(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    CHECK(symlink(e.positions, e.positions) == 0); /* there, and never opens */
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "checkpoint:\n"
+               "  interval: 100ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+    it_append_cri(p, TS, "stdout", "F", "one");
+    if (expect_lines(&e, 1, 8000)) {
+        it_sleep_ms(1000);
+        unsigned long long failed = 0;
+        CHECK(it_metric(e.port, "logagent_checkpoint_write_failures_total", &failed));
+        CHECK(failed >= 2);
+        CHECK_U64(count_lines_saying(e.errlog, "its positions are not loaded"), 1);
+        CHECK_U64(count_lines_saying(e.errlog, "flush failed"), 0);
+    }
+    struct stat st;
+    CHECK(lstat(e.positions, &st) == 0 && S_ISLNK(st.st_mode));
     env_stop(&e);
     free(p);
     env_done(&e);
@@ -10937,17 +10988,6 @@ static void scenario_k8s_a_deleted_pod_keeps_its_routes(void)
     it_stub_stop(&api);
     free(log);
     env_done(&e);
-}
-
-/* How many lines of a file say something. */
-static size_t count_lines_saying(const char *path, const char *what)
-{
-    it_lines l = it_read_lines(path);
-    size_t   n = 0;
-    for (size_t i = 0; i < l.count; i++)
-        n += strstr(l.line[i], what) != nullptr;
-    it_free_lines(&l);
-    return n;
 }
 
 /* Waits for a file to hold some text: for a case that must not act before
@@ -23602,6 +23642,7 @@ int main(int argc, char **argv)
              scenario_truncated_while_down_resumes_at_the_end);
     test_run("a position without a birth is not vouched for",
              scenario_a_position_without_a_birth_is_not_vouched_for);
+    test_run("unreadable positions are counted", scenario_unreadable_positions_are_counted);
     test_run("malformed lines still ship", scenario_malformed_lines_still_ship);
     test_run("binary and UTF-8 payloads", scenario_binary_and_utf8_payloads);
     test_run("overlong line is cut", scenario_overlong_line_is_cut);
