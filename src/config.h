@@ -31,6 +31,8 @@
 static constexpr int      CONFIG_ERROR_MAX = 256;
 static constexpr unsigned CONFIG_MAX_SINKS = ROUTE_MAX_SINKS;
 static constexpr int      CONFIG_NAME_MAX  = 32;
+/* control_plane.ui.hosts: a proxy's name or two, not a directory. */
+static constexpr unsigned CONFIG_UI_HOSTS_MAX = 16;
 
 /* Which path-derived facts become Loki stream labels.
  *
@@ -473,7 +475,13 @@ typedef struct {
          * what the whole fleet collects, so what actually stands between an
          * operator and that is the NetworkPolicy and, in practice, kubectl
          * port-forward. Deployments that need more put an authenticating proxy
-         * in front and keep this bound where only that proxy can reach it. */
+         * in front and keep this bound where only that proxy can reach it.
+         *
+         * The names the page answers to besides localhost and an address --
+         * that proxy's, say. Any other is a page elsewhere reaching it through
+         * the operator's browser (cpui.c, host_is_ours). */
+        const char *hosts[CONFIG_UI_HOSTS_MAX];
+        uint32_t    host_count;
     } ui;
 
     /* Where the override document lives. A ConfigMap rather than memory,

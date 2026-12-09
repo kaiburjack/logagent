@@ -1377,7 +1377,9 @@ static int run_control_plane(agent *a)
      * ConfigMap is a legitimate way to run this. */
     if (a->cfg->control_plane.ui.listen && *a->cfg->control_plane.ui.listen) {
         cpui_config ucfg = {
-            .listen   = a->cfg->control_plane.ui.listen,
+            .listen     = a->cfg->control_plane.ui.listen,
+            .hosts      = a->cfg->control_plane.ui.hosts,
+            .host_count = a->cfg->control_plane.ui.host_count,
             .watch    = a->k8s,
             .fanout   = a->cps,
             .store     = a->store,

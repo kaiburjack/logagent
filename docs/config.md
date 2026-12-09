@@ -2272,6 +2272,7 @@ routing rules that every agent evaluates *before* its own table.
     control_plane:
       ui:
         listen: 0.0.0.0:9552      # empty, or absent, turns the page off entirely
+        hosts: []                 # names it answers to besides localhost and addresses
       overrides:
         configmap: logagent-overrides
         key: overrides.yaml
@@ -2395,6 +2396,17 @@ it just cannot show the configured order or check a sink name, and says so.
 collects. What stands in front of it is the NetworkPolicy and, in practice, `kubectl
 port-forward` — and on a cluster whose CNI does not enforce NetworkPolicy, nothing at all. Leave
 `ui.listen` unset on a cluster where changes should only ever arrive by a reviewed ConfigMap.
+
+**It answers to localhost and addresses, and to nothing else unless told.** A port-forward puts
+the page on the operator's own machine, where any web page the operator has open can reach it
+too: a name of the other page's own that resolves to `127.0.0.1` makes its requests
+same-origin with this one — DNS rebinding — and the browser would read the state and save an
+override document for it. Such a request names that page's host. So a request whose `Host` is
+not `localhost` or an IP address is refused with `403`, counted in
+`logagent_cp_ui_foreign_hosts_total`, and said once in the log. A proxy in front of the page
+that reaches it by a name of its own lists that name in `ui.hosts`. A Service's
+`.svc.cluster.local` name is not answered by default: a name in `.local` is anybody's on the
+operator's network to answer for.
 
 Watch `logagent_overlay_rules` (what each agent is running), `logagent_overlay_matched_total`
 (whether those rules are matching anything, as opposed to merely being present) and

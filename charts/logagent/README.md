@@ -199,7 +199,7 @@ Kubernetes: `>=1.30.0-0`
 | controlPlane.token.key | string | `"token"` | The key of the token in `existingSecret` |
 | controlPlane.tolerations | list | `[]` | Tolerations |
 | controlPlane.topologySpreadConstraints | list | `[]` | Topology spread constraints |
-| controlPlane.ui.enabled | bool | `true` | Serve the web interface for overrides. Nothing authenticates it: reaching the port is authority over what the whole cluster collects. Reach it with `kubectl port-forward`; `controlPlane.networkPolicy` keeps the pod network away from it. |
+| controlPlane.ui.enabled | bool | `true` | Serve the web interface for overrides. Nothing authenticates it: reaching the port is authority over what the whole cluster collects. Reach it with `kubectl port-forward`; `controlPlane.networkPolicy` keeps the pod network away from it. It answers requests for localhost and IP addresses only: a proxy that reaches it by a name of its own lists that name in `controlPlane.config.control_plane.ui.hosts`. |
 | criticalPodsQuota.create | bool | `true` | Outside `kube-system`, Kubernetes admits pods of `system-node-critical` and `system-cluster-critical` only into a namespace with a ResourceQuota that names the class. Create one for the classes this release uses. |
 | criticalPodsQuota.pods | int | `10000` | The quota's pod count: one agent per node (plus the control plane's replicas), so the ceiling on the cluster's size, not a budget |
 | daemonSetAnnotations | object | `{}` | Annotations of the DaemonSet |

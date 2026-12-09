@@ -975,7 +975,9 @@ static bool bind_control_plane(binder *b, yaml_node *root)
         if (!want_kind(b, ui, YAML_MAP, "control_plane.ui"))
             return false;
         if (!bind_string_allow_empty(b, ui, "listen", "control_plane.ui.listen",
-                                     &cp->ui.listen))
+                                     &cp->ui.listen) ||
+            !bind_string_list(b, ui, "hosts", "control_plane.ui.hosts", cp->ui.hosts,
+                              &cp->ui.host_count, CONFIG_UI_HOSTS_MAX))
             return false;
     }
 
@@ -3135,6 +3137,16 @@ static bool differs(const char *a, const char *b)
     return strcmp(a, b) != 0;
 }
 
+static bool lists_differ(const char *const *a, uint32_t an, const char *const *b, uint32_t bn)
+{
+    if (an != bn)
+        return true;
+    for (uint32_t i = 0; i < an; i++)
+        if (differs(a[i], b[i]))
+            return true;
+    return false;
+}
+
 static bool label_fields_differ(const sink_config *a, const sink_config *b)
 {
     if (a->label_field_count != b->label_field_count)
@@ -3248,6 +3260,9 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
           "control_plane.token_file" },
         { differs(cur->control_plane.ui.listen, next->control_plane.ui.listen),
           "control_plane.ui.listen" },
+        { lists_differ(cur->control_plane.ui.hosts, cur->control_plane.ui.host_count,
+                       next->control_plane.ui.hosts, next->control_plane.ui.host_count),
+          "control_plane.ui.hosts" },
         { differs(cur->control_plane.overrides.configmap, next->control_plane.overrides.configmap),
           "control_plane.overrides.configmap" },
         { differs(cur->control_plane.overrides.key, next->control_plane.overrides.key),

@@ -12290,6 +12290,8 @@ typedef struct {
     int     tel;
     int     fan;
     int     ui;
+    /* More of control_plane.ui, set before the start: lines indented four. */
+    const char *ui_extra;
 } cp_env;
 
 static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, const char *poll,
@@ -12308,10 +12310,11 @@ static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, co
         it_stub_set_logconfigs(&ce->api, seed_logconfigs);
 
     ce->ui = next_port();
-    char extra[512];
+    char extra[1024];
     snprintf(extra, sizeof(extra),
              "  ui:\n"
              "    listen: \"127.0.0.1:%d\"\n"
+             "%s"
              "  overrides:\n"
              "    configmap: logagent-overrides\n"
              "    key: overrides.yaml\n"
@@ -12320,7 +12323,7 @@ static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, co
               * watch stream ends immediately and a changed LIST is the only
               * way a scenario changes the resources mid-run. */
              "%s",
-             ce->ui, poll,
+             ce->ui, ce->ui_extra ? ce->ui_extra : "", poll,
              seed_logconfigs ? "  logconfigs:\n    resync: 1s\n" : "");
 
     setenv("POD_NAMESPACE", "logagent-ns", 1);
@@ -13839,6 +13842,99 @@ static void scenario_cp_ui_state_describes_the_rules(void)
         CHECK(strstr(missing, " 404 ") != nullptr);
         free(missing);
     }
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* The state as the page serves it to a request naming `host` -- with the UI's
+ * port after it when `port` -- and the status it was given. */
+static int ui_state_for_host(const cp_env *ce, const char *host, bool port)
+{
+    char req[512];
+    int  n = port ? snprintf(req, sizeof(req),
+                             "GET /api/state HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+                             host, ce->ui)
+                  : snprintf(req, sizeof(req),
+                             "GET /api/state HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+                             host);
+    int   status = 0;
+    char *resp   = it_http_raw(ce->ui, req, (size_t)n, &status);
+    CHECK(resp != nullptr);
+    /* What the state holds is the override document: only an answer has it. */
+    if (resp)
+        CHECK((strstr(resp, "noisy-0") != nullptr) == (status == 200));
+    free(resp);
+    return status;
+}
+
+/* The page answers to the names a browser on the operator's machine reaches
+ * it by: localhost and an address, in any case, with a port or without. A
+ * request for any other host is a page elsewhere reaching the port through
+ * the operator's browser, by a name of its own resolved to 127.0.0.1 -- DNS
+ * rebinding. It is refused, and can neither read the state nor save a
+ * document; a Service's name is refused as well, a name in .local being
+ * anybody's on the operator's network to answer for. */
+static void scenario_cp_ui_answers_only_to_its_own_hosts(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+
+    CHECK_U64(ui_state_for_host(&ce, "localhost", true), 200);
+    CHECK_U64(ui_state_for_host(&ce, "127.0.0.1", true), 200);
+    CHECK_U64(ui_state_for_host(&ce, "[::1]", true), 200);
+    CHECK_U64(ui_state_for_host(&ce, "LocalHost.", false), 200);
+    CHECK_U64(ui_state_for_host(&ce, "rebound.example", true), 403);
+    CHECK_U64(ui_state_for_host(&ce, "127.0.0.1.rebound.example", true), 403);
+    CHECK_U64(ui_state_for_host(&ce, "logagent-control-plane.logagent-ns.svc.cluster.local", true),
+              403);
+
+    static const char doc[] = "overrides:\n  - match: {pod: everything-0}\n    action: drop\n";
+    char              req[512];
+    int               n = snprintf(req, sizeof(req),
+                                   "PUT /api/overrides HTTP/1.1\r\nHost: rebound.example:%d\r\n"
+                                   "Connection: close\r\nContent-Type: application/yaml\r\n"
+                                   "Content-Length: %zu\r\n\r\n%s",
+                                   ce.ui, sizeof(doc) - 1, doc);
+    int   status = 0;
+    char *resp   = it_http_raw(ce.ui, req, (size_t)n, &status);
+    CHECK_U64(status, 403);
+    free(resp);
+    char held[4096] = { 0 };
+    it_stub_configmap(&ce.api, held, sizeof(held));
+    CHECK(strstr(held, "everything-0") == nullptr);
+    CHECK(it_wait_metric(ce.tel, "logagent_cp_ui_foreign_hosts_total", 4, 2000));
+
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* A proxy in front of the page reaches it by a name of its own, which
+ * control_plane.ui.hosts lists: that name is answered, in any case, and the
+ * rest of the world's still are not. */
+static void scenario_cp_ui_answers_to_the_hosts_listed(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce   = { 0 };
+    ce.ui_extra = "    hosts: [logs.example.com]\n";
+    if (!cp_env_start(&e, &ce, "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+    CHECK_U64(ui_state_for_host(&ce, "Logs.Example.Com", true), 200);
+    CHECK_U64(ui_state_for_host(&ce, "logs.example.com", false), 200);
+    CHECK_U64(ui_state_for_host(&ce, "localhost", true), 200);
+    CHECK_U64(ui_state_for_host(&ce, "rebound.example", true), 403);
 
     cp_env_stop(&ce);
     env_done(&e);
@@ -25139,6 +25235,8 @@ int main(int argc, char **argv)
     test_run("cp a failed page does not inflate the next list",
              scenario_cp_a_failed_page_does_not_inflate_the_next_list);
     test_run("ui state describes the rules", scenario_cp_ui_state_describes_the_rules);
+    test_run("ui answers only to its own hosts", scenario_cp_ui_answers_only_to_its_own_hosts);
+    test_run("ui answers to the hosts listed", scenario_cp_ui_answers_to_the_hosts_listed);
     test_run("ui validate verdicts", scenario_cp_ui_validate_verdicts);
     test_run("ui explains a pod", scenario_cp_ui_explains_a_pod);
     test_run("control plane survives SIGHUP", scenario_cp_survives_sighup);

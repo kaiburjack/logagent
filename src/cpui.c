@@ -1,9 +1,11 @@
 /* cpui.c -- see cpui.h. */
 #include "cpui.h"
 
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "config.h"
 #include "cri.h"
@@ -128,7 +130,13 @@ struct cpui {
 
     http_route routes[5];
 
+    /* control_plane.ui.hosts, copied: see host_is_ours. */
+    char    *hosts[CONFIG_UI_HOSTS_MAX];
+    uint32_t host_count;
+    bool     host_refusal_said;
+
     metric *m_views;
+    metric *m_foreign_hosts;
     metric *m_saves;
     metric *m_rejects;
 };
@@ -958,9 +966,97 @@ static void reply_saved(http_conn *c, const char *version)
     buf_free(&b);
 }
 
+/* Whether a request names a host the page answers to.
+ *
+ * Nothing authenticates the page: reaching the port is authority over what
+ * the whole cluster collects. What keeps the pod network from it is the
+ * NetworkPolicy, and what keeps the internet from it is that it is reached by
+ * kubectl port-forward, on the operator's own machine -- where any web page
+ * the operator has open can reach it too. A name of its own that resolves
+ * to 127.0.0.1 makes that page's requests same-origin with this one, and
+ * the browser then reads /api/state and saves an override document for it:
+ * DNS rebinding. Such a request names the page's host, not this one's.
+ *
+ * So the page answers a request that names localhost or an address -- which
+ * no page elsewhere can be served under -- or a name in control_plane.ui.hosts,
+ * a proxy's in front of it, say; and a request that names no host at all,
+ * which no browser sends. A Service's name is not on the list: one ending in
+ * .local is answered for by anybody on the operator's network who wants to,
+ * by multicast. */
+static bool host_is_ours(const cpui *ui, const char *v, size_t vl)
+{
+    while (vl && (v[vl - 1] == ' ' || v[vl - 1] == '\t'))
+        vl--;
+    while (vl && (*v == ' ' || *v == '\t')) {
+        v++;
+        vl--;
+    }
+    char   host[256];
+    size_t n;
+    if (vl && v[0] == '[') {
+        const char *end = memchr(v, ']', vl);
+        if (!end)
+            return false;
+        n = (size_t)(end - v) - 1;
+        size_t after = (size_t)(end - v) + 1;
+        if (after < vl && v[after] != ':')
+            return false;
+        if (n >= sizeof(host))
+            return false;
+        memcpy(host, v + 1, n);
+        host[n] = '\0';
+        struct in6_addr a6;
+        return inet_pton(AF_INET6, host, &a6) == 1;
+    }
+    const char *colon = memchr(v, ':', vl);
+    n                 = colon ? (size_t)(colon - v) : vl;
+    for (size_t i = n + 1; colon && i < vl; i++)
+        if (v[i] < '0' || v[i] > '9')
+            return false;
+    if (n == 0 || n >= sizeof(host))
+        return false;
+    for (size_t i = 0; i < n; i++)
+        host[i] = (char)(v[i] >= 'A' && v[i] <= 'Z' ? v[i] - 'A' + 'a' : v[i]);
+    if (n > 1 && host[n - 1] == '.')
+        n--; /* the root, written out */
+    host[n] = '\0';
+    if (strcmp(host, "localhost") == 0)
+        return true;
+    struct in_addr a4;
+    if (inet_pton(AF_INET, host, &a4) == 1)
+        return true;
+    for (uint32_t i = 0; i < ui->host_count; i++)
+        if (strcasecmp(host, ui->hosts[i]) == 0)
+            return true;
+    return false;
+}
+
+/* host_is_ours, asked of the request, and answered for it when it is not:
+ * refused, counted, and said the first time. */
+static bool host_refused(cpui *ui, const http_request *r, http_conn *c)
+{
+    const char *v  = nullptr;
+    size_t      vl = 0;
+    if (!http_request_header(r, "host", &v, &vl) || host_is_ours(ui, v, vl))
+        return false;
+    metric_inc(ui->m_foreign_hosts);
+    if (!ui->host_refusal_said) {
+        ui->host_refusal_said = true;
+        log_warn("the web interface refused a request from %s for host %.*s: it answers to "
+                 "localhost, an address and the names in control_plane.ui.hosts (said once)",
+                 r->peer ? r->peer : "?", (int)(vl < 128 ? vl : 128), v);
+    }
+    static const char why[] = "this page answers to localhost, an address, and the names in "
+                              "control_plane.ui.hosts\n";
+    (void)http_respond(c, 403, "Forbidden", "text/plain", why, sizeof(why) - 1, r->head_only);
+    return true;
+}
+
 static http_route_result on_page(void *ud, const http_request *r, http_conn *c)
 {
     cpui *ui = ud;
+    if (host_refused(ui, r, c))
+        return HTTP_ROUTE_DONE;
     metric_inc(ui->m_views);
     (void)http_respond(c, 200, "OK", "text/html; charset=utf-8", CPUI_PAGE, sizeof(CPUI_PAGE) - 1,
                        r->head_only);
@@ -970,6 +1066,8 @@ static http_route_result on_page(void *ud, const http_request *r, http_conn *c)
 static http_route_result on_state(void *ud, const http_request *r, http_conn *c)
 {
     cpui *ui = ud;
+    if (host_refused(ui, r, c))
+        return HTTP_ROUTE_DONE;
     if (!build_state(ui, &ui->out)) {
         (void)http_respond(c, 500, "Internal Server Error", "text/plain", "out of memory\n", 14,
                            false);
@@ -1310,6 +1408,8 @@ static bool explain_pod(void *ud, const pod_entry *e)
 static http_route_result on_validate(void *ud, const http_request *r, http_conn *c)
 {
     cpui *ui = ud;
+    if (host_refused(ui, r, c))
+        return HTTP_ROUTE_DONE;
 
     if (strcmp(r->method, "POST") != 0) {
         reply_json(c, 405, "Method Not Allowed", "error", "check with POST", 0);
@@ -1405,6 +1505,8 @@ static void on_saved(void *ud, bool ok, const char *err)
 static http_route_result on_explain(void *ud, const http_request *r, http_conn *c)
 {
     cpui *ui = ud;
+    if (host_refused(ui, r, c))
+        return HTTP_ROUTE_DONE;
 
     if (strcmp(r->method, "POST") != 0) {
         reply_json(c, 405, "Method Not Allowed", "error", "ask with POST", 0);
@@ -1616,6 +1718,8 @@ done:
 static http_route_result on_overrides(void *ud, const http_request *r, http_conn *c)
 {
     cpui *ui = ud;
+    if (host_refused(ui, r, c))
+        return HTTP_ROUTE_DONE;
 
     if (strcmp(r->method, "PUT") != 0) {
         reply_json(c, 405, "Method Not Allowed", "error", "save with PUT", 0);
@@ -1729,6 +1833,13 @@ cpui *cpui_new(evloop *loop, const cpui_config *cfg)
     ui->start_ms  = cfg->start_ms;
     ui->out      = (buf)BUF_INIT;
     str_copy(ui->pod_name, sizeof(ui->pod_name), cfg->pod_name ? cfg->pod_name : "control-plane");
+    for (uint32_t i = 0; i < cfg->host_count && i < CONFIG_UI_HOSTS_MAX; i++) {
+        if (!(ui->hosts[i] = strdup(cfg->hosts[i]))) {
+            cpui_free(ui);
+            return nullptr;
+        }
+        ui->host_count++;
+    }
 
     ui->routes[0] = (http_route){ .path = "/", .fn = on_page, .ud = ui };
     ui->routes[1] = (http_route){ .path = "/api/state", .fn = on_state, .ud = ui };
@@ -1747,7 +1858,7 @@ cpui *cpui_new(evloop *loop, const cpui_config *cfg)
     };
     ui->http = http_server_start_cfg(loop, &scfg);
     if (!ui->http) {
-        free(ui);
+        cpui_free(ui);
         return nullptr;
     }
 
@@ -1760,6 +1871,13 @@ cpui *cpui_new(evloop *loop, const cpui_config *cfg)
     ui->m_rejects = metrics_series(
         metrics_define("logagent_cp_ui_rejects_total", METRIC_COUNTER,
                        "Override documents the web interface refused.", nullptr), nullptr);
+    ui->m_foreign_hosts = metrics_series(
+        metrics_define("logagent_cp_ui_foreign_hosts_total", METRIC_COUNTER,
+                       "Requests to the web interface for a host it does not answer to: a page "
+                       "elsewhere reaching it through a browser, or a name missing from "
+                       "control_plane.ui.hosts.",
+                       nullptr),
+        nullptr);
 
     log_warn("the web interface on %s is unauthenticated: anything that can reach it can change "
              "what the whole fleet collects", cfg->listen);
@@ -1775,5 +1893,7 @@ void cpui_free(cpui *ui)
     if (ui->pickers_valid)
         survey_free(&ui->pickers);
     config_free(ui->agent_parsed);
+    for (uint32_t i = 0; i < ui->host_count; i++)
+        free(ui->hosts[i]);
     free(ui);
 }

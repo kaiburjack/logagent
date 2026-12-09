@@ -278,7 +278,9 @@ controlPlane:
     # -- Serve the web interface for overrides. Nothing authenticates it:
     # reaching the port is authority over what the whole cluster collects.
     # Reach it with `kubectl port-forward`; `controlPlane.networkPolicy`
-    # keeps the pod network away from it.
+    # keeps the pod network away from it. It answers requests for localhost
+    # and IP addresses only: a proxy that reaches it by a name of its own
+    # lists that name in `controlPlane.config.control_plane.ui.hosts`.
     enabled: true
   token:
     # -- An existing Secret holding the bearer token agents present. Default:

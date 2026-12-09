@@ -39,6 +39,10 @@ typedef struct cpui cpui;
 
 typedef struct {
     const char *listen; /* "0.0.0.0:9552" */
+    /* The names it answers to besides localhost and an address (cpui.c,
+     * host_is_ours): control_plane.ui.hosts. */
+    const char *const *hosts;
+    uint32_t           host_count;
 
     /* What the page reports on, and what it writes to. */
     k8s      *watch;
