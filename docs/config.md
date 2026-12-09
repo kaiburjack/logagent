@@ -2468,9 +2468,13 @@ control_plane:
 
 All three need a restart, like everything else under `control_plane`. The group and version
 are compiled in: they are the wire contract with the CRD, not a deployment choice. A cluster
-where the CRD is simply not installed is a working cluster — the control plane treats a 404 as
-"no resources", stays ready, checks again every few minutes, and says so on
-`logagent_cp_logconfig_available`. The RBAC is a ClusterRole of its own, bound only to the
+where the CRD is simply not installed is a working cluster — the control plane takes a 404 that
+persists, three answers in a row over a couple of seconds, as "no resources", is ready, checks
+again every few minutes, and says so on `logagent_cp_logconfig_available`. A 403 to a control
+plane that has not listed them yet is taken the same way. One that does not persist — an
+apiserver restarting, an authorization webhook not up yet — is asked again, and a control plane
+starting meanwhile is not ready until it has the answer, rather than hand its agents a document
+with none of the cluster's LogConfigs in it. The RBAC is a ClusterRole of its own, bound only to the
 control plane: the agents' role stays pods-only.
 
 Watch `logagent_logconfig_rules` (what each agent holds, by section),

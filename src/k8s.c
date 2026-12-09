@@ -254,9 +254,8 @@ static void fail(k8s *k, uint64_t now_ms, const char *fmt, ...)
     k->list_kept         = 0;
     k->list_seen         = 0;
 
-    /* The shift is what bounds this, not the clamp: six doublings from one
-     * second reach 32s, so K8S_BACKOFF_MAX was never the ceiling it looked
-     * like. Shift to seven so the documented minute is actually reachable. */
+    /* Six doublings from one second pass the minute, and K8S_BACKOFF_MAX
+     * holds the wait there; the cap on the shift keeps it from overflowing. */
     unsigned shift = k->attempt > 6 ? 6 : k->attempt;
     uint64_t delay = (uint64_t)K8S_BACKOFF_BASE << shift;
     if (delay > K8S_BACKOFF_MAX)
@@ -426,18 +425,18 @@ static void list_done(void *ud, const http_response *r)
         return;
     }
     if (k->absent_ok && (r->status == 404 || r->status == 403)) {
-        /* Nothing listed yet, or already taken for absent: the empty set is
-         * the answer, as it is for a cluster that never had the resource. */
-        if (k->absent || !k->sink.synced(k->sink.ud)) {
+        /* Already taken for absent: the empty set stands. */
+        if (k->absent) {
             list_absent(k, now, r->status);
             return;
         }
+        bool held = k->sink.synced(k->sink.ud);
         /* Something is held, and a refusal says nothing about what exists:
          * a role that lost the verb in a rollout, an authorization webhook
          * that failed for a moment. What is held is kept -- every agent's
          * parsers and routes stay as they were -- and the staleness gauge
          * says how long it has been since the apiserver agreed. */
-        if (r->status == 403) {
+        if (held && r->status == 403) {
             fail(k, now,
                  "listing %s: HTTP 403 -- the service account lacks list on them; keeping "
                  "the %s held as they were",
@@ -446,18 +445,38 @@ static void list_done(void *ud, const http_response *r)
         }
         /* A 404 is what an uninstalled CRD answers, and what a restarting
          * apiserver answers for a moment for the CRDs it has not registered
-         * yet. Believed when it persists. */
+         * yet; a 403 to a process that holds nothing yet is what a role
+         * without the verb answers, and what an authorization webhook that
+         * is not up yet answers for a moment. Believed when it persists,
+         * held or not: a control plane started in that moment that believed
+         * the first would be ready with a document holding none of the
+         * cluster's LogConfigs, hand it to every agent that subscribed, and
+         * look again only minutes later. */
         if (k->absent_strikes++ == 0)
             k->absent_since_ms = now;
         if (k->absent_strikes >= K8S_ABSENT_CONFIRMATIONS) {
-            log_info("kubernetes: the %s API has answered 404 %u times over %llums; it is gone",
-                     k->what, k->absent_strikes,
-                     (unsigned long long)(now - k->absent_since_ms));
+            if (held)
+                log_info("kubernetes: the %s API has answered 404 %u times over %llums; it is "
+                         "gone",
+                         k->what, k->absent_strikes,
+                         (unsigned long long)(now - k->absent_since_ms));
             list_absent(k, now, r->status);
             return;
         }
-        fail(k, now, "listing %s: HTTP 404 -- keeping the %s held until the answer persists",
-             k->what, k->what);
+        if (held) {
+            fail(k, now, "listing %s: HTTP 404 -- keeping the %s held until the answer persists",
+                 k->what, k->what);
+            return;
+        }
+        /* Nothing is held, so nothing is stale and nothing has failed yet:
+         * asked again on the error backoff, without counting an error. */
+        log_debug("kubernetes: listing %s: HTTP %d; asking again before taking them for absent",
+                  k->what, r->status);
+        k->continue_token[0] = '\0';
+        k->list_kept         = 0;
+        k->list_seen         = 0;
+        k->state             = K8S_BACKOFF;
+        k->next_ms = now + jitter_ms((uint64_t)K8S_BACKOFF_BASE << (k->absent_strikes - 1));
         return;
     }
     if (r->status == 401 || r->status == 403) {

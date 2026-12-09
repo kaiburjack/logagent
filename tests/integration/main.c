@@ -16839,6 +16839,60 @@ static void scenario_cp_a_refused_logconfig_list_keeps_what_is_held(void)
     env_done(&e);
 }
 
+/* A control plane started while the apiserver refuses the LogConfig list for
+ * a moment -- a 404 while it registers its CRDs again after a restart of its
+ * own, a 403 while an authorization webhook comes up -- and answers it a few
+ * seconds later. The refusal is asked again before it is believed, and the
+ * control plane is not ready meanwhile. Believing the first, it was ready at
+ * once with a document holding none of the cluster's LogConfigs, handed that
+ * to every agent that subscribed, and looked again five minutes later. */
+static void scenario_cp_a_refused_first_logconfig_list_is_asked_again(void)
+{
+    static const int refusals[] = { 404, 403 };
+    for (size_t r = 0; r < _Countof(refusals); r++) {
+        env e;
+        env_init(&e);
+        it_stub api;
+        int     api_port = next_port();
+        char    dir[PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+        CHECK(it_mkdirs(dir) == 0);
+        CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+        it_stub_set_pods(&api, CP_TWO_PODS);
+        it_stub_set_logconfigs(&api, LC_LIST_ONE);
+        it_stub_refuse_logconfig_list(&api, refusals[r]);
+
+        setenv("POD_NAMESPACE", "logagent-ns", 1);
+        it_proc cp  = { 0 };
+        int     tel = 0;
+        int     fan = cp_start(&e, &cp, api_port, &tel, "  logconfigs:\n    resync: 1s\n");
+        unsetenv("POD_NAMESPACE");
+        if (fan < 0) {
+            it_stub_stop(&api);
+            env_done(&e);
+            return;
+        }
+
+        /* Refused twice, and not ready for it. */
+        for (int waited = 0; waited < 10000 && it_stub_logconfig_lists(&api) < 2; waited += 20)
+            it_sleep_ms(20);
+        CHECK(it_stub_logconfig_lists(&api) >= 2);
+        char *ready = it_http_get(tel, "/readyz");
+        CHECK(ready && strstr(ready, "200") == nullptr);
+        free(ready);
+        CHECK_U64(metric_now(tel, "logagent_cp_logconfig_errors_total"), 0);
+
+        /* The refusal is over, and the LogConfig is there. */
+        it_stub_refuse_logconfig_list(&api, 0);
+        CHECK(it_wait_metric(tel, "logagent_cp_logconfigs", 1, 8000));
+        CHECK_U64(metric_now(tel, "logagent_cp_logconfig_available"), 1);
+
+        it_kill(&cp);
+        it_stub_stop(&api);
+        env_done(&e);
+    }
+}
+
 /* The same list answered 404 after it has been answered with resources. That
  * is what an uninstalled CRD looks like -- and also what an apiserver says for
  * a moment while it restarts and has not yet registered the CRDs it serves.
@@ -24185,6 +24239,8 @@ int main(int argc, char **argv)
     test_run("logconfig crd absent", scenario_logconfig_crd_absent);
     test_run("cp: a refused logconfig list keeps what is held",
              scenario_cp_a_refused_logconfig_list_keeps_what_is_held);
+    test_run("cp: a refused first logconfig list is asked again",
+             scenario_cp_a_refused_first_logconfig_list_is_asked_again);
     test_run("cp: a logconfig 404 is believed when it persists",
              scenario_cp_a_logconfig_404_is_believed_when_it_persists);
     test_run("logconfig compiles and writes status", scenario_logconfig_compiles_and_writes_status);
