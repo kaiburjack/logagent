@@ -1551,7 +1551,8 @@ static bool bind_sinks(binder *b, yaml_node *root)
         if (!bind_duration(b, item, "batch_timeout", sub, 10, 600000, &s->batch_timeout_ms))
             return false;
         snprintf(sub, sizeof(sub), "%s.batches_in_flight", path);
-        if (!bind_u32(b, item, "batches_in_flight", sub, 1, 16, &s->batches_in_flight))
+        if (!bind_u32(b, item, "batches_in_flight", sub, 1, CONFIG_MAX_IN_FLIGHT,
+                      &s->batches_in_flight))
             return false;
         settle_queue(s);
         snprintf(sub, sizeof(sub), "%s.max_push_bytes", path);

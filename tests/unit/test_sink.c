@@ -293,6 +293,95 @@ static void test_teardown_does_not_acknowledge(void)
     }
 }
 
+/* The largest configuration fits one loop: every sink at the most lanes it
+ * may open, each lane a sink of its own with its clients and their timers,
+ * and twice over -- a reload that replaces every sink holds the old ones
+ * while they deliver what they have, beside the new. For each kind and
+ * transport, since what a lane holds differs between them. A lane that
+ * cannot be made is a configuration accepted and quietly given fewer batches
+ * in flight than it says. */
+static sink *(*g_wide_make)(const sink_config *sc, evloop *l, const char *node);
+static sink_config g_wide_one;
+static evloop     *g_wide_loop;
+
+static sink *wide_lane(void *ud)
+{
+    (void)ud;
+    return g_wide_make(&g_wide_one, g_wide_loop, "node");
+}
+
+static void test_the_largest_configuration_fits_one_loop(void)
+{
+    static const struct {
+        const char *type;
+        bool        grpc;
+        sink *(*make)(const sink_config *sc, evloop *l, const char *node);
+    } kinds[] = {
+        { "loki", false, sink_loki_new },
+        { "elasticsearch", false, sink_es_new },
+        { "otlp", false, sink_otlp_new },
+        { "otlp", true, sink_otlp_new },
+        { "cloud_logging", false, sink_gcp_new },
+        { "cloud_logging", true, sink_gcp_new },
+    };
+    enum { SETS = 2, PER_SET = CONFIG_MAX_SINKS * (1 + CONFIG_MAX_IN_FLIGHT) };
+    static sink *made[SETS * PER_SET];
+    for (size_t k = 0; k < _Countof(kinds); k++) {
+#if !LOGAGENT_HAVE_H2
+        if (kinds[k].grpc)
+            continue;
+#endif
+        evloop *l = loop_new();
+        CHECK(l != nullptr);
+        if (!l)
+            return;
+        sink_config sc = {
+            .name              = "wide",
+            .type              = kinds[k].type,
+            .url               = "http://127.0.0.1:9/x",
+            .metadata_endpoint = "127.0.0.1:9",
+            .project           = "p",
+            .cluster           = "c",
+            .location          = "l",
+            .index             = "logs",
+            .grpc              = kinds[k].grpc,
+            .queue_records     = 64,
+            .queue_bytes       = 1u << 20,
+            .batch_entries     = 3,
+            .batch_bytes       = 1u << 20,
+            .batch_timeout_ms  = 1000,
+            .batches_in_flight = CONFIG_MAX_IN_FLIGHT,
+            .max_push_bytes    = 3u << 20,
+            .timeout_ms        = 1000,
+            .labels            = SINK_LABEL_NAMESPACE | SINK_LABEL_CONTAINER,
+        };
+        g_wide_make     = kinds[k].make;
+        g_wide_one      = sink_lane_config(&sc);
+        g_wide_loop     = l;
+        unsigned count  = 0, failed = 0;
+        for (unsigned set = 0; set < SETS; set++)
+            for (unsigned s = 0; s < CONFIG_MAX_SINKS; s++) {
+                /* The sink, which makes its first lane, and the rest of its
+                 * lanes, which open under load. */
+                sink *front = sink_lanes_new(&sc, l, wide_lane, nullptr);
+                failed += front == nullptr;
+                made[count++] = front;
+                for (unsigned lane = 1; lane < CONFIG_MAX_IN_FLIGHT; lane++) {
+                    sink *x = wide_lane(nullptr);
+                    failed += x == nullptr;
+                    made[count++] = x;
+                }
+            }
+        if (failed)
+            test_failf(__FILE__, __LINE__, "%u of %u %s%s sinks and lanes could not be made",
+                       failed, count, kinds[k].type, kinds[k].grpc ? " (grpc)" : "");
+        for (unsigned i = 0; i < count; i++)
+            if (made[i])
+                sink_destroy(made[i]);
+        loop_free(l);
+    }
+}
+
 /* One request read off a connection as far as its blank line, and answered
  * with a bare status. */
 static bool answer_with(int listener, evloop *l, sink *s, int status, const char *body);
@@ -1084,6 +1173,8 @@ static void test_a_record_keeps_its_plain_mark(void)
 void suite_sink(void)
 {
     test_run("sink/teardown-does-not-acknowledge", test_teardown_does_not_acknowledge);
+    test_run("sink/the-largest-configuration-fits-one-loop",
+             test_the_largest_configuration_fits_one_loop);
     test_run("sink/a-record-keeps-its-plain-mark", test_a_record_keeps_its_plain_mark);
     test_run("sink/loki-streams-hold-what-a-prefix-left", test_loki_streams_hold_what_a_prefix_left);
     test_run("sink/loki-lane-adopts-the-named-limit", test_loki_lane_adopts_the_named_limit);

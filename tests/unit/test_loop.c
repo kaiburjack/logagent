@@ -51,6 +51,8 @@ static void test_a_timer_fires_in_any_slot(void)
 {
     evloop *l = loop_new();
     CHECK(l != nullptr);
+    if (!l)
+        return;
     clear();
 
     /* Thirty timers, and all but the last cancelled: the one left is in the
@@ -83,6 +85,8 @@ static void test_the_sleep_is_bounded_by_a_high_slot(void)
 {
     evloop *l = loop_new();
     CHECK(l != nullptr);
+    if (!l)
+        return;
     clear();
 
     loop_timer *low[12];
@@ -118,6 +122,8 @@ static void test_a_timer_claimed_while_firing_is_reached(void)
 {
     evloop *l = loop_new();
     CHECK(l != nullptr);
+    if (!l)
+        return;
     clear();
     g_loop = l;
 
@@ -151,16 +157,18 @@ static void test_a_timer_claimed_while_firing_is_reached(void)
     loop_free(l);
 }
 
-/* Every sink may be told to open sixteen lanes and each lane has a timer: a
- * hundred and fifty at once are all given one, and given back they are
- * there to be had again. */
+/* Every sink may be told to open sixteen lanes, each lane holds a timer for
+ * itself and one for each of its clients, and a reload that replaces sinks
+ * holds the old beside the new: a thousand at once are all given one, and
+ * given back they are there to be had again. sink/the-largest-configuration-
+ * fits-one-loop is the same with the sinks themselves. */
 static void test_room_for_every_lane(void)
 {
     evloop *l = loop_new();
     CHECK(l != nullptr);
     if (!l)
         return;
-    enum { MANY = 150 };
+    enum { MANY = 1000 };
     loop_timer *t[MANY];
     for (int round = 0; round < 2; round++) {
         unsigned got = 0;

@@ -11,11 +11,16 @@
 #include "util.h"
 
 static constexpr int LOOP_MAX_EVENTS = 64;
-/* Room for every sink to have every lane it may be told to open, each with a
- * timer of its own, and the agent's own handful: eight sinks of sixteen
- * lanes and one more each is 136. The table is walked only as far as the
- * highest slot ever claimed, so what is not used costs nothing. */
-static constexpr int LOOP_MAX_TIMERS = 192;
+/* Timers live in chunks that are allocated as the table grows and never
+ * moved, so the pointer an owner holds stays good. A lane holds two or three
+ * -- its sink's, and one for each client's idle close -- every sink may open
+ * sixteen, and a reload that replaces sinks briefly has the old ones beside
+ * the new: what the largest configuration needs is several hundred, what a
+ * typical one needs is a few dozen, and the table is walked only as far as
+ * the highest slot ever claimed. The ceiling is against a leak, not a
+ * budget. */
+static constexpr size_t LOOP_TIMER_CHUNK = 64;
+static constexpr size_t LOOP_MAX_TIMERS  = 4096;
 
 typedef struct {
     loop_io_fn cb;
@@ -39,7 +44,7 @@ struct evloop {
     int          epfd;
     io_slot     *slots;
     size_t       slot_count;
-    loop_timer   timers[LOOP_MAX_TIMERS];
+    loop_timer  *timer_chunk[LOOP_MAX_TIMERS / LOOP_TIMER_CHUNK];
     /* One past the highest slot that has ever been claimed. Slots are taken
      * lowest first, so this is about how many timers the agent has -- a
      * dozen -- and it is what the two walks of the table on every pass of
@@ -75,6 +80,8 @@ void loop_free(evloop *l)
     if (l->epfd >= 0)
         close(l->epfd);
     free(l->slots);
+    for (size_t i = 0; i < _Countof(l->timer_chunk); i++)
+        free(l->timer_chunk[i]);
     free(l);
 }
 
@@ -156,20 +163,34 @@ int loop_del_fd(evloop *l, int fd)
     return 0;
 }
 
+static loop_timer *timer_at(const evloop *l, size_t i)
+{
+    return &l->timer_chunk[i / LOOP_TIMER_CHUNK][i % LOOP_TIMER_CHUNK];
+}
+
+/* The lowest free slot, so that the walks stay as short as the agent's
+ * timers are few; past the highest one claimed, the table grows. */
 static loop_timer *timer_claim(evloop *l)
 {
-    for (size_t i = 0; i < LOOP_MAX_TIMERS; i++) {
-        loop_timer *t = &l->timers[i];
-        if (t->used)
-            continue;
-        memset(t, 0, sizeof(*t));
-        t->used = true;
-        if (i >= l->timer_top)
-            l->timer_top = i + 1;
-        return t;
+    size_t i = 0;
+    while (i < l->timer_top && timer_at(l, i)->used)
+        i++;
+    if (i == l->timer_top) {
+        if (i == LOOP_MAX_TIMERS) {
+            log_error("loop: timer table full (%zu), timer not registered", LOOP_MAX_TIMERS);
+            return nullptr;
+        }
+        loop_timer **chunk = &l->timer_chunk[i / LOOP_TIMER_CHUNK];
+        if (!*chunk && !(*chunk = calloc(LOOP_TIMER_CHUNK, sizeof(**chunk)))) {
+            log_error("loop: no memory for another timer");
+            return nullptr;
+        }
+        l->timer_top = i + 1;
     }
-    log_error("loop: timer table full (%d), timer not registered", LOOP_MAX_TIMERS);
-    return nullptr;
+    loop_timer *t = timer_at(l, i);
+    memset(t, 0, sizeof(*t));
+    t->used = true;
+    return t;
 }
 
 loop_timer *loop_timer_add(evloop *l, uint64_t delay_ms, uint64_t repeat_ms, loop_timer_fn cb,
@@ -250,7 +271,7 @@ static int next_timeout_ms(const evloop *l, bool work_pending)
     uint64_t best  = 0;
     bool     found = false;
     for (size_t i = 0; i < l->timer_top; i++) {
-        const loop_timer *t = &l->timers[i];
+        const loop_timer *t = timer_at(l, i);
         if (!t->active)
             continue;
         if (!found || t->deadline_ms < best) {
@@ -269,12 +290,12 @@ static int next_timeout_ms(const evloop *l, bool work_pending)
 
 static void fire_timers(evloop *l)
 {
-    /* Iterating the fixed table by index keeps this safe against callbacks
-     * that add or cancel timers while we are walking it. The bound is read
-     * afresh each time round, so a timer a callback claims above it is
-     * reached in this pass, as it was when the whole table was walked. */
+    /* Iterating the table by index keeps this safe against callbacks that add
+     * or cancel timers while we are walking it -- a chunk is never moved or
+     * freed while the loop lives. The bound is read afresh each time round,
+     * so a timer a callback claims above it is reached in this pass. */
     for (size_t i = 0; i < l->timer_top; i++) {
-        loop_timer *t = &l->timers[i];
+        loop_timer *t = timer_at(l, i);
         if (!t->active || t->deadline_ms > l->now_ms)
             continue;
 

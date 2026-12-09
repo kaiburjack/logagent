@@ -30,6 +30,8 @@
 
 static constexpr int      CONFIG_ERROR_MAX = 256;
 static constexpr unsigned CONFIG_MAX_SINKS = ROUTE_MAX_SINKS;
+/* The most batches a sink may keep in flight, each its own lane. */
+static constexpr unsigned CONFIG_MAX_IN_FLIGHT = 16;
 static constexpr int      CONFIG_NAME_MAX  = 32;
 /* control_plane.ui.hosts: a proxy's name or two, not a directory. */
 static constexpr unsigned CONFIG_UI_HOSTS_MAX = 16;
