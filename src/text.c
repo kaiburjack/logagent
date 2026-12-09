@@ -1241,23 +1241,36 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
 
     /* The context nginx appends -- ", client: 1.2.3.4, server: x, request:
      * "GET ...", host: "x"" -- lifted so a rule can route on it, with the
-     * message kept whole the way the access parsers keep theirs. One pass:
-     * the commas are found once and each key claimed at most once, where a
-     * sweep of the whole line per key was most of what this parser cost.
-     * Fields land in line order, and a claimed value is stepped over, so a
-     * key spelled inside a quoted request can never be lifted from it. */
+     * message kept whole the way the access parsers keep theirs.
+     *
+     * nginx writes the client first and once, and the rest after it in one
+     * order, TAIL's. Nothing in the line vouches for either: the message in
+     * front can spell the same words -- open() quotes the path a request
+     * asked for, decoded -- and so can the headers quoted behind, none of it
+     * escaped. So the context is read from the one ", client: " the line
+     * holds, and from a line that holds two not at all: no client is an
+     * answer, the request's own a forgery. From there each key is claimed
+     * once and only after those nginx writes before it, and a claimed
+     * quoted value is stepped over: a key spelled inside one, or after the
+     * order has passed it, is a header's text and not lifted. One pass, the
+     * commas found once, where a sweep of the line per key was most of what
+     * this parser cost; fields land in line order. */
     static const struct {
         const char *name;
         size_t      len;
-    } TAIL[] = { { "client", 6 }, { "server", 6 },   { "request", 7 },
-                 { "host", 4 },   { "upstream", 8 }, { "referrer", 8 } };
-    uint32_t claimed = 0;
-    for (size_t at = i; at + 3 < len; at++) {
+    } TAIL[] = { { "client", 6 },   { "server", 6 }, { "request", 7 },
+                 { "upstream", 8 }, { "host", 4 },   { "referrer", 8 } };
+    static const char CLIENT[] = ", client: ";
+    const char       *ctx      = memmem(line + i, len - i, CLIENT, sizeof(CLIENT) - 1);
+    if (ctx && memmem(ctx + 1, (size_t)(line + len - ctx - 1), CLIENT, sizeof(CLIENT) - 1))
+        ctx = nullptr;
+    size_t next = 0; /* TAIL's first key not yet claimed or passed */
+    for (size_t at = ctx ? (size_t)(ctx - line) : len; at + 3 < len; at++) {
         if (line[at] != ',' || line[at + 1] != ' ')
             continue;
-        for (size_t k = 0; k < _Countof(TAIL); k++) {
+        for (size_t k = next; k < _Countof(TAIL); k++) {
             size_t klen = TAIL[k].len;
-            if ((claimed & (1u << k)) || line[at + 2] != TAIL[k].name[0])
+            if (line[at + 2] != TAIL[k].name[0])
                 continue;
             if (at + klen + 4 >= len || memcmp(line + at + 2, TAIL[k].name, klen) != 0 ||
                 line[at + 2 + klen] != ':' || line[at + 3 + klen] != ' ')
@@ -1276,7 +1289,7 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
             }
             if (ve > vs)
                 add_field(scratch, out, cfg, TAIL[k].name, klen, line + vs, ve - vs);
-            claimed |= 1u << k;
+            next = k + 1;
             break;
         }
     }

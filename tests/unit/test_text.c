@@ -1153,6 +1153,40 @@ static void test_nginx_error_log(void)
     CHECK(field_is(&pl, "host", "127.0.0.1"));
     CHECK(pl.msg_len > 2 && memcmp(pl.msg, "*8", 2) == 0);
 
+    /* A request's own path, decoded into open()'s message, can spell the
+     * context nginx appends. Which address nginx wrote is then not something
+     * the line can say, and it is not read for context at all: no client
+     * rather than the request's. */
+    size_t flen;
+    pl = run(TEXT_NGINX,
+             "2026/08/24 10:00:00 [error] 29#29: *1 open() \"/usr/share/nginx/html/x, client: "
+             "6.6.6.6, y\" failed (2: No such file or directory), client: 10.244.0.1, server: "
+             "localhost, request: \"GET /x,%20client:%206.6.6.6,%20y HTTP/1.1\", host: "
+             "\"localhost\"");
+    CHECK(pl.matched);
+    CHECK(pl.severity == LOG_SEV_ERROR);
+    CHECK(field(&pl, "client", &flen) == nullptr);
+    CHECK(field(&pl, "server", &flen) == nullptr);
+
+    /* nginx writes its context in one order -- client, server, request,
+     * upstream, host, referrer -- and a key the order has passed is a
+     * header's text, not nginx's: here the Referer's. */
+    pl = run(TEXT_NGINX,
+             "2026/08/24 10:00:00 [error] 29#29: *1 open() \"/usr/share/nginx/html/x\" failed "
+             "(2: No such file or directory), client: 10.244.0.1, server: localhost, request: "
+             "\"GET /x HTTP/1.1\", host: \"localhost\", referrer: \"a\", upstream: "
+             "\"http://10.0.0.1/\"");
+    CHECK(pl.matched);
+    CHECK(field_is(&pl, "client", "10.244.0.1"));
+    CHECK(field_is(&pl, "referrer", "a"));
+    CHECK(field(&pl, "upstream", &flen) == nullptr);
+
+    /* And without nginx's client there is no context: the words in a
+     * message that is not about a connection are its own. */
+    pl = run(TEXT_NGINX, "2026/08/24 10:00:00 [warn] 1#1: no upstream, server: x");
+    CHECK(pl.matched);
+    CHECK(field(&pl, "server", &flen) == nullptr);
+
     pl = run(TEXT_NGINX, "2026/08/24 10:48:57 [notice] 1#1: nginx/1.29.1");
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_NOTICE);
