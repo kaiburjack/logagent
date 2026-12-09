@@ -481,9 +481,20 @@ static void test_proof_follows_the_sink_annotation(void)
                    "  - { match: {}, action: drop }\n",
                    &mixed, nullptr));
 
-    /* An unknown pod cannot be asked, so the table decides as usual. */
+    /* An unknown pod cannot be asked, and what it would answer could name a
+     * destination: no drop in the table is proof about it. A pod deleted
+     * while its file is still being read is one the cache no longer knows,
+     * and the annotation it had is still what routes the rest of the file
+     * (the record path keeps the override it last read). */
     fake_cache unknown = { .ann_key = "logagent.dev/sinks", .ann_value = "none", .known = false };
     CHECK(!nowhere("routes:\n"
+                   "  - { match: {}, sinks: [out] }\n",
+                   &unknown, nullptr));
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {}, action: drop }\n",
+                   &unknown, nullptr));
+    CHECK(!nowhere("routes:\n"
+                   "  - { match: {container: app}, action: drop }\n"
                    "  - { match: {}, sinks: [out] }\n",
                    &unknown, nullptr));
 }

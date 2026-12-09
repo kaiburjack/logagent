@@ -14022,6 +14022,7 @@ static void scenario_deferred_then_unroutable(void)
                "  include:\n"
                "    - { label: \"collect=true\" }\n"
                "enrich:\n"
+               "  sink_annotation: \"\"\n"
                "  kubernetes:\n"
                "    enabled: true\n"
                "    plaintext: true\n"
@@ -14038,11 +14039,76 @@ static void scenario_deferred_then_unroutable(void)
     env_start_config(&e);
 
     /* Counted as unroutable rather than deferred: there is nothing to wait
-     * for when the answer cannot change what happens to the records. */
+     * for when the answer cannot change what happens to the records -- and
+     * with no pod able to name its own destinations, the table's drop is
+     * that answer whatever the pod turns out to carry. */
     CHECK(it_wait_metric(e.port, "logagent_files_unrouted", 1, 8000));
     unsigned long long deferred = 99, open = 99;
     CHECK(it_metric(e.port, "logagent_files_deferred", &deferred));
     CHECK_U64(deferred, 0);
+    CHECK(it_metric(e.port, "logagent_files_open", &open));
+    CHECK_U64(open, 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* The same file and the same drop, with pods able to name their own
+ * destinations (enrich.sink_annotation, on by default): the pod's
+ * annotation could send its records somewhere the table does not, so
+ * the drop proves nothing until the cache can say. The file waits for
+ * the pod, its position kept, rather than being stopped under a mark. */
+static void scenario_deferred_while_an_annotation_could_route_it(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, IT_STUB_HANG, IT_STUB_APISERVER));
+
+    char token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 2, "waited for");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "  include:\n"
+               "    - { label: \"collect=true\" }\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {container: app}, action: drop }\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
+    /* Two scans past it, and still waiting rather than decided. */
+    it_sleep_ms(700);
+    unsigned long long unrouted = 99, deferred = 99, open = 99;
+    CHECK(it_metric(e.port, "logagent_files_unrouted", &unrouted));
+    CHECK_U64(unrouted, 0);
+    CHECK(it_metric(e.port, "logagent_files_deferred", &deferred));
+    CHECK_U64(deferred, 1);
     CHECK(it_metric(e.port, "logagent_files_open", &open));
     CHECK_U64(open, 0);
 
@@ -23408,6 +23474,8 @@ int main(int argc, char **argv)
     test_run("route on annotation never waits", scenario_route_on_annotation_never_waits);
     test_run("priority in a reload", scenario_priority_in_a_reload);
     test_run("deferred then unroutable", scenario_deferred_then_unroutable);
+    test_run("deferred while an annotation could route it",
+             scenario_deferred_while_an_annotation_could_route_it);
     test_run("live file becomes unroutable", scenario_live_file_becomes_unroutable);
     test_run("filtered and unrouted counted apart",
              scenario_filtered_and_unroutable_are_counted_apart);

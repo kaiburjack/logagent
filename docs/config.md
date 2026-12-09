@@ -1809,7 +1809,9 @@ cannot apply to the file is skipped; a rule that could apply and does not drop s
 some record might be delivered; only a rule that *certainly* applies and drops proves the case.
 Anything undecidable counts as "could apply" — a label the pod cache cannot answer for, and every
 rule testing something that varies per record, since `min_severity: error` discards only some of
-what a container writes.
+what a container writes. So does the sink annotation of a pod the cache cannot answer for, which
+could name a destination whatever the table says: a pod deleted while its file is still being read
+keeps being read, and the rest of the file goes where its annotation last sent it.
 
     routes:
       - { match: { container: istio-proxy }, action: drop }   # not read at all
@@ -1817,7 +1819,7 @@ what a container writes.
       - { match: {}, sinks: [loki] }
 
 A pod annotated `logagent.dev/sinks: none` is the same proof by another route, and the one that
-saves the most: it asks for nothing to be shipped, and until now was read in full and discarded.
+saves the most: it asks for nothing to be shipped.
 
 **Two things it deliberately does not do.** Falling off the end of the table is *not* treated as
 proof, even though such records are dropped as unrouted: "I told you to discard this" and "you

@@ -783,7 +783,14 @@ bool pipeline_routes_nowhere(void *ud, const pod_identity *id)
      * -- and settles it in the direction that saves the most, because a pod
      * annotated to ship nowhere is currently read in full and thrown away. */
     const char *key = p->cfg->enrich.sink_annotation;
-    if (key && *key && p->meta.annotation && p->meta.known && p->meta.known(p->meta.ud, id)) {
+    if (key && *key && p->meta.annotation && p->meta.known) {
+        /* And a pod the cache cannot answer for is one whose annotation
+         * could name a destination, which no drop in the table rules out.
+         * The pod deleted while its file is still being read is the one
+         * that matters: the cache has forgotten it, and the override it last
+         * read is still what routes the rest of the file. */
+        if (!p->meta.known(p->meta.ud, id))
+            return false;
         const char *value = p->meta.annotation(p->meta.ud, id, key);
         if (value) {
             /* The same reading the record path gives it: an annotation that
