@@ -253,6 +253,25 @@ ifeq ($(UBSAN),1)
   override LDFLAGS += -fsanitize=undefined
 endif
 
+# The modules no log line passes through, compiled for size: startup and the
+# configuration, the sandbox, the apiserver and control-plane clients, the
+# control plane's server, page and stores, and the metrics listener. They are
+# over a third of our code, run when something changes rather than when a
+# line is read, and -Oz takes 70 to 85 KB off the static binary. What it costs
+# a line was measured three ways under callgrind -- allocdrill.sh's bare and
+# SHAPE=gke columns, the bare one again with twice the lines, and
+# trickledrill.sh, where each pass of the loop reads a line or a few -- and is
+# nothing beyond startup's few thousand instructions. Not on the list: what a
+# line does pass through, and memstat.c, whose wrappers sit around every
+# allocation and free; metrics.c is small and stays with it.
+#
+# Not under ASan, whose -O1 is chosen for its reports.
+SIZE_MODULES := config yaml main sandbox cpui cpstore cpserver cpclient lcstore \
+                k8s podcache gcemeta server cpustat
+ifneq ($(ASAN),1)
+$(patsubst %,$(BUILD)/%.o,$(SIZE_MODULES)): override CFLAGS += -Oz
+endif
+
 # What the sanitiser runtimes are told, for every target that runs an
 # instrumented binary. Each of these is off by default and each is a class of
 # bug this codebase can have:
@@ -338,27 +357,36 @@ override LDFLAGS += -Wl,--gc-sections
 # upstream's decision. A newer one buys them nothing and can only turn some
 # future release's idiom -- an identifier named `bool`, a K&R declaration --
 # into a build failure in code we would then have to patch rather than update.
-MBEDTLS_CFLAGS ?= -O2 -std=c11 -Wall -fno-common
+#
+# -Os: neither library is on the path a log line takes. What they do per line
+# is nothing -- the records are sealed by src/aesgcm.c -- and what they do per
+# connection is the handshake, where -Os costs about two million instructions
+# once against a connection kept for hours, and the binary is 40 to 65 KB
+# smaller (tools/perf/bench/size/variants.sh; allocdrill's SHAPE=gke TLS=1
+# column under callgrind, cgdiff.sh for where the difference sits). -Oz was
+# measured too and is not free: half a percent of that column.
+MBEDTLS_CFLAGS ?= -Os -std=c11 -Wall -fno-common
 # Appended after the sanitiser block below rewrites the variable, and with
 # override so that a command-line MBEDTLS_CFLAGS still gets them: the dead code
 # --gc-sections removes is mostly in here, and it can only remove what was
-# compiled into its own section.
+# compiled into its own section. LIB_CFLAGS is what the release builds add to
+# both libraries (see static-amd64).
 ifeq ($(ASAN),1)
   # AddressSanitizer, yes: a buffer bug inside a TLS library is exactly the
   # kind we want to hear about. UBSan, no: the bignum code wraps unsigned
   # arithmetic on purpose and -fno-sanitize-recover would abort on it.
   MBEDTLS_CFLAGS := -O1 -std=c11 -Wall -fno-common -fno-omit-frame-pointer -fsanitize=address
 endif
-override MBEDTLS_CFLAGS += -ffunction-sections -fdata-sections
+override MBEDTLS_CFLAGS += -ffunction-sections -fdata-sections $(LIB_CFLAGS)
 
-NGHTTP2_CFLAGS ?= -O2 -std=c11 -Wall -fno-common
+NGHTTP2_CFLAGS ?= -Os -std=c11 -Wall -fno-common
 ifeq ($(ASAN),1)
   # Same split as mbedTLS: ASan over a protocol library's buffer arithmetic is
   # exactly what we want to hear about, and the library is ours to build but
   # not to fix, so its style is not a build error here.
   NGHTTP2_CFLAGS := -O1 -std=c11 -Wall -fno-common -fno-omit-frame-pointer -fsanitize=address
 endif
-override NGHTTP2_CFLAGS += -ffunction-sections -fdata-sections
+override NGHTTP2_CFLAGS += -ffunction-sections -fdata-sections $(LIB_CFLAGS)
 
 .PHONY: all test itest analyze analyze-all analyze-gcc analyze-clang analyze-cppcheck \
         analyze-tidy fuzz fuzz-build fuzz-merge fuzz-regress valgrind leakdrill \
@@ -866,7 +894,8 @@ static: static-amd64 static-arm64
 SYSROOT_DIR ?= /opt/sysroot
 cross-cc = $(CLANG) --target=$(1)-alpine-linux-musl \
            --sysroot=$(SYSROOT_DIR)/$(1)-alpine-linux-musl
-CROSS_LDFLAGS := -static-pie -s -fuse-ld=lld -rtlib=libgcc --unwindlib=none
+CROSS_LDFLAGS := -static-pie -s -fuse-ld=lld -rtlib=libgcc --unwindlib=none \
+                 -Wl,-z,pack-relative-relocs
 
 # -s strips the release binaries: debug information is an order of magnitude
 # larger than the code and never reaches the FROM scratch image anyway.
@@ -874,17 +903,28 @@ CROSS_LDFLAGS := -static-pie -s -fuse-ld=lld -rtlib=libgcc --unwindlib=none
 # the same way: two release binaries built at different optimisation levels
 # is the setup where a bug reproduces on one and not the other. No -g: these
 # link with -s. The LTO is clang's thin LTO, through lld.
-RELEASE_OPT ?= -O3 $(LTO)
+#
+# Nor do they carry unwind tables, ours or the libraries' (LIB_CFLAGS): a
+# hundred kilobytes that only a debugger or a profiler walking the stack
+# reads. Nothing in the process does -- no unwinder is linked -- and with -s
+# there are no symbols to name the frames by anyway; the builds that profile
+# set RELEASE_OPT and CROSS_LDFLAGS of their own (scripts/allocdrill.sh).
+# -z pack-relative-relocs stores the relocations a position-independent
+# binary applies to itself at startup as a bitmap (RELR), which musl's
+# static-pie start code reads: 30 KB that were 24 bytes a pointer.
+NO_UNWIND   := -fno-asynchronous-unwind-tables -fno-unwind-tables
+RELEASE_OPT ?= -O3 $(LTO) $(NO_UNWIND)
+# What every release build passes down, so that a static binary and the unit
+# suite built beside it in the same directory are compiled alike.
+RELEASE_MAKE = CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" LIB_CFLAGS="$(NO_UNWIND)"
 
 # -static-pie: self-contained -- no interpreter, no shared object, which is
 # what Containerfile checks -- and the code at a random address.
 static-amd64:
-	$(MAKE) BUILD=$(BUILD)/amd64 CC="$(call cross-cc,x86_64)" \
-	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" all
+	$(MAKE) BUILD=$(BUILD)/amd64 CC="$(call cross-cc,x86_64)" $(RELEASE_MAKE) all
 
 static-arm64:
-	$(MAKE) BUILD=$(BUILD)/arm64 CC="$(call cross-cc,aarch64)" \
-	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" all
+	$(MAKE) BUILD=$(BUILD)/arm64 CC="$(call cross-cc,aarch64)" $(RELEASE_MAKE) all
 
 # The unit suite built as a release binary is, for either architecture, and
 # run. `make test` runs it as the builder's own architecture only, and some
@@ -895,12 +935,10 @@ static-arm64:
 # emulator, which podman's machine and Docker Desktop both set up -- and
 # takes about ten seconds under one.
 test-amd64:
-	$(MAKE) BUILD=$(BUILD)/amd64 CC="$(call cross-cc,x86_64)" \
-	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" test
+	$(MAKE) BUILD=$(BUILD)/amd64 CC="$(call cross-cc,x86_64)" $(RELEASE_MAKE) test
 
 test-arm64:
-	$(MAKE) BUILD=$(BUILD)/arm64 CC="$(call cross-cc,aarch64)" \
-	        CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" test
+	$(MAKE) BUILD=$(BUILD)/arm64 CC="$(call cross-cc,aarch64)" $(RELEASE_MAKE) test
 
 # The build without HTTP/2, which nothing else compiles: the agent, and both
 # suites built and the unit suite run, in a tree of their own. H2=0 leaves

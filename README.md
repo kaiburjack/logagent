@@ -5,7 +5,7 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/kaiburjack/logagent/badge)](https://scorecard.dev/viewer/?uri=github.com/kaiburjack/logagent)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A Kubernetes log agent in C: one static binary of about 1.4 MB that runs as a DaemonSet, tails
+A Kubernetes log agent in C: one static binary of about 1.1 MB that runs as a DaemonSet, tails
 the container logs the kubelet writes, and ships them to Loki, Elasticsearch, Google Cloud
 Logging or an OpenTelemetry collector.
 

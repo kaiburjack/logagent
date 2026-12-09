@@ -64,6 +64,15 @@ binary on it: absolute numbers move with the workstation's load.
   rounds gives deflate.c lines.
 - `parse-diff/run.sh [rev] [arch] [secs]` -- differential fuzzer: `parse_line`
   at a revision against the tree's, every field compared, under ASan.
+- `size/variants.sh [arch...]` (builder) -- the release binary, and beside it
+  the same build with one of its size settings undone or taken further (unwind
+  tables, packed relocations, the libraries' -Os, the -Oz modules, LTO), each
+  into `build-size/<variant>/<arch>`: its stripped size and gzip -6 (what
+  BuildKit compresses a layer with) and -9. What a variant costs a line is
+  allocdrill's and trickledrill's to say, under callgrind.
+  `size/mapsizes.py <map> [top]` -- where a link map's bytes come from (our
+  modules, mbedTLS, nghttp2, musl, the linker), by output section; link with
+  `LDFLAGS=... -Wl,-Map=<map>` and without `-s` or LTO to see modules.
 - `oldsrc.sh <rev>` (an older revision's `src/` for any of these),
   `pure-util.sh` (`util.c` without its statx part), `misc/` (cpuid, musl's
   size classes measured by slot stride).

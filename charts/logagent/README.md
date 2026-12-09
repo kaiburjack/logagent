@@ -3,7 +3,7 @@
 ![Version: 0.0.0](https://img.shields.io/badge/Version-0.0.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.0.0](https://img.shields.io/badge/AppVersion-0.0.0-informational?style=flat-square)
 
 A Kubernetes log agent in C, run as a DaemonSet, shipping container logs to Loki, Elasticsearch, Google Cloud Logging or an OpenTelemetry collector: [logagent](https://github.com/kaiburjack/logagent), one
-static binary of about 1.4 MB on every node, hardened like its image (`FROM scratch`, every
+static binary of about 1.1 MB on every node, hardened like its image (`FROM scratch`, every
 capability dropped, read-only root filesystem, RuntimeDefault seccomp, and its own Landlock and
 seccomp sandbox once started).
 
