@@ -1444,6 +1444,10 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         return;
     gc->answered = true;
 
+    /* Held: the call is never answered, and the serving loop pings. */
+    if (stub_read_count(gc->s, "pingms"))
+        return;
+
     int  http = stub_read_status(gc->s);
     int  code = 0;
     bool trailers_only = false;
@@ -1670,6 +1674,19 @@ static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
 
         if (!nghttp2_session_want_read(sess) && !nghttp2_session_want_write(sess))
             break;
+
+        /* A PING whenever the client has been quiet for the interval. */
+        unsigned long ping_ms = stub_read_count(s, "pingms");
+        if (ping_ms) {
+            struct pollfd pfd = { .fd = fd, .events = POLLIN };
+            int           pr  = poll(&pfd, 1, (int)ping_ms);
+            if (pr < 0 && errno != EINTR)
+                break;
+            if (pr == 0)
+                nghttp2_submit_ping(sess, NGHTTP2_FLAG_NONE, nullptr);
+            if (pr <= 0)
+                continue;
+        }
 
         uint8_t in[8192];
         ssize_t r = read(fd, in, sizeof(in));
@@ -2600,6 +2617,7 @@ static const struct {
     { "pushback", MODE(IT_STUB_GRPC) },
     { "rst", MODE(IT_STUB_GRPC) },
     { "grpcpad", MODE(IT_STUB_GRPC) },
+    { "pingms", MODE(IT_STUB_GRPC) },
     { "ttl", MODE(IT_STUB_METADATA) },
     { "pods", APISERVER },
     { "pods2", APISERVER },
@@ -2803,6 +2821,14 @@ void it_stub_grpc_reset_stream(it_stub *s, bool yes)
 {
     stub_reads(s, "rst");
     stub_write_file(s, "rst", yes ? "1" : "0");
+}
+
+void it_stub_grpc_hold_pinging(it_stub *s, int every_ms)
+{
+    stub_reads(s, "pingms");
+    char text[32];
+    snprintf(text, sizeof(text), "%d\n", every_ms);
+    stub_write_file(s, "pingms", text);
 }
 
 void it_stub_grpc_header_pad(it_stub *s, int headers)

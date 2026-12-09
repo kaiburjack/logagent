@@ -383,6 +383,11 @@ void it_stub_grpc_pushback(it_stub *s, const char *ms_text);
  * ends inside the client's receive callback, with nothing decided. */
 void it_stub_grpc_reset_stream(it_stub *s, bool yes);
 
+/* gRPC mode: takes every call whole and never answers it, and sends the
+ * client a PING every `every_ms` while it waits -- a server that keeps the
+ * connection lively and says nothing about the call. Zero answers again. */
+void it_stub_grpc_hold_pinging(it_stub *s, int every_ms);
+
 /* Changes what the stub says to *subsequent* requests. A request already
  * being held by IT_STUB_HANG stays held. */
 void it_stub_respond(it_stub *s, int status);

@@ -83,6 +83,14 @@ struct h2_client {
     const uint8_t *out;
     size_t         out_len;
     size_t         out_sent;
+    /* Whether that block carries the request's body. Only its bytes taken
+     * by the server move the deadline: the rest is the connection's own
+     * upkeep -- acknowledgements of the server's PINGs and SETTINGS, window
+     * updates for what it sends -- which a server can make the client write
+     * as often as it likes without ever answering the call. body_read sets
+     * `body_served` while nghttp2 builds the block it is about to hand back. */
+    bool out_is_body;
+    bool body_served;
 
     /* The request: headers copied (submission may be deferred until the
      * connection is up, and the caller's array is a stack local), body
@@ -313,7 +321,8 @@ static nghttp2_ssize body_read(nghttp2_session *s, int32_t stream_id, uint8_t *o
     (void)s;
     (void)stream_id;
     (void)src;
-    h2_client *hc = ud;
+    h2_client *hc   = ud;
+    hc->body_served = true;
 
     /* Fills as much of nghttp2's frame buffer as the pieces have left. The
      * copy is into the frame it is about to send, so it happens once per
@@ -397,6 +406,7 @@ static bool pump_send(h2_client *hc, uint32_t seq)
         /* Only ask for the next block once this one is gone: asking earlier
          * would invalidate the bytes a blocked write is still pointing at. */
         if (hc->out_sent == hc->out_len) {
+            hc->body_served     = false;
             const uint8_t *data = nullptr;
             nghttp2_ssize  n    = nghttp2_session_mem_send2(hc->sess, &data);
             if (n < 0) {
@@ -411,9 +421,10 @@ static bool pump_send(h2_client *hc, uint32_t seq)
              * first. Serialising our own RST_STREAM closes the stream from
              * inside this call, and the block may then belong to a session
              * the verdict tore down, which h2_disconnect() forgets. */
-            hc->out      = data;
-            hc->out_len  = (size_t)n;
-            hc->out_sent = 0;
+            hc->out         = data;
+            hc->out_len     = (size_t)n;
+            hc->out_sent    = 0;
+            hc->out_is_body = hc->body_served;
             if (settle_if_closed(hc) && (hc->seq != seq || !hc->sess))
                 return false;
             if (n == 0) {
@@ -438,11 +449,12 @@ static bool pump_send(h2_client *hc, uint32_t seq)
             return false;
         }
         hc->out_sent += (size_t)w;
-        /* The deadline counts from the last byte the server took, as the
-         * HTTP/1.1 client's does: a timeout on the server's silence rather
-         * than on the whole exchange, so a large batch over a slow link is
-         * not cut off mid-upload on every attempt. */
-        hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
+        /* The deadline counts from the last byte of the body the server
+         * took, as the HTTP/1.1 client's does: a timeout on the server's
+         * silence rather than on the whole exchange, so a large batch over a
+         * slow link is not cut off mid-upload on every attempt. */
+        if (hc->out_is_body)
+            hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
         if (hc->seq != seq)
             return false;
     }

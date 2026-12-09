@@ -20724,6 +20724,41 @@ static void scenario_otlp_grpc_partial_success(void)
     env_done(&e);
 }
 
+/* A server that has the whole call and never answers it, but pings.
+ *
+ * `timeout` is the server's silence after the last byte of the call it took.
+ * A PING is not an answer to anything, and the acknowledgement the client
+ * owes it is the client's own write, not the server taking more of the call:
+ * counted as progress, it kept the call -- and the sink's one lane -- waiting
+ * for as long as the server kept pinging, while the queue filled and reading
+ * stopped. */
+static void scenario_otlp_grpc_pings_are_not_an_answer(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
+    it_stub_grpc_hold_pinging(&stub, 200);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port,
+                OTLP_DEFAULTS "    transport: grpc\n    compression: none\n    timeout: 1s\n");
+    env_start_config(&e);
+
+    write_lines_at_once(log, 3, "held while pinged");
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"otlp\"}", 1, 8000));
+    CHECK(wait_said(&e, "no response within 1000ms", 2000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* The OTLP specification names four retryable codes and calls the rest
  * permanent -- 400 in particular, which will not become parseable. */
 static void scenario_otlp_status_policy(void)
@@ -23604,6 +23639,7 @@ int main(int argc, char **argv)
     test_run("otlp over grpc headers", scenario_otlp_grpc_headers);
     test_run("otlp over grpc status policy", scenario_otlp_grpc_status_policy);
     test_run("otlp over grpc counts a partial success", scenario_otlp_grpc_partial_success);
+    test_run("otlp over grpc: pings are not an answer", scenario_otlp_grpc_pings_are_not_an_answer);
     test_run("otlp over grpc holds a batch that got no status",
              scenario_otlp_grpc_holds_a_batch_that_got_no_status);
     test_run("otlp over grpc holds unauthenticated with literal headers",
