@@ -73,7 +73,11 @@ fills, the pipeline refuses, the tailer stops, and the data waits on disk rather
 The one call that can still block the loop is `getaddrinfo`, so answers are cached for a minute,
 failures for ten seconds -- a resolver that is down is the lookup that blocks longest, and a sink
 reconnecting on its backoff must not pay it on every attempt -- and `logagent_dns_block_ms_total`
-measures exactly what it costs.
+measures exactly what it costs. An answer keeps every address it gives, and a connection goes
+through them: one refused at an address goes straight on to the next, one that times out sends
+the next attempt to the next, and the address last connected to is tried first. `localhost` is
+`::1` and then `127.0.0.1` wherever IPv6 is configured, and a server bound to `0.0.0.0` refuses
+the first.
 
 **Enrichment is an enhancement, never a dependency.** Pod labels come from a LIST and then a
 WATCH against the apiserver — one connection per node, not a poll per pod — or, on a cluster

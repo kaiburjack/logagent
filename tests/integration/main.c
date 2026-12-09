@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <limits.h>
+#include <netdb.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -2646,6 +2647,68 @@ static void scenario_loki_delivers(void)
     unsigned long long dropped = 0;
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
     CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* Whether the resolver gives localhost as ::1 and then 127.0.0.1, as glibc
+ * and musl do where IPv6 is configured: the case where a server listening on
+ * IPv4 alone refuses the first address a name has. */
+static bool localhost_is_v6_first(void)
+{
+    struct addrinfo hints = { .ai_family   = AF_UNSPEC,
+                              .ai_socktype = SOCK_STREAM,
+                              .ai_protocol = IPPROTO_TCP,
+                              .ai_flags    = AI_ADDRCONFIG };
+    struct addrinfo *res  = nullptr;
+    if (getaddrinfo("localhost", "80", &hints, &res) != 0 || !res)
+        return false;
+    bool yes = res->ai_family == AF_INET6 && res->ai_next && res->ai_next->ai_family == AF_INET;
+    freeaddrinfo(res);
+    return yes;
+}
+
+/* A name has every address the resolver gives it, and a connection refused at
+ * one goes on to the next in the same attempt. localhost is ::1 and then
+ * 127.0.0.1, and the stub listens on IPv4 alone, which is any server bound to
+ * 0.0.0.0: asked of the first address only, a sink at localhost connected to
+ * nothing for as long as the agent ran -- the answer was remembered for a
+ * minute, and asked again, put ::1 first again. Where the resolver gives
+ * localhost one address there is nothing to move on to, and this shows only
+ * delivery. */
+static void scenario_loki_reaches_a_name_past_an_address_that_refuses(void)
+{
+    env e;
+    env_init(&e);
+    if (!localhost_is_v6_first())
+        fprintf(stderr, "    (localhost is not ::1 then 127.0.0.1 here: delivery only)\n");
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://localhost:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+    write_lines(log, 5, "to a name with two addresses");
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 5, 8000));
+    unsigned long long errors = 0;
+    CHECK(it_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", &errors));
+    CHECK_U64(errors, 0);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -25116,6 +25179,8 @@ int main(int argc, char **argv)
     test_run("config check accepts a good config",
              scenario_config_check_accepts_good_config);
     test_run("loki sink delivers", scenario_loki_delivers);
+    test_run("loki sink reaches a name past an address that refuses",
+             scenario_loki_reaches_a_name_past_an_address_that_refuses);
     test_run("otlp sink delivers", scenario_otlp_delivers);
     test_run("otlp halves a request called too large",
              scenario_otlp_halves_a_request_called_too_large);

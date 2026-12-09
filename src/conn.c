@@ -1,5 +1,6 @@
 #include "conn.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -51,21 +52,48 @@ static constexpr unsigned CONN_DEFAULT_TIMEOUT = 10000u;
  * logagent_dns_block_ms_total measures exactly how much the loop lost to it,
  * which is the number to look at before deciding whether the asynchronous
  * resolver in the design notes is worth writing.
+ *
+ * A name keeps every address it was given, in the resolver's order, and a
+ * connection goes through them: refused at one, it goes straight on to the
+ * next. localhost is ::1 and then 127.0.0.1 wherever IPv6 is configured, and
+ * a server bound to 0.0.0.0 refuses the first; a load balancer's name has
+ * several, and one of them may be down. The address a connection was last
+ * established to is the one tried first; one that failed sends the next
+ * connection to the one after it -- a connect that times out has used the
+ * attempt up, and the next attempt starts there. A name every address of
+ * which has failed in a row is asked again soon, since its answer is then
+ * what is most likely wrong.
  */
 
 static constexpr int DNS_CACHE_SIZE            = 8;
+static constexpr int DNS_ADDRS_MAX             = 8;
 static constexpr unsigned DNS_TTL_MS           = 60000u;
 static constexpr unsigned DNS_NEGATIVE_TTL_MS  = 10000u;
 static constexpr unsigned DNS_SLOW_MS          = 250u;
 
+/* One address of a name, as connect() takes it. */
 typedef struct {
-    char                    host[CONN_HOST_MAX];
-    uint16_t                port;
-    struct sockaddr_storage addr;
-    socklen_t               addr_len; /* 0 for a remembered failure */
-    char                    err[CONN_ERR_MAX];
-    uint64_t                expires_ms;
-    bool                    used;
+    union {
+        struct sockaddr     sa;
+        struct sockaddr_in  in;
+        struct sockaddr_in6 in6;
+    } u;
+    socklen_t len;
+} dns_addr;
+
+typedef struct {
+    char     host[CONN_HOST_MAX];
+    uint16_t port;
+    dns_addr addr[DNS_ADDRS_MAX];
+    uint32_t count; /* 0 for a remembered failure */
+    /* The address a connection tries first: the one a connection was last
+     * established to, or the one after the last that failed. */
+    uint32_t first;
+    /* Connections that failed in a row since one was last established. */
+    uint32_t failed;
+    char     err[CONN_ERR_MAX];
+    uint64_t expires_ms;
+    bool     used;
     /* Connections established to this address right now. While there is one
      * the address is known to be good, whatever its age: asking again would
      * stop the loop to be told what a working connection already says --
@@ -103,8 +131,21 @@ static void dns_metrics_init(void)
                        nullptr);
 }
 
-static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage *out,
-                       socklen_t *out_len, char *err, size_t errcap)
+static bool same_addr(const dns_addr *a, const dns_addr *b)
+{
+    return a->len == b->len && memcmp(&a->u, &b->u, a->len) == 0;
+}
+
+/* The entry's addresses into out, the one to try first first. */
+static uint32_t dns_addrs_of(const dns_entry *e, dns_addr *out)
+{
+    for (uint32_t i = 0; i < e->count; i++)
+        out[i] = e->addr[(e->first + i) % e->count];
+    return e->count;
+}
+
+static bool dns_lookup(const char *host, uint16_t port, dns_addr *out, uint32_t *out_count,
+                       char *err, size_t errcap)
 {
     dns_metrics_init();
 
@@ -113,11 +154,10 @@ static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage 
         dns_entry *e = &g_dns[i];
         if (!e->used || e->port != port || strcmp(e->host, host) != 0)
             continue;
-        if (e->expires_ms <= now && !(e->live && e->addr_len))
+        if (e->expires_ms <= now && !(e->live && e->count))
             continue;
-        if (e->addr_len) {
-            *out     = e->addr;
-            *out_len = e->addr_len;
+        if (e->count) {
+            *out_count = dns_addrs_of(e, out);
             metric_inc(g_dns_metrics.hit);
             return true;
         }
@@ -159,12 +199,20 @@ static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage 
     }
     if (!e)
         e = &g_dns[g_dns_next++ % DNS_CACHE_SIZE];
+    /* What a connection tries first, carried over when the name is asked
+     * again and the address is still among its answers. */
+    dns_addr was_first = { 0 };
     if (!e->used || e->port != port || strcmp(e->host, host) != 0) {
         str_copy(e->host, sizeof(e->host), host);
-        e->port = port;
-        e->live = 0;
+        e->port  = port;
+        e->live  = 0;
+        e->count = 0;
+    } else if (e->count) {
+        was_first = e->addr[e->first];
     }
-    e->used = true;
+    e->used   = true;
+    e->first  = 0;
+    e->failed = 0;
 
     if (rc != 0 || !res) {
         metric_inc(g_dns_metrics.error);
@@ -178,19 +226,35 @@ static bool dns_lookup(const char *host, uint16_t port, struct sockaddr_storage 
          * nothing about the name, so the next attempt asks again. */
         bool local = rc == EAI_MEMORY || rc == EAI_SYSTEM;
         str_copy(e->err, sizeof(e->err), err);
-        e->addr_len   = 0;
+        e->count      = 0;
         e->expires_ms = now_mono_ms() + (local ? 0 : DNS_NEGATIVE_TTL_MS);
         return false;
     }
     metric_inc(g_dns_metrics.miss);
 
-    memcpy(out, res->ai_addr, res->ai_addrlen);
-    *out_len = res->ai_addrlen;
+    e->count = 0;
+    for (const struct addrinfo *a = res; a && e->count < DNS_ADDRS_MAX; a = a->ai_next) {
+        if ((a->ai_family != AF_INET && a->ai_family != AF_INET6) ||
+            a->ai_addrlen > sizeof(e->addr[0].u))
+            continue;
+        dns_addr *d = &e->addr[e->count];
+        memset(d, 0, sizeof(*d));
+        memcpy(&d->u, a->ai_addr, a->ai_addrlen);
+        d->len = (socklen_t)a->ai_addrlen;
+        if (was_first.len && same_addr(d, &was_first))
+            e->first = e->count;
+        e->count++;
+    }
     freeaddrinfo(res);
-
-    e->addr       = *out;
-    e->addr_len   = *out_len;
+    if (!e->count) {
+        metric_inc(g_dns_metrics.error);
+        snprintf(err, errcap, "cannot resolve %.128s: no IPv4 or IPv6 address", host);
+        str_copy(e->err, sizeof(e->err), err);
+        e->expires_ms = now_mono_ms() + DNS_NEGATIVE_TTL_MS;
+        return false;
+    }
     e->expires_ms = now_mono_ms() + DNS_TTL_MS;
+    *out_count    = dns_addrs_of(e, out);
     return true;
 }
 
@@ -200,6 +264,43 @@ static dns_entry *dns_entry_of(const char *host, uint16_t port)
         if (g_dns[i].used && g_dns[i].port == port && strcmp(g_dns[i].host, host) == 0)
             return &g_dns[i];
     return nullptr;
+}
+
+/* A connection to a, an address of host, failed: the next goes to the one
+ * after it, unless another connection has already moved it on. */
+static void dns_failed(const char *host, uint16_t port, const dns_addr *a)
+{
+    dns_entry *e = dns_entry_of(host, port);
+    if (!e || !e->count || !same_addr(&e->addr[e->first], a))
+        return;
+    e->first = (e->first + 1) % e->count;
+    if (++e->failed < e->count || e->live)
+        return;
+    /* Every address in turn, and nothing established to any: asked again
+     * within the time a failed lookup is remembered for. */
+    e->failed      = 0;
+    uint64_t sooner = now_mono_ms() + DNS_NEGATIVE_TTL_MS;
+    if (e->expires_ms > sooner)
+        e->expires_ms = sooner;
+}
+
+/* A connection to a was established: it is where the next ones go. */
+static void dns_worked(dns_entry *e, const dns_addr *a)
+{
+    e->failed = 0;
+    for (uint32_t i = 0; i < e->count; i++)
+        if (same_addr(&e->addr[i], a)) {
+            e->first = i;
+            return;
+        }
+}
+
+static void addr_text(const dns_addr *a, char *out, size_t cap)
+{
+    const void *bytes = a->u.sa.sa_family == AF_INET6 ? (const void *)&a->u.in6.sin6_addr
+                                                      : (const void *)&a->u.in.sin_addr;
+    if (!inet_ntop(a->u.sa.sa_family, bytes, out, (socklen_t)cap))
+        str_copy(out, cap, "?");
 }
 
 /* ----------------------------------------------------------------- conn -- */
@@ -237,6 +338,13 @@ struct conn {
 
     /* Counted on its address's cache entry: see dns_entry.live. */
     bool dns_held;
+
+    /* The addresses of host in the order this connection tries them, and the
+     * one it is at. A copy: the cache entry may be given to another name
+     * while a connect is still out. */
+    dns_addr addrs[DNS_ADDRS_MAX];
+    uint32_t addr_count;
+    uint32_t addr_at;
 
 #if LOGAGENT_HAVE_TLS
     mbedtls_ssl_context ssl;
@@ -634,10 +742,13 @@ void conn_free(conn *c)
 static void now_ready(conn *c)
 {
     c->state     = CONN_READY;
+    c->err[0]    = '\0'; /* what an address before this one said */
     dns_entry *e = c->dns_held ? nullptr : dns_entry_of(c->host, c->port);
-    if (e && e->addr_len) {
+    if (e && e->count) {
         e->live++;
         c->dns_held = true;
+        if (c->addr_at < c->addr_count)
+            dns_worked(e, &c->addrs[c->addr_at]);
     }
 }
 
@@ -686,6 +797,69 @@ static bool set_socket_options(conn *c)
     return true;
 }
 
+/* The connect to the address the connection is at failed with errno err:
+ * said, with the address when the name has more than one, and the cache told. */
+static void addr_failed(conn *c, int err)
+{
+    const dns_addr *a = &c->addrs[c->addr_at];
+    dns_failed(c->host, c->port, a);
+    if (c->addr_count < 2) {
+        fail(c, "connect to %s:%u: %s", c->host, (unsigned)c->port, strerror(err));
+        return;
+    }
+    char at[INET6_ADDRSTRLEN];
+    addr_text(a, at, sizeof(at));
+    fail(c, "connect to %s:%u: %s at %s (address %u of %u)", c->host, (unsigned)c->port,
+         strerror(err), at, (unsigned)c->addr_at + 1, (unsigned)c->addr_count);
+}
+
+/* Connects to the addresses from the i-th on, moving past any that refuses
+ * outright, until one is under way: 0, and EPOLLOUT says how it went. -1 when
+ * none is left, or the failure is this machine's rather than an address's. */
+static int connect_from(conn *c, uint32_t i)
+{
+    for (; i < c->addr_count; i++) {
+        c->addr_at        = i;
+        const dns_addr *a = &c->addrs[i];
+        c->fd             = socket(a->u.sa.sa_family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+        if (c->fd < 0 && (errno == EAFNOSUPPORT || errno == EPROTONOSUPPORT)) {
+            addr_failed(c, errno); /* a kernel without this family */
+            continue;
+        }
+        if (c->fd < 0) {
+            fail(c, "socket: %s", strerror(errno));
+            return -1;
+        }
+        if (!set_socket_options(c)) {
+            close(c->fd);
+            c->fd = -1;
+            return -1;
+        }
+        c->state = CONN_CONNECTING;
+        if (connect(c->fd, &a->u.sa, a->len) != 0 && errno != EINPROGRESS) {
+            int err = errno;
+            close(c->fd);
+            c->fd = -1;
+            addr_failed(c, err);
+            continue;
+        }
+        if (loop_add_fd(c->loop, c->fd, EPOLLOUT, on_io, c) != 0) {
+            fail(c, "cannot watch the socket");
+            close(c->fd);
+            c->fd = -1;
+            return -1;
+        }
+        c->in_loop    = true;
+        c->registered = EPOLLOUT;
+        /* A loopback connect finishes immediately. Do not report readiness
+         * from inside conn_open() -- the caller has not returned from it
+         * yet -- so let the EPOLLOUT that is already pending drive the
+         * transition. */
+        return 0;
+    }
+    return -1;
+}
+
 int conn_open(conn *c)
 {
     if (c->state != CONN_CLOSED)
@@ -698,48 +872,14 @@ int conn_open(conn *c)
         return -1;
     }
 
-    struct sockaddr_storage addr;
-    socklen_t               addr_len = 0;
-    if (!dns_lookup(c->host, c->port, &addr, &addr_len, c->err, sizeof(c->err))) {
+    c->addr_count = 0;
+    c->addr_at    = 0;
+    if (!dns_lookup(c->host, c->port, c->addrs, &c->addr_count, c->err, sizeof(c->err))) {
         c->state = CONN_FAILED;
         return -1;
     }
-
-    c->fd = socket(addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
-    if (c->fd < 0) {
-        fail(c, "socket: %s", strerror(errno));
-        return -1;
-    }
-    if (!set_socket_options(c)) {
-        close(c->fd);
-        c->fd = -1;
-        return -1;
-    }
-
-    c->state       = CONN_CONNECTING;
     c->deadline_ms = now_mono_ms() + c->connect_timeout_ms;
-
-    int rc = connect(c->fd, (struct sockaddr *)&addr, addr_len);
-    if (rc != 0 && errno != EINPROGRESS) {
-        fail(c, "connect to %s:%u: %s", c->host, (unsigned)c->port, strerror(errno));
-        close(c->fd);
-        c->fd = -1;
-        return -1;
-    }
-
-    if (loop_add_fd(c->loop, c->fd, EPOLLOUT, on_io, c) != 0) {
-        fail(c, "cannot watch the socket");
-        close(c->fd);
-        c->fd = -1;
-        return -1;
-    }
-    c->in_loop    = true;
-    c->registered = EPOLLOUT;
-
-    /* A loopback connect finishes immediately. Do not report readiness from
-     * inside conn_open() -- the caller has not returned from it yet -- so let
-     * the EPOLLOUT that is already pending drive the transition. */
-    return 0;
+    return connect_from(c, 0);
 }
 
 /* --------------------------------------------------------------- driving -- */
@@ -753,7 +893,13 @@ static void finish_connect(conn *c)
         return;
     }
     if (soerr != 0) {
-        fail(c, "connect to %s:%u: %s", c->host, (unsigned)c->port, strerror(soerr));
+        /* Refused, or unreachable: the next address, in the same attempt and
+         * against the same deadline. */
+        addr_failed(c, soerr);
+        close(c->fd);
+        c->fd = -1;
+        if (c->addr_at + 1 < c->addr_count)
+            (void)connect_from(c, c->addr_at + 1);
         return;
     }
 
@@ -799,9 +945,20 @@ void conn_tick(conn *c, uint64_t now_ms)
     if (now_ms < c->deadline_ms)
         return;
 
-    fail(c, "%s to %s:%u timed out after %ums",
-         c->state == CONN_CONNECTING ? "connect" : "TLS handshake", c->host, (unsigned)c->port,
-         c->connect_timeout_ms);
+    /* Out of time at this address: the next attempt starts at the one after. */
+    bool connecting = c->state == CONN_CONNECTING;
+    char at[96]     = "";
+    if (connecting && c->addr_at < c->addr_count) {
+        dns_failed(c->host, c->port, &c->addrs[c->addr_at]);
+        if (c->addr_count > 1) {
+            char addr[INET6_ADDRSTRLEN];
+            addr_text(&c->addrs[c->addr_at], addr, sizeof(addr));
+            snprintf(at, sizeof(at), " at %s (address %u of %u)", addr, (unsigned)c->addr_at + 1,
+                     (unsigned)c->addr_count);
+        }
+    }
+    fail(c, "%s to %s:%u timed out after %ums%s", connecting ? "connect" : "TLS handshake",
+         c->host, (unsigned)c->port, c->connect_timeout_ms, at);
     if (c->cb)
         c->cb(c->ud);
 }
