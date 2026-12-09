@@ -118,8 +118,14 @@ static bool emit_pod(buf *b, const pod_entry *e, const char *type)
         return false;
     if (!put_blob(b, "annotations", e->annotations, e->ann_count))
         return false;
+    TRY(buf_puts(b, "}"));
+    /* Whether it has ended, which is the one thing in its status an agent
+     * goes by: see podcache_put. */
+    if (e->ended)
+        TRY(buf_printf(b, ",\"status\":{\"phase\":\"%s\"}",
+                       e->ended == POD_FAILED ? "Failed" : "Succeeded"));
 
-    TRY(buf_puts(b, "}}}\n"));
+    TRY(buf_puts(b, "}}\n"));
     return true;
 }
 

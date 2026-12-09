@@ -11019,6 +11019,183 @@ static void scenario_k8s_routing_on_a_label(void)
     env_done(&e);
 }
 
+/* A node's pods: `ended` that have ended, each with a directory under the pod
+ * log tree as the kubelet keeps it until the pod is deleted, then the running
+ * ones asked for -- the agent's own, UID_B, which holds the address the agent
+ * subscribes to a control plane from, and UID_A, prod/api-0, labelled
+ * app=checkout. */
+static const char *pods_of_the_node(const env *e, int ended, bool agent, bool checkout)
+{
+    static char list[8192];
+    size_t      n = (size_t)snprintf(list, sizeof(list),
+                                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"%d\"},"
+                                     "\"items\":[",
+                                     checkout ? 3 : 2);
+    for (int i = 0; i < ended; i++) {
+        char uid[40], name[16];
+        snprintf(uid, sizeof(uid), "0000000%d-0000-4000-8000-000000000000", i);
+        snprintf(name, sizeof(name), "job-%d", i);
+        free(it_make_container_dir(e->root, "batch", name, uid, "main", "0.log"));
+        n += (size_t)snprintf(list + n, sizeof(list) - n,
+                              "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"batch\",\"name\":\"%s\","
+                              "\"resourceVersion\":\"1\",\"labels\":{\"app\":\"job\"}},"
+                              "\"spec\":{\"nodeName\":\"test-node\"},"
+                              "\"status\":{\"phase\":\"%s\"}},",
+                              uid, name, i % 2 ? "Failed" : "Succeeded");
+    }
+    if (agent)
+        n += (size_t)snprintf(list + n, sizeof(list) - n,
+                              "{\"metadata\":{\"uid\":\"" UID_B "\",\"namespace\":\"logagent\","
+                              "\"name\":\"agent-0\",\"resourceVersion\":\"1\","
+                              "\"labels\":{\"app\":\"logagent\"}},"
+                              "\"spec\":{\"nodeName\":\"test-node\"},"
+                              "\"status\":{\"phase\":\"Running\",\"podIP\":\"127.0.0.1\"}},");
+    if (checkout)
+        n += (size_t)snprintf(list + n, sizeof(list) - n,
+                              "{\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\","
+                              "\"name\":\"api-0\",\"resourceVersion\":\"2\","
+                              "\"labels\":{\"app\":\"checkout\"}},"
+                              "\"spec\":{\"nodeName\":\"test-node\"},"
+                              "\"status\":{\"phase\":\"Running\",\"podIP\":\"10.0.0.9\"}},");
+    snprintf(list + n - 1, sizeof(list) - n + 1, "]}");
+    return list;
+}
+
+/* Pods that have ended stay in the apiserver for as long as nobody deletes
+ * them -- a finished Job's, for days -- and do not take the places of live
+ * ones. Counted as pods they would fill enrich.kubernetes.max_pods, and a live
+ * pod past them would be refused its labels: its lines would go where an
+ * unlabelled pod's go. */
+static void scenario_k8s_ended_pods_leave_room_for_live_ones(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, pods_of_the_node(&e, 8, false, true));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  token[PATH_MAX], rest[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    snprintf(rest, sizeof(rest), "%s/rest.out", e.root);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "    max_pods: 8\n"
+               "sinks:\n"
+               "  - { name: checkout, type: stdout, path: \"%s\" }\n"
+               "  - { name: rest, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { label: \"app=checkout\" }, sinks: [checkout] }\n"
+               "  - { match: {}, sinks: [rest] }\n",
+               port, token, e.out, rest);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    write_lines(log, 2, "a live pod");
+    CHECK(expect_lines(&e, 2, 8000));
+    it_wait_settled(e.out, 400, 3000);
+    CHECK_U64(it_count_lines(e.out), 2);
+    CHECK_U64(it_count_lines(rest), 0);
+    /* The running pod, and seven of the eight that had ended. */
+    CHECK_U64(metric_now(e.port, "logagent_k8s_pods"), 8);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
+                    const char *cp_extra);
+
+/* The same through a control plane, which keeps the ended pods -- an agent
+ * that was down while one ran and ended learns of it from nobody else -- and
+ * says which have ended: an agent not told takes them for running pods, and
+ * none of them makes way. The agent's cache is full -- its own pod and seven
+ * that have ended -- when the running one arrives, and that pod's file waits
+ * on its label meanwhile, so the lines come through only if the running pod
+ * is taken in. */
+static void scenario_cp_ended_pods_leave_room_for_live_ones(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, pods_of_the_node(&e, 7, true, false));
+    it_stub_set_watch(&api, "");
+
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel, "");
+    if (fan < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+    CHECK(it_wait_metric(tel, "logagent_cp_pods", 8, 8000));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  include:\n"
+               "    - { label: \"app=checkout\" }\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 200ms\n"
+               "    max_pods: 8\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               fan, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 8, 8000));
+    write_lines(log, 2, "a live pod");
+    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 8000));
+    CHECK_U64(it_count_lines(e.out), 0);
+
+    it_stub_set_pods(&api, pods_of_the_node(&e, 7, true, true));
+    CHECK(it_wait_metric(tel, "logagent_cp_pods", 9, 8000));
+    CHECK(expect_lines(&e, 2, 10000));
+    CHECK(it_wait_metric_below(e.port, "logagent_files_deferred", 1, 5000));
+    CHECK_U64(metric_now(e.port, "logagent_k8s_pods"), 8);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_kill(&cp);
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 /* A deleted pod's last lines go where the rest of its lines went. The
  * apiserver forgets a pod before the agent has read all it wrote -- the agent
  * was behind, or a sink was down -- and its file is still there to drain. The
@@ -23940,6 +24117,10 @@ int main(int argc, char **argv)
     test_run("k8s routing on a pod label", scenario_k8s_routing_on_a_label);
     test_run("k8s watch updates the label", scenario_k8s_watch_updates_the_label);
     test_run("k8s: a deleted pod keeps its routes", scenario_k8s_a_deleted_pod_keeps_its_routes);
+    test_run("k8s: ended pods leave room for live ones",
+             scenario_k8s_ended_pods_leave_room_for_live_ones);
+    test_run("cp: ended pods leave room for live ones",
+             scenario_cp_ended_pods_leave_room_for_live_ones);
     test_run("k8s: a pod deleted across a crash keeps its labels",
              scenario_k8s_a_pod_deleted_across_a_crash_keeps_its_labels);
     test_run("k8s unavailable degrades gracefully", scenario_k8s_unavailable_degrades);

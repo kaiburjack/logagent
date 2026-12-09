@@ -568,6 +568,159 @@ static json_value *pod_text(arena *a, const char *text)
     return json_parse_object(a, copy, len);
 }
 
+/* An ended pod, as the apiserver lists it. */
+static json_value *ended(arena *a, const char *uid, const char *name, const char *rv,
+                         const char *phase)
+{
+    char text[512];
+    snprintf(text, sizeof(text),
+             "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"batch\",\"name\":\"%s\","
+             "\"resourceVersion\":\"%s\",\"labels\":{\"app\":\"job\"}},"
+             "\"status\":{\"phase\":\"%s\"}}",
+             uid, name, rv, phase);
+    return pod_text(a, text);
+}
+
+/* A pod that has ended stays in the apiserver until somebody deletes it -- a
+ * finished Job's, for days -- and a node that runs many Jobs holds more of
+ * those than of running pods. At the ceiling a running pod takes the place of
+ * one that has ended, which is let go as a deleted pod is: kept by its UID
+ * while its files are read. Counted like running pods they would fill the
+ * cache, and a running pod past them would be refused its labels. */
+static void test_ended_pods_do_not_take_the_places_of_live_ones(void)
+{
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache *pc = fresh(false); /* sixteen */
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    podcache_set_synced(pc, true);
+    podcache_set_in_use(pc, files_read, nullptr);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+
+    g_read = true;
+    for (int i = 0; i < 16; i++) {
+        char uid[16], name[16];
+        snprintf(uid, sizeof(uid), "done-%02d", i);
+        snprintf(name, sizeof(name), "job-%02d", i);
+        CHECK(podcache_put(pc, ended(&a, uid, name, "1", i % 2 ? "Failed" : "Succeeded")));
+    }
+    CHECK_U64(podcache_count(pc), 16);
+
+    /* Two running pods find room, and every ended pod still answers by its
+     * UID: the two given up are kept while their files are read. */
+    CHECK(podcache_put(pc, pod(&a, "live-1", "prod", "api-0", "1", "{\"app\":\"api\"}", nullptr,
+                               nullptr)));
+    CHECK(podcache_put(pc, pod(&a, "live-2", "prod", "api-1", "1", "{\"app\":\"api\"}", nullptr,
+                               nullptr)));
+    CHECK_U64(podcache_count(pc), 16);
+    pod_identity live = id_of("prod", "api-0", "live-1");
+    CHECK(m.known(m.ud, &live));
+    pod_identity live2 = id_of("prod", "api-1", "live-2");
+    CHECK(m.known(m.ud, &live2));
+    unsigned answering = 0;
+    for (int i = 0; i < 16; i++) {
+        char uid[16], name[16];
+        snprintf(uid, sizeof(uid), "done-%02d", i);
+        snprintf(name, sizeof(name), "job-%02d", i);
+        pod_identity done = id_of("batch", name, uid);
+        answering += m.known(m.ud, &done);
+    }
+    CHECK_U64(answering, 16);
+
+    /* An ended pod past the ceiling is refused, as any pod is; the next word
+     * about one given up does not bring it back in. */
+    CHECK(!podcache_put(pc, ended(&a, "done-99", "job-99", "1", "Succeeded")));
+    pod_identity late = id_of("batch", "job-99", "done-99");
+    CHECK(!m.known(m.ud, &late));
+    CHECK_U64(podcache_count(pc), 16);
+
+    /* A running pod that ends keeps its place until a running one needs it. */
+    char text[512];
+    snprintf(text, sizeof(text),
+             "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":\"prod\",\"name\":\"api-0\","
+             "\"resourceVersion\":\"2\",\"labels\":{\"app\":\"api\"}},"
+             "\"status\":{\"phase\":\"Failed\"}}");
+    CHECK(podcache_put(pc, pod_text(&a, text)));
+    CHECK(m.known(m.ud, &live));
+
+    /* Once nothing reads them, the ones given up are let go; the ended pods
+     * the cache holds stay until the apiserver says they are gone. */
+    g_read = false;
+    podcache_remove(pc, "no-such-pod");
+    answering = 0;
+    for (int i = 0; i < 16; i++) {
+        char uid[16], name[16];
+        snprintf(uid, sizeof(uid), "done-%02d", i);
+        snprintf(name, sizeof(name), "job-%02d", i);
+        pod_identity done = id_of("batch", name, uid);
+        answering += m.known(m.ud, &done);
+    }
+    CHECK_U64(answering, 14);
+    CHECK(m.known(m.ud, &live));
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+static unsigned g_deletes;
+
+static void count_deletes(void *ud, podcache_op op, const pod_entry *e, const char *prev_node)
+{
+    (void)ud;
+    (void)e;
+    (void)prev_node;
+    g_deletes += op == PODCACHE_DELETE;
+}
+
+/* A control plane keeps a pod that has ended, and says so to its agents: an
+ * agent that was down while a pod ran and ended learns of it from nobody
+ * else. At its ceiling it gives an ended pod up for a running one rather than
+ * refuse the running pod its labels, and its agents are told that pod was
+ * deleted; an ended pod past the ceiling is refused, as any pod was. */
+static void test_a_control_plane_gives_up_an_ended_pod_for_a_running_one(void)
+{
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache *pc = fresh(true); /* sixteen */
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    podcache_set_synced(pc, true);
+    podcache_set_observer(pc, count_deletes, nullptr);
+    g_deletes = 0;
+
+    for (int i = 0; i < 16; i++) {
+        char uid[16], name[16];
+        snprintf(uid, sizeof(uid), "done-%02d", i);
+        snprintf(name, sizeof(name), "job-%02d", i);
+        CHECK(podcache_put(pc, pod(&a, uid, "batch", name, "1", nullptr, "node-a",
+                                   ENDED("10.0.1.1", "Succeeded"))));
+    }
+    CHECK_U64(podcache_count(pc), 16);
+    const pod_entry *first = podcache_node_first(pc, "node-a");
+    CHECK(first != nullptr && first->ended == POD_SUCCEEDED);
+    CHECK_U64(g_deletes, 0);
+
+    CHECK(podcache_put(pc, pod(&a, "live-1", "prod", "api-0", "1", nullptr, "node-a",
+                               "10.0.2.2")));
+    CHECK_U64(podcache_count(pc), 16);
+    CHECK_U64(g_deletes, 1);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    pod_identity live = id_of("prod", "api-0", "live-1");
+    CHECK(m.known(m.ud, &live));
+
+    CHECK(!podcache_put(pc, pod(&a, "done-99", "batch", "job-99", "1", nullptr, "node-a",
+                                ENDED("10.0.1.1", "Failed"))));
+    CHECK_U64(g_deletes, 1);
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
 /* What an agent writes down and takes back across a restart. Every pod --
  * one deleted and kept for its files too -- comes back deleted, answering as
  * it did, labels and annotations byte for byte; a snapshot that still has it
@@ -856,4 +1009,7 @@ void suite_podcache(void)
     test_run("podcache/deleted-pod-put-again", test_a_deleted_pod_put_again_is_a_pod_again);
     test_run("podcache/deleted-pods-kept-ceiling", test_deleted_pods_kept_have_a_ceiling);
     test_run("podcache/written-down-comes-back", test_what_is_written_down_comes_back);
+    test_run("podcache/ended-pods-leave-room", test_ended_pods_do_not_take_the_places_of_live_ones);
+    test_run("podcache/a-control-plane-gives-up-an-ended-pod",
+             test_a_control_plane_gives_up_an_ended_pod_for_a_running_one);
 }

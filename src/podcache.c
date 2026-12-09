@@ -53,6 +53,10 @@ struct podcache {
     uint32_t           deleted_count;
     uint32_t           deleted_seq;
     bool               deleted_full_warned;
+
+    /* Whether a pod that has ended may be held other than as a deleted one:
+     * set when one is put, cleared by a search that found none. */
+    bool maybe_ended;
 };
 
 /* ---------------------------------------------------------------- hashes -- */
@@ -492,6 +496,22 @@ static uint64_t rv_of(const json_value *meta)
     return strtoull(s, nullptr, 10);
 }
 
+/* Makes room in a full cache by letting go of a pod that has ended. Returns
+ * whether there was one. */
+static bool evict_ended(podcache *pc)
+{
+    if (!pc->maybe_ended)
+        return false;
+    for (uint32_t i = 0; i <= pc->mask; i++)
+        for (pod_entry **pp = &pc->buckets[i]; *pp; pp = &(*pp)->next)
+            if ((*pp)->ended && !(*pp)->deleted) {
+                entry_delete(pc, pp, *pp);
+                return true;
+            }
+    pc->maybe_ended = false;
+    return false;
+}
+
 bool podcache_put(podcache *pc, const json_value *pod)
 {
     const json_value *meta = json_object_get(pod, "metadata");
@@ -516,7 +536,20 @@ bool podcache_put(podcache *pc, const json_value *pod)
         return true;
     }
 
-    if ((!e || e->deleted) && pc->pod_count >= pc->max_pods) {
+    /* A pod that has ended stays in the apiserver until somebody deletes it
+     * -- a finished Job's, for days -- and a node that runs many Jobs can
+     * hold more of those than of running pods. At the ceiling a pod that has
+     * not ended takes the place of one that has, so the pods that can still
+     * write are the ones whose labels are known. The pod given up is let go
+     * as a deleted one is: an agent keeps it by its UID while its files are
+     * read, and a control plane's agents are told it was deleted. An ended
+     * pod past the ceiling is refused, as any pod is. */
+    jstr    phase = jstr_of(json_object_get(json_object_get(pod, "status"), "phase"));
+    pod_end ended = JSTR_IS(phase, "Succeeded") ? POD_SUCCEEDED
+                    : JSTR_IS(phase, "Failed")  ? POD_FAILED
+                                                : POD_NOT_ENDED;
+
+    if ((!e || e->deleted) && pc->pod_count >= pc->max_pods && (ended || !evict_ended(pc))) {
         /* Something is wrong upstream and growing without bound is not the
          * answer -- but not silently: a pod the cache refuses is one whose
          * labels are unknown to every filter and route, and a gauge sitting
@@ -545,8 +578,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
          * subscriber is taken to be on is whichever of the two the chain
          * reaches first. An address belongs to a pod that is still using
          * it. */
-        jstr phase = jstr_of(json_object_get(status, "phase"));
-        if (JSTR_IS(phase, "Succeeded") || JSTR_IS(phase, "Failed"))
+        if (ended)
             ip = (jstr){ nullptr, 0 };
     }
 
@@ -557,7 +589,8 @@ bool podcache_put(podcache *pc, const json_value *pod)
                               pc->keep_annotation, &ann_count, &cut);
     char    *ctrs   = pc->track_node ? flatten_names(pod, pc->max_labels, &ctr_count) : nullptr;
 
-    if (e && !e->deleted && jstr_same(ns, e->namespace_) && jstr_same(nm, e->name) &&
+    if (e && !e->deleted && e->ended == ended && jstr_same(ns, e->namespace_) &&
+        jstr_same(nm, e->name) &&
         jstr_same(node, e->node) && jstr_same(ip, e->pod_ip) &&
         blob_same(labels, label_count, e->labels, e->label_count) &&
         blob_same(anns, ann_count, e->annotations, e->ann_count) &&
@@ -651,6 +684,8 @@ bool podcache_put(podcache *pc, const json_value *pod)
     e->container_count = ctr_count;
     e->rv          = rv;
     e->seen        = true;
+    e->ended       = ended;
+    pc->maybe_ended |= ended != POD_NOT_ENDED;
 
     relink(pc, e);
 

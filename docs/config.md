@@ -353,6 +353,15 @@ directory is gone. At most `max_pods` deleted pods are kept; past that the
 longest deleted is let go, and the rest of its files is read as a pod the cache
 does not know.
 
+**A pod that has ended makes way for one that has not.** A pod whose phase is
+`Succeeded` or `Failed` -- a finished Job's -- stays in the apiserver until
+somebody deletes it, which can be days, and a node that runs many Jobs can hold
+more of those than of running pods. A cache at `max_pods` gives up an ended pod
+for one that has not ended, so the pods that can still write are the ones whose
+labels are known; the pod given up is let go as a deleted pod is, kept by its
+UID while its files are read. A control plane says which pods have ended, so
+its agents make the same choice, and tells them when it gave one up itself.
+
 The same holds across a restart or a crash. What the agent knows of its node's
 pods is written down beside the checkpoint, as `<checkpoint.path>.pods`,
 whenever it changes and at most once a second, and taken back when the agent
@@ -3383,9 +3392,10 @@ and the rest; the `buffer.*` sizes seed a sink's queue, so they are refused the 
 
 `max_pods` bounds the pod cache, and its default depends on which role the process is: an agent
 caches the pods of its own node, so 512; a control plane caches every pod in the cluster, so
-32768. It is a ceiling against a runaway rather than a budget, and a cache that reaches it says
-so once and stops taking pods — whose labels are then unknown to every filter and route, which
-is why a node-sized number on a control plane was worth not defaulting to.
+32768. It is a ceiling against a runaway rather than a budget. At the ceiling a pod that has not
+ended takes the place of one that has; a pod with no such place to take is refused, the first
+refusal is logged, and its labels are unknown to every filter and route — which is why a
+node-sized number on a control plane was worth not defaulting to.
 
 And all of `enrich.kubernetes.*` — `enabled`, `source`, `resync`, `startup_grace`,
 `max_labels_per_pod`, `max_pods`, `endpoint`, `ca_file`, `token_file`, `insecure`, `plaintext`

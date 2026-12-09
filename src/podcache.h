@@ -71,6 +71,10 @@
 
 static constexpr int PODCACHE_UID_MAX = 40;
 
+/* Whether a pod has stopped for good, and how: Succeeded and Failed are
+ * phases a pod does not leave. */
+typedef enum : uint8_t { POD_NOT_ENDED = 0, POD_SUCCEEDED, POD_FAILED } pod_end;
+
 typedef struct pod_entry {
     struct pod_entry *next;         /* chain in the by-uid table */
     struct pod_entry *next_by_name; /* chain in the by-namespace/name table */
@@ -109,6 +113,10 @@ typedef struct pod_entry {
     uint64_t rv;
 
     bool seen; /* set by a snapshot sweep; anything unseen afterwards is gone */
+
+    /* Stopped for good -- a finished Job's pod, which the apiserver keeps
+     * for as long as nobody deletes it. See podcache_put. */
+    pod_end ended;
 
     /* Deleted, and kept while something reads the pod's files: found by its
      * UID and by nothing else, and left out of podcache_count and the walk.
