@@ -379,16 +379,15 @@ static bool has_message(const env *v, const char *msg)
     return count_message(v, msg) > 0;
 }
 
-/* The shrink counter, read out of the rendered exposition rather than looked
+/* A counter's total, read out of the rendered exposition rather than looked
  * up: looking a family up is what creates it, and one created from here would
  * carry this file's help text into the agent's /metrics. Reading what is
  * exported also says the counter reaches an operator at all, which is the only
  * form of it anybody sees. Taken as a delta -- the registry is global and
  * outlives a case. */
-static uint64_t shrinks(void)
+static uint64_t rendered_total(const char *name)
 {
-    static const char name[] = "logagent_file_shrinks_total";
-    const size_t      n      = sizeof(name) - 1;
+    const size_t n = strlen(name);
 
     buf out = BUF_INIT;
     if (metrics_render(&out) != 0 || buf_putc(&out, '\0') != 0) {
@@ -412,6 +411,11 @@ static uint64_t shrinks(void)
     }
     buf_free(&out);
     return v;
+}
+
+static uint64_t shrinks(void)
+{
+    return rendered_total("logagent_file_shrinks_total");
 }
 
 /* ---------------------------------------------------- agreeing positions -- */
@@ -1346,6 +1350,56 @@ static void test_a_rotated_file_that_cannot_be_read_is_not_held(void)
     }
     CHECK_U64((uint64_t)v.n, 6);
     CHECK(has_message(&v, "late-3"));
+    env_done(&v);
+}
+
+/* A file still being written whose reads fail -- a disk answering with
+ * errors -- is tried again when it changes, and at every scan, which is what
+ * notices that it can be read again when nothing more is written to it. Not
+ * at every pass of the loop: that tried it, and said so, as often as the
+ * loop turned for whatever else, for as long as the error lasted. */
+static void test_a_live_file_that_cannot_be_read_is_tried_when_it_changes(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+
+    append_lines(v.log, "old", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(v.last_src != nullptr);
+    if (!v.last_src) {
+        env_done(&v);
+        return;
+    }
+    int fd   = v.last_src->fd;
+    int real = dup(fd);
+    CHECK(real >= 0);
+
+    /* From here the descriptor answers every read with an error, as a
+     * directory's does. */
+    int dir = open(v.pods, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dir >= 0 && dup2(dir, fd) == fd);
+    close(dir);
+
+    uint64_t before = rendered_total("logagent_read_errors_total");
+    append_lines(v.log, "new", 1, 3);
+    pump(&v);
+    uint64_t tried = rendered_total("logagent_read_errors_total") - before;
+    CHECK(tried >= 1);
+    for (int i = 0; i < 20; i++)
+        pass(&v);
+    CHECK_U64(rendered_total("logagent_read_errors_total") - before, tried);
+
+    /* It can be read again, and nothing more is written: the scan finds
+     * there is more than was read. */
+    CHECK(real >= 0 && dup2(real, fd) == fd);
+    close(real);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 6);
+    CHECK(has_message(&v, "new-3"));
     env_done(&v);
 }
 
@@ -2429,6 +2483,8 @@ void suite_watcher(void)
              test_an_unreadable_directory_holds_back_only_its_own);
     test_run("watcher/a-rotated-file-that-cannot-be-read-is-not-held",
              test_a_rotated_file_that_cannot_be_read_is_not_held);
+    test_run("watcher/a-live-file-that-cannot-be-read-is-tried-when-it-changes",
+             test_a_live_file_that_cannot_be_read_is_tried_when_it_changes);
     test_run("watcher/how-far-behind", test_how_far_behind);
     test_run("watcher/room-is-shared", test_room_is_shared);
     test_run("watcher/a-stop-leaves-a-half-read-rotation-whole",

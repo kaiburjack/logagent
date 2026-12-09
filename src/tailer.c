@@ -43,7 +43,8 @@ bool tailer_init(tailer *t, size_t read_chunk, size_t max_line_bytes, size_t max
         metrics_definev("logagent_file_truncations_total", METRIC_COUNTER,
                         "Times a tracked file shrank and reading restarted.", KEYS, SOURCE_LABEL_COUNT);
     t->fam[TM_READ_ERRORS] = metrics_definev("logagent_read_errors_total", METRIC_COUNTER,
-                                             "Failed read(2) calls.", KEYS, SOURCE_LABEL_COUNT);
+                                             "Reads of a log file that failed.", KEYS,
+                                             SOURCE_LABEL_COUNT);
     t->fam[TM_JOINED] =
         metrics_definev("logagent_multiline_joined_total", METRIC_COUNTER,
                         "Records assembled from more than one line.", KEYS, SOURCE_LABEL_COUNT);
@@ -1000,25 +1001,36 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            log_warn("read failed on %s: %s", src->path, strerror(errno));
             metric_inc(tm(t, src, TM_READ_ERRORS));
+            /* As far as this descriptor goes, this is the end. A file that
+             * is still being written is asked again when it next changes,
+             * and at every scan, which notices it has more than was read
+             * when nothing more is written to it -- not at every pass of
+             * the loop, which asked as often as the loop turned and said so
+             * every time. Said once, until a read works.
+             *
+             * One that has been rotated away never changes again: left
+             * unread and not at its end it is held open, its bytes on disk,
+             * for the life of the process. It is closed at the position it
+             * was read to, and a file that is still on the node then is
+             * found by a later scan and read on from there. An earlier
+             * instance's file never changes again either, once the next has
+             * started; its end is where the next one's reading waits for it,
+             * and this is that end. */
             src->maybe_more = false;
-            /* A file that is still being written is asked again when it
-             * next changes. One that has been rotated away never changes
-             * again: left as it is it is neither read nor at its end, and
-             * is held open, its bytes on disk, for the life of the process.
-             * This is its end as far as this descriptor goes. It is closed
-             * at the position it was read to, and a file that is still on
-             * the node then is found by a later scan and read on from
-             * there. An earlier instance's file never changes again either,
-             * once the next has started; its end is where the next one's
-             * reading waits for it, and this is that end. */
-            if (src->retired || src->superseded) {
+            src->eof        = true;
+            if (src->retired || src->superseded)
                 log_error("%s cannot be read to its end (%s); stopping at offset %llu",
                           src->path, strerror(errno), (unsigned long long)src->read_offset);
-                src->eof = true;
-            }
+            else if (!src->read_failed)
+                log_warn("read failed on %s: %s; trying again when it changes, and at every scan",
+                         src->path, strerror(errno));
+            src->read_failed = true;
             return consumed;
+        }
+        if (src->read_failed) {
+            log_info("%s can be read again", src->path);
+            src->read_failed = false;
         }
         if (n > 0)
             t->chunk_read = true;

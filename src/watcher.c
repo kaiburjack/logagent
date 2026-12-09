@@ -616,9 +616,12 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
          * means max_user_watches, and whenever the watch was dropped
          * underneath us. Re-arm it here, and let the scan interval be the
          * polling fallback until it takes: comparing the fresh size against
-         * what has been read is exactly the question IN_MODIFY answers. */
-        if (existing->wd < 0 && existing->fd >= 0) {
-            existing->wd = add_file_watch(w, existing);
+         * what has been read is exactly the question IN_MODIFY answers. It is
+         * the fallback, too, for a file whose last read failed, which may be
+         * readable again with nothing more written to it. */
+        if (existing->fd >= 0 && (existing->wd < 0 || existing->read_failed)) {
+            if (existing->wd < 0)
+                existing->wd = add_file_watch(w, existing);
             if ((uint64_t)st->st_size > existing->read_offset) {
                 existing->maybe_more = true;
                 existing->eof        = false;

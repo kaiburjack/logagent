@@ -247,6 +247,7 @@ struct source {
      * from its start. */
     uint8_t  guard[SOURCE_GUARD];
     uint8_t  guard_len;
+    bool     read_failed; /* the last read failed; see tailer_pump */
     bool     maybe_more; /* inotify or a short read says there may be more */
     bool     retired;    /* path no longer resolves here: drain, then close */
     bool     eof;        /* drained to end of file */
