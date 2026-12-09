@@ -101,6 +101,7 @@ spec:
               containerPort: {{ .Values.telemetry.port }}
               protocol: TCP
           {{- with .Values.startupProbe }}
+          {{- include "logagent.checkStartupProbe" (dict "probe" . "root" $) }}
           startupProbe:
             {{- toYaml . | nindent 12 }}
           {{- end }}

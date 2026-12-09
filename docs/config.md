@@ -785,7 +785,10 @@ what `enrich.kubernetes.startup_grace` is for: the agent waits briefly for the
 first pod list before reading anything, so a container's first records are not
 labelled `app="unknown"` and stranded in a stream that never merges with the
 right one. The wait is bounded and never fatal -- if the apiserver is slow or
-absent the agent starts anyway.
+absent the agent starts anyway. It counts toward the agent's start: `/readyz`
+answers once the wait and the first scan of the node are over, so a startup
+probe on it has to allow more than the grace. The chart's allows two minutes,
+and refuses one shorter than the grace and thirty seconds.
 
 Everything else goes to **structured metadata**, which is indexed but not part
 of the stream identity: the identity facts `labels` left out, the fields lifted

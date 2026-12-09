@@ -152,6 +152,21 @@ app.kubernetes.io/version: {{ $tag | quote }}
 {{- end }}
 {{- end }}
 
+{{/* Refuses an agent startup probe that its first start can outlast: Ready comes after the wait
+for the first pod list (enrich.kubernetes.startup_grace) and the first scan of the node, given
+thirty seconds here, and a start the probe gives up on is killed and waits as long again. */}}
+{{- define "logagent.checkStartupProbe" -}}
+{{- $c := .root.Values.config | default dict }}
+{{- if ne (toString (dig "enrich" "kubernetes" "enabled" true $c)) "false" }}
+{{- $graceSet := dig "enrich" "kubernetes" "startup_grace" "2s" $c }}
+{{- $grace := include "logagent.ms" $graceSet }}
+{{- $budget := mul (int64 (.probe.periodSeconds | default 10)) (int64 (.probe.failureThreshold | default 3)) }}
+{{- if and $grace (lt (mul $budget 1000) (add (int64 $grace) 30000)) }}
+{{- fail (printf "startupProbe allows %ds, and an agent's first start can take config.enrich.kubernetes.startup_grace (%s) and a scan of its node before it is ready: raise startupProbe.failureThreshold" $budget (toString $graceSet)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
 {{/* "true" when the agents ask the apiserver for pod metadata themselves */}}
 {{- define "logagent.agentsReadPods" -}}
 {{- $on := dig "enrich" "kubernetes" "enabled" true (.Values.config | default dict) }}

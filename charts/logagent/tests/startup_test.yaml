@@ -1,0 +1,37 @@
+suite: the first start, which the startup probe has to outlast
+templates:
+  - daemonset.yaml
+release:
+  name: rel
+  namespace: ns
+# Ready comes after the wait for the first pod list and the first scan of the
+# node, and a start the startup probe gives up on is killed and started again,
+# which waits as long: a crash loop that reads nothing while the kubelet
+# rotates the files away.
+tests:
+  - it: lets the first start take the longest startup grace and a scan
+    set:
+      config.enrich.kubernetes.startup_grace: 60s
+    asserts:
+      - notFailedTemplate: {}
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.periodSeconds', value: 1}
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.failureThreshold', value: 120}
+  - it: refuses a startup probe the first start can outlast
+    set:
+      config.enrich.kubernetes.startup_grace: 60s
+      startupProbe.failureThreshold: 60
+    asserts:
+      - failedTemplate: {errorPattern: "startupProbe allows 60s"}
+  - it: takes a startup probe that outlasts the first start
+    set:
+      config.enrich.kubernetes.startup_grace: 20s
+      startupProbe.failureThreshold: 60
+    asserts:
+      - notFailedTemplate: {}
+  - it: has no grace to outlast when the agents read no pod metadata
+    set:
+      config.enrich.kubernetes.enabled: false
+      config.enrich.kubernetes.startup_grace: 60s
+      startupProbe.failureThreshold: 40
+    asserts:
+      - notFailedTemplate: {}

@@ -248,7 +248,7 @@ Kubernetes: `>=1.30.0-0`
 | serviceMonitor.metricRelabelings | list | `[]` | Relabelings of the samples |
 | serviceMonitor.relabelings | list | `[]` | Relabelings of the targets |
 | serviceMonitor.scrapeTimeout | string | `"10s"` | Scrape timeout |
-| startupProbe | object | `{"failureThreshold":60,"httpGet":{"path":"/readyz","port":"telemetry"},"periodSeconds":1}` | Startup probe: every second until the first success, so Ready follows startup within a second instead of a probe period later |
+| startupProbe | object | `{"failureThreshold":120,"httpGet":{"path":"/readyz","port":"telemetry"},"periodSeconds":1}` | Startup probe: every second until the first success, so Ready follows startup within a second instead of a probe period later. Two minutes: an agent is ready once it has waited for the first pod list (`config.enrich.kubernetes.startup_grace`, at most 60s) and scanned its node, and one killed before that waits as long again on the next start. The chart refuses a probe shorter than the grace and thirty seconds. |
 | telemetry.port | int | `9550` | Port of the telemetry listener: `/metrics`, `/healthz`, `/readyz` |
 | terminationGracePeriodSeconds | int | `30` | Grace period on shutdown. The agent drains its sinks for `config.shutdown.drain_timeout` (default 5s) first; the chart refuses a grace period that is not longer. |
 | test.image.pullPolicy | string | `"IfNotPresent"` | Its pull policy |
