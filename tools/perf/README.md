@@ -107,6 +107,15 @@ Build, unit suite plain, under ASan, as static arm64 and as amd64 under the
 emulator, the analyzers, the fuzz replay, and the integration suite against the
 glibc and the static musl agent; one line a pass.
 
+## coverage.sh -- what the tests run (builder)
+
+`coverage.sh [itest filter]` -- clang's source-based coverage of `src/` over
+the unit suite and the integration suite, every agent and control plane the
+scenarios start counted as it runs, a SIGKILL included. `data/coverage/`:
+`summary.txt` per file, `uncovered.txt` (`coverage-uncovered.py`) the
+functions no test entered and the lines no test ran, `html/`. Run is not
+checked: `drills/mutate-*.sh` are for what the tests assert.
+
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.
