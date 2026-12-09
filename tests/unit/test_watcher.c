@@ -1486,6 +1486,7 @@ static void test_deleted_files_past_the_budget_are_let_go(void)
     pump(&v);
 
     uint64_t abandoned = counter_now("logagent_deleted_bytes_abandoned_total");
+    watcher_checkpoint(v.w);
     watcher_sample_gauges(v.w);
     CHECK(counter_now("logagent_deleted_bytes_abandoned_total") > abandoned);
     /* The oldest went, the second is what is held. */
@@ -1495,16 +1496,68 @@ static void test_deleted_files_past_the_budget_are_let_go(void)
 
     /* Under the budget nothing more goes. */
     abandoned = counter_now("logagent_deleted_bytes_abandoned_total");
-    watcher_sample_gauges(v.w);
+    watcher_checkpoint(v.w);
     CHECK_U64(counter_now("logagent_deleted_bytes_abandoned_total"), abandoned);
 
     /* A smaller budget on a reload holds from the next look. */
     v.max_deleted_bytes  = 8 * 1024;
     watcher_config fewer = env_cfg(&v, false);
     watcher_reconfigure(v.w, &fewer);
+    watcher_checkpoint(v.w);
     watcher_sample_gauges(v.w);
     CHECK_U64(gauge_now("logagent_deleted_bytes_held"), 0);
     CHECK_U64((uint64_t)open_fds(), (uint64_t)with_all_open - 2);
+    env_done(&v);
+}
+
+/* The budget holds whether or not anything reads the metrics: a node whose
+ * sink is down for hours may well have its scraper down too, or none, and
+ * the files held open fill its disk all the same. The checkpoint pass --
+ * the one that comes round on the agent's own timer -- is what lets go. */
+static void test_the_deleted_budget_holds_unscraped(void)
+{
+    env v;
+    env_init(&v);
+    v.track             = true;
+    v.hold              = true;
+    v.room              = 2;
+    v.linger_ms         = 1;
+    v.max_deleted_bytes = 16 * 1024;
+
+    char second[320];
+    make_log(&v, "second", second, sizeof(second));
+    char line[1100];
+    memset(line, 'x', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\0';
+    append_lines(v.log, line, 1, 30); /* 33 KB, and the older */
+    usleep(30 * 1000);
+    append_lines(second, line, 1, 10); /* 11 KB */
+    env_open(&v, false);
+    watcher_set_room(v.w, room_left, &v);
+    pump(&v);
+    int with_all_open = open_fds();
+
+    const char *files[] = { v.log, second };
+    char        rotated[400];
+    for (size_t f = 0; f < 2; f++) {
+        snprintf(rotated, sizeof(rotated), "%s.20260821-120000", files[f]);
+        CHECK(rename(files[f], rotated) == 0);
+        CHECK(unlink(rotated) == 0);
+    }
+    watcher_scan(v.w);
+    pump(&v);
+
+    uint64_t abandoned = counter_now("logagent_deleted_bytes_abandoned_total");
+    watcher_checkpoint(v.w);
+    CHECK(counter_now("logagent_deleted_bytes_abandoned_total") > abandoned);
+    CHECK_U64((uint64_t)open_fds(), (uint64_t)with_all_open - 1);
+
+    /* And reading the gauge lets nothing more go: it is a reading. */
+    abandoned = counter_now("logagent_deleted_bytes_abandoned_total");
+    watcher_sample_gauges(v.w);
+    CHECK_U64(counter_now("logagent_deleted_bytes_abandoned_total"), abandoned);
+    CHECK(gauge_now("logagent_deleted_bytes_held") > 8 * 1024);
+    CHECK(gauge_now("logagent_deleted_bytes_held") < 12 * 1024);
     env_done(&v);
 }
 
@@ -2253,6 +2306,7 @@ void suite_watcher(void)
              test_a_gone_containers_series_are_retired);
     test_run("watcher/deleted-files-past-the-budget-are-let-go",
              test_deleted_files_past_the_budget_are_let_go);
+    test_run("watcher/the-deleted-budget-holds-unscraped", test_the_deleted_budget_holds_unscraped);
     test_run("watcher/rotation-from-before-the-first-start",
              test_a_rotation_from_before_the_first_start_stays_unread);
     test_run("watcher/filtered-containers-rotation-is-not-drained",

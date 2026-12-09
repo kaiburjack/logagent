@@ -2142,8 +2142,13 @@ void watcher_reconfigure(watcher *w, const watcher_config *cfg)
     }
 }
 
+static void deleted_within_budget(watcher *w);
+
 void watcher_checkpoint(watcher *w)
 {
+    /* First, so that a file let go has its position settled by the same
+     * pass (see checkpoint_source()). */
+    deleted_within_budget(w);
     for (uint32_t i = 0; i < w->count; i++) {
         checkpoint_source(w, w->sources[i]);
         /* The one place every file is visited on a timer, so it is also
@@ -2223,13 +2228,23 @@ static void let_go(watcher *w, source *src, uint64_t size)
     src->fd = -1;
 }
 
-/* The bytes of deleted files held open once the oldest past the budget --
- * the earliest born, whose lines are furthest behind -- have been let go. */
-static uint64_t deleted_within_budget(watcher *w)
+/* The bytes of deleted files held open. */
+static uint64_t deleted_held(const watcher *w)
 {
     uint64_t held = 0;
     for (uint32_t i = 0; i < w->count; i++)
         held += deleted_size(w->sources[i]);
+    return held;
+}
+
+/* Lets go of the oldest deleted files past the budget -- the earliest born,
+ * whose lines are furthest behind -- until what is held fits. On the
+ * checkpoint's timer rather than on a reading of the gauge: what the budget
+ * guards is the node's disk, which fills whether or not anything scrapes,
+ * and an outage long enough to need it can take the scraper down too. */
+static void deleted_within_budget(watcher *w)
+{
+    uint64_t held = deleted_held(w);
     while (w->cfg.max_deleted_bytes && held > w->cfg.max_deleted_bytes) {
         source  *oldest = nullptr;
         uint64_t size   = 0;
@@ -2245,13 +2260,12 @@ static uint64_t deleted_within_budget(watcher *w)
         let_go(w, oldest, size);
         held -= size;
     }
-    return held;
 }
 
 void watcher_sample_gauges(watcher *w)
 {
     metric_set(w->m.unread_bytes, watcher_unread_bytes(w));
-    metric_set(w->m.deleted_held, deleted_within_budget(w));
+    metric_set(w->m.deleted_held, deleted_held(w));
     uint32_t held = 0;
     for (uint32_t i = 0; i < w->count; i++)
         held += w->sources[i]->retired && w->sources[i]->fd >= 0;

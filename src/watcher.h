@@ -121,7 +121,8 @@ bool watcher_work(void *ud);
  * structural change. */
 void watcher_scan(watcher *w);
 
-/* Copies every source's safe offset into the checkpoint and writes it. */
+/* Lets go of the deleted files held past input.max_deleted_bytes, then copies
+ * every source's safe offset into the checkpoint and writes it. */
 void watcher_checkpoint(watcher *w);
 
 /* Emits any half-assembled entries -- CRI partials and open multiline groups.
@@ -179,10 +180,8 @@ uint32_t watcher_source_count(const watcher *w);
  * routed nowhere -- do not count: nobody is behind on those. */
 uint64_t watcher_unread_bytes(const watcher *w);
 
-/* Sets the gauges the watcher keeps by looking rather than by counting.
- * Called once a second with everybody else's. */
-/* Sets the watcher's gauges, once a second -- and, having looked at what is
- * held, lets go of the deleted files past max_deleted_bytes. */
+/* Sets the gauges the watcher keeps by looking rather than by counting, when
+ * /metrics is read. A reading only: nothing it looks at changes. */
 void watcher_sample_gauges(watcher *w);
 
 /* Retires the metric series of workloads none of this node's files carry any

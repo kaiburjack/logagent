@@ -2358,6 +2358,19 @@ static size_t lines_saying(const env *e, const char *what)
     return n;
 }
 
+/* Waits for the agent to say something, reading only its log: a scenario
+ * about what the agent does with nobody asking must not ask. */
+static bool wait_said(const env *e, const char *what, int timeout_ms)
+{
+    for (int waited = 0;; waited += 50) {
+        if (lines_saying(e, what) > 0)
+            return true;
+        if (waited >= timeout_ms)
+            return false;
+        it_sleep_ms(50);
+    }
+}
+
 static bool agent_said(const env *e, const char *one, const char *other)
 {
     it_lines l    = it_read_lines(e->errlog);
@@ -2625,7 +2638,9 @@ static void scenario_loki_says_what_a_refusal_means(void)
 /* A sink that says nothing holds a file the kubelet has deleted for as long
  * as it says nothing, and the file keeps its bytes on the node's disk. Past
  * input.max_deleted_bytes the agent lets it go: the bytes it had not read
- * are counted, the gauge of what is held falls back, and it says so. */
+ * are counted, the gauge of what is held falls back, and it says so -- on
+ * its own clock, the checkpoint's, with nothing reading its metrics: the
+ * outage that fills a disk can take the scraper with it. */
 static void scenario_a_deleted_file_past_the_budget_is_let_go(void)
 {
     env e;
@@ -2645,6 +2660,7 @@ static void scenario_a_deleted_file_past_the_budget_is_let_go(void)
                "  start_position: beginning\n"
                "  scan_interval: 200ms\n"
                "  max_deleted_bytes: 64KB\n"
+               "checkpoint: { interval: 500ms }\n"
                "sinks:\n"
                "  - name: loki\n"
                "    type: loki\n"
@@ -2663,6 +2679,7 @@ static void scenario_a_deleted_file_past_the_budget_is_let_go(void)
     CHECK(rename(log, rotated) == 0);
     CHECK(unlink(rotated) == 0);
 
+    CHECK(wait_said(&e, "deleted with", 5000));
     CHECK(it_wait_metric(e.port, "logagent_deleted_bytes_abandoned_total", 64 * 1024, 10000));
     CHECK(it_wait_metric_below(e.port, "logagent_deleted_bytes_held", 1, 5000));
     CHECK_U64(lines_saying(&e, "deleted with"), 1);

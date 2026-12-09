@@ -2674,9 +2674,10 @@ nobody is reading when it matters:
   removed.
 - `logagent_deleted_bytes_abandoned_total` -- what was let go of those files
   unread. `input.max_deleted_bytes` (1GB by default) is the most the deleted
-  files held open may come to; past it the oldest of them, whose lines are
-  furthest behind, is closed with whatever was not read of it, and the agent
-  says so at `warn`. Through an outage of hours that is the choice between
+  files held open may come to; past it, at the next checkpoint
+  (`checkpoint.interval`), the oldest of them, whose lines are furthest
+  behind, is closed with whatever was not read of it, and the agent says so at
+  `warn`. Through an outage of hours that is the choice between
   the oldest logs and the node's disk: a node in disk pressure evicts pods,
   the agent among them, and loses the backlog anyway. `0` keeps them all.
 - `logagent_k8s_metadata_cut_total` -- labels and annotations left out of a
