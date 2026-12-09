@@ -75,6 +75,14 @@ void sandbox_policy_from_config(sandbox_policy *p, const config *c, const char *
 
 void sandbox_policy_free(sandbox_policy *p);
 
+/* Whether a policy already grants what using `file` needs: reading it again
+ * at any later time (SANDBOX_READ, as sandbox_policy_add_file would add it),
+ * or creating and writing it (SANDBOX_WRITE, on the directory it is named
+ * in). For a reload, which can only use what the policy in force allows:
+ * Landlock rules narrow and never widen. Judged by the names, the way the
+ * rules were made. */
+bool sandbox_policy_covers(const sandbox_policy *p, const char *file, uint32_t access);
+
 typedef struct {
     int  landlock_abi;        /* the ABI enforced; 0 without Landlock */
     int  landlock_kernel_abi; /* what the kernel reported */

@@ -95,6 +95,7 @@ static void test_every_reason_is_exposed_from_the_start(void)
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"unencodable\"} 0\n"));
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"unwritable\"} 0\n"));
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"shutdown\"} 0\n"));
+    CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"removed\"} 0\n"));
     /* And no series without a reason: the family has two labels, always. */
     CHECK(!contains(text, "logagent_sink_dropped_total{sink=\"loki\"}"));
 
@@ -1170,6 +1171,121 @@ static void test_a_record_keeps_its_plain_mark(void)
     teardown();
 }
 
+/* Two sinks of one name, as a reload leaves them: the one taken out of
+ * service with room for `from_cap`, the one that took its place with
+ * `to_cap`. */
+static void two_of_a_name(sink *from, sink *to, uint32_t from_cap, uint32_t to_cap)
+{
+    memset(from, 0, sizeof(*from));
+    memset(to, 0, sizeof(*to));
+    CHECK(sink_init(from, "l", &inert, from_cap, 1u << 20));
+    CHECK(sink_init(to, "l", &inert, to_cap, 1u << 20));
+}
+
+/* A sink a reload replaced hands the new one its queue, oldest first and as
+ * far as the new one has room. What does not fit stays with the old one,
+ * which delivers it under the old settings; and nothing is counted twice:
+ * it was submitted under the name once. */
+static void test_a_queue_is_passed_as_far_as_there_is_room(void)
+{
+    setup();
+    sink from, to;
+    two_of_a_name(&from, &to, 16, 4);
+    uint32_t room = rqueue_room(&to.q);
+    CHECK(room >= 1 && room < 15);
+
+    record *r[16] = { nullptr };
+    for (uint32_t i = 0; i < room + 2; i++) {
+        r[i] = make_record(10 * (i + 1));
+        CHECK(r[i] != nullptr && sink_submit(&from, r[i]));
+    }
+    CHECK_U64(sink_pass_queue(&from, &to), room);
+    CHECK_U64(rqueue_len(&to.q), room);
+    CHECK(rqueue_peek(&to.q) == r[0]);
+    CHECK_U64(rqueue_len(&from.q), 2);
+    CHECK(rqueue_peek(&from.q) == r[room]);
+    /* Passing again moves nothing: the new one is full. */
+    CHECK_U64(sink_pass_queue(&from, &to), 0);
+
+    const char *text = render();
+    CHECK(contains(text, "logagent_sink_submitted_total{sink=\"l\",level=\"unknown\"} "));
+    char want[128];
+    snprintf(want, sizeof(want),
+             "logagent_sink_submitted_total{sink=\"l\",level=\"unknown\"} %u\n", room + 2);
+    CHECK(contains(text, want));
+
+    sink_destroy(&from);
+    sink_destroy(&to);
+    CHECK_U64(g_src->safe_offset, 0);
+    teardown();
+}
+
+/* What a sink that is taken down does with what it holds, in flight or
+ * queued: handed to the sink of its name while that has room; past that,
+ * settled -- counted as dropped for "removed" -- when it is let go of, so the
+ * file's position moves on once the handed ones are delivered too; and with
+ * nowhere to go and no letting go -- at shutdown -- abandoned: not settled,
+ * and read again by the next start. */
+static void test_put_down_hands_then_settles_or_abandons(void)
+{
+    setup();
+    sink from, to;
+    two_of_a_name(&from, &to, 16, 4);
+    uint32_t room = rqueue_room(&to.q);
+
+    record *r[16] = { nullptr };
+    uint32_t n    = room + 2;
+    for (uint32_t i = 0; i < n; i++) {
+        r[i] = make_record(10 * (i + 1));
+        CHECK(r[i] != nullptr);
+    }
+    from.leaving.to     = &to;
+    from.leaving.settle = true;
+    sink_put_down(&from, r, n, "in flight");
+    CHECK_U64(rqueue_len(&to.q), room);
+    CHECK(rqueue_peek(&to.q) == r[0]);
+    /* Two settled, behind the handed ones: the position waits for those. */
+    CHECK_U64(g_src->safe_offset, 0);
+    const char *text = render();
+    CHECK(contains(text, "logagent_sink_dropped_total{sink=\"l\",reason=\"removed\"} 2\n"));
+    CHECK(contains(text, "logagent_sink_dropped_total{sink=\"l\",reason=\"shutdown\"} 0\n"));
+
+    /* The new sink delivers what it was handed, and the position moves past
+     * all of them. */
+    for (record *x = rqueue_pop(&to.q); x; x = rqueue_pop(&to.q))
+        record_release(x);
+    CHECK_U64(g_src->safe_offset, 10ull * n);
+    CHECK_U64(source_inflight(g_src), 0);
+
+    /* Queued ones go the same way when the sink is torn down. */
+    record *q[3];
+    for (unsigned i = 0; i < 3; i++) {
+        q[i] = make_record(10ull * (n + 1 + i));
+        CHECK(q[i] != nullptr && sink_submit(&from, q[i]));
+    }
+    sink_destroy(&from);
+    CHECK_U64(rqueue_len(&to.q), 3 < room ? 3 : room);
+    text = render();
+    char want[128];
+    snprintf(want, sizeof(want),
+             "logagent_sink_dropped_total{sink=\"l\",reason=\"removed\"} %u\n",
+             2 + (3 > room ? 3 - room : 0));
+    CHECK(contains(text, want));
+    for (record *x = rqueue_pop(&to.q); x; x = rqueue_pop(&to.q))
+        record_release(x);
+    CHECK_U64(g_src->safe_offset, 10ull * (n + 3));
+
+    /* At shutdown nothing is handed or settled: abandoned, the position
+     * stays where it was and the next start reads them again. */
+    record *last = make_record(10ull * (n + 4));
+    CHECK(last != nullptr && sink_submit(&to, last));
+    sink_destroy(&to);
+    CHECK_U64(g_src->safe_offset, 10ull * (n + 3));
+    text = render();
+    CHECK(contains(text, "logagent_sink_dropped_total{sink=\"l\",reason=\"shutdown\"} 1\n"));
+    teardown();
+}
+
 void suite_sink(void)
 {
     test_run("sink/teardown-does-not-acknowledge", test_teardown_does_not_acknowledge);
@@ -1192,6 +1308,10 @@ void suite_sink(void)
     test_run("sink/drop-counted-under-its-reason", test_a_drop_is_counted_under_its_reason);
     test_run("sink/reasons-are-per-sink", test_reasons_are_per_sink);
     test_run("sink/teardown-counts-shutdown", test_records_queued_at_teardown_count_as_shutdown);
+    test_run("sink/a-queue-is-passed-as-far-as-there-is-room",
+             test_a_queue_is_passed_as_far_as_there_is_room);
+    test_run("sink/put-down-hands-then-settles-or-abandons",
+             test_put_down_hands_then_settles_or_abandons);
     test_run("sink/rest-counted-from-the-first-empty-tick",
              test_rest_is_counted_from_the_first_empty_tick);
     buf_free(&g_rendered);

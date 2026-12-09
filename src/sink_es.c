@@ -1461,14 +1461,7 @@ static void es_destroy(sink *s)
 {
     es_sink *es = (es_sink *)s;
 
-    if (es->rec_count)
-        log_warn("sink %s: abandoning %u document(s) that were in flight", s->name,
-                 es->rec_count);
-    /* Abandoned, not released: these reached nothing, and releasing a
-     * record is acknowledging it -- the position would move past lines
-     * nobody has. */
-    for (uint32_t i = 0; i < es->rec_count; i++)
-        record_abandon(es->recs[i]);
+    sink_put_down(s, es->recs, es->rec_count, "in flight");
     es->rec_count = 0;
 
     if (es->timer)

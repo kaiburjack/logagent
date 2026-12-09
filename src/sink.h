@@ -42,6 +42,11 @@ typedef enum {
     /* Still queued when the sink was torn down. Not acknowledged, so not
      * checkpointed: the next start reads these lines again. */
     SINK_DROP_SHUTDOWN,
+    /* Held by a sink a reload removed, or replaced with one that had no room
+     * for them, whose destination then took nothing for
+     * shutdown.drain_timeout: settled undelivered, so that the files they
+     * came from are not held up behind a sink that is gone. */
+    SINK_DROP_REMOVED,
     SINK_DROP_REASONS
 } sink_drop_reason;
 
@@ -128,6 +133,20 @@ struct sink {
         uint32_t pushes;
         uint64_t records;
     } refused;
+
+    /* What becomes of the records it still holds when it is torn down: see
+     * sink_put_down(). Set by whoever tears it down; zero is abandoning
+     * them, which is what a shutdown does. */
+    struct {
+        /* The sink that took this one's place under its name, which takes
+         * what it has room for. */
+        sink *to;
+        /* What it has no room for, or all of it without one, is settled and
+         * counted as dropped (removed) rather than abandoned: for a running
+         * agent, where a record abandoned is a position that never moves
+         * again. */
+        bool settle;
+    } leaving;
 };
 
 /* A sink keeps room for its next batch -- twice the size of the last one --
@@ -272,7 +291,27 @@ bool sink_holds_aside(const sink *s);
  * cannot make the agent tail its own output -- which with any file sink is an
  * unbounded feedback loop, not merely duplicate data. */
 int sink_local_fd(const sink *s);
+
+/* Tears the sink down. What it still holds -- queued, or in hand -- goes as
+ * s->leaving says: to the sink that took its place while that has room,
+ * else settled and counted as removed when leaving.settle is set, else
+ * abandoned, so that the next start reads those lines again. */
 void sink_destroy(sink *s);
+
+/* Moves what `from` has queued into `to`'s queue, oldest first, as far as
+ * `to` has room: for a sink a reload replaced, so that the new settings take
+ * what the old sink had not yet started on. Returns how many moved. */
+uint32_t sink_pass_queue(sink *from, sink *to);
+
+/* Sets the queue and delay gauges to zero: for a sink that is gone, whose
+ * series stay until they are swept and must not go on saying it holds
+ * something. */
+void sink_zero_gauges(sink *s);
+
+/* The same for `n` records a sink holds outside its queue, for its destroy:
+ * `where` is where they were -- "in flight", "set aside" -- for the line
+ * that says what became of them. */
+void sink_put_down(sink *s, record *const *recs, uint32_t n, const char *where);
 void sink_sample_gauges(sink *s, uint64_t now_ms);
 
 /* Concrete sinks. */

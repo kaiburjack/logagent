@@ -10794,11 +10794,10 @@ static void scenario_a_dribbling_peer_does_not_hold_its_slot(void)
 
 /* -------------------------------------------------------------- reload -- */
 
-/* Sinks cannot be added to a running agent: a sink is an open file or a
- * connection with a batch part-way through it, and the routing table refers to
- * them by index. The reload is refused, by name, and the agent carries on with
- * what it had. */
-static void scenario_reload_refuses_a_new_sink(void)
+/* A sink can be added to a running agent: a reload makes it, and the lines
+ * that come after go to it as the new routes say. What came before stays
+ * where it went -- the new sink is not sent the past. */
+static void scenario_reload_adds_a_sink(void)
 {
     env e;
     env_init(&e);
@@ -10830,23 +10829,605 @@ static void scenario_reload_refuses_a_new_sink(void)
                "  - { match: {}, sinks: [a, b] }\n",
                e.out, second);
     it_signal(&e.proc, SIGHUP);
-    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
 
-    /* Still running, still delivering, and the sink that does not exist has
-     * not been conjured into existence. */
-    write_lines(log, 2, "after the refusal");
+    write_lines(log, 2, "after the reload");
     CHECK(it_wait_lines(e.out, 4, 6000));
-    CHECK_U64(it_count_lines(second), 0);
+    CHECK(it_wait_lines(second, 2, 6000));
+    it_wait_settled(second, 300, 2000);
+    it_lines l = it_read_lines(second);
+    CHECK_U64(l.count, 2);
+    CHECK_U64(count_message(&l, "after the reload"), 2);
+    it_free_lines(&l);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"b\"}", 2, 3000));
 
     env_stop(&e);
     free(log);
     env_done(&e);
 }
 
-/* Nor can a sink's settings change under it. What matters is that this is
- * refused out loud rather than accepted and ignored: a batch_bytes that looks
- * applied but is not is worse than one that was rejected. */
-static void scenario_reload_refuses_a_sink_setting(void)
+/* A sink whose settings a reload changes is made anew under them. The old one
+ * hands the new one its queue, finishes what it has in hand -- nothing, here
+ * -- and then closes its connection: the agent closes it, not the server. The
+ * new one carries on under the same name. */
+static void scenario_reload_remakes_a_changed_sink(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    it_stub_keep_conns(&stub, 60000, false);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    batch_bytes: 1MB\n");
+    g_agent_level = "info";
+    env_start_config(&e);
+    g_agent_level = "warn";
+
+    write_lines(log, 2, "before");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 8000));
+
+    loki_config(&e, port, "    batch_bytes: 2MB\n");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    CHECK(wait_said(&e, "sink loki: batch_bytes changed", 3000));
+    CHECK(wait_said(&e, "sink loki: delivered what it held; closed", 3000));
+    wait_kept_closed(&stub, 3000);
+    CHECK_U64(it_stub_client_closed(&stub), 1);
+    CHECK_U64(it_stub_server_closed(&stub), 0);
+
+    write_lines(log, 2, "after");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 4, 8000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* Every push a Loki stub kept, decoded and one after another, for the caller
+ * to free: each line is in it as it was written, once per entry. The
+ * protobuf's zero bytes are made spaces, so that it is one string to search. */
+static char *loki_kept_plain(const it_stub *s)
+{
+    buf all = BUF_INIT;
+    for (unsigned n = 0;; n++) {
+        size_t len  = 0;
+        char  *body = it_stub_kept_body(s, n, &len);
+        if (!body)
+            break;
+        buf  plain = BUF_INIT;
+        bool ok    = snappy_ref_uncompress(body, len, &plain);
+        free(body);
+        CHECK(ok);
+        for (size_t i = 0; ok && i < plain.len; i++)
+            if (plain.p[i] == '\0')
+                plain.p[i] = ' ';
+        if (ok)
+            MUST_OK(buf_append(&all, plain.p, plain.len));
+        buf_free(&plain);
+    }
+    MUST_OK(buf_putc(&all, '\0'));
+    return all.p;
+}
+
+/* The configuration both of these start from: a file sink that stays and a
+ * Loki sink that a reload takes away. */
+static void keep_and_gone_config(env *e, int port, const char *drain)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: keep, type: stdout, path: \"%s\" }\n"
+               "  - name: gone\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [keep, gone] }\n"
+               "shutdown: { drain_timeout: %s }\n"
+               /* Nothing else to wake the loop while a removed sink waits. */
+               "checkpoint: { interval: 30s }\n",
+               e->out, port, drain);
+}
+
+static void keep_only_config(env *e, const char *drain)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: keep, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [keep] }\n"
+               "shutdown: { drain_timeout: %s }\n"
+               "checkpoint: { interval: 30s }\n",
+               e->out, drain);
+}
+
+/* After a restart, what the agent reads again goes to `keep` once more: so
+ * `keep` having exactly `want` lines once a new one has come through says
+ * that every position was settled before the stop. */
+static void check_nothing_read_again(env *e, const char *log, size_t want)
+{
+    env_stop(e);
+    env_start_config(e);
+    append_numbered(log, "restarted", 1, 1);
+    CHECK(it_wait_lines(e->out, want, 6000));
+    it_wait_settled(e->out, 500, 3000);
+    CHECK_U64(it_count_lines(e->out), want);
+}
+
+/* A sink a reload takes away is not dropped with what it holds. It delivers
+ * that -- here once its destination is back -- and only then closes its
+ * connection, while the sink that stays carries on and the lines after the
+ * reload go only where the new routes say. What it delivered is settled:
+ * the next start reads none of it again. */
+static void scenario_reload_removes_a_sink_once_it_has_delivered(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 503));
+    it_stub_keep_conns(&stub, 60000, false);
+    it_stub_keep(&stub);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    keep_and_gone_config(&e, port, "60s");
+    g_agent_level = "info";
+    env_start_config(&e);
+    g_agent_level = "warn";
+
+    append_numbered(log, "held", 1, 5);
+    CHECK(expect_lines(&e, 5, 6000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"gone\"}", 1, 6000));
+
+    keep_only_config(&e, "60s");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    CHECK(wait_said(&e, "sink gone: removed; it delivers what it holds, then closes", 3000));
+
+    append_numbered(log, "after", 1, 3);
+    CHECK(expect_lines(&e, 8, 6000));
+
+    /* Its destination is back. */
+    it_stub_respond(&stub, 204);
+    CHECK(wait_said(&e, "sink gone: delivered what it held; closed", 15000));
+    wait_kept_closed(&stub, 3000);
+    CHECK_U64(it_stub_client_closed(&stub), 1);
+    CHECK_U64(it_stub_server_closed(&stub), 0);
+    char *kept = loki_kept_plain(&stub);
+    CHECK(kept != nullptr);
+    if (kept) {
+        for (int i = 1; i <= 5; i++) {
+            char want[16];
+            snprintf(want, sizeof(want), "held-%d", i);
+            CHECK_U64(times_in(kept, want), 1);
+        }
+        CHECK_U64(times_in(kept, "after-"), 0);
+        free(kept);
+    }
+    unsigned long long dropped = 99;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gone\",reason=\"removed\"}",
+                    &dropped));
+    CHECK_U64(dropped, 0);
+
+    check_nothing_read_again(&e, log, 9);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A removed sink whose destination never comes back does not hold the files'
+ * positions for ever: once it has taken nothing for shutdown.drain_timeout it
+ * lets go of what it holds -- said at warn, counted as dropped for "removed"
+ * -- tries no more, and the positions move on: the next start reads none of
+ * it again. It lets go when that is due, not when something next wakes the
+ * agent: here its own retry is half a minute away, as the destination asked,
+ * and so is the next checkpoint. */
+static void scenario_reload_lets_go_of_a_removed_sink_that_cannot_deliver(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 503));
+    it_stub_retry_after(&stub, 30);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    keep_and_gone_config(&e, port, "1s");
+    env_start_config(&e);
+
+    append_numbered(log, "held", 1, 5);
+    CHECK(expect_lines(&e, 5, 6000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"gone\"}", 1, 6000));
+
+    keep_only_config(&e, "1s");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    CHECK(wait_said(&e, "letting go of what it holds", 2500));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gone\",reason=\"removed\"}",
+                         5, 3000));
+    unsigned tried = it_stub_requests(&stub);
+    it_sleep_ms(1500);
+    CHECK_U64(it_stub_requests(&stub), tried);
+
+    check_nothing_read_again(&e, log, 6);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* Two Loki destinations, each a stub of its own: the one a sink is at, which
+ * refuses everything, and the one a reload moves it to. */
+typedef struct {
+    it_stub old_dest, new_dest;
+    int     old_port, new_port;
+} moving_stubs;
+
+static void moving_stubs_start(moving_stubs *m, const env *e)
+{
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/old", e->root);
+    CHECK(it_mkdirs(dir) == 0);
+    m->old_port = next_port();
+    CHECK(it_stub_start(&m->old_dest, m->old_port, dir, 503));
+    snprintf(dir, sizeof(dir), "%s/new", e->root);
+    CHECK(it_mkdirs(dir) == 0);
+    m->new_port = next_port();
+    CHECK(it_stub_start(&m->new_dest, m->new_port, dir, 204));
+    it_stub_keep(&m->new_dest);
+}
+
+static void moving_config(env *e, int port, const char *drain)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 2\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n"
+               "shutdown: { drain_timeout: %s }\n",
+               port, drain);
+}
+
+/* Waits until the new destination has taken `want` entries of line-N, and
+ * returns everything it took, for the caller to free. */
+static char *wait_taken(const moving_stubs *m, size_t want, int timeout_ms)
+{
+    char *kept = nullptr;
+    for (int waited = 0;; waited += 100) {
+        free(kept);
+        kept = loki_kept_plain(&m->new_dest);
+        if ((kept && times_in(kept, "line-") >= want) || waited >= timeout_ms)
+            return kept;
+        it_sleep_ms(100);
+    }
+}
+
+/* A sink whose url a reload changes: the new sink takes the old one's queue at
+ * once, and the batch the old one had in hand -- refused by a destination that
+ * does not come back -- goes over to the new one when, a drain_timeout later,
+ * the old one lets go of it. Every line reaches the new destination, once,
+ * and none is counted as dropped. */
+static void scenario_reload_hands_a_changed_sinks_lines_to_the_new_one(void)
+{
+    env e;
+    env_init(&e);
+    moving_stubs m;
+    moving_stubs_start(&m, &e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    moving_config(&e, m.old_port, "1s");
+    g_agent_level = "info";
+    env_start_config(&e);
+    g_agent_level = "warn";
+
+    append_numbered(log, "line", 1, 9);
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 6000));
+
+    moving_config(&e, m.new_port, "1s");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    CHECK(wait_said(&e, "sink loki: url changed", 3000));
+    CHECK(wait_said(&e, "in flight go to the sink that replaced it", 8000));
+
+    char *kept = wait_taken(&m, 9, 10000);
+    CHECK(kept != nullptr);
+    if (kept) {
+        CHECK_U64(times_in(kept, "line-"), 9);
+        for (int i = 1; i <= 9; i++) {
+            char want[16];
+            snprintf(want, sizeof(want), "line-%d", i);
+            CHECK_U64(times_in(kept, want), 1);
+        }
+        free(kept);
+    }
+    unsigned long long dropped = 99;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\",reason=\"removed\"}",
+                    &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&m.old_dest);
+    it_stub_stop(&m.new_dest);
+    free(log);
+    env_done(&e);
+}
+
+/* An agent stopped while a sink a reload replaced still holds a batch its old
+ * destination will not take. The stop does not let go of it -- a drain only
+ * waits -- so those lines are not settled, and the next start reads them
+ * again and delivers them where the configuration now says. */
+static void scenario_reload_then_stop_keeps_what_a_replaced_sink_held(void)
+{
+    env e;
+    env_init(&e);
+    moving_stubs m;
+    moving_stubs_start(&m, &e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    moving_config(&e, m.old_port, "3s");
+    env_start_config(&e);
+
+    append_numbered(log, "line", 1, 9);
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 6000));
+
+    moving_config(&e, m.new_port, "3s");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    /* What it had queued went over at once: all but the batch in hand. */
+    char *kept = wait_taken(&m, 7, 8000);
+    CHECK(kept != nullptr && times_in(kept, "line-") >= 7);
+    free(kept);
+
+    env_stop(&e);
+    CHECK(agent_said(&e, "sink loki: abandoning 2 record(s)", "in flight"));
+
+    env_start_config(&e);
+    kept = wait_taken(&m, 9 + 7, 10000);
+    CHECK(kept != nullptr);
+    if (kept) {
+        for (int i = 1; i <= 9; i++) {
+            char want[16];
+            snprintf(want, sizeof(want), "line-%d", i);
+            CHECK(times_in(kept, want) >= 1);
+        }
+        free(kept);
+    }
+
+    env_stop(&e);
+    it_stub_stop(&m.old_dest);
+    it_stub_stop(&m.new_dest);
+    free(log);
+    env_done(&e);
+}
+
+/* One file sink, `a`, and with `extra` another sink line after it. */
+static void a_and_config(env *e, const char *extra)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: a, type: stdout, path: \"%s\" }\n"
+               "%s"
+               "routes:\n"
+               "  - { match: {}, sinks: [a] }\n",
+               e->out, extra);
+}
+
+/* A reload cannot add a sink that writes to a file the agent is reading: that
+ * is the loop the watcher refuses to start, already begun -- every line
+ * written read back and written again -- and the file is a container's own
+ * log. Refused, by name, and nothing is written there. */
+static void scenario_reload_refuses_a_sink_that_writes_what_it_reads(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    a_and_config(&e, "");
+    env_start_config(&e);
+    write_lines(log, 2, "before the reload");
+    CHECK(expect_lines(&e, 2, 6000));
+
+    char extra[PATH_MAX + 64];
+    snprintf(extra, sizeof(extra), "  - { name: b, type: stdout, path: \"%s\" }\n", log);
+    a_and_config(&e, extra);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+    CHECK(agent_said(&e, "sink b writes to", "a file this agent reads"));
+
+    write_lines(log, 2, "after the refusal");
+    CHECK(expect_lines(&e, 4, 6000));
+    it_wait_settled(e.out, 300, 2000);
+    CHECK_U64(it_count_lines(e.out), 4);
+    CHECK_U64(it_count_lines(log), 4);
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+/* The sandbox is made once, at startup, from the configuration: a reload
+ * cannot add a sink that writes where it did not let the agent write. With
+ * Landlock in force that reload is refused, saying to restart -- not applied
+ * to fail at the first write. Without Landlock there is nothing to refuse. */
+static void scenario_reload_refuses_a_sink_outside_the_sandbox(void)
+{
+    env e;
+    env_init(&e);
+    bool landlock = syscall(444 /* landlock_create_ruleset */, nullptr, 0, 1u) > 0;
+
+    char *elsewhere = it_tmpdir();
+    CHECK(elsewhere != nullptr);
+    char outside[PATH_MAX];
+    snprintf(outside, sizeof(outside), "%s/b.ndjson", elsewhere ? elsewhere : "/nonexistent");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    a_and_config(&e, "");
+    env_start_config(&e);
+    write_lines(log, 2, "before the reload");
+    CHECK(expect_lines(&e, 2, 6000));
+
+    char extra[PATH_MAX + 64];
+    snprintf(extra, sizeof(extra), "  - { name: b, type: stdout, path: \"%s\" }\n", outside);
+    a_and_config(&e, extra);
+    it_signal(&e.proc, SIGHUP);
+    if (landlock) {
+        CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1,
+                             5000));
+        CHECK(agent_said(&e, "is not where the sandbox let this agent write when it started",
+                         "restart it to apply this"));
+        CHECK(access(outside, F_OK) != 0);
+    } else {
+        CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1,
+                             5000));
+    }
+    write_lines(log, 2, "after the reload");
+    CHECK(expect_lines(&e, 4, 6000));
+
+    env_stop(&e);
+    if (elsewhere) {
+        unlink(outside);
+        rmdir(elsewhere);
+        free(elsewhere);
+    }
+    free(log);
+    env_done(&e);
+}
+
+/* Eight Loki sinks at one stub, or with `keep` set none of them and one file
+ * sink, `keep`, at `path`. */
+static void eight_or_one_config(env *e, int port, const char *keep)
+{
+    char sinks[2048] = "", names[128] = "";
+    if (!keep) {
+        size_t at = 0, nat = 0;
+        for (int i = 1; i <= 8; i++) {
+            at += (size_t)snprintf(sinks + at, sizeof(sinks) - at,
+                                   "  - { name: l%d, type: loki, url: "
+                                   "\"http://127.0.0.1:%d/loki/api/v1/push\", "
+                                   "batch_timeout: 100ms }\n",
+                                   i, port);
+            nat += (size_t)snprintf(names + nat, sizeof(names) - nat, "%sl%d", i > 1 ? ", " : "",
+                                    i);
+        }
+    } else {
+        snprintf(sinks, sizeof(sinks), "  - { name: keep, type: stdout, path: \"%s\" }\n", keep);
+        snprintf(names, sizeof(names), "keep");
+    }
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "%s"
+               "routes:\n"
+               "  - { match: {}, sinks: [%s] }\n"
+               "shutdown: { drain_timeout: 60s }\n",
+               sinks, names);
+}
+
+/* A sink a reload removes keeps delivering what it holds, and there is room
+ * for as many of those as there can be sinks. A reload that would retire one
+ * more while eight are still at it is refused, saying why; once they have
+ * delivered and closed, the same reload is applied. */
+static void scenario_reload_waits_for_retiring_sinks(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 503));
+
+    char second[PATH_MAX];
+    snprintf(second, sizeof(second), "%s/second.ndjson", e.root);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    eight_or_one_config(&e, port, nullptr);
+    g_agent_level = "info";
+    env_start_config(&e);
+    g_agent_level = "warn";
+
+    write_lines(log, 1, "held by eight");
+    for (int i = 1; i <= 8; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "logagent_sink_errors_total{sink=\"l%d\"}", i);
+        CHECK(it_wait_metric(e.port, name, 1, 6000));
+    }
+
+    eight_or_one_config(&e, port, e.out);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    CHECK(wait_said(&e, "sink l8: removed; it delivers what it holds, then closes", 3000));
+
+    eight_or_one_config(&e, port, second);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+    CHECK(agent_said(&e, "8 sink(s) are still delivering what they held before an earlier reload",
+                     "would retire 1 more"));
+    /* The file's own change is seen as well, half a second on, and refused
+     * the same way. */
+    it_sleep_ms(1000);
+    unsigned long long applied = 0;
+    CHECK(it_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", &applied));
+
+    it_stub_respond(&stub, 204);
+    for (int waited = 0; waited < 15000 && lines_saying(&e, "delivered what it held; closed") < 8;
+         waited += 100)
+        it_sleep_ms(100);
+    CHECK_U64(lines_saying(&e, "delivered what it held; closed"), 8);
+
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", applied + 1,
+                         5000));
+    write_lines(log, 1, "after it all");
+    CHECK(it_wait_lines(second, 1, 6000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+static void inflight_config(env *e, int port, unsigned inflight)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  inflight_per_file: %u\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 5000\n"
+               "    batch_timeout: 1s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               inflight, port);
+}
+
+/* input.inflight_per_file is applied by a reload, to the files already being
+ * read as well as to those found after: a file that could have 64 lines in
+ * flight may have 256, which the destination sees as pushes four times the
+ * size -- a batch of 5000 fills only as far as a file may have in flight. */
+static void scenario_reload_applies_inflight_per_file(void)
 {
     env e;
     env_init(&e);
@@ -10856,18 +11437,26 @@ static void scenario_reload_refuses_a_sink_setting(void)
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    loki_config(&e, port, "    batch_bytes: 1MB\n");
+    inflight_config(&e, port, 64);
     env_start_config(&e);
 
-    write_lines(log, 2, "before");
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 8000));
+    write_lines_at_once(log, 1024, "before the reload");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1024, 10000));
+    unsigned long long before = 0;
+    CHECK(it_metric(e.port, "logagent_loki_pushes_total{sink=\"loki\"}", &before));
+    CHECK(before >= 16);
 
-    loki_config(&e, port, "    batch_bytes: 2MB\n");
+    inflight_config(&e, port, 256);
     it_signal(&e.proc, SIGHUP);
-    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
 
-    write_lines(log, 2, "after");
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 4, 8000));
+    write_lines_at_once(log, 1024, "after the reload");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2048, 10000));
+    unsigned long long after = 0;
+    CHECK(it_metric(e.port, "logagent_loki_pushes_total{sink=\"loki\"}", &after));
+    if (after - before > 6)
+        test_failf(__FILE__, __LINE__, "1024 lines took %llu pushes after the reload",
+                   after - before);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -16361,6 +16950,159 @@ out:
     it_kill(&cp);
     it_stub_stop(&ahead);
     it_stub_stop(&behind);
+    env_done(&e);
+}
+
+/* The agent for the two below: "alt" is where a rule from the control plane
+ * sends a pod's lines and "out" is where the configured catch-all sends the
+ * rest. "front", when it is there, is a sink nothing routes to, first in the
+ * list so that the others move up a place; "alt" can be left out. */
+static void moved_sinks_config(env *e, int fan, const char *other, const char *front, bool alt)
+{
+    char   sinks[1024] = "";
+    size_t at          = 0;
+    if (front)
+        at += (size_t)snprintf(sinks + at, sizeof(sinks) - at,
+                               "  - { name: front, type: stdout, path: \"%s\" }\n", front);
+    if (alt)
+        at += (size_t)snprintf(sinks + at, sizeof(sinks) - at,
+                               "  - { name: alt, type: stdout, path: \"%s\" }\n", e->out);
+    snprintf(sinks + at, sizeof(sinks) - at, "  - { name: out, type: stdout, path: \"%s\" }\n",
+             other);
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  skip_unrouted: false\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 2s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "%s"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               fan, sinks);
+}
+
+/* A reload that moves the sinks binds the override in force again, by the
+ * sinks' names: one that sends a pod's lines to "alt" still sends them there
+ * once a sink is put in front of it, not to the sink that now has its place.
+ * The agent subscribes again, to say what its sinks are now. And a reload
+ * that would take "alt" away is refused while an override names it: the
+ * override is the operators', and it does not quietly stop applying. */
+static void scenario_reload_keeps_an_override_on_its_sink(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce,
+                      "overrides:\n"
+                      "  - match: {pod: noisy-0}\n"
+                      "    sinks: [alt]\n",
+                      "1s")) {
+        env_done(&e);
+        return;
+    }
+    char other[PATH_MAX], front[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    snprintf(front, sizeof(front), "%s/front.ndjson", e.root);
+
+    char *noisy = it_make_container_dir(e.root, "prod", "noisy-0", UID_B, "app", "0.log");
+    moved_sinks_config(&e, ce.fan, other, nullptr, true);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+    write_lines(noisy, 2, "before the reload");
+    CHECK(expect_lines(&e, 2, 8000));
+    unsigned long long connects = metric_now(e.port, "logagent_cp_client_connects_total");
+
+    moved_sinks_config(&e, ce.fan, other, front, true);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_connects_total", connects + 1, 8000));
+    write_lines(noisy, 2, "after a sink was put in front");
+    CHECK(expect_lines(&e, 4, 8000));
+
+    moved_sinks_config(&e, ce.fan, other, front, false);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}", 1, 5000));
+    CHECK(agent_said(&e, "the overrides in force would not apply under it", "names sink"));
+    write_lines(noisy, 2, "after the refusal");
+    CHECK(expect_lines(&e, 6, 8000));
+
+    it_wait_settled(e.out, 400, 2000);
+    CHECK_U64(it_count_lines(e.out), 6);
+    CHECK_U64(it_count_lines(front), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    free(noisy);
+    env_done(&e);
+}
+
+/* The same for a LogConfig rule, but for one thing: a LogConfig resource
+ * that names a sink this agent does not have is left out -- said at warn and
+ * in a gauge -- with the rest of the document in force, as it would be had
+ * the agent started that way. So a reload that takes "alt" away is applied,
+ * and the pod's lines go where the remaining routes say. */
+static void scenario_reload_keeps_a_logconfig_rule_on_its_sink(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, "overrides: []\n", "1s",
+                           LC_LIST_AT("70", LC_APP_ROUTES("{\"sinks\":[\"alt\"]}")))) {
+        env_done(&e);
+        return;
+    }
+    char other[PATH_MAX], front[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    snprintf(front, sizeof(front), "%s/front.ndjson", e.root);
+
+    char *api0 = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    moved_sinks_config(&e, ce.fan, other, nullptr, true);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+    write_lines(api0, 2, "before the reload");
+    CHECK(expect_lines(&e, 2, 8000));
+
+    moved_sinks_config(&e, ce.fan, other, front, true);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    write_lines(api0, 2, "after a sink was put in front");
+    CHECK(expect_lines(&e, 4, 8000));
+
+    moved_sinks_config(&e, ce.fan, other, front, false);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 2, 5000));
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_resources_left_out", 1, 5000));
+    CHECK(wait_said(&e, "which this agent does not have; its rules are left out", 3000));
+    write_lines(api0, 2, "after alt was taken away");
+    bool there = false;
+    for (int waited = 0; waited < 8000 && !there; waited += 100) {
+        it_lines l = it_read_lines(other);
+        there      = count_message(&l, "after alt was taken away") == 2;
+        it_free_lines(&l);
+        if (!there)
+            it_sleep_ms(100);
+    }
+    CHECK(there);
+
+    it_wait_settled(e.out, 400, 2000);
+    CHECK_U64(it_count_lines(e.out), 4);
+    CHECK_U64(it_count_lines(front), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    free(api0);
     env_done(&e);
 }
 
@@ -25625,8 +26367,22 @@ int main(int argc, char **argv)
     test_run("health endpoints answer", scenario_health_endpoints);
     test_run("a dribbling peer does not hold its slot",
              scenario_a_dribbling_peer_does_not_hold_its_slot);
-    test_run("reload refuses a new sink", scenario_reload_refuses_a_new_sink);
-    test_run("reload refuses a sink setting change", scenario_reload_refuses_a_sink_setting);
+    test_run("reload adds a sink", scenario_reload_adds_a_sink);
+    test_run("reload remakes a changed sink", scenario_reload_remakes_a_changed_sink);
+    test_run("reload removes a sink once it has delivered",
+             scenario_reload_removes_a_sink_once_it_has_delivered);
+    test_run("reload lets go of a removed sink that cannot deliver",
+             scenario_reload_lets_go_of_a_removed_sink_that_cannot_deliver);
+    test_run("reload hands a changed sink's lines to the new one",
+             scenario_reload_hands_a_changed_sinks_lines_to_the_new_one);
+    test_run("reload then stop keeps what a replaced sink held",
+             scenario_reload_then_stop_keeps_what_a_replaced_sink_held);
+    test_run("reload applies inflight_per_file", scenario_reload_applies_inflight_per_file);
+    test_run("reload refuses a sink that writes what it reads",
+             scenario_reload_refuses_a_sink_that_writes_what_it_reads);
+    test_run("reload refuses a sink outside the sandbox",
+             scenario_reload_refuses_a_sink_outside_the_sandbox);
+    test_run("reload waits for retiring sinks", scenario_reload_waits_for_retiring_sinks);
     test_run("reload changes parsing in place", scenario_reload_changes_parsing);
     test_run("command-line overrides survive a reload", scenario_overrides_survive_a_reload);
     test_run("reload refuses a restart-only setting",
@@ -25720,6 +26476,9 @@ int main(int argc, char **argv)
     test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
     test_run("cp: an older document does not roll an agent back",
              scenario_cp_an_older_document_does_not_roll_an_agent_back);
+    test_run("reload keeps an override on its sink", scenario_reload_keeps_an_override_on_its_sink);
+    test_run("reload keeps a logconfig rule on its sink",
+             scenario_reload_keeps_a_logconfig_rule_on_its_sink);
     test_run("cp a restart onto a replica behind keeps its rules",
              scenario_cp_a_restart_onto_a_replica_behind_keeps_its_rules);
     test_run("ui override beats a logconfig rule", scenario_ui_override_beats_logconfig);

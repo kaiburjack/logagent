@@ -2905,13 +2905,7 @@ static void gcp_destroy(sink *s)
 {
     gcp_sink *gs = (gcp_sink *)s;
 
-    if (gs->rec_count)
-        log_warn("sink %s: abandoning %u record(s) that were in flight", s->name, gs->rec_count);
-    /* Abandoned, not released: these reached nothing, and releasing a
-     * record is acknowledging it -- the position would move past lines
-     * nobody has. */
-    for (uint32_t i = 0; i < gs->rec_count; i++)
-        record_abandon(gs->recs[i]);
+    sink_put_down(s, gs->recs, gs->rec_count, "in flight");
     gs->rec_count = 0;
 
     if (gs->timer)

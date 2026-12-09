@@ -63,10 +63,10 @@ config:
     log_level: info
 
 # -- Roll the agents when `config` changes (`checksum/config`). The agent also
-# reloads its file in place when the ConfigMap changes, but refuses a reload
-# that changes a setting it cannot apply without a restart (every sink
-# setting among them; docs/config.md, "Reload"), so with this off such a
-# change waits for the next restart.
+# reloads its file in place when the ConfigMap changes, sinks included, but
+# refuses a reload that changes a setting it cannot apply without a restart
+# (docs/config.md, "Reload"), so with this off such a change waits for the
+# next restart.
 rollOnConfigChange: true
 
 telemetry:

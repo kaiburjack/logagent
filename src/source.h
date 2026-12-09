@@ -394,6 +394,11 @@ static constexpr unsigned SOURCE_RING_MIN = 64u;
 /* ring_cap is rounded up to a power of two and bounds how many records may be
  * in flight from this file before it must stop being read. */
 source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap);
+
+/* Moves that bound, for a reload that changed input.inflight_per_file. Lower
+ * than what is in flight now, the file is not read until enough of it is
+ * acknowledged; the ring itself comes down to it once it has drained. */
+void source_set_ring_max(source *src, uint32_t ring_cap);
 void    source_ref(source *src);
 void    source_release(source *src);
 

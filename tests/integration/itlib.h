@@ -450,6 +450,9 @@ unsigned it_stub_kept_dropped(const it_stub *s);
  * seconds. Which side ended each kept connection is counted:
  * it_stub_client_closed() and it_stub_server_closed(). Zero turns it off. */
 void     it_stub_keep_conns(it_stub *s, unsigned long idle_ms, bool say);
+/* HTTP mode: a 429 or 503 says Retry-After: `seconds` from now on. Zero says
+ * nothing, which is where a stub starts. */
+void     it_stub_retry_after(it_stub *s, unsigned long seconds);
 unsigned it_stub_client_closed(const it_stub *s);
 unsigned it_stub_server_closed(const it_stub *s);
 

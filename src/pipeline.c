@@ -735,6 +735,12 @@ bool pipeline_set_logconfig(pipeline *p, const config_logconfig *doc)
     if (rebuild_merged(p))
         return true;
 
+    /* Taking a document out of force does not bring the previous one back:
+     * the caller is letting go of it, and the routing has fallen back to
+     * the configured table alone, which is what no document routes by. */
+    if (!doc)
+        return false;
+
     /* Whole or not at all. With the routes unbuildable, leaving the collect,
      * multiline and text sections pointing at the new document would put
      * three quarters of it in force and report none of it. The previous

@@ -235,7 +235,7 @@ Kubernetes: `>=1.30.0-0`
 | readinessProbe | object | `{"httpGet":{"path":"/readyz","port":"telemetry"}}` | Readiness probe |
 | resources | object | `{"limits":{"cpu":"1"},"requests":{"cpu":"25m","memory":"48Mi"}}` | The agent's resources. No memory limit on purpose: the agent holds itself to fixed ceilings, and a limit would end the node's log collection mid-batch instead of showing a regression on the memory graphs. |
 | revisionHistoryLimit | int | `10` | Old DaemonSet revisions kept for `kubectl rollout undo` |
-| rollOnConfigChange | bool | `true` | Roll the agents when `config` changes (`checksum/config`). The agent also reloads its file in place when the ConfigMap changes, but refuses a reload that changes a setting it cannot apply without a restart (every sink setting among them; docs/config.md, "Reload"), so with this off such a change waits for the next restart. |
+| rollOnConfigChange | bool | `true` | Roll the agents when `config` changes (`checksum/config`). The agent also reloads its file in place when the ConfigMap changes, sinks included, but refuses a reload that changes a setting it cannot apply without a restart (docs/config.md, "Reload"), so with this off such a change waits for the next restart. |
 | securityContext | object | `{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"privileged":false,"readOnlyRootFilesystem":true}` | The agent container's security context |
 | service.annotations | object | `{}` | Its annotations |
 | service.enabled | bool | `true` | A headless Service over the agents' telemetry port, for `helm test` and the ServiceMonitor |

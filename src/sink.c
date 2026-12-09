@@ -41,6 +41,7 @@ static const char *reason_of(sink_drop_reason why)
     case SINK_DROP_UNENCODABLE:     return "unencodable";
     case SINK_DROP_UNWRITABLE:      return "unwritable";
     case SINK_DROP_SHUTDOWN:        return "shutdown";
+    case SINK_DROP_REMOVED:         return "removed";
     case SINK_DROP_REASONS:         break;
     }
     return "unknown";
@@ -216,19 +217,92 @@ void sink_sample_gauges(sink *s, uint64_t now_ms)
     metric_set(s->m.delay, waited / 1000);
 }
 
+uint32_t sink_pass_queue(sink *from, sink *to)
+{
+    uint32_t moved = 0;
+    /* Pushed before it is popped: a push that does not fit leaves the
+     * record where it was, with its reference. Not through sink_submit: it
+     * was counted as submitted under this name already. */
+    for (record *r = rqueue_peek(&from->q); r && rqueue_push(&to->q, r); r = rqueue_peek(&from->q)) {
+        (void)rqueue_pop(&from->q);
+        moved++;
+    }
+    return moved;
+}
+
+void sink_zero_gauges(sink *s)
+{
+    metric_set(s->m.queue_bytes, 0);
+    metric_set(s->m.queue_len, 0);
+    metric_set(s->m.delay, 0);
+}
+
 int sink_local_fd(const sink *s)
 {
     return s->vt->local_fd ? s->vt->local_fd(s) : -1;
+}
+
+/* What became of the records a sink put down. */
+typedef struct {
+    uint32_t handed, settled, abandoned;
+} put_down_tally;
+
+static void put_down_one(sink *s, record *r, put_down_tally *t)
+{
+    /* Straight into the queue rather than through sink_submit: it was
+     * counted as submitted under this name when the pipeline gave it to
+     * this sink, and it is the same submission still. */
+    if (s->leaving.to && rqueue_push(&s->leaving.to->q, r)) {
+        t->handed++;
+        return;
+    }
+    if (s->leaving.settle) {
+        /* Settled, not abandoned: abandoned, the record's position would
+         * never move again while the agent runs, and nor would its file's. */
+        record_release(r);
+        t->settled++;
+        return;
+    }
+    /* Abandoned, not released: these reached nothing, and releasing a
+     * record is acknowledging it -- the position would move past lines
+     * nobody has. */
+    record_abandon(r);
+    t->abandoned++;
+}
+
+static void put_down_told(sink *s, const put_down_tally *t, const char *where)
+{
+    if (t->handed)
+        log_info("sink %s: %u record(s) %s go to the sink that replaced it", s->name, t->handed,
+                 where);
+    if (t->settled) {
+        log_warn("sink %s: letting go of %u record(s) %s that its destination did not take",
+                 s->name, t->settled, where);
+        sink_dropped(s, SINK_DROP_REMOVED, t->settled);
+    }
+}
+
+void sink_put_down(sink *s, record *const *recs, uint32_t n, const char *where)
+{
+    put_down_tally t = { 0 };
+    for (uint32_t i = 0; i < n; i++)
+        put_down_one(s, recs[i], &t);
+    put_down_told(s, &t, where);
+    if (t.abandoned)
+        log_warn("sink %s: abandoning %u record(s) that were %s", s->name, t.abandoned, where);
 }
 
 void sink_destroy(sink *s)
 {
     if (!s)
         return;
-    uint32_t abandoned = rqueue_len(&s->q);
-    if (abandoned)
-        log_warn("sink %s: discarding %u queued record(s) at shutdown", s->name, abandoned);
-    sink_dropped(s, SINK_DROP_SHUTDOWN, abandoned);
+    put_down_tally t = { 0 };
+    for (record *r = rqueue_pop(&s->q); r; r = rqueue_pop(&s->q))
+        put_down_one(s, r, &t);
+    put_down_told(s, &t, "queued");
+    if (t.abandoned)
+        log_warn("sink %s: discarding %u queued record(s) at shutdown", s->name, t.abandoned);
+    sink_dropped(s, SINK_DROP_SHUTDOWN, t.abandoned);
     rqueue_free(&s->q);
     if (s->vt->destroy)
         s->vt->destroy(s);

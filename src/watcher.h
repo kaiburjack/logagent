@@ -103,9 +103,9 @@ typedef struct {
      * stderr, and any sink writing to a local file. A log file that is also
      * one of these feeds itself: every record written lands back in the file
      * being read. They are compared by device and inode, so it does not matter
-     * how the redirection was set up. Room for stdout and stderr and every
-     * sink. */
-    int      self_fds[2 + ROUTE_MAX_SINKS];
+     * how the redirection was set up. Room for stdout and stderr, every sink,
+     * and every sink a reload took away that is still delivering. */
+    int      self_fds[2 + 2 * ROUTE_MAX_SINKS];
     unsigned self_fd_count;
 } watcher_config;
 
@@ -160,11 +160,15 @@ void watcher_set_pod_meta(watcher *w, const pod_meta *meta,
  *
  * Only the settings that can change under a live tree are read: how often to
  * scan, how long to hold a rotated file, how many files to keep open, how much
- * to read per iteration, where new files start, and whether the counters carry
- * workload labels. Everything else in watcher_config sizes something that
- * already exists -- the read buffer, the in-flight ring, the tree being
- * scanned -- and config_reload_ok() refuses a change to it by name. */
+ * to read per iteration, where new files start, how many records a file may
+ * have in flight, which files are the agent's own output, and whether the
+ * counters carry workload labels. Everything else in watcher_config sizes
+ * something that already exists -- the read buffer, the tree being scanned --
+ * and config_reload_ok() refuses a change to it by name. */
 void watcher_reconfigure(watcher *w, const watcher_config *cfg);
+
+/* Whether the file with this device and inode is one being tailed. */
+bool watcher_tails(const watcher *w, dev_t dev, ino_t ino);
 
 /* Whether the last watcher_work() left a source with more to read, stopped
  * only by a full in-flight ring or a full sink queue. The caller drives the

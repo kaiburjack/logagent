@@ -528,6 +528,8 @@ typedef struct config {
     control_plane_config control_plane;
     arena    arena;
     uint32_t generation; /* bumped on every successful load */
+    /* Owners beyond the first: see config_hold(). */
+    uint32_t holds;
 
     input_config      input;
     checkpoint_config checkpoint;
@@ -558,13 +560,27 @@ config *config_load(const char *path, char *err, size_t errcap);
 /* Parses from memory. Used by the tests and by config_load itself. */
 config *config_parse(const char *text, size_t len, char *err, size_t errcap);
 
+/* Gives up one owner's hold on `c`, and frees it when that was the last. */
 void config_free(config *c);
 
+/* Another owner for `c`, which config_free() then frees only when every owner
+ * has let go of it: a sink whose lanes are made from its settings keeps the
+ * configuration they are in for as long as the sink lives, whatever reloads
+ * replace it as the agent's. Returns c. */
+config *config_hold(config *c);
+
 /* Whether `next` may replace `cur` in a running agent. Settings that are wired
- * into open file descriptors -- the log directory, the position file, the
- * telemetry socket, the set of sinks -- cannot be changed without a restart,
- * and saying so is better than pretending to apply them. */
+ * into open file descriptors and sockets made once -- the log directory, the
+ * position file, the telemetry listener -- cannot be changed without a
+ * restart, and saying so is better than pretending to apply them. Sinks can:
+ * see config_sink_same(). */
 bool config_reload_ok(const config *cur, const config *next, char *err, size_t errcap);
+
+/* Whether two sinks' settings are the same in every respect: a reload keeps a
+ * sink whose settings are, and replaces one whose settings are not by a sink
+ * made from the new ones. When they differ, *what names the first setting
+ * that does, as the file spells it. */
+bool config_sink_same(const sink_config *a, const sink_config *b, const char **what);
 
 /* What one batch of this sink is, which is not always what the file said: a
  * destination with a limit of its own lowers it. Everything that is sized

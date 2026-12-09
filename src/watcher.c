@@ -439,6 +439,22 @@ static bool push_source(watcher *w, source *src)
     return true;
 }
 
+/* Our own output files, by device and inode. Only regular files matter: in a
+ * container, stdout is a pipe to the runtime and cannot collide with anything
+ * on disk. */
+static void resolve_self_files(watcher *w, const watcher_config *cfg)
+{
+    w->self_file_count = 0;
+    for (unsigned i = 0; i < cfg->self_fd_count && i < _Countof(w->self_files); i++) {
+        struct stat st;
+        if (fstat(cfg->self_fds[i], &st) == 0 && S_ISREG(st.st_mode)) {
+            w->self_files[w->self_file_count].dev = st.st_dev;
+            w->self_files[w->self_file_count].ino = st.st_ino;
+            w->self_file_count++;
+        }
+    }
+}
+
 static void remove_source_at(watcher *w, uint32_t idx)
 {
     source *src = w->sources[idx];
@@ -2002,17 +2018,8 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
     }
     w->cfg.pods_dir = w->pods_dir;
 
-    /* Resolve our own output files before anything is scanned. Only regular
-     * files matter: in a container, stdout is a pipe to the runtime and cannot
-     * collide with anything on disk. */
-    for (unsigned i = 0; i < cfg->self_fd_count && i < _Countof(w->self_files); i++) {
-        struct stat st;
-        if (fstat(cfg->self_fds[i], &st) == 0 && S_ISREG(st.st_mode)) {
-            w->self_files[w->self_file_count].dev = st.st_dev;
-            w->self_files[w->self_file_count].ino = st.st_ino;
-            w->self_file_count++;
-        }
-    }
+    /* Before anything is scanned. */
+    resolve_self_files(w, cfg);
 
     if (!tailer_init(&w->t, cfg->read_chunk, cfg->max_line_bytes, cfg->max_record_bytes, emit,
                      emit_ud)) {
@@ -2216,6 +2223,26 @@ void watcher_reconfigure(watcher *w, const watcher_config *cfg)
         if (w->holding)
             loop_timer_set(w->loop, w->hold_timer, 0);
     }
+
+    /* A reload can add a sink that writes to a file, or take one away. */
+    resolve_self_files(w, cfg);
+
+    /* What follows from the sinks' batches when the file does not say, so a
+     * reload that changes a sink can move it: every file is held to the
+     * new allowance from its next record. */
+    if (cfg->inflight_per_file != w->cfg.inflight_per_file) {
+        w->cfg.inflight_per_file = cfg->inflight_per_file;
+        for (uint32_t i = 0; i < w->count; i++)
+            source_set_ring_max(w->sources[i], cfg->inflight_per_file);
+    }
+}
+
+bool watcher_tails(const watcher *w, dev_t dev, ino_t ino)
+{
+    for (uint32_t i = 0; i < w->count; i++)
+        if (w->sources[i]->dev == dev && w->sources[i]->ino == ino)
+            return true;
+    return false;
 }
 
 static void deleted_within_budget(watcher *w);

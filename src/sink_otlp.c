@@ -1579,16 +1579,10 @@ static void otlp_destroy(sink *s)
 {
     otlp_sink *os = (otlp_sink *)s;
 
-    if (os->rec_count)
-        log_warn("sink %s: abandoning %u record(s) that were in flight", s->name, os->rec_count);
-    /* Abandoned, not released: these reached nothing, and releasing a
-     * record is acknowledging it -- the position would move past lines
-     * nobody has. */
-    for (uint32_t i = 0; i < os->rec_count; i++)
-        record_abandon(os->recs[i]);
+    sink_put_down(s, os->recs, os->rec_count, "in flight");
     os->rec_count = 0;
-    for (uint32_t i = os->back_at; i < os->back_count; i++)
-        record_abandon(os->back[i]);
+    if (os->back_count > os->back_at)
+        sink_put_down(s, os->back + os->back_at, os->back_count - os->back_at, "set aside");
     free(os->back);
 
     if (os->timer)

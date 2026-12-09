@@ -55,11 +55,13 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
  * reaches a file that is already open rather than only the next one. */
 bool pipeline_set_overlay(pipeline *p, const route_table *overlay);
 
-/* The compiled LogConfig document, with exactly pipeline_set_overlay's
- * contract: borrowed, nullptr clears, false means the merged route table could
- * not be built and routing runs on the configured table alone -- report that
- * as a refusal. The whole document rather than its route table, because the
- * collect, multiline and text sections are applied from here too. */
+/* The compiled LogConfig document: borrowed, and the whole document rather
+ * than its route table, because the collect, multiline and text sections are
+ * applied from here too. False when the merged route table could not be
+ * built -- report that as a refusal: the document in force before stays in
+ * force, whole, and the caller keeps owning it. nullptr takes the document
+ * out of force; false then means routing runs on the configured table alone
+ * until the next change. */
 bool pipeline_set_logconfig(pipeline *p, const config_logconfig *doc);
 
 /* tailer_emit_fn: the entry point for everything the tailer assembles. */

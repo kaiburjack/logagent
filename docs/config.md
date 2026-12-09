@@ -899,6 +899,7 @@ vocabulary is the same on every sink:
 | `unencodable` | the request body could not be built, or a batch refused as too large could not be set aside to go again in halves: memory, either way |
 | `unwritable` | the stdout sink's write or flush failed |
 | `shutdown` | still queued when the sink was torn down |
+| `removed` | held by a sink a reload took away or changed, whose destination then took nothing for `shutdown.drain_timeout`; see [Reload](#reload) |
 
 A drop is counted only when the destination will never take the record.
 Anything recoverable -- a `429`, a `5xx`, a held `401`, a document
@@ -1393,8 +1394,9 @@ the gRPC code. Which codes are retried is the same policy by another name -- `UN
 `PERMISSION_DENIED` fetch a fresh token first, and `INVALID_ARGUMENT` or `NOT_FOUND` end the
 batch because the same bytes would be refused the same way forever.
 
-The transport is fixed when the sink is built, so `transport` is one of the settings a reload
-refuses; changing it needs a restart. A build without HTTP/2 support refuses a `grpc` sink at
+The transport is fixed when the sink is built, so a reload that changes `transport` makes the
+sink anew, as one that changes any of its settings does (see [Reload](#reload)). A build without
+HTTP/2 support refuses a `grpc` sink at
 load rather than falling back to REST, for the same reason a build without TLS refuses an
 `https` url: a sink that quietly used the other transport would still be delivering, and
 impossible to notice.
@@ -3026,7 +3028,8 @@ never less than 1024 -- a batch of a thousand with nothing else set, four
 thousand behind a sink told to keep four batches in flight. (Whatever the
 number, a file is held to the next power of two above it.) Set, it is what it
 was set to, and the agent says so at startup when that is less than a sink
-could carry. A reload cannot change it. Measured with one container writing
+could carry. A reload applies it to every file, those already being read as
+well. Measured with one container writing
 60,000 lines a second, the settings of
 `deploy/gke/agent.yaml`, and a Cloud Logging that answers after a fixed delay
 -- lines delivered a second:
@@ -3498,16 +3501,13 @@ object first; if anything is wrong the running configuration is untouched and th
 the line. File positions and open descriptors are never disturbed.
 
 These need a restart, and saying so is better than pretending to apply them. Each sizes
-something that already exists — a buffer, a ring, an open socket, the tree being scanned — and
-none of it can be rebuilt underneath work that is already in flight. A reload that changes one
-is refused whole, naming the setting:
+something that already exists — a buffer, an open socket, the tree being scanned — and none of
+it can be rebuilt underneath work that is already in flight. A reload that changes one is
+refused whole, naming the setting:
 
 `input.pods_dir` · `input.read_chunk` · `input.max_line_bytes` · `input.max_record_bytes` ·
-`input.inflight_per_file` · `input.skip_unrouted` · `parse.json.lift_nulls` · `checkpoint.path` ·
-`telemetry.listen` ·
-`telemetry.instructions` · `security.landlock` · `security.seccomp`, and the whole of each sink — every one of its settings, from `type`,
-`url`, `labels` and `label_fields` through `tenant`, `insecure`, `batch_bytes`, `batch_entries`
-and the rest; the `buffer.*` sizes seed a sink's queue, so they are refused the same way
+`input.skip_unrouted` · `parse.json.lift_nulls` · `checkpoint.path` · `telemetry.listen` ·
+`telemetry.instructions` · `security.landlock` · `security.seccomp`
 
 `max_pods` bounds the pod cache, and its default depends on which role the process is: an agent
 caches the pods of its own node, so 512; a control plane caches every pod in the cluster, so
@@ -3527,14 +3527,50 @@ reconfigure for it. A reload that changed one would be accepted and then quietly
 is the failure this list exists to prevent.
 
 Overrides and the LogConfig document are not on either list, because they are not file
-settings: they arrive over the subscription and are applied the moment they do. A reload
-re-parses whichever of them is in force against the new configuration, and says so if one no
-longer applies. Everything else in the file applies in
-place: routes, filters, parsing, multiline, redaction and the log level, and
-also `input.collect_self`, `input.scan_interval`, `input.read_interval`, `input.rotated_linger`,
-`input.max_open_files`, `input.iteration_budget`, `input.start_position`, `checkpoint.interval`,
+settings: they arrive over the subscription and are applied the moment they do. A reload binds
+whichever of them is in force to the new configuration's sinks again, by name, so a rule that
+routes to a sink still routes to it after a reload that moves it. An override that names a sink
+the reload removes is a reload refused, naming the override: overrides are the operators', and
+one that drops a workload's logs does not quietly stop applying. A LogConfig resource that names
+one is left out, said at warn and in `logagent_logconfig_resources_left_out`, with the rest of
+the document in force, as it would be had the agent started that way. Everything else in the
+file applies in place: routes, filters, parsing, multiline, redaction and the log level, the
+sinks (below), and also `input.collect_self`, `input.scan_interval`, `input.read_interval`,
+`input.rotated_linger`, `input.max_open_files`, `input.inflight_per_file`,
+`input.iteration_budget`, `input.start_position`, `checkpoint.interval`,
 `shutdown.drain_timeout`, and the three parts of `enrich` that are not about the watch —
 `sink_annotation`, `workload` and `workload_metrics`.
+
+### Sinks
+
+A reload compares each sink with the one of the same name, setting by setting, the `buffer.*`
+sizes included since they seed its queue:
+
+- **Unchanged**: kept as it is, with its queue, its connections and whatever it has in hand.
+- **New**: made, and given what is read from then on. It is not sent the past.
+- **Removed**: given nothing more. It delivers what it holds — queued and in hand — and then
+  closes its connections or its file.
+- **Changed**: made anew under the new settings. The new one takes the old one's queue at once,
+  as far as it has room, and everything read after; the old one delivers what it has in hand,
+  and whatever did not fit, under its old settings, and then closes. Its counters carry on
+  under the name.
+
+A sink that is leaving whose destination takes nothing for `shutdown.drain_timeout` lets go of
+what it holds, saying so at warn: to the sink that took its name, while that has room, and
+otherwise counted in `logagent_sink_dropped_total{reason="removed"}`, so that the files'
+positions move on rather than waiting on a destination that was taken away. An agent stopped
+while a sink is still leaving drains it with the rest and settles nothing it could not deliver:
+the next start reads those lines again and delivers them where the configuration then says.
+
+When a reload changes which sinks there are, the agent subscribes to the control plane again
+to tell it their names. Three reloads are refused instead, naming why: one that would leave
+more than eight sinks leaving at once — reload again once the earlier ones are done; one whose
+new sink would write, or read a CA, password, key or header file, where the sandbox did not let
+the agent when it started — that needs a restart; and one whose new sink would write to a file
+the agent is reading.
+
+The series of a sink that is gone stay for about five minutes, so that a scrape sees its last
+counts, and are then dropped.
 
 There is no third category. A setting that is neither refused by name nor applied would be a
 setting the agent accepts and ignores, which is the failure mode that costs an afternoon.

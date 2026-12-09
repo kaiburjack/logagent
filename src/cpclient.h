@@ -118,6 +118,13 @@ uint64_t cpclient_tick(cpclient *cc, uint64_t now_ms);
 /* The same two entry points k8s.h offers, so main.c can hold either. */
 void cpclient_pod_meta(cpclient *cc, pod_meta *out);
 bool cpclient_ready(const cpclient *cc);
+
+/* The agent's sinks changed, by a reload: the control plane hears the new
+ * names (cpclient_config.sinks) by a new subscription, made at once. The
+ * cache and the documents in force stay as they are until its snapshot
+ * reconciles them, as on any reconnect. Nothing happens when the names are
+ * the ones it has. */
+void cpclient_set_sinks(cpclient *cc, const char *sinks);
 /* The cache it fills, for main.c to write down and recall across a restart,
  * as k8s_podcache. */
 podcache *cpclient_podcache(cpclient *cc);

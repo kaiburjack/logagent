@@ -435,6 +435,27 @@ static void test_read_interval(void)
     "sinks:\n  - { name: l, type: loki, url: \"http://h:3100/loki/api/v1/push\"" extra " }\n" \
     "routes:\n  - { match: {}, sinks: [l] }\n"
 
+/* A reload from cur to next is accepted, and makes their first sink anew for
+ * `setting` -- what config_sink_same() names -- or, for nullptr, keeps it. */
+static void check_sink_change(const config *cur, const config *next, const char *setting,
+                              const char *file, int line)
+{
+    char err[CONFIG_ERROR_MAX] = "";
+    if (!config_reload_ok(cur, next, err, sizeof(err)))
+        test_failf(file, line, "reload refused: %s", err);
+    const char *what = nullptr;
+    bool        same = config_sink_same(&cur->sinks[0], &next->sinks[0], &what);
+    if (!setting && !same)
+        test_failf(file, line, "the sink is made anew, for %s", what ? what : "?");
+    else if (setting && same)
+        test_failf(file, line, "changing %s keeps the sink as it was", setting);
+    else if (setting && (!what || strcmp(what, setting) != 0))
+        test_failf(file, line, "changing %s is taken for a change of %s", setting,
+                   what ? what : "nothing");
+}
+#define CHECK_SINK_CHANGE(cur, next, setting) \
+    check_sink_change(cur, next, setting, __FILE__, __LINE__)
+
 /* How many batches a sink may have sent and not had answered: one unless it
  * is told otherwise, at most sixteen, not something a stdout sink has, and
  * not something a reload can change -- the lanes are made from it. */
@@ -470,15 +491,13 @@ static void test_batches_in_flight(void)
         config_free(none);
     }
 
+    /* The lanes are made from it, so a reload that changes it makes the
+     * sink anew. */
     config *base = load(LOKI_SINK(", batches_in_flight: 2"));
     config *next = load(LOKI_SINK(", batches_in_flight: 3"));
     CHECK(base != nullptr && next != nullptr);
-    if (base && next) {
-        char err[CONFIG_ERROR_MAX] = "";
-        CHECK(!config_reload_ok(base, next, err, sizeof(err)));
-        CHECK(strstr(err, "sink l: batches_in_flight cannot be changed without a restart") !=
-              nullptr);
-    }
+    if (base && next)
+        CHECK_SINK_CHANGE(base, next, "batches_in_flight");
     if (base)
         config_free(base);
     if (next)
@@ -523,31 +542,25 @@ static void test_inflight_follows_the_sinks(void)
     reject("input: { inflight_per_file: 4 }\n", "between");
     reject("input: { inflight_per_file: 70000 }\n", "between");
 
-    /* A reload cannot change it. When it moved because it was set, or
-     * unset, that is what the refusal says; when it moved because the sink
-     * it follows was changed, the refusal names that -- the setting somebody
-     * touched, not one they have never heard of. */
+    /* A reload applies it, to every file, whether it moved because it was
+     * set, or unset, or because the sink it follows changed -- and that
+     * sink is made anew, for the setting somebody touched. */
     static const struct {
-        const char *cur, *next, *says;
+        const char *cur, *next, *changed;
+        uint32_t    want;
     } reloads[] = {
         { "input: { inflight_per_file: 2000 }\n" LOKI_SINK(""),
-          "input: { inflight_per_file: 3000 }\n" LOKI_SINK(""),
-          "input.inflight_per_file cannot be changed" },
-        { LOKI_SINK(""), "input: { inflight_per_file: 3000 }\n" LOKI_SINK(""),
-          "input.inflight_per_file cannot be changed" },
-        { LOKI_SINK(""), LOKI_SINK(", batch_entries: 3000"),
-          "sink l: batch_entries cannot be changed" },
+          "input: { inflight_per_file: 3000 }\n" LOKI_SINK(""), nullptr, 3000 },
+        { LOKI_SINK(""), "input: { inflight_per_file: 3000 }\n" LOKI_SINK(""), nullptr, 3000 },
+        { LOKI_SINK(""), LOKI_SINK(", batch_entries: 3000"), "batch_entries", 3000 },
     };
     for (size_t i = 0; i < _Countof(reloads); i++) {
         config *cur  = load(reloads[i].cur);
         config *next = load(reloads[i].next);
         CHECK(cur != nullptr && next != nullptr);
         if (cur && next) {
-            char err[CONFIG_ERROR_MAX] = "";
-            CHECK(!config_reload_ok(cur, next, err, sizeof(err)));
-            if (!strstr(err, reloads[i].says))
-                test_failf(__FILE__, __LINE__, "reload %zu refused with \"%s\", not \"%s\"", i,
-                           err, reloads[i].says);
+            CHECK_SINK_CHANGE(cur, next, reloads[i].changed);
+            CHECK_U64(next->input.inflight_per_file, reloads[i].want);
         }
         if (cur)
             config_free(cur);
@@ -675,51 +688,38 @@ static void test_queue_follows_the_batch(void)
     if (said)
         config_free(said);
 
-    /* An agent started with no file at all, and then given one: what it is
-     * refused for is what the file says, not an allowance it never
+    /* An agent started with no file at all, and then given one: its sink is
+     * made anew for what the file says, not for an allowance the file never
      * mentions. */
     config *none = config_defaults();
     config *file = load("sinks:\n  - { name: stdout, type: stdout, batch_entries: 2000 }\n"
                         "routes:\n  - { match: {}, sinks: [stdout] }\n");
     CHECK(none != nullptr && file != nullptr);
-    if (none && file) {
-        char err[CONFIG_ERROR_MAX] = "";
-        CHECK(!config_reload_ok(none, file, err, sizeof(err)));
-        if (strstr(err, "inflight_per_file"))
-            test_failf(__FILE__, __LINE__, "refused with \"%s\"", err);
-    }
+    if (none && file)
+        CHECK_SINK_CHANGE(none, file, "batch_entries");
     if (none)
         config_free(none);
     if (file)
         config_free(file);
 
-    /* A reload that changes the batch is refused for the batch, not for the
-     * queue that moved with it; one that changes the queue, for the queue. */
+    /* A reload that changes the batch makes the sink anew for the batch, not
+     * for the queue that moved with it; one that changes the queue, for the
+     * queue. */
     static const struct {
-        const char *cur, *next, *says;
+        const char *cur, *next, *changed;
     } reloads[] = {
-        { LOKI_SINK(""), LOKI_SINK(", batch_entries: 2000"),
-          "sink l: batch_entries cannot be changed" },
-        { LOKI_SINK(""), LOKI_SINK(", batch_bytes: 2MB"),
-          "sink l: batch_bytes cannot be changed" },
-        { LOKI_SINK(""), LOKI_SINK(", queue_bytes: 2MB"),
-          "sink l: queue_bytes cannot be changed" },
-        { LOKI_SINK(""), LOKI_SINK(", queue_records: 4096"),
-          "sink l: queue_records cannot be changed" },
-        { LOKI_SINK(""), "buffer: { max_records: 4096 }\n" LOKI_SINK(""),
-          "sink l: queue_records cannot be changed" },
+        { LOKI_SINK(""), LOKI_SINK(", batch_entries: 2000"), "batch_entries" },
+        { LOKI_SINK(""), LOKI_SINK(", batch_bytes: 2MB"), "batch_bytes" },
+        { LOKI_SINK(""), LOKI_SINK(", queue_bytes: 2MB"), "queue_bytes" },
+        { LOKI_SINK(""), LOKI_SINK(", queue_records: 4096"), "queue_records" },
+        { LOKI_SINK(""), "buffer: { max_records: 4096 }\n" LOKI_SINK(""), "queue_records" },
     };
     for (size_t i = 0; i < _Countof(reloads); i++) {
         config *cur  = load(reloads[i].cur);
         config *next = load(reloads[i].next);
         CHECK(cur != nullptr && next != nullptr);
-        if (cur && next) {
-            char err[CONFIG_ERROR_MAX] = "";
-            CHECK(!config_reload_ok(cur, next, err, sizeof(err)));
-            if (!strstr(err, reloads[i].says))
-                test_failf(__FILE__, __LINE__, "reload %zu refused with \"%s\", not \"%s\"", i,
-                           err, reloads[i].says);
-        }
+        if (cur && next)
+            CHECK_SINK_CHANGE(cur, next, reloads[i].changed);
         if (cur)
             config_free(cur);
         if (next)
@@ -1189,7 +1189,6 @@ static void test_elasticsearch_reload_rules(void)
         { "password_file", "password_file: /run/a\n", "password_file: /run/b\n" },
     };
 
-    char err[CONFIG_ERROR_MAX];
     for (size_t i = 0; i < _Countof(CHANGES); i++) {
         char text[1024];
         str_copy(text, sizeof(text), BASE);
@@ -1205,16 +1204,12 @@ static void test_elasticsearch_reload_rules(void)
         CHECK(next != nullptr);
         if (!next)
             continue;
-        err[0] = '\0';
-        if (config_reload_ok(base, next, err, sizeof(err)))
-            test_failf(__FILE__, __LINE__, "changing %s was allowed", CHANGES[i].what);
-        else if (!strstr(err, CHANGES[i].what))
-            test_failf(__FILE__, __LINE__, "\"%s\" does not name %s", err, CHANGES[i].what);
+        CHECK_SINK_CHANGE(base, next, CHANGES[i].what);
         config_free(next);
     }
 
     /* The ids are part of what the sink writes on every action line, and a
-     * sink is not rebuilt under a live batch. */
+     * sink is not rebuilt under a live batch: it is made anew. */
     config *with_ids = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
                             "sinks:\n  - { name: es, type: elasticsearch,"
                             " url: \"http://es:9200\", index: logs }\n"
@@ -1224,11 +1219,8 @@ static void test_elasticsearch_reload_rules(void)
                            " url: \"http://es:9200\", index: logs, document_ids: false }\n"
                            "routes:\n  - { match: {}, sinks: [es] }\n");
     CHECK(with_ids != nullptr && without != nullptr);
-    if (with_ids && without) {
-        err[0] = '\0';
-        CHECK(!config_reload_ok(with_ids, without, err, sizeof(err)));
-        CHECK(strstr(err, "document_ids") != nullptr);
-    }
+    if (with_ids && without)
+        CHECK_SINK_CHANGE(with_ids, without, "document_ids");
     config_free(with_ids);
     config_free(without);
 
@@ -1245,11 +1237,9 @@ static void test_elasticsearch_reload_rules(void)
     CHECK(keyed != nullptr);
     CHECK(rekeyed != nullptr);
     if (keyed && rekeyed) {
-        err[0] = '\0';
-        CHECK(!config_reload_ok(keyed, rekeyed, err, sizeof(err)));
-        CHECK(strstr(err, "api_key_file") != nullptr);
-        /* And an unchanged one reloads, so the refusals above are about the
-         * change and not about the sink type. */
+        CHECK_SINK_CHANGE(keyed, rekeyed, "api_key_file");
+        /* And an unchanged one is kept, so what is seen above is the change
+         * and not the sink type. */
         config *identical = load(
             "input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
             "sinks:\n  - { name: es, type: elasticsearch,"
@@ -1258,7 +1248,7 @@ static void test_elasticsearch_reload_rules(void)
             "  - { match: {}, sinks: [es] }\n");
         CHECK(identical != nullptr);
         if (identical) {
-            CHECK(config_reload_ok(keyed, identical, err, sizeof(err)));
+            CHECK_SINK_CHANGE(keyed, identical, nullptr);
             config_free(identical);
         }
     }
@@ -1376,6 +1366,7 @@ static void test_reload_rules(void)
         config_free(patient);
     }
 
+    /* Sinks can be added, removed and changed: see config_sink_same. */
     config *extra_sink = load("input: { pods_dir: /a }\ncheckpoint: { path: /p }\n"
                               "sinks:\n  - { name: a, type: stdout }\n"
                               "  - { name: b, type: stdout }\n"
@@ -1383,12 +1374,88 @@ static void test_reload_rules(void)
     CHECK(extra_sink != nullptr);
     if (extra_sink) {
         err[0] = '\0';
-        CHECK(!config_reload_ok(base, extra_sink, err, sizeof(err)));
-        CHECK(strstr(err, "sinks") != nullptr);
+        CHECK(config_reload_ok(base, extra_sink, err, sizeof(err)));
+        CHECK(config_reload_ok(extra_sink, base, err, sizeof(err)));
         config_free(extra_sink);
     }
 
     config_free(base);
+}
+
+/* Every setting of a sink is one a reload sees change, under the name the
+ * file gives it: a setting it did not see would be a change accepted and not
+ * applied. Each field of a sink is changed in turn, by hand rather than
+ * through a file, so that none can hide behind a default; the size check
+ * beside config_sink_same() fails the build when a field is added. */
+static void test_sink_same_sees_every_setting(void)
+{
+    static const sink_kv one_kv[]   = { { "k", "v" } };
+    static const sink_kv other_kv[] = { { "k", "w" } };
+    sink_config base = {
+        .name = "s", .type = "loki", .path = "/p", .url = "http://u",
+        .queue_records = 1, .queue_bytes = 1, .batch_bytes = 1, .batch_entries = 1,
+        .batch_timeout_ms = 1, .batches_in_flight = 1, .tenant = "t", .max_push_bytes = 1,
+        .ca_file = "/ca", .timeout_ms = 1, .idle_timeout_ms = 1, .labels = 1,
+        .label_fields = { "f" }, .label_field_count = 1, .project = "p", .cluster = "c",
+        .location = "l", .metadata_endpoint = "m:1", .index = "i", .pipeline = "pl",
+        .username = "u", .password_file = "/pw", .api_key_file = "/ak",
+        .headers = { one_kv[0] }, .header_count = 1, .header_file = "/h",
+        .resource_attributes = { one_kv[0] }, .resource_attr_count = 1,
+        .body_mode = SINK_BODY_LINE, .compression = SINK_COMPRESS_NONE,
+    };
+    const char *what = "";
+    CHECK(config_sink_same(&base, &base, &what));
+    for (int k = 0;; k++) {
+        sink_config s    = base;
+        const char *want = nullptr;
+        switch (k) {
+        case 0: s.name = "other"; want = "name"; break;
+        case 1: s.type = "otlp"; want = "type"; break;
+        case 2: s.url = "http://v"; want = "url"; break;
+        case 3: s.path = "/q"; want = "path"; break;
+        case 4: s.tenant = "t2"; want = "tenant"; break;
+        case 5: s.ca_file = "/ca2"; want = "ca_file"; break;
+        case 6: s.project = "p2"; want = "project"; break;
+        case 7: s.cluster = "c2"; want = "cluster"; break;
+        case 8: s.location = "l2"; want = "location"; break;
+        case 9: s.metadata_endpoint = "m:2"; want = "metadata_endpoint"; break;
+        case 10: s.index = "i2"; want = "index"; break;
+        case 11: s.pipeline = "pl2"; want = "pipeline"; break;
+        case 12: s.username = "u2"; want = "username"; break;
+        case 13: s.password_file = "/pw2"; want = "password_file"; break;
+        case 14: s.api_key_file = "/ak2"; want = "api_key_file"; break;
+        case 15: s.document_ids = true; want = "document_ids"; break;
+        case 16: s.header_file = "/h2"; want = "header_file"; break;
+        case 17: s.headers[0] = other_kv[0]; want = "headers"; break;
+        case 18: s.header_count = 0; want = "headers"; break;
+        case 19: s.resource_attributes[0] = other_kv[0]; want = "resource_attributes"; break;
+        case 20: s.resource_attr_count = 0; want = "resource_attributes"; break;
+        case 21: s.body_mode = SINK_BODY_NONE; want = "body"; break;
+        case 22: s.compression = SINK_COMPRESS_GZIP; want = "compression"; break;
+        case 23: s.insecure = true; want = "insecure"; break;
+        case 24: s.grpc = true; want = "transport"; break;
+        case 25: s.structured_metadata = true; want = "structured_metadata"; break;
+        case 26: s.labels = 2; want = "labels"; break;
+        case 27: s.label_fields[0] = "g"; want = "label_fields"; break;
+        case 28: s.label_field_count = 0; want = "label_fields"; break;
+        case 29: s.batch_entries = 2; want = "batch_entries"; break;
+        case 30: s.batch_bytes = 2; want = "batch_bytes"; break;
+        case 31: s.queue_records = 2; want = "queue_records"; break;
+        case 32: s.queue_bytes = 2; want = "queue_bytes"; break;
+        case 33: s.batch_timeout_ms = 2; want = "batch_timeout"; break;
+        case 34: s.batches_in_flight = 2; want = "batches_in_flight"; break;
+        case 35: s.max_push_bytes = 2; want = "max_push_bytes"; break;
+        case 36: s.timeout_ms = 2; want = "timeout"; break;
+        case 37: s.idle_timeout_ms = 2; want = "idle_timeout"; break;
+        case 38: s.lift_nulls = true; want = "parse.json.lift_nulls"; break;
+        }
+        if (!want)
+            break;
+        what = nullptr;
+        if (config_sink_same(&base, &s, &what) || !what || strcmp(what, want) != 0)
+            test_failf(__FILE__, __LINE__, "a changed %s is seen as %s", want,
+                       what ? what : "no change");
+    }
 }
 
 /* The example from the documentation has to parse; it is the first thing
@@ -2022,9 +2089,8 @@ static void test_gcp_transport(void)
 
 #if LOGAGENT_HAVE_H2 && LOGAGENT_HAVE_TLS
 /* A sink is never rebuilt under a live batch, and the transport decides which
- * client it was built with -- so changing it needs a restart, and a reload has
- * to say so rather than pretend. */
-static void test_reload_refuses_transport(void)
+ * client it was built with -- so changing it makes the sink anew. */
+static void test_reload_remakes_for_transport(void)
 {
     const char *before = "sinks:\n"
                          "  - { name: gcp, type: cloud_logging }\n"
@@ -2036,19 +2102,16 @@ static void test_reload_refuses_transport(void)
     config *a = load(before);
     config *b = load(after);
     CHECK(a != nullptr && b != nullptr);
-    if (a && b) {
-        char err[256] = { 0 };
-        CHECK(!config_reload_ok(a, b, err, sizeof(err)));
-        CHECK(strstr(err, "transport") != nullptr);
-    }
+    if (a && b)
+        CHECK_SINK_CHANGE(a, b, "transport");
     config_free(a);
     config_free(b);
 }
 #endif /* LOGAGENT_HAVE_H2 */
 
 /* The push ceiling is read once, when the sink is built, like every other
- * batch setting -- so a reload that moves it is refused by name. */
-static void test_reload_refuses_max_push_bytes(void)
+ * batch setting -- so a reload that moves it makes the sink anew. */
+static void test_reload_remakes_for_max_push_bytes(void)
 {
     const char *before = "sinks:\n"
                          "  - { name: loki, type: loki, url: \"http://x\" }\n"
@@ -2060,11 +2123,8 @@ static void test_reload_refuses_max_push_bytes(void)
     config *a = load(before);
     config *b = load(after);
     CHECK(a != nullptr && b != nullptr);
-    if (a && b) {
-        char err[256] = { 0 };
-        CHECK(!config_reload_ok(a, b, err, sizeof(err)));
-        CHECK(strstr(err, "max_push_bytes") != nullptr);
-    }
+    if (a && b)
+        CHECK_SINK_CHANGE(a, b, "max_push_bytes");
     config_free(a);
     config_free(b);
 }
@@ -2278,7 +2338,6 @@ static void test_otlp_reload_rules(void)
           "deployment.environment: staging\n" },
     };
 
-    char err[CONFIG_ERROR_MAX];
     for (size_t i = 0; i < _Countof(CHANGES); i++) {
         char text[1024];
         str_copy(text, sizeof(text), BASE);
@@ -2294,22 +2353,16 @@ static void test_otlp_reload_rules(void)
         CHECK(next != nullptr);
         if (!next)
             continue;
-        err[0] = '\0';
-        if (config_reload_ok(base, next, err, sizeof(err)))
-            test_failf(__FILE__, __LINE__, "changing %s was allowed", CHANGES[i].what);
-        else if (!strstr(err, CHANGES[i].what))
-            test_failf(__FILE__, __LINE__, "\"%s\" does not name %s", err, CHANGES[i].what);
+        CHECK_SINK_CHANGE(base, next, CHANGES[i].what);
         config_free(next);
     }
 
-    /* Adding a header is a change too -- the count moves, not a value -- and
-     * an untouched file still reloads, so the refusals above are about the
-     * change rather than about the sink type. */
+    /* An untouched file keeps the sink, so what is seen above is the change
+     * rather than the sink type. */
     config *identical = load(BASE);
     CHECK(identical != nullptr);
     if (identical) {
-        err[0] = '\0';
-        CHECK(config_reload_ok(base, identical, err, sizeof(err)));
+        CHECK_SINK_CHANGE(base, identical, nullptr);
         config_free(identical);
     }
     config_free(base);
@@ -2354,6 +2407,7 @@ void suite_config(void)
     test_run("config/multiline-pattern-errors", test_multiline_pattern_errors);
     test_run("config/workload-labels", test_workload_labels);
     test_run("config/reload-rules", test_reload_rules);
+    test_run("config/sink-same-sees-every-setting", test_sink_same_sees_every_setting);
     test_run("config/documented-example", test_documented_example);
     test_run("config/empty-sink-annotation", test_empty_sink_annotation);
     test_run("config/duplicate-label-names", test_duplicate_label_names);
@@ -2368,9 +2422,10 @@ void suite_config(void)
 #endif
 #if LOGAGENT_HAVE_H2 && LOGAGENT_HAVE_TLS
     test_run("config/gcp-transport", test_gcp_transport);
-    test_run("config/reload-refuses-transport", test_reload_refuses_transport);
+    test_run("config/reload-remakes-for-transport", test_reload_remakes_for_transport);
 #endif
-    test_run("config/reload-refuses-max-push-bytes", test_reload_refuses_max_push_bytes);
+    test_run("config/reload-remakes-for-max-push-bytes",
+             test_reload_remakes_for_max_push_bytes);
     test_run("config/redact-section", test_redact_section);
     test_run("config/redact-errors", test_redact_errors);
     test_run("config/redact-reload-is-live", test_redact_reload_is_live);

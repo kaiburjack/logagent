@@ -417,10 +417,13 @@ static void lanes_sample(sink *s, uint64_t now_ms, uint32_t *records, uint64_t *
 static void lanes_destroy(sink *s)
 {
     lanes_sink *ls = (lanes_sink *)s;
-    /* The first last: the others may be using what is its. */
+    /* The first last: the others may be using what is its. Each puts down
+     * what it holds as the sink they are lanes of was told to. */
     for (uint32_t i = ls->cap; i-- > 0;)
-        if (ls->lane[i].s)
+        if (ls->lane[i].s) {
+            ls->lane[i].s->leaving = s->leaving;
             sink_destroy(ls->lane[i].s);
+        }
     if (ls->timer)
         loop_timer_cancel(ls->loop, ls->timer);
     free(ls->lane);

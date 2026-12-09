@@ -1599,13 +1599,7 @@ static void loki_destroy(sink *s)
 {
     loki_sink *ls = (loki_sink *)s;
 
-    if (ls->rec_count)
-        log_warn("sink %s: abandoning %u record(s) that were in flight", s->name, ls->rec_count);
-    /* Abandoned, not released: these reached nothing, and releasing a
-     * record is acknowledging it -- the position would move past lines
-     * nobody has. */
-    for (uint32_t i = 0; i < ls->rec_count; i++)
-        record_abandon(ls->recs[i]);
+    sink_put_down(s, ls->recs, ls->rec_count, "in flight");
     ls->rec_count = 0;
 
     if (ls->timer)

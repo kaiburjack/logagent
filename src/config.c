@@ -2465,8 +2465,19 @@ void config_free(config *c)
 {
     if (!c)
         return;
+    if (c->holds > 0) {
+        c->holds--;
+        return;
+    }
     arena_free(&c->arena);
     free(c);
+}
+
+config *config_hold(config *c)
+{
+    if (c)
+        c->holds++;
+    return c;
 }
 
 int config_sink_index(const config *c, const char *name)
@@ -3330,12 +3341,6 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
         { cur->input.max_line_bytes != next->input.max_line_bytes, "input.max_line_bytes" },
         { cur->input.max_record_bytes != next->input.max_record_bytes,
           "input.max_record_bytes" },
-        /* Not when both took it from their sinks: then it moved because a
-         * sink's settings did, and the refusal below names the setting that
-         * somebody actually changed. */
-        { cur->input.inflight_per_file != next->input.inflight_per_file &&
-              !(cur->input.inflight_from_sinks && next->input.inflight_from_sinks),
-          "input.inflight_per_file" },
         /* The watcher's accept and routes-nowhere callbacks are startup
          * wiring, like the listener socket: watcher_reconfigure applies
          * neither, so a flipped value here would be accepted and ignored. */
@@ -3429,81 +3434,83 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
         }
     }
 
-    if (cur->sink_count != next->sink_count) {
-        if (errcap)
-            snprintf(err, errcap, "sinks cannot be added or removed without a restart");
-        return false;
-    }
+    return true;
+}
 
-    /* A reload swaps the routing table, the filters and the parse settings.
-     * The sinks themselves are long-lived objects -- an open file, a
-     * connection, a batch part-way through being assembled, arrays sized from
-     * batch_entries -- and none of that can be rebuilt underneath a batch that
-     * is already in flight. So a sink setting that changed is refused with the
-     * name of the setting, rather than accepted and quietly ignored, which is
-     * the failure mode that costs an afternoon. */
-    for (uint32_t i = 0; i < cur->sink_count; i++) {
-        const sink_config *a = &cur->sinks[i], *b = &next->sinks[i];
-        struct {
-            bool        changed;
-            const char *what;
-        } settings[] = {
-            { differs(a->name, b->name), "name" },
-            { differs(a->type, b->type), "type" },
-            { differs(a->url, b->url), "url" },
-            { differs(a->path, b->path), "path" },
-            { differs(a->tenant, b->tenant), "tenant" },
-            { differs(a->ca_file, b->ca_file), "ca_file" },
-            { differs(a->project, b->project), "project" },
-            { differs(a->cluster, b->cluster), "cluster" },
-            { differs(a->location, b->location), "location" },
-            { differs(a->metadata_endpoint, b->metadata_endpoint), "metadata_endpoint" },
-            { differs(a->index, b->index), "index" },
-            { differs(a->pipeline, b->pipeline), "pipeline" },
-            { differs(a->username, b->username), "username" },
-            /* The path, not the contents. A rotated Secret keeps the same file
-             * name and is picked up on the next rejection, which is the whole
-             * reason these are files -- so only pointing at a different file
-             * is a change the running sink cannot make. */
-            { differs(a->password_file, b->password_file), "password_file" },
-            { differs(a->api_key_file, b->api_key_file), "api_key_file" },
-            { a->document_ids != b->document_ids, "document_ids" },
-            /* Same reasoning as password_file: the path, not the contents. */
-            { differs(a->header_file, b->header_file), "header_file" },
-            { kv_map_differs(a->headers, a->header_count, b->headers, b->header_count),
-              "headers" },
-            { kv_map_differs(a->resource_attributes, a->resource_attr_count,
-                             b->resource_attributes, b->resource_attr_count),
-              "resource_attributes" },
-            { a->body_mode != b->body_mode, "body" },
-            { a->compression != b->compression, "compression" },
-            { a->insecure != b->insecure, "insecure" },
-            /* The transport decides which client the sink was built with, and
-             * a sink is never rebuilt under a live batch. */
-            { a->grpc != b->grpc, "transport" },
-            { a->structured_metadata != b->structured_metadata, "structured_metadata" },
-            { a->labels != b->labels, "labels" },
-            { label_fields_differ(a, b), "label_fields" },
-            /* Before the queue, which follows them when nobody set one: a
-             * changed batch is then what the refusal names. */
-            { a->batch_entries != b->batch_entries, "batch_entries" },
-            { a->batch_bytes != b->batch_bytes, "batch_bytes" },
-            { a->queue_records != b->queue_records, "queue_records" },
-            { a->queue_bytes != b->queue_bytes, "queue_bytes" },
-            { a->batch_timeout_ms != b->batch_timeout_ms, "batch_timeout" },
-            { a->batches_in_flight != b->batches_in_flight, "batches_in_flight" },
-            { a->max_push_bytes != b->max_push_bytes, "max_push_bytes" },
-            { a->timeout_ms != b->timeout_ms, "timeout" },
-            { a->idle_timeout_ms != b->idle_timeout_ms, "idle_timeout" },
-        };
-        for (size_t k = 0; k < _Countof(settings); k++) {
-            if (settings[k].changed) {
-                if (errcap)
-                    snprintf(err, errcap,
-                             "sink %s: %s cannot be changed without a restart",
-                             a->name ? a->name : "?", settings[k].what);
-                return false;
-            }
+/* A sink is an open file or a connection, with a batch part-way through it
+ * and arrays sized from its batch: none of that is rebuilt underneath a batch
+ * already in flight. So a sink whose settings changed is a new sink, made
+ * from them, and the one it replaces delivers what it holds first -- which
+ * is why this has to see every setting: one it missed would be a change
+ * accepted and quietly not applied, the failure that costs an afternoon. */
+#if UINTPTR_MAX == UINT64_MAX
+static_assert(sizeof(sink_config) == 680,
+              "a sink_config field was added or resized: compare it in config_sink_same, "
+              "then update this size");
+#endif
+
+bool config_sink_same(const sink_config *a, const sink_config *b, const char **what)
+{
+    struct {
+        bool        changed;
+        const char *what;
+    } settings[] = {
+        { differs(a->name, b->name), "name" },
+        { differs(a->type, b->type), "type" },
+        { differs(a->url, b->url), "url" },
+        { differs(a->path, b->path), "path" },
+        { differs(a->tenant, b->tenant), "tenant" },
+        { differs(a->ca_file, b->ca_file), "ca_file" },
+        { differs(a->project, b->project), "project" },
+        { differs(a->cluster, b->cluster), "cluster" },
+        { differs(a->location, b->location), "location" },
+        { differs(a->metadata_endpoint, b->metadata_endpoint), "metadata_endpoint" },
+        { differs(a->index, b->index), "index" },
+        { differs(a->pipeline, b->pipeline), "pipeline" },
+        { differs(a->username, b->username), "username" },
+        /* The path, not the contents. A rotated Secret keeps the same file
+         * name and is picked up on the next rejection, which is the whole
+         * reason these are files -- so only pointing at a different file
+         * is a change the running sink cannot make. */
+        { differs(a->password_file, b->password_file), "password_file" },
+        { differs(a->api_key_file, b->api_key_file), "api_key_file" },
+        { a->document_ids != b->document_ids, "document_ids" },
+        /* Same reasoning as password_file: the path, not the contents. */
+        { differs(a->header_file, b->header_file), "header_file" },
+        { kv_map_differs(a->headers, a->header_count, b->headers, b->header_count),
+          "headers" },
+        { kv_map_differs(a->resource_attributes, a->resource_attr_count,
+                         b->resource_attributes, b->resource_attr_count),
+          "resource_attributes" },
+        { a->body_mode != b->body_mode, "body" },
+        { a->compression != b->compression, "compression" },
+        { a->insecure != b->insecure, "insecure" },
+        /* The transport decides which client the sink was built with, and
+         * a sink is never rebuilt under a live batch. */
+        { a->grpc != b->grpc, "transport" },
+        { a->structured_metadata != b->structured_metadata, "structured_metadata" },
+        { a->labels != b->labels, "labels" },
+        { label_fields_differ(a, b), "label_fields" },
+        /* Before the queue, which follows them when nobody set one: a
+         * changed batch is then what the reload names as the change. */
+        { a->batch_entries != b->batch_entries, "batch_entries" },
+        { a->batch_bytes != b->batch_bytes, "batch_bytes" },
+        { a->queue_records != b->queue_records, "queue_records" },
+        { a->queue_bytes != b->queue_bytes, "queue_bytes" },
+        { a->batch_timeout_ms != b->batch_timeout_ms, "batch_timeout" },
+        { a->batches_in_flight != b->batches_in_flight, "batches_in_flight" },
+        { a->max_push_bytes != b->max_push_bytes, "max_push_bytes" },
+        { a->timeout_ms != b->timeout_ms, "timeout" },
+        { a->idle_timeout_ms != b->idle_timeout_ms, "idle_timeout" },
+        /* From parse.json.lift_nulls, which a reload cannot change; here
+         * for completeness, so that every field is compared. */
+        { a->lift_nulls != b->lift_nulls, "parse.json.lift_nulls" },
+    };
+    for (size_t k = 0; k < _Countof(settings); k++) {
+        if (settings[k].changed) {
+            if (what)
+                *what = settings[k].what;
+            return false;
         }
     }
     return true;

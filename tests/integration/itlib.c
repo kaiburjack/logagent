@@ -2162,6 +2162,10 @@ static void stub_serve(it_stub *s, int lfd)
         if (s->mode == IT_STUB_HTTP)
             stub_write_u64(s, "conns", stub_read_count(s, "conns") + 1);
         unsigned answered_here = 0;
+        /* Whether the last answer left the connection open. One that said
+         * Connection: close is the client's to close, and is no kept
+         * connection whichever side ends it. */
+        bool kept_open = false;
         for (;;) {
             int pre = stub_read_status(s);
 
@@ -2214,8 +2218,9 @@ static void stub_serve(it_stub *s, int lfd)
             /* A kept connection waits for its next request, for the client
              * to close it, or for the stub's own idle close: see
              * it_stub_keep_conns(). */
-            unsigned long idle =
-                s->mode == IT_STUB_HTTP && answered_here > 0 ? stub_read_count(s, "keepconns") : 0;
+            unsigned long idle = s->mode == IT_STUB_HTTP && answered_here > 0 && kept_open
+                                     ? stub_read_count(s, "keepconns")
+                                     : 0;
             if (idle) {
                 struct pollfd kept = { .fd = fd, .events = POLLIN };
                 int           pr   = poll(&kept, 1, (int)idle);
@@ -2233,6 +2238,7 @@ static void stub_serve(it_stub *s, int lfd)
             stub_req req;
             if (!stub_read_request(fd, &req, body, sizeof(body), pre == IT_STUB_SLOW ? 10000 : 0))
                 break;
+            kept_open = false;
 
             /* A kept connection closed as the next request crossed it: see
              * it_stub_drop_kept(). */
@@ -2714,6 +2720,7 @@ static void stub_serve(it_stub *s, int lfd)
                     s->mode == IT_STUB_HTTP ? stub_read_count(s, "keepconns") : 0;
                 bool keep =
                     s->mode == IT_STUB_HTTP && (stub_read_count(s, "dropkept") > 0 || kept_ms);
+                kept_open = keep;
                 char said[64] = "";
                 if (kept_ms && stub_read_count(s, "katimeout"))
                     snprintf(said, sizeof(said), "Keep-Alive: timeout=%lu\r\n", kept_ms / 1000);
@@ -2769,6 +2776,12 @@ static void stub_serve(it_stub *s, int lfd)
                 if (status >= 300 && status < 400)
                     snprintf(location, sizeof(location),
                              "Location: http://127.0.0.1:%d/elsewhere\r\n", s->port);
+                /* And a refusal says when to come back, if it was told to. */
+                unsigned long after = s->mode == IT_STUB_HTTP && (status == 429 || status == 503)
+                                          ? stub_read_count(s, "retryafter")
+                                          : 0;
+                if (after)
+                    snprintf(location, sizeof(location), "Retry-After: %lu\r\n", after);
                 if (mlen >= (int)sizeof(msg))
                     mlen = (int)sizeof(msg) - 1;
                 n = snprintf(resp, sizeof(resp),
@@ -2830,6 +2843,7 @@ static const struct {
     { "dropkept", MODE(IT_STUB_HTTP) },
     { "keepconns", MODE(IT_STUB_HTTP) },
     { "katimeout", MODE(IT_STUB_HTTP) },
+    { "retryafter", MODE(IT_STUB_HTTP) },
     { "keep", FAMILY | MODE(IT_STUB_PARALLEL) },
     { "delay", MODE(IT_STUB_PARALLEL) },
     { "firstms", MODE(IT_STUB_PARALLEL) },
@@ -2959,6 +2973,12 @@ void it_stub_keep_conns(it_stub *s, unsigned long idle_ms, bool say)
     stub_write_u64(s, "keepconns", idle_ms);
 }
 
+void it_stub_retry_after(it_stub *s, unsigned long seconds)
+{
+    stub_reads(s, "retryafter");
+    stub_write_u64(s, "retryafter", seconds);
+}
+
 unsigned it_stub_client_closed(const it_stub *s)
 {
     return (unsigned)stub_read_count(s, "clientclosed");
@@ -3003,7 +3023,8 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
                                                           "keptn", "reply", "dropkept",
                                                           "keptdropped", "keepconns",
                                                           "katimeout", "clientclosed",
-                                                          "serverclosed", nullptr };
+                                                          "serverclosed", "retryafter",
+                                                          nullptr };
          *what; what++) {
         char path[600];
         stub_file(s, *what, path, sizeof(path));

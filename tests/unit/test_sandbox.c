@@ -348,6 +348,33 @@ static void test_policy_merges_and_resolves(void)
     sandbox_policy_free(&p);
 }
 
+/* What a reload may add under the policy the agent started with: a file to
+ * write in a directory it may write to, or beneath one; a file to read where
+ * it may read. Anything else needs a restart, and a reload that needs one is
+ * refused rather than left to fail at the first write. */
+static void test_policy_covers(void)
+{
+    sandbox_policy p = { 0 };
+    sandbox_policy_add(&p, "/srv/out", SANDBOX_WRITE, false);
+    sandbox_policy_add(&p, "/srv/secrets", SANDBOX_READ, false);
+
+    CHECK(sandbox_policy_covers(&p, "/srv/out/a.ndjson", SANDBOX_WRITE));
+    CHECK(sandbox_policy_covers(&p, "/srv/out/deeper/a.ndjson", SANDBOX_WRITE));
+    CHECK(!sandbox_policy_covers(&p, "/srv/elsewhere/a.ndjson", SANDBOX_WRITE));
+    /* Beside the directory, not in it; and a name it merely starts with. */
+    CHECK(!sandbox_policy_covers(&p, "/srv/out.ndjson", SANDBOX_WRITE));
+    CHECK(!sandbox_policy_covers(&p, "/srv/outer/a.ndjson", SANDBOX_WRITE));
+
+    CHECK(sandbox_policy_covers(&p, "/srv/secrets/token", SANDBOX_READ));
+    CHECK(!sandbox_policy_covers(&p, "/srv/secrets/token", SANDBOX_WRITE));
+    CHECK(!sandbox_policy_covers(&p, "/etc/token", SANDBOX_READ));
+
+    /* No file is nothing to cover. */
+    CHECK(sandbox_policy_covers(&p, "", SANDBOX_WRITE));
+    CHECK(sandbox_policy_covers(&p, nullptr, SANDBOX_READ));
+    sandbox_policy_free(&p);
+}
+
 /* What a mounted Secret looks like, and a symlink out of its directory. */
 static void test_policy_follows_symlinks_out(void)
 {
@@ -640,5 +667,6 @@ void suite_sandbox(void)
     test_run("security_needs_a_restart", test_security_needs_a_restart);
     test_run("policy_merges_and_resolves", test_policy_merges_and_resolves);
     test_run("policy_follows_symlinks_out", test_policy_follows_symlinks_out);
+    test_run("policy_covers", test_policy_covers);
     test_run("in_force", test_in_force);
 }

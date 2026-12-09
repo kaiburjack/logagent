@@ -216,6 +216,32 @@ void sandbox_policy_free(sandbox_policy *p)
     p->count = 0;
 }
 
+bool sandbox_policy_covers(const sandbox_policy *p, const char *file, uint32_t access)
+{
+    if (!file || !*file)
+        return true;
+    sandbox_policy want = { 0 };
+    if (access & SANDBOX_WRITE) {
+        char abs[PATH_MAX], dir[PATH_MAX];
+        if (!absolute(file, abs))
+            return false;
+        parent_of(abs, dir);
+        sandbox_policy_add(&want, dir, access, false);
+    } else {
+        sandbox_policy_add_file(&want, file);
+    }
+    bool ok = !want.overflow;
+    for (unsigned i = 0; ok && i < want.count; i++) {
+        bool covered = false;
+        for (unsigned k = 0; k < p->count && !covered; k++)
+            covered = (p->rules[k].access & want.rules[i].access) == want.rules[i].access &&
+                      beneath(want.rules[i].path, p->rules[k].path);
+        ok = covered;
+    }
+    sandbox_policy_free(&want);
+    return ok;
+}
+
 /* ---------------------------------------------------------------- filter -- */
 
 #if defined(__linux__) && defined(__x86_64__)

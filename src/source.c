@@ -294,6 +294,11 @@ bool source_ring_full(const source *src)
     return source_inflight(src) >= src->ring_max;
 }
 
+void source_set_ring_max(source *src, uint32_t ring_cap)
+{
+    src->ring_max = round_up_pow2(ring_cap);
+}
+
 /* Doubles the ring, rehoming what is in flight -- or makes the first one, of
  * SOURCE_RING_MIN slots, for a file that has none.
  *

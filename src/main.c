@@ -80,11 +80,51 @@ typedef struct {
 
 typedef struct agent agent;
 
-/* Which sink a lane is one of: what make_lane() is handed. */
+/* What the lanes of a sink with more than one batch in flight are made from:
+ * the configuration the sink was made under, held for as long as the sink
+ * lives, and its place in that configuration's list. A reload that keeps the
+ * sink moves both to the configuration that replaces it; one that removes or
+ * replaces the sink leaves them be, so that the lanes it opens while it
+ * delivers what it holds are made with the settings it was made with. */
 typedef struct {
     agent   *a;
+    config  *cfg; /* held: config_hold() */
     uint32_t which;
 } sink_lane;
+
+/* A sink a reload removed or replaced, still delivering what it held: see
+ * retire_sink(). */
+typedef struct {
+    sink      *s;
+    sink_lane *lane;       /* nullptr for a sink without lanes */
+    bool       replaced;   /* a sink of its name took its place */
+    uint64_t   failing_ms; /* since when its destination has taken nothing; 0 while it takes */
+} retiring_sink;
+
+/* What a reload does to the sinks: decided, and everything about them that
+ * can fail done, before anything changes. See plan_sinks(). */
+typedef struct {
+    /* Per sink of the new configuration: the running sink it keeps, or -1
+     * for one made new -- and then the setting that changed, or nullptr for
+     * a sink that is added. */
+    int         from[CONFIG_MAX_SINKS];
+    const char *what[CONFIG_MAX_SINKS];
+    sink       *made[CONFIG_MAX_SINKS];
+    sink_lane  *lane[CONFIG_MAX_SINKS];
+    /* Per running sink: whether one of the new configuration keeps it. */
+    bool kept[CONFIG_MAX_SINKS];
+    /* Whether every running sink's name has the same place in the new list,
+     * so that sinks named by their places -- the bitmasks a document from the
+     * control plane was bound to -- still name the same sinks. */
+    bool same_places;
+    /* The documents from the control plane, bound under the new
+     * configuration; nullptr, with why in the *_err beside it, when that
+     * failed. */
+    config_overlay   *overlay;
+    config_logconfig *logconfig;
+    char              overlay_err[CONFIG_ERROR_MAX];
+    char              logconfig_err[CONFIG_ERROR_MAX];
+} sink_plan;
 
 struct agent {
     evloop      *loop;
@@ -134,9 +174,19 @@ struct agent {
     bool        config_from_file;
     overrides   ov;
 
-    sink    *sinks[CONFIG_MAX_SINKS];
-    unsigned sink_count;
-    sink_lane lane_of[CONFIG_MAX_SINKS];
+    sink      *sinks[CONFIG_MAX_SINKS];
+    unsigned   sink_count;
+    sink_lane *lane_of[CONFIG_MAX_SINKS]; /* nullptr for a sink without lanes */
+    /* Sinks a reload removed or replaced, delivering what they held: at most
+     * as many as the agent may have, which a reload that would retire more
+     * is refused for. */
+    retiring_sink retiring[CONFIG_MAX_SINKS];
+    unsigned      retiring_count;
+
+    /* The sandbox put in force at startup, which a reload's new sinks are
+     * held to: its rules can only ever narrow. */
+    sandbox_policy sandbox;
+    bool           landlock; /* whether Landlock rules are in force at all */
 
     int         sigfd;
     int         cfg_ifd;
@@ -298,7 +348,20 @@ static void watcher_config_from(const agent *a, const config *cfg, watcher_confi
         if (fd >= 0)
             out->self_fds[out->self_fd_count++] = fd;
     }
+    /* A sink a reload removed still writes what it holds. */
+    for (unsigned i = 0;
+         i < a->retiring_count && out->self_fd_count < _Countof(out->self_fds); i++) {
+        int fd = sink_local_fd(a->retiring[i].s);
+        if (fd >= 0)
+            out->self_fds[out->self_fd_count++] = fd;
+    }
 }
+
+static bool plan_sinks(agent *a, config *next, sink_plan *p, char *err, size_t errcap);
+static bool commit_sinks(agent *a, const config *old, sink_plan *p);
+static void install_documents(agent *a, sink_plan *p);
+static void plan_free(sink_plan *p);
+static void sink_names(const config *c, char *out, size_t cap);
 
 static void reload_config(agent *a)
 {
@@ -351,9 +414,14 @@ static void reload_config(agent *a)
     }
     apply_overrides(next, &a->ov);
 
-    if (!config_reload_ok(a->cfg, next, err, sizeof(err))) {
+    /* Everything that can refuse the reload, before anything changes: a
+     * reload is applied whole or refused whole. */
+    sink_plan plan = {};
+    if (!config_reload_ok(a->cfg, next, err, sizeof(err)) ||
+        !plan_sinks(a, next, &plan, err, sizeof(err))) {
         log_error("reload refused: %s", err);
         metric_inc(a->m.reload_errors);
+        plan_free(&plan);
         config_free(next);
         return;
     }
@@ -366,61 +434,16 @@ static void reload_config(agent *a)
      * Everything that holds anything of the configuration's has to be named
      * here. The failure is silent and it is not a crash for a long time: a
      * component keeps reading bytes that were freed and still read correctly,
-     * until the allocator hands them to somebody else. */
-    config  *old        = a->cfg;
-    uint64_t old_cp_ms  = old->checkpoint.interval_ms;
-    a->cfg              = next;
-    a->config_from_file = true;
+     * until the allocator hands them to somebody else. A sink's lanes hold
+     * the configuration they are made from themselves (sink_lane). */
+    config  *old         = a->cfg;
+    uint64_t old_cp_ms   = old->checkpoint.interval_ms;
+    a->cfg               = next;
+    a->config_from_file  = true;
+    bool     sinks_moved = commit_sinks(a, old, &plan);
     pipeline_configure(a->pipe, next, a->sinks, a->sink_count);
     log_set_level(next->telemetry.level);
-
-    /* The overlay names sinks, and it resolved those names against the
-     * configuration it was parsed with. Re-parsing here makes "the overlay is
-     * what this text means under the running configuration" an invariant
-     * rather than something that happens to hold because config_reload_ok
-     * refuses sink changes. A document that no longer parses leaves the
-     * previous one running and says so, exactly as a pushed one would. */
-    if (a->overlay) {
-        char            oerr[CONFIG_ERROR_MAX] = { 0 };
-        size_t          len                    = config_overlay_text_len(a->overlay);
-        const char     *text                   = config_overlay_text(a->overlay);
-        config_overlay *rebound = config_overlay_parse(next, text, len, oerr, sizeof(oerr));
-        if (rebound) {
-            if (!pipeline_set_overlay(a->pipe, config_overlay_routes(rebound))) {
-                metric_inc(a->m.overlay_errors);
-                metric_set(a->m.overlay_rules, 0);
-            }
-            config_overlay_free(a->overlay);
-            a->overlay = rebound;
-        } else {
-            log_error("overrides no longer apply under the reloaded configuration: %s", oerr);
-            metric_inc(a->m.overlay_errors);
-        }
-    }
-
-    /* And the LogConfig document, for the same reason and with the same
-     * outcome on failure: the previous parse stays in force. */
-    if (a->logconfig) {
-        char              lerr[CONFIG_ERROR_MAX] = { 0 };
-        size_t            len  = config_logconfig_document_len(a->logconfig);
-        const char       *text = config_logconfig_document(a->logconfig);
-        config_logconfig *rebound = config_logconfig_parse(next, text, len, lerr, sizeof(lerr));
-        if (rebound && !pipeline_set_logconfig(a->pipe, rebound)) {
-            /* The pipeline kept the previous document, so this one goes. */
-            log_error("the LogConfig document could not be put in force under the reloaded "
-                      "configuration; keeping the previous one");
-            metric_inc(a->m.logconfig_errors);
-            config_logconfig_free(rebound);
-        } else if (rebound) {
-            config_logconfig_free(a->logconfig);
-            a->logconfig = rebound;
-        } else {
-            log_error("the LogConfig document no longer applies under the reloaded "
-                      "configuration: %s",
-                      lerr);
-            metric_inc(a->m.logconfig_errors);
-        }
-    }
+    install_documents(a, &plan);
 
     if (a->watcher) {
         watcher_config wcfg;
@@ -438,7 +461,14 @@ static void reload_config(agent *a)
         a->checkpoint_timer = loop_timer_add(a->loop, next->checkpoint.interval_ms,
                                              next->checkpoint.interval_ms, on_checkpoint_timer, a);
     }
+    /* The control plane offers what it hears the agents have. */
+    if (sinks_moved && a->cpc) {
+        char names[256];
+        sink_names(next, names, sizeof(names));
+        cpclient_set_sinks(a->cpc, names);
+    }
 
+    plan_free(&plan);
     config_free(old);
 
     metric_inc(a->m.reloads);
@@ -575,60 +605,420 @@ static void want_descriptors(const config *c)
                  (unsigned long long)(rl.rlim_cur > NOT_LOGS ? rl.rlim_cur - NOT_LOGS : 0));
 }
 
-/* One lane of a sink that keeps several batches in flight. Made from the
- * configuration the agent holds now: a lane is opened when the load wants
- * it, and the configuration the sink was first made from may have been
- * reloaded away by then. A reload cannot change a sink's settings or its
- * place in the list, so the one in that place is still this one. */
+/* One lane of a sink that keeps several batches in flight, made when the load
+ * wants it -- which may be days and several reloads after the sink was made
+ * -- from the settings the sink was made with: see sink_lane. */
 static sink *make_lane(void *ud)
 {
     const sink_lane *of  = ud;
-    sink_config      one = sink_lane_config(&of->a->cfg->sinks[of->which]);
+    sink_config      one = sink_lane_config(&of->cfg->sinks[of->which]);
     return make_sink(of->a, &one);
+}
+
+/* The sink for cfg->sinks[which]: the sink itself for one batch in flight,
+ * and lanes of it in front for more, with *lane then what they are made
+ * from. Nothing is left behind when it cannot be made. */
+static sink *build_sink(agent *a, config *cfg, uint32_t which, sink_lane **lane)
+{
+    const sink_config *sc = &cfg->sinks[which];
+    *lane                 = nullptr;
+    if (sc->batches_in_flight <= 1)
+        return make_sink(a, sc);
+
+    sink_lane *of = malloc(sizeof(*of));
+    if (!of) {
+        log_error("sink %s: out of memory", sc->name);
+        return nullptr;
+    }
+    *of     = (sink_lane){ .a = a, .cfg = config_hold(cfg), .which = which };
+    sink *s = sink_lanes_new(sc, a->loop, make_lane, of);
+    if (!s) {
+        config_free(of->cfg);
+        free(of);
+        return nullptr;
+    }
+    *lane = of;
+    return s;
+}
+
+/* Tears a sink down -- what it still holds goes as s->leaving says -- and
+ * lets go of what its lanes were made from. */
+static void free_sink(sink *s, sink_lane *lane)
+{
+    sink_destroy(s);
+    if (lane) {
+        config_free(lane->cfg);
+        free(lane);
+    }
+}
+
+/* Allowed, and worth saying once for each sink made: a file can have no more
+ * than inflight_per_file lines unacknowledged, so that is the most of one
+ * file that can be on its way to a sink. Many containers fill a sink's
+ * batches between them; one that is alone in logging cannot, and is read at
+ * this many lines for each round trip to the sink whatever the batch size and
+ * the number in flight say. */
+static void warn_inflight(const config *cfg, const sink_config *sc)
+{
+    /* Not of a sink that writes each record as it gets it: there is no batch
+     * for a file to fail to fill. */
+    if (strcmp(sc->type, "stdout") == 0)
+        return;
+    /* What a file is held to is the power of two at or above what was asked
+     * for: the count is kept in a ring. */
+    uint32_t allowed = 1;
+    while (allowed < cfg->input.inflight_per_file)
+        allowed <<= 1;
+    uint32_t batch = sink_batch_entries(sc);
+    if (batch > allowed)
+        log_warn("sink %s: batch_entries is %u and input.inflight_per_file is %u: a "
+                 "container logging on its own is read %u lines per round trip to this "
+                 "sink, not a batch",
+                 sc->name, batch, cfg->input.inflight_per_file, allowed);
+    else if ((uint64_t)batch * sc->batches_in_flight > allowed)
+        log_warn("sink %s: batches_in_flight is %u, batch_entries is %u and "
+                 "input.inflight_per_file is %u: a container logging on its own has %u "
+                 "of those batches in flight, not %u",
+                 sc->name, sc->batches_in_flight, batch, cfg->input.inflight_per_file,
+                 allowed / batch, sc->batches_in_flight);
 }
 
 static bool build_sinks(agent *a)
 {
     for (uint32_t i = 0; i < a->cfg->sink_count; i++) {
-        const sink_config *sc = &a->cfg->sinks[i];
-        a->lane_of[i]         = (sink_lane){ .a = a, .which = i };
-        /* One batch in flight is the sink itself, with nothing in front. */
-        sink *s = sc->batches_in_flight > 1
-                      ? sink_lanes_new(sc, a->loop, make_lane, &a->lane_of[i])
-                      : make_sink(a, sc);
+        sink *s = build_sink(a, a->cfg, i, &a->lane_of[i]);
         if (!s)
             return false;
         a->sinks[a->sink_count++] = s;
-
-        /* Allowed, and worth saying once: a file can have no more than
-         * inflight_per_file lines unacknowledged, so that is the most of one
-         * file that can be on its way to a sink. Many containers fill a
-         * sink's batches between them; one that is alone in logging cannot,
-         * and is read at this many lines for each round trip to the sink
-         * whatever the batch size and the number in flight say. */
-        /* What a file is held to is the power of two at or above what was
-         * asked for: the count is kept in a ring. */
-        uint32_t allowed = 1;
-        while (allowed < a->cfg->input.inflight_per_file)
-            allowed <<= 1;
-        uint32_t batch = sink_batch_entries(sc);
-        /* Not of a sink that writes each record as it gets it: there is no
-         * batch for a file to fail to fill. */
-        if (strcmp(sc->type, "stdout") == 0)
-            continue;
-        if (batch > allowed)
-            log_warn("sink %s: batch_entries is %u and input.inflight_per_file is %u: a "
-                     "container logging on its own is read %u lines per round trip to this "
-                     "sink, not a batch",
-                     sc->name, batch, a->cfg->input.inflight_per_file, allowed);
-        else if ((uint64_t)batch * sc->batches_in_flight > allowed)
-            log_warn("sink %s: batches_in_flight is %u, batch_entries is %u and "
-                     "input.inflight_per_file is %u: a container logging on its own has %u "
-                     "of those batches in flight, not %u",
-                     sc->name, sc->batches_in_flight, batch, a->cfg->input.inflight_per_file,
-                     allowed / batch, sc->batches_in_flight);
+        warn_inflight(a->cfg, &a->cfg->sinks[i]);
     }
     return true;
+}
+
+/* The sinks' names, comma-separated, as the control plane is told them. */
+static void sink_names(const config *c, char *out, size_t cap)
+{
+    if (cap)
+        out[0] = '\0';
+    for (uint32_t i = 0; i < c->sink_count; i++) {
+        size_t at = strlen(out);
+        snprintf(out + at, cap - at, "%s%s", at ? "," : "", c->sinks[i].name);
+    }
+}
+
+static sink *active_sink_named(const agent *a, const char *name)
+{
+    for (unsigned i = 0; i < a->sink_count; i++)
+        if (strcmp(a->sinks[i]->name, name) == 0)
+            return a->sinks[i];
+    return nullptr;
+}
+
+/* --------------------------------------------------------- sink reloads --
+ *
+ * A reload keeps a sink whose settings are the same in every respect
+ * (config_sink_same), makes one that is added, and replaces one whose
+ * settings changed by a sink made from the new ones. A sink removed or
+ * replaced is not torn down with what it holds: it retires -- it is asked to
+ * send what it has, at once and on every tick after, and it is driven like
+ * any other sink until it holds nothing, when it is closed. A replaced sink
+ * hands its queue to the sink that takes its place first, so the new
+ * settings take everything not yet started on, and sends only the batches it
+ * had in hand.
+ *
+ * A retiring sink whose destination takes nothing for shutdown.drain_timeout
+ * is let go of: what it holds goes to the sink of its name, if there is one
+ * and it has room, and the rest is settled and counted as dropped (removed).
+ * Held for longer, a sink that is gone would hold back the files its records
+ * came from -- each may have only so many records unacknowledged -- and so
+ * every other sink's records from them.
+ *
+ * At shutdown a retiring sink is drained like the others and then abandons
+ * what it still holds, like the others: the next start reads those lines
+ * again and routes them by the configuration it has. */
+
+static void plan_free(sink_plan *p)
+{
+    for (uint32_t j = 0; j < CONFIG_MAX_SINKS; j++)
+        if (p->made[j]) {
+            free_sink(p->made[j], p->lane[j]);
+            p->made[j] = nullptr;
+            p->lane[j] = nullptr;
+        }
+    config_overlay_free(p->overlay);
+    config_logconfig_free(p->logconfig);
+    p->overlay   = nullptr;
+    p->logconfig = nullptr;
+}
+
+/* Whether the sandbox in force lets a sink made now use its files: the
+ * trust anchors, credentials and headers it reads again whenever it needs
+ * them, and the file a stdout sink appends to, which it opens now -- at
+ * startup that happened before the sandbox was. */
+static bool sink_files_allowed(const agent *a, const sink_config *sc, char *err, size_t errcap)
+{
+    if (!a->landlock)
+        return true;
+    const char *reads[] = { sc->ca_file, sc->password_file, sc->api_key_file, sc->header_file };
+    for (size_t k = 0; k < _Countof(reads) && !sandbox_relaxed(); k++)
+        if (reads[k] && *reads[k] && !sandbox_policy_covers(&a->sandbox, reads[k], SANDBOX_READ)) {
+            snprintf(err, errcap,
+                     "sink %s: %s is not where the sandbox let this agent read when it started; "
+                     "restart it to apply this",
+                     sc->name, reads[k]);
+            return false;
+        }
+    if (strcmp(sc->type, "stdout") == 0 && sc->path && strcmp(sc->path, "-") != 0 &&
+        strcmp(sc->path, "stdout") != 0 &&
+        !sandbox_policy_covers(&a->sandbox, sc->path, SANDBOX_WRITE)) {
+        snprintf(err, errcap,
+                 "sink %s: %s is not where the sandbox let this agent write when it started; "
+                 "restart it to apply this",
+                 sc->name, sc->path);
+        return false;
+    }
+    return true;
+}
+
+/* Whether a sink writes to a file the agent is reading: the feedback loop the
+ * watcher refuses to start, which a file being tailed already has begun. */
+static bool writes_what_is_read(const agent *a, const sink *s)
+{
+    int         fd = sink_local_fd(s);
+    struct stat st;
+    return fd >= 0 && a->watcher && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+           watcher_tails(a->watcher, st.st_dev, st.st_ino);
+}
+
+/* Decides what a reload does to the sinks, and does everything about it that
+ * can fail: binds the documents from the control plane under `next`, and
+ * makes the sinks that are new. False, with why in err, refuses the reload;
+ * plan_free() then gives back whatever was made. */
+static bool plan_sinks(agent *a, config *next, sink_plan *p, char *err, size_t errcap)
+{
+    const config *cur = a->cfg;
+    *p                = (sink_plan){ .same_places = true };
+
+    for (uint32_t i = 0; i < cur->sink_count; i++)
+        if (config_sink_index(next, cur->sinks[i].name) != (int)i)
+            p->same_places = false;
+
+    unsigned retire = cur->sink_count;
+    for (uint32_t j = 0; j < next->sink_count; j++) {
+        int i     = config_sink_index(cur, next->sinks[j].name);
+        p->from[j] = -1;
+        if (i >= 0 && config_sink_same(&cur->sinks[i], &next->sinks[j], &p->what[j])) {
+            p->from[j] = i;
+            p->what[j] = nullptr;
+            p->kept[i] = true;
+            retire--;
+        }
+    }
+    if (a->retiring_count + retire > CONFIG_MAX_SINKS) {
+        snprintf(err, errcap,
+                 "%u sink(s) are still delivering what they held before an earlier reload, "
+                 "and this one would retire %u more; reload again once they are done",
+                 a->retiring_count, retire);
+        return false;
+    }
+
+    for (uint32_t j = 0; j < next->sink_count; j++)
+        if (p->from[j] < 0 && !sink_files_allowed(a, &next->sinks[j], err, errcap))
+            return false;
+
+    /* The documents from the control plane name sinks, and were bound to the
+     * places those had in the configuration they were parsed under. One that
+     * does not bind under the new configuration may stay in force only
+     * while every sink keeps its place: otherwise its rules would route to
+     * whichever sink is where theirs was. An override is the operators' --
+     * one that drops a workload's logs, say -- so a reload under which it
+     * would stop applying is refused rather than taking it away. */
+    if (a->overlay) {
+        p->overlay = config_overlay_parse(next, config_overlay_text(a->overlay),
+                                          config_overlay_text_len(a->overlay), p->overlay_err,
+                                          sizeof(p->overlay_err));
+        if (!p->overlay && !p->same_places) {
+            snprintf(err, errcap, "the overrides in force would not apply under it: %.190s",
+                     p->overlay_err);
+            return false;
+        }
+    }
+    if (a->logconfig) {
+        p->logconfig = config_logconfig_parse(next, config_logconfig_document(a->logconfig),
+                                              config_logconfig_document_len(a->logconfig),
+                                              p->logconfig_err, sizeof(p->logconfig_err));
+        if (!p->logconfig && !p->same_places) {
+            snprintf(err, errcap,
+                     "the LogConfig document in force would not apply under it: %.190s",
+                     p->logconfig_err);
+            return false;
+        }
+    }
+
+    /* Last, so that nothing is made for a reload refused above. */
+    for (uint32_t j = 0; j < next->sink_count; j++) {
+        if (p->from[j] >= 0)
+            continue;
+        p->made[j] = build_sink(a, next, j, &p->lane[j]);
+        if (!p->made[j]) {
+            snprintf(err, errcap, "sink %s could not be made", next->sinks[j].name);
+            return false;
+        }
+        if (writes_what_is_read(a, p->made[j])) {
+            snprintf(err, errcap, "sink %s writes to %s, a file this agent reads",
+                     next->sinks[j].name, next->sinks[j].path);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Takes a sink out of service: what it holds it still delivers. `successor`
+ * is the sink that took its place under its name, given what it had queued
+ * now; nullptr for a sink that is removed. */
+static void retire_sink(agent *a, sink *s, sink_lane *lane, sink *successor, const char *what)
+{
+    a->retiring[a->retiring_count++] = (retiring_sink){
+        .s = s, .lane = lane, .replaced = successor != nullptr };
+    if (successor) {
+        uint32_t passed = sink_pass_queue(s, successor);
+        log_info("sink %s: %s changed; the new settings take its %u queued record(s) and all "
+                 "that come after, and it delivers what it has in hand first",
+                 s->name, what ? what : "a setting", passed);
+    } else {
+        log_info("sink %s: removed; it delivers what it holds, then closes", s->name);
+    }
+    sink_request_flush(s);
+}
+
+/* Puts the plan in force: the sinks it keeps go to their places in the new
+ * list, the ones it made take theirs, and the ones it does not keep retire.
+ * Whether the list changed at all. */
+static bool commit_sinks(agent *a, const config *old, sink_plan *p)
+{
+    const config *next = a->cfg;
+    sink         *sinks[CONFIG_MAX_SINKS] = { nullptr };
+    sink_lane    *lanes[CONFIG_MAX_SINKS] = { nullptr };
+    bool          moved                   = next->sink_count != old->sink_count;
+
+    for (uint32_t j = 0; j < next->sink_count; j++) {
+        if (p->from[j] >= 0) {
+            uint32_t i = (uint32_t)p->from[j];
+            sinks[j]   = a->sinks[i];
+            lanes[j]   = a->lane_of[i];
+            moved      = moved || i != j;
+            if (lanes[j]) {
+                config_free(lanes[j]->cfg);
+                lanes[j]->cfg   = config_hold(a->cfg);
+                lanes[j]->which = j;
+            }
+            continue;
+        }
+        sinks[j]   = p->made[j];
+        lanes[j]   = p->lane[j];
+        p->made[j] = nullptr;
+        p->lane[j] = nullptr;
+        moved      = true;
+        if (!p->what[j])
+            log_info("sink %s: added", sinks[j]->name);
+        warn_inflight(next, &next->sinks[j]);
+    }
+
+    for (uint32_t i = 0; i < old->sink_count; i++) {
+        if (p->kept[i])
+            continue;
+        moved            = true;
+        sink       *succ = nullptr;
+        const char *what = nullptr;
+        for (uint32_t j = 0; j < next->sink_count && !succ; j++)
+            if (strcmp(sinks[j]->name, a->sinks[i]->name) == 0) {
+                succ = sinks[j];
+                what = p->what[j];
+            }
+        retire_sink(a, a->sinks[i], a->lane_of[i], succ, what);
+    }
+
+    memcpy(a->sinks, sinks, sizeof(sinks));
+    memcpy(a->lane_of, lanes, sizeof(lanes));
+    a->sink_count = next->sink_count;
+    return moved;
+}
+
+/* Ends the retirement of the sink at `i`: torn down, with what it still
+ * holds going as its `leaving` says. */
+static void retired(agent *a, unsigned i)
+{
+    retiring_sink r = a->retiring[i];
+    memmove(&a->retiring[i], &a->retiring[i + 1],
+            (a->retiring_count - i - 1) * sizeof(a->retiring[0]));
+    a->retiring_count--;
+    /* Its series stay until they are swept, and say what it held last: a
+     * queue that is not there any more. */
+    if (!active_sink_named(a, r.s->name))
+        sink_zero_gauges(r.s);
+    free_sink(r.s, r.lane);
+}
+
+/* Drives the retiring sinks: see "sink reloads" above. Whether one has more
+ * to do at once; `*due` is lowered to the time until the nearest letting go,
+ * so that it happens when it is due and not when something else next wakes
+ * the loop -- which for an idle agent is the sink's own retry, up to half a
+ * minute away. */
+static bool tick_retiring(agent *a, uint64_t now, uint64_t *due)
+{
+    bool more = false;
+    for (unsigned i = 0; i < a->retiring_count;) {
+        retiring_sink *r = &a->retiring[i];
+        /* Nothing more is coming to fill a batch. */
+        sink_request_flush(r->s);
+        if (sink_tick(r->s, now))
+            more = true;
+        if (sink_quiet(r->s)) {
+            log_info("sink %s: delivered what it held; closed", r->s->name);
+            retired(a, i);
+            continue;
+        }
+        if (!sink_retrying(r->s) && !sink_holds_aside(r->s)) {
+            r->failing_ms = 0;
+        } else {
+            if (!r->failing_ms)
+                r->failing_ms = now ? now : 1;
+            uint64_t at = r->failing_ms + a->cfg->shutdown.drain_timeout_ms;
+            if (now >= at) {
+                log_warn("sink %s: its destination has taken nothing for %llu ms since it was "
+                         "%s; letting go of what it holds",
+                         r->s->name, (unsigned long long)(now - r->failing_ms),
+                         r->replaced ? "replaced" : "removed");
+                r->s->leaving.to     = active_sink_named(a, r->s->name);
+                r->s->leaving.settle = true;
+                retired(a, i);
+                continue;
+            }
+            if (at - now < *due)
+                *due = at - now;
+        }
+        i++;
+    }
+    return more;
+}
+
+/* The series of sinks that are gone, retired once they have been gone for
+ * a few sweeps -- long enough for a scrape to see their last counts. Every
+ * series with a sink label belongs to a sink object, which holds pointers to
+ * them, so the names kept are those of every sink that exists, retiring or
+ * not. */
+static constexpr unsigned SINK_SERIES_GRACE_SWEEPS = 5;
+
+static void sinks_sweep_series(agent *a)
+{
+    for (unsigned i = 0; i < a->sink_count; i++)
+        metrics_keep((const char *const[]){ a->sinks[i]->name }, 1);
+    for (unsigned i = 0; i < a->retiring_count; i++)
+        metrics_keep((const char *const[]){ a->retiring[i].s->name }, 1);
+    static const char *const keys[] = { "sink" };
+    size_t gone = metrics_sweep(keys, 1, SINK_SERIES_GRACE_SWEEPS);
+    if (gone)
+        log_debug("metrics: %zu series of sinks that are gone retired", gone);
 }
 
 /* ---------------------------------------------------------------- driver -- */
@@ -900,6 +1290,104 @@ static void logconfig_path_from(agent *a)
         a->logconfig_path[0] = '\0';
 }
 
+/* The gauges of the LogConfig document in force -- nullptr for none -- and
+ * what it leaves out and holds, said. Said for each document that leaves
+ * something out, since documents change when resources do and the reason is
+ * in the resource -- and when a reload changes the sinks, which changes what
+ * a document can route to. */
+static void logconfig_said(agent *a, const config_logconfig *doc)
+{
+    if (!doc) {
+        for (size_t i = 0; i < _Countof(a->m.logconfig_rules); i++)
+            metric_set(a->m.logconfig_rules[i], 0);
+        metric_set(a->m.logconfig_left_out, 0);
+        return;
+    }
+    uint32_t n = 0;
+    metric_set(a->m.logconfig_rules[0], config_logconfig_routes(doc)->count);
+    config_logconfig_collect(doc, &n);
+    metric_set(a->m.logconfig_rules[1], n);
+    config_logconfig_multiline(doc, &n);
+    metric_set(a->m.logconfig_rules[2], n);
+    config_logconfig_text(doc, &n);
+    metric_set(a->m.logconfig_rules[3], n);
+
+    const char *lo_origin[4], *lo_sink[4];
+    uint32_t    left_out = config_logconfig_left_out(doc, lo_origin, lo_sink, 4);
+    metric_set(a->m.logconfig_left_out, left_out);
+    for (uint32_t i = 0; i < left_out && i < 4; i++) {
+        if (lo_origin[i])
+            log_warn("app config: LogConfig %s names sink \"%s\", which this agent does not "
+                     "have; its rules are left out",
+                     lo_origin[i], lo_sink[i]);
+        else
+            log_warn("app config: a route names sink \"%s\", which this agent does not have, "
+                     "and is left out",
+                     lo_sink[i]);
+    }
+    if (left_out > 4)
+        log_warn("app config: %u more LogConfig(s) left out for naming a sink this agent "
+                 "does not have",
+                 left_out - 4);
+
+    uint32_t total = config_logconfig_rule_count(doc);
+    if (total)
+        log_info("app config: %u rule(s) from the LogConfig resources now held", total);
+    else
+        log_info("app config: none; the LogConfig document is empty");
+}
+
+/* The documents plan_sinks() bound under the configuration a reload put in
+ * force. One that did not bind stays as it was: plan_sinks() let that through
+ * only while every sink kept its place, so it still routes as it did. */
+static void install_documents(agent *a, sink_plan *p)
+{
+    if (p->overlay) {
+        bool merged = pipeline_set_overlay(a->pipe, config_overlay_routes(p->overlay));
+        config_overlay_free(a->overlay);
+        a->overlay = p->overlay;
+        p->overlay = nullptr;
+        if (merged) {
+            metric_set(a->m.overlay_rules, config_overlay_rule_count(a->overlay));
+        } else {
+            metric_inc(a->m.overlay_errors);
+            metric_set(a->m.overlay_rules, 0);
+        }
+    } else if (a->overlay) {
+        log_error("overrides no longer apply under the reloaded configuration: %s; the ones in "
+                  "force stay",
+                  p->overlay_err);
+        metric_inc(a->m.overlay_errors);
+    }
+
+    if (p->logconfig) {
+        if (pipeline_set_logconfig(a->pipe, p->logconfig)) {
+            config_logconfig_free(a->logconfig);
+            a->logconfig = p->logconfig;
+            p->logconfig = nullptr;
+            logconfig_said(a, a->logconfig);
+            return;
+        }
+        log_error("the LogConfig document could not be put in force under the reloaded "
+                  "configuration");
+        metric_inc(a->m.logconfig_errors);
+        if (!p->same_places) {
+            /* The one in force names sinks by places they no longer have.
+             * Out of force until the control plane sends the document again,
+             * which the new subscription the changed sinks make has it do. */
+            (void)pipeline_set_logconfig(a->pipe, nullptr);
+            config_logconfig_free(a->logconfig);
+            a->logconfig = nullptr;
+            logconfig_said(a, nullptr);
+        }
+    } else if (a->logconfig) {
+        log_error("the LogConfig document no longer applies under the reloaded configuration: "
+                  "%s; the one in force stays",
+                  p->logconfig_err);
+        metric_inc(a->m.logconfig_errors);
+    }
+}
+
 static bool logconfig_apply(agent *a, const char *text, size_t len, bool remember, uint64_t rv)
 {
     if (a->logconfig && config_logconfig_document_len(a->logconfig) == len &&
@@ -933,41 +1421,7 @@ static bool logconfig_apply(agent *a, const char *text, size_t len, bool remembe
     }
     config_logconfig_free(a->logconfig);
     a->logconfig = next;
-
-    uint32_t n = 0;
-    metric_set(a->m.logconfig_rules[0], config_logconfig_routes(next)->count);
-    config_logconfig_collect(next, &n);
-    metric_set(a->m.logconfig_rules[1], n);
-    config_logconfig_multiline(next, &n);
-    metric_set(a->m.logconfig_rules[2], n);
-    config_logconfig_text(next, &n);
-    metric_set(a->m.logconfig_rules[3], n);
-
-    /* Said for each document that leaves something out, since documents
-     * change when resources do and the reason is in the resource. */
-    const char *lo_origin[4], *lo_sink[4];
-    uint32_t    left_out = config_logconfig_left_out(next, lo_origin, lo_sink, 4);
-    metric_set(a->m.logconfig_left_out, left_out);
-    for (uint32_t i = 0; i < left_out && i < 4; i++) {
-        if (lo_origin[i])
-            log_warn("app config: LogConfig %s names sink \"%s\", which this agent does not "
-                     "have; its rules are left out",
-                     lo_origin[i], lo_sink[i]);
-        else
-            log_warn("app config: a route names sink \"%s\", which this agent does not have, "
-                     "and is left out",
-                     lo_sink[i]);
-    }
-    if (left_out > 4)
-        log_warn("app config: %u more LogConfig(s) left out for naming a sink this agent "
-                 "does not have",
-                 left_out - 4);
-
-    uint32_t total = config_logconfig_rule_count(next);
-    if (total)
-        log_info("app config: %u rule(s) from the LogConfig resources now held", total);
-    else
-        log_info("app config: none; the LogConfig document is empty");
+    logconfig_said(a, next);
 
     /* A changed document can flip whether a live file is worth reading;
      * without this the flip waits for the next periodic scan. */
@@ -1166,7 +1620,7 @@ static void sample_gauges(void *ud);
 
 /* Last thing before the loop runs: every file, socket and descriptor the
  * startup needed exists, and what is left is what the policy allows. */
-static bool enter_sandbox(const agent *a)
+static bool enter_sandbox(agent *a)
 {
     /* Read lazily by the C library on the first conversion, so made here:
      * the zone file is not on the policy. */
@@ -1174,16 +1628,15 @@ static bool enter_sandbox(const agent *a)
     struct tm tm;
     (void)localtime_r(&now, &tm);
 
-    sandbox_policy p;
-    sandbox_policy_from_config(&p, a->cfg, a->config_path, a->control_plane);
+    /* Kept: a reload's new sinks are held to it. */
+    sandbox_policy_from_config(&a->sandbox, a->cfg, a->config_path, a->control_plane);
     sandbox_result r;
     char           err[512] = { 0 };
-    bool           ok       = sandbox_apply(&p, &r, err, sizeof(err));
-    sandbox_policy_free(&p);
-    if (!ok) {
+    if (!sandbox_apply(&a->sandbox, &r, err, sizeof(err))) {
         log_error("sandbox: %s", err);
         return false;
     }
+    a->landlock = r.landlock_abi > 0;
     char what[48];
     sandbox_describe(&r, what, sizeof(what));
     log_info("sandbox: %s", what);
@@ -1443,8 +1896,6 @@ static bool agent_work(void *ud)
     uint64_t next = podsrc_tick(a, now);
     if (next == 0)
         more = true;
-    else
-        loop_timer_set(a->loop, a->tick_bound, next);
     pods_remember(a, now);
 
     /* A file held back by a label filter is reconsidered only on a full tree
@@ -1475,6 +1926,10 @@ static bool agent_work(void *ud)
         if (sink_tick(a->sinks[i], now))
             more = true;
     }
+    if (a->retiring_count && tick_retiring(a, now, &next))
+        more = true;
+    if (next)
+        loop_timer_set(a->loop, a->tick_bound, next);
 
     /* A source that stopped because its in-flight ring was full is unblocked
      * by records being released, and the loop above has just released some --
@@ -1630,6 +2085,11 @@ static void sample_gauges(void *ud)
      * exist when there is no watcher to register it. */
     for (unsigned i = 0; i < a->sink_count; i++)
         sink_sample_gauges(a->sinks[i], loop_now_ms(a->loop));
+    /* A retiring sink's series are its name's: they say what it holds while
+     * no sink of that name has taken its place. */
+    for (unsigned i = 0; i < a->retiring_count; i++)
+        if (!active_sink_named(a, a->retiring[i].s->name))
+            sink_sample_gauges(a->retiring[i].s, loop_now_ms(a->loop));
     if (a->watcher)
         watcher_sample_gauges(a->watcher);
 
@@ -1702,6 +2162,7 @@ static void on_checkpoint_timer(void *ud)
         a->checkpoint_ticks = 0;
         checkpoint_gc(a->cp, a->cfg->input.pods_dir);
         watcher_sweep_series(a->watcher);
+        sinks_sweep_series(a);
 
 #if defined(__GLIBC__)
         /* And give the allocator's free pages back while we are here.
@@ -2046,6 +2507,8 @@ static void drain(agent *a, uint64_t deadline)
      * the whole shutdown and replay its batch on the next start. */
     for (unsigned i = 0; i < a->sink_count; i++)
         sink_request_flush(a->sinks[i]);
+    for (unsigned i = 0; i < a->retiring_count; i++)
+        sink_request_flush(a->retiring[i].s);
 
     for (;;) {
         bool     busy = false;
@@ -2053,6 +2516,14 @@ static void drain(agent *a, uint64_t deadline)
         for (unsigned i = 0; i < a->sink_count; i++) {
             sink_tick(a->sinks[i], now);
             if (!sink_quiet(a->sinks[i]))
+                busy = true;
+        }
+        /* Retiring sinks too, and not let go of here: what one still holds
+         * when the drain ends is abandoned with the rest, and read again by
+         * the next start. */
+        for (unsigned i = 0; i < a->retiring_count; i++) {
+            sink_tick(a->retiring[i].s, now);
+            if (!sink_quiet(a->retiring[i].s))
                 busy = true;
         }
         if (!busy)
@@ -2328,12 +2799,8 @@ int main(int argc, char **argv)
              * no other way to learn it -- it does not read the DaemonSet's
              * ConfigMap -- and without it the web interface can only offer a
              * text box whose typos are refused silently on every node. */
-            char sinks[256] = { 0 };
-            for (unsigned i = 0; i < a.cfg->sink_count; i++) {
-                size_t at = strlen(sinks);
-                snprintf(sinks + at, sizeof(sinks) - at, "%s%s", at ? "," : "",
-                         a.cfg->sinks[i].name);
-            }
+            char sinks[256];
+            sink_names(a.cfg, sinks, sizeof(sinks));
 
             cpclient_config ccfg = {
                 .endpoint           = a.cfg->enrich.control_plane.endpoint,
@@ -2480,8 +2947,11 @@ out:
     /* After the pipeline, which borrows its table. */
     config_overlay_free(a.overlay);
     config_logconfig_free(a.logconfig);
+    for (unsigned i = 0; i < a.retiring_count; i++)
+        free_sink(a.retiring[i].s, a.retiring[i].lane);
     for (unsigned i = 0; i < a.sink_count; i++)
-        sink_destroy(a.sinks[i]);
+        free_sink(a.sinks[i], a.lane_of[i]);
+    sandbox_policy_free(&a.sandbox);
     http_server_stop(a.server);
     checkpoint_close(a.cp);
     if (a.cfg_ifd >= 0) {
