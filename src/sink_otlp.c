@@ -67,10 +67,9 @@ static constexpr int OTLP_MAX_GROUPS = 64;
 
 /* The receiver's limit is 4 MiB by default and belongs to the receiver, so
  * this sits under it with room for the estimate below to be wrong. A record
- * whose own estimate passes OTLP_MAX_RECORD can never fit in any batch and is
- * dropped on its own rather than wedging the queue behind it. */
+ * heavier than this on its own goes alone, with as much of its body as fits
+ * (body_that_fits). */
 static constexpr unsigned OTLP_MAX_REQUEST = 3u * 1024 * 1024;
-static constexpr unsigned OTLP_MAX_RECORD  = 1u * 1024 * 1024;
 
 /* A response is a count and a sentence. Anything larger is a receiver that has
  * misunderstood us, and reading it would not help. */
@@ -192,6 +191,9 @@ typedef struct {
      * string: asked once, by the estimate that admitted it, and read by the
      * encoder, rather than walked again there. */
     bool      *repair;
+    /* How much of each record's body goes: all of it, SIZE_MAX, but for a
+     * record heavier on its own than a request may be (body_that_fits). */
+    size_t    *keep;
     uint32_t   rec_count;
     uint64_t   rec_bytes;
     /* What the encoded request is expected to weigh. Admission stops on this
@@ -217,7 +219,6 @@ typedef struct {
     record   **back;
     uint32_t   back_at, back_count;
     bool       flush_now;
-    bool       oversized_warned;
 
     /* The InstrumentationScope block, built once: it is the same bytes in
      * every group of every batch for the life of the process. */
@@ -268,6 +269,7 @@ typedef struct {
     loop_timer *timer;
 
     metric *m_exports;
+    metric *m_cut;
     metric *m_retries;
     metric *m_bytes;
     metric *m_rejected;
@@ -615,11 +617,11 @@ static bool name_in(const key_name *names, size_t count, const char *key, size_t
 /* The marks are pairs the agent writes itself -- its own names, "true" and a
  * count in decimal -- ASCII by construction, so they go straight into the
  * request with nothing to repair or cut. */
-static bool put_marks(buf *b, const record *r)
+static bool put_marks(buf *b, const record *r, bool cut)
 {
     const uint32_t F = OTLP_F_ATTRIBUTES;
 
-    if (r->truncated && otlp_put_kv(b, F, A_LOG_RECORD_ RECORD_MARK_TRUNCATED,
+    if ((r->truncated || cut) && otlp_put_kv(b, F, A_LOG_RECORD_ RECORD_MARK_TRUNCATED,
                                     sizeof(A_LOG_RECORD_ RECORD_MARK_TRUNCATED) - 1, "true",
                                     4) != 0)
         return false;
@@ -669,13 +671,71 @@ static bool file_attrs(otlp_sink *os, const record *r)
     return true;
 }
 
+/* Whether a record's body goes in the request.
+ *
+ * `line` always sends the record's text; `message` sends it only when a
+ * parser named one, so an access log lifted entirely into fields does not
+ * also travel as the text of those same fields. `message` drops the body
+ * only when keeping it would say the same thing twice: a line whose fields
+ * were lifted and whose message no parser named *is* those fields written
+ * out again -- when they hold all of it. A value cut at the cap, a member
+ * past the last field, a repeated key: the line is then the only place the
+ * rest is, and it stays.
+ *
+ * A line nobody parsed is the other case entirely -- its text is the only
+ * thing it has, and leaving it out would turn "send less" into "lose the
+ * record". A record with no fields keeps its body whatever the mode. */
+static bool body_sent(const otlp_sink *os, const record *r)
+{
+    bool redundant = r->field_count > 0 && !r->msg_parsed && !r->lift_incomplete;
+    return r->msg_len && (os->body_mode == SINK_BODY_LINE ||
+                          (os->body_mode == SINK_BODY_MESSAGE && !redundant));
+}
+
+/* What a record weighs in a request without its body, as encoded: each
+ * attribute's key and value cut to OTLP_ATTR_MAX and, repaired, three bytes
+ * for one at most; the two of its file the same; the marks, the ids and the
+ * framing, generously. PARSE_MAX_FIELDS attributes keep it under a
+ * megabyte. */
+static uint64_t weight_without_body(const record *r)
+{
+    uint64_t          w = 1024 + 2 * (24 + 6 * (uint64_t)OTLP_ATTR_MAX);
+    record_field_iter it;
+    log_field         f;
+    record_fields_begin(r, &it);
+    while (record_field_next(&it, &f)) {
+        size_t k = f.key_len < OTLP_ATTR_MAX ? f.key_len : OTLP_ATTR_MAX;
+        size_t v = f.val_len < OTLP_ATTR_MAX ? f.val_len : OTLP_ATTR_MAX;
+        w += 24 + 3 * (uint64_t)(k + v);
+    }
+    return w;
+}
+
+/* How much of the body of a record heavier on its own than a request may be
+ * goes with it: a line or a joined record longer than the input's default
+ * caps let through, or one of bytes a repair writes three for. All of it,
+ * SIZE_MAX, when the estimate that said so was only generous, or the body
+ * does not go at all; otherwise as much as fits beside the rest of the
+ * record, cut where a character starts, and the record goes marked as cut
+ * rather than not at all. */
+static size_t body_that_fits(const otlp_sink *os, const record *r, bool repair)
+{
+    if (!body_sent(os, r))
+        return SIZE_MAX;
+    uint64_t rest = weight_without_body(r);
+    uint64_t room = rest < OTLP_MAX_REQUEST ? (OTLP_MAX_REQUEST - rest) / (repair ? 3 : 1) : 0;
+    if (room >= r->msg_len)
+        return SIZE_MAX;
+    return utf8_cut(r->msg, r->msg_len, (size_t)room);
+}
+
 /* One LogRecord, appended to `b` as an OTLP_F_LOG_RECORDS field.
  *
  * pb_begin_big is right here and nowhere else in this file: a record is a few
  * hundred bytes to a few kilobytes, so two length bytes covers almost all of
  * them and the rare long one costs one memmove of itself. What it must not be
  * used for is the groups above it, whose bodies are the whole batch. */
-static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair)
+static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair, size_t keep)
 {
     size_t m;
     if (pb_begin_big(b, OTLP_F_LOG_RECORDS, &m) != 0)
@@ -690,25 +750,11 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair)
             return false;
     }
 
-    /* The body. `line` is always the record's text; `message` sends it only
-     * when a parser named one, so an access log lifted entirely into fields
-     * does not also travel as the text of those same fields. */
-    /* `message` drops the body only when keeping it would say the same thing
-     * twice: a line whose fields were lifted and whose message no parser
-     * named *is* those fields written out again -- when they hold all of it.
-     * A value cut at the cap, a member past the last field, a repeated key:
-     * the line is then the only place the rest is, and it stays.
-     *
-     * A line nobody parsed is the other case entirely -- its text is the only
-     * thing it has -- and an earlier version of this dropped that too, which
-     * turned "send less" into "lose the record". A record with no fields keeps
-     * its body whatever the mode. */
-    bool redundant = r->field_count > 0 && !r->msg_parsed && !r->lift_incomplete;
-    bool want_body = os->body_mode == SINK_BODY_LINE ||
-                     (os->body_mode == SINK_BODY_MESSAGE && !redundant);
-    if (want_body && r->msg_len) {
+    /* The body (body_sent), as much of it as goes (body_that_fits). */
+    bool cut = keep < r->msg_len;
+    if (body_sent(os, r) && (!cut || keep)) {
         const char *msg  = r->msg;
-        size_t      mlen = r->msg_len;
+        size_t      mlen = cut ? keep : r->msg_len;
         if (repair) {
             if (!text_repair(&os->fixup_val, msg, mlen))
                 return false;
@@ -719,7 +765,7 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair)
             return false;
     }
 
-    if (!put_marks(b, r))
+    if (!put_marks(b, r, cut))
         return false;
     if (!file_attrs(os, r) || buf_append(b, os->attrs.p, os->attrs.len) != 0)
         return false;
@@ -862,7 +908,7 @@ static bool encode_batch(otlp_sink *os)
         if (room == SIZE_MAX)
             return false;
         for (int i = g->head; i >= 0; i = os->next[i]) {
-            if (!encode_record(os, w, os->recs[i], os->repair[i]))
+            if (!encode_record(os, w, os->recs[i], os->repair[i], os->keep[i]))
                 return false;
             size_t written = w->len - start - room;
             if (written >= os->piece && os->next[i] >= 0) {
@@ -920,7 +966,8 @@ static int group_index_for(otlp_sink *os, const record *r)
     return (int)os->group_count++;
 }
 
-static void batch_append(otlp_sink *os, record *r, int gi, bool repair, uint64_t est)
+static void batch_append(otlp_sink *os, record *r, int gi, bool repair, size_t keep,
+                         uint64_t est)
 {
     otlp_group *g = &os->groups[gi];
     uint32_t    i = os->rec_count++;
@@ -929,6 +976,7 @@ static void batch_append(otlp_sink *os, record *r, int gi, bool repair, uint64_t
     os->recs[i]   = r;
     os->next[i]   = -1;
     os->repair[i] = repair;
+    os->keep[i]   = keep;
     if (g->tail < 0)
         g->head = (int)i;
     else
@@ -1157,6 +1205,16 @@ static void settle_unread(otlp_sink *os, const char *how)
 
 static void batch_delivered(otlp_sink *os, uint64_t now_ms)
 {
+    for (uint32_t i = 0; i < os->rec_count; i++) {
+        if (os->keep[i] >= os->recs[i]->msg_len)
+            continue;
+        char who[SOURCE_DESCRIBE_MAX];
+        metric_inc(os->m_cut);
+        log_warn("sink %s: a record from %s went with %zu of its %zu bytes of body, cut to fit "
+                 "the %u bytes a request may weigh",
+                 os->base.name, source_describe(os->recs[i]->src, who, sizeof who), os->keep[i],
+                 (size_t)os->recs[i]->msg_len, OTLP_MAX_REQUEST);
+    }
     sink_ceiling_taken(&os->ceiling, os->base.name, now_ms);
     metric_inc(os->m_exports);
     metric_add(os->m_bytes, os->codec != SINK_COMPRESS_NONE ? os->packed.len : os->body.len);
@@ -1434,24 +1492,16 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
             break;
 
         bool     repair;
-        uint64_t est = record_estimate(r, &repair);
-        if (!waited && est > OTLP_MAX_RECORD) {
-            /* No batch can carry it, so leaving it at the head of the queue
-             * stops the sink for good: the queue fills, the tailer is refused,
-             * and because the record is never acknowledged the checkpoint
-             * never advances -- a restart reads the same line and wedges
-             * again. Drop it, count it, and say so once. */
-            record *bad = rqueue_pop(&s->q);
-            if (!os->oversized_warned) {
-                os->oversized_warned = true;
-                char who[SOURCE_DESCRIBE_MAX];
-                log_warn("sink %s: dropping record(s) from %s that no export can carry; "
-                         "the limit is %u bytes",
-                         s->name, source_describe(bad->src, who, sizeof who), OTLP_MAX_RECORD);
-            }
-            sink_dropped(s, SINK_DROP_TOO_LARGE, 1);
-            record_release(bad);
-            continue;
+        uint64_t est  = record_estimate(r, &repair);
+        size_t   keep = SIZE_MAX;
+        if (est > OTLP_MAX_REQUEST) {
+            /* Heavier on its own than a request may be: it goes alone -- as
+             * heavy as one, it starts a batch and ends it -- and with as much
+             * of its body as fits. Left at the head of the queue it would
+             * stop the sink for good, and dropped, the record would be gone
+             * where part of it can go. */
+            keep = body_that_fits(os, r, repair);
+            est  = OTLP_MAX_REQUEST;
         }
         /* The request has a ceiling the receiver owns, so stop before it
          * rather than finding out from a rejection. Resolved before the pop,
@@ -1475,9 +1525,9 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
         if (waited) {
             if (++os->back_at == os->back_count)
                 os->back_at = os->back_count = 0;
-            batch_append(os, r, gi, repair, est);
+            batch_append(os, r, gi, repair, keep, est);
         } else {
-            batch_append(os, rqueue_pop(&s->q), gi, repair, est);
+            batch_append(os, rqueue_pop(&s->q), gi, repair, keep, est);
         }
     }
 
@@ -1548,6 +1598,7 @@ static void otlp_destroy(sink *s)
     free(os->recs);
     free(os->next);
     free(os->repair);
+    free(os->keep);
     free(os->cluster);
     free(os->header_file);
     free_headers(os->header_names, os->header_values, os->header_count);
@@ -1761,7 +1812,8 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
     os->recs   = calloc(sc->batch_entries, sizeof(*os->recs));
     os->next   = calloc(sc->batch_entries, sizeof(*os->next));
     os->repair = calloc(sc->batch_entries, sizeof(*os->repair));
-    if (!os->recs || !os->next || !os->repair)
+    os->keep   = calloc(sc->batch_entries, sizeof(*os->keep));
+    if (!os->recs || !os->next || !os->repair || !os->keep)
         goto fail;
 
     if (otlp_put_scope(&os->scope, "logagent", LOGAGENT_VERSION) != 0)
@@ -1821,6 +1873,12 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
         metrics_define("logagent_otlp_exports_total", METRIC_COUNTER,
                        "Export requests the receiver accepted.", "sink"),
         os->base.name);
+    os->m_cut = metrics_series(
+        metrics_define("logagent_otlp_records_cut_total", METRIC_COUNTER,
+                       "Records sent with part of their body left out, to fit the 3 MiB the "
+                       "sink allows a request.",
+                       "sink"),
+        os->base.name);
     os->m_retries = metrics_series(
         metrics_define("logagent_otlp_retries_total", METRIC_COUNTER,
                        "Export attempts that will be tried again.", "sink"),
@@ -1850,6 +1908,7 @@ fail:
     free(os->recs);
     free(os->next);
     free(os->repair);
+    free(os->keep);
     free(os->cluster);
     free(os->header_file);
     free_headers(os->header_names, os->header_values, os->header_count);

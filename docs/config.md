@@ -893,7 +893,7 @@ vocabulary is the same on every sink:
 | reason | what it says |
 |---|---|
 | `rejected` | the destination said no, for good: a `4xx` about the batch, a mapping conflict, the refusals in a partial success; the log has the server's words |
-| `too_large` | a record no request can carry: past the limit Loki named in a refusal, or refused as too large in a push of its own; an Elasticsearch document refused on its own, or over 1 MiB with no message left to cut; a Cloud Logging entry over 256 KB with no message left to cut, or refused as too large on its own; an OTLP record over 1 MiB, or refused on its own |
+| `too_large` | a record no request can carry: past the limit Loki named in a refusal, or refused as too large in a push of its own; an Elasticsearch document refused on its own, or over 1 MiB with no message left to cut; a Cloud Logging entry over 256 KB with no message left to cut, or refused as too large on its own; an OTLP record refused on its own |
 | `labels_too_long` | a Loki stream label set past the cap, or one in which every label resolved to nothing; shorten `labels` or `label_fields`, or name one the pod carries |
 | `unencodable` | the request body could not be built, or a batch refused as too large could not be set aside to go again in halves: memory, either way |
 | `unwritable` | the stdout sink's write or flush failed |
@@ -1793,6 +1793,17 @@ each is right about its own. A call that came back with no `grpc-status` at
 all is not on either list because it is not a status: the receiver did not
 say the batch was bad, something between here and it ended the call, and the
 batch is held and sent again.
+
+**A record heavier than a request may be is cut to fit, and says so.** A
+request is kept to 3 MiB, under the 4 MiB a collector takes by default, and a
+record up to that goes whole, in a request of its own if it must. Only
+`input.max_line_bytes` or `input.max_record_bytes` raised well past their
+256 KiB let through one heavier: some 3 MiB of line or joined record, or 1 MiB
+of bytes that are not UTF-8, which go as three each. That one goes alone, with
+as much of its body as fits and with `log.record.truncated: "true"`, the
+attribute a line cut at `input.max_line_bytes` carries. It is counted in
+`logagent_otlp_records_cut_total{sink}` and named in a warning with its
+namespace, pod and container.
 
 **A request called too large is halved, not dropped.** An ingress with a
 megabyte's patience in front of a collector that would take four answers

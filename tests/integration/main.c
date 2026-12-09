@@ -22586,6 +22586,71 @@ static void scenario_otlp_drops_a_record_too_large_alone(void)
     env_done(&e);
 }
 
+/* A record heavier than a batch of them is still lighter than a request,
+ * and goes whole. One heavier on its own than a request may be -- a line of
+ * text past it, and one of bytes that are not UTF-8, which a repair writes
+ * three for each -- goes cut to fit and marked as cut. Neither is dropped.
+ * Lines this long need the input's caps raised past their defaults. */
+static void scenario_otlp_sends_a_record_heavier_than_a_batch(void)
+{
+    enum { MIB = 1024 * 1024 };
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 200));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_line_bytes: 8MB\n"
+               "  max_record_bytes: 8MB\n"
+               "sinks:\n"
+               "  - name: otlp\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n" OTLP_DEFAULTS "    compression: none\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [otlp] }\n",
+               port);
+    env_start_config(&e);
+
+    static char line[5 * MIB + 1];
+    memset(line, 'x', 2 * MIB);
+    line[2 * MIB] = '\0';
+    it_append_cri(log, TS, "stdout", "F", line);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 1, 15000));
+    CHECK(it_stub_body_bytes(&stub) > 2u * MIB);
+    unsigned long long cut = 1;
+    CHECK(it_metric(e.port, "logagent_otlp_records_cut_total{sink=\"otlp\"}", &cut));
+    CHECK_U64(cut, 0);
+
+    static const struct {
+        char   fill;
+        size_t len;
+    } HEAVY[] = { { 'y', 5 * MIB }, { (char)0xff, 3 * MIB / 2 } };
+    for (size_t i = 0; i < _Countof(HEAVY); i++) {
+        unsigned long long before = it_stub_body_bytes(&stub);
+        memset(line, HEAVY[i].fill, HEAVY[i].len);
+        line[HEAVY[i].len] = '\0';
+        it_append_cri(log, TS, "stdout", "F", line);
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2 + i, 15000));
+        unsigned long long took = it_stub_body_bytes(&stub) - before;
+        CHECK(took > 2u * MIB && took <= 3u * MIB);
+        CHECK(it_wait_metric(e.port, "logagent_otlp_records_cut_total{sink=\"otlp\"}", 1 + i,
+                             5000));
+    }
+    CHECK(agent_said(&e, "cut to fit", "prod/api-0/app"));
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+    CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 #if LOGAGENT_HAVE_H2
 /* The same message over OTLP/gRPC, gzipped -- which gRPC declares in its own
  * frame rather than in a Content-Encoding header. Both halves are asserted:
@@ -24691,6 +24756,8 @@ int main(int argc, char **argv)
     test_run("otlp halves a request called too large",
              scenario_otlp_halves_a_request_called_too_large);
     test_run("otlp drops a record too large alone", scenario_otlp_drops_a_record_too_large_alone);
+    test_run("otlp sends a record heavier than a batch",
+             scenario_otlp_sends_a_record_heavier_than_a_batch);
     test_run("otlp ceiling climbs back after a 413",
              scenario_otlp_ceiling_climbs_back_after_a_413);
     test_run("otlp a stop does not acknowledge what waits",
