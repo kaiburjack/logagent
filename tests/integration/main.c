@@ -2219,12 +2219,7 @@ static void write_noisy_lines(const char *log, int n, size_t len)
 /* A file the way a mounted Secret arrives: written whole, replaced in place. */
 static void write_secret(const char *path, const char *text)
 {
-    FILE *f = fopen(path, "w");
-    CHECK(f != nullptr);
-    if (f) {
-        fputs(text, f);
-        fclose(f);
-    }
+    CHECK(it_write_file(path, text) == 0);
 }
 
 /* The happy path through the real sink: records leave the queue, get batched,

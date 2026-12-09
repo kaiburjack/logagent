@@ -262,15 +262,31 @@ char *it_read_file(const char *path)
     return p;
 }
 
+/* Written beside and renamed over, never truncated and filled where it is.
+ * Each file a case and its stubs pass between them, and each Secret or token
+ * a case hands the agent, is read by another process while it is rewritten,
+ * and a reader that came between fopen("w")'s truncate and its fill found an
+ * empty file: a count of nothing, a status nobody chose, a credential that
+ * cannot be used. A rename is seen whole or not at all -- as the swap of
+ * `..data` that updates a mounted Secret is. */
+static int replace_file(const char *path, const void *data, size_t len)
+{
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+    FILE *f = fopen(tmp, "we");
+    if (!f)
+        return -1;
+    bool wrote = len == 0 || fwrite(data, 1, len, f) == len;
+    if (fclose(f) != 0 || !wrote || rename(tmp, path) != 0) {
+        (void)unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
 int it_write_file(const char *path, const char *text)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
-    if (fd < 0)
-        return -1;
-    size_t len = strlen(text);
-    bool   ok  = write(fd, text, len) == (ssize_t)len;
-    close(fd);
-    return ok ? 0 : -1;
+    return replace_file(path, text, strlen(text));
 }
 
 int it_append_cri(const char *path, const char *ts, const char *stream, const char *tag,
@@ -889,16 +905,23 @@ static int stub_read_ttl(const it_stub *s)
 
 static void stub_save_body(const it_stub *s, const char *body, size_t len)
 {
-    FILE *f = fopen(s->body, "w");
-    if (!f)
-        return;
-    fwrite(body, 1, len, f);
-    fclose(f);
+    (void)replace_file(s->body, body, len);
 }
 
 static void stub_file(const it_stub *s, const char *what, char *out, size_t cap)
 {
     snprintf(out, cap, "%s/stub.%s", s->dir, what);
+}
+
+/* One of the stub's files, replaced whole (see replace_file): the stub reads
+ * what the case sets while the case may be setting it, and the case reads
+ * what the stub counted while the stub may be counting. */
+static void stub_write_file(const it_stub *s, const char *what, const char *text)
+{
+    char path[600];
+    stub_file(s, what, path, sizeof(path));
+    const char *t = text ? text : "";
+    (void)replace_file(path, t, strlen(t));
 }
 
 static void stub_write_u64(const it_stub *s, const char *what, unsigned long v);
@@ -922,11 +945,7 @@ static void stub_keep(const it_stub *s, const char *body, size_t len)
     char          what[32];
     snprintf(what, sizeof(what), "kept.%lu", n);
     stub_file(s, what, path, sizeof(path));
-    f = fopen(path, "w");
-    if (f) {
-        fwrite(body, 1, len, f);
-        fclose(f);
-    }
+    (void)replace_file(path, body, len);
     stub_write_u64(s, "keptn", n + 1);
 }
 
@@ -934,13 +953,7 @@ static void stub_keep(const it_stub *s, const char *body, size_t len)
  * without the stub having to understand it. */
 static void stub_save_headers(const it_stub *s, const char *head)
 {
-    char path[600];
-    stub_file(s, "headers", path, sizeof(path));
-    FILE *f = fopen(path, "w");
-    if (!f)
-        return;
-    fputs(head, f);
-    fclose(f);
+    stub_write_file(s, "headers", head);
 }
 
 /* Reads one of the apiserver bodies the test set. Returns 0 when there is
@@ -962,9 +975,6 @@ static size_t stub_read_file(const it_stub *s, const char *what, char *out, size
     out[n] = '\0';
     return n;
 }
-
-/* Defined below, beside the rest of the parent-side helpers. */
-static void stub_write_file(const it_stub *s, const char *what, const char *text);
 
 static unsigned long stub_read_u64(const it_stub *s, const char *what)
 {
@@ -1000,28 +1010,6 @@ static void stub_append_file(const it_stub *s, const char *what, const char *tex
         return;
     fputs(text, f);
     fputc('\n', f);
-    fclose(f);
-}
-
-static void stub_note_watch(const it_stub *s, unsigned count)
-{
-    char path[600];
-    stub_file(s, "watches", path, sizeof(path));
-    FILE *f = fopen(path, "w");
-    if (!f)
-        return;
-    fprintf(f, "%u\n", count);
-    fclose(f);
-}
-
-static void stub_note_token(const it_stub *s, unsigned count)
-{
-    char path[600];
-    snprintf(path, sizeof(path), "%s/stub.tokens", s->dir);
-    FILE *f = fopen(path, "w");
-    if (!f)
-        return;
-    fprintf(f, "%u\n", count);
     fclose(f);
 }
 
@@ -2293,7 +2281,7 @@ static void stub_serve(it_stub *s, int lfd)
                      * what a case about this is measuring. */
                     if (is_watch) {
                         watches++;
-                        stub_note_watch(s, watches);
+                        stub_write_u64(s, "watches", watches);
                     }
                     int rlen = snprintf(payload, sizeof(payload), "stub says %lu", refuse);
                     n = snprintf(resp, sizeof(resp),
@@ -2327,7 +2315,7 @@ static void stub_serve(it_stub *s, int lfd)
                 }
                 if (is_watch) {
                     watches++;
-                    stub_note_watch(s, watches);
+                    stub_write_u64(s, "watches", watches);
                     /* No Content-Length: a watch is a stream that ends when the
                      * connection does, which is exactly what the agent has to
                      * cope with. */
@@ -2367,7 +2355,7 @@ static void stub_serve(it_stub *s, int lfd)
                                "/computeMetadata/v1/instance/service-accounts/default/token") == 0;
                     if (is_token) {
                         tokens++;
-                        stub_note_token(s, tokens);
+                        stub_write_u64(s, "tokens", tokens);
                         ctype = "application/json";
                     }
                     plen = stub_metadata_body(s, req.path, tokens, payload, sizeof(payload));
@@ -2571,15 +2559,8 @@ void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t
 
     if (details && details_len) {
         char path[600];
-        char tmp[600];
         snprintf(path, sizeof(path), "%s/stub.details", s->dir);
-        snprintf(tmp, sizeof(tmp), "%s/stub.details.tmp", s->dir);
-        FILE *f = fopen(tmp, "wb");
-        if (f) {
-            fwrite(details, 1, details_len, f);
-            fclose(f);
-            rename(tmp, path);
-        }
+        (void)replace_file(path, details, details_len);
     } else {
         char path[600];
         snprintf(path, sizeof(path), "%s/stub.details", s->dir);
@@ -2617,11 +2598,9 @@ void it_stub_grpc_trailers_only(it_stub *s, bool yes)
 
 void it_stub_respond(it_stub *s, int status)
 {
-    FILE *f = fopen(s->ctl, "w");
-    if (!f)
-        return;
-    fprintf(f, "%d %d\n", status, s->ttl > 0 ? s->ttl : 3600);
-    fclose(f);
+    char text[32];
+    snprintf(text, sizeof(text), "%d %d\n", status, s->ttl > 0 ? s->ttl : 3600);
+    (void)replace_file(s->ctl, text, strlen(text));
     s->status = status;
 }
 
@@ -2709,23 +2688,6 @@ size_t it_stub_last_body(const it_stub *s, char *out, size_t cap)
     fclose(f);
     out[n] = '\0';
     return n;
-}
-
-static void stub_write_file(const it_stub *s, const char *what, const char *text)
-{
-    char path[600], tmp[640];
-    stub_file(s, what, path, sizeof(path));
-    /* Written beside and renamed over: the stub process reads these while
-     * the test writes them, and fopen("w")'s truncate-then-fill window would
-     * hand it half a document. */
-    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
-    FILE *f = fopen(tmp, "w");
-    if (!f)
-        return;
-    if (text)
-        fputs(text, f);
-    if (fclose(f) != 0 || rename(tmp, path) != 0)
-        (void)unlink(tmp);
 }
 
 /* Seeds or clears the ConfigMap. Stored in the same shape a write leaves
@@ -2877,30 +2839,12 @@ unsigned it_stub_connections(const it_stub *s)
 
 unsigned it_stub_watches(const it_stub *s)
 {
-    char path[600];
-    stub_file(s, "watches", path, sizeof(path));
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return 0;
-    unsigned n = 0;
-    if (fscanf(f, "%u", &n) != 1)
-        n = 0;
-    fclose(f);
-    return n;
+    return (unsigned)stub_read_count(s, "watches");
 }
 
 unsigned it_stub_tokens_issued(const it_stub *s)
 {
-    char path[600];
-    snprintf(path, sizeof(path), "%s/stub.tokens", s->dir);
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return 0;
-    unsigned n = 0;
-    if (fscanf(f, "%u", &n) != 1)
-        n = 0;
-    fclose(f);
-    return n;
+    return (unsigned)stub_read_count(s, "tokens");
 }
 
 static void stub_totals(const it_stub *s, unsigned *count, unsigned long long *bytes)
