@@ -1248,7 +1248,7 @@ static void loki_done(void *ud, const http_response *r)
     loki_sink *ls  = ud;
     uint64_t   now = now_mono_ms();
 
-    /* An answer too long to read is an answer (http.h), and its status the
+    /* An answer not read in full is an answer (http.h), and its status the
      * verdict: a refusal sent again would be refused again, for ever, with
      * every file behind it unread, and a success sent again is stored
      * twice. */

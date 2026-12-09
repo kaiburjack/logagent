@@ -37,16 +37,18 @@ typedef struct {
     size_t      body_len;
     const char *error; /* why ok is false */
 
-    /* Only with ok false: the server did answer, with `status`, and its body
-     * was longer than max_response_bytes, or its headers longer than the
-     * client reads. What it said is lost; that it said it, and with which
-     * status, is not. A caller for whom the same request
-     * would get the same answer again must not take this for a request that
-     * may simply be sent again -- it would be, for ever. */
-    bool oversize;
-    /* Of an answer too long to read, one whose headers were what was too
-     * long, and not its body. */
-    bool long_head;
+    /* Only with ok false: the server did answer, with `status`, and the rest
+     * of its answer is not here. Its body was longer than max_response_bytes
+     * or its headers longer than the client reads, or it was cut short: the
+     * connection closed or failed under it, the deadline came, its chunked
+     * framing broke. What it said is lost; that it said it, and with which
+     * status, is not. A caller must not take this for no answer and send the
+     * request again: one the server refused would be refused for ever, and
+     * one it took stored twice. Never set for a streaming request. */
+    bool unread;
+    /* Of an unread answer, one whose body was longer than max_response_bytes:
+     * the one a smaller request may make readable. */
+    bool too_long;
 
     /* From a Retry-After header, in milliseconds; 0 when absent. A server that
      * tells us when to come back knows better than our backoff curve. */
@@ -61,19 +63,20 @@ typedef struct {
 
 /* One line saying why a request did not succeed, for the retry line a sink
  * logs: the transport's own words when there was no verdict, the status when
- * there was one, and for a redirect where to -- so an ingress that answers
+ * there was one -- with why the rest is missing, of an answer not read in
+ * full -- and for a redirect where to -- so an ingress that answers
  * http with "go to https" is named in the log rather than counted as an
  * outage. Returns `out`, or a string that outlives the response. */
 const char *http_response_reason(const http_response *r, char *out, size_t cap);
 
-/* An answer too long to read (oversize) taken for the answer it is: ok, with
+/* An answer not read in full (unread) taken for the answer it is: ok, with
  * its status, and for its body the line saying why that is not here -- so a
  * caller that quotes the body in a log line quotes that. `r` itself for any
  * other response; otherwise `out`, with its body in `text`, both the
  * caller's to keep for as long as it uses the result.
  *
  * For a caller whose verdict is the status. One whose verdict is in the body
- * -- a bulk response, a partial success -- asks oversize itself: it has lost
+ * -- a bulk response, a partial success -- asks unread itself: it has lost
  * that part of the answer and has to say what it does without it. */
 const http_response *http_response_heard(const http_response *r, http_response *out, char *text,
                                          size_t cap);

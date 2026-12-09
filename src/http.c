@@ -48,10 +48,11 @@ struct http_client {
     uint16_t port;
     uint32_t request_timeout_ms;
     size_t   max_response_bytes;
-    /* The response in hand has a status and a body past the limit, or a
-     * head: long_head says which. */
-    bool     oversize;
-    bool     long_head;
+    /* The response in hand is an answer: its head was read whole, or the
+     * status line of one too long to read. too_long: its body is past the
+     * limit. */
+    bool     answered;
+    bool     too_long;
 
     http_phase phase;
 
@@ -141,11 +142,15 @@ static void finish_error(http_client *hc, const char *what)
      * know how much of the request the server saw. */
     hc->close_after = true;
 
-    http_response r = { .ok        = false,
-                        .error     = hc->err,
-                        .status    = hc->oversize ? hc->status : 0,
-                        .oversize  = hc->oversize,
-                        .long_head = hc->long_head };
+    /* An answer whose head is in hand is an answer, whatever became of the
+     * rest of it (http_response.unread). Not a stream's: its body is its
+     * reader's, who has had what came of it. */
+    bool          unread = hc->answered && !hc->on_chunk;
+    http_response r      = { .ok       = false,
+                             .error    = hc->err,
+                             .status   = unread ? hc->status : 0,
+                             .unread   = unread,
+                             .too_long = unread && hc->too_long };
     finish(hc, &r);
 }
 
@@ -165,9 +170,9 @@ static void finish_ok(http_client *hc)
 const http_response *http_response_heard(const http_response *r, http_response *out, char *text,
                                          size_t cap)
 {
-    if (r->ok || !r->oversize)
+    if (r->ok || !r->unread)
         return r;
-    snprintf(text, cap, "an answer too long to read (%s)", r->error ? r->error : "unread");
+    snprintf(text, cap, "an answer not read in full (%s)", r->error ? r->error : "unread");
     *out          = *r;
     out->ok       = true;
     out->error    = nullptr;
@@ -178,8 +183,13 @@ const http_response *http_response_heard(const http_response *r, http_response *
 
 const char *http_response_reason(const http_response *r, char *out, size_t cap)
 {
-    if (!r->ok)
+    if (!r->ok && !r->unread)
         return r->error ? r->error : "no response";
+    if (!r->ok) {
+        snprintf(out, cap, "HTTP %d and an answer not read in full (%s)", r->status,
+                 r->error ? r->error : "unread");
+        return out;
+    }
     if (r->status >= 300 && r->status < 400) {
         snprintf(out, cap, "HTTP %d, a redirect to %s; the url in the configuration should name "
                  "where this server sends it",
@@ -308,23 +318,22 @@ static bool parse_u64(const char *s, size_t len, uint64_t *out)
     return true;
 }
 
-/* Returns false on a malformed head. */
 /* The status of a head too long to read whole, from its first line, which
- * is in hand: an answer too long to read, like one whose body is (see
- * http_response.oversize), when that line is a status line and not an
- * interim one. Otherwise there is no answer to speak of. */
+ * is in hand: an answer not read in full (http_response.unread), when that
+ * line is a status line and not an interim one. Otherwise there is no
+ * answer to speak of. */
 static void head_status(http_client *hc)
 {
     const char *p      = hc->in.p;
     uint64_t    status = 0;
     if (hc->in.len >= 12 && strncmp(p, "HTTP/1.", 7) == 0 && p[8] == ' ' &&
         parse_u64(p + 9, 3, &status) && status >= 200) {
-        hc->status    = (int)status;
-        hc->oversize  = true;
-        hc->long_head = true;
+        hc->status   = (int)status;
+        hc->answered = true;
     }
 }
 
+/* Returns false on a malformed head. */
 static bool parse_head(http_client *hc)
 {
     const char *p   = hc->in.p;
@@ -418,7 +427,8 @@ static bool parse_head(http_client *hc)
     if (hc->framing == BODY_LENGTH && hc->content_length > hc->max_response_bytes) {
         snprintf(hc->err, sizeof(hc->err), "response body of %zu bytes exceeds the %zu-byte limit",
                  hc->content_length, hc->max_response_bytes);
-        hc->oversize = true;
+        hc->answered = true;
+        hc->too_long = true;
         return false;
     }
 
@@ -492,14 +502,14 @@ static bool decode_chunked(http_client *hc, bool *complete)
         if (hc->out_body.len > hc->max_response_bytes ||
             size > hc->max_response_bytes - hc->out_body.len) {
             str_copy(hc->err, sizeof(hc->err), "response body too large");
-            hc->oversize = true;
+            hc->too_long = true;
             return false;
         }
         if (data + size + 2 > n)
             return true; /* need more */
         if (hc->out_body.len + size > hc->max_response_bytes) {
             str_copy(hc->err, sizeof(hc->err), "response body too large");
-            hc->oversize = true;
+            hc->too_long = true;
             return false;
         }
         if (buf_append(&hc->out_body, p + data, (size_t)size) != 0) {
@@ -736,6 +746,7 @@ static bool process_buffered(http_client *hc, uint32_t seq)
                 hc->chunk_pos      = 0;
                 continue;
             }
+            hc->answered = true;
         }
 
         try_complete(hc, false);
@@ -751,7 +762,7 @@ static bool process_buffered(http_client *hc, uint32_t seq)
                           ? hc->out_body.len + (hc->in.len - hc->chunk_pos)
                           : hc->in.len - hc->head_end;
         if (held > hc->max_response_bytes) {
-            hc->oversize = true;
+            hc->too_long = true;
             finish_error(hc, "response body too large");
             return false;
         }
@@ -991,8 +1002,8 @@ static bool request(http_client *hc, const char *method, const char *path,
     hc->head_end       = 0;
     hc->scan_pos       = 0;
     hc->status         = 0;
-    hc->oversize       = false;
-    hc->long_head      = false;
+    hc->answered       = false;
+    hc->too_long       = false;
     hc->framing        = BODY_NONE;
     hc->content_length = 0;
     hc->close_after    = false;
@@ -1154,7 +1165,10 @@ void http_tick(http_client *hc, uint64_t now_ms)
                 return;
         }
         char msg[96];
-        snprintf(msg, sizeof(msg), "no response within %ums", hc->request_timeout_ms);
+        snprintf(msg, sizeof(msg),
+                 hc->answered ? "the response was not complete within %ums"
+                              : "no response within %ums",
+                 hc->request_timeout_ms);
         finish_error(hc, msg);
     }
 }

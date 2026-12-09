@@ -1248,6 +1248,48 @@ static bool write_padded_head(int fd, const char *resp, size_t n, unsigned long 
     return write_whole(fd, "\r\n", 2) && write_whole(fd, resp + first, n - first);
 }
 
+/* An answer cut short after its head and a hundred bytes of its body
+ * (it_stub_cut_answer). The caller closes `fd` after it, which for
+ * IT_CUT_RESET resets the connection. */
+static void stub_cut_answer(int fd, int status, it_cut how)
+{
+    char head[256];
+    int  n;
+    if (how == IT_CUT_CHUNKED)
+        n = snprintf(head, sizeof(head),
+                     "HTTP/1.1 %d %s\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+                     "1000\r\n",
+                     status, stub_reason(status));
+    else if (how == IT_CUT_RESET)
+        n = snprintf(head, sizeof(head),
+                     "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n",
+                     status, stub_reason(status));
+    else
+        n = snprintf(head, sizeof(head),
+                     "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Type: text/plain\r\n"
+                     "Content-Length: 4096\r\n\r\n",
+                     status, stub_reason(status));
+    char part[100];
+    memset(part, 'c', sizeof(part));
+    if (!write_whole(fd, head, (size_t)n) || !write_whole(fd, part, sizeof(part)))
+        return;
+    if (how == IT_CUT_HOLD) {
+        /* Until the client gives up on the rest, which its deadline makes
+         * it do. */
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        char          drain[512];
+        while (poll(&pfd, 1, 60000) > 0 && read(fd, drain, sizeof(drain)) > 0) {
+        }
+        return;
+    }
+    /* What was sent is read before the connection ends under it. */
+    usleep(200 * 1000);
+    if (how == IT_CUT_RESET) {
+        struct linger lg = { .l_onoff = 1, .l_linger = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+    }
+}
+
 /* The metadata server's answers. Values are fixed because the tests assert on
  * them; the token changes each time so a refresh is visible. */
 static int stub_metadata_body(const it_stub *s, const char *path, unsigned token_no, char *out,
@@ -1361,6 +1403,10 @@ typedef struct {
     size_t     trailer_count;
     char       code_text[16];
     char       pushback[64];
+    /* it_stub_grpc_early: answered on the message's first piece, and hung
+     * up on once the answer is out. */
+    bool early;
+    bool hang_up;
 } grpc_conn;
 
 static int grpc_on_header(nghttp2_session *sess, const nghttp2_frame *frame,
@@ -1670,6 +1716,10 @@ static int grpc_on_frame_recv(nghttp2_session *sess, const nghttp2_frame *frame,
     if ((frame->hd.type == NGHTTP2_DATA || frame->hd.type == NGHTTP2_HEADERS) &&
         (frame->hd.flags & NGHTTP2_FLAG_END_STREAM))
         grpc_answer(sess, gc, frame->hd.stream_id);
+    else if (gc->early && frame->hd.type == NGHTTP2_DATA && !gc->answered) {
+        grpc_answer(sess, gc, frame->hd.stream_id);
+        gc->hang_up = true;
+    }
 
     return 0;
 }
@@ -1684,14 +1734,23 @@ static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
     nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, grpc_on_frame_recv);
     nghttp2_session_callbacks_set_on_header_callback(cbs, grpc_on_header);
 
-    grpc_conn gc = { .s = s, .stream_id = -1, .msg = body, .cap = bodycap };
+    grpc_conn gc = { .s         = s,
+                     .stream_id = -1,
+                     .msg       = body,
+                     .cap       = bodycap,
+                     .early     = stub_read_count(s, "grpcearly") != 0 };
 
+    /* Early, the window stays what it starts as: the client has 64 KB to
+     * send and then waits, part way through a longer request. */
+    nghttp2_option *opt = nullptr;
+    if (gc.early && nghttp2_option_new(&opt) == 0)
+        nghttp2_option_set_no_auto_window_update(opt, 1);
     nghttp2_session *sess = nullptr;
-    if (nghttp2_session_server_new(&sess, cbs, &gc) != 0) {
-        nghttp2_session_callbacks_del(cbs);
-        return;
-    }
+    int              rv   = nghttp2_session_server_new2(&sess, cbs, &gc, opt);
+    nghttp2_option_del(opt);
     nghttp2_session_callbacks_del(cbs);
+    if (rv != 0)
+        return;
 
     const nghttp2_settings_entry iv[] = {
         { NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 4 },
@@ -1716,6 +1775,17 @@ static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
 
         if (!nghttp2_session_want_read(sess) && !nghttp2_session_want_write(sess))
             break;
+
+        if (gc.hang_up) {
+            /* The answer is out. A FIN, and what the client still sends is
+             * read and thrown away until it hangs up too. */
+            shutdown(fd, SHUT_WR);
+            struct pollfd pfd = { .fd = fd, .events = POLLIN };
+            uint8_t       drain[8192];
+            while (poll(&pfd, 1, 5000) > 0 && read(fd, drain, sizeof(drain)) > 0) {
+            }
+            break;
+        }
 
         /* A PING whenever the client has been quiet for the interval. */
         unsigned long ping_ms = stub_read_count(s, "pingms");
@@ -2560,6 +2630,10 @@ static void stub_serve(it_stub *s, int lfd)
             } else if (status == 204 || status == 304) {
                 n = snprintf(resp, sizeof(resp), "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                              status, stub_reason(status));
+            } else if (stub_read_count(s, "cut") > 0) {
+                /* However it ends, the connection is done with. */
+                stub_cut_answer(fd, status, (it_cut)stub_read_count(s, "cut"));
+                break;
             } else if (stub_read_count(s, "replybytes") > 0) {
                 /* A body of a stated length and no content to speak of. The
                  * client may well hang up on reading the length, which is
@@ -2662,6 +2736,7 @@ static const struct {
     { "bulkrule", MODE(IT_STUB_HTTP) },
     { "maxbody", FAMILY | MODE(IT_STUB_GRPC) },
     { "headerbytes", MODE(IT_STUB_HTTP) },
+    { "cut", MODE(IT_STUB_HTTP) },
     { "keep", FAMILY | MODE(IT_STUB_PARALLEL) },
     { "delay", MODE(IT_STUB_PARALLEL) },
     { "firstms", MODE(IT_STUB_PARALLEL) },
@@ -2671,6 +2746,7 @@ static const struct {
     { "rst", MODE(IT_STUB_GRPC) },
     { "grpcpad", MODE(IT_STUB_GRPC) },
     { "pingms", MODE(IT_STUB_GRPC) },
+    { "grpcearly", MODE(IT_STUB_GRPC) },
     { "ttl", MODE(IT_STUB_METADATA) },
     { "tokenpad", MODE(IT_STUB_METADATA) },
     { "pods", APISERVER },
@@ -2756,6 +2832,12 @@ void it_stub_reply_bytes(const it_stub *s, unsigned long long n)
 bool it_stub_start(it_stub *s, int port, const char *dir, int status)
 {
     return it_stub_start_mode(s, port, dir, status, IT_STUB_HTTP);
+}
+
+void it_stub_cut_answer(it_stub *s, it_cut how)
+{
+    stub_reads(s, "cut");
+    stub_write_u64(s, "cut", (unsigned long)how);
 }
 
 void it_stub_header_bytes(it_stub *s, unsigned long bytes)
@@ -2846,6 +2928,12 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
     }
     close(lfd);
     return true;
+}
+
+void it_stub_grpc_early(it_stub *s, bool on)
+{
+    stub_reads(s, "grpcearly");
+    stub_write_u64(s, "grpcearly", on ? 1 : 0);
 }
 
 void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t details_len)

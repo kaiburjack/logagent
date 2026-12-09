@@ -869,13 +869,14 @@ fixed by a configuration change or a Secret rotation, and the records should
 still be here after it. Loki itself has no credential to refuse -- a `401`
 from it is a missing tenant header, or whatever sits in front of it saying no.
 
-An answer is judged by its status even when its body is longer than the sink
-reads -- 64 KB, 1 MB for Cloud Logging, 8 MB for Elasticsearch -- or its
-headers are longer than 64 KB. A `4xx` too
-long to read is still a refusal and a `2xx` still a delivery: sent again,
-the one would be refused for ever and the other stored twice. What is lost
-is only what the body said, such as which records a partial success refused;
-the log line says the answer was too long to read. Elasticsearch holds a
+An answer is judged by its status even when the rest of it cannot be read:
+a body longer than the sink reads -- 64 KB, 1 MB for Cloud Logging, 8 MB for
+Elasticsearch -- headers longer than 64 KB, or a body cut short by the
+connection closing or failing under it, or by `timeout`. A `4xx` not read in
+full is still a refusal and a `2xx` still a delivery: sent again, the one
+would be refused for ever and the other stored twice. What is lost is only
+what the body said, such as which records a partial success refused; the log
+line says the answer was not read in full, and why. Elasticsearch holds a
 `2xx` it cannot read, as it holds one it cannot match against the batch: its
 body is the verdict on each document.
 

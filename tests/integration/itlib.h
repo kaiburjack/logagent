@@ -261,6 +261,18 @@ void it_stub_bulk_rule(const it_stub *s, int status, const char *type, const cha
  * response message. 0 for the usual reply. */
 void it_stub_reply_bytes(const it_stub *s, unsigned long long n);
 
+/* HTTP mode: answers cut short, after their head and a hundred bytes of a
+ * body, each way a client has to tell apart from a whole one. */
+typedef enum {
+    IT_CUT_NONE,
+    IT_CUT_CLOSE,   /* the body has a Content-Length; the connection closes */
+    IT_CUT_CHUNKED, /* the body is chunked; the connection closes in a chunk */
+    IT_CUT_RESET,   /* the body ends with the connection, which is reset */
+    IT_CUT_HOLD,    /* the body has a Content-Length; nothing more is sent
+                     * until the client hangs up */
+} it_cut;
+void it_stub_cut_answer(it_stub *s, it_cut how);
+
 void it_stub_set_pods(const it_stub *s, const char *json);
 
 /* The pages either side of the one above, for a case that cares which path a
@@ -365,6 +377,12 @@ size_t   it_stub_logconfig_status_body(const it_stub *s, char *out, size_t cap);
  * HTTP status, and setting it to anything but 200 in this mode is how the
  * "a proxy answered instead of the service" path is reached. */
 void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t details_len);
+
+/* gRPC mode: a call is answered on the first piece of its message, before
+ * the rest has come, and once the answer is out the connection is hung up
+ * on with the rest unread. No window is granted past the first 64 KB, so a
+ * longer request is still going out when the answer comes. */
+void it_stub_grpc_early(it_stub *s, bool on);
 
 /* gRPC mode: answer with a Trailers-Only response -- one HEADERS frame
  * carrying :status, grpc-status and nothing else, no body at all. It is what a

@@ -117,6 +117,9 @@ struct h2_client {
      * call that ran it has returned -- see settle_if_closed(). */
     bool      closed;
     uint32_t  close_code;
+    /* The server's half of the stream has ended: its answer is all here,
+     * though the stream stays open while the request is still going out. */
+    bool      answered;
 
     h2_done_fn done;
     void      *ud;
@@ -175,12 +178,20 @@ static void finish_error(h2_client *hc, const char *fmt, ...)
     vsnprintf(hc->err, sizeof(hc->err), fmt, ap);
     va_end(ap);
 
+    /* Whatever ended the connection, an answer that was already whole is the
+     * verdict. A server may answer before it has the whole request and hang
+     * up without reading the rest; taken for no answer, a request it took
+     * would go again and be stored twice, and one it refused go for ever. */
+    bool answered = hc->answered && hc->phase == HP_ACTIVE;
+    if (answered)
+        log_debug("h2: %s after the whole answer", hc->err);
+
     /* The session's state is unknown after a transport failure and a half-read
      * frame stream cannot be resumed, so the connection goes with the request.
      * Dropped before the callback, so a request started from inside it opens a
      * fresh one rather than inheriting this. */
     h2_disconnect(hc);
-    finish(hc, false, hc->err);
+    finish(hc, answered, answered ? nullptr : hc->err);
 }
 
 /* The verdict a closed stream reached, delivered once nghttp2 is not on the
@@ -301,6 +312,18 @@ static int on_data_chunk(nghttp2_session *s, uint8_t flags, int32_t stream_id,
     return buf_append(&hc->in, data, len) == 0 ? 0 : NGHTTP2_ERR_CALLBACK_FAILURE;
 }
 
+/* The end of the server's half of the stream (finish_error). */
+static int on_frame_recv(nghttp2_session *s, const nghttp2_frame *frame, void *ud)
+{
+    (void)s;
+    h2_client *hc = ud;
+    if (frame->hd.stream_id == hc->stream_id && hc->phase == HP_ACTIVE &&
+        (frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA) &&
+        (frame->hd.flags & NGHTTP2_FLAG_END_STREAM))
+        hc->answered = true;
+    return 0;
+}
+
 static int on_stream_close(nghttp2_session *s, int32_t stream_id, uint32_t error_code, void *ud)
 {
     (void)s;
@@ -361,6 +384,7 @@ static bool session_start(h2_client *hc)
     nghttp2_session_callbacks_set_on_header_callback(cbs, on_header);
     nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, on_data_chunk);
     nghttp2_session_callbacks_set_on_stream_close_callback(cbs, on_stream_close);
+    nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, on_frame_recv);
 
     int rv = nghttp2_session_client_new(&hc->sess, cbs, hc);
     nghttp2_session_callbacks_del(cbs);
@@ -673,6 +697,7 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
     hc->status     = 0;
     hc->overflowed = false;
     hc->closed     = false;
+    hc->answered   = false;
     hc->hdr_count  = 0;
     hc->req_hdr_count = 0;
     buf_reset(&hc->in);

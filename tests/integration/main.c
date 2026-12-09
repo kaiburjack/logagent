@@ -8231,7 +8231,7 @@ static void scenario_gcp_settles_an_answer_too_long_to_read(void)
                          10000));
     it_sleep_ms(600);
     CHECK(it_stub_requests(&g.api) == 1);
-    CHECK(agent_said(&e, "too long to read", "HTTP 400"));
+    CHECK(agent_said(&e, "not read in full", "HTTP 400"));
 
     /* And a 200 as long. It took the request -- under partialSuccess a
      * refusal comes back with a refused entry's status, never a 2xx -- and
@@ -8245,7 +8245,7 @@ static void scenario_gcp_settles_an_answer_too_long_to_read(void)
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"rejected\"}",
                     &refused));
     CHECK_U64(refused, 3);
-    CHECK(agent_said(&e, "too long to read", "counted as written"));
+    CHECK(agent_said(&e, "not read in full", "counted as written"));
 
     it_stub_reply_bytes(&g.api, 0);
     write_lines_at_once(log, 2, "and after it");
@@ -8288,6 +8288,79 @@ static void scenario_loki_settles_an_answer_too_long_to_read(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 10000));
     it_sleep_ms(600);
     CHECK_U64(it_stub_requests(&stub), 2);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* An answer cut short after its head is an answer all the same: its status
+ * is in hand. Taken for no answer, a push went again -- one the server had
+ * taken was stored twice, and one it refused was refused for ever. Cut each
+ * way the client tells apart: a body shorter than its length, a chunk never
+ * finished, a reset where a close would have ended the body, and a server
+ * that stops part way and says nothing more until the deadline. */
+static void scenario_loki_settles_an_answer_cut_short(void)
+{
+    static const it_cut CUTS[] = { IT_CUT_CLOSE, IT_CUT_CHUNKED, IT_CUT_RESET, IT_CUT_HOLD };
+
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 200));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    timeout: 1s\n");
+    env_start_config(&e);
+
+    unsigned long long sent = 0, refused = 0, requests = 0;
+    for (size_t i = 0; i < _Countof(CUTS); i++) {
+        it_stub_cut_answer(&stub, CUTS[i]);
+        it_stub_respond(&stub, 200);
+        write_lines_at_once(log, 2, "taken, cut short");
+        sent += 2;
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", sent, 10000));
+        it_sleep_ms(400);
+        CHECK_U64(it_stub_requests(&stub), ++requests);
+
+        it_stub_respond(&stub, 400);
+        write_lines_at_once(log, 3, "refused, cut short");
+        refused += 3;
+        CHECK(it_wait_metric(e.port,
+                             "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"}",
+                             refused, 10000));
+        it_sleep_ms(400);
+        CHECK_U64(it_stub_requests(&stub), ++requests);
+    }
+    CHECK(agent_said(&e, "not read in full", "HTTP 400"));
+    CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* And to Elasticsearch, whose refusal is read off its status. */
+static void scenario_es_settles_a_refusal_cut_short(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 400));
+    it_stub_cut_answer(&stub, IT_CUT_CLOSE);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, ES_DEFAULTS);
+    env_start_config(&e);
+
+    write_lines_at_once(log, 3, "refused, cut short");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\",reason=\"rejected\"}", 3,
+                         15000));
+    it_sleep_ms(600);
+    CHECK_U64(it_stub_requests(&stub), 1);
+    CHECK(agent_said(&e, "Elasticsearch rejected", "not read in full"));
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -20279,6 +20352,23 @@ static void gcp_drops_an_entry_too_large_alone(env *e, it_stub *api)
     free(log);
 }
 
+/* A 413 cut short is a 413: the request goes again in halves. Taken for no
+ * answer, the same request went again, for ever. Every answer is cut, the
+ * 200s that take the halves too, which are written once. */
+static void scenario_gcp_halves_a_request_cut_short(void)
+{
+    env e;
+    env_init(&e);
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    it_stub_cut_answer(&g.api, IT_CUT_RESET);
+    gcp_config(&e, &g, "");
+    gcp_halves_a_request_called_too_large(&e, &g.api, 2500);
+    CHECK(agent_said(&e, "refused as too large", "not read in full"));
+    gcp_stubs_stop(&g);
+    env_done(&e);
+}
+
 static void scenario_gcp_halves_a_request_called_too_large(void)
 {
     env e;
@@ -21761,13 +21851,86 @@ static void scenario_otlp_settles_an_answer_too_long_to_read(void)
         CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 15000));
         it_sleep_ms(600);
         CHECK_U64(it_stub_requests(&stub), 2);
-        CHECK(agent_said(&e, "too long to read", "2 record"));
+        CHECK(agent_said(&e, "not read in full", "2 record"));
 
         env_stop(&e);
         it_stub_stop(&stub);
         free(log);
         env_done(&e);
     }
+}
+
+#if LOGAGENT_HAVE_H2
+/* A server may answer a call before it has all of it, and hang up without
+ * reading the rest: what it said is whole, and is the verdict. Taken for no
+ * answer -- the stream, half open for the request still going out, never
+ * closed -- the call went again: a batch the server had taken, twice, and
+ * one it refused, for ever. Sixty lines of 2 KB that do not compress are
+ * longer than the 64 KB the stub lets the agent send unanswered. */
+static void scenario_otlp_grpc_takes_an_answer_given_early(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start_mode(&stub, port, e.root, 200, IT_STUB_GRPC));
+    it_stub_grpc_early(&stub, true);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_noisy_lines(log, 60, 2048);
+    otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n    compression: none\n");
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 60, 15000));
+    it_sleep_ms(600);
+    CHECK_U64(it_stub_requests(&stub), 1);
+
+    it_stub_grpc_reply(&stub, 3, nullptr, 0); /* INVALID_ARGUMENT */
+    write_noisy_lines(log, 60, 2048);
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\",reason=\"rejected\"}",
+                         60, 15000));
+    unsigned long long requests = it_stub_requests(&stub);
+    it_sleep_ms(1500);
+    CHECK_U64(it_stub_requests(&stub), requests);
+    CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+#endif
+
+/* The same to the OTLP sink: a 2xx cut short took the batch, which is
+ * delivered once, and a 4xx refused it. */
+static void scenario_otlp_settles_an_answer_cut_short(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 200));
+    it_stub_cut_answer(&stub, IT_CUT_RESET);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, OTLP_DEFAULTS);
+    env_start_config(&e);
+
+    write_lines_at_once(log, 2, "taken, cut short");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 15000));
+    it_sleep_ms(600);
+    CHECK_U64(it_stub_requests(&stub), 1);
+    CHECK(agent_said(&e, "not read in full", "2 record"));
+
+    it_stub_respond(&stub, 400);
+    write_lines_at_once(log, 3, "refused, cut short");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\",reason=\"rejected\"}",
+                         3, 15000));
+    it_sleep_ms(600);
+    CHECK_U64(it_stub_requests(&stub), 2);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
 }
 
 static void scenario_otlp_partial_success(void)
@@ -24544,6 +24707,7 @@ int main(int argc, char **argv)
              scenario_gcp_application_labels_that_sanitise_alike);
     test_run("cloud logging halves a request called too large",
              scenario_gcp_halves_a_request_called_too_large);
+    test_run("cloud logging halves a request cut short", scenario_gcp_halves_a_request_cut_short);
     test_run("cloud logging drops an entry too large alone",
              scenario_gcp_drops_an_entry_too_large_alone);
     test_run("cloud logging ceiling climbs back after a 413",
@@ -24845,6 +25009,13 @@ int main(int argc, char **argv)
              scenario_es_settles_a_refusal_too_long_to_read);
     test_run("otlp settles an answer too long to read",
              scenario_otlp_settles_an_answer_too_long_to_read);
+    test_run("loki settles an answer cut short", scenario_loki_settles_an_answer_cut_short);
+    test_run("otlp settles an answer cut short", scenario_otlp_settles_an_answer_cut_short);
+#if LOGAGENT_HAVE_H2
+    test_run("otlp over grpc takes an answer given early",
+             scenario_otlp_grpc_takes_an_answer_given_early);
+#endif
+    test_run("es sink settles a refusal cut short", scenario_es_settles_a_refusal_cut_short);
     test_run("cloud logging writes its numbers digit for digit",
              scenario_gcp_writes_its_numbers_digit_for_digit);
     test_run("cloud logging says once what its entries share",

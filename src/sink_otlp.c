@@ -1143,14 +1143,14 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
     }
 }
 
-/* A batch the receiver took with an answer too long to read. What is lost is
+/* A batch the receiver took with an answer not read in full. What is lost is
  * whether it refused some of it and why; what is known is that it took the
  * request, and sending it again would store the rest twice. */
 static void settle_unread(otlp_sink *os, const char *how)
 {
     metric_inc(os->base.m.errors);
-    log_warn("sink %s: the receiver took %u record(s) %s and an answer too long to read; any "
-             "it refused are counted as delivered",
+    log_warn("sink %s: the receiver took %u record(s) %s; any it refused are counted as "
+             "delivered",
              os->base.name, os->rec_count, how);
     metric_add(os->base.m.sent, os->rec_count);
 }
@@ -1292,10 +1292,10 @@ static void otlp_http_done(void *ud, const http_response *r)
     otlp_sink *os  = ud;
     uint64_t   now = now_mono_ms();
 
-    /* An answer too long to read is an answer (http.h), and its status the
+    /* An answer not read in full is an answer (http.h), and its status the
      * verdict. What is lost is what it said: of a 2xx, which records, if
      * any, were refused (settle_unread). */
-    bool          unread = !r->ok && r->oversize;
+    bool          unread = !r->ok && r->unread;
     http_response heard;
     char          heard_text[192];
     r = http_response_heard(r, &heard, heard_text, sizeof(heard_text));
@@ -1312,8 +1312,9 @@ static void otlp_http_done(void *ud, const http_response *r)
         log_debug("sink %s: the receiver took %u record(s) after %llums", os->base.name,
                   os->rec_count, (unsigned long long)(now - os->sent_at));
         if (unread) {
-            char how[32];
-            snprintf(how, sizeof(how), "with HTTP %d", r->status);
+            char how[256];
+            snprintf(how, sizeof(how), "with HTTP %d and %.*s", r->status, (int)r->body_len,
+                     r->body);
             settle_unread(os, how);
         } else {
             settle_batch(os, r->body, r->body_len);
@@ -1366,7 +1367,7 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
         log_debug("sink %s: the receiver took %u record(s) after %llums", os->base.name,
                   os->rec_count, (unsigned long long)(now - os->sent_at));
         if (r->oversize)
-            settle_unread(os, "over gRPC");
+            settle_unread(os, "over gRPC with an answer not read in full (too long to read)");
         else
             settle_batch(os, r->body, r->body_len);
         batch_delivered(os, now);

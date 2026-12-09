@@ -1119,8 +1119,8 @@ static void es_done(void *ud, const http_response *r)
     es_sink *es  = ud;
     uint64_t now = now_mono_ms();
 
-    /* A refusal too long to read is a refusal (http.h): sent again, it would
-     * be refused again, for ever. A 2xx too long to read is not taken that
+    /* A refusal not read in full is a refusal (http.h): sent again, it would
+     * be refused again, for ever. A 2xx not read in full is not taken that
      * way. Its body is the verdict on each document, and one that cannot be
      * read is held, as one that cannot be matched against the batch is
      * below. */

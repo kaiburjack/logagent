@@ -2458,14 +2458,15 @@ static void gcp_done(void *ud, const http_response *r)
     gcp_sink *gs  = ud;
     uint64_t  now = now_mono_ms();
 
-    /* A 2xx too long to read took the request: under partialSuccess a
+    /* A 2xx not read in full took the request: under partialSuccess a
      * refusal comes back with the status of an entry it refused, never a 2xx
      * (see below), and sent again what was taken would be written twice. */
-    bool taken_unread = !r->ok && r->oversize && r->status >= 200 && r->status < 300;
-    if (taken_unread)
-        log_warn("sink %s: Cloud Logging took %u entr(ies) with HTTP %d and an answer too long "
-                 "to read; all are counted as written",
-                 gs->base.name, gs->enc_count, r->status);
+    bool taken_unread = !r->ok && r->unread && r->status >= 200 && r->status < 300;
+    if (taken_unread) {
+        char said[384];
+        log_warn("sink %s: Cloud Logging took %u entr(ies) with %s; all are counted as written",
+                 gs->base.name, gs->enc_count, http_response_reason(r, said, sizeof(said)));
+    }
 
     if ((r->ok || taken_unread) && r->status >= 200 && r->status < 300) {
         /* With partialSuccess the server answers 200 and describes what it
@@ -2538,7 +2539,7 @@ static void gcp_done(void *ud, const http_response *r)
 
     /* Read off the status, whether or not the body that came with it could
      * be read. */
-    if ((r->ok || r->oversize) && r->status == 413) {
+    if ((r->ok || r->unread) && r->status == 413) {
         too_large(gs, now, why);
         return;
     }
@@ -2561,19 +2562,19 @@ static void gcp_done(void *ud, const http_response *r)
     }
 
     bool permanent = r->ok && status_is_final(r->status);
-    /* A refusal too long to read is still a refusal. What it lost is which
-     * entries were refused: the list of them is what made it that long, so
-     * it named nearly all, and sent again the batch would be refused again.
-     * It is settled as refused. */
-    bool unread = !r->ok && r->oversize && status_is_final(r->status);
+    /* A refusal not read in full is still a refusal. What it lost is which
+     * entries were refused -- of one too long to read, the list of them is
+     * what made it that long, so it named nearly all -- and sent again the
+     * batch would be refused again. It is settled as refused. */
+    bool unread = !r->ok && r->unread && status_is_final(r->status);
 
     if (permanent || unread) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         if (unread)
             sink_refused(&gs->base, loop_now_ms(gs->loop), gs->enc_count,
-                         "sink %s: Cloud Logging rejected entr(ies) of a batch of %u with HTTP "
-                         "%d and an answer too long to read (%s); all %u are counted as refused",
-                         gs->base.name, gs->enc_count, r->status, why, gs->enc_count);
+                         "sink %s: Cloud Logging rejected entr(ies) of a batch of %u with %s; all "
+                         "%u are counted as refused",
+                         gs->base.name, gs->enc_count, why, gs->enc_count);
         else
             sink_refused(&gs->base, loop_now_ms(gs->loop), gs->enc_count,
                          "sink %s: Cloud Logging rejected %u entr(ies) with HTTP %d%s: %.*s",
