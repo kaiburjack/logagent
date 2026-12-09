@@ -499,14 +499,20 @@ psa_status_t __wrap_mbedtls_psa_aead_encrypt(const psa_key_attributes_t *attribu
  * reads it again. */
 static void ca_partly_read(const conn *c, unsigned failed)
 {
-    static char    *said[16];
+    /* Remembered by a hash of the name rather than a copy, so that there is
+     * nothing to free at exit; two names that collide cost the second its
+     * warning, and nothing else. */
+    static uint64_t said[16];
     static unsigned said_n;
     const char     *what = c->ca_file ? c->ca_file : "the built-in trust anchors";
+    uint64_t        h    = UINT64_C(14695981039346656037); /* FNV-1a */
+    for (const char *p = what; *p; p++)
+        h = (h ^ (unsigned char)*p) * UINT64_C(1099511628211);
     for (unsigned i = 0; i < said_n; i++)
-        if (strcmp(said[i], what) == 0)
+        if (said[i] == h)
             return;
-    if (said_n < _Countof(said) && (said[said_n] = strdup(what)) != nullptr)
-        said_n++;
+    if (said_n < _Countof(said))
+        said[said_n++] = h;
     unsigned read = 0;
     for (const mbedtls_x509_crt *x = &c->ca; x && x->version != 0; x = x->next)
         read++;
