@@ -48,13 +48,6 @@ typedef enum {
     CONN_FAILED,      /* broken; conn_close() then conn_open() to try again */
 } conn_state;
 
-/* TCP keepalive on every connection: the first probe after this many
- * seconds of quiet, then one every CONN_KEEPALIVE_EVERY_S, and dead after
- * CONN_KEEPALIVE_PROBES unanswered. */
-static constexpr int CONN_KEEPALIVE_IDLE_S  = 30;
-static constexpr int CONN_KEEPALIVE_EVERY_S = 10;
-static constexpr int CONN_KEEPALIVE_PROBES  = 3;
-
 /* A kept connection that has carried nothing for this long is closed by the
  * client, unless the server said it keeps them for less (HTTP/1.1's
  * Keep-Alive header). Servers, and the proxies and load balancers in front

@@ -61,6 +61,11 @@ typedef struct {
     const char *node;
     /* Shared secret, presented as `Authorization: Bearer ...`. */
     const char *token;
+    /* Where it is kept, when it is kept in a file: the first line is read
+     * again before each subscription, so that a Secret rotated in place
+     * reaches a running agent at its next connection. A read that fails
+     * keeps what was read before, said once. */
+    const char *token_file;
 
     /* The names of this agent's sinks, comma-separated, sent with the
      * subscription. The control plane cannot know them -- they come from the

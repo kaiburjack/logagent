@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "keepalive.h"
 #include "log.h"
 #include "metrics.h"
 #include "util.h"
@@ -796,6 +798,20 @@ static void reaper_wanted(http_server *srv)
     srv->reaper_armed = true;
 }
 
+/* A peer that goes without a word -- a node that loses power, a partition
+ * -- is found out and its connection closed within about a minute, not
+ * when the kernel gives up retransmitting a quarter of an hour later. Quiet,
+ * the connection is probed as a client's is (keepalive.h); written to, what is
+ * sent on it may go unacknowledged for as long as the probes would take,
+ * and no longer. A subscription that carries only keepalive frames never
+ * fills its buffer to look stuck, and would hold its slot all that time. */
+static void probe_the_peer(int fd)
+{
+    keepalive_on(fd);
+    unsigned unacked_ms = (unsigned)KEEPALIVE_DEAD_S * 1000u;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &unacked_ms, sizeof(unacked_ms));
+}
+
 static void on_accept(void *ud, uint32_t events)
 {
     http_server *srv = ud;
@@ -878,6 +894,7 @@ static void on_accept(void *ud, uint32_t events)
             continue;
         }
 
+        probe_the_peer(fd);
         c->srv       = srv;
         c->fd        = fd;
         c->in        = (buf)BUF_INIT;

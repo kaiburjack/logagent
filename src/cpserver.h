@@ -84,6 +84,11 @@ typedef struct {
     /* Shared secret the agent presents as `Authorization: Bearer ...`.
      * nullptr or empty turns the check off, which is for tests. */
     const char *token;
+    /* Where it is kept, when it is kept in a file: the first line is read
+     * again for each subscription, so that a Secret rotated in place is what
+     * the next one is checked against. A read that fails keeps what was read
+     * before, said once. */
+    const char *token_file;
 } cpserver_config;
 
 cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg);

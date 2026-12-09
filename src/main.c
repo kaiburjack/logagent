@@ -263,13 +263,6 @@ static void usage(FILE *out, const char *argv0)
  * whatever the operator said. Unset, the role decides: an agent watches one
  * node, a control plane watches every node there is, and the ceiling exists
  * to stop a runaway rather than to budget for a healthy cluster. */
-static uint32_t max_pods_for(const config *c, bool control_plane)
-{
-    if (c->enrich.max_pods)
-        return c->enrich.max_pods;
-    return control_plane ? 32768 : 512;
-}
-
 static void apply_overrides(config *c, const overrides *ov)
 {
     if (ov->pods_dir)
@@ -363,6 +356,8 @@ static void install_documents(agent *a, sink_plan *p);
 static void plan_free(sink_plan *p);
 static void sink_names(const config *c, char *out, size_t cap);
 
+static void want_descriptors(const config *c, bool control_plane);
+
 static void reload_config(agent *a)
 {
     char err[CONFIG_ERROR_MAX] = { 0 };
@@ -380,22 +375,27 @@ static void reload_config(agent *a)
         /* The log level is the one setting that touches nothing this mode
          * lacks, and it is the one an operator reaches for on a control
          * plane that is misbehaving. */
-        config *cp_next = config_load(a->config_path, nullptr, 0);
-        if (cp_next) {
-            /* The command line still wins: -l keeps overriding the file's
-             * level across reloads here as it does in the agent. */
-            apply_overrides(cp_next, &a->ov);
-            if (cp_next->telemetry.level != a->cfg->telemetry.level) {
-                log_set_level(cp_next->telemetry.level);
-                a->cfg->telemetry.level = cp_next->telemetry.level;
-                log_info("control plane: log level applied; nothing else here is reloadable");
-            } else {
-                log_info("control plane: nothing here is reloadable; ignoring");
-            }
-            config_free(cp_next);
+        config *cp_next = config_load(a->config_path, err, sizeof(err));
+        if (!cp_next) {
+            /* Said and counted as an agent's is: the file this replica would
+             * start from is broken, and the next restart -- a rollout, an
+             * eviction -- is a control plane that does not come up. */
+            log_error("reload: %s (keeping the running configuration)", err);
+            metric_inc(a->m.reload_errors);
+            return;
+        }
+        /* The command line still wins: -l keeps overriding the file's level
+         * across reloads here as it does in the agent. */
+        apply_overrides(cp_next, &a->ov);
+        if (cp_next->telemetry.level != a->cfg->telemetry.level) {
+            log_set_level(cp_next->telemetry.level);
+            a->cfg->telemetry.level = cp_next->telemetry.level;
+            metric_inc(a->m.reloads);
+            log_info("control plane: log level applied; nothing else here is reloadable");
         } else {
             log_info("control plane: nothing here is reloadable; ignoring");
         }
+        config_free(cp_next);
         return;
     }
 
@@ -438,6 +438,8 @@ static void reload_config(agent *a)
      * the configuration they are made from themselves (sink_lane). */
     config  *old         = a->cfg;
     uint64_t old_cp_ms   = old->checkpoint.interval_ms;
+    if (next->input.max_open_files > old->input.max_open_files)
+        want_descriptors(next, false); /* before the scan below opens more */
     a->cfg               = next;
     a->config_from_file  = true;
     bool     sinks_moved = commit_sinks(a, old, &plan);
@@ -579,30 +581,42 @@ static sink *make_sink(agent *a, const sink_config *sc)
 }
 
 /* Every file the agent tails is a descriptor, and input.max_open_files says
- * how many it may tail; the kernel has a number of its own for the process,
- * and a container runtime's default can be the smaller. Asked for up front,
- * as far as the hard limit goes -- and said, when that is not far enough,
- * because what happens otherwise is an open() that fails on the busiest
- * day, on files that are then not read. The margin is for everything that
- * is not a log: connections, the positions file, the listener, inotify. */
-static void want_descriptors(const config *c)
+ * how many it may tail; every agent subscribed to a control plane is one,
+ * and control_plane.max_subscribers says how many may be. The kernel has a
+ * number of its own for the process, and a container runtime's default can
+ * be the smaller. Asked for up front, as far as the hard limit goes, and
+ * again by a reload that raises it -- and said, when that is not far enough,
+ * because what happens otherwise is an open() or an accept() that fails on
+ * the busiest day: a file that is then not read, an agent left without
+ * metadata, and the positions file the next write of which needs a
+ * descriptor too. The margin is for everything else: connections, the
+ * positions file, the listeners, inotify. */
+static void want_descriptors(const config *c, bool control_plane)
 {
-    enum { NOT_LOGS = 256 };
+    enum { OTHERS = 256 };
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
         return;
-    rlim_t want = (rlim_t)c->input.max_open_files + NOT_LOGS;
+    uint32_t n    = control_plane ? c->control_plane.max_subscribers : c->input.max_open_files;
+    rlim_t   want = (rlim_t)n + OTHERS;
     if (rl.rlim_cur >= want)
         return;
     rlim_t had  = rl.rlim_cur;
     rl.rlim_cur = rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= want ? want : rl.rlim_max;
     if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
         rl.rlim_cur = had;
-    if (rl.rlim_cur < want)
+    if (rl.rlim_cur >= want)
+        return;
+    unsigned long long room = rl.rlim_cur > OTHERS ? rl.rlim_cur - OTHERS : 0;
+    if (control_plane)
+        log_warn("control_plane.max_subscribers is %u, but this process may have only %llu "
+                 "descriptors open: about %llu agents can subscribe, and the rest will fail to "
+                 "connect",
+                 n, (unsigned long long)rl.rlim_cur, room);
+    else
         log_warn("input.max_open_files is %u, but this process may have only %llu descriptors "
                  "open: about %llu log files can be tailed, and the rest will fail to open",
-                 c->input.max_open_files, (unsigned long long)rl.rlim_cur,
-                 (unsigned long long)(rl.rlim_cur > NOT_LOGS ? rl.rlim_cur - NOT_LOGS : 0));
+                 n, (unsigned long long)rl.rlim_cur, room);
 }
 
 /* One lane of a sink that keeps several batches in flight, made when the load
@@ -1579,9 +1593,12 @@ static bool read_secret(const char *path, char *out, size_t cap)
         log_error("%s is longer than the %zu bytes a secret may be", path, cap - 1);
         return false;
     }
-    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r'))
-        out[--n] = '\0';
-    if (n == 0) {
+    /* The first line, cut as token_file_read() cuts it when the file is
+     * read again at run time: what is checked at startup is what is used. */
+    char *br = strpbrk(out, "\r\n");
+    if (br)
+        *br = '\0';
+    if (!*out) {
         log_error("%s is empty", path);
         return false;
     }
@@ -1669,6 +1686,8 @@ static bool control_plane_config_ok(const config *c, char *err, size_t cap)
  * no checkpoint -- it never reads a log. */
 static int run_control_plane(agent *a)
 {
+    want_descriptors(a->cfg, true);
+
     char cperr[CONFIG_ERROR_MAX] = { 0 };
     if (!control_plane_config_ok(a->cfg, cperr, sizeof(cperr))) {
         log_error("%s", cperr);
@@ -1685,7 +1704,7 @@ static int run_control_plane(agent *a)
         .resync_ms          = a->cfg->enrich.resync_ms,
         .max_labels_per_pod = a->cfg->enrich.max_labels_per_pod,
         .keep_annotation    = a->cfg->enrich.sink_annotation,
-        .max_pods           = max_pods_for(a->cfg, true),
+        .max_pods           = config_max_pods(a->cfg, true),
     };
     if (!(a->k8s = k8s_new(a->loop, &kcfg)))
         return 1;
@@ -1826,6 +1845,7 @@ static int run_control_plane(agent *a)
         .keepalive_ms     = a->cfg->control_plane.keepalive_ms,
         .max_stream_bytes = (size_t)a->cfg->control_plane.subscriber_buffer,
         .token            = token[0] ? token : nullptr,
+        .token_file       = a->cfg->control_plane.token_file,
     };
     if (!(a->cps = cpserver_new(a->loop, &scfg)))
         return 1;
@@ -2747,7 +2767,7 @@ int main(int argc, char **argv)
         goto out;
     }
 
-    want_descriptors(a.cfg);
+    want_descriptors(a.cfg, false);
 
     a.cp = checkpoint_open(a.cfg->checkpoint.path);
     if (!a.cp)
@@ -2787,7 +2807,7 @@ int main(int argc, char **argv)
             .resync_ms          = a.cfg->enrich.resync_ms,
             .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
             .keep_annotation    = a.cfg->enrich.sink_annotation,
-            .max_pods           = max_pods_for(a.cfg, false),
+            .max_pods           = config_max_pods(a.cfg, false),
         };
         if (a.cfg->enrich.source == POD_SOURCE_CONTROL_PLANE) {
             char token[512] = { 0 };
@@ -2806,10 +2826,11 @@ int main(int argc, char **argv)
                 .endpoint           = a.cfg->enrich.control_plane.endpoint,
                 .node               = getenv("NODE_NAME"),
                 .token              = token[0] ? token : nullptr,
+                .token_file         = a.cfg->enrich.control_plane.token_file,
                 .sinks              = sinks,
                 .max_labels_per_pod = a.cfg->enrich.max_labels_per_pod,
             .keep_annotation    = a.cfg->enrich.sink_annotation,
-                .max_pods           = max_pods_for(a.cfg, false),
+                .max_pods           = config_max_pods(a.cfg, false),
                 .reconnect_min_ms   = a.cfg->enrich.control_plane.reconnect_min_ms,
                 .reconnect_max_ms   = a.cfg->enrich.control_plane.reconnect_max_ms,
                 .on_override        = on_override_pushed,

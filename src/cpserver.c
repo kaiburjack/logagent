@@ -31,6 +31,8 @@ struct cpserver {
 
     char     token[512];
     bool     check_token;
+    char    *token_file;   /* see cpserver_config */
+    bool     token_warned; /* a read of it failed, and was said */
     uint64_t keepalive_ms;
     size_t   max_stream_bytes;
 
@@ -359,10 +361,35 @@ static void on_subscriber_closed(void *ud)
     metric_set(s->cp->m_subscribers, s->cp->sub_count);
 }
 
-static bool token_ok(const cpserver *cp, const http_request *r)
+/* The shared secret as the file holds it now. */
+static void refresh_token(cpserver *cp)
+{
+    if (!cp->token_file)
+        return;
+    char token[sizeof(cp->token)];
+    if (!token_file_read(cp->token_file, token, sizeof(token))) {
+        if (!cp->token_warned) {
+            cp->token_warned = true;
+            log_warn("control plane: cannot read the shared secret in %s; checking "
+                     "subscriptions against the one read before",
+                     cp->token_file);
+        }
+        return;
+    }
+    cp->token_warned = false;
+    if (strcmp(token, cp->token) == 0)
+        return;
+    log_info("control plane: the shared secret in %s changed; subscriptions are checked "
+             "against the new one",
+             cp->token_file);
+    str_copy(cp->token, sizeof(cp->token), token);
+}
+
+static bool token_ok(cpserver *cp, const http_request *r)
 {
     if (!cp->check_token)
         return true;
+    refresh_token(cp);
 
     const char *v;
     size_t      vl;
@@ -634,6 +661,10 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     if (cfg->token && *cfg->token) {
         str_copy(cp->token, sizeof(cp->token), cfg->token);
         cp->check_token = true;
+        if (cfg->token_file && *cfg->token_file && !(cp->token_file = strdup(cfg->token_file))) {
+            free(cp);
+            return nullptr;
+        }
     } else {
         log_warn("control plane: no shared secret configured; any pod on the network may "
                  "subscribe");
@@ -641,6 +672,7 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
 
     cp->subs = calloc(cp->sub_cap, sizeof(*cp->subs));
     if (!cp->subs) {
+        free(cp->token_file);
         free(cp);
         return nullptr;
     }
@@ -679,6 +711,7 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
     cp->http = http_server_start_cfg(loop, &scfg);
     if (!cp->http) {
         free(cp->subs);
+        free(cp->token_file);
         free(cp);
         return nullptr;
     }
@@ -711,5 +744,6 @@ void cpserver_free(cpserver *cp)
     http_server_stop(cp->http);
     buf_free(&cp->scratch);
     free(cp->subs);
+    free(cp->token_file);
     free(cp);
 }

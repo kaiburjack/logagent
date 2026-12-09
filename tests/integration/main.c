@@ -6719,6 +6719,19 @@ static void scenario_silent_connections_do_not_keep_a_probe_out(void)
  * needs and allowed more, the agent takes them; allowed fewer than it needs,
  * it says at startup how many files that leaves -- rather than at the open()
  * that fails, on a file that is then not read. */
+/* The soft limit on open descriptors of process `pid`, from /proc. */
+static unsigned long long soft_nofile(pid_t pid)
+{
+    char limits[64];
+    snprintf(limits, sizeof(limits), "/proc/%d/limits", (int)pid);
+    unsigned long long soft  = 0;
+    it_lines           lines = it_read_lines(limits);
+    for (size_t i = 0; i < lines.count; i++)
+        (void)sscanf(lines.line[i], "Max open files %llu", &soft);
+    it_free_lines(&lines);
+    return soft;
+}
+
 static void scenario_descriptors_are_asked_for(void)
 {
     struct rlimit was;
@@ -6742,15 +6755,7 @@ static void scenario_descriptors_are_asked_for(void)
         it_next_spawn_nofile(128, round ? 300 : (unsigned long)was.rlim_max);
         env_start_config(&e);
         CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 3, 5000));
-
-        char limits[64];
-        snprintf(limits, sizeof(limits), "/proc/%d/limits", (int)e.proc.pid);
-        unsigned long long soft  = 0;
-        it_lines           lines = it_read_lines(limits);
-        for (size_t i = 0; i < lines.count; i++)
-            (void)sscanf(lines.line[i], "Max open files %llu", &soft);
-        it_free_lines(&lines);
-        CHECK_U64(soft, round ? 300 : 512 + 256);
+        CHECK_U64(soft_nofile(e.proc.pid), round ? 300 : 512 + 256);
 
         bool     warned = false;
         it_lines said   = it_read_lines(e.errlog);
@@ -6764,6 +6769,66 @@ static void scenario_descriptors_are_asked_for(void)
         free(log);
         env_done(&e);
     }
+}
+
+/* The hard descriptor limit this runner has, which an agent it starts may
+ * raise its own soft limit to: no more can be given it. */
+static unsigned long hard_nofile(void)
+{
+    struct rlimit was;
+    return getrlimit(RLIMIT_NOFILE, &was) == 0 ? (unsigned long)was.rlim_max : 0;
+}
+
+/* Everything to one file sink, with `max` files open at most. */
+static void allowance_config(env *e, int max)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "  max_open_files: %d\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               max, e->out);
+}
+
+/* A reload that raises input.max_open_files asks for the descriptors it
+ * needs, as a start does. Held to what the start asked for, the files past
+ * that fail to open, and with them everything else that needs a descriptor:
+ * a connection, the positions file's next write. Five hundred logs, and an
+ * allowance raised from sixteen to a thousand: every one of them is read. */
+static void scenario_reload_asks_for_descriptors(void)
+{
+    env e;
+    env_init(&e);
+    enum { LOGS = 500 };
+    for (int i = 0; i < LOGS; i++) {
+        char pod[32];
+        snprintf(pod, sizeof(pod), "api-%d", i);
+        char *log = it_make_container_dir(e.root, "prod", pod, UID_A, "app", "0.log");
+        write_lines(log, 1, "a line");
+        free(log);
+    }
+    allowance_config(&e, 16);
+    CHECK(hard_nofile() >= 1000 + 256);
+    it_next_spawn_nofile(128, hard_nofile());
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_files_open", 16, 8000));
+    CHECK_U64(soft_nofile(e.proc.pid), 16 + 256);
+
+    allowance_config(&e, 1000);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    CHECK_U64(soft_nofile(e.proc.pid), 1000 + 256);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", LOGS, 30000));
+    unsigned long long failed = 99;
+    CHECK(it_metric(e.port, "logagent_file_open_errors_total", &failed));
+    CHECK_U64(failed, 0);
+
+    env_stop(&e);
+    env_done(&e);
 }
 
 /* A sink that writes each record as it gets it has no batch for a file to
@@ -13290,6 +13355,158 @@ static void scenario_cp_reads_the_first_line_of_its_token(void)
     }
 
     cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* An agent subscribed with the shared secret in `secret`, retrying within a
+ * second. */
+static void shared_secret_agent_config(env *e, int fan, const char *secret)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 200ms\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "      token_file: \"%s\"\n"
+               "      reconnect_max: 1s\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               fan, secret, e->out);
+}
+
+/* The shared secret rotated in place, as a Secret is: each side reads it
+ * again when it next needs it. A control plane restarted onto the new secret
+ * takes the running agent's next subscription, which presents the new one;
+ * an agent restarted onto a newer one still is let in by the control plane
+ * that has run all along. Read once, either restart shut the agents out
+ * until the other side was restarted too. The secret sits outside every
+ * other directory either process may read, so that what lets them read it
+ * again is the sandbox's rule for it and nothing else. */
+static void scenario_cp_shared_secret_rotates_in_place(void)
+{
+    env e;
+    env_init(&e);
+
+    char sdir[PATH_MAX], secret[PATH_MAX + 8];
+    snprintf(sdir, sizeof(sdir), "%s-secret", e.root);
+    snprintf(secret, sizeof(secret), "%s/token", sdir);
+    CHECK(it_mkdirs(sdir) == 0);
+    CHECK(it_write_file(secret, "first-secret\n") == 0);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, CP_TWO_PODS);
+    it_stub_set_watch(&api, "");
+
+    char extra[PATH_MAX + 64];
+    snprintf(extra, sizeof(extra), "  token_file: \"%s\"\n", secret);
+    int     fan = next_port();
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    bool    up  = cp_start_at(&e, &cp, api_port, &tel, extra, fan) >= 0;
+    CHECK(up);
+    if (up) {
+        shared_secret_agent_config(&e, fan, secret);
+        setenv("NODE_NAME", "test-node", 1);
+        env_start_config(&e);
+        CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 10000));
+
+        /* Rotated, and the control plane restarted onto it. */
+        CHECK(it_write_file(secret, "second-secret\n") == 0);
+        it_kill(&cp);
+        up = cp_start_at(&e, &cp, api_port, &tel, extra, fan) >= 0;
+        CHECK(up);
+    }
+    if (up) {
+        CHECK(it_wait_metric(tel, "logagent_cp_subscribers", 1, 15000));
+
+        /* Rotated again, and the agent restarted onto it. */
+        CHECK(it_write_file(secret, "third-secret\n") == 0);
+        env_stop(&e);
+        env_start_config(&e);
+        CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 15000));
+        CHECK(it_wait_metric(tel, "logagent_cp_subscribers", 1, 5000));
+        env_stop(&e);
+    }
+
+    unsetenv("NODE_NAME");
+    it_kill(&cp);
+    it_stub_stop(&api);
+    unlink(secret);
+    rmdir(sdir);
+    env_done(&e);
+}
+
+/* A control plane asks for a descriptor for every agent that may subscribe,
+ * as an agent asks for one for every file it may tail: held to a container
+ * runtime's default, the subscriptions past it fail to connect. */
+static void scenario_cp_asks_for_descriptors(void)
+{
+    env e;
+    env_init(&e);
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, CP_TWO_PODS);
+    it_stub_set_watch(&api, "");
+
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    CHECK(hard_nofile() >= 2000 + 256);
+    it_next_spawn_nofile(128, hard_nofile());
+    if (cp_start_at(&e, &cp, api_port, &tel, "  max_subscribers: 2000\n", next_port()) >= 0)
+        CHECK_U64(soft_nofile(cp.pid), 2000 + 256);
+
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
+/* A control plane told to reload a file that does not load says so and
+ * counts it, as an agent does: the file it would start from is broken, and
+ * its next restart -- a rollout, an eviction -- is a replica that does not
+ * come up. */
+static void scenario_cp_reload_of_a_broken_file_is_said(void)
+{
+    env e;
+    env_init(&e);
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, CP_TWO_PODS);
+    it_stub_set_watch(&api, "");
+
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    if (cp_start_at(&e, &cp, api_port, &tel, "", next_port()) >= 0) {
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/cp.yaml", e.root);
+        CHECK(it_write_file(path, "control_plane:\n  listen: [this is not an address\n") == 0);
+        it_signal(&cp, SIGHUP);
+        CHECK(it_wait_metric(tel, "logagent_config_reloads_total{outcome=\"rejected\"}", 1,
+                             5000));
+        CHECK(wait_said(&e, "reload:", 3000));
+    }
+
+    it_kill(&cp);
+    it_stub_stop(&api);
     env_done(&e);
 }
 
@@ -26540,6 +26757,9 @@ int main(int argc, char **argv)
     test_run("cp: a resync failing part way resumes the watch where it was",
              scenario_cp_a_resync_failing_part_way_resumes_the_watch_where_it_was);
     test_run("cp: reads the first line of its token", scenario_cp_reads_the_first_line_of_its_token);
+    test_run("cp: shared secret rotates in place", scenario_cp_shared_secret_rotates_in_place);
+    test_run("cp: asks for descriptors", scenario_cp_asks_for_descriptors);
+    test_run("cp: reload of a broken file is said", scenario_cp_reload_of_a_broken_file_is_said);
     test_run("k8s: lists a node of fat pods in pages", scenario_k8s_lists_a_node_of_fat_pods_in_pages);
     test_run("k8s custom app label", scenario_k8s_custom_app_label);
     test_run("k8s app label fallbacks", scenario_k8s_app_label_fallback);
@@ -26724,6 +26944,7 @@ int main(int argc, char **argv)
              scenario_batch_larger_than_the_destination_takes);
     test_run("no batch warning for a stdout sink", scenario_no_batch_warning_for_stdout);
     test_run("descriptors are asked for", scenario_descriptors_are_asked_for);
+    test_run("reload asks for descriptors", scenario_reload_asks_for_descriptors);
     test_run("silent connections do not keep a probe out",
              scenario_silent_connections_do_not_keep_a_probe_out);
     test_run("lanes opened after a reload", scenario_lanes_opened_after_a_reload);

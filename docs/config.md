@@ -2180,8 +2180,14 @@ in agent mode — one configuration shape serves both roles, so a typo fails on 
       keepalive: 20s              # 1s-1m; an agent gives up on 90s of silence
       subscriber_buffer: 1MB      # per subscriber; 64KB-64MB
 
-`token_file` holds the bearer token an agent must present. The fan-out is plain HTTP, so the
-token crosses the pod network in the clear on every subscription; a NetworkPolicy that keeps
+`token_file` holds the bearer token an agent must present: its first line, read again for each
+subscription — by the control plane to check it, and by an agent, from its own
+`enrich.kubernetes.control_plane.token_file`, to present it. A Secret rotated in place is
+therefore taken up without restarting anything. A subscription is checked when it is made, so
+connected agents stay connected through a rotation; one that reconnects while the two mounts
+disagree is refused and retries until the kubelet has updated both, which takes up to its sync
+period, about a minute. The fan-out is plain HTTP, so the token crosses the pod network in the
+clear on every subscription; a NetworkPolicy that keeps
 the port to the agents, such as `deploy/dev/controlplane-networkpolicy.yaml`, is what stands
 between it and anything else on the network. Without it the endpoint accepts
 anyone who can reach the port, and reaching it is enough to be told which pods run where.
@@ -2195,6 +2201,11 @@ agent's own configuration. It can drop or misfile what the agents collect, and l
 with pods that are not theirs. What stands in the way is who can make something answer on
 that address — RBAC on Services, EndpointSlices and pods carrying the control plane's labels
 in its namespace — and the same NetworkPolicy, which keeps the pod network between the two.
+
+A node that goes without closing its connection — power lost, a partition — gives its slot
+back within about a minute: the control plane probes a quiet connection, and what it sends on
+one may go unacknowledged for a minute at most, its keepalive frames included. (The same holds
+for every connection the agent's own listener accepts.)
 
 **`max_subscribers` × `subscriber_buffer` is a memory number, not just a capacity one.** It is
 what an entirely unresponsive fleet can cost this process: four hundred nodes at the default
@@ -2887,8 +2898,10 @@ nobody is reading when it matters:
   pod's entry in the cache; see [Pod metadata](#pod-metadata).
 
 The agent asks for as many file descriptors as `input.max_open_files` needs,
-with room for everything that is not a log, and warns at startup when the
-process is not allowed that many.
+with room for everything that is not a log — at startup, and again when a
+reload raises the setting — and warns when the process is not allowed that
+many. A control plane does the same for `control_plane.max_subscribers`: each
+subscribed agent is a connection.
 
 ## Backpressure
 
@@ -3560,12 +3573,17 @@ one is left out, said at warn and in `logagent_logconfig_resources_left_out`, wi
 the document in force, as it would be had the agent started that way. Everything else in the
 file applies in place: routes, filters, parsing, multiline, redaction and the log level, the
 sinks (below), and also `input.collect_self`, `input.scan_interval`, `input.read_interval`,
-`input.rotated_linger`, `input.max_open_files`, `input.inflight_per_file`,
-`input.iteration_budget`, `checkpoint.interval`, `shutdown.drain_timeout`, and the three parts
-of `enrich` that are not about the watch — `sink_annotation`, `workload` and
-`workload_metrics`. `input.start_position` is taken as well and has nothing left to decide: it
-applies only to what a node's first start finds (see [Restarts](#restarts)), and that start is
-over.
+`input.rotated_linger`, `input.max_deleted_bytes`, `input.max_open_files`,
+`input.inflight_per_file`, `input.iteration_budget`, `checkpoint.interval`,
+`shutdown.drain_timeout`, and the three parts of `enrich` that are not about the watch —
+`sink_annotation`, `workload` and `workload_metrics`. `input.start_position` is taken as well
+and has nothing left to decide: it applies only to what a node's first start finds (see
+[Restarts](#restarts)), and that start is over.
+
+A control plane reloads on `SIGHUP` alone and applies `telemetry.level`, nothing else:
+everything else it runs with is on the restart list above. A file that does not load is said at
+error and counted in `logagent_config_reloads_total{outcome="rejected"}`, as an agent's is — it
+is the file the replica's next start reads.
 
 ### Sinks
 

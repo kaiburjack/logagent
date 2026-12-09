@@ -1729,6 +1729,44 @@ static void test_a_rotated_stop_delivers_what_it_owed(void)
     env_done(&v);
 }
 
+/* Lifted while what the stop left is on its way, those records acknowledged,
+ * and the agent stopped before the watcher has looked at the file again:
+ * what the positions file says is the lift, and what was written from it on
+ * is read after the restart -- not a mark that starts the file at its end
+ * as of then. */
+static void test_a_lift_acknowledged_just_before_a_stop_is_kept(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.hold       = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "in-flight", 1, 2);
+    pump(&v);
+
+    g_unroutable = true;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "discarded", 1, 1);
+
+    g_unroutable = false;
+    watcher_scan(v.w);
+    append_lines(v.log, "after", 1, 2);
+    ack_held(&v);
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 1);
+    CHECK(!has_message(&v, "discarded-1"));
+    CHECK(has_message(&v, "after-1"));
+    CHECK(has_message(&v, "after-2"));
+    env_done(&v);
+}
+
 /* What the agent logs while a case runs, read back from its stderr. The
  * level is raised to warn and the limiter given a moment to refill, so that
  * what is counted is what the case said, not what the cases before it left
@@ -3201,6 +3239,8 @@ void suite_watcher(void)
              test_a_file_kept_out_at_the_first_start_starts_at_its_end);
     test_run("watcher/a-rotated-stop-delivers-what-it-owed",
              test_a_rotated_stop_delivers_what_it_owed);
+    test_run("watcher/a-lift-acknowledged-just-before-a-stop-is-kept",
+             test_a_lift_acknowledged_just_before_a_stop_is_kept);
     test_run("watcher/the-file-limit-is-said-again-when-it-comes-back",
              test_the_file_limit_is_said_again_when_it_comes_back);
     test_run("watcher/both-limits-are-said", test_both_limits_are_said);

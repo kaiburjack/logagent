@@ -576,6 +576,11 @@ config *config_hold(config *c);
  * see config_sink_same(). */
 bool config_reload_ok(const config *cur, const config *next, char *err, size_t errcap);
 
+/* enrich.kubernetes.max_pods as it applies: what was said, or what the role
+ * caches when nothing was -- one node's pods for an agent, a cluster's for
+ * a control plane. */
+uint32_t config_max_pods(const config *c, bool control_plane);
+
 /* Whether two sinks' settings are the same in every respect: a reload keeps a
  * sink whose settings are, and replaces one whose settings are not by a sink
  * made from the new ones. When they differ, *what names the first setting

@@ -38,8 +38,10 @@ struct cpclient {
     char host[256];
     char node[256];
     char sinks[256];
-    char auth[640];
-    bool have_auth;
+    char  auth[640];
+    bool  have_auth;
+    char *token_file;   /* see cpclient_config */
+    bool  token_warned; /* a read of it failed, and was said */
 
     cp_state state;
     unsigned attempt;
@@ -370,6 +372,33 @@ static void on_done(void *ud, const http_response *r)
     }
 }
 
+/* The shared secret as the file holds it now. */
+static void refresh_auth(cpclient *cc)
+{
+    if (!cc->token_file)
+        return;
+    char token[512];
+    if (!token_file_read(cc->token_file, token, sizeof(token))) {
+        if (!cc->token_warned) {
+            cc->token_warned = true;
+            log_warn("control plane client: cannot read the shared secret in %s; presenting "
+                     "the one read before",
+                     cc->token_file);
+        }
+        return;
+    }
+    cc->token_warned = false;
+    char auth[sizeof(cc->auth)];
+    snprintf(auth, sizeof(auth), "Bearer %s", token);
+    if (cc->have_auth && strcmp(auth, cc->auth) == 0)
+        return;
+    if (cc->have_auth)
+        log_info("control plane client: the shared secret in %s changed; presenting the new one",
+                 cc->token_file);
+    str_copy(cc->auth, sizeof(cc->auth), auth);
+    cc->have_auth = true;
+}
+
 static void start_subscribe(cpclient *cc, uint64_t now_ms)
 {
     /* Both escaped. A node name is a DNS subdomain and would survive as it
@@ -388,6 +417,7 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms)
     http_header hdrs[2];
     size_t      nh  = 0;
     hdrs[nh++]      = (http_header){ "Accept", "application/x-ndjson" };
+    refresh_auth(cc);
     if (cc->have_auth)
         hdrs[nh++] = (http_header){ "Authorization", cc->auth };
 
@@ -512,6 +542,8 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
         snprintf(cc->auth, sizeof(cc->auth), "Bearer %s", cfg->token);
         cc->have_auth = true;
     }
+    if (cfg->token_file && *cfg->token_file && !(cc->token_file = strdup(cfg->token_file)))
+        goto fail;
 
     uint16_t    port  = 9551;
     const char *colon = strrchr(cfg->endpoint, ':');
@@ -589,6 +621,7 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
 fail:
     podcache_free(cc->cache);
     arena_free(&cc->events);
+    free(cc->token_file);
     free(cc);
     return nullptr;
 }
@@ -603,5 +636,6 @@ void cpclient_free(cpclient *cc)
     arena_free(&cc->events);
     docguard_free(&cc->override);
     docguard_free(&cc->logconfig);
+    free(cc->token_file);
     free(cc);
 }

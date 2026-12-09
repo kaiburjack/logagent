@@ -286,7 +286,8 @@ controlPlane:
     # -- An existing Secret holding the bearer token agents present. Default:
     # the chart generates one into `<fullname>-control-plane-token` and keeps
     # it across upgrades (`lookup`; tools that render with `helm template`
-    # get a new one on every render and should set this).
+    # get a new one on every render and should set this). Rotating it in
+    # place needs no restart: both sides read it again for each subscription.
     existingSecret: ""
     # -- The key of the token in `existingSecret`
     key: token

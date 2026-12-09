@@ -2206,7 +2206,7 @@ config *config_defaults(void)
      * one node and a control plane caches a cluster's, and one number cannot
      * be right for both. A node-sized default on a control plane is a cache
      * that silently stops taking pods partway through the cluster. See
-     * max_pods_for() in main.c. */
+     * config_max_pods(). */
     c->enrich.max_pods           = 0;
     c->enrich.startup_grace_ms   = 2000;
     /* source defaults to apiserver, which is zero, so an existing deployment
@@ -3320,6 +3320,13 @@ static bool kv_map_differs(const sink_kv *a, uint32_t an, const sink_kv *b, uint
     return false;
 }
 
+uint32_t config_max_pods(const config *c, bool control_plane)
+{
+    if (c->enrich.max_pods)
+        return c->enrich.max_pods;
+    return control_plane ? 32768 : 512;
+}
+
 bool config_reload_ok(const config *cur, const config *next, char *err, size_t errcap)
 {
     struct {
@@ -3367,7 +3374,10 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
           "enrich.kubernetes.startup_grace" },
         { cur->enrich.max_labels_per_pod != next->enrich.max_labels_per_pod,
           "enrich.kubernetes.max_labels_per_pod" },
-        { cur->enrich.max_pods != next->enrich.max_pods, "enrich.kubernetes.max_pods" },
+        /* As it applies: the default said in so many words is no change.
+         * Only an agent reloads. */
+        { config_max_pods(cur, false) != config_max_pods(next, false),
+          "enrich.kubernetes.max_pods" },
 
         /* Same reason as the block above, one layer out: which client exists
          * is decided once, at startup, and the client itself copies its

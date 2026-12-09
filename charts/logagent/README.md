@@ -195,7 +195,7 @@ Kubernetes: `>=1.30.0-0`
 | controlPlane.serviceAccount.name | string | `""` | Its name (default: `<fullname>-control-plane`) |
 | controlPlane.startupProbe | object | `{"failureThreshold":60,"httpGet":{"path":"/readyz","port":"telemetry"},"periodSeconds":1}` | Startup probe. /readyz waits for the first list of the cluster and the overrides: a replica that answered before would tell every agent its node has no pods. |
 | controlPlane.terminationGracePeriodSeconds | int | `30` | Grace period on shutdown |
-| controlPlane.token.existingSecret | string | `""` | An existing Secret holding the bearer token agents present. Default: the chart generates one into `<fullname>-control-plane-token` and keeps it across upgrades (`lookup`; tools that render with `helm template` get a new one on every render and should set this). |
+| controlPlane.token.existingSecret | string | `""` | An existing Secret holding the bearer token agents present. Default: the chart generates one into `<fullname>-control-plane-token` and keeps it across upgrades (`lookup`; tools that render with `helm template` get a new one on every render and should set this). Rotating it in place needs no restart: both sides read it again for each subscription. |
 | controlPlane.token.key | string | `"token"` | The key of the token in `existingSecret` |
 | controlPlane.tolerations | list | `[]` | Tolerations |
 | controlPlane.topologySpreadConstraints | list | `[]` | Topology spread constraints |

@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "keepalive.h"
 #include "loop.h"
 #include "metrics.h"
 #include "mono.h"
@@ -162,6 +163,87 @@ static bool ended(int fd)
     char    c;
     ssize_t n = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
     return n == 0 || (n < 0 && errno == ECONNRESET);
+}
+
+/* The socket the server accepted for the connection `fd` dialled: the
+ * descriptor in this process whose peer is where `fd` is. */
+static int accepted_for(int fd)
+{
+    struct sockaddr_in mine = { 0 };
+    socklen_t          ml   = sizeof(mine);
+    if (getsockname(fd, (struct sockaddr *)&mine, &ml) != 0)
+        return -1;
+    for (int cand = 3; cand < 4096; cand++) {
+        struct sockaddr_in peer = { 0 };
+        socklen_t          pl   = sizeof(peer);
+        if (cand != fd && getpeername(cand, (struct sockaddr *)&peer, &pl) == 0 &&
+            pl == sizeof(peer) && peer.sin_port == mine.sin_port &&
+            peer.sin_addr.s_addr == mine.sin_addr.s_addr)
+            return cand;
+    }
+    return -1;
+}
+
+/* A peer that goes without a word -- a node that loses power, a partition
+ * -- is found out within about a minute: every accepted connection is
+ * probed when quiet, and what is sent on it may go unacknowledged for that
+ * long and no longer. Left to the kernel's defaults it is two hours of
+ * quiet, or a quarter of an hour of retransmitting what a subscription
+ * writes, with the slot held all the while. */
+static void test_a_vanished_peer_is_found_out(void)
+{
+    metrics_reset();
+    evloop *l = loop_new();
+    CHECK(l != nullptr);
+    if (!l)
+        return;
+    int  port = 21000 + (int)((getpid() + 7) % 2000);
+    char listen[32];
+    snprintf(listen, sizeof(listen), "127.0.0.1:%d", port);
+    const http_route   routes[] = { { "/stream", on_stream, nullptr } };
+    http_server_config cfg      = { .listen      = listen,
+                                    .max_conns   = 4,
+                                    .routes      = routes,
+                                    .route_count = _Countof(routes),
+                                    .what        = "a test",
+                                    .name        = "test" };
+    http_server       *srv      = http_server_start_cfg(l, &cfg);
+    CHECK(srv != nullptr);
+    if (!srv) {
+        loop_free(l);
+        return;
+    }
+
+    int fd = dial(port, "GET /stream HTTP/1.1\r\n\r\n");
+    turn(l, 4);
+    CHECK(fd >= 0);
+    int at = fd >= 0 ? accepted_for(fd) : -1;
+    CHECK(at >= 0);
+    if (at >= 0) {
+        int       on = 0, idle = 0, every = 0, probes = 0;
+        unsigned  unacked = 0;
+        socklen_t n       = sizeof(int);
+        CHECK(getsockopt(at, SOL_SOCKET, SO_KEEPALIVE, &on, &n) == 0);
+        CHECK(on == 1);
+        n = sizeof(int);
+        CHECK(getsockopt(at, IPPROTO_TCP, TCP_KEEPIDLE, &idle, &n) == 0);
+        CHECK_U64((uint64_t)idle, (uint64_t)KEEPALIVE_IDLE_S);
+        n = sizeof(int);
+        CHECK(getsockopt(at, IPPROTO_TCP, TCP_KEEPINTVL, &every, &n) == 0);
+        CHECK_U64((uint64_t)every, (uint64_t)KEEPALIVE_EVERY_S);
+        n = sizeof(int);
+        CHECK(getsockopt(at, IPPROTO_TCP, TCP_KEEPCNT, &probes, &n) == 0);
+        CHECK_U64((uint64_t)probes, (uint64_t)KEEPALIVE_PROBES);
+        n = sizeof(unacked);
+        CHECK(getsockopt(at, IPPROTO_TCP, TCP_USER_TIMEOUT, &unacked, &n) == 0);
+        CHECK_U64(unacked, (uint64_t)KEEPALIVE_DEAD_S * 1000);
+    }
+
+    if (fd >= 0)
+        close(fd);
+    turn(l, 4);
+    http_server_stop(srv);
+    loop_free(l);
 }
 
 /* What the listener named "test" counted under `reason`, as a scrape reads
@@ -439,4 +521,5 @@ void suite_server(void)
     test_run("server/a-full-listener", test_a_full_listener);
     test_run("server/peers-that-stop-reading", test_peers_that_stop_reading);
     test_run("server/what-is-ended-unanswered", test_what_is_ended_unanswered);
+    test_run("server/a-vanished-peer-is-found-out", test_a_vanished_peer_is_found_out);
 }

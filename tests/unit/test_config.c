@@ -431,6 +431,33 @@ static void test_read_interval(void)
         config_free(next);
 }
 
+/* enrich.kubernetes.max_pods said as the default it already was is no
+ * change, and a reload that writes it out is applied; a different number is
+ * one a restart applies, and is refused. */
+static void test_max_pods_said_as_its_default_reloads(void)
+{
+    config *unsaid = load("input: { pods_dir: /a }\n");
+    config *said   = load("input: { pods_dir: /a }\nenrich: { kubernetes: { max_pods: 512 } }\n");
+    config *more   = load("input: { pods_dir: /a }\nenrich: { kubernetes: { max_pods: 1024 } }\n");
+    CHECK(unsaid != nullptr && said != nullptr && more != nullptr);
+    if (unsaid && said && more) {
+        char err[CONFIG_ERROR_MAX] = "";
+        CHECK(config_reload_ok(unsaid, said, err, sizeof(err)));
+        CHECK(config_reload_ok(said, unsaid, err, sizeof(err)));
+        CHECK(!config_reload_ok(unsaid, more, err, sizeof(err)));
+        CHECK(strstr(err, "max_pods") != nullptr);
+        CHECK_U64(config_max_pods(unsaid, false), 512);
+        CHECK_U64(config_max_pods(unsaid, true), 32768);
+        CHECK_U64(config_max_pods(more, true), 1024);
+    }
+    if (unsaid)
+        config_free(unsaid);
+    if (said)
+        config_free(said);
+    if (more)
+        config_free(more);
+}
+
 #define LOKI_SINK(extra) \
     "sinks:\n  - { name: l, type: loki, url: \"http://h:3100/loki/api/v1/push\"" extra " }\n" \
     "routes:\n  - { match: {}, sinks: [l] }\n"
@@ -2371,6 +2398,8 @@ static void test_otlp_reload_rules(void)
 void suite_config(void)
 {
     test_run("config/defaults", test_defaults);
+    test_run("config/max-pods-said-as-its-default-reloads",
+             test_max_pods_said_as_its_default_reloads);
     test_run("config/message-condition-binding", test_message_condition_binding);
     test_run("config/empty-document", test_empty_document);
     test_run("config/partial-override", test_partial_override);

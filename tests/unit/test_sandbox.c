@@ -270,6 +270,7 @@ static void test_policy_control_plane(void)
                                "    token_file: /etc/apiserver-token/token\n"
                                "control_plane:\n"
                                "  listen: 0.0.0.0:9551\n"
+                               "  token_file: /etc/logagent-cp/token\n"
                                "security:\n"
                                "  seccomp: false\n";
     char    err[256] = { 0 };
@@ -290,7 +291,35 @@ static void test_policy_control_plane(void)
     CHECK_U64((uint64_t)rule_for(&p, "/etc/apiserver"), SANDBOX_READ);
     CHECK_U64((uint64_t)rule_for(&p, "/etc/apiserver-token"), SANDBOX_READ);
     CHECK(rule_for(&p, "/var/run/secrets/kubernetes.io/serviceaccount") < 0);
+    /* The shared secret, read again for each subscription. */
+    CHECK_U64((uint64_t)rule_for(&p, "/etc/logagent-cp"), SANDBOX_READ);
 
+    sandbox_policy_free(&p);
+    config_free(c);
+}
+
+/* An agent subscribed to a control plane reads the shared secret again
+ * before each subscription, and asks the apiserver nothing. */
+static void test_policy_agent_of_a_control_plane(void)
+{
+    static const char yaml[] = "enrich:\n"
+                               "  kubernetes:\n"
+                               "    enabled: true\n"
+                               "    source: control_plane\n"
+                               "    control_plane:\n"
+                               "      endpoint: cp:9551\n"
+                               "      token_file: /etc/logagent-cp/token\n";
+    char    err[256] = { 0 };
+    config *c        = config_parse(yaml, sizeof(yaml) - 1, err, sizeof(err));
+    CHECK(c != nullptr);
+    if (!c) {
+        printf("    %s\n", err);
+        return;
+    }
+    sandbox_policy p;
+    sandbox_policy_from_config(&p, c, "/etc/logagent/config.yaml", false);
+    CHECK_U64((uint64_t)rule_for(&p, "/etc/logagent-cp"), SANDBOX_READ);
+    CHECK(rule_for(&p, "/var/run/secrets/kubernetes.io/serviceaccount") < 0);
     sandbox_policy_free(&p);
     config_free(c);
 }
@@ -664,6 +693,7 @@ void suite_sandbox(void)
     test_run("filter_foreign_conventions", test_filter_foreign_conventions);
     test_run("policy_agent", test_policy_agent);
     test_run("policy_control_plane", test_policy_control_plane);
+    test_run("policy_agent_of_a_control_plane", test_policy_agent_of_a_control_plane);
     test_run("security_needs_a_restart", test_security_needs_a_restart);
     test_run("policy_merges_and_resolves", test_policy_merges_and_resolves);
     test_run("policy_follows_symlinks_out", test_policy_follows_symlinks_out);

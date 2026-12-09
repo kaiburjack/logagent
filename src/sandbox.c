@@ -169,8 +169,10 @@ void sandbox_policy_from_config(sandbox_policy *p, const config *c, const char *
 
     if (control_plane) {
         /* The pod watch, the LogConfig watch and both ConfigMap stores. It
-         * writes nothing locally: what it keeps, it keeps in the apiserver. */
+         * writes nothing locally: what it keeps, it keeps in the apiserver.
+         * And the shared secret, read again for each subscription. */
         add_apiserver_files(p, &c->enrich);
+        sandbox_policy_add_file(p, c->control_plane.token_file);
         return;
     }
 
@@ -192,10 +194,12 @@ void sandbox_policy_from_config(sandbox_policy *p, const config *c, const char *
         }
     }
 
-    /* The apiserver's pod watch. Pod metadata from the control plane reads
-     * its token once, before. */
+    /* The apiserver's pod watch -- or the control plane's subscription,
+     * whose shared secret is read again before each one. */
     if (c->enrich.kubernetes && c->enrich.source == POD_SOURCE_APISERVER)
         add_apiserver_files(p, &c->enrich);
+    if (c->enrich.kubernetes && c->enrich.source == POD_SOURCE_CONTROL_PLANE)
+        sandbox_policy_add_file(p, c->enrich.control_plane.token_file);
 
     /* Trust anchors are loaded for each connection, credentials and headers
      * re-read so that a rotated Secret is picked up. A stdout sink's file was
