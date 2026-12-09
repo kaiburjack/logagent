@@ -45,15 +45,23 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
  * rebuilds the order the two tables are evaluated in. Borrowed, and nullptr
  * clears it.
  *
- * False means the merged table could not be built, in which case routing
- * continues on the configured rules alone -- the caller reports that, because
- * an agent quietly running a different rule set from the rest of the fleet is
- * the failure worth seeing.
+ * False means there was no memory for the merged table, and nothing changed:
+ * the overrides in force before stay in force, and the caller keeps owning
+ * them. Report that as a refusal, because an agent quietly running a
+ * different rule set from the rest of the fleet is the failure worth seeing.
+ * nullptr takes the overrides out of force; false then means routing runs on
+ * the configured table and the LogConfig document until the next change.
  *
  * The change takes effect on the next record. What each file remembers of the
  * table -- see pipeline_route() -- is made again for a new one, so an override
  * reaches a file that is already open rather than only the next one. */
 bool pipeline_set_overlay(pipeline *p, const route_table *overlay);
+
+/* Room in the merged table for `rules` rules, had now: putting documents in
+ * force later, while what fits it is in force, asks for no memory and so
+ * cannot fail for want of it. False when there is no memory for it, and
+ * routing is as it was either way. */
+bool pipeline_reserve(pipeline *p, uint32_t rules);
 
 /* The compiled LogConfig document: borrowed, and the whole document rather
  * than its route table, because the collect, multiline and text sections are

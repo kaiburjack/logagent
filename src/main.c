@@ -806,6 +806,12 @@ static bool writes_what_is_read(const agent *a, const sink *s)
            watcher_tails(a->watcher, st.st_dev, st.st_ino);
 }
 
+/* The rules in a table: none, when there is no table. */
+static uint32_t rules_in(const route_table *t)
+{
+    return t ? t->count : 0;
+}
+
 /* Decides what a reload does to the sinks, and does everything about it that
  * can fail: binds the documents from the control plane under `next`, and
  * makes the sinks that are new. False, with why in err, refuses the reload;
@@ -869,6 +875,24 @@ static bool plan_sinks(agent *a, config *next, sink_plan *p, char *err, size_t e
                      p->logconfig_err);
             return false;
         }
+    }
+
+    /* Room for the rules the documents add to the new configuration's, had
+     * now. Putting the configuration and the documents in force takes them
+     * one at a time, each in a table with the configured rules and the rest
+     * as they are then, and none of it may fail half way through for want of
+     * memory: the documents in force name sinks by places the reload may
+     * have moved. The larger of each document's before and after covers
+     * every table on the way. */
+    uint32_t lc_was = rules_in(config_logconfig_routes(a->logconfig));
+    uint32_t lc_now = rules_in(config_logconfig_routes(p->logconfig));
+    uint32_t ov_was = rules_in(config_overlay_routes(a->overlay));
+    uint32_t ov_now = rules_in(config_overlay_routes(p->overlay));
+    uint32_t added  = (lc_was > lc_now ? lc_was : lc_now) + (ov_was > ov_now ? ov_was : ov_now);
+    if (added && !pipeline_reserve(a->pipe, next->routes.count + added)) {
+        snprintf(err, errcap, "no memory for the merged rule table (%u rules)",
+                 next->routes.count + added);
+        return false;
     }
 
     /* Last, so that nothing is made for a reload refused above. */
@@ -1220,19 +1244,21 @@ static bool overlay_apply(agent *a, const char *text, size_t len, bool remember,
 
     /* Point the pipeline at the new table before releasing the old one. They
      * are separate allocations and nothing runs between these two statements,
-     * but the order is the invariant and not the timing. */
-    bool merged = pipeline_set_overlay(a->pipe, config_overlay_routes(next));
-    config_overlay_free(a->overlay);
-    a->overlay = next;
-
-    if (!merged) {
-        /* The rules were understood and could not be put in force. Reported as
-         * a refusal, because from anywhere else -- the control plane, the
-         * dashboard -- that is exactly what it is. */
+     * but the order is the invariant and not the timing. Overrides that cannot
+     * be put in force leave the ones in force where they are, in the pipeline
+     * and here, so the gauges still describe what runs: the rules were
+     * understood and refused, which from anywhere else -- the control plane,
+     * the dashboard -- is exactly what it is. */
+    if (!pipeline_set_overlay(a->pipe, config_overlay_routes(next))) {
+        log_error("overrides refused: no memory to put them in force (still running %u "
+                  "rule(s))",
+                  config_overlay_rule_count(a->overlay));
         metric_inc(a->m.overlay_errors);
-        metric_set(a->m.overlay_rules, 0);
+        config_overlay_free(next);
         return false;
     }
+    config_overlay_free(a->overlay);
+    a->overlay = next;
 
     uint32_t rules = config_overlay_rule_count(next);
     metric_set(a->m.overlay_rules, rules);
@@ -1358,16 +1384,26 @@ static void logconfig_said(agent *a, const config_logconfig *doc)
  * only while every sink kept its place, so it still routes as it did. */
 static void install_documents(agent *a, sink_plan *p)
 {
+    /* plan_sinks() had the room for both, so neither can be refused below
+     * for want of it. Were one refused all the same, it would be handled as
+     * the LogConfig document is: the one in force stays while every sink
+     * kept its place, and goes out of force otherwise. */
     if (p->overlay) {
-        bool merged = pipeline_set_overlay(a->pipe, config_overlay_routes(p->overlay));
-        config_overlay_free(a->overlay);
-        a->overlay = p->overlay;
-        p->overlay = nullptr;
-        if (merged) {
+        if (pipeline_set_overlay(a->pipe, config_overlay_routes(p->overlay))) {
+            config_overlay_free(a->overlay);
+            a->overlay = p->overlay;
+            p->overlay = nullptr;
             metric_set(a->m.overlay_rules, config_overlay_rule_count(a->overlay));
         } else {
+            log_error("the overrides could not be put in force under the reloaded "
+                      "configuration");
             metric_inc(a->m.overlay_errors);
-            metric_set(a->m.overlay_rules, 0);
+            if (!p->same_places) {
+                (void)pipeline_set_overlay(a->pipe, nullptr);
+                config_overlay_free(a->overlay);
+                a->overlay = nullptr;
+                metric_set(a->m.overlay_rules, 0);
+            }
         }
     } else if (a->overlay) {
         log_error("overrides no longer apply under the reloaded configuration: %s; the ones in "

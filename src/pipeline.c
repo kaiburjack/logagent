@@ -651,6 +651,19 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
     set_workload_labels(p, cfg->enrich.workload_metrics);
 }
 
+/* Room in the merged table's buffer for `want` rules. */
+static bool merged_room(pipeline *p, uint32_t want)
+{
+    if (want <= p->merge_cap)
+        return true;
+    route_rule *grown = realloc(p->merge_buf, (size_t)want * sizeof(*grown));
+    if (!grown)
+        return false;
+    p->merge_buf = grown;
+    p->merge_cap = want;
+    return true;
+}
+
 /* Rebuilds the evaluation order. Called on every configuration change and
  * every override change, and on nothing else: between those two events the
  * table is constant, which is what makes it safe for it to hold rules copied
@@ -677,17 +690,10 @@ static bool rebuild_merged(pipeline *p)
         return true;
     }
 
-    if (want > p->merge_cap) {
-        route_rule *grown = realloc(p->merge_buf, (size_t)want * sizeof(*grown));
-        if (!grown) {
-            log_error("route: cannot build the merged rule table (%u rules); routing by the "
-                      "configured table alone until this changes",
-                      want);
-            p->merged = p->cfg ? p->cfg->routes : (route_table){ nullptr, 0 };
-            return false;
-        }
-        p->merge_buf = grown;
-        p->merge_cap = want;
+    if (!merged_room(p, want)) {
+        log_error("route: no memory for the merged rule table (%u rules)", want);
+        p->merged = p->cfg ? p->cfg->routes : (route_table){ nullptr, 0 };
+        return false;
     }
 
     const route_table *const tables[] = { p->cfg ? &p->cfg->routes : nullptr, lct, p->overlay };
@@ -703,8 +709,37 @@ static bool rebuild_merged(pipeline *p)
 
 bool pipeline_set_overlay(pipeline *p, const route_table *overlay)
 {
+    const route_table *prev = p->overlay;
+
     p->overlay = overlay;
-    return rebuild_merged(p);
+    if (rebuild_merged(p))
+        return true;
+
+    /* Taking overrides out of force does not bring the previous ones back:
+     * the caller is letting go of them. */
+    if (!overlay)
+        return false;
+
+    /* Whole or not at all, as for a LogConfig document: the overrides in
+     * force before stay in force, and the caller keeps owning them. Left
+     * pointing at the new ones, the pipeline would route without them now
+     * and put them in force at the next rebuild, for whatever reason that
+     * came. */
+    p->overlay = prev;
+    (void)rebuild_merged(p);
+    return false;
+}
+
+bool pipeline_reserve(pipeline *p, uint32_t rules)
+{
+    route_rule *was = p->merge_buf;
+    if (!merged_room(p, rules))
+        return false;
+    /* Moved: the table in force and every file's memo of it pointed into
+     * the old buffer. Built again in the new one, generation and all. */
+    if (p->merge_buf != was)
+        (void)rebuild_merged(p);
+    return true;
 }
 
 bool pipeline_set_logconfig(pipeline *p, const config_logconfig *doc)

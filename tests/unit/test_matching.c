@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "config.h"
+#include "memstat.h"
 #include "pipeline.h"
 #include "route.h"
 #include "source.h"
@@ -569,6 +570,63 @@ static void test_proof_respects_priority(void)
     rig_down(&r);
 }
 
+/* Overrides that cannot be put in force change nothing. The ones in force
+ * stay in force, as a LogConfig document does, and the next table built for
+ * a reason of its own is built from them: the ones refused do not come in
+ * by that door either. */
+static void test_overrides_are_put_in_force_whole_or_not_at_all(void)
+{
+    if (!memstat_can_fail())
+        return;
+    char yaml[2048];
+    snprintf(yaml, sizeof(yaml), "%sroutes:\n  - { match: {}, sinks: [out] }\n", SINKS);
+    rig r;
+    if (!rig_up(&r, yaml, nullptr))
+        return;
+
+    char              err[CONFIG_ERROR_MAX] = { 0 };
+    static const char DROP[]                = "overrides:\n  - match: {container: app}\n"
+                                              "    action: drop\n";
+    static const char ELSEWHERE[] = "overrides:\n  - match: {container: web}\n    action: drop\n"
+                                    "  - match: {container: db}\n    action: drop\n";
+    config_overlay *in_force = config_overlay_parse(r.cfg, DROP, sizeof(DROP) - 1, err,
+                                                    sizeof(err));
+    config_overlay *refused  = config_overlay_parse(r.cfg, ELSEWHERE, sizeof(ELSEWHERE) - 1, err,
+                                                    sizeof(err));
+    CHECK(in_force != nullptr && refused != nullptr);
+    if (in_force && refused) {
+        CHECK(pipeline_set_overlay(r.pipe, config_overlay_routes(in_force)));
+        CHECK(pipeline_routes_nowhere(r.pipe, &ID));
+
+        /* One configured rule and two overrides: three, one more than the
+         * table has room for. */
+        uint64_t failed = memstat_failed();
+        memstat_fail_size(3 * sizeof(route_rule));
+        CHECK(!pipeline_set_overlay(r.pipe, config_overlay_routes(refused)));
+        memstat_fail_size(0);
+        CHECK_U64(memstat_failed() - failed, 1);
+        CHECK(pipeline_routes_nowhere(r.pipe, &ID));
+
+        CHECK(pipeline_set_logconfig(r.pipe, nullptr));
+        CHECK(pipeline_routes_nowhere(r.pipe, &ID));
+
+        /* Room had beforehand is room a table that fits it takes without
+         * asking for any: the table moved to it routes as it did. */
+        CHECK(pipeline_reserve(r.pipe, 64));
+        CHECK(pipeline_routes_nowhere(r.pipe, &ID));
+        failed = memstat_failed();
+        memstat_fail_nth(1);
+        CHECK(pipeline_set_overlay(r.pipe, config_overlay_routes(refused)));
+        memstat_fail_nth(0);
+        CHECK_U64(memstat_failed() - failed, 0);
+        CHECK(!pipeline_routes_nowhere(r.pipe, &ID));
+        CHECK(pipeline_set_overlay(r.pipe, nullptr));
+    }
+    config_overlay_free(in_force);
+    config_overlay_free(refused);
+    rig_down(&r);
+}
+
 /* The meta-aware text resolver, against the fake cache: a label condition on
  * a configured text rule is honored, three-valuedly. Its path-only sibling
  * ignored the condition and matched too broadly -- the bug this exists for. */
@@ -826,6 +884,8 @@ void suite_matching(void)
     test_run("unrouted/follows-the-annotation", test_proof_follows_the_sink_annotation);
     test_run("unrouted/sees-overrides", test_proof_sees_overrides);
     test_run("unrouted/respects-priority", test_proof_respects_priority);
+    test_run("unrouted/overrides-whole-or-not-at-all",
+             test_overrides_are_put_in_force_whole_or_not_at_all);
     test_run("route/memo-agrees-with-the-table", test_route_memo_agrees_with_the_table);
     test_run("route/memo-follows-the-pod", test_route_memo_follows_the_pod);
     test_run("route/memo-sees-an-override", test_route_memo_sees_an_override);

@@ -2361,11 +2361,13 @@ configured table and shadow all of it, and it is exactly what an unfilled form p
 every record is still possible, by saying so with a pattern (`namespace: "*"`), which is a
 deliberate act and legible as one in the stored document.
 
-**A document that does not apply changes nothing.** An agent that cannot parse what it was sent —
-or that is sent a sink it does not have, which the control plane cannot check because it does not
-read the DaemonSet's ConfigMap — keeps the rules it is already running and counts
-`logagent_overlay_errors_total`. Dropping them instead would start shipping what somebody
-explicitly asked not to ship, on the strength of a message the agent could not read.
+**A document that does not apply changes nothing.** An agent that cannot parse what it was sent,
+that is sent a sink it does not have, or that has no memory to put the rules in force keeps the
+rules it is already running and counts `logagent_overlay_errors_total`. A save on the page is
+checked against the sinks the control plane knows of, when it knows of any — the agents'
+ConfigMap and what the connected agents report — but a node can run an older configuration, and
+a ConfigMap edited by hand is checked by nobody. Dropping the rules in force instead would start
+shipping what somebody explicitly asked not to ship.
 
 **An agent remembers.** The document is written beside the checkpoint, so a node that reboots
 while the control plane is down comes back doing what it was last told to do. It is read only in
