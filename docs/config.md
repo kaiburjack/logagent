@@ -2625,6 +2625,14 @@ its inode:
 | rotated away, and no position names it at all | byte zero — a file written and rotated entirely while nothing was watching, which is what two rotations in one outage leaves behind |
 | rotated away, and marked rather than positioned | nowhere: the rules were discarding everything from it when it was the log, or it was already on the node at the first start, where nothing can say whether it was ever read — and nothing in it is owed |
 
+A position can rest inside a line. The head of a line longer than `input.max_line_bytes` is a
+record, the rest of the line is thrown away, and an agent stopped before the line's newline was
+written leaves its position at the cut; coming back, it throws the rest away as it would have,
+rather than shipping it as a line of its own. A line with no CRI time of its own -- bytes the
+runtime did not write -- takes the time of the line before it, and after a restart that time is
+read back from the file, so a line read again carries the time it was sent with the first time,
+which is what a destination that drops repeats goes by.
+
 A rotated file is read for a container that would be read now, and only for one. The input
 filter and the rules are asked about it what they are asked about a live log: a container the
 filter excludes keeps its position and is left alone until the filter lets it back in, and one

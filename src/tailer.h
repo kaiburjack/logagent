@@ -184,6 +184,19 @@ void tailer_free(tailer *t);
  * again by the next read. */
 void tailer_rest(tailer *t);
 
+/* Picks a file up part-way through, after source_seek, as the run that left
+ * the position would have gone on. `recorded` says the position is the one
+ * a run before this one recorded, as it recorded it. Such a position inside
+ * a line is the cut of one longer than max_line_bytes, whose head was a
+ * record and whose rest that run threw away once its newline was read: the
+ * rest is thrown away here too, rather than read as a record of its own. A
+ * position put at a file's end -- one shorter than its position, which lost
+ * a tail it had already delivered, or one started at its end -- is no cut,
+ * and what follows it is read. And a line with no time of its own takes the
+ * time of the line before it, which that run knew and a fresh source does
+ * not: both are read back from the bytes before the position. */
+void tailer_resume(source *src, bool recorded);
+
 /* Reads and emits from one source, consuming at most `budget` bytes of file.
  * Returns the number of file bytes read. *blocked is set when it stopped
  * because emission was refused rather than because the file was drained. */

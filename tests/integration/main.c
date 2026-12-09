@@ -1304,6 +1304,68 @@ static const char *find_message(const it_lines *l, const char *msg)
     return nullptr;
 }
 
+/* A restart reads on as the run that left the position would have. The
+ * position can rest inside a line: the head of one longer than
+ * max_line_bytes is a record, its acknowledgement moves the position to the
+ * cut, and the rest is thrown away once its newline is read. Stopped before
+ * that, the agent came back and shipped the rest of the line as a record of
+ * its own. And a line with no time of its own takes the time of the line
+ * before it, which the run before knew and a fresh start did not: it was
+ * stamped with the clock, so a destination that drops repeats took a replay
+ * of it for a new record. */
+static void scenario_restart_inside_a_cut_line(void)
+{
+    env e;
+    env_init(&e);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_line_bytes: 1024\n"
+               "  max_record_bytes: 1024\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", "before");
+    /* Longer than the cap, and its newline not written yet. */
+    static char head[1600];
+    int         n = snprintf(head, sizeof(head), "2026-08-21T09:00:05.000000000Z stdout F ");
+    memset(head + n, 'x', sizeof(head) - (size_t)n);
+    CHECK(it_append(log, head, sizeof(head)) == 0);
+    CHECK(expect_lines(&e, 2, 8000));
+    env_stop(&e);
+
+    static const char rest[] = "yyyyyyyyyyyyyyyy the rest of the long line\n"
+                               "no time of its own\n";
+    CHECK(it_append(log, rest, sizeof(rest) - 1) == 0);
+    it_append_cri(log, "2026-08-21T09:00:09.000000000Z", "stdout", "F", "after");
+    env_start_config(&e);
+
+    if (expect_lines(&e, 4, 8000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 4);
+        for (size_t i = 0; i < l.count; i++)
+            CHECK(strstr(l.line[i], "the rest of the long line") == nullptr);
+        const char *own = find_message(&l, "no time of its own");
+        CHECK(own != nullptr);
+        if (own) {
+            char *ts = it_json_str(own, "ts");
+            CHECK(ts && strncmp(ts, "2026-08-21T09:00:05", 19) == 0);
+            free(ts);
+        }
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_config_file_routes(void)
 {
     env e;
@@ -23435,6 +23497,7 @@ int main(int argc, char **argv)
     test_run("unlinked file is drained", scenario_unlinked_file_is_drained);
     test_run("clean restart resumes exactly", scenario_clean_restart_resumes_exactly);
     test_run("crash restart loses nothing", scenario_crash_restart_loses_nothing);
+    test_run("a restart inside a cut line", scenario_restart_inside_a_cut_line);
     test_run("crashes across rotations lose nothing",
              scenario_crashes_across_rotations_lose_nothing);
     test_run("lost tail is not replayed", scenario_lost_tail_is_not_replayed);

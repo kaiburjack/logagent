@@ -70,6 +70,9 @@ typedef struct {
     char    *path;
     uint64_t offset;
     bool     seen;
+    /* `offset` is the position a run before this one recorded, as recorded:
+     * see tailer_resume. */
+    bool     recorded;
     /* Why it is being held back, which decides where it starts when it is
      * finally adopted.
      *
@@ -343,7 +346,7 @@ static deferred *deferred_find(watcher *w, dev_t dev, ino_t ino, const char *pat
 }
 
 static bool deferred_add(watcher *w, dev_t dev, ino_t ino, const char *path, uint64_t offset,
-                         bool decided)
+                         bool recorded, bool decided)
 {
     /* Bounded by the same limit as open files: a cluster where every pod is
      * excluded must not be able to grow this without end. */
@@ -366,9 +369,10 @@ static bool deferred_add(watcher *w, dev_t dev, ino_t ino, const char *path, uin
     d->dev      = dev;
     d->ino      = ino;
     d->path     = copy;
-    d->offset     = offset;
-    d->seen       = true;
-    d->decided = decided;
+    d->offset   = offset;
+    d->seen     = true;
+    d->recorded = recorded;
+    d->decided  = decided;
     return true;
 }
 
@@ -455,11 +459,14 @@ static void remove_source_at(watcher *w, uint32_t idx)
     metric_inc(w->m.files_retired);
 }
 
-/* Picks the offset a newly discovered file should start from. */
+/* Picks the offset a newly discovered file should start from. *recorded is
+ * set when that is the position a run before this one recorded, as it
+ * recorded it. */
 static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth,
-                               const char *path)
+                               const char *path, bool *recorded)
 {
     uint64_t offset;
+    *recorded = false;
     if (checkpoint_lookup(w->cp, st->st_dev, st->st_ino, birth, path, &offset)) {
         if (offset > (uint64_t)st->st_size &&
             !checkpoint_birth_confirmed(w->cp, st->st_dev, st->st_ino, birth)) {
@@ -509,6 +516,7 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth
             metric_inc(w->m.shrinks);
             return (uint64_t)st->st_size;
         }
+        *recorded = true;
         return offset;
     }
 
@@ -662,7 +670,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         if (held) {
             held->seen    = true;
             held->decided = true;
-        } else if (deferred_add(w, st->st_dev, st->st_ino, path, 0, true)) {
+        } else if (deferred_add(w, st->st_dev, st->st_ino, path, 0, false, true)) {
             if (unroutable)
                 log_info("watcher: not reading %s: every record it could produce is discarded "
                          "by the rules",
@@ -693,8 +701,9 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     /* Where this file would start if it were adopted right now. Computed on
      * first sight and then remembered, so a deferred decision does not turn a
      * pre-existing file into a replay of its whole backlog. */
-    deferred *pending = deferred_find(w, st->st_dev, st->st_ino, path);
+    deferred *pending  = deferred_find(w, st->st_dev, st->st_ino, path);
     uint64_t  offset;
+    bool      recorded = false;
     if (pending && pending->decided) {
         /* Nothing from before this moment was wanted, so nothing from before
          * this moment is read. */
@@ -702,8 +711,11 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         log_info("watcher: reading %s again: the rules can deliver from it now, starting at its "
                  "end (%llu)",
                  path, (unsigned long long)offset);
+    } else if (pending) {
+        offset   = pending->offset;
+        recorded = pending->recorded;
     } else {
-        offset = pending ? pending->offset : initial_offset(w, st, birth, path);
+        offset = initial_offset(w, st, birth, path, &recorded);
     }
 
     if (verdict == FILTER_UNKNOWN) {
@@ -715,7 +727,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
              * suppressed. Revival at the file's end is the accept path's
              * job, whenever it comes. */
             pending->seen = true;
-        } else if (deferred_add(w, st->st_dev, st->st_ino, path, offset, false)) {
+        } else if (deferred_add(w, st->st_dev, st->st_ino, path, offset, recorded, false)) {
             log_debug("watcher: %s waiting on pod metadata before being tailed", path);
             /* Where it is to start lives in this process only, and a file
              * that is still waiting when the agent restarts is then one no
@@ -784,6 +796,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
 
     deferred_remove(w, st->st_dev, st->st_ino);
     source_seek(src, offset);
+    tailer_resume(src, recorded);
 
     if (!push_source(w, src)) {
         source_release(src);
@@ -1004,6 +1017,7 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
     adopt_identity_of_the_log_it_was(src, path);
     warn_if_unidentified(src);
     source_seek(src, offset);
+    tailer_resume(src, named);
     if (!push_source(w, src)) {
         source_release(src);
         return;
@@ -1791,7 +1805,7 @@ static void reap(watcher *w)
                 if (held)
                     held->decided = true;
                 else
-                    (void)deferred_add(w, src->dev, src->ino, src->path, 0, true);
+                    (void)deferred_add(w, src->dev, src->ino, src->path, 0, false, true);
             } else {
                 checkpoint_source(w, src);
             }

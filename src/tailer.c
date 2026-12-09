@@ -562,6 +562,50 @@ size_t tailer_share(const tailer *t, const source *src, uint32_t among)
     return (size_t)lines * mean_line_bytes(src);
 }
 
+/* How far back a resume looks for the line before its position: the
+ * longest line a runtime writes -- containerd and CRI-O split at 16 KiB --
+ * with its prefix. A neighbour further back than that is out of reach, and a
+ * line with no time of its own after the position takes the clock's. */
+static constexpr size_t RESUME_LOOKBACK = 16 * 1024 + 64;
+
+void tailer_resume(source *src, bool recorded)
+{
+    uint64_t at = src->read_offset;
+    if (at == 0 || src->fd < 0)
+        return;
+    size_t want = at < RESUME_LOOKBACK ? (size_t)at : RESUME_LOOKBACK;
+    char  *back = malloc(want);
+    if (!back)
+        return;
+    if (pread(src->fd, back, want, (off_t)(at - want)) != (ssize_t)want) {
+        free(back);
+        return;
+    }
+
+    if (recorded && back[want - 1] != '\n')
+        src->skipping = true;
+
+    /* The nearest line before the position with a time on it: the one the
+     * position is inside, or the one it ends, and back from there. A line
+     * starts after a newline, or at the file's first byte. */
+    size_t end = back[want - 1] == '\n' ? want - 1 : want;
+    for (;;) {
+        size_t start = end;
+        while (start > 0 && back[start - 1] != '\n')
+            start--;
+        bool     begins = start > 0 || at == want;
+        cri_line cl;
+        if (begins && cri_parse(back + start, end - start, &cl)) {
+            src->last_cri_ns = cl.ts_ns;
+            break;
+        }
+        if (start == 0)
+            break;
+        end = start - 1;
+    }
+    free(back);
+}
+
 /* One physical line, `len` bytes of it at `line`, which began at file offset
  * `start` and was consumed up to `end_offset`: its newline, or where it was
  * cut. `cut` says it is the head of a longer line. */

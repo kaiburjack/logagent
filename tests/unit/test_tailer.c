@@ -109,6 +109,112 @@ static void tailer_for(tailer *t, sink *s, const multiline_rule *r)
         tailer_set_multiline(t, rule_ret, (void *)(uintptr_t)r);
 }
 
+/* --- resuming part-way ------------------------------------------------ */
+
+static uint64_t ns_of(const char *ts)
+{
+    char     line[96];
+    cri_line cl = { 0 };
+    int      n  = snprintf(line, sizeof(line), "%s stdout F x", ts);
+    CHECK(cri_parse(line, (size_t)n, &cl));
+    return cl.ts_ns;
+}
+
+typedef struct {
+    bool     skipping;
+    uint64_t last_cri_ns;
+} resumed;
+
+/* What a source over `content` positioned at `at` and resumed there knows. */
+static resumed resume_at(const char *content, size_t len, uint64_t at, bool recorded)
+{
+    resumed r       = { 0 };
+    char    path[]  = "/tmp/logagent-test-resume-XXXXXX";
+    int     fd      = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0)
+        return r;
+    CHECK(write(fd, content, len) == (ssize_t)len);
+    close(fd);
+    source *src = source_new("/var/log/pods/default_web-1_11111111-2222-3333-4444-555555555555/"
+                             "app/0.log",
+                             1, 2, 8);
+    CHECK(src != nullptr);
+    if (src) {
+        src->fd = open(path, O_RDONLY);
+        CHECK(src->fd >= 0);
+        source_seek(src, at);
+        tailer_resume(src, recorded);
+        r.skipping    = src->skipping;
+        r.last_cri_ns = src->last_cri_ns;
+        source_release(src);
+    }
+    unlink(path);
+    return r;
+}
+
+/* What a resume reads back from before its position: whether it is inside a
+ * line, and the time of the nearest line before it that has one -- the line
+ * it ends, the line it is inside, or further back past a line with none. A
+ * neighbour out of reach, or a position at byte zero, gives nothing. Only a
+ * recorded position inside a line is a cut whose rest is thrown away: one
+ * put at the end of a file that lost its tail is followed by what is
+ * written next. */
+static void test_resume_reads_back_its_neighbour(void)
+{
+    static const char T1[] = "2026-08-21T09:00:01.000000000Z";
+    static const char T2[] = "2026-08-21T09:00:02.000000000Z";
+    char              text[256];
+    int n = snprintf(text, sizeof(text), "%s stdout F one\n%s stdout F two\nno time\n", T1, T2);
+    size_t len = (size_t)n;
+    size_t one = strlen(T1) + strlen(" stdout F one\n");
+    /* Inside the second line's message, where a cut is. */
+    size_t cut = one + strlen(T2) + strlen(" stdout F t");
+
+    resumed r = resume_at(text, len, one, true); /* at a line's end */
+    CHECK(!r.skipping);
+    CHECK_U64(r.last_cri_ns, ns_of(T1));
+
+    r = resume_at(text, len, cut, true);
+    CHECK(r.skipping);
+    CHECK_U64(r.last_cri_ns, ns_of(T2));
+
+    /* The same place, not recorded there: the end of a file that lost the
+     * rest of the line it had delivered. */
+    r = resume_at(text, len, cut, false);
+    CHECK(!r.skipping);
+    CHECK_U64(r.last_cri_ns, ns_of(T2));
+
+    /* Inside its time, where nothing but a write racing the scan can be:
+     * not a line yet, so the one before it answers. */
+    r = resume_at(text, len, one + 10, true);
+    CHECK(r.skipping);
+    CHECK_U64(r.last_cri_ns, ns_of(T1));
+
+    r = resume_at(text, len, len, true); /* past a line with no time */
+    CHECK(!r.skipping);
+    CHECK_U64(r.last_cri_ns, ns_of(T2));
+
+    r = resume_at(text, len, 0, true);
+    CHECK(!r.skipping);
+    CHECK_U64(r.last_cri_ns, 0);
+
+    /* One line longer than the look back: its start is out of reach, and
+     * the bytes that are in reach are not a line. */
+    size_t big   = 20 * 1024;
+    char  *large = malloc(big);
+    CHECK(large != nullptr);
+    if (large) {
+        int head = snprintf(large, big, "%s stdout F ", T1);
+        memset(large + head, 'x', big - (size_t)head - 1);
+        large[big - 1] = '\n';
+        r              = resume_at(large, big, big, true);
+        CHECK(!r.skipping);
+        CHECK_U64(r.last_cri_ns, 0);
+        free(large);
+    }
+}
+
 /* --- CRI partials ---------------------------------------------------- */
 
 static void test_partial_reassembles_across_reads(void)
@@ -1168,4 +1274,5 @@ void suite_tailer(void)
     test_run("tailer/flush-eof-not-a-cut", test_flush_eof_ships_the_group_without_a_cut);
     test_run("tailer/flush-expired-finished-file", test_flush_expired_on_a_finished_file);
     test_run("tailer/shrunken-file-restarts", test_shrunken_file_restarts);
+    test_run("tailer/resume-reads-back-its-neighbour", test_resume_reads_back_its_neighbour);
 }
