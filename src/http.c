@@ -73,6 +73,9 @@ struct http_client {
     bool         close_after;
     uint64_t     retry_after_ms;
     char         location[256];
+    /* What the response's Keep-Alive header says the server keeps an idle
+     * connection for, in ms; UINT32_MAX when it says nothing. */
+    uint32_t     server_idle_ms;
     buf          out_body;
     size_t       chunk_pos;
 
@@ -84,6 +87,14 @@ struct http_client {
     /* The request in hand went out on a connection kept from an earlier
      * one, and has not been sent again for it: see resend_fresh(). */
     bool          reused;
+
+    /* Closes a kept connection that has gone unused for idle_timeout_ms, or
+     * for less when the server said it keeps them for less -- the client is
+     * always the side that ends one (CONN_IDLE_TIMEOUT_MS says why). Armed
+     * when a request leaves its connection kept, disarmed by the next
+     * request and by every disconnect. Absent for a client with no loop. */
+    loop_timer *idle_timer;
+    uint32_t    idle_timeout_ms;
 
     /* Bumped by every http_request(). A completion callback is allowed to
      * start the next request, which means the stack frames of the request
@@ -111,6 +122,42 @@ static void reset_request(http_client *hc)
         conn_want_write(hc->c, false);
 }
 
+/* Set for whichever comes first: the client's own limit, or short of what
+ * the server said. Short by a second or a tenth, whichever is more -- the
+ * server's clock started before the response reached the client, and the
+ * loop may be late by a slice of work -- and by half for a server that keeps
+ * connections for under two seconds. One that keeps them for none gets them
+ * closed at once. */
+static void idle_arm(http_client *hc)
+{
+    if (!hc->idle_timer || conn_state_of(hc->c) != CONN_READY)
+        return;
+
+    uint32_t ms = hc->idle_timeout_ms;
+    if (hc->server_idle_ms != UINT32_MAX) {
+        uint32_t said   = hc->server_idle_ms;
+        uint32_t margin = said / 10 > 1000 ? said / 10 : 1000;
+        uint32_t before = said >= 2000 ? said - margin : said / 2;
+        if (before < ms)
+            ms = before;
+    }
+    if (ms == 0) {
+        http_disconnect(hc);
+        return;
+    }
+    loop_timer_set(hc->loop, hc->idle_timer, ms);
+}
+
+static void on_idle(void *ud)
+{
+    http_client *hc = ud;
+    if (hc->phase != HP_IDLE || conn_state_of(hc->c) != CONN_READY)
+        return;
+    log_debug("http: closing the connection to %s, unused since its last request", hc->host);
+    conn_close_notify(hc->c);
+    http_disconnect(hc);
+}
+
 static void finish(http_client *hc, const http_response *r)
 {
     http_done_fn done = hc->done;
@@ -127,6 +174,8 @@ static void finish(http_client *hc, const http_response *r)
     reset_request(hc);
     if (hc->close_after)
         http_disconnect(hc);
+    else
+        idle_arm(hc);
 
     /* Called last: it is allowed to start the next request, which resets
      * everything above. */
@@ -364,6 +413,24 @@ static void head_status(http_client *hc)
 }
 
 /* Returns false on a malformed head. */
+/* The timeout parameter of a Keep-Alive header -- "timeout=5, max=100" --
+ * in seconds: how long the server keeps an idle connection open. The digits
+ * after "timeout=" where a parameter starts. */
+static bool keep_alive_timeout(const char *v, size_t len, uint64_t *secs)
+{
+    for (size_t i = 0; i + 8 < len; i++) {
+        bool starts = i == 0 || v[i - 1] == ',' || v[i - 1] == ' ' || v[i - 1] == '\t';
+        if (!starts || strncasecmp(v + i, "timeout=", 8) != 0)
+            continue;
+        const char *d = v + i + 8;
+        size_t      n = 0;
+        while (i + 8 + n < len && d[n] >= '0' && d[n] <= '9')
+            n++;
+        return n > 0 && n <= 10 && parse_u64(d, n, secs);
+    }
+    return false;
+}
+
 static bool parse_head(http_client *hc)
 {
     const char *p   = hc->in.p;
@@ -384,6 +451,7 @@ static bool parse_head(http_client *hc)
     hc->status         = (int)status;
     hc->framing        = BODY_UNTIL_CLOSE;
     hc->content_length = 0;
+    hc->server_idle_ms = UINT32_MAX;
 
     bool   have_length = false;
     size_t i           = 0;
@@ -423,6 +491,9 @@ static bool parse_head(http_client *hc)
                 hc->close_after = true;
             else if (contains_token(v, vlen, "keep-alive"))
                 hc->close_after = false;
+        } else if (header_is(p + i, len, "keep-alive", &v, &vlen)) {
+            if (keep_alive_timeout(v, vlen, &num))
+                hc->server_idle_ms = num > 3600 ? 3600u * 1000u : (uint32_t)num * 1000u;
         } else if (header_is(p + i, len, "retry-after", &v, &vlen)) {
             /* Seconds only. The HTTP-date form is legal but nobody sends it,
              * and guessing wrong is worse than falling back to our backoff. */
@@ -969,6 +1040,8 @@ http_client *http_new(evloop *l, const http_config *cfg)
                                                      : HTTP_DEFAULT_TIMEOUT;
     hc->max_response_bytes = cfg->max_response_bytes ? cfg->max_response_bytes
                                                      : HTTP_DEFAULT_MAX_RESP;
+    hc->idle_timeout_ms    = cfg->idle_timeout_ms ? cfg->idle_timeout_ms : CONN_IDLE_TIMEOUT_MS;
+    hc->server_idle_ms     = UINT32_MAX;
 
     conn_config cc = {
         .host               = hc->host,
@@ -984,6 +1057,11 @@ http_client *http_new(evloop *l, const http_config *cfg)
         free(hc);
         return nullptr;
     }
+    if (l && !(hc->idle_timer = loop_timer_new(l, on_idle, hc))) {
+        conn_free(hc->c);
+        free(hc);
+        return nullptr;
+    }
     return hc;
 }
 
@@ -991,6 +1069,8 @@ void http_free(http_client *hc)
 {
     if (!hc)
         return;
+    if (hc->idle_timer)
+        loop_timer_cancel(hc->loop, hc->idle_timer);
     conn_free(hc->c);
     buf_free(&hc->head);
     buf_free(&hc->in);
@@ -1003,6 +1083,8 @@ void http_disconnect(http_client *hc)
     if (hc->c)
         conn_close(hc->c);
     hc->close_after = false;
+    if (hc->idle_timer)
+        loop_timer_disarm(hc->loop, hc->idle_timer);
 
     /* Dropping the socket abandons whatever was travelling over it. The
      * caller asked for that, so there is no completion to report -- but the
@@ -1027,6 +1109,9 @@ static bool request(http_client *hc, const char *method, const char *path,
 {
     if (hc->phase != HP_IDLE)
         return false;
+
+    if (hc->idle_timer)
+        loop_timer_disarm(hc->loop, hc->idle_timer);
 
     buf_reset(&hc->head);
     buf_reset(&hc->in);

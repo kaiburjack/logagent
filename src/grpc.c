@@ -416,6 +416,7 @@ grpc_client *grpc_new(evloop *l, const grpc_config *cfg)
         .insecure           = cfg->insecure,
         .connect_timeout_ms = cfg->connect_timeout_ms,
         .request_timeout_ms = cfg->request_timeout_ms,
+        .idle_timeout_ms    = cfg->idle_timeout_ms,
         .max_response_bytes = cfg->max_response_bytes,
     };
     gc->h2 = h2_new(l, &hc);

@@ -108,6 +108,10 @@ typedef struct {
 
     uint32_t connect_timeout_ms;
     uint32_t request_timeout_ms;
+    /* How long a kept connection may go unused before the client closes it;
+     * 0 is CONN_IDLE_TIMEOUT_MS. Shortened to fit inside whatever a
+     * response's Keep-Alive header says the server allows. */
+    uint32_t idle_timeout_ms;
     size_t   max_response_bytes; /* a defence against a hostile or broken peer */
 } http_config;
 

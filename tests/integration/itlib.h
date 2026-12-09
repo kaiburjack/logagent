@@ -444,6 +444,15 @@ void it_stub_header_bytes(it_stub *s, unsigned long bytes);
 void     it_stub_drop_kept(it_stub *s, unsigned long n);
 unsigned it_stub_kept_dropped(const it_stub *s);
 
+/* HTTP mode: a 204 keeps its connection, as a server does, and a kept
+ * connection that carries nothing for `idle_ms` is closed by the stub --
+ * saying so beforehand in a Keep-Alive header when `say` is set, in whole
+ * seconds. Which side ended each kept connection is counted:
+ * it_stub_client_closed() and it_stub_server_closed(). Zero turns it off. */
+void     it_stub_keep_conns(it_stub *s, unsigned long idle_ms, bool say);
+unsigned it_stub_client_closed(const it_stub *s);
+unsigned it_stub_server_closed(const it_stub *s);
+
 /* IT_STUB_PARALLEL only. How long a request is held before it is answered,
  * applied to requests that arrive from now on. */
 void it_stub_answer_after(const it_stub *s, int ms);

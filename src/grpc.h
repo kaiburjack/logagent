@@ -60,6 +60,7 @@ typedef struct {
 
     uint32_t connect_timeout_ms;
     uint32_t request_timeout_ms;
+    uint32_t idle_timeout_ms; /* see h2_config */
     size_t   max_response_bytes;
 } grpc_config;
 

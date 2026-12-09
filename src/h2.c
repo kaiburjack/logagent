@@ -135,6 +135,13 @@ struct h2_client {
     h2_done_fn done;
     void      *ud;
     char       err[H2_ERR_MAX];
+
+    /* Ends a session that has had no stream for idle_timeout_ms: the client
+     * is always the side that ends one (CONN_IDLE_TIMEOUT_MS says why).
+     * Armed when a request leaves the session up, disarmed by the next
+     * request and by every disconnect. Absent for a client with no loop. */
+    loop_timer *idle_timer;
+    uint32_t    idle_timeout_ms;
 };
 
 /* ------------------------------------------------------------ completion -- */
@@ -164,6 +171,10 @@ static void finish(h2_client *hc, bool ok, const char *error)
     hc->body_len  = 0;
 
     materialize(hc);
+
+    /* Before the callback, which may start the next request and disarm it. */
+    if (hc->idle_timer && hc->sess && conn_state_of(hc->c) == CONN_READY)
+        loop_timer_set(hc->loop, hc->idle_timer, hc->idle_timeout_ms);
 
     bool        cut = ok && hc->overflowed;
     h2_response r   = {
@@ -622,6 +633,20 @@ static void on_conn_event(void *ud)
     (void)pump_send(hc, seq);
 }
 
+/* A GOAWAY first, so the server reads the end as one rather than as a lost
+ * connection, then the connection goes whether or not it got out. */
+static void on_idle(void *ud)
+{
+    h2_client *hc = ud;
+    if (hc->phase != HP_IDLE || !hc->sess || conn_state_of(hc->c) != CONN_READY)
+        return;
+    log_debug("h2: ending the session with %s, unused since its last request", hc->authority);
+    if (nghttp2_session_terminate_session(hc->sess, NGHTTP2_NO_ERROR) == 0)
+        (void)pump_send(hc, hc->seq);
+    conn_close_notify(hc->c);
+    h2_disconnect(hc);
+}
+
 /* ------------------------------------------------------------------- API -- */
 
 bool h2_available(void)
@@ -640,6 +665,7 @@ h2_client *h2_new(evloop *l, const h2_config *cfg)
     hc->request_timeout_ms = cfg->request_timeout_ms ? cfg->request_timeout_ms : H2_DEFAULT_TIMEOUT;
     hc->max_response_bytes = cfg->max_response_bytes ? cfg->max_response_bytes
                                                      : H2_DEFAULT_MAX_RESP;
+    hc->idle_timeout_ms    = cfg->idle_timeout_ms ? cfg->idle_timeout_ms : CONN_IDLE_TIMEOUT_MS;
 
     str_copy(hc->scheme, sizeof(hc->scheme), cfg->tls ? "https" : "http");
     /* The port is left out when it is the scheme's own, which is what RFC 9113
@@ -674,6 +700,11 @@ h2_client *h2_new(evloop *l, const h2_config *cfg)
         free(hc);
         return nullptr;
     }
+    if (l && !(hc->idle_timer = loop_timer_new(l, on_idle, hc))) {
+        conn_free(hc->c);
+        free(hc);
+        return nullptr;
+    }
     return hc;
 }
 
@@ -681,6 +712,8 @@ void h2_free(h2_client *hc)
 {
     if (!hc)
         return;
+    if (hc->idle_timer)
+        loop_timer_cancel(hc->loop, hc->idle_timer);
     session_stop(hc);
     conn_free(hc->c);
     buf_free(&hc->in);
@@ -698,6 +731,8 @@ void h2_disconnect(h2_client *hc)
     hc->out_len  = 0;
     hc->out_sent = 0;
     conn_close(hc->c);
+    if (hc->idle_timer)
+        loop_timer_disarm(hc->loop, hc->idle_timer);
     hc->seq++;
 }
 
@@ -740,6 +775,8 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
     if (hc->phase != HP_IDLE || nseg > H2_MAX_BODY_SEGS)
         return false;
 
+    if (hc->idle_timer)
+        loop_timer_disarm(hc->loop, hc->idle_timer);
     hc->seq++;
     hc->status     = 0;
     hc->overflowed = false;

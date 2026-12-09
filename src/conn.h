@@ -55,6 +55,15 @@ static constexpr int CONN_KEEPALIVE_IDLE_S  = 30;
 static constexpr int CONN_KEEPALIVE_EVERY_S = 10;
 static constexpr int CONN_KEEPALIVE_PROBES  = 3;
 
+/* A kept connection that has carried nothing for this long is closed by the
+ * client, unless the server said it keeps them for less (HTTP/1.1's
+ * Keep-Alive header). Servers, and the proxies and load balancers in front
+ * of them, close idle connections on their own schedule -- a minute is
+ * common -- and a close of theirs can cross a request already on its way.
+ * Closing first, below the usual schedules, makes the client the side that
+ * decides. */
+static constexpr uint32_t CONN_IDLE_TIMEOUT_MS = 30000;
+
 /* Returns from conn_read() and conn_write(). Positive is a byte count. */
 static constexpr int CONN_AGAIN = -1; /* nothing moved; wait for the next event */
 static constexpr int CONN_EOF   = -2; /* peer closed cleanly (read only) */
@@ -100,6 +109,11 @@ void  conn_free(conn *c);
  * it succeeded -- and -1 if it could not start at all. */
 int  conn_open(conn *c);
 void conn_close(conn *c);
+/* Tells a TLS peer that the connection is ending on purpose; conn_close()
+ * still has to follow. One attempt, without waiting: for a connection closed
+ * while idle, where a peer that never reads it loses nothing. Does nothing
+ * for a plain connection or one that is not up. */
+void conn_close_notify(conn *c);
 
 conn_state  conn_state_of(const conn *c);
 const char *conn_error(const conn *c);

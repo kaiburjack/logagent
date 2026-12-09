@@ -3070,6 +3070,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
             .insecure           = sc->insecure,
             .connect_timeout_ms = 10000,
             .request_timeout_ms = (uint32_t)sc->timeout_ms,
+            .idle_timeout_ms    = (uint32_t)sc->idle_timeout_ms,
             .max_response_bytes = GCP_MAX_RESPONSE,
         };
         gs->grpc = grpc_new(l, &gcfg);
@@ -3089,6 +3090,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
             .insecure           = sc->insecure,
             .connect_timeout_ms = 10000,
             .request_timeout_ms = (uint32_t)sc->timeout_ms,
+            .idle_timeout_ms    = (uint32_t)sc->idle_timeout_ms,
             .max_response_bytes = GCP_MAX_RESPONSE,
         };
         gs->http = http_new(l, &hcfg);

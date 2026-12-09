@@ -1681,6 +1681,7 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
         .insecure           = sc->insecure,
         .connect_timeout_ms = 10000,
         .request_timeout_ms = (uint32_t)sc->timeout_ms,
+        .idle_timeout_ms    = (uint32_t)sc->idle_timeout_ms,
         .max_response_bytes = ES_MAX_RESPONSE,
     };
     es->http = http_new(l, &hcfg);

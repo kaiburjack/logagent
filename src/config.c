@@ -1585,6 +1585,9 @@ static bool bind_sinks(binder *b, yaml_node *root)
         snprintf(sub, sizeof(sub), "%s.timeout", path);
         if (!bind_duration(b, item, "timeout", sub, 100, 600000, &s->timeout_ms))
             return false;
+        snprintf(sub, sizeof(sub), "%s.idle_timeout", path);
+        if (!bind_duration(b, item, "idle_timeout", sub, 100, 3600000, &s->idle_timeout_ms))
+            return false;
         snprintf(sub, sizeof(sub), "%s.labels", path);
         if (!bind_labels(b, item, sub, &s->labels))
             return false;
@@ -3490,6 +3493,7 @@ bool config_reload_ok(const config *cur, const config *next, char *err, size_t e
             { a->batches_in_flight != b->batches_in_flight, "batches_in_flight" },
             { a->max_push_bytes != b->max_push_bytes, "max_push_bytes" },
             { a->timeout_ms != b->timeout_ms, "timeout" },
+            { a->idle_timeout_ms != b->idle_timeout_ms, "idle_timeout" },
         };
         for (size_t k = 0; k < _Countof(settings); k++) {
             if (settings[k].changed) {

@@ -52,6 +52,9 @@ typedef struct {
 
     uint32_t connect_timeout_ms;
     uint32_t request_timeout_ms;
+    /* How long a session may go without a stream before the client ends it;
+     * 0 is CONN_IDLE_TIMEOUT_MS. */
+    uint32_t idle_timeout_ms;
     /* Response bytes past which the stream is abandoned. A verdict is small;
      * anything large is a server that has misunderstood us. */
     size_t max_response_bytes;

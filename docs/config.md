@@ -632,6 +632,7 @@ of into memory -- see [Backpressure](#backpressure).
 | `batch_bytes`, `batch_entries`, `batch_timeout` | the network sinks | when a batch goes |
 | `batches_in_flight` | the network sinks | the most batches sent and not yet answered, 1 to 16; see [Several batches in flight](#several-batches-in-flight) |
 | `timeout` | the network sinks | how long the server may go quiet before the attempt fails |
+| `idle_timeout` | the network sinks | how long a connection may go unused before the agent closes it, 100ms to 1h, 30s unless set; shorter when an HTTP/1.1 server's `Keep-Alive: timeout=` says it keeps connections for less. Set it below the idle timeout of anything between the agent and the destination that closes idle connections without saying so, so that the agent is always the side that closes one |
 | `ca_file`, `insecure` | the network sinks | TLS trust |
 | `path` | stdout | `-` for standard output, or a file |
 | `url` | loki, elasticsearch, otlp | the push endpoint, the Elasticsearch base URL, or the OTLP endpoint: `http://` or `https://`, a host, an optional port and path. Credentials before the host (`user:password@`) are refused when the configuration is read: no sink sends them from a url, and the url is written into the agent's log; Elasticsearch takes them as `username` and `password_file`, OTLP as a header |

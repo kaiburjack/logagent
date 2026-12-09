@@ -830,6 +830,23 @@ static void test_loki_sink(void)
     CHECK(c != nullptr);
     if (c) {
         CHECK_U64(c->sinks[0].max_push_bytes, 3u << 20);
+        /* Unset, the clients' own CONN_IDLE_TIMEOUT_MS. */
+        CHECK_U64(c->sinks[0].idle_timeout_ms, 0);
+        config_free(c);
+    }
+
+    /* How long a connection may go unused: from a tenth of a second, which
+     * is a tick or two of the loop, to an hour. */
+    reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", idle_timeout: 50ms }\n",
+           "idle_timeout");
+    reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", idle_timeout: 2h }\n",
+           "idle_timeout");
+    c = load("sinks:\n"
+             "  - { name: loki, type: loki, url: \"http://x\", idle_timeout: 5s }\n"
+             "routes:\n  - { match: {}, sinks: [loki] }\n");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK_U64(c->sinks[0].idle_timeout_ms, 5000);
         config_free(c);
     }
 

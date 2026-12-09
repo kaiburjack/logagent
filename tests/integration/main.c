@@ -2696,6 +2696,86 @@ static void scenario_loki_resends_at_once_when_a_kept_connection_was_closed(void
     env_done(&e);
 }
 
+/* Until one side has ended the stub's kept connection, or `ms` have passed. */
+static void wait_kept_closed(const it_stub *stub, int ms)
+{
+    for (int waited = 0; waited < ms; waited += 50) {
+        if (it_stub_client_closed(stub) + it_stub_server_closed(stub) > 0)
+            return;
+        it_sleep_ms(50);
+    }
+}
+
+/* The agent is the side that ends a kept connection: one unused for the
+ * sink's idle_timeout is closed by the agent before a server's own idle
+ * close gets to it -- the close that can cross the next request on the
+ * wire. Left to the server, every quiet spell ended in that race. */
+static void scenario_loki_closes_an_idle_connection_before_the_server(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    it_stub_keep_conns(&stub, 4000, false);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    idle_timeout: 1s\n");
+    env_start_config(&e);
+
+    write_lines(log, 2, "before the quiet spell");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 5000));
+    CHECK_U64(it_stub_connections(&stub), 1);
+
+    wait_kept_closed(&stub, 6000);
+    CHECK_U64(it_stub_client_closed(&stub), 1);
+    CHECK_U64(it_stub_server_closed(&stub), 0);
+
+    write_lines(log, 2, "after it, on a new connection");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 4, 5000));
+    CHECK_U64(it_stub_connections(&stub), 2);
+    unsigned long long errors = 99;
+    CHECK(it_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", &errors));
+    CHECK_U64(errors, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+/* A server that says in a Keep-Alive header that it keeps idle connections
+ * for less than the sink's idle_timeout has them closed by the agent short
+ * of what it said: two seconds said, the agent closes after one, with its
+ * own limit at the default thirty. */
+static void scenario_loki_closes_first_inside_what_keep_alive_says(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    it_stub_keep_conns(&stub, 2000, true);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    write_lines(log, 2, "answered with Keep-Alive: timeout=2");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 5000));
+
+    wait_kept_closed(&stub, 4000);
+    CHECK_U64(it_stub_client_closed(&stub), 1);
+    CHECK_U64(it_stub_server_closed(&stub), 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* Whether the resolver gives localhost as ::1 and then 127.0.0.1, as glibc
  * and musl do where IPv6 is configured: the case where a server listening on
  * IPv4 alone refuses the first address a name has. */
@@ -22359,6 +22439,41 @@ static void scenario_otlp_grpc_takes_an_answer_given_early(void)
 }
 #endif
 
+#if LOGAGENT_HAVE_H2
+/* An HTTP/2 session with no call on it for the sink's idle_timeout is ended
+ * by the agent, as a kept HTTP/1.1 connection is: the next call goes on a new
+ * one. The stub takes one connection at a time, so a session the agent kept
+ * would have carried the second call too. */
+static void scenario_otlp_grpc_ends_an_idle_session(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start_mode(&stub, port, e.root, 200, IT_STUB_GRPC));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n    idle_timeout: 500ms\n");
+    env_start_config(&e);
+
+    write_lines(log, 2, "the first call");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 15000));
+    CHECK_U64(it_stub_connections(&stub), 1);
+
+    it_sleep_ms(1500);
+    write_lines(log, 2, "the second, after the session was ended");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 4, 15000));
+    CHECK_U64(it_stub_connections(&stub), 2);
+    unsigned long long errors = 99;
+    CHECK(it_metric(e.port, "logagent_sink_errors_total{sink=\"otlp\"}", &errors));
+    CHECK_U64(errors, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+#endif
+
 /* The same to the OTLP sink: a 2xx cut short took the batch, which is
  * delivered once, and a 4xx refused it. */
 static void scenario_otlp_settles_an_answer_cut_short(void)
@@ -25312,6 +25427,10 @@ int main(int argc, char **argv)
     test_run("loki sink delivers", scenario_loki_delivers);
     test_run("loki sink resends at once when a kept connection was closed",
              scenario_loki_resends_at_once_when_a_kept_connection_was_closed);
+    test_run("loki sink closes an idle connection before the server",
+             scenario_loki_closes_an_idle_connection_before_the_server);
+    test_run("loki sink closes first inside what keep-alive says",
+             scenario_loki_closes_first_inside_what_keep_alive_says);
     test_run("loki sink reaches a name past an address that refuses",
              scenario_loki_reaches_a_name_past_an_address_that_refuses);
     test_run("otlp sink delivers", scenario_otlp_delivers);
@@ -25661,6 +25780,7 @@ int main(int argc, char **argv)
 #if LOGAGENT_HAVE_H2
     test_run("otlp over grpc takes an answer given early",
              scenario_otlp_grpc_takes_an_answer_given_early);
+    test_run("otlp over grpc ends an idle session", scenario_otlp_grpc_ends_an_idle_session);
 #endif
     test_run("es sink settles a refusal cut short", scenario_es_settles_a_refusal_cut_short);
     test_run("cloud logging writes its numbers digit for digit",

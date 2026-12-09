@@ -136,6 +136,9 @@ typedef struct {
     bool        insecure;
     bool        structured_metadata;
     uint64_t    timeout_ms;
+    /* How long a connection may go unused before the sink closes it; 0 is
+     * the clients' own CONN_IDLE_TIMEOUT_MS. */
+    uint64_t    idle_timeout_ms;
     uint32_t    labels; /* SINK_LABEL_* */
 
     /* Fields lifted out of the log line that become stream labels too, so

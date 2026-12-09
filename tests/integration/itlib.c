@@ -2211,6 +2211,25 @@ static void stub_serve(it_stub *s, int lfd)
                 break;
             }
 
+            /* A kept connection waits for its next request, for the client
+             * to close it, or for the stub's own idle close: see
+             * it_stub_keep_conns(). */
+            unsigned long idle =
+                s->mode == IT_STUB_HTTP && answered_here > 0 ? stub_read_count(s, "keepconns") : 0;
+            if (idle) {
+                struct pollfd kept = { .fd = fd, .events = POLLIN };
+                int           pr   = poll(&kept, 1, (int)idle);
+                char          peek;
+                if (pr == 0) {
+                    stub_write_u64(s, "serverclosed", stub_read_count(s, "serverclosed") + 1);
+                    break;
+                }
+                if (pr > 0 && recv(fd, &peek, 1, MSG_PEEK) <= 0) {
+                    stub_write_u64(s, "clientclosed", stub_read_count(s, "clientclosed") + 1);
+                    break;
+                }
+            }
+
             stub_req req;
             if (!stub_read_request(fd, &req, body, sizeof(body), pre == IT_STUB_SLOW ? 10000 : 0))
                 break;
@@ -2688,10 +2707,19 @@ static void stub_serve(it_stub *s, int lfd)
                              status, stub_reason(status), ctype, plen, payload);
             } else if (status == 204 || status == 304) {
                 /* Kept while a drop is armed, so that there is a kept
-                 * connection for it to happen to (it_stub_drop_kept). */
-                bool keep = s->mode == IT_STUB_HTTP && stub_read_count(s, "dropkept") > 0;
-                n = snprintf(resp, sizeof(resp), "HTTP/1.1 %d %s\r\n%sContent-Length: 0\r\n\r\n",
-                             status, stub_reason(status), keep ? "" : "Connection: close\r\n");
+                 * connection for it to happen to (it_stub_drop_kept), and
+                 * while the stub keeps connections as a server does
+                 * (it_stub_keep_conns). */
+                unsigned long kept_ms =
+                    s->mode == IT_STUB_HTTP ? stub_read_count(s, "keepconns") : 0;
+                bool keep =
+                    s->mode == IT_STUB_HTTP && (stub_read_count(s, "dropkept") > 0 || kept_ms);
+                char said[64] = "";
+                if (kept_ms && stub_read_count(s, "katimeout"))
+                    snprintf(said, sizeof(said), "Keep-Alive: timeout=%lu\r\n", kept_ms / 1000);
+                n = snprintf(resp, sizeof(resp),
+                             "HTTP/1.1 %d %s\r\n%s%sContent-Length: 0\r\n\r\n", status,
+                             stub_reason(status), keep ? "" : "Connection: close\r\n", said);
             } else if (stub_read_count(s, "cut") > 0) {
                 /* However it ends, the connection is done with. */
                 stub_cut_answer(fd, status, (it_cut)stub_read_count(s, "cut"));
@@ -2800,6 +2828,8 @@ static const struct {
     { "headerbytes", MODE(IT_STUB_HTTP) },
     { "cut", MODE(IT_STUB_HTTP) },
     { "dropkept", MODE(IT_STUB_HTTP) },
+    { "keepconns", MODE(IT_STUB_HTTP) },
+    { "katimeout", MODE(IT_STUB_HTTP) },
     { "keep", FAMILY | MODE(IT_STUB_PARALLEL) },
     { "delay", MODE(IT_STUB_PARALLEL) },
     { "firstms", MODE(IT_STUB_PARALLEL) },
@@ -2921,6 +2951,24 @@ unsigned it_stub_kept_dropped(const it_stub *s)
     return (unsigned)stub_read_count(s, "keptdropped");
 }
 
+void it_stub_keep_conns(it_stub *s, unsigned long idle_ms, bool say)
+{
+    stub_reads(s, "keepconns");
+    stub_reads(s, "katimeout");
+    stub_write_u64(s, "katimeout", say ? 1 : 0);
+    stub_write_u64(s, "keepconns", idle_ms);
+}
+
+unsigned it_stub_client_closed(const it_stub *s)
+{
+    return (unsigned)stub_read_count(s, "clientclosed");
+}
+
+unsigned it_stub_server_closed(const it_stub *s)
+{
+    return (unsigned)stub_read_count(s, "serverclosed");
+}
+
 void it_stub_max_body(it_stub *s, unsigned long long bytes, int status)
 {
     stub_reads(s, "maxbody");
@@ -2953,7 +3001,9 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
     for (const char *const *what = (const char *const[]){ "delay", "atonce", "needle", "counted",
                                                           "conns", "firstms", "keep", "kept",
                                                           "keptn", "reply", "dropkept",
-                                                          "keptdropped", nullptr };
+                                                          "keptdropped", "keepconns",
+                                                          "katimeout", "clientclosed",
+                                                          "serverclosed", nullptr };
          *what; what++) {
         char path[600];
         stub_file(s, *what, path, sizeof(path));

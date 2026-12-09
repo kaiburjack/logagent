@@ -623,6 +623,12 @@ static bool tls_start(conn *c)
     return true;
 }
 
+static void tls_notify(conn *c)
+{
+    if (c->tls_started && c->state == CONN_READY)
+        (void)mbedtls_ssl_close_notify(&c->ssl);
+}
+
 static void tls_stop(conn *c)
 {
     if (!c->tls_started)
@@ -702,6 +708,10 @@ static bool tls_start(conn *c)
     fail(c, "this build has no TLS support; cannot connect to %s over TLS", c->host);
     return false;
 }
+static void tls_notify(conn *c)
+{
+    (void)c;
+}
 static void tls_stop(conn *c)
 {
     (void)c;
@@ -776,6 +786,12 @@ static void now_ready(conn *c)
         if (c->addr_at < c->addr_count)
             dns_worked(e, &c->addrs[c->addr_at]);
     }
+}
+
+void conn_close_notify(conn *c)
+{
+    if (c)
+        tls_notify(c);
 }
 
 void conn_close(conn *c)

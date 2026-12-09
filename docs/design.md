@@ -79,13 +79,18 @@ the next attempt to the next, and the address last connected to is tried first. 
 `::1` and then `127.0.0.1` wherever IPv6 is configured, and a server bound to `0.0.0.0` refuses
 the first.
 
-A connection is kept between requests for as long as the server keeps it, and kept known to be
-alive: TCP keepalive probes it from 30 seconds of quiet, 10 seconds apart, so that a NAT or a
-load balancer that forgets quiet connections after minutes does not forget it, and one whose
-other end is gone is dropped within a minute, before a request is put on it. A request that
-loses a kept connection before any of an answer -- the server's idle timeout closing it as the
-request crossed -- goes again at once on a new one, counted as nothing; any other loss is the
-destination's, retried with backoff.
+A connection is kept between requests, and the agent is the side that ends it: one that has
+carried nothing for a sink's `idle_timeout` -- 30 seconds unless set, and shorter when an
+HTTP/1.1 server's `Keep-Alive` header says it keeps connections for less -- is closed by the
+agent, an HTTP/2 session with a GOAWAY first. Servers and the load balancers in front of them
+close idle connections on their own schedules, and a close of theirs can cross a request on the
+wire; closing first, below the usual schedules, keeps that from happening. A request in flight
+is quiet only while the server works on it, and TCP keepalive probes the connection from 30
+seconds of quiet, 10 seconds apart, so that a NAT or a load balancer that forgets quiet
+connections does not forget it, and one whose other end is gone is dropped within a minute. A
+request that loses a kept connection before any of an answer anyway -- a server whose idle
+timeout is shorter than the agent's and unannounced -- goes again at once on a new one, counted
+as nothing; any other loss is the destination's, retried with backoff.
 
 **Enrichment is an enhancement, never a dependency.** Pod labels come from a LIST and then a
 WATCH against the apiserver — one connection per node, not a poll per pod — or, on a cluster
