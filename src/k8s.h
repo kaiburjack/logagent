@@ -149,6 +149,11 @@ void k8s_pod_meta(k8s *k, pod_meta *out);
  * across a restart. nullptr when the instance feeds an external sink. */
 podcache *k8s_podcache(k8s *k);
 
+/* The annotation the cache keeps, changed (podcache_keep_annotation): the pods
+ * are listed again at once, so that those already held are stored by it too.
+ * True when it changed. */
+bool k8s_keep_annotation(k8s *k, const char *key);
+
 /* The resourceVersion this client's cache is whole up to: the watermark a
  * snapshot built from it is good to. Empty until the first list completes,
  * and unmoved while a relist is under way -- the version that list will

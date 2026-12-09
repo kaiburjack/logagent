@@ -148,6 +148,9 @@ struct k8s {
      * that goes on delivering events would put the shared one back at the
      * floor between two failed resyncs. */
     bool      resyncing;
+    /* A relist wanted at once, whatever the resync interval says: the pods
+     * held were stored in a way that has since changed. */
+    bool      relist_now;
     char      resync_from[32];
     unsigned  resync_attempt;
 
@@ -860,6 +863,17 @@ void k8s_pod_meta(k8s *k, pod_meta *out)
         *out = (pod_meta){ 0 };
 }
 
+bool k8s_keep_annotation(k8s *k, const char *key)
+{
+    if (!k->cache || !podcache_keep_annotation(k->cache, key))
+        return false;
+    /* Taken up by the next tick while watching. A list under way may have
+     * stored some pages by the annotation before; it ends in a watch, which
+     * lists again. */
+    k->relist_now = true;
+    return true;
+}
+
 podcache *k8s_podcache(k8s *k)
 {
     return k->cache;
@@ -903,7 +917,8 @@ uint64_t k8s_tick(k8s *k, uint64_t now_ms)
     case K8S_WATCHING:
         /* A periodic relist is cheap insurance: a watch that silently misses
          * an event leaves the cache wrong until something reconciles it. */
-        if (k->resync_ms && now_ms >= k->resync_at_ms) {
+        if ((k->resync_ms && now_ms >= k->resync_at_ms) || k->relist_now) {
+            k->relist_now = false;
             http_disconnect(k->http);
             k->resyncing = true;
             memcpy(k->resync_from, k->resource_version, sizeof(k->resync_from));

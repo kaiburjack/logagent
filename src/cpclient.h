@@ -130,6 +130,11 @@ bool cpclient_ready(const cpclient *cc);
  * reconciles them, as on any reconnect. Nothing happens when the names are
  * the ones it has. */
 void cpclient_set_sinks(cpclient *cc, const char *sinks);
+
+/* The annotation the cache keeps, changed (podcache_keep_annotation): a new
+ * subscription, made at once, has the control plane send every pod again,
+ * stored by it this time. True when it changed. */
+bool cpclient_keep_annotation(cpclient *cc, const char *key);
 /* The cache it fills, for main.c to write down and recall across a restart,
  * as k8s_podcache. */
 podcache *cpclient_podcache(cpclient *cc);

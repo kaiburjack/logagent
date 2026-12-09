@@ -468,15 +468,9 @@ void cpclient_pod_meta(cpclient *cc, pod_meta *out)
     podcache_pod_meta(cc->cache, out);
 }
 
-void cpclient_set_sinks(cpclient *cc, const char *sinks)
+/* A new subscription, at once: the control plane sends everything again. */
+static void subscribe_again(cpclient *cc)
 {
-    if (!sinks)
-        sinks = "";
-    if (strcmp(cc->sinks, sinks) == 0)
-        return;
-    str_copy(cc->sinks, sizeof(cc->sinks), sinks);
-    log_info("control plane: this agent's sinks are now \"%s\"; subscribing again to say so",
-             cc->sinks);
     if (cc->state != CP_STREAMING) {
         /* A subscription not yet made, or waiting out a backoff, will carry
          * them when it is made. */
@@ -489,6 +483,26 @@ void cpclient_set_sinks(cpclient *cc, const char *sinks)
     metric_set(cc->m_connected, 0);
     cc->synced_this_conn = false;
     cc->state            = CP_START;
+}
+
+void cpclient_set_sinks(cpclient *cc, const char *sinks)
+{
+    if (!sinks)
+        sinks = "";
+    if (strcmp(cc->sinks, sinks) == 0)
+        return;
+    str_copy(cc->sinks, sizeof(cc->sinks), sinks);
+    log_info("control plane: this agent's sinks are now \"%s\"; subscribing again to say so",
+             cc->sinks);
+    subscribe_again(cc);
+}
+
+bool cpclient_keep_annotation(cpclient *cc, const char *key)
+{
+    if (!podcache_keep_annotation(cc->cache, key))
+        return false;
+    subscribe_again(cc);
+    return true;
 }
 
 bool cpclient_ready(const cpclient *cc)

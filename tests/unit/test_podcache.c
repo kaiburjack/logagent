@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "memstat.h"
 #include "metrics.h"
 #include "podcache.h"
 #include "suites.h"
@@ -1017,9 +1018,70 @@ static void test_what_is_cut_is_chosen(void)
     metrics_reset();
 }
 
+/* The annotation kept first can be changed, and a pod stored again is kept by
+ * the new one: four short annotations stand ahead of "route", with room for
+ * four. Storing it again changes what the cache holds, so the generation
+ * moves and files resolve again. With no memory for the new name, the old one
+ * stays and nothing changes. */
+static void test_the_kept_annotation_can_change(void)
+{
+    podcache_config cfg = { .max_labels_per_pod = 4, .max_pods = 16,
+                            .keep_annotation = "logagent.dev/sinks" };
+    podcache       *pc  = podcache_new(&cfg);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+
+    arena a;
+    arena_init(&a, 8192);
+    static const char doc[] =
+        "{\"metadata\":{\"uid\":\"" UUID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","
+        "\"resourceVersion\":\"1\",\"annotations\":{\"a/1\":\"x\",\"a/2\":\"x\",\"a/3\":\"x\","
+        "\"a/4\":\"x\",\"route\":\"cheap\"}}}";
+    char *text = arena_calloc(&a, sizeof(doc));
+    memcpy(text, doc, sizeof(doc));
+    json_value *v = json_parse_object(&a, text, sizeof(doc) - 1);
+    CHECK(v != nullptr);
+
+    pod_identity id = id_of("prod", "api-0", UUID_A);
+    CHECK(podcache_put(pc, v));
+    CHECK(m.annotation(m.ud, &id, "route") == nullptr);
+    uint32_t g1 = m.generation(m.ud);
+
+    /* The same name, or none twice, is no change. */
+    CHECK(!podcache_keep_annotation(pc, "logagent.dev/sinks"));
+
+    if (memstat_can_fail()) {
+        uint64_t failed = memstat_failed();
+        memstat_fail_size(sizeof("route"));
+        CHECK(!podcache_keep_annotation(pc, "route"));
+        memstat_fail_size(0);
+        CHECK_U64(memstat_failed(), failed + 1);
+        CHECK(!podcache_keep_annotation(pc, "logagent.dev/sinks")); /* still the old one */
+    }
+
+    CHECK(podcache_keep_annotation(pc, "route"));
+    CHECK(!podcache_keep_annotation(pc, "route"));
+    /* Nothing held changes until the pod is stored again. */
+    CHECK_U64(m.generation(m.ud), g1);
+    CHECK(podcache_put(pc, v));
+    CHECK(m.generation(m.ud) != g1);
+    const char *route = m.annotation(m.ud, &id, "route");
+    CHECK_STR(route ? route : "", "cheap");
+
+    CHECK(podcache_keep_annotation(pc, ""));
+    CHECK(!podcache_keep_annotation(pc, nullptr));
+
+    arena_free(&a);
+    podcache_free(pc);
+}
+
 void suite_podcache(void)
 {
     test_run("podcache/what-is-cut-is-chosen", test_what_is_cut_is_chosen);
+    test_run("podcache/the-kept-annotation-can-change", test_the_kept_annotation_can_change);
     test_run("podcache/not-yet-is-not-no", test_not_yet_is_not_no);
     test_run("podcache/embedded-nul-cannot-shift-the-blob",
              test_embedded_nul_cannot_shift_the_blob);

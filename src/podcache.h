@@ -231,6 +231,14 @@ typedef void (*podcache_observer_fn)(void *ud, podcache_op op, const pod_entry *
 
 void podcache_set_observer(podcache *pc, podcache_observer_fn fn, void *ud);
 
+/* The annotation a pod with more than fit keeps before any other
+ * (podcache_config.keep_annotation), changed: nullptr or "" for none. A pod
+ * already held keeps what it was stored with until it is read again, which
+ * whoever changes this asks for. True when it changed; false when it is the
+ * one there was, or there is no memory for the new one, which leaves the
+ * old in place. */
+bool podcache_keep_annotation(podcache *pc, const char *key);
+
 
 /* The pods scheduled to one node, as a chain walked through next_by_node.
  * nullptr when the node has none, or when this cache does not track nodes. */

@@ -615,7 +615,9 @@ warning says so. A misspelt annotation must not switch a workload's logs off.
 
 Set `enrich.sink_annotation` to something else to change the key, and to the
 empty string to turn the mechanism off entirely on a cluster where that
-delegation is not wanted.
+delegation is not wanted. A reload that changes the key has every pod read
+again -- listed, or sent again by the control plane -- so that the new key is
+the annotation a pod keeps before any other.
 
 ## Sinks
 

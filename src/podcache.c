@@ -801,6 +801,25 @@ void podcache_pod_meta(podcache *pc, pod_meta *out)
     out->ud         = pc;
 }
 
+bool podcache_keep_annotation(podcache *pc, const char *key)
+{
+    if (!key || !*key)
+        key = nullptr;
+    if (key ? pc->keep_annotation && strcmp(key, pc->keep_annotation) == 0
+            : !pc->keep_annotation)
+        return false;
+    char *copy = nullptr;
+    if (key && !(copy = strdup(key))) {
+        log_warn("pod metadata: no memory to keep the annotation %s; a pod with more than fit "
+                 "keeps %s",
+                 key, pc->keep_annotation ? pc->keep_annotation : "none in particular");
+        return false;
+    }
+    free(pc->keep_annotation);
+    pc->keep_annotation = copy;
+    return true;
+}
+
 void podcache_set_observer(podcache *pc, podcache_observer_fn fn, void *ud)
 {
     pc->observer    = fn;

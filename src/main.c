@@ -471,6 +471,14 @@ static void reload_config(agent *a)
         sink_names(next, names, sizeof(names));
         cpclient_set_sinks(a->cpc, names);
     }
+    /* A pod with more annotations than fit keeps the one that names its sinks
+     * before any other, and that is now this one: the pods held are read
+     * again to be stored keeping it, or a pod that names its sinks by it but
+     * had it cut is routed as if it named none. */
+    if (a->k8s)
+        (void)k8s_keep_annotation(a->k8s, next->enrich.sink_annotation);
+    else if (a->cpc)
+        (void)cpclient_keep_annotation(a->cpc, next->enrich.sink_annotation);
 
     plan_free(&plan);
     config_free(old);
