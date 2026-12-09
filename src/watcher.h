@@ -103,8 +103,9 @@ typedef struct {
      * stderr, and any sink writing to a local file. A log file that is also
      * one of these feeds itself: every record written lands back in the file
      * being read. They are compared by device and inode, so it does not matter
-     * how the redirection was set up. */
-    int      self_fds[8];
+     * how the redirection was set up. Room for stdout and stderr and every
+     * sink. */
+    int      self_fds[2 + ROUTE_MAX_SINKS];
     unsigned self_fd_count;
 } watcher_config;
 

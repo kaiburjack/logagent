@@ -2367,6 +2367,45 @@ static void scenario_does_not_tail_its_own_output(void)
     env_done(&e);
 }
 
+/* Every sink that writes a file is kept off what the agent reads, however
+ * many there are -- the eighth as much as the first. */
+static void scenario_does_not_tail_the_output_of_its_eighth_sink(void)
+{
+    env e;
+    env_init(&e);
+
+    char *log  = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+    char *self = it_make_container_dir(e.root, "prod", "agent", UID_B, "logagent", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: s1, type: stdout, path: \"%s\" }\n"
+               "  - { name: s2, type: stdout, path: \"%s/s2.ndjson\" }\n"
+               "  - { name: s3, type: stdout, path: \"%s/s3.ndjson\" }\n"
+               "  - { name: s4, type: stdout, path: \"%s/s4.ndjson\" }\n"
+               "  - { name: s5, type: stdout, path: \"%s/s5.ndjson\" }\n"
+               "  - { name: s6, type: stdout, path: \"%s/s6.ndjson\" }\n"
+               "  - { name: s7, type: stdout, path: \"%s/s7.ndjson\" }\n"
+               "  - { name: s8, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [s1, s2, s3, s4, s5, s6, s7, s8] }\n",
+               e.out, e.root, e.root, e.root, e.root, e.root, e.root, self);
+    env_start_config(&e);
+
+    append_numbered(log, "real", 1, 3);
+    CHECK(it_wait_lines(self, 3, 6000));
+    /* Give any feedback loop plenty of time to run away. */
+    it_wait_settled(self, 1000, 5000);
+    CHECK_U64(it_count_lines(self), 3);
+    CHECK_U64(it_count_lines(e.out), 3);
+
+    env_stop(&e);
+    free(log);
+    free(self);
+    env_done(&e);
+}
+
 /* -c on a file that does not parse must fail loudly at startup rather than
  * silently running on defaults. */
 static void scenario_bad_config_refuses_to_start(void)
@@ -25422,6 +25461,8 @@ int main(int argc, char **argv)
     test_run("without a directory it can write its positions in, the agent stops at once",
              scenario_no_directory_for_the_positions);
     test_run("does not tail its own output", scenario_does_not_tail_its_own_output);
+    test_run("does not tail the output of its eighth sink",
+             scenario_does_not_tail_the_output_of_its_eighth_sink);
     test_run("bad config refuses to start", scenario_bad_config_refuses_to_start);
     test_run("metadata filter defers files", scenario_metadata_filter_defers);
     test_run("config check accepts a good config",
