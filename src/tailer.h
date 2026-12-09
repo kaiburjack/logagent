@@ -194,7 +194,8 @@ void tailer_rest(tailer *t);
  * a tail it had already delivered, or one started at its end -- is no cut,
  * and what follows it is read. And a line with no time of its own takes the
  * time of the line before it, which that run knew and a fresh source does
- * not: both are read back from the bytes before the position. */
+ * not: both are read back from the bytes before the position, and so are
+ * the bytes the next read finds again there (source.guard). */
 void tailer_resume(source *src, bool recorded);
 
 /* Reads and emits from one source, consuming at most `budget` bytes of file.

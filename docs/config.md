@@ -2687,7 +2687,11 @@ sides, it says the file is the one recorded whatever its device is called now, a
 is written back under the new number. Without a birth, another device is another file.
 
 **The cost is on the other side of the same rule.** A log truncated in place *while the agent is
-running* is noticed as it happens and read again from the start — `logagent_file_truncations_total`.
+running* is noticed at the next read and read again from the start — `logagent_file_truncations_total`.
+Its size is not what says so: written past the old position again before that read, which a
+sink holding the agent back gives all the time it needs, the file is only longer. Every read
+starts 32 bytes early and finds again the bytes it last read there, or the file is one that was
+cut and written again.
 One truncated in place while the agent is *down* cannot be told apart from one that lost its
 tail, and is resumed at the end of what is there: whatever was written between the truncation
 and the first scan is not collected. That loss is bounded by one file's length, where a replay

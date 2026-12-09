@@ -67,6 +67,10 @@ static constexpr int SOURCE_DESCRIBE_MAX = 320;
  * where they cost nothing, and stay off the metrics unless somebody asks. */
 static constexpr int SOURCE_LABEL_COUNT = 4;
 
+/* How many of the bytes before the read position a read finds again; see
+ * source.guard. */
+static constexpr unsigned SOURCE_GUARD = 32;
+
 extern const char *const SOURCE_LABEL_KEYS[SOURCE_LABEL_COUNT];
 
 
@@ -236,6 +240,13 @@ struct source {
     /* io state */
     int      fd;
     uint64_t read_offset;
+    /* The last guard_len bytes read, which end at read_offset; 0 where they
+     * are not known. Every read starts that much early and finds them
+     * again, or the file was cut short in place -- and maybe written past
+     * the position again since, which its size cannot say -- and is read
+     * from its start. */
+    uint8_t  guard[SOURCE_GUARD];
+    uint8_t  guard_len;
     bool     maybe_more; /* inotify or a short read says there may be more */
     bool     retired;    /* path no longer resolves here: drain, then close */
     bool     eof;        /* drained to end of file */

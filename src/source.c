@@ -509,10 +509,10 @@ void source_rest(source *src)
 
 void source_seek(source *src, uint64_t offset)
 {
-    if (src->fd >= 0 && lseek(src->fd, (off_t)offset, SEEK_SET) < 0)
-        log_error("lseek(%s, %llu) failed", src->path, (unsigned long long)offset);
-
+    /* Reads say where they read from: the descriptor's own position is
+     * not used. */
     src->read_offset = offset;
+    src->guard_len   = 0;
     src->safe_offset = offset;
     src->eof         = false;
     src->maybe_more  = true;

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include "log.h"
@@ -584,6 +585,9 @@ void tailer_resume(source *src, bool recorded)
 
     if (recorded && back[want - 1] != '\n')
         src->skipping = true;
+    size_t g = LA_MIN(want, (size_t)SOURCE_GUARD);
+    memcpy(src->guard, back + want - g, g);
+    src->guard_len = (uint8_t)g;
 
     /* The nearest line before the position with a time on it: the one the
      * position is inside, or the one it ends, and back from there. A line
@@ -843,9 +847,33 @@ static void unread(source *src, size_t k)
 {
     if (k == 0)
         return;
-    if (lseek(src->fd, -(off_t)k, SEEK_CUR) < 0)
-        log_error("lseek rollback failed on %s: %s", src->path, strerror(errno));
     src->read_offset -= k;
+    src->guard_len = 0; /* what ends there now was not kept */
+}
+
+/* The guard after `n` more bytes were read: the last of what it held, then
+ * those. */
+static void guard_after(source *src, const char *read, size_t n)
+{
+    if (n >= SOURCE_GUARD) {
+        memcpy(src->guard, read + n - SOURCE_GUARD, SOURCE_GUARD);
+        src->guard_len = SOURCE_GUARD;
+        return;
+    }
+    size_t keep = LA_MIN((size_t)src->guard_len, SOURCE_GUARD - n);
+    memmove(src->guard, src->guard + src->guard_len - keep, keep);
+    memcpy(src->guard + keep, read, n);
+    src->guard_len = (uint8_t)(keep + n);
+}
+
+/* What was read is no longer in the file: it was cut short in place, and
+ * what is there now, if anything, is read from its start. Everything
+ * buffered belongs to content that no longer exists. */
+static void restart_cut_file(tailer *t, source *src)
+{
+    log_info("file truncated, restarting from the beginning: %s", src->path);
+    metric_inc(tm(t, src, TM_FILE_TRUNCATIONS));
+    source_seek(src, 0);
 }
 
 /* Called when read(2) reports end of file: the only place where a shrinking
@@ -859,13 +887,8 @@ static void handle_eof(tailer *t, source *src)
     if (fstat(src->fd, &st) != 0)
         return;
 
-    if ((uint64_t)st.st_size < src->read_offset) {
-        /* Someone truncated the file in place. Everything buffered belongs to
-         * content that no longer exists. */
-        log_info("file truncated, restarting from the beginning: %s", src->path);
-        metric_inc(tm(t, src, TM_FILE_TRUNCATIONS));
-        source_seek(src, 0);
-    }
+    if ((uint64_t)st.st_size < src->read_offset)
+        restart_cut_file(t, src);
 }
 
 size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
@@ -956,11 +979,23 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
             return consumed;
         }
 
+        /* From a little before the position, for the bytes that were read
+         * there: a file cut short in place and written again past the
+         * position before this read is longer than the position, as if it
+         * had only grown, and is told apart by what it holds. */
+        size_t       g = src->guard_len;
+        uint8_t      seen[SOURCE_GUARD];
+        struct iovec iov[2] = { { seen, g }, { t->chunk, want } };
         phase_switch(PHASE_READ);
-        ssize_t n   = read(src->fd, t->chunk, want);
+        ssize_t got = preadv(src->fd, g ? iov : iov + 1, g ? 2 : 1, (off_t)(src->read_offset - g));
         int     err = errno;
         phase_switch(PHASE_WATCHER);
         errno = err;
+        if (got >= 0 && ((size_t)got < g || memcmp(seen, src->guard, g) != 0)) {
+            restart_cut_file(t, src);
+            continue;
+        }
+        ssize_t n = got < 0 ? got : got - (ssize_t)g;
 
         if (n < 0) {
             if (errno == EINTR)
@@ -1013,8 +1048,6 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
                 /* Out of memory: leave the read offset alone so these bytes
                  * are read again once there is room. */
                 log_error("out of memory buffering %s", src->path);
-                if (lseek(src->fd, -(off_t)n, SEEK_CUR) < 0)
-                    log_error("lseek rollback failed on %s: %s", src->path, strerror(errno));
                 src->maybe_more = false;
                 return consumed;
             }
@@ -1022,6 +1055,7 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
 
         uint64_t at = src->read_offset; /* of the chunk's first byte */
         src->eof    = false;
+        guard_after(src, t->chunk, (size_t)n);
         consumed += (size_t)n;
         metric_add(tm(t, src, TM_BYTES), (uint64_t)n);
 

@@ -725,6 +725,52 @@ out:
     env_done(&e);
 }
 
+/* The same, when the file has been written past where the agent was reading
+ * before it reads again -- a writer faster than one read, or an agent held
+ * back by a sink, which is when somebody clearing a node's disk does it. Its
+ * size never says so: by the time anyone looks it is longer than the
+ * position again. What was read before the position is no longer there,
+ * which does. Read on from the old position, the new lines before it were
+ * never read, and the first one after it was torn in two. */
+static void scenario_truncated_and_regrown_between_reads(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    env_start(&e, "end");
+
+    append_numbered(p, "old", 1, 5);
+    if (!expect_lines(&e, 5, 8000))
+        goto out;
+
+    /* Nothing is read in between: the agent is stopped. */
+    CHECK(kill(e.proc.pid, SIGSTOP) == 0);
+    CHECK(it_truncate(p, 0) == 0);
+    append_numbered(p, "fresh", 1, 12); /* longer than the five were */
+    CHECK(kill(e.proc.pid, SIGCONT) == 0);
+
+    if (expect_lines(&e, 17, 8000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 17);
+        for (int i = 1; i <= 12; i++) {
+            char msg[32];
+            snprintf(msg, sizeof(msg), "fresh-%d", i);
+            CHECK_U64(count_message(&l, msg), 1);
+        }
+        CHECK_U64(count_message(&l, "old-1"), 1); /* not replayed */
+        it_free_lines(&l);
+    }
+    unsigned long long cut = 0;
+    CHECK(it_metric(e.port, "logagent_file_truncations_total", &cut));
+    CHECK_U64(cut, 1);
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
 static void scenario_unlinked_file_is_drained(void)
 {
     env e;
@@ -23631,6 +23677,7 @@ int main(int argc, char **argv)
     test_run("stdout sink flush failure", scenario_stdout_sink_flush_failure);
     test_run("reload off flushes an open group", scenario_reload_off_flushes_an_open_group);
     test_run("truncation", scenario_truncation);
+    test_run("truncated and regrown between reads", scenario_truncated_and_regrown_between_reads);
     test_run("unlinked file is drained", scenario_unlinked_file_is_drained);
     test_run("clean restart resumes exactly", scenario_clean_restart_resumes_exactly);
     test_run("crash restart loses nothing", scenario_crash_restart_loses_nothing);
