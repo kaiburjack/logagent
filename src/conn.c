@@ -491,6 +491,30 @@ psa_status_t __wrap_mbedtls_psa_aead_encrypt(const psa_key_attributes_t *attribu
 /* NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,misc-use-internal-linkage) */
 #endif /* LOGAGENT_WRAP_AEAD */
 
+/* A bundle mbedTLS could read some certificates of and not others -- a
+ * system bundle holding one in a form or an algorithm this build does not
+ * take. What it read is trusted, as every TLS library treats such a bundle;
+ * turned down whole, it was a sink that could not connect for as long as the
+ * file said what it said. Said once for each bundle, since every connection
+ * reads it again. */
+static void ca_partly_read(const conn *c, unsigned failed)
+{
+    static char    *said[16];
+    static unsigned said_n;
+    const char     *what = c->ca_file ? c->ca_file : "the built-in trust anchors";
+    for (unsigned i = 0; i < said_n; i++)
+        if (strcmp(said[i], what) == 0)
+            return;
+    if (said_n < _Countof(said) && (said[said_n] = strdup(what)) != nullptr)
+        said_n++;
+    unsigned read = 0;
+    for (const mbedtls_x509_crt *x = &c->ca; x && x->version != 0; x = x->next)
+        read++;
+    log_warn("conn: %u certificate(s) in %s cannot be read and are left out; the %u read are "
+             "trusted",
+             failed, what, read);
+}
+
 /* mbedTLS calls these instead of touching the socket, which is the whole
  * trick: a would-block from the kernel becomes WANT_READ/WANT_WRITE, and the
  * TLS state machine suspends itself instead of spinning. */
@@ -566,10 +590,12 @@ static bool tls_start(conn *c)
                  c->host);
             return false;
         }
-        if (ret != 0) {
+        if (ret < 0) {
             fail(c, "cannot load CA certificates: %s", tls_strerror(ret));
             return false;
         }
+        if (ret > 0)
+            ca_partly_read(c, (unsigned)ret);
         mbedtls_ssl_conf_authmode(&c->ssl_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
         mbedtls_ssl_conf_ca_chain(&c->ssl_conf, &c->ca, nullptr);
     }

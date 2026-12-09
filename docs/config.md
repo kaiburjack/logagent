@@ -931,6 +931,10 @@ sinks:
     ca_file: /etc/ssl/certs/ca.pem
 ```
 
+The file may hold any number of certificates, a whole system bundle among
+them. One the library cannot read -- in an algorithm or a form this build does
+not take -- is left out and said once in the log, and the rest are trusted.
+
 `insecure: true` skips verification. It exists for a self-signed test server
 and says what it is in the log every time the agent starts.
 
