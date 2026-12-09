@@ -12424,6 +12424,11 @@ static void scenario_override_can_be_cleared(void)
     CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
 
     write_lines(drop, 1, "dropped while the rule stands");
+    /* Dropped before the rule goes, and seen to be: a record is routed by
+     * the rules in force when it is read, and a line written under the rule
+     * and read after the clear is shipped, as it should be. */
+    CHECK(it_wait_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", 1,
+                         8000));
 
     int   status = 0;
     char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides", "", &status);
