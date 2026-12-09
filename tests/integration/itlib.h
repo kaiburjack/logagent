@@ -233,7 +233,8 @@ unsigned it_stub_tokens_issued(const it_stub *s);
  * events served after it. Both may be changed while the stub is running. */
 /* What a response carries, for a case that cares about the body coming back
  * -- a Cloud Logging partialSuccess report is a 200 whose body is the whole
- * point. Unset means the stub's own placeholder.
+ * point. Unset means the stub's own placeholder. In gRPC mode it is the
+ * response message, framed by the stub; unset, the message is empty.
  *
  * "reply", not "body": stub.body is where the stub records the *request* it
  * received, for it_stub_last_body. */
@@ -245,7 +246,8 @@ void it_stub_set_reply(const it_stub *s, const char *json);
 void it_stub_bulk_rule(const it_stub *s, int status, const char *type, const char *needle);
 
 /* A response body of this many bytes and no particular content, for a case
- * about an answer longer than its reader will take. 0 for the usual reply. */
+ * about an answer longer than its reader will take; in gRPC mode, the
+ * response message. 0 for the usual reply. */
 void it_stub_reply_bytes(const it_stub *s, unsigned long long n);
 
 void it_stub_set_pods(const it_stub *s, const char *json);

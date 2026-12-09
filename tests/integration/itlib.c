@@ -1232,6 +1232,23 @@ typedef struct {
      * it has to be given it. */
     unsigned char flag;
     bool          have_flag;
+    /* The response message still to send, for a scenario that asked for a
+     * long one (it_stub_reply_bytes): its prefix first, then filler. */
+    unsigned long long reply_left;
+    bool               reply_prefixed;
+    /* Or the message a scenario set (it_stub_set_reply), prefix and all, and
+     * how much of it has gone. */
+    const uint8_t *reply;
+    size_t         reply_len, reply_off;
+    /* The answer's trailers, which end its stream: sent from the read
+     * callback that ends the message (grpc_end_message), because submitted
+     * ahead of it nghttp2 sends them first, and the stream ends with no
+     * message at all. The values they point to live here, or in
+     * grpc_answer's static details buffer. */
+    nghttp2_nv trailers[5];
+    size_t     trailer_count;
+    char       code_text[16];
+    char       pushback[64];
 } grpc_conn;
 
 static int grpc_on_header(nghttp2_session *sess, const nghttp2_frame *frame,
@@ -1267,25 +1284,55 @@ static int stub_grpc_pad(const it_stub *s)
     return n ? atoi(text) : 0;
 }
 
+/* EOF but not END_STREAM: the trailers end the stream, and they go now,
+ * behind the message. */
+static void grpc_end_message(nghttp2_session *sess, int32_t stream_id, grpc_conn *gc,
+                             uint32_t *data_flags)
+{
+    *data_flags |= NGHTTP2_DATA_FLAG_EOF | NGHTTP2_DATA_FLAG_NO_END_STREAM;
+    nghttp2_submit_trailer(sess, stream_id, gc->trailers, gc->trailer_count);
+}
+
 static nghttp2_ssize grpc_body_read(nghttp2_session *sess, int32_t stream_id, uint8_t *out,
                                     size_t length, uint32_t *data_flags,
                                     nghttp2_data_source *source, void *ud)
 {
-    (void)sess;
-    (void)stream_id;
-    (void)source;
     (void)ud;
 
-    /* One WriteLogEntriesResponse, which has no fields: five bytes of frame
-     * header and a zero-length message. */
-    static const uint8_t EMPTY[5] = { 0, 0, 0, 0, 0 };
-    if (length < sizeof(EMPTY))
-        return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-    memcpy(out, EMPTY, sizeof(EMPTY));
-    /* EOF but not END_STREAM: the trailers still have to follow, and the
-     * stream ends with them. */
-    *data_flags |= NGHTTP2_DATA_FLAG_EOF | NGHTTP2_DATA_FLAG_NO_END_STREAM;
-    return (nghttp2_ssize)sizeof(EMPTY);
+    /* A message of the length a scenario asked for and no content to speak
+     * of, for a case about an answer longer than its reader will take. */
+    grpc_conn *gc = source->ptr;
+    if ((gc->reply_left || !gc->reply_prefixed) && stub_read_count(gc->s, "replybytes")) {
+        size_t n = 0;
+        if (!gc->reply_prefixed) {
+            if (length < 5)
+                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            unsigned long long want = stub_read_count(gc->s, "replybytes");
+            out[0] = 0;
+            out[1] = (uint8_t)(want >> 24);
+            out[2] = (uint8_t)(want >> 16);
+            out[3] = (uint8_t)(want >> 8);
+            out[4] = (uint8_t)want;
+            gc->reply_prefixed = true;
+            gc->reply_left     = want;
+            n                  = 5;
+        }
+        size_t put = length - n < gc->reply_left ? length - n : (size_t)gc->reply_left;
+        memset(out + n, 'x', put);
+        gc->reply_left -= put;
+        if (gc->reply_left == 0)
+            grpc_end_message(sess, stream_id, gc, data_flags);
+        return (nghttp2_ssize)(n + put);
+    }
+
+    /* The message the scenario set, or one WriteLogEntriesResponse, which has
+     * no fields: five bytes of frame header and a zero-length message. */
+    size_t put = gc->reply_len - gc->reply_off < length ? gc->reply_len - gc->reply_off : length;
+    memcpy(out, gc->reply + gc->reply_off, put);
+    gc->reply_off += put;
+    if (gc->reply_off == gc->reply_len)
+        grpc_end_message(sess, stream_id, gc, data_flags);
+    return (nghttp2_ssize)put;
 }
 
 /* Standard base64 with padding, for grpc-status-details-bin. */
@@ -1359,8 +1406,8 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
 
     char http_status[8];
     snprintf(http_status, sizeof(http_status), "%d", http == 0 ? 200 : http);
-    char code_text[16];
-    snprintf(code_text, sizeof(code_text), "%d", code);
+    char *code_text = gc->code_text;
+    snprintf(code_text, sizeof(gc->code_text), "%d", code);
 
     /* As much as one header value may be: 64 KB of base64. */
     static char          details[64 * 1024];
@@ -1378,8 +1425,9 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         return;
     }
 
-    char   pushback[64] = "";
-    size_t pn           = stub_read_file(gc->s, "pushback", pushback, sizeof(pushback));
+    char *pushback = gc->pushback;
+    pushback[0]    = '\0';
+    size_t pn      = stub_read_file(gc->s, "pushback", pushback, sizeof(gc->pushback));
     while (pn > 0 && (pushback[pn - 1] == '\n' || pushback[pn - 1] == '\r'))
         pushback[--pn] = '\0';
 
@@ -1420,15 +1468,9 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         snprintf(pad_names[i], sizeof(pad_names[i]), "x-filler-%03d", i);
         head[nh] = (nghttp2_nv)GRPC_NV(pad_names[i], "y");
     }
-    const nghttp2_data_provider2 prd = { .source = { .ptr = nullptr },
-                                         .read_callback = grpc_body_read };
-    nghttp2_submit_response2(sess, stream_id, head, nh, &prd);
-
-    nghttp2_nv trailers[5] = {
-        GRPC_NV("grpc-status", code_text),
-    };
-    if (code < 0)
-        trailers[0] = (nghttp2_nv)GRPC_NV("x-status", "none was sent");
+    nghttp2_nv *trailers = gc->trailers;
+    trailers[0]          = code < 0 ? (nghttp2_nv)GRPC_NV("x-status", "none was sent")
+                                    : (nghttp2_nv)GRPC_NV("grpc-status", code_text);
     size_t nt = 1;
     if (code > 0)
         trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-message", "the stub said so");
@@ -1436,7 +1478,23 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-status-details-bin", details);
     if (pushback[0])
         trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-retry-pushback-ms", pushback);
-    nghttp2_submit_trailer(sess, stream_id, trailers, nt);
+    gc->trailer_count = nt;
+
+    /* The message, framed: what a scenario set, or nothing at all. */
+    static uint8_t message[5 + 64 * 1024];
+    size_t mlen = stub_read_file(gc->s, "reply", (char *)message + 5, sizeof(message) - 5);
+    message[0]  = 0;
+    message[1]  = (uint8_t)(mlen >> 24);
+    message[2]  = (uint8_t)(mlen >> 16);
+    message[3]  = (uint8_t)(mlen >> 8);
+    message[4]  = (uint8_t)mlen;
+    gc->reply          = message;
+    gc->reply_len      = 5 + mlen;
+    gc->reply_off      = 0;
+    gc->reply_left     = 0;
+    gc->reply_prefixed = false;
+    const nghttp2_data_provider2 prd = { .source = { .ptr = gc }, .read_callback = grpc_body_read };
+    nghttp2_submit_response2(sess, stream_id, head, nh, &prd);
 }
 
 static int grpc_on_data(nghttp2_session *sess, uint8_t flags, int32_t stream_id,

@@ -20334,6 +20334,57 @@ static void scenario_otlp_partial_success(void)
     free(log);
 }
 
+/* The same over gRPC, where the partial success is the response message: it
+ * arrives between the headers and the trailers that say OK, and reading it is
+ * the only way the refused records are counted rather than taken for sent. */
+static void scenario_otlp_grpc_partial_success(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = g_next_port++;
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
+
+    /* ExportLogsServiceResponse{ partial_success{ rejected=2, msg } }. */
+    static const char MSG[] = "two were refused";
+    char              reply[64];
+    size_t            n     = 0;
+    reply[n++]              = 0x0a;
+    reply[n++]              = (char)(2 + 2 + sizeof(MSG) - 1);
+    reply[n++]              = 0x08;
+    reply[n++]              = 0x02;
+    reply[n++]              = 0x12;
+    reply[n++]              = (char)(sizeof(MSG) - 1);
+    memcpy(reply + n, MSG, sizeof(MSG) - 1);
+    n += sizeof(MSG) - 1;
+    reply[n] = '\0';
+    it_stub_set_reply(&stub, reply);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n    compression: none\n");
+    env_start_config(&e);
+
+    write_lines(log, 5, "partly refused");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\",reason=\"rejected\"}", 2,
+                         15000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_otlp_records_rejected_total{sink=\"otlp\"}", 2,
+                         10000));
+    CHECK(agent_said(&e, "refused 2 of 5", "two were refused"));
+    unsigned long long retries = 1;
+    CHECK(it_metric(e.port, "logagent_otlp_retries_total{sink=\"otlp\"}", &retries));
+    CHECK_U64(retries, 0);
+    CHECK_U64(it_stub_requests(&stub), 1);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* The OTLP specification names four retryable codes and calls the rest
  * permanent -- 400 in particular, which will not become parseable. */
 static void scenario_otlp_status_policy(void)
@@ -23195,6 +23246,7 @@ int main(int argc, char **argv)
     test_run("otlp over grpc plain", scenario_otlp_grpc_plain);
     test_run("otlp over grpc headers", scenario_otlp_grpc_headers);
     test_run("otlp over grpc status policy", scenario_otlp_grpc_status_policy);
+    test_run("otlp over grpc counts a partial success", scenario_otlp_grpc_partial_success);
     test_run("otlp over grpc holds a batch that got no status",
              scenario_otlp_grpc_holds_a_batch_that_got_no_status);
     test_run("otlp over grpc holds unauthenticated with literal headers",
