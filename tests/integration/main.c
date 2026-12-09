@@ -8228,20 +8228,23 @@ static void scenario_gcp_settles_an_answer_too_long_to_read(void)
     CHECK(it_stub_requests(&g.api) == 1);
     CHECK(agent_said(&e, "too long to read", "HTTP 400"));
 
-    /* And a 200 as long. It took the request; what made the answer that
-     * long is the list of what it refused, so it named nearly all -- and
-     * sent again, the rest would be written twice. (Said in the counts: a
-     * refusal is said in full once a minute, and the minute is the 400's.) */
+    /* And a 200 as long. It took the request -- under partialSuccess a
+     * refusal comes back with a refused entry's status, never a 2xx -- and
+     * sent again, what it took would be written twice: written, once. */
     it_stub_respond(&g.api, 200);
-    write_lines_at_once(log, 3, "taken in part, at length");
-    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"rejected\"}", 6,
-                         10000));
+    write_lines_at_once(log, 3, "taken, at length");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3, 10000));
     it_sleep_ms(600);
     CHECK(it_stub_requests(&g.api) == 2);
+    unsigned long long refused = 0;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"rejected\"}",
+                    &refused));
+    CHECK_U64(refused, 3);
+    CHECK(agent_said(&e, "too long to read", "counted as written"));
 
     it_stub_reply_bytes(&g.api, 0);
     write_lines_at_once(log, 2, "and after it");
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 5, 10000));
 
     env_stop(&e);
     gcp_stubs_stop(&g);

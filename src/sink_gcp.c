@@ -2406,7 +2406,16 @@ static void gcp_done(void *ud, const http_response *r)
     gcp_sink *gs  = ud;
     uint64_t  now = now_mono_ms();
 
-    if (r->ok && r->status >= 200 && r->status < 300) {
+    /* A 2xx too long to read took the request: under partialSuccess a
+     * refusal comes back with the status of an entry it refused, never a 2xx
+     * (see below), and sent again what was taken would be written twice. */
+    bool taken_unread = !r->ok && r->oversize && r->status >= 200 && r->status < 300;
+    if (taken_unread)
+        log_warn("sink %s: Cloud Logging took %u entr(ies) with HTTP %d and an answer too long "
+                 "to read; all are counted as written",
+                 gs->base.name, gs->enc_count, r->status);
+
+    if ((r->ok || taken_unread) && r->status >= 200 && r->status < 300) {
         /* With partialSuccess the server answers 200 and describes what it
          * refused. Those entries are gone -- they would be refused again -- so
          * the only useful thing is to say so, and to say it in the place that
@@ -2414,7 +2423,7 @@ static void gcp_done(void *ud, const http_response *r)
          * a delivery that did not happen, and "dropped" is the number an
          * operator looks at to decide whether anything was lost. */
         uint32_t refused = 0;
-        if (r->body_len > 2 && body_mentions(r, "error")) {
+        if (!taken_unread && r->body_len > 2 && body_mentions(r, "error")) {
             refused = partial_failures(r);
             if (refused > gs->enc_count)
                 refused = gs->enc_count;
@@ -2491,13 +2500,11 @@ static void gcp_done(void *ud, const http_response *r)
     }
 
     bool permanent = r->ok && status_is_final(r->status);
-    /* An answer too long to read is still an answer. What it lost is which
+    /* A refusal too long to read is still a refusal. What it lost is which
      * entries were refused: the list of them is what made it that long, so
-     * it named nearly all. A final status says the batch would be refused
-     * again; a 2xx, that the request was taken, and sent again the entries
-     * it did take would be written twice. Either way it is settled. */
-    bool unread = !r->ok && r->oversize &&
-                  (status_is_final(r->status) || (r->status >= 200 && r->status < 300));
+     * it named nearly all, and sent again the batch would be refused again.
+     * It is settled as refused. */
+    bool unread = !r->ok && r->oversize && status_is_final(r->status);
 
     if (permanent || unread) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
