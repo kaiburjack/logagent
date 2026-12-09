@@ -71,7 +71,19 @@ valgrind --error-exitcode=99 --leak-check=full --show-leak-kinds=all \
          "$BIN" -c $R/config.yaml -p $R/positions -a 127.0.0.1:$PORT -l info \
          >$R/agent.out 2>$R/agent.err &
 VG=$!
-sleep 6
+# Up when its telemetry answers, which comes after the agent has taken over
+# its signals: a SIGHUP before that would end it rather than reload it, and
+# how long valgrind takes to get it there depends on the machine.
+i=0
+until curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; do
+  i=$((i + 1))
+  if [ $i -ge 600 ]; then
+    echo "leakdrill: the agent did not answer on 127.0.0.1:$PORT within a minute"
+    break
+  fi
+  sleep 0.1
+done
+sleep 2
 
 step() { # description filters routes
   printf '  %s\n' "$1"

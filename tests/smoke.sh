@@ -105,15 +105,32 @@ done
 for p in $burst; do wait "$p" 2>/dev/null || true; done
 check "still serving after burst" "$(curl -s "http://$ADDR/healthz")" "ok"
 
+# What a signal sets off happens on the agent's next pass, after kill has
+# returned: the series is polled for, five seconds at most, not slept for.
+wait_series() {
+    i=0
+    while [ $i -lt 100 ]; do
+        if curl -s "http://$ADDR/metrics" | grep -qE "^$1\{[^}]*$2[^}]*\} $3\$"; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 0.05
+    done
+    return 1
+}
+
 kill -HUP $pid
-sleep 0.3
+wait_series logagent_config_reloads_total 'outcome="applied"' 1 || true
 contains "SIGHUP logged" "$(cat /tmp/logagent-smoke.log)" "SIGHUP"
 check "alive after SIGHUP" "$(curl -s "http://$ADDR/healthz")" "ok"
 series "reload applied" "$(curl -s "http://$ADDR/metrics")" \
     logagent_config_reloads_total 'outcome="applied"' 1
 
 # A configuration that cannot be applied must be refused, not half-applied, and
-# must never take the running agent down with it.
+# must never take the running agent down with it. Refused at the signal, and
+# again half a second after the file changed, since the agent watches the
+# file's directory too: how many refusals the check sees depends on how long
+# it took to get there, so it asks for at least one.
 cat > "$CONF" <<'YAML'
 input:
   pods_dir: /tmp/somewhere-else
@@ -121,10 +138,10 @@ checkpoint:
   path: /tmp/logagent-smoke-state/positions
 YAML
 kill -HUP $pid
-sleep 0.3
+wait_series logagent_config_reloads_total 'outcome="rejected"' '[1-9][0-9]*' || true
 check "alive after a bad reload" "$(curl -s "http://$ADDR/healthz")" "ok"
 series "reload rejected" "$(curl -s "http://$ADDR/metrics")" \
-    logagent_config_reloads_total 'outcome="rejected"' 1
+    logagent_config_reloads_total 'outcome="rejected"' '[1-9][0-9]*'
 
 kill -TERM $pid
 # Not a bare `wait`: under set -e a non-zero exit would end the script here,
