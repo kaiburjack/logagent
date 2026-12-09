@@ -669,6 +669,41 @@ static void test_grpc_codes_to_send_again(void)
         CHECK(!grpc_code_retryable(FINAL[i]));
 }
 
+/* What reads as a request too large: a proxy's 413, which comes with no
+ * gRPC status of its own, and RESOURCE_EXHAUSTED in the words the common
+ * servers use for size. Not one that names a time to come back at, which
+ * is a quota; not one about anything else; not another code with the same
+ * words; and not a call that got no answer. */
+static void test_grpc_response_too_large(void)
+{
+    grpc_response r = { .ok = true, .http_status = 413, .code = GRPC_UNKNOWN, .message = "HTTP 413" };
+    CHECK(grpc_response_too_large(&r));
+
+    static const char *const SIZE[] = {
+        "grpc: received message larger than max (5242880 vs. 4194304)",
+        "Received message exceeds maximum size",
+        "request too large",
+    };
+    for (size_t i = 0; i < _Countof(SIZE); i++) {
+        r = (grpc_response){ .ok = true, .http_status = 200, .code = GRPC_RESOURCE_EXHAUSTED,
+                             .message = SIZE[i] };
+        CHECK(grpc_response_too_large(&r));
+        r.retry_after_ms = 1000;
+        CHECK(!grpc_response_too_large(&r));
+        r = (grpc_response){ .ok = true, .http_status = 200, .code = GRPC_INVALID_ARGUMENT,
+                             .message = SIZE[i] };
+        CHECK(!grpc_response_too_large(&r));
+    }
+
+    r = (grpc_response){ .ok = true, .http_status = 200, .code = GRPC_RESOURCE_EXHAUSTED,
+                         .message = "Quota exceeded for quota metric 'Write requests'" };
+    CHECK(!grpc_response_too_large(&r));
+    r.message = nullptr;
+    CHECK(!grpc_response_too_large(&r));
+    r = (grpc_response){ .ok = false, .http_status = 413, .error = "no response" };
+    CHECK(!grpc_response_too_large(&r));
+}
+
 static void test_grpc_status(void)
 {
     int code = -1;
@@ -688,6 +723,7 @@ void suite_proto(void)
 {
     test_run("proto/grpc-codes-to-send-again", test_grpc_codes_to_send_again);
     test_run("proto/grpc-status", test_grpc_status);
+    test_run("proto/grpc-response-too-large", test_grpc_response_too_large);
     test_run("proto/field-number-ceiling", test_field_number_ceiling);
     test_run("proto/varint", test_varint);
     test_run("proto/scalar-fields", test_scalar_fields);
