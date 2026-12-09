@@ -114,6 +114,8 @@ static int next_port_at(const char *file, int line)
 #define UID_A "1f2e3d4c-5b6a-7890-abcd-ef0123456789"
 #define UID_B "2a3b4c5d-6e7f-8091-a2b3-c4d5e6f70819"
 #define UID_C "3c4d5e6f-7081-92a3-b4c5-d6e7f8091a2b"
+#define UID_D "4d5e6f70-8192-a3b4-c5d6-e7f8091a2b3c"
+#define UID_E "5e6f7081-92a3-b4c5-d6e7-f8091a2b3c4d"
 #define TS    "2026-08-21T09:00:00.000000000Z"
 
 typedef struct {
@@ -6828,6 +6830,178 @@ static void scenario_reload_asks_for_descriptors(void)
     CHECK_U64(failed, 0);
 
     env_stop(&e);
+    env_done(&e);
+}
+
+/* ------------------------------------------------------- rules churn -- */
+
+/* The containers of the rules churn, and what each one's rule does while
+ * the rules are on: none; a route that discards every record, so the file is
+ * not read; a filter, which pauses it; a route to another sink; a route
+ * that discards some of its records, which leaves the file read. */
+static const char *const RULES_PODS[] = { "alpha-0", "bravo-0", "charlie-0", "delta-0",
+                                          "echo-0" };
+enum { R_ALPHA, R_BRAVO, R_CHARLIE, R_DELTA, R_ECHO, R_PODS };
+
+static void rules_config(env *e, bool on)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "%s"
+               "checkpoint:\n"
+               "  interval: 200ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "  - { name: other, type: stdout, path: \"%s/other.ndjson\" }\n"
+               "routes:\n"
+               "%s"
+               "  - { match: {}, sinks: [out] }\n",
+               on ? "  exclude:\n    - { pod: charlie-0 }\n" : "", e->out, e->root,
+               on ? "  - { match: { pod: bravo-0 }, action: drop }\n"
+                    "  - { match: { pod: delta-0 }, sinks: [other] }\n"
+                    "  - { match: { pod: echo-0, message: \"skip*\" }, action: drop }\n"
+                  : "");
+}
+
+/* Two lines for every container in phase `p`, and two that the echo
+ * container's rule discards. Each message says whose it is and when. */
+static void rules_write(char *const *logs, int p)
+{
+    for (int i = 0; i < R_PODS; i++)
+        for (int n = 1; n <= 2; n++) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "keep %s p%d %d", RULES_PODS[i], p, n);
+            it_append_cri(logs[i], TS, "stdout", "F", msg);
+        }
+    for (int n = 1; n <= 2; n++) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "skip echo-0 p%d %d", p, n);
+        it_append_cri(logs[R_ECHO], TS, "stdout", "F", msg);
+    }
+}
+
+/* The gauges a scan settles on: files read, files not read because the
+ * rules discard all of them, files the filter pauses. */
+static bool rules_settled(const env *e, bool on)
+{
+    static const char *const gauge[] = { "logagent_files_open", "logagent_files_unrouted",
+                                         "logagent_files_filtered" };
+    const unsigned long long want[] = { on ? 3 : 5, on, on };
+    for (size_t g = 0; g < _Countof(gauge); g++) {
+        unsigned long long now = ~0ull;
+        for (int waited = 0; waited < 8000; waited += 100) {
+            if (it_metric(e->port, gauge[g], &now) && now == want[g])
+                break;
+            it_sleep_ms(100);
+        }
+        if (now != want[g]) {
+            test_failf(__FILE__, __LINE__, "%s is %llu, not %llu", gauge[g], now, want[g]);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Rules that come and go decide exactly what is read, and across a crash.
+ * Switched on, the discarding route stops its file: nothing written while it
+ * is in force is ever read, and reading goes on from where the file ends
+ * when it is lifted. The filter pauses its file: what is written meanwhile
+ * is read when the filter lets it back in. The route to another sink moves
+ * what is written while it is in force, and the route that discards some
+ * records drops those and reads the file. On, off, on again with the agent
+ * killed and its lines written while nothing runs, then off: every line
+ * that should arrive arrives once, where it should, and no other does. */
+static void scenario_rules_that_come_and_go(void)
+{
+    env e;
+    env_init(&e);
+    static const char *const uid[R_PODS] = { UID_A, UID_B, UID_C, UID_D, UID_E };
+    char *logs[R_PODS];
+    for (int i = 0; i < R_PODS; i++)
+        logs[i] = it_make_container_dir(e.root, "prod", RULES_PODS[i], uid[i], "app", "0.log");
+
+    rules_config(&e, false);
+    env_start_config(&e);
+    rules_write(logs, 0); /* which is when the files come to be */
+    CHECK(expect_lines(&e, 12, 8000));
+    CHECK(rules_settled(&e, false));
+
+    rules_config(&e, true);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
+    CHECK(rules_settled(&e, true));
+    rules_write(logs, 1);
+    CHECK(expect_lines(&e, 12 + 4, 8000));
+
+    rules_config(&e, false);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 2, 8000));
+    CHECK(rules_settled(&e, false));
+    rules_write(logs, 2);
+    CHECK(expect_lines(&e, 16 + 2 + 12, 8000));
+
+    /* On again, and the agent killed once the positions are on disk: what it
+     * comes back to is the decisions it made, not the files as they are. */
+    rules_config(&e, true);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 3, 8000));
+    CHECK(rules_settled(&e, true));
+    it_sleep_ms(1000);
+    it_kill(&e.proc);
+    rules_write(logs, 3);
+    env_start_config(&e);
+    CHECK(rules_settled(&e, true));
+    CHECK(expect_lines(&e, 30 + 4, 8000));
+
+    rules_config(&e, false);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
+    CHECK(rules_settled(&e, false));
+    rules_write(logs, 4);
+    CHECK(expect_lines(&e, 34 + 2 + 12, 8000));
+    it_wait_settled(e.out, 500, 3000);
+
+    char other_path[PATH_MAX];
+    snprintf(other_path, sizeof(other_path), "%s/other.ndjson", e.root);
+    it_lines out   = it_read_lines(e.out);
+    it_lines other = it_read_lines(other_path);
+    CHECK_U64(out.count, 48);
+    CHECK_U64(other.count, 4);
+    for (int p = 0; p <= 4; p++) {
+        bool on = p == 1 || p == 3;
+        for (int i = 0; i < R_PODS; i++)
+            for (int n = 1; n <= 2; n++) {
+                char msg[64];
+                snprintf(msg, sizeof(msg), "keep %s p%d %d", RULES_PODS[i], p, n);
+                size_t to_out = on && (i == R_BRAVO || i == R_DELTA) ? 0 : 1;
+                size_t to_other = on && i == R_DELTA ? 1 : 0;
+                size_t got = count_message(&out, msg), got_other = count_message(&other, msg);
+                if (got != to_out || got_other != to_other)
+                    test_failf(__FILE__, __LINE__, "\"%s\": %zu in out, %zu in other; want %zu, %zu",
+                               msg, got, got_other, to_out, to_other);
+            }
+        for (int n = 1; n <= 2; n++) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "skip echo-0 p%d %d", p, n);
+            size_t got = count_message(&out, msg);
+            if (got != (on ? 0u : 1u))
+                test_failf(__FILE__, __LINE__, "\"%s\": %zu in out; want %u", msg, got,
+                           on ? 0u : 1u);
+        }
+    }
+    /* The records the rule discarded one by one since the agent came back,
+     * and none of the stopped file's: it was not read. */
+    unsigned long long dropped = 0;
+    CHECK(it_metric(e.port, "logagent_records_dropped_total{reason=\"routing_rule\"}", &dropped));
+    CHECK_U64(dropped, 2);
+    it_free_lines(&out);
+    it_free_lines(&other);
+
+    env_stop(&e);
+    for (int i = 0; i < R_PODS; i++)
+        free(logs[i]);
     env_done(&e);
 }
 
@@ -26945,6 +27119,7 @@ int main(int argc, char **argv)
     test_run("no batch warning for a stdout sink", scenario_no_batch_warning_for_stdout);
     test_run("descriptors are asked for", scenario_descriptors_are_asked_for);
     test_run("reload asks for descriptors", scenario_reload_asks_for_descriptors);
+    test_run("rules that come and go", scenario_rules_that_come_and_go);
     test_run("silent connections do not keep a probe out",
              scenario_silent_connections_do_not_keep_a_probe_out);
     test_run("lanes opened after a reload", scenario_lanes_opened_after_a_reload);
