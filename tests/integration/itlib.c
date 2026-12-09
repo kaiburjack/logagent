@@ -406,7 +406,12 @@ int it_spawn(it_proc *p, char *const argv[], const char *stderr_path)
         if (limited && setrlimit(RLIMIT_NOFILE, &g_spawn_nofile_is) != 0)
             _exit(126);
         if (stderr_path) {
-            int fd = open(stderr_path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+            /* Appending: an agent and a control plane share one log, and
+             * each of them written at an offset of its own wrote over the
+             * other's lines, or after a run of NULs where the start of the
+             * other truncated the file -- a line a case then could not
+             * find. */
+            int fd = open(stderr_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0o644);
             if (fd >= 0) {
                 dup2(fd, STDERR_FILENO);
                 close(fd);
@@ -2226,8 +2231,10 @@ static void stub_serve(it_stub *s, int lfd)
             int  n;
 
             if (s->mode == IT_STUB_APISERVER && strstr(req.path, "/configmaps")) {
-                static char payload[256 * 1024];
-                static char stored[256 * 1024];
+                /* Room for a document whose every byte escapes to six -- and
+                 * the object round it, which `payload` is the larger by. */
+                static char payload[2 * 1024 * 1024 + 1024];
+                static char stored[2 * 1024 * 1024];
                 size_t      have = stub_read_file(s, "configmap", stored, sizeof(stored));
                 /* `body` is a static buffer reused across requests, so what is
                  * past this request's own bytes belongs to an earlier one. */
@@ -3126,20 +3133,35 @@ void it_stub_set_configmap(it_stub *s, const char *overrides_yaml)
         return;
     }
 
-    char   block[128 * 1024];
-    size_t n = (size_t)snprintf(block, sizeof(block), "\"data\":{\"overrides.yaml\":\"");
-    for (const char *p = overrides_yaml; *p && n + 8 < sizeof(block); p++) {
+    /* Escaped whole, whatever it holds and however long: cut to a buffer, a
+     * document lost its end and still read as one, and a control character
+     * written as it is made a ConfigMap no JSON parser takes. */
+    size_t len   = strlen(overrides_yaml);
+    size_t cap   = 64 + 6 * len;
+    char  *block = malloc(cap);
+    if (!block) {
+        fprintf(stderr, "it_stub_set_configmap: out of memory\n");
+        abort();
+    }
+    size_t n = (size_t)snprintf(block, cap, "\"data\":{\"overrides.yaml\":\"");
+    for (const unsigned char *p = (const unsigned char *)overrides_yaml; *p; p++) {
         switch (*p) {
-        case '"':  n += (size_t)snprintf(block + n, sizeof(block) - n, "\\\""); break;
-        case '\\': n += (size_t)snprintf(block + n, sizeof(block) - n, "\\\\"); break;
-        case '\n': n += (size_t)snprintf(block + n, sizeof(block) - n, "\\n"); break;
-        case '\r': n += (size_t)snprintf(block + n, sizeof(block) - n, "\\r"); break;
-        case '\t': n += (size_t)snprintf(block + n, sizeof(block) - n, "\\t"); break;
-        default:   block[n++] = *p; break;
+        case '"':  n += (size_t)snprintf(block + n, cap - n, "\\\""); break;
+        case '\\': n += (size_t)snprintf(block + n, cap - n, "\\\\"); break;
+        case '\n': n += (size_t)snprintf(block + n, cap - n, "\\n"); break;
+        case '\r': n += (size_t)snprintf(block + n, cap - n, "\\r"); break;
+        case '\t': n += (size_t)snprintf(block + n, cap - n, "\\t"); break;
+        default:
+            if (*p < 0x20)
+                n += (size_t)snprintf(block + n, cap - n, "\\u%04x", (unsigned)*p);
+            else
+                block[n++] = (char)*p;
+            break;
         }
     }
-    snprintf(block + n, sizeof(block) - n, "\"}");
+    snprintf(block + n, cap - n, "\"}");
     stub_write_file(s, "configmap", block);
+    free(block);
     stub_write_u64(s, "cmrv", stub_read_u64(s, "cmrv") + 1);
 }
 
