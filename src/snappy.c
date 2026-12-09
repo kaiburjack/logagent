@@ -143,19 +143,21 @@ static char *emit_literal(char *op, const char *lit, size_t len, bool wide)
         return op + len;
     }
 
+    /* The length less one follows the tag, little-endian, in as few bytes as
+     * hold it. A literal is never longer than its block, so that is one byte
+     * or two, and they are written in place. */
+    static_assert(SN_BLOCK <= 0x10000, "a literal's length less one must fit in two bytes");
     if (n < 60) {
         *op++ = (char)(n << 2);
+    } else if (n < 0x100) {
+        op[0] = (char)(60 << 2);
+        op[1] = (char)n;
+        op += 2;
     } else {
-        char   ext[4];
-        size_t cnt = 0;
-        size_t v   = n;
-        while (v > 0) {
-            ext[cnt++] = (char)(v & 0xff);
-            v >>= 8;
-        }
-        *op++ = (char)((59 + cnt) << 2);
-        memcpy(op, ext, cnt);
-        op += cnt;
+        op[0] = (char)(61 << 2);
+        op[1] = (char)(n & 0xff);
+        op[2] = (char)(n >> 8);
+        op += 3;
     }
     memcpy(op, lit, len);
     return op + len;
@@ -379,8 +381,12 @@ int snappy_stream_end(snappy_stream *ss, buf *out, buf *in)
     if (need != ss->width) {
         if (need > ss->width && buf_reserve(out, need - ss->width) != 0)
             return -1;
-        char *from = out->p + ss->at + ss->width;
-        memmove(out->p + ss->at + need, from, (size_t)(out->p + out->len - from));
+        char  *from = out->p + ss->at + ss->width;
+        size_t n    = (size_t)(out->p + out->len - from);
+        if (need > ss->width)
+            mem_shift_up(from, n, need - ss->width);
+        else
+            mem_shift_down(from, n, ss->width - need);
         out->len = out->len + need - ss->width;
     }
     put_varint(out->p + ss->at, (size_t)ss->total);

@@ -72,6 +72,20 @@ static void test_varint(void)
     CHECK_U64(pb_varint_size(16383), 2);
     CHECK_U64(pb_varint_size(16384), 3);
     CHECK_U64(pb_varint_size(UINT64_MAX), 10);
+
+    /* Every width, at both of its edges, against what is written: the size
+     * is arithmetic on the bit length, the writer a loop, and the two must
+     * agree wherever a byte is added. */
+    for (unsigned bit = 0; bit < 64; bit++) {
+        uint64_t edge    = (uint64_t)1 << bit;
+        uint64_t near[4] = { edge - 1, edge, edge + 1, edge | (edge - 1) };
+        for (size_t i = 0; i < 4; i++) {
+            char   out[16];
+            size_t wrote = pb_varint_put(out, near[i]);
+            if (pb_varint_size(near[i]) != wrote)
+                CHECK_U64(pb_varint_size(near[i]), wrote);
+        }
+    }
 }
 
 static void test_scalar_fields(void)

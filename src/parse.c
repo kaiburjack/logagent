@@ -441,8 +441,7 @@ bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, con
                                                 key_len);
                     } else {
                         for (uint8_t r = 0; r < slot->count; r++) {
-                            if (slot->len[r] != key_len ||
-                                memcmp(slot->name[r], key, key_len) != 0)
+                            if (slot->len[r] != key_len || !mem_eq(slot->name[r], key, key_len))
                                 continue;
                             if (slot->role[r] == PARSE_ROLE_MESSAGE)
                                 mr = slot->rank[r];

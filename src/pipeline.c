@@ -480,12 +480,17 @@ static void resolve_sink_override(pipeline *p, source *src)
 /* The series for one of the pipeline's families, for the record's source.
  * Not for the leveled families: their series are per severity, and one
  * resolved without a level would set its labels against a key list that has
- * "level" in the middle of it. Those are pml()'s. */
+ * "level" in the middle of it. Those are pml()'s.
+ *
+ * Both read the memo as it stands: pipeline_emit() makes it the record's
+ * file once, after the file's workload is resolved and before the first of
+ * them, and nothing in between can change what it is keyed on -- the series
+ * are swept from the watcher's timer, not from here. Asking it in each of
+ * them would be half a dozen calls a record to learn the same thing. */
 static metric *pm(pipeline *p, source *src, unsigned which)
 {
     if (leveled(which))
         return nullptr;
-    memo_for(p, p->workload_labels ? src : nullptr);
     if (!p->memo[which])
         p->memo[which] = resolve(p, src, which, -1);
     return p->memo[which];
@@ -495,8 +500,6 @@ static metric *pm(pipeline *p, source *src, unsigned which)
  * actually seen. */
 static metric *pml(pipeline *p, source *src, unsigned which, log_severity sev)
 {
-    memo_for(p, p->workload_labels ? src : nullptr);
-
     metric **slot = &p->memo_lvl[which][sev];
     if (!*slot)
         *slot = resolve(p, src, which, (int)sev);
@@ -1220,6 +1223,9 @@ bool pipeline_emit(void *ud, const entry *e)
     source_resolve_workload(e->src, &p->meta, p->cfg->enrich.workload,
                             p->cfg->generation);
     resolve_sink_override(p, e->src);
+    /* After the workload: resolving it can give the file a new serial, and
+     * the memo is keyed on that. */
+    memo_for(p, p->workload_labels ? e->src : nullptr);
 
     route_input in = {
         .id          = &e->src->pod,

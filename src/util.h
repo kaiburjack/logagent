@@ -286,9 +286,9 @@ extern uint64_t rfc3339_dates_worked_out;
 /* "00" to "99", end to end: two digits for one division. */
 extern const char DIGIT_PAIRS[201];
 
-/* The decimal digits of v at p, and how many there are. Twenty bytes at p
- * are written whatever the number is -- the digits first and nothing that
- * matters behind them -- so p needs room for twenty. No terminator.
+/* The decimal digits of v at p, and how many there are: up to twenty, so p
+ * needs room for twenty. Nothing past the digits is written, and no
+ * terminator.
  *
  * Written out rather than left to snprintf: a sink writes a number or three
  * on every record, and parsing a format string to learn that it says "%llu"
@@ -296,12 +296,43 @@ extern const char DIGIT_PAIRS[201];
  * util.c, because it is short and the call is a tenth of it. */
 static inline size_t u64_decimal(char *p, uint64_t v)
 {
-    /* Two digits a division, written from the right into a scratch that is
-     * then copied whole. A digit at a time and then reversed is fifteen
-     * instructions a digit, on numbers every record carries -- its offset in
-     * the file, a status, a size. */
-    char  tmp[40] = { 0 };
-    char *at      = tmp + 20;
+    /* How many digits first, from the number's bit length and one comparison
+     * -- a number of b bits has floor(b log10 2) digits or one more, and
+     * 1233/4096 is log10 2 closely enough for every b up to 64 -- and then
+     * two digits a division, written from the right straight into place. A
+     * digit at a time and then reversed is fifteen instructions a digit, on
+     * numbers every record carries: its offset in the file, a status, a
+     * size. */
+    static const uint64_t POW10[20] = {
+        1u,
+        10u,
+        100u,
+        1000u,
+        10000u,
+        100000u,
+        1000000u,
+        10000000u,
+        100000000u,
+        1000000000u,
+        10000000000u,
+        100000000000u,
+        1000000000000u,
+        10000000000000u,
+        100000000000000u,
+        1000000000000000u,
+        10000000000000000u,
+        100000000000000000u,
+        1000000000000000000u,
+        10000000000000000000u,
+    };
+    if (v < 10) {
+        p[0] = (char)('0' + v);
+        return 1;
+    }
+    unsigned bits = 64u - (unsigned)__builtin_clzll(v);
+    unsigned t    = (bits * 1233u) >> 12;
+    size_t   n    = t + 1u - (v < POW10[t]);
+    char    *at   = p + n;
     while (v >= 100) {
         uint64_t q = v / 100;
         at -= 2;
@@ -314,8 +345,7 @@ static inline size_t u64_decimal(char *p, uint64_t v)
     } else {
         *--at = (char)('0' + v);
     }
-    memcpy(p, at, 20);
-    return (size_t)(tmp + 20 - at);
+    return n;
 }
 
 /* The date and the time of day down to the second -- "2026-08-21T09:15:42."
@@ -589,6 +619,58 @@ static inline void mem_copy(char *dst, const char *src, size_t n)
         dst[n / 2] = src[n / 2];
         dst[n - 1] = src[n - 1];
     }
+}
+
+/* Moves the n bytes at p by k: up to p + k, or down to p - k. What a length
+ * written ahead of a body at a guessed width does to the body when the
+ * guess was wrong, which is by a byte or two. Not memmove: a C library may
+ * move a byte at a time whenever source and destination are not aligned
+ * alike, which a shift by less than a word never is, and musl -- what the
+ * release binary is linked against -- then spends four instructions on
+ * every byte of the body.
+ *
+ * A block at a time, each read whole before any of it is written. Up, top
+ * down: what is written lands k above where it was read, above everything
+ * not yet read. Down, bottom up: it lands k below, below everything not yet
+ * read. So nothing is overwritten before its turn. */
+static inline void mem_shift_up(char *p, size_t n, size_t k)
+{
+    char *top = p + n; /* one past what is still to be moved */
+    while (top - p >= 64) {
+        uint64_t w[8];
+        top -= sizeof(w);
+        memcpy(w, top, sizeof(w));
+        memcpy(top + k, w, sizeof(w));
+    }
+    while (top - p >= 8) {
+        uint64_t w;
+        top -= sizeof(w);
+        memcpy(&w, top, sizeof(w));
+        memcpy(top + k, &w, sizeof(w));
+    }
+    while (top > p) {
+        top--;
+        top[k] = top[0];
+    }
+}
+
+static inline void mem_shift_down(char *p, size_t n, size_t k)
+{
+    char *const end = p + n;
+    while (end - p >= 64) {
+        uint64_t w[8];
+        memcpy(w, p, sizeof(w));
+        memcpy(p - k, w, sizeof(w));
+        p += sizeof(w);
+    }
+    while (end - p >= 8) {
+        uint64_t w;
+        memcpy(&w, p, sizeof(w));
+        memcpy(p - k, &w, sizeof(w));
+        p += sizeof(w);
+    }
+    for (; p < end; p++)
+        p[-(ptrdiff_t)k] = p[0];
 }
 
 /* Sixteen bytes as one value, for the scanners that want to ask something

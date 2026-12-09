@@ -564,8 +564,48 @@ static void test_rfc3339_format_second_after_second(void)
 }
 
 /* A number's digits, against the library's. Every count of digits there is,
- * the values either side of each power of ten, and that nothing is written
- * in front of where it was told to write. */
+ * the values either side of each power of ten and of each power of two --
+ * the digit count is worked out from the bit length -- and that nothing is
+ * written in front of where it was told to write, nor past the digits. */
+static void u64_decimal_matches(uint64_t v)
+{
+    char got[24], want[24];
+    memset(got, '#', sizeof(got));
+    size_t len  = u64_decimal(got + 2, v);
+    int    wlen = snprintf(want, sizeof(want), "%" PRIu64, v);
+    if (len != (size_t)wlen || memcmp(got + 2, want, len) != 0)
+        test_failf(__FILE__, __LINE__, "u64_decimal(%s) gave %zu byte(s): %.*s", want, len,
+                   (int)(len < 20 ? len : 20), got + 2);
+    if (got[0] != '#' || got[1] != '#' || got[2 + len] != '#')
+        test_failf(__FILE__, __LINE__, "u64_decimal(%s) wrote outside its digits", want);
+}
+
+static void test_u64_decimal_every_width(void)
+{
+    for (unsigned b = 0; b < 64; b++) {
+        uint64_t p = UINT64_C(1) << b;
+        u64_decimal_matches(p);
+        u64_decimal_matches(p - 1);
+        u64_decimal_matches(p + 1);
+        u64_decimal_matches(p | (p - 1));
+    }
+    for (uint64_t p = 1;; p *= 10) {
+        u64_decimal_matches(p - 1);
+        u64_decimal_matches(p);
+        u64_decimal_matches(p + 1);
+        if (p > UINT64_MAX / 10)
+            break;
+    }
+    uint64_t x = 0x9e3779b97f4a7c15u;
+    for (int i = 0; i < 200000; i++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        u64_decimal_matches(x >> (x & 63));
+    }
+    u64_decimal_matches(UINT64_MAX);
+}
+
 static void test_u64_decimal(void)
 {
     uint64_t v[64];
@@ -1416,6 +1456,7 @@ void suite_util(void)
     test_run("rfc3339/parse-two-clocks", test_rfc3339_parse_two_clocks);
     test_run("rfc3339/format-second-after-second", test_rfc3339_format_second_after_second);
     test_run("util/u64-decimal", test_u64_decimal);
+    test_run("util/u64-decimal-every-width", test_u64_decimal_every_width);
     test_run("util/token-file-read", test_token_file_read);
     test_run("rfc3339/format-local", test_rfc3339_format_local);
     test_run("rfc3339/roundtrip", test_rfc3339_roundtrip);

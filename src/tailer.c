@@ -350,7 +350,11 @@ static bool deliver(tailer *t, source *src, entry *e)
     multiline_mode mode = r ? r->mode : ML_NONE;
     if (mode == ML_AUTO) {
         uint8_t *lock = &src->ml_auto[e->stream == LOG_STREAM_STDERR ? 1 : 0];
-        if (*lock == 0 && !e->malformed) {
+        /* A line that opens with a brace is evidence of nothing: every test
+         * below wants a letter, a digit, a bracket or leading space first.
+         * A container that writes JSON never locks, so without this every
+         * one of its lines would be put through all of them. */
+        if (*lock == 0 && !e->malformed && !(e->msg_len && e->msg[0] == '{')) {
             /* Node's evidence first: a pino head opens with a bracketed
              * clock, which the timestamp test also takes, and the lock that
              * follows decides whether the Error line and the frames after

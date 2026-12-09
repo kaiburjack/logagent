@@ -1044,19 +1044,31 @@ static bool same_name_as_sent(const char *a, size_t an, const char *b, size_t bn
     return i == an && j == bn;
 }
 
+/* A word at a time, the last word overlapping the one before it when the
+ * length is not a multiple, and a name under eight bytes -- most of them --
+ * as two overlapping halves: a byte looked at twice is still the same byte. */
 static inline bool past_ascii(const char *s, size_t n)
 {
-    size_t i = 0;
-    for (; n - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
+    if (n >= sizeof(uint64_t)) {
         uint64_t v;
-        memcpy(&v, s + i, sizeof(v));
-        if (v & SWAR_HIGHS)
-            return true;
+        for (size_t i = 0; n - i > sizeof(v); i += sizeof(v)) {
+            memcpy(&v, s + i, sizeof(v));
+            if (v & SWAR_HIGHS)
+                return true;
+        }
+        memcpy(&v, s + (n - sizeof(v)), sizeof(v));
+        return (v & SWAR_HIGHS) != 0;
     }
-    for (; i < n; i++)
-        if ((unsigned char)s[i] >= 0x80)
-            return true;
-    return false;
+    if (n >= sizeof(uint32_t)) {
+        uint32_t a, b;
+        memcpy(&a, s, sizeof(a));
+        memcpy(&b, s + (n - sizeof(b)), sizeof(b));
+        return ((a | b) & 0x80808080u) != 0;
+    }
+    unsigned char any = 0;
+    for (size_t i = 0; i < n; i++)
+        any |= (unsigned char)s[i];
+    return any >= 0x80;
 }
 
 /* Whether an earlier field of this record already went into the payload

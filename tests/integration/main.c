@@ -5473,7 +5473,11 @@ static void scenario_gcp_numeric_payload_fields(void)
  * garbage -- are two fields to the lifter and one name in the payload. That
  * is the repeated map key the API answers with 400 for the whole request,
  * and one such line would cost every entry batched with it. The first one is
- * kept, the rule everywhere else. */
+ * kept, the rule everywhere else.
+ *
+ * The pairs are of every length the scan for such a byte takes differently:
+ * under four bytes, four to seven, and eight or more with the byte in the
+ * first word, in a later one and in the last. */
 static void scenario_gcp_payload_keys_that_sanitise_alike(void)
 {
     env e;
@@ -5488,7 +5492,10 @@ static void scenario_gcp_payload_keys_that_sanitise_alike(void)
 
     it_append_cri(log, TS, "stdout", "F",
                   "{\"msg\":\"hi\",\"caf\xE9\":1,\"keep\":\"x\",\"caf\xE8\":2,"
-                  "\"caf\xEF\xBF\xBD\":3}");
+                  "\"caf\xEF\xBF\xBD\":3,\"\xE9\":4,\"\xE8\":5,\"zz\xE9\":6,\"zz\xE8\":7,"
+                  "\"x\xE9zzzzzzzzz\":8,\"x\xE8zzzzzzzzz\":9,\"long-name\xE9zzzzzzzzzz\":10,"
+                  "\"long-name\xE8zzzzzzzzzz\":11,\"a-much-longer-name-\xE9\":12,"
+                  "\"a-much-longer-name-\xE8\":13}");
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
 
@@ -5499,6 +5506,19 @@ static void scenario_gcp_payload_keys_that_sanitise_alike(void)
     CHECK_U64(count_substr(body, "\"caf\xEF\xBF\xBD\":"), 1);
     CHECK(strstr(body, "\"caf\xEF\xBF\xBD\":1") != nullptr);
     CHECK(strstr(body, "\"keep\":\"x\"") != nullptr);
+    static const struct {
+        const char *name, *first;
+    } PAIRS[] = {
+        { "\"\xEF\xBF\xBD\":", "\"\xEF\xBF\xBD\":4" },
+        { "\"zz\xEF\xBF\xBD\":", "\"zz\xEF\xBF\xBD\":6" },
+        { "\"x\xEF\xBF\xBDzzzzzzzzz\":", "\"x\xEF\xBF\xBDzzzzzzzzz\":8" },
+        { "\"long-name\xEF\xBF\xBDzzzzzzzzzz\":", "\"long-name\xEF\xBF\xBDzzzzzzzzzz\":10" },
+        { "\"a-much-longer-name-\xEF\xBF\xBD\":", "\"a-much-longer-name-\xEF\xBF\xBD\":12" },
+    };
+    for (size_t i = 0; i < _Countof(PAIRS); i++) {
+        CHECK_U64(count_substr(body, PAIRS[i].name), 1);
+        CHECK(strstr(body, PAIRS[i].first) != nullptr);
+    }
 
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);

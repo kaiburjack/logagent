@@ -159,9 +159,22 @@ static multiline_action classify_python(const char *first, size_t first_len, con
 /* The lines a Go runtime dump opens with. */
 static bool go_dump_header(const char *s, size_t len)
 {
-    return starts_with(s, len, "panic:") || starts_with(s, len, "fatal error:") ||
-           starts_with(s, len, "runtime:") || starts_with(s, len, "[signal ") ||
-           starts_with(s, len, "SIGQUIT:");
+    /* By the first byte, since this is asked of every line of a file whose
+     * joining is not settled yet and nearly every line is none of them. */
+    switch (len ? s[0] : 0) {
+    case 'p':
+        return starts_with(s, len, "panic:");
+    case 'f':
+        return starts_with(s, len, "fatal error:");
+    case 'r':
+        return starts_with(s, len, "runtime:");
+    case '[':
+        return starts_with(s, len, "[signal ");
+    case 'S':
+        return starts_with(s, len, "SIGQUIT:");
+    default:
+        return false;
+    }
 }
 
 /* A column-zero stack frame's function line -- "main.handler({0x1, 0x2})",
