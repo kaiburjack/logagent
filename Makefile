@@ -117,8 +117,11 @@ else
 endif
 
 ifeq ($(H2),1)
-  NGHTTP2_SRC := $(sort $(wildcard $(NGHTTP2_DIR)/lib/*.c))
-  NGHTTP2_OBJ := $(patsubst $(NGHTTP2_DIR)/lib/%.c,$(BUILD)/nghttp2/%.o,$(NGHTTP2_SRC))
+  # Less one, built from third_party/logagent_nghttp2_hd.c instead: the HPACK
+  # coder, with the longest header field it decodes raised to ours.
+  NGHTTP2_SRC := $(filter-out $(NGHTTP2_DIR)/lib/nghttp2_hd.c,$(sort $(wildcard $(NGHTTP2_DIR)/lib/*.c)))
+  NGHTTP2_OBJ := $(patsubst $(NGHTTP2_DIR)/lib/%.c,$(BUILD)/nghttp2/%.o,$(NGHTTP2_SRC)) \
+                 $(BUILD)/nghttp2/logagent_nghttp2_hd.o
   CPPFLAGS    += -DLOGAGENT_HAVE_H2=1 -isystem $(NGHTTP2_DIR)/lib/includes
   DEP         += $(NGHTTP2_OBJ:.o=.d)
 else
@@ -425,6 +428,10 @@ NGHTTP2_DEFS := -DHAVE_ARPA_INET_H=1 -DHAVE_NETINET_IN_H=1 \
                 -DHAVE_CLOCK_GETTIME=1 -DHAVE_DECL_CLOCK_MONOTONIC=1
 
 $(BUILD)/nghttp2/%.o: $(NGHTTP2_DIR)/lib/%.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(NGHTTP2_DEFS) -I$(NGHTTP2_DIR)/lib $(NGHTTP2_CFLAGS) -c -o $@ $<
+
+$(BUILD)/nghttp2/logagent_nghttp2_hd.o: third_party/logagent_nghttp2_hd.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(NGHTTP2_DEFS) -I$(NGHTTP2_DIR)/lib $(NGHTTP2_CFLAGS) -c -o $@ $<
 

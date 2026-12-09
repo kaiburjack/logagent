@@ -1499,10 +1499,13 @@ refused that way are reported and are not retried. The answer wears the
 status of one refused entry and lists the others; whichever status that is,
 a list naming fewer entries than were sent is a write of the rest and is
 counted as one. The list may be long -- a batch is up to a thousand entries
-and each one refused is named -- and is read up to a megabyte over REST and
-as far as an HTTP/2 header reaches over gRPC, about 48 KB. An answer longer
-than that still settles its batch: the status says it would be refused
-again, so every entry is counted as refused, and said to have been.
+and each one refused is named. Over REST it is read up to a megabyte, and an
+answer longer than that still settles its batch: the status says it would be
+refused again, so every entry is counted as refused, and said to have been.
+Over gRPC the list is one trailer, read whole up to 1 MiB as sent -- several
+times what a thousand refusals come to. A header longer than that is an
+answer that cannot be read at all, which is no verdict: the batch is held and
+sent again, and the log says that the server's headers could not be decoded.
 
 **What is sent again and what is not.** A batch is held and retried for as
 long as the answer is about the moment, the credential or the call, and

@@ -377,6 +377,8 @@ size_t   it_stub_logconfig_status_body(const it_stub *s, char *out, size_t cap);
  * HTTP status, and setting it to anything but 200 in this mode is how the
  * "a proxy answered instead of the service" path is reached. */
 void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t details_len);
+/* The most details it_stub_grpc_reply sends: past it, the call fails. */
+static constexpr size_t IT_GRPC_DETAILS_MAX = 1024 * 1024;
 
 /* gRPC mode: a call is answered on the first piece of its message, before
  * the rest has come, and once the answer is out the connection is hung up
@@ -389,6 +391,11 @@ void it_stub_grpc_early(it_stub *s, bool on);
  * server sends when it refuses a call outright, and it is a different code
  * path in the client from a status that arrives after a message. */
 void it_stub_grpc_trailers_only(it_stub *s, bool yes);
+
+/* gRPC mode: one response header, x-long, whose value is `bytes` long on the
+ * wire as well as off it. Zero sends none. */
+static constexpr size_t IT_GRPC_LONG_HEADER_MAX = 2 * 1024 * 1024;
+void it_stub_grpc_long_header(it_stub *s, size_t bytes);
 
 /* Sends `headers` filler response headers ahead of the body, so the trailers
  * that carry grpc-status arrive behind them. What a proxy that adds its own

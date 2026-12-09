@@ -13,6 +13,7 @@
 #include <nghttp2/nghttp2.h>
 
 #include "conn.h"
+#include "h2limits.h"
 
 static constexpr int H2_ERR_MAX = 256;
 /* Long enough for conn's own host ceiling plus ":65535". conn keeps that
@@ -28,6 +29,11 @@ static constexpr int H2_VERDICT_SLOTS         = 4;
  * its own plus GRPC_MAX_METADATA -- and the two pseudo-headers added here. */
 static constexpr int H2_MAX_REQ_HEADERS       = 32;
 static constexpr int H2_MAX_BODY_SEGS         = 4;
+/* The CONTINUATION frames one header block may take: enough for a field of
+ * H2_MAX_FIELD_BYTES in frames of 16 KiB -- the frame size this client
+ * leaves at its default -- and the rest of the block beside it. nghttp2's own
+ * is 8, a block of 144 KiB. */
+static constexpr size_t H2_MAX_CONTINUATIONS = H2_MAX_FIELD_BYTES / 16384 + 16;
 static constexpr int H2_READ_CHUNK            = 8192;
 static constexpr int H2_DEFAULT_TIMEOUT       = 30000;
 static constexpr unsigned H2_DEFAULT_MAX_RESP = 256u * 1024u;
@@ -117,6 +123,11 @@ struct h2_client {
      * call that ran it has returned -- see settle_if_closed(). */
     bool      closed;
     uint32_t  close_code;
+    /* The error the agent's own RST_STREAM or GOAWAY carried, sent by nghttp2
+     * because of something the server sent: the client never ends a stream
+     * or a connection for any other reason. Whatever the transport says
+     * after it -- the server hanging up, mostly -- is the consequence. */
+    uint32_t  refused_code;
     /* The server's half of the stream has ended: its answer is all here,
      * though the stream stays open while the request is still going out. */
     bool      answered;
@@ -177,6 +188,16 @@ static void finish_error(h2_client *hc, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(hc->err, sizeof(hc->err), fmt, ap);
     va_end(ap);
+
+    if (hc->refused_code == NGHTTP2_COMPRESSION_ERROR)
+        snprintf(hc->err, sizeof(hc->err),
+                 "the server's headers could not be decoded -- a field longer than %u KiB, the "
+                 "most the agent reads, or not HPACK at all -- and the agent ended the connection",
+                 (unsigned)(H2_MAX_FIELD_BYTES / 1024));
+    else if (hc->refused_code != NGHTTP2_NO_ERROR)
+        snprintf(hc->err, sizeof(hc->err),
+                 "the server broke HTTP/2 (%s) and the agent ended the connection",
+                 nghttp2_http2_strerror(hc->refused_code));
 
     /* Whatever ended the connection, an answer that was already whole is the
      * verdict. A server may answer before it has the whole request and hang
@@ -312,6 +333,21 @@ static int on_data_chunk(nghttp2_session *s, uint8_t flags, int32_t stream_id,
     return buf_append(&hc->in, data, len) == 0 ? 0 : NGHTTP2_ERR_CALLBACK_FAILURE;
 }
 
+/* What nghttp2 said for the agent about what the server sent (refused_code). */
+static int on_frame_send(nghttp2_session *s, const nghttp2_frame *frame, void *ud)
+{
+    (void)s;
+    h2_client *hc   = ud;
+    uint32_t   code = NGHTTP2_NO_ERROR;
+    if (frame->hd.type == NGHTTP2_RST_STREAM && frame->hd.stream_id == hc->stream_id)
+        code = frame->rst_stream.error_code;
+    else if (frame->hd.type == NGHTTP2_GOAWAY)
+        code = frame->goaway.error_code;
+    if (hc->refused_code == NGHTTP2_NO_ERROR)
+        hc->refused_code = code;
+    return 0;
+}
+
 /* The end of the server's half of the stream (finish_error). */
 static int on_frame_recv(nghttp2_session *s, const nghttp2_frame *frame, void *ud)
 {
@@ -385,8 +421,19 @@ static bool session_start(h2_client *hc)
     nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, on_data_chunk);
     nghttp2_session_callbacks_set_on_stream_close_callback(cbs, on_stream_close);
     nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, on_frame_recv);
+    nghttp2_session_callbacks_set_on_frame_send_callback(cbs, on_frame_send);
 
-    int rv = nghttp2_session_client_new(&hc->sess, cbs, hc);
+    nghttp2_option *opt = nullptr;
+    if (nghttp2_option_new(&opt) != 0) {
+        nghttp2_session_callbacks_del(cbs);
+        finish_error(hc, "http/2: out of memory");
+        return false;
+    }
+    nghttp2_option_set_max_continuations(opt, H2_MAX_CONTINUATIONS);
+
+    hc->refused_code = NGHTTP2_NO_ERROR;
+    int rv           = nghttp2_session_client_new2(&hc->sess, cbs, hc, opt);
+    nghttp2_option_del(opt);
     nghttp2_session_callbacks_del(cbs);
     if (rv != 0) {
         hc->sess = nullptr;

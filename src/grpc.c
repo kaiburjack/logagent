@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "h2.h"
+#include "h2limits.h"
 #include "log.h"
 #include "proto.h"
 #include "util.h"
@@ -14,10 +15,13 @@
 static constexpr int GRPC_PREFIX_LEN = 5;
 
 static constexpr int GRPC_MSG_MAX     = 512; /* of grpc-message we keep */
-/* Of decoded status details we keep: what the largest header value the
- * HTTP/2 layer hands over -- 64 KB of base64 -- decodes to. A Cloud Logging
- * write that refuses some of a thousand entries names each of them here. */
-static constexpr int GRPC_DETAILS_MAX = 48 * 1024;
+/* Of decoded status details we keep: what the longest header value the
+ * HTTP/2 layer hands over decodes to -- H2_MAX_FIELD_BYTES on the wire, up to
+ * 8/5 of that once its Huffman coding is undone, and three bytes for every
+ * four of base64. All of it, that is: a Cloud Logging write that refuses some
+ * of a thousand entries names each one here, and a list that is not read
+ * counts the entries it does not name as refused too. */
+static constexpr size_t GRPC_DETAILS_MAX = (size_t)H2_MAX_FIELD_BYTES * 8 / 5 / 4 * 3 + 3;
 static constexpr int GRPC_AUTH_MAX    = 2304; /* "Bearer " plus a Google access token */
 
 /* The longest a server may park us, whatever it said: the ceiling http.c puts
@@ -347,7 +351,7 @@ static void on_h2_done(void *ud, const h2_response *hr)
         size_t  text = strlen(details);
         size_t  room = text / 4 * 3 + 3;
         ssize_t n    = -1;
-        if (room <= (size_t)GRPC_DETAILS_MAX && (gc->details = malloc(room)) != nullptr)
+        if (room <= GRPC_DETAILS_MAX && (gc->details = malloc(room)) != nullptr)
             n = base64_decode(gc->details, room, details, text);
         if (n > 0) {
             gc->details_len = (size_t)n;

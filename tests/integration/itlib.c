@@ -1457,6 +1457,14 @@ static int stub_grpc_pad(const it_stub *s)
     return n ? atoi(text) : 0;
 }
 
+static size_t stub_grpc_long(const it_stub *s)
+{
+    char   text[32];
+    size_t n = stub_read_file(s, "grpclong", text, sizeof(text));
+    size_t v = n ? (size_t)strtoull(text, nullptr, 10) : 0;
+    return v > IT_GRPC_LONG_HEADER_MAX ? IT_GRPC_LONG_HEADER_MAX : v;
+}
+
 /* EOF but not END_STREAM: the trailers end the stream, and they go now,
  * behind the message. */
 static void grpc_end_message(nghttp2_session *sess, int32_t stream_id, grpc_conn *gc,
@@ -1586,9 +1594,9 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     char *code_text = gc->code_text;
     snprintf(code_text, sizeof(gc->code_text), "%d", code);
 
-    /* As much as one header value may be: 64 KB of base64. */
-    static char          details[64 * 1024];
-    static unsigned char raw[47 * 1024];
+    /* As much as a scenario may set (it_stub_grpc_reply), and its base64. */
+    static unsigned char raw[IT_GRPC_DETAILS_MAX + 1];
+    static char          details[(IT_GRPC_DETAILS_MAX + 2) / 3 * 4 + 8];
     details[0]     = '\0';
     size_t raw_len = stub_read_file(gc->s, "details", (char *)raw, sizeof(raw));
     if (raw_len)
@@ -1635,7 +1643,7 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
      * asks: a proxy in front of a receiver adds its own, and the trailers
      * that carry grpc-status arrive after all of them. */
     enum { GRPC_PAD_MAX = 96 };
-    nghttp2_nv head[2 + GRPC_PAD_MAX];
+    nghttp2_nv head[3 + GRPC_PAD_MAX];
     char       pad_names[GRPC_PAD_MAX][24];
     head[0]     = (nghttp2_nv)GRPC_NV(":status", "200");
     head[1]     = (nghttp2_nv)GRPC_NV("content-type", "application/grpc");
@@ -1644,6 +1652,16 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     for (int i = 0; i < pads && nh < 2 + GRPC_PAD_MAX; i++, nh++) {
         snprintf(pad_names[i], sizeof(pad_names[i]), "x-filler-%03d", i);
         head[nh] = (nghttp2_nv)GRPC_NV(pad_names[i], "y");
+    }
+    /* it_stub_grpc_long_header: '~' is thirteen bits in HPACK's Huffman code,
+     * so nghttp2 sends the value as it is and its length on the wire is the
+     * length asked for. */
+    size_t longn = stub_grpc_long(gc->s);
+    if (longn) {
+        static char longv[IT_GRPC_LONG_HEADER_MAX + 1];
+        memset(longv, '~', longn);
+        longv[longn] = '\0';
+        head[nh++]   = (nghttp2_nv)GRPC_NV("x-long", longv);
     }
     nghttp2_nv *trailers = gc->trailers;
     trailers[0]          = code < 0 ? (nghttp2_nv)GRPC_NV("x-status", "none was sent")
@@ -1756,10 +1774,16 @@ static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
                      .early     = stub_read_count(s, "grpcearly") != 0 };
 
     /* Early, the window stays what it starts as: the client has 64 KB to
-     * send and then waits, part way through a longer request. */
+     * send and then waits, part way through a longer request. And trailers as
+     * long as the details a scenario may set: nghttp2 sends no header block
+     * past 64 KB unless told it may. */
     nghttp2_option *opt = nullptr;
-    if (gc.early && nghttp2_option_new(&opt) == 0)
-        nghttp2_option_set_no_auto_window_update(opt, 1);
+    if (nghttp2_option_new(&opt) == 0) {
+        if (gc.early)
+            nghttp2_option_set_no_auto_window_update(opt, 1);
+        nghttp2_option_set_max_send_header_block_length(opt, 2 * IT_GRPC_DETAILS_MAX +
+                                                                 IT_GRPC_LONG_HEADER_MAX);
+    }
     nghttp2_session *sess = nullptr;
     int              rv   = nghttp2_session_server_new2(&sess, cbs, &gc, opt);
     nghttp2_option_del(opt);
@@ -2762,6 +2786,7 @@ static const struct {
     { "pushback", MODE(IT_STUB_GRPC) },
     { "rst", MODE(IT_STUB_GRPC) },
     { "grpcpad", MODE(IT_STUB_GRPC) },
+    { "grpclong", MODE(IT_STUB_GRPC) },
     { "pingms", MODE(IT_STUB_GRPC) },
     { "grpcearly", MODE(IT_STUB_GRPC) },
     { "ttl", MODE(IT_STUB_METADATA) },
@@ -2955,6 +2980,10 @@ void it_stub_grpc_early(it_stub *s, bool on)
 
 void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t details_len)
 {
+    if (details_len > IT_GRPC_DETAILS_MAX)
+        test_failf(__FILE__, __LINE__,
+                   "%zu bytes of status details: the stub sends at most IT_GRPC_DETAILS_MAX, %u",
+                   details_len, (unsigned)IT_GRPC_DETAILS_MAX);
     stub_reads(s, "grpc");
     char text[64];
     /* The trailers-only flag lives in the same file, and is preserved by
@@ -2994,6 +3023,17 @@ void it_stub_grpc_hold_pinging(it_stub *s, int every_ms)
     char text[32];
     snprintf(text, sizeof(text), "%d\n", every_ms);
     stub_write_file(s, "pingms", text);
+}
+
+void it_stub_grpc_long_header(it_stub *s, size_t bytes)
+{
+    if (bytes > IT_GRPC_LONG_HEADER_MAX)
+        test_failf(__FILE__, __LINE__, "a %zu-byte header: the stub sends at most %zu", bytes,
+                   IT_GRPC_LONG_HEADER_MAX);
+    stub_reads(s, "grpclong");
+    char text[32];
+    snprintf(text, sizeof(text), "%zu\n", bytes);
+    stub_write_file(s, "grpclong", text);
 }
 
 void it_stub_grpc_header_pad(it_stub *s, int headers)

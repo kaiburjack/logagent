@@ -23882,6 +23882,113 @@ static void scenario_grpc_gcp_counts_a_long_list_of_refusals(void)
     env_done(&e);
 }
 
+/* A thousand refusals, each with a message as long as one that quotes what it
+ * refused: some two hundred kilobytes of status details, which is one trailer
+ * field three times the 64 KiB an HTTP/2 decoder takes by default, sent in
+ * more CONTINUATION frames than it takes by default. The answer is read: the
+ * refused are counted as refused and the rest as written, the batch goes
+ * once, and what comes after it goes too. An answer that cannot be read is
+ * no verdict, and the batch would go again, be refused again in the same
+ * words, and hold everything behind it for as long as the agent ran. */
+static void scenario_grpc_gcp_reads_refusals_longer_than_a_header_field(void)
+{
+    enum { SENT = 1000, REFUSED = 950 };
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+
+    char why[256];
+    snprintf(why, sizeof(why),
+             "the entry's label \"app.kubernetes.io/%0160d\" is longer than a label key may be",
+             0);
+    buf detail = BUF_INIT;
+    pb_int32(&detail, 1, 3);
+    pb_string(&detail, 2, "some entries could not be written");
+    size_t any;
+    pb_begin_big(&detail, 3, &any);
+    pb_string(&detail, 1, "type.googleapis.com/google.logging.v2.WriteLogEntriesPartialErrors");
+    size_t val;
+    pb_begin_big(&detail, 2, &val);
+    for (int i = 0; i < REFUSED; i++) {
+        size_t ent, st;
+        pb_begin_big(&detail, 1, &ent);
+        pb_int32(&detail, 1, i + 1);
+        pb_begin_big(&detail, 2, &st);
+        pb_int32(&detail, 1, 3);
+        pb_string(&detail, 2, why);
+        pb_end_big(&detail, st);
+        pb_end_big(&detail, ent);
+    }
+    pb_end_big(&detail, val);
+    pb_end_big(&detail, any);
+    CHECK(detail.len > 192 * 1024 && detail.len < 256 * 1024);
+    it_stub_grpc_reply(&gg.api, GRPC_INVALID_ARGUMENT, detail.p, detail.len);
+
+    /* Written before the agent starts, so that they are one batch. */
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines_at_once(log, SENT, "partly refused");
+    grpc_gcp_config(&e, &gg, "    batch_entries: 1000\n");
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", REFUSED, 15000));
+    it_sleep_ms(1500);
+    unsigned long long sent = 0, dropped = 0;
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
+    CHECK_U64(sent, SENT - REFUSED);
+    CHECK_U64(dropped, REFUSED);
+    CHECK_U64(it_stub_requests(&gg.api), 1);
+
+    it_stub_grpc_reply(&gg.api, GRPC_OK, nullptr, 0);
+    it_append_cri(log, "2026-08-21T09:00:09.000000000Z", "stdout", "F", "after");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", SENT - REFUSED + 1,
+                         10000));
+
+    buf_free(&detail);
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
+/* A header longer than the agent decodes is an answer it cannot read, and the
+ * log says so -- rather than that the connection was closed, which is what
+ * the server does once the agent has refused its headers, and which sends an
+ * operator looking for a network fault. The batch is held, not counted, and
+ * goes once the answers can be read. */
+static void scenario_grpc_gcp_says_when_headers_are_too_long_to_read(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+    it_stub_grpc_long_header(&gg.api, 1024 * 1024 + 4096);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines_at_once(log, 10, "held");
+    grpc_gcp_config(&e, &gg, "");
+    env_start_config(&e);
+
+    CHECK(wait_said(&e, "the server's headers could not be decoded", 15000));
+    CHECK(lines_saying(&e, "the connection was closed before the response finished") == 0);
+    unsigned long long sent = 0, dropped = 0;
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
+    CHECK_U64(sent, 0);
+    CHECK_U64(dropped, 0);
+
+    it_stub_grpc_long_header(&gg.api, 0);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 10, 15000));
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
 /* Bytes that are no UTF-8 sequence, which a log line is entirely free to
  * contain. Over REST they are escaped; here they would be a proto3 string that
  * is not valid UTF-8, and Cloud Logging refuses such a request whole -- at the
@@ -25454,6 +25561,10 @@ int main(int argc, char **argv)
              scenario_grpc_gcp_holds_what_was_cut_short);
     test_run("cloud logging over grpc counts a long list of refusals",
              scenario_grpc_gcp_counts_a_long_list_of_refusals);
+    test_run("cloud logging over grpc reads refusals longer than a header field",
+             scenario_grpc_gcp_reads_refusals_longer_than_a_header_field);
+    test_run("cloud logging over grpc says when headers are too long to read",
+             scenario_grpc_gcp_says_when_headers_are_too_long_to_read);
     test_run("transport comparison", scenario_transport_comparison);
     test_run("grpc round trip", scenario_grpc_round_trip);
     test_run("grpc status with details", scenario_grpc_status_with_details);
