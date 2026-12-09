@@ -362,6 +362,13 @@ labels are known; the pod given up is let go as a deleted pod is, kept by its
 UID while its files are read. A control plane says which pods have ended, so
 its agents make the same choice, and tells them when it gave one up itself.
 
+Room is counted wherever it ran out: `logagent_k8s_pods_refused_total` for the
+pods the cache had no room for, whose lines go without their labels, and
+`logagent_k8s_pods_let_go_total{reason}` for the pods it let go of to make
+room -- `ended` for an ended pod given up for one that has not ended, whose
+files keep their labels, and `deleted` for a deleted pod past `max_pods` of
+them whose files were still being read, and are read on without.
+
 The same holds across a restart or a crash. What the agent knows of its node's
 pods is written down beside the checkpoint, as `<checkpoint.path>.pods`,
 whenever it changes and at most once a second, and taken back when the agent
@@ -3418,8 +3425,9 @@ and the rest; the `buffer.*` sizes seed a sink's queue, so they are refused the 
 caches the pods of its own node, so 512; a control plane caches every pod in the cluster, so
 32768. It is a ceiling against a runaway rather than a budget. At the ceiling a pod that has not
 ended takes the place of one that has; a pod with no such place to take is refused, the first
-refusal is logged, and its labels are unknown to every filter and route — which is why a
-node-sized number on a control plane was worth not defaulting to.
+refusal is logged, every one is counted in `logagent_k8s_pods_refused_total`, and its labels are
+unknown to every filter and route — which is why a node-sized number on a control plane was
+worth not defaulting to.
 
 And all of `enrich.kubernetes.*` — `enabled`, `source`, `resync`, `startup_grace`,
 `max_labels_per_pod`, `max_pods`, `endpoint`, `ca_file`, `token_file`, `insecure`, `plaintext`

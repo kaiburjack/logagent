@@ -367,8 +367,17 @@ static void test_node_index_is_off_by_default(void)
 
 /* A node cannot hold this many pods; something is wrong upstream and growing
  * without bound is not the answer. Existing pods still update. */
+/* What the cache counted in a family of its own: a reason, or nullptr for an
+ * unlabelled family. */
+static uint64_t counted(const char *family, const char *reason)
+{
+    return metric_get(metrics_series(
+        metrics_define(family, METRIC_COUNTER, "", reason ? "reason" : nullptr), reason));
+}
+
 static void test_full_cache_refuses_new_pods(void)
 {
+    metrics_reset();
     arena a;
     arena_init(&a, 1 << 16);
     podcache_config cfg = { .max_labels_per_pod = 8, .max_pods = 2 };
@@ -381,13 +390,16 @@ static void test_full_cache_refuses_new_pods(void)
     CHECK(podcache_put(pc, pod(&a, "uid-2", "prod", "b", "1", nullptr, nullptr, nullptr)));
     CHECK(!podcache_put(pc, pod(&a, "uid-3", "prod", "c", "1", nullptr, nullptr, nullptr)));
     CHECK_U64(podcache_count(pc), 2);
+    CHECK_U64(counted("logagent_k8s_pods_refused_total", nullptr), 1);
 
     /* But one already there is not refused. */
     CHECK(podcache_put(pc, pod(&a, "uid-1", "prod", "a", "2", "{\"app\":\"x\"}", nullptr, nullptr)));
     CHECK_U64(podcache_count(pc), 2);
+    CHECK_U64(counted("logagent_k8s_pods_refused_total", nullptr), 1);
 
     podcache_free(pc);
     arena_free(&a);
+    metrics_reset();
 }
 
 /* What the agent says about a deleted pod's files, set by each case. */
@@ -524,6 +536,7 @@ static void test_a_deleted_pod_put_again_is_a_pod_again(void)
  * longest deleted goes first. And with nobody left to ask, none is kept. */
 static void test_deleted_pods_kept_have_a_ceiling(void)
 {
+    metrics_reset();
     arena a;
     arena_init(&a, 1 << 16);
     podcache *pc = fresh(false); /* sixteen */
@@ -548,15 +561,23 @@ static void test_deleted_pods_kept_have_a_ceiling(void)
         pod_identity id = id_of("prod", "x", uid[i]);
         CHECK(m.known(m.ud, &id) == (i > 0));
     }
+    /* The one let go while its files were read is counted; the rest, let go
+     * once nothing reads them, are not. */
+    CHECK_U64(counted("logagent_k8s_pods_let_go_total", "deleted"), 1);
 
     podcache_set_in_use(pc, nullptr, nullptr);
     for (int i = 0; i < 17; i++) {
         pod_identity id = id_of("prod", "x", uid[i]);
         CHECK(!m.known(m.ud, &id));
     }
+    podcache_remove(pc, "no-such-pod");
+    CHECK_U64(counted("logagent_k8s_pods_let_go_total", "deleted"), 1);
+    CHECK_U64(counted("logagent_k8s_pods_let_go_total", "ended"), 0);
+    CHECK_U64(counted("logagent_k8s_pods_refused_total", nullptr), 0);
 
     podcache_free(pc);
     arena_free(&a);
+    metrics_reset();
 }
 
 /* A pod object written out in full, for a case that needs annotations. */
@@ -589,6 +610,7 @@ static json_value *ended(arena *a, const char *uid, const char *name, const char
  * cache, and a running pod past them would be refused its labels. */
 static void test_ended_pods_do_not_take_the_places_of_live_ones(void)
 {
+    metrics_reset();
     arena a;
     arena_init(&a, 1 << 16);
     podcache *pc = fresh(false); /* sixteen */
@@ -629,6 +651,8 @@ static void test_ended_pods_do_not_take_the_places_of_live_ones(void)
         answering += m.known(m.ud, &done);
     }
     CHECK_U64(answering, 16);
+    CHECK_U64(counted("logagent_k8s_pods_let_go_total", "ended"), 2);
+    CHECK_U64(counted("logagent_k8s_pods_refused_total", nullptr), 0);
 
     /* An ended pod past the ceiling is refused, as any pod is; the next word
      * about one given up does not bring it back in. */
@@ -636,6 +660,7 @@ static void test_ended_pods_do_not_take_the_places_of_live_ones(void)
     pod_identity late = id_of("batch", "job-99", "done-99");
     CHECK(!m.known(m.ud, &late));
     CHECK_U64(podcache_count(pc), 16);
+    CHECK_U64(counted("logagent_k8s_pods_refused_total", nullptr), 1);
 
     /* A running pod that ends keeps its place until a running one needs it. */
     char text[512];
@@ -660,9 +685,12 @@ static void test_ended_pods_do_not_take_the_places_of_live_ones(void)
     }
     CHECK_U64(answering, 14);
     CHECK(m.known(m.ud, &live));
+    CHECK_U64(counted("logagent_k8s_pods_let_go_total", "ended"), 2);
+    CHECK_U64(counted("logagent_k8s_pods_let_go_total", "deleted"), 0);
 
     podcache_free(pc);
     arena_free(&a);
+    metrics_reset();
 }
 
 static unsigned g_deletes;

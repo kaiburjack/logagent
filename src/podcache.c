@@ -26,6 +26,12 @@ struct podcache {
      * room: a rule that names one of them does not match, and this is what
      * says so. */
     metric  *m_cut;
+    /* Pods there was no room for, whose lines go without their labels; and
+     * pods let go of to make room -- an ended one for one that has not
+     * ended, a deleted one whose files were still read. */
+    metric  *m_refused;
+    metric  *m_let_go_ended;
+    metric  *m_let_go_deleted;
     char    *keep_annotation;
     bool     track_node;
     bool     full_warned; /* the ceiling is announced once */
@@ -310,6 +316,7 @@ static void reap_deleted(podcache *pc)
                      "their labels",
                      pc->max_pods);
         }
+        metric_inc(pc->m_let_go_deleted);
         pod_entry *e = *oldest;
         *oldest      = e->next;
         entry_free(e);
@@ -506,6 +513,7 @@ static bool evict_ended(podcache *pc)
         for (pod_entry **pp = &pc->buckets[i]; *pp; pp = &(*pp)->next)
             if ((*pp)->ended && !(*pp)->deleted) {
                 entry_delete(pc, pp, *pp);
+                metric_inc(pc->m_let_go_ended);
                 return true;
             }
     pc->maybe_ended = false;
@@ -560,6 +568,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
                      "pods past it are not tracked and their labels are unknown",
                      pc->max_pods);
         }
+        metric_inc(pc->m_refused);
         return false;
     }
 
@@ -950,6 +959,18 @@ podcache *podcache_new(const podcache_config *cfg)
                        "Pod labels and annotations left out of the cache for want of room.",
                        nullptr),
         nullptr);
+    pc->m_refused = metrics_series(
+        metrics_define("logagent_k8s_pods_refused_total", METRIC_COUNTER,
+                       "Pods the cache had no room for: their lines go without their labels.",
+                       nullptr),
+        nullptr);
+    metric_family *let_go = metrics_define(
+        "logagent_k8s_pods_let_go_total", METRIC_COUNTER,
+        "Pods the cache let go of to make room: an ended one for one that has not ended, or a "
+        "deleted one whose files were still read.",
+        "reason");
+    pc->m_let_go_ended   = metrics_series(let_go, "ended");
+    pc->m_let_go_deleted = metrics_series(let_go, "deleted");
     if (cfg->keep_annotation && *cfg->keep_annotation &&
         !(pc->keep_annotation = strdup(cfg->keep_annotation)))
         goto fail;
