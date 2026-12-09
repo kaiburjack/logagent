@@ -195,16 +195,6 @@ static void test_routes_are_strict(void)
            "    sinks: [loki]\n",
            "priority");
 
-    /* A sink this agent does not have refuses the whole document; the
-     * previous one stays in force. Same rule as the overlay. */
-    reject(base,
-           "version: 1\n"
-           "routes:\n"
-           "  - match: {namespace: a}\n"
-           "    priority: 40\n"
-           "    sinks: [nowhere]\n",
-           "nowhere");
-
     /* Match-everything is still refused: the compiler spells a deliberate
      * cluster-wide rule namespace: "*". */
     reject(base,
@@ -215,6 +205,139 @@ static void test_routes_are_strict(void)
            "    sinks: [loki]\n",
            "matches everything");
 
+    config_free(base);
+}
+
+/* A resource that names a sink this agent does not have is left out here --
+ * every rule it has, in every section -- and the rest of the document is in
+ * force: what the control plane does itself when it can check the names,
+ * and what it cannot do when it has nothing to check them against. One
+ * team's typo is that team's problem, not every team's. */
+static void test_a_resource_naming_a_foreign_sink_is_left_out(void)
+{
+    config *base = base_config();
+    if (!base)
+        return;
+
+    config_logconfig *d = parse(base,
+                                "version: 1\n"
+                                "routes:\n"
+                                "  - origin: payments/checkout\n"
+                                "    priority: 40\n"
+                                "    match: {namespace: payments, container: api}\n"
+                                "    sinks: [loki]\n"
+                                "  - origin: payments/checkout\n"
+                                "    priority: 40\n"
+                                "    match: {namespace: payments}\n"
+                                "    sinks: [out, nowhere]\n"
+                                "  - origin: shop/default\n"
+                                "    priority: 60\n"
+                                "    match: {namespace: shop}\n"
+                                "    sinks: [loki]\n"
+                                "  - origin: ops/typo\n"
+                                "    priority: 60\n"
+                                "    match: {namespace: ops}\n"
+                                "    sinks: [elsewhere]\n"
+                                "collect:\n"
+                                "  - origin: payments/checkout\n"
+                                "    match: {namespace: payments, container: debug}\n"
+                                "    collect: false\n"
+                                "  - origin: shop/default\n"
+                                "    match: {namespace: shop, container: debug}\n"
+                                "    collect: false\n"
+                                "multiline:\n"
+                                "  - origin: payments/checkout\n"
+                                "    match: {namespace: payments}\n"
+                                "    mode: java\n"
+                                "text:\n"
+                                "  - origin: payments/checkout\n"
+                                "    match: {namespace: payments}\n"
+                                "    mode: istio\n"
+                                "  - origin: shop/default\n"
+                                "    match: {namespace: shop}\n"
+                                "    mode: nginx\n");
+    CHECK(d != nullptr);
+    if (!d) {
+        test_failf(__FILE__, __LINE__, "refused: %s", g_err);
+        config_free(base);
+        return;
+    }
+
+    const route_table *t = config_logconfig_routes(d);
+    CHECK_U64(t->count, 1);
+    if (t->count == 1)
+        CHECK_STR(t->rules[0].origin, "shop/default");
+    uint32_t n = 99;
+    const collect_rule *c = config_logconfig_collect(d, &n);
+    CHECK_U64(n, 1);
+    if (n == 1)
+        CHECK_STR(c[0].origin, "shop/default");
+    config_logconfig_multiline(d, &n);
+    CHECK_U64(n, 0);
+    const text_override *x = config_logconfig_text(d, &n);
+    CHECK_U64(n, 1);
+    if (n == 1)
+        CHECK(x[0].mode == TEXT_NGINX);
+    CHECK_U64(config_logconfig_rule_count(d), 3);
+
+    /* What was left out, and why: the first sink each one named that this
+     * agent does not have. */
+    const char *origin[4] = { 0 }, *sink[4] = { 0 };
+    CHECK_U64(config_logconfig_left_out(d, origin, sink, 4), 2);
+    CHECK_STR(origin[0] ? origin[0] : "", "payments/checkout");
+    CHECK_STR(sink[0] ? sink[0] : "", "nowhere");
+    CHECK_STR(origin[1] ? origin[1] : "", "ops/typo");
+    CHECK_STR(sink[1] ? sink[1] : "", "elsewhere");
+    /* Counted past what there is room to name. */
+    CHECK_U64(config_logconfig_left_out(d, origin, sink, 1), 2);
+    config_logconfig_free(d);
+
+    /* A rule that says no resource is its own, alone. */
+    d = parse(base,
+              "version: 1\n"
+              "routes:\n"
+              "  - priority: 40\n"
+              "    match: {namespace: a}\n"
+              "    sinks: [nowhere]\n"
+              "  - priority: 40\n"
+              "    match: {namespace: b}\n"
+              "    sinks: [loki]\n");
+    CHECK(d != nullptr);
+    if (d) {
+        CHECK_U64(config_logconfig_routes(d)->count, 1);
+        CHECK_U64(config_logconfig_left_out(d, origin, sink, 4), 1);
+        CHECK(origin[0] == nullptr);
+        CHECK_STR(sink[0] ? sink[0] : "", "nowhere");
+        config_logconfig_free(d);
+    }
+
+    /* A document that is wrong in shape is still refused whole, whatever
+     * resource the fault is in. */
+    reject(base,
+           "version: 1\n"
+           "routes:\n"
+           "  - origin: ops/typo\n"
+           "    priority: 60\n"
+           "    match: {namespace: ops}\n"
+           "    sinks: [elsewhere]\n"
+           "    colour: blue\n",
+           "colour");
+
+    /* Without a base -- the control plane checking its own output -- sink
+     * names are taken on trust and nothing is left out. */
+    d = parse(nullptr,
+              "version: 1\n"
+              "routes:\n"
+              "  - origin: ops/typo\n"
+              "    priority: 60\n"
+              "    match: {namespace: ops}\n"
+              "    sinks: [elsewhere]\n");
+    CHECK(d != nullptr);
+    if (d) {
+        CHECK_U64(config_logconfig_routes(d)->count, 1);
+        CHECK_U64(config_logconfig_left_out(d, origin, sink, 4), 0);
+        config_logconfig_free(d);
+    }
     config_free(base);
 }
 
@@ -470,6 +593,8 @@ void suite_logconfig(void)
     test_run("logconfig/version-is-mandatory-and-exact", test_version_is_mandatory_and_exact);
     test_run("logconfig/all-four-sections-bind", test_all_four_sections_bind);
     test_run("logconfig/routes-are-strict", test_routes_are_strict);
+    test_run("logconfig/a-foreign-sink-leaves-out-its-resource",
+             test_a_resource_naming_a_foreign_sink_is_left_out);
     test_run("logconfig/collect-is-strict", test_collect_is_strict);
     test_run("logconfig/multiline-labels-not-records",
              test_multiline_may_name_labels_but_not_records);

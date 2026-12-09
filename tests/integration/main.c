@@ -16407,16 +16407,32 @@ static void scenario_agent_remembers_logconfig_across_a_restart(void)
     env_done(&e);
 }
 
-/* A document naming a sink this agent lacks is refused whole -- the compiled
- * document is one policy, and running the half a node happens to understand
- * would be a policy nobody wrote. Routing stays on the configured table. */
-static void scenario_logconfig_unknown_sink_refused(void)
+/* The application's own LogConfig, at version `app_rv` and routing to
+ * `app_sink`, and the namespace's default. */
+#define LC_LIST_APP_AND_NS(rv, app_rv, app_sink)                                                   \
+    LC_LIST_AT(rv, "{\"metadata\":{\"uid\":\"lc-app\",\"namespace\":\"prod\",\"name\":\"api\","  \
+                   "\"resourceVersion\":\"" app_rv "\",\"generation\":" app_rv "},"                  \
+                   "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"               \
+                   "\"routes\":[{\"sinks\":[\"" app_sink "\"]}]}},"                                    \
+                   "{\"metadata\":{\"uid\":\"lc-ns\",\"namespace\":\"prod\",\"name\":\"default\"," \
+                   "\"resourceVersion\":\"62\",\"generation\":1},"                                 \
+                   "\"spec\":{\"routes\":[{\"sinks\":[\"alt\"]}]}}")
+
+/* A LogConfig naming a sink this agent lacks -- a typo, with a control plane
+ * that has no agent_config to check the name against -- is left out on the
+ * agent, and only it: every other resource in the document is in force.
+ * Refused whole, the document froze every team's LogConfigs on every node,
+ * and a node starting afresh ran with none of them. Here the application's
+ * own rule goes, and its records fall to the namespace's default, as they
+ * would if the control plane had rejected the resource itself. When the
+ * typo is put right, the resource is back. */
+static void scenario_logconfig_unknown_sink_left_out(void)
 {
     env e;
     env_init(&e);
 
     cp_env ce = { 0 };
-    if (!cp_env_start_full(&e, &ce, nullptr, "1s", LC_LIST_APP("nowhere"))) {
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s", LC_LIST_APP_AND_NS("60", "61", "nowhere"))) {
         env_done(&e);
         return;
     }
@@ -16428,15 +16444,27 @@ static void scenario_logconfig_unknown_sink_refused(void)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
 
-    CHECK(it_wait_metric(e.port, "logagent_logconfig_errors_total", 1, 8000));
-    unsigned long long rules = 99;
-    it_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", &rules);
-    CHECK_U64(rules, 0);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_resources_left_out", 1, 2000));
+    unsigned long long errors = 99;
+    CHECK(it_metric(e.port, "logagent_logconfig_errors_total", &errors));
+    CHECK_U64(errors, 0);
+    CHECK(agent_said(&e, "LogConfig prod/api names sink", "nowhere"));
+    CHECK(agent_said(&e, "LogConfig prod/api names sink", "left out"));
 
-    /* The configured catch-all still delivers -- to the other sink. */
-    write_lines(log, 2, "still on the configured table");
-    CHECK(it_wait_lines(other, 2, 8000));
-    CHECK_U64(it_count_lines(e.out), 0);
+    /* The namespace's default routes the application's records. */
+    write_lines(log, 2, "by the namespace default");
+    if (expect_lines(&e, 2, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK(has_message(&l, "by the namespace default"));
+        it_free_lines(&l);
+    }
+    CHECK_U64(it_count_lines(other), 0);
+
+    /* Put right: both resources are in force, nothing is left out. */
+    it_stub_set_logconfigs(&ce.api, LC_LIST_APP_AND_NS("70", "71", "alt"));
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 2, 8000));
+    CHECK(it_wait_metric_below(e.port, "logagent_logconfig_resources_left_out", 1, 2000));
 
     env_stop(&e);
     unsetenv("NODE_NAME");
@@ -25491,8 +25519,8 @@ int main(int argc, char **argv)
     test_run("ui override beats a logconfig rule", scenario_ui_override_beats_logconfig);
     test_run("agent remembers the logconfig document",
              scenario_agent_remembers_logconfig_across_a_restart);
-    test_run("logconfig naming an unknown sink is refused whole",
-             scenario_logconfig_unknown_sink_refused);
+    test_run("logconfig naming an unknown sink is left out alone",
+             scenario_logconfig_unknown_sink_left_out);
     test_run("logconfig cleared reverts routing", scenario_logconfig_cleared_reverts);
     test_run("logconfig collect off stops reading", scenario_logconfig_collect_off_stops_reading);
     test_run("logconfig collect on re-includes", scenario_logconfig_collect_on_reincludes);

@@ -172,6 +172,7 @@ struct agent {
         metric *overlay_errors;
         metric *logconfig_rules[4]; /* routes, collect, multiline, text */
         metric *logconfig_errors;
+        metric *logconfig_left_out;
         metric *alloc_calls;
         metric *alloc_frees;
         metric *alloc_resizes;
@@ -941,6 +942,26 @@ static bool logconfig_apply(agent *a, const char *text, size_t len, bool remembe
     metric_set(a->m.logconfig_rules[2], n);
     config_logconfig_text(next, &n);
     metric_set(a->m.logconfig_rules[3], n);
+
+    /* Said for each document that leaves something out, since documents
+     * change when resources do and the reason is in the resource. */
+    const char *lo_origin[4], *lo_sink[4];
+    uint32_t    left_out = config_logconfig_left_out(next, lo_origin, lo_sink, 4);
+    metric_set(a->m.logconfig_left_out, left_out);
+    for (uint32_t i = 0; i < left_out && i < 4; i++) {
+        if (lo_origin[i])
+            log_warn("app config: LogConfig %s names sink \"%s\", which this agent does not "
+                     "have; its rules are left out",
+                     lo_origin[i], lo_sink[i]);
+        else
+            log_warn("app config: a route names sink \"%s\", which this agent does not have, "
+                     "and is left out",
+                     lo_sink[i]);
+    }
+    if (left_out > 4)
+        log_warn("app config: %u more LogConfig(s) left out for naming a sink this agent "
+                 "does not have",
+                 left_out - 4);
 
     uint32_t total = config_logconfig_rule_count(next);
     if (total)
@@ -1943,6 +1964,12 @@ static void register_metrics(agent *a)
         a->m.logconfig_errors   = metrics_series(
             metrics_define("logagent_logconfig_errors_total", METRIC_COUNTER,
                            "LogConfig documents this agent could not apply.", nullptr),
+            nullptr);
+        a->m.logconfig_left_out = metrics_series(
+            metrics_define("logagent_logconfig_resources_left_out", METRIC_GAUGE,
+                           "LogConfig resources this agent leaves out of the document in force, "
+                           "each for naming a sink it does not have.",
+                           nullptr),
             nullptr);
     }
 

@@ -2498,6 +2498,12 @@ duplicate default, the compiled document at its ceiling. One team's broken resou
 with its reason on it; every other team's stays in force. `logagent_cp_logconfigs_rejected`
 counts them, and the web interface lists them with their reasons.
 
+A sink no agent has is checked against the agents' ConfigMap, which the control plane reads only
+when `control_plane.agent_config` names it. Without it, or before it is read, a resource naming
+a sink that does not exist reaches the agents — and each agent leaves that resource out, every
+rule of it, says so in its log, and counts it in `logagent_logconfig_resources_left_out`; the
+rest of the document is in force. Its status cannot say so: only the control plane writes it.
+
 The compiled document has room for 512 routes, 512 rules in each other section and 256 KB.
 When the resources together want more, the cluster tier is served first, then the namespace
 defaults, then the applications, in name order within each; a resource that does not fit is
@@ -2577,7 +2583,9 @@ control plane: the agents' role stays pods-only.
 Watch `logagent_logconfig_rules` (what each agent holds, by section),
 `logagent_logconfig_matched_total` (whether the routing rules are deciding records, as opposed
 to merely being present) and `logagent_logconfig_errors_total` (nodes that refused a
-document) — the same trio the overrides have, for the same reasons.
+document) — the same trio the overrides have, for the same reasons — and
+`logagent_logconfig_resources_left_out`, which is above zero while a resource names a sink the
+agent does not have.
 
 ## Parsing
 

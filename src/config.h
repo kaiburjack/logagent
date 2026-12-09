@@ -685,11 +685,15 @@ const char        *config_overlay_sink_name(const config_overlay *o, uint32_t i)
  * state -- no LogConfigs anywhere -- and must be spellable for the same
  * reason the empty overlay is.
  *
- * Everything else follows the overlay's rules: all-or-nothing refusal, sink
- * names resolved against `base` (nullptr checks shape only, for the control
- * plane validating its own output), nothing borrowed from `base`, and no
- * rule may match everything -- the compiler spells a deliberate cluster-wide
- * rule `namespace: "*"`.
+ * Everything else follows the overlay's rules -- all-or-nothing refusal of a
+ * document wrong in shape, nothing borrowed from `base`, and no rule may
+ * match everything (the compiler spells a deliberate cluster-wide rule
+ * `namespace: "*"`) -- but one. Sink names are resolved against `base`, and
+ * a resource whose routes name a sink it does not have is left out, every
+ * rule of it, rather than the document refused: the document is every
+ * team's, and the control plane cannot always check the names for them.
+ * nullptr checks shape only, for the control plane validating its own
+ * output, and leaves nothing out.
  *
  * The ceilings are above the overlay's because this document aggregates a
  * whole cluster's resources, and below what one NDJSON frame and a
@@ -716,6 +720,12 @@ size_t                    config_logconfig_document_len(const config_logconfig *
 uint32_t                  config_logconfig_generation(const config_logconfig *d);
 /* Rules across all four sections; what the "is anything in force" gauge shows. */
 uint32_t config_logconfig_rule_count(const config_logconfig *d);
+/* The resources left out of the document, each for naming a sink `base`
+ * does not have. The first `cap` are described: the resource's
+ * "namespace/name" (nullptr for a route that names none) and the first sink
+ * it named that is not there. */
+uint32_t config_logconfig_left_out(const config_logconfig *d, const char **origins,
+                                   const char **sinks, uint32_t cap);
 
 /* The multiline rule that applies to a file, by its path-derived identity. */
 const multiline_rule *config_multiline_for(const config *c, const pod_identity *id);

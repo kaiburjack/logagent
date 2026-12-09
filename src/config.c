@@ -2687,6 +2687,10 @@ uint32_t config_overlay_rule_count(const config_overlay *o)
  * things the overlay tolerates are errors here: a route without a priority,
  * a version this parser does not speak.
  */
+/* How many of the resources left out of a document it names; the count goes
+ * on past them. */
+static constexpr uint32_t LC_LEFT_OUT_NAMED = 16;
+
 struct config_logconfig {
     config             *shim;
     collect_rule       *collect;
@@ -2698,6 +2702,12 @@ struct config_logconfig {
     char               *doc;
     size_t              doc_len;
     uint32_t            rule_count;
+    /* Resources left out for naming a sink this agent does not have, and
+     * the first of them: origin (nullptr for a rule that names none) and the
+     * sink. See leave_out_foreign(). */
+    uint32_t            left_out;
+    const char         *left_out_origin[LC_LEFT_OUT_NAMED];
+    const char         *left_out_sink[LC_LEFT_OUT_NAMED];
 };
 
 static bool bind_lc_collect(binder *b, yaml_node *n, config_logconfig *d)
@@ -2851,11 +2861,113 @@ static bool bind_lc_text(binder *b, yaml_node *n, config_logconfig *d)
     return true;
 }
 
+/* The resource a LogConfig document's list entry says it was compiled from,
+ * or nullptr. */
+static const char *lc_origin(yaml_node *item)
+{
+    const char *s = nullptr;
+    yaml_node  *o = item && item->kind == YAML_MAP ? yaml_map_get(item, "origin") : nullptr;
+    return o && yaml_as_string(o, &s) ? s : nullptr;
+}
+
+/* The first sink a route entry names that `base` does not have, or nullptr. */
+static const char *lc_foreign_sink(const config *base, yaml_node *item)
+{
+    yaml_node *sinks = item && item->kind == YAML_MAP ? yaml_map_get(item, "sinks") : nullptr;
+    for (uint32_t k = 0; sinks && sinks->kind == YAML_SEQ && k < sinks->u.seq.count; k++) {
+        const char *name;
+        if (yaml_as_string(sinks->u.seq.items[k], &name) && config_sink_index(base, name) < 0)
+            return name;
+    }
+    return nullptr;
+}
+
+/* Entry i of a section, or nullptr. */
+static yaml_node *lc_item(yaml_node *seq, uint32_t i)
+{
+    return seq && seq->kind == YAML_SEQ && i < seq->u.seq.count ? seq->u.seq.items[i] : nullptr;
+}
+
+static bool lc_gone(const char *const *gone, uint32_t n, const char *origin)
+{
+    for (uint32_t i = 0; origin && i < n; i++)
+        if (strcmp(gone[i], origin) == 0)
+            return true;
+    return false;
+}
+
+/* A resource whose routes name a sink this agent does not have is left out
+ * here -- every rule of it, in every section -- and the rest of the document
+ * is in force. It is what the control plane does itself when it can check the
+ * names against the agents' ConfigMap, and what it cannot do when it has
+ * nothing to check them against: one team's typo, refused whole here, would
+ * freeze every team's LogConfigs on every node, and leave a node starting
+ * with none of them. A route that says no resource is its own, and goes
+ * alone. Run on a document already bound whole, so that what is wrong in
+ * shape anywhere still refuses all of it; entry i of each section is rule i
+ * of what it bound. False only out of memory. */
+static bool leave_out_foreign(const config *base, yaml_node *root, config_logconfig *d)
+{
+    yaml_node *routes = yaml_map_get(root, "routes");
+    if (!routes || routes->kind != YAML_SEQ || routes->u.seq.count == 0)
+        return true;
+    uint32_t     nr   = routes->u.seq.count;
+    const char **gone = arena_calloc(&d->shim->arena, nr * sizeof(*gone));
+    if (!gone)
+        return false;
+    uint32_t ngone = 0;
+    for (uint32_t i = 0; i < nr; i++) {
+        yaml_node  *item = lc_item(routes, i);
+        const char *sink = lc_foreign_sink(base, item);
+        const char *o    = lc_origin(item);
+        if (!sink || lc_gone(gone, ngone, o))
+            continue;
+        if (o)
+            gone[ngone++] = o;
+        if (d->left_out < LC_LEFT_OUT_NAMED) {
+            d->left_out_origin[d->left_out] = o;
+            d->left_out_sink[d->left_out]   = sink;
+        }
+        d->left_out++;
+    }
+    if (!d->left_out)
+        return true;
+
+    route_table *t    = &d->shim->routes;
+    uint32_t     keep = 0;
+    for (uint32_t i = 0; i < t->count; i++) {
+        yaml_node  *item = lc_item(routes, i);
+        const char *o    = lc_origin(item);
+        if (o ? !lc_gone(gone, ngone, o) : !lc_foreign_sink(base, item))
+            t->rules[keep++] = t->rules[i];
+    }
+    t->count = keep;
+
+    keep = 0;
+    for (uint32_t i = 0; i < d->collect_count; i++)
+        if (!lc_gone(gone, ngone, d->collect[i].origin))
+            d->collect[keep++] = d->collect[i];
+    d->collect_count = keep;
+
+    yaml_node *ml = yaml_map_get(root, "multiline");
+    keep          = 0;
+    for (uint32_t i = 0; i < d->multiline_count; i++)
+        if (!lc_gone(gone, ngone, lc_origin(lc_item(ml, i))))
+            d->multiline[keep++] = d->multiline[i];
+    d->multiline_count = keep;
+
+    yaml_node *tx = yaml_map_get(root, "text");
+    keep          = 0;
+    for (uint32_t i = 0; i < d->text_count; i++)
+        if (!lc_gone(gone, ngone, lc_origin(lc_item(tx, i))))
+            d->text[keep++] = d->text[i];
+    d->text_count = keep;
+    return true;
+}
+
 config_logconfig *config_logconfig_parse(const config *base, const char *text, size_t len,
                                          char *err, size_t errcap)
 {
-    const bool sinks_unknown = (base == nullptr);
-
     if (len > CONFIG_LOGCONFIG_MAX_BYTES) {
         if (errcap)
             snprintf(err, errcap, "the LogConfig document is %zu bytes; the limit is %u", len,
@@ -2920,7 +3032,9 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
         return nullptr;
     }
 
-    binder b = { .c = d->shim, .err = err, .errcap = errcap, .sinks_unknown = sinks_unknown };
+    /* Sink names are not this binding's question: leave_out_foreign() asks
+     * it of the whole document once it is bound. */
+    binder b = { .c = d->shim, .err = err, .errcap = errcap, .sinks_unknown = true };
 
     /* Refused whole rather than picked over: a future control plane that
      * bumps the version is saying the meaning changed, and running the parts
@@ -2963,6 +3077,12 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
     }
 
     if (!ok || b.failed) {
+        config_logconfig_free(d);
+        return nullptr;
+    }
+    if (base && !leave_out_foreign(base, root, d)) {
+        if (errcap)
+            snprintf(err, errcap, "out of memory");
         config_logconfig_free(d);
         return nullptr;
     }
@@ -3029,6 +3149,18 @@ uint32_t config_logconfig_generation(const config_logconfig *d)
 uint32_t config_logconfig_rule_count(const config_logconfig *d)
 {
     return d ? d->rule_count : 0;
+}
+
+uint32_t config_logconfig_left_out(const config_logconfig *d, const char **origins,
+                                   const char **sinks, uint32_t cap)
+{
+    if (!d)
+        return 0;
+    for (uint32_t i = 0; i < cap && i < d->left_out && i < LC_LEFT_OUT_NAMED; i++) {
+        origins[i] = d->left_out_origin[i];
+        sinks[i]   = d->left_out_sink[i];
+    }
+    return d->left_out;
 }
 
 text_mode config_text_for(const config *c, const pod_identity *id)

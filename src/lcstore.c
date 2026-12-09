@@ -989,9 +989,10 @@ static void compile(lcstore *s)
         dflt_band = e->band;
     }
 
-    /* Sink names, against the evidence we have. The agents refuse a document
-     * naming a sink they lack -- whole, which is the disaster this check
-     * exists to keep one team's typo from causing. */
+    /* Sink names, against the evidence we have. An agent leaves out a
+     * resource naming a sink it lacks by itself, but only here can the
+     * resource be told why -- and with the evidence, it is left out of the
+     * document for every agent alike. */
     const config *acfg = agent_cfg(s);
     for (uint32_t i = 0; acfg && i < n; i++) {
         lc_entry *e = list[i];

@@ -5056,7 +5056,7 @@
     {
       "type": "timeseries",
       "title": "LogConfig rules held by the agents",
-      "description": "What each agent is actually running, split by what the rules do. Every node should hold the same numbers; one that does not has refused a document or not been reached -- see the refusals panel beside this.\n\n_Per node._",
+      "description": "What each agent is actually running, split by what the rules do. Every node should hold the same numbers; one that does not has refused a document or not been reached -- see the refusals panel beside this. *left out* counts the LogConfig resources an agent leaves out of the document because they name a sink it does not have; the agent's log names them.\n\n_Per node._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -5076,6 +5076,15 @@
           },
           "expr": "logagent_logconfig_rules",
           "legendFormat": "{{pod}} \u00b7 {{section}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "logagent_logconfig_resources_left_out > 0",
+          "legendFormat": "{{pod}} \u00b7 left out"
         }
       ],
       "fieldConfig": {
