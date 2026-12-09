@@ -169,6 +169,11 @@ bool sink_retrying(const sink *s)
     return s->vt->retrying ? s->vt->retrying(s) : false;
 }
 
+bool sink_holds_aside(const sink *s)
+{
+    return s->vt->holds_aside ? s->vt->holds_aside(s) : false;
+}
+
 bool sink_check(const sink *s, char *why, size_t why_len)
 {
     if (why_len)

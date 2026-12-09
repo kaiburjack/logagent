@@ -68,6 +68,11 @@ typedef struct {
     /* Whether the batch in hand has failed or been refused and is being
      * tried again. Optional. See sink_retrying(). */
     bool (*retrying)(const sink *s);
+    /* Whether what the sink has in hand is held for its own records' sake
+     * rather than the destination's: refused for something about them alone
+     * while others beside them were taken, and sent again with whatever the
+     * sink takes next. Optional. See sink_holds_aside(). */
+    bool (*holds_aside)(const sink *s);
     /* For a sink that is one of several of the same sink, made after
      * `first`: take over what `first` holds or has learned that the two can
      * share -- credentials it already fetched, a limit the destination has
@@ -256,6 +261,11 @@ bool sink_quiet(const sink *s);
  * tried again now. A sink that holds several batches asks this before it
  * commits another one to a destination that is refusing them. */
 bool sink_retrying(const sink *s);
+/* What a sink holds aside (vtable) does not say the destination is refusing
+ * batches, whatever sink_retrying() says, and records handed to the sink go
+ * out beside it: sink_lanes.c hands a lane that holds aside batches as it
+ * would a quiet one. */
+bool sink_holds_aside(const sink *s);
 
 /* The file this sink writes to, when it writes to a local file at all, or -1.
  * The watcher needs it so that pointing a sink at a file inside the log tree

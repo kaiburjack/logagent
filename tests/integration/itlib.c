@@ -1915,6 +1915,8 @@ static unsigned long par_occurrences(const char *body, size_t len, const char *n
     return n;
 }
 
+static int stub_bulk_reply(const it_stub *s, const char *body, size_t len, char *out, size_t cap);
+
 static void par_answer(const it_stub *s, par_conn *c)
 {
     int status = stub_read_status(s);
@@ -1938,18 +1940,22 @@ static void par_answer(const it_stub *s, par_conn *c)
                            stub_read_count(s, "counted") + par_occurrences(body, blen, needle));
     }
 
-    /* What it_stub_set_reply() gave, for a destination whose yes has a
-     * shape; "{}" otherwise, and nothing with a 204. */
-    char text[512] = "";
-    if (status == 200) {
-        if (!stub_read_file(s, "reply", text, sizeof(text)))
+    /* A _bulk answer document by document, when a scenario set a rule
+     * (it_stub_bulk_rule); what it_stub_set_reply() gave, for a destination
+     * whose yes has a shape; "{}" otherwise, and nothing with a 204. */
+    static char text[512 * 1024];
+    text[0] = '\0';
+    if (status == 200 && stub_bulk_reply(s, body, blen, text, sizeof(text)) > 0) {
+        /* answered document by document */
+    } else if (status == 200) {
+        if (!stub_read_file(s, "reply", text, 512))
             snprintf(text, sizeof(text), "{}");
         else if (strcmp(text, "(nothing)") == 0)
             text[0] = '\0';
     } else if (!taken) {
         snprintf(text, sizeof(text), "stub says %d", status);
     }
-    char resp[768];
+    static char resp[sizeof(text) + 256];
     /* One write, so that nothing here waits on the client acknowledging the
      * first half of an answer. */
     int n = snprintf(resp, sizeof(resp),
@@ -2774,7 +2780,7 @@ static const struct {
 } READS[] = {
     { "reply", MODE(IT_STUB_HTTP) | MODE(IT_STUB_GRPC) | MODE(IT_STUB_PARALLEL) },
     { "replybytes", MODE(IT_STUB_HTTP) | MODE(IT_STUB_GRPC) },
-    { "bulkrule", MODE(IT_STUB_HTTP) },
+    { "bulkrule", MODE(IT_STUB_HTTP) | MODE(IT_STUB_PARALLEL) },
     { "maxbody", FAMILY | MODE(IT_STUB_GRPC) },
     { "headerbytes", MODE(IT_STUB_HTTP) },
     { "cut", MODE(IT_STUB_HTTP) },

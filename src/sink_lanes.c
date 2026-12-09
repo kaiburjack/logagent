@@ -120,12 +120,28 @@ static bool whole_batch(const lanes_sink *ls)
            rqueue_full(q);
 }
 
+/* Whether the destination is refusing batches: some lane is trying its own
+ * again for the destination's sake. One that holds aside records refused
+ * for something about them alone is not: see sink_holds_aside(). */
 static bool any_retrying(const lanes_sink *ls)
 {
     for (uint32_t i = 0; i < ls->cap; i++)
-        if (ls->lane[i].s && sink_retrying(ls->lane[i].s))
+        if (ls->lane[i].s && sink_retrying(ls->lane[i].s) && !sink_holds_aside(ls->lane[i].s))
             return true;
     return false;
+}
+
+/* A lane that holds records aside and has been handed nothing since: what it
+ * is handed goes out beside them. `now` asks for one whose next attempt is
+ * not waiting out a backoff. */
+static sink *aside_lane(const lanes_sink *ls, bool now)
+{
+    for (uint32_t i = 0; i < ls->cap; i++) {
+        sink *s = ls->lane[i].s;
+        if (s && rqueue_empty(&s->q) && sink_holds_aside(s) && sink_retrying(s) != now)
+            return s;
+    }
+    return nullptr;
 }
 
 static uint32_t busy_lanes(const lanes_sink *ls)
@@ -164,10 +180,17 @@ static sink *open_lane(lanes_sink *ls, uint64_t now_ms)
     return s;
 }
 
-/* A lane with nothing in hand: one that is there, or else one more, if
- * there may be one more. */
+/* A lane to hand a batch to. One that holds records aside first, and sends
+ * them with it -- as a sink on its own sends what it holds with whatever it
+ * takes next, rather than alone to be refused alone. Then one with nothing
+ * in hand, or one more if there may be one more. Last, one that holds
+ * records aside while it waits out a backoff: the batch goes when that is
+ * over, rather than waiting for as long as those records are held. */
 static sink *free_lane(lanes_sink *ls, uint64_t now_ms)
 {
+    sink *aside = aside_lane(ls, true);
+    if (aside)
+        return aside;
     for (uint32_t i = 0; i < ls->cap; i++)
         if (ls->lane[i].s && sink_quiet(ls->lane[i].s))
             return ls->lane[i].s;
@@ -175,11 +198,13 @@ static sink *free_lane(lanes_sink *ls, uint64_t now_ms)
         if (ls->lane[i].s)
             continue;
         ls->lane[i] = (lane){ .s = open_lane(ls, now_ms) };
-        if (ls->lane[i].s)
+        if (ls->lane[i].s) {
             log_debug("sink %s: lane %u opened", ls->base.name, i + 1);
-        return ls->lane[i].s;
+            return ls->lane[i].s;
+        }
+        break;
     }
-    return nullptr;
+    return aside_lane(ls, false);
 }
 
 /* Closes every lane but the first that has rested long enough. Returns how
@@ -246,7 +271,11 @@ static bool tick_lanes(lanes_sink *ls, uint64_t now_ms)
          * carried over for size -- leaves the rest in the lane's hand, and
          * told once that rest would sit out batch_timeout, the lane counted
          * as busy for all of it. */
-        if (!sink_quiet(s))
+        /* Except what a lane holds aside, with nothing handed to go beside
+         * it: told to go, it would go alone, be refused alone, and the lane
+         * back off with a batch's worth of room in it. Left, it goes beside
+         * the next batch, or alone when its own wait is over. */
+        if (!sink_quiet(s) && !(sink_holds_aside(s) && rqueue_empty(&s->q)))
             sink_request_flush(s);
         if (sink_tick(s, now_ms))
             more = true;

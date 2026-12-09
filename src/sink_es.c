@@ -1507,6 +1507,16 @@ static bool es_retrying(const sink *s)
     return es->rec_count > 0 && es->attempt > 0;
 }
 
+/* Documents refused for a privilege their index lacks, with others taken
+ * since: the credential works, and what is held goes again beside whatever
+ * comes next (take_more), as long as a role may still be on its way. Refused
+ * with nothing ever taken, it is the credential, and that is an outage. */
+static bool es_holds_aside(const sink *s)
+{
+    const es_sink *es = (const es_sink *)s;
+    return es->rec_count > 0 && es->held_for_privilege && es->refusals.forbidden_mixed;
+}
+
 /* The batch is in the order its records left the queue: its first is the
  * oldest. */
 static bool es_oldest(const sink *s, uint32_t *read_ms)
@@ -1551,15 +1561,16 @@ static void es_adopt(sink *s, sink *first)
 }
 
 static const sink_vtable ES_VTABLE = {
-    .type     = "elasticsearch",
-    .adopt    = es_adopt,
-    .tick     = es_tick,
-    .destroy  = es_destroy,
-    .quiet    = es_quiet,
-    .flush    = es_flush,
-    .retrying = es_retrying,
-    .oldest   = es_oldest,
-    .check    = es_check,
+    .type        = "elasticsearch",
+    .adopt       = es_adopt,
+    .tick        = es_tick,
+    .destroy     = es_destroy,
+    .quiet       = es_quiet,
+    .flush       = es_flush,
+    .retrying    = es_retrying,
+    .holds_aside = es_holds_aside,
+    .oldest      = es_oldest,
+    .check       = es_check,
 };
 
 sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)

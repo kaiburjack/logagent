@@ -1147,7 +1147,10 @@ index comes from the namespace, so one namespace the role does not cover is
 are held and sent again beside whatever follows, at the batch's own pace, for
 five minutes -- long enough for a role that is on its way -- and dropped
 after that, they and every document refused the same way, until none has
-been for an hour. That the others *are* taken is what says the credential
+been for an hour. With several batches in flight, a connection that holds
+some is handed the next batch to send beside them, and the others go on
+being handed theirs: documents held for a privilege are not a destination
+that is down. That the others *are* taken is what says the credential
 works: when nothing is taken at all it is the credential, and every document
 is held for as long as it takes, as when the whole request is refused.
 
@@ -3124,7 +3127,9 @@ a ceiling that is too low; never reaching it is one that is high enough.
 
 **When the destination is down** the setting must not turn into that many
 batches held, and it does not. While any batch is being tried again nothing
-more is handed out and no connection is opened: what was already out is kept
+more is handed out and no connection is opened -- unless all it is tried
+again for is documents Elasticsearch refused for a privilege, beside others
+it took: what was already out is kept
 and retried, the queue fills behind it, and reading stops, as behind a sink
 with one batch in flight. Three containers writing 20,000 lines a second
 between them for forty seconds, and a destination that refused everything

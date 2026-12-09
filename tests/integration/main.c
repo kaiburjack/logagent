@@ -3674,6 +3674,67 @@ static void scenario_es_a_forbidden_index_does_not_hold_the_others(void)
     env_done(&e);
 }
 
+/* The same with several batches in flight. A lane that holds documents
+ * refused for a privilege, others having been taken beside them, is not a
+ * destination refusing batches: the other lanes go on being handed them,
+ * and what the held lane is handed goes out beside what it holds. Counted as
+ * retrying, it stopped every lane: nothing was handed out, the held
+ * documents went again alone, were refused again, and the queue and then
+ * every file on the node waited for as long as they were held -- five
+ * minutes, until they were given up. When the role is granted, what was
+ * held arrives. */
+static void scenario_es_a_forbidden_index_does_not_hold_the_other_lanes(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start_mode(&stub, port, e.root, 200, IT_STUB_PARALLEL));
+    it_stub_set_reply(&stub, "{\"took\":3,\"errors\":false}");
+    it_stub_bulk_rule(&stub, 403, "security_exception", "\"_index\":\"logs-k8s-dev\"");
+
+    char *prod = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *dev  = it_make_container_dir(e.root, "dev", "try-0", UID_B, "app", "0.log");
+    es_config(&e, port,
+              "    index: \"logs-k8s-%{namespace}\"\n    batch_timeout: 100ms\n"
+              "    batches_in_flight: 4\n");
+    env_start_config(&e);
+
+    it_append_cri(prod, TS, "stdout", "F", "prod one");
+    it_append_cri(dev, TS, "stdout", "F", "dev one");
+    it_append_cri(dev, TS, "stdout", "F", "dev two");
+    it_append_cri(prod, TS, "stdout", "F", "prod two");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 10000));
+
+    /* And the dev namespace goes on logging: every batch may carry some of
+     * it, and every lane come to hold some. */
+    uint64_t began = now_mono_ms();
+    for (int round = 0; round < 6; round++) {
+        it_append_cri(dev, TS, "stdout", "F", "dev more");
+        write_lines(prod, 5, "prod and more");
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}",
+                             2 + 5 * (unsigned long long)(round + 1), 10000));
+    }
+    CHECK(now_mono_ms() - began < 6000);
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    /* The role is granted: the eight held arrive. */
+    it_stub_bulk_rule(&stub, 0, "", "");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 40, 20000));
+    CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(prod);
+    free(dev);
+    env_done(&e);
+}
+
 /* The same when the first thing the sink sees is the forbidden namespace on
  * its own: nothing was taken in that request, so nothing yet says the
  * credential works -- and the attempts that follow take new documents with
@@ -25245,6 +25306,8 @@ int main(int argc, char **argv)
              scenario_es_holds_a_document_refused_by_a_fault);
     test_run("es a forbidden index does not hold the others",
              scenario_es_a_forbidden_index_does_not_hold_the_others);
+    test_run("es a forbidden index does not hold the other lanes",
+             scenario_es_a_forbidden_index_does_not_hold_the_other_lanes);
     test_run("es a forbidden index seen first does not hold the others",
              scenario_es_a_forbidden_index_seen_first_does_not_hold_the_others);
     test_run("es halves a request called too large",

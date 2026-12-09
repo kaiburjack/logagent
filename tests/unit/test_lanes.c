@@ -29,6 +29,7 @@ typedef struct {
     bool     flush_now;
     bool     out;     /* sent, and no answer yet */
     unsigned attempt; /* times the batch in hand has been refused */
+    bool     aside;   /* what is in hand is held aside: see hold_aside() */
     unsigned sends;
     uint32_t last_sent;
 } fake;
@@ -97,6 +98,12 @@ static bool fake_retrying(const sink *s)
     return ((const fake *)s)->attempt > 0;
 }
 
+static bool fake_holds_aside(const sink *s)
+{
+    const fake *f = (const fake *)s;
+    return f->aside && f->held > 0;
+}
+
 static bool fake_oldest(const sink *s, uint32_t *read_ms)
 {
     const fake *f = (const fake *)s;
@@ -125,14 +132,15 @@ static void fake_adopt(sink *s, sink *first)
 }
 
 static const sink_vtable FAKE_VT = {
-    .type     = "fake",
-    .tick     = fake_tick,
-    .destroy  = fake_destroy,
-    .quiet    = fake_quiet,
-    .flush    = fake_flush,
-    .retrying = fake_retrying,
-    .adopt    = fake_adopt,
-    .oldest   = fake_oldest,
+    .type        = "fake",
+    .tick        = fake_tick,
+    .destroy     = fake_destroy,
+    .quiet       = fake_quiet,
+    .flush       = fake_flush,
+    .retrying    = fake_retrying,
+    .holds_aside = fake_holds_aside,
+    .adopt       = fake_adopt,
+    .oldest      = fake_oldest,
 };
 
 static sink *fake_make(void *ud)
@@ -161,6 +169,20 @@ static void accept(fake *f)
     f->held    = 0;
     f->out     = false;
     f->attempt = 0;
+    f->aside   = false;
+}
+
+/* The destination took all of the batch but its first `keep`, which it
+ * refused for something about them alone -- an index the credential may not
+ * write to, while it wrote the rest: those are held aside, and the lane goes
+ * on as one that had nothing refused. */
+static void hold_aside(fake *f, uint32_t keep)
+{
+    for (uint32_t i = keep; i < f->held; i++)
+        record_release(f->hand[i]);
+    f->held  = keep;
+    f->out   = false;
+    f->aside = true;
 }
 
 /* The destination said no, and the lane will try again. */
@@ -526,6 +548,93 @@ static void test_a_refusing_destination_gets_no_more(void)
     sink_tick(s, 120005);
     CHECK(sink_quiet(s));
     CHECK_U64(record_live_count(), live - 4);
+    done(s);
+}
+
+/* What a lane holds aside is not the destination refusing batches, and it is
+ * not sent on its own to be refused on its own: it goes beside the next
+ * batch, on that lane, the way a sink on its own sends it beside whatever it
+ * takes next. */
+static void test_what_is_held_aside_goes_beside_the_next_batch(void)
+{
+    sink *s = lanes(3, 4, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+
+    CHECK(submit(s, 4));
+    sink_tick(s, 1000);
+    CHECK(g_lane[0]->out);
+    hold_aside(g_lane[0], 2);
+    CHECK(!sink_retrying(s));
+
+    /* Not told to go: there is nothing to go with it. */
+    sink_tick(s, 1001);
+    sink_tick(s, 5000);
+    CHECK_U64(g_lane[0]->sends, 1);
+
+    /* Less than a batch, when its time is up: to the lane that holds the two,
+     * and the four go as one request. */
+    CHECK(submit(s, 2));
+    sink_tick(s, 5001);
+    sink_tick(s, 6001);
+    CHECK_U64(g_lane[0]->sends, 2);
+    CHECK_U64(g_lane[0]->last_sent, 4);
+    CHECK_U64(g_made, 1);
+    accept(g_lane[0]);
+    sink_tick(s, 6002);
+    CHECK(sink_quiet(s));
+    done(s);
+}
+
+/* A lane that holds records aside and waits out a backoff stops nothing:
+ * the next batch goes to another lane. Only when every lane there may be is
+ * busy is it handed one, which then goes beside what it holds once the wait
+ * is over -- rather than waiting in the queue for as long as those records
+ * are held. */
+static void test_a_lane_holding_aside_stops_nothing(void)
+{
+    sink *s = lanes(2, 4, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+
+    CHECK(submit(s, 4));
+    sink_tick(s, 1000);
+    hold_aside(g_lane[0], 2);
+    refuse(g_lane[0]); /* the two, sent again alone, refused alone */
+    CHECK(sink_retrying(&g_lane[0]->base));
+    CHECK(!sink_retrying(s));
+
+    CHECK(submit(s, 4));
+    sink_tick(s, 1001);
+    CHECK_U64(g_made, 2);
+    if (g_made != 2) {
+        done(s);
+        return;
+    }
+    CHECK(g_lane[1]->out);
+    CHECK_U64(g_lane[1]->last_sent, 4);
+
+    /* Both lanes busy, and another batch. */
+    CHECK(submit(s, 4));
+    sink_tick(s, 1002);
+    CHECK_U64(rqueue_len(&g_lane[0]->base.q), 4);
+    CHECK(rqueue_empty(&s->q));
+
+    /* The wait is over. */
+    g_lane[0]->attempt = 0;
+    sink_tick(s, 2000);
+    CHECK_U64(g_lane[0]->sends, 2);
+    CHECK_U64(g_lane[0]->last_sent, 4);
+    accept(g_lane[0]);
+    accept(g_lane[1]);
+    sink_tick(s, 2001);
+    CHECK_U64(g_lane[0]->sends, 3);
+    CHECK_U64(g_lane[0]->last_sent, 2);
+    accept(g_lane[0]);
+    sink_tick(s, 2002);
+    CHECK(sink_quiet(s));
     done(s);
 }
 
@@ -912,6 +1021,9 @@ void suite_lanes(void)
     test_run("lanes/told-to-flush", test_told_to_flush);
     test_run("lanes/a-refusing-destination-gets-no-more",
              test_a_refusing_destination_gets_no_more);
+    test_run("lanes/what-is-held-aside-goes-beside-the-next-batch",
+             test_what_is_held_aside_goes_beside_the_next_batch);
+    test_run("lanes/a-lane-holding-aside-stops-nothing", test_a_lane_holding_aside_stops_nothing);
     test_run("lanes/a-lane-nobody-needs-is-closed", test_a_lane_nobody_needs_is_closed);
     test_run("lanes/a-batch-by-bytes", test_a_batch_by_bytes);
     test_run("lanes/a-batch-is-handed-whole", test_a_batch_is_handed_whole);
