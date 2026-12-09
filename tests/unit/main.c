@@ -1,11 +1,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "deflate.h"
 #include "log.h"
 #include "lz4.h"
 #include "metrics.h"
+#include "mono.h"
 #include "suites.h"
 #include "test.h"
 
@@ -21,6 +23,29 @@ static void release_globals(void)
     gzip_shared_free();
     lz4_shared_free();
     stream_window_free();
+}
+
+/* How long a suite in a process of its own may run before SIGALRM ends it,
+ * which the harness reports as what it died of. On the stopped clock a loop
+ * whose every pass finds something to do never moves time on, so one waiting
+ * for a deadline -- a livelock the kernel's clock would have ended as a
+ * failure -- would hang the run instead. Far above what any suite takes,
+ * under valgrind too. In-process (LOGAGENT_TEST_JOBS=1) there is none: that
+ * is for a debugger, which stops a process for as long as it likes. */
+static constexpr unsigned SUITE_LIMIT_S = 300;
+
+/* Every suite runs on a clock that stands still (mono.h): a pass of the loop
+ * that finds nothing to do moves it on by the wait rather than sleeping it,
+ * so a backoff or a batch timeout is waited out in no time, and what a test
+ * measures in time is what the code decided, whatever else the machine was
+ * doing. A test that needs the kernel's clock asks for it with mono_real(). */
+static bool stop_the_clock(void)
+{
+    if (mono_fake())
+        return true;
+    fprintf(stderr, "the clock cannot be stopped: this binary was linked with the agent's "
+                    "mono.o rather than tests/mono_fake.o\n");
+    return false;
 }
 
 int main(int argc, char **argv)
@@ -70,6 +95,9 @@ int main(int argc, char **argv)
             if (strcmp(suites[i].name, argv[2]) != 0)
                 continue;
             printf("%s\n", suites[i].name);
+            if (!stop_the_clock())
+                return 2;
+            alarm(SUITE_LIMIT_S);
             suites[i].fn();
             release_globals();
             printf("#counts %u %u\n", test_checks, test_failures);
@@ -80,14 +108,12 @@ int main(int argc, char **argv)
     }
 
     /* A process a suite, this program started again for each, as many at once
-     * as there are processors to run on (test_cpus()). The suites are mostly
-     * waiting -- for inotify, for a timer -- so run one after another they
-     * are most of a minute of an idle machine, and run side by side what is
-     * left is about the slowest of them. Started afresh rather than forked, so
-     * that each exits as this process does and what a sanitizer or valgrind
-     * checks at the exit is checked for each. LOGAGENT_TEST_JOBS overrides
-     * the count; 1 runs every suite here, one after another, which is what a
-     * debugger wants. */
+     * as there are processors to run on (test_cpus()). Started afresh rather
+     * than forked, so that each exits as this process does and what a
+     * sanitizer or valgrind checks at the exit is checked for each; and side
+     * by side, which under valgrind is half the time of one after another.
+     * LOGAGENT_TEST_JOBS overrides the count; 1 runs every suite here, one
+     * after another, which is what a debugger wants. */
     unsigned    jobs = test_cpus();
     const char *env  = getenv("LOGAGENT_TEST_JOBS");
     if (env && *env)
@@ -101,6 +127,8 @@ int main(int argc, char **argv)
             test_run_program(suites[i].name, args);
         }
     } else {
+        if (!stop_the_clock())
+            return 2;
         for (size_t i = 0; i < _Countof(suites); i++) {
             printf("%s\n", suites[i].name);
             suites[i].fn();

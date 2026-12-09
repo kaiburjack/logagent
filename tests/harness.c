@@ -7,6 +7,7 @@
 #include <time.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -50,11 +51,10 @@ void test_filter(const char *substring)
  * cases were submitted. A test suite whose output order depends on scheduling
  * is a test suite nobody can diff.
  *
- * The unit suites wait too -- for inotify, for a timer -- and run a process a
- * suite: the test binary started again for each (test_run_program) rather
- * than forked, so that what a sanitizer or valgrind checks at a process's exit
- * is checked for each. Within a suite the cases run one after another, in
- * that process.
+ * The unit suites run a process a suite: the test binary started again for
+ * each (test_run_program) rather than forked, so that what a sanitizer or
+ * valgrind checks at a process's exit is checked for each. Within a suite the
+ * cases run one after another, in that process.
  */
 #define TEST_MAX_JOBS 256
 
@@ -196,7 +196,8 @@ static void collect(pending *p)
      * status its checks do not account for: a sanitizer or valgrind, at the
      * process's exit, and what it found is in the output above. */
     if (WIFSIGNALED(status)) {
-        printf("  FAIL (the case was killed by signal %d)\n", WTERMSIG(status));
+        printf("  FAIL (the case was killed by signal %d, %s)\n", WTERMSIG(status),
+               strsignal(WTERMSIG(status)));
         test_failures++;
     } else if (!reported) {
         printf("  FAIL (the case exited %d without reporting its checks)\n",

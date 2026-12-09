@@ -772,13 +772,6 @@ void buf_consume(buf *b, size_t n)
 
 /* ----------------------------------------------------------------- time -- */
 
-uint64_t now_mono_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 uint64_t now_real_ns(void)
 {
     struct timespec ts;

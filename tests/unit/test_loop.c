@@ -6,10 +6,17 @@
  * timer fires whichever slot it is in, the sleep is bounded by the nearest
  * one wherever that sits, a slot given back is taken again, and a timer
  * claimed from inside a callback -- above everything the walk had in front
- * of it when it began -- is still reached. */
+ * of it when it began -- is still reached. And the tests' clock, which the
+ * loop moves on rather than sleeping (mono.h). */
+#include <fcntl.h>
 #include <stdlib.h>
+#include <sys/epoll.h>
+#include <sys/timerfd.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "loop.h"
+#include "mono.h"
 #include "suites.h"
 #include "test.h"
 #include "util.h"
@@ -87,15 +94,11 @@ static void test_the_sleep_is_bounded_by_a_high_slot(void)
         loop_timer_cancel(l, low[i]);
 
     /* One pass allowed to sleep for a second: it comes back when the timer
-     * in the thirteenth slot is due, not when the second is up. Timed from
-     * the loop's own clock, which the deadline counts from: it was read when
-     * the loop was made, and getting from there to here takes a while under
-     * valgrind. */
+     * in the thirteenth slot is due, not when the second is up -- the twenty
+     * milliseconds to it exactly, on a clock that moves by the waits alone. */
     uint64_t before = loop_now_ms(l);
     CHECK(loop_run_once(l, 1000) == 0);
-    uint64_t took = now_mono_ms() - before;
-    CHECK(took >= 15);
-    CHECK(took < 500);
+    CHECK_U64(now_mono_ms() - before, 20);
     run_for(l, 10);
     CHECK_U64(g_fired[20], 1);
 
@@ -127,7 +130,7 @@ static void test_a_timer_claimed_while_firing_is_reached(void)
     loop_timer *beat = loop_timer_add(l, 5, 5, fired, (void *)(uintptr_t)32);
     CHECK(beat != nullptr);
     run_for(l, 60);
-    CHECK(g_fired[32] >= 4);
+    CHECK_U64(g_fired[32], 12);
     loop_timer_cancel(l, beat);
     unsigned at = g_fired[32];
     run_for(l, 20);
@@ -173,10 +176,136 @@ static void test_room_for_every_lane(void)
     loop_free(l);
 }
 
+/* The kernel's clock, which the tests' stopped one is not. */
+static uint64_t kernel_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static int      g_pipe[2] = { -1, -1 };
+static unsigned g_readable;
+
+static void drain_pipe(void *ud, uint32_t events)
+{
+    (void)ud;
+    (void)events;
+    char c;
+    g_readable++;
+    (void)!read(g_pipe[0], &c, 1);
+}
+
+/* On the stopped clock a pass that finds nothing to do moves it on by the wait
+ * it was allowed, and sleeps none of it; one with a timer due moves it as far
+ * as the timer; and one with something to read moves it not at all. */
+static void test_a_stopped_clock_moves_by_the_wait(void)
+{
+    evloop *l = loop_new();
+    CHECK(l != nullptr);
+    if (!l)
+        return;
+    clear();
+
+    uint64_t at   = now_mono_ms();
+    uint64_t real = kernel_ms();
+    CHECK(loop_run_once(l, 5000) == 0);
+    CHECK_U64(now_mono_ms() - at, 5000);
+    CHECK(kernel_ms() - real < 2500);
+
+    CHECK(loop_timer_add(l, 40, 0, fired, (void *)(uintptr_t)1) != nullptr);
+    at = now_mono_ms();
+    CHECK(loop_run_once(l, 1000) == 0);
+    CHECK_U64(now_mono_ms() - at, 40);
+    CHECK_U64(g_fired[1], 1);
+
+    g_readable = 0;
+    CHECK(pipe2(g_pipe, O_NONBLOCK | O_CLOEXEC) == 0);
+    CHECK(loop_add_fd(l, g_pipe[0], EPOLLIN, drain_pipe, nullptr) == 0);
+    CHECK(write(g_pipe[1], "x", 1) == 1);
+    at = now_mono_ms();
+    CHECK(loop_run_once(l, 1000) == 0);
+    CHECK_U64(now_mono_ms() - at, 0);
+    CHECK_U64(g_readable, 1);
+    loop_del_fd(l, g_pipe[0]);
+    close(g_pipe[0]);
+    close(g_pipe[1]);
+    loop_free(l);
+}
+
+static unsigned g_ticks;
+
+static void on_tick(void *ud, uint32_t events)
+{
+    (void)events;
+    uint64_t expirations;
+    if (read(*(const int *)ud, &expirations, sizeof(expirations)) == (ssize_t)sizeof(expirations))
+        g_ticks++;
+}
+
+/* A wait with no limit is waited, stopped clock or not: it has no length to
+ * move the clock on by, and only an event can end it -- here a kernel timer's,
+ * which runs on the kernel's clock and not on this one. */
+static void test_an_unlimited_wait_is_waited(void)
+{
+    evloop *l = loop_new();
+    CHECK(l != nullptr);
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    CHECK(tfd >= 0);
+    if (!l || tfd < 0) {
+        if (tfd >= 0)
+            close(tfd);
+        if (l)
+            loop_free(l);
+        return;
+    }
+    g_ticks = 0;
+    CHECK(loop_add_fd(l, tfd, EPOLLIN, on_tick, &tfd) == 0);
+
+    uint64_t                at   = now_mono_ms();
+    uint64_t                real = kernel_ms();
+    const struct itimerspec in30 = { .it_value = { .tv_nsec = 30 * 1000 * 1000 } };
+    CHECK(timerfd_settime(tfd, 0, &in30, nullptr) == 0);
+    CHECK(loop_run_once(l, -1) == 0);
+    CHECK_U64(g_ticks, 1);
+    CHECK_U64(now_mono_ms() - at, 0);
+    CHECK(kernel_ms() - real >= 30);
+
+    loop_del_fd(l, tfd);
+    close(tfd);
+    loop_free(l);
+}
+
+/* And started again, the clock runs on from where it stood -- never back --
+ * and a wait is slept. */
+static void test_a_running_clock_sleeps_the_wait(void)
+{
+    evloop *l = loop_new();
+    CHECK(l != nullptr);
+    if (!l)
+        return;
+    CHECK(mono_fake());
+    mono_advance(60000);
+    uint64_t stood = now_mono_ms();
+
+    mono_real();
+    CHECK(now_mono_ms() >= stood);
+    uint64_t real = kernel_ms();
+    CHECK(loop_run_once(l, 30) == 0);
+    CHECK(kernel_ms() - real >= 30);
+    CHECK(now_mono_ms() >= stood + 30);
+
+    CHECK(mono_fake());
+    loop_free(l);
+}
+
 void suite_loop(void)
 {
     test_run("loop/room-for-every-lane", test_room_for_every_lane);
     test_run("loop/timer-fires-in-any-slot", test_a_timer_fires_in_any_slot);
     test_run("loop/sleep-bounded-by-a-high-slot", test_the_sleep_is_bounded_by_a_high_slot);
     test_run("loop/timer-claimed-while-firing", test_a_timer_claimed_while_firing_is_reached);
+    test_run("loop/a-stopped-clock-moves-by-the-wait", test_a_stopped_clock_moves_by_the_wait);
+    test_run("loop/an-unlimited-wait-is-waited", test_an_unlimited_wait_is_waited);
+    test_run("loop/a-running-clock-sleeps-the-wait", test_a_running_clock_sleeps_the_wait);
 }

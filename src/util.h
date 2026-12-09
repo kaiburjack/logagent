@@ -13,6 +13,8 @@
 #include <string.h>    /* memcpy, for the inline appends below */
 #include <sys/types.h> /* ssize_t */
 
+#include "mono.h" /* now_mono_ms */
+
 /* printf format checking, which C23 has no standard spelling for: there is no
  * [[format]], so this is a vendor attribute and stays one. The bracket syntax
  * is still what it is written in, because that is the form needing no #if
@@ -268,8 +270,7 @@ void buf_consume(buf *b, size_t n);
  * stop everyone agreeing. */
 uint64_t jitter_ms(uint64_t ms);
 
-uint64_t now_mono_ms(void);  /* CLOCK_MONOTONIC milliseconds */
-uint64_t now_real_ns(void);  /* CLOCK_REALTIME nanoseconds since the epoch */
+uint64_t now_real_ns(void); /* CLOCK_REALTIME nanoseconds since the epoch */
 
 /* Parses RFC 3339 with 0..9 fractional digits and a 'Z' or +/-HH:MM offset,
  * which covers what the CRI writes and what applications tend to log.

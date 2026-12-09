@@ -78,7 +78,7 @@ ITEST_OBJ := $(patsubst tests/%.c,$(BUILD)/tests/%.o,$(ITEST_SRC))
 ITEST_BIN := $(BUILD)/itest
 
 DEP      := $(OBJ:.o=.d) $(UNIT_OBJ:.o=.d) $(ITEST_OBJ:.o=.d) $(HARNESS_OBJ:.o=.d) \
-            $(BUILD)/tests/memstat_faults.d
+            $(BUILD)/tests/memstat_faults.d $(BUILD)/tests/mono_fake.d
 
 CPPFLAGS += -D_GNU_SOURCE -DLOGAGENT_VERSION='"$(VERSION)"' -Isrc -MMD -MP
 
@@ -412,12 +412,18 @@ $(BUILD)/tests/%.o: tests/%.c
 	$(CC) $(CPPFLAGS) $(TEST_CFLAGS) -Itests -c -o $@ $<
 
 # The unit tests link src/memstat.c built once more, with allocation failures
-# on demand (see memstat.h); the agent's own build has none.
-UNIT_LIB := $(filter-out $(BUILD)/memstat.o,$(OBJ_LIB)) $(BUILD)/tests/memstat_faults.o
+# on demand (see memstat.h), and src/mono.c with a clock they can stop (see
+# mono.h); the agent's own build has neither.
+UNIT_LIB := $(filter-out $(BUILD)/memstat.o $(BUILD)/mono.o,$(OBJ_LIB)) \
+            $(BUILD)/tests/memstat_faults.o $(BUILD)/tests/mono_fake.o
 
 $(BUILD)/tests/memstat_faults.o: src/memstat.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DLOGAGENT_ALLOC_FAULTS -c -o $@ $<
+
+$(BUILD)/tests/mono_fake.o: src/mono.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DLOGAGENT_MONO_FAKE -c -o $@ $<
 
 $(UNIT_BIN): $(UNIT_OBJ) $(HARNESS_OBJ) $(UNIT_LIB) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ)
 	@mkdir -p $(@D)

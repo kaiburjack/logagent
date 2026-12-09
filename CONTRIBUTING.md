@@ -55,6 +55,13 @@ at most 48, and a fuzz target to a processor. `LOGAGENT_TEST_JOBS`, `LOGAGENT_IT
 `FUZZ_JOBS` set the numbers instead; `LOGAGENT_TEST_JOBS=1` runs every unit suite in one process,
 one after another, which is what a debugger wants.
 
+The unit tests run on a clock that stands still (`src/mono.h`): a pass of the event loop that
+finds nothing to do moves it on by the wait instead of sleeping, so a backoff or a batch timeout
+takes a test no time, and what it measures in time is what the code decided. A test that needs the
+kernel's clock calls `mono_real()`, and `mono_fake()` when it is done. A loop that finds something
+to do on every pass never moves that clock on, so each suite has five minutes before SIGALRM ends
+it rather than hanging the run.
+
 CI runs all of these on every pull request that touches what they cover, and the nightly
 workflow runs each fuzz target for minutes and the integration tests under the sanitizers
 several times over. Our sources build warning-free under the Makefile's `WARNINGS`

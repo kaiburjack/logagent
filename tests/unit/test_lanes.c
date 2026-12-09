@@ -884,8 +884,7 @@ static void test_the_wait_is_timed(void)
     sink_tick(s, t0);
     /* Would sleep the full five seconds were no timer set for the wait. */
     CHECK(loop_run_once(g_loop, 5000) == 0);
-    uint64_t slept = now_mono_ms() - t0;
-    CHECK(slept >= 90 && slept < 2500);
+    CHECK_U64(now_mono_ms() - t0, 100);
 
     /* Its time is up -- past it, so that a wait that ended a millisecond
      * early is not what the next tick sees -- and the one lane there may be
@@ -896,7 +895,7 @@ static void test_the_wait_is_timed(void)
     CHECK_U64(g_lane[0]->sends, 1);
     uint64_t t1 = now_mono_ms();
     CHECK(loop_run_once(g_loop, 150) == 0);
-    CHECK(now_mono_ms() - t1 >= 140);
+    CHECK_U64(now_mono_ms() - t1, 150);
 
     accept(g_lane[0]);
     sink_tick(s, now_mono_ms());

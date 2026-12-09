@@ -318,15 +318,19 @@ int loop_run_once(evloop *l, int max_wait_ms)
     if (timeout < 0 || timeout > max_wait_ms)
         timeout = max_wait_ms;
 
-    /* Waiting, and so not CPU -- which is the point of separating it. */
+    /* Waiting, and so not CPU -- which is the point of separating it. How
+     * long is the clock's to say: the unit tests' stopped clock waits for
+     * nothing and, when nothing came, moves on by the wait instead (mono.h). */
     phase_switch(PHASE_IDLE);
-    int n = epoll_wait(l->epfd, events, LOOP_MAX_EVENTS, timeout);
+    int n = epoll_wait(l->epfd, events, LOOP_MAX_EVENTS, mono_wait_ms(timeout));
     if (n < 0) {
         if (errno == EINTR)
             return 0;
         log_error("epoll_wait failed: %s", strerror(errno));
         return -1;
     }
+    if (n == 0)
+        mono_waited(timeout);
 
     l->now_ms = now_mono_ms();
 
