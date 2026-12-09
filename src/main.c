@@ -2399,6 +2399,7 @@ out:
     gzip_shared_free();
     lz4_shared_free();
     stream_window_free();
+    glob_cache_free();
     metrics_reset();
     log_shutdown();
     return rc;

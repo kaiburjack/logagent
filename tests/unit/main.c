@@ -23,6 +23,7 @@ static void release_globals(void)
     gzip_shared_free();
     lz4_shared_free();
     stream_window_free();
+    glob_cache_free();
 }
 
 /* How long a suite in a process of its own may run before SIGALRM ends it,

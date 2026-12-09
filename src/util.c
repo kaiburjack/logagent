@@ -1183,17 +1183,30 @@ static bool class_match(const char *p, unsigned char c)
     return hit != negate;
 }
 
-bool glob_match_n(const char *pattern, const char *s, size_t n)
+/* The matcher that backtracks: when a byte does not fit, the last '*' takes
+ * one more and the rest of the pattern is tried again from there. Fast for
+ * the patterns people write, and iterative, so a hostile one cannot blow the
+ * stack -- but the rest of the pattern can match most of the way at every
+ * byte before it fails, which costs the pattern's length for every byte of
+ * the subject: "*aaa...ab", 256 bytes, against a 256 KB line of a's is sixty
+ * million steps. So it counts the pattern bytes it reads, and gives up with
+ * -1 past `budget`; otherwise 1 for a match, 0 for none. */
+static int glob_backtrack(const char *pattern, const char *s, size_t n, size_t budget)
 {
     const char *star  = nullptr; /* pattern position just after the last '*' */
-    size_t      retry = 0;    /* subject position that '*' last consumed up to */
+    size_t      retry = 0;       /* subject position that '*' last consumed up to */
     size_t      i     = 0;
+    size_t      spent = 0;
 
     while (i < n) {
         if (*pattern == '*') {
-            star  = ++pattern;
+            while (*pattern == '*')
+                pattern++;
+            if (*pattern == '\0')
+                return 1; /* a trailing '*' takes whatever is left */
+            star  = pattern;
             retry = i;
-            continue; /* a run of '*' collapses; a trailing one ends the loop */
+            continue;
         }
 
         unsigned char c    = (unsigned char)s[i];
@@ -1212,23 +1225,259 @@ bool glob_match_n(const char *pattern, const char *s, size_t n)
             hit  = (unsigned char)*pattern == c;
             next = pattern + 1;
         }
+        spent += next ? (size_t)(next - pattern) : 1;
+        if (spent > budget)
+            return -1;
 
         if (hit) {
             pattern = next;
             i++;
         } else if (star) {
-            /* Backtrack: let the last '*' swallow one more byte. Iterative, so
-             * a pattern like "*a*a*a*..." cannot blow the stack. */
+            /* Backtrack: let the last '*' swallow one more byte. */
             pattern = star;
             i       = ++retry;
         } else {
-            return false;
+            return 0;
         }
     }
 
     while (*pattern == '*')
         pattern++;
     return *pattern == '\0';
+}
+
+/* One position of a pattern, as the automaton takes it. */
+typedef struct {
+    const char *at; /* where it is written in the pattern */
+    uint8_t     kind;
+    uint8_t     lit;
+} glob_unit;
+
+enum : uint8_t { GLOB_LIT, GLOB_ANY, GLOB_CLASS, GLOB_STAR };
+
+/* The pattern's positions, read as glob_backtrack reads them: a run of '*'
+ * is one, an unclosed '[' and a trailing '\' are themselves. */
+static size_t glob_units(const char *p, glob_unit *u)
+{
+    size_t m = 0;
+    while (*p) {
+        if (*p == '*') {
+            u[m++] = (glob_unit){ p, GLOB_STAR, 0 };
+            while (*p == '*')
+                p++;
+            continue;
+        }
+        if (*p == '?') {
+            u[m++] = (glob_unit){ p, GLOB_ANY, 0 };
+            p++;
+            continue;
+        }
+        const char *end = *p == '[' ? class_end(p) : nullptr;
+        if (end) {
+            u[m++] = (glob_unit){ p, GLOB_CLASS, 0 };
+            p      = end;
+            continue;
+        }
+        if (*p == '\\' && p[1]) {
+            u[m++] = (glob_unit){ p, GLOB_LIT, (uint8_t)p[1] };
+            p += 2;
+            continue;
+        }
+        u[m++] = (glob_unit){ p, GLOB_LIT, (uint8_t)*p };
+        p++;
+    }
+    return m;
+}
+
+/* A pattern as an automaton run on all of its states at once: a bit per
+ * position, bit k standing for "the first k positions match what has been
+ * read", a word for every sixty-four of them. A byte of the subject moves
+ * on one the bits of the positions it fits, and a '*' keeps its own: a few
+ * operations a word, whatever the pattern. */
+typedef struct {
+    const char *key;        /* the address the pattern was given at */
+    char       *pattern;    /* the pattern itself, which `u` points into */
+    glob_unit  *u;
+    size_t      m;          /* positions */
+    size_t      w;          /* words in a set of them */
+    uint64_t   *rows;       /* the positions each byte fits: 256 rows of w words */
+    uint64_t   *star;       /* the positions that are '*' */
+    uint64_t   *d, *next;   /* the positions reached, before a byte and after */
+    bool        known[256]; /* whether a byte's row has been worked out */
+} glob_auto;
+
+static void glob_auto_free(glob_auto *a)
+{
+    if (!a)
+        return;
+    free(a->rows);
+    free(a->u);
+    free(a->pattern);
+    free(a);
+}
+
+static glob_auto *glob_compile(const char *pattern)
+{
+    size_t     plen = strlen(pattern);
+    glob_auto *a    = calloc(1, sizeof(*a));
+    if (!a)
+        return nullptr;
+    a->pattern = malloc(plen + 1);
+    a->u       = malloc((plen + 1) * sizeof(*a->u));
+    if (!a->pattern || !a->u) {
+        glob_auto_free(a);
+        return nullptr;
+    }
+    memcpy(a->pattern, pattern, plen + 1);
+    a->m    = glob_units(a->pattern, a->u);
+    a->w    = (a->m + 1 + 63) / 64;
+    a->rows = calloc((256 + 3) * a->w, sizeof(uint64_t));
+    if (!a->rows) {
+        glob_auto_free(a);
+        return nullptr;
+    }
+    a->star = a->rows + 256 * a->w;
+    a->d    = a->star + a->w;
+    a->next = a->d + a->w;
+    for (size_t k = 0; k < a->m; k++)
+        if (a->u[k].kind == GLOB_STAR)
+            a->star[k / 64] |= 1ULL << (k % 64);
+    return a;
+}
+
+/* The positions byte c fits, worked out the first time c is met: a line of
+ * few distinct bytes costs few rows. */
+static const uint64_t *glob_row(glob_auto *a, unsigned char c)
+{
+    uint64_t *row = a->rows + (size_t)c * a->w;
+    if (!a->known[c]) {
+        a->known[c] = true;
+        for (size_t k = 0; k < a->m; k++) {
+            const glob_unit *u = &a->u[k];
+            if (u->kind == GLOB_ANY || (u->kind == GLOB_LIT && u->lit == c) ||
+                (u->kind == GLOB_CLASS && class_match(u->at, c)))
+                row[k / 64] |= 1ULL << (k % 64);
+        }
+    }
+    return row;
+}
+
+/* A '*' matches nothing as well: a position reached before one is reached
+ * after it too. A run of '*' is one position, so no two stand side by side
+ * and one pass is enough. */
+static void glob_close(uint64_t *v, const uint64_t *star, size_t w)
+{
+    uint64_t carry = 0;
+    for (size_t j = 0; j < w; j++) {
+        uint64_t e = v[j] & star[j];
+        v[j] |= (e << 1) | carry;
+        carry = e >> 63;
+    }
+}
+
+static bool glob_run(glob_auto *a, const char *s, size_t n)
+{
+    size_t    w = a->w;
+    uint64_t *d = a->d, *next = a->next;
+    memset(d, 0, w * sizeof(*d));
+    d[0] = 1;
+    glob_close(d, a->star, w);
+    for (size_t i = 0; i < n; i++) {
+        const uint64_t *row   = glob_row(a, (unsigned char)s[i]);
+        uint64_t        carry = 0, alive = 0;
+        for (size_t j = 0; j < w; j++) {
+            uint64_t step = d[j] & row[j];
+            next[j]       = (step << 1) | carry | (d[j] & a->star[j]);
+            carry         = step >> 63;
+            alive |= next[j];
+        }
+        if (!alive)
+            return false;
+        glob_close(next, a->star, w);
+        uint64_t *t = d;
+        d           = next;
+        next        = t;
+    }
+    return (d[a->m / 64] >> (a->m % 64)) & 1;
+}
+
+/* The automata of the patterns that have needed one, kept by the address the
+ * pattern was given at -- a pattern lives as long as the configuration that
+ * holds it, and is matched again on every line -- and checked against its
+ * text, since the address can come to hold another. One for each costly
+ * pattern a configuration holds, which for the patterns people write is
+ * none; past that the oldest makes way. */
+enum { GLOB_KEPT = 16 };
+static glob_auto *g_glob_kept[GLOB_KEPT];
+static size_t     g_glob_kept_n;
+static size_t     g_glob_oldest;
+
+static glob_auto *glob_kept(const char *pattern)
+{
+    for (size_t i = 0; i < g_glob_kept_n; i++) {
+        glob_auto *a = g_glob_kept[i];
+        if (a->key == pattern && strcmp(a->pattern, pattern) == 0)
+            return a;
+    }
+    return nullptr;
+}
+
+static glob_auto *glob_keep(const char *pattern)
+{
+    glob_auto *a = glob_compile(pattern);
+    if (!a)
+        return nullptr;
+    a->key      = pattern;
+    size_t slot = g_glob_kept_n;
+    for (size_t i = 0; i < g_glob_kept_n; i++)
+        if (g_glob_kept[i]->key == pattern) {
+            slot = i; /* the pattern the address held before */
+            break;
+        }
+    if (slot == GLOB_KEPT) {
+        slot          = g_glob_oldest;
+        g_glob_oldest = (g_glob_oldest + 1) % GLOB_KEPT;
+    }
+    if (slot < g_glob_kept_n)
+        glob_auto_free(g_glob_kept[slot]);
+    else
+        g_glob_kept_n++;
+    g_glob_kept[slot] = a;
+    return a;
+}
+
+void glob_cache_free(void)
+{
+    for (size_t i = 0; i < g_glob_kept_n; i++)
+        glob_auto_free(g_glob_kept[i]);
+    g_glob_kept_n = 0;
+    g_glob_oldest = 0;
+}
+
+bool glob_match_linear(const char *pattern, const char *s, size_t n)
+{
+    glob_auto *a = glob_compile(pattern);
+    if (!a)
+        return glob_backtrack(pattern, s, n, SIZE_MAX) == 1;
+    bool hit = glob_run(a, s, n);
+    glob_auto_free(a);
+    return hit;
+}
+
+bool glob_match_n(const char *pattern, const char *s, size_t n)
+{
+    glob_auto *a = g_glob_kept_n ? glob_kept(pattern) : nullptr;
+    if (a)
+        return glob_run(a, s, n);
+    /* Four pattern bytes a subject byte, and a thousand to begin with: more
+     * than the patterns people write spend, and little enough that no match
+     * costs more than a few times reading the line. */
+    size_t budget = n < (SIZE_MAX - 1024) / 4 ? 4 * n + 1024 : SIZE_MAX;
+    int    r      = glob_backtrack(pattern, s, n, budget);
+    if (r >= 0)
+        return r == 1;
+    a = glob_keep(pattern);
+    return a ? glob_run(a, s, n) : glob_backtrack(pattern, s, n, SIZE_MAX) == 1;
 }
 
 bool line_v8_frame(const char *s, size_t len)

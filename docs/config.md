@@ -2576,8 +2576,11 @@ forty records makes it forty rows in Loki and unreadable in both backends.
 | `auto` | nothing, until the file shows a timestamp-led line -- then like `timestamp`: traces, banners and wrapped output join the timestamped line before them. A file whose stream instead shows an Error-led line, a V8 frame or a pino-pretty clock head locks to `node` joining; one led by a klog header (`E0824 ...`) locks to `indented`, for the tab-led continuation detail klog writers append; one led by a PostgreSQL or pgpool line locks to `postgres`, ahead of the timestamp lock that line would also take; one that opens a Go runtime dump (`panic:`, `fatal error:`, `SIGQUIT:`) locks to `go`, so the goroutine dump under it is one record. One that shows none of these never joins, which is the safe answer. Decided per file and per stream. |
 
 There is no regex engine, on purpose: it is a large amount of code with pathological
-backtracking cases, running once per log line on every node. Bracket expressions cover the case
-that actually matters:
+backtracking cases, running once per log line on every node. A glob has none: one that would
+cost more than a few times reading the line to backtrack through -- `*aaa…ab` against a long
+line of `a`s -- is matched as an automaton instead, so no pattern, a LogConfig's included, makes
+a line cost more than a small multiple of reading it. Bracket expressions cover the case that
+actually matters:
 
 ```yaml
 parse:

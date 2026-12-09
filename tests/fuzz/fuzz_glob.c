@@ -5,7 +5,9 @@
  * The pattern comes from configuration and the subject from a log line, so the
  * pairing here is the real one: a trusted pattern against untrusted bytes. The
  * fuzzer gets to pick both, which also covers the case of a pattern somebody
- * pasted in without reading.
+ * pasted in without reading -- or wrote into a LogConfig to make backtracking
+ * expensive, for which glob_match_n turns to an automaton: every input is
+ * matched by both, and the answers have to agree.
  */
 #include "fuzz.h"
 
@@ -21,7 +23,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     memcpy(pattern, pat, pat_len);
     pattern[pat_len] = 0;
 
-    sink_bool(glob_match_n(pattern, (const char *)subj, subj_len));
+    bool hit = glob_match_n(pattern, (const char *)subj, subj_len);
+    FUZZ_ASSERT(hit == glob_match_linear(pattern, (const char *)subj, subj_len),
+                "the automaton and the backtracking disagree");
+    sink_bool(hit);
 
     /* The NUL-terminated form too: it takes a different path through the
      * length handling and is what the config matcher calls. */

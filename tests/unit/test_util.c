@@ -872,6 +872,160 @@ static void test_glob_bounded(void)
     CHECK(!glob_match("*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
 }
 
+/* CPU time of matching `pattern` against `lines` subjects of `n` bytes laid
+ * end to end in `s`: the least of three tries, so that a busy machine is not
+ * taken for a slow matcher. None of them matches. */
+static double glob_seconds(const char *pattern, const char *s, size_t n, size_t lines)
+{
+    double best = 1e9;
+    for (int t = 0; t < 3; t++) {
+        struct timespec t0, t1;
+        size_t          hits = 0;
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t0);
+        for (size_t i = 0; i < lines; i++)
+            hits += glob_match_n(pattern, s + i * n, n);
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1);
+        CHECK_U64(hits, 0);
+        double took = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+        if (took < best)
+            best = took;
+    }
+    return best;
+}
+
+/* A LogConfig's globs are written by whoever owns a namespace and run on
+ * every line its pods write -- a startPattern on each line, a message glob
+ * on each record. Matched by backtracking alone, one of the 256 bytes a
+ * LogConfig allows could cost its own length for every byte of the line:
+ * "*aaa...ab" fits the run of a's at every byte of a line of a's and fails
+ * at its end, 60 million steps for a 256 KB line, a tenth of a second of
+ * the agent's one thread a record. Whatever the pattern, matching costs a
+ * small multiple of the cheapest match there is, "*b" on the same lines:
+ * on long lines, and on short ones a pattern is matched against again and
+ * again -- where the run that costs most is half the line. */
+static void test_glob_hostile_patterns(void)
+{
+    enum { LONG = 256 * 1024, SHORT = 256, MAX = 256 };
+    char *s = malloc(LONG);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    memset(s, 'a', LONG);
+
+    char runs[MAX + 1], anys[MAX + 1], sets[MAX + 1], half[SHORT / 2 + 2];
+    runs[0] = anys[0] = half[0] = '*';
+    memset(runs + 1, 'a', MAX - 2);
+    memset(anys + 1, '?', MAX - 2);
+    runs[MAX - 1] = anys[MAX - 1] = 'b';
+    runs[MAX] = anys[MAX] = '\0';
+    memset(half + 1, 'a', SHORT / 2 - 1);
+    half[SHORT / 2]     = 'b';
+    half[SHORT / 2 + 1] = '\0';
+    /* A set is read again at every step it is tried. */
+    size_t k = 0;
+    sets[k++] = '*';
+    while (k + 4 <= MAX) {
+        memcpy(sets + k, "[a]", 3);
+        k += 3;
+    }
+    sets[k++] = 'b';
+    sets[k]   = '\0';
+
+    const char *hostile[] = { runs, anys, sets, half };
+    double      base_long  = glob_seconds("*b", s, LONG, 1);
+    double      base_short = glob_seconds("*b", s, SHORT, LONG / SHORT);
+    for (size_t p = 0; p < _Countof(hostile); p++) {
+        CHECK(strlen(hostile[p]) <= MAX);
+        double on_long  = glob_seconds(hostile[p], s, LONG, 1);
+        double on_short = glob_seconds(hostile[p], s, SHORT, LONG / SHORT);
+        CHECK(on_long < 32 * base_long);
+        CHECK(on_short < 32 * base_short);
+    }
+
+    /* And the answers are the ones backtracking gives. */
+    s[LONG - 1] = 'b';
+    for (size_t p = 0; p < _Countof(hostile); p++) {
+        CHECK(glob_match_n(hostile[p], s, LONG));
+        CHECK(glob_match_n(hostile[p], s + LONG - SHORT, SHORT));
+        CHECK(!glob_match_n(hostile[p], s + LONG - SHORT, SHORT - 1));
+        CHECK(!glob_match_n(hostile[p], s, 100));
+    }
+    free(s);
+}
+
+/* What a costly pattern is matched with is kept by the pattern's address;
+ * an address that holds another pattern later -- a LogConfig replaced, its
+ * memory used again -- answers for the pattern it holds. */
+static void test_glob_patterns_at_one_address(void)
+{
+    enum { N = 64 * 1024 };
+    char *s = malloc(N);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    memset(s, 'a', N);
+    s[N - 1] = 'b';
+
+    static char pattern[300];
+    memset(pattern, 0, sizeof(pattern));
+    pattern[0] = '*';
+    memset(pattern + 1, 'a', 200);
+    pattern[201] = 'b';
+    CHECK(glob_match_n(pattern, s, N));
+    CHECK(glob_match_n(pattern, s, N));
+
+    pattern[201] = 'c'; /* the same address, another pattern */
+    CHECK(!glob_match_n(pattern, s, N));
+    CHECK(!glob_match_n(pattern, s, N));
+    s[N - 1] = 'c';
+    CHECK(glob_match_n(pattern, s, N));
+
+    memcpy(pattern, "*c", 3); /* and a cheap one */
+    CHECK(glob_match_n(pattern, s, N));
+    s[N - 1] = 'a';
+    CHECK(!glob_match_n(pattern, s, N));
+    free(s);
+}
+
+/* The automaton gives the answers backtracking gives, on patterns and
+ * subjects made of what the two could read differently: stars and runs of
+ * them, sets open and closed, negated, ranges, a ']' first in a set, an
+ * escape, a trailing backslash, a NUL in the subject. */
+static void test_glob_automaton_agrees(void)
+{
+    static const char *const atoms[] = { "a",     "b",   "*",    "**",  "?",  "[ab]", "[!a]",
+                                         "[a-b]", "\\*", "\\[", "[",   "]",  "\\",   "[]a]",
+                                         "[!]",   "-",   "[b-a]", "[\\]]" };
+    static const char subject_bytes[] = { 'a', 'b', '*', '[', ']', '-', '\\', '!', '\0' };
+    uint64_t state = 0x9e3779b97f4a7c15ULL;
+    size_t   wrong = 0;
+    for (int t = 0; t < 40000; t++) {
+        char   pattern[64];
+        size_t pl = 0;
+        state     = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        for (int a = 0, atoms_n = (int)((state >> 33) % 7); a < atoms_n; a++) {
+            state            = state * 6364136223846793005ULL + 1442695040888963407ULL;
+            const char *atom = atoms[(state >> 33) % _Countof(atoms)];
+            size_t      al   = strlen(atom);
+            if (pl + al >= sizeof(pattern))
+                break;
+            memcpy(pattern + pl, atom, al);
+            pl += al;
+        }
+        pattern[pl] = '\0';
+        char   subject[16] = { 0 };
+        state    = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        size_t n = (state >> 33) % sizeof(subject);
+        for (size_t i = 0; i < n; i++) {
+            state      = state * 6364136223846793005ULL + 1442695040888963407ULL;
+            subject[i] = subject_bytes[(state >> 33) % sizeof(subject_bytes)];
+        }
+        if (glob_match_n(pattern, subject, n) != glob_match_linear(pattern, subject, n))
+            wrong++;
+    }
+    CHECK_U64(wrong, 0);
+}
+
 static void test_parse_size(void)
 {
     uint64_t v = 0;
@@ -1463,6 +1617,9 @@ void suite_util(void)
     test_run("glob", test_glob);
     test_run("glob-classes", test_glob_classes);
     test_run("glob-bounded", test_glob_bounded);
+    test_run("glob-hostile-patterns", test_glob_hostile_patterns);
+    test_run("glob-patterns-at-one-address", test_glob_patterns_at_one_address);
+    test_run("glob-automaton-agrees", test_glob_automaton_agrees);
     test_run("parse_size", test_parse_size);
     test_run("parse_duration", test_parse_duration);
     test_run("str_copy", test_str_copy);

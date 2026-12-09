@@ -395,8 +395,13 @@ size_t rfc3339_format_local(uint64_t ns, char *out, size_t cap);
 
 /* Shell-style glob supporting '*', '?', bracket expressions ("[a-z]", "[!0-9]")
  * and '\' escapes. Iterative: no recursion, so a hostile pattern cannot blow
- * the stack. Bracket expressions are what let multiline rules recognise a
- * "[0-9][0-9][0-9][0-9]-" line prefix without dragging in a regex engine.
+ * the stack. Nor spend the agent's time -- a LogConfig is written by whoever
+ * owns a namespace: a pattern that would cost more than a few times reading
+ * the line to backtrack through is matched as an automaton instead, at a few
+ * operations a byte for every sixty-four positions of the pattern, and the
+ * automaton is kept for the pattern's next line. Bracket expressions are what
+ * let multiline rules recognise a "[0-9][0-9][0-9][0-9]-" line prefix without
+ * dragging in a regex engine.
  *
  * The _n form matches a subject that is not NUL-terminated, which is every log
  * line the tailer produces. */
@@ -412,6 +417,12 @@ bool glob_match(const char *pattern, const char *s);
 bool line_v8_frame(const char *s, size_t len);
 bool line_error_led(const char *s, size_t len);
 bool glob_match_n(const char *pattern, const char *s, size_t n);
+/* The same answer, always from the automaton: what glob_match_n turns to when
+ * backtracking would cost more than a few pattern bytes a subject byte.
+ * Exposed so that tests can hold the two to the same answers. */
+bool glob_match_linear(const char *pattern, const char *s, size_t n);
+/* Frees the automata glob_match_n keeps, on the way out. */
+void glob_cache_free(void);
 
 /* "512", "64KB", "4MB", "1GiB" -> bytes. Binary multipliers. */
 bool parse_size(const char *s, uint64_t *out_bytes);
