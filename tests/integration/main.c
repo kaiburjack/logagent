@@ -7254,14 +7254,12 @@ static void scenario_gcp_writes_its_numbers_digit_for_digit(void)
  * freed blocks in quarantine rather than handing them out again. `make ASAN=1
  * itest` builds this harness with the agent's flags, so the harness's own
  * build says which one the agent is. */
-#if defined(__has_feature)
+#if defined(__SANITIZE_ADDRESS__)
+#define ITEST_SANITIZED 1
+#elif defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define ITEST_SANITIZED 1
 #endif
-#endif
-#if defined(__SANITIZE_ADDRESS__)
-#undef ITEST_SANITIZED
-#define ITEST_SANITIZED 1
 #endif
 #ifndef ITEST_SANITIZED
 #define ITEST_SANITIZED 0
