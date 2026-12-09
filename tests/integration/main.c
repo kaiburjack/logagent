@@ -1693,9 +1693,16 @@ static bool               malloc_is_glibcs(pid_t pid);
  * compressor reserves, which a body that compresses well leaves mostly
  * unwritten; OTLP's run of one group's records keeps the batch's largest
  * group, not its last; and no buffer gives up its room to the small push in
- * between. */
+ * between.
+ *
+ * The batch is cut by count, at the quiet pod's line, and that line is
+ * written once the agent has read all of the busy pod's: the quiet pod's
+ * group is the batch's last however long the reading takes. The timer, a
+ * second, is what sends the lone line, and no batch of the busy pod's
+ * waits that long for the line that completes it. */
 static void retention_for(const char *type, const char *path, const char *extra, const char *reply)
 {
+    enum { LINES = 2000, WIDTH = 240 };
     env e;
     env_init(&e);
 
@@ -1715,20 +1722,17 @@ static void retention_for(const char *type, const char *path, const char *extra,
                "  - name: s\n"
                "    type: %s\n"
                "    url: \"http://127.0.0.1:%d%s\"\n"
-               "    batch_entries: 5000\n"
+               "    batch_entries: %d\n"
                "    batch_bytes: 8MB\n"
-               "    batch_timeout: 200ms\n"
+               "    batch_timeout: 1s\n"
                "%s"
                "routes:\n"
                "  - { match: {}, sinks: [s] }\n",
-               type, port, path, extra);
+               type, port, path, LINES + 1, extra);
     env_start_config(&e);
 
     /* Half of each line random, half repeated: about two to one, which is
-     * what log lines do and what leaves the reserve mostly unwritten. The
-     * busy pod's lines go in one write, so that all of them are read well
-     * inside the batch's timeout. */
-    enum { LINES = 2000, WIDTH = 240 };
+     * what log lines do and what leaves the reserve mostly unwritten. */
     size_t             cap  = (size_t)LINES * (sizeof(TS) + 16 + WIDTH);
     char              *text = malloc(cap);
     static uint32_t    x    = 0x2545f491u;
@@ -1749,8 +1753,10 @@ static void retention_for(const char *type, const char *path, const char *extra,
         }
         CHECK(it_append(log, text, len) == 0);
         /* Read after the busy pod's lines, into the same batch: its group
-         * is the batch's last. */
-        it_sleep_ms(50);
+         * is the batch's last. Each push reads the busy pod's lines and
+         * the quiet pod's two. */
+        CHECK(it_wait_metric(e.port, "logagent_lines_read_total",
+                             (unsigned long long)push * (LINES + 2) - 2, 10000));
         it_append_cri(quiet, TS, "stdout", "F", "tick");
         CHECK(it_stub_wait_requests(&stub, 2 * push - 1, 10000));
         CHECK_U64(it_stub_requests(&stub), 2 * push - 1);
