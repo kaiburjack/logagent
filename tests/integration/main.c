@@ -31,21 +31,64 @@
 #include "util.h"
 
 static const char *g_binary;
-static int         g_next_port = 20000;
 
 /* Ports are handed out by incrementing a counter, which only works while there
  * is one counter. Each case run in a child of its own gets a range wide
  * enough for the handful of listeners it opens -- the agent's telemetry port
  * and up to a few stubs -- and the cases run beside it have the ranges on
  * either side. Run in process, one case at a time, there is one counter and
- * no range (g_port_end 0). Below the kernel's ephemeral ports, 32768 up, as
- * long as there are fewer than 800 cases. */
+ * no range (g_port_end 0).
+ *
+ * And only while there is one runner. A second one beside it -- a filtered
+ * run while a long one is going -- numbers its cases from 0 too, and case for
+ * case the two would take the same ports: whichever binds second fails, the
+ * checks of one read the other's agent, and a stub counts the other's
+ * requests. So a runner first claims a slot of ports by listening on the
+ * slot's own port, and a runner that finds it held takes the next slot. Both
+ * are below the kernel's ephemeral ports, 32768 up, which any outgoing
+ * connection may be given. */
 enum { PORTS_PER_CASE = 16 };
+static const struct {
+    int claim; /* listened on by the runner that holds the slot */
+    int first;
+    int end;
+} PORT_SLOTS[] = {
+    { 19999, 20000, 32768 },
+    { 19998, 13000, 19990 },
+};
+static int g_slot_first = 20000;
+static int g_slot_end   = 32768;
+static int g_next_port  = 20000;
 static int g_port_end;
+
+/* The socket stays open for the life of the runner and is never closed:
+ * the process ending releases it, however it ends. Close-on-exec, so an
+ * agent started by a case does not hold the slot past the runner. */
+static bool claim_port_slot(void)
+{
+    for (size_t i = 0; i < _Countof(PORT_SLOTS); i++) {
+        int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0)
+            return false;
+        struct sockaddr_in at = {
+            .sin_family      = AF_INET,
+            .sin_port        = htons((uint16_t)PORT_SLOTS[i].claim),
+            .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+        };
+        if (bind(fd, (struct sockaddr *)&at, sizeof(at)) == 0 && listen(fd, 1) == 0) {
+            g_slot_first = PORT_SLOTS[i].first;
+            g_slot_end   = PORT_SLOTS[i].end;
+            g_next_port  = g_slot_first;
+            return true;
+        }
+        close(fd);
+    }
+    return false;
+}
 
 static void seed_ports(unsigned index)
 {
-    g_next_port = 20000 + (int)index * PORTS_PER_CASE;
+    g_next_port = g_slot_first + (int)index * PORTS_PER_CASE;
     g_port_end  = g_next_port + PORTS_PER_CASE;
 }
 
@@ -53,10 +96,14 @@ static void seed_ports(unsigned index)
  * is running at the same moment: whichever of the two binds second fails,
  * and an agent that cannot bind its port exits while the checks go on
  * reading the other one's metrics. So a case that wants more is a failure
- * of its own, named where it asked. */
+ * of its own, named where it asked -- and so is one past the slot's end,
+ * which is the claims or the other slot. */
 static int next_port_at(const char *file, int line)
 {
-    if (g_port_end && g_next_port >= g_port_end)
+    if (g_next_port >= g_slot_end)
+        test_failf(file, line, "this runner's ports end at %d: a run of this many cases "
+                   "beside another runner needs a filter", g_slot_end);
+    else if (g_port_end && g_next_port >= g_port_end)
         test_failf(file, line, "a case has %d ports, and this is one more: it is another case's",
                    (int)PORTS_PER_CASE);
     return g_next_port++;
@@ -1574,6 +1621,7 @@ static void scenario_an_idle_agent_sleeps(void)
                "  start_position: beginning\n"
                "parse:\n"
                "  multiline: { default: indented, flush_timeout: 300ms }\n"
+               "checkpoint: { interval: 60s }\n"
                "sinks:\n"
                "  - { name: file, type: stdout, path: %s }\n"
                "routes:\n"
@@ -1619,7 +1667,6 @@ static void scenario_multiline_over_cri_partials(void)
                "  start_position: beginning\n"
                "parse:\n"
                "  multiline: { default: indented, flush_timeout: 300ms }\n"
-               "checkpoint: { interval: 60s }\n"
                "sinks:\n"
                "  - { name: file, type: stdout, path: %s }\n"
                "routes:\n"
@@ -22934,6 +22981,12 @@ int main(int argc, char **argv)
     g_binary = private_copy(argv[1]);
     if (argc > 2)
         test_filter(argv[2]);
+    if (!claim_port_slot()) {
+        fprintf(stderr, "%s: ports %d and %d are held: two runners are going here already, "
+                        "and a third would share their ports\n",
+                argv[0], PORT_SLOTS[0].claim, PORT_SLOTS[1].claim);
+        return 2;
+    }
 
     /* These cases are almost entirely waiting -- for an agent to come up, for
      * a batch timeout, for a file to settle -- so running them one at a time
@@ -22963,7 +23016,11 @@ int main(int argc, char **argv)
     test_set_jobs(jobs);
     test_set_child_init(seed_ports);
 
-    printf("integration\n");
+    if (g_slot_first == PORT_SLOTS[0].first)
+        printf("integration\n");
+    else
+        printf("integration (ports from %d: another runner has %d up)\n", g_slot_first,
+               PORT_SLOTS[0].first);
     test_run("tails new and existing pods", scenario_tails_new_and_existing_pods);
     test_run("start from beginning", scenario_start_from_beginning);
     test_run("stdout and stderr streams", scenario_stream_and_stderr);

@@ -59,7 +59,9 @@ A failed integration case prints the end of its agent's log, and `LOGAGENT_ITEST
 its directory as well -- configuration, positions, output -- and names it. A case has sixteen ports
 of its own and fails if it asks for a seventeenth; an agent or control plane whose port answers
 from some other process fails its start, so a stray process cannot pass another case's checks.
-What a case starts dies with it, and the case with the runner. A stub fails the case that sets
+A second runner beside the first -- a filtered run while the whole suite is going -- takes ports
+of its own, from 13000 up, and a third refuses to start. What a case starts dies with it, and
+the case with the runner. A stub fails the case that sets
 something its mode never reads. `tools/perf/coverage.sh` says which lines the suites run.
 
 The unit tests run on a clock that stands still (`src/mono.h`): a pass of the event loop that
