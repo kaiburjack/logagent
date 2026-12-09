@@ -765,6 +765,7 @@ static void conn_event(void *ud, uint32_t events)
 }
 
 static http_conn *oldest_silent(http_server *srv);
+static http_conn *longest_unread(http_server *srv);
 
 /* Arms the reaper unless it already is: set again on every accept, it would
  * never come round on a listener that is asked often enough. */
@@ -836,6 +837,15 @@ static void on_accept(void *ud, uint32_t events)
                 log_debug("server: full; closing a connection from %s that has asked for nothing",
                           c->peer);
                 conn_close(c);
+            } else if ((c = longest_unread(srv))) {
+                /* And failing that, the one whose answer has waited longest
+                 * on a peer that does not read it: a scraper that hangs, or
+                 * a peer that asks for /metrics and never reads, to hold
+                 * the slot until the idle deadline and then come back. */
+                log_debug("server: full; closing a connection from %s that is not reading its "
+                          "answer",
+                          c->peer);
+                conn_close(c);
             }
         }
         if (!c) {
@@ -892,6 +902,22 @@ static http_conn *oldest_silent(http_server *srv)
         if (!c->in_use || c->streaming || c->deferred || c->out.len)
             continue;
         if (!oldest || c->hard_deadline_ms < oldest->hard_deadline_ms)
+            oldest = c;
+    }
+    return oldest;
+}
+
+/* The connection whose answer has waited longest on a peer that is not
+ * reading it -- by when it last took a byte -- and is not a stream or one a
+ * handler has taken over. Nullptr when there is none. */
+static http_conn *longest_unread(http_server *srv)
+{
+    http_conn *oldest = nullptr;
+    for (uint32_t i = 0; i < srv->conn_cap; i++) {
+        http_conn *c = &srv->conns[i];
+        if (!c->in_use || c->streaming || c->deferred || !c->out.len || !c->stall_since_ms)
+            continue;
+        if (!oldest || c->deadline_ms < oldest->deadline_ms)
             oldest = c;
     }
     return oldest;
