@@ -467,10 +467,22 @@ static void index_rebuild(void)
         }
 }
 
+/* Whether the value `v` lies in `slab`. */
+static bool interned_in(const char *v, const char *slab)
+{
+    return (uintptr_t)v - (uintptr_t)slab < INTERN_SLAB;
+}
+
 /* Gives back the numbers of the values no series carries any more, and packs
- * the rest into as few slabs as they fit. The new slabs are all had before
- * anything moves: without them, the numbers are still given back, and the
- * bytes behind them wait for a sweep that can pack. */
+ * the rest into as few slabs as they fit, slab by slab: whatever is left of
+ * a slab fits one slab, so packed that way they never need more slabs than
+ * they are in now. In the order of their numbers they could need twice as
+ * many: a value given a number a sweep freed lies in a later slab than the
+ * values numbered either side of it.
+ *
+ * The new slabs are all had before anything moves: without them, the
+ * numbers are still given back, and the bytes behind them wait for a sweep
+ * that can pack. */
 static void interned_reclaim(void)
 {
     bool used[INTERN_MAX] = { false };
@@ -479,45 +491,50 @@ static void interned_reclaim(void)
             for (unsigned i = 0; i < METRIC_MAX_LABELS; i++)
                 if (m->label[i])
                     used[m->label[i] - 1] = true;
-    size_t slabs = 0, fill = INTERN_SLAB;
-    for (size_t i = 0; i < g_interned_count; i++) {
-        if (!g_interned[i])
-            continue;
-        if (!used[i]) {
+    for (size_t i = 0; i < g_interned_count; i++)
+        if (!used[i])
             g_interned[i] = nullptr;
-            continue;
-        }
-        size_t n = strlen(g_interned[i]) + 1;
-        if (fill + n > INTERN_SLAB) {
-            slabs++;
-            fill = 0;
-        }
-        fill += n;
-    }
     while (g_interned_count > 0 && !g_interned[g_interned_count - 1])
         g_interned_count--;
 
+    size_t slabs = 0, fill = INTERN_SLAB;
+    for (size_t k = 0; k < g_intern_slab_count; k++)
+        for (size_t i = 0; i < g_interned_count; i++) {
+            if (!g_interned[i] || !interned_in(g_interned[i], g_intern_slabs[k]))
+                continue;
+            size_t n = strlen(g_interned[i]) + 1;
+            if (fill + n > INTERN_SLAB) {
+                slabs++;
+                fill = 0;
+            }
+            fill += n;
+        }
     char *fresh[_Countof(g_intern_slabs)] = { nullptr };
+    if (slabs > _Countof(fresh))
+        return; /* never more than are in use, as above */
     for (size_t k = 0; k < slabs; k++)
         if (!(fresh[k] = malloc(INTERN_SLAB))) {
             for (size_t j = 0; j < k; j++)
                 free(fresh[j]);
             return;
         }
+    /* A value moved is in a fresh slab, which lies in none of the old. */
     size_t at = 0;
     fill      = slabs ? 0 : INTERN_SLAB;
-    for (size_t i = 0; i < g_interned_count; i++) {
-        if (!g_interned[i])
-            continue;
-        size_t n = strlen(g_interned[i]) + 1;
-        if (fill + n > INTERN_SLAB) {
-            at++;
-            fill = 0;
+    for (size_t k = 0; k < g_intern_slab_count; k++)
+        for (size_t i = 0; i < g_interned_count; i++) {
+            const char *v = g_interned[i];
+            if (!v || !interned_in(v, g_intern_slabs[k]))
+                continue;
+            size_t n = strlen(v) + 1;
+            if (fill + n > INTERN_SLAB) {
+                at++;
+                fill = 0;
+            }
+            memcpy(fresh[at] + fill, v, n);
+            g_interned[i] = fresh[at] + fill;
+            fill += n;
         }
-        memcpy(fresh[at] + fill, g_interned[i], n);
-        g_interned[i] = fresh[at] + fill;
-        fill += n;
-    }
     for (size_t k = 0; k < g_intern_slab_count; k++)
         free(g_intern_slabs[k]);
     memcpy(g_intern_slabs, fresh, sizeof(fresh));

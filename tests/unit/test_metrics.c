@@ -504,6 +504,85 @@ static void test_label_values_run_out_before_series_do(void)
     metrics_reset();
 }
 
+/* A value given a number a sweep freed lies in a later slab than the values
+ * numbered either side of it. Here forty pairs of 2 KB values fill forty
+ * slabs, a pair to each, with a small value numbered between the two of
+ * each pair. A sweep frees those numbers, and 100-byte values take them,
+ * and land in a slab of their own after the pairs. The next sweep packs the
+ * values: in the order of their numbers, each 2 KB value would need a slab
+ * of its own, eighty in all, past the sixty-four there can be. Packed slab
+ * by slab, they need the forty-two they are in. Every value reads back as
+ * it was. */
+static void test_label_values_repack_in_the_slabs_they_had(void)
+{
+    metrics_reset();
+    static const char *const fill_keys[] = { "w", "a", "b", "c", "d", "e" };
+    metric_family *keep  = metrics_define("t_kept_total", METRIC_COUNTER, "kept", "v");
+    metric_family *die   = metrics_define("t_gone_total", METRIC_COUNTER, "swept", "w");
+    metric_family *die6  = metrics_definev("t_gone6_total", METRIC_COUNTER, "swept", fill_keys, 6);
+    CHECK(keep != nullptr && die != nullptr && die6 != nullptr);
+    if (!keep || !die || !die6)
+        return;
+
+    enum { PAIRS = 40, BIG = 2040, SMALL = 100 };
+    static char big[2 * PAIRS][BIG], small[2 * PAIRS][SMALL];
+    metric     *pair[2 * PAIRS] = { nullptr }, *between[2 * PAIRS] = { nullptr };
+    unsigned    numbered        = 0;
+    for (unsigned i = 0; i < 2 * PAIRS; i++) {
+        /* 2039 characters and the terminator: two of them and two of the
+         * four-byte values between fill a slab to 4088 bytes. */
+        snprintf(big[i], BIG, "%c%02u-", i % 2 ? 'm' : 'b', i / 2);
+        memset(big[i] + 4, 'x', BIG - 5);
+        big[i][BIG - 1] = '\0';
+        pair[i]         = metrics_series(keep, big[i]);
+        char x[8];
+        snprintf(x, sizeof(x), "x%02u", i);
+        metric_add(metrics_series(die, x), 1);
+        numbered += 2;
+        CHECK(pair[i] != nullptr);
+    }
+    /* The rest of the numbers, to the last, which a kept value takes: only
+     * with every number in use is a freed one given out again. */
+    char     f[6][8];
+    unsigned k = 0;
+    while (numbered < 4095) {
+        const char *v[6];
+        unsigned    n = 0;
+        for (; n < 6 && numbered < 4095; n++, numbered++) {
+            snprintf(f[n], sizeof(f[n]), "f%04u", k++);
+            v[n] = f[n];
+        }
+        CHECK(metrics_seriesv(die6, v, n) != nullptr);
+    }
+    metric *last = metrics_series(keep, "t");
+    CHECK(last != nullptr);
+
+    CHECK(metrics_sweep((const char *const[]){ "w" }, 1, 1) > 0);
+    for (unsigned i = 0; i < 2 * PAIRS; i++) {
+        snprintf(small[i], SMALL, "s%02u-", i);
+        memset(small[i] + 4, 'y', SMALL - 5);
+        small[i][SMALL - 1] = '\0';
+        between[i]          = metrics_series(keep, small[i]);
+        CHECK(between[i] != nullptr);
+        metric_add(between[i], i + 1);
+    }
+    metric_add(metrics_series(die, "z"), 1);
+    CHECK(metrics_sweep((const char *const[]){ "w" }, 1, 1) == 1);
+
+    for (unsigned i = 0; i < 2 * PAIRS; i++) {
+        CHECK(metrics_series(keep, big[i]) == pair[i]);
+        CHECK(metrics_series(keep, small[i]) == between[i]);
+    }
+    CHECK(metrics_series(keep, "t") == last);
+    char want[160];
+    snprintf(want, sizeof(want), "t_kept_total{v=\"%s\"} %u\n", small[2 * PAIRS - 1],
+             (unsigned)(2 * PAIRS));
+    CHECK(contains(render(), want));
+    /* And a value not seen before still finds room. */
+    CHECK(metrics_series(keep, "after") != nullptr);
+    metrics_reset();
+}
+
 void suite_metrics(void)
 {
     test_run("metrics/counter-unlabelled", test_counter_unlabelled);
@@ -518,6 +597,8 @@ void suite_metrics(void)
     test_run("metrics/counter-folds-for-float64", test_counter_folds_for_float64);
     test_run("metrics/label-values-run-out-before-series-do",
              test_label_values_run_out_before_series_do);
+    test_run("metrics/label-values-repack-in-the-slabs-they-had",
+             test_label_values_repack_in_the_slabs_they_had);
     test_run("metrics/the-series-of-a-gone-workload-are-retired",
              test_the_series_of_a_gone_workload_are_retired);
     test_run("metrics/workloads-that-come-and-go-fit-in-the-table",
