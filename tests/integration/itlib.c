@@ -350,12 +350,22 @@ int it_write_file(const char *path, const char *text)
 int it_append_cri(const char *path, const char *ts, const char *stream, const char *tag,
                   const char *msg)
 {
-    char   line[65536];
-    size_t n = (size_t)snprintf(line, sizeof(line), "%s %s %s %s\n",
-                                ts ? ts : "2026-08-21T09:00:00.000000000Z", stream, tag, msg);
-    if (n >= sizeof(line))
-        n = sizeof(line) - 1;
-    return it_append(path, line, n);
+    /* Whole, however long: cut to the buffer, a line lost its newline and
+     * ran on into the next one written. */
+    const char *at = ts ? ts : "2026-08-21T09:00:00.000000000Z";
+    char        line[65536];
+    int         n = snprintf(line, sizeof(line), "%s %s %s %s\n", at, stream, tag, msg);
+    if (n < 0)
+        return -1;
+    if ((size_t)n < sizeof(line))
+        return it_append(path, line, (size_t)n);
+    char *big = malloc((size_t)n + 1);
+    if (!big)
+        return -1;
+    snprintf(big, (size_t)n + 1, "%s %s %s %s\n", at, stream, tag, msg);
+    int rc = it_append(path, big, (size_t)n);
+    free(big);
+    return rc;
 }
 
 /* ------------------------------------------------------------- process -- */
