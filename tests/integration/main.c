@@ -2830,6 +2830,12 @@ static void es_stub_start(it_stub *s, int port, const env *e, int status)
 /* The index and the batching are part of `extra` rather than fixed here: a
  * YAML map cannot carry the same key twice, and the cases below disagree about
  * both. ES_DEFAULTS is what a case says when it has no opinion. */
+/* A batch cut by its count rather than its timer, for a case that reads
+ * records it wrote one at a time out of a single request: with a short timer
+ * a slow runner reads the first before the rest are written, and sends it on
+ * its own. */
+#define BATCH_OF(n) "    batch_entries: " #n "\n    batch_timeout: 30s\n"
+
 #define ES_DEFAULTS "    index: logs-k8s\n    batch_timeout: 100ms\n"
 
 static void es_config(env *e, int stub_port, const char *extra)
@@ -2866,7 +2872,10 @@ static void scenario_es_gzip(void)
     es_config(&e, port, ES_DEFAULTS "    compression: gzip\n");
     env_start_config(&e);
 
-    write_lines(log, 5, "compress this document");
+    /* In one write, so that one read takes them into one batch: a line at a
+     * time, a slow runner can read the first before the rest are there and
+     * the timer sends it alone, and the last request is not all of them. */
+    write_lines_at_once(log, 5, "compress this document");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 5, 10000));
 
     char enc[64];
@@ -3213,7 +3222,7 @@ static void scenario_es_documents_carry_their_own_id(void)
 
     char *log   = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     char *other = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
-    es_config(&e, port, ES_DEFAULTS);
+    es_config(&e, port, "    index: logs-k8s\n" BATCH_OF(3));
     setenv("NODE_NAME", "it-node", 1);
     env_start_config(&e);
     unsetenv("NODE_NAME");
@@ -5217,7 +5226,7 @@ static void gcp_stubs_stop(gcp_stubs *g)
     it_stub_stop(&g->api);
 }
 
-static void gcp_config(env *e, const gcp_stubs *g, const char *extra)
+static void gcp_config_batch(env *e, const gcp_stubs *g, const char *batch, const char *extra)
 {
     env_config(e,
                "input:\n"
@@ -5227,11 +5236,16 @@ static void gcp_config(env *e, const gcp_stubs *g, const char *extra)
                "    type: cloud_logging\n"
                "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
                "    metadata_endpoint: \"127.0.0.1:%d\"\n"
-               "    batch_timeout: 100ms\n"
+               "%s"
                "%s"
                "routes:\n"
                "  - { match: {}, sinks: [gcp] }\n",
-               g->api_port, g->meta_port, extra);
+               g->api_port, g->meta_port, batch, extra);
+}
+
+static void gcp_config(env *e, const gcp_stubs *g, const char *extra)
+{
+    gcp_config_batch(e, g, "    batch_timeout: 100ms\n", extra);
 }
 
 /* The whole shape of one write: the identity Cloud Logging needs, which the
@@ -5712,7 +5726,7 @@ static void scenario_gcp_severity_vocabulary(void)
     gcp_stubs_start(&g, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    gcp_config(&e, &g, "");
+    gcp_config_batch(&e, &g, BATCH_OF(2), "");
     env_start_config(&e);
 
     it_append_cri(log, TS, "stdout", "F", "{\"level\":\"trace\",\"msg\":\"down here\"}");
@@ -5756,7 +5770,7 @@ static void scenario_gcp_cuts_an_oversized_entry_to_fit(void)
     gcp_stubs_start(&g, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    gcp_config(&e, &g, "");
+    gcp_config_batch(&e, &g, BATCH_OF(3), "");
     env_start_config(&e);
 
     /* 60 KB of control bytes, six characters each once escaped: past the
@@ -6906,7 +6920,7 @@ static void scenario_gcp_size_limit_counts_what_the_request_says(void)
     gcp_stubs_start(&g, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    gcp_config(&e, &g, "");
+    gcp_config_batch(&e, &g, BATCH_OF(4), "");
     env_start_config(&e);
 
     /* 43,000 control bytes are 258,000 once escaped; the tail of letters
@@ -7619,7 +7633,7 @@ static void scenario_gcp_label_fields_absent_and_empty(void)
     gcp_stubs_start(&g, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    gcp_config(&e, &g, "    label_fields: [tenant]\n");
+    gcp_config_batch(&e, &g, BATCH_OF(2), "    label_fields: [tenant]\n");
     env_start_config(&e);
 
     it_append_cri(log, TS, "stdout", "F", "{\"msg\":\"no tenant here\",\"other\":\"x\"}");
@@ -19300,7 +19314,8 @@ static void grpc_gcp_stop(grpc_gcp *gg)
     it_stub_stop(&gg->api);
 }
 
-static void grpc_gcp_config(env *e, const grpc_gcp *gg, const char *extra)
+static void grpc_gcp_config_batch(env *e, const grpc_gcp *gg, const char *batch,
+                                  const char *extra)
 {
     env_config(e,
                "input:\n"
@@ -19311,11 +19326,16 @@ static void grpc_gcp_config(env *e, const grpc_gcp *gg, const char *extra)
                "    transport: grpc\n"
                "    url: \"http://127.0.0.1:%d\"\n"
                "    metadata_endpoint: \"127.0.0.1:%d\"\n"
-               "    batch_timeout: 100ms\n"
+               "%s"
                "%s"
                "routes:\n"
                "  - { match: {}, sinks: [gcp] }\n",
-               gg->api_port, gg->g.meta_port, extra);
+               gg->api_port, gg->g.meta_port, batch, extra);
+}
+
+static void grpc_gcp_config(env *e, const grpc_gcp *gg, const char *extra)
+{
+    grpc_gcp_config_batch(e, gg, "    batch_timeout: 100ms\n", extra);
 }
 
 #endif /* LOGAGENT_HAVE_H2 */
@@ -19863,7 +19883,10 @@ static void scenario_otlp_delivers(void)
     otlp_config(&e, port, OTLP_DEFAULTS "    compression: none\n");
     env_start_config(&e);
 
-    write_lines(log, 3, "hello otlp");
+    /* In one write, so that one read takes them into one batch: a line at a
+     * time, a slow runner can read the first before the rest are there and
+     * the timer sends it alone, and the last request is not all of them. */
+    write_lines_at_once(log, 3, "hello otlp");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
 
     char ctype[64];
@@ -19947,7 +19970,7 @@ static void scenario_otlp_groups_by_source(void)
 
     char *a = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     char *b = it_make_container_dir(e.root, "demo", "web-0", UID_B, "web", "0.log");
-    otlp_config(&e, port, "    batch_timeout: 1s\n    compression: none\n");
+    otlp_config(&e, port, BATCH_OF(4) "    compression: none\n");
     env_start_config(&e);
 
     write_lines(a, 2, "from api");
@@ -20067,7 +20090,7 @@ static void scenario_otlp_repairs_a_bad_byte_wherever_it_stands(void)
     CHECK(it_stub_start(&stub, port, dir, 200));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    otlp_config(&e, port, "    batch_timeout: 1s\n    compression: none\n");
+    otlp_config(&e, port, BATCH_OF(73) "    compression: none\n");
     env_start_config(&e);
 
     /* Every place: the check looks at whole words and then, once, at the
@@ -20165,7 +20188,10 @@ static void scenario_otlp_gzip(void)
     otlp_config(&e, port, OTLP_DEFAULTS); /* gzip is the default */
     env_start_config(&e);
 
-    write_lines(log, 5, "compress me");
+    /* In one write, so that one read takes them into one batch: a line at a
+     * time, a slow runner can read the first before the rest are there and
+     * the timer sends it alone, and the last request is not all of them. */
+    write_lines_at_once(log, 5, "compress me");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 5, 10000));
 
     char enc[64];
@@ -20202,7 +20228,10 @@ static void scenario_otlp_lz4(void)
     otlp_config(&e, port, OTLP_DEFAULTS "    compression: lz4\n");
     env_start_config(&e);
 
-    write_lines(log, 5, "compress me faster");
+    /* In one write, so that one read takes them into one batch: a line at a
+     * time, a slow runner can read the first before the rest are there and
+     * the timer sends it alone, and the last request is not all of them. */
+    write_lines_at_once(log, 5, "compress me faster");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 5, 10000));
 
     char enc[64];
@@ -21211,7 +21240,10 @@ static void scenario_otlp_grpc_gzip(void)
     otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n");
     env_start_config(&e);
 
-    write_lines(log, 4, "over grpc");
+    /* In one write, so that one read takes them into one batch: a line at a
+     * time, a slow runner can read the first before the rest are there and
+     * the timer sends it alone, and the last request is not all of them. */
+    write_lines_at_once(log, 4, "over grpc");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 4, 15000));
 
     char v[128];
@@ -21256,7 +21288,10 @@ static void scenario_otlp_grpc_plain(void)
     otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n    compression: none\n");
     env_start_config(&e);
 
-    write_lines(log, 2, "plain grpc");
+    /* In one write, so that one read takes them into one batch: a line at a
+     * time, a slow runner can read the first before the rest are there and
+     * the timer sends it alone, and the last request is not all of them. */
+    write_lines_at_once(log, 2, "plain grpc");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 15000));
 
     char v[128];
@@ -22170,7 +22205,7 @@ static void scenario_grpc_gcp_hostile_bytes(void)
     grpc_gcp_start(&gg, &e);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    grpc_gcp_config(&e, &gg, "");
+    grpc_gcp_config_batch(&e, &gg, BATCH_OF(2), "");
     env_start_config(&e);
 
     /* In the message, and in a lifted field's key and value: all three are
