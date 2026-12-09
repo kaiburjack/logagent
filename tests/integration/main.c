@@ -3735,11 +3735,12 @@ static bool es_last_ndjson(const it_stub *stub, bool gzipped, buf *out)
 }
 
 /* A document past the sink's own limit -- a line of control bytes, which JSON
- * spells in six characters each -- is dropped and named, gzipped or not.
- * Compressing, it is found out before it goes into the stream, which cannot
- * give it back: the request holds the documents either side of it and nothing
- * of it. */
-static void es_drops_a_document_past_its_limit(const char *compression)
+ * spells in six characters each -- is cut to fit and says so, gzipped or not:
+ * as much of the line as the limit leaves, to within a few kilobytes, with
+ * log.truncated, between the documents either side of it in one request.
+ * Compressing, it is measured before it goes into the stream, which cannot
+ * give back what it has taken. */
+static void es_cuts_a_document_past_its_limit(const char *compression)
 {
     env e;
     env_init(&e);
@@ -3765,11 +3766,13 @@ static void es_drops_a_document_past_its_limit(const char *compression)
     es_config(&e, port, extra);
     env_start_config(&e);
 
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 20000));
-    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\",reason=\"too_large\"}", 1,
-                         10000));
-    CHECK(agent_said(&e, "dropping a", "the limit is"));
-    unsigned long long bulks = 0;
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 20000));
+    unsigned long long dropped = 1, cut = 0, bulks = 0;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
+    CHECK_U64(dropped, 0);
+    CHECK(it_metric(e.port, "logagent_es_documents_cut_total{sink=\"es\"}", &cut));
+    CHECK_U64(cut, 1);
+    CHECK(agent_said(&e, "cut to fit", "the limit is"));
     CHECK(it_metric(e.port, "logagent_es_bulks_total{sink=\"es\"}", &bulks));
     CHECK_U64(bulks, 1);
 
@@ -3778,11 +3781,16 @@ static void es_drops_a_document_past_its_limit(const char *compression)
     if (body.len) {
         CHECK(strstr(body.p, "before it") != nullptr);
         CHECK(strstr(body.p, "after it") != nullptr);
-        CHECK(strstr(body.p, "\\u0001") == nullptr);
+        CHECK(strstr(body.p, "\"log.truncated\":\"true\"") != nullptr);
+        size_t ones = 0;
+        for (const char *p = body.p; (p = strstr(p, "\\u0001")) != nullptr; p += 6)
+            ones++;
+        CHECK(ones * 6 > (1u << 20) - 4096);
+        CHECK(ones * 6 < (1u << 20));
         unsigned lines = 0;
         for (size_t i = 0; i < body.len; i++)
             lines += body.p[i] == '\n';
-        CHECK_U64(lines, 4);
+        CHECK_U64(lines, 6);
     }
     buf_free(&body);
 
@@ -3792,14 +3800,57 @@ static void es_drops_a_document_past_its_limit(const char *compression)
     env_done(&e);
 }
 
-static void scenario_es_drops_a_document_past_its_limit_gzip(void)
+static void scenario_es_cuts_a_document_past_its_limit_gzip(void)
 {
-    es_drops_a_document_past_its_limit("gzip");
+    es_cuts_a_document_past_its_limit("gzip");
 }
 
-static void scenario_es_drops_a_document_past_its_limit_none(void)
+static void scenario_es_cuts_a_document_past_its_limit_none(void)
 {
-    es_drops_a_document_past_its_limit("none");
+    es_cuts_a_document_past_its_limit("none");
+}
+
+/* A cut document is counted and named once, when it is settled, however many
+ * times a refused request has encoded it again. */
+static void scenario_es_counts_a_cut_document_once(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    es_stub_start(&stub, port, &e, 503);
+    it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *ctl = malloc(200000);
+    CHECK(ctl != nullptr);
+    if (ctl) {
+        memset(ctl, 1, 200000);
+        append_long_cri(log, ctl, 200000);
+        free(ctl);
+    }
+    es_config(&e, port, "    index: logs-k8s\n    batch_timeout: 100ms\n");
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_es_retries_total{sink=\"es\"}", 2, 15000));
+    it_stub_respond(&stub, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 15000));
+
+    unsigned long long cut = 0;
+    CHECK(it_metric(e.port, "logagent_es_documents_cut_total{sink=\"es\"}", &cut));
+    CHECK_U64(cut, 1);
+    it_lines l    = it_read_lines(e.errlog);
+    unsigned said = 0;
+    for (size_t i = 0; i < l.count; i++)
+        said += strstr(l.line[i], "cut to fit") != nullptr;
+    it_free_lines(&l);
+    CHECK_U64(said, 1);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
 }
 
 /* A bulk request several times the gzip stream's window, which slides under
@@ -24137,10 +24188,11 @@ int main(int argc, char **argv)
              scenario_es_halves_a_request_called_too_large);
     test_run("es drops a document too large alone",
              scenario_es_drops_a_document_too_large_alone);
-    test_run("es drops a document past its limit, gzip",
-             scenario_es_drops_a_document_past_its_limit_gzip);
-    test_run("es drops a document past its limit, none",
-             scenario_es_drops_a_document_past_its_limit_none);
+    test_run("es cuts a document past its limit, gzip",
+             scenario_es_cuts_a_document_past_its_limit_gzip);
+    test_run("es cuts a document past its limit, none",
+             scenario_es_cuts_a_document_past_its_limit_none);
+    test_run("es counts a cut document once", scenario_es_counts_a_cut_document_once);
     test_run("es gzips a large request", scenario_es_gzips_a_large_request);
     test_run("es sink drops a rejected document", scenario_es_drops_a_rejected_document);
     test_run("es sink retries a 5xx", scenario_es_retries_5xx);

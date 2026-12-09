@@ -1965,9 +1965,10 @@ static void stub_serve(it_stub *s, int lfd)
         return;
     }
 
-    /* Past the largest request a scenario makes on purpose: an entry at
-     * Cloud Logging's limit with its neighbours beside it. */
-    static char body[1024 * 1024];
+    /* Past the largest request a scenario makes on purpose: a document at
+     * the Elasticsearch sink's limit of a mebibyte with its neighbours
+     * beside it. */
+    static char body[2 * 1024 * 1024];
     unsigned    tokens  = 0;
     unsigned    watches = 0;
 

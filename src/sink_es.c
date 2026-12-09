@@ -190,6 +190,16 @@ typedef struct {
     bool       gzip;
     gzip_ctx  *gz; /* the process's: see gzip_shared() */
 
+    /* A document over ES_MAX_DOC is encoded again with `cut_len` bytes of its
+     * message, and says it was cut; see fit_document(). `msg_enc` is what the
+     * message came to the last time a document was encoded. `cut_at` says
+     * which of the encoded documents went cut, a bit each by place: counted
+     * and named when they are settled, since a retry encodes them again. */
+    bool      cut;
+    size_t    cut_len;
+    size_t    msg_enc;
+    uint64_t *cut_at;
+
     uint32_t    attempt;
     uint64_t    sent_at;
     uint64_t    next_try_ms;
@@ -200,6 +210,7 @@ typedef struct {
     metric *m_retries;
     metric *m_bytes;
     metric *m_rejected;
+    metric *m_cut;
 } es_sink;
 
 /* ------------------------------------------------------------ credential -- */
@@ -691,7 +702,7 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
      * Under log., which is ECS's namespace for facts about the log record
      * rather than about the application, and -- as with the workload names
      * above -- out of reach of anything an application can call a field. */
-    if (r->truncated && buf_puts_lit(b, ",\"log.truncated\":\"true\"") != 0)
+    if ((r->truncated || es->cut) && buf_puts_lit(b, ",\"log.truncated\":\"true\"") != 0)
         return -1;
     if (r->reassembled && buf_puts_lit(b, ",\"log.reassembled\":\"true\"") != 0)
         return -1;
@@ -770,10 +781,59 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         }
     }
 
-    if (buf_puts_lit(b, ",\"message\":\"") != 0 ||
-        buf_append_json_escaped(b, r->msg, r->msg_len) != 0 || buf_puts_lit(b, "\"}\n") != 0)
+    if (buf_puts_lit(b, ",\"message\":\"") != 0)
         return -1;
-    return 0;
+    size_t at = b->len;
+    if (buf_append_json_escaped(b, r->msg, es->cut ? es->cut_len : r->msg_len) != 0)
+        return -1;
+    es->msg_enc = b->len - at;
+    return buf_puts_lit(b, "\"}\n") != 0 ? -1 : 0;
+}
+
+/* A document over ES_MAX_DOC is made to fit, and says so: its message is cut,
+ * and it carries log.truncated, the field a line cut at input.max_line_bytes
+ * carries. Elasticsearch takes a request up to http.max_content_length, 100 MB
+ * unless it was changed; the limit is the sink's, so that a request of
+ * documents never comes near that. Over it is a line of bytes JSON spells in
+ * six characters each, or a line or a joined record longer than the default
+ * caps let through.
+ *
+ * The message is written last and what it came to is known, so it keeps the
+ * share of itself that what the document is over by leaves -- in encoded
+ * bytes, since a control byte is six of them -- and each round encodes the
+ * document again and measures it, so that escapes not spread evenly are
+ * corrected by the next. The lifted fields stay: each is cut to ES_FIELD_MAX
+ * and there are at most PARSE_MAX_FIELDS of them.
+ *
+ * 1 when it fits now, 0 when it does not even without its message, and -1
+ * when there was no memory to encode it with. */
+static int fit_document(es_sink *es, buf *b, const record *r, size_t before, size_t *len)
+{
+    enum { ROUNDS = 8 };
+    /* The mark that says it was cut, which the document as it stood did not
+     * carry, and the rounding of the share. */
+    static constexpr size_t MARK = 64;
+    int rc = 0;
+
+    es->cut     = true;
+    es->cut_len = r->msg_len;
+    for (int round = 0; round < ROUNDS && *len > ES_MAX_DOC && es->cut_len; round++) {
+        size_t   over  = *len - ES_MAX_DOC + MARK;
+        uint64_t share = es->msg_enc > over
+                             ? (uint64_t)es->cut_len * (es->msg_enc - over) / es->msg_enc
+                             : 0;
+        es->cut_len = utf8_cut(r->msg, es->cut_len, (size_t)share);
+        b->len      = before;
+        if (encode_entry(es, b, r) != 0) {
+            rc = -1;
+            break;
+        }
+        *len = b->len - before;
+    }
+    if (rc == 0 && *len <= ES_MAX_DOC)
+        rc = 1;
+    es->cut = false;
+    return rc;
 }
 
 /* ----------------------------------------------------------------- batch -- */
@@ -832,15 +892,21 @@ static bool encode_batch(es_sink *es)
             return encode_gave_up(es, written, i);
         size_t len = b->len - before;
 
-        /* A document the server would refuse on size is dropped here, where we
-         * can say which one it was, rather than costing the whole batch a
-         * round trip to learn the same thing. Released rather than left in the
-         * batch: leaving it would count it again as sent when the response
-         * came back, and hold its in-flight slot for ever so the checkpoint
-         * could never pass bytes we had deliberately discarded. */
-        if (len > ES_MAX_DOC) {
-            log_warn("sink %s: dropping a %zu-byte document from %s/%s/%s; the limit is %u",
-                     es->base.name, len, or_empty(es->recs[i]->src->pod.namespace_),
+        /* A document over the size the sink allows one is cut to fit, and one
+         * that cannot be is dropped here, where we can say which one it was,
+         * rather than costing the whole batch a round trip to learn the same
+         * thing. Released rather than left in the batch: leaving it would
+         * count it again as sent when the response came back, and hold its
+         * in-flight slot for ever so the checkpoint could never pass bytes we
+         * had deliberately discarded. */
+        size_t was  = len;
+        int    fits = len <= ES_MAX_DOC ? 1 : fit_document(es, b, es->recs[i], before, &len);
+        if (fits < 0)
+            return encode_gave_up(es, written, i);
+        if (!fits) {
+            log_warn("sink %s: dropping a %zu-byte document from %s/%s/%s; the limit is %u, and "
+                     "it is over without its message",
+                     es->base.name, was, or_empty(es->recs[i]->src->pod.namespace_),
                      or_empty(es->recs[i]->src->pod.pod),
                      or_empty(es->recs[i]->src->pod.container), ES_MAX_DOC);
             sink_dropped(&es->base, SINK_DROP_TOO_LARGE, 1);
@@ -851,6 +917,11 @@ static bool encode_batch(es_sink *es)
         if (es->gzip && gzip_stream_take(es->gz, &es->packed) != 0)
             return encode_gave_up(es, written, i);
         es->raw_len += len;
+        uint64_t bit = 1ULL << (written % 64);
+        if (len < was)
+            es->cut_at[written / 64] |= bit;
+        else
+            es->cut_at[written / 64] &= ~bit;
         es->recs[written++] = es->recs[i];
     }
     if (es->gzip && gzip_stream_end(es->gz, &es->packed) != 0)
@@ -893,10 +964,19 @@ static void batch_settled(es_sink *es, const uint8_t *verdict)
 {
     uint32_t kept = 0;
     for (uint32_t i = 0; i < es->enc_count; i++) {
-        if (verdict && verdict[i] == ES_ITEM_RETRY)
+        if (verdict && verdict[i] == ES_ITEM_RETRY) {
             es->recs[kept++] = es->recs[i];
-        else
-            record_release(es->recs[i]);
+            continue;
+        }
+        if (es->cut_at[i / 64] >> (i % 64) & 1) {
+            const record *r = es->recs[i];
+            metric_inc(es->m_cut);
+            log_warn("sink %s: a document from %s/%s/%s went with its message cut to fit; the "
+                     "limit is %u bytes",
+                     es->base.name, or_empty(r->src->pod.namespace_), or_empty(r->src->pod.pod),
+                     or_empty(r->src->pod.container), ES_MAX_DOC);
+        }
+        record_release(es->recs[i]);
     }
     uint32_t carry = es->rec_count - es->enc_count;
     memmove(es->recs + kept, es->recs + es->enc_count, carry * sizeof(*es->recs));
@@ -1390,6 +1470,7 @@ static void es_destroy(sink *s)
     http_free(es->http);
     es_index_free(&es->index);
     free(es->recs);
+    free(es->cut_at);
     free(es->verdict);
     free(es->username);
     free(es->password_file);
@@ -1561,9 +1642,10 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
     es->batch_bytes      = sc->batch_bytes;
     es->batch_timeout_ms = sc->batch_timeout_ms;
 
-    es->recs = calloc(sc->batch_entries, sizeof(*es->recs));
+    es->recs    = calloc(sc->batch_entries, sizeof(*es->recs));
+    es->cut_at  = calloc((sc->batch_entries + 63) / 64, sizeof(*es->cut_at));
     es->verdict = calloc(sc->batch_entries, sizeof(*es->verdict));
-    if (!es->recs || !es->verdict)
+    if (!es->recs || !es->cut_at || !es->verdict)
         goto fail;
 
     http_config hcfg = {
@@ -1608,6 +1690,12 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
     es->m_bytes = metrics_series(metrics_define("logagent_es_sent_bytes_total", METRIC_COUNTER,
                                                 "Bulk body bytes sent to Elasticsearch.", "sink"),
                                  es->base.name);
+    es->m_cut   = metrics_series(
+        metrics_define("logagent_es_documents_cut_total", METRIC_COUNTER,
+                       "Documents sent with part of their message left out, to fit the 1 MiB "
+                       "the sink allows a document.",
+                       "sink"),
+        es->base.name);
     /* Separate from the sink's dropped count on purpose. A rising rejection
      * rate with a flat drop rate is Elasticsearch asking for less load and
      * getting it -- nothing is lost -- and an operator needs to be able to
@@ -1627,6 +1715,7 @@ fail:
     http_free(es->http);
     es_index_free(&es->index);
     free(es->recs);
+    free(es->cut_at);
     free(es->verdict);
     free(es->username);
     free(es->password_file);

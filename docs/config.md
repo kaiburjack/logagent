@@ -1159,6 +1159,19 @@ the size is remembered for the requests after -- lowered by a refusal, never
 raised by one. Only a document refused on its own is too large itself, and is
 dropped under `reason="too_large"`.
 
+**A document above 1 MiB is cut to fit, and says so.** Elasticsearch takes a
+request up to `http.max_content_length`, 100 MB unless it was changed; the
+limit on a document is the sink's, so that a request of them never comes near
+that. Over it is a line of bytes JSON spells with six characters each, or a
+line or a joined record longer than the default caps let through. Such a
+document is sent with as much of its message as fits, to within a few hundred
+bytes, and with `log.truncated: "true"`, the field a line cut at
+`input.max_line_bytes` carries; it is counted in
+`logagent_es_documents_cut_total{sink}` and named in a warning with its
+namespace, pod and container. Lifted fields are kept, each cut to a kilobyte
+as always. One still over the limit with no message at all is dropped under
+`reason="too_large"` and named the same way.
+
 A response that cannot be lined up with the batch at all -- unreadable, or naming
 a different number of documents than were sent -- settles nothing and the whole
 request goes again. With document ids that does not duplicate; without them it
