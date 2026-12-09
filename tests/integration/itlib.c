@@ -1233,11 +1233,18 @@ static int stub_metadata_body(const it_stub *s, const char *path, unsigned token
         if (strcmp(path, FACTS[i].path) == 0)
             return snprintf(out, cap, "%s", FACTS[i].body);
 
-    if (strcmp(path, "/computeMetadata/v1/instance/service-accounts/default/token") == 0)
+    if (strcmp(path, "/computeMetadata/v1/instance/service-accounts/default/token") == 0) {
+        static char   pad[8192];
+        unsigned long n = stub_read_count(s, "tokenpad");
+        if (n >= sizeof(pad))
+            n = sizeof(pad) - 1;
+        memset(pad, 'x', n);
+        pad[n] = '\0';
         return snprintf(out, cap,
-                        "{\"access_token\":\"it-token-%u\",\"expires_in\":%d,"
+                        "{\"access_token\":\"it-token-%u%s\",\"expires_in\":%d,"
                         "\"token_type\":\"Bearer\"}",
-                        token_no, stub_read_ttl(s));
+                        token_no, pad, stub_read_ttl(s));
+    }
 
     return -1; /* 404 */
 }
@@ -2486,7 +2493,7 @@ static void stub_serve(it_stub *s, int lfd)
             }
 
             if (s->mode == IT_STUB_METADATA) {
-                char        payload[512];
+                static char payload[12 * 1024];
                 int         plen = -1;
                 const char *ctype = "text/plain";
 
@@ -2620,6 +2627,7 @@ static const struct {
     { "grpcpad", MODE(IT_STUB_GRPC) },
     { "pingms", MODE(IT_STUB_GRPC) },
     { "ttl", MODE(IT_STUB_METADATA) },
+    { "tokenpad", MODE(IT_STUB_METADATA) },
     { "pods", APISERVER },
     { "pods2", APISERVER },
     { "podsrv0", APISERVER },
@@ -2859,6 +2867,12 @@ void it_stub_respond(it_stub *s, int status)
     snprintf(text, sizeof(text), "%d %d\n", status, s->ttl > 0 ? s->ttl : 3600);
     (void)replace_file(s->ctl, text, strlen(text));
     s->status = status;
+}
+
+void it_stub_token_pad(it_stub *s, unsigned bytes)
+{
+    stub_reads(s, "tokenpad");
+    stub_write_u64(s, "tokenpad", bytes);
 }
 
 void it_stub_token_ttl(it_stub *s, int seconds)

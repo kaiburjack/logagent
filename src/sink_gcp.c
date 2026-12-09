@@ -2267,6 +2267,25 @@ static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
      * enforces the deadline against a server that says nothing at all. */
     arm_timer(gs, 1000);
 
+    /* Over either transport. Sent cut short a token is refused as a wrong
+     * one, a fresh one is fetched and cut the same way, and the log advises
+     * checking a credential that is right. The gRPC transport builds its
+     * header in a buffer as large, and refuses a token it would cut. */
+    int an = snprintf(gs->auth, sizeof(gs->auth), "Bearer %s", token);
+    if (an < 0 || (size_t)an >= sizeof(gs->auth)) {
+        log_error("sink %s: the access token (%zu bytes) does not fit the Authorization "
+                  "header (%zu)",
+                  gs->base.name, strlen(token), sizeof(gs->auth) - sizeof("Bearer "));
+        if (is_grpc(gs)) {
+            grpc_response failed = { .ok = false, .error = "the access token does not fit" };
+            grpc_done(gs, &failed);
+        } else {
+            http_response failed = { .ok = false, .error = "the access token does not fit" };
+            gcp_done(gs, &failed);
+        }
+        return;
+    }
+
     if (is_grpc(gs)) {
         if (!grpc_call(gs->grpc, GCP_GRPC_METHOD, token, gs->body.p, gs->body.len, grpc_done,
                        gs)) {
@@ -2274,18 +2293,6 @@ static void send_batch(gcp_sink *gs, uint64_t now_ms, const char *token)
             grpc_response failed = { .ok = false, .error = "the call could not be started" };
             grpc_done(gs, &failed);
         }
-        return;
-    }
-
-    int an = snprintf(gs->auth, sizeof(gs->auth), "Bearer %s", token);
-    if (an < 0 || (size_t)an >= sizeof(gs->auth)) {
-        /* Sent cut short it would be refused as a wrong token, and the log
-         * would advise checking a credential that is right. */
-        log_error("sink %s: the access token (%zu bytes) does not fit the Authorization "
-                  "header (%zu)",
-                  gs->base.name, strlen(token), sizeof(gs->auth) - sizeof("Bearer "));
-        http_response failed = { .ok = false, .error = "the access token does not fit" };
-        gcp_done(gs, &failed);
         return;
     }
 

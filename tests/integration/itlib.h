@@ -233,6 +233,10 @@ bool it_stub_last_path(const it_stub *s, char *out, size_t cap);
  * Small values are how a refresh is tested without waiting an hour. */
 void it_stub_token_ttl(it_stub *s, int seconds);
 
+/* Metadata mode: the access tokens it hands out from now on carry `bytes`
+ * more characters, for a token longer than a header holds. */
+void it_stub_token_pad(it_stub *s, unsigned bytes);
+
 /* Metadata mode: how many access tokens have been handed out. */
 unsigned it_stub_tokens_issued(const it_stub *s);
 

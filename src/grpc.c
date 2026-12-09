@@ -510,7 +510,10 @@ bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const ch
     hdrs[nh++] = (h2_header){ "user-agent", "logagent/" LOGAGENT_VERSION " grpc-c/0" };
 
     if (bearer) {
-        snprintf(gc->auth, sizeof(gc->auth), "Bearer %s", bearer);
+        /* Cut short it would be another credential, and refused as one. */
+        int an = snprintf(gc->auth, sizeof(gc->auth), "Bearer %s", bearer);
+        if (an < 0 || (size_t)an >= sizeof(gc->auth))
+            return false;
         hdrs[nh++] = (h2_header){ "authorization", gc->auth };
     }
 

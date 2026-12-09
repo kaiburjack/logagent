@@ -22153,6 +22153,53 @@ static void scenario_otlp_halves_a_request_called_too_large(void)
     }
 }
 
+/* An access token longer than the Authorization header holds is said to be
+ * that, and is not sent. Over gRPC it was cut to fit and sent: a token that
+ * is not the one the metadata server gave, refused as UNAUTHENTICATED, a
+ * fresh one fetched and cut the same way, for as long as the agent ran --
+ * with a log advising a look at Workload Identity, which is right. */
+static void gcp_says_a_token_too_long(env *e, it_stub *meta, it_stub *api)
+{
+    it_stub_token_pad(meta, 3000);
+    char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 3, "behind a token too long");
+    env_start_config(e);
+    CHECK(agent_logged(e, "does not fit the Authorization header", 10000));
+    it_sleep_ms(300);
+    CHECK_U64(it_stub_requests(api), 0);
+    unsigned long long sent = 1;
+    CHECK(it_metric(e->port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
+    CHECK_U64(sent, 0);
+    env_stop(e);
+    free(log);
+}
+
+static void scenario_gcp_says_a_token_too_long(void)
+{
+    env e;
+    env_init(&e);
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    gcp_config(&e, &g, "");
+    gcp_says_a_token_too_long(&e, &g.meta, &g.api);
+    gcp_stubs_stop(&g);
+    env_done(&e);
+}
+
+#if LOGAGENT_HAVE_H2
+static void scenario_grpc_gcp_says_a_token_too_long(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+    grpc_gcp_config(&e, &gg, "");
+    gcp_says_a_token_too_long(&e, &gg.g.meta, &gg.api);
+    grpc_gcp_stop(&gg);
+    env_done(&e);
+}
+#endif
+
 /* The same climb for the two sinks that halved a request and held every
  * request after it to half its size for the life of the process. Forty
  * documents are some thirty kilobytes, forty OTLP records some six. */
@@ -24464,6 +24511,7 @@ int main(int argc, char **argv)
              scenario_gcp_drops_an_entry_too_large_alone);
     test_run("cloud logging ceiling climbs back after a 413",
              scenario_gcp_ceiling_climbs_back_after_a_413);
+    test_run("cloud logging says a token too long", scenario_gcp_says_a_token_too_long);
     test_run("sink delay: loki", scenario_delay_loki);
     test_run("sink delay: loki in lanes", scenario_delay_lanes);
     test_run("sink delay: elasticsearch", scenario_delay_es);
@@ -24848,6 +24896,8 @@ int main(int argc, char **argv)
              scenario_grpc_gcp_halves_a_request_called_too_large);
     test_run("cloud logging over grpc drops an entry too large alone",
              scenario_grpc_gcp_drops_an_entry_too_large_alone);
+    test_run("cloud logging over grpc says a token too long",
+             scenario_grpc_gcp_says_a_token_too_long);
     test_run("cloud logging over grpc refreshes the token", scenario_grpc_gcp_refreshes_token);
     test_run("cloud logging over grpc drops and retries", scenario_grpc_gcp_drops_and_retries);
     test_run("cloud logging over grpc cuts a line at the limit",

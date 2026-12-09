@@ -120,7 +120,9 @@ void         grpc_free(grpc_client *gc);
  * `bearer` is the OAuth token, without the "Bearer " prefix, or nullptr.
  * `msg` is the encoded request message, borrowed until `done` fires.
  *
- * False means the call was not started and `done` will not be called. */
+ * False means the call was not started and `done` will not be called: one is
+ * in flight already, the message is past the format's four gigabytes, or the
+ * bearer is longer than the header holds, 2296 bytes, and would go cut. */
 bool grpc_call(grpc_client *gc, const char *method, const char *bearer, const char *msg,
                size_t msg_len, grpc_done_fn done, void *ud);
 
