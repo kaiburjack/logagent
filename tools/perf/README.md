@@ -79,6 +79,9 @@ compare them only with each other.
   `mutate-memo.sh` (mutations the routing memo's tests must catch),
   `ab-build.sh` (a baseline worktree's binaries).
 - `scripts/ratedrill.sh` itself reports CPU and page faults while writing.
+- `flakedrill.sh [RUNS] [CPUS]` -- `make itest` again and again pinned to a
+  CI runner's processors, the failing cases counted by name; ASAN=1 for the
+  sanitizer build, LOGAGENT_ITEST_JOBS for more cases to a processor.
 
 ## live/ -- the dev fleet (workstation)
 
