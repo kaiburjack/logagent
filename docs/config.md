@@ -1835,6 +1835,14 @@ writes from that moment on, never a backlog of what you had asked to throw away.
 follows is the window between the rule changing and the next scan (`input.scan_interval`), whose
 lines are not collected.
 
+What was read before the rule is still delivered, under the rules it was read by, and the position
+is dropped only once a sink has acknowledged it. Until then it stays where those records begin, so
+an agent that stops in between reads them again when it is back — together with whatever the rule
+discarded after them, which a restart cannot tell apart from them. A rule lifted while they are
+still on their way is noticed by the next scan all the same: reading resumes where the file ended
+then, as soon as they are acknowledged, so a sink outage that holds them up does not stretch the
+gap.
+
 What takes the position's place in the file is a *skip mark* — the same identity with the word
 `skip` where an offset would be. A file's identity is its device, inode, creation time and path;
 the creation time is what tells a file from the next one the filesystem hands its inode number,
@@ -3459,6 +3467,7 @@ want when the question is "is it reading this container at all, and where is it 
 | `checkpoint: wrote N position(s) to <path>` | offsets reached disk; a restart resumes from here |
 | `checkpoint: loaded N position(s) and M skip mark(s) from <path>` | what the last run left behind; the marks are files the rules were discarding everything from |
 | `watcher: reading <path> again: the rules can deliver from it now, starting at its end (N)` | a marked file was picked up, at its end rather than from the start |
+| `watcher: the rules can deliver from <path> again: reading it from N once what it sent before the stop is acknowledged` | a rule was lifted while the file it stopped still waited on a sink; reading resumes at N, where the file ended when that was seen |
 
 The read and route lines are per record or per read, so `debug` on a busy node produces more
 output than the node's own logs. It is a diagnostic level, not a running one.

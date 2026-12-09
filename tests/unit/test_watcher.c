@@ -1091,6 +1091,104 @@ static void test_a_discarded_containers_rotation_stays_discarded(void)
     env_done(&v);
 }
 
+/* A rule that starts discarding everything from a container stops its file at
+ * once, but what was read before the rule is on its way to a sink, under the
+ * rules it was read by. Until a sink has it, the position stays where those
+ * records begin: an agent that stops in between reads them again when it is
+ * back, rather than skipping them under the rule's mark -- which loses them
+ * whenever the rule is gone by then. */
+static void test_a_stop_keeps_the_position_of_what_is_in_flight(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.hold       = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "in-flight", 1, 3);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    g_unroutable = true;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "discarded", 1, 2);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    /* Down before the sink confirmed anything; back with the rule gone. What
+     * was held belonged to the sources of the watcher that went. */
+    g_unroutable = false;
+    v.nheld      = 0;
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 2);
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-3"), 2);
+
+    env_done(&v);
+}
+
+/* The rule is lifted while the file it stopped still waits on a sink for
+ * what it sent before. The file is read again from where it stood when the
+ * rules could deliver from it again -- not from wherever it ends once the
+ * sink has caught up, which would skip everything written in between: all
+ * of a sink outage's worth. What the rule discarded stays discarded. */
+static void test_a_rule_lifted_in_flight_reads_what_follows(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.hold       = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "in-flight", 1, 3);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    g_unroutable = true;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "discarded", 1, 2);
+    pump(&v);
+
+    g_unroutable = false;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "after", 1, 2);
+    pump(&v);
+
+    ack_held(&v);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "later", 1, 1);
+    pump(&v);
+    CHECK(has_message(&v, "after-1"));
+    CHECK(has_message(&v, "after-2"));
+    CHECK(has_message(&v, "later-1"));
+    CHECK(!has_message(&v, "discarded-1"));
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 1);
+
+    /* And a restart now resumes where the reading is, not at a mark. */
+    ack_held(&v);
+    pump(&v);
+    env_restart(&v, false);
+    append_lines(v.log, "restarted", 1, 1);
+    pump(&v);
+    CHECK(has_message(&v, "restarted-1"));
+    CHECK_U64((uint64_t)count_message(&v, "after-1"), 1);
+
+    env_done(&v);
+}
+
 /* A line longer than max_line_bytes is cut: its head ships as a record and
  * the rest is discarded up to its newline. The record ends where the cut was
  * made, so its acknowledgement alone leaves the position in the middle of
@@ -2313,6 +2411,10 @@ void suite_watcher(void)
              test_a_filtered_containers_rotation_is_not_drained);
     test_run("watcher/discarded-containers-rotation-stays-discarded",
              test_a_discarded_containers_rotation_stays_discarded);
+    test_run("watcher/a-stop-keeps-the-position-of-what-is-in-flight",
+             test_a_stop_keeps_the_position_of_what_is_in_flight);
+    test_run("watcher/a-rule-lifted-in-flight-reads-what-follows",
+             test_a_rule_lifted_in_flight_reads_what_follows);
     test_run("watcher/closed-rotated-position-waits-for-the-ack",
              test_a_closed_rotated_files_position_waits_for_the_ack);
     test_run("watcher/first-run-at-beginning", test_first_run_at_beginning_reads_everything);

@@ -253,8 +253,15 @@ struct source {
      * the recorded position must die with the tail: the lines in the stopped
      * window were explicitly not wanted, and a kept checkpoint would replay
      * them the moment the rule lifts. A filter exclusion deliberately keeps
-     * its position; this is the other model. */
+     * its position; this is the other model. It dies once what was sent
+     * before the stop is acknowledged; until then it is where those records
+     * begin (see checkpoint_source()). */
     bool     forget_position;
+    /* Stopped that way, and the rules can deliver from it again while it
+     * still waits on what it sent: reading resumes at `revive_at`, where the
+     * file ended when that was seen, once the source has let go. */
+    bool     revive;
+    uint64_t revive_at;
 
     /* line assembly: bytes read but not yet terminated by a newline */
     buf  pending;

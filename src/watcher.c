@@ -545,6 +545,30 @@ static void warn_if_unidentified(const source *src)
         log_warn("source: cannot derive pod identity from %s", src->path);
 }
 
+/* A file a rule stopped, closed and waiting only on what it sent before the
+ * stop, met again by a scan. If the rules can deliver from it again, what is
+ * written from now on is wanted: where the file ends now is where its reading
+ * resumes once the source has let go, not wherever it ends by then -- which
+ * would skip everything written in between, all of a sink outage's worth. If
+ * they stop it again first, it stays stopped. */
+static void note_lift(watcher *w, source *src, const struct stat *st)
+{
+    bool stopped =
+        (w->cfg.routes_nowhere && w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &src->pod)) ||
+        (w->cfg.accept && w->cfg.accept(w->cfg.accept_ud, &src->pod) == FILTER_SUPPRESS);
+    if (stopped) {
+        src->revive = false;
+        return;
+    }
+    if (src->revive)
+        return;
+    src->revive    = true;
+    src->revive_at = (uint64_t)st->st_size;
+    log_info("watcher: the rules can deliver from %s again: reading it from %llu once what it "
+             "sent before the stop is acknowledged",
+             src->path, (unsigned long long)src->revive_at);
+}
+
 static void adopt_file(watcher *w, const char *path, const struct stat *st)
 {
     source *existing = find_source(w, st->st_dev, st->st_ino, path);
@@ -561,6 +585,8 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
 
     if (existing) {
         existing->seen = true;
+        if (existing->forget_position && existing->fd < 0)
+            note_lift(w, existing, st);
         /* A retired source whose inode reappeared at a live path is simply
          * still in use (the same file was seen again after a transient miss).
          * One retired by the input filter is not: it was stopped, not missed.
@@ -1642,7 +1668,7 @@ static void arm_due(watcher *w, uint64_t now)
  * resumes it. */
 static void checkpoint_source(watcher *w, source *src)
 {
-    if (src->forget_position) {
+    if (src->forget_position && source_inflight(src) == 0) {
         checkpoint_skip(w->cp, src->dev, src->ino, src->birth_ns, src->path);
     } else if (src->retired && !src->excluded) {
         /* Kept even when it is drained, at the end it was drained to. The
@@ -1727,11 +1753,10 @@ static void reap(watcher *w)
 
         if (src->retired && quiet && src->fd >= 0) {
             tailer_flush(&w->t, src);
-            /* A decided stop takes its position with it; recording one here
-             * would hand the next adoption exactly the window the decision
-             * suppressed. The next scan's suppress path marks it too, but
-             * only if a scan runs while the rule is still in force -- and
-             * whether one does is timing, which an invariant must not be. */
+            /* A decided stop takes its position with it once what it sent
+             * before is acknowledged (checkpoint_source()); a position
+             * recorded past that would hand the next adoption exactly the
+             * window the decision suppressed. */
             checkpoint_source(w, src);
             drop_file_watch(w, src);
             close(src->fd);
@@ -1747,7 +1772,16 @@ static void reap(watcher *w)
         /* Hold on until every record has been acknowledged, so the final
          * checkpoint for this inode reflects what actually shipped. */
         if (src->fd < 0 && !tailer_has_buffered(src) && source_inflight(src) == 0) {
-            if (src->forget_position) {
+            if (src->forget_position && src->revive) {
+                /* The rules can deliver from it again, and have since
+                 * before its last records were acknowledged: reading
+                 * resumes where the file ended when that was seen. */
+                if (!checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
+                                                src->revive_at))
+                    checkpoint_hold(w->cp, src->dev, src->ino, src->birth_ns, src->revive_at,
+                                    src->path);
+                deferred_remove(w, src->dev, src->ino);
+            } else if (src->forget_position) {
                 checkpoint_skip(w->cp, src->dev, src->ino, src->birth_ns, src->path);
                 /* The decided marker outlives the source, so revival starts
                  * at the file's end however the scans happen to fall around
