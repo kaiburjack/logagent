@@ -34,12 +34,34 @@ static const char *g_binary;
 static int         g_next_port = 20000;
 
 /* Ports are handed out by incrementing a counter, which only works while there
- * is one counter. Each case gets a range wide enough for the handful of
- * listeners it opens -- the agent's telemetry port and up to a few stubs. */
+ * is one counter. Each case run in a child of its own gets a range wide
+ * enough for the handful of listeners it opens -- the agent's telemetry port
+ * and up to a few stubs -- and the cases run beside it have the ranges on
+ * either side. Run in process, one case at a time, there is one counter and
+ * no range (g_port_end 0). Below the kernel's ephemeral ports, 32768 up, as
+ * long as there are fewer than 800 cases. */
+enum { PORTS_PER_CASE = 16 };
+static int g_port_end;
+
 static void seed_ports(unsigned index)
 {
-    g_next_port = 20000 + (int)index * 16;
+    g_next_port = 20000 + (int)index * PORTS_PER_CASE;
+    g_port_end  = g_next_port + PORTS_PER_CASE;
 }
+
+/* The next port of the case's range. One past it is the next case's, which
+ * is running at the same moment: whichever of the two binds second fails,
+ * and an agent that cannot bind its port exits while the checks go on
+ * reading the other one's metrics. So a case that wants more is a failure
+ * of its own, named where it asked. */
+static int next_port_at(const char *file, int line)
+{
+    if (g_port_end && g_next_port >= g_port_end)
+        test_failf(file, line, "a case has %d ports, and this is one more: it is another case's",
+                   (int)PORTS_PER_CASE);
+    return g_next_port++;
+}
+#define next_port() next_port_at(__FILE__, __LINE__)
 
 #define UID_A "1f2e3d4c-5b6a-7890-abcd-ef0123456789"
 #define UID_B "2a3b4c5d-6e7f-8091-a2b3-c4d5e6f70819"
@@ -121,7 +143,7 @@ static const char *g_agent_level = "warn";
  * scenario cannot know in advance are still passed as flags. */
 static void env_start_config(env *e)
 {
-    e->port = g_next_port++;
+    e->port = next_port();
     snprintf(e->addr, sizeof(e->addr), "127.0.0.1:%d", e->port);
 
     char *const argv[] = {
@@ -135,11 +157,13 @@ static void env_start_config(env *e)
     }
     if (!it_wait_port(e->port, 5000))
         test_failf(__FILE__, __LINE__, "agent did not come up on %s", e->addr);
+    else if (!it_port_is_pids(e->port, e->proc.pid))
+        test_failf(__FILE__, __LINE__, "%s answers, but not from this agent", e->addr);
 }
 
 static void env_start(env *e, const char *begin)
 {
-    e->port = g_next_port++;
+    e->port = next_port();
     snprintf(e->addr, sizeof(e->addr), "127.0.0.1:%d", e->port);
 
     char *const argv[] = {
@@ -155,6 +179,8 @@ static void env_start(env *e, const char *begin)
      * guarantees existing files have had their starting offset decided. */
     if (!it_wait_port(e->port, 5000))
         test_failf(__FILE__, __LINE__, "agent did not come up on %s", e->addr);
+    else if (!it_port_is_pids(e->port, e->proc.pid))
+        test_failf(__FILE__, __LINE__, "%s answers, but not from this agent", e->addr);
 }
 
 /* Graceful stop: the agent flushes, drains its queues and writes positions. */
@@ -1410,7 +1436,7 @@ static void retention_for(const char *type, const char *path, const char *extra,
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 200));
     if (reply)
         it_stub_set_reply(&stub, reply);
@@ -1913,7 +1939,7 @@ static void scenario_no_directory_for_the_positions(void)
     char locked[320];
     snprintf(locked, sizeof(locked), "%s/locked", e.root);
     it_mkdirs(locked);
-    CHECK(chmod(locked, 0500) == 0);
+    CHECK(chmod(locked, 0o500) == 0);
 
     /* Root may write in a directory whatever its mode says. */
     const char *cases[][2] = {
@@ -1934,7 +1960,7 @@ static void scenario_no_directory_for_the_positions(void)
                    "  - { match: {}, sinks: [file] }\n",
                    positions, e.out);
         snprintf(e.errlog, sizeof(e.errlog), "%s/agent-%zu.err", e.root, i);
-        e.port = g_next_port++;
+        e.port = next_port();
         snprintf(e.addr, sizeof(e.addr), "127.0.0.1:%d", e.port);
         char *const argv[] = {
             (char *)g_binary, (char *)"-c", e.config, (char *)"-d", e.pods,
@@ -1966,7 +1992,7 @@ static void scenario_no_directory_for_the_positions(void)
         CHECK(it_wait(&checker, 5000) == 0);
         it_kill(&checker);
     }
-    CHECK(chmod(locked, 0700) == 0);
+    CHECK(chmod(locked, 0o700) == 0);
     env_done(&e);
 }
 
@@ -2071,7 +2097,7 @@ static void scenario_bad_config_refuses_to_start(void)
 
     env_config(&e, "routes:\n  - { match: {}, sinks: [ghost] }\n");
 
-    e.port = g_next_port++;
+    e.port = next_port();
     snprintf(e.addr, sizeof(e.addr), "127.0.0.1:%d", e.port);
     char *const argv[] = {
         (char *)g_binary, (char *)"-c", e.config, (char *)"-d", e.pods,
@@ -2303,7 +2329,7 @@ static void scenario_loki_delivers(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -2341,7 +2367,7 @@ static void scenario_loki_interim_response(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, IT_STUB_INTERIM));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -2375,7 +2401,7 @@ static void scenario_loki_early_rejection(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, IT_STUB_EARLY));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -2408,7 +2434,7 @@ static void scenario_loki_retries_5xx(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 503));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -2459,7 +2485,7 @@ static void scenario_loki_drops_4xx(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 400));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -2502,7 +2528,7 @@ static void scenario_loki_says_what_a_refusal_means(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 400));
     it_stub_set_reply(&stub, "entry for stream '{app=\"api\"}' has timestamp too new: "
                              "2027-01-01T00:00:00Z");
@@ -2532,7 +2558,7 @@ static void scenario_a_deleted_file_past_the_budget_is_let_go(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, IT_STUB_HANG));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -2584,7 +2610,7 @@ static void scenario_loki_backpressure(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, IT_STUB_HANG));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -2638,7 +2664,7 @@ static void scenario_loki_flushes_when_stalled(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -2737,7 +2763,7 @@ static void scenario_es_gzip(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -2795,7 +2821,7 @@ static void scenario_es_delivers(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -2848,7 +2874,7 @@ static void scenario_es_ecs_fields(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -2897,7 +2923,7 @@ static void scenario_es_index_template(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *a = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -2936,7 +2962,7 @@ static void scenario_es_label_fields(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -2977,7 +3003,7 @@ static void scenario_es_retries_only_the_rejected(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     /* Item order is request order -- the API guarantees it, and that
@@ -3086,7 +3112,7 @@ static void scenario_es_documents_carry_their_own_id(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 504);
 
     char *log   = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -3151,7 +3177,7 @@ static void scenario_es_document_ids_can_be_turned_off(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
     it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
 
@@ -3184,7 +3210,7 @@ static void scenario_es_holds_a_document_refused_by_a_fault(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
     it_stub_bulk_rule(&stub, 500, "node_disconnected_exception", "bravo");
 
@@ -3230,7 +3256,7 @@ static void scenario_es_a_forbidden_index_does_not_hold_the_others(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
     it_stub_bulk_rule(&stub, 403, "security_exception", "\"_index\":\"logs-k8s-dev\"");
 
@@ -3287,7 +3313,7 @@ static void scenario_es_a_forbidden_index_seen_first_does_not_hold_the_others(vo
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
     it_stub_bulk_rule(&stub, 403, "security_exception", "\"_index\":\"logs-k8s-dev\"");
 
@@ -3323,7 +3349,7 @@ static void scenario_es_halves_a_request_called_too_large(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
     it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
     /* Forty documents are some thirty kilobytes; ten thousand bytes is
@@ -3363,7 +3389,7 @@ static void scenario_es_drops_a_document_too_large_alone(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
     it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
     it_stub_max_body(&stub, 6000, 413);
@@ -3411,7 +3437,7 @@ static void es_drops_a_document_past_its_limit(const char *compression)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
     it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
 
@@ -3476,7 +3502,7 @@ static void scenario_es_gzips_a_large_request(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
     it_stub_set_reply(&stub, "{\"took\":1,\"errors\":false}");
 
@@ -3536,7 +3562,7 @@ static void scenario_es_drops_a_rejected_document(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     it_stub_set_reply(&stub,
@@ -3582,7 +3608,7 @@ static void scenario_es_retries_5xx(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 503);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -3621,7 +3647,7 @@ static void scenario_es_holds_a_redirect(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 307);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -3664,7 +3690,7 @@ static void scenario_es_half_sent_request_is_not_reused(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, IT_STUB_EARLY_HELD);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -3713,7 +3739,7 @@ static void scenario_es_upload_outlasts_the_timeout(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, IT_STUB_SLOW);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -3772,7 +3798,7 @@ static void scenario_es_names_an_unreadable_response(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
     it_stub_set_reply(&stub, "<html><body>not elasticsearch</body></html>");
 
@@ -3807,7 +3833,7 @@ static void scenario_es_drops_4xx(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 400);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -3836,7 +3862,7 @@ static void scenario_es_basic_auth(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char pwfile[512];
@@ -3881,7 +3907,7 @@ static void scenario_es_api_key(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char keyfile[512];
@@ -3924,7 +3950,7 @@ static void scenario_es_api_key_is_one_line(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char keyfile[512];
@@ -3967,7 +3993,7 @@ static void scenario_es_unreadable_response_is_not_a_verdict(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
     it_stub_set_reply(&stub, "{\"took\":1,\"errors\":true,\"items\":[]}");
 
@@ -4005,7 +4031,7 @@ static void scenario_es_hostile_bytes(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4072,7 +4098,7 @@ static void scenario_es_request_path(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4107,7 +4133,7 @@ static void scenario_es_index_placeholder_is_unknown(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4143,7 +4169,7 @@ static void scenario_es_http_request(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4206,7 +4232,7 @@ static void scenario_es_http_request_not_invented(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4245,7 +4271,7 @@ static void scenario_es_client_address(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4294,7 +4320,7 @@ static void scenario_es_record_flags(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4380,7 +4406,7 @@ static void scenario_es_duplicate_keys(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4436,7 +4462,7 @@ static void scenario_phase_accounting(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4507,7 +4533,7 @@ static void scenario_es_credential_survives_an_unreadable_file(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char pwfile[512];
@@ -4596,7 +4622,7 @@ static void scenario_es_connection_refused(void)
     env_init(&e);
 
     /* A port from this child's range that nothing is bound to. */
-    int port = g_next_port++;
+    int port = next_port();
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     es_config(&e, port, ES_DEFAULTS);
@@ -4641,7 +4667,7 @@ static void scenario_es_connection_reset(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, IT_STUB_RESET);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4677,7 +4703,7 @@ static void scenario_es_request_timeout(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, IT_STUB_HANG);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4759,7 +4785,7 @@ static void scenario_es_server_restarts(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4801,7 +4827,7 @@ static void scenario_es_backpressure(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, IT_STUB_HANG);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4849,7 +4875,7 @@ static void scenario_es_restart_during_an_outage(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -4916,7 +4942,7 @@ static void scenario_es_outage_does_not_stall_another_sink(void)
     env e;
     env_init(&e);
 
-    int   dead = g_next_port++; /* nothing will ever answer here */
+    int   dead = next_port(); /* nothing will ever answer here */
     char *log  = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
 
     env_config(&e,
@@ -4963,7 +4989,7 @@ static void scenario_es_credential_is_reread(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, 401);
 
     char pwfile[512];
@@ -5039,7 +5065,7 @@ static void scenario_es_early_rejection(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     es_stub_start(&stub, port, &e, IT_STUB_EARLY);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -5083,8 +5109,8 @@ static void gcp_stubs_start(gcp_stubs *g, env *e, int api_status)
     CHECK(it_mkdirs(g->meta_dir) == 0);
     CHECK(it_mkdirs(g->api_dir) == 0);
 
-    g->meta_port = g_next_port++;
-    g->api_port  = g_next_port++;
+    g->meta_port = next_port();
+    g->api_port  = next_port();
     CHECK(it_stub_start_mode(&g->meta, g->meta_port, g->meta_dir, 200, IT_STUB_METADATA));
     CHECK(it_stub_start(&g->api, g->api_port, g->api_dir, api_status));
 }
@@ -5858,8 +5884,8 @@ static void gcp_stubs_start_parallel(gcp_stubs *g, env *e, int api_status, int a
     CHECK(it_mkdirs(g->meta_dir) == 0);
     CHECK(it_mkdirs(g->api_dir) == 0);
 
-    g->meta_port = g_next_port++;
-    g->api_port  = g_next_port++;
+    g->meta_port = next_port();
+    g->api_port  = next_port();
     CHECK(it_stub_start_mode(&g->meta, g->meta_port, g->meta_dir, 200, IT_STUB_METADATA));
     CHECK(it_stub_start_mode(&g->api, g->api_port, g->api_dir, api_status, IT_STUB_PARALLEL));
     it_stub_answer_after(&g->api, answer_after_ms);
@@ -6354,7 +6380,7 @@ static void outage_behind_lanes(const char *type, const char *url_path, const ch
     char stubdir[320];
     snprintf(stubdir, sizeof(stubdir), "%s/stub", e.root);
     CHECK(it_mkdirs(stubdir) == 0);
-    int     port = g_next_port++;
+    int     port = next_port();
     it_stub stub;
     CHECK(it_stub_start_mode(&stub, port, stubdir, ok_status, IT_STUB_PARALLEL));
     it_stub_answer_after(&stub, 50);
@@ -6600,7 +6626,7 @@ static void scenario_loki_several_batches_in_flight(void)
     char stubdir[320];
     snprintf(stubdir, sizeof(stubdir), "%s/stub", e.root);
     CHECK(it_mkdirs(stubdir) == 0);
-    int     port = g_next_port++;
+    int     port = next_port();
     it_stub loki;
     CHECK(it_stub_start_mode(&loki, port, stubdir, 204, IT_STUB_PARALLEL));
     it_stub_answer_after(&loki, 100);
@@ -7299,7 +7325,7 @@ static void scenario_a_quiet_sink_returns_its_batch_buffers(void)
     env_init(&e);
 
     it_stub loki;
-    int     loki_port = g_next_port++;
+    int     loki_port = next_port();
     CHECK(it_stub_start(&loki, loki_port, e.root, 204));
     gcp_stubs g;
     gcp_stubs_start(&g, &e, 200);
@@ -7846,7 +7872,7 @@ static void scenario_loki_settles_an_answer_too_long_to_read(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 400));
     it_stub_reply_bytes(&stub, 96u * 1024);
 
@@ -7879,7 +7905,7 @@ static void scenario_es_settles_a_refusal_too_long_to_read(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 400));
     it_stub_reply_bytes(&stub, 9u * 1024 * 1024);
 
@@ -9279,7 +9305,7 @@ static void scenario_loki_request_timeout(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, IT_STUB_HANG));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -9316,7 +9342,7 @@ static void scenario_loki_connection_reset(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, IT_STUB_RESET));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -9347,7 +9373,7 @@ static void scenario_one_sink_stalled_other_flows(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 503));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -9818,7 +9844,7 @@ static void scenario_checkpoint_waits_for_acknowledgement(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 503));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -10007,7 +10033,7 @@ static void scenario_reload_refuses_a_sink_setting(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -10283,7 +10309,7 @@ static void scenario_shutdown_drains_a_network_sink(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -10501,7 +10527,7 @@ static void scenario_k8s_app_label_on_records(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -10559,7 +10585,7 @@ static void scenario_k8s_routing_on_a_label(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -10619,7 +10645,7 @@ static void scenario_k8s_watch_updates_the_label(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -10662,7 +10688,7 @@ static void scenario_k8s_unavailable_degrades(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -10711,7 +10737,7 @@ static void scenario_k8s_rewatches(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -10769,7 +10795,7 @@ static void scenario_k8s_refused_watch_backs_off(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -10827,7 +10853,7 @@ static void expiring_watch_case(bool as_event)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -10893,7 +10919,7 @@ static void scenario_k8s_lists_a_node_of_fat_pods_in_pages(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -10926,7 +10952,7 @@ static void scenario_k8s_a_failed_resync_keeps_the_watch(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -10977,7 +11003,7 @@ static void scenario_k8s_custom_app_label(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -11047,7 +11073,7 @@ static void scenario_k8s_app_label_fallback(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -11124,7 +11150,7 @@ static void scenario_k8s_app_label_first_wins(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -11213,7 +11239,7 @@ static int cp_start_at(env *e, it_proc *proc, int api_port, int *telemetry_port,
     char token[PATH_MAX];
     write_token(e, token, sizeof(token));
 
-    int tel = g_next_port++;
+    int tel = next_port();
 
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/cp.yaml", e->root);
@@ -11260,6 +11286,10 @@ static int cp_start_at(env *e, it_proc *proc, int api_port, int *telemetry_port,
         test_failf(__FILE__, __LINE__, "control plane did not come up");
         return -1;
     }
+    if (!it_port_is_pids(tel, proc->pid)) {
+        test_failf(__FILE__, __LINE__, "port %d answers, but not from this control plane", tel);
+        return -1;
+    }
     *telemetry_port = tel;
     return fan;
 }
@@ -11267,7 +11297,7 @@ static int cp_start_at(env *e, it_proc *proc, int api_port, int *telemetry_port,
 static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
                     const char *cp_extra)
 {
-    return cp_start_at(e, proc, api_port, telemetry_port, cp_extra, g_next_port++);
+    return cp_start_at(e, proc, api_port, telemetry_port, cp_extra, next_port());
 }
 
 /* Pods fat enough that a page of a hundred is more than a response may be:
@@ -11280,7 +11310,7 @@ static void scenario_cp_lists_fat_pods_in_smaller_pages(void)
     env_init(&e);
 
     it_stub api;
-    int     api_port = g_next_port++;
+    int     api_port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -11320,7 +11350,7 @@ static void scenario_cp_a_resync_failing_part_way_resumes_the_watch_where_it_was
     env_init(&e);
 
     it_stub api;
-    int     api_port = g_next_port++;
+    int     api_port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -11389,7 +11419,7 @@ static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, co
 {
     char dir[PATH_MAX];
 
-    ce->api_port = g_next_port++;
+    ce->api_port = next_port();
     snprintf(dir, sizeof(dir), "%s/apistub", e->root);
     CHECK(it_mkdirs(dir) == 0);
     if (!it_stub_start_mode(&ce->api, ce->api_port, dir, 200, IT_STUB_APISERVER))
@@ -11399,7 +11429,7 @@ static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, co
     if (seed_logconfigs)
         it_stub_set_logconfigs(&ce->api, seed_logconfigs);
 
-    ce->ui = g_next_port++;
+    ce->ui = next_port();
     char extra[512];
     snprintf(extra, sizeof(extra),
              "  ui:\n"
@@ -11423,6 +11453,10 @@ static bool cp_env_start_full(env *e, cp_env *ce, const char *seed_overrides, co
     }
     if (!it_wait_port(ce->ui, 5000)) {
         test_failf(__FILE__, __LINE__, "the web interface did not come up");
+        return false;
+    }
+    if (!it_port_is_pids(ce->ui, ce->cp.pid)) {
+        test_failf(__FILE__, __LINE__, "port %d answers, but not from this control plane", ce->ui);
         return false;
     }
     /* The page's port listens from the start and the pod list is one read of
@@ -12617,7 +12651,7 @@ static void scenario_cp_restarts_when_stale(void)
     env_init(&e);
 
     it_stub api;
-    int     api_port = g_next_port++;
+    int     api_port = next_port();
     CHECK(it_stub_start_mode(&api, api_port, e.root, 200, IT_STUB_APISERVER));
     it_stub_set_pods(&api, POD_LIST("checkout"));
 
@@ -12684,7 +12718,7 @@ static void scenario_k8s_staleness_is_visible(void)
     env_init(&e);
 
     it_stub api;
-    int     api_port = g_next_port++;
+    int     api_port = next_port();
     CHECK(it_stub_start_mode(&api, api_port, e.root, 200, IT_STUB_APISERVER));
     it_stub_set_pods(&api, POD_LIST("checkout"));
 
@@ -12742,7 +12776,7 @@ static void scenario_cp_list_paginates(void)
     env_init(&e);
 
     it_stub api;
-    int     api_port = g_next_port++;
+    int     api_port = next_port();
     CHECK(it_stub_start_mode(&api, api_port, e.root, 200, IT_STUB_APISERVER));
 
     /* Page one, and a token that says there is more. */
@@ -12794,7 +12828,7 @@ static void scenario_cp_a_failed_page_does_not_inflate_the_next_list(void)
     env_init(&e);
 
     it_stub api;
-    int     api_port = g_next_port++;
+    int     api_port = next_port();
     CHECK(it_stub_start_mode(&api, api_port, e.root, 200, IT_STUB_APISERVER));
 
     /* Page one, and a token that says there is more. */
@@ -13400,7 +13434,7 @@ static void scenario_sinks_none_is_not_read(void)
     env_init(&e);
 
     it_stub api;
-    int     api_port = g_next_port++;
+    int     api_port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -13563,7 +13597,7 @@ static void scenario_filter_by_expression_defers(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -13626,7 +13660,7 @@ static void scenario_filter_by_expression_admits(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -13760,7 +13794,7 @@ static void scenario_route_on_annotation_never_waits(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -13873,7 +13907,7 @@ static void scenario_deferred_then_unroutable(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -14122,7 +14156,7 @@ static void scenario_route_by_label(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -14248,7 +14282,7 @@ static void scenario_control_plane_end_to_end(void)
     env_init(&e);
 
     it_stub api;
-    int     api_port = g_next_port++;
+    int     api_port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -14356,7 +14390,7 @@ static void scenario_metadata_arrival_wakes_deferred_files(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -14433,7 +14467,7 @@ static void scenario_deferred_file_that_shrank_starts_over(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -14509,7 +14543,7 @@ static void scenario_cp_client_staleness_counts_from_startup(void)
     env_init(&e);
 
     /* A port with nothing behind it: the subscription can never be made. */
-    int dead = g_next_port++;
+    int dead = next_port();
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     env_config(&e,
@@ -14564,7 +14598,7 @@ static void scenario_cp_snapshot_larger_than_the_buffer(void)
     env_init(&e);
 
     it_stub api;
-    int     api_port = g_next_port++;
+    int     api_port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -14652,7 +14686,7 @@ static void scenario_cp_document_larger_than_the_buffer(void)
     env_init(&e);
 
     it_stub api;
-    int     api_port = g_next_port++;
+    int     api_port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -14719,7 +14753,7 @@ static void scenario_cp_client_counts_a_stream_without_a_snapshot(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/cpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -14840,14 +14874,14 @@ static void scenario_cp_an_older_document_does_not_roll_an_agent_back(void)
     env_init(&e);
 
     it_stub ahead, behind;
-    int     api_ahead = g_next_port++, api_behind = g_next_port++;
+    int     api_ahead = next_port(), api_behind = next_port();
     replica_api(&e, &ahead, api_ahead, "ahead",
                 "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n", 70,
                 LC_LIST_AT("70", LC_APP_ROUTES("{\"sinks\":[\"alt\"]}")));
     replica_api(&e, &behind, api_behind, "behind", "", 50, LC_LIST_AT("50", ""));
 
     setenv("POD_NAMESPACE", "logagent-ns", 1);
-    int     fan = g_next_port++;
+    int     fan = next_port();
     it_proc cp  = { 0 };
     int     tel = 0;
     if (cp_start_at(&e, &cp, api_ahead, &tel, REPLICA_CONFIG, fan) < 0)
@@ -15938,7 +15972,7 @@ static void scenario_logconfig_crd_absent(void)
  * it when the apiserver stops agreeing. Returns the telemetry port, or 0. */
 static int cp_holding_one_logconfig(env *e, it_stub *api, it_proc *cp)
 {
-    int  api_port = g_next_port++;
+    int  api_port = next_port();
     char dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e->root);
     CHECK(it_mkdirs(dir) == 0);
@@ -16076,7 +16110,7 @@ static void scenario_logconfig_compiles_and_writes_status(void)
     env_init(&e);
 
     it_stub api;
-    int     api_port = g_next_port++;
+    int     api_port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -16127,7 +16161,7 @@ static void scenario_cp_survives_sighup(void)
     env_init(&e);
 
     it_stub api;
-    int     api_port = g_next_port++;
+    int     api_port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -16168,7 +16202,7 @@ static void scenario_k8s_static_pod(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -16242,7 +16276,7 @@ static void scenario_k8s_workload_dimensions(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -16431,7 +16465,7 @@ static void scenario_pod_annotation_overrides_sinks(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -16499,7 +16533,7 @@ static void scenario_pod_annotation_typo_routes_by_the_table(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -16562,7 +16596,7 @@ static void scenario_pod_annotation_beats_a_drop_rule(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -16629,7 +16663,7 @@ static void scenario_reload_disables_pod_annotation(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -16709,7 +16743,7 @@ static void scenario_pod_annotation_none_drops(void)
     env_init(&e);
 
     it_stub api;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -17038,7 +17072,7 @@ static void scenario_loki_label_set_too_long(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -17197,7 +17231,7 @@ static void scenario_reload_keeps_borrowed_config_alive(void)
     env_init(&e);
 
     it_stub api;
-    int     api_port = g_next_port++;
+    int     api_port = next_port();
     char    dir[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -17211,7 +17245,7 @@ static void scenario_reload_keeps_borrowed_config_alive(void)
                      "\"app.kubernetes.io/component\":\"alertmanager\"}}}]}");
 
     it_stub loki;
-    int     loki_port = g_next_port++;
+    int     loki_port = next_port();
     CHECK(it_stub_start(&loki, loki_port, e.root, 204));
 
     char token[PATH_MAX];
@@ -17430,7 +17464,7 @@ static void scenario_backpressure_does_not_recount(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     /* Reads the request and never answers, so the queue fills and stays full
      * while the tailer is told no, over and over. */
     CHECK(it_stub_start(&stub, port, e.root, IT_STUB_HANG));
@@ -17737,7 +17771,7 @@ static void scenario_loki_a_large_stream_goes_in_pieces(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     enum { LINES = 600 };
@@ -17877,7 +17911,7 @@ static void scenario_loki_a_containers_earlier_instance_goes_first(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
     it_stub_keep(&stub);
 
@@ -17937,7 +17971,7 @@ static void scenario_loki_an_earlier_instance_is_delivered_before_the_next_is_re
     char stubdir[320];
     snprintf(stubdir, sizeof(stubdir), "%s/stub", e.root);
     CHECK(it_mkdirs(stubdir) == 0);
-    int     port = g_next_port++;
+    int     port = next_port();
     it_stub stub;
     CHECK(it_stub_start_mode(&stub, port, stubdir, 204, IT_STUB_PARALLEL));
     it_stub_answer_after(&stub, 50);
@@ -17992,7 +18026,7 @@ static void scenario_loki_a_label_field_among_lines_that_have_none(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -18070,7 +18104,7 @@ static void scenario_loki_label_value_with_a_replacement_character(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -18109,7 +18143,7 @@ static void scenario_loki_is_sent_no_name_without_a_letter_or_digit(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -18165,7 +18199,7 @@ static void scenario_loki_a_push_called_invalid_is_not_sent_for_ever(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 500));
     it_stub_set_reply(&stub,
                       "normalization for label name \"_\" resulted in invalid name \"_\"\n");
@@ -18200,7 +18234,7 @@ static void scenario_loki_a_failed_attempt_says_what_the_server_said(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 503));
     it_stub_set_reply(&stub, "ingester is not ready: waiting for 15s after being ready\nmore\n");
 
@@ -18228,7 +18262,7 @@ static void scenario_loki_structured_metadata_keys(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -18329,7 +18363,7 @@ static void scenario_loki_unlabellable_record(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -18386,7 +18420,7 @@ static void scenario_loki_batch_closes_at_the_push_ceiling(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -18443,7 +18477,7 @@ static void scenario_loki_push_ceiling_is_configurable(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -18490,7 +18524,7 @@ static void scenario_loki_recuts_a_push_loki_calls_too_large(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
     /* A Loki taking a megabyte and a half: everything the agent is about to
      * send in one push is three times that. */
@@ -18548,7 +18582,7 @@ static void scenario_loki_halves_a_push_a_413_does_not_size(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
     it_stub_max_body(&stub, 1536 * 1024, 413);
 
@@ -18599,7 +18633,7 @@ static void scenario_loki_ceiling_climbs_back_after_a_413(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
     it_stub_max_body(&stub, 1536 * 1024, 413);
 
@@ -18660,7 +18694,7 @@ static void scenario_loki_drops_a_record_too_large_alone(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
     it_stub_max_body(&stub, 8 * 1024, 500);
 
@@ -18709,7 +18743,7 @@ static void scenario_loki_holds_a_401(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 401));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -18757,7 +18791,7 @@ static void scenario_loki_holds_a_redirect(void)
     env_init(&e);
 
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 301));
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -19065,8 +19099,8 @@ static void grpc_gcp_start(grpc_gcp *gg, env *e)
     CHECK(it_mkdirs(gg->g.meta_dir) == 0);
     CHECK(it_mkdirs(gg->api_dir) == 0);
 
-    gg->g.meta_port = g_next_port++;
-    gg->api_port    = g_next_port++;
+    gg->g.meta_port = next_port();
+    gg->api_port    = next_port();
     CHECK(it_stub_start_mode(&gg->g.meta, gg->g.meta_port, gg->g.meta_dir, 200,
                              IT_STUB_METADATA));
     CHECK(it_stub_start_mode(&gg->api, gg->api_port, gg->api_dir, 200, IT_STUB_GRPC));
@@ -19489,7 +19523,7 @@ static void refusal_case(refusal_sink which)
         char dir[320];
         snprintf(dir, sizeof(dir), "%s/stub", e.root);
         CHECK(it_mkdirs(dir) == 0);
-        int port = g_next_port++;
+        int port = next_port();
         CHECK(it_stub_start(&stub, port, dir, 400));
         if (which == REFUSAL_ES) {
             es_config(&e, port, ES_DEFAULTS "    batch_entries: 5\n");
@@ -19558,7 +19592,7 @@ static void delay_case(delay_sink which)
         char dir[320];
         snprintf(dir, sizeof(dir), "%s/stub", e.root);
         CHECK(it_mkdirs(dir) == 0);
-        int port = g_next_port++;
+        int port = next_port();
         CHECK(it_stub_start(&stub, port, dir, 503));
         switch (which) {
         case DELAY_ES:
@@ -19632,7 +19666,7 @@ static void scenario_otlp_delivers(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -19718,7 +19752,7 @@ static void scenario_otlp_groups_by_source(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -19769,7 +19803,7 @@ static void scenario_otlp_each_record_names_its_own_stream_and_file(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -19839,7 +19873,7 @@ static void scenario_otlp_repairs_a_bad_byte_wherever_it_stands(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -19934,7 +19968,7 @@ static void scenario_otlp_gzip(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -19971,7 +20005,7 @@ static void scenario_otlp_lz4(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20010,7 +20044,7 @@ static void otlp_big_group(const char *compression)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20099,7 +20133,7 @@ static void scenario_sinks_share_one_stream_window(void)
     it_stub stubs[3];
     int     ports[3];
     for (int i = 0; i < 3; i++) {
-        ports[i] = g_next_port++;
+        ports[i] = next_port();
         snprintf(dirs[i], sizeof(dirs[i]), "%s/stub%d", e.root, i);
         CHECK(it_mkdirs(dirs[i]) == 0);
         CHECK(it_stub_start(&stubs[i], ports[i], dirs[i], i == 0 ? 204 : 200));
@@ -20207,7 +20241,7 @@ static void scenario_otlp_trace_ids(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20293,7 +20327,7 @@ static void scenario_otlp_body_message(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20364,7 +20398,7 @@ static void scenario_otlp_settles_an_answer_too_long_to_read(void)
         env e;
         env_init(&e);
         it_stub stub;
-        int     port = g_next_port++;
+        int     port = next_port();
         char    dir[512];
         snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
         CHECK(it_mkdirs(dir) == 0);
@@ -20411,7 +20445,7 @@ static void scenario_otlp_partial_success(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20465,7 +20499,7 @@ static void scenario_otlp_grpc_partial_success(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20515,7 +20549,7 @@ static void scenario_otlp_status_policy(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20558,7 +20592,7 @@ static void scenario_otlp_holds_a_401_with_literal_headers(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20598,7 +20632,7 @@ static void scenario_otlp_holds_a_redirect(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20634,7 +20668,7 @@ static void scenario_otlp_headers(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512], secret[600];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20694,7 +20728,7 @@ static void scenario_otlp_header_longer_than_a_buffer(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512], secret[600];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20751,7 +20785,7 @@ static void scenario_otlp_halves_a_request_called_too_large(void)
         env e;
         env_init(&e);
         it_stub stub;
-        int     port = g_next_port++;
+        int     port = next_port();
         char    dir[512];
         snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
         CHECK(it_mkdirs(dir) == 0);
@@ -20799,7 +20833,7 @@ static void scenario_otlp_a_stop_does_not_acknowledge_what_waits(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20851,7 +20885,7 @@ static void scenario_otlp_what_waited_goes_first(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20906,7 +20940,7 @@ static void scenario_otlp_drops_a_record_too_large_alone(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20944,7 +20978,7 @@ static void scenario_otlp_grpc_gzip(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -20989,7 +21023,7 @@ static void scenario_otlp_grpc_plain(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -21029,7 +21063,7 @@ static void scenario_otlp_grpc_headers(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512], secret[600];
     snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -21089,7 +21123,7 @@ static void scenario_otlp_grpc_status_policy(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -21131,7 +21165,7 @@ static void scenario_otlp_grpc_holds_a_batch_that_got_no_status(void)
         env e;
         env_init(&e);
         it_stub stub;
-        int     port = g_next_port++;
+        int     port = next_port();
         char    dir[512];
         snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
         CHECK(it_mkdirs(dir) == 0);
@@ -21167,7 +21201,7 @@ static void scenario_otlp_grpc_holds_unauthenticated_with_literal_headers(void)
     env e;
     env_init(&e);
     it_stub stub;
-    int     port = g_next_port++;
+    int     port = next_port();
     char    dir[512];
     snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
     CHECK(it_mkdirs(dir) == 0);
@@ -22124,8 +22158,8 @@ static void scenario_transport_comparison(void)
     snprintf(rest.api_dir, sizeof(rest.api_dir), "%s/restapi", holder.root);
     CHECK(it_mkdirs(rest.meta_dir) == 0);
     CHECK(it_mkdirs(rest.api_dir) == 0);
-    rest.meta_port = g_next_port++;
-    rest.api_port  = g_next_port++;
+    rest.meta_port = next_port();
+    rest.api_port  = next_port();
     CHECK(it_stub_start_mode(&rest.meta, rest.meta_port, rest.meta_dir, 200, IT_STUB_METADATA));
     CHECK(it_stub_start(&rest.api, rest.api_port, rest.api_dir, 200));
 
@@ -22313,7 +22347,7 @@ static bool grpc_env_start(grpc_env *g, env *e)
     if (it_mkdirs(g->dir) != 0)
         return false;
 
-    int port = g_next_port++;
+    int port = next_port();
     if (!it_stub_start_mode(&g->stub, port, g->dir, 200, IT_STUB_GRPC))
         return false;
 
@@ -22831,7 +22865,7 @@ static const char *private_copy(const char *binary)
     }
     snprintf(g_copy, sizeof(g_copy), "%s/logagent", g_copy_dir);
     int  in  = open(binary, O_RDONLY | O_CLOEXEC);
-    int  out = in >= 0 ? open(g_copy, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0755) : -1;
+    int  out = in >= 0 ? open(g_copy, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o755) : -1;
     bool ok  = in >= 0 && out >= 0;
     char chunk[65536];
     while (ok) {

@@ -8,8 +8,12 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 unsigned test_checks;
 unsigned test_failures;
@@ -268,6 +272,20 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
+/* A case's process dies with the runner. A run cut short -- ^C, a cancelled
+ * CI job -- would otherwise leave its cases running on, and what they started
+ * holding the ports and files the next run's cases are given. Linux only:
+ * the unit suites run on macOS too, where a case starts nothing. */
+static void die_with_runner(pid_t runner)
+{
+#ifdef __linux__
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != runner)
+        _exit(2);
+#else
+    (void)runner;
+#endif
+}
+
 static void run_inline(const char *name, void (*fn)(void))
 {
     g_case          = name;
@@ -300,13 +318,15 @@ void test_run(const char *name, void (*fn)(void))
         return;
     }
 
-    pending *slot = next_slot();
-    pid_t    pid  = slot ? fork() : -1;
+    pending *slot   = next_slot();
+    pid_t    runner = getpid();
+    pid_t    pid    = slot ? fork() : -1;
     if (pid < 0) {
         run_inline(name, fn); /* no children available: still run the case */
         return;
     }
     if (pid == 0) {
+        die_with_runner(runner);
         /* Everything the case prints goes to its own file, stderr included, so
          * that a failure message stays next to the case that produced it. */
         FILE *out = freopen(slot->path, "w", stdout);
@@ -337,15 +357,17 @@ void test_run_program(const char *name, char *const argv[])
         return;
     g_case_index++;
 
-    pending *slot = next_slot();
-    pid_t    pid  = slot ? fork() : -1;
+    pending *slot   = next_slot();
+    pid_t    runner = getpid();
+    pid_t    pid    = slot ? fork() : -1;
     if (pid < 0) {
         printf("  FAIL %s: no process to run it in (%s)\n", name, strerror(errno));
         test_failures++;
         return;
     }
     if (pid == 0) {
-        int out = open(slot->path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        die_with_runner(runner);
+        int out = open(slot->path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600);
         if (out < 0 || dup2(out, STDOUT_FILENO) < 0 || dup2(out, STDERR_FILENO) < 0)
             _exit(2);
         if (out > STDERR_FILENO)

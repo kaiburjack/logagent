@@ -83,6 +83,13 @@ bool it_json_true(const char *line, const char *key);
  * "the agent is up and has decided where each existing file starts". */
 bool it_wait_port(int port, int timeout_ms);
 
+/* Whether what listens on TCP `port` is process `pid`'s own socket. A port
+ * that answers is not yet the process a scenario started: another case's
+ * agent or stub, or something outside the suite, may hold it -- and every
+ * metric read off it is then that process's, so checks pass that never saw
+ * the agent under test. From /proc/net/tcp{,6} and /proc/<pid>/fd. */
+bool it_port_is_pids(int port, pid_t pid);
+
 /* Waits until /readyz on the telemetry port answers 200. A listening port
  * says the process is up; this says it has what it needs to be asked things
  * -- for a control plane, the pod list and both pushed documents, read. */

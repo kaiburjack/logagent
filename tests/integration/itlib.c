@@ -16,6 +16,7 @@
 #include <string.h>
 #include <strings.h>
 #include <arpa/inet.h>
+#include <sys/prctl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/resource.h>
@@ -114,6 +115,62 @@ bool it_wait_port(int port, int timeout_ms)
         it_sleep_ms(20);
     }
     return false;
+}
+
+/* Adds the inodes of the sockets listening on `port` in one of the kernel's
+ * TCP tables, whose lines read
+ *   sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
+ * with the port in hex after the address's colon and LISTEN as state 0A. */
+static void listen_inodes(const char *table, int port, unsigned long *inodes, size_t cap,
+                          size_t *n)
+{
+    FILE *f = fopen(table, "r");
+    if (!f)
+        return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        char          local[128];
+        unsigned      st    = 0;
+        unsigned long inode = 0;
+        if (sscanf(line, " %*d: %127s %*s %x %*s %*s %*s %*s %*s %lu", local, &st, &inode) != 3)
+            continue; /* the header */
+        const char *colon = strrchr(local, ':');
+        if (st == 0x0A && colon && strtol(colon + 1, nullptr, 16) == port && *n < cap)
+            inodes[(*n)++] = inode;
+    }
+    fclose(f);
+}
+
+bool it_port_is_pids(int port, pid_t pid)
+{
+    unsigned long inodes[8];
+    size_t        n = 0;
+    listen_inodes("/proc/net/tcp", port, inodes, _Countof(inodes), &n);
+    listen_inodes("/proc/net/tcp6", port, inodes, _Countof(inodes), &n);
+    if (n == 0 || pid <= 0)
+        return false;
+
+    char dir[64];
+    snprintf(dir, sizeof(dir), "/proc/%d/fd", (int)pid);
+    DIR *d = opendir(dir);
+    if (!d)
+        return false;
+    bool           own = false;
+    struct dirent *de;
+    while (!own && (de = readdir(d)) != nullptr) {
+        char link[128], target[64];
+        snprintf(link, sizeof(link), "%s/%s", dir, de->d_name);
+        ssize_t len = readlink(link, target, sizeof(target) - 1);
+        if (len <= 0)
+            continue;
+        target[len]       = '\0';
+        unsigned long ino = 0;
+        if (sscanf(target, "socket:[%lu]", &ino) == 1)
+            for (size_t i = 0; i < n; i++)
+                own = own || ino == inodes[i];
+    }
+    closedir(d);
+    return own;
 }
 
 /* ------------------------------------------------------------ scratch -- */
@@ -311,6 +368,15 @@ void it_next_spawn_nofile(unsigned long soft, unsigned long hard)
     g_spawn_nofile_is = (struct rlimit){ .rlim_cur = soft, .rlim_max = hard };
 }
 
+/* What a case starts dies with the case: an agent or a stub left behind by
+ * a case that was killed holds its port, and the case given that port next
+ * -- in this run, or the next one -- finds it answering. (Each case's own
+ * process dies with the runner in turn; see tests/harness.c.) */
+static bool die_with_case(pid_t parent)
+{
+    return prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == parent;
+}
+
 int it_spawn(it_proc *p, char *const argv[], const char *stderr_path)
 {
     p->stderr_path = stderr_path ? strdup(stderr_path) : nullptr;
@@ -318,11 +384,14 @@ int it_spawn(it_proc *p, char *const argv[], const char *stderr_path)
     bool limited   = g_spawn_nofile;
     g_spawn_nofile = false;
 
-    pid_t pid = fork();
+    pid_t parent = getpid();
+    pid_t pid    = fork();
     if (pid < 0)
         return -1;
 
     if (pid == 0) {
+        if (!die_with_case(parent))
+            _exit(126);
         if (limited && setrlimit(RLIMIT_NOFILE, &g_spawn_nofile_is) != 0)
             _exit(126);
         if (stderr_path) {
@@ -2589,7 +2658,8 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
         return false;
     }
 
-    s->pid = fork();
+    pid_t parent = getpid();
+    s->pid       = fork();
     if (s->pid < 0) {
         close(lfd);
         return false;
@@ -2597,7 +2667,8 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
     if (s->pid == 0) {
         /* _exit, never exit: the child must not flush the test runner's
          * buffered output a second time. */
-        stub_serve(s, lfd);
+        if (die_with_case(parent))
+            stub_serve(s, lfd);
         _exit(0);
     }
     close(lfd);
