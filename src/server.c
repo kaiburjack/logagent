@@ -31,6 +31,24 @@ static constexpr int HTTP_DEFAULT_STALL_MS        = 60000;
 static constexpr unsigned HTTP_DEFAULT_STREAM_MAX = 1u << 20;
 static constexpr int HTTP_REAP_MS                 = 5000;
 
+/* Why a connection was ended before it had been answered, or turned away
+ * before it was read: logagent_server_connections_closed_total{reason}. One
+ * that is answered and closed, or whose peer hangs up, is not counted. */
+typedef enum {
+    CLOSED_SILENT,      /* made way for a newcomer: it had asked for nothing */
+    CLOSED_UNREAD,      /* made way for a newcomer: its peer was not reading */
+    CLOSED_TURNED_AWAY, /* a newcomer, when every slot was being served */
+    CLOSED_DEADLINE,    /* its request or its answer was not done in time */
+    CLOSED_STALLED,     /* a stream its peer stopped reading */
+    CLOSED_REASONS,
+} closed_reason;
+
+static const char *const CLOSED_NAMES[CLOSED_REASONS] = {
+    [CLOSED_SILENT] = "silent",       [CLOSED_UNREAD] = "unread",
+    [CLOSED_TURNED_AWAY] = "turned_away", [CLOSED_DEADLINE] = "deadline",
+    [CLOSED_STALLED] = "stalled",
+};
+
 struct http_conn {
     http_server *srv;
     int          fd;
@@ -64,6 +82,7 @@ struct http_server {
     bool               listen_paused; /* descriptors ran out; see on_accept */
     http_conn         *conns;
     uint32_t           conn_cap;
+    metric            *m_closed[CLOSED_REASONS];
 };
 
 /* ------------------------------------------------------------ listening -- */
@@ -836,6 +855,7 @@ static void on_accept(void *ud, uint32_t events)
             if (c) {
                 log_debug("server: full; closing a connection from %s that has asked for nothing",
                           c->peer);
+                metric_inc(srv->m_closed[CLOSED_SILENT]);
                 conn_close(c);
             } else if ((c = longest_unread(srv))) {
                 /* And failing that, the one whose answer has waited longest
@@ -845,6 +865,7 @@ static void on_accept(void *ud, uint32_t events)
                 log_debug("server: full; closing a connection from %s that is not reading its "
                           "answer",
                           c->peer);
+                metric_inc(srv->m_closed[CLOSED_UNREAD]);
                 conn_close(c);
             }
         }
@@ -852,6 +873,7 @@ static void on_accept(void *ud, uint32_t events)
             /* All of them are being answered or held as streams. Shedding is
              * the right answer then: a scrape that cannot get a slot retries,
              * and the agent's real work keeps its memory. */
+            metric_inc(srv->m_closed[CLOSED_TURNED_AWAY]);
             close(fd);
             continue;
         }
@@ -941,13 +963,16 @@ static void reap_idle(void *ud)
              * it is what stops the buffer growing. */
             if (c->stall_since_ms && now - c->stall_since_ms >= srv->cfg.stall_ms) {
                 log_debug("server: dropping a stalled stream to %s", c->peer);
+                metric_inc(srv->m_closed[CLOSED_STALLED]);
                 conn_close(c);
             }
             continue;
         }
 
-        if (now >= c->deadline_ms || now >= c->hard_deadline_ms)
+        if (now >= c->deadline_ms || now >= c->hard_deadline_ms) {
+            metric_inc(srv->m_closed[CLOSED_DEADLINE]);
             conn_close(c);
+        }
     }
 
     /* Whatever exhausted the descriptor table has had a few seconds and a
@@ -987,6 +1012,19 @@ http_server *http_server_start_cfg(evloop *loop, const http_server_config *cfg)
         srv->cfg.stall_ms = HTTP_DEFAULT_STALL_MS;
     if (!srv->cfg.max_stream_bytes)
         srv->cfg.max_stream_bytes = HTTP_DEFAULT_STREAM_MAX;
+
+    /* Every reason from the start, at zero, so that a rate over one begins
+     * before the first connection it counts. The kubelet's probes come
+     * through the telemetry listener: a probe that failed while it was
+     * turning connections away or making way for them shows here. */
+    metric_family *closed = metrics_definev(
+        "logagent_server_connections_closed_total", METRIC_COUNTER,
+        "Connections a listener ended before answering them, or turned away.",
+        (const char *[]){ "listener", "reason" }, 2);
+    for (unsigned i = 0; i < CLOSED_REASONS; i++) {
+        const char *values[2] = { srv->cfg.name ? srv->cfg.name : "http", CLOSED_NAMES[i] };
+        srv->m_closed[i]      = metrics_seriesv(closed, values, 2);
+    }
 
     srv->conn_cap = srv->cfg.max_conns;
     srv->conns    = calloc(srv->conn_cap, sizeof(*srv->conns));

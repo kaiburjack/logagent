@@ -663,6 +663,7 @@ cpserver *cpserver_new(evloop *loop, const cpserver_config *cfg)
         .routes           = &cp->route,
         .route_count      = 1,
         .what             = CP_ROUTE,
+        .name             = "control_plane",
     };
     cp->http = http_server_start_cfg(loop, &scfg);
     if (!cp->http) {

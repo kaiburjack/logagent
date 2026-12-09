@@ -1743,6 +1743,7 @@ cpui *cpui_new(evloop *loop, const cpui_config *cfg)
         .routes         = ui->routes,
         .route_count    = _Countof(ui->routes),
         .what           = "the web interface",
+        .name           = "ui",
     };
     ui->http = http_server_start_cfg(loop, &scfg);
     if (!ui->http) {

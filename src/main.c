@@ -1296,6 +1296,7 @@ static int run_control_plane(agent *a)
         .sample    = sample_gauges,
         .sample_ud = a,
         .what     = "/metrics, /healthz and /readyz",
+        .name     = "telemetry",
     };
     a->server = http_server_start_cfg(a->loop, &tcfg);
     if (!a->server)
@@ -2335,6 +2336,7 @@ int main(int argc, char **argv)
         .sample    = sample_gauges,
         .sample_ud = &a,
         .what      = "/metrics, /healthz and /readyz",
+        .name      = "telemetry",
     };
     a.server = http_server_start_cfg(a.loop, &tcfg);
     if (!a.server)

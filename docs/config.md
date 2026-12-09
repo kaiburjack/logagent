@@ -3549,6 +3549,35 @@ want when the question is "is it reading this container at all, and where is it 
 The read and route lines are per record or per read, so `debug` on a busy node produces more
 output than the node's own logs. It is a diagnostic level, not a running one.
 
+## The listeners
+
+`telemetry.listen` serves `/metrics`, `/healthz` and `/readyz` -- the kubelet's probes come
+through it -- with sixteen connections at a time. A control plane has two more:
+`control_plane.listen`, which its agents subscribe through, and `control_plane.ui.listen`. Each
+answers one request per connection, and holds a connection for ten seconds without progress and
+thirty in all; a subscription is held for as long as it drains, and ended when its output has
+not moved for a minute.
+
+The telemetry listener is open to every pod on the node, so a full one is expected sooner or
+later. When every connection is taken, the one that has waited longest without asking for
+anything makes way for the newcomer, and failing that the one whose answer has waited longest
+on a peer that does not read it; when every connection is being answered or held as a stream,
+the newcomer is closed unanswered. Each of these is counted in
+`logagent_server_connections_closed_total{listener, reason}`, `listener` being `telemetry`,
+`control_plane` or `ui`:
+
+| `reason` | the connection |
+|---|---|
+| `silent` | made way for a newcomer: it had asked for nothing |
+| `unread` | made way for a newcomer: its peer was not reading the answer |
+| `turned_away` | was a newcomer, and every connection was being answered or held |
+| `deadline` | had not finished its request, or been answered, in time |
+| `stalled` | was a subscription its peer had stopped reading |
+
+`turned_away` on `telemetry` is the one to alert on: every connection was being answered or
+held, and a probe that came then was turned away with the rest. A connection answered and
+closed, or closed by its peer, is not counted.
+
 ## Command-line overrides
 
 Flags win over the file and survive reloads, which is what someone debugging with `-l debug`

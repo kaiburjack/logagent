@@ -132,6 +132,9 @@ typedef struct {
 
     /* Named in the startup log line, e.g. "/metrics, /healthz and /readyz". */
     const char *what;
+    /* Names the listener in its metrics: the key its address is configured
+     * under -- "telemetry", "control_plane", "ui". A literal: it is kept. */
+    const char *name;
 } http_server_config;
 
 http_server *http_server_start_cfg(evloop *loop, const http_server_config *cfg);
