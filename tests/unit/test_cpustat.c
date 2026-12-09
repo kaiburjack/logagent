@@ -7,8 +7,20 @@
  * arrives.
  */
 #include "cpustat.h"
+
+#include <string.h>
+
 #include "suites.h"
 #include "test.h"
+
+/* C23 makes __has_include mandatory; the defined() test is for cppcheck, as
+ * in cpustat.c. */
+#if defined(__linux__) && defined(__has_include)
+#if __has_include(<linux/perf_event.h>)
+#include <linux/perf_event.h>
+#define KERNEL_PERF_HEADER 1
+#endif
+#endif
 
 /* Enough arithmetic to be sure the counters had something to count, without
  * being slow enough to notice. */
@@ -35,6 +47,43 @@ static void test_cpu_ms_goes_forwards(void)
     /* And it is process time, not wall time: a few million multiplications
      * cost something, and nothing here waits. */
     CHECK(after > 0);
+}
+
+/* The attribute the counter is opened with asks for the right thing in the
+ * right place: a hardware event, the first version's 64 bytes, instructions,
+ * and -- in the flags word, where little-endian machines put a bit-field's
+ * first member lowest -- inherit, exclude_kernel and exclude_hv. Where the
+ * kernel's own header is there, the bytes are also held against the layout
+ * it gives the same request. */
+static void test_the_attribute_is_the_kernels(void)
+{
+    unsigned char attr[CPUSTAT_PERF_ATTR_SIZE];
+    cpustat_instruction_attr(attr);
+    uint32_t type = 0, size = 0;
+    uint64_t config = 0, flags = 0;
+    memcpy(&type, attr, sizeof(type));
+    memcpy(&size, attr + 4, sizeof(size));
+    memcpy(&config, attr + 8, sizeof(config));
+    memcpy(&flags, attr + 40, sizeof(flags));
+    CHECK_U64(type, 0);
+    CHECK_U64(size, 64);
+    CHECK_U64(config, 1);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    CHECK_U64(flags, (1u << 1) | (1u << 5) | (1u << 6));
+#endif
+
+#ifdef KERNEL_PERF_HEADER
+    struct perf_event_attr k;
+    memset(&k, 0, sizeof(k));
+    k.type           = PERF_TYPE_HARDWARE;
+    k.size           = PERF_ATTR_SIZE_VER0;
+    k.config         = PERF_COUNT_HW_INSTRUCTIONS;
+    k.exclude_kernel = 1;
+    k.exclude_hv     = 1;
+    k.inherit        = 1;
+    CHECK_U64(CPUSTAT_PERF_ATTR_SIZE, PERF_ATTR_SIZE_VER0);
+    CHECK(memcmp(attr, &k, CPUSTAT_PERF_ATTR_SIZE) == 0);
+#endif
 }
 
 /* Without cpustat_init nothing has been opened, so this must say no rather
@@ -91,6 +140,7 @@ void suite_cpustat(void)
 {
     test_run("cpustat/cpu-ms-goes-forwards", test_cpu_ms_goes_forwards);
     test_run("cpustat/instructions-absent-until-asked", test_instructions_absent_until_asked);
+    test_run("cpustat/the-attribute-is-the-kernels", test_the_attribute_is_the_kernels);
     test_run("cpustat/instructions-can-be-declined", test_instructions_can_be_declined);
     test_run("cpustat/instructions-either-way", test_instructions_either_way);
 }

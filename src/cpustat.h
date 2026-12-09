@@ -51,6 +51,15 @@ uint64_t cpustat_cpu_ms(void);
  * counter, which is the common case and not an error. */
 bool cpustat_instructions(uint64_t *out);
 
+/* The attribute perf_event_open(2) is given for the counter: the first
+ * version of the structure (PERF_ATTR_SIZE_VER0), which every kernel that
+ * has the call accepts. It is built here rather than from
+ * <linux/perf_event.h>, which the static build's sysroot does not have; the
+ * unit test decodes these bytes on every build and holds them against that
+ * header wherever there is one. */
+#define CPUSTAT_PERF_ATTR_SIZE 64
+void cpustat_instruction_attr(unsigned char out[CPUSTAT_PERF_ATTR_SIZE]);
+
 void cpustat_free(void);
 
 #endif /* LOGAGENT_CPUSTAT_H */
