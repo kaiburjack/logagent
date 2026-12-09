@@ -597,7 +597,7 @@ of into memory -- see [Backpressure](#backpressure).
 | `timeout` | the network sinks | how long the server may go quiet before the attempt fails |
 | `ca_file`, `insecure` | the network sinks | TLS trust |
 | `path` | stdout | `-` for standard output, or a file |
-| `url` | loki, elasticsearch, otlp | the push endpoint, the Elasticsearch base URL, or the OTLP endpoint |
+| `url` | loki, elasticsearch, otlp | the push endpoint, the Elasticsearch base URL, or the OTLP endpoint: `http://` or `https://`, a host, an optional port and path. Credentials before the host (`user:password@`) are refused when the configuration is read: no sink sends them from a url, and the url is written into the agent's log; Elasticsearch takes them as `username` and `password_file`, OTLP as a header |
 | `tenant` | loki | sent as `X-Scope-OrgID` |
 | `max_push_bytes` | loki | where the push ceiling starts; Loki's message limit, with room to spare |
 | `labels` | loki | which facts become stream labels |

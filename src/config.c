@@ -11,6 +11,7 @@
 
 #include "eswire.h"
 #include "grpc.h"
+#include "http.h"
 #include "yaml.h"
 
 /* A configuration file that does not fit in this is not a configuration file. */
@@ -1442,6 +1443,17 @@ static void settle_queue(sink_config *s)
                                                                       : bytes;
 }
 
+/* Whether a url names a user before its host: an @ in the authority, the
+ * part between the scheme and the first slash. An @ in the path is a path. */
+static bool url_has_userinfo(const char *url)
+{
+    const char *p = strstr(url, "://");
+    for (p = p ? p + 3 : url; *p && *p != '/' && *p != '?' && *p != '#'; p++)
+        if (*p == '@')
+            return true;
+    return false;
+}
+
 static bool bind_sinks(binder *b, yaml_node *root)
 {
     yaml_node *n = yaml_map_get(root, "sinks");
@@ -1799,6 +1811,31 @@ static bool bind_sinks(binder *b, yaml_node *root)
                     berr(b, item->line, "%s.headers.%s: %s", path, s->headers[k].name, bad);
                     return false;
                 }
+            }
+        }
+        /* The url is read here as the sink will read it, into the same room,
+         * so that -t says what startup would. Credentials before the host
+         * are refused rather than stripped: no sink sends them from a url,
+         * and the url is written into the agent's log -- so the refusal names
+         * the setting and not what it holds. */
+        if (s->url) {
+            if (url_has_userinfo(s->url)) {
+                berr(b, item->line,
+                     "%s.url has credentials before the host, which no sink sends from a url "
+                     "and the agent's log would show; elasticsearch takes them as username "
+                     "and password_file, otlp as a header",
+                     path);
+                return false;
+            }
+            bool     tls;
+            uint16_t port;
+            char     host[256], upath[512];
+            if (!http_parse_url(s->url, &tls, host, sizeof(host), &port, upath, sizeof(upath))) {
+                berr(b, item->line,
+                     "%s.url is not one this agent can use: http:// or https://, a host, and "
+                     "an optional port and path of up to 511 bytes",
+                     path);
+                return false;
             }
         }
 #if !LOGAGENT_HAVE_TLS

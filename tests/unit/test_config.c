@@ -27,6 +27,36 @@ static void reject(const char *text, const char *hint)
         test_failf(__FILE__, __LINE__, "error \"%s\" does not mention \"%s\"", g_err, hint);
 }
 
+/* Credentials in a sink's url are refused when the document is read, and the
+ * refusal does not repeat them: the url goes into the agent's log, which is
+ * read by more people than a password is meant for. An @ after the host is
+ * part of a path and not refused, and neither is an IPv6 literal. */
+static void test_url_credentials(void)
+{
+    static const char *const REFUSED[] = {
+        "sinks:\n  - { name: a, type: loki, url: "
+        "\"https://u53r:hunter2@logs.example/loki/api/v1/push\" }\n",
+        "sinks:\n  - { name: a, type: elasticsearch, index: logs, "
+        "url: \"http://u53r:hunter2@es:9200\" }\n",
+        "sinks:\n  - { name: a, type: otlp, url: \"http://u53r@collector:4318/v1/logs\" }\n",
+        "sinks:\n  - { name: a, type: cloud_logging, url: "
+        "\"https://hunter2@logging.googleapis.com\" }\n",
+    };
+    for (size_t i = 0; i < _Countof(REFUSED); i++) {
+        reject(REFUSED[i], "credentials before the host");
+        CHECK(strstr(g_err, "hunter2") == nullptr);
+        CHECK(strstr(g_err, "u53r") == nullptr);
+    }
+
+    config *c = load("sinks:\n  - { name: a, type: loki, url: \"http://loki/push@v1\" }\n"
+                     "  - { name: b, type: loki, url: \"http://[::1]:3100/loki/api/v1/push\" }\n"
+                     "routes:\n  - { match: {}, sinks: [a, b] }\n");
+    CHECK(c != nullptr);
+    if (!c)
+        test_failf(__FILE__, __LINE__, "refused: %s", g_err);
+    config_free(c);
+}
+
 /* Settings the runtime cannot act on the way they read: a sink the pod
  * annotation could never name, a backoff that runs backwards, a keepalive the
  * agents give up on before it fires, a tenant that is two headers. */
@@ -754,6 +784,11 @@ static void test_sink_and_route_errors(void)
 static void test_loki_sink(void)
 {
     reject("sinks:\n  - { name: a, type: loki }\n", "needs a url");
+    /* A url the sink could not read is refused by -t, not found at startup. */
+    reject("sinks:\n  - { name: a, type: loki, url: \"http://x:notaport/\" }\n",
+           "not one this agent can use");
+    reject("sinks:\n  - { name: a, type: loki, url: \"loki:3100/loki/api/v1/push\" }\n",
+           "not one this agent can use");
     reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", labels: [nope] }\n",
            "is not a label");
     reject("sinks:\n  - { name: a, type: loki, url: \"http://x\", labels: [] }\n",
@@ -2283,6 +2318,7 @@ void suite_config(void)
     test_run("config/queue-follows-the-batch", test_queue_follows_the_batch);
     test_run("config/sink-and-route-errors", test_sink_and_route_errors);
     test_run("config/loki-sink", test_loki_sink);
+    test_run("config/url-credentials", test_url_credentials);
     test_run("config/text-parsing", test_text_parsing_section);
     test_run("config/auto-yields-to-rules", test_auto_yields_to_configured_rules);
     test_run("config/text-rules-honor-labels", test_text_rules_honor_labels);
