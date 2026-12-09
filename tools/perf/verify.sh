@@ -4,16 +4,19 @@
 # Every job of .github/workflows/ci.yml that runs in a container has its pass
 # here, so that a push is green before it is made; the chart job's lint is
 # scripts/chart-lint.sh on a machine with helm, when the chart changed.
-# One line per pass; each pass's whole output is in /tmp/v-<pass>.log. The
-# passes run one after another: the integration runs share port ranges.
+# One line per pass; each pass's whole output is in /tmp/v-<pass>.log, and
+# the exit status is non-zero when any pass failed. The passes run one after
+# another: the integration runs share port ranges.
 cd "$(dirname "$0")/../.." || exit 1
 ulimit -n 4096 2>/dev/null || true
 
+failed=""
 pass() {
     name=$1
     shift
     "$@" > "/tmp/v-$name.log" 2>&1
     rc=$?
+    [ "$rc" -eq 0 ] || failed="$failed $name"
     echo "$name: exit $rc $(grep -E 'checks, [0-9]+ failures|fuzz-regress: clean| error:|warning:|FAIL' \
         "/tmp/v-$name.log" | grep -v 'jobserver' | tail -4 | tr '\n' ' ')"
 }
@@ -35,3 +38,9 @@ pass fuzz-run make fuzz FUZZ_SECONDS=10
 pass itest    ./build/itest build/logagent
 pass itest-musl ./build/itest build/arm64/logagent
 pass itest-asan make -j"$jobs" ASAN=1 itest
+
+if [ -n "$failed" ]; then
+    echo "verify: failed:$failed"
+    exit 1
+fi
+echo "verify: every pass succeeded"
