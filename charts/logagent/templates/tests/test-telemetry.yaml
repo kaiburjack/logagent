@@ -40,11 +40,28 @@ spec:
       command: [/bin/sh, -ec]
       args:
         - |
+          # A Service has an address for its pods once their endpoints are
+          # published and DNS has them, which can trail the readiness that
+          # `helm install --wait` saw: each request is made again until it
+          # is answered, thirty times two seconds apart.
+          get() {
+            tries=0
+            while ! body=$(wget -q -T 10 -O - "$1"); do
+              tries=$((tries + 1))
+              if [ "$tries" -ge 30 ]; then
+                echo "$1: no answer after $tries tries" >&2
+                return 1
+              fi
+              sleep 2
+            done
+            printf '%s\n' "$body"
+          }
           check() {
-            ready=$(wget -q -T 10 -O - "$1/readyz")
+            ready=$(get "$1/readyz")
             echo "$1/readyz: $ready"
             [ "$ready" = ok ]
-            wget -q -T 10 -O - "$1/metrics" | grep -q '^logagent_'
+            metrics=$(get "$1/metrics")
+            printf '%s\n' "$metrics" | grep -q '^logagent_'
             echo "$1/metrics: ok"
           }
           check "$AGENTS"
