@@ -6597,6 +6597,11 @@ static void scenario_lanes_opened_after_a_reload(void)
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
 
+    /* Four lanes' worth is what one file may have in flight, and reading it
+     * takes some five reads 30 ms apart: answered in 150 ms, the first lane
+     * could be free again before the fourth was needed, on a runner slow
+     * enough. Answered in a second, four are open at once on any. */
+    it_stub_answer_after(&g.api, 1000);
     write_lines_at_once(log, 8000, "after the reload");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 8100, 15000));
     CHECK_U64(it_stub_counted(&g.api), 8100);
@@ -8554,14 +8559,17 @@ static void scenario_gcp_refreshes_token(void)
 
     write_lines(log, 1, "first, before any refresh");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
-    CHECK_U64(it_stub_tokens_issued(&g.meta), 1);
+    /* The token the first write went with -- and on a runner slow enough to
+     * take 800 ms over it, the refresh after it already. */
+    unsigned issued = it_stub_tokens_issued(&g.meta);
+    CHECK(issued >= 1 && issued <= 2);
 
     /* Nothing is written while this waits: the refresh has to be driven by the
      * sink's own timer, not by traffic. Polled rather than slept through, so
      * the case takes as long as the refresh does and not a second longer. */
-    for (int waited = 0; waited < 8000 && it_stub_tokens_issued(&g.meta) < 2; waited += 50)
+    for (int waited = 0; waited < 8000 && it_stub_tokens_issued(&g.meta) <= issued; waited += 50)
         it_sleep_ms(50);
-    CHECK(it_stub_tokens_issued(&g.meta) >= 2);
+    CHECK(it_stub_tokens_issued(&g.meta) > issued);
 
     write_lines(log, 1, "second, after the refresh");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
