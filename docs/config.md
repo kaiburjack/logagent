@@ -2619,7 +2619,7 @@ its inode:
 | **shorter** than its position | **its end** — the position outlived the bytes it describes |
 | shorter than its position, with no birth time recorded or none to be read | byte zero — the inode number and the name are all that matched, and a rotation while the agent was down hands both to a new `0.log` |
 | named by no position, on a node whose position file exists | byte zero, whichever way `start_position` is set: a new container, or one being read when the agent was killed |
-| still waiting on its pod's metadata from the first start | where its backlog ended at that start: under `start_position: end` the place is written down while the file waits, so a restart before the metadata comes does not read the backlog after all |
+| still waiting on its pod's metadata from the first start, or not yet opened — more files than `input.max_open_files`, a descriptor table that was full | where its backlog ended at that start: under `start_position: end` the place is written down while the file waits, so the look that opens it, or a restart before that, does not read the backlog after all |
 | named by no position, on a node with no position file at all | `start_position` decides — `end` leaves the backlog already on the node alone, `beginning` reads it |
 | rotated away — `0.log.<timestamp>` whose inode a position names, with bytes past it | its position to its end, then closed: the tail the agent was owed when the file rotated, whether it rotated while the agent was down or while it was behind |
 | rotated away, and no position names it at all | byte zero — a file written and rotated entirely while nothing was watching, which is what two rotations in one outage leaves behind |

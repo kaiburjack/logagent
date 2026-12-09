@@ -9815,6 +9815,63 @@ static void scenario_max_open_files(void)
     env_done(&e);
 }
 
+/* On a node never collected before, start_position: end leaves alone what is
+ * already in the files -- all of them, the ones the first look could not open
+ * too: more than input.max_open_files, or a descriptor table that was full.
+ * Such a file is followed from a later look, and was read from byte zero
+ * then: the backlog the setting exists to leave alone, shipped after all.
+ * Where it starts is decided at the first look, and written down. */
+static void scenario_start_at_end_holds_for_files_opened_later(void)
+{
+    env e;
+    env_init(&e);
+    char *a = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *b = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
+    write_lines(a, 3, "before");
+    write_lines(b, 3, "before");
+    env_config(&e,
+               "input:\n"
+               "  start_position: end\n"
+               "  max_open_files: 1\n"
+               "  scan_interval: 200ms\n"
+               "  rotated_linger: 100ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_file_limit_hits_total", 1, 6000));
+
+    /* The one left out is named; the other one goes, and its slot with it. */
+    const char *left = nullptr;
+    it_lines    log  = it_read_lines(e.errlog);
+    for (size_t i = 0; i < log.count && !left; i++)
+        if (strstr(log.line[i], "not tracking"))
+            left = strstr(log.line[i], "api-0_") ? a : strstr(log.line[i], "api-1_") ? b : nullptr;
+    it_free_lines(&log);
+    CHECK(left != nullptr);
+    if (!left)
+        goto out;
+    CHECK(unlink(left == a ? b : a) == 0);
+    CHECK(it_wait_metric(e.port, "logagent_files_discovered_total", 2, 8000));
+
+    it_append_cri(left, TS, "stdout", "F", "after");
+    if (expect_lines(&e, 1, 8000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 1);
+        CHECK(has_message(&l, "after"));
+        it_free_lines(&l);
+    }
+
+out:
+    env_stop(&e);
+    free(a);
+    free(b);
+    env_done(&e);
+}
+
 /* A joined group is bounded by bytes as well as by lines, and a record that
  * hit the ceiling says so rather than pretending to be complete. */
 static void scenario_max_record_bytes(void)
@@ -23854,6 +23911,8 @@ int main(int argc, char **argv)
     test_run("one stalled sink does not stall another", scenario_one_sink_stalled_other_flows);
     test_run("read_chunk smaller than a line", scenario_read_chunk_smaller_than_a_line);
     test_run("max_open_files is a ceiling", scenario_max_open_files);
+    test_run("start at end holds for files opened later",
+             scenario_start_at_end_holds_for_files_opened_later);
     test_run("max_record_bytes bounds a join", scenario_max_record_bytes);
     test_run("collect_self on", scenario_collect_self_on);
     test_run("collect_self off skips by identity", scenario_collect_self_off);

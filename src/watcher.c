@@ -546,6 +546,19 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth
     return 0;
 }
 
+/* Where a file this look found and cannot follow yet is to start, written
+ * down: the look that does follow it, or the next start, starts there too.
+ * Kept only in memory, or nowhere, a file first seen at the end it is to
+ * start from -- a first start with start_position: end -- is read from byte
+ * zero when it is followed at last: the backlog that setting leaves alone,
+ * read after all. */
+static void hold_start(watcher *w, const struct stat *st, uint64_t birth, uint64_t offset,
+                       const char *path)
+{
+    if (offset > 0)
+        checkpoint_hold(w->cp, st->st_dev, st->st_ino, birth, offset, path);
+}
+
 /* Said once a source has every identity the watcher can give it. */
 static void warn_if_unidentified(const source *src)
 {
@@ -734,21 +747,22 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
             log_debug("watcher: %s waiting on pod metadata before being tailed", path);
             /* Where it is to start lives in this process only, and a file
              * that is still waiting when the agent restarts is then one no
-             * position names on a node that has positions: read from byte
-             * zero, the backlog start_position: end left alone delivered
-             * after all. Written down, a restart starts where this would. */
-            if (offset > 0)
-                checkpoint_hold(w->cp, st->st_dev, st->st_ino, birth, offset, path);
-        } else if (!w->open_limit_warned) {
-            w->open_limit_warned = true;
-            log_warn("watcher: too many files awaiting pod metadata, ignoring %s (and others)",
-                     path);
+             * position names on a node that has positions. */
+            hold_start(w, st, birth, offset, path);
+        } else {
+            hold_start(w, st, birth, offset, path);
+            if (!w->open_limit_warned) {
+                w->open_limit_warned = true;
+                log_warn("watcher: too many files awaiting pod metadata, ignoring %s (and others)",
+                         path);
+            }
         }
         return;
     }
 
     if (w->count >= w->cfg.max_open_files) {
         metric_inc(w->m.limit_hits);
+        hold_start(w, st, birth, offset, path);
         if (!w->open_limit_warned) {
             log_warn("watcher: at the %u file limit, not tracking %s (and others)",
                      w->cfg.max_open_files, path);
@@ -771,6 +785,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
                          strerror(errno));
             }
             metric_inc(w->m.open_errors);
+            hold_start(w, st, birth, offset, path);
         }
         return;
     }
