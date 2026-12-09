@@ -12,7 +12,7 @@
 # LOGAGENT_ITEST_JOBS stays modest: the scenarios are timing-sensitive, and a
 # failure for want of a processor is a mutant counted caught that was not.
 set -u
-cd "$(dirname "$0")/../../.."
+cd "$(dirname "$0")/../../.." || exit 1
 LCOV=${1:-}
 JOBS=${LOGAGENT_ITEST_JOBS:-12}
 make -j"$(sh scripts/cpus.sh)" build/itest > /dev/null 2>&1 || { echo "mutate: no build/itest"; exit 1; }
