@@ -1940,22 +1940,38 @@ writes from that moment on, never a backlog of what you had asked to throw away.
 follows is the window between the rule changing and the next scan (`input.scan_interval`), whose
 lines are not collected.
 
-What was read before the rule is still delivered, under the rules it was read by, and the position
-is dropped only once a sink has acknowledged it. Until then it stays where those records begin, so
-an agent that stops in between reads them again when it is back — together with whatever the rule
-discarded after them, which a restart cannot tell apart from them. A rule lifted while they are
-still on their way is noticed by the next scan all the same: reading resumes where the file ended
-then, as soon as they are acknowledged, so a sink outage that holds them up does not stretch the
-gap.
+What was read before the rule is still delivered, and until a sink has acknowledged it the file's
+entry says what is owed: a *stop*, holding where those records begin and where the reading
+stopped. An agent that stops in between — or is killed, or loses its node — reads that much again
+when it is back, and nothing after it: none of what the rule discarded while the agent ran. What
+is read again is routed by the routes in force then, as any line read again after a restart is,
+so while they still discard the container it is dropped again, counted under
+`logagent_records_dropped_total{reason="routing_rule"}`; a collection switched off
+([`collect: false`](#logconfigs-per-application-configuration-by-custom-resource)) holds none of
+it back. A rule lifted while those records are still on their way is noticed by the next scan all
+the same: reading resumes where the file ended then, as soon as they are acknowledged — or, after
+a restart, as soon as they are read again — so a sink outage that holds them up does not stretch
+the gap.
+
+These decisions — a file stopped, a stop that has nothing left to owe, a rule lifted — are written
+to the position file the moment they are made, not at the next `checkpoint.interval`: a kill in
+between would otherwise come back to the file as the decision before found it, and read what the
+rule discarded or skip what its lifting let through.
 
 What takes the position's place in the file is a *skip mark* — the same identity with the word
-`skip` where an offset would be. A file's identity is its device, inode, creation time and path;
-the creation time is what tells a file from the next one the filesystem hands its inode number,
-at the same path the next `0.log`, and is 0 where the filesystem does not report one:
+`skip` where an offset would be — and, while something is still owed, a *stop*. A file's identity
+is its device, inode, creation time and path; the creation time is what tells a file from the
+next one the filesystem hands its inode number, at the same path the next `0.log`, and is 0 where
+the filesystem does not report one:
 
     logagent-positions 2
     64516 148437036 3493974 1756886400123456789 /var/log/pods/prod_api-0_1f2e.../app/0.log
     skip 64516 148437400 1756886411000000000 /var/log/pods/prod_istio-0_2a3b.../istio-proxy/0.log
+    stop 64516 148437512 20480 24576 0 1756886420000000000 /var/log/pods/prod_web-0_3c4d.../app/0.log
+
+A stop is device, inode, where what is owed begins and ends, where the reading goes on once it is
+delivered — 0 while the rules still discard the container — creation time and path. Once nothing
+is owed it becomes what it comes to: a mark, or a position where the reading goes on.
 
 It is written because the decision has to outlive the process. Deleting the entry and nothing more
 would leave a restart facing an inode it has no record of, which under `start_position: beginning`
@@ -1964,8 +1980,9 @@ the decision did not cover. The mark closes it: a marked file is adopted at its 
 rule was lifted a second ago or across a reboot. Reading it again turns the mark back into an
 ordinary position, and the mark is collected like any other entry once the file is gone. A version
 1 file, without the creation times, is still read, every time unknown; an older agent reads only
-version 1 and treats a version 2 file as no position file at all, which costs a replay and never a
-silent skip.
+version 1 and treats a version 2 file as no position file at all, and one that reads version 2 but
+does not know the word `stop` passes over the line and reads that file from byte zero — either
+costs a replay and never a silent skip.
 
 **A rule that discards only *some* of a file's lines changes none of this.** `min_severity`,
 a `message` glob, a field or expression condition — anything decided per record — is not proof
@@ -2097,10 +2114,13 @@ An excluded container costs nothing at all: no descriptor, no inotify watch, no 
 are re-evaluated on every directory scan, so editing a pod's labels takes effect without a
 restart.
 
-A file that *starts* failing the filter stops there: no more of it is read, whatever is already
-half-assembled is emitted so nothing is cut off mid-entry, and the descriptor and the watch are
-released. It is not drained to the end first — the container is still writing, and everything it
-writes from the moment the rule changed is exactly what the rule says not to collect.
+A file that *starts* failing the filter stops there: no more of it is read, and the descriptor and
+the watch are released. It is not drained to the end first: the filter is a pause, not a
+discard. The file keeps its position, what the container writes meanwhile stays in it, and a
+filter that lets the file back in resumes it at that position. A multiline entry already being
+joined is emitted as far as it goes; a line whose newline has not been read yet, or a record the
+runtime split that has not ended, is let go of instead and read again whole when the file
+resumes — shipped now, it would arrive cut short, with its rest a record of its own.
 
 ### Where pod metadata comes from
 
@@ -2529,9 +2549,12 @@ Three behaviours are worth knowing exactly:
 
 - **`collect: false` is a decision, not a wait.** The file's recorded position is discarded
   and, if the rule lifts, reading resumes at the end of the file — replaying the window nobody
-  wanted would be the opposite of what turning collection off meant. An explicit
-  `collect: true` from a more specific resource re-includes what a broader exclusion turned
-  off, which the ConfigMap's include/exclude sets cannot express.
+  wanted would be the opposite of what turning collection off meant. What was read before the
+  rule is still delivered, across a restart too: the file is *stopped*, as a route that discards
+  a container stops it (see
+  [A container nothing can deliver is not read](#a-container-nothing-can-deliver-is-not-read)).
+  An explicit `collect: true` from a more specific resource re-includes what a broader
+  exclusion turned off, which the ConfigMap's include/exclude sets cannot express.
 - **Selector-targeted multiline and parser rules may wait.** A join rule needs an answer
   before the first line, and a selector is a question about pod labels — so a file whose rule
   cannot be decided yet is deferred, losslessly, until the pod's metadata arrives (pushed
@@ -2752,6 +2775,7 @@ its inode:
 | rotated away — `0.log.<timestamp>` whose inode a position names, with bytes past it | its position to its end, then closed: the tail the agent was owed when the file rotated, whether it rotated while the agent was down or while it was behind |
 | rotated away, and no position names it at all | byte zero — a file written and rotated entirely while nothing was watching, which is what two rotations in one outage leaves behind |
 | rotated away, and marked rather than positioned | nowhere: the rules were discarding everything from it when it was the log, or it was already on the node at the first start, where nothing can say whether it was ever read — and nothing in it is owed |
+| stopped by the rules with lines it had read still owed — a stop, live or rotated away | where what is owed begins, and no further than where the reading stopped; then where the rules have let it go on, or nowhere while they still discard it. It waits for its pod's metadata first, like any file, so that what is read again is routed with it |
 
 A position can rest inside a line. The head of a line longer than `input.max_line_bytes` is a
 record, the rest of the line is thrown away, and an agent stopped before the line's newline was
@@ -3537,9 +3561,11 @@ the document in force, as it would be had the agent started that way. Everything
 file applies in place: routes, filters, parsing, multiline, redaction and the log level, the
 sinks (below), and also `input.collect_self`, `input.scan_interval`, `input.read_interval`,
 `input.rotated_linger`, `input.max_open_files`, `input.inflight_per_file`,
-`input.iteration_budget`, `input.start_position`, `checkpoint.interval`,
-`shutdown.drain_timeout`, and the three parts of `enrich` that are not about the watch —
-`sink_annotation`, `workload` and `workload_metrics`.
+`input.iteration_budget`, `checkpoint.interval`, `shutdown.drain_timeout`, and the three parts
+of `enrich` that are not about the watch — `sink_annotation`, `workload` and
+`workload_metrics`. `input.start_position` is taken as well and has nothing left to decide: it
+applies only to what a node's first start finds (see [Restarts](#restarts)), and that start is
+over.
 
 ### Sinks
 
@@ -3674,7 +3700,8 @@ want when the question is "is it reading this container at all, and where is it 
 | `sink <name>: pushing N record(s) in M stream(s), X byte(s) -> Y compressed` | a batch left, how big it was and what compression achieved |
 | `sink <name>: Loki took N record(s) with HTTP 204 after Zms` | it was acknowledged, and how long the server took |
 | `checkpoint: wrote N position(s) to <path>` | offsets reached disk; a restart resumes from here |
-| `checkpoint: loaded N position(s) and M skip mark(s) from <path>` | what the last run left behind; the marks are files the rules were discarding everything from |
+| `checkpoint: loaded N position(s), M skip mark(s) and K stop(s) from <path>` | what the last run left behind; the marks are files the rules were discarding everything from, the stops files they stopped with lines still owed (without stops the line says only the positions and marks) |
+| `watcher: reading N byte(s) of <path> again: read before the rules stopped it, and not acknowledged` | a stop found after a restart: that much is read again, and nothing past it |
 | `watcher: reading <path> again: the rules can deliver from it now, starting at its end (N)` | a marked file was picked up, at its end rather than from the start |
 | `watcher: the rules can deliver from <path> again: reading it from N once what it sent before the stop is acknowledged` | a rule was lifted while the file it stopped still waited on a sink; reading resumes at N, where the file ended when that was seen |
 

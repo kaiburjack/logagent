@@ -9,13 +9,16 @@
  * Written by rename(2) over a fsync'd temporary, so a crash mid-write leaves
  * the previous generation intact rather than a half-file.
  *
- * An entry is one of two things. Most are positions. The rest are skip marks,
+ * An entry is one of three things. Most are positions. Some are skip marks,
  * written for a file whose every record the rules were discarding: there is no
  * offset worth resuming to, but there is something worth remembering, which is
  * that the next adoption must start at the end of the file rather than at byte
- * zero. Both wear the same (device, inode, path) identity and are collected by
- * the same GC; only the offset column differs, and a mark is spelled with the
- * word `skip` where a position spells a number.
+ * zero. The rest are stops: a file the rules stopped while what was read from
+ * it before was still on its way, which a restart has to deliver before the
+ * file is marked (see checkpoint_owed). All three wear the same (device,
+ * inode, path) identity and are collected by the same GC; a mark is spelled
+ * with the word `skip` where a position spells a number, and a stop with the
+ * word `stop` before its three.
  */
 #ifndef LOGAGENT_CHECKPOINT_H
 #define LOGAGENT_CHECKPOINT_H
@@ -94,6 +97,45 @@ bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t b
  * not be read, which is never written over, the load said it. */
 int checkpoint_flush(checkpoint *cp);
 
+/* What a stop owes. The rules stopped a file while records read from it
+ * before were still on their way -- held by a sink, or still in the reader's
+ * hands -- and those were read under the rules that wanted them: the agent
+ * delivers them however the rules have changed since, and a restart has to
+ * as well. Everything below `from` has been acknowledged; the reading stopped
+ * at `until`; past it nothing is owed. `resume` is where the reading goes on
+ * once that is delivered, when the rules let the file go on before it was --
+ * 0 when they have not, and the file is then marked once it owes nothing. */
+typedef struct {
+    uint64_t from;
+    uint64_t until;
+    uint64_t resume;
+} checkpoint_owed;
+
+/* Records a stop for this file in place of whatever entry it has. One that
+ * owes nothing is the entry it comes to: a position at `resume` when the
+ * rules let the file go on, a skip mark when not. */
+void checkpoint_stop(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path,
+                     const checkpoint_owed *owed);
+
+/* Whether the entry for this file is a stop that still owes, and what.
+ * Matched like a mark: on the path as well, or with `rotated`, on the path or
+ * the name the file had before a rotation. */
+bool checkpoint_owes(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path,
+                     bool rotated, checkpoint_owed *out);
+
+/* A position for this file in place of whatever entry it has: where its
+ * reading resumes now that the rules let it go on. */
+void checkpoint_place(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset,
+                      const char *path);
+
+/* Whether the table holds a decision a restart has to find that is not on
+ * disk yet: a mark, a stop or a lift made since the last flush. The watcher
+ * writes those at once rather than at the next interval -- a restart in
+ * between would read the file under the decision that came before. Cleared
+ * by any flush, whether or not it could write: a disk that refuses keeps the
+ * interval's retries, and is not asked again on every pass. */
+bool checkpoint_urgent(const checkpoint *cp);
+
 /* Replaces one inode's position with a skip mark.
  *
  * For a file the rules have stopped delivering anything from: the bytes it
@@ -116,6 +158,7 @@ void checkpoint_hold(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint6
                      const char *path);
 
 /* Whether this file carries a skip mark, and so must be adopted at its end.
+ * A stop that still owes is not one: see checkpoint_owes().
  *
  * Matched on the path as well as the pair, because a marked file is by
  * definition not open: nothing pins the inode, and the next container's log can

@@ -17,9 +17,11 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "checkpoint.h"
+#include "log.h"
 #include "loop.h"
 #include "metrics.h"
 #include "source.h"
@@ -72,6 +74,8 @@ typedef struct {
     bool workload;
     /* input.max_deleted_bytes; zero, the default here, keeps them all. */
     uint64_t max_deleted_bytes;
+    /* input.max_open_files; zero is the 32 used here otherwise. */
+    uint32_t max_open_files;
     /* How many entries there is room for downstream, all told; what
      * room_left() answers from, and past which collect() refuses. */
     int room;
@@ -285,7 +289,7 @@ static watcher_config env_cfg(const env *v, bool start_at_end)
     watcher_config cfg = {
         .pods_dir          = v->pods,
         .start_at_end      = start_at_end,
-        .max_open_files    = 32,
+        .max_open_files    = v->max_open_files ? v->max_open_files : 32,
         .inflight_per_file = 64,
         .scan_interval_ms  = 60000,
         .read_chunk        = 4096,
@@ -322,6 +326,38 @@ static void env_restart(env *v, bool start_at_end)
     watcher_free(v->w);
     checkpoint_close(v->cp);
     env_open(v, start_at_end);
+}
+
+/* The agent is killed: what it had not yet written to its positions file is
+ * gone with it, and a new watcher starts over the same tree with the
+ * positions as they were last written. */
+static void env_crash(env *v, bool start_at_end)
+{
+    watcher_free(v->w);
+    checkpoint_close(v->cp);
+    env_open(v, start_at_end);
+}
+
+/* input.max_open_files for the running watcher, as a reload sets it. */
+static void set_max_open_files(env *v, uint32_t n)
+{
+    watcher_config cfg = env_cfg(v, false);
+    cfg.max_open_files = n;
+    watcher_reconfigure(v->w, &cfg);
+}
+
+/* What there is room for downstream, from env.room: defined below. */
+static uint32_t room_left(void *ud);
+
+/* Appends `text` as it is: a line the runtime has not finished, say. */
+static void append_raw(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "ae");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
 }
 
 /* One turn of what the agent does: let inotify report whatever was written,
@@ -1125,13 +1161,24 @@ static void test_a_stop_keeps_the_position_of_what_is_in_flight(void)
     CHECK_U64((uint64_t)v.n, 3);
 
     /* Down before the sink confirmed anything; back with the rule gone. What
-     * was held belonged to the sources of the watcher that went. */
+     * was held belonged to the sources of the watcher that went. What the
+     * rule discarded while it was in force stays discarded, and what is
+     * written from the start on is read. */
     g_unroutable = false;
     v.nheld      = 0;
     env_restart(&v, false);
     pump(&v);
     CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 2);
     CHECK_U64((uint64_t)count_message(&v, "in-flight-3"), 2);
+    CHECK(!has_message(&v, "discarded-1"));
+    CHECK(!has_message(&v, "discarded-2"));
+    ack_held(&v);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "after", 1, 1);
+    pump(&v);
+    CHECK(has_message(&v, "after-1"));
 
     env_done(&v);
 }
@@ -1189,6 +1236,669 @@ static void test_a_rule_lifted_in_flight_reads_what_follows(void)
     pump(&v);
     CHECK(has_message(&v, "restarted-1"));
     CHECK_U64((uint64_t)count_message(&v, "after-1"), 1);
+
+    env_done(&v);
+}
+
+/* The two ways the rules stop a file: collection switched off for its
+ * container, and routes that discard all of it. */
+enum { STOP_COLLECT_OFF, STOP_UNROUTED, STOP_KINDS };
+
+static void set_stop(int kind, bool on)
+{
+    if (kind == STOP_COLLECT_OFF)
+        g_verdict = on ? FILTER_SUPPRESS : FILTER_ACCEPT;
+    else
+        g_unroutable = on;
+}
+
+/* The same, with the rule still in force when the agent is back: what was
+ * read before the rule is read again, once more, and nothing after it --
+ * and once that is acknowledged the file is discarded as it was. The same
+ * for either kind of stop; what becomes of the lines read again is the
+ * routes' to say, as for any line read again after a restart: delivered
+ * with collection switched off, discarded by a route that discards the
+ * container. */
+static void test_what_a_stop_left_in_flight_is_read_again_under_the_rule(void)
+{
+    for (int kind = 0; kind < STOP_KINDS; kind++) {
+        env v;
+        env_init(&v);
+        v.track      = true;
+        v.hold       = true;
+        v.filtered   = true;
+        g_verdict    = FILTER_ACCEPT;
+        g_unroutable = false;
+        record_nothing_v2(&v);
+
+        env_open(&v, false);
+        append_lines(v.log, "in-flight", 1, 3);
+        pump(&v);
+        CHECK_U64((uint64_t)v.n, 3);
+
+        set_stop(kind, true);
+        watcher_scan(v.w);
+        pump(&v);
+        append_lines(v.log, "discarded", 1, 2);
+        pump(&v);
+
+        v.nheld = 0;
+        env_restart(&v, false);
+        pump(&v);
+        CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 2);
+        CHECK_U64((uint64_t)count_message(&v, "in-flight-3"), 2);
+        CHECK(!has_message(&v, "discarded-1"));
+
+        ack_held(&v);
+        pump(&v);
+        append_lines(v.log, "discarded", 3, 3);
+        env_restart(&v, false);
+        pump(&v);
+        CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 2);
+        CHECK(!has_message(&v, "discarded-3"));
+
+        set_stop(kind, false);
+        env_done(&v);
+    }
+}
+
+/* A file that still owes, met by a start that cannot yet ask the rules about
+ * it -- the pod's metadata is not in: it waits, and what it owes is read
+ * once the rules can be asked, its stop kept on disk all the while. */
+static void test_what_a_stop_owes_waits_for_the_rules(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.hold       = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "in-flight", 1, 3);
+    pump(&v);
+
+    g_verdict = FILTER_SUPPRESS;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "discarded", 1, 2);
+
+    v.nheld   = 0;
+    g_verdict = FILTER_UNKNOWN;
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 1);
+    /* Killed while it waits: the stop is still what is on disk. */
+    env_crash(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 1);
+
+    g_verdict = FILTER_SUPPRESS;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 2);
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-3"), 2);
+    CHECK(!has_message(&v, "discarded-1"));
+
+    g_verdict = FILTER_ACCEPT;
+    env_done(&v);
+}
+
+/* And with the agent killed rather than stopped, the moment the rule has
+ * stopped the file: the stop is on disk before anything is done under it. */
+static void test_what_a_stop_left_in_flight_survives_a_kill(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.hold       = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "in-flight", 1, 3);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+
+    g_verdict = FILTER_SUPPRESS;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "discarded", 1, 2);
+
+    v.nheld = 0;
+    env_crash(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 2);
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-3"), 2);
+    CHECK(!has_message(&v, "discarded-1"));
+
+    g_verdict = FILTER_ACCEPT;
+    env_done(&v);
+}
+
+/* Lifted while what the stop left is still on its way, and killed before it
+ * arrives: back up, what was owed is delivered, what the rule discarded is
+ * not, and what was written once it was lifted is -- the lift is on disk as
+ * much as the stop. */
+static void test_a_lift_while_a_stop_is_owed_survives_a_kill(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.hold       = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "in-flight", 1, 2);
+    pump(&v);
+
+    g_unroutable = true;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "discarded", 1, 2);
+    pump(&v);
+
+    g_unroutable = false;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "after", 1, 2);
+
+    v.nheld = 0;
+    env_crash(&v, false);
+    pump(&v);
+    ack_held(&v);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 2);
+    CHECK(!has_message(&v, "discarded-1"));
+    CHECK(has_message(&v, "after-1"));
+    CHECK(has_message(&v, "after-2"));
+
+    env_done(&v);
+}
+
+/* Stopped by a rule with lines read but still in hand -- refused by a full
+ * queue -- and nothing in flight: those lines were read before the rule and
+ * are owed as much as the ones a sink has. */
+static void test_a_stop_with_lines_in_hand_keeps_them(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.hold       = true;
+    v.filtered   = true;
+    v.room       = 2;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    watcher_set_room(v.w, room_left, &v);
+    append_lines(v.log, "line", 1, 4);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK(v.last_src != nullptr && tailer_has_buffered(v.last_src));
+    ack_held(&v);
+
+    g_verdict = FILTER_SUPPRESS;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "discarded", 1, 1);
+
+    v.room = 0;
+    env_restart(&v, false);
+    pump(&v);
+    CHECK(has_message(&v, "line-3"));
+    CHECK(has_message(&v, "line-4"));
+    CHECK_U64((uint64_t)count_message(&v, "line-1"), 1);
+    CHECK(!has_message(&v, "discarded-1"));
+
+    g_verdict = FILTER_ACCEPT;
+    env_done(&v);
+}
+
+/* A rule is lifted while the file it stopped cannot be opened -- the agent
+ * is at its file limit. What is written from the lift on is wanted, and is
+ * read once the file can be: from where the lift found it, not from wherever
+ * it ends by then. */
+static void test_a_lift_that_cannot_open_the_file_keeps_its_place(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "wanted", 1, 2);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+
+    g_unroutable = true;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "discarded", 1, 2);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 0);
+
+    set_max_open_files(&v, 0);
+    g_unroutable = false;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "waiting", 1, 2);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+
+    set_max_open_files(&v, 32);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK(has_message(&v, "waiting-1"));
+    CHECK(has_message(&v, "waiting-2"));
+    CHECK(!has_message(&v, "discarded-1"));
+    CHECK_U64((uint64_t)count_message(&v, "wanted-1"), 1);
+
+    env_done(&v);
+}
+
+/* The same lift, and the agent killed before it could open the file: the
+ * place the lift found is on disk, and the next start reads from it. */
+static void test_a_lift_that_cannot_open_the_file_survives_a_kill(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "wanted", 1, 2);
+    pump(&v);
+
+    g_unroutable = true;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "discarded", 1, 2);
+    pump(&v);
+    watcher_checkpoint(v.w);
+
+    set_max_open_files(&v, 0);
+    g_unroutable = false;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "waiting", 1, 2);
+    pump(&v);
+
+    env_crash(&v, false);
+    pump(&v);
+    CHECK(has_message(&v, "waiting-1"));
+    CHECK(has_message(&v, "waiting-2"));
+    CHECK(!has_message(&v, "discarded-1"));
+
+    env_done(&v);
+}
+
+/* A file the rules let go on with is followed from where the lift found it,
+ * and the agent killed before it next writes its positions finds it there:
+ * what was written since -- read by nobody yet -- is read. */
+static void test_a_lift_survives_a_kill(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "wanted", 1, 2);
+    pump(&v);
+
+    g_unroutable = true;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "discarded", 1, 2);
+    pump(&v);
+    watcher_checkpoint(v.w);
+
+    g_unroutable = false;
+    watcher_scan(v.w);
+    append_lines(v.log, "unread", 1, 2);
+
+    env_crash(&v, false);
+    pump(&v);
+    CHECK(has_message(&v, "unread-1"));
+    CHECK(has_message(&v, "unread-2"));
+    CHECK(!has_message(&v, "discarded-1"));
+
+    env_done(&v);
+}
+
+/* Stopped and lifted again before the pass that closes the file: the lift
+ * is the rules' last word, and what is written after it is read. */
+static void test_a_lift_right_after_a_stop_is_heard(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "wanted", 1, 2);
+    pump(&v);
+
+    g_unroutable = true;
+    watcher_scan(v.w);
+    g_unroutable = false;
+    watcher_scan(v.w);
+    append_lines(v.log, "after", 1, 2);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK(has_message(&v, "after-1"));
+    CHECK(has_message(&v, "after-2"));
+    CHECK_U64((uint64_t)count_message(&v, "wanted-1"), 1);
+
+    env_done(&v);
+}
+
+/* A rotated file still being read to its end is one of its container's
+ * files like the live one: a rule that discards the container stops it too,
+ * rather than shipping its tail -- which a restart, asking the rules before
+ * draining it, would not. */
+static void test_a_draining_rotation_stops_under_a_rule(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "before", 1, 2);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+
+    append_lines(v.log, "late", 1, 2);
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    watcher_scan(v.w);
+    g_unroutable = true;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK(!has_message(&v, "late-1"));
+    CHECK(!has_message(&v, "late-2"));
+
+    g_unroutable = false;
+    env_done(&v);
+}
+
+/* A node's first start with start_position: end, and a file the input
+ * filter keeps out then. When the filter lets it in, it starts where the
+ * first start would have started it: past what was on the node before the
+ * agent, and not past what was written since. */
+static void test_a_file_kept_out_at_the_first_start_starts_at_its_end(void)
+{
+    env v;
+    env_init(&v);
+    v.filtered   = true;
+    g_verdict    = FILTER_REJECT;
+    g_unroutable = false;
+
+    append_lines(v.log, "old", 1, 3);
+    env_open(&v, true);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+    append_lines(v.log, "between", 1, 1);
+    pump(&v);
+
+    g_verdict = FILTER_ACCEPT;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "new", 1, 1);
+    pump(&v);
+    CHECK(!has_message(&v, "old-1"));
+    CHECK(!has_message(&v, "old-3"));
+    CHECK(has_message(&v, "between-1"));
+    CHECK(has_message(&v, "new-1"));
+
+    env_done(&v);
+}
+
+/* A file stopped with records still on their way, and rotated before the
+ * agent stops: the next start finds it under its rotated name and delivers
+ * what it owed from there, and nothing the rule discarded. */
+static void test_a_rotated_stop_delivers_what_it_owed(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.hold       = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "in-flight", 1, 3);
+    pump(&v);
+
+    g_verdict = FILTER_SUPPRESS;
+    watcher_scan(v.w);
+    pump(&v);
+    append_lines(v.log, "discarded", 1, 2);
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+
+    v.nheld = 0;
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 2);
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-3"), 2);
+    CHECK(!has_message(&v, "discarded-1"));
+
+    /* Delivered, it is marked under its rotated name: a later start reads
+     * nothing of it. */
+    ack_held(&v);
+    pump(&v);
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "in-flight-1"), 2);
+    CHECK(!has_message(&v, "discarded-1"));
+
+    g_verdict = FILTER_ACCEPT;
+    env_done(&v);
+}
+
+/* What the agent logs while a case runs, read back from its stderr. The
+ * level is raised to warn and the limiter given a moment to refill, so that
+ * what is counted is what the case said, not what the cases before it left
+ * of the burst. */
+typedef struct {
+    int       saved;
+    char      path[64];
+    log_level level;
+} stderr_capture;
+
+static void capture_begin(stderr_capture *c)
+{
+    c->level = log_get_level();
+    log_set_level(LOG_WARN);
+    struct timespec pause = { 0, 200 * 1000 * 1000 };
+    nanosleep(&pause, nullptr);
+    str_copy(c->path, sizeof(c->path), "/tmp/logagent-test-stderr-XXXXXX");
+    int fd = mkstemp(c->path);
+    CHECK(fd >= 0);
+    c->saved = dup(STDERR_FILENO);
+    CHECK(c->saved >= 0 && dup2(fd, STDERR_FILENO) == STDERR_FILENO);
+    close(fd);
+}
+
+static void capture_end(stderr_capture *c)
+{
+    dup2(c->saved, STDERR_FILENO);
+    close(c->saved);
+    log_set_level(c->level);
+}
+
+/* How many lines of what was captured say `needle`. */
+static int captured(const stderr_capture *c, const char *needle)
+{
+    int   n = 0;
+    FILE *f = fopen(c->path, "re");
+    CHECK(f != nullptr);
+    if (!f)
+        return -1;
+    char line[4096];
+    while (fgets(line, sizeof(line), f))
+        n += strstr(line, needle) != nullptr;
+    fclose(f);
+    return n;
+}
+
+/* At the file limit the agent says so once, not at every scan -- and once
+ * more when it is at the limit again after it was not: that is news. */
+static void test_the_file_limit_is_said_again_when_it_comes_back(void)
+{
+    env v;
+    env_init(&v);
+    char side[320], third[320], fourth[320];
+    make_log(&v, "side", side, sizeof(side));
+    make_log(&v, "third", third, sizeof(third));
+    append_lines(v.log, "a", 1, 1);
+    append_lines(side, "b", 1, 1);
+    append_lines(third, "c", 1, 1);
+
+    stderr_capture c;
+    capture_begin(&c);
+    v.max_open_files = 1;
+    env_open(&v, false);
+    watcher_scan(v.w);
+    v.max_open_files = 0;
+    set_max_open_files(&v, 32);
+    watcher_scan(v.w);
+    make_log(&v, "fourth", fourth, sizeof(fourth));
+    append_lines(fourth, "d", 1, 1);
+    set_max_open_files(&v, 3);
+    watcher_scan(v.w);
+    capture_end(&c);
+    CHECK_U64((uint64_t)captured(&c, "file limit"), 2);
+    unlink(c.path);
+    env_done(&v);
+}
+
+/* Waiting on metadata with no room left to wait, and then at the file
+ * limit: two different things, each said. */
+static void test_both_limits_are_said(void)
+{
+    env v;
+    env_init(&v);
+    v.filtered   = true;
+    g_verdict    = FILTER_UNKNOWN;
+    g_unroutable = false;
+    char side[320];
+    make_log(&v, "side", side, sizeof(side));
+    append_lines(v.log, "a", 1, 1);
+    append_lines(side, "b", 1, 1);
+
+    stderr_capture c;
+    capture_begin(&c);
+    v.max_open_files = 1;
+    env_open(&v, false);
+    g_verdict = FILTER_ACCEPT;
+    watcher_scan(v.w);
+    capture_end(&c);
+    CHECK_U64((uint64_t)captured(&c, "awaiting pod metadata"), 1);
+    CHECK_U64((uint64_t)captured(&c, "file limit"), 1);
+    unlink(c.path);
+    env_done(&v);
+}
+
+/* The input filter turns a file away in the middle of a line. Turned away
+ * is paused, not discarded: when the filter lets it back in, the line is
+ * read whole, once -- not its head now and its tail never. */
+static void test_a_filter_stop_mid_line_keeps_the_line_whole(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "whole", 1, 1);
+    append_raw(v.log, TS " stdout F head");
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+
+    g_verdict = FILTER_REJECT;
+    watcher_scan(v.w);
+    pump(&v);
+    append_raw(v.log, " and tail\n");
+    pump(&v);
+
+    g_verdict = FILTER_ACCEPT;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "head and tail"), 1);
+    CHECK(!has_message(&v, "head"));
+    CHECK_U64((uint64_t)count_message(&v, "whole-1"), 1);
+
+    env_done(&v);
+}
+
+/* The same for a record the runtime split: its first part read, the filter
+ * turns the file away, and the record arrives whole when it is let back in,
+ * rather than as two. */
+static void test_a_filter_stop_inside_a_split_record_keeps_it_whole(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    record_nothing_v2(&v);
+
+    env_open(&v, false);
+    append_lines(v.log, "whole", 1, 1);
+    append_raw(v.log, TS " stdout P part-one\n");
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+
+    g_verdict = FILTER_REJECT;
+    watcher_scan(v.w);
+    pump(&v);
+    append_raw(v.log, TS " stdout F part-two\n");
+    pump(&v);
+
+    g_verdict = FILTER_ACCEPT;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "part-onepart-two"), 1);
+    CHECK(!has_message(&v, "part-one"));
+    CHECK(!has_message(&v, "part-two"));
 
     env_done(&v);
 }
@@ -2469,6 +3179,35 @@ void suite_watcher(void)
              test_a_stop_keeps_the_position_of_what_is_in_flight);
     test_run("watcher/a-rule-lifted-in-flight-reads-what-follows",
              test_a_rule_lifted_in_flight_reads_what_follows);
+    test_run("watcher/what-a-stop-owes-waits-for-the-rules",
+             test_what_a_stop_owes_waits_for_the_rules);
+    test_run("watcher/what-a-stop-left-in-flight-is-read-again-under-the-rule",
+             test_what_a_stop_left_in_flight_is_read_again_under_the_rule);
+    test_run("watcher/what-a-stop-left-in-flight-survives-a-kill",
+             test_what_a_stop_left_in_flight_survives_a_kill);
+    test_run("watcher/a-lift-while-a-stop-is-owed-survives-a-kill",
+             test_a_lift_while_a_stop_is_owed_survives_a_kill);
+    test_run("watcher/a-stop-with-lines-in-hand-keeps-them",
+             test_a_stop_with_lines_in_hand_keeps_them);
+    test_run("watcher/a-lift-that-cannot-open-the-file-keeps-its-place",
+             test_a_lift_that_cannot_open_the_file_keeps_its_place);
+    test_run("watcher/a-lift-that-cannot-open-the-file-survives-a-kill",
+             test_a_lift_that_cannot_open_the_file_survives_a_kill);
+    test_run("watcher/a-lift-survives-a-kill", test_a_lift_survives_a_kill);
+    test_run("watcher/a-lift-right-after-a-stop-is-heard", test_a_lift_right_after_a_stop_is_heard);
+    test_run("watcher/a-draining-rotation-stops-under-a-rule",
+             test_a_draining_rotation_stops_under_a_rule);
+    test_run("watcher/a-file-kept-out-at-the-first-start-starts-at-its-end",
+             test_a_file_kept_out_at_the_first_start_starts_at_its_end);
+    test_run("watcher/a-rotated-stop-delivers-what-it-owed",
+             test_a_rotated_stop_delivers_what_it_owed);
+    test_run("watcher/the-file-limit-is-said-again-when-it-comes-back",
+             test_the_file_limit_is_said_again_when_it_comes_back);
+    test_run("watcher/both-limits-are-said", test_both_limits_are_said);
+    test_run("watcher/a-filter-stop-mid-line-keeps-the-line-whole",
+             test_a_filter_stop_mid_line_keeps_the_line_whole);
+    test_run("watcher/a-filter-stop-inside-a-split-record-keeps-it-whole",
+             test_a_filter_stop_inside_a_split_record_keeps_it_whole);
     test_run("watcher/closed-rotated-position-waits-for-the-ack",
              test_a_closed_rotated_files_position_waits_for_the_ack);
     test_run("watcher/first-run-at-beginning", test_first_run_at_beginning_reads_everything);

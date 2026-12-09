@@ -274,6 +274,12 @@ struct source {
      * file ended when that was seen, once the source has let go. */
     bool     revive;
     uint64_t revive_at;
+    /* Where the reading stops, for a source stopped that way: the offset the
+     * rules stopped it at, and for one started to deliver what a stop owed
+     * after a restart, where that ends. Nothing past it is read. Everything
+     * before it that no sink has acknowledged is owed, and is what the
+     * positions file records the stop with (checkpoint_owed). */
+    uint64_t stop_at;
 
     /* line assembly: bytes read but not yet terminated by a newline */
     buf  pending;

@@ -1,8 +1,9 @@
 /* test_checkpoint.c -- the position file.
  *
- * Two kinds of entry live in it and the difference is the point of most of
+ * Three kinds of entry live in it and the difference is the point of most of
  * what follows: a position says "resume here", a skip mark says "there is
- * nothing here worth resuming to, start at the end". The mark exists because
+ * nothing here worth resuming to, start at the end", and a stop says "this
+ * much was read before the rules stopped the file, and is owed". The mark exists because
  * the watcher's own memory of that decision dies with the process, so every
  * case below that reopens the file is asking the same question -- does the
  * decision survive a restart, or does the next start read the file from byte
@@ -634,6 +635,192 @@ static void test_malformed_marks_are_skipped(void)
     scratch_done(path);
 }
 
+/* A stop is written down with what it owes and where the reading goes on,
+ * spelled with a word, and read back as itself: neither a mark -- it is not
+ * adopted at the end of the file -- nor a position. */
+static void test_a_stop_survives_a_reload(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    checkpoint_stop(cp, 64, 100, 0, PATH_A, &(checkpoint_owed){ .from = 10, .until = 50 });
+    checkpoint_stop(cp, 64, 101, 0, PATH_B,
+                    &(checkpoint_owed){ .from = 20, .until = 30, .resume = 70 });
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    const char *text = slurp(path);
+    CHECK(text != nullptr);
+    if (text) {
+        CHECK(strstr(text, "stop 64 100 10 50 0 0 " PATH_A "\n") != nullptr);
+        CHECK(strstr(text, "stop 64 101 20 30 70 0 " PATH_B "\n") != nullptr);
+    }
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    checkpoint_owed owed = { 0 };
+    CHECK(checkpoint_owes(cp, 64, 100, 0, PATH_A, false, &owed));
+    CHECK_U64(owed.from, 10);
+    CHECK_U64(owed.until, 50);
+    CHECK_U64(owed.resume, 0);
+    CHECK(checkpoint_owes(cp, 64, 101, 0, PATH_B, false, &owed));
+    CHECK_U64(owed.resume, 70);
+    uint64_t off = 0;
+    CHECK(!checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    CHECK(!checkpoint_skipped(cp, 64, 100, 0, PATH_A));
+    /* Matched on the path, as a mark is -- or on the name it had before a
+     * rotation, when asked about one. */
+    CHECK(!checkpoint_owes(cp, 64, 100, 0, PATH_B, false, &owed));
+    CHECK(!checkpoint_owes(cp, 64, 100, 0, PATH_A ".20260821-120000", false, &owed));
+    CHECK(checkpoint_owes(cp, 64, 100, 0, PATH_A ".20260821-120000", true, &owed));
+    CHECK(!checkpoint_skipped_rotated(cp, 64, 100, 0, PATH_A ".20260821-120000"));
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* A stop that owes nothing is what it comes to: a mark, or a position where
+ * the reading goes on. And a position replaces a mark or a stop alike. */
+static void test_a_stop_owing_nothing_is_what_it_comes_to(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    checkpoint_stop(cp, 64, 100, 0, PATH_A, &(checkpoint_owed){ .from = 50, .until = 50 });
+    CHECK(checkpoint_skipped(cp, 64, 100, 0, PATH_A));
+    checkpoint_stop(cp, 64, 101, 0, PATH_B,
+                    &(checkpoint_owed){ .from = 50, .until = 50, .resume = 90 });
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(cp, 64, 101, 0, PATH_B, &off));
+    CHECK_U64(off, 90);
+
+    checkpoint_place(cp, 64, 100, 0, 77, PATH_A);
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    CHECK_U64(off, 77);
+    CHECK(!checkpoint_skipped(cp, 64, 100, 0, PATH_A));
+
+    checkpoint_stop(cp, 64, 100, 0, PATH_A, &(checkpoint_owed){ .from = 77, .until = 99 });
+    checkpoint_place(cp, 64, 100, 0, 120, PATH_A);
+    checkpoint_owed owed;
+    CHECK(!checkpoint_owes(cp, 64, 100, 0, PATH_A, false, &owed));
+    CHECK(checkpoint_lookup(cp, 64, 100, 0, PATH_A, &off));
+    CHECK_U64(off, 120);
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
+/* A decision -- a mark, a stop, a lift, or where a stop goes on -- is
+ * urgent: the watcher writes it at once. Where the acknowledgements have
+ * got to is not, nor a position moving. Any flush clears it, one that
+ * cannot write too, so that a failing disk is not asked again on every
+ * pass. */
+static void test_decisions_are_urgent(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    CHECK(!checkpoint_urgent(cp));
+    update_at(cp, PATH_B, 64, 101, 42);
+    CHECK(!checkpoint_urgent(cp));
+
+    checkpoint_skip(cp, 64, 100, 0, PATH_A);
+    CHECK(checkpoint_urgent(cp));
+    CHECK_U64(checkpoint_flush(cp), 0);
+    CHECK(!checkpoint_urgent(cp));
+    checkpoint_skip(cp, 64, 100, 0, PATH_A);
+    CHECK(!checkpoint_urgent(cp));
+
+    checkpoint_stop(cp, 64, 101, 0, PATH_B, &(checkpoint_owed){ .from = 42, .until = 80 });
+    CHECK(checkpoint_urgent(cp));
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_stop(cp, 64, 101, 0, PATH_B, &(checkpoint_owed){ .from = 60, .until = 80 });
+    CHECK(!checkpoint_urgent(cp));
+    checkpoint_stop(cp, 64, 101, 0, PATH_B,
+                    &(checkpoint_owed){ .from = 60, .until = 80, .resume = 95 });
+    CHECK(checkpoint_urgent(cp));
+    CHECK_U64(checkpoint_flush(cp), 0);
+
+    checkpoint_place(cp, 64, 100, 0, 300, PATH_A);
+    CHECK(checkpoint_urgent(cp));
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_place(cp, 64, 100, 0, 310, PATH_A);
+    CHECK(!checkpoint_urgent(cp));
+    checkpoint_close(cp);
+    scratch_done(path);
+
+    /* A flush that cannot write clears it as well. */
+    cp = checkpoint_open("/nonexistent-logagent-dir/positions");
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    checkpoint_skip(cp, 64, 100, 0, PATH_A);
+    CHECK(checkpoint_urgent(cp));
+    CHECK(checkpoint_flush(cp) != 0);
+    CHECK(!checkpoint_urgent(cp));
+    checkpoint_close(cp);
+}
+
+/* A stop with a field missing is a line to ignore like any malformed one,
+ * and a version 1 file has no stops to read: the word there is not one. */
+static void test_malformed_stops_are_skipped(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+
+    FILE *f = fopen(path, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fprintf(f, "logagent-positions 2\n");
+        fprintf(f, "stop 64 100 10 50 0 %s\n", PATH_A); /* no birth */
+        fprintf(f, "stop 64 101 10 50 0 0 \n");          /* empty path */
+        fprintf(f, "stop 64 102 10 50 0 0 %s\n", PATH_B); /* the good one */
+        fclose(f);
+    }
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    checkpoint_owed owed;
+    CHECK(checkpoint_owes(cp, 64, 102, 0, PATH_B, false, &owed));
+    CHECK_U64(owed.until, 50);
+    CHECK(!checkpoint_owes(cp, 64, 100, 0, PATH_A, false, &owed));
+    checkpoint_close(cp);
+    scratch_done(path);
+
+    scratch_path(path, sizeof(path));
+    f = fopen(path, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fprintf(f, "logagent-positions 1\n");
+        fprintf(f, "stop 64 100 10 50 0 0 %s\n", PATH_A);
+        fprintf(f, "64 101 42 %s\n", PATH_B);
+        fclose(f);
+    }
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    CHECK(!checkpoint_owes(cp, 64, 100, 0, PATH_A, false, &owed));
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup(cp, 64, 101, 0, PATH_B, &off));
+    CHECK_U64(off, 42);
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
 /* ------------------------------------------------------------------ gc -- */
 
 /* Marks are collected like positions: the file they name is what keeps them
@@ -1116,6 +1303,11 @@ void suite_checkpoint(void)
              test_a_mark_answers_for_the_rotated_name);
     test_run("checkpoint/empty_file_is_written", test_empty_file_is_written);
     test_run("checkpoint/skip_survives_a_reload", test_skip_survives_a_reload);
+    test_run("checkpoint/a-stop-survives-a-reload", test_a_stop_survives_a_reload);
+    test_run("checkpoint/a-stop-owing-nothing-is-what-it-comes-to",
+             test_a_stop_owing_nothing_is_what_it_comes_to);
+    test_run("checkpoint/decisions-are-urgent", test_decisions_are_urgent);
+    test_run("checkpoint/malformed-stops-are-skipped", test_malformed_stops_are_skipped);
     test_run("checkpoint/skip_replaces_a_position", test_skip_replaces_a_position);
     test_run("checkpoint/skip_is_matched_on_the_path", test_skip_is_matched_on_the_path);
     test_run("checkpoint/skip_follows_a_rename", test_skip_follows_a_rename);

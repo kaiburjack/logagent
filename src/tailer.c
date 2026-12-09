@@ -962,6 +962,18 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
         if (want > room_bytes)
             want = room_bytes;
 
+        /* A file delivering what a stop owed is read to where the stop was
+         * and no further: what lies past it was never wanted. */
+        if (src->forget_position) {
+            if (src->read_offset >= src->stop_at) {
+                src->eof        = true;
+                src->maybe_more = false;
+                return consumed;
+            }
+            if ((uint64_t)want > src->stop_at - src->read_offset)
+                want = (size_t)(src->stop_at - src->read_offset);
+        }
+
         /* The syscall alone. The copy into `pending` below is this agent's own
          * work rather than the kernel's, and belongs on the other side of the
          * line.
@@ -1138,6 +1150,17 @@ static bool going_away(const source *src)
     return src->fd < 0 || src->excluded || (src->retired && src->eof && !src->maybe_more);
 }
 
+/* Turned away by the input filter, which pauses a file rather than ending
+ * it: its position is kept, and the reading resumes there when the filter
+ * lets it back in. What it holds of a line or a record that has not ended
+ * is read again then, whole, from that position -- which nothing emitted
+ * has carried past its first byte -- rather than shipped cut short now,
+ * with its rest a record of its own afterwards. */
+static bool paused(const source *src)
+{
+    return src->excluded && !src->forget_position;
+}
+
 bool tailer_flush(tailer *t, source *src)
 {
     /* Bytes read with no newline after them. For a file that is going away the
@@ -1161,14 +1184,14 @@ bool tailer_flush(tailer *t, source *src)
          * consumed by the split and not emitted again. */
         if (!process_pending(t, src))
             return false;
-        if (src->pending.len > 0 && !src->skipping) {
+        if (src->pending.len > 0 && !src->skipping && !paused(src)) {
             if (!handle_line(t, src, src->pending.p, src->pending.len,
                              src->read_offset - src->pending.len, src->read_offset, true))
                 return false;
             buf_reset(&src->pending);
         }
     }
-    if (going_away(src) && src->skipping) {
+    if (going_away(src) && src->skipping && !paused(src)) {
         /* The rest of a line cut at max_line_bytes, thrown away as it was
          * read and settled by its newline -- which a file going away will
          * never have. Settled here, with whatever the fragments below leave
@@ -1186,7 +1209,7 @@ bool tailer_flush(tailer *t, source *src)
          * byte (see emit_entry), so a restart re-reads the record whole.
          * Emitting them here would ship a truncated head now and the closing
          * fragment as a second record after the restart. */
-        if (!going_away(src))
+        if (!going_away(src) || paused(src))
             break;
         /* The file is going away with an unterminated entry in it. Emitting
          * what we have loses less than discarding it. It ends where its own
@@ -1230,6 +1253,18 @@ bool tailer_flush(tailer *t, source *src)
         if (!settle_discarded(src, src->settle_owed))
             return false;
         src->settle_owed = 0;
+    }
+    if (paused(src)) {
+        /* Let go of only now: until the group above was handed over, the
+         * fragments were what kept its acknowledgement from carrying the
+         * position past them. */
+        buf_reset(&src->pending);
+        src->skipping = false;
+        for (int pi = 0; pi < 2; pi++) {
+            src->partial_active[pi]    = false;
+            src->partial_truncated[pi] = false;
+            buf_reset(&src->partial[pi]);
+        }
     }
     return true;
 }

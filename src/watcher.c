@@ -127,13 +127,19 @@ struct watcher {
      * full. It has more to give the moment those records are released. */
     bool        blocked;
     bool        initial_scan_done;
-    bool        open_limit_warned;
+    /* Said once while it lasts: at the file limit, and with the table of
+     * files waiting on metadata full. Each is said again once a scan has met
+     * none of it -- the condition ended, and its coming back is news. */
+    bool        limit_warned;
+    bool        deferred_full_warned;
     bool        open_error_warned; /* an open() failure that is not a rotation race */
     bool        self_warned;
     uint32_t    scan_filtered;
     uint32_t    scan_unrouted;
     uint32_t    scan_collect_off;
     uint32_t    scan_deferred;
+    uint32_t    scan_limit_hits;
+    uint32_t    scan_deferred_full;
     loop_timer *scan_timer;
     /* Armed for the soonest time a pass is owed that no event announces --
      * see arm_due() -- and not armed at all while there is none. */
@@ -545,6 +551,11 @@ static uint64_t initial_offset(watcher *w, const struct stat *st, uint64_t birth
         log_info("watcher: reading %s again: the rules can deliver from it now, starting at its "
                  "end (%llu)",
                  path, (unsigned long long)st->st_size);
+        /* Where the lift found it is where it starts, followed now or not:
+         * written in place of the mark, a later look -- or start -- meets
+         * the position, and not the mark that would start it at its end as
+         * of then, past everything written in between. */
+        checkpoint_place(w->cp, st->st_dev, st->st_ino, birth, (uint64_t)st->st_size, path);
         return (uint64_t)st->st_size;
     }
 
@@ -582,19 +593,29 @@ static void warn_if_unidentified(const source *src)
         log_warn("source: cannot derive pod identity from %s", src->path);
 }
 
-/* A file a rule stopped, closed and waiting only on what it sent before the
- * stop, met again by a scan. If the rules can deliver from it again, what is
- * written from now on is wanted: where the file ends now is where its reading
- * resumes once the source has let go, not wherever it ends by then -- which
- * would skip everything written in between, all of a sink outage's worth. If
- * they stop it again first, it stays stopped. */
+static void checkpoint_stopped(watcher *w, source *src);
+
+/* Whether the rules discard everything from this container. */
+static bool discarded(const watcher *w, const pod_identity *pod)
+{
+    return (w->cfg.routes_nowhere && w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, pod)) ||
+           (w->cfg.accept && w->cfg.accept(w->cfg.accept_ud, pod) == FILTER_SUPPRESS);
+}
+
+/* A file a rule stopped, still delivering what it read before the stop, met
+ * again by a scan. If the rules can deliver from it again, what is written
+ * from now on is wanted: where the file ends now is where its reading resumes
+ * once the source has let go, not wherever it ends by then -- which would
+ * skip everything written in between, all of a sink outage's worth. If they
+ * stop it again first, it stays stopped. Either way the positions file says
+ * so at once (see checkpoint_stopped()). */
 static void note_lift(watcher *w, source *src, const struct stat *st)
 {
-    bool stopped =
-        (w->cfg.routes_nowhere && w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &src->pod)) ||
-        (w->cfg.accept && w->cfg.accept(w->cfg.accept_ud, &src->pod) == FILTER_SUPPRESS);
-    if (stopped) {
-        src->revive = false;
+    if (discarded(w, &src->pod)) {
+        if (src->revive) {
+            src->revive = false;
+            checkpoint_stopped(w, src);
+        }
         return;
     }
     if (src->revive)
@@ -604,6 +625,151 @@ static void note_lift(watcher *w, source *src, const struct stat *st)
     log_info("watcher: the rules can deliver from %s again: reading it from %llu once what it "
              "sent before the stop is acknowledged",
              src->path, (unsigned long long)src->revive_at);
+    checkpoint_stopped(w, src);
+}
+
+static void adopt_identity_of_the_log_it_was(source *src, const char *path);
+
+/* Opens a file a scan found and starts a source on it at `offset`, pushed
+ * and watched; one found under a rotated name, `rotated`, with the identity
+ * of the log it was. Nullptr when it cannot be: a rotation between the
+ * scan's stat and the open, no memory, or an open that failed -- *failed is
+ * then set unless the file was simply gone, which is the rotation race. */
+static source *start_source(watcher *w, const char *path, const struct stat *st, uint64_t offset,
+                            bool recorded, bool rotated, bool *failed)
+{
+    *failed = false;
+    int fd  = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        /* ENOENT is the ordinary rotation race between the scan and here, as
+         * it is in adopt_rotated. The rest is said once per run of failures:
+         * a descriptor limit reached with hundreds of container logs is one
+         * warning per file per scan, which spends the log rate limit on the
+         * symptom instead of the diagnosis. */
+        if (errno != ENOENT) {
+            if (!w->open_error_warned) {
+                w->open_error_warned = true;
+                log_warn("watcher: cannot open %s: %s (said once until one opens)", path,
+                         strerror(errno));
+            }
+            metric_inc(w->m.open_errors);
+            *failed = true;
+        }
+        return nullptr;
+    }
+    w->open_error_warned = false;
+
+    /* A rotation between the scan's stat and this open puts the successor
+     * file behind the descriptor: a source labelled with one inode reading
+     * another, from an offset that belongs to the first -- and the next scan
+     * adopting the successor a second time. The next scan finds what is here
+     * now; this one steps back. */
+    struct stat opened;
+    if (fstat(fd, &opened) != 0 || opened.st_dev != st->st_dev || opened.st_ino != st->st_ino) {
+        close(fd);
+        return nullptr;
+    }
+
+    source *src = source_new(path, st->st_dev, st->st_ino, w->cfg.inflight_per_file);
+    if (!src) {
+        close(fd);
+        return nullptr;
+    }
+    src->fd       = fd;
+    src->seen     = true;
+    src->birth_ns = file_birth_ns(fd);
+    if (rotated)
+        adopt_identity_of_the_log_it_was(src, path);
+    warn_if_unidentified(src);
+
+    deferred_remove(w, st->st_dev, st->st_ino);
+    source_seek(src, offset);
+    tailer_resume(src, recorded);
+
+    if (!push_source(w, src)) {
+        source_release(src);
+        return nullptr;
+    }
+
+    src->wd = add_file_watch(w, src);
+    metric_inc(w->m.files_discovered);
+    return src;
+}
+
+/* Says once that the file limit holds files back, until a scan meets none
+ * it does. */
+static void note_limit(watcher *w, const char *path)
+{
+    metric_inc(w->m.limit_hits);
+    w->scan_limit_hits++;
+    if (!w->limit_warned) {
+        log_warn("watcher: at the %u file limit, not tracking %s (and others)",
+                 w->cfg.max_open_files, path);
+        w->limit_warned = true;
+    }
+}
+
+/* A file whose entry is a stop that still owes (checkpoint_owed): read from
+ * it before the rules stopped it, in a run before this one or in this one
+ * before the source that read it let go, and never acknowledged. That much
+ * is read again, whatever the rules now say of the file, and nothing past
+ * it; and what is read is routed like any record read again after a
+ * restart, by the routes in force -- a collection switched off holds none of
+ * it back, a route that discards the container discards it, counted. Then
+ * the file is what the rules make it: marked, or read on from where they let
+ * it go on. A rotated file has no lift of its own to find: nothing is
+ * written to it, and what it holds past the stop was written while the stop
+ * was in force. */
+static void adopt_owing(watcher *w, const char *path, const struct stat *st, uint64_t birth,
+                        checkpoint_owed owed, bool rotated)
+{
+    uint64_t size = (uint64_t)st->st_size;
+    /* Shorter than the stop: what is there of what it owed is all there is
+     * -- the tail of a file a machine going down never wrote out. */
+    if (owed.until > size)
+        owed.until = size;
+    if (owed.resume > size)
+        owed.resume = size;
+    if (!rotated) {
+        pod_identity id = { 0 };
+        source_parse_path(path, &id);
+        bool stopped = discarded(w, &id);
+        pod_identity_free(&id);
+        if (stopped) {
+            owed.resume = 0;
+        } else if (!owed.resume) {
+            owed.resume = size;
+            log_info("watcher: the rules can deliver from %s again: delivering what it owed from "
+                     "before they stopped it, then reading it from %llu",
+                     path, (unsigned long long)size);
+        }
+    }
+    /* What the rules decided is on disk before anything is read under it,
+     * and a stop that turns out to owe nothing is what it comes to. */
+    checkpoint_stop(w->cp, st->st_dev, st->st_ino, birth, path, &owed);
+    if (owed.from >= owed.until)
+        return; /* the next look adopts it from its position, or not at all */
+
+    if (w->count >= w->cfg.max_open_files) {
+        note_limit(w, path);
+        return;
+    }
+    bool    failed;
+    source *src = start_source(w, path, st, owed.from, true, rotated, &failed);
+    if (!src)
+        return;
+    src->forget_position = true;
+    src->stop_at         = owed.until;
+    src->revive          = owed.resume != 0;
+    src->revive_at       = owed.resume;
+    if (rotated) {
+        src->retired       = true;
+        src->maybe_more    = true;
+        src->idle_since_ms = now_mono_ms();
+    }
+    log_info("watcher: reading %llu byte(s) of %s again: read before the rules stopped it, and "
+             "not acknowledged",
+             (unsigned long long)(owed.until - owed.from), path);
 }
 
 static void adopt_file(watcher *w, const char *path, const struct stat *st)
@@ -622,7 +788,7 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
 
     if (existing) {
         existing->seen = true;
-        if (existing->forget_position && existing->fd < 0)
+        if (existing->forget_position)
             note_lift(w, existing, st);
         /* A retired source whose inode reappeared at a live path is simply
          * still in use (the same file was seen again after a transient miss).
@@ -690,6 +856,19 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         pod_identity_free(&id);
     }
 
+    /* A stop that still owes is read again before anything else is decided
+     * -- once the rules can be asked, as for any file, so that what is read
+     * is routed with what the pod's metadata says. Until then it waits, its
+     * stop standing where a position would. */
+    checkpoint_owed owed;
+    if (checkpoint_owes(w->cp, st->st_dev, st->st_ino, birth, path, false, &owed)) {
+        if (verdict == FILTER_UNKNOWN)
+            w->scan_deferred++;
+        else
+            adopt_owing(w, path, st, birth, owed, false);
+        return;
+    }
+
     if (unroutable || verdict == FILTER_SUPPRESS) {
         if (unroutable)
             w->scan_unrouted++;
@@ -726,6 +905,14 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     if (verdict == FILTER_REJECT) {
         w->scan_filtered++;
         deferred_remove(w, st->st_dev, st->st_ino);
+        /* Turned away at a node's first start, the file starts where that
+         * start would have started it once the filter lets it in: past what
+         * was on the node before the agent (start_position: end), and not
+         * past what was written since. Without the position held here a
+         * later look would take it for a file that appeared after the first
+         * start, and read it from its first byte. */
+        if (!w->initial_scan_done && w->cfg.start_at_end && !checkpoint_existed(w->cp))
+            hold_start(w, st, birth, (uint64_t)st->st_size, path);
         log_debug("watcher: %s excluded by a filter", path);
         return;
     }
@@ -738,11 +925,19 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     bool      recorded = false;
     if (pending && pending->decided) {
         /* Nothing from before this moment was wanted, so nothing from before
-         * this moment is read. */
+         * this moment is read -- and everything from it is, whenever the
+         * file can be followed: a look that cannot open it now, at the file
+         * limit say, or a start that comes before one that can, starts it
+         * here and not at its end as of then. */
         offset = (uint64_t)st->st_size;
         log_info("watcher: reading %s again: the rules can deliver from it now, starting at its "
                  "end (%llu)",
                  path, (unsigned long long)offset);
+        pending->decided  = false;
+        pending->offset   = offset;
+        pending->recorded = false;
+        pending->seen     = true;
+        checkpoint_place(w->cp, st->st_dev, st->st_ino, birth, offset, path);
     } else if (pending) {
         offset   = pending->offset;
         recorded = pending->recorded;
@@ -753,11 +948,8 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     if (verdict == FILTER_UNKNOWN) {
         w->scan_deferred++;
         if (pending) {
-            /* A decided entry stays decided: its offset is the meaningless
-             * placeholder 0, and downgrading it here would turn the eventual
-             * accept into a replay from byte 0 of everything the decision
-             * suppressed. Revival at the file's end is the accept path's
-             * job, whenever it comes. */
+            /* Where it is to start is already its own: what it was when it
+             * was first seen, or where the rules let it go on (above). */
             pending->seen = true;
         } else if (deferred_add(w, st->st_dev, st->st_ino, path, offset, recorded, false)) {
             log_debug("watcher: %s waiting on pod metadata before being tailed", path);
@@ -767,8 +959,9 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
             hold_start(w, st, birth, offset, path);
         } else {
             hold_start(w, st, birth, offset, path);
-            if (!w->open_limit_warned) {
-                w->open_limit_warned = true;
+            w->scan_deferred_full++;
+            if (!w->deferred_full_warned) {
+                w->deferred_full_warned = true;
                 log_warn("watcher: too many files awaiting pod metadata, ignoring %s (and others)",
                          path);
             }
@@ -777,68 +970,18 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     }
 
     if (w->count >= w->cfg.max_open_files) {
-        metric_inc(w->m.limit_hits);
         hold_start(w, st, birth, offset, path);
-        if (!w->open_limit_warned) {
-            log_warn("watcher: at the %u file limit, not tracking %s (and others)",
-                     w->cfg.max_open_files, path);
-            w->open_limit_warned = true;
-        }
+        note_limit(w, path);
         return;
     }
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) {
-        /* ENOENT is the ordinary rotation race between the scan and here, as
-         * it is in adopt_rotated. The rest is said once per run of failures:
-         * a descriptor limit reached with hundreds of container logs is one
-         * warning per file per scan, which spends the log rate limit on the
-         * symptom instead of the diagnosis. */
-        if (errno != ENOENT) {
-            if (!w->open_error_warned) {
-                w->open_error_warned = true;
-                log_warn("watcher: cannot open %s: %s (said once until one opens)", path,
-                         strerror(errno));
-            }
-            metric_inc(w->m.open_errors);
-            hold_start(w, st, birth, offset, path);
-        }
-        return;
-    }
-    w->open_error_warned = false;
-
-    /* A rotation between the scan's stat and this open puts the successor
-     * file behind the descriptor: a source labelled with one inode reading
-     * another, from an offset that belongs to the first -- and the next scan
-     * adopting the successor a second time. The next scan finds what is here
-     * now; this one steps back. */
-    struct stat opened;
-    if (fstat(fd, &opened) != 0 || opened.st_dev != st->st_dev || opened.st_ino != st->st_ino) {
-        close(fd);
-        return;
-    }
-
-    source *src = source_new(path, st->st_dev, st->st_ino, w->cfg.inflight_per_file);
+    bool    failed;
+    source *src = start_source(w, path, st, offset, recorded, false, &failed);
     if (!src) {
-        close(fd);
+        if (failed)
+            hold_start(w, st, birth, offset, path);
         return;
     }
-    src->fd       = fd;
-    src->seen     = true;
-    src->birth_ns = file_birth_ns(fd);
-    warn_if_unidentified(src);
-
-    deferred_remove(w, st->st_dev, st->st_ino);
-    source_seek(src, offset);
-    tailer_resume(src, recorded);
-
-    if (!push_source(w, src)) {
-        source_release(src);
-        return;
-    }
-
-    src->wd = add_file_watch(w, src);
-    metric_inc(w->m.files_discovered);
     char who[SOURCE_DESCRIBE_MAX];
     log_debug("watcher: tailing %s from offset %llu (%s)", source_describe(src, who, sizeof who),
               (unsigned long long)offset, path);
@@ -945,6 +1088,23 @@ static bool is_rotated_log(const char *name)
  * purpose and stays thrown away. */
 static uint64_t rotation_stamp(const char *path);
 
+/* What the rules make of a rotated file's container now, asked with the
+ * name of the log it was: *unroutable when they discard all of it, and
+ * otherwise what the input filter says. */
+static filter_result rotated_verdict(watcher *w, const char *path, bool *unroutable)
+{
+    char         base[PATH_MAX];
+    pod_identity id = { 0 };
+    if (unrotated_name(path, base, sizeof(base)))
+        source_parse_path(base, &id);
+    *unroutable = w->cfg.routes_nowhere && w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &id);
+    filter_result verdict = FILTER_ACCEPT;
+    if (!*unroutable && w->cfg.accept)
+        verdict = w->cfg.accept(w->cfg.accept_ud, &id);
+    pod_identity_free(&id);
+    return verdict;
+}
+
 static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
 {
     source *held = find_source(w, st->st_dev, st->st_ino, nullptr);
@@ -958,6 +1118,17 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
     }
 
     uint64_t birth = path_birth_ns(path);
+
+    /* A stop that still owes: what was read before the rules stopped it is
+     * read again, as for a live file -- and as for one, once the rules can
+     * be asked. */
+    checkpoint_owed owed;
+    if (checkpoint_owes(w->cp, st->st_dev, st->st_ino, birth, path, true, &owed)) {
+        bool unroutable;
+        if (rotated_verdict(w, path, &unroutable) != FILTER_UNKNOWN)
+            adopt_owing(w, path, st, birth, owed, true);
+        return;
+    }
 
     /* A mark stands where a position would: nothing in this file is owed. */
     if (checkpoint_skipped_rotated(w->cp, st->st_dev, st->st_ino, birth, path))
@@ -999,16 +1170,8 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
     if (offset >= (uint64_t)st->st_size)
         return; /* nothing owed; the collector drops the position with the file */
 
-    char         base[PATH_MAX];
-    pod_identity id = { 0 };
-    if (unrotated_name(path, base, sizeof(base)))
-        source_parse_path(base, &id);
-    bool unroutable =
-        w->cfg.routes_nowhere && w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &id);
-    filter_result verdict = FILTER_ACCEPT;
-    if (!unroutable && w->cfg.accept)
-        verdict = w->cfg.accept(w->cfg.accept_ud, &id);
-    pod_identity_free(&id);
+    bool          unroutable;
+    filter_result verdict = rotated_verdict(w, path, &unroutable);
     if (unroutable || verdict == FILTER_SUPPRESS) {
         checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
         return;
@@ -1022,7 +1185,7 @@ static void adopt_rotated(watcher *w, const char *path, const struct stat *st)
                  path);
 
     if (w->count >= w->cfg.max_open_files) {
-        metric_inc(w->m.limit_hits);
+        note_limit(w, path);
         return;
     }
 
@@ -1369,6 +1532,32 @@ static void scan_pod_dir(watcher *w, const char *dir)
     closedir(d);
 }
 
+/* A rule now discards everything from a file being read: it stops where
+ * the reading has got to. What was read before is on its way, and owed until
+ * a sink has it -- on disk as a stop at once, so that a restart in between
+ * reads that much again, and nothing the rule was there to stop. */
+static void stop_by_rule(watcher *w, source *src)
+{
+    src->retired         = true;
+    src->excluded        = true;
+    src->forget_position = true;
+    src->stop_at         = src->read_offset;
+    src->revive          = false;
+    src->idle_since_ms   = now_mono_ms();
+    checkpoint_stopped(w, src);
+}
+
+/* A decision a restart has to find on disk -- a file stopped by the rules,
+ * or let go on with again -- is written at once rather than at the next
+ * interval: a restart in between would read the file under the decision
+ * before it, and lose what that one did not want or replay what it threw
+ * away. Decisions are rare, and a scan that makes many writes once. */
+static void flush_decisions(watcher *w)
+{
+    if (checkpoint_urgent(w->cp))
+        (void)checkpoint_flush(w->cp); /* a failure counts itself and says why */
+}
+
 void watcher_scan(watcher *w)
 {
     metric_inc(w->m.scans);
@@ -1377,12 +1566,14 @@ void watcher_scan(watcher *w)
         w->sources[i]->seen = false;
     for (uint32_t i = 0; i < w->deferred_count; i++)
         w->deferred_files[i].seen = false;
-    w->scan_filtered    = 0;
-    w->scan_unrouted    = 0;
-    w->scan_collect_off = 0;
-    w->scan_deferred    = 0;
-    w->scan_incomplete  = false;
-    w->scan_failed_all  = false;
+    w->scan_filtered      = 0;
+    w->scan_unrouted      = 0;
+    w->scan_collect_off   = 0;
+    w->scan_deferred      = 0;
+    w->scan_limit_hits    = 0;
+    w->scan_deferred_full = 0;
+    w->scan_incomplete    = false;
+    w->scan_failed_all    = false;
     for (unsigned i = 0; i < w->scan_failed_dirs; i++)
         free(w->scan_failed_dir[i]);
     w->scan_failed_dirs = 0;
@@ -1427,11 +1618,20 @@ void watcher_scan(watcher *w)
     /* A filter can start saying no about a file we are already reading: a pod
      * annotation is edited, or the pod cache finally learns about it. Retire
      * it rather than pretend the rule only applies to new files -- it drains
-     * what it already has and then closes. */
+     * what it already has and then closes.
+     *
+     * Asked of every file still being read: the live ones this scan found,
+     * and the rotated ones being read to their end, which are as much the
+     * container's -- read on, they would ship what the rule is there to
+     * stop, and a restart, asking the rules before it drains them, would
+     * not. Not of a file already stopped, nor of one delivering what a stop
+     * owed (it stops where that ends; note_lift() hears the rules for it),
+     * nor of one the scan could not see. */
     if (w->cfg.accept || w->cfg.routes_nowhere) {
         for (uint32_t i = 0; i < w->count; i++) {
             source *src = w->sources[i];
-            if (!src->seen || src->retired)
+            if (src->excluded || src->forget_position || src->fd < 0 ||
+                (!src->seen && !src->retired))
                 continue;
 
             /* The same two questions as at discovery, and for the same reason
@@ -1443,10 +1643,7 @@ void watcher_scan(watcher *w)
                 w->cfg.routes_nowhere(w->cfg.routes_nowhere_ud, &src->pod)) {
                 log_info("watcher: every record from %s is discarded by the rules, stopping it",
                          src->path);
-                src->retired         = true;
-                src->excluded        = true;
-                src->forget_position = true;
-                src->idle_since_ms   = now_mono_ms();
+                stop_by_rule(w, src);
                 metric_inc(w->m.retired_unrouted);
                 continue;
             }
@@ -1457,10 +1654,7 @@ void watcher_scan(watcher *w)
                 log_info("watcher: collection for %s is turned off by the app configuration, "
                          "stopping it",
                          src->path);
-                src->retired         = true;
-                src->excluded        = true;
-                src->forget_position = true;
-                src->idle_since_ms   = now_mono_ms();
+                stop_by_rule(w, src);
                 metric_inc(w->m.retired_collect);
                 continue;
             }
@@ -1480,6 +1674,12 @@ void watcher_scan(watcher *w)
         deferred_sweep(w);
 
     order_containers(w);
+
+    if (!w->scan_limit_hits)
+        w->limit_warned = false;
+    if (!w->scan_deferred_full)
+        w->deferred_full_warned = false;
+    flush_decisions(w);
 
     w->initial_scan_done = true;
     metric_set(w->m.files_open, w->count);
@@ -1711,13 +1911,13 @@ static void arm_due(watcher *w, uint64_t now)
  * minute in its position file and rewrites and fsyncs all of it on every
  * flush. The link count tells them apart while the descriptor is still open.
  *
- * A decided stop takes its position with it, as a skip mark. A filter
- * exclusion keeps it, because the file is still there and a lifted filter
- * resumes it. */
+ * A decided stop takes its position with it, as a skip mark, once it owes
+ * nothing (checkpoint_stopped()). A filter exclusion keeps it, because the
+ * file is still there and a lifted filter resumes it. */
 static void checkpoint_source(watcher *w, source *src)
 {
-    if (src->forget_position && source_inflight(src) == 0) {
-        checkpoint_skip(w->cp, src->dev, src->ino, src->birth_ns, src->path);
+    if (src->forget_position) {
+        checkpoint_stopped(w, src);
     } else if (src->retired && !src->excluded) {
         /* Kept even when it is drained, at the end it was drained to. The
          * entry used to be dropped here, on the grounds that a position with
@@ -1742,12 +1942,38 @@ static void checkpoint_source(watcher *w, source *src)
         checkpoint_update(w->cp, src);
     }
 }
+
+/* What a file the rules stopped leaves on disk. While anything read before
+ * the stop is not acknowledged -- in flight, still in the reader's hands, or
+ * not yet read again after a restart -- a stop: from the position up to
+ * where the reading stopped is owed, and where the reading goes on if the
+ * rules have let it. Once nothing is, where it goes on, or a mark when it
+ * does not. */
+static void checkpoint_stopped(watcher *w, source *src)
+{
+    bool done = src->fd < 0 && !tailer_has_buffered(src) && source_inflight(src) == 0;
+    checkpoint_owed owed = {
+        .from   = done ? src->stop_at : src->safe_offset,
+        .until  = src->stop_at,
+        .resume = src->revive ? src->revive_at : 0,
+    };
+    checkpoint_stop(w->cp, src->dev, src->ino, src->birth_ns, src->path, &owed);
+}
+
 static void reap(watcher *w)
 {
     uint64_t now = now_mono_ms();
 
     for (uint32_t i = 0; i < w->count;) {
         source *src = w->sources[i];
+
+        /* Delivering what a stop owed, and read to where the stop was: it
+         * stops there, as it did then. */
+        if (src->forget_position && !src->excluded && src->read_offset >= src->stop_at) {
+            src->retired       = true;
+            src->excluded      = true;
+            src->idle_since_ms = now;
+        }
 
         /* A retired file drained to its end has no next entry: the line that
          * would close its open multiline group starts the successor file
@@ -1824,13 +2050,10 @@ static void reap(watcher *w)
                 /* The rules can deliver from it again, and have since
                  * before its last records were acknowledged: reading
                  * resumes where the file ended when that was seen. */
-                if (!checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
-                                                src->revive_at))
-                    checkpoint_hold(w->cp, src->dev, src->ino, src->birth_ns, src->revive_at,
-                                    src->path);
+                checkpoint_stopped(w, src);
                 deferred_remove(w, src->dev, src->ino);
             } else if (src->forget_position) {
-                checkpoint_skip(w->cp, src->dev, src->ino, src->birth_ns, src->path);
+                checkpoint_stopped(w, src);
                 /* The decided marker outlives the source, so revival starts
                  * at the file's end however the scans happen to fall around
                  * this removal. It outlives the process too, as the mark just
@@ -1950,6 +2173,7 @@ bool watcher_work(void *ud)
     if (w->count > 0)
         w->cursor = ((first != UINT32_MAX ? first : w->cursor) + 1) % w->count;
     reap(w);
+    flush_decisions(w);
 
     /* The files that wait for the one their container wrote before them, as
      * this pass leaves those. One whose wait has ended since it was passed

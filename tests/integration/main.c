@@ -10564,25 +10564,37 @@ static unsigned long long position_offset(const char *path)
 /* Whether the position file holds a skip mark for any file: the record that
  * the rules were discarding everything a file could produce, kept so that the
  * next start adopts it at its end instead of replaying it from byte zero. */
-static bool positions_have_mark(const char *path)
+/* Whether the positions file holds an entry spelled with `word`: "skip " for
+ * a mark, "stop " for a stop that still owes. */
+static bool positions_have(const char *path, const char *word)
 {
     it_lines l     = it_read_lines(path);
     bool     found = false;
     for (size_t i = 1; i < l.count; i++) /* line 0 is the magic */
-        if (strncmp(l.line[i], "skip ", 5) == 0)
+        if (strncmp(l.line[i], word, strlen(word)) == 0)
             found = true;
     it_free_lines(&l);
     return found;
 }
 
-static bool wait_for_mark(const char *path, int timeout_ms)
+static bool positions_have_mark(const char *path)
+{
+    return positions_have(path, "skip ");
+}
+
+static bool wait_for_entry(const char *path, const char *word, int timeout_ms)
 {
     for (int waited = 0; waited < timeout_ms; waited += 50) {
-        if (positions_have_mark(path))
+        if (positions_have(path, word))
             return true;
         it_sleep_ms(50);
     }
     return false;
+}
+
+static bool wait_for_mark(const char *path, int timeout_ms)
+{
+    return wait_for_entry(path, "skip ", timeout_ms);
 }
 
 /* Positions reach disk while the agent runs, not only when it stops: a kill
@@ -17499,6 +17511,120 @@ static void scenario_logconfig_collect_off_stops_reading(void)
 
     env_stop(&e);
     unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* The agent for collect_off_keeps_what_was_in_flight: subscribed, everything
+ * to one Loki sink at `port`, and positions written once a minute -- so
+ * that only a decision written at once is on disk at a kill. */
+static void collect_off_loki_config(env *e, int fan, int port)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "checkpoint:\n"
+               "  interval: 1m\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 2s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 2\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               fan, port);
+}
+
+/* Collection switched off for a container whose lines are still on their
+ * way to a destination that is down, and the agent killed before it is
+ * back: the next start sends those lines -- switching collection off stops
+ * the file, not what was read from it before -- and none of what the
+ * container wrote while collection was off. The stop is on disk the moment
+ * it is decided; the next checkpoint is a minute away. */
+static void scenario_collect_off_keeps_what_was_in_flight(void)
+{
+    env e;
+    env_init(&e);
+    moving_stubs m;
+    moving_stubs_start(&m, &e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s",
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":[]}")) {
+        it_stub_stop(&m.old_dest);
+        it_stub_stop(&m.new_dest);
+        env_done(&e);
+        return;
+    }
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    collect_off_loki_config(&e, ce.fan, m.old_port);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    append_numbered(log, "line", 1, 4);
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 8000));
+
+    it_stub_set_logconfigs(&ce.api,
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"51\"},\"items\":["
+                           "{\"metadata\":{\"uid\":\"lc-off\",\"namespace\":\"prod\","
+                           "\"name\":\"default\",\"resourceVersion\":\"52\",\"generation\":1},"
+                           "\"spec\":{\"collect\":{\"exclude\":[\"app\"]}}}]}");
+    it_stub_set_logconfig_watch(&ce.api,
+                                "{\"type\":\"ADDED\",\"object\":"
+                                "{\"metadata\":{\"uid\":\"lc-off\",\"namespace\":\"prod\","
+                                "\"name\":\"default\",\"resourceVersion\":\"52\",\"generation\":1},"
+                                "\"spec\":{\"collect\":{\"exclude\":[\"app\"]}}}}\n");
+    CHECK(it_wait_metric(e.port, "logagent_files_retired_collect_total", 1, 10000));
+    CHECK(wait_for_entry(e.positions, "stop ", 3000));
+    append_numbered(log, "off", 1, 3);
+    it_sleep_ms(700); /* two scans: nothing reads them */
+    it_kill(&e.proc);
+
+    /* Back, collection still off for the container, and the destination
+     * up. */
+    collect_off_loki_config(&e, ce.fan, m.new_port);
+    env_start_config(&e);
+    char *kept = wait_taken(&m, 4, 12000);
+    CHECK(kept != nullptr);
+    if (kept) {
+        for (int i = 1; i <= 4; i++) {
+            char want[16];
+            snprintf(want, sizeof(want), "line-%d", i);
+            CHECK(times_in(kept, want) >= 1);
+        }
+        free(kept);
+    }
+
+    /* And then the file is stopped as it was: a mark, and nothing of what
+     * was written while collection was off, or since. */
+    CHECK(wait_for_mark(e.positions, 6000));
+    append_numbered(log, "later", 1, 2);
+    it_sleep_ms(1200);
+    kept = loki_kept_plain(&m.new_dest);
+    CHECK(kept != nullptr);
+    if (kept) {
+        CHECK_U64(times_in(kept, "off-"), 0);
+        CHECK_U64(times_in(kept, "later-"), 0);
+        free(kept);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&m.old_dest);
+    it_stub_stop(&m.new_dest);
     free(log);
     cp_env_stop(&ce);
     env_done(&e);
@@ -26488,6 +26614,7 @@ int main(int argc, char **argv)
              scenario_logconfig_unknown_sink_left_out);
     test_run("logconfig cleared reverts routing", scenario_logconfig_cleared_reverts);
     test_run("logconfig collect off stops reading", scenario_logconfig_collect_off_stops_reading);
+    test_run("collect off keeps what was in flight", scenario_collect_off_keeps_what_was_in_flight);
     test_run("logconfig collect on re-includes", scenario_logconfig_collect_on_reincludes);
     test_run("logconfig collect defers on labels", scenario_logconfig_collect_defers_on_labels);
     test_run("logconfig collect on still waits for its rules",

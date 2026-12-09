@@ -15,8 +15,9 @@
 #include "util.h"
 
 /* Version 2 carries the file's birth time beside its inode: `dev ino offset
- * birth path`, and `skip dev ino birth path` for a mark. Version 1, without
- * it, is still read, with every birth unknown. */
+ * birth path`, `skip dev ino birth path` for a mark, and `stop dev ino from
+ * until resume birth path` for a stop. Version 1, without it, is still read,
+ * with every birth unknown. */
 #define CHECKPOINT_MAGIC_PREFIX "logagent-positions "
 #define CHECKPOINT_MAGIC        CHECKPOINT_MAGIC_PREFIX "2"
 
@@ -27,13 +28,26 @@
 #define CHECKPOINT_SKIP     "skip "
 static constexpr size_t CHECKPOINT_SKIP_LEN = sizeof(CHECKPOINT_SKIP) - 1;
 
+/* And on the line of a file the rules stopped while it still owed what was
+ * read before (checkpoint_owed). Read by an agent that knows no stops, the
+ * line is malformed and skipped, and that one file is read from its start:
+ * what it owed arrives again with the rest, which is a replay and not a
+ * loss. */
+#define CHECKPOINT_STOP     "stop "
+static constexpr size_t CHECKPOINT_STOP_LEN = sizeof(CHECKPOINT_STOP) - 1;
+
 typedef struct {
     dev_t    dev;
     ino_t    ino;
     uint64_t birth; /* the file's creation time, or 0 for unknown */
-    uint64_t offset;
+    uint64_t offset; /* a position; for a stop, where what it owes begins */
     char    *path;
     bool     skip; /* a mark, not a position: adopt at the end of the file */
+    /* A mark that still owes [offset, until) is a stop, which resumes at
+     * `resume` once that is delivered, or is a mark from then on when it is
+     * 0. See checkpoint_owed. */
+    uint64_t until;
+    uint64_t resume;
 } cp_entry;
 
 struct checkpoint {
@@ -42,6 +56,7 @@ struct checkpoint {
     uint32_t  count;
     uint32_t  cap;
     bool      dirty;
+    bool      urgent;          /* see checkpoint_urgent() */
     bool      existed;         /* a position file was present at startup */
     bool      load_incomplete; /* the file could not be read to its end */
     bool      gc_held;         /* the last collection was not done, and said so */
@@ -101,6 +116,12 @@ static void learn_identity(checkpoint *cp, cp_entry *e, dev_t dev, uint64_t birt
     }
 }
 
+/* A stop that still owes: a mark with what was read before it unsent. */
+static bool owes(const cp_entry *e)
+{
+    return e->skip && e->until > e->offset;
+}
+
 static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset,
                         const char *path, bool skip)
 {
@@ -118,6 +139,8 @@ static cp_entry *insert(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, ui
     e->birth    = birth;
     e->offset   = offset;
     e->skip     = skip;
+    e->until    = 0;
+    e->resume   = 0;
     e->path     = strdup(path);
     if (!e->path)
         return nullptr;
@@ -195,14 +218,23 @@ static void load(checkpoint *cp)
 
     unsigned skipped = 0;
     unsigned marks   = 0;
+    unsigned stops   = 0;
     while (fgets(line, sizeof(line), f)) {
-        unsigned long long dev, ino, off = 0, birth = 0;
+        unsigned long long dev, ino, off = 0, birth = 0, until = 0, resume = 0;
         int                path_pos = 0;
         int                got, want;
-        bool               mark = strncmp(line, CHECKPOINT_SKIP, CHECKPOINT_SKIP_LEN) == 0;
-        char              *rest = line + (mark ? CHECKPOINT_SKIP_LEN : 0);
+        bool               stop =
+            version == 2 && strncmp(line, CHECKPOINT_STOP, CHECKPOINT_STOP_LEN) == 0;
+        bool               mark = stop || strncmp(line, CHECKPOINT_SKIP, CHECKPOINT_SKIP_LEN) == 0;
+        char              *rest = line + (stop   ? CHECKPOINT_STOP_LEN
+                                          : mark ? CHECKPOINT_SKIP_LEN
+                                                 : 0);
 
-        if (version == 1) {
+        if (stop) {
+            want = 6;
+            got  = sscanf(rest, "%llu %llu %llu %llu %llu %llu %n", &dev, &ino, &off, &until,
+                          &resume, &birth, &path_pos);
+        } else if (version == 1) {
             want = mark ? 2 : 3;
             if (mark)
                 got = sscanf(rest, "%llu %llu %n", &dev, &ino, &path_pos);
@@ -228,7 +260,8 @@ static void load(checkpoint *cp)
             skipped++;
             continue;
         }
-        if (!insert(cp, (dev_t)dev, (ino_t)ino, birth, off, path, mark)) {
+        cp_entry *e = insert(cp, (dev_t)dev, (ino_t)ino, birth, off, path, mark);
+        if (!e) {
             /* Out of memory partway through. Every position past this point
              * is lost, and writing what was read back over the file would
              * make that permanent -- each of those files then resumes at
@@ -236,7 +269,11 @@ static void load(checkpoint *cp)
             cp->load_incomplete = true;
             break;
         }
-        if (mark)
+        e->until  = until;
+        e->resume = resume;
+        if (stop)
+            stops++;
+        else if (mark)
             marks++;
     }
     fclose(f);
@@ -248,7 +285,10 @@ static void load(checkpoint *cp)
                   cp->path, cp->count);
     if (skipped)
         log_warn("checkpoint: skipped %u malformed line(s) in %s", skipped, cp->path);
-    if (marks)
+    if (stops)
+        log_info("checkpoint: loaded %u position(s), %u skip mark(s) and %u stop(s) from %s",
+                 cp->count - marks - stops, marks, stops, cp->path);
+    else if (marks)
         log_info("checkpoint: loaded %u position(s) and %u skip mark(s) from %s",
                  cp->count - marks, marks, cp->path);
     else
@@ -378,6 +418,8 @@ void checkpoint_update(checkpoint *cp, const source *src)
          * put this adoption at the file's end, and what it holds now is an
          * ordinary position like any other. */
         e->skip   = false;
+        e->until  = 0;
+        e->resume = 0;
         e->offset = src->safe_offset;
         cp->dirty = true;
         return;
@@ -404,13 +446,15 @@ void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
 
     cp_entry *e = find(cp, dev, ino, birth);
     if (!e) {
-        if (insert(cp, dev, ino, birth, 0, path, true))
-            cp->dirty = true;
+        if (insert(cp, dev, ino, birth, 0, path, true)) {
+            cp->dirty  = true;
+            cp->urgent = true;
+        }
         return;
     }
     learn_identity(cp, e, dev, birth);
 
-    if (e->skip && e->path && strcmp(e->path, path) == 0)
+    if (e->skip && !owes(e) && e->path && strcmp(e->path, path) == 0)
         return; /* already marked, and at this name: nothing to rewrite */
 
     /* The name is part of what a mark is checked against, so it has to be the
@@ -422,8 +466,12 @@ void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
         free(e->path);
         e->path = dup;
     }
+    if (!e->skip || owes(e))
+        cp->urgent = true;
     e->skip   = true;
     e->offset = 0;
+    e->until  = 0;
+    e->resume = 0;
     cp->dirty = true;
 }
 
@@ -431,15 +479,107 @@ bool checkpoint_skipped(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t bir
                         const char *path)
 {
     const cp_entry *e = find(cp, dev, ino, birth);
-    return e && e->skip && e->path && path && strcmp(e->path, path) == 0;
+    return e && e->skip && !owes(e) && e->path && path && strcmp(e->path, path) == 0;
 }
 
 bool checkpoint_skipped_rotated(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                                 const char *path)
 {
     const cp_entry *e = find(cp, dev, ino, birth);
-    return e && e->skip && e->path && path &&
+    return e && e->skip && !owes(e) && e->path && path &&
            (strcmp(e->path, path) == 0 || rotated_from(e->path, path));
+}
+
+void checkpoint_place(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64_t offset,
+                      const char *path)
+{
+    if (!path)
+        return;
+    cp_entry *e = find(cp, dev, ino, birth);
+    if (!e) {
+        if (insert(cp, dev, ino, birth, offset, path, false)) {
+            cp->dirty  = true;
+            cp->urgent = true;
+        }
+        return;
+    }
+    learn_identity(cp, e, dev, birth);
+    if (e->skip) {
+        /* The lift: a decision as much as the mark was, and one a restart
+         * that still found the mark would undo -- reading the file from
+         * wherever it ends then, past everything written in between. */
+        e->skip    = false;
+        e->until   = 0;
+        e->resume  = 0;
+        cp->urgent = true;
+    } else if (e->offset == offset) {
+        return;
+    }
+    e->offset = offset;
+    cp->dirty = true;
+}
+
+void checkpoint_stop(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path,
+                     const checkpoint_owed *owed)
+{
+    if (!path)
+        return;
+    if (owed->until <= owed->from) {
+        /* Owing nothing, it is what it comes to. */
+        if (owed->resume)
+            checkpoint_place(cp, dev, ino, birth, owed->resume, path);
+        else
+            checkpoint_skip(cp, dev, ino, birth, path);
+        return;
+    }
+    cp_entry *e = find(cp, dev, ino, birth);
+    if (!e) {
+        e = insert(cp, dev, ino, birth, owed->from, path, true);
+        if (!e)
+            return;
+        e->until   = owed->until;
+        e->resume  = owed->resume;
+        cp->dirty  = true;
+        cp->urgent = true;
+        return;
+    }
+    learn_identity(cp, e, dev, birth);
+    /* Where what it owes ends and where it goes on are the decision; where
+     * the acknowledgements have got to is a position like any other. */
+    if (!owes(e) || e->until != owed->until || e->resume != owed->resume)
+        cp->urgent = true;
+    else if (e->offset == owed->from && e->path && strcmp(e->path, path) == 0)
+        return;
+    if (!e->path || strcmp(e->path, path) != 0) {
+        /* The name it is checked against, as for a mark. */
+        char *dup = strdup(path);
+        if (dup) {
+            free(e->path);
+            e->path = dup;
+        }
+    }
+    e->skip   = true;
+    e->offset = owed->from;
+    e->until  = owed->until;
+    e->resume = owed->resume;
+    cp->dirty = true;
+}
+
+bool checkpoint_owes(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const char *path,
+                     bool rotated, checkpoint_owed *out)
+{
+    const cp_entry *e = find(cp, dev, ino, birth);
+    if (!e || !owes(e) || !e->path || !path)
+        return false;
+    if (strcmp(e->path, path) != 0 && !(rotated && rotated_from(e->path, path)))
+        return false;
+    *out = (checkpoint_owed){ .from = e->offset, .until = e->until, .resume = e->resume };
+    return true;
+}
+
+bool checkpoint_urgent(const checkpoint *cp)
+{
+    return cp->urgent;
 }
 
 /* Where an entry's inode went when its path stopped pointing at it: the same
@@ -644,6 +784,7 @@ int checkpoint_fsync_parent(const char *path)
 
 int checkpoint_flush(checkpoint *cp)
 {
+    cp->urgent = false;
     if (!cp->dirty)
         return 0;
     /* What was loaded is not what the file holds, so writing it out would
@@ -676,7 +817,12 @@ int checkpoint_flush(checkpoint *cp)
     for (uint32_t i = 0; rc == 0 && i < cp->count; i++) {
         const cp_entry *e = &cp->entries[i];
         int             n;
-        if (e->skip)
+        if (owes(e))
+            n = fprintf(f, CHECKPOINT_STOP "%llu %llu %llu %llu %llu %llu %s\n",
+                        (unsigned long long)e->dev, (unsigned long long)e->ino,
+                        (unsigned long long)e->offset, (unsigned long long)e->until,
+                        (unsigned long long)e->resume, (unsigned long long)e->birth, e->path);
+        else if (e->skip)
             n = fprintf(f, CHECKPOINT_SKIP "%llu %llu %llu %s\n", (unsigned long long)e->dev,
                         (unsigned long long)e->ino, (unsigned long long)e->birth, e->path);
         else
