@@ -1559,7 +1559,10 @@ static unsigned long long voluntary_switches(pid_t pid);
  * comes round on a clock while nothing is joined, rotating or being asked
  * for. The group below is closed by its own timeout -- which is the timer
  * that runs because it is owed -- and then the agent sleeps until the
- * checkpoint, five seconds on, or a write, a scrape, a probe. */
+ * checkpoint or a write, a scrape, a probe. The checkpoint is a minute out
+ * here: the one after the group's acknowledgement writes the positions, and
+ * that write's waits on the disk are half a dozen switches of their own, at
+ * a moment set by when the agent started rather than by anything idle. */
 static void scenario_an_idle_agent_sleeps(void)
 {
     env e;
@@ -1592,8 +1595,7 @@ static void scenario_an_idle_agent_sleeps(void)
         it_sleep_ms(3000);
         unsigned long long after = voluntary_switches(e.proc.pid);
         CHECK(after >= before);
-        /* A clock at 250ms and a sampler at a second were fifteen. The
-         * checkpoint may fall in the window. */
+        /* A clock at 250ms and a sampler at a second were fifteen. */
         if (after - before > 3)
             test_failf(__FILE__, __LINE__, "an idle agent was woken %llu times in 3s",
                        after - before);
@@ -1617,6 +1619,7 @@ static void scenario_multiline_over_cri_partials(void)
                "  start_position: beginning\n"
                "parse:\n"
                "  multiline: { default: indented, flush_timeout: 300ms }\n"
+               "checkpoint: { interval: 60s }\n"
                "sinks:\n"
                "  - { name: file, type: stdout, path: %s }\n"
                "routes:\n"
@@ -2247,19 +2250,23 @@ static void write_lines(const char *log, int n, const char *msg)
 /* The same lines in one write, for a load that has to arrive as one while
  * the agent is reading. Line by line, the writer is this harness, slowed by
  * a sanitizer and the rest of the suite beside it, and the agent keeps up
- * with what trickles in on fewer lanes than the load would need. */
+ * with what trickles in on fewer lanes than the load would need. And for a
+ * scenario that counts the requests its lines make: written one by one, a
+ * pause in the writer longer than the batch timeout ships them in two. */
 static void write_lines_stamped(const char *log, const char *ts, int n, const char *msg)
 {
-    char line[256];
-    int  len = snprintf(line, sizeof(line), "%s stdout F %s\n", ts, msg);
-    CHECK(len > 0 && (size_t)len < sizeof(line));
+    int len = snprintf(nullptr, 0, "%s stdout F %s\n", ts, msg);
+    CHECK(len > 0 && n > 0);
+    if (len <= 0 || n <= 0)
+        return;
     size_t size = (size_t)len * (size_t)n;
-    char  *all  = malloc(size);
+    char  *all  = malloc(size + 1);
     CHECK(all != nullptr);
     if (!all)
         return;
-    for (int i = 0; i < n; i++)
-        memcpy(all + (size_t)i * (size_t)len, line, (size_t)len);
+    snprintf(all, (size_t)len + 1, "%s stdout F %s\n", ts, msg);
+    for (int i = 1; i < n; i++)
+        memcpy(all + (size_t)i * (size_t)len, all, (size_t)len);
     CHECK(it_append(log, all, size) == 0);
     free(all);
 }
@@ -2394,7 +2401,7 @@ static void scenario_loki_interim_response(void)
     loki_config(&e, port, "");
     env_start_config(&e);
 
-    write_lines(log, 5, "delivered once through the interim response");
+    write_lines_at_once(log, 5, "delivered once through the interim response");
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 5, 8000));
 
@@ -7660,7 +7667,7 @@ static void scenario_gcp_partial_success_counts_refusals(void)
     gcp_config(&e, &g, "");
     env_start_config(&e);
 
-    write_lines(log, 4, "two of these will be refused");
+    write_lines_at_once(log, 4, "two of these will be refused");
 
     /* Two delivered, two lost -- and the batch is still released, because a
      * refused entry would only be refused again. */
@@ -7699,7 +7706,7 @@ static void scenario_gcp_partial_success_under_a_400(void)
     gcp_config(&e, &g, "");
     env_start_config(&e);
 
-    write_lines(log, 4, "two of these will be refused");
+    write_lines_at_once(log, 4, "two of these will be refused");
 
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 2, 10000));
     unsigned long long sent = 0;
@@ -7734,7 +7741,7 @@ static void scenario_gcp_partial_success_under_a_403(void)
     gcp_config(&e, &g, "");
     env_start_config(&e);
 
-    write_lines(log, 4, "two of these will be refused");
+    write_lines_at_once(log, 4, "two of these will be refused");
 
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 2, 10000));
     unsigned long long sent = 0;
@@ -7779,7 +7786,7 @@ static void scenario_gcp_counts_a_long_list_of_refusals(void)
 
     /* Written before the agent starts, so that they are one batch. */
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    write_lines(log, SENT, "partly refused");
+    write_lines_at_once(log, SENT, "partly refused");
     gcp_config(&e, &g, "    batch_entries: 1000\n");
     env_start_config(&e);
 
@@ -7853,7 +7860,7 @@ static void scenario_gcp_settles_an_answer_too_long_to_read(void)
     gcp_config(&e, &g, "");
     env_start_config(&e);
 
-    write_lines(log, 3, "refused, at length");
+    write_lines_at_once(log, 3, "refused, at length");
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"rejected\"}", 3,
                          10000));
     it_sleep_ms(600);
@@ -7865,14 +7872,14 @@ static void scenario_gcp_settles_an_answer_too_long_to_read(void)
      * sent again, the rest would be written twice. (Said in the counts: a
      * refusal is said in full once a minute, and the minute is the 400's.) */
     it_stub_respond(&g.api, 200);
-    write_lines(log, 3, "taken in part, at length");
+    write_lines_at_once(log, 3, "taken in part, at length");
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"rejected\"}", 6,
                          10000));
     it_sleep_ms(600);
     CHECK(it_stub_requests(&g.api) == 2);
 
     it_stub_reply_bytes(&g.api, 0);
-    write_lines(log, 2, "and after it");
+    write_lines_at_once(log, 2, "and after it");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
 
     env_stop(&e);
@@ -7900,7 +7907,7 @@ static void scenario_loki_settles_an_answer_too_long_to_read(void)
     loki_config(&e, port, "");
     env_start_config(&e);
 
-    write_lines(log, 3, "refused, at length");
+    write_lines_at_once(log, 3, "refused, at length");
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"}",
                          3, 10000));
     it_sleep_ms(600);
@@ -7908,7 +7915,7 @@ static void scenario_loki_settles_an_answer_too_long_to_read(void)
     CHECK(agent_said(&e, "Loki refused", "HTTP 400"));
 
     it_stub_respond(&stub, 200);
-    write_lines(log, 2, "taken, at length");
+    write_lines_at_once(log, 2, "taken, at length");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 10000));
     it_sleep_ms(600);
     CHECK_U64(it_stub_requests(&stub), 2);
@@ -7933,7 +7940,7 @@ static void scenario_es_settles_a_refusal_too_long_to_read(void)
     es_config(&e, port, "    index: logs-k8s\n    batch_timeout: 100ms\n");
     env_start_config(&e);
 
-    write_lines(log, 3, "refused, at length");
+    write_lines_at_once(log, 3, "refused, at length");
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\",reason=\"rejected\"}", 3,
                          15000));
     it_sleep_ms(600);
@@ -18228,7 +18235,7 @@ static void scenario_loki_a_push_called_invalid_is_not_sent_for_ever(void)
     loki_config(&e, port, "");
     env_start_config(&e);
 
-    write_lines(log, 3, "in a push Loki will not have");
+    write_lines_at_once(log, 3, "in a push Loki will not have");
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"}",
                          3, 10000));
     it_sleep_ms(600);
@@ -18236,7 +18243,7 @@ static void scenario_loki_a_push_called_invalid_is_not_sent_for_ever(void)
     CHECK(agent_said(&e, "Loki refused", "normalization for label name"));
 
     it_stub_respond(&stub, 204);
-    write_lines(log, 2, "and after it");
+    write_lines_at_once(log, 2, "and after it");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 10000));
 
     env_stop(&e);
@@ -18523,7 +18530,7 @@ static void scenario_loki_push_ceiling_is_configurable(void)
     static char line[4096];
     memset(line, 'x', sizeof(line) - 1);
     line[sizeof(line) - 1] = '\0';
-    write_lines(log, 1200, line);
+    write_lines_at_once(log, 1200, line);
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1200, 20000));
     CHECK_U64(it_stub_requests(&stub), 1);
@@ -20434,7 +20441,7 @@ static void scenario_otlp_settles_an_answer_too_long_to_read(void)
         otlp_config(&e, port, grpc ? OTLP_DEFAULTS "    transport: grpc\n" : OTLP_DEFAULTS);
         env_start_config(&e);
 
-        write_lines(log, 3, "refused, at length");
+        write_lines_at_once(log, 3, "refused, at length");
         CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\",reason=\"rejected\"}",
                              3, 15000));
         it_sleep_ms(600);
@@ -20447,7 +20454,7 @@ static void scenario_otlp_settles_an_answer_too_long_to_read(void)
             it_stub_grpc_reply(&stub, 0, nullptr, 0);
         else
             it_stub_respond(&stub, 200);
-        write_lines(log, 2, "taken, at length");
+        write_lines_at_once(log, 2, "taken, at length");
         CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 15000));
         it_sleep_ms(600);
         CHECK_U64(it_stub_requests(&stub), 2);
@@ -20491,7 +20498,7 @@ static void scenario_otlp_partial_success(void)
     otlp_config(&e, port, "    batch_timeout: 1s\n    compression: none\n");
     env_start_config(&e);
 
-    write_lines(log, 5, "partly refused");
+    write_lines_at_once(log, 5, "partly refused");
 
     /* Three of five delivered, two dropped, and no second attempt: the
      * specification says a partial success must not be retried. */
@@ -20544,7 +20551,7 @@ static void scenario_otlp_grpc_partial_success(void)
     otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n    compression: none\n");
     env_start_config(&e);
 
-    write_lines(log, 5, "partly refused");
+    write_lines_at_once(log, 5, "partly refused");
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\",reason=\"rejected\"}", 2,
                          15000));
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
@@ -21934,7 +21941,7 @@ static void scenario_grpc_gcp_counts_a_long_list_of_refusals(void)
 
     /* Written before the agent starts, so that they are one batch. */
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    write_lines(log, SENT, "partly refused");
+    write_lines_at_once(log, SENT, "partly refused");
     grpc_gcp_config(&e, &gg, "    batch_entries: 1000\n");
     env_start_config(&e);
 
