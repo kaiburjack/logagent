@@ -20182,11 +20182,14 @@ static const char FORTY_TOO_LARGE[] =
  * refused all over again. Over REST the batch was dropped as refused; over
  * gRPC the proxy's 413, which reads as UNKNOWN, was sent again for as long
  * as the agent ran, and nothing behind it was ever sent. */
-static void gcp_halves_a_request_called_too_large(env *e, it_stub *api)
+static void gcp_halves_a_request_called_too_large(env *e, it_stub *api, unsigned long long limit)
 {
-    /* Forty entries are some ten kilobytes of JSON, and half that of
-     * protobuf. */
-    it_stub_max_body(api, 2500, 413);
+    /* Forty entries are some 7.7 KB of JSON and 5 KB of protobuf, whose
+     * entries are some 125 bytes each. Each limit is well clear of the sizes
+     * the halving passes through -- twenty entries refused, ten taken -- so
+     * that it is two refusals wherever the run: the digits of an insertId,
+     * an inode, an offset, move an entry's size by a few bytes. */
+    it_stub_max_body(api, limit, 413);
     char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines_at_once(log, 40, FORTY_TOO_LARGE);
     env_start_config(e);
@@ -20247,7 +20250,7 @@ static void scenario_gcp_halves_a_request_called_too_large(void)
     gcp_stubs g;
     gcp_stubs_start(&g, &e, 200);
     gcp_config(&e, &g, "");
-    gcp_halves_a_request_called_too_large(&e, &g.api);
+    gcp_halves_a_request_called_too_large(&e, &g.api, 2500);
     gcp_stubs_stop(&g);
     env_done(&e);
 }
@@ -20272,7 +20275,7 @@ static void scenario_grpc_gcp_halves_a_request_called_too_large(void)
     grpc_gcp gg;
     grpc_gcp_start(&gg, &e);
     grpc_gcp_config(&e, &gg, "");
-    gcp_halves_a_request_called_too_large(&e, &gg.api);
+    gcp_halves_a_request_called_too_large(&e, &gg.api, 1500);
     grpc_gcp_stop(&gg);
     env_done(&e);
 }
