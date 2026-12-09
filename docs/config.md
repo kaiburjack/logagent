@@ -2379,7 +2379,10 @@ point in what the apiserver has told them, and an agent that reconnects or resta
 whichever one the Service picks. Each document carries the `resourceVersion` it was built from —
 the remembered one too, on its first line — and one older than the document in force is held
 back and counted in `logagent_cp_client_documents_ignored_total`: a replica behind catches up in
-seconds, and its next document is applied. One that stays behind is a history that went back —
+seconds, and its next document is applied. A deleted ConfigMap leaves an empty document that
+carries one past the last version its replica read: a replica that still holds that version, not
+having seen the deletion yet, does not bring the overrides back, and a ConfigMap made again is
+newer than both. One that stays behind is a history that went back —
 etcd restored from a snapshot without `--bump-revision` — and after five minutes in which every
 document was older, the newest of them is put in force, with a warning.
 

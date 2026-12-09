@@ -1,6 +1,8 @@
 #include "cpstore.h"
 
+#include <inttypes.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,6 +64,9 @@ struct cpstore {
     /* What we hold, and where it came from. */
     buf      text;
     char     rv[CPSTORE_VERSION_BYTES]; /* the object's resourceVersion, "" when never read */
+    /* While it does not exist: one past the last version read of it, which
+     * is what the document saying so is stamped with. "" when none was. */
+    char     gone_rv[CPSTORE_VERSION_BYTES];
     uint32_t generation;
     bool     ready;
     char     err[256];
@@ -210,7 +215,8 @@ static bool adopt(cpstore *s, const char *body, size_t len)
                    (text.len && memcmp(text.s, s->text.p, text.len) != 0);
 
     str_copy(s->rv, sizeof(s->rv), rv);
-    s->ready = true;
+    s->gone_rv[0] = '\0';
+    s->ready      = true;
     note_read(s);
 
     if (!changed)
@@ -251,6 +257,17 @@ static void take_read(cpstore *s, const http_response *r)
          * Only the announcement is conditional. */
         bool announce = s->text.len || !s->ready;
         buf_reset(&s->text);
+        /* Deleted after the last version read of it, and anything of it
+         * that comes later comes after the deletion: one past that version
+         * stamps the document that says it is gone. A replica that has not
+         * read the deletion yet still sends the rules it held, stamped with
+         * that version, and an agent told of the deletion holds them back
+         * as older (docguard.h) -- across its restarts too, since the
+         * version in force is remembered with the document. */
+        char    *end  = nullptr;
+        uint64_t last = s->rv[0] ? strtoull(s->rv, &end, 10) : 0;
+        if (s->rv[0] && end && *end == '\0' && last < UINT64_MAX)
+            snprintf(s->gone_rv, sizeof(s->gone_rv), "%" PRIu64, last + 1);
         s->rv[0] = '\0';
         s->ready = true;
         if (announce) {
@@ -586,6 +603,11 @@ const char *cpstore_key(const cpstore *s)
 const char *cpstore_version(const cpstore *s)
 {
     return s->rv;
+}
+
+const char *cpstore_document_version(const cpstore *s)
+{
+    return s->rv[0] ? s->rv : s->gone_rv;
 }
 
 void cpstore_set_observer(cpstore *s, void (*fn)(void *ud), void *ud)

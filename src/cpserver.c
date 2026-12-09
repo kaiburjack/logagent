@@ -299,7 +299,7 @@ static void on_override_change(void *ud)
     size_t    n  = 0;
     const char *text = cpstore_text(cp->overrides, &n);
 
-    if (!emit_doc(&cp->scratch, "Override", cpstore_version(cp->overrides), text, n)) {
+    if (!emit_doc(&cp->scratch, "Override", cpstore_document_version(cp->overrides), text, n)) {
         /* Nothing resends this. A subscriber that never hears about a change
          * keeps applying the previous rules until it reconnects, which is a
          * fleet split in two by whichever agents happened to be connected. */
@@ -523,9 +523,10 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
     {
         size_t      olen = 0;
         const char *otext = cp->overrides ? cpstore_text(cp->overrides, &olen) : "";
-        bool        built = emit_doc(&cp->scratch, "Override",
-                                         cp->overrides ? cpstore_version(cp->overrides) : nullptr,
-                                         otext, olen);
+        bool        built =
+            emit_doc(&cp->scratch, "Override",
+                     cp->overrides ? cpstore_document_version(cp->overrides) : nullptr, otext,
+                     olen);
         if (built && !doc_fits(cp, "override", olen)) {
             /* Nobody can be sent this one, so hanging up over it would hang
              * up on everybody. The agent goes on with the rules it has. */

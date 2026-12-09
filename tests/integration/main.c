@@ -18124,6 +18124,66 @@ out:
     env_done(&e);
 }
 
+/* The override ConfigMap is deleted. The replica that reads the deletion
+ * says so in a document stamped one past the last version it read, and a
+ * replica that has not read it yet -- still sending the rules at that
+ * version -- is behind: an agent sent to it keeps the deletion, and so does
+ * one that restarts there, from the version it remembered. */
+static void scenario_cp_a_deleted_override_stays_deleted(void)
+{
+    env e;
+    env_init(&e);
+
+    static const char RULE[] = "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n";
+    it_stub           ahead, behind;
+    int               api_ahead = next_port(), api_behind = next_port();
+    replica_api(&e, &ahead, api_ahead, "ahead", RULE, 70, LC_LIST_AT("70", ""));
+    replica_api(&e, &behind, api_behind, "behind", RULE, 70, LC_LIST_AT("70", ""));
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int     fan = next_port();
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    if (cp_start_at(&e, &cp, api_ahead, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    lc_agent_config(&e, fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+
+    it_stub_set_configmap(&ahead, nullptr);
+    CHECK(it_wait_metric_below(e.port, "logagent_overlay_rules", 1, 8000));
+    unsigned long long connects = metric_now(e.port, "logagent_cp_client_connects_total");
+    unsigned long long ignored  = metric_now(e.port, "logagent_cp_client_documents_ignored_total");
+
+    /* The Service sends it to the replica that has not read the deletion. */
+    it_kill(&cp);
+    if (cp_start_at(&e, &cp, api_behind, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_connects_total", connects + 1, 15000));
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_documents_ignored_total", ignored + 1, 8000));
+    CHECK_U64(metric_now(e.port, "logagent_overlay_rules"), 0);
+
+    /* And the agent restarts there. */
+    env_stop(&e);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_documents_ignored_total", 1, 15000));
+    CHECK_U64(metric_now(e.port, "logagent_overlay_rules"), 0);
+
+out:
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&ahead);
+    it_stub_stop(&behind);
+    env_done(&e);
+}
+
 /* The agent for the two below: "alt" is where a rule from the control plane
  * sends a pod's lines and "out" is where the configured catch-all sends the
  * rest. "front", when it is there, is a sink nothing routes to, first in the
@@ -27764,6 +27824,7 @@ int main(int argc, char **argv)
     test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
     test_run("cp: an older document does not roll an agent back",
              scenario_cp_an_older_document_does_not_roll_an_agent_back);
+    test_run("cp: a deleted override stays deleted", scenario_cp_a_deleted_override_stays_deleted);
     test_run("reload keeps an override on its sink", scenario_reload_keeps_an_override_on_its_sink);
     test_run("reload keeps a logconfig rule on its sink",
              scenario_reload_keeps_a_logconfig_rule_on_its_sink);

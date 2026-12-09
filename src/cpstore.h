@@ -118,6 +118,12 @@ const char *cpstore_object(const cpstore *s);
 const char *cpstore_key(const cpstore *s);
 const char *cpstore_version(const cpstore *s);
 
+/* The version the document is stamped with when it is sent: the object's,
+ * or while it does not exist, one past the last version read of it -- the
+ * deletion came after that and before anything later of it. "" when there
+ * is neither: an object this replica has never read. */
+const char *cpstore_document_version(const cpstore *s);
+
 /* Told whenever the document changes, however it changed -- this replica's own
  * write, or the other one's, or a kubectl edit. That is the only fan-out
  * trigger, so all three behave identically. */
