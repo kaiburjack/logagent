@@ -168,6 +168,22 @@ static loop_timer *timer_at(const evloop *l, size_t i)
     return &l->timer_chunk[i / LOOP_TIMER_CHUNK][i % LOOP_TIMER_CHUNK];
 }
 
+size_t loop_timers_held(const evloop *l)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < l->timer_top; i++)
+        n += timer_at(l, i)->used;
+    return n;
+}
+
+size_t loop_fds_watched(const evloop *l)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < l->slot_count; i++)
+        n += l->slots[i].active;
+    return n;
+}
+
 /* The lowest free slot, so that the walks stay as short as the agent's
  * timers are few; past the highest one claimed, the table grows. */
 static loop_timer *timer_claim(evloop *l)

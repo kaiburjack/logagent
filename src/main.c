@@ -209,6 +209,8 @@ struct agent {
     struct {
         metric *uptime;
         metric *rss;
+        metric *loop_timers;
+        metric *loop_fds;
         metric *cpu_ms;
         metric *instructions;
         metric *phase[PHASE_COUNT];
@@ -2069,6 +2071,8 @@ static void sample_gauges(void *ud)
      * difference then wraps to about 584 years of uptime. */
     metric_set(a->m.uptime, (now_mono_ms() - a->start_mono_ms) / 1000u);
     metric_set(a->m.rss, read_rss_bytes());
+    metric_set(a->m.loop_timers, loop_timers_held(a->loop));
+    metric_set(a->m.loop_fds, loop_fds_watched(a->loop));
     metric_set(a->m.cpu_ms, cpustat_cpu_ms());
     for (int p = 0; p < PHASE_COUNT; p++)
         metric_set(a->m.phase[p], phase_ns[p] / 1000000u);
@@ -2365,6 +2369,18 @@ static void register_metrics(agent *a)
     a->m.rss = metrics_series(metrics_define("logagent_resident_memory_bytes", METRIC_GAUGE,
                                              "Resident set size in bytes.", nullptr),
                               nullptr);
+    a->m.loop_timers = metrics_series(
+        metrics_define("logagent_loop_timers", METRIC_GAUGE,
+                       "Timers the event loop holds, armed or not. Steady while nothing "
+                       "changes: every owner that goes gives its timers back.",
+                       nullptr),
+        nullptr);
+    a->m.loop_fds = metrics_series(
+        metrics_define("logagent_loop_fds", METRIC_GAUGE,
+                       "Descriptors the event loop watches: connections, listeners, and its "
+                       "inotify and signal descriptors.",
+                       nullptr),
+        nullptr);
     metric_family *phases = metrics_define(
         "logagent_phase_ms_total", METRIC_COUNTER,
         "Milliseconds the event loop spent in each part of itself. The parts are "

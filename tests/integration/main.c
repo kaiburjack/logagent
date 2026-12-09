@@ -7,6 +7,7 @@
  *   build/itest build/logagent
  */
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <limits.h>
@@ -24,6 +25,7 @@
 #include <unistd.h>
 
 #include "itlib.h"
+#include "cacerts.h"
 #include "grpc.h"
 #include "loop.h"
 #include "lz4_ref.h"
@@ -193,9 +195,9 @@ static const char *g_agent_level = "warn";
 
 /* Starts the agent against the configuration file. Only the settings a
  * scenario cannot know in advance are still passed as flags. */
-static void env_start_config(env *e)
+static void env_start_config_on(env *e, int port)
 {
-    e->port = next_port();
+    e->port = port;
     snprintf(e->addr, sizeof(e->addr), "127.0.0.1:%d", e->port);
 
     char *const argv[] = {
@@ -211,6 +213,12 @@ static void env_start_config(env *e)
         test_failf(__FILE__, __LINE__, "agent did not come up on %s", e->addr);
     else if (!it_port_is_pids(e->port, e->proc.pid))
         test_failf(__FILE__, __LINE__, "%s answers, but not from this agent", e->addr);
+}
+
+/* The same, on a port of its own. */
+static void env_start_config(env *e)
+{
+    env_start_config_on(e, next_port());
 }
 
 static void env_start(env *e, const char *begin)
@@ -6830,6 +6838,637 @@ static void scenario_reload_asks_for_descriptors(void)
     CHECK_U64(failed, 0);
 
     env_stop(&e);
+    env_done(&e);
+}
+
+/* ------------------------------------------------------ reload churn -- */
+
+/* What an agent holds that whatever it lets go of has to give back, read the
+ * way an operator reads it: the agent's own gauges, its descriptors in /proc,
+ * and how many samples a scrape carries. Each is the least of a few
+ * readings: a connection being made or a scrape being answered holds a little
+ * for a moment, and what is held for good is under that. */
+typedef struct {
+    unsigned long long blocks, heap, timers, watched, fds, inotify, series;
+    bool               counted; /* the build publishes its live blocks */
+} holding;
+
+static unsigned long long proc_fd_count(pid_t pid)
+{
+    char dir[64];
+    snprintf(dir, sizeof(dir), "/proc/%d/fd", (int)pid);
+    DIR *d = opendir(dir);
+    if (!d)
+        return 0;
+    unsigned long long n = 0;
+    for (const struct dirent *de; (de = readdir(d)) != nullptr;)
+        n += de->d_name[0] != '.';
+    closedir(d);
+    return n;
+}
+
+/* The inotify watches the process holds: no descriptor each, so nothing
+ * above counts them, and the kernel lists them in fdinfo. */
+static unsigned long long proc_inotify_watches(pid_t pid)
+{
+    char dir[64];
+    snprintf(dir, sizeof(dir), "/proc/%d/fdinfo", (int)pid);
+    DIR *d = opendir(dir);
+    if (!d)
+        return 0;
+    unsigned long long n = 0;
+    for (const struct dirent *de; (de = readdir(d)) != nullptr;) {
+        if (de->d_name[0] == '.')
+            continue;
+        char path[128];
+        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        FILE *f = fopen(path, "re");
+        if (!f)
+            continue;
+        char line[512];
+        while (fgets(line, sizeof(line), f))
+            n += strncmp(line, "inotify wd:", 11) == 0;
+        fclose(f);
+    }
+    closedir(d);
+    return n;
+}
+
+static unsigned long long scrape_samples(int port)
+{
+    char *r = it_http_get(port, "/metrics");
+    if (!r)
+        return 0;
+    unsigned long long n    = 0;
+    const char        *body = strstr(r, "\r\n\r\n");
+    for (const char *p = body ? body + 4 : r; *p;) {
+        const char *nl = strchr(p, '\n');
+        n += *p != '#' && *p != '\n';
+        if (!nl)
+            break;
+        p = nl + 1;
+    }
+    free(r);
+    return n;
+}
+
+static void least(unsigned long long *at, unsigned long long v)
+{
+    if (v < *at)
+        *at = v;
+}
+
+static holding read_holding_at(int port, pid_t pid)
+{
+    holding h = { .blocks  = ULLONG_MAX,
+                  .heap    = ULLONG_MAX,
+                  .timers  = ULLONG_MAX,
+                  .fds     = ULLONG_MAX,
+                  .inotify = ULLONG_MAX,
+                  .series  = ULLONG_MAX };
+    bool watched = false;
+    for (int i = 0; i < 5; i++) {
+        if (i)
+            it_sleep_ms(200);
+        unsigned long long v = 0;
+        if ((h.counted = it_metric(port, "logagent_alloc_blocks_live", &v)))
+            least(&h.blocks, v);
+        if (it_metric(port, "logagent_heap_bytes{state=\"in_use\"}", &v))
+            least(&h.heap, v);
+        if (it_metric(port, "logagent_loop_timers", &v))
+            least(&h.timers, v);
+        /* The most, where the rest are the least: the watcher takes its
+         * inotify descriptor out of the loop for a read interval after a
+         * burst of events, and nothing else the loop watches comes and goes
+         * while the agent is quiet. */
+        if (it_metric(port, "logagent_loop_fds", &v) && (!watched || v > h.watched)) {
+            h.watched = v;
+            watched   = true;
+        }
+        least(&h.fds, proc_fd_count(pid));
+        least(&h.inotify, proc_inotify_watches(pid));
+        least(&h.series, scrape_samples(port));
+    }
+    return h;
+}
+
+/* A churn's readings of what is held: when its warm-up is over, halfway
+ * through the cycles after it, and at the end. LOGAGENT_CHURN_CYCLES runs
+ * it for longer, by hand; LOGAGENT_CHURN_VERBOSE says what is held after
+ * every cycle. */
+typedef struct {
+    const char *what;
+    unsigned    warm, cycles;
+    holding     at[3];
+} churn;
+
+static void churn_init(churn *ch, const char *what, unsigned warm, unsigned cycles)
+{
+    *ch             = (churn){ .what = what, .warm = warm, .cycles = cycles };
+    const char *say = getenv("LOGAGENT_CHURN_CYCLES");
+    if (say && atoi(say) >= (int)warm + 2)
+        ch->cycles = (unsigned)atoi(say);
+}
+
+static unsigned churn_halfway(const churn *ch)
+{
+    return (ch->warm + ch->cycles) / 2;
+}
+
+/* Cycle `c` is over. */
+static void churn_read(churn *ch, unsigned c, int port, pid_t pid)
+{
+    int at = c == ch->warm ? 0 : c == churn_halfway(ch) ? 1 : c == ch->cycles ? 2 : -1;
+    if (at >= 0) {
+        ch->at[at] = read_holding_at(port, pid);
+    } else if (getenv("LOGAGENT_CHURN_VERBOSE")) {
+        holding h = read_holding_at(port, pid);
+        printf("    %s, cycle %u: blocks %llu heap %llu timers %llu watched %llu fds %llu "
+               "inotify %llu series %llu\n",
+               ch->what, c, h.blocks, h.heap, h.timers, h.watched, h.fds, h.inotify, h.series);
+    }
+}
+
+/* What is held at the end against what was held when the warm-up was over:
+ * the same of everything counted one by one -- timers, watched descriptors,
+ * open descriptors, inotify watches -- no more series, and less than a block
+ * every other cycle, where the build counts them. And the heap, where the
+ * allocator says what it holds (glibc; ASan's allocator and musl's say
+ * nothing), up by less than 64 bytes a cycle in one half of the cycles or
+ * the other: a buffer that keeps the most it was ever asked to hold steps up
+ * once, at a moment that depends on how what it reads arrives, and stays
+ * there; a leak climbs in both halves. */
+static void churn_check(const churn *ch)
+{
+    const holding *base = &ch->at[0], *half = &ch->at[1], *last = &ch->at[2];
+    unsigned       halfway = churn_halfway(ch), cycles = ch->cycles - ch->warm;
+    printf("    %s, after %u cycles: blocks %llu -> %llu, heap %llu -> %llu -> %llu, "
+           "timers %llu -> %llu, watched %llu -> %llu, fds %llu -> %llu, inotify %llu -> %llu, "
+           "series %llu -> %llu\n",
+           ch->what, cycles, base->blocks, last->blocks, base->heap, half->heap, last->heap,
+           base->timers, last->timers, base->watched, last->watched, base->fds, last->fds,
+           base->inotify, last->inotify, base->series, last->series);
+    /* Read at all: a reading never taken would compare equal to itself. */
+    CHECK(base->timers != ULLONG_MAX && base->watched != 0 && base->fds != 0 &&
+          base->series != ULLONG_MAX && base->series != 0);
+    CHECK_U64(last->timers, base->timers);
+    CHECK_U64(last->watched, base->watched);
+    CHECK_U64(last->fds, base->fds);
+    CHECK_U64(last->inotify, base->inotify);
+    CHECK(last->series <= base->series);
+    if (base->counted && last->counted)
+        CHECK(last->blocks < base->blocks + cycles / 2);
+    if (base->heap && half->heap && last->heap)
+        CHECK(half->heap < base->heap + 64ull * (halfway - ch->warm) ||
+              last->heap < half->heap + 64ull * (ch->cycles - halfway));
+}
+
+/* glibc's allocator keeps freed chunks of the common sizes in caches of its
+ * own, and its accounting counts them in use: filled a few at a time, they
+ * climb for hundreds of cycles. An agent a churn measures runs with them
+ * off, which leaves the heap a count of what is held. */
+static void env_start_measured(env *e)
+{
+    setenv("GLIBC_TUNABLES", "glibc.malloc.tcache_count=0:glibc.malloc.mxfast=0", 1);
+    env_start_config(e);
+    unsetenv("GLIBC_TUNABLES");
+}
+
+/* Every kind of sink, each against a stub that takes what it is sent. */
+typedef struct {
+    it_stub   loki, es, otlp, grpc;
+    gcp_stubs gcp;
+    int       fan; /* the control plane's address, where nobody answers */
+    int       tls; /* where nobody answers either: the sink builds its TLS
+                      configuration and its trust anchors all the same */
+} churn_stubs;
+
+/* The configuration both kinds share: what a reload cannot change, and a
+ * control plane nobody runs, so that the documents recalled stay in force. */
+#define CHURN_KUBERNETES \
+    "  kubernetes:\n" \
+    "    enabled: true\n" \
+    "    source: control_plane\n" \
+    "    startup_grace: 1s\n" \
+    "    control_plane:\n" \
+    "      endpoint: \"127.0.0.1:%d\"\n"
+
+/* One stdout sink and a route to it, and nothing else said. */
+static void churn_bare(env *e, const churn_stubs *s)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "  skip_unrouted: false\n"
+               "enrich:\n" CHURN_KUBERNETES
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               s->fan, e->out);
+}
+
+/* Everything a configuration can say, nearly: a filter, workload series,
+ * a checkpoint interval and a drain of its own, text and multiline parsing,
+ * redaction, an expression, a queue size, every kind of sink, and one over
+ * TLS that never connects -- removed holding records, it lets them go. */
+static void churn_full(env *e, const churn_stubs *s)
+{
+    env_config(e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "  skip_unrouted: false\n"
+               "  exclude:\n"
+               "    - { pod: quiet-0 }\n"
+               "enrich:\n"
+               "  workload_metrics: true\n" CHURN_KUBERNETES
+               "checkpoint:\n"
+               "  interval: 1s\n"
+               "shutdown:\n"
+               "  drain_timeout: 300ms\n"
+               "buffer:\n"
+               "  max_records: 4096\n"
+               "parse:\n"
+               "  text:\n"
+               "    default: auto\n"
+               "  multiline:\n"
+               "    default: indented\n"
+               "    flush_timeout: 300ms\n"
+               "    rules:\n"
+               "      - { match: { container: worker }, mode: java }\n"
+               "redact:\n"
+               "  keys: [password]\n"
+               "  shapes: [bearer]\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "  - { name: copy, type: stdout, path: \"%s/copy.ndjson\" }\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: logs\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: otlp\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: otlp-grpc\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    transport: grpc\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: tls\n"
+               "    type: loki\n"
+               "    url: \"https://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    ca_file: \"%s/ca.pem\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: { namespace: other, where: \"severity >= error\" }, action: drop }\n"
+               "  - { match: {}, sinks: [out, copy, loki, es, otlp, otlp-grpc, gcp, tls] }\n",
+               s->fan, e->out, e->root, s->loki.port, s->es.port, s->otlp.port, s->grpc.port,
+               s->gcp.api_port, s->gcp.meta_port, s->tls, e->root);
+}
+
+static const char *const CHURN_NET[] = { "loki", "es", "otlp", "otlp-grpc", "gcp" };
+
+/* A reload frees what it replaces and keeps nothing of what it took away:
+ * cycle after cycle of adding every kind of sink with the rest of what a
+ * configuration can say, records through each, and taking it all away
+ * again, with overrides and a LogConfig document in force throughout --
+ * each reload binds both again under the configuration it puts in force.
+ * Each cycle ends with three reloads refused, each its own way: a file
+ * that does not parse, a route to a sink there is not, and a setting only a
+ * restart applies -- what each built before it was refused is let go of.
+ * After a few cycles to warm up, what the agent holds when it is back on one
+ * sink is what it held the first time it was: the allocations it has live,
+ * the heap they and libc's own take, the timers and descriptors its loop
+ * holds, its open descriptors and inotify watches, the series a scrape
+ * carries. A leak of one of anything per cycle is a number that climbs
+ * here. LOGAGENT_CHURN_CYCLES runs it longer. */
+static void scenario_reloads_give_back_what_they_take(void)
+{
+    env e;
+    env_init(&e);
+    churn_stubs s = { .fan = next_port(), .tls = next_port() };
+    char        dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/lokistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&s.loki, next_port(), dir, 204));
+    snprintf(dir, sizeof(dir), "%s/esstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&s.es, next_port(), dir, 200));
+    it_stub_set_reply(&s.es, "{\"took\":3,\"errors\":false}");
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&s.otlp, next_port(), dir, 200));
+    snprintf(dir, sizeof(dir), "%s/grpcstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&s.grpc, next_port(), dir, 200, IT_STUB_GRPC));
+    gcp_stubs_start(&s.gcp, &e, 200);
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/ca.pem", e.root);
+    CHECK(it_write_file(path, LOGAGENT_GOOGLE_CA_PEM) == 0);
+    snprintf(path, sizeof(path), "%s.overrides", e.positions);
+    CHECK(it_write_file(path, "overrides:\n"
+                              "  - match: {pod: noisy-0}\n"
+                              "    action: drop\n") == 0);
+    snprintf(path, sizeof(path), "%s.logconfig", e.positions);
+    CHECK(it_write_file(path, "version: 1\n"
+                              "routes:\n"
+                              "  - origin: prod/api\n"
+                              "    priority: 40\n"
+                              "    match: {namespace: prod, pod: api-0}\n"
+                              "    sinks: [out]\n"
+                              "collect:\n"
+                              "  - origin: prod/api\n"
+                              "    match: {namespace: prod, container: sidecar}\n"
+                              "    collect: false\n"
+                              "multiline:\n"
+                              "  - origin: prod/api\n"
+                              "    match: {namespace: prod, pod: api-0}\n"
+                              "    mode: java\n"
+                              "text:\n"
+                              "  - origin: prod/api\n"
+                              "    match: {namespace: prod, container: gw}\n"
+                              "    mode: istio\n") == 0);
+
+    char *web   = it_make_container_dir(e.root, "prod", "web-0", UID_A, "app", "0.log");
+    char *api   = it_make_container_dir(e.root, "prod", "api-0", UID_B, "app", "0.log");
+    char *noisy = it_make_container_dir(e.root, "prod", "noisy-0", UID_C, "app", "0.log");
+    char *quiet = it_make_container_dir(e.root, "prod", "quiet-0", UID_D, "app", "0.log");
+
+    churn ch;
+    churn_init(&ch, "reloads", 4, 12);
+
+    churn_bare(&e, &s);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_measured(&e);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules", 1, 8000));
+
+    static const char LINE[] = "{\"level\":\"info\",\"msg\":\"churn\",\"password\":\"hunter2\","
+                               "\"auth\":\"Bearer abc.def.ghi\"}";
+    unsigned reloads = 0;
+    bool     ok      = true;
+    for (unsigned c = 1; c <= ch.cycles && ok; c++) {
+        churn_full(&e, &s);
+        it_signal(&e.proc, SIGHUP);
+        ok = it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}",
+                            ++reloads, 8000);
+        write_lines(web, 4, LINE);
+        write_lines(api, 2, LINE);
+        write_lines(noisy, 2, LINE);
+        write_lines(quiet, 2, LINE);
+        for (size_t k = 0; k < _Countof(CHURN_NET) && ok; k++) {
+            char name[96];
+            snprintf(name, sizeof(name), "logagent_sink_sent_total{sink=\"%s\"}", CHURN_NET[k]);
+            ok = it_wait_metric(e.port, name, 4ull * c, 15000);
+            if (!ok)
+                test_failf(__FILE__, __LINE__, "cycle %u: %s took fewer than %u", c,
+                           CHURN_NET[k], 4 * c);
+        }
+
+        churn_bare(&e, &s);
+        it_signal(&e.proc, SIGHUP);
+        ok = ok && it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}",
+                                  ++reloads, 8000);
+        write_lines(web, 4, LINE);
+        ok = ok && it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 8ull * c,
+                                  15000);
+        CHECK(ok);
+
+        /* Refused three ways; the file in force stays the bare one. */
+        for (int r = 0; r < 3 && ok; r++) {
+            if (r == 0)
+                env_config(&e, "sinks:\n  - { name: out, type: stdout\n");
+            else if (r == 1)
+                env_config(&e,
+                           "input:\n  start_position: beginning\n  skip_unrouted: false\n"
+                           "enrich:\n" CHURN_KUBERNETES
+                           "sinks:\n  - { name: out, type: stdout, path: \"%s\" }\n"
+                           "routes:\n  - { match: {}, sinks: [nowhere] }\n",
+                           s.fan, e.out);
+            else
+                env_config(&e,
+                           "input:\n  start_position: beginning\n  skip_unrouted: true\n"
+                           "enrich:\n" CHURN_KUBERNETES
+                           "sinks:\n  - { name: out, type: stdout, path: \"%s\" }\n"
+                           "routes:\n  - { match: {}, sinks: [out] }\n",
+                           s.fan, e.out);
+            it_signal(&e.proc, SIGHUP);
+            ok = it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"rejected\"}",
+                                3ull * (c - 1) + (unsigned)r + 1, 8000);
+            if (!ok)
+                test_failf(__FILE__, __LINE__, "cycle %u: refused reload %d was not refused", c, r);
+        }
+        churn_read(&ch, c, e.port, e.proc.pid);
+    }
+    if (ok)
+        churn_check(&ch);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&s.loki);
+    it_stub_stop(&s.es);
+    it_stub_stop(&s.otlp);
+    it_stub_stop(&s.grpc);
+    gcp_stubs_stop(&s.gcp);
+    free(web);
+    free(api);
+    free(noisy);
+    free(quiet);
+    env_done(&e);
+}
+
+/* Pods that come and go give back what they took. A pod appears and logs;
+ * its log is rotated as the kubelet rotates it, renamed aside with a new
+ * one in its place; its container restarts into a log of its own; and the
+ * pod goes, its directory with it. A new pod every cycle, beside one that
+ * stays: once each pod's files are let go, what the agent holds is what it
+ * held before -- descriptors, inotify watches, its loop's timers and
+ * watches, its allocations and heap, its series. */
+static void scenario_pods_that_come_and_go(void)
+{
+    env e;
+    env_init(&e);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "  rotated_linger: 200ms\n"
+               "checkpoint:\n"
+               "  interval: 200ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    char *steady = it_make_container_dir(e.root, "prod", "steady-0", UID_A, "app", "0.log");
+    write_lines(steady, 2, "steady");
+    env_start_measured(&e);
+    CHECK(expect_lines(&e, 2, 8000));
+
+    churn ch;
+    churn_init(&ch, "pods", 4, 12);
+    size_t sent = 2;
+    bool   ok   = true;
+    for (unsigned c = 1; c <= ch.cycles && ok; c++) {
+        char pod[32], uid[48];
+        snprintf(pod, sizeof(pod), "job-%u", c);
+        snprintf(uid, sizeof(uid), "6f708192-a3b4-c5d6-e7f8-%012u", c);
+        char *log = it_make_container_dir(e.root, "prod", pod, uid, "app", "0.log");
+        write_lines(log, 3, "first");
+        ok = expect_lines(&e, sent += 3, 8000);
+
+        char rotated[PATH_MAX];
+        snprintf(rotated, sizeof(rotated), "%s.20260821-1200%02u", log, c % 100);
+        CHECK(rename(log, rotated) == 0);
+        write_lines(log, 3, "after the rotation");
+        ok = ok && expect_lines(&e, sent += 3, 8000);
+
+        /* The container restarts, into a log beside the first. */
+        char restarted[PATH_MAX];
+        snprintf(restarted, sizeof(restarted), "%.*s/1.log", (int)(strrchr(log, '/') - log), log);
+        write_lines(restarted, 3, "restarted");
+        ok = ok && expect_lines(&e, sent += 3, 8000);
+
+        /* And the pod goes, everything of it. */
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s/pods/prod_%s_%s", e.root, pod, uid);
+        it_rmtree(dir);
+        ok = ok && it_wait_metric_below(e.port, "logagent_files_open", 2, 8000);
+        free(log);
+        CHECK(ok);
+        churn_read(&ch, c, e.port, e.proc.pid);
+    }
+    if (ok)
+        churn_check(&ch);
+
+    env_stop(&e);
+    free(steady);
+    env_done(&e);
+}
+
+/* Destinations that fail and come back give back what they took. Every kind
+ * of sink, its destination refusing a push, then hanging up on one, then
+ * taking it: what was held through the retries is delivered, and once it
+ * is, what the agent holds is what it held before -- however many
+ * connections were made, cut and made again, and retries waited out. */
+static void scenario_destinations_that_fail_and_come_back(void)
+{
+    env e;
+    env_init(&e);
+    churn_stubs s = { 0 };
+    char        dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/lokistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&s.loki, next_port(), dir, 204));
+    snprintf(dir, sizeof(dir), "%s/esstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&s.es, next_port(), dir, 200));
+    it_stub_set_reply(&s.es, "{\"took\":3,\"errors\":false}");
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&s.otlp, next_port(), dir, 200));
+    snprintf(dir, sizeof(dir), "%s/grpcstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&s.grpc, next_port(), dir, 200, IT_STUB_GRPC));
+    gcp_stubs_start(&s.gcp, &e, 200);
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 300ms\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: logs\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: otlp\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: otlp-grpc\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    transport: grpc\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki, es, otlp, otlp-grpc, gcp] }\n",
+               s.loki.port, s.es.port, s.otlp.port, s.grpc.port, s.gcp.api_port, s.gcp.meta_port);
+    char *log = it_make_container_dir(e.root, "prod", "web-0", UID_A, "app", "0.log");
+    env_start_measured(&e);
+
+    static const char *const name[] = { "loki", "es", "otlp", "otlp-grpc", "gcp" };
+    it_stub *const http[] = { &s.loki, &s.es, &s.otlp, &s.gcp.api };
+    static const int took[] = { 204, 200, 200, 200 };
+    churn ch;
+    churn_init(&ch, "destinations", 4, 12);
+    bool               ok                     = true;
+    unsigned long long errors[_Countof(name)] = { 0 };
+    for (unsigned c = 1; c <= ch.cycles && ok; c++) {
+        /* Refused, then hung up on: each a retry, each a connection to make
+         * again. */
+        for (int how = 0; how < 2 && ok; how++) {
+            for (size_t k = 0; k < _Countof(http); k++)
+                it_stub_respond(http[k], how == 0 ? 503 : IT_STUB_RESET);
+            it_stub_grpc_reply(&s.grpc, 14 /* UNAVAILABLE */, nullptr, 0);
+            if (how == 0)
+                write_lines(log, 3, "held through an outage");
+            for (size_t k = 0; k < _Countof(name) && ok; k++) {
+                char metric[96];
+                snprintf(metric, sizeof(metric), "logagent_sink_errors_total{sink=\"%s\"}",
+                         name[k]);
+                ok = it_wait_metric(e.port, metric, errors[k] + 1, 15000);
+                if (!ok)
+                    test_failf(__FILE__, __LINE__, "cycle %u: %s saw no failure", c, name[k]);
+                (void)it_metric(e.port, metric, &errors[k]);
+            }
+        }
+        for (size_t k = 0; k < _Countof(http); k++)
+            it_stub_respond(http[k], took[k]);
+        it_stub_grpc_reply(&s.grpc, 0, nullptr, 0);
+        for (size_t k = 0; k < _Countof(name) && ok; k++) {
+            char metric[96];
+            snprintf(metric, sizeof(metric), "logagent_sink_sent_total{sink=\"%s\"}", name[k]);
+            ok = it_wait_metric(e.port, metric, 3ull * c, 20000);
+            if (!ok)
+                test_failf(__FILE__, __LINE__, "cycle %u: %s did not deliver", c, name[k]);
+        }
+        CHECK(ok);
+        churn_read(&ch, c, e.port, e.proc.pid);
+    }
+    if (ok)
+        churn_check(&ch);
+
+    env_stop(&e);
+    it_stub_stop(&s.loki);
+    it_stub_stop(&s.es);
+    it_stub_stop(&s.otlp);
+    it_stub_stop(&s.grpc);
+    gcp_stubs_stop(&s.gcp);
+    free(log);
     env_done(&e);
 }
 
@@ -17258,6 +17897,112 @@ static void lc_agent_config(env *e, int fan, const char *other)
     "\"resourceVersion\":\"61\",\"generation\":1},"                                                \
     "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},\"routes\":[" routes "]}}"
 
+/* The control plane gives back what it takes, and so does the agent it
+ * keeps sending documents. Every cycle an agent comes, is sent its
+ * snapshot, and goes -- killed as a node that vanishes is, or stopped as
+ * one that drains; the overrides are saved through the page, a rule and
+ * then none; and a LogConfig is created and deleted again. Each document
+ * is in force on the agent that stays before the next is made. Once the
+ * visitor has gone, the control plane holds what it held before -- its
+ * subscribers, connections, timers, allocations, heap and series -- and so
+ * does the agent that stayed. */
+static void scenario_control_plane_churn(void)
+{
+    env e;
+    env_init(&e);
+    cp_env ce = { 0 };
+    setenv("GLIBC_TUNABLES", "glibc.malloc.tcache_count=0:glibc.malloc.mxfast=0", 1);
+    bool up = cp_env_start_full(&e, &ce, nullptr, "1s", LC_LIST_AT("100", ""));
+    unsetenv("GLIBC_TUNABLES");
+    if (!up) {
+        env_done(&e);
+        return;
+    }
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    lc_agent_config(&e, ce.fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_measured(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+    CHECK(it_wait_metric(ce.tel, "logagent_cp_subscribers", 1, 8000));
+
+    churn on_cp, on_agent;
+    churn_init(&on_cp, "control plane", 3, 8);
+    churn_init(&on_agent, "agent", 3, on_cp.cycles);
+    int  visits = next_port(); /* one visitor at a time, so one port for them all */
+    bool ok     = true;
+    for (unsigned c = 1; c <= on_cp.cycles && ok; c++) {
+        env  v;
+        char v_other[PATH_MAX];
+        env_init(&v);
+        snprintf(v_other, sizeof(v_other), "%s/other.ndjson", v.root);
+        lc_agent_config(&v, ce.fan, v_other);
+        env_start_config_on(&v, visits);
+        ok = it_wait_metric(v.port, "logagent_cp_client_synced", 1, 8000) &&
+             it_wait_metric(ce.tel, "logagent_cp_subscribers", 2, 8000);
+        if (c % 2)
+            it_kill(&v.proc);
+        else
+            env_stop(&v);
+        env_done(&v);
+        ok = ok && it_wait_metric_below(ce.tel, "logagent_cp_subscribers", 2, 8000);
+        if (!ok)
+            test_failf(__FILE__, __LINE__, "cycle %u: the visitor did not come and go", c);
+
+        for (int say = 0; say < 2 && ok; say++) {
+            int   status = 0;
+            char *resp   = it_http_send(ce.ui, "PUT", "/api/overrides",
+                                        say == 0 ? "overrides:\n"
+                                                     "  - match: {pod: noisy-0}\n"
+                                                     "    action: drop\n"
+                                                   : "",
+                                        &status);
+            free(resp);
+            ok = status == 200 &&
+                 (say == 0 ? it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000)
+                           : it_wait_metric_below(e.port, "logagent_overlay_rules", 1, 8000));
+            if (!ok)
+                test_failf(__FILE__, __LINE__, "cycle %u: overrides %s: %d", c,
+                           say == 0 ? "saved" : "cleared", status);
+        }
+
+        for (int say = 0; say < 2 && ok; say++) {
+            char rv[16], item[512], list[640];
+            snprintf(rv, sizeof(rv), "%u", 100 + 2 * c + (unsigned)say);
+            snprintf(item, sizeof(item),
+                     "{\"metadata\":{\"uid\":\"lc-%u\",\"namespace\":\"prod\",\"name\":"
+                     "\"api\",\"resourceVersion\":\"%s\",\"generation\":1},"
+                     "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"checkout\"}},"
+                     "\"routes\":[{\"sinks\":[\"alt\"]}]}}",
+                     c, rv);
+            snprintf(list, sizeof(list),
+                     "{\"kind\":\"LogConfigList\",\"metadata\":{\"resourceVersion\":\"%s\"},"
+                     "\"items\":[%s]}",
+                     rv, say == 0 ? item : "");
+            it_stub_set_logconfigs(&ce.api, list);
+            ok = say == 0 ? it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}",
+                                           1, 8000)
+                          : it_wait_metric_below(
+                                e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000);
+            if (!ok)
+                test_failf(__FILE__, __LINE__, "cycle %u: the LogConfig was not %s", c,
+                           say == 0 ? "taken up" : "let go of");
+        }
+        CHECK(ok);
+        churn_read(&on_cp, c, ce.tel, ce.cp.pid);
+        churn_read(&on_agent, c, e.port, e.proc.pid);
+    }
+    if (ok) {
+        churn_check(&on_cp);
+        churn_check(&on_agent);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 /* An apiserver stub for one control-plane replica: the pods, the override
  * ConfigMap and the LogConfigs it has read, at the versions given. */
 static void replica_api(env *e, it_stub *api, int port, const char *name, const char *overrides,
@@ -27119,7 +27864,12 @@ int main(int argc, char **argv)
     test_run("no batch warning for a stdout sink", scenario_no_batch_warning_for_stdout);
     test_run("descriptors are asked for", scenario_descriptors_are_asked_for);
     test_run("reload asks for descriptors", scenario_reload_asks_for_descriptors);
+    test_run("reloads give back what they take", scenario_reloads_give_back_what_they_take);
     test_run("rules that come and go", scenario_rules_that_come_and_go);
+    test_run("pods that come and go", scenario_pods_that_come_and_go);
+    test_run("destinations that fail and come back",
+             scenario_destinations_that_fail_and_come_back);
+    test_run("cp: churn gives back what it takes", scenario_control_plane_churn);
     test_run("silent connections do not keep a probe out",
              scenario_silent_connections_do_not_keep_a_probe_out);
     test_run("lanes opened after a reload", scenario_lanes_opened_after_a_reload);

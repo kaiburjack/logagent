@@ -3616,6 +3616,17 @@ the agent is reading.
 The series of a sink that is gone stay for about five minutes, so that a scrape sees its last
 counts, and are then dropped.
 
+A sink that has left has given back everything it took: its connections, its timers, its
+memory, and after those five minutes its series. So has a reload that was refused, and so has
+a route, a filter or a rule that is gone. However many reloads an agent goes through, it holds
+what the configuration in force needs and nothing more. Where something kept would show:
+`logagent_loop_timers` and `logagent_loop_fds`, the timers and descriptors the event loop
+holds, in every build; and in the glibc image (`Containerfile.glibc`) also
+`logagent_alloc_blocks_live`, the allocations the process has live, and
+`logagent_heap_bytes{state="in_use"}`. In the static image neither says anything: a static link
+hides some of libc's frees from the count of blocks, which is therefore not published, and
+musl's allocator keeps no accounting of its own, so the heap reads zero.
+
 There is no third category. A setting that is neither refused by name nor applied would be a
 setting the agent accepts and ignores, which is the failure mode that costs an afternoon.
 

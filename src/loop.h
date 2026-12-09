@@ -13,6 +13,7 @@
 #ifndef LOGAGENT_LOOP_H
 #define LOGAGENT_LOOP_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct evloop     evloop;
@@ -72,5 +73,11 @@ int loop_run_once(evloop *l, int max_wait_ms);
 /* Monotonic milliseconds, sampled once per iteration. Callbacks should use
  * this instead of calling the clock again. */
 uint64_t loop_now_ms(const evloop *l);
+
+/* The timers held, armed or not, and the descriptors watched: what every
+ * owner that is gone has to have given back. Walks the tables; for a gauge,
+ * not a hot path. */
+size_t loop_timers_held(const evloop *l);
+size_t loop_fds_watched(const evloop *l);
 
 #endif /* LOGAGENT_LOOP_H */

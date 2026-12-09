@@ -307,6 +307,48 @@ static void test_a_running_clock_sleeps_the_wait(void)
     loop_free(l);
 }
 
+static void nothing(void *ud, uint32_t events)
+{
+    (void)ud;
+    (void)events;
+}
+
+/* What is held is counted until it is given back, however it is given
+ * back: a one-shot timer by firing, an owned one by being cancelled, a
+ * descriptor by being taken out. */
+static void test_what_is_held_is_counted(void)
+{
+    evloop *l = loop_new();
+    CHECK(l != nullptr);
+    if (!l)
+        return;
+    size_t timers = loop_timers_held(l), fds = loop_fds_watched(l);
+
+    loop_timer *once   = loop_timer_add(l, 10, 0, nullptr, nullptr);
+    loop_timer *every  = loop_timer_add(l, 10, 10, nullptr, nullptr);
+    loop_timer *owned  = loop_timer_new(l, nullptr, nullptr);
+    CHECK(once != nullptr && every != nullptr && owned != nullptr);
+    CHECK_U64(loop_timers_held(l), timers + 3);
+    run_for(l, 50); /* the one-shot fires and is given back */
+    CHECK_U64(loop_timers_held(l), timers + 2);
+    loop_timer_cancel(l, every);
+    loop_timer_cancel(l, owned);
+    CHECK_U64(loop_timers_held(l), timers);
+
+    int p[2];
+    CHECK(pipe2(p, O_CLOEXEC | O_NONBLOCK) == 0);
+    CHECK(loop_add_fd(l, p[0], EPOLLIN, nothing, nullptr) == 0);
+    CHECK(loop_add_fd(l, p[1], EPOLLOUT, nothing, nullptr) == 0);
+    CHECK_U64(loop_fds_watched(l), fds + 2);
+    CHECK(loop_del_fd(l, p[1]) == 0);
+    CHECK_U64(loop_fds_watched(l), fds + 1);
+    CHECK(loop_del_fd(l, p[0]) == 0);
+    CHECK_U64(loop_fds_watched(l), fds);
+    close(p[0]);
+    close(p[1]);
+    loop_free(l);
+}
+
 void suite_loop(void)
 {
     test_run("loop/room-for-every-lane", test_room_for_every_lane);
@@ -316,4 +358,5 @@ void suite_loop(void)
     test_run("loop/a-stopped-clock-moves-by-the-wait", test_a_stopped_clock_moves_by_the_wait);
     test_run("loop/an-unlimited-wait-is-waited", test_an_unlimited_wait_is_waited);
     test_run("loop/a-running-clock-sleeps-the-wait", test_a_running_clock_sleeps_the_wait);
+    test_run("loop/what-is-held-is-counted", test_what_is_held_is_counted);
 }
