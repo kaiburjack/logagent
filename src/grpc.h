@@ -80,6 +80,10 @@ typedef struct {
      * WriteLogEntries, which answers with a message that has no fields. */
     const char *body;
     size_t      body_len;
+    /* The message was longer than max_response_bytes and is not here; the
+     * status, which came after it, is. A caller that reads the message for
+     * part of its verdict -- a partial success -- knows that it could not. */
+    bool        oversize;
 
     /* google.rpc.Status from grpc-status-details-bin, base64-decoded and
      * otherwise untouched: it is protobuf, and reading it is the caller's

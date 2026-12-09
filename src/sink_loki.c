@@ -1248,6 +1248,14 @@ static void loki_done(void *ud, const http_response *r)
     loki_sink *ls  = ud;
     uint64_t   now = now_mono_ms();
 
+    /* An answer too long to read is an answer (http.h), and its status the
+     * verdict: a refusal sent again would be refused again, for ever, with
+     * every file behind it unread, and a success sent again is stored
+     * twice. */
+    http_response heard;
+    char          heard_text[192];
+    r = http_response_heard(r, &heard, heard_text, sizeof(heard_text));
+
     if (r->ok && r->status >= 200 && r->status < 300) {
         metric_add(ls->base.m.sent, ls->send_count);
         metric_inc(ls->m_batches);

@@ -62,6 +62,18 @@ typedef struct {
  * outage. Returns `out`, or a string that outlives the response. */
 const char *http_response_reason(const http_response *r, char *out, size_t cap);
 
+/* An answer too long to read (oversize) taken for the answer it is: ok, with
+ * its status, and for its body the line saying why that is not here -- so a
+ * caller that quotes the body in a log line quotes that. `r` itself for any
+ * other response; otherwise `out`, with its body in `text`, both the
+ * caller's to keep for as long as it uses the result.
+ *
+ * For a caller whose verdict is the status. One whose verdict is in the body
+ * -- a bulk response, a partial success -- asks oversize itself: it has lost
+ * that part of the answer and has to say what it does without it. */
+const http_response *http_response_heard(const http_response *r, http_response *out, char *text,
+                                         size_t cap);
+
 typedef void (*http_done_fn)(void *ud, const http_response *r);
 
 /* Called with each piece of a streaming response body as it arrives, before

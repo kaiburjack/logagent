@@ -355,6 +355,7 @@ static void on_h2_done(void *ud, const h2_response *hr)
     /* The response message, with its frame header removed. An empty body is
      * normal -- WriteLogEntriesResponse has no fields, and a failed call sends
      * no message at all. */
+    r.oversize = hr->oversize;
     if (hr->body_len >= GRPC_PREFIX_LEN) {
         const unsigned char *p   = (const unsigned char *)hr->body;
         uint32_t             len = ((uint32_t)p[1] << 24) | ((uint32_t)p[2] << 16) |

@@ -86,6 +86,12 @@ typedef struct {
     size_t      body_len;
     const char *error; /* why ok is false */
 
+    /* Only with ok: the body was longer than max_response_bytes and is not
+     * here -- body_len is 0 -- while the headers and trailers that came
+     * after it are. For gRPC that is the verdict, which is why the stream
+     * was read to its end rather than reset at the limit. */
+    bool oversize;
+
     /* Headers and trailers together, in arrival order. Trailers come after the
      * response headers, so a duplicated name resolves to the trailer with
      * h2_header_last(). Valid until the next h2_request(). */

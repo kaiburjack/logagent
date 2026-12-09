@@ -1143,6 +1143,18 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
     }
 }
 
+/* A batch the receiver took with an answer too long to read. What is lost is
+ * whether it refused some of it and why; what is known is that it took the
+ * request, and sending it again would store the rest twice. */
+static void settle_unread(otlp_sink *os, const char *how)
+{
+    metric_inc(os->base.m.errors);
+    log_warn("sink %s: the receiver took %u record(s) %s and an answer too long to read; any "
+             "it refused are counted as delivered",
+             os->base.name, os->rec_count, how);
+    metric_add(os->base.m.sent, os->rec_count);
+}
+
 static void batch_delivered(otlp_sink *os, uint64_t now_ms)
 {
     metric_inc(os->m_exports);
@@ -1296,6 +1308,14 @@ static void otlp_http_done(void *ud, const http_response *r)
     otlp_sink *os  = ud;
     uint64_t   now = now_mono_ms();
 
+    /* An answer too long to read is an answer (http.h), and its status the
+     * verdict. What is lost is what it said: of a 2xx, which records, if
+     * any, were refused (settle_unread). */
+    bool          unread = !r->ok && r->oversize;
+    http_response heard;
+    char          heard_text[192];
+    r = http_response_heard(r, &heard, heard_text, sizeof(heard_text));
+
     /* Any 2xx, not just the 200 the specification requires.
      *
      * Loki's own OTLP endpoint answers 204 No Content, and it is not wrong to
@@ -1307,7 +1327,13 @@ static void otlp_http_done(void *ud, const http_response *r)
     if (r->ok && r->status >= 200 && r->status < 300) {
         log_debug("sink %s: the receiver took %u record(s) after %llums", os->base.name,
                   os->rec_count, (unsigned long long)(now - os->sent_at));
-        settle_batch(os, r->body, r->body_len);
+        if (unread) {
+            char how[32];
+            snprintf(how, sizeof(how), "with HTTP %d", r->status);
+            settle_unread(os, how);
+        } else {
+            settle_batch(os, r->body, r->body_len);
+        }
         batch_delivered(os, now);
         return;
     }
@@ -1355,7 +1381,10 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
     if (r->ok && r->code == GRPC_OK) {
         log_debug("sink %s: the receiver took %u record(s) after %llums", os->base.name,
                   os->rec_count, (unsigned long long)(now - os->sent_at));
-        settle_batch(os, r->body, r->body_len);
+        if (r->oversize)
+            settle_unread(os, "over gRPC");
+        else
+            settle_batch(os, r->body, r->body_len);
         batch_delivered(os, now);
         return;
     }

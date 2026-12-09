@@ -159,6 +159,20 @@ static void finish_ok(http_client *hc)
     finish(hc, &r);
 }
 
+const http_response *http_response_heard(const http_response *r, http_response *out, char *text,
+                                         size_t cap)
+{
+    if (r->ok || !r->oversize)
+        return r;
+    snprintf(text, cap, "an answer too long to read (%s)", r->error ? r->error : "unread");
+    *out          = *r;
+    out->ok       = true;
+    out->error    = nullptr;
+    out->body     = text;
+    out->body_len = strlen(text);
+    return out;
+}
+
 const char *http_response_reason(const http_response *r, char *out, size_t cap)
 {
     if (!r->ok)

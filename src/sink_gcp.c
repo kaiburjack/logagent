@@ -2471,10 +2471,13 @@ static void gcp_done(void *ud, const http_response *r)
     }
 
     bool permanent = r->ok && status_is_final(r->status);
-    /* An answer too long to read is still an answer. Its status says the
-     * batch would be refused again, and what it lost is which entries: the
-     * list of them is what made it that long, so it named nearly all. */
-    bool unread = !r->ok && r->oversize && status_is_final(r->status);
+    /* An answer too long to read is still an answer. What it lost is which
+     * entries were refused: the list of them is what made it that long, so
+     * it named nearly all. A final status says the batch would be refused
+     * again; a 2xx, that the request was taken, and sent again the entries
+     * it did take would be written twice. Either way it is settled. */
+    bool unread = !r->ok && r->oversize &&
+                  (status_is_final(r->status) || (r->status >= 200 && r->status < 300));
 
     if (permanent || unread) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);

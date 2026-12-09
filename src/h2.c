@@ -143,12 +143,14 @@ static void finish(h2_client *hc, bool ok, const char *error)
 
     materialize(hc);
 
-    h2_response r = {
+    bool        cut = ok && hc->overflowed;
+    h2_response r   = {
         .ok           = ok,
         .status       = hc->status,
-        .body         = hc->in.len ? hc->in.p : "",
-        .body_len     = hc->in.len,
+        .body         = hc->in.len && !cut ? hc->in.p : "",
+        .body_len     = cut ? 0 : hc->in.len,
         .error        = error,
+        .oversize     = cut,
         .headers      = hc->view,
         .header_count = hc->hdr_count,
     };
@@ -193,10 +195,6 @@ static bool settle_if_closed(h2_client *hc)
     if (hc->phase != HP_ACTIVE)
         return false;
 
-    if (hc->overflowed) {
-        finish_error(hc, "the response exceeded %zu bytes", hc->max_response_bytes);
-        return true;
-    }
     if (hc->close_code != NGHTTP2_NO_ERROR) {
         /* REFUSED_STREAM in particular means the server never looked at it --
          * a GOAWAY landed first -- which is exactly the case the caller may
@@ -275,20 +273,21 @@ static int on_header(nghttp2_session *s, const nghttp2_frame *frame, const uint8
 static int on_data_chunk(nghttp2_session *s, uint8_t flags, int32_t stream_id,
                          const uint8_t *data, size_t len, void *ud)
 {
+    (void)s;
     (void)flags;
     h2_client *hc = ud;
 
     if (stream_id != hc->stream_id)
         return 0;
 
-    if (hc->in.len + len > hc->max_response_bytes) {
-        /* A verdict this large is a server that has misunderstood the request.
-         * Abandon the stream rather than the connection: the session is fine,
-         * and on_stream_close will report the failure. */
-        if (!hc->overflowed) {
-            hc->overflowed = true;
-            nghttp2_submit_rst_stream(s, NGHTTP2_FLAG_NONE, stream_id, NGHTTP2_ENHANCE_YOUR_CALM);
-        }
+    if (hc->overflowed || hc->in.len + len > hc->max_response_bytes) {
+        /* Longer than this client keeps. The rest is let go, not the stream:
+         * what decides a gRPC call is in the trailers behind the message,
+         * and a stream reset here leaves a verdict that was given unheard --
+         * a refusal sent again for ever, an acceptance stored twice. What is
+         * let go is bounded all the same: the deadline counts from the last
+         * byte the server took, not the last it sent. */
+        hc->overflowed = true;
         return 0;
     }
     return buf_append(&hc->in, data, len) == 0 ? 0 : NGHTTP2_ERR_CALLBACK_FAILURE;

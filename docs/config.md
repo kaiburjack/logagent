@@ -828,6 +828,15 @@ fixed by a configuration change or a Secret rotation, and the records should
 still be here after it. Loki itself has no credential to refuse -- a `401`
 from it is a missing tenant header, or whatever sits in front of it saying no.
 
+An answer is judged by its status even when its body is longer than the sink
+reads -- 64 KB, 1 MB for Cloud Logging, 8 MB for Elasticsearch. A `4xx` too
+long to read is still a refusal and a `2xx` still a delivery: sent again,
+the one would be refused for ever and the other stored twice. What is lost
+is only what the body said, such as which records a partial success refused;
+the log line says the answer was too long to read. Elasticsearch holds a
+`2xx` it cannot read, as it holds one it cannot match against the batch: its
+body is the verdict on each document.
+
 `timeout` bounds the server's silence rather than the whole exchange. It
 counts from the last byte the server accepted, so a large batch over a slow
 link is not cut off mid-upload; a server that stops reading, or that takes
@@ -1741,7 +1750,9 @@ success must not be retried — so those records are gone.
 They are counted as dropped, never as sent, and
 `logagent_otlp_records_rejected_total` counts them separately. A rising
 rejection rate is the receiver telling you it will not take what it is being
-given; the message it gave is in the agent's log.
+given; the message it gave is in the agent's log. A partial success too long
+to read (past 64 KB) cannot say how many: the batch is counted as sent, with
+a warning that says so.
 
 #### Sending straight to Loki
 

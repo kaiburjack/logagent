@@ -1039,6 +1039,16 @@ static void es_done(void *ud, const http_response *r)
     es_sink *es  = ud;
     uint64_t now = now_mono_ms();
 
+    /* A refusal too long to read is a refusal (http.h): sent again, it would
+     * be refused again, for ever. A 2xx too long to read is not taken that
+     * way. Its body is the verdict on each document, and one that cannot be
+     * read is held, as one that cannot be matched against the batch is
+     * below. */
+    http_response heard;
+    char          heard_text[192];
+    if (r->status < 200 || r->status >= 300)
+        r = http_response_heard(r, &heard, heard_text, sizeof(heard_text));
+
     if (r->ok && r->status >= 200 && r->status < 300) {
         es_bulk_result out     = { 0 };
         uint32_t       encoded = es->enc_count; /* batch_settled zeroes it */

@@ -7814,13 +7814,88 @@ static void scenario_gcp_settles_an_answer_too_long_to_read(void)
     CHECK(it_stub_requests(&g.api) == 1);
     CHECK(agent_said(&e, "too long to read", "HTTP 400"));
 
-    it_stub_reply_bytes(&g.api, 0);
+    /* And a 200 as long. It took the request; what made the answer that
+     * long is the list of what it refused, so it named nearly all -- and
+     * sent again, the rest would be written twice. (Said in the counts: a
+     * refusal is said in full once a minute, and the minute is the 400's.) */
     it_stub_respond(&g.api, 200);
+    write_lines(log, 3, "taken in part, at length");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"rejected\"}", 6,
+                         10000));
+    it_sleep_ms(600);
+    CHECK(it_stub_requests(&g.api) == 2);
+
+    it_stub_reply_bytes(&g.api, 0);
     write_lines(log, 2, "and after it");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 10000));
 
     env_stop(&e);
     gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+/* The same answer to the other sinks: a status, and a body longer than the
+ * sink reads. A refusal is still a refusal -- sent again, it would be refused
+ * again, for ever, and every file behind it unread -- and a success is still
+ * a success, which sent again is stored twice. Only what the body said is
+ * lost. */
+static void scenario_loki_settles_an_answer_too_long_to_read(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 400));
+    it_stub_reply_bytes(&stub, 96u * 1024);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    write_lines(log, 3, "refused, at length");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"}",
+                         3, 10000));
+    it_sleep_ms(600);
+    CHECK_U64(it_stub_requests(&stub), 1);
+    CHECK(agent_said(&e, "Loki refused", "HTTP 400"));
+
+    it_stub_respond(&stub, 200);
+    write_lines(log, 2, "taken, at length");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 10000));
+    it_sleep_ms(600);
+    CHECK_U64(it_stub_requests(&stub), 2);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_es_settles_a_refusal_too_long_to_read(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = g_next_port++;
+    CHECK(it_stub_start(&stub, port, e.root, 400));
+    it_stub_reply_bytes(&stub, 9u * 1024 * 1024);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, port, "    index: logs-k8s\n    batch_timeout: 100ms\n");
+    env_start_config(&e);
+
+    write_lines(log, 3, "refused, at length");
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\",reason=\"rejected\"}", 3,
+                         15000));
+    it_sleep_ms(600);
+    CHECK_U64(it_stub_requests(&stub), 1);
+    CHECK(agent_said(&e, "Elasticsearch rejected", "HTTP 400"));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
     free(log);
     env_done(&e);
 }
@@ -20283,6 +20358,54 @@ static void scenario_otlp_body_message(void)
 
 /* A partial success is final: the refused records are counted as dropped and
  * the request is not sent again. */
+static void scenario_otlp_settles_an_answer_too_long_to_read(void)
+{
+    for (int grpc = 0; grpc < 2; grpc++) {
+        env e;
+        env_init(&e);
+        it_stub stub;
+        int     port = g_next_port++;
+        char    dir[512];
+        snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+        CHECK(it_mkdirs(dir) == 0);
+        if (grpc) {
+            CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
+            it_stub_grpc_reply(&stub, 3, nullptr, 0); /* INVALID_ARGUMENT */
+        } else {
+            CHECK(it_stub_start(&stub, port, dir, 400));
+        }
+        it_stub_reply_bytes(&stub, 96u * 1024);
+
+        char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+        otlp_config(&e, port, grpc ? OTLP_DEFAULTS "    transport: grpc\n" : OTLP_DEFAULTS);
+        env_start_config(&e);
+
+        write_lines(log, 3, "refused, at length");
+        CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\",reason=\"rejected\"}",
+                             3, 15000));
+        it_sleep_ms(600);
+        CHECK_U64(it_stub_requests(&stub), 1);
+
+        /* Taken: whatever the receiver said about it in all those bytes --
+         * a partial success, perhaps -- the batch is in, and is not sent
+         * twice. */
+        if (grpc)
+            it_stub_grpc_reply(&stub, 0, nullptr, 0);
+        else
+            it_stub_respond(&stub, 200);
+        write_lines(log, 2, "taken, at length");
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2, 15000));
+        it_sleep_ms(600);
+        CHECK_U64(it_stub_requests(&stub), 2);
+        CHECK(agent_said(&e, "too long to read", "2 record"));
+
+        env_stop(&e);
+        it_stub_stop(&stub);
+        free(log);
+        env_done(&e);
+    }
+}
+
 static void scenario_otlp_partial_success(void)
 {
     env e;
@@ -23182,6 +23305,12 @@ int main(int argc, char **argv)
              scenario_gcp_counts_a_long_list_of_refusals);
     test_run("cloud logging settles an answer too long to read",
              scenario_gcp_settles_an_answer_too_long_to_read);
+    test_run("loki settles an answer too long to read",
+             scenario_loki_settles_an_answer_too_long_to_read);
+    test_run("es sink settles a refusal too long to read",
+             scenario_es_settles_a_refusal_too_long_to_read);
+    test_run("otlp settles an answer too long to read",
+             scenario_otlp_settles_an_answer_too_long_to_read);
     test_run("cloud logging writes its numbers digit for digit",
              scenario_gcp_writes_its_numbers_digit_for_digit);
     test_run("cloud logging says once what its entries share",
