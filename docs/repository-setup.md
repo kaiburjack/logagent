@@ -140,7 +140,7 @@ workflow*).
 
 ## 5. GHCR packages
 
-The workflows publish three packages into the owner's namespace. Each starts private; give
+The workflows publish four packages into the owner's namespace. Each starts private; give
 each, in *Packages* → the package → *Package settings*:
 
 - **Change visibility → Public**, so `docker pull`, `helm install` and `cosign verify` work
@@ -158,6 +158,12 @@ The packages:
   untagged and `sha-*` versions older than a few months is fine (keep release tags).
 - `charts/logagent` (`oci://ghcr.io/kaiburjack/charts/logagent`): the first release. No cleanup
   policy: every version is a release.
+- `logagent-signatures`: every push to `main`, beside `logagent`. The cosign signatures of the
+  images and the chart, each under a tag named after the digest it signs (`sha256-<hex>`);
+  `COSIGN_REPOSITORY` names this package (section 8). They have a package of their own because
+  GHCR has no referrers API: in the image's package a signature would be a tag pushed after
+  the image's own, and the package page offers the newest tag as the command to pull. A
+  signature may be cleaned up with the version it signs, not before.
 
 ## 6. Optional: a GitHub App token (release PRs and Dependabot merges)
 
@@ -214,13 +220,13 @@ Merging the release PR triggers the Release workflow on `main`:
    (`checksums.txt.sigstore.json`), attests build provenance for every file in it, and uploads
    all of it into the draft.
 5. `image` builds `linux/amd64` + `linux/arm64` from `Containerfile`, pushes `X.Y.Z`, `X.Y`, `X`
-   (from 1.0), `latest`, `edge` and `sha-<short>`, signs the digest with cosign and attaches
-   BuildKit SBOM/provenance plus a GitHub attestation. `sha-<short>` and the
-   `org.opencontainers.image.revision` label name the commit built; `edge` only moves when that
-   commit is the head of `main`.
+   (from 1.0), `latest`, `edge` and `sha-<short>` with BuildKit SBOM/provenance in the index,
+   signs the digest with cosign into `logagent-signatures` and records a GitHub attestation.
+   `sha-<short>` and the `org.opencontainers.image.revision` label name the commit built;
+   `edge` only moves when that commit is the head of `main`.
 6. `chart` checks the chart package against `checksums.txt`, pushes it to
-   `oci://ghcr.io/kaiburjack/charts`, signs its digest with cosign and attaches a GitHub
-   attestation.
+   `oci://ghcr.io/kaiburjack/charts`, signs its digest with cosign into `logagent-signatures`
+   and records a GitHub attestation.
 7. `publish-release` un-drafts the release (the notes list the image and chart digests).
 
 Every job builds the commit the release is tagged at (release-please's `sha` output, which the
@@ -241,13 +247,16 @@ Every push to `main` also runs `image`, which publishes `edge` and `sha-<short>`
 
 ## 8. Verifying releases
 
-Install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) (v2.6+ or v3)
-and the [GitHub CLI](https://cli.github.com/). The signing identity is the Release workflow on
-`main`:
+Install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) v3 (with v2.6,
+`cosign verify` finds the image's and the chart's signatures only when given
+`--new-bundle-format`) and the [GitHub CLI](https://cli.github.com/). The signing identity is
+the Release workflow on `main`, and the signatures of the image and the chart are in a package
+of their own (section 5), which `COSIGN_REPOSITORY` names:
 
 ```sh
 IDENTITY='^https://github\.com/kaiburjack/logagent/\.github/workflows/release\.yml@refs/heads/main$'
 ISSUER='https://token.actions.githubusercontent.com'
+export COSIGN_REPOSITORY=ghcr.io/kaiburjack/logagent-signatures
 ```
 
 **Binaries:** download the archive, `checksums.txt` and `checksums.txt.sigstore.json` from the
@@ -294,8 +303,8 @@ These cannot be tested locally; check them after the first pushes:
   and the BuildKit registry cache, and every later run finding it by tag;
 - the first release PR, tag, draft → published release, assets and signature;
 - GHCR publishing, package visibility and `cosign verify` against GHCR, for the image and the
-  chart (`helm push` with `GITHUB_TOKEN` to the `charts/logagent` package, its signature and
-  attestation);
+  chart (`helm push` with `GITHUB_TOKEN` to the `charts/logagent` package, its signature in
+  `logagent-signatures` and its attestation);
 - that the release archives are reproducible: a rebuild of a tag in the toolchain image the
   release used gives the same `checksums.txt` lines;
 - the chart job's kind cluster on the runner (scripts/chart-smoke.sh is verified on a local

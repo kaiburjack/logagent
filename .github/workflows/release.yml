@@ -12,6 +12,14 @@ name: Release
 #      oci://ghcr.io/<owner>/charts/logagent (signed and attested by digest),
 #      and the draft release is published last.
 #
+# The image's and the chart's cosign signatures go to a package of their own,
+# ghcr.io/<owner>/logagent-signatures (COSIGN_REPOSITORY), and their build
+# provenance attestations stay in GitHub's attestation store. GHCR has no
+# referrers API: beside the image, either would be a tag named after its
+# digest (sha256-<hex>), pushed after the image's own tags, and the package
+# page offers the newest tag as the command to pull -- one that names no
+# image.
+#
 # Everything happens in this one workflow because tags and releases created
 # with the default GITHUB_TOKEN do not trigger other workflows. Every job
 # builds the commit the release is tagged at (release-please's `sha`, the
@@ -53,9 +61,9 @@ defaults:
   run:
     shell: bash --noprofile --norc -euo pipefail {0}
 
-# The image and chart go to the repository owner's GHCR namespace
-# (lowercased): the "Registry names" step of each publishing job sets IMAGE,
-# CHART_REPO and CHART_NAME.
+# The image, the chart and their signatures go to the repository owner's GHCR
+# namespace (lowercased): the "Registry names" step of each publishing job
+# sets IMAGE, CHART_REPO, CHART_NAME and SIGNATURES.
 
 jobs:
   release-please:
@@ -259,8 +267,9 @@ jobs:
   # The shipping image (Containerfile: static musl, FROM scratch) for
   # linux/amd64 and linux/arm64, cross-compiled in the toolchain image (the
   # build stage runs each binary once, the foreign one under QEMU), pushed by
-  # digest-pinned tags, signed by digest, with BuildKit SBOM + provenance
-  # attestations and a GitHub build provenance attestation.
+  # digest-pinned tags, signed by digest (into SIGNATURES; see the header),
+  # with BuildKit SBOM + provenance attestations in its index and a GitHub
+  # build provenance attestation.
   image:
     name: Container image
     needs: [release-please, toolchain]
@@ -281,6 +290,7 @@ jobs:
             echo "IMAGE=ghcr.io/$owner/logagent"
             echo "CHART_REPO=oci://ghcr.io/$owner/charts"
             echo "CHART_NAME=ghcr.io/$owner/charts/logagent"
+            echo "SIGNATURES=ghcr.io/$owner/logagent-signatures"
           } >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -384,13 +394,16 @@ jobs:
       - name: Sign the image by digest (keyless, index and platform images)
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          COSIGN_REPOSITORY: ${{ env.SIGNATURES }}
         run: cosign sign --yes --recursive "$IMAGE@$DIGEST"
+      # In GitHub's attestation store only (see the header), which is where
+      # gh attestation verify looks.
       - name: Build provenance attestation
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest }}
-          push-to-registry: true
+          push-to-registry: false
 
   # Pushes the chart package from the assets job (the same bytes as the
   # release asset, checked against the signed checksums.txt) to GHCR as an
@@ -415,6 +428,7 @@ jobs:
             echo "IMAGE=ghcr.io/$owner/logagent"
             echo "CHART_REPO=oci://ghcr.io/$owner/charts"
             echo "CHART_NAME=ghcr.io/$owner/charts/logagent"
+            echo "SIGNATURES=ghcr.io/$owner/logagent-signatures"
           } >> "$GITHUB_ENV"
       # For the pinned helm (tools/go.mod); no cache (see the header).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -461,15 +475,17 @@ jobs:
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
           REGISTRY_TOKEN: ${{ github.token }}
+          COSIGN_REPOSITORY: ${{ env.SIGNATURES }}
         run: |
           printf '%s' "$REGISTRY_TOKEN" | cosign login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           cosign sign --yes "$CHART_NAME@$DIGEST"
+      # In GitHub's attestation store only, as the image's.
       - name: Build provenance attestation
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.CHART_NAME }}
           subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
+          push-to-registry: false
 
   # Last step of a release: un-draft it once binaries, image and chart are
   # published.
@@ -489,6 +505,7 @@ jobs:
             echo "IMAGE=ghcr.io/$owner/logagent"
             echo "CHART_REPO=oci://ghcr.io/$owner/charts"
             echo "CHART_NAME=ghcr.io/$owner/charts/logagent"
+            echo "SIGNATURES=ghcr.io/$owner/logagent-signatures"
           } >> "$GITHUB_ENV"
       - name: Publish
         env:

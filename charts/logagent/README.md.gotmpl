@@ -12,16 +12,19 @@ seccomp sandbox once started).
 
 ## Install
 
-The chart is published as an OCI artifact next to the image, both signed with cosign:
+The chart is published as an OCI artifact next to the image, both signed with cosign (verify
+with cosign v3):
 
 ```sh
-helm install logagent oci://ghcr.io/kaiburjack/charts/logagent --version X.Y.Z \
-  --namespace logagent --create-namespace -f values.yaml
-
-# Verify the chart's signature first (keyless, the Release workflow on main):
+# Verify the chart's signature first (keyless, the Release workflow on main). The
+# signatures of the chart and the image are kept in a package of their own:
+export COSIGN_REPOSITORY=ghcr.io/kaiburjack/logagent-signatures
 cosign verify ghcr.io/kaiburjack/charts/logagent:X.Y.Z \
   --certificate-identity-regexp '^https://github\.com/kaiburjack/logagent/\.github/workflows/release\.yml@refs/heads/main$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+helm install logagent oci://ghcr.io/kaiburjack/charts/logagent --version X.Y.Z \
+  --namespace logagent --create-namespace -f values.yaml
 ```
 
 The chart's `version` and `appVersion` are both the logagent release. Pin the image digest that
