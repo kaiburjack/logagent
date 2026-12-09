@@ -161,9 +161,9 @@ typedef struct {
     char     id_node[256];
 
     /* What a request may grow to before the next document waits for the
-     * next request: ES_SOFT_CEILING, or half of the last request something
-     * on the way called too large. */
-    size_t ceiling;
+     * next request: ES_SOFT_CEILING, or less while something on the way
+     * refuses requests that large; see sink_ceiling. */
+    sink_ceiling ceiling;
     /* And how many documents the next request may hold, after one that was
      * called too large: half as many, which is what makes a refusal that is
      * one document's doing arrive at that document. 0 for no limit. */
@@ -878,7 +878,7 @@ static bool encode_batch(es_sink *es)
          * escaped size, where one control byte becomes six. What does not fit
          * this request is not dropped -- it stays held and leads the next. */
         if (written &&
-            (es->raw_len >= es->ceiling || (es->enc_limit && written >= es->enc_limit))) {
+            (es->raw_len >= es->ceiling.bytes || (es->enc_limit && written >= es->enc_limit))) {
             carry_from = i;
             break;
         }
@@ -1151,6 +1151,10 @@ static void es_done(void *ud, const http_response *r)
             return;
         }
 
+        /* A bulk response is a request that something on the way let
+         * through, whatever it says about the documents. */
+        sink_ceiling_taken(&es->ceiling, es->base.name, now);
+
         /* The verdicts one response cannot settle are settled here, from
          * what the sink has seen before it. */
         bool given_up          = es->refusals.forbidden_given_up;
@@ -1300,19 +1304,20 @@ static void es_done(void *ud, const http_response *r)
      * long as there is more than one: something on the way -- a proxy, an
      * ingress, http.max_content_length -- takes less than this sink sends.
      * The documents go again in requests half the size, and the size is
-     * remembered. Only a document refused on its own is too large itself.
-     * Remembered as the smaller of the two: a request is cut once it reaches
-     * the ceiling, so it carries one document past it, and half of one whose
-     * last document is larger than the ceiling is more than the ceiling. */
+     * remembered until requests have been taken for a while: see
+     * sink_ceiling, which keeps the smaller of the two -- a request is cut
+     * once it reaches the ceiling, so it carries one document past it, and
+     * half of one whose last document is larger than the ceiling is more
+     * than the ceiling. Only a document refused on its own is too large
+     * itself. */
     if (r->ok && r->status == 413 && es->enc_count > 1) {
-        size_t was    = es->raw_len;
-        if (was / 2 < es->ceiling)
-            es->ceiling = was / 2;
+        size_t was = es->raw_len;
+        sink_ceiling_refused(&es->ceiling, was, now);
         es->enc_limit = es->enc_count / 2;
         metric_inc(es->base.m.split);
         log_warn("sink %s: a request of %zu bytes and %u document(s) was refused as too large "
-                 "(HTTP 413); requests are held to %zu bytes from here on",
-                 es->base.name, was, es->enc_count, es->ceiling);
+                 "(HTTP 413); they go again in requests of at most %" PRIu64 " bytes",
+                 es->base.name, was, es->enc_count, es->ceiling.bytes);
         es->state       = ES_BACKOFF;
         es->next_try_ms = now;
         arm_timer(es, 1);
@@ -1531,15 +1536,23 @@ static bool es_check(const sink *s, char *why, size_t why_len)
                  (unsigned long long)es->rec_bytes, (unsigned long long)footprint);
         return false;
     }
-    if (es->ceiling > ES_SOFT_CEILING) {
-        snprintf(why, why_len, "ceiling %zu", es->ceiling);
+    if (es->ceiling.bytes > ES_SOFT_CEILING) {
+        snprintf(why, why_len, "ceiling %llu", (unsigned long long)es->ceiling.bytes);
         return false;
     }
     return true;
 }
 
+/* One of several: what the first has learned of the ceiling. A lane that
+ * started from the top would be refused to learn it again. */
+static void es_adopt(sink *s, sink *first)
+{
+    ((es_sink *)s)->ceiling = ((es_sink *)first)->ceiling;
+}
+
 static const sink_vtable ES_VTABLE = {
     .type     = "elasticsearch",
+    .adopt    = es_adopt,
     .tick     = es_tick,
     .destroy  = es_destroy,
     .quiet    = es_quiet,
@@ -1603,7 +1616,7 @@ sink *sink_es_new(const sink_config *sc, evloop *l, const char *node)
     }
     str_copy(es->node, sizeof(es->node), node ? node : "");
     es->doc_ids = sc->document_ids;
-    es->ceiling = ES_SOFT_CEILING;
+    sink_ceiling_init(&es->ceiling, ES_SOFT_CEILING);
     /* An id has to tell nodes apart whether or not the agent was told its
      * node's name. Without $NODE_NAME it is the host's own, which in a pod
      * is the pod's: one per node at a time, and another after the agent's

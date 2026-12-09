@@ -20293,60 +20293,71 @@ static void scenario_grpc_gcp_drops_an_entry_too_large_alone(void)
 /* A 413 from a proxy that later stops sending them: the ceiling it lowered
  * climbs back, doubling every few seconds of requests taken, until it is
  * where it started. Left where the refusals put it, every batch after a
- * passing storm of them would go in requests of a few entries for the life
- * of the process. */
+ * passing storm of them would go in requests of a few records for the life
+ * of the process. `api` stands in for the proxy, taking `limit` bytes; the
+ * agent is configured, with one sink named `sink`, and not yet started. */
+static void ceiling_climbs_back_after_a_413(env *e, it_stub *api, const char *sink,
+                                            unsigned long long limit)
+{
+    char sent_name[128], dropped_name[128];
+    snprintf(sent_name, sizeof(sent_name), "logagent_sink_sent_total{sink=\"%s\"}", sink);
+    snprintf(dropped_name, sizeof(dropped_name), "logagent_sink_dropped_total{sink=\"%s\"}",
+             sink);
+    it_stub_max_body(api, limit, 413);
+    char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines_at_once(log, 40, FORTY_TOO_LARGE);
+    /* The climb is said at info. */
+    g_agent_level = "info";
+    env_start_config(e);
+    g_agent_level = "warn";
+    CHECK(it_wait_metric(e->port, sent_name, 40, 20000));
+    CHECK(lines_saying(e, "refused as too large") >= 2);
+
+    /* What forty take while the ceiling is down. */
+    unsigned before = it_stub_requests(api);
+    write_lines_at_once(log, 40, FORTY_TOO_LARGE);
+    CHECK(it_wait_metric(e->port, sent_name, 80, 20000));
+    unsigned low = it_stub_requests(api) - before;
+    CHECK(low >= 3);
+
+    /* The proxy is fixed. Requests go on being taken, and the ceiling
+     * doubles back, twice in some ten seconds. */
+    it_stub_max_body(api, 0, 413);
+    unsigned long long sent  = 80;
+    bool               taken = true;
+    for (int i = 0; i < 40 && taken && lines_saying(e, "back up to") < 2; i++) {
+        write_lines(log, 5, "after the storm");
+        sent += 5;
+        taken = it_wait_metric(e->port, sent_name, sent, 10000);
+        it_sleep_ms(500);
+    }
+    CHECK(taken);
+    CHECK(lines_saying(e, "back up to") >= 2);
+
+    /* And forty go in fewer requests than they did. */
+    before = it_stub_requests(api);
+    write_lines_at_once(log, 40, FORTY_TOO_LARGE);
+    sent += 40;
+    CHECK(it_wait_metric(e->port, sent_name, sent, 20000));
+    CHECK(it_stub_requests(api) - before < low);
+
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e->port, dropped_name, &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(e);
+    free(log);
+}
+
 static void scenario_gcp_ceiling_climbs_back_after_a_413(void)
 {
     env e;
     env_init(&e);
     gcp_stubs g;
     gcp_stubs_start(&g, &e, 200);
-    it_stub_max_body(&g.api, 2500, 413);
-    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     gcp_config(&e, &g, "");
-    write_lines_at_once(log, 40, FORTY_TOO_LARGE);
-    /* The climb is said at info. */
-    g_agent_level = "info";
-    env_start_config(&e);
-    g_agent_level = "warn";
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 40, 20000));
-    CHECK(lines_saying(&e, "refused as too large") >= 2);
-
-    /* What forty take while the ceiling is down. */
-    unsigned before = it_stub_requests(&g.api);
-    write_lines_at_once(log, 40, FORTY_TOO_LARGE);
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 80, 20000));
-    unsigned low = it_stub_requests(&g.api) - before;
-    CHECK(low >= 3);
-
-    /* The proxy is fixed. Requests go on being taken, and the ceiling
-     * doubles back, twice in some ten seconds. */
-    it_stub_max_body(&g.api, 0, 413);
-    unsigned long long sent = 80;
-    bool taken = true;
-    for (int i = 0; i < 40 && taken && lines_saying(&e, "back up to") < 2; i++) {
-        write_lines(log, 5, "after the storm");
-        sent += 5;
-        taken = it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", sent, 10000);
-        it_sleep_ms(500);
-    }
-    CHECK(taken);
-    CHECK(lines_saying(&e, "back up to") >= 2);
-
-    /* And forty go in fewer requests than they did. */
-    before = it_stub_requests(&g.api);
-    write_lines_at_once(log, 40, FORTY_TOO_LARGE);
-    sent += 40;
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", sent, 20000));
-    CHECK(it_stub_requests(&g.api) - before < low);
-
-    unsigned long long dropped = 1;
-    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
-    CHECK_U64(dropped, 0);
-
-    env_stop(&e);
+    ceiling_climbs_back_after_a_413(&e, &g.api, "gcp", 2500);
     gcp_stubs_stop(&g);
-    free(log);
     env_done(&e);
 }
 
@@ -22137,6 +22148,38 @@ static void scenario_otlp_halves_a_request_called_too_large(void)
         free(log);
         env_done(&e);
     }
+}
+
+/* The same climb for the two sinks that halved a request and held every
+ * request after it to half its size for the life of the process. Forty
+ * documents are some thirty kilobytes, forty OTLP records some six. */
+static void scenario_es_ceiling_climbs_back_after_a_413(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    es_stub_start(&stub, port, &e, 200);
+    es_config(&e, port, ES_DEFAULTS);
+    ceiling_climbs_back_after_a_413(&e, &stub, "es", 10000);
+    it_stub_stop(&stub);
+    env_done(&e);
+}
+
+static void scenario_otlp_ceiling_climbs_back_after_a_413(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start(&stub, port, dir, 200));
+    otlp_config(&e, port, OTLP_DEFAULTS "    compression: none\n");
+    ceiling_climbs_back_after_a_413(&e, &stub, "otlp", 2500);
+    it_stub_stop(&stub);
+    env_done(&e);
 }
 
 /* What a request called too large set aside is still nobody's: stopped with
@@ -24390,6 +24433,8 @@ int main(int argc, char **argv)
     test_run("otlp halves a request called too large",
              scenario_otlp_halves_a_request_called_too_large);
     test_run("otlp drops a record too large alone", scenario_otlp_drops_a_record_too_large_alone);
+    test_run("otlp ceiling climbs back after a 413",
+             scenario_otlp_ceiling_climbs_back_after_a_413);
     test_run("otlp a stop does not acknowledge what waits",
              scenario_otlp_a_stop_does_not_acknowledge_what_waits);
     test_run("otlp what waited goes first", scenario_otlp_what_waited_goes_first);
@@ -24448,6 +24493,7 @@ int main(int argc, char **argv)
              scenario_es_a_forbidden_index_seen_first_does_not_hold_the_others);
     test_run("es halves a request called too large",
              scenario_es_halves_a_request_called_too_large);
+    test_run("es ceiling climbs back after a 413", scenario_es_ceiling_climbs_back_after_a_413);
     test_run("es drops a document too large alone",
              scenario_es_drops_a_document_too_large_alone);
     test_run("es cuts a document past its limit, gzip",

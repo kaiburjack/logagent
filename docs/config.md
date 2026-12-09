@@ -1164,9 +1164,12 @@ and getting it. A rising drop rate is a mapping conflict, and the log names the
 request -- a proxy, an ingress, `http.max_content_length` -- and not about
 any document in it, as long as it holds more than one. The same documents go
 again in requests half the size, and half again, until they are taken, and
-the size is remembered for the requests after -- lowered by a refusal, never
-raised by one. Only a document refused on its own is too large itself, and is
-dropped under `reason="too_large"`.
+the size is remembered for the requests after. A refusal only ever lowers it;
+requests taken with none refused that way raise it again, one doubling every
+five seconds, back to where it started, so a proxy that refused for a while
+does not hold requests small for the life of the process. Only a document
+refused on its own is too large itself, and is dropped under
+`reason="too_large"`.
 
 **A document above 1 MiB is cut to fit, and says so.** Elasticsearch takes a
 request up to `http.max_content_length`, 100 MB unless it was changed; the
@@ -1795,8 +1798,10 @@ megabyte's patience in front of a collector that would take four answers
 no time to come back at. Neither is the records' fault as long as there is
 more than one of them: they go again in requests of half the weight, in the
 order they were taken and ahead of anything read since, and the weight is
-remembered. A record refused on its own is the one thing too large, and is
-dropped under `reason="too_large"`.
+remembered until requests have been taken with none refused that way: then
+it climbs back, one doubling every five seconds, to where it started. A
+record refused on its own is the one thing too large, and is dropped under
+`reason="too_large"`.
 
 `401` and `403` are one departure from the specification's list. It calls them
 permanent, and for a request that is genuinely wrong it is right — but the

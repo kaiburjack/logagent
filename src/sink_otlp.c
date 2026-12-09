@@ -207,10 +207,10 @@ typedef struct {
     /* The group the record before went into. Records come a file at a time,
      * so it is the first place to look for the next one's. */
     uint32_t   last_group;
-    /* What a request may be expected to weigh: OTLP_MAX_REQUEST, or half of
-     * the last one that the receiver, or something in front of it, called
-     * too large. */
-    uint64_t   request_ceiling;
+    /* What a request may be expected to weigh: OTLP_MAX_REQUEST, or less
+     * while the receiver, or something in front of it, refuses requests that
+     * large; see sink_ceiling. */
+    sink_ceiling ceiling;
     /* The records of a batch that was called too large, in the order they
      * were taken: [back_at, back_count) wait to go in the requests after the
      * one in hand, ahead of anything in the queue. Made when first needed. */
@@ -1157,6 +1157,7 @@ static void settle_unread(otlp_sink *os, const char *how)
 
 static void batch_delivered(otlp_sink *os, uint64_t now_ms)
 {
+    sink_ceiling_taken(&os->ceiling, os->base.name, now_ms);
     metric_inc(os->m_exports);
     metric_add(os->m_bytes, os->codec != SINK_COMPRESS_NONE ? os->packed.len : os->body.len);
     if (os->attempt)
@@ -1213,13 +1214,13 @@ static bool batch_halved(otlp_sink *os, const char *why)
     os->back_at    = 0;
     os->back_count = n + waiting;
 
-    uint64_t was        = os->est_bytes;
-    os->request_ceiling = was / 2;
+    uint64_t was = os->est_bytes;
+    sink_ceiling_refused(&os->ceiling, was, now_mono_ms());
     metric_inc(os->base.m.split);
     log_warn("sink %s: a request of %u record(s), about %llu bytes, was refused as too large "
-             "(%s); requests are held to about %llu bytes from here on",
+             "(%s); they go again in requests of about %llu bytes at most",
              os->base.name, n, (unsigned long long)was, why,
-             (unsigned long long)os->request_ceiling);
+             (unsigned long long)os->ceiling.bytes);
 
     /* The batch is emptied without a record being released: they are all
      * in `back` now. */
@@ -1455,7 +1456,7 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
          * rather than finding out from a rejection. Resolved before the pop,
          * so a record that does not fit stays in the queue for the next
          * batch. */
-        if (os->rec_count && os->est_bytes + est > os->request_ceiling) {
+        if (os->rec_count && os->est_bytes + est > os->ceiling.bytes) {
             /* And say so: a batch that cannot take another record has no
              * business waiting out its timeout. */
             os->est_full = true;
@@ -1498,7 +1499,7 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
     sink_stirred(s);
 
     bool full = os->rec_count >= os->batch_entries || os->rec_bytes >= os->batch_bytes ||
-                os->est_bytes >= os->request_ceiling || os->est_full || os->groups_full ||
+                os->est_bytes >= os->ceiling.bytes || os->est_full || os->groups_full ||
                 os->flush_now;
     if (!full && now_ms - os->first_added_ms < os->batch_timeout_ms) {
         arm_timer(os, os->batch_timeout_ms - (now_ms - os->first_added_ms));
@@ -1641,19 +1642,27 @@ static bool otlp_check(const sink *s, char *why, size_t why_len)
     if (footprint != os->rec_bytes)
         FAIL("rec_bytes %llu, the records' %llu", (unsigned long long)os->rec_bytes,
              (unsigned long long)footprint);
-    if (os->request_ceiling > OTLP_MAX_REQUEST)
-        FAIL("request ceiling %llu", (unsigned long long)os->request_ceiling);
-    if (os->rec_count > 1 && os->est_bytes > os->request_ceiling)
+    if (os->ceiling.bytes > OTLP_MAX_REQUEST)
+        FAIL("request ceiling %llu", (unsigned long long)os->ceiling.bytes);
+    if (os->rec_count > 1 && os->est_bytes > os->ceiling.bytes)
         FAIL("%u record(s) at %llu bytes past the ceiling of %llu", os->rec_count,
-             (unsigned long long)os->est_bytes, (unsigned long long)os->request_ceiling);
+             (unsigned long long)os->est_bytes, (unsigned long long)os->ceiling.bytes);
     if (os->fit < 64 || os->fit > 1024)
         FAIL("fit %u", os->fit);
 #undef FAIL
     return true;
 }
 
+/* One of several: what the first has learned of the ceiling. A lane that
+ * started from the top would be refused to learn it again. */
+static void otlp_adopt(sink *s, sink *first)
+{
+    ((otlp_sink *)s)->ceiling = ((otlp_sink *)first)->ceiling;
+}
+
 static const sink_vtable OTLP_VTABLE = {
     .type     = "otlp",
+    .adopt    = otlp_adopt,
     .tick     = otlp_tick,
     .destroy  = otlp_destroy,
     .quiet    = otlp_quiet,
@@ -1705,7 +1714,7 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
 
     os->loop            = l;
     os->use_grpc        = sc->grpc;
-    os->request_ceiling = OTLP_MAX_REQUEST;
+    sink_ceiling_init(&os->ceiling, OTLP_MAX_REQUEST);
     /* On unless it was turned off. An OTLP request repeats every attribute key
      * on every record, and not compressing it costs between three times and
      * twenty -- the spread is how full the batches are, not how good the
