@@ -2074,6 +2074,17 @@ int main(int argc, char **argv)
     log_info("logagent %s starting (config: %s, pods: %s)", LOGAGENT_VERSION, a.config_path,
              a.cfg->input.pods_dir);
 
+    /* Before anything reads or writes there: one line that says what is
+     * missing, rather than a failed write and the sandbox's refusal of a
+     * path that is not there. */
+    char cperr[PATH_MAX + 64];
+    if (!checkpoint_dir_usable(a.cfg->checkpoint.path, cperr, sizeof(cperr))) {
+        log_error("checkpoint: %s; checkpoint.path %s needs a directory the agent can write in, "
+                  "such as a volume mounted there",
+                  cperr, a.cfg->checkpoint.path);
+        goto out;
+    }
+
     want_descriptors(a.cfg);
 
     a.cp = checkpoint_open(a.cfg->checkpoint.path);

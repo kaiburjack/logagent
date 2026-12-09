@@ -34,6 +34,15 @@ typedef struct checkpoint checkpoint;
 checkpoint *checkpoint_open(const char *path);
 void        checkpoint_close(checkpoint *cp);
 
+/* Whether the directory `path` is in can keep it: it is there, it is a
+ * directory, and this process may create files in it and rename them over
+ * one another. The agent asks once, before it opens the checkpoint, and does
+ * not start without such a directory: positions that cannot be kept are
+ * deliveries made again after every restart, and the sandbox's rule for the
+ * directory needs it to be there. A write that fails later is counted as it
+ * happens. On false, err names the directory and why. */
+[[nodiscard]] bool checkpoint_dir_usable(const char *path, char *err, size_t errcap);
+
 /* Offset previously recorded for this inode at this path, if any. A skip mark
  * is not a position and does not answer here; ask checkpoint_skipped() for
  * that. The path is part of the question because the inode number alone is

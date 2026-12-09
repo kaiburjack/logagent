@@ -1897,6 +1897,79 @@ static void scenario_sandbox_in_force(void)
     env_done(&e);
 }
 
+/* The positions are kept in the directory of checkpoint.path, so an agent
+ * without a directory it can write in there stops before anything else, in
+ * one line naming the directory, why it cannot be used, and what it is for:
+ * not after a failed write, and not with the sandbox refusing a path that
+ * is not there. Whether such a directory exists is a property of the node,
+ * not of the configuration, which the check (-t) still accepts. */
+static void scenario_no_directory_for_the_positions(void)
+{
+    env e;
+    env_init(&e);
+    char file[320];
+    snprintf(file, sizeof(file), "%s/a-file", e.root);
+    CHECK(it_write_file(file, "") == 0);
+    char locked[320];
+    snprintf(locked, sizeof(locked), "%s/locked", e.root);
+    it_mkdirs(locked);
+    CHECK(chmod(locked, 0500) == 0);
+
+    /* Root may write in a directory whatever its mode says. */
+    const char *cases[][2] = {
+        { "missing", "No such file or directory" },
+        { "a-file", "Not a directory" },
+        { "locked", "Permission denied" },
+    };
+    size_t n = geteuid() == 0 ? 2 : 3;
+    for (size_t i = 0; i < n; i++) {
+        char dir[320], positions[352];
+        snprintf(dir, sizeof(dir), "%s/%s", e.root, cases[i][0]);
+        snprintf(positions, sizeof(positions), "%s/positions", dir);
+        env_config(&e,
+                   "checkpoint: { path: %s }\n"
+                   "sinks:\n"
+                   "  - { name: file, type: stdout, path: %s }\n"
+                   "routes:\n"
+                   "  - { match: {}, sinks: [file] }\n",
+                   positions, e.out);
+        snprintf(e.errlog, sizeof(e.errlog), "%s/agent-%zu.err", e.root, i);
+        e.port = g_next_port++;
+        snprintf(e.addr, sizeof(e.addr), "127.0.0.1:%d", e.port);
+        char *const argv[] = {
+            (char *)g_binary, (char *)"-c", e.config, (char *)"-d", e.pods,
+            (char *)"-a",     e.addr,       nullptr,
+        };
+        CHECK(it_spawn(&e.proc, argv, e.errlog) == 0);
+        int rc = it_wait(&e.proc, 5000);
+        if (rc < 0)
+            it_kill(&e.proc);
+        CHECK(rc == 1);
+
+        char want[1024];
+        snprintf(want, sizeof(want),
+                 "checkpoint: %s: %s; checkpoint.path %s needs a directory the agent can "
+                 "write in",
+                 dir, cases[i][1], positions);
+        char *said = it_read_file(e.errlog);
+        if (!said || !strstr(said, want))
+            fprintf(stderr, "    wanted: %s\n    agent said:\n%s\n", want, said ? said : "");
+        CHECK(said && strstr(said, want));
+        CHECK(said && !strstr(said, "cannot write"));
+        CHECK(said && !strstr(said, "sandbox:"));
+        free(said);
+
+        char *const check_argv[] = { (char *)g_binary, (char *)"-t", (char *)"-c", e.config,
+                                     nullptr };
+        it_proc     checker;
+        CHECK(it_spawn(&checker, check_argv, e.errlog) == 0);
+        CHECK(it_wait(&checker, 5000) == 0);
+        it_kill(&checker);
+    }
+    CHECK(chmod(locked, 0700) == 0);
+    env_done(&e);
+}
+
 /* A broken configuration must never take a running agent down with it. */
 static void scenario_reload_rejects_bad_config(void)
 {
@@ -22753,6 +22826,8 @@ int main(int argc, char **argv)
     test_run("SIGHUP reload changes routing", scenario_reload_changes_routing);
     test_run("reload rejects a bad config", scenario_reload_rejects_bad_config);
     test_run("the sandbox is in force and the agent works in it", scenario_sandbox_in_force);
+    test_run("without a directory it can write its positions in, the agent stops at once",
+             scenario_no_directory_for_the_positions);
     test_run("does not tail its own output", scenario_does_not_tail_its_own_output);
     test_run("bad config refuses to start", scenario_bad_config_refuses_to_start);
     test_run("metadata filter defers files", scenario_metadata_filter_defers);

@@ -579,6 +579,39 @@ void checkpoint_gc(checkpoint *cp, const char *root)
     }
 }
 
+/* The directory `path` is in: "." for a bare name, "/" for a name directly
+ * under the root. */
+static void parent_dir(char *dir, size_t cap, const char *path)
+{
+    str_copy(dir, cap, path);
+    char *slash = strrchr(dir, '/');
+    if (!slash)
+        str_copy(dir, cap, ".");
+    else if (slash == dir)
+        dir[1] = '\0';
+    else
+        *slash = '\0';
+}
+
+bool checkpoint_dir_usable(const char *path, char *err, size_t errcap)
+{
+    char dir[PATH_MAX];
+    parent_dir(dir, sizeof(dir), path);
+
+    struct stat st;
+    int         e = 0;
+    if (stat(dir, &st) != 0)
+        e = errno;
+    else if (!S_ISDIR(st.st_mode))
+        e = ENOTDIR;
+    if (e == 0 && access(dir, W_OK | X_OK) != 0)
+        e = errno;
+    if (e == 0)
+        return true;
+    snprintf(err, errcap, "%s: %s", dir, strerror(e));
+    return false;
+}
+
 /* fsync of the directory an entry was created or renamed in. Without it the
  * rename below is not durable: the file's own contents are on the disk, but the
  * directory entry pointing at them need not be, so a power cut can leave the
@@ -588,15 +621,7 @@ void checkpoint_gc(checkpoint *cp, const char *root)
 int checkpoint_fsync_parent(const char *path)
 {
     char dir[PATH_MAX];
-    str_copy(dir, sizeof(dir), path);
-
-    char *slash = strrchr(dir, '/');
-    if (!slash)
-        str_copy(dir, sizeof(dir), ".");
-    else if (slash == dir)
-        dir[1] = '\0'; /* the file is directly under / */
-    else
-        *slash = '\0';
+    parent_dir(dir, sizeof(dir), path);
 
     int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {

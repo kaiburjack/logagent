@@ -2556,6 +2556,12 @@ line to read — so it is left alone by default. Two independent guards:
 reached in it, and the path it was last seen at. An offset is only written once every sink has
 acknowledged the records below it, so everything a position covers has been delivered.
 
+Its directory has to be there when the agent starts, and the agent has to be able to write in
+it; the chart mounts one from the node. Otherwise the agent stops at once, before it reads
+anything, with `checkpoint: <directory>: <why>; checkpoint.path <path> needs a directory the
+agent can write in, such as a volume mounted there`. `logagent -t` checks the configuration,
+not the node, and does not look.
+
 Coming back up, each file the scan finds is measured against what the position file says about
 its inode:
 

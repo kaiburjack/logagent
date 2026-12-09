@@ -181,7 +181,8 @@ void sandbox_policy_from_config(sandbox_policy *p, const config *c, const char *
 
     /* The position file and the documents remembered beside it are written
      * to a temporary and renamed over, and the directory is opened to be
-     * fsync'd. It exists: the checkpoint has been opened. */
+     * fsync'd. It exists: the agent does not start without it
+     * (checkpoint_dir_usable). */
     if (c->checkpoint.path && *c->checkpoint.path) {
         char abs[PATH_MAX], dir[PATH_MAX];
         if (absolute(c->checkpoint.path, abs)) {

@@ -960,6 +960,37 @@ static void test_gc_does_not_take_unseen_for_gone(void)
     unlink(path);
 }
 
+/* The directory has to be there, be one, and take new files; the answer
+ * names it and says which of those it is not. */
+static void test_the_directory_must_be_usable(void)
+{
+    char dir[] = "/tmp/logagent-test-cpdir-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    char path[96], err[256] = "", want[160];
+
+    snprintf(path, sizeof(path), "%s/positions", dir);
+    CHECK(checkpoint_dir_usable(path, err, sizeof(err)));
+
+    snprintf(path, sizeof(path), "%s/missing/positions", dir);
+    CHECK(!checkpoint_dir_usable(path, err, sizeof(err)));
+    snprintf(want, sizeof(want), "%s/missing: No such file or directory", dir);
+    CHECK_STR(err, want);
+
+    char file[64];
+    snprintf(file, sizeof(file), "%s/file", dir);
+    FILE *f = fopen(file, "w");
+    CHECK(f != nullptr);
+    if (f)
+        fclose(f);
+    snprintf(path, sizeof(path), "%s/positions", file);
+    CHECK(!checkpoint_dir_usable(path, err, sizeof(err)));
+    snprintf(want, sizeof(want), "%s: Not a directory", file);
+    CHECK_STR(err, want);
+
+    unlink(file);
+    rmdir(dir);
+}
+
 /* A positions file that cannot be written is counted, not only logged: what
  * it costs is paid at the next restart, by whoever was not reading the log. */
 static void test_a_failed_write_is_counted(void)
@@ -1023,6 +1054,7 @@ void suite_checkpoint(void)
     test_run("checkpoint/a-newer-file-is-set-aside", test_a_newer_file_is_set_aside);
     test_run("checkpoint/gc-does-not-take-unseen-for-gone", test_gc_does_not_take_unseen_for_gone);
     test_run("checkpoint/a-failed-write-is-counted", test_a_failed_write_is_counted);
+    test_run("checkpoint/the-directory-must-be-usable", test_the_directory_must_be_usable);
     test_run("checkpoint/roundtrip", test_roundtrip);
     test_run("checkpoint/unreadable_file_is_not_a_first_run",
              test_an_unreadable_file_is_not_a_first_run);
