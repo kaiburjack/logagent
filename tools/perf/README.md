@@ -21,6 +21,11 @@ list, request bodies, build products -- goes to `data/`, which git ignores.
   moved most. gzip's share of an Elasticsearch or OTLP run moves by a few
   tenths of a per cent with where batches were cut; read the code's share
   from the other lines.
+- `cgab.sh <tag> [base tag]` -- the working tree built as the unstripped
+  static musl binary and run on the eight SHAPE=gke shapes and the replica,
+  each total against an earlier run's; the first run of a round is its own
+  base. `cgabdiff.sh <tag a> <tag b> <shape> [n]` -- two such runs function
+  by function, from the profiles they left.
 - `ddprof.sh <unstripped static bin> <tag>` -- the dev-node replica under
   callgrind, attributed by address.
 - `instr.py`, `lines.py` (self cost by source line, optionally of one
