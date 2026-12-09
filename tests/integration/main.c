@@ -1696,13 +1696,14 @@ static void scenario_multiline_over_cri_partials(void)
     env_done(&e);
 }
 
-/* A time read out of a line is believed within a day of when the runtime
- * says the line was written, and only then. "t": 3 is the third second of
- * 1970 to the parser, a date four days on is nobody's write time: both
- * records carry the runtime's stamp instead, the member goes back on them as
- * the field it was, and they are counted, as is twenty-five hours on. An hour
- * out and twenty-three and a half hours back are inside the window and are
- * the records' times. */
+/* A time read out of a line is believed from a day before when the runtime
+ * says the line was written to five minutes after, and only then. "t": 3 is
+ * the third second of 1970 to the parser, a date four days on is nobody's
+ * write time: both records carry the runtime's stamp instead, the member goes
+ * back on them as the field it was, and they are counted, as are twenty-five
+ * hours on and an hour and eleven minutes on -- the second is a zone written
+ * wrong, which Loki would refuse as too new. A minute on and twenty-three and
+ * a half hours back are inside the window and are the records' times. */
 static void scenario_json_an_implausible_time_is_not_believed(void)
 {
     env e;
@@ -1726,18 +1727,21 @@ static void scenario_json_an_implausible_time_is_not_believed(void)
                   "{\"time\":\"2026-08-20T09:30:00Z\",\"msg\":\"yesterday\"}");
     it_append_cri(log, TS, "stdout", "F",
                   "{\"time\":\"2026-08-22T10:00:00Z\",\"msg\":\"tomorrow\"}");
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"time\":\"2026-08-21T09:01:00Z\",\"msg\":\"a minute on\"}");
 
-    if (expect_lines(&e, 5, 5000)) {
+    if (expect_lines(&e, 6, 5000)) {
         it_lines l = it_read_lines(e.out);
-        CHECK_U64(l.count, 5);
+        CHECK_U64(l.count, 6);
         static const struct {
             const char *msg, *ts, *field;
         } want[] = {
             { "epoch", "2026-08-21T09:00:00", "\"t\":\"3\"" },
-            { "near", "2026-08-21T10:11:12", nullptr },
+            { "near", "2026-08-21T09:00:00", "\"time\":\"2026-08-21T10:11:12Z\"" },
             { "days", "2026-08-21T09:00:00", "\"ts\":\"2026-08-25T09:00:00Z\"" },
             { "yesterday", "2026-08-20T09:30:00", nullptr },
             { "tomorrow", "2026-08-21T09:00:00", "\"time\":\"2026-08-22T10:00:00Z\"" },
+            { "a minute on", "2026-08-21T09:01:00", nullptr },
         };
         for (size_t i = 0; i < _Countof(want); i++) {
             const char *rec = find_message(&l, want[i].msg);
@@ -1758,7 +1762,7 @@ static void scenario_json_an_implausible_time_is_not_believed(void)
     }
     unsigned long long restamped = 0;
     CHECK(it_metric(e.port, "logagent_records_restamped_total", &restamped));
-    CHECK_U64(restamped, 3);
+    CHECK_U64(restamped, 4);
 
     env_stop(&e);
     free(log);
@@ -1781,9 +1785,10 @@ static void scenario_json_lifting(void)
                e.out);
     env_start_config(&e);
 
-    /* The CRI timestamp says 09:00:00; the payload says 10:11:12 and wins. */
+    /* The CRI timestamp says 09:00:00; the payload says 08:58:12, when it was
+     * written, and wins. */
     it_append_cri(log, TS, "stdout", "F",
-                  "{\"time\":\"2026-08-21T10:11:12Z\",\"level\":\"error\",\"msg\":\"disk full\","
+                  "{\"time\":\"2026-08-21T08:58:12Z\",\"level\":\"error\",\"msg\":\"disk full\","
                   "\"disk\":\"/dev/sda\",\"pct\":97}");
     it_append_cri(log, TS, "stdout", "F", "not json at all");
 
@@ -1801,7 +1806,7 @@ static void scenario_json_lifting(void)
             char *ts = it_json_str(rec, "ts");
             CHECK(ts != nullptr);
             if (ts)
-                CHECK(strncmp(ts, "2026-08-21T10:11:12", 19) == 0);
+                CHECK(strncmp(ts, "2026-08-21T08:58:12", 19) == 0);
             free(ts);
 
             CHECK(strstr(rec, "\"disk\":\"/dev/sda\"") != nullptr);

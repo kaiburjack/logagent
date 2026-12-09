@@ -1083,11 +1083,14 @@ uint32_t pipeline_room(void *ud)
     return p->sink_count ? room : UINT32_MAX;
 }
 
-/* How far a time read out of a line may be from the runtime's stamp on it. */
-static constexpr uint64_t BELIEVED_NS = UINT64_C(24) * 3600 * 1000000000;
+/* How far a time read out of a line may be from the runtime's stamp on it:
+ * up to a day before it, and up to five minutes after. */
+static constexpr uint64_t BELIEVED_BEFORE_NS = UINT64_C(24) * 3600 * 1000000000;
+static constexpr uint64_t BELIEVED_AFTER_NS  = UINT64_C(5) * 60 * 1000000000;
 
 /* The record's time: the one a parser read out of the line, unless it is
- * more than a day from when the container runtime says the line was written.
+ * more than a day before the container runtime's stamp on the line or more
+ * than five minutes after it.
  *
  * A parser takes whatever a time key holds. "t": 3 is the third second of
  * 1970 to it, a number of milliseconds read as seconds is the year 50000, and
@@ -1095,9 +1098,17 @@ static constexpr uint64_t BELIEVED_NS = UINT64_C(24) * 3600 * 1000000000;
  * runtime's stamp is the node's clock, written as the line arrived. Past the
  * window the record carries the runtime's stamp, the member goes back on it
  * as the field it was, so nothing the line said is lost, and the record is
- * counted. A day is wide enough for a zone written wrong, which is hours,
- * and for a line that sat in a buffer; what is outside it is not a time this
- * line happened at.
+ * counted.
+ *
+ * The window is lopsided because a line is written before the runtime reads
+ * it, and by the same clock: a container's is the node's. A time after the
+ * stamp is a zone written wrong -- an application on Berlin time that puts a
+ * Z behind it is an hour or two in the future -- and a destination may refuse
+ * it: Loki takes nothing more than ten minutes past its own clock, and drops
+ * the entry. Five minutes is slack for a clock that is not quite the node's,
+ * a line relayed from another host, and short of the half hour that is the
+ * least a zone can be out by. Before the stamp, a day is wide enough for a
+ * zone written wrong and for a line that sat in a buffer.
  *
  * Compared with the runtime's stamp rather than with the clock, so a backlog
  * read days late is judged by when it was written. */
@@ -1105,8 +1116,9 @@ static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e)
 {
     if (!pl->has_ts)
         return e->ts_ns;
-    uint64_t gap = pl->ts_ns > e->ts_ns ? pl->ts_ns - e->ts_ns : e->ts_ns - pl->ts_ns;
-    if (gap <= BELIEVED_NS)
+    bool within = pl->ts_ns > e->ts_ns ? pl->ts_ns - e->ts_ns <= BELIEVED_AFTER_NS
+                                       : e->ts_ns - pl->ts_ns <= BELIEVED_BEFORE_NS;
+    if (within)
         return pl->ts_ns;
     metric_inc(p->restamped);
     if (pl->ts_key && p->cfg->json.lift_fields && pl->field_count < PARSE_MAX_FIELDS &&
