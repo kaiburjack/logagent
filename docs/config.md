@@ -891,7 +891,7 @@ vocabulary is the same on every sink:
 | reason | what it says |
 |---|---|
 | `rejected` | the destination said no, for good: a `4xx` about the batch, a mapping conflict, the refusals in a partial success; the log has the server's words |
-| `too_large` | a record, or a batch, that no request can carry: past `max_push_bytes`, Elasticsearch's document ceiling, Cloud Logging's entry ceiling, OTLP's record ceiling |
+| `too_large` | a record no request can carry: past the limit Loki named in a refusal, or refused as too large in a push of its own; an Elasticsearch document refused on its own, or over 1 MiB with no message left to cut; a Cloud Logging entry over 256 KB with no message left to cut; an OTLP record over 1 MiB, or refused on its own |
 | `labels_too_long` | a Loki stream label set past the cap, or one in which every label resolved to nothing; shorten `labels` or `label_fields`, or name one the pod carries |
 | `unencodable` | the request body could not be built, or a batch refused as too large could not be set aside to go again in halves: memory, either way |
 | `unwritable` | the stdout sink's write or flush failed |
