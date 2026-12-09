@@ -668,10 +668,13 @@ bool redact_may_mask_by(const redact_plan *plan, const char *way, const char *s,
  * '-', '_' or '.'. The separator rule is what lets "password" cover
  * DB_PASSWORD, X-Api-Key's "key", and user.password without a pattern
  * language -- a separator is a word boundary the application chose, where
- * "oauth" containing "auth" is just spelling. */
+ * "oauth" containing "auth" is just spelling. A token of any length: a
+ * lifted field's name is a key however long it is, and what a long one
+ * names is in its tail; whether a token in text is a key at all is
+ * match_pair's to say. */
 static bool key_names_secret(const redact_plan *pl, const char *tok, size_t tok_len)
 {
-    if (tok_len == 0 || tok_len > REDACT_MAX_KEY_LEN)
+    if (tok_len == 0)
         return false;
     /* A key that is the token or its tail ends where the token ends, so the
      * token's last byte says which keys it can be at all -- for nearly every
@@ -1265,38 +1268,37 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         }
     }
     size_t klen = j - k0;
+    *resume     = quoted_key ? i + 1 : gate ? gate : j;
+
+    if (j < len && key_char(s[j])) {
+        /* Longer than a key may be. A property name is, quoted or not: its
+         * segments add up -- spring.security.oauth2.client.registration.x.
+         * client-secret -- and its last one is the key. Read on to the
+         * token's end, no further than a name goes, and take the tail that
+         * begins at a segment and fits. Anything longer still is a payload,
+         * and the caller's to step through. */
+        size_t end = j, far = LA_MIN(len, k0 + 4 * (size_t)REDACT_MAX_KEY_LEN);
+        while (end < far && key_char(s[end]))
+            end++;
+        if (end < len && key_char(s[end]))
+            return false;
+        size_t t0 = end - REDACT_MAX_KEY_LEN;
+        while (t0 < end && !(class_of(s[t0 - 1]) & C_SEG))
+            t0++;
+        if (t0 == end)
+            return false;
+        k0   = t0;
+        klen = end - t0;
+        j    = end;
+    }
 
     if (quoted_key) {
-        *resume = i + 1;
         if (klen == 0 || len - j <= esc || s[j + esc] != '"')
             return false; /* not a quoted key; rescan the interior */
         for (size_t b = 0; b < esc; b++)
             if (s[j + b] != '\\')
                 return false;
         j += esc + 1; /* the closing quote, escaping and all */
-    } else {
-        *resume = gate ? gate : j;
-        if (j < len && key_char(s[j])) {
-            /* Longer than a key may be. A property name is: its segments
-             * add up -- spring.security.oauth2.client.registration.x.
-             * client-secret -- and its last one is the key. Read on to the
-             * token's end, no further than a name goes, and take the tail
-             * that begins at a segment and fits. Anything longer still is
-             * a payload, and the caller's to step through. */
-            size_t end = j, far = LA_MIN(len, k0 + 4 * (size_t)REDACT_MAX_KEY_LEN);
-            while (end < far && key_char(s[end]))
-                end++;
-            if (end < len && key_char(s[end]))
-                return false;
-            size_t t0 = end - REDACT_MAX_KEY_LEN;
-            while (t0 < end && !(class_of(s[t0 - 1]) & C_SEG))
-                t0++;
-            if (t0 == end)
-                return false;
-            k0   = t0;
-            klen = end - t0;
-            j    = end;
-        }
     }
 
     /* The separator, which nearly always touches the key or is not there

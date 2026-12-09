@@ -517,6 +517,26 @@ static void test_fields_masking(void)
     CHECK_MEM(msg, len, "m"); /* a clean message beside dirty fields stays put */
 }
 
+/* A lifted field's name is a key whatever its length -- JSON lifts names of
+ * up to 128 bytes and logfmt any -- and a property name's last segment is
+ * the key there as it is in the text. */
+static void test_a_long_field_name_is_read_by_its_tail(void)
+{
+    redact_rule       r      = std_rule();
+    static const char secret[] =
+        "spring.security.oauth2.client.registration.my-client-name.client-secret";
+    static const char id[] = "spring.security.oauth2.client.registration.my-client-name.client-id";
+    log_field         f[2];
+    f[0] = (log_field){ .key = secret, .key_len = sizeof(secret) - 1, .val = "abc123", .val_len = 6 };
+    f[1] = (log_field){ .key = id, .key_len = sizeof(id) - 1, .val = "app", .val_len = 3 };
+    const char *msg = "m";
+    size_t      len = 1;
+    uint32_t    n   = redact_apply(&r, scratch(), &g_out, &msg, &len, f, 2);
+    CHECK_U64(n, 1);
+    CHECK_MEM(f[0].val, f[0].val_len, "[REDACTED]");
+    CHECK_MEM(f[1].val, f[1].val_len, "app");
+}
+
 static void test_span_overflow_fails_closed(void)
 {
     redact_rule r  = std_rule();
@@ -678,6 +698,24 @@ static void test_where_a_key_begins_and_ends(void)
                  "spring.security.oauth2.client.registration.my-client-name.client-secret=[REDACTED] "
                  "end",
                  1);
+    /* The same name quoted, as JSON writes a member's and a nested object
+     * serialised into a field's value carries it. */
+    CHECK_MASKED(&r,
+                 "{\"spring.security.oauth2.client.registration.my-client-name.client-secret\":"
+                 "\"abc123\"}",
+                 "{\"spring.security.oauth2.client.registration.my-client-name.client-secret\":"
+                 "\"[REDACTED]\"}",
+                 1);
+    /* Sixty-five bytes, one past what a key may be, is such a name too. */
+    char name[66], in[128], want[128];
+    memset(name, 'a', 58);
+    memcpy(name + 58, "-secret", sizeof("-secret"));
+    snprintf(in, sizeof(in), "%s=abc123 end", name);
+    snprintf(want, sizeof(want), "%s=[REDACTED] end", name);
+    CHECK_MASKED(&r, in, want, 1);
+    snprintf(in, sizeof(in), "{\"%s\":\"abc123\"}", name);
+    snprintf(want, sizeof(want), "{\"%s\":\"[REDACTED]\"}", name);
+    CHECK_MASKED(&r, in, want, 1);
     /* An apostrophe after a word is not a key's. */
     CHECK_MASKED(&r, "the token's owner: bob", "the token's owner: bob", 0);
 }
@@ -1125,6 +1163,7 @@ void suite_redact(void)
     test_run("redact/pem_as_a_keyed_value", test_pem_as_a_keyed_value);
     test_run("redact/mask_idempotent", test_mask_idempotent);
     test_run("redact/fields_masking", test_fields_masking);
+    test_run("redact/a_long_field_name_is_read_by_its_tail", test_a_long_field_name_is_read_by_its_tail);
     test_run("redact/short_values", test_short_values);
     test_run("redact/texts_proven_alike_at_every_length",
              test_texts_proven_alike_at_every_length);
