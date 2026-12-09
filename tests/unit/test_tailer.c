@@ -385,6 +385,67 @@ static void test_flushed_fragment_settles_itself(void)
     tailer_free(&t);
 }
 
+/* Collects, and settles what it collected at once, as an acknowledgement
+ * would: the source's safe offset is then where a restart would resume. */
+static bool collect_and_settle(void *ud, const entry *e)
+{
+    if (!collect(ud, e))
+        return false;
+    uint64_t seq;
+    CHECK(source_track(e->src, e->safe_end, &seq));
+    source_ack(e->src, seq);
+    return true;
+}
+
+/* A record's end offset is its identity: Elasticsearch's _id and Cloud
+ * Logging's insertId are built from it, and a second record under the same
+ * one is taken for the first sent again and dropped. A fragment flushed from
+ * a file going away -- a container that died part-way through a long line,
+ * its last words on the other stream -- ends where its own last piece did,
+ * not where the file does: there, the file's last line ends too. And the
+ * position still reaches the end of what was read. */
+static void test_a_flushed_fragment_has_an_identity_of_its_own(void)
+{
+    sink s;
+    memset(&s, 0, sizeof(s));
+    tailer t;
+    CHECK(tailer_init(&t, 4096, 256, 512, collect_and_settle, &s));
+
+    const char *head = TS " stdout P long-line-head \n";
+    const char *last = TS " stderr F panic: the last words\n";
+    char        both[256];
+    snprintf(both, sizeof(both), "%s%s", head, last);
+    source *src = feed(&t, both);
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_STR(s.msg[0], "panic: the last words");
+    CHECK_U64(s.end[0], strlen(head) + strlen(last));
+
+    src->retired = true;
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[1], "long-line-head ");
+    CHECK_U64(s.end[1], strlen(head));
+    CHECK(!tailer_has_buffered(src));
+    CHECK_U64(src->safe_offset, strlen(head) + strlen(last));
+    source_release(src);
+
+    /* Both streams cut short: two fragments, two identities. */
+    const char *out = TS " stdout P out-head \n";
+    const char *err = TS " stderr P err-head \n";
+    snprintf(both, sizeof(both), "%s%s", out, err);
+    memset(&s, 0, sizeof(s));
+    src = feed(&t, both);
+    CHECK_U64((uint64_t)s.n, 0);
+    src->retired = true;
+    CHECK(tailer_flush(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_U64(s.end[0], strlen(out));
+    CHECK_U64(s.end[1], strlen(out) + strlen(err));
+    CHECK_U64(src->safe_offset, strlen(out) + strlen(err));
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* A pino head opens with a bracketed clock, which the timestamp test also
  * takes; the lock that follows decides whether an Error line and its frames
  * are a record of their own (Node) or the tail of the line before
@@ -1079,6 +1140,8 @@ void suite_tailer(void)
     test_run("tailer/safe-end-bounds-a-flushed-group",
              test_safe_end_bounds_a_group_flushed_by_the_close);
     test_run("tailer/flushed-fragment-settles-itself", test_flushed_fragment_settles_itself);
+    test_run("tailer/a-flushed-fragment-has-an-identity-of-its-own",
+             test_a_flushed_fragment_has_an_identity_of_its_own);
     test_run("tailer/flush-splits-a-refused-chunk", test_flush_splits_a_refused_chunk);
     test_run("tailer/auto-pino-head-locks-node", test_auto_pino_head_locks_node);
     test_run("tailer/cut-fragment-flagged", test_cut_fragment_marks_the_record);

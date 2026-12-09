@@ -267,8 +267,15 @@ struct source {
     buf        partial[2];
     uint64_t   partial_ts_ns[2];
     uint64_t   partial_start[2]; /* file offset of the opening fragment */
+    /* Just past the last fragment appended: what a record flushed from the
+     * fragments alone ends at, and so its identity (see tailer_flush()). */
+    uint64_t   partial_end[2];
     bool       partial_active[2];
     bool       partial_truncated[2];
+    /* Where a file going away was read to, owed a settlement once the
+     * fragments flushed from it -- which end where their own pieces did --
+     * and the group are handed over. 0 when nothing is owed. */
+    uint64_t   settle_owed;
 
     /* Multiline assembly: several physical entries making up one logical one.
      * The group's opening line sits at the front of `joined` and is what the

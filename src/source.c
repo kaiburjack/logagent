@@ -527,6 +527,7 @@ void source_seek(source *src, uint64_t offset)
         src->partial_active[pi]    = false;
         src->partial_truncated[pi] = false;
     }
+    src->settle_owed = 0;
 
     /* A multiline group spans offsets that no longer mean anything after a
      * seek, so it goes too. */

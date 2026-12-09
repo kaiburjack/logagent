@@ -175,7 +175,8 @@ void tailer_free(tailer *t)
 bool tailer_has_buffered(const source *src)
 {
     return src->join_active || (src->partial_active[0] && src->partial[0].len > 0) ||
-           (src->partial_active[1] && src->partial[1].len > 0) || src->pending.len > 0;
+           (src->partial_active[1] && src->partial[1].len > 0) || src->pending.len > 0 ||
+           src->settle_owed != 0;
 }
 
 /* Applies the record size cap and hands the result to the pipeline. */
@@ -601,6 +602,7 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
             src->partial_start[pi]     = start;
             buf_reset(&src->partial[pi]);
         }
+        src->partial_end[pi] = end_offset;
         /* A fragment the caller cut short leaves bytes missing from the
          * middle of the record; the flag must survive to the emit. */
         src->partial_truncated[pi] |= cut;
@@ -1085,14 +1087,17 @@ bool tailer_flush(tailer *t, source *src)
         if (!going_away(src))
             break;
         /* The file is going away with an unterminated entry in it. Emitting
-         * what we have loses less than discarding it. Its bytes end where
-         * `pending` begins: on a live source at shutdown the torn tail in
-         * `pending` is left to be re-read from the checkpoint, and an end
-         * offset past it would checkpoint bytes nothing ever shipped. */
+         * what we have loses less than discarding it. It ends where its own
+         * last piece did: an end offset is a record's identity -- the _id
+         * and the insertId are built from it -- and where the file was read
+         * to is the end of its last line, on the other stream when that
+         * line came after this fragment, and so another record's identity
+         * already. The rest of what was read is settled once this and the
+         * group are handed over (settle_owed, below). */
         entry e = {
             .src         = src,
             .ts_ns       = src->partial_ts_ns[pi],
-            .end_offset  = src->read_offset - src->pending.len,
+            .end_offset  = src->partial_end[pi],
             .stream      = pi ? LOG_STREAM_STDERR : LOG_STREAM_STDOUT,
             .msg         = src->partial[pi].p,
             .msg_len     = src->partial[pi].len,
@@ -1111,8 +1116,20 @@ bool tailer_flush(tailer *t, source *src)
         src->partial_truncated[pi] = false;
         buf_reset(&src->partial[pi]);
         buf_shrink(&src->partial[pi], 2 * e.msg_len);
+        /* Its bytes end where `pending` begins: on a live source at shutdown
+         * the torn tail in `pending` is left to be re-read from the
+         * checkpoint, and a position past it would checkpoint bytes nothing
+         * ever shipped. */
+        src->settle_owed = src->read_offset - src->pending.len;
     }
-    return flush_group(t, src);
+    if (!flush_group(t, src))
+        return false;
+    if (src->settle_owed) {
+        if (!settle_discarded(src, src->settle_owed))
+            return false;
+        src->settle_owed = 0;
+    }
+    return true;
 }
 
 bool tailer_flush_eof(tailer *t, source *src)
