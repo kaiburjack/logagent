@@ -816,10 +816,18 @@ static bool set_socket_options(conn *c)
     int on = 1;
     /* Requests are written whole, so waiting to coalesce only adds latency. */
     setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
-    /* An idle connection through a NAT or a load balancer can be dropped
-     * without either end being told; keepalives turn that into a detectable
-     * error instead of a send that disappears. */
+    /* A NAT or a load balancer forgets a connection that has been quiet for
+     * some minutes, and tells neither end: the next request goes to nothing
+     * and waits out its timeout. The kernel's own keepalive starts probing
+     * after two hours, long after; probed from half a minute of quiet, a
+     * connection stays in their tables, and one whose other end is gone is
+     * found dead within a minute and dropped before a request is put on it. */
+    int idle = CONN_KEEPALIVE_IDLE_S, every = CONN_KEEPALIVE_EVERY_S,
+        probes = CONN_KEEPALIVE_PROBES;
     setsockopt(c->fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+    setsockopt(c->fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(c->fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof(every));
+    setsockopt(c->fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
     return true;
 }
 

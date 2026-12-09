@@ -63,6 +63,7 @@ int main(int argc, char **argv)
         { "server", suite_server },
         { "loop", suite_loop },
         { "cacerts", suite_cacerts },
+        { "conn", suite_conn },
         { "tlscrypto", suite_tlscrypto },
         { "yaml", suite_yaml },     { "json", suite_json },
         { "multiline", suite_multiline },

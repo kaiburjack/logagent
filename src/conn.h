@@ -48,6 +48,13 @@ typedef enum {
     CONN_FAILED,      /* broken; conn_close() then conn_open() to try again */
 } conn_state;
 
+/* TCP keepalive on every connection: the first probe after this many
+ * seconds of quiet, then one every CONN_KEEPALIVE_EVERY_S, and dead after
+ * CONN_KEEPALIVE_PROBES unanswered. */
+static constexpr int CONN_KEEPALIVE_IDLE_S  = 30;
+static constexpr int CONN_KEEPALIVE_EVERY_S = 10;
+static constexpr int CONN_KEEPALIVE_PROBES  = 3;
+
 /* Returns from conn_read() and conn_write(). Positive is a byte count. */
 static constexpr int CONN_AGAIN = -1; /* nothing moved; wait for the next event */
 static constexpr int CONN_EOF   = -2; /* peer closed cleanly (read only) */

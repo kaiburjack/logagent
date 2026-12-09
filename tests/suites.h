@@ -38,6 +38,7 @@ void suite_sink(void);
 void suite_lanes(void);
 void suite_server(void);
 void suite_cacerts(void);
+void suite_conn(void);
 void suite_loop(void);
 void suite_tlscrypto(void);
 void suite_sandbox(void);
