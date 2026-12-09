@@ -82,6 +82,10 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
 
     s->m.errors    = series("logagent_sink_errors_total", METRIC_COUNTER,
                             "Send attempts that failed.", s->name);
+    s->m.split     = series("logagent_sink_requests_split_total", METRIC_COUNTER,
+                            "Requests refused as too large, by the destination or by something "
+                            "on the way to it, whose records went again in smaller requests.",
+                            s->name);
     s->m.queue_bytes = series("logagent_sink_queue_bytes", METRIC_GAUGE,
                               "Bytes of records waiting in a sink queue.", s->name);
     s->m.queue_len   = series("logagent_sink_queue_records", METRIC_GAUGE,

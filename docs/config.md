@@ -901,7 +901,9 @@ A drop is counted only when the destination will never take the record.
 Anything recoverable -- a `429`, a `5xx`, a held `401`, a document
 Elasticsearch refused for load -- is retried and never reaches this counter;
 it is visible as `logagent_sink_errors_total` and the per-sink retry
-counters. Elasticsearch's `logagent_es_items_rejected_total` counts documents
+counters. Neither is a request refused as too large whose records went again
+in smaller requests, which every HTTP sink does: those are counted in
+`logagent_sink_requests_split_total{sink}`. Elasticsearch's `logagent_es_items_rejected_total` counts documents
 refused for load and sent again, which are not drops; OTLP's
 `logagent_otlp_records_rejected_total` counts what a partial success refused,
 which the specification says not to retry, so those are drops as well and

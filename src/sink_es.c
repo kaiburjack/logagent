@@ -1309,6 +1309,7 @@ static void es_done(void *ud, const http_response *r)
         if (was / 2 < es->ceiling)
             es->ceiling = was / 2;
         es->enc_limit = es->enc_count / 2;
+        metric_inc(es->base.m.split);
         log_warn("sink %s: a request of %zu bytes and %u document(s) was refused as too large "
                  "(HTTP 413); requests are held to %zu bytes from here on",
                  es->base.name, was, es->enc_count, es->ceiling);

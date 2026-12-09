@@ -1215,6 +1215,7 @@ static bool batch_halved(otlp_sink *os, const char *why)
 
     uint64_t was        = os->est_bytes;
     os->request_ceiling = was / 2;
+    metric_inc(os->base.m.split);
     log_warn("sink %s: a request of %u record(s), about %llu bytes, was refused as too large "
              "(%s); requests are held to about %llu bytes from here on",
              os->base.name, n, (unsigned long long)was, why,

@@ -103,6 +103,9 @@ struct sink {
         /* One series per reason, all resolved at init; see sink_dropped(). */
         metric *dropped[SINK_DROP_REASONS];
         metric *errors;
+        /* Requests refused as too large whose records went again in
+         * smaller ones: see sink_ceiling. */
+        metric *split;
         metric *queue_bytes;
         metric *queue_len;
         metric *delay;

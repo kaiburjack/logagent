@@ -1393,6 +1393,7 @@ static void loki_done(void *ud, const http_response *r)
         }
         if (recut) {
             metric_set(ls->m_ceiling, next);
+            metric_inc(ls->base.m.split);
             char said[80] = "";
             if (limit)
                 snprintf(said, sizeof(said), "; it takes %" PRIu64 " bytes", limit);

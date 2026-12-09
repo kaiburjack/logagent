@@ -3678,9 +3678,14 @@ static void scenario_es_halves_a_request_called_too_large(void)
     /* And what was learned is kept: the next forty are not refused at all. */
     size_t refusals = lines_saying(&e, "refused as too large");
     CHECK(refusals >= 1);
+    unsigned long long split = 0;
+    CHECK(it_metric(e.port, "logagent_sink_requests_split_total{sink=\"es\"}", &split));
+    CHECK_U64(split, refusals);
     write_lines(log, 40, "a line that is one of forty in a request something calls too large");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 80, 20000));
     CHECK_U64(lines_saying(&e, "refused as too large"), refusals);
+    CHECK(it_metric(e.port, "logagent_sink_requests_split_total{sink=\"es\"}", &split));
+    CHECK_U64(split, refusals);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -19541,6 +19546,9 @@ static void scenario_loki_recuts_a_push_loki_calls_too_large(void)
     CHECK_U64(configured, 8388608);
     /* One refusal, then at least four pushes under the new ceiling. */
     CHECK(it_stub_requests(&stub) >= 5);
+    unsigned long long split = 0;
+    CHECK(it_metric(e.port, "logagent_sink_requests_split_total{sink=\"loki\"}", &split));
+    CHECK_U64(split, 1);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -19591,6 +19599,10 @@ static void scenario_loki_halves_a_push_a_413_does_not_size(void)
     CHECK(ceiling < 1536 * 1024);
     /* Two refusals -- four megabytes, then two -- and the pushes that fit. */
     CHECK(it_stub_requests(&stub) >= 6);
+    unsigned long long split = 0;
+    CHECK(it_metric(e.port, "logagent_sink_requests_split_total{sink=\"loki\"}", &split));
+    CHECK_U64(split, lines_saying(&e, "re-cut to fit"));
+    CHECK(split >= 2);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -21932,6 +21944,9 @@ static void scenario_otlp_halves_a_request_called_too_large(void)
         CHECK_U64(dropped, 0);
         size_t refusals = lines_saying(&e, "refused as too large");
         CHECK(refusals >= 1);
+        unsigned long long split = 0;
+        CHECK(it_metric(e.port, "logagent_sink_requests_split_total{sink=\"otlp\"}", &split));
+        CHECK_U64(split, refusals);
 
         write_lines(log, 40, "a line that is one of forty in a request something calls too large");
         CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 80, 20000));
