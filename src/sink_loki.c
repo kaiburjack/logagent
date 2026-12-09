@@ -1478,22 +1478,23 @@ static bool loki_tick(sink *s, uint64_t now_ms)
             break;
 
         uint64_t est = record_footprint(r) + LOKI_ENTRY_OVERHEAD;
-        if (est > ls->max_push_cfg || (ls->max_push_said && est > ls->max_push_said)) {
-            /* No push can carry it -- past the configured ceiling, or past
-             * what Loki said it takes; a ceiling lowered by a refusal that
-             * named no limit does not count, a push of the record alone is
-             * what settles that. Leaving it at the head of the queue stops
-             * the sink for good, the same way an unlabellable record below
-             * would: the queue fills, the tailer is refused, and the
-             * checkpoint never passes it. Drop it, count it, say so once. */
+        if (ls->max_push_said && est > ls->max_push_said) {
+            /* No push can carry it: Loki has said what it takes, and this is
+             * more. Neither max_push_bytes nor a ceiling lowered by a refusal
+             * that named no limit counts -- a record over those goes in a
+             * push of its own, below, and Loki's answer to that push settles
+             * it. Leaving it at the head of the queue stops the sink for
+             * good, the same way an unlabellable record below would: the
+             * queue fills, the tailer is refused, and the checkpoint never
+             * passes it. Drop it, count it, say so once. */
             record *bad = rqueue_pop(&s->q);
             if (!ls->oversized_warned) {
                 ls->oversized_warned = true;
                 char who[SOURCE_DESCRIBE_MAX];
                 log_warn("sink %s: dropping record(s) from %s that no push can carry; "
-                         "max_push_bytes is %" PRIu64,
+                         "Loki takes %" PRIu64 " bytes",
                          s->name, source_describe(bad->src, who, sizeof who),
-                         ls->max_push_bytes);
+                         ls->max_push_said);
             }
             sink_dropped(s, SINK_DROP_TOO_LARGE, 1);
             record_release(bad);

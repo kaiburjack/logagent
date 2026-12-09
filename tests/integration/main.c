@@ -19603,6 +19603,51 @@ static void scenario_loki_ceiling_climbs_back_after_a_413(void)
     env_done(&e);
 }
 
+/* A record larger than max_push_bytes goes in a push of its own. The setting
+ * is where the ceiling starts, and set low it costs smaller pushes and
+ * nothing more: a record over it is Loki's to refuse, and this Loki takes a
+ * hundred kilobytes. */
+static void scenario_loki_sends_a_record_past_the_setting_alone(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    max_push_bytes: 64KB\n");
+    env_start_config(&e);
+
+    /* Random, so that compressed it is still as large as it is. */
+    enum { BIG = 100000 };
+    char *big = malloc(BIG);
+    CHECK(big != nullptr);
+    if (big) {
+        uint32_t x = 0x2545f491u;
+        for (size_t i = 0; i < BIG; i++) {
+            x      = x * 1103515245u + 12345u;
+            big[i] = (char)('!' + (x >> 16) % 90u);
+        }
+        it_append_cri(log, TS, "stdout", "F", "before it");
+        append_long_cri(log, big, BIG);
+        it_append_cri(log, TS, "stdout", "F", "after it");
+        free(big);
+    }
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 20000));
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
+    CHECK_U64(dropped, 0);
+    CHECK(it_stub_body_bytes(&stub) >= BIG);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A record Loki will not take on its own is the one thing re-cutting cannot
  * help, and it is dropped and counted rather than held in front of everything
  * behind it. */
@@ -23954,6 +23999,8 @@ int main(int argc, char **argv)
     test_run("loki push ceiling is configurable", scenario_loki_push_ceiling_is_configurable);
     test_run("loki re-cuts a push loki calls too large",
              scenario_loki_recuts_a_push_loki_calls_too_large);
+    test_run("loki sends a record past the setting alone",
+             scenario_loki_sends_a_record_past_the_setting_alone);
     test_run("loki halves a push a 413 does not size",
              scenario_loki_halves_a_push_a_413_does_not_size);
     test_run("loki ceiling climbs back after a 413", scenario_loki_ceiling_climbs_back_after_a_413);

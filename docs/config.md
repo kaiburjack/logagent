@@ -710,7 +710,8 @@ them is a query rather than a number to remember.
 
 So a `max_push_bytes` that is too high costs a refused push and a warning --
 once, when Loki names its limit -- and one that is too low costs nothing but
-smaller pushes. Raise it with Loki's
+smaller pushes: a record larger than it goes in a push of its own, which only
+Loki can refuse. Raise it with Loki's
 limit and nothing else; `batch_bytes` above the ceiling still bounds what is
 held, it just stops being what closes a batch, and the agent says so at
 startup.
