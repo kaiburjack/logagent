@@ -219,6 +219,50 @@ static void test_a_renumbered_device_keeps_its_positions(void)
     scratch_done(path);
 }
 
+/* An entry recorded without a birth, met by the collector at its name with
+ * its number: the file there is the one recorded, or a later one the
+ * filesystem gave the freed number to, and nothing the collector sees says
+ * which. It keeps the entry and does not vouch for it: the birth it would
+ * take is whichever file's is there. Whoever reads the file and records a
+ * position for it says what the file is. */
+static void test_gc_does_not_vouch_for_an_unknown_birth(void)
+{
+    char path[512];
+    scratch_path(path, sizeof(path));
+    char log[] = "/tmp/logagent-test-cp-log-XXXXXX";
+    int  fd    = mkstemp(log);
+    CHECK(fd >= 0);
+    if (fd < 0)
+        return;
+    close(fd);
+    struct stat st;
+    CHECK(stat(log, &st) == 0);
+    uint64_t born = path_birth_ns(log);
+    CHECK(born != 0);
+
+    FILE *f = fopen(path, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fprintf(f, "logagent-positions 1\n%llu %llu 4096 %s\n", (unsigned long long)st.st_dev,
+                (unsigned long long)st.st_ino, log);
+        fclose(f);
+    }
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        checkpoint_gc(cp, nullptr);
+        uint64_t off = 0;
+        CHECK(checkpoint_lookup(cp, st.st_dev, st.st_ino, born, log, &off));
+        CHECK_U64(off, 4096);
+        CHECK(!checkpoint_birth_confirmed(cp, st.st_dev, st.st_ino, born));
+        CHECK(checkpoint_update_position(cp, st.st_dev, st.st_ino, born, 4096));
+        CHECK(checkpoint_birth_confirmed(cp, st.st_dev, st.st_ino, born));
+        checkpoint_close(cp);
+    }
+    unlink(log);
+    scratch_done(path);
+}
+
 /* A hold is for a file the table knows nothing of. One it does know -- a
  * position, a mark -- already says where the file starts, and is left as it
  * is: one line for the file, saying what it said. */
@@ -1079,4 +1123,6 @@ void suite_checkpoint(void)
     test_run("checkpoint/a-renumbered-device-keeps-its-positions",
              test_a_renumbered_device_keeps_its_positions);
     test_run("checkpoint/a-hold-leaves-what-is-there", test_a_hold_leaves_what_is_there);
+    test_run("checkpoint/gc-does-not-vouch-for-an-unknown-birth",
+             test_gc_does_not_vouch_for_an_unknown_birth);
 }

@@ -2669,6 +2669,7 @@ recorded, a filesystem that keeps none — the inode number and the name are all
 and the filesystem hands a freed number to the next file it makes: a rotation while the agent
 was down does that at this very name, and the new `0.log` is shorter than the old one's
 position. Such a file is read from byte zero, which is the half of the trade that loses nothing.
+A position is given a birth by a run that reads its file, never by finding a file at its name.
 
 `logagent_file_shrinks_total` counts both, and every such file says so at `warn`:
 

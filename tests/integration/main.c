@@ -1123,6 +1123,44 @@ out:
     env_done(&e);
 }
 
+/* A position recorded before births were, and a file at its name with its
+ * number that is shorter than it: nothing says this is the file the position
+ * was taken from -- the filesystem hands a freed number to the next file it
+ * makes, which a rotation while the agent was down does at this very name --
+ * so it is read from its start, as unread. The collector that runs at
+ * startup met the file first, took the birth it found for the one on record,
+ * and so vouched for the position: the file was resumed at its end, and
+ * everything in it was lost. */
+static void scenario_a_position_without_a_birth_is_not_vouched_for(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    append_numbered(p, "new", 1, 3);
+    struct stat st;
+    CHECK(stat(p, &st) == 0);
+    FILE *f = fopen(e.positions, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fprintf(f, "logagent-positions 1\n%llu %llu %llu %s\n", (unsigned long long)st.st_dev,
+                (unsigned long long)st.st_ino, (unsigned long long)st.st_size + 4096, p);
+        fclose(f);
+    }
+
+    env_start(&e, "end");
+    if (expect_lines(&e, 3, 8000)) {
+        it_wait_settled(e.out, 400, 3000);
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 3);
+        CHECK(has_message(&l, "new-1"));
+        CHECK(has_message(&l, "new-3"));
+        it_free_lines(&l);
+    }
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
 static void scenario_malformed_lines_still_ship(void)
 {
     env e;
@@ -23562,6 +23600,8 @@ int main(int argc, char **argv)
     test_run("lost tail is not replayed", scenario_lost_tail_is_not_replayed);
     test_run("truncated while down resumes at the end",
              scenario_truncated_while_down_resumes_at_the_end);
+    test_run("a position without a birth is not vouched for",
+             scenario_a_position_without_a_birth_is_not_vouched_for);
     test_run("malformed lines still ship", scenario_malformed_lines_still_ship);
     test_run("binary and UTF-8 payloads", scenario_binary_and_utf8_payloads);
     test_run("overlong line is cut", scenario_overlong_line_is_cut);

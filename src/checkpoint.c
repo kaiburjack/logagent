@@ -539,7 +539,14 @@ void checkpoint_gc(checkpoint *cp, const char *root)
                                  ? same_birth(cp->entries[i].birth, birth)
                                  : cp->entries[i].birth != 0 && cp->entries[i].birth == birth;
             if (same) {
-                learn_identity(cp, &cp->entries[i], st.st_dev, birth);
+                /* Kept, as what it was recorded as. Without a birth on
+                 * record the file here is the one recorded or a later one
+                 * handed the number, which nothing seen here can tell, and
+                 * the birth it has would vouch for whichever it is
+                 * (checkpoint_birth_confirmed). The watcher records it once
+                 * it has decided what the file is. */
+                if (cp->entries[i].birth != 0)
+                    learn_identity(cp, &cp->entries[i], st.st_dev, birth);
                 i++;
                 continue;
             }
