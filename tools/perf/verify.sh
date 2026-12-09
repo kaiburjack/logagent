@@ -1,27 +1,37 @@
 #!/bin/sh
-# Everything a performance change is held to before it is committed, in the
-# builder:
+# Everything a change is held to before it is pushed, in the builder:
 #   scripts/devpod.sh run 'sh tools/perf/verify.sh'
+# Every job of .github/workflows/ci.yml that runs in a container has its pass
+# here, so that a push is green before it is made; the chart job's lint is
+# scripts/chart-lint.sh on a machine with helm, when the chart changed.
 # One line per pass; each pass's whole output is in /tmp/v-<pass>.log. The
-# passes run one after another: the two integration runs share port ranges.
+# passes run one after another: the integration runs share port ranges.
 cd "$(dirname "$0")/../.." || exit 1
 ulimit -n 4096 2>/dev/null || true
 
 pass() {
     name=$1
     shift
-    "$@" > /tmp/v-$name.log 2>&1
+    "$@" > "/tmp/v-$name.log" 2>&1
     rc=$?
     echo "$name: exit $rc $(grep -E 'checks, [0-9]+ failures|fuzz-regress: clean| error:|warning:|FAIL' \
-        /tmp/v-$name.log | grep -v 'jobserver' | tail -4 | tr '\n' ' ')"
+        "/tmp/v-$name.log" | grep -v 'jobserver' | tail -4 | tr '\n' ' ')"
 }
 
-pass build    make -j"$(sh scripts/cpus.sh)" build/logagent build/unit_tests build/itest static-arm64
+jobs=$(sh scripts/cpus.sh)
+pass build    make -j"$jobs" build/logagent build/unit_tests build/itest static-arm64
 pass unit     make test
+pass smoke    sh tests/smoke.sh ./build/logagent
+pass valgrind make valgrind
+pass leakdrill make leakdrill
 pass asan     make ASAN=1 test
+pass notls    sh -c "make -j$jobs TLS=0 && make TLS=0 test"
+pass noh2     make -j"$jobs" test-noh2
 pass arm64    make test-arm64
 pass amd64    make test-amd64
 pass analyze  make analyze
 pass fuzz     make fuzz-regress
+pass fuzz-run make fuzz FUZZ_SECONDS=10
 pass itest    ./build/itest build/logagent
 pass itest-musl ./build/itest build/arm64/logagent
+pass itest-asan make -j"$jobs" ASAN=1 itest

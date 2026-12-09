@@ -22558,6 +22558,7 @@ static void scenario_otlp_partial_success(void)
     free(log);
 }
 
+#if LOGAGENT_HAVE_H2
 /* The same over gRPC, where the partial success is the response message: it
  * arrives between the headers and the trailers that say OK, and reading it is
  * the only way the refused records are counted rather than taken for sent. */
@@ -22643,6 +22644,7 @@ static void scenario_otlp_grpc_pings_are_not_an_answer(void)
     free(log);
     env_done(&e);
 }
+#endif /* LOGAGENT_HAVE_H2 */
 
 /* The OTLP specification names four retryable codes and calls the rest
  * permanent -- 400 in particular, which will not become parseable. */
