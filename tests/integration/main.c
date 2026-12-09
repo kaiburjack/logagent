@@ -13117,6 +13117,32 @@ static void scenario_agent_remembers_overrides_across_a_restart(void)
     env_done(&e);
 }
 
+/* An override document remembered as the text alone, with no version beside
+ * it, is recalled as it always was: what the agent applies at startup is the
+ * rules, and the first document from the control plane replaces them. */
+static void scenario_agent_recalls_overrides_remembered_without_a_version(void)
+{
+    env e;
+    env_init(&e);
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s.overrides", e.positions);
+    static const char doc[] = "overrides:\n"
+                              "  - match: {pod: noisy-0}\n"
+                              "    action: drop\n";
+    CHECK(it_write_file(path, doc) == 0);
+
+    /* No control plane answers: what the agent runs is what it recalled. */
+    cp_agent_config(&e, next_port());
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    env_done(&e);
+}
+
 /* A document this agent cannot apply must leave the rules it is running alone.
  * Dropping them would start shipping what an operator said not to, on the
  * strength of a message the agent could not read. */
@@ -15874,6 +15900,69 @@ static void scenario_cp_an_older_document_does_not_roll_an_agent_back(void)
             it_sleep_ms(100);
     }
     CHECK(emptied);
+
+out:
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&ahead);
+    it_stub_stop(&behind);
+    env_done(&e);
+}
+
+/* What an agent remembers, it remembers at the version it was told. Stopped
+ * while one replica had told it the override and the LogConfig rule at
+ * version 70, it starts again to find the Service sending it to a replica
+ * still at 50, with neither. The documents it recalled are the ones in
+ * force, and that replica's are older: it keeps the rules it had, as an
+ * agent that had only reconnected would. When the replica catches up, its
+ * documents are applied. */
+static void scenario_cp_a_restart_onto_a_replica_behind_keeps_its_rules(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub ahead, behind;
+    int     api_ahead = next_port(), api_behind = next_port();
+    replica_api(&e, &ahead, api_ahead, "ahead",
+                "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n", 70,
+                LC_LIST_AT("70", LC_APP_ROUTES("{\"sinks\":[\"alt\"]}")));
+    replica_api(&e, &behind, api_behind, "behind", "", 50, LC_LIST_AT("50", ""));
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    int     fan = next_port();
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    if (cp_start_at(&e, &cp, api_ahead, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other.ndjson", e.root);
+    lc_agent_config(&e, fan, other);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+    env_stop(&e);
+
+    /* Started again, the Service sends it to the replica behind. */
+    it_kill(&cp);
+    if (cp_start_at(&e, &cp, api_behind, &tel, REPLICA_CONFIG, fan) < 0)
+        goto out;
+    CHECK(it_wait_ready(tel, 8000));
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_documents_ignored_total", 2, 8000));
+    CHECK_U64(metric_now(e.port, "logagent_logconfig_rules{section=\"routes\"}"), 1);
+    CHECK_U64(metric_now(e.port, "logagent_overlay_rules"), 1);
+
+    /* It catches up, past where the agent is: two rules now, applied. */
+    it_stub_set_logconfigs(&behind, LC_LIST_AT("80", LC_APP_ROUTES(
+                                                         "{\"match\":{\"container\":\"sidecar\"},"
+                                                         "\"action\":\"drop\"},"
+                                                         "{\"sinks\":[\"alt\"]}")));
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"routes\"}", 2, 10000));
 
 out:
     env_stop(&e);
@@ -24964,6 +25053,8 @@ int main(int argc, char **argv)
              scenario_override_write_with_an_unreadable_echo_is_not_a_save);
     test_run("agent remembers overrides across a restart",
              scenario_agent_remembers_overrides_across_a_restart);
+    test_run("agent recalls overrides remembered without a version",
+             scenario_agent_recalls_overrides_remembered_without_a_version);
     test_run("agent keeps rules it can still run", scenario_agent_keeps_rules_it_can_still_run);
     test_run("override can be cleared", scenario_override_can_be_cleared);
     test_run("override refuses a bad content-length", scenario_override_refuses_a_bad_length);
@@ -24990,6 +25081,8 @@ int main(int argc, char **argv)
     test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
     test_run("cp: an older document does not roll an agent back",
              scenario_cp_an_older_document_does_not_roll_an_agent_back);
+    test_run("cp a restart onto a replica behind keeps its rules",
+             scenario_cp_a_restart_onto_a_replica_behind_keeps_its_rules);
     test_run("ui override beats a logconfig rule", scenario_ui_override_beats_logconfig);
     test_run("agent remembers the logconfig document",
              scenario_agent_remembers_logconfig_across_a_restart);

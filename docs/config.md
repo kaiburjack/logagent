@@ -2318,6 +2318,15 @@ while the control plane is down comes back doing what it was last told to do. It
 `source: control_plane` mode: overrides exist exactly when the thing that pushes them does, and
 switching back to `apiserver` leaves the file on disk and ignores it.
 
+**An older document does not roll an agent back.** Two control-plane replicas are not at the same
+point in what the apiserver has told them, and an agent that reconnects or restarts goes to
+whichever one the Service picks. Each document carries the `resourceVersion` it was built from —
+the remembered one too, on its first line — and one older than the document in force is held
+back and counted in `logagent_cp_client_documents_ignored_total`: a replica behind catches up in
+seconds, and its next document is applied. One that stays behind is a history that went back —
+etcd restored from a snapshot without `--bump-revision` — and after five minutes in which every
+document was older, the newest of them is put in force, with a warning.
+
 The ceilings are 256 rules and 256 KB. Every record is tested against every override before the
 configured table, so the rule count is a per-record cost paid by every container on every node at
 the full line rate — and unlike a reviewed ConfigMap, "add one more override" has no natural
@@ -2470,7 +2479,8 @@ order they are in.
 
 **What the agents do with it.** The compiled document is pushed whole beside the override
 document, with the same rules: an agent that cannot apply it keeps the previous one and counts
-`logagent_logconfig_errors_total`; the document in force is remembered beside the checkpoint
+`logagent_logconfig_errors_total`; one older than the document in force is held back as an
+older override document is; the document in force is remembered beside the checkpoint
 and replayed at startup, so a node that reboots while the control plane is down comes back
 doing what the fleet was told; deleting the last resource pushes the empty document, which is
 a real state and reverts everything.

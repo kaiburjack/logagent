@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "docguard.h"
 #include "http.h"
 #include "json.h"
 #include "log.h"
@@ -64,9 +65,9 @@ struct cpclient {
     char err[192];
     bool have_err;
 
-    void (*on_override)(void *ud, const char *text, size_t len);
+    void (*on_override)(void *ud, const char *text, size_t len, uint64_t rv);
     void *on_override_ud;
-    void (*on_logconfig)(void *ud, const char *text, size_t len);
+    void (*on_logconfig)(void *ud, const char *text, size_t len, uint64_t rv);
     void *on_logconfig_ud;
 
     metric *m_connects;
@@ -78,12 +79,12 @@ struct cpclient {
     metric *m_pods;
     metric *m_docs_ignored;
 
-    /* The resourceVersion of the override and the LogConfig document in
-     * force, 0 when the one in force carried none. Kept across reconnects,
-     * because a reconnect is exactly when a document from a replica behind
-     * the last one arrives. */
-    uint64_t override_rv;
-    uint64_t logconfig_rv;
+    /* Which override and LogConfig documents are put in force. Kept across
+     * reconnects, because a reconnect is exactly when a document from a
+     * replica behind the last one arrives -- and started from the versions
+     * recalled with the documents, because a restart is another. */
+    docguard override;
+    docguard logconfig;
 };
 
 /* ------------------------------------------------------------- plumbing -- */
@@ -147,36 +148,55 @@ static void fail(cpclient *cc, uint64_t now_ms, const char *fmt, ...)
 
 /* ---------------------------------------------------------------- events -- */
 
-/* Whether a pushed document is older than the one in force, by the
- * resourceVersion it is stamped with. Two control-plane replicas are not at
- * the same point in what the apiserver has told them, and an agent that
- * reconnects goes to whichever one the Service picks: a replica behind the
- * last one sends the rules as they were, and applying them would roll this
- * node back until that replica caught up. So an older document is left
- * alone and counted, and `held` moves only forward.
- *
- * An unstamped one -- a ConfigMap that does not exist, a CRD that is not
- * installed, a control plane from before the stamp -- is applied, and leaves
- * `held` where it was. After a restart nothing is held, and the first
- * document from anyone is the one in force. */
-static bool document_is_older(cpclient *cc, const json_value *ev, uint64_t *held, const char *what)
+typedef void (*document_fn)(void *ud, const char *text, size_t len, uint64_t rv);
+
+/* The resourceVersion a pushed document is stamped with, 0 for none: a
+ * ConfigMap that does not exist, a CRD that is not installed, a control plane
+ * from before the stamp. */
+static uint64_t stamp_of(const json_value *ev)
 {
     char rv[24];
     if (!jstr_copy(rv, sizeof(rv), jstr_of(json_object_get(ev, "resourceVersion"))))
-        return false;
+        return 0;
     char    *end = nullptr;
     uint64_t v   = strtoull(rv, &end, 10);
-    if (!end || *end != '\0' || v == 0)
-        return false;
-    if (*held && v < *held) {
+    return end && *end == '\0' ? v : 0;
+}
+
+/* A pushed document, put in force unless it is older than the one in force
+ * (docguard.h): then it is held back, counted and said. */
+static void document_pushed(cpclient *cc, docguard *g, const char *what, const json_value *ev,
+                            document_fn fn, void *ud)
+{
+    uint64_t rv = stamp_of(ev);
+    jstr     t  = jstr_of(json_object_get(json_object_get(ev, "object"), "text"));
+    if (!docguard_offer(g, rv, t.s ? t.s : "", t.len, now_mono_ms())) {
         metric_inc(cc->m_docs_ignored);
         log_info("control plane: not applying the %s document at resourceVersion %llu; the one "
                  "in force is at %llu, and this replica is behind",
-                 what, (unsigned long long)v, (unsigned long long)*held);
-        return true;
+                 what, (unsigned long long)rv, (unsigned long long)g->held);
+        return;
     }
-    *held = v;
-    return false;
+    if (fn)
+        fn(ud, t.s ? t.s : "", t.len, rv);
+}
+
+/* A document held back for the whole patience, with nothing as new since:
+ * not a replica behind but a history that went back, and followed. */
+static void document_due(docguard *g, const char *what, uint64_t now_ms, document_fn fn, void *ud)
+{
+    uint64_t was = g->held, rv = 0;
+    size_t   len  = 0;
+    char    *text = docguard_due(g, now_ms, &len, &rv);
+    if (!text)
+        return;
+    log_warn("control plane: every %s document for %llu minutes has been older than the one in "
+             "force at resourceVersion %llu; putting the newest, at %llu, in force",
+             what, (unsigned long long)(DOCGUARD_PATIENCE_MS / 60000u), (unsigned long long)was,
+             (unsigned long long)rv);
+    if (fn)
+        fn(ud, text, len, rv);
+    free(text);
 }
 
 static void handle_event(cpclient *cc, const char *line, size_t len)
@@ -208,12 +228,7 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
          * out of step. An absent or empty text is the cleared overlay and is
          * delivered like any other -- silence is what a *missing* frame looks
          * like, and the two must not mean the same thing. */
-        if (document_is_older(cc, ev, &cc->override_rv, "override"))
-            return;
-        const json_value *obj = json_object_get(ev, "object");
-        jstr              t   = jstr_of(json_object_get(obj, "text"));
-        if (cc->on_override)
-            cc->on_override(cc->on_override_ud, t.s ? t.s : "", t.len);
+        document_pushed(cc, &cc->override, "override", ev, cc->on_override, cc->on_override_ud);
         return;
     }
 
@@ -221,12 +236,8 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
         /* The compiled LogConfig document: same contract as the overrides,
          * different callback because it is a different document with its own
          * life on the agent. */
-        if (document_is_older(cc, ev, &cc->logconfig_rv, "LogConfig"))
-            return;
-        const json_value *obj = json_object_get(ev, "object");
-        jstr              t   = jstr_of(json_object_get(obj, "text"));
-        if (cc->on_logconfig)
-            cc->on_logconfig(cc->on_logconfig_ud, t.s ? t.s : "", t.len);
+        document_pushed(cc, &cc->logconfig, "LogConfig", ev, cc->on_logconfig,
+                        cc->on_logconfig_ud);
         return;
     }
 
@@ -407,6 +418,8 @@ uint64_t cpclient_tick(cpclient *cc, uint64_t now_ms)
     http_tick(cc->http, now_ms);
 
     metric_set(cc->m_stale, (now_mono_ms() - cc->last_good_ms) / 1000u);
+    document_due(&cc->override, "override", now_ms, cc->on_override, cc->on_override_ud);
+    document_due(&cc->logconfig, "LogConfig", now_ms, cc->on_logconfig, cc->on_logconfig_ud);
 
     switch (cc->state) {
     case CP_STREAMING:
@@ -468,6 +481,8 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
     cc->on_override_ud = cfg->on_override_ud;
     cc->on_logconfig    = cfg->on_logconfig;
     cc->on_logconfig_ud = cfg->on_logconfig_ud;
+    docguard_init(&cc->override, cfg->override_rv);
+    docguard_init(&cc->logconfig, cfg->logconfig_rv);
     str_copy(cc->node, sizeof(cc->node), cfg->node);
     if (cfg->sinks)
         str_copy(cc->sinks, sizeof(cc->sinks), cfg->sinks);
@@ -522,7 +537,7 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
     cc->m_docs_ignored = metrics_series(
         metrics_define("logagent_cp_client_documents_ignored_total", METRIC_COUNTER,
                        "Pushed override and LogConfig documents older than the one in force, and "
-                       "so not applied: a control-plane replica behind another.",
+                       "so held back: a control-plane replica behind another.",
                        nullptr),
         nullptr);
 
@@ -566,5 +581,7 @@ void cpclient_free(cpclient *cc)
     podcache_free(cc->cache);
     buf_free(&cc->stream);
     arena_free(&cc->events);
+    docguard_free(&cc->override);
+    docguard_free(&cc->logconfig);
     free(cc);
 }

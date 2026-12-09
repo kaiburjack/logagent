@@ -112,6 +112,7 @@ struct agent {
      * exist exactly when the thing that pushes them does. */
     config_overlay *overlay;
     char            overlay_path[512];
+    uint64_t        overlay_rv; /* the version it was remembered at */
 
     /* The compiled LogConfig document, with the overlay's exact lifecycle:
      * pushed whole, refused whole, remembered beside the checkpoint. A
@@ -120,6 +121,7 @@ struct agent {
      * one must never touch the other. */
     config_logconfig *logconfig;
     char              logconfig_path[512];
+    uint64_t          logconfig_rv;
 
     /* The pod cache, written down beside the checkpoint whenever it changes,
      * so that a pod deleted across a restart is still known for its files. */
@@ -658,12 +660,35 @@ static void overlay_path_from(agent *a)
         a->overlay_path[0] = '\0';
 }
 
+/* The line a remembered document starts with when the control plane stamped
+ * it: the resourceVersion it was built from, which a replica behind another
+ * is older than across a restart as much as across a reconnect. A YAML
+ * comment, so the file is still the document to whatever reads it as one. */
+static const char DOCUMENT_VERSION_LINE[] = "# resourceVersion ";
+static constexpr size_t DOCUMENT_VERSION_MAX = sizeof(DOCUMENT_VERSION_LINE) + 24;
+
+static bool write_all(int fd, const char *p, size_t len)
+{
+    for (size_t off = 0; off < len;) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR)
+                continue;
+            return false;
+        }
+        off += (size_t)w;
+    }
+    return true;
+}
+
 /* Written the way the checkpoint is: a temporary file, fsync'd, renamed over
  * the target. A crash halfway leaves the previous document intact rather than
  * a truncated one -- and a truncated override document is not a smaller set of
  * rules, it is a parse error, which on the next start means the agent runs on
- * the ConfigMap alone without anybody asking it to. */
-static void document_remember(const char *path, const char *what, const char *text, size_t len)
+ * the ConfigMap alone without anybody asking it to. A document stamped `rv`
+ * says so on its first line. */
+static void document_remember(const char *path, const char *what, const char *text, size_t len,
+                              uint64_t rv)
 {
     if (!path[0])
         return;
@@ -676,17 +701,11 @@ static void document_remember(const char *path, const char *what, const char *te
         log_warn("%s: cannot write %s: %s", what, tmp, strerror(errno));
         return;
     }
-    bool ok = true;
-    for (size_t off = 0; ok && off < len;) {
-        ssize_t w = write(fd, text + off, len - off);
-        if (w <= 0) {
-            if (errno == EINTR)
-                continue;
-            ok = false;
-            break;
-        }
-        off += (size_t)w;
-    }
+    char version[DOCUMENT_VERSION_MAX];
+    int  vlen = rv ? snprintf(version, sizeof(version), "%s%llu\n", DOCUMENT_VERSION_LINE,
+                              (unsigned long long)rv)
+                   : 0;
+    bool ok   = vlen >= 0 && write_all(fd, version, (size_t)vlen) && write_all(fd, text, len);
     if (ok)
         ok = fsync(fd) == 0;
     if (close(fd) != 0)
@@ -701,11 +720,35 @@ static void document_remember(const char *path, const char *what, const char *te
     log_debug("%s: %zu byte(s) saved to %s", what, len, path);
 }
 
-/* Reads a remembered document back, bounded by the same ceiling its parser
- * enforces. False means unreadable -- distinct from absent, which is simply
- * "nothing was remembered" and returns an empty buffer. */
-static bool document_recall(const char *path, const char *what, size_t max_bytes, buf *out)
+/* The version a remembered document starts with, taken off it: 0 when it has
+ * none -- unstamped, or remembered by an agent that did not write one. */
+static uint64_t document_version(buf *text)
 {
+    size_t n = sizeof(DOCUMENT_VERSION_LINE) - 1;
+    if (text->len <= n || memcmp(text->p, DOCUMENT_VERSION_LINE, n) != 0)
+        return 0;
+    uint64_t rv = 0;
+    size_t   at = n;
+    while (at < text->len && text->p[at] >= '0' && text->p[at] <= '9' && at - n < 20)
+        rv = rv * 10 + (uint64_t)(text->p[at++] - '0');
+    if (at == n || at >= text->len || text->p[at] != '\n')
+        return 0;
+    buf_consume(text, at + 1);
+    return rv;
+}
+
+/* Reads a remembered document back, bounded by the same ceiling its parser
+ * enforces -- and, with `rv`, the version line it may start with, which is
+ * taken off and returned there. False means unreadable -- distinct from
+ * absent, which is simply "nothing was remembered" and returns an empty
+ * buffer. */
+static bool document_recall(const char *path, const char *what, size_t max_bytes, buf *out,
+                            uint64_t *rv)
+{
+    if (rv) {
+        *rv = 0;
+        max_bytes += DOCUMENT_VERSION_MAX;
+    }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         int e = errno; /* the logging below is free to clobber it */
@@ -732,27 +775,32 @@ static bool document_recall(const char *path, const char *what, size_t max_bytes
         }
     }
     close(fd);
+    if (ok && rv)
+        *rv = document_version(out);
     return ok;
 }
 
-static void overlay_remember(agent *a, const char *text, size_t len)
-{
-    document_remember(a->overlay_path, "overrides", text, len);
-}
-
-/* Installs a document, or keeps the one already running.
+/* Installs a document, or keeps the one already running, and says whether
+ * this one is in force now.
  *
  * Refusing loudly and changing nothing is the only safe answer to a document
  * this build cannot parse: an agent that responded by dropping its overrides
  * would start shipping what an operator had told it not to, and would do it on
  * the strength of a message it could not read. */
-static void overlay_apply(agent *a, const char *text, size_t len, bool remember)
+static bool overlay_apply(agent *a, const char *text, size_t len, bool remember, uint64_t rv)
 {
     /* The whole document arrives on every subscription, so a flapping
-     * connection would otherwise re-parse and re-log on every retry. */
+     * connection would otherwise re-parse and re-log on every retry. A later
+     * version of it is written down all the same: the same rules, stamped
+     * later, are what a replica behind is older than. */
     if (a->overlay && config_overlay_text_len(a->overlay) == len &&
-        memcmp(config_overlay_text(a->overlay), text, len) == 0)
-        return;
+        memcmp(config_overlay_text(a->overlay), text, len) == 0) {
+        if (remember && rv != a->overlay_rv) {
+            document_remember(a->overlay_path, "overrides", text, len, rv);
+            a->overlay_rv = rv;
+        }
+        return true;
+    }
 
     char            err[CONFIG_ERROR_MAX] = { 0 };
     config_overlay *next = config_overlay_parse(a->cfg, text, len, err, sizeof(err));
@@ -760,7 +808,7 @@ static void overlay_apply(agent *a, const char *text, size_t len, bool remember)
         log_error("overrides refused: %s (still running %u rule(s))", err,
                   config_overlay_rule_count(a->overlay));
         metric_inc(a->m.overlay_errors);
-        return;
+        return false;
     }
 
     /* Point the pipeline at the new table before releasing the old one. They
@@ -776,7 +824,7 @@ static void overlay_apply(agent *a, const char *text, size_t len, bool remember)
          * dashboard -- that is exactly what it is. */
         metric_inc(a->m.overlay_errors);
         metric_set(a->m.overlay_rules, 0);
-        return;
+        return false;
     }
 
     uint32_t rules = config_overlay_rule_count(next);
@@ -792,7 +840,9 @@ static void overlay_apply(agent *a, const char *text, size_t len, bool remember)
         watcher_scan(a->watcher);
 
     if (remember)
-        overlay_remember(a, text, len);
+        document_remember(a->overlay_path, "overrides", text, len, rv);
+    a->overlay_rv = rv;
+    return true;
 }
 
 /* What this agent was running when it last stopped.
@@ -801,31 +851,38 @@ static void overlay_apply(agent *a, const char *text, size_t len, bool remember)
  * control plane is down comes back doing what it was told to do rather than
  * what the ConfigMap alone says -- which for a rule that stops a noisy
  * workload shipping would mean the outage silently turns the flood back on.
- * The control plane's first frame replaces this, whatever it says. */
-static void overlay_recall(agent *a)
+ * The control plane's first frame replaces this unless it is older (see
+ * docguard.h). Returns the version of what is in force now, for the guard to
+ * start from: 0 when nothing was recalled into force, or it carried none. */
+static uint64_t overlay_recall(agent *a)
 {
     if (!a->overlay_path[0])
-        return;
+        return 0;
 
-    buf text = BUF_INIT;
-    if (!document_recall(a->overlay_path, "overrides", CONFIG_OVERLAY_MAX_BYTES, &text)) {
+    buf      text = BUF_INIT;
+    uint64_t rv   = 0;
+    if (!document_recall(a->overlay_path, "overrides", CONFIG_OVERLAY_MAX_BYTES, &text, &rv)) {
         log_warn("overrides: %s could not be read; starting on the configured routes alone",
                  a->overlay_path);
         buf_free(&text);
-        return;
+        return 0;
     }
+    /* Empty is a document too -- "nothing is overridden any more" -- and in
+     * force as soon as there is nothing to apply. */
     if (text.len) {
         log_info("overrides: recalling %zu byte(s) from %s", text.len, a->overlay_path);
-        overlay_apply(a, text.p, text.len, false);
+        if (!overlay_apply(a, text.p, text.len, false, rv))
+            rv = 0;
     }
     buf_free(&text);
+    return rv;
 }
 
 /* cpclient's callback. The document is borrowed from the frame being parsed,
  * which is why overlay_apply copies before it keeps anything. */
-static void on_override_pushed(void *ud, const char *text, size_t len)
+static void on_override_pushed(void *ud, const char *text, size_t len, uint64_t rv)
 {
-    overlay_apply(ud, text, len, true);
+    overlay_apply(ud, text, len, true, rv);
 }
 
 /* The LogConfig document's lifecycle: each function the twin of an overlay
@@ -842,11 +899,16 @@ static void logconfig_path_from(agent *a)
         a->logconfig_path[0] = '\0';
 }
 
-static void logconfig_apply(agent *a, const char *text, size_t len, bool remember)
+static bool logconfig_apply(agent *a, const char *text, size_t len, bool remember, uint64_t rv)
 {
     if (a->logconfig && config_logconfig_document_len(a->logconfig) == len &&
-        memcmp(config_logconfig_document(a->logconfig), text, len) == 0)
-        return;
+        memcmp(config_logconfig_document(a->logconfig), text, len) == 0) {
+        if (remember && rv != a->logconfig_rv) {
+            document_remember(a->logconfig_path, "app config", text, len, rv);
+            a->logconfig_rv = rv;
+        }
+        return true;
+    }
 
     char              err[CONFIG_ERROR_MAX] = { 0 };
     config_logconfig *next = config_logconfig_parse(a->cfg, text, len, err, sizeof(err));
@@ -854,7 +916,7 @@ static void logconfig_apply(agent *a, const char *text, size_t len, bool remembe
         log_error("app config refused: %s (still running %u rule(s))", err,
                   config_logconfig_rule_count(a->logconfig));
         metric_inc(a->m.logconfig_errors);
-        return;
+        return false;
     }
 
     /* New table in force before the old document is released, exactly as the
@@ -866,7 +928,7 @@ static void logconfig_apply(agent *a, const char *text, size_t len, bool remembe
                   "the previous one");
         metric_inc(a->m.logconfig_errors);
         config_logconfig_free(next);
-        return;
+        return false;
     }
     config_logconfig_free(a->logconfig);
     a->logconfig = next;
@@ -892,31 +954,38 @@ static void logconfig_apply(agent *a, const char *text, size_t len, bool remembe
         watcher_scan(a->watcher);
 
     if (remember)
-        document_remember(a->logconfig_path, "app config", text, len);
+        document_remember(a->logconfig_path, "app config", text, len, rv);
+    a->logconfig_rv = rv;
+    return true;
 }
 
-static void logconfig_recall(agent *a)
+/* As overlay_recall. */
+static uint64_t logconfig_recall(agent *a)
 {
     if (!a->logconfig_path[0])
-        return;
+        return 0;
 
-    buf text = BUF_INIT;
-    if (!document_recall(a->logconfig_path, "app config", CONFIG_LOGCONFIG_MAX_BYTES, &text)) {
+    buf      text = BUF_INIT;
+    uint64_t rv   = 0;
+    if (!document_recall(a->logconfig_path, "app config", CONFIG_LOGCONFIG_MAX_BYTES, &text,
+                         &rv)) {
         log_warn("app config: %s could not be read; starting without the LogConfig document",
                  a->logconfig_path);
         buf_free(&text);
-        return;
+        return 0;
     }
     if (text.len) {
         log_info("app config: recalling %zu byte(s) from %s", text.len, a->logconfig_path);
-        logconfig_apply(a, text.p, text.len, false);
+        if (!logconfig_apply(a, text.p, text.len, false, rv))
+            rv = 0;
     }
     buf_free(&text);
+    return rv;
 }
 
-static void on_logconfig_pushed(void *ud, const char *text, size_t len)
+static void on_logconfig_pushed(void *ud, const char *text, size_t len, uint64_t rv)
 {
-    logconfig_apply(ud, text, len, true);
+    logconfig_apply(ud, text, len, true, rv);
 }
 
 /* The cache whichever pod-metadata client fills; nullptr without one. */
@@ -972,7 +1041,7 @@ static void pods_remember(agent *a, uint64_t now)
     a->pods_saved_ms  = now;
     buf text          = BUF_INIT;
     if (podcache_save(pc, &text) == 0)
-        document_remember(a->pods_path, "pod metadata", text.p ? text.p : "", text.len);
+        document_remember(a->pods_path, "pod metadata", text.p ? text.p : "", text.len, 0);
     else
         log_warn("pod metadata: out of memory writing it down; a pod deleted across a "
                  "restart may be unknown for the rest of its files");
@@ -988,7 +1057,7 @@ static void pods_recall(agent *a)
     if (!pc || !a->pods_path[0])
         return;
     buf text = BUF_INIT;
-    if (!document_recall(a->pods_path, "pod metadata", PODS_RECALL_BYTES, &text))
+    if (!document_recall(a->pods_path, "pod metadata", PODS_RECALL_BYTES, &text, nullptr))
         log_warn("pod metadata: %s could not be read; a pod deleted while the agent was not "
                  "running is unknown for the rest of its files",
                  a->pods_path);
@@ -2258,9 +2327,9 @@ int main(int argc, char **argv)
              * running the rules it had rather than reverting to the ConfigMap
              * with nobody asking it to. */
             overlay_path_from(&a);
-            overlay_recall(&a);
+            ccfg.override_rv = overlay_recall(&a);
             logconfig_path_from(&a);
-            logconfig_recall(&a);
+            ccfg.logconfig_rv = logconfig_recall(&a);
 
             a.cpc = cpclient_new(a.loop, &ccfg);
             if (a.cpc)

@@ -74,21 +74,32 @@ typedef struct {
     uint64_t reconnect_max_ms;
 
     /* Called with the whole override document each time the control plane
-     * sends one -- once per subscription and again on every change. `text` is
-     * borrowed from the frame being parsed and is invalid the moment this
-     * returns, so a caller that keeps it copies it.
+     * sends one -- once per subscription and again on every change -- and
+     * the resourceVersion it was built from, 0 when it carried none. `text`
+     * is borrowed and is invalid the moment this returns, so a caller that
+     * keeps it copies it.
+     *
+     * Not one older than the document in force, which a replica behind
+     * another sends: that is held back (docguard.h), and called with only
+     * when nothing as new has arrived in DOCGUARD_PATIENCE_MS.
      *
      * An empty document is a real value and arrives the same way: it is how
      * "nothing is overridden any more" is said. A client with no callback
      * simply ignores the frames, which is what makes this optional rather than
      * a second mode. */
-    void (*on_override)(void *ud, const char *text, size_t len);
+    void (*on_override)(void *ud, const char *text, size_t len, uint64_t rv);
     void *on_override_ud;
 
     /* The compiled LogConfig document, same contract: the whole text every
      * time, empty meaning cleared, first frames of every subscription. */
-    void (*on_logconfig)(void *ud, const char *text, size_t len);
+    void (*on_logconfig)(void *ud, const char *text, size_t len, uint64_t rv);
     void *on_logconfig_ud;
+
+    /* The resourceVersions of the override and the LogConfig document in
+     * force before the first subscription -- the ones recalled from disk --
+     * or 0 for none: what a document from a replica behind is older than. */
+    uint64_t override_rv;
+    uint64_t logconfig_rv;
 } cpclient_config;
 
 cpclient *cpclient_new(evloop *l, const cpclient_config *cfg);

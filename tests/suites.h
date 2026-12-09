@@ -26,6 +26,7 @@ void suite_lz4(void);
 void suite_deflate(void);
 void suite_text(void);
 void suite_podcache(void);
+void suite_docguard(void);
 void suite_overlay(void);
 void suite_logconfig(void);
 void suite_lcstore(void);
