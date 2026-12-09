@@ -6849,8 +6849,9 @@ static void scenario_reload_asks_for_descriptors(void)
  * readings: a connection being made or a scrape being answered holds a little
  * for a moment, and what is held for good is under that. */
 typedef struct {
-    unsigned long long blocks, heap, timers, watched, fds, inotify, series;
-    bool               counted; /* the build publishes its live blocks */
+    unsigned long long blocks, heap, timers, fds, inotify, series;
+    unsigned long long watched_lo, watched_hi; /* the least and the most read */
+    bool               counted;                /* the build publishes its live blocks */
 } holding;
 
 static unsigned long long proc_fd_count(pid_t pid)
@@ -6918,18 +6919,25 @@ static void least(unsigned long long *at, unsigned long long v)
         *at = v;
 }
 
+/* Each the least of several readings, a moment apart: a request in flight
+ * holds a connection, a timer and buffers for that moment and no longer.
+ * The descriptors the loop watches also come and go the other way -- the
+ * watcher takes its inotify descriptor out of the loop for a read interval
+ * after a burst of events -- and a control plane has a request to the
+ * apiserver in flight several times a second: they are kept as the least
+ * and the most read. */
 static holding read_holding_at(int port, pid_t pid)
 {
-    holding h = { .blocks  = ULLONG_MAX,
-                  .heap    = ULLONG_MAX,
-                  .timers  = ULLONG_MAX,
-                  .fds     = ULLONG_MAX,
-                  .inotify = ULLONG_MAX,
-                  .series  = ULLONG_MAX };
-    bool watched = false;
-    for (int i = 0; i < 5; i++) {
+    holding h = { .blocks     = ULLONG_MAX,
+                  .heap       = ULLONG_MAX,
+                  .timers     = ULLONG_MAX,
+                  .fds        = ULLONG_MAX,
+                  .inotify    = ULLONG_MAX,
+                  .series     = ULLONG_MAX,
+                  .watched_lo = ULLONG_MAX };
+    for (int i = 0; i < 7; i++) {
         if (i)
-            it_sleep_ms(200);
+            it_sleep_ms(150);
         unsigned long long v = 0;
         if ((h.counted = it_metric(port, "logagent_alloc_blocks_live", &v)))
             least(&h.blocks, v);
@@ -6937,13 +6945,10 @@ static holding read_holding_at(int port, pid_t pid)
             least(&h.heap, v);
         if (it_metric(port, "logagent_loop_timers", &v))
             least(&h.timers, v);
-        /* The most, where the rest are the least: the watcher takes its
-         * inotify descriptor out of the loop for a read interval after a
-         * burst of events, and nothing else the loop watches comes and goes
-         * while the agent is quiet. */
-        if (it_metric(port, "logagent_loop_fds", &v) && (!watched || v > h.watched)) {
-            h.watched = v;
-            watched   = true;
+        if (it_metric(port, "logagent_loop_fds", &v)) {
+            least(&h.watched_lo, v);
+            if (v > h.watched_hi)
+                h.watched_hi = v;
         }
         least(&h.fds, proc_fd_count(pid));
         least(&h.inotify, proc_inotify_watches(pid));
@@ -6983,16 +6988,18 @@ static void churn_read(churn *ch, unsigned c, int port, pid_t pid)
         ch->at[at] = read_holding_at(port, pid);
     } else if (getenv("LOGAGENT_CHURN_VERBOSE")) {
         holding h = read_holding_at(port, pid);
-        printf("    %s, cycle %u: blocks %llu heap %llu timers %llu watched %llu fds %llu "
+        printf("    %s, cycle %u: blocks %llu heap %llu timers %llu watched %llu..%llu fds %llu "
                "inotify %llu series %llu\n",
-               ch->what, c, h.blocks, h.heap, h.timers, h.watched, h.fds, h.inotify, h.series);
+               ch->what, c, h.blocks, h.heap, h.timers, h.watched_lo, h.watched_hi, h.fds,
+               h.inotify, h.series);
     }
 }
 
 /* What is held at the end against what was held when the warm-up was over:
- * the same of everything counted one by one -- timers, watched descriptors,
- * open descriptors, inotify watches -- no more series, and less than a block
- * every other cycle, where the build counts them. And the heap, where the
+ * the same of everything counted one by one -- timers, open descriptors,
+ * inotify watches -- and watched descriptors no more than were seen at the
+ * most then; no more series, and less than a block every other cycle, where
+ * the build counts them. And the heap, where the
  * allocator says what it holds (glibc; ASan's allocator and musl's say
  * nothing), up by less than 64 bytes a cycle in one half of the cycles or
  * the other: a buffer that keeps the most it was ever asked to hold steps up
@@ -7003,16 +7010,19 @@ static void churn_check(const churn *ch)
     const holding *base = &ch->at[0], *half = &ch->at[1], *last = &ch->at[2];
     unsigned       halfway = churn_halfway(ch), cycles = ch->cycles - ch->warm;
     printf("    %s, after %u cycles: blocks %llu -> %llu, heap %llu -> %llu -> %llu, "
-           "timers %llu -> %llu, watched %llu -> %llu, fds %llu -> %llu, inotify %llu -> %llu, "
-           "series %llu -> %llu\n",
+           "timers %llu -> %llu, watched %llu..%llu -> %llu..%llu, fds %llu -> %llu, "
+           "inotify %llu -> %llu, series %llu -> %llu\n",
            ch->what, cycles, base->blocks, last->blocks, base->heap, half->heap, last->heap,
-           base->timers, last->timers, base->watched, last->watched, base->fds, last->fds,
-           base->inotify, last->inotify, base->series, last->series);
+           base->timers, last->timers, base->watched_lo, base->watched_hi, last->watched_lo,
+           last->watched_hi, base->fds, last->fds, base->inotify, last->inotify, base->series,
+           last->series);
     /* Read at all: a reading never taken would compare equal to itself. */
-    CHECK(base->timers != ULLONG_MAX && base->watched != 0 && base->fds != 0 &&
+    CHECK(base->timers != ULLONG_MAX && base->watched_hi != 0 && base->fds != 0 &&
           base->series != ULLONG_MAX && base->series != 0);
     CHECK_U64(last->timers, base->timers);
-    CHECK_U64(last->watched, base->watched);
+    /* A descriptor kept every cycle lifts the least read at the end past the
+     * most read at the start; one in flight at either moment does not. */
+    CHECK(last->watched_lo <= base->watched_hi);
     CHECK_U64(last->fds, base->fds);
     CHECK_U64(last->inotify, base->inotify);
     CHECK(last->series <= base->series);
@@ -7543,6 +7553,17 @@ static bool rules_settled(const env *e, bool on)
     return true;
 }
 
+/* What the rules send elsewhere or drop while they are on leaves nothing in
+ * the sink the scenario waits on, and a line still unread when they go off
+ * is routed by the rules then. So before they change, what they move has
+ * arrived where it was moved to, and what they drop has been counted. */
+static bool rules_dealt_with(const env *e, const char *other, size_t moved)
+{
+    return it_wait_lines(other, moved, 8000) &&
+           it_wait_metric(e->port, "logagent_records_dropped_total{reason=\"routing_rule\"}", 2,
+                          8000);
+}
+
 /* Rules that come and go decide exactly what is read, and across a crash.
  * Switched on, the discarding route stops its file: nothing written while it
  * is in force is ever read, and reading goes on from where the file ends
@@ -7558,6 +7579,8 @@ static void scenario_rules_that_come_and_go(void)
     env_init(&e);
     static const char *const uid[R_PODS] = { UID_A, UID_B, UID_C, UID_D, UID_E };
     char *logs[R_PODS];
+    char  other_path[PATH_MAX];
+    snprintf(other_path, sizeof(other_path), "%s/other.ndjson", e.root);
     for (int i = 0; i < R_PODS; i++)
         logs[i] = it_make_container_dir(e.root, "prod", RULES_PODS[i], uid[i], "app", "0.log");
 
@@ -7573,6 +7596,7 @@ static void scenario_rules_that_come_and_go(void)
     CHECK(rules_settled(&e, true));
     rules_write(logs, 1);
     CHECK(expect_lines(&e, 12 + 4, 8000));
+    CHECK(rules_dealt_with(&e, other_path, 2));
 
     rules_config(&e, false);
     it_signal(&e.proc, SIGHUP);
@@ -7593,6 +7617,7 @@ static void scenario_rules_that_come_and_go(void)
     env_start_config(&e);
     CHECK(rules_settled(&e, true));
     CHECK(expect_lines(&e, 30 + 4, 8000));
+    CHECK(rules_dealt_with(&e, other_path, 4));
 
     rules_config(&e, false);
     it_signal(&e.proc, SIGHUP);
@@ -7602,8 +7627,6 @@ static void scenario_rules_that_come_and_go(void)
     CHECK(expect_lines(&e, 34 + 2 + 12, 8000));
     it_wait_settled(e.out, 500, 3000);
 
-    char other_path[PATH_MAX];
-    snprintf(other_path, sizeof(other_path), "%s/other.ndjson", e.root);
     it_lines out   = it_read_lines(e.out);
     it_lines other = it_read_lines(other_path);
     CHECK_U64(out.count, 48);
