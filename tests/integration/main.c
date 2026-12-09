@@ -6680,11 +6680,15 @@ static void scenario_an_outage_behind_several_batches(void)
     const char *pod[3] = { "api-0", "api-1", "api-2" };
     for (int i = 0; i < 3; i++)
         log[i] = it_make_container_dir(e.root, "prod", pod[i], uid[i], "app", "0.log");
-    write_lines(log[0], 300, "while all is well");
+    write_lines(log[0], 1000, "while all is well");
 
-    gcp_lanes_config(&e, &g, 4, "    batch_timeout: 100ms\n");
+    /* Every batch is cut by count, a thousand lines. One the timeout cut
+     * would leave the rest of its lines to go on a second lane at the next
+     * timeout, which on a slow runner comes before the first answer has been
+     * read: two batches out, and rightly, the refusal not yet known. */
+    gcp_lanes_config(&e, &g, 4, "    batch_timeout: 30s\n");
     env_start_config(&e);
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 300, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1000, 10000));
 
     it_stub_respond(&g.api, 503);
     write_lines(log[0], 1000, "the batch that is refused");
@@ -6695,26 +6699,23 @@ static void scenario_an_outage_behind_several_batches(void)
     CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1,
                          10000));
 
-    /* What is held is the batch being tried again and, behind it, a queue
-     * as deep as a batch: 1023 records in 1024 slots. The batch is however
-     * much of its thousand lines had been read when its timeout cut it --
-     * all of them when they arrive faster than the timeout, a few dozen
-     * when they do not, as under a sanitizer. */
+    /* What is held is the batch being tried again, its thousand lines, and
+     * behind it a queue as deep as a batch: 1023 records in 1024 slots. */
     unsigned long long read_then = 0, read_now = 0, live = 0, queued = 0, sent = 0;
     CHECK(it_metric(e.port, "logagent_lines_read_total", &read_then));
-    CHECK(read_then > 300 + 1023 && read_then <= 300 + 1000 + 1023);
+    CHECK_U64(read_then, 1000 + 1000 + 1023);
     it_sleep_ms(1500);
     CHECK(it_metric(e.port, "logagent_lines_read_total", &read_now));
     CHECK_U64(read_now, read_then);
     CHECK(it_metric(e.port, "logagent_sink_queue_records{sink=\"gcp\"}", &queued));
     CHECK_U64(queued, 1023);
     CHECK(it_metric(e.port, "logagent_records_live", &live));
-    CHECK_U64(live, read_then - 300);
+    CHECK_U64(live, read_then - 1000);
     CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", &sent));
-    CHECK_U64(sent, 300);
+    CHECK_U64(sent, 1000);
     /* One request at a time, all of them the same batch. */
     CHECK_U64(it_stub_most_at_once(&g.api), 1);
-    CHECK_U64(it_stub_counted(&g.api), 300);
+    CHECK_U64(it_stub_counted(&g.api), 1000);
 
     /* How far behind: nearly sixteen thousand lines of some seventy bytes
      * are still in the files, and one batch is out. */
@@ -6725,8 +6726,8 @@ static void scenario_an_outage_behind_several_batches(void)
     CHECK_U64(out, 1);
 
     it_stub_respond(&g.api, 200);
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 19300, 30000));
-    CHECK_U64(it_stub_counted(&g.api), 19300);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 20000, 30000));
+    CHECK_U64(it_stub_counted(&g.api), 20000);
     CHECK(it_stub_most_at_once(&g.api) >= 2);
     CHECK(it_stub_most_at_once(&g.api) <= 4);
 
@@ -6754,7 +6755,11 @@ static void scenario_an_outage_behind_several_batches(void)
  * everything, then answers again; a batch is refused, twelve thousand lines
  * are written behind it, and the agent sends that one batch over and over
  * and reads no further than its queue. Afterwards all of it is delivered,
- * several requests at a time. */
+ * several requests at a time.
+ *
+ * Every batch is cut by count, a thousand lines, as in the case above: one
+ * the timeout cut would leave the rest of its lines to go on a second lane
+ * before the refusal was known. */
 static void outage_behind_lanes(const char *type, const char *url_path, const char *extra,
                                 int ok_status, const char *ok_body, const char *retries)
 {
@@ -6776,7 +6781,7 @@ static void outage_behind_lanes(const char *type, const char *url_path, const ch
     const char *pod[3] = { "api-0", "api-1", "api-2" };
     for (int i = 0; i < 3; i++)
         log[i] = it_make_container_dir(e.root, "prod", pod[i], uid[i], "app", "0.log");
-    write_lines(log[0], 300, "while all is well");
+    write_lines(log[0], 1000, "while all is well");
 
     env_config(&e,
                "input:\n"
@@ -6785,14 +6790,15 @@ static void outage_behind_lanes(const char *type, const char *url_path, const ch
                "  - name: out\n"
                "    type: %s\n"
                "    url: \"http://127.0.0.1:%d%s\"\n"
-               "    batch_timeout: 100ms\n"
+               "    batch_entries: 1000\n"
+               "    batch_timeout: 30s\n"
                "    batches_in_flight: 4\n"
                "%s"
                "routes:\n"
                "  - { match: {}, sinks: [out] }\n",
                type, port, url_path, extra);
     env_start_config(&e);
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 300, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 1000, 10000));
 
     it_stub_respond(&stub, 503);
     write_lines(log[0], 1000, "the batch that is refused");
@@ -6803,27 +6809,24 @@ static void outage_behind_lanes(const char *type, const char *url_path, const ch
     CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1,
                          10000));
 
-    /* What is held is the batch being tried again and a full queue behind
-     * it, and nothing more. The batch is however much of its thousand lines
-     * had been read when its timeout cut it -- all of them on an idle
-     * machine, a few hundred on a loaded one -- and the queue is 1023. */
+    /* What is held is the batch being tried again, its thousand lines, and
+     * a full queue behind it, 1023, and nothing more. */
     unsigned long long read_then = 0, read_now = 0, sent = 0;
     CHECK(it_metric(e.port, "logagent_lines_read_total", &read_then));
-    CHECK(read_then > 300 + 1023);
-    if (read_then > 300 + 1000 + 1023)
-        test_failf(__FILE__, __LINE__, "%llu lines read into an outage, past the batch and the "
-                                       "queue",
+    if (read_then != 1000 + 1000 + 1023)
+        test_failf(__FILE__, __LINE__,
+                   "%llu lines read into an outage, where the batch and the queue are 3023",
                    read_then);
     test_checks++;
     it_sleep_ms(1500);
     CHECK(it_metric(e.port, "logagent_lines_read_total", &read_now));
     CHECK_U64(read_now, read_then);
     CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", &sent));
-    CHECK_U64(sent, 300);
+    CHECK_U64(sent, 1000);
     CHECK_U64(it_stub_most_at_once(&stub), 1);
 
     it_stub_respond(&stub, ok_status);
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 13300, 30000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 14000, 30000));
     CHECK(it_stub_most_at_once(&stub) >= 2);
     CHECK(it_stub_most_at_once(&stub) <= 4);
     CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
@@ -6833,10 +6836,10 @@ static void outage_behind_lanes(const char *type, const char *url_path, const ch
                     &dropped));
     CHECK_U64(dropped, 0);
 
-    /* And a quiet line afterwards still goes: the sink has not been left
-     * believing something is being retried. */
-    write_lines(log[1], 5, "after it all");
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 13305, 5000));
+    /* And a batch afterwards still goes: the sink has not been left
+     * believing something is being retried, which would hand out nothing. */
+    write_lines(log[1], 1000, "after it all");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 15000, 5000));
 
     env_stop(&e);
     it_stub_stop(&stub);
