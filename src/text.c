@@ -570,10 +570,12 @@ static bool go_std_caller(const char *s, size_t n)
  * upper case ("INFO", slog's "DEBUG+3"), any case with the colon somebody who
  * writes log.Printf("error: ...") meant as one. Without that line, every
  * message that happens to open with the word "error" would lose its first
- * word and gain a severity it never claimed. */
+ * word and gain a severity it never claimed. And a word either way: the
+ * numbers log_severity_parse also reads -- syslog's, bunyan's -- are what a
+ * printf'd message opens with, a count or a status. */
 static bool go_std_level(const char *s, size_t n, log_severity *sev)
 {
-    if (n == 0)
+    if (n == 0 || (unsigned char)((s[0] | 0x20) - 'a') > 'z' - 'a')
         return false;
     bool colon = s[n - 1] == ':';
     if (colon)

@@ -379,6 +379,22 @@ static void test_go_std_console(void)
     CHECK(pl.severity == LOG_SEV_UNKNOWN);
     CHECK(msg_is(&pl, "error rate is low"));
 
+    /* Nor is a number one, bare or with a colon: log.Printf("%d ...") opens
+     * with a count, a status, a duration, which syslog's and bunyan's
+     * numbering would read as ERROR, FATAL and WARN -- and take out of the
+     * message. */
+    static const char *const counted[] = {
+        "2026/08/22 13:20:12 3 workers started", "2026/08/22 13:20:12 0 rows affected",
+        "2026/08/22 13:20:12 404 not found",     "2026/08/22 13:20:12 200 GET /healthz 1.2ms",
+        "2026/08/22 13:20:12 3: workers started",
+    };
+    for (size_t k = 0; k < _Countof(counted); k++) {
+        pl = run(TEXT_GO, counted[k]);
+        CHECK(pl.matched);
+        CHECK(pl.severity == LOG_SEV_UNKNOWN);
+        CHECK(msg_is(&pl, counted[k] + strlen("2026/08/22 13:20:12 ")));
+    }
+
     /* The haproxy ingress controller's order: level first, then file:line. */
     pl = run(TEXT_GO, "2024/07/26 20:23:24 INFO    controller/monitor.go:118  restart required");
     CHECK(pl.matched);
