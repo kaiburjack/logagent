@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cpclient.h"
 #include "log.h"
 #include "metrics.h"
 #include "server.h"
@@ -254,15 +255,25 @@ static void on_change(void *ud, podcache_op op, const pod_entry *e, const char *
  *
  * So it is not sent, and it is said once per attempt with the setting that
  * fixes it. The agents keep the document they have, which is what a dropped
- * subscriber keeps too -- and they keep their subscription. */
+ * subscriber keeps too -- and they keep their subscription.
+ *
+ * The same for a frame longer than an agent reads (CPCLIENT_MAX_FRAME), which
+ * a buffer raised past that would take: every agent would give up the
+ * subscription it arrived on, on every attempt, and with it their pods. */
 static bool doc_fits(const cpserver *cp, const char *kind, size_t text_len)
 {
-    if (cp->scratch.len <= cp->max_stream_bytes)
+    if (cp->scratch.len <= cp->max_stream_bytes && cp->scratch.len <= CPCLIENT_MAX_FRAME)
         return true;
-    log_error("control plane: the %s document is %zu byte(s), %zu as a frame, and a "
-              "subscriber's whole buffer is %zu: it cannot be sent to any agent, and they "
-              "keep the rules they have. Raise control_plane.subscriber_buffer.",
-              kind, text_len, cp->scratch.len, cp->max_stream_bytes);
+    if (cp->scratch.len > CPCLIENT_MAX_FRAME)
+        log_error("control plane: the %s document is %zu byte(s), %zu as a frame, and an "
+                  "agent reads a frame of at most %u: it cannot be sent to any agent, and they "
+                  "keep the rules they have. Shorten the document.",
+                  kind, text_len, cp->scratch.len, CPCLIENT_MAX_FRAME);
+    else
+        log_error("control plane: the %s document is %zu byte(s), %zu as a frame, and a "
+                  "subscriber's whole buffer is %zu: it cannot be sent to any agent, and they "
+                  "keep the rules they have. Raise control_plane.subscriber_buffer.",
+                  kind, text_len, cp->scratch.len, cp->max_stream_bytes);
     return false;
 }
 

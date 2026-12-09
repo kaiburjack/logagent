@@ -15717,6 +15717,78 @@ static void scenario_cp_document_larger_than_the_buffer(void)
     env_done(&e);
 }
 
+/* A frame longer than an agent reads is not sent either, whatever room a
+ * subscriber's buffer has. An agent gives up a subscription on a frame past
+ * a megabyte, and a buffer raised past that let through an override
+ * document every agent refused -- and with it each subscription, on every
+ * attempt, the document being the first thing each is sent. Two hundred
+ * kilobytes of control characters in a comment make such a document: each
+ * escapes to six bytes in a frame. */
+static void scenario_cp_document_longer_than_an_agent_reads(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, CP_TWO_PODS);
+
+    static char doc[210 * 1024];
+    size_t      at = (size_t)snprintf(doc, sizeof(doc),
+                                      "overrides:\n  - match: {pod: noisy-0}\n    action: drop\n");
+    for (int i = 0; i < 200; i++) {
+        doc[at++] = '#';
+        memset(doc + at, '\x01', 1000);
+        at += 1000;
+        doc[at++] = '\n';
+    }
+    doc[at] = '\0';
+    it_stub_set_configmap(&api, doc);
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel,
+                           "  subscriber_buffer: 4MB\n"
+                           "  overrides:\n"
+                           "    configmap: logagent-overrides\n"
+                           "    key: overrides.yaml\n"
+                           "    poll: 1s\n");
+    if (fan < 0) {
+        unsetenv("POD_NAMESPACE");
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+    CHECK(it_wait_metric(tel, "logagent_k8s_lists_total", 1, 8000));
+
+    cp_agent_config(&e, fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    /* The snapshot arrives -- after the control plane's refusals while it
+     * reads what it serves -- and the subscription it came on stays. */
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 10000));
+    unsigned long long failures = metric_now(e.port, "logagent_cp_client_failures_total");
+    unsigned long long connects = metric_now(e.port, "logagent_cp_client_connects_total");
+    CHECK(wait_said(&e, "an agent reads a frame of at most", 5000));
+    it_sleep_ms(1500);
+    CHECK_U64(metric_now(e.port, "logagent_cp_client_failures_total"), failures);
+    CHECK_U64(metric_now(e.port, "logagent_cp_client_connects_total"), connects);
+    CHECK_U64(metric_now(e.port, "logagent_overlay_rules"), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    unsetenv("POD_NAMESPACE");
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
 /* A subscription the control plane accepts and then ends before SYNCED is
  * not a clean close, and is counted as the failure it is. Treated as clean, it
  * would be resubscribed at the floor for ever, with nothing counted and
@@ -25109,6 +25181,8 @@ int main(int argc, char **argv)
              scenario_cp_client_staleness_counts_from_startup);
     test_run("control plane document larger than the buffer",
              scenario_cp_document_larger_than_the_buffer);
+    test_run("cp document longer than an agent reads",
+             scenario_cp_document_longer_than_an_agent_reads);
     test_run("control plane snapshot larger than the buffer",
              scenario_cp_snapshot_larger_than_the_buffer);
     test_run("control plane client counts a stream without a snapshot",

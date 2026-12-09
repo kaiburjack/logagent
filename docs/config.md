@@ -2190,6 +2190,15 @@ so at `error`, by the same name:
     subscriber's whole buffer is 65536: it cannot be sent to any agent, and they keep the
     rules they have. Raise control_plane.subscriber_buffer.
 
+An agent reads a frame of up to 1 MiB, whatever the buffer, and a document whose frame is
+longer is held back the same way — which takes control characters: each escapes to six
+bytes in a frame, where a quote, a backslash or a line break takes two, a byte that is not
+UTF-8 three, and anything else one. The line names the limit instead of the setting:
+
+    control plane: the override document is 200454 byte(s), 1200735 as a frame, and an
+    agent reads a frame of at most 1048576: it cannot be sent to any agent, and they keep
+    the rules they have. Shorten the document.
+
 **`keepalive` is what makes a silent connection legible.** A node whose pods are not changing
 produces no traffic at all, so the interval re-arms the agent's idle deadline; and a write that
 fails is how a peer that vanished without a FIN is noticed at all. The agent gives up on a

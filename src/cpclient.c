@@ -24,9 +24,6 @@ static constexpr unsigned CP_IDLE_MS = 90000u;
  * slow to keep -- and the next one, taken at the floor, goes the same way. */
 static constexpr uint64_t CP_SHORT_SUBSCRIPTION_MS = 30000u;
 
-/* One frame is a pod's metadata. Anything approaching this is not that. */
-static constexpr unsigned CP_MAX_FRAME = 1u << 20;
-
 typedef enum {
     CP_START = 0,
     CP_STREAMING,
@@ -309,7 +306,7 @@ static bool on_chunk(void *ud, const char *data, size_t len)
         memmove(cc->stream.p, cc->stream.p + start, cc->stream.len - start);
         cc->stream.len -= start;
     }
-    return cc->stream.len <= CP_MAX_FRAME;
+    return cc->stream.len <= CPCLIENT_MAX_FRAME;
 }
 
 static void on_done(void *ud, const http_response *r)
@@ -557,7 +554,7 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
         .connect_timeout_ms = 5000,
         /* Streaming, so this is an idle deadline re-armed by every byte. */
         .request_timeout_ms = CP_IDLE_MS,
-        .max_response_bytes = CP_MAX_FRAME,
+        .max_response_bytes = CPCLIENT_MAX_FRAME,
     };
     if (!(cc->http = http_new(l, &hcfg)))
         goto fail;

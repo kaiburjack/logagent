@@ -46,6 +46,12 @@
 
 typedef struct cpclient cpclient;
 
+/* The longest frame an agent reads. One is a pod's metadata or a whole
+ * document, and anything longer than this is neither: the subscription it
+ * arrives on is given up. The control plane sends no frame longer, whatever
+ * room a subscriber's buffer has (cpserver.c, doc_fits). */
+static constexpr unsigned CPCLIENT_MAX_FRAME = 1u << 20;
+
 typedef struct {
     /* "host:port" of the control plane's Service. */
     const char *endpoint;
