@@ -19672,6 +19672,42 @@ static void scenario_loki_ceiling_climbs_back_after_a_413(void)
     env_done(&e);
 }
 
+/* An answer whose headers are longer than the agent reads is an answer all
+ * the same, and its status line is in hand. Taken for no answer, the same
+ * push went again for as long as the server answered that way: one it had
+ * taken, again and again, and one it refused, for ever. */
+static void scenario_loki_an_answer_with_headers_too_long(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    it_stub_header_bytes(&stub, 100 * 1024);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    write_lines(log, 3, "answered at length");
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 10000));
+    it_sleep_ms(300);
+    CHECK_U64(it_stub_requests(&stub), 1);
+
+    it_stub_respond(&stub, 400);
+    write_lines(log, 2, "refused at length");
+    CHECK(it_wait_metric(e.port,
+                         "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"}", 2,
+                         10000));
+    it_sleep_ms(300);
+    CHECK_U64(it_stub_requests(&stub), 2);
+    CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* A record larger than max_push_bytes goes in a push of its own. The setting
  * is where the ceiling starts, and set low it costs smaller pushes and
  * nothing more: a record over it is Loki's to refuse, and this Loki takes a
@@ -24402,6 +24438,7 @@ int main(int argc, char **argv)
     test_run("loki halves a push a 413 does not size",
              scenario_loki_halves_a_push_a_413_does_not_size);
     test_run("loki ceiling climbs back after a 413", scenario_loki_ceiling_climbs_back_after_a_413);
+    test_run("loki an answer with headers too long", scenario_loki_an_answer_with_headers_too_long);
     test_run("loki drops a record too large alone", scenario_loki_drops_a_record_too_large_alone);
     test_run("loki holds a 401", scenario_loki_holds_a_401);
     test_run("loki holds a redirect", scenario_loki_holds_a_redirect);

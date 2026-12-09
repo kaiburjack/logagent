@@ -1213,6 +1213,41 @@ static const char *stub_reason(int status)
     }
 }
 
+static bool write_whole(int fd, const char *p, size_t n)
+{
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w <= 0)
+            return false;
+        p += w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+
+/* `resp`, a head, with a header of `pad` bytes after its status line; the
+ * end of the head follows a moment after the rest, so a client has read past
+ * any limit of its own before it sees one. */
+static bool write_padded_head(int fd, const char *resp, size_t n, unsigned long pad)
+{
+    size_t first = 0;
+    while (first + 1 < n && !(resp[first] == '\r' && resp[first + 1] == '\n'))
+        first++;
+    first += 2;
+    if (first > n || !write_whole(fd, resp, first) || !write_whole(fd, "X-Pad: ", 7))
+        return false;
+    static char filler[4096];
+    memset(filler, 'p', sizeof(filler));
+    while (pad) {
+        size_t k = pad < sizeof(filler) ? pad : sizeof(filler);
+        if (!write_whole(fd, filler, k))
+            return false;
+        pad -= k;
+    }
+    usleep(200 * 1000);
+    return write_whole(fd, "\r\n", 2) && write_whole(fd, resp + first, n - first);
+}
+
 /* The metadata server's answers. Values are fixed because the tests assert on
  * them; the token changes each time so a refresh is visible. */
 static int stub_metadata_body(const it_stub *s, const char *path, unsigned token_no, char *out,
@@ -2576,6 +2611,13 @@ static void stub_serve(it_stub *s, int lfd)
                              "HTTP/1.1 %d %s\r\nConnection: close\r\n%sContent-Type: %s\r\n"
                              "Content-Length: %d\r\n\r\n",
                              status, stub_reason(status), location, ctype, mlen);
+                unsigned long pad = stub_read_count(s, "headerbytes");
+                if (pad) {
+                    if (!write_padded_head(fd, resp, (size_t)n, pad) ||
+                        !write_whole(fd, msg, (size_t)mlen))
+                        break;
+                    continue;
+                }
                 struct iovec out[2] = { { resp, (size_t)n }, { msg, (size_t)mlen } };
                 ssize_t      sent   = writev(fd, out, 2);
                 size_t       all    = (size_t)n + (size_t)mlen;
@@ -2593,7 +2635,9 @@ static void stub_serve(it_stub *s, int lfd)
                     break;
                 continue;
             }
-            if (write(fd, resp, (size_t)n) != n)
+            unsigned long pad = s->mode == IT_STUB_HTTP ? stub_read_count(s, "headerbytes") : 0;
+            if (pad ? !write_padded_head(fd, resp, (size_t)n, pad)
+                    : write(fd, resp, (size_t)n) != n)
                 break;
         }
         close(fd);
@@ -2617,6 +2661,7 @@ static const struct {
     { "replybytes", MODE(IT_STUB_HTTP) | MODE(IT_STUB_GRPC) },
     { "bulkrule", MODE(IT_STUB_HTTP) },
     { "maxbody", FAMILY | MODE(IT_STUB_GRPC) },
+    { "headerbytes", MODE(IT_STUB_HTTP) },
     { "keep", FAMILY | MODE(IT_STUB_PARALLEL) },
     { "delay", MODE(IT_STUB_PARALLEL) },
     { "firstms", MODE(IT_STUB_PARALLEL) },
@@ -2711,6 +2756,12 @@ void it_stub_reply_bytes(const it_stub *s, unsigned long long n)
 bool it_stub_start(it_stub *s, int port, const char *dir, int status)
 {
     return it_stub_start_mode(s, port, dir, status, IT_STUB_HTTP);
+}
+
+void it_stub_header_bytes(it_stub *s, unsigned long bytes)
+{
+    stub_reads(s, "headerbytes");
+    stub_write_u64(s, "headerbytes", bytes);
 }
 
 void it_stub_max_body(it_stub *s, unsigned long long bytes, int status)

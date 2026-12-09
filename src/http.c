@@ -48,8 +48,10 @@ struct http_client {
     uint16_t port;
     uint32_t request_timeout_ms;
     size_t   max_response_bytes;
-    /* The response in hand has a status and a body past the limit. */
+    /* The response in hand has a status and a body past the limit, or a
+     * head: long_head says which. */
     bool     oversize;
+    bool     long_head;
 
     http_phase phase;
 
@@ -139,10 +141,11 @@ static void finish_error(http_client *hc, const char *what)
      * know how much of the request the server saw. */
     hc->close_after = true;
 
-    http_response r = { .ok       = false,
-                        .error    = hc->err,
-                        .status   = hc->oversize ? hc->status : 0,
-                        .oversize = hc->oversize };
+    http_response r = { .ok        = false,
+                        .error     = hc->err,
+                        .status    = hc->oversize ? hc->status : 0,
+                        .oversize  = hc->oversize,
+                        .long_head = hc->long_head };
     finish(hc, &r);
 }
 
@@ -306,6 +309,22 @@ static bool parse_u64(const char *s, size_t len, uint64_t *out)
 }
 
 /* Returns false on a malformed head. */
+/* The status of a head too long to read whole, from its first line, which
+ * is in hand: an answer too long to read, like one whose body is (see
+ * http_response.oversize), when that line is a status line and not an
+ * interim one. Otherwise there is no answer to speak of. */
+static void head_status(http_client *hc)
+{
+    const char *p      = hc->in.p;
+    uint64_t    status = 0;
+    if (hc->in.len >= 12 && strncmp(p, "HTTP/1.", 7) == 0 && p[8] == ' ' &&
+        parse_u64(p + 9, 3, &status) && status >= 200) {
+        hc->status    = (int)status;
+        hc->oversize  = true;
+        hc->long_head = true;
+    }
+}
+
 static bool parse_head(http_client *hc)
 {
     const char *p   = hc->in.p;
@@ -687,6 +706,10 @@ static bool process_buffered(http_client *hc, uint32_t seq)
             hc->scan_pos = hc->in.len;
             if (!hc->head_end) {
                 if (hc->in.len > HTTP_MAX_HEAD_BYTES) {
+                    /* Not for no answer, which a caller sends again: a server
+                     * that answers every request this way would have the same
+                     * one sent for ever, taken or refused. */
+                    head_status(hc);
                     finish_error(hc, "response headers too large");
                     return false;
                 }
@@ -969,6 +992,7 @@ static bool request(http_client *hc, const char *method, const char *path,
     hc->scan_pos       = 0;
     hc->status         = 0;
     hc->oversize       = false;
+    hc->long_head      = false;
     hc->framing        = BODY_NONE;
     hc->content_length = 0;
     hc->close_after    = false;

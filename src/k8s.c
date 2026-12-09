@@ -413,8 +413,9 @@ static void list_done(void *ud, const http_response *r)
 
     if (!r->ok) {
         /* Not a failure of the apiserver's, and not one to back off from:
-         * the walk starts again at once, with smaller pages. */
-        if (r->oversize && list_too_large(k)) {
+         * the walk starts again at once, with smaller pages. A head too long
+         * to read is not about the page, and a smaller one would not help. */
+        if (r->oversize && !r->long_head && list_too_large(k)) {
             k->continue_token[0] = '\0';
             k->list_kept         = 0;
             k->list_seen         = 0;

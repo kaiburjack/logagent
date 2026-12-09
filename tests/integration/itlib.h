@@ -404,6 +404,11 @@ void it_stub_respond(it_stub *s, int status);
  * it off. */
 void it_stub_max_body(it_stub *s, unsigned long long bytes, int status);
 
+/* HTTP mode: answers carry one more header of `bytes` bytes, and the head
+ * arrives in two parts a moment apart, so that a client reading it has more
+ * than a head's worth in hand and not yet its end. Zero turns it off. */
+void it_stub_header_bytes(it_stub *s, unsigned long bytes);
+
 /* IT_STUB_PARALLEL only. How long a request is held before it is answered,
  * applied to requests that arrive from now on. */
 void it_stub_answer_after(const it_stub *s, int ms);

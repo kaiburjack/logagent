@@ -870,7 +870,8 @@ still be here after it. Loki itself has no credential to refuse -- a `401`
 from it is a missing tenant header, or whatever sits in front of it saying no.
 
 An answer is judged by its status even when its body is longer than the sink
-reads -- 64 KB, 1 MB for Cloud Logging, 8 MB for Elasticsearch. A `4xx` too
+reads -- 64 KB, 1 MB for Cloud Logging, 8 MB for Elasticsearch -- or its
+headers are longer than 64 KB. A `4xx` too
 long to read is still a refusal and a `2xx` still a delivery: sent again,
 the one would be refused for ever and the other stored twice. What is lost
 is only what the body said, such as which records a partial success refused;
