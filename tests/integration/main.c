@@ -17498,6 +17498,64 @@ out:
     env_done(&e);
 }
 
+/* The same, when the last line is longer than max_line_bytes: its head is a
+ * record, and the rest is thrown away as it is read and settled by its
+ * newline -- which a file rotated away will never have. Settled when the file
+ * goes, or the position rests at the cut and the rotated file is owed those
+ * bytes on every scan: adopted, read, let go, adopted again. */
+static void scenario_rotation_ending_inside_a_cut_line(void)
+{
+    env e;
+    env_init(&e);
+    char *p = it_make_container_dir(e.root, "default", "web-1", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_line_bytes: 1024\n"
+               "  max_record_bytes: 1024\n"
+               "  scan_interval: 200ms\n"
+               "  rotated_linger: 200ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+
+    it_append_cri(p, TS, "stdout", "F", "complete-line");
+    static char head[1600];
+    int         n = snprintf(head, sizeof(head), "%s stdout F ", TS);
+    memset(head + n, 'x', sizeof(head) - (size_t)n);
+    CHECK(it_append(p, head, sizeof(head)) == 0);
+    if (!expect_lines(&e, 2, 8000))
+        goto out;
+
+    char rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", p);
+    CHECK(rename(p, rotated) == 0);
+    CHECK(it_wait_metric_below(e.port, "logagent_files_open", 1, 8000));
+
+    /* Let go, and not taken up again scan after scan. */
+    unsigned long long found = 0, later = 0;
+    CHECK(it_metric(e.port, "logagent_files_discovered_total", &found));
+    it_sleep_ms(1500);
+    CHECK(it_metric(e.port, "logagent_files_discovered_total", &later));
+    CHECK_U64(later, found);
+
+    /* Nor by a restart: it owes nothing. */
+    env_stop(&e);
+    env_start_config(&e);
+    it_sleep_ms(1000);
+    CHECK(it_metric(e.port, "logagent_files_discovered_total", &later));
+    CHECK_U64(later, 0);
+    CHECK_U64(it_count_lines(e.out), 2);
+
+out:
+    env_stop(&e);
+    free(p);
+    env_done(&e);
+}
+
 /* A record whose stream labels do not fit is dropped, once, and the sink keeps
  * going.
  *
@@ -23452,6 +23510,7 @@ int main(int argc, char **argv)
     test_run("rotation", scenario_rotation);
     test_run("rotation late write", scenario_rotation_late_write);
     test_run("rotation without a final newline", scenario_rotation_without_a_final_newline);
+    test_run("rotation ending inside a cut line", scenario_rotation_ending_inside_a_cut_line);
     test_run("restart drains a file rotated while down",
              scenario_restart_drains_a_file_rotated_while_down);
     test_run("restart reads a file rotated twice while down",

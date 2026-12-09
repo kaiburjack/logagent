@@ -1115,13 +1115,21 @@ bool tailer_flush(tailer *t, source *src)
          * consumed by the split and not emitted again. */
         if (!process_pending(t, src))
             return false;
-        src->skipping = false;
-        if (src->pending.len > 0) {
+        if (src->pending.len > 0 && !src->skipping) {
             if (!handle_line(t, src, src->pending.p, src->pending.len,
                              src->read_offset - src->pending.len, src->read_offset, true))
                 return false;
             buf_reset(&src->pending);
         }
+    }
+    if (going_away(src) && src->skipping) {
+        /* The rest of a line cut at max_line_bytes, thrown away as it was
+         * read and settled by its newline -- which a file going away will
+         * never have. Settled here, with whatever the fragments below leave
+         * to settle, or the position rests at the cut and the file is owed
+         * those bytes on every scan and after every restart. */
+        src->skipping    = false;
+        src->settle_owed = src->read_offset - src->pending.len;
     }
 
     for (int pi = 0; pi < 2; pi++) {
