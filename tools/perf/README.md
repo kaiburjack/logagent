@@ -87,6 +87,12 @@ compare them only with each other.
 - `mixdrill.sh`, `tlssuite/run.sh` (every TLS suite against OpenSSL),
   `mutate-memo.sh` (mutations the routing memo's tests must catch),
   `ab-build.sh` (a baseline worktree's binaries).
+- `mutate.py --file src/x.c --fn NAME --test CMD` -- every comparison,
+  condition, constant, sum and call in the named functions changed one at a
+  time, rebuilt and tested; what the tests do not catch is listed in
+  `data/mutate/`. `--lcov` leaves out the lines no test runs, `--list` only
+  lists. It changes the sources in place: run it in a worktree of its own.
+  `mutate-verdicts.sh` runs it over every sink's verdict on an answer.
 - `scripts/ratedrill.sh` itself reports CPU and page faults while writing.
 - `flakedrill.sh [RUNS] [CPUS]` -- `make itest` again and again pinned to a
   CI runner's processors, the failing cases counted by name; ASAN=1 for the
@@ -110,11 +116,12 @@ glibc and the static musl agent; one line a pass.
 ## coverage.sh -- what the tests run (builder)
 
 `coverage.sh [itest filter]` -- clang's source-based coverage of `src/` over
-the unit suite and the integration suite, every agent and control plane the
-scenarios start counted as it runs, a SIGKILL included. `data/coverage/`:
-`summary.txt` per file, `uncovered.txt` (`coverage-uncovered.py`) the
-functions no test entered and the lines no test ran, `html/`. Run is not
-checked: `drills/mutate-*.sh` are for what the tests assert.
+the unit suite, the fuzz targets' corpora and the integration suite, every
+agent and control plane the scenarios start counted as it runs, a SIGKILL
+included. `data/coverage/`: `summary.txt` per file, `uncovered.txt`
+(`coverage-uncovered.py`) the functions no test entered and the lines no
+test ran, `lcov/` one export per binary, `html/`. Run is not checked:
+`drills/mutate*` are for what the tests assert.
 
 ## experiments/
 
