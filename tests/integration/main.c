@@ -6969,6 +6969,9 @@ static void scenario_loki_several_batches_in_flight(void)
     write_lines(a, 2500, "from the first");
     write_lines(b, 2500, "from the second");
 
+    /* Ten batches of five hundred, cut by count: a timer that no batch
+     * reaches, so that none goes short while the reading waits on the
+     * answers to the three in flight. */
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -6977,7 +6980,7 @@ static void scenario_loki_several_batches_in_flight(void)
                "    type: loki\n"
                "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
                "    batch_entries: 500\n"
-               "    batch_timeout: 300ms\n"
+               "    batch_timeout: 30s\n"
                "    batches_in_flight: 3\n"
                "routes:\n"
                "  - { match: {}, sinks: [loki] }\n",
