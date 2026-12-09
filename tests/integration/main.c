@@ -2654,6 +2654,48 @@ static void scenario_loki_delivers(void)
     env_done(&e);
 }
 
+/* A server closes a kept connection once it has been idle long enough --
+ * nginx after 75 s, a cloud load balancer after 60 -- and the agent's next
+ * request can cross the close on the wire: it goes out on a connection the
+ * server has let go of, and the connection ends before any answer. That is
+ * not the destination failing, and the request goes again at once on a
+ * fresh connection, with nothing counted as an error and no backoff waited
+ * out. Counted as a failure, a quiet spell ended in a false error and a push
+ * held back for the first retry's wait. */
+static void scenario_loki_resends_at_once_when_a_kept_connection_was_closed(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+
+    it_stub_drop_kept(&stub, 1);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "");
+    env_start_config(&e);
+
+    write_lines(log, 2, "first, on a new connection");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 5000));
+    CHECK_U64(it_stub_connections(&stub), 1);
+
+    write_lines(log, 2, "second, on the kept one");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 4, 5000));
+    CHECK_U64(it_stub_kept_dropped(&stub), 1);
+    CHECK_U64(it_stub_connections(&stub), 2);
+    unsigned long long errors = 99, retries = 99;
+    CHECK(it_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", &errors));
+    CHECK_U64(errors, 0);
+    CHECK(it_metric(e.port, "logagent_loki_retries_total{sink=\"loki\"}", &retries));
+    CHECK_U64(retries, 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 /* Whether the resolver gives localhost as ::1 and then 127.0.0.1, as glibc
  * and musl do where IPv6 is configured: the case where a server listening on
  * IPv4 alone refuses the first address a name has. */
@@ -25268,6 +25310,8 @@ int main(int argc, char **argv)
     test_run("config check accepts a good config",
              scenario_config_check_accepts_good_config);
     test_run("loki sink delivers", scenario_loki_delivers);
+    test_run("loki sink resends at once when a kept connection was closed",
+             scenario_loki_resends_at_once_when_a_kept_connection_was_closed);
     test_run("loki sink reaches a name past an address that refuses",
              scenario_loki_reaches_a_name_past_an_address_that_refuses);
     test_run("otlp sink delivers", scenario_otlp_delivers);

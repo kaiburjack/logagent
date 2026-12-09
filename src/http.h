@@ -6,9 +6,15 @@
  * request in flight, and http_busy() says whether the client is free.
  *
  * Connection management is inside: the first request opens the connection, and
- * subsequent ones reuse it while the server allows keep-alive. A connection
- * that dies mid-request fails that request rather than retrying it, because
- * only the caller knows whether the body may be sent twice.
+ * subsequent ones reuse it while the server allows keep-alive. A request that
+ * loses a kept connection before any of an answer arrives is sent again, once,
+ * on a new one: that is a server's idle timeout closing the connection as the
+ * request crossed it, which the server never read. A connection that dies
+ * otherwise fails that request rather than retrying it, because only the
+ * caller knows whether the body may be sent twice -- and every caller here
+ * either sends it again on a failure anyway or guards a write with the
+ * object's resourceVersion, which a second copy of a write that was taken
+ * fails against.
  */
 #ifndef LOGAGENT_HTTP_H
 #define LOGAGENT_HTTP_H

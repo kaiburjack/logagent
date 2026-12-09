@@ -2159,6 +2159,9 @@ static void stub_serve(it_stub *s, int lfd)
         }
 #endif
 
+        if (s->mode == IT_STUB_HTTP)
+            stub_write_u64(s, "conns", stub_read_count(s, "conns") + 1);
+        unsigned answered_here = 0;
         for (;;) {
             int pre = stub_read_status(s);
 
@@ -2211,6 +2214,15 @@ static void stub_serve(it_stub *s, int lfd)
             stub_req req;
             if (!stub_read_request(fd, &req, body, sizeof(body), pre == IT_STUB_SLOW ? 10000 : 0))
                 break;
+
+            /* A kept connection closed as the next request crossed it: see
+             * it_stub_drop_kept(). */
+            unsigned long drop = s->mode == IT_STUB_HTTP ? stub_read_count(s, "dropkept") : 0;
+            if (answered_here++ > 0 && drop > 0) {
+                stub_write_u64(s, "dropkept", drop - 1);
+                stub_write_u64(s, "keptdropped", stub_read_count(s, "keptdropped") + 1);
+                break;
+            }
 
             int status = stub_read_status(s);
             if (status == IT_STUB_SLOW)
@@ -2675,8 +2687,11 @@ static void stub_serve(it_stub *s, int lfd)
                              "Content-Length: %d\r\n\r\n%s",
                              status, stub_reason(status), ctype, plen, payload);
             } else if (status == 204 || status == 304) {
-                n = snprintf(resp, sizeof(resp), "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                             status, stub_reason(status));
+                /* Kept while a drop is armed, so that there is a kept
+                 * connection for it to happen to (it_stub_drop_kept). */
+                bool keep = s->mode == IT_STUB_HTTP && stub_read_count(s, "dropkept") > 0;
+                n = snprintf(resp, sizeof(resp), "HTTP/1.1 %d %s\r\n%sContent-Length: 0\r\n\r\n",
+                             status, stub_reason(status), keep ? "" : "Connection: close\r\n");
             } else if (stub_read_count(s, "cut") > 0) {
                 /* However it ends, the connection is done with. */
                 stub_cut_answer(fd, status, (it_cut)stub_read_count(s, "cut"));
@@ -2784,6 +2799,7 @@ static const struct {
     { "maxbody", FAMILY | MODE(IT_STUB_GRPC) },
     { "headerbytes", MODE(IT_STUB_HTTP) },
     { "cut", MODE(IT_STUB_HTTP) },
+    { "dropkept", MODE(IT_STUB_HTTP) },
     { "keep", FAMILY | MODE(IT_STUB_PARALLEL) },
     { "delay", MODE(IT_STUB_PARALLEL) },
     { "firstms", MODE(IT_STUB_PARALLEL) },
@@ -2894,6 +2910,17 @@ void it_stub_header_bytes(it_stub *s, unsigned long bytes)
     stub_write_u64(s, "headerbytes", bytes);
 }
 
+void it_stub_drop_kept(it_stub *s, unsigned long n)
+{
+    stub_reads(s, "dropkept");
+    stub_write_u64(s, "dropkept", n);
+}
+
+unsigned it_stub_kept_dropped(const it_stub *s)
+{
+    return (unsigned)stub_read_count(s, "keptdropped");
+}
+
 void it_stub_max_body(it_stub *s, unsigned long long bytes, int status)
 {
     stub_reads(s, "maxbody");
@@ -2925,7 +2952,8 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
     /* And what a parallel stub keeps, for the same reason. */
     for (const char *const *what = (const char *const[]){ "delay", "atonce", "needle", "counted",
                                                           "conns", "firstms", "keep", "kept",
-                                                          "keptn", "reply", nullptr };
+                                                          "keptn", "reply", "dropkept",
+                                                          "keptdropped", nullptr };
          *what; what++) {
         char path[600];
         stub_file(s, *what, path, sizeof(path));

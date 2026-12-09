@@ -81,6 +81,9 @@ struct http_client {
     http_chunk_fn on_chunk; /* set for a streaming request; see http.h */
     void         *ud;
     char         err[192];
+    /* The request in hand went out on a connection kept from an earlier
+     * one, and has not been sent again for it: see resend_fresh(). */
+    bool          reused;
 
     /* Bumped by every http_request(). A completion callback is allowed to
      * start the next request, which means the stack frames of the request
@@ -152,6 +155,32 @@ static void finish_error(http_client *hc, const char *what)
                              .unread   = unread,
                              .too_long = unread && hc->too_long };
     finish(hc, &r);
+}
+
+/* A request that went out on a connection kept from an earlier one and lost
+ * it before any of an answer arrived: the server let the connection go --
+ * its idle timeout -- as the request crossed the close on the wire. That is
+ * not the destination failing, and the request goes again at once on a new
+ * connection, once, as HTTP clients send it; counted as a failure, a quiet
+ * spell ended in a false error and the wait before the first retry. Whatever
+ * the server made of the first copy, that retry would have sent it again
+ * too. True when it is sent again; a request on a fresh connection, or with
+ * any of an answer in hand, has failed. */
+static bool resend_fresh(http_client *hc)
+{
+    if (!hc->reused || hc->in.len > 0 || hc->answered)
+        return false;
+    hc->reused = false;
+    log_debug("http: %s let a kept connection go as a request went out on it; sending it again "
+              "on a new one",
+              hc->host);
+    conn_close(hc->c);
+    hc->sent        = 0;
+    hc->phase       = HP_CONNECTING;
+    hc->deadline_ms = now_mono_ms() + hc->request_timeout_ms;
+    if (conn_open(hc->c) != 0)
+        finish_error(hc, conn_error(hc->c));
+    return true;
 }
 
 static void finish_ok(http_client *hc)
@@ -254,7 +283,8 @@ static void try_send(http_client *hc)
                 try_recv(hc);
                 return;
             }
-            finish_error(hc, conn_error(hc->c));
+            if (!resend_fresh(hc))
+                finish_error(hc, conn_error(hc->c));
             return;
         }
         hc->sent += (size_t)w;
@@ -788,12 +818,13 @@ static void try_recv(http_client *hc)
         if (r == CONN_EOF) {
             if (hc->head_end)
                 try_complete(hc, true);
-            else
+            else if (!resend_fresh(hc))
                 finish_error(hc, "connection closed before any response arrived");
             return;
         }
         if (r < 0) {
-            finish_error(hc, conn_error(hc->c));
+            if (!resend_fresh(hc))
+                finish_error(hc, conn_error(hc->c));
             return;
         }
         hc->in.len += (size_t)r;
@@ -850,7 +881,8 @@ static void absorb_early(http_client *hc)
                 try_recv(hc);
                 return;
             }
-            finish_error(hc, conn_error(hc->c));
+            if (!resend_fresh(hc))
+                finish_error(hc, conn_error(hc->c));
             return;
         }
         hc->in.len += (size_t)r;
@@ -1048,6 +1080,7 @@ static bool request(http_client *hc, const char *method, const char *path,
     hc->seq++;
 
     conn_state st = conn_state_of(hc->c);
+    hc->reused    = st == CONN_READY;
     if (st == CONN_READY) {
         hc->phase = HP_SENDING;
         send_then_receive(hc);

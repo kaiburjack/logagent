@@ -346,7 +346,8 @@ void it_stub_refuse_lists(const it_stub *s, int status);
 /* Apiserver mode: how many watch requests have been served. */
 unsigned it_stub_watches(const it_stub *s);
 
-/* Connections the stub accepted. it_stub_requests counts answered streams,
+/* Connections the stub accepted (HTTP, gRPC and parallel modes).
+ * it_stub_requests counts answered streams,
  * which a client that reconnects for every call produces just as many of, so
  * this is what a claim about connection reuse has to be made against. */
 unsigned it_stub_connections(const it_stub *s);
@@ -433,6 +434,15 @@ void it_stub_max_body(it_stub *s, unsigned long long bytes, int status);
  * arrives in two parts a moment apart, so that a client reading it has more
  * than a head's worth in hand and not yet its end. Zero turns it off. */
 void it_stub_header_bytes(it_stub *s, unsigned long bytes);
+
+/* HTTP mode: the next `n` requests that arrive on a connection that has
+ * already carried an answer are read, and the connection is closed without
+ * one -- a server whose idle timeout closed a kept connection as the
+ * client's next request crossed it on the wire. Until then a 204 does not
+ * say Connection: close, as every other answer of this stub does, so that a
+ * client keeps the connection. it_stub_kept_dropped() says how many were. */
+void     it_stub_drop_kept(it_stub *s, unsigned long n);
+unsigned it_stub_kept_dropped(const it_stub *s);
 
 /* IT_STUB_PARALLEL only. How long a request is held before it is answered,
  * applied to requests that arrive from now on. */

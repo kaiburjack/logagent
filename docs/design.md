@@ -79,6 +79,14 @@ the next attempt to the next, and the address last connected to is tried first. 
 `::1` and then `127.0.0.1` wherever IPv6 is configured, and a server bound to `0.0.0.0` refuses
 the first.
 
+A connection is kept between requests for as long as the server keeps it, and kept known to be
+alive: TCP keepalive probes it from 30 seconds of quiet, 10 seconds apart, so that a NAT or a
+load balancer that forgets quiet connections after minutes does not forget it, and one whose
+other end is gone is dropped within a minute, before a request is put on it. A request that
+loses a kept connection before any of an answer -- the server's idle timeout closing it as the
+request crossed -- goes again at once on a new one, counted as nothing; any other loss is the
+destination's, retried with backoff.
+
 **Enrichment is an enhancement, never a dependency.** Pod labels come from a LIST and then a
 WATCH against the apiserver — one connection per node, not a poll per pod — or, on a cluster
 where one watcher per node is one too many, from a control plane that watches the whole cluster
