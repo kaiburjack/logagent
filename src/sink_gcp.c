@@ -931,8 +931,16 @@ static bool label_taken(const gcp_sink *gs, const record *r, field_mask mask, co
     return false;
 }
 
+static bool same_name_as_sent(const char *a, size_t an, const char *b, size_t bn);
+
 /* Writes them: JSON pairs into an object the caller has open, or complete
- * protobuf map entries. */
+ * protobuf map entries.
+ *
+ * Two of them are the same label when they are written alike, not only when
+ * their bytes are: a member given as a string that holds the object -- a
+ * logger that encodes twice -- keeps the line's own bytes, and "k\xE9" and
+ * "k\xE8" both go out as "k" and U+FFFD. The agent's own names, which they
+ * are checked against first, are ASCII and are written as they are. */
 static int encode_app_labels(gcp_sink *gs, buf *b, const record *r, field_mask mask,
                              const gcp_special *sp, bool *any, bool pb)
 {
@@ -955,7 +963,7 @@ static int encode_app_labels(gcp_sink *gs, buf *b, const record *r, field_mask m
             continue;
         bool again = false;
         for (unsigned i = 0; i < n && !again; i++)
-            again = seen[i].len == klen && memcmp(seen[i].k, key, klen) == 0;
+            again = same_name_as_sent(seen[i].k, seen[i].len, key, klen);
         if (again)
             continue;
         seen[n].k   = key;

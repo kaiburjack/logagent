@@ -20175,6 +20175,60 @@ static void grpc_gcp_config(env *e, const grpc_gcp *gg, const char *extra)
     "{\"tenant\":\"acme\",\"tier\":\"gold\",\"tenant\":\"twice\"},"                       \
     "\"tier\":\"from-the-field\",\"order\":\"A-1234\"}"
 
+/* An application's labels whose names are different bytes and one name once
+ * written: a byte that does not decode goes out as U+FFFD, so "k\xE9" and
+ * "k\xE8" are one key in the entry's labels, and so is a key that spells
+ * U+FFFD outright -- the repeated map key the API answers with 400 for the
+ * whole request. The first is kept, as of two spelled the same.
+ *
+ * Given as an object, the member is lifted as JSON written out again, bytes
+ * already replaced; given as a string that holds the object -- a logger
+ * that encodes twice -- its text is the line's own bytes. */
+static void scenario_gcp_application_labels_that_sanitise_alike(void)
+{
+    env e;
+    env_init(&e);
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"message\":\"m\",\"logging.googleapis.com/labels\":\"{\\\"k\xE9\\\":\\\"first\\\","
+                  "\\\"k\xE8\\\":\\\"second\\\",\\\"k\xEF\xBF\xBD\\\":\\\"third\\\","
+                  "\\\"long-name-\xE9zzzz\\\":\\\"a\\\",\\\"long-name-\xE8zzzz\\\":\\\"b\\\","
+                  "\\\"other\\\":\\\"kept\\\"}\"}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    /* The entry's labels alone: the object that holds the last of them. */
+    char *other  = strstr(body, "\"other\":\"kept\"");
+    char *labels = nullptr;
+    for (char *p = body; other && (p = strstr(p, "\"labels\":{")) != nullptr && p < other; p++)
+        labels = p;
+    char *const end = labels ? strchr(labels, '}') : nullptr;
+    CHECK(labels != nullptr && end != nullptr);
+    if (labels && end) {
+        *end = '\0';
+        CHECK_U64(count_substr(labels, "\"k\xEF\xBF\xBD\":"), 1);
+        CHECK(strstr(labels, "\"k\xEF\xBF\xBD\":\"first\"") != nullptr);
+        CHECK_U64(count_substr(labels, "\"long-name-\xEF\xBF\xBDzzzz\":"), 1);
+        CHECK(strstr(labels, "\"long-name-\xEF\xBF\xBDzzzz\":\"a\"") != nullptr);
+        CHECK(strstr(labels, "\"other\":\"kept\"") != nullptr);
+    }
+
+    unsigned long long dropped = 0;
+    it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_gcp_lifts_structured_logging_members(void)
 {
     env e;
@@ -24157,6 +24211,8 @@ int main(int argc, char **argv)
     test_run("otlp sink body message", scenario_otlp_body_message);
     test_run("cloud logging lifts the structured-logging members",
              scenario_gcp_lifts_structured_logging_members);
+    test_run("cloud logging application labels that sanitise alike",
+             scenario_gcp_application_labels_that_sanitise_alike);
     test_run("sink delay: loki", scenario_delay_loki);
     test_run("sink delay: loki in lanes", scenario_delay_lanes);
     test_run("sink delay: elasticsearch", scenario_delay_es);
