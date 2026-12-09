@@ -246,6 +246,19 @@ bool grpc_code_is_auth(int code)
     return code == GRPC_UNAUTHENTICATED || code == GRPC_PERMISSION_DENIED;
 }
 
+bool grpc_response_too_large(const grpc_response *r)
+{
+    if (!r->ok)
+        return false;
+    if (r->http_status == 413)
+        return true;
+    if (r->code != GRPC_RESOURCE_EXHAUSTED || r->retry_after_ms || !r->message)
+        return false;
+    return strstr(r->message, "larger than max") != nullptr ||
+           strstr(r->message, "exceeds maximum") != nullptr ||
+           strstr(r->message, "too large") != nullptr;
+}
+
 const char *grpc_response_reason(const grpc_response *r, char *out, size_t cap)
 {
     if (!r->ok)

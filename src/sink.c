@@ -1,5 +1,6 @@
 #include "sink.h"
 
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -226,4 +227,30 @@ void sink_destroy(sink *s)
     rqueue_free(&s->q);
     if (s->vt->destroy)
         s->vt->destroy(s);
+}
+
+void sink_ceiling_init(sink_ceiling *c, uint64_t top)
+{
+    *c = (sink_ceiling){ .bytes = top, .top = top };
+}
+
+void sink_ceiling_refused(sink_ceiling *c, uint64_t was, uint64_t now_ms)
+{
+    c->refused_ms = now_ms;
+    uint64_t half = was / 2 ? was / 2 : 1;
+    if (half < c->bytes)
+        c->bytes = half;
+}
+
+bool sink_ceiling_taken(sink_ceiling *c, const char *sink_name, uint64_t now_ms)
+{
+    if (c->bytes >= c->top || now_ms - c->refused_ms < SINK_CEILING_CLIMB_MS ||
+        now_ms - c->climbed_ms < SINK_CEILING_CLIMB_MS)
+        return false;
+    c->bytes      = c->bytes > c->top / 2 ? c->top : c->bytes * 2;
+    c->climbed_ms = now_ms;
+    log_info("sink %s: requests back up to %" PRIu64 " bytes after %" PRIu64
+             " ms with none refused as too large",
+             sink_name, c->bytes, now_ms - c->refused_ms);
+    return true;
 }

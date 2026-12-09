@@ -178,6 +178,36 @@ bool sink_check(const sink *s, char *why, size_t why_len);
 LA_PRINTF(4, 5)
 void sink_refused(sink *s, uint64_t now_ms, uint64_t records, const char *fmt, ...);
 
+/* What a sink holds its requests to, in bytes, when something on the way to
+ * the destination -- a proxy, an ingress, an egress gateway -- takes less
+ * than the sink sends and says so only by refusing a request as too large.
+ * A refusal lowers it to half the refused request. Requests taken with none
+ * refused for size raise it again, one doubling per SINK_CEILING_CLIMB_MS,
+ * back to where it started: a proxy's passing refusals would otherwise hold
+ * every request small for the life of the process. One that climbs past
+ * what the proxy takes costs a refused request and comes down again. */
+typedef struct {
+    uint64_t bytes;      /* what requests are held to now */
+    uint64_t top;        /* where it starts, and climbs back to */
+    uint64_t refused_ms; /* when a request was last refused as too large */
+    uint64_t climbed_ms; /* when it last doubled back */
+} sink_ceiling;
+
+/* How long requests must go taken, with none refused as too large, before a
+ * lowered ceiling doubles once. Short enough that a passing storm of
+ * refusals costs minutes and not the life of the process; long enough that
+ * a proxy whose limit is never named costs a refused request every few
+ * seconds, not every request. */
+static constexpr uint64_t SINK_CEILING_CLIMB_MS = 5000;
+
+void sink_ceiling_init(sink_ceiling *c, uint64_t top);
+/* A request of `was` bytes was refused as too large: the ceiling comes down
+ * to half of it, unless it is lower already. */
+void sink_ceiling_refused(sink_ceiling *c, uint64_t was, uint64_t now_ms);
+/* A request was taken: a lowered ceiling climbs back, at its pace, and says
+ * so on the sink's behalf. Whether it climbed. */
+bool sink_ceiling_taken(sink_ceiling *c, const char *sink_name, uint64_t now_ms);
+
 /* Transfers the caller's reference into the sink's queue. Returns false when
  * the queue is full, leaving the caller's reference untouched. */
 bool sink_submit(sink *s, record *r);

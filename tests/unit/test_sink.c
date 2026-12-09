@@ -623,6 +623,55 @@ static bool submit_sized(sink *s, uint64_t *offset, uint32_t n, size_t len)
     return true;
 }
 
+/* What a refusal for size lowers, requests taken raise again: a doubling
+ * at a time, each after SINK_CEILING_CLIMB_MS with none refused and
+ * SINK_CEILING_CLIMB_MS after the last, to where it started and no further.
+ * A refusal while it climbs starts the wait over, and half of a request
+ * larger than the ceiling does not raise it. */
+static void test_ceiling_climbs_back(void)
+{
+    static constexpr uint64_t T0 = 1000000;
+    static constexpr uint64_t W  = SINK_CEILING_CLIMB_MS;
+    setup();
+    sink_ceiling c;
+    sink_ceiling_init(&c, 1000);
+    CHECK_U64(c.bytes, 1000);
+    CHECK(!sink_ceiling_taken(&c, "s", T0)); /* at the top, nothing to climb */
+
+    sink_ceiling_refused(&c, 600, T0);
+    CHECK_U64(c.bytes, 300);
+    sink_ceiling_refused(&c, 1000, T0 + 1); /* half of it is more than 300 */
+    CHECK_U64(c.bytes, 300);
+
+    CHECK(!sink_ceiling_taken(&c, "s", T0 + 1 + W - 1));
+    CHECK_U64(c.bytes, 300);
+    CHECK(sink_ceiling_taken(&c, "s", T0 + 1 + W));
+    CHECK_U64(c.bytes, 600);
+    CHECK(!sink_ceiling_taken(&c, "s", T0 + 1 + W + W - 1)); /* paced */
+    CHECK_U64(c.bytes, 600);
+    CHECK(sink_ceiling_taken(&c, "s", T0 + 1 + 2 * W));
+    CHECK_U64(c.bytes, 1000); /* the top, not 1200 */
+    CHECK(!sink_ceiling_taken(&c, "s", T0 + 9 * W));
+    CHECK_U64(c.bytes, 1000);
+
+    /* Refused again on the way back up: the wait starts over. */
+    sink_ceiling_refused(&c, 400, 2 * T0);
+    CHECK(sink_ceiling_taken(&c, "s", 2 * T0 + W) && c.bytes == 400);
+    sink_ceiling_refused(&c, 500, 2 * T0 + W + 1);
+    CHECK_U64(c.bytes, 250);
+    CHECK(!sink_ceiling_taken(&c, "s", 2 * T0 + 2 * W));
+    CHECK(sink_ceiling_taken(&c, "s", 2 * T0 + 2 * W + 1));
+    CHECK_U64(c.bytes, 500);
+
+    /* However small the refused request, the ceiling is not left at zero,
+     * where doubling would hold it for ever. */
+    sink_ceiling_refused(&c, 1, 3 * T0);
+    CHECK_U64(c.bytes, 1);
+    CHECK(sink_ceiling_taken(&c, "s", 3 * T0 + W));
+    CHECK_U64(c.bytes, 2);
+    teardown();
+}
+
 /* A refusal of a request as too large only ever lowers what requests are
  * held to. A request is cut once it reaches the ceiling, so it carries one
  * document past it, and when that one is larger than the ceiling, half the
@@ -1039,6 +1088,7 @@ void suite_sink(void)
     test_run("sink/loki-streams-hold-what-a-prefix-left", test_loki_streams_hold_what_a_prefix_left);
     test_run("sink/loki-lane-adopts-the-named-limit", test_loki_lane_adopts_the_named_limit);
     test_run("sink/es-ceiling-only-comes-down", test_es_ceiling_only_comes_down);
+    test_run("sink/ceiling-climbs-back", test_ceiling_climbs_back);
     test_run("sink/otlp-batch-not-halved-for-want-of-memory",
              test_otlp_batch_not_halved_for_want_of_memory);
     test_run("sink/loki-fails-each-allocation", test_loki_fails_each_allocation);

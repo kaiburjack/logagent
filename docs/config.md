@@ -891,7 +891,7 @@ vocabulary is the same on every sink:
 | reason | what it says |
 |---|---|
 | `rejected` | the destination said no, for good: a `4xx` about the batch, a mapping conflict, the refusals in a partial success; the log has the server's words |
-| `too_large` | a record no request can carry: past the limit Loki named in a refusal, or refused as too large in a push of its own; an Elasticsearch document refused on its own, or over 1 MiB with no message left to cut; a Cloud Logging entry over 256 KB with no message left to cut; an OTLP record over 1 MiB, or refused on its own |
+| `too_large` | a record no request can carry: past the limit Loki named in a refusal, or refused as too large in a push of its own; an Elasticsearch document refused on its own, or over 1 MiB with no message left to cut; a Cloud Logging entry over 256 KB with no message left to cut, or refused as too large on its own; an OTLP record over 1 MiB, or refused on its own |
 | `labels_too_long` | a Loki stream label set past the cap, or one in which every label resolved to nothing; shorten `labels` or `label_fields`, or name one the pod carries |
 | `unencodable` | the request body could not be built, or a batch refused as too large could not be set aside to go again in halves: memory, either way |
 | `unwritable` | the stdout sink's write or flush failed |
@@ -1505,8 +1505,24 @@ given up when it is about the entries:
 
 | | sent again | given up |
 |---|---|---|
-| `rest` | no answer at all, `3xx`, `408`, `409`, `429`, `499`, `5xx`; `401` and `403` behind a fresh token | every other `4xx` |
+| `rest` | no answer at all, `3xx`, `408`, `409`, `429`, `499`, `5xx`; `401` and `403` behind a fresh token | every other `4xx` but `413` |
 | `grpc` | no answer or no `grpc-status`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `INTERNAL`, `UNKNOWN`, `CANCELLED`, `ABORTED`; `UNAUTHENTICATED` and `PERMISSION_DENIED` behind a fresh token | `INVALID_ARGUMENT`, `NOT_FOUND`, `FAILED_PRECONDITION`, `OUT_OF_RANGE`, `UNIMPLEMENTED` and the rest |
+
+**A request called too large is halved, not dropped.** The API takes ten
+megabytes in a request and the sink stays well under that, so a request
+refused as too large was refused by something on the way that takes less --
+an egress proxy, a gateway. Over REST that is a `413`; over gRPC a proxy's
+HTTP `413`, which reads as `UNKNOWN`, or a server's `RESOURCE_EXHAUSTED` with
+a message about size and no time to come back at. As long as the request
+holds more than one entry it is not the entries' fault: they go again at
+once, in requests of half the entries and half the bytes, and the bytes are
+remembered. Requests taken with none refused that way raise the ceiling
+again, one doubling every five seconds, back to where it started, so a proxy
+that refused for a while does not hold requests small for the life of the
+process. Each refusal is a warning, and each climb is said at info. An entry
+refused on its own is too large itself, and is dropped under
+`reason="too_large"` with an error naming its namespace, pod and container --
+the first in a minute in full, the rest of that minute as a count.
 
 A line the runtime did not write as CRI -- torn by a crash, usually -- has
 no timestamp of its own and is given that of the last line of its file that

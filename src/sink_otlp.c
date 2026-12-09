@@ -1275,24 +1275,6 @@ static void request_too_large(otlp_sink *os, const char *why)
     arm_timer(os, 1);
 }
 
-/* Whether a gRPC answer says the request was too large. A proxy says it with
- * an HTTP 413 and no gRPC status at all. A gRPC server says it with
- * RESOURCE_EXHAUSTED, which is also what it says for a quota -- so only when
- * it names no time to come back at and its message is about size, in the
- * words the common implementations use. */
-static bool grpc_says_too_large(const grpc_response *r)
-{
-    if (!r->ok)
-        return false;
-    if (r->http_status == 413)
-        return true;
-    if (r->code != GRPC_RESOURCE_EXHAUSTED || r->retry_after_ms || !r->message)
-        return false;
-    return strstr(r->message, "larger than max") != nullptr ||
-           strstr(r->message, "exceeds maximum") != nullptr ||
-           strstr(r->message, "too large") != nullptr;
-}
-
 static void batch_refused(otlp_sink *os, const char *why)
 {
     sink_refused(&os->base, loop_now_ms(os->loop), os->rec_count,
@@ -1402,7 +1384,7 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
         return;
     }
 
-    if (grpc_says_too_large(r)) {
+    if (grpc_response_too_large(r)) {
         request_too_large(os, why);
         return;
     }

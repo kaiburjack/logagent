@@ -169,6 +169,13 @@ bool grpc_code_retryable(int code);
  * worth fetching before the retry. */
 bool grpc_code_is_auth(int code);
 
+/* Whether an answer says the request was too large. A proxy says it with an
+ * HTTP 413 and no gRPC status at all. A gRPC server says it with
+ * RESOURCE_EXHAUSTED, which is also what it says for a quota -- so only when
+ * it names no time to come back at and its message is about size, in the
+ * words the common implementations use. */
+bool grpc_response_too_large(const grpc_response *r);
+
 /* False in a build without nghttp2, where grpc_new() returns nullptr. */
 bool grpc_available(void);
 

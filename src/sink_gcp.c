@@ -44,6 +44,7 @@
 #include "log.h"
 #include "proto.h"
 #include "sink.h"
+#include "source.h"
 #include "util.h"
 
 #define GCP_HOST     "logging.googleapis.com"
@@ -215,6 +216,11 @@ typedef struct {
     record **recs;
     uint32_t rec_count; /* records held in recs[]: encoded prefix + carry */
     uint32_t enc_count; /* how many of them the current body encodes */
+    /* What requests are held to, in bytes of body, and after a request was
+     * refused as too large, in entries for the next one as well, or 0: see
+     * too_large(). */
+    sink_ceiling ceiling;
+    uint32_t     enc_limit;
     uint64_t rec_bytes;
     uint64_t first_added_ms;
     bool     flush_now;
@@ -2146,8 +2152,10 @@ static bool encode_batch(gcp_sink *gs)
         /* Room is judged on the *encoded* body: raw bytes say little about
          * escaped size, where one control byte becomes six. Whatever does
          * not fit this request is not dropped -- it stays held and leads
-         * the next batch. */
-        if (written && gs->body.len >= GCP_SOFT_CEILING) {
+         * the next batch. The room is GCP_SOFT_CEILING, or less while
+         * something on the way refuses requests that large. */
+        if (written && (gs->body.len >= gs->ceiling.bytes ||
+                        (gs->enc_limit && written >= gs->enc_limit))) {
             carry_from = i;
             break;
         }
@@ -2213,6 +2221,7 @@ static void batch_release(gcp_sink *gs)
         record_release(gs->recs[i]);
     gs->rec_count = 0;
     gs->enc_count = 0;
+    gs->enc_limit = 0;
     gs->rec_bytes = 0;
     buf_reset(&gs->body);
 }
@@ -2227,6 +2236,7 @@ static void batch_settled(gcp_sink *gs)
     memmove(gs->recs, gs->recs + gs->enc_count, carry * sizeof(*gs->recs));
     gs->rec_count = carry;
     gs->enc_count = 0;
+    gs->enc_limit = 0;
     gs->rec_bytes = 0;
     for (uint32_t i = 0; i < carry; i++)
         gs->rec_bytes += record_footprint(gs->recs[i]);
@@ -2348,8 +2358,6 @@ static const char *rejection_hint(const gcp_sink *gs, const http_response *r)
         return " (this service account is missing roles/logging.logWriter)";
     if (r->status == 404)
         return " (no such project; check the sink's project setting)";
-    if (r->status == 413)
-        return " (lower this sink's batch_bytes)";
     if (r->status != 400)
         return "";
 
@@ -2401,6 +2409,43 @@ static bool status_is_final(int status)
            status != 409 && status != 429 && status != 499;
 }
 
+/* Too large is about the request and not about any entry in it, as long as
+ * there is more than one. The API takes ten megabytes and no request comes
+ * near that (see GCP_SOFT_CEILING), so it is something on the way -- a
+ * proxy, an egress gateway -- that takes less than this sink sends. The
+ * entries go again at once, in requests of half the entries and half the
+ * bytes, and the bytes are remembered: see sink_ceiling. An entry refused on
+ * its own is too large itself, and is dropped. Every refusal shortens the
+ * request or ends it, so even a proxy that refuses everything costs a
+ * refused request an entry and never a batch sent for ever. */
+static void too_large(gcp_sink *gs, uint64_t now, const char *why)
+{
+    sink_ceiling_refused(&gs->ceiling, gs->body.len, now);
+    if (gs->enc_count < 2) {
+        /* Said like a refusal, at most once a minute: behind a proxy that
+         * refuses everything this is every entry. */
+        char who[SOURCE_DESCRIBE_MAX];
+        sink_refused(&gs->base, loop_now_ms(gs->loop), gs->enc_count,
+                     "sink %s: an entry from %s was refused as too large on its own (%s); it "
+                     "is dropped",
+                     gs->base.name, source_describe(gs->recs[0]->src, who, sizeof who), why);
+        sink_dropped(&gs->base, SINK_DROP_TOO_LARGE, gs->enc_count);
+        batch_settled(gs);
+    } else {
+        metric_inc(gs->base.m.split);
+        log_warn("sink %s: a request of %zu bytes and %u entr(ies) was refused as too large "
+                 "(%s); they go again in requests of at most %" PRIu64 " bytes",
+                 gs->base.name, gs->body.len, gs->enc_count, why, gs->ceiling.bytes);
+        gs->enc_limit = gs->enc_count / 2;
+        /* Nothing is encoded now: every entry held goes again, cut anew. */
+        gs->enc_count = 0;
+        buf_reset(&gs->body);
+    }
+    gs->state   = GCP_IDLE;
+    gs->attempt = 0;
+    arm_timer(gs, 1);
+}
+
 static void gcp_done(void *ud, const http_response *r)
 {
     gcp_sink *gs  = ud;
@@ -2446,6 +2491,7 @@ static void gcp_done(void *ud, const http_response *r)
             log_info("sink %s: recovered after %u attempt(s), %u entr(ies) written",
                      gs->base.name, gs->attempt, gs->enc_count - refused);
 
+        sink_ceiling_taken(&gs->ceiling, gs->base.name, now);
         batch_settled(gs);
         gs->state   = GCP_IDLE;
         gs->attempt = 0;
@@ -2475,11 +2521,19 @@ static void gcp_done(void *ud, const http_response *r)
             sink_dropped(&gs->base, SINK_DROP_REJECTED, refused);
             metric_inc(gs->m_writes);
             metric_add(gs->m_bytes, gs->body.len);
+            sink_ceiling_taken(&gs->ceiling, gs->base.name, now);
             batch_settled(gs);
             gs->state   = GCP_IDLE;
             gs->attempt = 0;
             return;
         }
+    }
+
+    /* Read off the status, whether or not the body that came with it could
+     * be read. */
+    if ((r->ok || r->oversize) && r->status == 413) {
+        too_large(gs, now, why);
+        return;
     }
 
     /* 401 and 403 are not permanent the way a malformed request is: a token
@@ -2636,6 +2690,7 @@ static void grpc_done(void *ud, const grpc_response *r)
             log_info("sink %s: recovered after %u attempt(s), %u entr(ies) written",
                      gs->base.name, gs->attempt, gs->enc_count);
 
+        sink_ceiling_taken(&gs->ceiling, gs->base.name, now);
         batch_settled(gs);
         gs->state   = GCP_IDLE;
         gs->attempt = 0;
@@ -2665,11 +2720,21 @@ static void grpc_done(void *ud, const grpc_response *r)
             sink_dropped(&gs->base, SINK_DROP_REJECTED, refused);
             metric_inc(gs->m_writes);
             metric_add(gs->m_bytes, gs->body.len);
+            sink_ceiling_taken(&gs->ceiling, gs->base.name, now);
             batch_settled(gs);
             gs->state   = GCP_IDLE;
             gs->attempt = 0;
             return;
         }
+    }
+
+    /* A proxy's 413 reads as UNKNOWN, which would be sent again for as long
+     * as the agent ran, and a server's own limit as RESOURCE_EXHAUSTED, a
+     * quota's code: see too_large(). */
+    if (grpc_response_too_large(r)) {
+        char said[384];
+        too_large(gs, now, grpc_response_reason(r, said, sizeof(said)));
+        return;
     }
 
     /* Same reasoning as the REST path: the token is cached until its own
@@ -2764,8 +2829,9 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
     }
     sink_stirred(s);
 
+    /* A batch cut anew after a refusal for size was due already. */
     bool full = gs->rec_count >= gs->batch_entries || gs->rec_bytes >= gs->batch_bytes ||
-                gs->flush_now;
+                gs->flush_now || gs->enc_limit;
     if (!full && now_ms - gs->first_added_ms < gs->batch_timeout_ms) {
         want_wake(&wake, gs->batch_timeout_ms - (now_ms - gs->first_added_ms));
         arm_timer(gs, wake);
@@ -2884,7 +2950,8 @@ static bool gcp_retrying(const sink *s)
  * facts and a token already. With one of its own a lane opened under load
  * would hold its first batch for six requests to the metadata server, say
  * so at warn, and be counted as retrying -- which stops every lane -- each
- * time one is opened. */
+ * time one is opened. And what the first has learned of the ceiling: a lane
+ * that started from the top would be refused to learn it again. */
 static void gcp_adopt(sink *s, sink *first)
 {
     gcp_sink *gs = (gcp_sink *)s;
@@ -2892,6 +2959,7 @@ static void gcp_adopt(sink *s, sink *first)
         gcemeta_free(gs->meta);
     gs->meta     = ((gcp_sink *)first)->meta;
     gs->own_meta = false;
+    gs->ceiling  = ((gcp_sink *)first)->ceiling;
 }
 
 /* The batch is in the order its records left the queue: its first is the
@@ -2964,6 +3032,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
                  sc->name, (unsigned)(GCP_MAX_REQUEST / 2));
     }
     gs->batch_timeout_ms = sc->batch_timeout_ms;
+    sink_ceiling_init(&gs->ceiling, GCP_SOFT_CEILING);
     str_copy(gs->path, sizeof(gs->path), path);
     str_copy(gs->node, sizeof(gs->node), node ? node : "");
 

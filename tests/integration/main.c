@@ -20171,6 +20171,185 @@ static void grpc_gcp_config(env *e, const grpc_gcp *gg, const char *extra)
 
 #endif /* LOGAGENT_HAVE_H2 */
 
+static const char FORTY_TOO_LARGE[] =
+    "a line that is one of forty in a request something calls too large";
+
+/* A request that something on the way calls too large is not its entries'
+ * fault: an egress proxy with a megabyte's patience stands before an API
+ * that takes ten. The same entries go again in requests of half the weight,
+ * and half again, until they are taken -- all of them, over either
+ * transport -- and the weight is remembered, so the next batch is not
+ * refused all over again. Over REST the batch was dropped as refused; over
+ * gRPC the proxy's 413, which reads as UNKNOWN, was sent again for as long
+ * as the agent ran, and nothing behind it was ever sent. */
+static void gcp_halves_a_request_called_too_large(env *e, it_stub *api)
+{
+    /* Forty entries are some ten kilobytes of JSON, and half that of
+     * protobuf. */
+    it_stub_max_body(api, 2500, 413);
+    char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines_at_once(log, 40, FORTY_TOO_LARGE);
+    env_start_config(e);
+
+    CHECK(it_wait_metric(e->port, "logagent_sink_sent_total{sink=\"gcp\"}", 40, 20000));
+    unsigned long long dropped = 1, split = 0;
+    CHECK(it_metric(e->port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+    size_t refusals = lines_saying(e, "refused as too large");
+    CHECK(refusals >= 2);
+    CHECK(it_metric(e->port, "logagent_sink_requests_split_total{sink=\"gcp\"}", &split));
+    CHECK_U64(split, refusals);
+
+    /* The next forty go in requests that fit. Forgotten, the weight would be
+     * found again by as many refusals as the first forty took; remembered,
+     * there are none -- or one, on a runner slow enough that the ceiling has
+     * begun to climb back (see the scenario after this one). */
+    write_lines_at_once(log, 40, FORTY_TOO_LARGE);
+    CHECK(it_wait_metric(e->port, "logagent_sink_sent_total{sink=\"gcp\"}", 80, 20000));
+    CHECK(lines_saying(e, "refused as too large") <= refusals + 1);
+    CHECK(it_wait_metric_below(e->port, "logagent_records_live", 1, 5000));
+
+    env_stop(e);
+    free(log);
+}
+
+/* An entry refused as too large on its own is too large itself: it is
+ * dropped, counted as too large, and the entries beside it are written. */
+static void gcp_drops_an_entry_too_large_alone(env *e, it_stub *api)
+{
+    it_stub_max_body(api, 2500, 413);
+    char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
+    static char big[4001];
+    memset(big, 'x', sizeof(big) - 1);
+    it_append_cri(log, TS, "stdout", "F", "before it");
+    it_append_cri(log, TS, "stdout", "F", big);
+    it_append_cri(log, TS, "stdout", "F", "after it");
+    env_start_config(e);
+
+    CHECK(it_wait_metric(e->port, "logagent_sink_sent_total{sink=\"gcp\"}", 2, 20000));
+    CHECK(it_wait_metric(e->port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"too_large\"}",
+                         1, 10000));
+    unsigned long long rejected = 1;
+    CHECK(it_metric(e->port, "logagent_sink_dropped_total{sink=\"gcp\",reason=\"rejected\"}",
+                    &rejected));
+    CHECK_U64(rejected, 0);
+    CHECK(agent_said(e, "too large on its own", "prod/api-0/app"));
+    CHECK(it_wait_metric_below(e->port, "logagent_records_live", 1, 5000));
+
+    env_stop(e);
+    free(log);
+}
+
+static void scenario_gcp_halves_a_request_called_too_large(void)
+{
+    env e;
+    env_init(&e);
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    gcp_config(&e, &g, "");
+    gcp_halves_a_request_called_too_large(&e, &g.api);
+    gcp_stubs_stop(&g);
+    env_done(&e);
+}
+
+static void scenario_gcp_drops_an_entry_too_large_alone(void)
+{
+    env e;
+    env_init(&e);
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    gcp_config(&e, &g, "");
+    gcp_drops_an_entry_too_large_alone(&e, &g.api);
+    gcp_stubs_stop(&g);
+    env_done(&e);
+}
+
+#if LOGAGENT_HAVE_H2
+static void scenario_grpc_gcp_halves_a_request_called_too_large(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+    grpc_gcp_config(&e, &gg, "");
+    gcp_halves_a_request_called_too_large(&e, &gg.api);
+    grpc_gcp_stop(&gg);
+    env_done(&e);
+}
+
+static void scenario_grpc_gcp_drops_an_entry_too_large_alone(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+    grpc_gcp_config(&e, &gg, "");
+    gcp_drops_an_entry_too_large_alone(&e, &gg.api);
+    grpc_gcp_stop(&gg);
+    env_done(&e);
+}
+#endif
+
+/* A 413 from a proxy that later stops sending them: the ceiling it lowered
+ * climbs back, doubling every few seconds of requests taken, until it is
+ * where it started. Left where the refusals put it, every batch after a
+ * passing storm of them would go in requests of a few entries for the life
+ * of the process. */
+static void scenario_gcp_ceiling_climbs_back_after_a_413(void)
+{
+    env e;
+    env_init(&e);
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    it_stub_max_body(&g.api, 2500, 413);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    write_lines_at_once(log, 40, FORTY_TOO_LARGE);
+    /* The climb is said at info. */
+    g_agent_level = "info";
+    env_start_config(&e);
+    g_agent_level = "warn";
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 40, 20000));
+    CHECK(lines_saying(&e, "refused as too large") >= 2);
+
+    /* What forty take while the ceiling is down. */
+    unsigned before = it_stub_requests(&g.api);
+    write_lines_at_once(log, 40, FORTY_TOO_LARGE);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 80, 20000));
+    unsigned low = it_stub_requests(&g.api) - before;
+    CHECK(low >= 3);
+
+    /* The proxy is fixed. Requests go on being taken, and the ceiling
+     * doubles back, twice in some ten seconds. */
+    it_stub_max_body(&g.api, 0, 413);
+    unsigned long long sent = 80;
+    bool taken = true;
+    for (int i = 0; i < 40 && taken && lines_saying(&e, "back up to") < 2; i++) {
+        write_lines(log, 5, "after the storm");
+        sent += 5;
+        taken = it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", sent, 10000);
+        it_sleep_ms(500);
+    }
+    CHECK(taken);
+    CHECK(lines_saying(&e, "back up to") >= 2);
+
+    /* And forty go in fewer requests than they did. */
+    before = it_stub_requests(&g.api);
+    write_lines_at_once(log, 40, FORTY_TOO_LARGE);
+    sent += 40;
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", sent, 20000));
+    CHECK(it_stub_requests(&g.api) - before < low);
+
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 /* What an application written for Cloud Logging's own agent says about
  * itself, in the members Google documents for structured logging: its trace,
  * its span, whether the trace is sampled, where in its source the line was
@@ -24231,6 +24410,12 @@ int main(int argc, char **argv)
              scenario_gcp_lifts_structured_logging_members);
     test_run("cloud logging application labels that sanitise alike",
              scenario_gcp_application_labels_that_sanitise_alike);
+    test_run("cloud logging halves a request called too large",
+             scenario_gcp_halves_a_request_called_too_large);
+    test_run("cloud logging drops an entry too large alone",
+             scenario_gcp_drops_an_entry_too_large_alone);
+    test_run("cloud logging ceiling climbs back after a 413",
+             scenario_gcp_ceiling_climbs_back_after_a_413);
     test_run("sink delay: loki", scenario_delay_loki);
     test_run("sink delay: loki in lanes", scenario_delay_lanes);
     test_run("sink delay: elasticsearch", scenario_delay_es);
@@ -24610,6 +24795,10 @@ int main(int argc, char **argv)
     test_run("cloud logging over grpc lifts the structured-logging members",
              scenario_gcp_grpc_lifts_structured_logging_members);
     test_run("cloud logging over grpc partial success", scenario_grpc_gcp_partial_success);
+    test_run("cloud logging over grpc halves a request called too large",
+             scenario_grpc_gcp_halves_a_request_called_too_large);
+    test_run("cloud logging over grpc drops an entry too large alone",
+             scenario_grpc_gcp_drops_an_entry_too_large_alone);
     test_run("cloud logging over grpc refreshes the token", scenario_grpc_gcp_refreshes_token);
     test_run("cloud logging over grpc drops and retries", scenario_grpc_gcp_drops_and_retries);
     test_run("cloud logging over grpc cuts a line at the limit",
