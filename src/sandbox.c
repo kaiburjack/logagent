@@ -33,8 +33,7 @@
 #define SANDBOX_RELAXED 1
 #endif
 #endif
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-#undef SANDBOX_RELAXED
+#if !defined(SANDBOX_RELAXED) && (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__))
 #define SANDBOX_RELAXED 1
 #endif
 #ifndef SANDBOX_RELAXED
