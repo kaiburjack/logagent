@@ -55,6 +55,13 @@ at most 48, and a fuzz target to a processor. `LOGAGENT_TEST_JOBS`, `LOGAGENT_IT
 `FUZZ_JOBS` set the numbers instead; `LOGAGENT_TEST_JOBS=1` runs every unit suite in one process,
 one after another, which is what a debugger wants.
 
+A failed integration case prints the end of its agent's log, and `LOGAGENT_ITEST_KEEP=1` keeps
+its directory as well -- configuration, positions, output -- and names it. A case has sixteen ports
+of its own and fails if it asks for a seventeenth; an agent or control plane whose port answers
+from some other process fails its start, so a stray process cannot pass another case's checks.
+What a case starts dies with it, and the case with the runner. A stub fails the case that sets
+something its mode never reads. `tools/perf/coverage.sh` says which lines the suites run.
+
 The unit tests run on a clock that stands still (`src/mono.h`): a pass of the event loop that
 finds nothing to do moves it on by the wait instead of sleeping, so a backoff or a batch timeout
 takes a test no time, and what it measures in time is what the code decided. A test that needs the

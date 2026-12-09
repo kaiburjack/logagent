@@ -78,11 +78,13 @@ typedef struct {
     char    addr[64];
     int     port;
     it_proc proc;
+    unsigned failures_before; /* test_failures when it was made: see env_done */
 } env;
 
 static void env_init(env *e)
 {
     memset(e, 0, sizeof(*e));
+    e->failures_before = test_failures;
 
     char *tmp = it_tmpdir();
     if (!tmp) {
@@ -196,9 +198,27 @@ static void env_stop(env *e)
     }
 }
 
+/* A scenario that failed says what its agent said last, which is where the
+ * reason for a failure usually is -- and on a CI runner, the only place it
+ * ever is. LOGAGENT_ITEST_KEEP=1 keeps its directory as well, configuration,
+ * positions, output and all, and names it. */
 static void env_done(env *e)
 {
     it_kill(&e->proc);
+    if (test_failures != e->failures_before) {
+        it_lines l    = it_read_lines(e->errlog);
+        size_t   from = l.count > 40 ? l.count - 40 : 0;
+        if (from)
+            fprintf(stderr, "       agent: (%zu lines before these)\n", from);
+        for (size_t i = from; i < l.count; i++)
+            fprintf(stderr, "       agent: %s\n", l.line[i]);
+        it_free_lines(&l);
+        const char *keep = getenv("LOGAGENT_ITEST_KEEP");
+        if (keep && *keep && strcmp(keep, "0") != 0) {
+            fprintf(stderr, "       kept: %s\n", e->root);
+            return;
+        }
+    }
     it_rmtree(e->root);
 }
 

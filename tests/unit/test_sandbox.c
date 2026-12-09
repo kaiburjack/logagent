@@ -597,12 +597,13 @@ static void test_in_force(void)
     close(pipefd[1]);
     close(held);
 
-    char    buf[8192];
+    char    said[8192];
     size_t  have = 0;
     ssize_t n;
-    while (have < sizeof(buf) - 1 && (n = read(pipefd[0], buf + have, sizeof(buf) - 1 - have)) > 0)
+    while (have < sizeof(said) - 1 &&
+           (n = read(pipefd[0], said + have, sizeof(said) - 1 - have)) > 0)
         have += (size_t)n;
-    buf[have] = '\0';
+    said[have] = '\0';
     close(pipefd[0]);
     /* Whether the child got through is CHILD_DONE, not its exit status: a
      * tool it runs under may exit it with a status of its own -- valgrind
@@ -613,7 +614,7 @@ static void test_in_force(void)
     CHECK(WIFEXITED(status));
 
     bool done = false;
-    for (char *line = buf, *nl; *line; line = nl + 1) {
+    for (char *line = said, *nl; *line; line = nl + 1) {
         nl = strchr(line, '\n');
         if (!nl)
             break;

@@ -1,4 +1,5 @@
 #include "itlib.h"
+#include "test.h"
 
 #if LOGAGENT_HAVE_H2
 #include <nghttp2/nghttp2.h>
@@ -1047,27 +1048,27 @@ static size_t stub_read_file(const it_stub *s, const char *what, char *out, size
 
 static unsigned long stub_read_u64(const it_stub *s, const char *what)
 {
-    char buf[64];
-    if (!stub_read_file(s, what, buf, sizeof(buf)))
+    char text[64];
+    if (!stub_read_file(s, what, text, sizeof(text)))
         return 1;
-    return strtoul(buf, nullptr, 10);
+    return strtoul(text, nullptr, 10);
 }
 
 static void stub_write_u64(const it_stub *s, const char *what, unsigned long v)
 {
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%lu", v);
-    stub_write_file(s, what, buf);
+    char text[32];
+    snprintf(text, sizeof(text), "%lu", v);
+    stub_write_file(s, what, text);
 }
 
 /* Like stub_read_u64, but a missing file is zero: for counters that start at
  * nothing rather than versions that start at one. */
 static unsigned long stub_read_count(const it_stub *s, const char *what)
 {
-    char buf[64];
-    if (!stub_read_file(s, what, buf, sizeof(buf)))
+    char text[64];
+    if (!stub_read_file(s, what, text, sizeof(text)))
         return 0;
-    return strtoul(buf, nullptr, 10);
+    return strtoul(text, nullptr, 10);
 }
 
 static void stub_append_file(const it_stub *s, const char *what, const char *text)
@@ -2574,8 +2575,100 @@ static void stub_serve(it_stub *s, int lfd)
     }
 }
 
+/* ------------------------------------------------------ what it reads -- */
+
+/* Which of the stub's modes read which setting. A scenario that sets one its
+ * stub never reads configures something that never happens, and its checks
+ * can pass all the same -- as every gRPC scenario's did while the gRPC stub
+ * sent no response message at all. So setting one is a failure of its own. */
+#define MODE(m)   (1u << (m))
+#define FAMILY    (MODE(IT_STUB_HTTP) | MODE(IT_STUB_METADATA) | MODE(IT_STUB_APISERVER))
+#define APISERVER MODE(IT_STUB_APISERVER)
+static const struct {
+    const char *what;
+    unsigned    modes;
+} READS[] = {
+    { "reply", MODE(IT_STUB_HTTP) | MODE(IT_STUB_GRPC) | MODE(IT_STUB_PARALLEL) },
+    { "replybytes", MODE(IT_STUB_HTTP) | MODE(IT_STUB_GRPC) },
+    { "bulkrule", MODE(IT_STUB_HTTP) },
+    { "maxbody", FAMILY | MODE(IT_STUB_GRPC) },
+    { "keep", FAMILY | MODE(IT_STUB_PARALLEL) },
+    { "delay", MODE(IT_STUB_PARALLEL) },
+    { "firstms", MODE(IT_STUB_PARALLEL) },
+    { "needle", MODE(IT_STUB_PARALLEL) },
+    { "grpc", MODE(IT_STUB_GRPC) },
+    { "pushback", MODE(IT_STUB_GRPC) },
+    { "rst", MODE(IT_STUB_GRPC) },
+    { "grpcpad", MODE(IT_STUB_GRPC) },
+    { "ttl", MODE(IT_STUB_METADATA) },
+    { "pods", APISERVER },
+    { "pods2", APISERVER },
+    { "podsrv0", APISERVER },
+    { "watch", APISERVER },
+    { "configmap", APISERVER },
+    { "cmecho", APISERVER },
+    { "cmpause", APISERVER },
+    { "watchstatus", APISERVER },
+    { "liststatus", APISERVER },
+    { "contstatus", APISERVER },
+    { "fatpods", APISERVER },
+    { "watchbyrv", APISERVER },
+    { "logconfigs", APISERVER },
+    { "lcliststatus", APISERVER },
+    { "lcwatch", APISERVER },
+};
+
+static const char *mode_name(it_stub_mode m)
+{
+    switch (m) {
+    case IT_STUB_HTTP: return "HTTP";
+    case IT_STUB_METADATA: return "metadata";
+    case IT_STUB_APISERVER: return "apiserver";
+    case IT_STUB_GRPC: return "gRPC";
+    case IT_STUB_PARALLEL: return "parallel";
+    }
+    return "unknown";
+}
+
+static void stub_reads(const it_stub *s, const char *what)
+{
+    for (size_t i = 0; i < _Countof(READS); i++)
+        if (strcmp(READS[i].what, what) == 0) {
+            if (!(READS[i].modes & MODE(s->mode)))
+                test_failf(__FILE__, __LINE__,
+                           "the %s stub on port %d does not read \"%s\": what it was told "
+                           "will never happen",
+                           mode_name(s->mode), s->port, what);
+            return;
+        }
+    test_failf(__FILE__, __LINE__, "\"%s\" is not in the stub's table of settings", what);
+}
+
+/* The statuses that are behaviours rather than numbers, by the modes that
+ * have them: the HTTP family reads all of them, the gRPC stub hangs and
+ * resets, the parallel one hangs. IT_STUB_SLOW and IT_STUB_EARLY_HELD only as
+ * the status a stub is started with, since they shape its listening socket. */
+static void stub_answers(const it_stub *s, int status)
+{
+    if (status > 0)
+        return;
+    unsigned modes = FAMILY;
+    if (status == IT_STUB_HANG)
+        modes |= MODE(IT_STUB_GRPC) | MODE(IT_STUB_PARALLEL);
+    if (status == IT_STUB_RESET)
+        modes |= MODE(IT_STUB_GRPC);
+    if (!(modes & MODE(s->mode)))
+        test_failf(__FILE__, __LINE__, "the %s stub on port %d has no behaviour for status %d",
+                   mode_name(s->mode), s->port, status);
+    if ((status == IT_STUB_SLOW || status == IT_STUB_EARLY_HELD) && s->pid > 0)
+        test_failf(__FILE__, __LINE__,
+                   "status %d on the stub on port %d: only as the status it is started with",
+                   status, s->port);
+}
+
 void it_stub_bulk_rule(const it_stub *s, int status, const char *type, const char *needle)
 {
+    stub_reads(s, "bulkrule");
     char text[512];
     snprintf(text, sizeof(text), "%d %s %s\n", status, type && *type ? type : "none",
              needle ? needle : "");
@@ -2584,6 +2677,7 @@ void it_stub_bulk_rule(const it_stub *s, int status, const char *type, const cha
 
 void it_stub_reply_bytes(const it_stub *s, unsigned long long n)
 {
+    stub_reads(s, "replybytes");
     stub_write_u64(s, "replybytes", n);
 }
 
@@ -2594,6 +2688,7 @@ bool it_stub_start(it_stub *s, int port, const char *dir, int status)
 
 void it_stub_max_body(it_stub *s, unsigned long long bytes, int status)
 {
+    stub_reads(s, "maxbody");
     stub_write_u64(s, "maxstatus", (unsigned long)status);
     stub_write_u64(s, "maxbody", (unsigned long)bytes);
 }
@@ -2677,6 +2772,7 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
 
 void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t details_len)
 {
+    stub_reads(s, "grpc");
     char text[64];
     /* The trailers-only flag lives in the same file, and is preserved by
      * reading it back first: a scenario sets the two independently. */
@@ -2699,16 +2795,19 @@ void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t
 
 void it_stub_grpc_pushback(it_stub *s, const char *ms_text)
 {
+    stub_reads(s, "pushback");
     stub_write_file(s, "pushback", ms_text ? ms_text : "");
 }
 
 void it_stub_grpc_reset_stream(it_stub *s, bool yes)
 {
+    stub_reads(s, "rst");
     stub_write_file(s, "rst", yes ? "1" : "0");
 }
 
 void it_stub_grpc_header_pad(it_stub *s, int headers)
 {
+    stub_reads(s, "grpcpad");
     char text[32];
     snprintf(text, sizeof(text), "%d\n", headers);
     stub_write_file(s, "grpcpad", text);
@@ -2716,6 +2815,7 @@ void it_stub_grpc_header_pad(it_stub *s, int headers)
 
 void it_stub_grpc_trailers_only(it_stub *s, bool yes)
 {
+    stub_reads(s, "grpc");
     int  code = 0;
     bool only = false;
     grpc_read_reply(s, &code, &only);
@@ -2727,6 +2827,7 @@ void it_stub_grpc_trailers_only(it_stub *s, bool yes)
 
 void it_stub_respond(it_stub *s, int status)
 {
+    stub_answers(s, status);
     char text[32];
     snprintf(text, sizeof(text), "%d %d\n", status, s->ttl > 0 ? s->ttl : 3600);
     (void)replace_file(s->ctl, text, strlen(text));
@@ -2735,6 +2836,7 @@ void it_stub_respond(it_stub *s, int status)
 
 void it_stub_token_ttl(it_stub *s, int seconds)
 {
+    stub_reads(s, "ttl");
     s->ttl = seconds;
     it_stub_respond(s, s->status);
 }
@@ -2825,6 +2927,7 @@ size_t it_stub_last_body(const it_stub *s, char *out, size_t cap)
  * produces. */
 void it_stub_set_configmap(it_stub *s, const char *overrides_yaml)
 {
+    stub_reads(s, "configmap");
     if (!overrides_yaml) {
         char path[600];
         stub_file(s, "configmap", path, sizeof(path));
@@ -2852,6 +2955,7 @@ void it_stub_set_configmap(it_stub *s, const char *overrides_yaml)
 
 void it_stub_set_configmap_version(it_stub *s, unsigned long rv)
 {
+    stub_reads(s, "configmap");
     stub_write_u64(s, "cmrv", rv);
 }
 
@@ -2862,11 +2966,13 @@ size_t it_stub_configmap(const it_stub *s, char *out, size_t cap)
 
 void it_stub_configmap_echo_unreadable(const it_stub *s, bool yes)
 {
+    stub_reads(s, "cmecho");
     stub_write_u64(s, "cmecho", yes ? 1 : 0);
 }
 
 void it_stub_configmap_read_pause(const it_stub *s, int ms)
 {
+    stub_reads(s, "cmpause");
     stub_write_u64(s, "cmpause", (unsigned long)ms);
 }
 
@@ -2877,26 +2983,31 @@ unsigned it_stub_configmap_reads(const it_stub *s)
 
 void it_stub_set_reply(const it_stub *s, const char *json)
 {
+    stub_reads(s, "reply");
     stub_write_file(s, "reply", json);
 }
 
 void it_stub_set_pods_next(const it_stub *s, const char *json)
 {
+    stub_reads(s, "pods2");
     stub_write_file(s, "pods2", json);
 }
 
 void it_stub_set_pods_cached(const it_stub *s, const char *json)
 {
+    stub_reads(s, "podsrv0");
     stub_write_file(s, "podsrv0", json);
 }
 
 void it_stub_set_pods(const it_stub *s, const char *json)
 {
+    stub_reads(s, "pods");
     stub_write_file(s, "pods", json);
 }
 
 void it_stub_set_watch(const it_stub *s, const char *ndjson)
 {
+    stub_reads(s, "watch");
     stub_write_file(s, "watch", ndjson);
 }
 
@@ -2907,32 +3018,38 @@ bool it_stub_configmap_replaced(const it_stub *s)
 
 void it_stub_refuse_watch(const it_stub *s, int status)
 {
+    stub_reads(s, "watchstatus");
     stub_write_u64(s, "watchstatus", (unsigned long)status);
 }
 
 void it_stub_set_fat_pods(const it_stub *s, unsigned count, unsigned annotation_bytes)
 {
+    stub_reads(s, "fatpods");
     stub_write_u64(s, "fatbytes", annotation_bytes);
     stub_write_u64(s, "fatpods", count);
 }
 
 void it_stub_refuse_continued_lists(const it_stub *s, int status)
 {
+    stub_reads(s, "contstatus");
     stub_write_u64(s, "contstatus", (unsigned long)status);
 }
 
 void it_stub_watch_by_version(const it_stub *s)
 {
+    stub_reads(s, "watchbyrv");
     stub_write_u64(s, "watchbyrv", 1);
 }
 
 void it_stub_refuse_lists(const it_stub *s, int status)
 {
+    stub_reads(s, "liststatus");
     stub_write_u64(s, "liststatus", (unsigned long)status);
 }
 
 void it_stub_refuse_logconfig_list(const it_stub *s, int status)
 {
+    stub_reads(s, "lcliststatus");
     stub_write_u64(s, "lcliststatus", (unsigned long)status);
 }
 
@@ -2943,11 +3060,13 @@ unsigned it_stub_logconfig_lists(const it_stub *s)
 
 void it_stub_set_logconfigs(const it_stub *s, const char *json)
 {
+    stub_reads(s, "logconfigs");
     stub_write_file(s, "logconfigs", json);
 }
 
 void it_stub_set_logconfig_watch(const it_stub *s, const char *ndjson)
 {
+    stub_reads(s, "lcwatch");
     stub_write_file(s, "lcwatch", ndjson);
 }
 
@@ -2995,16 +3114,19 @@ static void stub_totals(const it_stub *s, unsigned *count, unsigned long long *b
 
 void it_stub_answer_after(const it_stub *s, int ms)
 {
+    stub_reads(s, "delay");
     stub_write_u64(s, "delay", (unsigned long)ms);
 }
 
 void it_stub_first_takes(const it_stub *s, int ms)
 {
+    stub_reads(s, "firstms");
     stub_write_u64(s, "firstms", (unsigned long)ms);
 }
 
 void it_stub_keep(const it_stub *s)
 {
+    stub_reads(s, "keep");
     stub_write_u64(s, "keep", 1);
 }
 
@@ -3050,6 +3172,7 @@ unsigned it_stub_most_at_once(const it_stub *s)
 
 void it_stub_count(const it_stub *s, const char *needle)
 {
+    stub_reads(s, "needle");
     stub_write_file(s, "needle", needle);
 }
 
