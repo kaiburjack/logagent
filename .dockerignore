@@ -8,6 +8,9 @@ build-*/
 # along in every build context, and change the context whenever a fuzzing
 # run adds one, so the build layer could never be reused.
 tests/fuzz/corpus/
+# What the drills and benches write (tools/perf/README.md): hundreds of
+# megabytes of logs and recordings, none of it the image's.
+tools/perf/data/
 .git/
 compile_commands.json
 *.o
