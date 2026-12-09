@@ -58,6 +58,12 @@ static constexpr unsigned RELOAD_DEBOUNCE_MS = 500u;
 /* A floor under how often pod metadata arriving may trigger a rescan. */
 static constexpr unsigned META_POKE_MIN_MS = 1000u;
 
+/* A floor under how often the pod cache is written down, and a ceiling on
+ * what is read back: an agent's node's pods, and as many deleted ones, at the
+ * most each may keep of labels and annotations. */
+static constexpr unsigned PODS_SAVE_MIN_MS  = 1000u;
+static constexpr size_t   PODS_RECALL_BYTES = (size_t)16 << 20;
+
 /* Settings the command line can override. They are re-applied after every
  * reload, so a flag always wins over the file -- which is what someone
  * debugging with "-l debug" expects. */
@@ -114,6 +120,12 @@ struct agent {
      * one must never touch the other. */
     config_logconfig *logconfig;
     char              logconfig_path[512];
+
+    /* The pod cache, written down beside the checkpoint whenever it changes,
+     * so that a pod deleted across a restart is still known for its files. */
+    char     pods_path[512];
+    uint32_t pods_gen_saved;
+    uint64_t pods_saved_ms;
 
     const char *config_path;
     char        config_name[NAME_MAX + 1]; /* basename, to filter directory events */
@@ -907,6 +919,85 @@ static void on_logconfig_pushed(void *ud, const char *text, size_t len)
     logconfig_apply(ud, text, len, true);
 }
 
+/* The cache whichever pod-metadata client fills; nullptr without one. */
+static podcache *podsrc_cache(const agent *a)
+{
+    if (a->k8s)
+        return k8s_podcache(a->k8s);
+    if (a->cpc)
+        return cpclient_podcache(a->cpc);
+    return nullptr;
+}
+
+/* Whether a deleted pod's files are still read: one is open, or its log
+ * directory is still on disk -- where a file waiting for its pod's metadata
+ * is, or one not yet scanned, or all of them while the agent waits for its
+ * first pod list with the pods it wrote down recalled. */
+static bool pod_files_read(void *ud, const char *namespace_, const char *name, const char *uid)
+{
+    const agent *a = ud;
+    if (a->watcher && watcher_reads_pod(a->watcher, uid))
+        return true;
+    if (!namespace_ || !name)
+        return false;
+    char        dir[PATH_MAX];
+    struct stat st;
+    int n = snprintf(dir, sizeof(dir), "%s/%s_%s_%s", a->cfg->input.pods_dir, namespace_, name,
+                     uid);
+    return n > 0 && (size_t)n < sizeof(dir) && stat(dir, &st) == 0;
+}
+
+static void pods_path_from(agent *a)
+{
+    a->pods_path[0] = '\0';
+    if (!a->cfg->checkpoint.path || !*a->cfg->checkpoint.path)
+        return;
+    int n = snprintf(a->pods_path, sizeof(a->pods_path), "%s.pods", a->cfg->checkpoint.path);
+    if (n < 0 || (size_t)n >= sizeof(a->pods_path))
+        a->pods_path[0] = '\0';
+}
+
+/* Written whenever the cache changed, at most once a PODS_SAVE_MIN_MS: what a
+ * crash costs is the pods that arrived in the last second, and only if one of
+ * them is deleted before the agent is back. */
+static void pods_remember(agent *a, uint64_t now)
+{
+    podcache *pc = podsrc_cache(a);
+    if (!pc || !a->pods_path[0])
+        return;
+    uint32_t gen = a->meta.generation ? a->meta.generation(a->meta.ud) : 0;
+    if (gen == a->pods_gen_saved || now - a->pods_saved_ms < PODS_SAVE_MIN_MS)
+        return;
+    a->pods_gen_saved = gen;
+    a->pods_saved_ms  = now;
+    buf text          = BUF_INIT;
+    if (podcache_save(pc, &text) == 0)
+        document_remember(a->pods_path, "pod metadata", text.p ? text.p : "", text.len);
+    else
+        log_warn("pod metadata: out of memory writing it down; a pod deleted across a "
+                 "restart may be unknown for the rest of its files");
+    buf_free(&text);
+}
+
+/* What the agent knew of its node's pods when it last ran, taken back as
+ * deleted pods before the first list: each one the list still has is a pod
+ * again, and the rest are kept while their files are read. */
+static void pods_recall(agent *a)
+{
+    podcache *pc = podsrc_cache(a);
+    if (!pc || !a->pods_path[0])
+        return;
+    buf text = BUF_INIT;
+    if (!document_recall(a->pods_path, "pod metadata", PODS_RECALL_BYTES, &text))
+        log_warn("pod metadata: %s could not be read; a pod deleted while the agent was not "
+                 "running is unknown for the rest of its files",
+                 a->pods_path);
+    else if (text.len)
+        log_info("pod metadata: %u pod(s) recalled from %s",
+                 podcache_recall(pc, text.p, text.len), a->pods_path);
+    buf_free(&text);
+}
+
 static uint64_t podsrc_tick(agent *a, uint64_t now)
 {
     if (a->k8s)
@@ -1261,6 +1352,7 @@ static bool agent_work(void *ud)
         more = true;
     else
         loop_timer_set(a->loop, a->tick_bound, next);
+    pods_remember(a, now);
 
     /* A file held back by a label filter is reconsidered only on a full tree
      * scan, so the answer it was waiting for could sit in the cache for a
@@ -2181,6 +2273,15 @@ int main(int argc, char **argv)
         if (a.k8s || a.cpc) {
             pipeline_set_pod_meta(a.pipe, &a.meta);
 
+            /* A deleted pod's labels are kept for as long as its files are
+             * read -- and those of the pods this agent knew when it last ran
+             * are taken back before anything is listed. */
+            podcache *pc = podsrc_cache(&a);
+            if (pc)
+                podcache_set_in_use(pc, pod_files_read, &a);
+            pods_path_from(&a);
+            pods_recall(&a);
+
             /* Wait briefly for the first pod list before anything is read.
              * The cost of not waiting is that a container's first records are
              * attributed to "unknown" -- in the metrics and, worse, in the
@@ -2261,6 +2362,7 @@ int main(int argc, char **argv)
      * what is already queued, then write the final positions. */
     flush_and_drain(&a);
     watcher_checkpoint(a.watcher);
+    pods_remember(&a, UINT64_MAX);
     log_info("logagent stopped");
 
 out:

@@ -342,6 +342,27 @@ sidecar's status. Anything left out is counted in
 `logagent_k8s_metadata_cut_total` and said once per pod, because a rule that
 names a key that was cut simply does not match.
 
+**A deleted pod is remembered for as long as its files are read.** The
+apiserver lets go of a pod before the agent has necessarily read the last of
+its log: the kubelet keeps the files for a minute or so, and an agent that is
+behind, or whose sink is down, reads them later than that. Those last lines are
+routed, parsed and joined by the labels and annotations the rest were, because
+the agent keeps the deleted pod -- found by its UID, never by its name, which a
+StatefulSet's next pod takes -- until none of its files is open and its log
+directory is gone. At most `max_pods` deleted pods are kept; past that the
+longest deleted is let go, and the rest of its files is read as a pod the cache
+does not know.
+
+The same holds across a restart or a crash. What the agent knows of its node's
+pods is written down beside the checkpoint, as `<checkpoint.path>.pods`,
+whenever it changes and at most once a second, and taken back when the agent
+starts, before the first pod list: a pod the list still has is updated from it,
+and one it no longer has -- deleted while the agent was down, or before the
+agent had read the last of it -- is kept as a deleted pod for as long as its
+files are there. Without that, a pod deleted across a restart is one the agent
+never learns the labels of, and a filter that asks for one holds its files
+unread until the kubelet removes them.
+
 A relisting every `resync` reconciles the cache even if the watch silently
 misses an event; the watch itself is re-established whenever the apiserver
 closes it, which it does routinely.

@@ -1937,6 +1937,16 @@ bool watcher_work(void *ud)
 
 /* ---------------------------------------------------------- public API -- */
 
+bool watcher_reads_pod(const watcher *w, const char *uid)
+{
+    for (uint32_t i = 0; i < w->count; i++) {
+        const char *have = w->sources[i]->pod.pod_uid;
+        if (have && strcmp(have, uid) == 0)
+            return true;
+    }
+    return false;
+}
+
 void watcher_order_by_name(watcher *w)
 {
     w->order_by_name = true;

@@ -10767,6 +10767,184 @@ static void scenario_k8s_routing_on_a_label(void)
     env_done(&e);
 }
 
+/* A deleted pod's last lines go where the rest of its lines went. The
+ * apiserver forgets a pod before the agent has read all it wrote -- the agent
+ * was behind, or a sink was down -- and its file is still there to drain. The
+ * cache letting go of the pod must not change what the rules say about those
+ * lines: a route the pod's labels chose goes on being chosen. */
+static void scenario_k8s_a_deleted_pod_keeps_its_routes(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  token[PATH_MAX], rest[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    snprintf(rest, sizeof(rest), "%s/rest.out", e.root);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "    resync: 1s\n"
+               "sinks:\n"
+               "  - { name: checkout, type: stdout, path: \"%s\" }\n"
+               "  - { name: rest, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { label: \"app=checkout\" }, sinks: [checkout] }\n"
+               "  - { match: {}, sinks: [rest] }\n",
+               port, token, e.out, rest);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    write_lines(log, 2, "while it ran");
+    CHECK(expect_lines(&e, 2, 8000));
+
+    /* Deleted: the watch says so, and every list from now on agrees. */
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"3\"},"
+                     "\"items\":[]}");
+    it_stub_set_watch(&api,
+                      "{\"type\":\"DELETED\",\"object\":{\"metadata\":{\"uid\":\"" UID_A
+                      "\",\"namespace\":\"prod\",\"name\":\"api-0\","
+                      "\"resourceVersion\":\"2\",\"labels\":{\"app\":\"checkout\","
+                      "\"tier\":\"backend\"}}}}\n");
+    CHECK(it_wait_metric_below(e.port, "logagent_k8s_pods", 1, 10000));
+
+    /* What it wrote that the agent had not read when it went. */
+    write_lines(log, 3, "its last words");
+    CHECK(expect_lines(&e, 5, 8000));
+    it_wait_settled(e.out, 400, 3000);
+    CHECK_U64(it_count_lines(e.out), 5);
+    CHECK_U64(it_count_lines(rest), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
+/* How many lines of a file say something. */
+static size_t count_lines_saying(const char *path, const char *what)
+{
+    it_lines l = it_read_lines(path);
+    size_t   n = 0;
+    for (size_t i = 0; i < l.count; i++)
+        n += strstr(l.line[i], what) != nullptr;
+    it_free_lines(&l);
+    return n;
+}
+
+/* Waits for a file to hold some text: for a case that must not act before
+ * the agent has written something down. */
+static bool wait_file_holds(const char *path, const char *what, int timeout_ms)
+{
+    for (int waited = 0;; waited += 50) {
+        char *text = it_read_file(path);
+        bool  has  = text && strstr(text, what);
+        free(text);
+        if (has)
+            return true;
+        if (waited >= timeout_ms)
+            return false;
+        it_sleep_ms(50);
+    }
+}
+
+/* And across a crash. A pod deleted while the agent was down -- or before it
+ * had read all the pod wrote, and then the agent died -- is in no list the
+ * agent starts from again. What it knew of the pod is written down beside
+ * the positions, and the rest of the pod's files is decided by that: read at
+ * all, where a filter asks for a label, and routed where the labels sent the
+ * lines before. */
+static void scenario_k8s_a_pod_deleted_across_a_crash_keeps_its_labels(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  token[PATH_MAX], rest[PATH_MAX], remembered[PATH_MAX + 8];
+    write_token(&e, token, sizeof(token));
+    snprintf(rest, sizeof(rest), "%s/rest.out", e.root);
+    snprintf(remembered, sizeof(remembered), "%s.pods", e.positions);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  include:\n"
+               "    - { label: \"app=checkout\" }\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "    resync: 1s\n"
+               "sinks:\n"
+               "  - { name: checkout, type: stdout, path: \"%s\" }\n"
+               "  - { name: rest, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: { label: \"app=checkout\" }, sinks: [checkout] }\n"
+               "  - { match: {}, sinks: [rest] }\n",
+               port, token, e.out, rest);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    write_lines(log, 2, "before the crash");
+    CHECK(expect_lines(&e, 2, 8000));
+    /* A pod the agent dies before writing down is one it never knew. */
+    CHECK(wait_file_holds(remembered, UID_A, 5000));
+
+    it_kill(&e.proc); /* SIGKILL: nothing more is written */
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"3\"},"
+                     "\"items\":[]}");
+    write_lines(log, 3, "after the crash");
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_lists_total", 1, 8000));
+    bool all = false;
+    for (int i = 0; i < 80 && !all; i++) {
+        all = count_lines_saying(e.out, "after the crash") >= 3;
+        if (!all)
+            it_sleep_ms(100);
+    }
+    CHECK(all);
+    it_wait_settled(e.out, 400, 3000);
+    CHECK_U64(count_lines_saying(e.out, "after the crash"), 3);
+    CHECK_U64(it_count_lines(rest), 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 /* Labels change while the agent runs -- a deployment is relabelled, a pod is
  * replaced -- and the watch is what makes that visible without polling. */
 static void scenario_k8s_watch_updates_the_label(void)
@@ -23452,6 +23630,9 @@ int main(int argc, char **argv)
     test_run("k8s app label reaches records", scenario_k8s_app_label_on_records);
     test_run("k8s routing on a pod label", scenario_k8s_routing_on_a_label);
     test_run("k8s watch updates the label", scenario_k8s_watch_updates_the_label);
+    test_run("k8s: a deleted pod keeps its routes", scenario_k8s_a_deleted_pod_keeps_its_routes);
+    test_run("k8s: a pod deleted across a crash keeps its labels",
+             scenario_k8s_a_pod_deleted_across_a_crash_keeps_its_labels);
     test_run("k8s unavailable degrades gracefully", scenario_k8s_unavailable_degrades);
     test_run("k8s re-establishes the watch", scenario_k8s_rewatches);
     test_run("k8s backs off a refused watch", scenario_k8s_refused_watch_backs_off);

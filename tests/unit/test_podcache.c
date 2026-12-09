@@ -7,6 +7,7 @@
  * a generation counter that moves when nothing changed, a "not yet" that reads
  * as "no", and an older update overwriting a newer one.
  */
+#include <stdio.h>
 #include <string.h>
 
 #include "metrics.h"
@@ -389,6 +390,253 @@ static void test_full_cache_refuses_new_pods(void)
     arena_free(&a);
 }
 
+/* What the agent says about a deleted pod's files, set by each case. */
+static bool     g_read;
+static unsigned g_asked;
+
+static bool files_read(void *ud, const char *ns, const char *name, const char *uid)
+{
+    (void)ud;
+    (void)ns;
+    (void)name;
+    (void)uid;
+    g_asked++;
+    return g_read;
+}
+
+static bool count_visit(void *ud, const pod_entry *e)
+{
+    (void)e;
+    (*(unsigned *)ud)++;
+    return true;
+}
+
+/* A deleted pod whose files are still read is kept, so that the last of its
+ * lines are decided about as the rest were: it answers as it did, by its UID
+ * and not by its name, it is not a pod any more as far as the count and the
+ * walk go, and the generation does not move until it is let go -- at the
+ * first deletion or sweep after nothing reads it. */
+static void test_a_deleted_pod_is_kept_while_its_files_are_read(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    podcache *pc = fresh(false);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    podcache_set_synced(pc, true);
+    podcache_set_in_use(pc, files_read, nullptr);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "web-0", "5", "{\"app\":\"checkout\"}",
+                               nullptr, nullptr)));
+    pod_identity id = id_of("prod", "web-0", UUID_A);
+
+    g_read  = true;
+    g_asked = 0;
+    uint32_t gen = m.generation(m.ud);
+    podcache_remove(pc, UUID_A);
+    CHECK(g_asked > 0);
+    CHECK_U64(podcache_count(pc), 0);
+    CHECK(m.known(m.ud, &id));
+    CHECK_STR(m.label(m.ud, &id, "app"), "checkout");
+    CHECK_U64(m.generation(m.ud), gen);
+
+    /* Not by its name, which the next pod of a StatefulSet takes. */
+    pod_identity by_name = id_of("prod", "web-0", HASH_A);
+    CHECK(!m.known(m.ud, &by_name));
+    unsigned visited = 0;
+    podcache_walk(pc, count_visit, &visited);
+    CHECK_U64(visited, 0);
+
+    /* Deleted once: told again, or left out of a snapshot, it is not
+     * deleted a second time. */
+    podcache_remove(pc, UUID_A);
+    podcache_mark_unseen(pc);
+    CHECK_U64(podcache_sweep(pc, UINT64_MAX), 0);
+    CHECK_U64(podcache_count(pc), 0);
+    CHECK(m.known(m.ud, &id));
+    CHECK_U64(m.generation(m.ud), gen);
+
+    /* Its files are done with: the next deletion lets it go. */
+    g_read = false;
+    podcache_remove(pc, "some-other-uid");
+    CHECK(!m.known(m.ud, &id));
+    CHECK(m.generation(m.ud) != gen);
+
+    /* And one nothing reads is not kept at all. */
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "web-1", "7", nullptr, nullptr, nullptr)));
+    podcache_remove(pc, UUID_A);
+    CHECK(!m.known(m.ud, &id));
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* Put again after its deletion -- a control-plane replica that had not seen
+ * it -- a pod is a pod again, findable by name and counted, as one put after
+ * its removal always was. An older version than the one deleted is not. */
+static void test_a_deleted_pod_put_again_is_a_pod_again(void)
+{
+    arena a;
+    arena_init(&a, 8192);
+    podcache *pc = fresh(false);
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    podcache_set_synced(pc, true);
+    podcache_set_in_use(pc, files_read, nullptr);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    g_read = true;
+
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "web-0", "5", "{\"app\":\"a\"}", nullptr,
+                               nullptr)));
+    podcache_remove(pc, UUID_A);
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "web-0", "4", "{\"app\":\"old\"}", nullptr,
+                               nullptr)));
+    CHECK_U64(podcache_count(pc), 0);
+
+    uint32_t gen = m.generation(m.ud);
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "web-0", "5", "{\"app\":\"a\"}", nullptr,
+                               nullptr)));
+    CHECK_U64(podcache_count(pc), 1);
+    CHECK(m.generation(m.ud) != gen);
+    pod_identity by_name = id_of("prod", "web-0", HASH_A);
+    CHECK(m.known(m.ud, &by_name));
+    unsigned visited = 0;
+    podcache_walk(pc, count_visit, &visited);
+    CHECK_U64(visited, 1);
+
+    /* And deleted again, with nothing reading it, it goes for good. */
+    g_read = false;
+    podcache_remove(pc, UUID_A);
+    CHECK_U64(podcache_count(pc), 0);
+    pod_identity id = id_of("prod", "web-0", UUID_A);
+    CHECK(!m.known(m.ud, &id));
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* At most as many deleted pods are kept as live ones are: past that the
+ * longest deleted goes first. And with nobody left to ask, none is kept. */
+static void test_deleted_pods_kept_have_a_ceiling(void)
+{
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache *pc = fresh(false); /* sixteen */
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    podcache_set_synced(pc, true);
+    podcache_set_in_use(pc, files_read, nullptr);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    g_read = true;
+
+    char uid[17][PODCACHE_UID_MAX];
+    for (int i = 0; i < 17; i++) {
+        snprintf(uid[i], sizeof(uid[i]), "uid-%02d", i);
+        char name[16];
+        snprintf(name, sizeof(name), "p-%02d", i);
+        CHECK(podcache_put(pc, pod(&a, uid[i], "prod", name, "1", nullptr, nullptr, nullptr)));
+        podcache_remove(pc, uid[i]);
+    }
+    for (int i = 0; i < 17; i++) {
+        pod_identity id = id_of("prod", "x", uid[i]);
+        CHECK(m.known(m.ud, &id) == (i > 0));
+    }
+
+    podcache_set_in_use(pc, nullptr, nullptr);
+    for (int i = 0; i < 17; i++) {
+        pod_identity id = id_of("prod", "x", uid[i]);
+        CHECK(!m.known(m.ud, &id));
+    }
+
+    podcache_free(pc);
+    arena_free(&a);
+}
+
+/* A pod object written out in full, for a case that needs annotations. */
+static json_value *pod_text(arena *a, const char *text)
+{
+    size_t len  = strlen(text);
+    char  *copy = arena_calloc(a, len + 1);
+    memcpy(copy, text, len);
+    return json_parse_object(a, copy, len);
+}
+
+/* What an agent writes down and takes back across a restart. Every pod --
+ * one deleted and kept for its files too -- comes back deleted, answering as
+ * it did, labels and annotations byte for byte; a snapshot that still has it
+ * makes it a pod again with what the snapshot says, and one nothing reads
+ * goes at the sweep. */
+static void test_what_is_written_down_comes_back(void)
+{
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache *pc   = fresh(false);
+    podcache *back = fresh(false);
+    CHECK(pc != nullptr && back != nullptr);
+    if (!pc || !back) {
+        podcache_free(pc);
+        podcache_free(back);
+        arena_free(&a);
+        return;
+    }
+    podcache_set_in_use(pc, files_read, nullptr);
+    podcache_set_in_use(back, files_read, nullptr);
+    g_read = true;
+
+    CHECK(podcache_put(pc, pod_text(&a, "{\"metadata\":{\"uid\":\"" UUID_A "\","
+                                        "\"namespace\":\"prod\",\"name\":\"web-0\","
+                                        "\"resourceVersion\":\"12\","
+                                        "\"labels\":{\"app\":\"checkout\"},"
+                                        "\"annotations\":{\"note\":\"say \\\"hi\\\"\\\\\\nthere\","
+                                        "\"logagent.dev/sinks\":\"a, b\"}}}")));
+    CHECK(podcache_put(pc, pod(&a, "uid-2", "prod", "web-1", "13", "{\"app\":\"x\"}", nullptr,
+                               nullptr)));
+    podcache_remove(pc, "uid-2"); /* deleted, kept: its files are read */
+
+    buf saved = BUF_INIT;
+    CHECK(podcache_save(pc, &saved) == 0);
+    CHECK_U64(podcache_recall(back, saved.p, saved.len), 2);
+    CHECK_U64(podcache_count(back), 0);
+
+    podcache_set_synced(back, true);
+    pod_meta m;
+    podcache_pod_meta(back, &m);
+    pod_identity id  = id_of("prod", "web-0", UUID_A);
+    pod_identity id2 = id_of("prod", "web-1", "uid-2");
+    CHECK(m.known(m.ud, &id));
+    CHECK(m.known(m.ud, &id2));
+    CHECK_STR(m.label(m.ud, &id, "app"), "checkout");
+    CHECK_STR(m.annotation(m.ud, &id, "note"), "say \"hi\"\\\nthere");
+    CHECK_STR(m.annotation(m.ud, &id, "logagent.dev/sinks"), "a, b");
+    CHECK_STR(m.label(m.ud, &id2, "app"), "x");
+
+    /* Taken back twice, nothing doubles; what is not a pod is passed over. */
+    CHECK_U64(podcache_recall(back, saved.p, saved.len), 0);
+    static const char junk[] = "not json\n{}\n{\"metadata\":{}}\n";
+    CHECK_U64(podcache_recall(back, junk, sizeof(junk) - 1), 0);
+
+    podcache_mark_unseen(back);
+    CHECK(podcache_put(back, pod(&a, UUID_A, "prod", "web-0", "14", "{\"app\":\"new\"}", nullptr,
+                                 nullptr)));
+    g_read = false;
+    podcache_sweep(back, UINT64_MAX);
+    CHECK_U64(podcache_count(back), 1);
+    CHECK_STR(m.label(m.ud, &id, "app"), "new");
+    CHECK(!m.known(m.ud, &id2));
+
+    buf_free(&saved);
+    podcache_free(pc);
+    podcache_free(back);
+    arena_free(&a);
+}
+
 /* What one pod can cost the cache, which is the term a memory budget is
  * written against.
  *
@@ -603,4 +851,9 @@ void suite_podcache(void)
     test_run("podcache/node-index-off-by-default", test_node_index_is_off_by_default);
     test_run("podcache/full-cache-refuses-new", test_full_cache_refuses_new_pods);
     test_run("podcache/metadata-bytes-are-capped", test_metadata_bytes_are_capped);
+    test_run("podcache/deleted-pod-kept-while-read",
+             test_a_deleted_pod_is_kept_while_its_files_are_read);
+    test_run("podcache/deleted-pod-put-again", test_a_deleted_pod_put_again_is_a_pod_again);
+    test_run("podcache/deleted-pods-kept-ceiling", test_deleted_pods_kept_have_a_ceiling);
+    test_run("podcache/written-down-comes-back", test_what_is_written_down_comes_back);
 }

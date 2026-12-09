@@ -36,6 +36,17 @@
  *     real UID, because a pod that is missing under its UID has been deleted,
  *     and a StatefulSet reuses names on every rollout.
  *
+ *   - **A deleted pod outlives its deletion while its files are read.** The
+ *     apiserver lets go of a pod before an agent has read the last of its
+ *     log: the kubelet keeps the files a minute or so, and an agent that was
+ *     behind, or had a sink down, reads them later still. Every rule that
+ *     decided where the pod's lines go asked about its labels, and the answer
+ *     must not change for the last of them -- a route a label chose would
+ *     hand them to the catch-all, a LogConfig rule would stop joining a trace
+ *     half-way through. So an agent's cache keeps a deleted pod, answering as
+ *     it did and found by its UID alone, until nothing reads its files; see
+ *     podcache_set_in_use.
+ *
  *   - **An older version never overwrites a newer one.** Each entry remembers
  *     the `metadata.resourceVersion` it was built from. Two control-plane
  *     replicas watch independently and are not at the same point in the
@@ -98,6 +109,12 @@ typedef struct pod_entry {
     uint64_t rv;
 
     bool seen; /* set by a snapshot sweep; anything unseen afterwards is gone */
+
+    /* Deleted, and kept while something reads the pod's files: found by its
+     * UID and by nothing else, and left out of podcache_count and the walk.
+     * See podcache_set_in_use. */
+    bool     deleted;
+    uint32_t deleted_seq; /* the order it was deleted in, for the ceiling */
 } pod_entry;
 
 typedef struct podcache podcache;
@@ -136,8 +153,25 @@ void      podcache_free(podcache *pc);
  * failure: it returns true having done nothing but mark the entry seen. */
 bool podcache_put(podcache *pc, const json_value *pod);
 
-/* Removes one pod by UID. Silent if it is not there. */
+/* Removes one pod by UID. Silent if it is not there. A pod whose files are
+ * still read is kept, deleted; see podcache_set_in_use. */
 void podcache_remove(podcache *pc, const char *uid);
+
+/* Whether anything still reads a pod's log files -- an open one, or its log
+ * directory still on disk. An agent's answer, asked when a pod is deleted and
+ * again of every deleted pod it kept whenever another pod is deleted or a
+ * snapshot is swept. */
+typedef bool (*podcache_in_use_fn)(void *ud, const char *namespace_, const char *name,
+                                   const char *uid);
+
+/* Keeps a deleted pod for as long as `fn` says its files are read: found by
+ * its UID and by nothing else -- not by name, where a StatefulSet's next pod
+ * of the same name belongs -- and answering what it answered before, so the
+ * generation does not move until it is let go. A deleted pod put again is a
+ * pod again, as one put after its removal always was. At most as many are
+ * kept as the cache holds live pods; past that the longest deleted goes
+ * first. A nullptr `fn`, the default, keeps none and lets go of any kept. */
+void podcache_set_in_use(podcache *pc, podcache_in_use_fn fn, void *ud);
 
 /* Mark and sweep, for a source of truth that arrives whole: mark everything
  * unseen, put everything the snapshot carries, then sweep away what it did not
@@ -203,7 +237,22 @@ const char *podcache_node_of_ip(const podcache *pc, const char *ip);
  * false when there are none remaining. */
 bool podcache_blob_next(const char **p, uint32_t *left, const char **key, const char **val);
 
-/* Visits every pod, in no particular order. Return false to stop early.
+/* Every pod the cache holds, deleted ones kept for their files too, as one
+ * apiserver-shaped Pod object a line -- UID, namespace, name, resourceVersion,
+ * labels and annotations, which is all an agent keeps. What an agent writes
+ * down so that a pod deleted while it was not running, or before it had read
+ * the last of the pod's files, is still known for them after a restart. */
+[[nodiscard]] int podcache_save(const podcache *pc, buf *out);
+
+/* Takes back what podcache_save wrote, before the first snapshot: each pod
+ * as a deleted one, kept while its files are read, and a pod again when the
+ * snapshot puts it. A line that is not a pod, or one already held, is
+ * skipped, and no more are taken than podcache_set_in_use keeps. Returns how
+ * many were taken. */
+uint32_t podcache_recall(podcache *pc, const char *text, size_t len);
+
+/* Visits every pod, in no particular order, deleted ones not among them.
+ * Return false to stop early.
  *
  * For the control plane's web interface, which builds the lists an operator
  * picks from -- the namespaces that exist, the label keys in use -- rather

@@ -145,8 +145,8 @@ uint64_t k8s_stale_seconds(const k8s *k, uint64_t now_ms);
 void k8s_pod_meta(k8s *k, pod_meta *out);
 
 /* The cache this client fills. The control plane needs it to serve snapshots
- * and to be told about changes; nothing else should reach in here. nullptr when
- * the instance feeds an external sink. */
+ * and to be told about changes, and an agent to write it down and recall it
+ * across a restart. nullptr when the instance feeds an external sink. */
 podcache *k8s_podcache(k8s *k);
 
 /* The resourceVersion this client's cache is whole up to: the watermark a

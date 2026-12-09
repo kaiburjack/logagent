@@ -46,6 +46,13 @@ struct podcache {
 
     podcache_observer_fn observer;
     void                *observer_ud;
+
+    /* Deleted pods kept for their files; see podcache_set_in_use. */
+    podcache_in_use_fn in_use;
+    void              *in_use_ud;
+    uint32_t           deleted_count;
+    uint32_t           deleted_seq;
+    bool               deleted_full_warned;
 };
 
 /* ---------------------------------------------------------------- hashes -- */
@@ -230,6 +237,81 @@ static void entry_free(pod_entry *e)
     free(e->annotations);
     free(e->containers);
     free(e);
+}
+
+/* Whether a deleted pod is kept: something still reads its files. */
+static bool still_read(const podcache *pc, const pod_entry *e)
+{
+    return pc->in_use && pc->in_use(pc->in_use_ud, e->namespace_, e->name, e->uid);
+}
+
+/* A pod the apiserver no longer has: out of every index but the UID's, and
+ * freed -- or, while its files are read, kept. Nothing a kept pod answers
+ * changes, so the generation moves only when it is freed. `pp` is the link
+ * that points at it in its by-UID chain. Returns whether it was freed. */
+static bool entry_delete(podcache *pc, pod_entry **pp, pod_entry *e)
+{
+    bool keep = still_read(pc, e);
+    if (!keep)
+        *pp = e->next;
+    unlink_all(pc, e);
+    if (pc->observer)
+        pc->observer(pc->observer_ud, PODCACHE_DELETE, e, e->node);
+    pc->pod_count--;
+    if (keep) {
+        e->deleted     = true;
+        e->deleted_seq = ++pc->deleted_seq;
+        pc->deleted_count++;
+        return false;
+    }
+    entry_free(e);
+    pc->generation++;
+    return true;
+}
+
+/* Lets go of the deleted pods nothing reads any more -- and, past as many
+ * as the cache holds live, of the longest deleted of the rest, whose files
+ * are then read on without its labels. */
+static void reap_deleted(podcache *pc)
+{
+    if (!pc->deleted_count)
+        return;
+    for (uint32_t i = 0; i <= pc->mask; i++) {
+        pod_entry **pp = &pc->buckets[i];
+        for (pod_entry *e = *pp; e;) {
+            pod_entry *next = e->next;
+            if (e->deleted && !still_read(pc, e)) {
+                *pp = next;
+                entry_free(e);
+                pc->deleted_count--;
+                pc->generation++;
+            } else {
+                pp = &e->next;
+            }
+            e = next;
+        }
+    }
+    while (pc->deleted_count > pc->max_pods) {
+        pod_entry **oldest = nullptr;
+        for (uint32_t i = 0; i <= pc->mask; i++)
+            for (pod_entry **pp = &pc->buckets[i]; *pp; pp = &(*pp)->next)
+                if ((*pp)->deleted && (!oldest || (*pp)->deleted_seq < (*oldest)->deleted_seq))
+                    oldest = pp;
+        if (!oldest)
+            break;
+        if (!pc->deleted_full_warned) {
+            pc->deleted_full_warned = true;
+            log_warn("pod cache: more than %u deleted pods whose files are still read; the "
+                     "longest deleted are let go, and the rest of their files is read without "
+                     "their labels",
+                     pc->max_pods);
+        }
+        pod_entry *e = *oldest;
+        *oldest      = e->next;
+        entry_free(e);
+        pc->deleted_count--;
+        pc->generation++;
+    }
 }
 
 /* ------------------------------------------------------------------ blobs -- */
@@ -434,7 +516,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
         return true;
     }
 
-    if (!e && pc->pod_count >= pc->max_pods) {
+    if ((!e || e->deleted) && pc->pod_count >= pc->max_pods) {
         /* Something is wrong upstream and growing without bound is not the
          * answer -- but not silently: a pod the cache refuses is one whose
          * labels are unknown to every filter and route, and a gauge sitting
@@ -475,7 +557,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
                               pc->keep_annotation, &ann_count, &cut);
     char    *ctrs   = pc->track_node ? flatten_names(pod, pc->max_labels, &ctr_count) : nullptr;
 
-    if (e && jstr_same(ns, e->namespace_) && jstr_same(nm, e->name) &&
+    if (e && !e->deleted && jstr_same(ns, e->namespace_) && jstr_same(nm, e->name) &&
         jstr_same(node, e->node) && jstr_same(ip, e->pod_ip) &&
         blob_same(labels, label_count, e->labels, e->label_count) &&
         blob_same(anns, ann_count, e->annotations, e->ann_count) &&
@@ -536,6 +618,14 @@ bool podcache_put(podcache *pc, const json_value *pod)
         pc->buckets[b]  = e;
         pc->pod_count++;
     } else {
+        /* Deleted and put again: a control-plane replica that had not seen
+         * the deletion. A pod again, as one put after its removal always was;
+         * the chains below take it back. */
+        if (e->deleted) {
+            e->deleted = false;
+            pc->deleted_count--;
+            pc->pod_count++;
+        }
         /* Out of every secondary chain before the strings they were hashed on
          * go away: a pod that was renamed -- or whose name failed to allocate
          * last time -- would otherwise stay linked under the old key. */
@@ -576,17 +666,14 @@ void podcache_remove(podcache *pc, const char *uid)
     pod_entry **pp = &pc->buckets[fnv(uid) & pc->mask];
     for (pod_entry *e = *pp; e; pp = &e->next, e = *pp) {
         if (strcmp(e->uid, uid) == 0) {
-            *pp = e->next;
-            unlink_all(pc, e);
-            if (pc->observer)
-                pc->observer(pc->observer_ud, PODCACHE_DELETE, e, e->node);
-            entry_free(e);
-            pc->pod_count--;
-            pc->generation++;
-            metric_set(pc->m_pods, pc->pod_count);
-            return;
+            if (!e->deleted) {
+                entry_delete(pc, pp, e);
+                metric_set(pc->m_pods, pc->pod_count);
+            }
+            break;
         }
     }
+    reap_deleted(pc);
 }
 
 void podcache_mark_unseen(podcache *pc)
@@ -603,6 +690,12 @@ uint32_t podcache_sweep(podcache *pc, uint64_t below)
         pod_entry **pp = &pc->buckets[i];
         for (pod_entry *e = *pp; e;) {
             pod_entry *next = e->next;
+            if (e->deleted) {
+                /* Already gone; reaped below if nothing reads it now. */
+                pp = &e->next;
+                e  = next;
+                continue;
+            }
             if (!e->seen && e->rv && e->rv >= below) {
                 /* Newer than whoever built this snapshot. They had not caught
                  * up to it, so their silence is not evidence of anything. */
@@ -612,13 +705,8 @@ uint32_t podcache_sweep(podcache *pc, uint64_t below)
                 continue;
             }
             if (!e->seen) {
-                *pp = next;
-                unlink_all(pc, e);
-                if (pc->observer)
-                    pc->observer(pc->observer_ud, PODCACHE_DELETE, e, e->node);
-                entry_free(e);
-                pc->pod_count--;
-                pc->generation++;
+                if (!entry_delete(pc, pp, e))
+                    pp = &e->next; /* kept, so still in the chain */
                 dropped++;
             } else {
                 pp = &e->next;
@@ -627,6 +715,7 @@ uint32_t podcache_sweep(podcache *pc, uint64_t below)
         }
     }
     metric_set(pc->m_pods, pc->pod_count);
+    reap_deleted(pc);
     return dropped;
 }
 
@@ -674,6 +763,91 @@ void podcache_set_observer(podcache *pc, podcache_observer_fn fn, void *ud)
     pc->observer_ud = ud;
 }
 
+void podcache_set_in_use(podcache *pc, podcache_in_use_fn fn, void *ud)
+{
+    pc->in_use    = fn;
+    pc->in_use_ud = ud;
+    reap_deleted(pc);
+}
+
+/* ------------------------------------------------------- across restarts -- */
+
+static int blob_save(buf *out, const char *blob, uint32_t count)
+{
+    if (buf_putc(out, '{') != 0)
+        return -1;
+    const char *p    = blob;
+    uint32_t    left = count;
+    const char *k, *v;
+    for (bool first = true; podcache_blob_next(&p, &left, &k, &v); first = false) {
+        if ((!first && buf_putc(out, ',') != 0) || json_write_string(out, k, strlen(k)) != 0 ||
+            buf_putc(out, ':') != 0 || json_write_string(out, v, strlen(v)) != 0)
+            return -1;
+    }
+    return buf_putc(out, '}');
+}
+
+static int str_save(buf *out, const char *key, const char *s)
+{
+    if (!s)
+        return 0;
+    if (buf_printf(out, ",\"%s\":", key) != 0)
+        return -1;
+    return json_write_string(out, s, strlen(s));
+}
+
+int podcache_save(const podcache *pc, buf *out)
+{
+    for (uint32_t i = 0; i <= pc->mask; i++) {
+        for (const pod_entry *e = pc->buckets[i]; e; e = e->next) {
+            if (buf_puts_lit(out, "{\"metadata\":{\"uid\":") != 0 ||
+                json_write_string(out, e->uid, strlen(e->uid)) != 0 ||
+                str_save(out, "namespace", e->namespace_) != 0 ||
+                str_save(out, "name", e->name) != 0 ||
+                (e->rv && buf_printf(out, ",\"resourceVersion\":\"%llu\"",
+                                     (unsigned long long)e->rv) != 0) ||
+                buf_puts_lit(out, ",\"labels\":") != 0 ||
+                blob_save(out, e->labels, e->label_count) != 0 ||
+                buf_puts_lit(out, ",\"annotations\":") != 0 ||
+                blob_save(out, e->annotations, e->ann_count) != 0 || buf_puts_lit(out, "}}\n") != 0)
+                return -1;
+        }
+    }
+    return 0;
+}
+
+uint32_t podcache_recall(podcache *pc, const char *text, size_t len)
+{
+    arena a;
+    arena_init(&a, 16384);
+    uint32_t taken = 0;
+    for (size_t at = 0; at < len;) {
+        const char *nl  = memchr(text + at, '\n', len - at);
+        size_t      end = nl ? (size_t)(nl - text) : len;
+
+        const json_value *pod  = end > at ? json_parse_object(&a, text + at, end - at) : nullptr;
+        const json_value *meta = pod ? json_object_get(pod, "metadata") : nullptr;
+        char              uid[PODCACHE_UID_MAX];
+        if (meta && jstr_copy(uid, sizeof(uid), jstr_of(json_object_get(meta, "uid"))) &&
+            !cache_find(pc, uid) && pc->deleted_count < pc->max_pods && podcache_put(pc, pod)) {
+            pod_entry *e = cache_find(pc, uid);
+            if (e) {
+                unlink_all(pc, e);
+                pc->pod_count--;
+                e->deleted     = true;
+                e->deleted_seq = ++pc->deleted_seq;
+                pc->deleted_count++;
+                taken++;
+            }
+        }
+        arena_reset(&a);
+        at = end + 1;
+    }
+    arena_free(&a);
+    metric_set(pc->m_pods, pc->pod_count);
+    return taken;
+}
+
 void podcache_set_synced(podcache *pc, bool synced)
 {
     /* Being synced changes what the cache says about every pod it does not
@@ -693,7 +867,7 @@ void podcache_walk(const podcache *pc, podcache_visit_fn fn, void *ud)
 {
     for (uint32_t i = 0; i <= pc->mask; i++) {
         for (const pod_entry *e = pc->buckets[i]; e; e = e->next) {
-            if (!fn(ud, e))
+            if (!e->deleted && !fn(ud, e))
                 return;
         }
     }

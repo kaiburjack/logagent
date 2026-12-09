@@ -433,6 +433,11 @@ bool cpclient_ready(const cpclient *cc)
     return podcache_synced(cc->cache);
 }
 
+podcache *cpclient_podcache(cpclient *cc)
+{
+    return cc->cache;
+}
+
 /* --------------------------------------------------------------- lifetime -- */
 
 cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)

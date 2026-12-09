@@ -40,6 +40,7 @@
 #include <stdint.h>
 
 #include "loop.h"
+#include "podcache.h"
 #include "route.h"
 #include "source.h"
 
@@ -100,5 +101,8 @@ uint64_t cpclient_tick(cpclient *cc, uint64_t now_ms);
 /* The same two entry points k8s.h offers, so main.c can hold either. */
 void cpclient_pod_meta(cpclient *cc, pod_meta *out);
 bool cpclient_ready(const cpclient *cc);
+/* The cache it fills, for main.c to write down and recall across a restart,
+ * as k8s_podcache. */
+podcache *cpclient_podcache(cpclient *cc);
 
 #endif /* LOGAGENT_CPCLIENT_H */
