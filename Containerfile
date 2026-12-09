@@ -29,19 +29,32 @@ RUN make static-$TARGETARCH ${VERSION:+VERSION=$VERSION} && \
     readelf -dW ./build/$TARGETARCH/logagent > /tmp/dynamic-section && \
     ! grep -q INTERP /tmp/program-headers && \
     ! grep -q NEEDED /tmp/dynamic-section
+# The licences of what the binary is made of: the agent's, and those of the
+# libraries linked into it, which ask for their text to travel with it. One
+# directory, and every entry in it dated to the epoch. A release clamps the
+# image's file times to its commit's (SOURCE_DATE_EPOCH, rewrite-timestamp),
+# so files copied from the context as they are come out dated differently in
+# every release, and their layer is a new blob each time. Dated before any
+# commit, the clamp leaves them alone: the layer is the same blob until a
+# licence changes, and a node that runs the last release pulls only the
+# binary.
+RUN mkdir -p /out/licenses/logagent /out/licenses/mbedtls /out/licenses/nghttp2 \
+             /out/licenses/musl && \
+    cp LICENSE /out/licenses/logagent/LICENSE && \
+    cp third_party/mbedtls/LICENSE /out/licenses/mbedtls/LICENSE && \
+    cp third_party/nghttp2/COPYING /out/licenses/nghttp2/COPYING && \
+    cp third_party/musl/COPYRIGHT /out/licenses/musl/COPYRIGHT && \
+    find /out -exec touch -h -d @0 {} +
 
 # Nothing else. No shell to exec into, no package manager to update, no libc
 # on the host to keep in step -- and nothing to scan for vulnerabilities but
-# the binary itself.
+# the binary itself. The licences first, the layer that does not change; the
+# contents of /out rather than /out/licenses, so that the directory entry
+# itself keeps its date.
 FROM scratch
 ARG TARGETARCH
+COPY --from=build /out/ /
 COPY --from=build /src/build/$TARGETARCH/logagent /logagent
-# The licences of what the binary is made of: the agent's, and those of the
-# libraries linked into it, which ask for their text to travel with it.
-COPY LICENSE /licenses/logagent/LICENSE
-COPY third_party/mbedtls/LICENSE /licenses/mbedtls/LICENSE
-COPY third_party/nghttp2/COPYING /licenses/nghttp2/COPYING
-COPY third_party/musl/COPYRIGHT /licenses/musl/COPYRIGHT
 # Unprivileged unless told otherwise, which is all the control plane and a
 # configuration check (-t) need. The agents read the kubelet's /var/log/pods
 # (root, mode 0640), so their pods ask for uid 0 (runAsUser: 0, as the Helm
