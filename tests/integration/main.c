@@ -22431,11 +22431,13 @@ static void scenario_grpc_gcp_partial_success(void)
     pb_end(&detail, any);
     it_stub_grpc_reply(&gg.api, GRPC_INVALID_ARGUMENT, detail.p, detail.len);
 
+    /* The refusals name entries by their place in the request, so the four
+     * go out in one: cut by count, and written at once. */
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    grpc_gcp_config(&e, &gg, "");
+    grpc_gcp_config_batch(&e, &gg, BATCH_OF(4), "");
     env_start_config(&e);
 
-    write_lines(log, 4, "partly refused");
+    write_lines_at_once(log, 4, "partly refused");
     CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", 2, 10000));
 
     unsigned long long sent = 0;
