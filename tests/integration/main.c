@@ -9840,6 +9840,49 @@ static void scenario_gcp_refreshes_token(void)
     env_done(&e);
 }
 
+/* A write that cannot be started -- here a token with a line break in it,
+ * which no request may carry -- leaves the connection the last one went over
+ * as it was: idle, and closed by the agent once it has been idle for the
+ * sink's idle_timeout. The attempt stopped the idle timer before it found
+ * the header it would not send, and with every retry refused the same way
+ * the connection stayed open until the server closed it, in the race the
+ * timer is there to stay out of. */
+static void scenario_gcp_a_write_not_started_leaves_the_connection_to_its_timer(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 204);
+    it_stub_keep_conns(&g.api, 60000, false);
+    it_stub_token_ttl(&g.meta, 1); /* refreshed at 80% of a second */
+    it_stub_token_break(&g.meta, 2);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "    idle_timeout: 3s\n");
+    env_start_config(&e);
+
+    write_lines(log, 1, "with a good token");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+    CHECK_U64(it_stub_connections(&g.api), 1);
+    for (int waited = 0; waited < 3000 && it_stub_tokens_issued(&g.meta) < 2; waited += 50)
+        it_sleep_ms(50);
+    CHECK(it_stub_tokens_issued(&g.meta) >= 2);
+
+    write_lines(log, 1, "with a broken one");
+    CHECK(it_wait_metric(e.port, "logagent_gcp_retries_total{sink=\"gcp\"}", 1, 5000));
+
+    wait_kept_closed(&g.api, 6000);
+    CHECK_U64(it_stub_client_closed(&g.api), 1);
+    CHECK_U64(it_stub_server_closed(&g.api), 0);
+    CHECK_U64(it_stub_requests(&g.api), 1); /* nothing went out with the broken token */
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 /* 503 is "not now": the batch is kept and re-sent until it lands. */
 static void scenario_gcp_retries_5xx(void)
 {
@@ -28973,6 +29016,8 @@ int main(int argc, char **argv)
     test_run("cloud logging labels stay strings", scenario_gcp_labels_stay_strings);
     test_run("cloud logging waits for credentials", scenario_gcp_waits_for_credentials);
     test_run("cloud logging refreshes its token", scenario_gcp_refreshes_token);
+    test_run("gcp: a write not started leaves the connection to its timer",
+             scenario_gcp_a_write_not_started_leaves_the_connection_to_its_timer);
     test_run("cloud logging retries a 5xx", scenario_gcp_retries_5xx);
     test_run("cloud logging says why it retries", scenario_gcp_says_why_it_retries);
     test_run("cloud logging holds a redirect", scenario_gcp_holds_a_redirect);

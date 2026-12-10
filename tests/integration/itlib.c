@@ -1341,10 +1341,12 @@ static int stub_metadata_body(const it_stub *s, const char *path, unsigned token
             n = sizeof(pad) - 1;
         memset(pad, 'x', n);
         pad[n] = '\0';
+        unsigned long broken = stub_read_count(s, "tokenbreak");
         return snprintf(out, cap,
-                        "{\"access_token\":\"it-token-%u%s\",\"expires_in\":%d,"
+                        "{\"access_token\":\"it-token-%u%s%s\",\"expires_in\":%d,"
                         "\"token_type\":\"Bearer\"}",
-                        token_no, pad, stub_read_ttl(s));
+                        token_no, pad, broken && token_no >= broken ? "\\r\\nX-Injected: 1" : "",
+                        stub_read_ttl(s));
     }
 
     return -1; /* 404 */
@@ -3033,7 +3035,7 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
                                                           "keptdropped", "keepconns",
                                                           "katimeout", "clientclosed",
                                                           "serverclosed", "retryafter",
-                                                          nullptr };
+                                                          "tokenbreak", nullptr };
          *what; what++) {
         char path[600];
         stub_file(s, *what, path, sizeof(path));
@@ -3190,6 +3192,11 @@ void it_stub_token_ttl(it_stub *s, int seconds)
     stub_reads(s, "ttl");
     s->ttl = seconds;
     it_stub_respond(s, s->status);
+}
+
+void it_stub_token_break(it_stub *s, unsigned from)
+{
+    stub_write_u64(s, "tokenbreak", from);
 }
 
 /* One header out of the most recent request, by name, with the surrounding

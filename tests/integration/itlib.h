@@ -233,6 +233,11 @@ bool it_stub_last_path(const it_stub *s, char *out, size_t cap);
  * Small values are how a refresh is tested without waiting an hour. */
 void it_stub_token_ttl(it_stub *s, int seconds);
 
+/* Metadata mode: the access tokens it hands out from the `from`th on carry a
+ * line break and a header after it -- a token no request may carry. Zero,
+ * the default, hands out good ones. */
+void it_stub_token_break(it_stub *s, unsigned from);
+
 /* Metadata mode: the access tokens it hands out from now on carry `bytes`
  * more characters, for a token longer than a header holds. */
 void it_stub_token_pad(it_stub *s, unsigned bytes);

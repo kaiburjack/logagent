@@ -1110,9 +1110,6 @@ static bool request(http_client *hc, const char *method, const char *path,
     if (hc->phase != HP_IDLE)
         return false;
 
-    if (hc->idle_timer)
-        loop_timer_disarm(hc->loop, hc->idle_timer);
-
     buf_reset(&hc->head);
     buf_reset(&hc->in);
     buf_reset(&hc->out_body);
@@ -1153,6 +1150,11 @@ static bool request(http_client *hc, const char *method, const char *path,
 
     if (buf_printf(&hc->head, "Content-Length: %zu\r\n\r\n", body_len) != 0)
         return false;
+
+    /* Only now: a request refused above leaves an idle connection idle, and
+     * its timer is what closes it before the server does. */
+    if (hc->idle_timer)
+        loop_timer_disarm(hc->loop, hc->idle_timer);
 
     hc->body     = body;
     hc->body_len = body_len;

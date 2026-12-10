@@ -775,8 +775,6 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
     if (hc->phase != HP_IDLE || nseg > H2_MAX_BODY_SEGS)
         return false;
 
-    if (hc->idle_timer)
-        loop_timer_disarm(hc->loop, hc->idle_timer);
     hc->seq++;
     hc->status     = 0;
     hc->overflowed = false;
@@ -806,6 +804,11 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
         if (!add_req_header(hc, headers[i].name, headers[i].value))
             return false;
     }
+
+    /* Only now: a request refused above leaves an idle connection idle, and
+     * its timer is what closes it before the server does. */
+    if (hc->idle_timer)
+        loop_timer_disarm(hc->loop, hc->idle_timer);
 
     hc->body_segs = nseg;
     hc->body_len  = 0;
