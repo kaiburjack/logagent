@@ -13900,6 +13900,62 @@ static void scenario_k8s_nothing_after_a_watch_error_is_applied(void)
     env_done(&e);
 }
 
+/* The pod metadata kept beside the positions, unreadable at startup and
+ * unwritable after: both counted where the positions file's own failures
+ * are, not only said in the log. A directory where the file goes is both. */
+static void scenario_k8s_a_pods_file_that_fails_is_counted(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    char pods[PATH_MAX + 8];
+    snprintf(pods, sizeof(pods), "%s.pods", e.positions);
+    CHECK(it_mkdirs(pods) == 0);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "checkpoint: { interval: 200ms }\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: a, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [a] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    /* Read at startup, written once the list is in. */
+    CHECK(it_wait_metric(e.port, "logagent_checkpoint_write_failures_total", 2, 8000));
+    write_lines(log, 2, "delivered all the same");
+    CHECK(expect_lines(&e, 2, 8000));
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    it_rmtree(pods);
+    free(log);
+    env_done(&e);
+}
+
 /* Waits for a file to hold some text: for a case that must not act before
  * the agent has written something down. */
 static bool wait_file_holds(const char *path, const char *what, int timeout_ms)
@@ -29130,6 +29186,8 @@ int main(int argc, char **argv)
     test_run("k8s: a deleted pod keeps its routes", scenario_k8s_a_deleted_pod_keeps_its_routes);
     test_run("k8s: nothing after a watch error is applied",
              scenario_k8s_nothing_after_a_watch_error_is_applied);
+    test_run("k8s: a pods file that fails is counted",
+             scenario_k8s_a_pods_file_that_fails_is_counted);
     test_run("k8s: a deleted pod is let go once done with",
              scenario_k8s_a_deleted_pod_is_let_go_once_done_with);
     test_run("k8s: ended pods leave room for live ones",

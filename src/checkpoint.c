@@ -307,12 +307,19 @@ checkpoint *checkpoint_open(const char *path)
     }
     cp->m_write_failures = metrics_series(
         metrics_define("logagent_checkpoint_write_failures_total", METRIC_COUNTER,
-                       "Times the positions file could not be written. What was delivered "
-                       "since the last good write is sent again after a restart.",
+                       "Times the positions file, or a document kept beside it -- the pushed "
+                       "overrides and app config, the pod metadata -- could not be written, "
+                       "or at startup read.",
                        nullptr),
         nullptr);
     load(cp);
     return cp;
+}
+
+void checkpoint_count_failure(checkpoint *cp)
+{
+    if (cp)
+        metric_inc(cp->m_write_failures);
 }
 
 void checkpoint_close(checkpoint *cp)

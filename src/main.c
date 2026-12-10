@@ -1156,8 +1156,8 @@ static bool write_all(int fd, const char *p, size_t len)
  * rules, it is a parse error, which on the next start means the agent runs on
  * the ConfigMap alone without anybody asking it to. A document stamped `rv`
  * says so on its first line. */
-static void document_remember(const char *path, const char *what, const char *text, size_t len,
-                              uint64_t rv)
+static void document_remember(agent *a, const char *path, const char *what, const char *text,
+                              size_t len, uint64_t rv)
 {
     if (!path[0])
         return;
@@ -1168,6 +1168,7 @@ static void document_remember(const char *path, const char *what, const char *te
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, S_IRUSR | S_IWUSR);
     if (fd < 0) {
         log_warn("%s: cannot write %s: %s", what, tmp, strerror(errno));
+        checkpoint_count_failure(a->cp);
         return;
     }
     char version[DOCUMENT_VERSION_MAX];
@@ -1182,6 +1183,7 @@ static void document_remember(const char *path, const char *what, const char *te
     if (!ok || rename(tmp, path) != 0) {
         log_warn("%s: cannot save to %s: %s", what, path, strerror(errno));
         (void)unlink(tmp);
+        checkpoint_count_failure(a->cp);
         return;
     }
     /* The rename is durable only once the directory holding it is. */
@@ -1211,8 +1213,8 @@ static uint64_t document_version(buf *text)
  * taken off and returned there. False means unreadable -- distinct from
  * absent, which is simply "nothing was remembered" and returns an empty
  * buffer. */
-static bool document_recall(const char *path, const char *what, size_t max_bytes, buf *out,
-                            uint64_t *rv)
+static bool document_recall(agent *a, const char *path, const char *what, size_t max_bytes,
+                            buf *out, uint64_t *rv)
 {
     if (rv) {
         *rv = 0;
@@ -1221,8 +1223,10 @@ static bool document_recall(const char *path, const char *what, size_t max_bytes
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         int e = errno; /* the logging below is free to clobber it */
-        if (e != ENOENT)
+        if (e != ENOENT) {
             log_warn("%s: cannot read %s: %s", what, path, strerror(e));
+            checkpoint_count_failure(a->cp);
+        }
         return e == ENOENT;
     }
 
@@ -1244,6 +1248,8 @@ static bool document_recall(const char *path, const char *what, size_t max_bytes
         }
     }
     close(fd);
+    if (!ok)
+        checkpoint_count_failure(a->cp);
     if (ok && rv)
         *rv = document_version(out);
     return ok;
@@ -1265,7 +1271,7 @@ static bool overlay_apply(agent *a, const char *text, size_t len, bool remember,
     if (a->overlay && config_overlay_text_len(a->overlay) == len &&
         memcmp(config_overlay_text(a->overlay), text, len) == 0) {
         if (remember && rv != a->overlay_rv) {
-            document_remember(a->overlay_path, "overrides", text, len, rv);
+            document_remember(a, a->overlay_path, "overrides", text, len, rv);
             a->overlay_rv = rv;
         }
         return true;
@@ -1311,7 +1317,7 @@ static bool overlay_apply(agent *a, const char *text, size_t len, bool remember,
         watcher_scan(a->watcher);
 
     if (remember)
-        document_remember(a->overlay_path, "overrides", text, len, rv);
+        document_remember(a, a->overlay_path, "overrides", text, len, rv);
     a->overlay_rv = rv;
     return true;
 }
@@ -1332,7 +1338,7 @@ static uint64_t overlay_recall(agent *a)
 
     buf      text = BUF_INIT;
     uint64_t rv   = 0;
-    if (!document_recall(a->overlay_path, "overrides", CONFIG_OVERLAY_MAX_BYTES, &text, &rv)) {
+    if (!document_recall(a, a->overlay_path, "overrides", CONFIG_OVERLAY_MAX_BYTES, &text, &rv)) {
         log_warn("overrides: %s could not be read; starting on the configured routes alone",
                  a->overlay_path);
         buf_free(&text);
@@ -1483,7 +1489,7 @@ static bool logconfig_apply(agent *a, const char *text, size_t len, bool remembe
     if (a->logconfig && config_logconfig_document_len(a->logconfig) == len &&
         memcmp(config_logconfig_document(a->logconfig), text, len) == 0) {
         if (remember && rv != a->logconfig_rv) {
-            document_remember(a->logconfig_path, "app config", text, len, rv);
+            document_remember(a, a->logconfig_path, "app config", text, len, rv);
             a->logconfig_rv = rv;
         }
         return true;
@@ -1519,7 +1525,7 @@ static bool logconfig_apply(agent *a, const char *text, size_t len, bool remembe
         watcher_scan(a->watcher);
 
     if (remember)
-        document_remember(a->logconfig_path, "app config", text, len, rv);
+        document_remember(a, a->logconfig_path, "app config", text, len, rv);
     a->logconfig_rv = rv;
     return true;
 }
@@ -1532,7 +1538,7 @@ static uint64_t logconfig_recall(agent *a)
 
     buf      text = BUF_INIT;
     uint64_t rv   = 0;
-    if (!document_recall(a->logconfig_path, "app config", CONFIG_LOGCONFIG_MAX_BYTES, &text,
+    if (!document_recall(a, a->logconfig_path, "app config", CONFIG_LOGCONFIG_MAX_BYTES, &text,
                          &rv)) {
         log_warn("app config: %s could not be read; starting without the LogConfig document",
                  a->logconfig_path);
@@ -1606,7 +1612,7 @@ static void pods_remember(agent *a, uint64_t now)
     a->pods_saved_ms  = now;
     buf text          = BUF_INIT;
     if (podcache_save(pc, &text) == 0)
-        document_remember(a->pods_path, "pod metadata", text.p ? text.p : "", text.len, 0);
+        document_remember(a, a->pods_path, "pod metadata", text.p ? text.p : "", text.len, 0);
     else
         log_warn("pod metadata: out of memory writing it down; a pod deleted across a "
                  "restart may be unknown for the rest of its files");
@@ -1622,7 +1628,7 @@ static void pods_recall(agent *a)
     if (!pc || !a->pods_path[0])
         return;
     buf text = BUF_INIT;
-    if (!document_recall(a->pods_path, "pod metadata", PODS_RECALL_BYTES, &text, nullptr))
+    if (!document_recall(a, a->pods_path, "pod metadata", PODS_RECALL_BYTES, &text, nullptr))
         log_warn("pod metadata: %s could not be read; a pod deleted while the agent was not "
                  "running is unknown for the rest of its files",
                  a->pods_path);

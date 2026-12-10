@@ -153,7 +153,8 @@ groups:
             gone from the node. LogagentSinkFailing says which sink.
 
       # Positions that cannot be written: delivery goes on, but a restart
-      # starts every file from the last position that was written.
+      # starts every file from the last position that was written. The
+      # documents kept beside them count here too.
       - alert: LogagentPositionsNotWritten
         expr: increase(logagent_checkpoint_write_failures_total[10m]) > 0
         labels: {severity: warning}
@@ -161,5 +162,7 @@ groups:
           summary: "{{ $labels.pod }} cannot write its positions file"
           description: >-
             Records are still delivered, but a restart now reads every file from the
-            last position written, and sends again what was delivered since. Check the
-            hostPath volume the positions live on: full, read-only, or gone.
+            last position written, and sends again what was delivered since; the pod
+            metadata and pushed configuration kept beside it may be out of date too.
+            The agent's log names the file. Check the hostPath volume the positions
+            live on: full, read-only, or gone.

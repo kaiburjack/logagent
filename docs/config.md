@@ -2911,7 +2911,8 @@ nobody is reading when it matters:
 - `logagent_checkpoint_write_failures_total` -- the positions file could not
   be written: a full disk, a read-only or missing directory, or a file that
   was there at startup and could not be read, which is left as it is for a
-  later start. The agent keeps running and keeps trying; what it delivers
+  later start. The documents kept beside it -- the pushed overrides and app
+  config, the pod metadata -- are counted here too, written or read. The agent keeps running and keeps trying; what it delivers
   meanwhile is delivered again after a restart, and with
   `start_position: end` and no file at all, a restart skips what was written
   while the agent was down.

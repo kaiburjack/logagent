@@ -36,6 +36,10 @@ typedef struct checkpoint checkpoint;
  * is never written over. */
 checkpoint *checkpoint_open(const char *path);
 void        checkpoint_close(checkpoint *cp);
+/* Counts a document kept beside the positions that could not be written or
+ * read, under the positions file's own failures: the same directory, and
+ * the same things wrong with it. */
+void        checkpoint_count_failure(checkpoint *cp);
 
 /* Whether the directory `path` is in can keep it: it is there, it is a
  * directory, and this process may create files in it and rename them over
