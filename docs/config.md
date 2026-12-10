@@ -429,6 +429,10 @@ round trip at each rotation. After an outage, the wait keeps the backlog ahead
 of what the container wrote since; see *A stream is shared across nodes* under
 the Loki sink.
 
+At `input.max_open_files` the same order decides which of a container's files
+is opened: the earliest with anything owed takes the place there is, and the
+ones after it wait for it.
+
 ### The application name
 
 A workload has three parts, and one label cannot name them. `enrich.workload`

@@ -88,6 +88,18 @@ typedef struct {
     bool     decided;
 } deferred;
 
+/* One of a container's files as a scan finds it, and where it falls in the
+ * order the container wrote them: by instance, and within one its rotations
+ * by their stamps before the live file. `at` is where its name starts in the
+ * scan's name buffer, which keeps what nothing else tells apart in the order
+ * the directory listed it. */
+typedef struct {
+    uint64_t instance;
+    uint64_t when;
+    size_t   at;
+    bool     current;
+} dir_file;
+
 struct watcher {
     evloop        *loop;
     watcher_config cfg;
@@ -144,6 +156,11 @@ struct watcher {
      * its files, which every earlier one is superseded by. */
     uint64_t    scan_latest;
     bool        scan_latest_known;
+    /* A container directory's files while a scan puts them in order; kept
+     * from one directory to the next. */
+    dir_file   *scan_files;
+    uint32_t    scan_files_cap;
+    buf         scan_names;
     loop_timer *scan_timer;
     /* Armed for the soonest time a pass is owed that no event announces --
      * see arm_due() -- and not armed at all while there is none. */
@@ -1552,6 +1569,69 @@ static bool scan_missed(const watcher *w, const char *path)
     return false;
 }
 
+/* Where a file falls among its container's, by its name: "<n>.log" is
+ * instance n's live file, "<n>.log.<stamp>" one of its rotations. A name
+ * that says no instance goes after those that do. */
+static dir_file rank_of(const char *name, bool current, size_t at)
+{
+    dir_file f = {
+        .instance = UINT64_MAX,
+        .when     = current ? UINT64_MAX : rotation_stamp(name),
+        .at       = at,
+        .current  = current,
+    };
+    uint64_t    n = 0;
+    const char *p = name;
+    if (*p < '0' || *p > '9')
+        return f;
+    for (; *p >= '0' && *p <= '9'; p++) {
+        if (n > (UINT64_MAX - 9) / 10)
+            return f;
+        n = n * 10 + (uint64_t)(*p - '0');
+    }
+    if (strncmp(p, ".log", 4) == 0)
+        f.instance = n;
+    return f;
+}
+
+static int by_written(const void *pa, const void *pb)
+{
+    const dir_file *a = pa, *b = pb;
+    if (a->instance != b->instance)
+        return a->instance < b->instance ? -1 : 1;
+    if (a->when != b->when)
+        return a->when < b->when ? -1 : 1;
+    return (a->at > b->at) - (a->at < b->at);
+}
+
+static bool grow_scan_files(watcher *w)
+{
+    if (w->scan_files_cap > UINT32_MAX / 2)
+        return false;
+    uint32_t  cap = w->scan_files_cap ? w->scan_files_cap * 2 : 8;
+    dir_file *p   = realloc(w->scan_files, (size_t)cap * sizeof(*p));
+    if (!p)
+        return false;
+    w->scan_files     = p;
+    w->scan_files_cap = cap;
+    return true;
+}
+
+static void adopt_named(watcher *w, const char *dir, const char *name, bool current)
+{
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path))
+        return;
+
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+        return;
+    if (current)
+        adopt_file(w, path, &st);
+    else
+        adopt_rotated(w, path, &st);
+}
+
 static void scan_container_dir(watcher *w, const char *dir)
 {
     DIR *d = opendir(dir);
@@ -1563,39 +1643,56 @@ static void scan_container_dir(watcher *w, const char *dir)
 
     add_watch(w, dir, DIR_WATCH_MASK, WATCH_DIR, nullptr);
 
-    /* The latest instance, so that an earlier one's file read to its end is
-     * known for one nobody will write to again (adopt_file). */
+    /* The container's files are taken in the order it wrote them. At
+     * input.max_open_files the earliest with something owed is given the
+     * place there is, and the file after it is not read ahead of it: a later
+     * file waits for an earlier one it has a source for (order_containers),
+     * and is not opened before one it has none for. And the latest instance,
+     * so that an earlier one's file read to its end is known for one nobody
+     * will write to again (adopt_file). */
     const struct dirent *de;
+    uint32_t             count  = 0;
+    bool                 sorted = true;
+    w->scan_names.len    = 0;
     w->scan_latest       = 0;
     w->scan_latest_known = false;
-    while ((de = readdir(d)) != nullptr) {
-        uint64_t instance;
-        if (log_instance(de->d_name, &instance) &&
-            (!w->scan_latest_known || instance > w->scan_latest)) {
-            w->scan_latest       = instance;
-            w->scan_latest_known = true;
-        }
-    }
-    rewinddir(d);
-
     while ((de = readdir(d)) != nullptr) {
         if (de->d_name[0] == '.')
             continue;
         bool current = is_current_log(de->d_name);
         if (!current && !is_rotated_log(de->d_name))
             continue;
-
-        char path[PATH_MAX];
-        if (snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) >= (int)sizeof(path))
+        uint64_t instance;
+        if (current && log_instance(de->d_name, &instance) &&
+            (!w->scan_latest_known || instance > w->scan_latest)) {
+            w->scan_latest       = instance;
+            w->scan_latest_known = true;
+        }
+        if (!sorted)
             continue;
-
-        struct stat st;
-        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+        size_t at = w->scan_names.len;
+        if ((count == w->scan_files_cap && !grow_scan_files(w)) ||
+            buf_append(&w->scan_names, de->d_name, strlen(de->d_name) + 1) != 0) {
+            sorted = false;
             continue;
-        if (current)
-            adopt_file(w, path, &st);
-        else
-            adopt_rotated(w, path, &st);
+        }
+        w->scan_files[count++] = rank_of(de->d_name, current, at);
+    }
+
+    if (sorted) {
+        /* Nothing to sort is no array at all, which qsort may not be given. */
+        if (count > 1)
+            qsort(w->scan_files, count, sizeof(*w->scan_files), by_written);
+        for (uint32_t i = 0; i < count; i++)
+            adopt_named(w, dir, w->scan_names.p + w->scan_files[i].at, w->scan_files[i].current);
+    } else {
+        /* No memory to put them in order: in the order they are listed. */
+        rewinddir(d);
+        while ((de = readdir(d)) != nullptr) {
+            bool current = is_current_log(de->d_name);
+            if (de->d_name[0] != '.' && (current || is_rotated_log(de->d_name)))
+                adopt_named(w, dir, de->d_name, current);
+        }
     }
     w->scan_latest_known = false;
     closedir(d);
@@ -2508,6 +2605,8 @@ void watcher_free(watcher *w)
     for (uint32_t i = 0; i < w->deferred_count; i++)
         free(w->deferred_files[i].path);
     free(w->deferred_files);
+    free(w->scan_files);
+    buf_free(&w->scan_names);
     free(w->pods_dir);
     free(w);
 }

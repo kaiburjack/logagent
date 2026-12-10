@@ -12868,6 +12868,60 @@ static void scenario_an_earlier_instance_gives_its_slot_back(void)
     env_done(&e);
 }
 
+/* A container's files are read in the order it wrote them, and at the file
+ * limit that is also the order they are opened in: the earliest with
+ * something owed is given the place there is. The order a directory lists
+ * its files in is no order at all, and a later instance opened while an
+ * earlier one waited for a place was read ahead of it. */
+static void scenario_the_limit_opens_a_containers_files_in_order(void)
+{
+    env e;
+    env_init(&e);
+    enum { INSTANCES = 8 };
+    char *logs[INSTANCES];
+    /* Made in neither their order nor its reverse: a directory lists its
+     * files in the order they were made, the other way round, or by a hash
+     * of their names, and none of those may pass for the order wanted. */
+    static const int made[INSTANCES] = { 3, 6, 0, 7, 2, 5, 1, 4 };
+    for (int k = 0; k < INSTANCES; k++) {
+        int  i = made[k];
+        char name[16], msg[32];
+        snprintf(name, sizeof(name), "%d.log", i);
+        snprintf(msg, sizeof(msg), "instance-%d", i);
+        logs[i] = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", name);
+        write_lines(logs[i], 1, msg);
+    }
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_open_files: 1\n"
+               "  scan_interval: 200ms\n"
+               "  rotated_linger: 100ms\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    env_start_config(&e);
+    CHECK(expect_lines(&e, INSTANCES, 15000));
+
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, INSTANCES);
+    for (size_t i = 0; i < l.count && i < INSTANCES; i++) {
+        char  want[32];
+        char *msg = it_json_str(l.line[i], "message");
+        snprintf(want, sizeof(want), "instance-%zu", i);
+        CHECK_STR(msg, want);
+        free(msg);
+    }
+    it_free_lines(&l);
+
+    env_stop(&e);
+    for (int i = 0; i < INSTANCES; i++)
+        free(logs[i]);
+    env_done(&e);
+}
+
 /* One slot, taken by a finished Job's pod, and a running pod's container
  * after it. */
 static void scenario_an_ended_pod_gives_its_slot_back(void)
@@ -28160,6 +28214,8 @@ int main(int argc, char **argv)
     test_run("an earlier instance gives its slot back",
              scenario_an_earlier_instance_gives_its_slot_back);
     test_run("an ended pod gives its slot back", scenario_an_ended_pod_gives_its_slot_back);
+    test_run("the limit opens a container's files in order",
+             scenario_the_limit_opens_a_containers_files_in_order);
     test_run("start at end holds for files opened later",
              scenario_start_at_end_holds_for_files_opened_later);
     test_run("max_record_bytes bounds a join", scenario_max_record_bytes);
