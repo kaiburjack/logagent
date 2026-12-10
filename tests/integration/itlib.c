@@ -848,6 +848,14 @@ bool it_metric(int port, const char *name, unsigned long long *out)
     char *body = http_get(port, "/metrics");
     if (!body)
         return false;
+    /* A scrape that was refused or cut short says nothing: read off half a
+     * line, "logagent_files_open 1" would be a 0, which is the very answer a
+     * wait for a gauge to come back down is waiting for. So only an answer
+     * that is a 200, and only its lines that end, are read. */
+    if (strncmp(body, "HTTP/1.", 7) != 0 || atoi(body + 9) != 200) {
+        free(body);
+        return false;
+    }
 
     /* The queried name splits into a family and the label pairs it insists
      * on. Matching is by subset -- every queried pair must appear, extra
@@ -860,10 +868,11 @@ bool it_metric(int port, const char *name, unsigned long long *out)
 
     bool               found = false;
     unsigned long long sum   = 0;
-    for (char *line = body; line && *line;) {
+    for (char *line = body; *line;) {
         char *nl = strchr(line, '\n');
-        if (nl)
-            *nl = '\0';
+        if (!nl)
+            break;
+        *nl = '\0';
 
         if (strncmp(line, name, flen) == 0 && (line[flen] == ' ' || line[flen] == '{')) {
             const char *val = nullptr;
@@ -901,7 +910,7 @@ bool it_metric(int port, const char *name, unsigned long long *out)
                 found = true;
             }
         }
-        line = nl ? nl + 1 : nullptr;
+        line = nl + 1;
     }
     if (found)
         *out = sum;
