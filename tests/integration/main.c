@@ -13573,6 +13573,89 @@ static bool wait_file_holds(const char *path, const char *what, int timeout_ms)
     }
 }
 
+/* Deleted while its files are still on disk, a pod is kept for them, and let
+ * go once they are done with -- with no other pod deleted and no list swept
+ * to ask about it. Kept on, it stayed in memory, and in what the agent writes
+ * down of its pods, for as long as nothing else happened on the node. */
+static void scenario_k8s_a_deleted_pod_is_let_go_once_done_with(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    /* The DELETED is said once, as the apiserver says it: each one said
+     * again would ask about the kept pod once more. */
+    it_stub_watch_by_version(&api);
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  scan_interval: 200ms\n"
+               "  rotated_linger: 100ms\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "checkpoint: { interval: 200ms }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    write_lines(log, 2, "while it ran");
+    CHECK(expect_lines(&e, 2, 8000));
+    char pods[PATH_MAX];
+    snprintf(pods, sizeof(pods), "%s.pods", e.positions);
+    CHECK(wait_file_holds(pods, UID_A, 5000));
+
+    /* Deleted, with its log directory still there: kept. */
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"3\"},"
+                     "\"items\":[]}");
+    it_stub_set_watch(&api,
+                      "{\"type\":\"DELETED\",\"object\":{\"metadata\":{\"uid\":\"" UID_A
+                      "\",\"namespace\":\"prod\",\"name\":\"api-0\","
+                      "\"resourceVersion\":\"2\"}}}\n");
+    CHECK(it_wait_metric_below(e.port, "logagent_k8s_pods", 1, 10000));
+    it_sleep_ms(1500);
+    CHECK(wait_file_holds(pods, UID_A, 0));
+
+    /* The kubelet removes the directory, and with it the last of the pod. */
+    char pod_dir[PATH_MAX];
+    snprintf(pod_dir, sizeof(pod_dir), "%s/prod_api-0_" UID_A, e.pods);
+    it_rmtree(pod_dir);
+    bool gone = false;
+    for (int waited = 0; !gone && waited < 8000; waited += 100) {
+        char *text = it_read_file(pods);
+        gone       = text && !strstr(text, UID_A);
+        free(text);
+        if (!gone)
+            it_sleep_ms(100);
+    }
+    CHECK(gone);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 /* And across a crash. A pod deleted while the agent was down -- or before it
  * had read all the pod wrote, and then the agent died -- is in no list the
  * agent starts from again. What it knew of the pod is written down beside
@@ -28436,6 +28519,8 @@ int main(int argc, char **argv)
     test_run("k8s routing on a pod label", scenario_k8s_routing_on_a_label);
     test_run("k8s watch updates the label", scenario_k8s_watch_updates_the_label);
     test_run("k8s: a deleted pod keeps its routes", scenario_k8s_a_deleted_pod_keeps_its_routes);
+    test_run("k8s: a deleted pod is let go once done with",
+             scenario_k8s_a_deleted_pod_is_let_go_once_done_with);
     test_run("k8s: ended pods leave room for live ones",
              scenario_k8s_ended_pods_leave_room_for_live_ones);
     test_run("cp: ended pods leave room for live ones",

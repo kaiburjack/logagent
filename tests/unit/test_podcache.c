@@ -804,6 +804,84 @@ static void test_finished_is_said(void)
     metrics_reset();
 }
 
+/* A deleted pod is kept while its files are read, and let go once they are
+ * not: when podcache_reap asks, with no other pod deleted to ask for it. And
+ * the ended pods given up to make room are kept the same way, under the same
+ * ceiling, which holds as they are given up. */
+static void test_a_deleted_pod_is_let_go_once_done_with(void)
+{
+    metrics_reset();
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache *pc = fresh(false); /* sixteen */
+    CHECK(pc != nullptr);
+    if (!pc)
+        return;
+    podcache_set_synced(pc, true);
+    podcache_set_in_use(pc, files_read, nullptr);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+
+    g_read = true;
+    CHECK(podcache_put(pc, pod(&a, "gone-1", "prod", "api-0", "1", nullptr, nullptr, nullptr)));
+    podcache_remove(pc, "gone-1");
+    pod_identity gone = id_of("prod", "api-0", "gone-1");
+    CHECK(m.known(m.ud, &gone));
+    uint32_t gen = m.generation(m.ud);
+
+    /* Its files are done with; nothing else happens. */
+    g_read = false;
+    podcache_reap(pc);
+    CHECK(!m.known(m.ud, &gone));
+    CHECK(m.generation(m.ud) != gen);
+
+    /* Sixteen ended pods fill the cache, every one with files still read. */
+    g_read = true;
+    for (int i = 0; i < 16; i++) {
+        char uid[16], name[16];
+        snprintf(uid, sizeof(uid), "done-%02d", i);
+        snprintf(name, sizeof(name), "job-%02d", i);
+        CHECK(podcache_put(pc, ended(&a, uid, name, "1", "Succeeded")));
+    }
+    /* Running pods take their places, and end in turn, and more take
+     * theirs: thirty-two given up, every one still read -- and no more than
+     * sixteen of them kept at any time, the longest given up going first. */
+    for (int i = 0; i < 32; i++) {
+        char uid[16], name[16];
+        snprintf(uid, sizeof(uid), "run-%02d", i);
+        snprintf(name, sizeof(name), "api-%02d", i);
+        CHECK(podcache_put(pc, pod(&a, uid, "prod", name, "1", nullptr, nullptr, nullptr)));
+        char text[256];
+        snprintf(text, sizeof(text),
+                 "{\"metadata\":{\"uid\":\"%s\",\"namespace\":\"prod\",\"name\":\"%s\","
+                 "\"resourceVersion\":\"2\"},\"status\":{\"phase\":\"Succeeded\"}}",
+                 uid, name);
+        CHECK(podcache_put(pc, pod_text(&a, text)));
+    }
+    unsigned kept = 0;
+    for (int i = 0; i < 16; i++) {
+        char uid[16], name[16];
+        snprintf(uid, sizeof(uid), "done-%02d", i);
+        snprintf(name, sizeof(name), "job-%02d", i);
+        pod_identity id = id_of("batch", name, uid);
+        kept += m.known(m.ud, &id);
+    }
+    for (int i = 0; i < 32; i++) {
+        char uid[16], name[16];
+        snprintf(uid, sizeof(uid), "run-%02d", i);
+        snprintf(name, sizeof(name), "api-%02d", i);
+        pod_identity id = id_of("prod", name, uid);
+        kept += m.known(m.ud, &id);
+    }
+    /* Sixteen live, sixteen deleted. */
+    CHECK_U64(podcache_count(pc), 16);
+    CHECK_U64(kept, 32);
+
+    podcache_free(pc);
+    arena_free(&a);
+    metrics_reset();
+}
+
 static unsigned g_deletes;
 
 static void count_deletes(void *ud, podcache_op op, const pod_entry *e, const char *prev_node)
@@ -1208,6 +1286,8 @@ void suite_podcache(void)
              test_a_deleted_pod_is_kept_while_its_files_are_read);
     test_run("podcache/deleted-pod-put-again", test_a_deleted_pod_put_again_is_a_pod_again);
     test_run("podcache/deleted-pods-kept-ceiling", test_deleted_pods_kept_have_a_ceiling);
+    test_run("podcache/a-deleted-pod-is-let-go-once-done-with",
+             test_a_deleted_pod_is_let_go_once_done_with);
     test_run("podcache/written-down-comes-back", test_what_is_written_down_comes_back);
     test_run("podcache/ended-pods-leave-room", test_ended_pods_do_not_take_the_places_of_live_ones);
     test_run("podcache/finished-is-said", test_finished_is_said);

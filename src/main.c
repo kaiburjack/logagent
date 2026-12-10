@@ -2260,6 +2260,13 @@ static void on_checkpoint_timer(void *ud)
 {
     agent *a = ud;
 
+    /* The deleted pods whose files are done with: nothing in the cache
+     * happens then to let them go (podcache_reap). Nothing to do while none
+     * is kept. */
+    podcache *pc = podsrc_cache(a);
+    if (pc)
+        podcache_reap(pc);
+
     /* Collect positions whose file is gone, from time to time rather than only
      * at startup. Every rotated-away file leaves an entry behind, so on a node
      * that rotates often the position file grows without bound and every flush

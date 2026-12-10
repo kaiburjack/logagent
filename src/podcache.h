@@ -173,8 +173,8 @@ void podcache_remove(podcache *pc, const char *uid);
 
 /* Whether anything still reads a pod's log files -- an open one, or its log
  * directory still on disk. An agent's answer, asked when a pod is deleted and
- * again of every deleted pod it kept whenever another pod is deleted or a
- * snapshot is swept. */
+ * again of every deleted pod it kept whenever another pod is deleted, a
+ * snapshot is swept or podcache_reap asks. */
 typedef bool (*podcache_in_use_fn)(void *ud, const char *namespace_, const char *name,
                                    const char *uid);
 
@@ -182,10 +182,17 @@ typedef bool (*podcache_in_use_fn)(void *ud, const char *namespace_, const char 
  * its UID and by nothing else -- not by name, where a StatefulSet's next pod
  * of the same name belongs -- and answering what it answered before, so the
  * generation does not move until it is let go. A deleted pod put again is a
- * pod again, as one put after its removal always was. At most as many are
- * kept as the cache holds live pods; past that the longest deleted goes
- * first. A nullptr `fn`, the default, keeps none and lets go of any kept. */
+ * pod again, as one put after its removal always was. At most max_pods are
+ * kept; past that the longest deleted goes first. A nullptr `fn`, the
+ * default, keeps none and lets go of any kept. */
 void podcache_set_in_use(podcache *pc, podcache_in_use_fn fn, void *ud);
+
+/* Lets go of the deleted pods nothing reads any more. An agent asks from time
+ * to time: the last of a deleted pod's files is done with well after the pod
+ * was deleted, and nothing in the cache happens then to ask -- on a node
+ * where no other pod is deleted, it would be kept, and written down, for
+ * ever. */
+void podcache_reap(podcache *pc);
 
 /* Mark and sweep, for a source of truth that arrives whole: mark everything
  * unseen, put everything the snapshot carries, then sweep away what it did not

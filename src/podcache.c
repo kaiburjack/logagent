@@ -733,6 +733,10 @@ bool podcache_put(podcache *pc, const json_value *pod)
     metric_set(pc->m_pods, pc->pod_count);
     if (pc->observer)
         pc->observer(pc->observer_ud, PODCACHE_UPSERT, e, prev_node);
+    /* An ended pod given up to make room is kept like a deleted one while its
+     * files are read, and the ceiling on those holds here too. */
+    if (pc->deleted_count > pc->max_pods)
+        reap_deleted(pc);
     return true;
 }
 
@@ -871,6 +875,11 @@ void podcache_set_in_use(podcache *pc, podcache_in_use_fn fn, void *ud)
 {
     pc->in_use    = fn;
     pc->in_use_ud = ud;
+    reap_deleted(pc);
+}
+
+void podcache_reap(podcache *pc)
+{
     reap_deleted(pc);
 }
 
