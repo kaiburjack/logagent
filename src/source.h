@@ -242,7 +242,8 @@ struct source {
     bool           outlived;
     /* Nothing will be written to it again, so once read and delivered it is
      * closed rather than held for as long as the kubelet keeps it: it is
-     * superseded or outlived, or its pod has ended. */
+     * superseded or outlived, its instance has terminated, or its pod has
+     * ended. */
     bool           finished;
 
     /* io state */

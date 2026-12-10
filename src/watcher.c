@@ -812,10 +812,11 @@ static bool log_instance(const char *name, uint64_t *out)
     return true;
 }
 
-/* Whether the pod has ended, as far as the pod cache knows. */
-static bool pod_ended(const watcher *w, const pod_identity *pod)
+/* Whether the container writes no more, as far as the pod cache knows: its
+ * pod has ended, or its instance has terminated. */
+static bool container_finished(const watcher *w, const pod_identity *pod)
 {
-    return w->t.meta.ended && pod->namespace_ && w->t.meta.ended(w->t.meta.ud, pod);
+    return w->t.meta.finished && pod->namespace_ && w->t.meta.finished(w->t.meta.ud, pod);
 }
 
 /* Whether the file at path is an earlier instance's than the latest file in
@@ -829,16 +830,16 @@ static bool outlived_at(const watcher *w, const char *path)
 }
 
 /* Whether nothing will be written to the file at path again: its container
- * has a later instance, or its pod has ended. */
+ * has a later instance, its instance has terminated, or its pod has ended. */
 static bool file_finished(const watcher *w, const char *path)
 {
     if (outlived_at(w, path))
         return true;
     pod_identity id = { 0 };
     source_parse_path(path, &id);
-    bool ended = pod_ended(w, &id);
+    bool finished = container_finished(w, &id);
     pod_identity_free(&id);
-    return ended;
+    return finished;
 }
 
 static void adopt_file(watcher *w, const char *path, const struct stat *st)
@@ -1516,7 +1517,7 @@ static void order_containers(watcher *w)
      * more to whatever end it has, as one newly superseded is. */
     for (uint32_t i = 0; i < w->count; i++) {
         source *src      = w->sources[i];
-        bool    finished = src->superseded || src->outlived || pod_ended(w, &src->pod);
+        bool    finished = src->superseded || src->outlived || container_finished(w, &src->pod);
         if (finished && !src->finished && !src->retired && src->fd >= 0)
             src->maybe_more = true;
         src->finished = finished;

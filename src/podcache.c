@@ -246,6 +246,7 @@ static void entry_free(pod_entry *e)
     free(e->labels);
     free(e->annotations);
     free(e->containers);
+    free(e->done);
     free(e);
 }
 
@@ -448,27 +449,29 @@ static char *flatten(const json_value *obj, uint32_t max_count, const char *firs
     return b.p; /* ownership moves to the caller */
 }
 
-/* The container names on a pod, in the key/value layout the other blobs use so
- * that everything downstream of it is shared. Init containers are included
- * because the kubelet writes a log directory for them too. */
-static char *flatten_names(const json_value *pod, uint32_t max_count, uint32_t *out_count)
+/* The names in `parent`'s lists, in the key/value layout the other blobs use
+ * so that everything downstream of it is shared, with an empty value -- with
+ * `terminated`, of the entries whose state says so. */
+static char *flatten_list_names(const json_value *parent, const char *const *lists, size_t nlists,
+                                bool terminated, uint32_t max_count, uint32_t *out_count)
 {
-    static const char *LISTS[] = { "containers", "initContainers" };
-    const json_value  *spec    = json_object_get(pod, "spec");
-
     *out_count = 0;
-    if (!spec)
+    if (!parent)
         return nullptr;
 
     buf b = BUF_INIT;
-    for (size_t l = 0; l < _Countof(LISTS); l++) {
-        const json_value *arr = json_object_get(spec, LISTS[l]);
+    for (size_t l = 0; l < nlists; l++) {
+        const json_value *arr = json_object_get(parent, lists[l]);
         if (!arr || arr->kind != JSON_ARRAY)
             continue;
         for (uint32_t i = 0; i < arr->u.arr.count; i++) {
             if (*out_count >= max_count)
                 break;
-            jstr nm = jstr_of(json_object_get(arr->u.arr.items[i], "name"));
+            const json_value *item = arr->u.arr.items[i];
+            if (terminated &&
+                !json_object_get(json_object_get(item, "state"), "terminated"))
+                continue;
+            jstr nm = jstr_of(json_object_get(item, "name"));
             if (!nm.s || nm.len == 0)
                 continue;
             if (b.len + nm.len + 2 > PODCACHE_MAX_META_BYTES)
@@ -488,6 +491,26 @@ static char *flatten_names(const json_value *pod, uint32_t max_count, uint32_t *
         return nullptr;
     }
     return b.p;
+}
+
+/* The container names on a pod. Init containers are included because the
+ * kubelet writes a log directory for them too. */
+static char *flatten_names(const json_value *pod, uint32_t max_count, uint32_t *out_count)
+{
+    static const char *const LISTS[] = { "containers", "initContainers" };
+    return flatten_list_names(json_object_get(pod, "spec"), LISTS, _Countof(LISTS), false,
+                              max_count, out_count);
+}
+
+/* The containers whose instance has terminated: an init container that has
+ * run, or any container between an exit and its next start. Its file is
+ * written to no more -- a next instance writes one of its own. */
+static char *flatten_terminated(const json_value *pod, uint32_t max_count, uint32_t *out_count)
+{
+    static const char *const LISTS[] = { "initContainerStatuses", "containerStatuses",
+                                         "ephemeralContainerStatuses" };
+    return flatten_list_names(json_object_get(pod, "status"), LISTS, _Countof(LISTS), true,
+                              max_count, out_count);
 }
 
 /* --------------------------------------------------------------- mutation -- */
@@ -591,28 +614,31 @@ bool podcache_put(podcache *pc, const json_value *pod)
             ip = (jstr){ nullptr, 0 };
     }
 
-    uint32_t label_count = 0, ann_count = 0, ctr_count = 0, cut = 0;
+    uint32_t label_count = 0, ann_count = 0, ctr_count = 0, done_count = 0, cut = 0;
     char    *labels = flatten(json_object_get(meta, "labels"), pc->max_labels, nullptr,
                               &label_count, &cut);
     char    *anns   = flatten(json_object_get(meta, "annotations"), pc->max_labels,
                               pc->keep_annotation, &ann_count, &cut);
     char    *ctrs   = pc->track_node ? flatten_names(pod, pc->max_labels, &ctr_count) : nullptr;
+    char    *done   = flatten_terminated(pod, pc->max_labels, &done_count);
 
     if (e && !e->deleted && e->ended == ended && jstr_same(ns, e->namespace_) &&
         jstr_same(nm, e->name) &&
         jstr_same(node, e->node) && jstr_same(ip, e->pod_ip) &&
         blob_same(labels, label_count, e->labels, e->label_count) &&
         blob_same(anns, ann_count, e->annotations, e->ann_count) &&
-        blob_same(ctrs, ctr_count, e->containers, e->container_count)) {
+        blob_same(ctrs, ctr_count, e->containers, e->container_count) &&
+        blob_same(done, done_count, e->done, e->done_count)) {
         /* Nothing we store actually changed.
          *
          * The apiserver sends MODIFIED for every change to a pod, and almost
-         * all of them are status: a container restarted, a readiness probe
-         * flipped, an IP was assigned. None of that is stored here, and four
-         * separate memos key off the generation counter -- so moving it for
-         * any of that would make every open file on the node re-resolve its
-         * labels, its sink override and its metric series to arrive at the
-         * answer it already has.
+         * all of them are status: a readiness probe flipped, an IP was
+         * assigned, a restart was counted. Of all that only which containers
+         * have terminated is stored here, which changes when one exits or
+         * starts again, and four separate memos key off the generation
+         * counter -- so moving it for the rest would make every open file on
+         * the node re-resolve its labels, its sink override and its metric
+         * series to arrive at the answer it already has.
          *
          * A snapshot is the same case multiplied: every pod re-put. Leaving
          * the counter alone here is what makes reconciling cheap enough to do
@@ -620,6 +646,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
         free(labels);
         free(anns);
         free(ctrs);
+        free(done);
         if (rv)
             e->rv = rv;
         e->seen = true;
@@ -652,6 +679,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
             free(labels);
             free(anns);
             free(ctrs);
+            free(done);
             return false;
         }
         str_copy(e->uid, sizeof(e->uid), uid);
@@ -679,6 +707,7 @@ bool podcache_put(podcache *pc, const json_value *pod)
         free(e->labels);
         free(e->annotations);
         free(e->containers);
+        free(e->done);
     }
 
     e->namespace_      = jstr_dup(ns);
@@ -691,6 +720,8 @@ bool podcache_put(podcache *pc, const json_value *pod)
     e->ann_count       = ann_count;
     e->containers      = ctrs;
     e->container_count = ctr_count;
+    e->done            = done;
+    e->done_count      = done_count;
     e->rv          = rv;
     e->seen        = true;
     e->ended       = ended;
@@ -792,10 +823,13 @@ static uint32_t meta_generation(void *ud)
     return ((const podcache *)ud)->generation;
 }
 
-static bool meta_ended(void *ud, const pod_identity *id)
+static bool meta_finished(void *ud, const pod_identity *id)
 {
     const pod_entry *e = pod_lookup(ud, id);
-    return e && e->ended != POD_NOT_ENDED;
+    if (!e)
+        return false;
+    return e->ended != POD_NOT_ENDED ||
+           (id->container && blob_get(e->done, e->done_count, id->container) != nullptr);
 }
 
 void podcache_pod_meta(podcache *pc, pod_meta *out)
@@ -804,7 +838,7 @@ void podcache_pod_meta(podcache *pc, pod_meta *out)
     out->label      = meta_label;
     out->annotation = meta_annotation;
     out->generation = meta_generation;
-    out->ended      = meta_ended;
+    out->finished   = meta_finished;
     out->ud         = pc;
 }
 

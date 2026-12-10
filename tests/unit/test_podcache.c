@@ -694,12 +694,15 @@ static void test_ended_pods_do_not_take_the_places_of_live_ones(void)
     metrics_reset();
 }
 
-/* Whether a pod's containers will write again: an agent closes the files
- * of a pod that has ended once they are read, rather than holding them for
- * as long as the kubelet keeps them. Only a phase that says so is an end --
- * a pod not known, or recalled from what an agent wrote down without its
- * phase, is not one. */
-static void test_ended_is_said(void)
+/* Whether a container writes again: an agent closes the files of one that
+ * does not once they are read, rather than holding them for as long as the
+ * kubelet keeps them. A pod that has ended writes no more, and nor does a
+ * container whose status says it has terminated -- an init container that
+ * has run, or one between an exit and its next start, whose next instance
+ * writes a file of its own. Only a status that says so is an end: a pod not
+ * known, or recalled from what an agent wrote down without its status, is
+ * not one. */
+static void test_finished_is_said(void)
 {
     metrics_reset();
     arena a;
@@ -711,28 +714,76 @@ static void test_ended_is_said(void)
     podcache_set_synced(pc, true);
     pod_meta m;
     podcache_pod_meta(pc, &m);
-    CHECK(m.ended != nullptr);
+    CHECK(m.finished != nullptr);
 
-    CHECK(podcache_put(pc, pod(&a, "live-1", "prod", "api-0", "1", nullptr, nullptr, nullptr)));
     CHECK(podcache_put(pc, ended(&a, "done-1", "job-1", "1", "Succeeded")));
     CHECK(podcache_put(pc, ended(&a, "done-2", "job-2", "1", "Failed")));
-    pod_identity live = id_of("prod", "api-0", "live-1");
     pod_identity ok   = id_of("batch", "job-1", "done-1");
     pod_identity bad  = id_of("batch", "job-2", "done-2");
     pod_identity none = id_of("batch", "job-3", "done-3");
-    CHECK(!m.ended(m.ud, &live));
-    CHECK(m.ended(m.ud, &ok));
-    CHECK(m.ended(m.ud, &bad));
-    CHECK(!m.ended(m.ud, &none));
+    ok.container      = (char *)"main";
+    CHECK(m.finished(m.ud, &ok));
+    CHECK(m.finished(m.ud, &bad));
+    CHECK(!m.finished(m.ud, &none));
 
-    /* A running pod that ends says so from then on. */
+    /* A running pod whose init container has run. */
+    CHECK(podcache_put(
+        pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":\"prod\",\"name\":"
+                         "\"api-0\",\"resourceVersion\":\"1\"},\"status\":{\"phase\":\"Running\","
+                         "\"initContainerStatuses\":[{\"name\":\"init\",\"state\":{\"terminated\":"
+                         "{\"exitCode\":0}}}],\"containerStatuses\":[{\"name\":\"app\",\"state\":"
+                         "{\"running\":{}}},{\"name\":\"proxy\",\"state\":{\"running\":{}}}]}}")));
+    pod_identity init = id_of("prod", "api-0", "live-1");
+    pod_identity app  = init;
+    pod_identity whole = init;
+    init.container    = (char *)"init";
+    app.container     = (char *)"app";
+    CHECK(m.finished(m.ud, &init));
+    CHECK(!m.finished(m.ud, &app));
+    CHECK(!m.finished(m.ud, &whole));
+
+    /* The same again changes nothing anybody memoises. */
+    uint32_t gen = m.generation(m.ud);
+    CHECK(podcache_put(
+        pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":\"prod\",\"name\":"
+                         "\"api-0\",\"resourceVersion\":\"2\"},\"status\":{\"phase\":\"Running\","
+                         "\"initContainerStatuses\":[{\"name\":\"init\",\"state\":{\"terminated\":"
+                         "{\"exitCode\":0}}}],\"containerStatuses\":[{\"name\":\"app\",\"state\":"
+                         "{\"running\":{}}},{\"name\":\"proxy\",\"state\":{\"running\":{}}}]}}")));
+    CHECK_U64(m.generation(m.ud), gen);
+
+    /* Its app exits: it says so, and the generation moves. Started again, it
+     * is a container that writes. */
+    CHECK(podcache_put(
+        pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":\"prod\",\"name\":"
+                         "\"api-0\",\"resourceVersion\":\"3\"},\"status\":{\"phase\":\"Running\","
+                         "\"initContainerStatuses\":[{\"name\":\"init\",\"state\":{\"terminated\":"
+                         "{}}}],\"containerStatuses\":[{\"name\":\"app\",\"state\":{\"terminated\":"
+                         "{\"exitCode\":1}}}],\"ephemeralContainerStatuses\":[{\"name\":\"debug\","
+                         "\"state\":{\"terminated\":{}}}]}}")));
+    CHECK(m.generation(m.ud) != gen);
+    pod_identity debug = init;
+    debug.container    = (char *)"debug";
+    CHECK(m.finished(m.ud, &app));
+    CHECK(m.finished(m.ud, &init));
+    CHECK(m.finished(m.ud, &debug));
+    CHECK(podcache_put(
+        pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":\"prod\",\"name\":"
+                         "\"api-0\",\"resourceVersion\":\"4\"},\"status\":{\"phase\":\"Running\","
+                         "\"containerStatuses\":[{\"name\":\"app\",\"state\":{\"running\":{}},"
+                         "\"lastState\":{\"terminated\":{\"exitCode\":1}}}]}}")));
+    CHECK(!m.finished(m.ud, &app));
+    CHECK(!m.finished(m.ud, &init));
+
+    /* A running pod that ends says so, for every container. */
     CHECK(podcache_put(pc, pod_text(&a, "{\"metadata\":{\"uid\":\"live-1\",\"namespace\":"
-                                        "\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"2\"},"
+                                        "\"prod\",\"name\":\"api-0\",\"resourceVersion\":\"5\"},"
                                         "\"status\":{\"phase\":\"Failed\"}}")));
-    CHECK(m.ended(m.ud, &live));
+    CHECK(m.finished(m.ud, &app));
+    CHECK(m.finished(m.ud, &whole));
 
-    /* Written down and taken back, a pod's phase is not: it is not said to
-     * have ended until a list says so again. */
+    /* Written down and taken back, a pod's status is not: it is not said to
+     * be finished until a list says so again. */
     buf text = BUF_INIT;
     MUST_OK(podcache_save(pc, &text));
     podcache *again = fresh(false);
@@ -741,9 +792,9 @@ static void test_ended_is_said(void)
         CHECK_U64(podcache_recall(again, text.p, text.len), 3);
         pod_meta m2;
         podcache_pod_meta(again, &m2);
-        CHECK(!m2.ended(m2.ud, &ok));
+        CHECK(!m2.finished(m2.ud, &ok));
         CHECK(podcache_put(again, ended(&a, "done-1", "job-1", "1", "Succeeded")));
-        CHECK(m2.ended(m2.ud, &ok));
+        CHECK(m2.finished(m2.ud, &ok));
         podcache_free(again);
     }
     buf_free(&text);
@@ -1159,7 +1210,7 @@ void suite_podcache(void)
     test_run("podcache/deleted-pods-kept-ceiling", test_deleted_pods_kept_have_a_ceiling);
     test_run("podcache/written-down-comes-back", test_what_is_written_down_comes_back);
     test_run("podcache/ended-pods-leave-room", test_ended_pods_do_not_take_the_places_of_live_ones);
-    test_run("podcache/ended-is-said", test_ended_is_said);
+    test_run("podcache/finished-is-said", test_finished_is_said);
     test_run("podcache/a-control-plane-gives-up-an-ended-pod",
              test_a_control_plane_gives_up_an_ended_pod_for_a_running_one);
 }

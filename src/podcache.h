@@ -107,6 +107,12 @@ typedef struct pod_entry {
     char    *containers;
     uint32_t container_count;
 
+    /* The containers whose instance has terminated, by name, in the same
+     * layout: from the pod's status, on an agent and a control plane alike,
+     * which tells its agents. See pod_meta.finished. */
+    char    *done;
+    uint32_t done_count;
+
     /* metadata.resourceVersion, parsed. Zero when it was absent or not a
      * number, which disables the ordering check for that pod rather than
      * guessing at it. */

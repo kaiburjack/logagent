@@ -12868,6 +12868,110 @@ static void scenario_an_earlier_instance_gives_its_slot_back(void)
     env_done(&e);
 }
 
+static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
+                    const char *cp_extra);
+
+/* One slot, taken by an init container that has run, and its pod's main
+ * container after it: the pod runs on, and its status says the init
+ * container has terminated. Straight from the apiserver, or told by a
+ * control plane. */
+static void init_container_gives_its_slot_back(bool via_cp)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[{"
+                     "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"web-0\","
+                     "\"resourceVersion\":\"1\"},\"spec\":{\"nodeName\":\"test-node\"},"
+                     "\"status\":{\"phase\":\"Running\",\"podIP\":\"127.0.0.1\","
+                     "\"initContainerStatuses\":[{\"name\":\"init\",\"state\":{\"terminated\":"
+                     "{\"exitCode\":0}}}],\"containerStatuses\":[{\"name\":\"web\",\"state\":"
+                     "{\"running\":{}}}]}}]}");
+
+    it_proc cp = { 0 };
+    char    source[256];
+    if (via_cp) {
+        int tel = 0;
+        setenv("POD_NAMESPACE", "logagent-ns", 1);
+        int fan = cp_start(&e, &cp, api_port, &tel, "");
+        unsetenv("POD_NAMESPACE");
+        if (fan < 0) {
+            it_stub_stop(&api);
+            env_done(&e);
+            return;
+        }
+        CHECK(it_wait_metric(tel, "logagent_cp_pods", 1, 8000));
+        snprintf(source, sizeof(source),
+                 "    source: control_plane\n"
+                 "    control_plane:\n"
+                 "      endpoint: \"127.0.0.1:%d\"\n",
+                 fan);
+    } else {
+        char token[PATH_MAX];
+        write_token(&e, token, sizeof(token));
+        snprintf(source, sizeof(source),
+                 "    plaintext: true\n"
+                 "    endpoint: \"127.0.0.1:%d\"\n"
+                 "    token_file: \"%s\"\n",
+                 api_port, token);
+    }
+
+    char *init = it_make_container_dir(e.root, "prod", "web-0", UID_A, "init", "0.log");
+    write_lines(init, 2, "the init container ran");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  max_open_files: 1\n"
+               "  scan_interval: 200ms\n"
+               "  rotated_linger: 100ms\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    startup_grace: 2s\n"
+               "%s"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               source, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    CHECK(expect_lines(&e, 2, 8000));
+    CHECK(it_wait_metric_below(e.port, "logagent_files_open", 1, 8000));
+
+    char *web = it_make_container_dir(e.root, "prod", "web-0", UID_A, "web", "0.log");
+    write_lines(web, 2, "the pod runs on");
+    CHECK(expect_lines(&e, 4, 8000));
+    finished_gives_back(&e, 4);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    if (via_cp)
+        it_kill(&cp);
+    it_stub_stop(&api);
+    free(init);
+    free(web);
+    env_done(&e);
+}
+
+static void scenario_an_init_container_gives_its_slot_back(void)
+{
+    init_container_gives_its_slot_back(false);
+}
+
+static void scenario_cp_an_init_container_gives_its_slot_back(void)
+{
+    init_container_gives_its_slot_back(true);
+}
+
 /* A container's files are read in the order it wrote them, and at the file
  * limit that is also the order they are opened in: the earliest with
  * something owed is given the place there is. The order a directory lists
@@ -13237,9 +13341,6 @@ static void scenario_k8s_ended_pods_leave_room_for_live_ones(void)
     free(log);
     env_done(&e);
 }
-
-static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
-                    const char *cp_extra);
 
 /* The same through a control plane, which keeps the ended pods -- an agent
  * that was down while one ran and ended learns of it from nobody else -- and
@@ -28214,6 +28315,10 @@ int main(int argc, char **argv)
     test_run("an earlier instance gives its slot back",
              scenario_an_earlier_instance_gives_its_slot_back);
     test_run("an ended pod gives its slot back", scenario_an_ended_pod_gives_its_slot_back);
+    test_run("an init container gives its slot back",
+             scenario_an_init_container_gives_its_slot_back);
+    test_run("cp: an init container gives its slot back",
+             scenario_cp_an_init_container_gives_its_slot_back);
     test_run("the limit opens a container's files in order",
              scenario_the_limit_opens_a_containers_files_in_order);
     test_run("start at end holds for files opened later",

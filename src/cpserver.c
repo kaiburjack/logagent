@@ -122,11 +122,28 @@ static bool emit_pod(buf *b, const pod_entry *e, const char *type)
     if (!put_blob(b, "annotations", e->annotations, e->ann_count))
         return false;
     TRY(buf_puts(b, "}"));
-    /* Whether it has ended, which is the one thing in its status an agent
-     * goes by: see podcache_put. */
-    if (e->ended)
-        TRY(buf_printf(b, ",\"status\":{\"phase\":\"%s\"}",
-                       e->ended == POD_FAILED ? "Failed" : "Succeeded"));
+    /* What an agent goes by in its status: whether it has ended, and which of
+     * its containers have terminated -- see podcache_put. */
+    if (e->ended || e->done_count) {
+        TRY(buf_puts(b, ",\"status\":{"));
+        if (e->ended)
+            TRY(buf_printf(b, "\"phase\":\"%s\"%s",
+                           e->ended == POD_FAILED ? "Failed" : "Succeeded",
+                           e->done_count ? "," : ""));
+        if (e->done_count) {
+            TRY(buf_puts(b, "\"containerStatuses\":["));
+            const char *p    = e->done;
+            uint32_t    left = e->done_count;
+            const char *k, *v;
+            for (bool first = true; podcache_blob_next(&p, &left, &k, &v); first = false) {
+                TRY(buf_puts(b, first ? "{\"name\":\"" : ",{\"name\":\""));
+                TRY(buf_append_json_escaped(b, k, strlen(k)));
+                TRY(buf_puts(b, "\",\"state\":{\"terminated\":{}}}"));
+            }
+            TRY(buf_puts(b, "]"));
+        }
+        TRY(buf_puts(b, "}"));
+    }
 
     TRY(buf_puts(b, "}}\n"));
     return true;

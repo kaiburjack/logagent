@@ -364,8 +364,9 @@ somebody deletes it, which can be days, and a node that runs many Jobs can hold
 more of those than of running pods. A cache at `max_pods` gives up an ended pod
 for one that has not ended, so the pods that can still write are the ones whose
 labels are known; the pod given up is let go as a deleted pod is, kept by its
-UID while its files are read. A control plane says which pods have ended, so
-its agents make the same choice, and tells them when it gave one up itself.
+UID while its files are read. A control plane says which pods have ended and
+which containers have terminated, so its agents make the same choices, and
+tells them when it gave a pod up itself.
 
 Room is counted wherever it ran out: `logagent_k8s_pods_refused_total` for the
 pods the cache had no room for, whose lines go without their labels, and
@@ -406,14 +407,15 @@ The cost of waiting is one descriptor and one inotify watch per rotated file,
 for that long after it goes quiet.
 
 A file nothing will write to again is let go of the same way: an instance's
-`N.log` once its container has a later one, and every file of a pod that has
-ended (`Succeeded` or `Failed`). Read to its end, its records acknowledged and
-quiet for `input.rotated_linger`, it is closed, and the scans that find it
-again, or a restart, leave it closed. The kubelet keeps such files for as long
-as the pod stays -- a finished Job's for days -- and held open they would take
-places of `input.max_open_files` that the node's running containers need.
-Should one grow after all, the next scan finds it longer than where it was
-read to, and reads the rest.
+`N.log` once its container has a later one or its status says it has terminated
+-- an init container that has run -- and every file of a pod that has ended
+(`Succeeded` or `Failed`). Read to its end, its records acknowledged and quiet
+for `input.rotated_linger`, it is closed, and the scans that find it again, or a
+restart, leave it closed. The kubelet keeps such files for as long as the pod
+stays -- a finished Job's for days -- and held open they would take places of
+`input.max_open_files` that the node's running containers need. Should one grow
+after all, the next scan finds it longer than where it was read to, and reads
+the rest.
 
 A container's files are read one after another, in the order they were
 written: each instance's `N.log` (`N` is its restart count) after the instance
