@@ -1402,6 +1402,7 @@ typedef struct {
     bool     overflow; /* more arrived than there was room for */
     size_t   seen;     /* bytes of DATA, including the five-byte prefix */
     bool     answered;
+    bool     bad_frame; /* it_stub_grpc_bad_frame: the call is answered with one */
     /* The request headers, in the same "Name: value" shape the HTTP stub
      * captures, so it_stub_last_header() reads either mode. HPACK means they
      * arrive decoded one at a time rather than as a block to save whole. */
@@ -1569,6 +1570,11 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     /* Held: the call is never answered, and the serving loop pings. */
     if (stub_read_count(gc->s, "pingms"))
         return;
+    /* Or the serving loop breaks the protocol instead. */
+    if (stub_read_count(gc->s, "badframe")) {
+        gc->bad_frame = true;
+        return;
+    }
 
     int  http = stub_read_status(gc->s);
     int  code = 0;
@@ -1825,6 +1831,21 @@ static void stub_serve_grpc(it_stub *s, int fd, char *body, size_t bodycap)
 
         if (!nghttp2_session_want_read(sess) && !nghttp2_session_want_write(sess))
             break;
+
+        if (gc.bad_frame) {
+            /* WINDOW_UPDATE on stream 0 with an increment of 0: length 4,
+             * type 8, no flags. A connection error, which the client ends
+             * the session for; then whatever it sends is read and thrown
+             * away, the connection open, until it hangs up. */
+            static const uint8_t frame[13] = { 0, 0, 4, 8 };
+            if (write(fd, frame, sizeof(frame)) != (ssize_t)sizeof(frame))
+                break;
+            struct pollfd pfd = { .fd = fd, .events = POLLIN };
+            uint8_t       drain[8192];
+            while (poll(&pfd, 1, 30000) > 0 && read(fd, drain, sizeof(drain)) > 0) {
+            }
+            break;
+        }
 
         if (gc.hang_up) {
             /* The answer is out. A FIN, and what the client still sends is
@@ -2876,6 +2897,7 @@ static const struct {
     { "grpcpad", MODE(IT_STUB_GRPC) },
     { "grpclong", MODE(IT_STUB_GRPC) },
     { "pingms", MODE(IT_STUB_GRPC) },
+    { "badframe", MODE(IT_STUB_GRPC) },
     { "grpcearly", MODE(IT_STUB_GRPC) },
     { "ttl", MODE(IT_STUB_METADATA) },
     { "tokenpad", MODE(IT_STUB_METADATA) },
@@ -3143,6 +3165,12 @@ void it_stub_grpc_reset_stream(it_stub *s, bool yes)
 {
     stub_reads(s, "rst");
     stub_write_file(s, "rst", yes ? "1" : "0");
+}
+
+void it_stub_grpc_bad_frame(it_stub *s, bool yes)
+{
+    stub_reads(s, "badframe");
+    stub_write_u64(s, "badframe", yes ? 1 : 0);
 }
 
 void it_stub_grpc_hold_pinging(it_stub *s, int every_ms)

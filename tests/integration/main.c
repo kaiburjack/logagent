@@ -28414,6 +28414,41 @@ out:
     env_done(&e);
 }
 
+/* A server that breaks the protocol under a call: the client ends the
+ * session with a GOAWAY of its own, and after it the session reads and
+ * writes nothing -- the call fails then, saying what the server did, not at
+ * its deadline seconds later with the connection still open. */
+static void scenario_grpc_a_session_ended_under_a_call_fails_it(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    it_stub_grpc_bad_frame(&g.stub, true);
+    char        msg[64];
+    size_t      n   = grpc_test_message(msg, sizeof(msg), "broken under");
+    grpc_result res = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
+    /* Well inside the six-second deadline. */
+    CHECK(grpc_pump(g.loop, g.gc, &res, 2000));
+    CHECK(!res.ok);
+    CHECK(strstr(res.error, "PROTOCOL_ERROR") != nullptr);
+
+    it_stub_grpc_bad_frame(&g.stub, false);
+    it_stub_grpc_reply(&g.stub, 0, nullptr, 0);
+    grpc_result again = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &again));
+    CHECK(grpc_pump(g.loop, g.gc, &again, 8000));
+    CHECK(again.ok);
+    CHECK_U64(again.code, GRPC_OK);
+
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
 /* A server that reads the request and answers nothing. The request deadline is
  * the only thing that ends this, and h2_tick is what enforces it. */
 static void scenario_grpc_times_out(void)
@@ -29313,6 +29348,8 @@ int main(int argc, char **argv)
     test_run("grpc RetryInfo is a delay", scenario_grpc_retry_info_is_a_delay);
     test_run("grpc pushback is capped", scenario_grpc_pushback_is_capped);
     test_run("grpc refused stream is survived", scenario_grpc_refused_stream_is_survived);
+    test_run("grpc: a session ended under a call fails it",
+             scenario_grpc_a_session_ended_under_a_call_fails_it);
     test_run("grpc times out", scenario_grpc_times_out);
     test_run("grpc large body", scenario_grpc_large_body);
     test_run("grpc verdict survives a crowded header block",

@@ -427,6 +427,11 @@ void it_stub_grpc_reset_stream(it_stub *s, bool yes);
  * connection lively and says nothing about the call. Zero answers again. */
 void it_stub_grpc_hold_pinging(it_stub *s, int every_ms);
 
+/* gRPC mode: takes the call whole and, instead of an answer, sends a frame
+ * the protocol forbids -- a WINDOW_UPDATE of nothing for the connection --
+ * then holds the connection open, reading, until the client hangs up. */
+void it_stub_grpc_bad_frame(it_stub *s, bool yes);
+
 /* Changes what the stub says to *subsequent* requests. A request already
  * being held by IT_STUB_HANG stays held. */
 void it_stub_respond(it_stub *s, int status);

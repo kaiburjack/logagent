@@ -574,6 +574,22 @@ static bool pump_recv(h2_client *hc, uint32_t seq)
     }
 }
 
+/* Both ways, then whether the session is over: one the server broke the
+ * protocol on, nghttp2 ends with a GOAWAY of its own and then neither reads
+ * nor writes, and the call on it will never be answered -- failed now, not
+ * at its deadline. */
+static void pump(h2_client *hc, uint32_t seq)
+{
+    if (!pump_recv(hc, seq) || !pump_send(hc, seq) || hc->seq != seq || !hc->sess)
+        return;
+    if (nghttp2_session_want_read(hc->sess) || nghttp2_session_want_write(hc->sess))
+        return;
+    if (hc->phase == HP_ACTIVE)
+        finish_error(hc, "http/2: the session ended with the call on it");
+    else
+        h2_disconnect(hc);
+}
+
 static bool submit(h2_client *hc)
 {
     nghttp2_nv nva[H2_MAX_REQ_HEADERS];
@@ -628,9 +644,7 @@ static void on_conn_event(void *ud)
     if (hc->phase == HP_CONNECTING && !submit(hc))
         return;
 
-    if (!pump_recv(hc, seq))
-        return;
-    (void)pump_send(hc, seq);
+    pump(hc, seq);
 }
 
 /* A GOAWAY first, so the server reads the end as one rather than as a lost
@@ -846,9 +860,7 @@ bool h2_request(h2_client *hc, const h2_header *headers, uint32_t nh, const h2_s
         hc->phase = HP_ACTIVE;
         if (!submit(hc))
             return true; /* done() has already fired with the failure */
-        uint32_t seq = hc->seq;
-        if (pump_recv(hc, seq))
-            (void)pump_send(hc, seq);
+        pump(hc, hc->seq);
         return true;
     }
 
