@@ -41,7 +41,16 @@
 
 typedef struct cpstore cpstore;
 
+/* Which document a store holds. Two stores counting into one series would be
+ * neither's count, so each has its own, and its own name in the log. */
+typedef enum {
+    CPSTORE_OVERRIDES,    /* control_plane.overrides: read, and written by saves */
+    CPSTORE_AGENT_CONFIG, /* control_plane.agent_config: read only */
+} cpstore_document;
+
 typedef struct {
+    cpstore_document document;
+
     /* Which object. The namespace is normally $POD_NAMESPACE: a control plane
      * that could write a ConfigMap in another namespace would be a much
      * larger grant than this needs. */

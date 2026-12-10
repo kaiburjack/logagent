@@ -1781,6 +1781,7 @@ static int run_control_plane(agent *a)
                  "Set it from the Downward API.");
     } else {
         cpstore_config ocfg = {
+            .document   = CPSTORE_OVERRIDES,
             .namespace_ = ns,
             .name       = a->cfg->control_plane.overrides.configmap,
             .key        = a->cfg->control_plane.overrides.key,
@@ -1801,6 +1802,7 @@ static int run_control_plane(agent *a)
     if (ns && *ns && a->cfg->control_plane.agent_config.configmap &&
         *a->cfg->control_plane.agent_config.configmap) {
         cpstore_config acfg = {
+            .document   = CPSTORE_AGENT_CONFIG,
             .namespace_ = ns,
             .name       = a->cfg->control_plane.agent_config.configmap,
             .key        = a->cfg->control_plane.agent_config.key,

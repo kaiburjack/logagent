@@ -4744,8 +4744,8 @@
     },
     {
       "type": "timeseries",
-      "title": "Override store",
-      "description": "Reads and writes against the ConfigMap. Reads are a poll and are meant to be steady; writes only happen when somebody saves.\n\nA conflict is two operators saving at once: the second is refused and told, rather than silently overwriting the first.\n\n_Control-plane deployment._",
+      "title": "ConfigMap stores",
+      "description": "Reads and writes against the override ConfigMap, and reads of the agents' ConfigMap, which is never written. Reads are a poll and are meant to be steady; writes only happen when somebody saves.\n\nA conflict is two operators saving at once: the second is refused and told, rather than silently overwriting the first.\n\nThe page checks sink names against the agents' ConfigMap. While it cannot be read, the control plane goes on with what it read last.\n\n_Control-plane deployment._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -4764,7 +4764,7 @@
             "uid": "prometheus"
           },
           "expr": "sum(rate(logagent_cp_override_reads_total[$__rate_interval]))",
-          "legendFormat": "reads"
+          "legendFormat": "override reads"
         },
         {
           "refId": "B",
@@ -4773,7 +4773,7 @@
             "uid": "prometheus"
           },
           "expr": "sum(rate(logagent_cp_override_writes_total[$__rate_interval]))",
-          "legendFormat": "writes"
+          "legendFormat": "override writes"
         },
         {
           "refId": "C",
@@ -4782,7 +4782,7 @@
             "uid": "prometheus"
           },
           "expr": "sum(rate(logagent_cp_override_conflicts_total[$__rate_interval]))",
-          "legendFormat": "conflicts"
+          "legendFormat": "override conflicts"
         },
         {
           "refId": "D",
@@ -4791,7 +4791,25 @@
             "uid": "prometheus"
           },
           "expr": "sum(rate(logagent_cp_override_errors_total[$__rate_interval]))",
-          "legendFormat": "errors"
+          "legendFormat": "override errors"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_cp_agent_config_reads_total[$__rate_interval]))",
+          "legendFormat": "agent config reads"
+        },
+        {
+          "refId": "F",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(logagent_cp_agent_config_errors_total[$__rate_interval]))",
+          "legendFormat": "agent config errors"
         }
       ],
       "fieldConfig": {

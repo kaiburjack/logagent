@@ -18184,6 +18184,58 @@ out:
     env_done(&e);
 }
 
+/* A control plane reads two ConfigMaps, the overrides and the agents'
+ * configuration, and counts each as itself. Counted into one series, the
+ * override store's reads and errors were the agents' ConfigMap's as well, and
+ * its generation was whichever of the two had changed last. The stub answers
+ * for both with one ConfigMap: each is read once here, and has changed once. */
+static void scenario_cp_counts_each_configmap_as_itself(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, CP_POD_LIST("checkout"));
+    it_stub_set_configmap(&api, "overrides: []\n");
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel,
+                           "  overrides:\n"
+                           "    configmap: logagent-overrides\n"
+                           "    key: overrides.yaml\n"
+                           "    poll: 5m\n"
+                           "  agent_config:\n"
+                           "    configmap: logagent\n"
+                           "    key: overrides.yaml\n"
+                           "    poll: 1h\n");
+    unsetenv("POD_NAMESPACE");
+    if (fan < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+
+    CHECK(it_wait_metric(tel, "logagent_cp_override_reads_total", 1, 8000));
+    CHECK(it_wait_metric(tel, "logagent_cp_agent_config_reads_total", 1, 8000));
+    CHECK_U64(metric_now(tel, "logagent_cp_override_reads_total"), 1);
+    CHECK_U64(metric_now(tel, "logagent_cp_override_generation"), 1);
+    CHECK_U64(metric_now(tel, "logagent_cp_agent_config_generation"), 1);
+    /* Nothing writes the agents' ConfigMap, so nothing counts writes to it. */
+    unsigned long long none = 0;
+    CHECK(!it_metric(tel, "logagent_cp_agent_config_writes_total", &none));
+
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
 /* The agent for the two below: "alt" is where a rule from the control plane
  * sends a pod's lines and "out" is where the configured catch-all sends the
  * rest. "front", when it is there, is a sink nothing routes to, first in the
@@ -28011,6 +28063,7 @@ int main(int argc, char **argv)
     test_run("cp: an older document does not roll an agent back",
              scenario_cp_an_older_document_does_not_roll_an_agent_back);
     test_run("cp: a deleted override stays deleted", scenario_cp_a_deleted_override_stays_deleted);
+    test_run("cp: counts each configmap as itself", scenario_cp_counts_each_configmap_as_itself);
     test_run("reload keeps an override on its sink", scenario_reload_keeps_an_override_on_its_sink);
     test_run("reload keeps a logconfig rule on its sink",
              scenario_reload_keeps_a_logconfig_rule_on_its_sink);

@@ -71,7 +71,9 @@ struct cpstore {
     bool     ready;
     char     err[256];
 
-    cpstore_state state;
+    cpstore_document document;
+    const char      *what; /* the document, as the log names it */
+    cpstore_state    state;
     uint64_t      poll_ms;
     uint64_t      next_poll_ms;
 
@@ -150,10 +152,10 @@ static void note_error(cpstore *s, const char *fmt, ...)
     va_end(ap);
     metric_inc(s->m_errors);
     if (!s->erring)
-        log_warn("overrides: %s; trying again every %llus", s->err,
+        log_warn("%s: %s; trying again every %llus", s->what, s->err,
                  (unsigned long long)(s->poll_ms / 1000));
     else
-        log_debug("overrides: %s", s->err);
+        log_debug("%s: %s", s->what, s->err);
     s->erring = true;
 }
 
@@ -161,7 +163,7 @@ static void note_error(cpstore *s, const char *fmt, ...)
 static void note_read(cpstore *s)
 {
     if (s->erring)
-        log_info("overrides: %s/%s is read again", s->ns, s->name);
+        log_info("%s: %s/%s is read again", s->what, s->ns, s->name);
     s->erring = false;
     s->err[0] = '\0';
 }
@@ -202,7 +204,7 @@ static bool adopt(cpstore *s, const char *body, size_t len)
     if (end_new && *end_new == '\0' && end_old && *end_old == '\0' && s->rv[0] && v_new < v_old) {
         /* Nothing adopted, but nothing wrong either: what we hold is newer
          * than what arrived, so a write echoing this still took. */
-        log_debug("overrides: ignoring resourceVersion %s, we hold %s", rv, s->rv);
+        log_debug("%s: ignoring resourceVersion %s, we hold %s", s->what, rv, s->rv);
         return true;
     }
 
@@ -224,12 +226,12 @@ static bool adopt(cpstore *s, const char *body, size_t len)
 
     buf_reset(&s->text);
     if (text.len && buf_append(&s->text, text.s, text.len) != 0) {
-        note_error(s, "out of memory holding the override document");
+        note_error(s, "out of memory holding the document");
         return false;
     }
     s->generation++;
     metric_set(s->m_generation, s->generation);
-    log_info("overrides: %zu byte(s) at resourceVersion %s", s->text.len, s->rv);
+    log_info("%s: %zu byte(s) at resourceVersion %s", s->what, s->text.len, s->rv);
 
     if (s->observer)
         s->observer(s->observer_ud);
@@ -241,7 +243,7 @@ static bool adopt(cpstore *s, const char *body, size_t len)
 static void take_read(cpstore *s, const http_response *r)
 {
     if (!r->ok) {
-        note_error(s, "cannot read the override ConfigMap: %s", r->error ? r->error : "no reply");
+        note_error(s, "cannot read the ConfigMap: %s", r->error ? r->error : "no reply");
         return;
     }
     if (r->status == 404) {
@@ -273,8 +275,8 @@ static void take_read(cpstore *s, const http_response *r)
         if (announce) {
             s->generation++;
             metric_set(s->m_generation, s->generation);
-            log_info("overrides: configmap %s/%s does not exist; nothing is overridden", s->ns,
-                     s->name);
+            log_info("%s: configmap %s/%s does not exist%s", s->what, s->ns, s->name,
+                     s->document == CPSTORE_OVERRIDES ? "; nothing is overridden" : "");
             if (s->observer)
                 s->observer(s->observer_ud);
         }
@@ -316,7 +318,7 @@ static void start_read(cpstore *s, uint64_t now_ms)
     s->next_poll_ms = now_ms + s->poll_ms;
     if (!http_request(s->http, "GET", s->item_path, hdrs, nh, nullptr, 0, read_done, s)) {
         s->state = CPS_IDLE;
-        note_error(s, "could not start the override read");
+        note_error(s, "could not start the read");
     }
 }
 
@@ -618,14 +620,57 @@ void cpstore_set_observer(cpstore *s, void (*fn)(void *ud), void *ud)
 
 /* ------------------------------------------------------------- lifetime -- */
 
+/* What each document is called and counted as. The agents' configuration is
+ * never written, so it has no counters for writes. */
+typedef struct {
+    const char *what;
+    const char *reads, *reads_help;
+    const char *writes, *writes_help;
+    const char *conflicts, *conflicts_help;
+    const char *errors, *errors_help;
+    const char *generation, *generation_help;
+} document_names;
+
+static const document_names DOCUMENTS[] = {
+    [CPSTORE_OVERRIDES] = {
+        "overrides",
+        "logagent_cp_override_reads_total", "Override ConfigMap reads that succeeded.",
+        "logagent_cp_override_writes_total", "Override ConfigMap writes that succeeded.",
+        "logagent_cp_override_conflicts_total",
+        "Override writes refused because somebody else wrote first.",
+        "logagent_cp_override_errors_total", "Failed override reads and writes.",
+        "logagent_cp_override_generation", "Increments each time the override document changes.",
+    },
+    [CPSTORE_AGENT_CONFIG] = {
+        "agent configuration",
+        "logagent_cp_agent_config_reads_total", "Agent ConfigMap reads that succeeded.",
+        nullptr, nullptr,
+        nullptr, nullptr,
+        "logagent_cp_agent_config_errors_total", "Failed agent ConfigMap reads.",
+        "logagent_cp_agent_config_generation",
+        "Increments each time the agents' configuration document changes.",
+    },
+};
+
+static metric *counted(const char *name, metric_kind kind, const char *help)
+{
+    return name ? metrics_series(metrics_define(name, kind, help, nullptr), nullptr) : nullptr;
+}
+
 cpstore *cpstore_new(evloop *l, const cpstore_config *cfg)
 {
+    if ((size_t)cfg->document >= _Countof(DOCUMENTS)) {
+        log_error("cpstore: no such document (%d)", (int)cfg->document);
+        return nullptr;
+    }
+    const char *what = DOCUMENTS[cfg->document].what;
     if (!cfg->namespace_ || !*cfg->namespace_) {
-        log_error("the override store needs a namespace; set $POD_NAMESPACE from the Downward API");
+        log_error("the %s store needs a namespace; set $POD_NAMESPACE from the Downward API",
+                  what);
         return nullptr;
     }
     if (!cfg->name || !*cfg->name || !cfg->key || !*cfg->key) {
-        log_error("the override store needs a ConfigMap name and key");
+        log_error("the %s store needs a ConfigMap name and key", what);
         return nullptr;
     }
 
@@ -634,6 +679,8 @@ cpstore *cpstore_new(evloop *l, const cpstore_config *cfg)
         return nullptr;
 
     s->loop      = l;
+    s->document  = cfg->document;
+    s->what      = what;
     s->insecure  = cfg->insecure;
     s->plaintext = cfg->plaintext;
     s->poll_ms   = cfg->poll_ms ? cfg->poll_ms : 5000;
@@ -704,23 +751,14 @@ cpstore *cpstore_new(evloop *l, const cpstore_config *cfg)
     if (!(s->http = http_new(l, &hcfg)))
         goto fail;
 
-    s->m_reads = metrics_series(
-        metrics_define("logagent_cp_override_reads_total", METRIC_COUNTER,
-                       "Override ConfigMap reads that succeeded.", nullptr), nullptr);
-    s->m_writes = metrics_series(
-        metrics_define("logagent_cp_override_writes_total", METRIC_COUNTER,
-                       "Override ConfigMap writes that succeeded.", nullptr), nullptr);
-    s->m_conflicts = metrics_series(
-        metrics_define("logagent_cp_override_conflicts_total", METRIC_COUNTER,
-                       "Override writes refused because somebody else wrote first.", nullptr), nullptr);
-    s->m_errors = metrics_series(
-        metrics_define("logagent_cp_override_errors_total", METRIC_COUNTER,
-                       "Failed override reads and writes.", nullptr), nullptr);
-    s->m_generation = metrics_series(
-        metrics_define("logagent_cp_override_generation", METRIC_GAUGE,
-                       "Increments each time the override document changes.", nullptr), nullptr);
+    const document_names *d = &DOCUMENTS[cfg->document];
+    s->m_reads      = counted(d->reads, METRIC_COUNTER, d->reads_help);
+    s->m_writes     = counted(d->writes, METRIC_COUNTER, d->writes_help);
+    s->m_conflicts  = counted(d->conflicts, METRIC_COUNTER, d->conflicts_help);
+    s->m_errors     = counted(d->errors, METRIC_COUNTER, d->errors_help);
+    s->m_generation = counted(d->generation, METRIC_GAUGE, d->generation_help);
 
-    log_info("overrides: %s/%s key %s via %s://%s:%u", s->ns, s->name, s->key,
+    log_info("%s: %s/%s key %s via %s://%s:%u", s->what, s->ns, s->name, s->key,
              s->plaintext ? "http" : "https", s->host, (unsigned)s->port);
     return s;
 
