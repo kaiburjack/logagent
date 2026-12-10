@@ -460,6 +460,70 @@ static void test_policy_follows_symlinks_out(void)
     CHECK(system(cmd) == 0);
 }
 
+/* An item with a path of its own in a Secret: kubelet names es/password
+ * through es -> ..data/es, and every update replaces what that leads to. A
+ * rule on es is a rule on the directory of the moment, gone at the next
+ * update; the rule is on the mount. */
+static void test_policy_on_the_mount_for_a_nested_item(void)
+{
+    char root[] = "/tmp/logagent-test-sandbox-XXXXXX";
+    CHECK(mkdtemp(root) != nullptr);
+    char path[PATH_MAX], target[PATH_MAX], got[PATH_MAX];
+
+    snprintf(path, sizeof(path), "%s/mount/..2026_12_06/es/sub", root);
+    char cmd[PATH_MAX + 16];
+    snprintf(cmd, sizeof(cmd), "mkdir -p %s", path);
+    CHECK(system(cmd) == 0);
+    snprintf(path, sizeof(path), "%s/mount/..2026_12_06/es/password", root);
+    CHECK(write_file(path, "p\n") == 0);
+    snprintf(path, sizeof(path), "%s/mount/..2026_12_06/es/sub/key", root);
+    CHECK(write_file(path, "k\n") == 0);
+    snprintf(path, sizeof(path), "%s/mount/..data", root);
+    CHECK(symlink("..2026_12_06", path) == 0);
+    snprintf(path, sizeof(path), "%s/mount/es", root);
+    CHECK(symlink("..data/es", path) == 0);
+
+    snprintf(target, sizeof(target), "%s/mount", root);
+    snprintf(path, sizeof(path), "%s/mount/es/password", root);
+    CHECK(sandbox_lasting_dir(path, got));
+    CHECK_STR(got, target);
+    snprintf(path, sizeof(path), "%s/mount/es/sub/key", root);
+    CHECK(sandbox_lasting_dir(path, got));
+    CHECK_STR(got, target);
+
+    sandbox_policy p = { 0 };
+    snprintf(path, sizeof(path), "%s/mount/es/password", root);
+    sandbox_policy_add_file(&p, path);
+    snprintf(path, sizeof(path), "%s/mount/es/sub/key", root);
+    sandbox_policy_add_file(&p, path);
+    CHECK_U64(p.count, 1);
+    CHECK_U64((uint64_t)rule_for(&p, target), SANDBOX_READ);
+    CHECK(!p.overflow);
+    sandbox_policy_free(&p);
+
+    /* A file named in the mount itself, and links that are not the
+     * writer's -- a way up, an alias -- are taken as they are. */
+    snprintf(path, sizeof(path), "%s/mount/token", root);
+    CHECK(sandbox_lasting_dir(path, got));
+    CHECK_STR(got, target);
+    snprintf(path, sizeof(path), "%s/alias", root);
+    CHECK(symlink(".", path) == 0);
+    snprintf(path, sizeof(path), "%s/alias/mount/es/password", root);
+    snprintf(target, sizeof(target), "%s/alias/mount", root);
+    CHECK(sandbox_lasting_dir(path, got));
+    CHECK_STR(got, target);
+    snprintf(path, sizeof(path), "%s/up", root);
+    CHECK(symlink("..", path) == 0);
+    const char *base = strrchr(root, '/') + 1;
+    snprintf(path, sizeof(path), "%s/up/%s/mount/es/password", root, base);
+    snprintf(target, sizeof(target), "%s/up/%s/mount", root, base);
+    CHECK(sandbox_lasting_dir(path, got));
+    CHECK_STR(got, target);
+
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", root);
+    CHECK(system(cmd) == 0);
+}
+
 /* ---------------------------------------------------------------- in force -- */
 
 /* What the child found wrong, one line each, read by the parent, and then
@@ -697,6 +761,7 @@ void suite_sandbox(void)
     test_run("security_needs_a_restart", test_security_needs_a_restart);
     test_run("policy_merges_and_resolves", test_policy_merges_and_resolves);
     test_run("policy_follows_symlinks_out", test_policy_follows_symlinks_out);
+    test_run("policy_on_the_mount_for_a_nested_item", test_policy_on_the_mount_for_a_nested_item);
     test_run("policy_covers", test_policy_covers);
     test_run("in_force", test_in_force);
 }

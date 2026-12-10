@@ -7,12 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/prctl.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
 #endif
 
@@ -107,6 +107,46 @@ void sandbox_policy_add(sandbox_policy *p, const char *path, uint32_t access, bo
     p->rules[p->count++] = (sandbox_rule){ .path = copy, .access = access, .required = required };
 }
 
+/* Whether a symlink's text names one of the names kubelet's atomic writer
+ * keeps beside a Secret's or ConfigMap's items: "..data", or the timestamped
+ * directory it leads to. Not "..", which is a way up. */
+static bool kubelet_link(const char *text)
+{
+    return text[0] == '.' && text[1] == '.' && text[2] != '\0' && text[2] != '/';
+}
+
+bool sandbox_lasting_dir(const char *file, char out[PATH_MAX])
+{
+    char abs[PATH_MAX];
+    if (!file || !*file || !absolute(file, abs))
+        return false;
+    parent_of(abs, out);
+    /* From the root down, the first directory that is one of the writer's
+     * links: an item with a path of its own, es/password, is named through
+     * es -> ..data/es, and what that leads to is replaced on every update.
+     * The directory the link is in is the mount, which stays. */
+    char prefix[PATH_MAX];
+    for (size_t i = 1; out[i - 1] != '\0'; i++) {
+        if (out[i] != '/' && out[i] != '\0')
+            continue;
+        memcpy(prefix, out, i);
+        prefix[i] = '\0';
+        struct stat st;
+        if (lstat(prefix, &st) != 0 || !S_ISLNK(st.st_mode))
+            continue;
+        char    text[PATH_MAX];
+        ssize_t n = readlink(prefix, text, sizeof(text) - 1);
+        if (n <= 0)
+            continue;
+        text[n] = '\0';
+        if (kubelet_link(text)) {
+            parent_of(prefix, out);
+            break;
+        }
+    }
+    return true;
+}
+
 /* Read access to `file` by way of its directory -- or to the file alone when
  * that directory is the root, which would otherwise grant everything. */
 static void add_read_via(sandbox_policy *p, const char *file, const char *dir)
@@ -119,11 +159,10 @@ void sandbox_policy_add_file(sandbox_policy *p, const char *file)
     if (!file || !*file)
         return;
     char abs[PATH_MAX], dir[PATH_MAX];
-    if (!absolute(file, abs)) {
+    if (!absolute(file, abs) || !sandbox_lasting_dir(abs, dir)) {
         p->overflow = true;
         return;
     }
-    parent_of(abs, dir);
     add_read_via(p, abs, dir);
 
     /* Where the name leads now, when that is outside the directory: a CA

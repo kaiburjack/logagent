@@ -30,6 +30,7 @@
 #ifndef LOGAGENT_SANDBOX_H
 #define LOGAGENT_SANDBOX_H
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -62,10 +63,18 @@ typedef struct {
  * path is taken from the working directory. */
 void sandbox_policy_add(sandbox_policy *p, const char *path, uint32_t access, bool required);
 
-/* Adds what reading `file` again at any later time needs. A mounted Secret or
- * ConfigMap replaces its files by swapping a symlink to a new directory beside
- * them, so the rule is on the directory the file is named in, and also on the
- * one its current target is in when that is somewhere else. */
+/* The directory reading `file` again at any later time goes through that
+ * outlasts a mounted Secret's or ConfigMap's updates. Kubelet replaces their
+ * files by swapping a "..data" symlink to a new directory beside them, so
+ * this is the directory the file is named in -- or, for an item with a path
+ * of its own (es/password, named through es -> ..data/es), the mount the
+ * link is in. A relative path is taken from the working directory; false if
+ * it does not fit. */
+bool sandbox_lasting_dir(const char *file, char out[PATH_MAX]);
+
+/* Adds what reading `file` again at any later time needs: a rule on its
+ * lasting directory, and also on the one its current target is in when that
+ * is somewhere else. */
 void sandbox_policy_add_file(sandbox_policy *p, const char *file);
 
 /* The policy the effective configuration needs: the agent's, or the control

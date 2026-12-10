@@ -3561,8 +3561,10 @@ a series nothing ever writes to.
 
 `SIGHUP` reloads the file. So does changing it: the agent watches the *directory* holding it,
 because Kubernetes publishes a new ConfigMap by swapping a `..data` symlink rather than
-modifying the file in place, and a watch on the file itself would never fire. Events are
-debounced by 500 ms so the file is never read mid-swap.
+modifying the file in place, and a watch on the file itself would never fire. A file at a path
+of its own within the ConfigMap (`items: [{ key: config.yaml, path: agent/config.yaml }]`) is
+named through a directory that every update replaces, so there the watch is on the mount. Events
+are debounced by 500 ms so the file is never read mid-swap.
 
 A reload is all-or-nothing. The new file is parsed and validated into a completely separate
 object first; if anything is wrong the running configuration is untouched and the error names
@@ -3695,7 +3697,9 @@ handled, so whatever no rule grants is refused, whatever the process's uid:
 | read | `/etc/resolv.conf`, `/etc/hosts`, `/etc/services`, `/etc/nsswitch.conf`, `/etc/host.conf`, `/etc/gai.conf` | name resolution reads them again on lookups |
 
 A rule on a file's directory also covers where the file's symlink leads, when that is somewhere
-else: the directory of the target gets the same rule. "Write" is writing, truncating, creating
+else: the directory of the target gets the same rule. A file at a path of its own within a
+Secret or ConfigMap (`es/password`) is named through a directory that every update replaces, so
+its rule is on the mount instead. "Write" is writing, truncating, creating
 and deleting regular files, and renaming them within the directory. Nothing is ever granted to
 execute, to make a directory, a link, a device, a fifo or a socket, to remove a directory, to
 rename between directories, or to issue device ioctls. A path that does not exist gets no rule,

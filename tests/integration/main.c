@@ -12732,6 +12732,106 @@ static void scenario_reload_on_configmap_swap(void)
     env_done(&e);
 }
 
+/* One ConfigMap version: `dir`/..`ts`/agent/config.yaml, routing everything
+ * to the scenario's file or dropping it. */
+static void configmap_version(const env *e, const char *dir, const char *ts, bool drop)
+{
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/..%s/agent", dir, ts);
+    CHECK(it_mkdirs(path) == 0);
+    snprintf(path, sizeof(path), "%s/..%s/agent/config.yaml", dir, ts);
+    char body[PATH_MAX + 512];
+    snprintf(body, sizeof(body),
+             "input:\n"
+             "  start_position: beginning\n"
+             "sinks:\n"
+             "  - { name: a, type: stdout, path: \"%s\" }\n"
+             "routes:\n"
+             "  - { match: {}, %s }\n",
+             e->out, drop ? "action: drop" : "sinks: [a]");
+    it_append(path, body, strlen(body));
+}
+
+/* Kubelet's update of a ConfigMap: the new version's directory, a new
+ * ..data renamed over the old, and the old directory removed. */
+static void configmap_swap(const char *dir, const char *from, const char *to)
+{
+    char link[PATH_MAX], data[PATH_MAX], target[64], old[PATH_MAX];
+    snprintf(link, sizeof(link), "%s/..data_tmp", dir);
+    snprintf(data, sizeof(data), "%s/..data", dir);
+    snprintf(target, sizeof(target), "..%s", to);
+    CHECK(symlink(target, link) == 0);
+    CHECK(rename(link, data) == 0);
+    snprintf(old, sizeof(old), "%s/..%s", dir, from);
+    it_rmtree(old);
+}
+
+/* The configuration at a path of its own within the ConfigMap, as an
+ * `items: [{ key: config.yaml, path: agent/config.yaml }]` mounts it: named
+ * through agent -> ..data/agent, which every update replaces. The watch and
+ * the sandbox's rule are on the mount, where the swap happens; on the
+ * directory of the moment, the first update would be read from where the
+ * sandbox no longer lets the agent read, and the second would not be seen
+ * at all. Outside the scenario's root, which the sandbox lets the agent
+ * read for its positions. */
+static void scenario_reload_on_a_nested_configmap_item(void)
+{
+    env e;
+    env_init(&e);
+    char *home = it_tmpdir();
+    CHECK(home != nullptr);
+    if (!home) {
+        env_done(&e);
+        return;
+    }
+    char cm[PATH_MAX], path[PATH_MAX];
+    snprintf(cm, sizeof(cm), "%s/cm", home);
+    CHECK(it_mkdirs(cm) == 0);
+    configmap_version(&e, cm, "ts1", false);
+    snprintf(path, sizeof(path), "%s/..data", cm);
+    CHECK(symlink("..ts1", path) == 0);
+    snprintf(path, sizeof(path), "%s/agent", cm);
+    CHECK(symlink("..data/agent", path) == 0);
+    snprintf(e.config, sizeof(e.config), "%s/agent/config.yaml", cm);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_start_config(&e);
+    write_lines(log, 1, "version one");
+    CHECK(expect_lines(&e, 1, 6000));
+
+    /* The second version drops everything... */
+    configmap_version(&e, cm, "ts2", true);
+    configmap_swap(cm, "ts1", "ts2");
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
+    write_lines(log, 1, "version two");
+    it_wait_settled(e.out, 600, 3000);
+
+    /* ...and the third sends it again. */
+    configmap_version(&e, cm, "ts3", false);
+    configmap_swap(cm, "ts2", "ts3");
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 2, 8000));
+    write_lines(log, 1, "version three");
+    CHECK(expect_lines(&e, 2, 6000));
+
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 2);
+    CHECK(has_message(&l, "version one"));
+    CHECK(!has_message(&l, "version two"));
+    CHECK(has_message(&l, "version three"));
+    it_free_lines(&l);
+
+    env_stop(&e);
+    char *said = it_read_file(e.errlog);
+    CHECK(said && !strstr(said, "Permission denied"));
+    free(said);
+    it_rmtree(home);
+    free(home);
+    free(log);
+    env_done(&e);
+}
+
+#define DEFAULT_CONFIG_DIR "/etc/logagent"
+
 /* ----------------------------------------------------------- shutdown -- */
 
 /* A network sink holding a batch when SIGTERM arrives has to be given the
@@ -28781,6 +28881,7 @@ int main(int argc, char **argv)
     test_run("reload refuses a restart-only setting",
              scenario_reload_refuses_restart_only_setting);
     test_run("reload on a configmap swap", scenario_reload_on_configmap_swap);
+    test_run("reload on a nested configmap item", scenario_reload_on_a_nested_configmap_item);
     test_run("shutdown drains a network sink", scenario_shutdown_drains_a_network_sink);
     test_run("SIGINT stops cleanly", scenario_sigint_stops_cleanly);
     test_run("cri keeps file order", scenario_cri_unordered_timestamps);

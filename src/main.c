@@ -540,7 +540,9 @@ static void on_config_event(void *ud, uint32_t events)
 /* Watches the *directory* holding the configuration file, not the file itself.
  * Kubernetes updates a mounted ConfigMap by writing a new directory and moving
  * the "..data" symlink over, so the file we opened is never modified in place
- * and a watch on it would never fire. */
+ * and a watch on it would never fire. A file nested in the ConfigMap is named
+ * through a directory that is itself replaced, so the watch is on the mount,
+ * where the swap happens (sandbox_lasting_dir). */
 static void setup_config_watch(agent *a)
 {
     a->cfg_ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -549,11 +551,16 @@ static void setup_config_watch(agent *a)
         return;
     }
 
-    char dir_copy[PATH_MAX];
+    char dir[PATH_MAX];
     char name_copy[PATH_MAX];
-    str_copy(dir_copy, sizeof(dir_copy), a->config_path);
+    if (!sandbox_lasting_dir(a->config_path, dir)) {
+        log_warn("config: %s is too long a path to watch, reload only on SIGHUP",
+                 a->config_path);
+        close(a->cfg_ifd);
+        a->cfg_ifd = -1;
+        return;
+    }
     str_copy(name_copy, sizeof(name_copy), a->config_path);
-    const char *dir = dirname(dir_copy);
     str_copy(a->config_name, sizeof(a->config_name), basename(name_copy));
 
     int wd = inotify_add_watch(a->cfg_ifd, dir,
