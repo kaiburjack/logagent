@@ -290,6 +290,7 @@ void sink_put_down(sink *s, record *const *recs, uint32_t n, const char *where)
     put_down_told(s, &t, where);
     if (t.abandoned)
         log_warn("sink %s: abandoning %u record(s) that were %s", s->name, t.abandoned, where);
+    sink_dropped(s, SINK_DROP_SHUTDOWN, t.abandoned);
 }
 
 void sink_put_down_all(sink *s)

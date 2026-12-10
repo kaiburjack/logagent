@@ -1334,6 +1334,27 @@ static void test_put_down_hands_what_is_in_flight_first(void)
     teardown();
 }
 
+/* Taken down with nothing to hand to: what is in flight is abandoned as what
+ * is queued is, and counted with it -- not only said in a log line, with the
+ * counter showing the queue alone. Neither is acknowledged; the next start
+ * reads them again. */
+static void test_in_flight_at_teardown_counts_as_shutdown(void)
+{
+    setup();
+    sink s;
+    memset(&s, 0, sizeof(s));
+    CHECK(sink_init(&s, "l", &in_flight, 16, 1u << 20));
+    g_flight[0] = make_record(10);
+    g_flight[1] = make_record(20);
+    g_flight_n  = 2;
+    record *queued = make_record(30);
+    CHECK(g_flight[0] && g_flight[1] && queued && sink_submit(&s, queued));
+    sink_destroy(&s);
+    CHECK_U64(g_src->safe_offset, 0);
+    CHECK(contains(render(), "logagent_sink_dropped_total{sink=\"l\",reason=\"shutdown\"} 3\n"));
+    teardown();
+}
+
 void suite_sink(void)
 {
     test_run("sink/teardown-does-not-acknowledge", test_teardown_does_not_acknowledge);
@@ -1356,6 +1377,8 @@ void suite_sink(void)
     test_run("sink/drop-counted-under-its-reason", test_a_drop_is_counted_under_its_reason);
     test_run("sink/reasons-are-per-sink", test_reasons_are_per_sink);
     test_run("sink/teardown-counts-shutdown", test_records_queued_at_teardown_count_as_shutdown);
+    test_run("sink/in-flight-at-teardown-counts-as-shutdown",
+             test_in_flight_at_teardown_counts_as_shutdown);
     test_run("sink/a-queue-is-passed-as-far-as-there-is-room",
              test_a_queue_is_passed_as_far_as_there_is_room);
     test_run("sink/put-down-hands-then-settles-or-abandons",

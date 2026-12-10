@@ -922,7 +922,7 @@ vocabulary is the same on every sink:
 | `labels_too_long` | a Loki stream label set past the cap, or one in which every label resolved to nothing; shorten `labels` or `label_fields`, or name one the pod carries |
 | `unencodable` | the request body could not be built, or a batch refused as too large could not be set aside to go again in halves: memory, either way |
 | `unwritable` | the stdout sink's write or flush failed |
-| `shutdown` | still queued when the sink was torn down |
+| `shutdown` | still queued or in flight when the sink was torn down; not acknowledged, so read again from the files at the next start |
 | `removed` | held by a sink a reload took away or changed, whose destination then took nothing for `shutdown.drain_timeout`; see [Reload](#reload) |
 
 A drop is counted only when the destination will never take the record.
