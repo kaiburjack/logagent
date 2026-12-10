@@ -4745,7 +4745,7 @@
     {
       "type": "timeseries",
       "title": "ConfigMap stores",
-      "description": "Reads and writes against the override ConfigMap, and reads of the agents' ConfigMap, which is never written. Reads are a poll and are meant to be steady; writes only happen when somebody saves.\n\nA conflict is two operators saving at once: the second is refused and told, rather than silently overwriting the first.\n\nThe page checks sink names against the agents' ConfigMap. While it cannot be read, the control plane goes on with what it read last.\n\n_Control-plane deployment._",
+      "description": "Reads and writes against the override ConfigMap, and reads of the agents' ConfigMap, which is never written. Reads are a poll and are meant to be steady; writes only happen when somebody saves.\n\nA conflict is two operators saving at once: the second is refused and told, rather than silently overwriting the first.\n\nThe page checks sink names against the agents' ConfigMap, and pods keep its sink annotation before their others. While it cannot be read, the control plane goes on with what it read last.\n\n_Control-plane deployment._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

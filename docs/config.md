@@ -340,7 +340,12 @@ short values in the order the apiserver gives them, then the long ones: what
 a rule asks about is a team or a tier, and what fills the space is a
 sidecar's status. Anything left out is counted in
 `logagent_k8s_metadata_cut_total` and said once per pod, because a rule that
-names a key that was cut simply does not match.
+names a key that was cut simply does not match. Under a control plane an agent
+knows of a pod what the control plane kept of it: the control plane's own
+`max_labels_per_pod` bounds every agent's, and the annotation it keeps first is
+the agents' `enrich.sink_annotation`, read from their ConfigMap (see
+[Seeing what is being overridden](#seeing-what-is-being-overridden)) -- its
+own only until that is read.
 
 **A deleted pod is remembered for as long as its files are read.** The
 apiserver lets go of a pod before the agent has necessarily read the last of
@@ -2438,8 +2443,12 @@ is being placed among, each with the priority it occupies:
 Read-only, and it is not what any agent is told — every agent reads that file itself. It also
 gives the page enough to check a sink name before storing a document, which it cannot otherwise
 do: it knows what the agents' sinks are called from this file and from what the connected agents
-report, and refuses a name that appears in neither. Leave the block out and the page still works;
-it just cannot show the configured order or check a sink name, and says so.
+report, and refuses a name that appears in neither. And it says which annotation the agents name
+their sinks by: a pod with more annotations than the control plane keeps keeps that one first,
+because what an agent knows of a pod is what the control plane sent it, and a change to it has
+the pods listed again. Leave the block out and the page still works; it just cannot show the
+configured order or check a sink name, and says so, and pods keep first the annotation the
+control plane's own file names.
 
 ### What the page does not do
 

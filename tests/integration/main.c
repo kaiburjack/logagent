@@ -20633,6 +20633,104 @@ static void scenario_cp_reload_keeps_a_renamed_sink_annotation(void)
     env_done(&e);
 }
 
+/* What an agent knows of a pod is what its control plane kept of it, so with
+ * more annotations than fit, the one the control plane keeps first is the one
+ * the agents name their sinks by: it reads which from their ConfigMap, and its
+ * own file names the default. Thirty-six short annotations stand ahead of the
+ * agents' key, and the control plane keeps thirty-two. */
+static void scenario_cp_keeps_the_agents_sink_annotation(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api,
+                     "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[]}");
+    it_stub_set_configmap(&api, "enrich:\n"
+                                "  sink_annotation: example.com/route\n"
+                                "sinks:\n"
+                                "  - { name: cheap, type: stdout, path: \"-\" }\n"
+                                "  - { name: expensive, type: stdout, path: \"-\" }\n"
+                                "routes:\n"
+                                "  - { match: {}, sinks: [cheap, expensive] }\n");
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel,
+                           "  agent_config:\n"
+                           "    configmap: logagent\n"
+                           "    key: overrides.yaml\n");
+    unsetenv("POD_NAMESPACE");
+    if (fan < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+    /* The agents' ConfigMap is in, and with it the key: the pod arrives
+     * after, so whichever list stores it stores it by that key. */
+    CHECK(it_wait_metric(tel, "logagent_cp_agent_config_generation", 1, 8000));
+    char   annotations[2048];
+    size_t at = 0;
+    for (int i = 0; i < 36; i++)
+        at += (size_t)snprintf(annotations + at, sizeof(annotations) - at,
+                               "\"a.example/%02d\":\"x\",", i);
+    char pods[4096];
+    snprintf(pods, sizeof(pods),
+             "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"2\"},\"items\":[{"
+             "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","
+             "\"resourceVersion\":\"7\",\"annotations\":{%s\"example.com/route\":\"cheap\"}},"
+             "\"spec\":{\"nodeName\":\"test-node\"},\"status\":{\"podIP\":\"127.0.0.1\"}}]}",
+             annotations);
+    it_stub_set_pods(&api, pods);
+    /* Stored, and with five left out. */
+    CHECK(it_wait_metric(tel, "logagent_k8s_metadata_cut_total", 5, 8000));
+
+    char expensive[PATH_MAX];
+    snprintf(expensive, sizeof(expensive), "%s/expensive.ndjson", e.root);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  sink_annotation: example.com/route\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    source: control_plane\n"
+               "    startup_grace: 2s\n"
+               "    control_plane:\n"
+               "      endpoint: \"127.0.0.1:%d\"\n"
+               "sinks:\n"
+               "  - { name: cheap, type: stdout, path: \"%s\" }\n"
+               "  - { name: expensive, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [cheap, expensive] }\n",
+               fan, e.out, expensive);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+
+    it_append_cri(log, TS, "stdout", "F", "where the pod asks");
+    CHECK(expect_lines(&e, 1, 8000));
+    /* Handed to every sink it goes to at once: final with it delivered. */
+    unsigned long long dear = 0;
+    CHECK(it_metric(e.port, "logagent_sink_submitted_total{sink=\"expensive\"}", &dear));
+    CHECK_U64(dear, 0);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_kill(&cp);
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_pod_annotation_none_drops(void)
 {
     env e;
@@ -28014,6 +28112,7 @@ int main(int argc, char **argv)
     test_run("control plane end to end", scenario_control_plane_end_to_end);
     test_run("cp: reload keeps a renamed sink annotation",
              scenario_cp_reload_keeps_a_renamed_sink_annotation);
+    test_run("cp: keeps the agents' sink annotation", scenario_cp_keeps_the_agents_sink_annotation);
     test_run("override from the configmap", scenario_override_from_the_configmap);
     test_run("route by message", scenario_route_by_message);
     test_run("override saved through the page", scenario_override_saved_through_the_page);

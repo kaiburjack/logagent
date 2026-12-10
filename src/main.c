@@ -1727,6 +1727,41 @@ static bool control_plane_config_ok(const config *c, char *err, size_t cap)
     return true;
 }
 
+/* The agents name their sinks by the annotation their own configuration
+ * names, and a pod with more annotations than fit keeps that one before any
+ * other only if it is the one kept here: what an agent knows of a pod is what
+ * this control plane sent it. So the annotation kept first is the agents',
+ * read from their ConfigMap, and this file's own only until that is read.
+ * Told of every change to the document, in the turn that reads it. */
+static void on_agents_config(void *ud)
+{
+    agent      *a    = ud;
+    size_t      len  = 0;
+    const char *text = cpstore_text(a->agent_cfg, &len);
+    if (!len)
+        return; /* gone or empty: the agents go on with what they read, and so does this */
+
+    char    err[CONFIG_ERROR_MAX] = { 0 };
+    config *ac                    = config_parse(text, len, err, sizeof(err));
+    if (!ac) {
+        log_warn("control plane: the agents' configuration does not load (%s); the pods keep "
+                 "the annotation they keep now before their others",
+                 err);
+        return;
+    }
+    const char *key = ac->enrich.sink_annotation;
+    if (k8s_keep_annotation(a->k8s, key)) {
+        if (key && *key)
+            log_info("control plane: the agents name their sinks by the annotation %s; the pods "
+                     "are listed again to keep it before their others",
+                     key);
+        else
+            log_info("control plane: the agents name no sink annotation; the pods are listed "
+                     "again to keep none before their others");
+    }
+    config_free(ac);
+}
+
 /* The control plane: one cluster-wide apiserver watch, and a listener that
  * hands each agent the slice for its own node. No files, no sinks, no queue,
  * no checkpoint -- it never reads a log. */
@@ -1815,6 +1850,7 @@ static int run_control_plane(agent *a)
         };
         if (!(a->agent_cfg = cpstore_new(a->loop, &acfg)))
             return 1;
+        cpstore_set_observer(a->agent_cfg, on_agents_config, a);
     }
 
     /* The LogConfig resources: a second watcher, feeding the store that
