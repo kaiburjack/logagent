@@ -224,7 +224,9 @@ static bool adopt(cpstore *s, const char *body, size_t len)
     if (!changed)
         return true;
 
-    buf_reset(&s->text);
+    /* Freed, not emptied: a document as large as one may be, replaced by a
+     * small one, would otherwise keep its room for the life of the process. */
+    buf_free(&s->text);
     if (text.len && buf_append(&s->text, text.s, text.len) != 0) {
         note_error(s, "out of memory holding the document");
         return false;
@@ -258,7 +260,7 @@ static void take_read(cpstore *s, const http_response *r)
          * refused with a 404, and nothing on this path would ever clear it.
          * Only the announcement is conditional. */
         bool announce = s->text.len || !s->ready;
-        buf_reset(&s->text);
+        buf_free(&s->text);
         /* Deleted after the last version read of it, and anything of it
          * that comes later comes after the deletion: one past that version
          * stamps the document that says it is gone. A replica that has not

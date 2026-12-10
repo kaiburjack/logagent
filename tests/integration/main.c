@@ -14964,6 +14964,195 @@ static void scenario_override_saved_through_the_page(void)
     env_done(&e);
 }
 
+/* What the allocator holds: handed out, inside the heap and in blocks of
+ * their own -- the least of several readings a moment apart. glibc's
+ * accounting; zero under musl, which has none, and says nothing there. */
+static unsigned long long heap_held(int port)
+{
+    unsigned long long least_seen = ULLONG_MAX;
+    for (int i = 0; i < 7; i++) {
+        if (i)
+            it_sleep_ms(150);
+        unsigned long long in_use = 0, mapped = 0;
+        if (!it_metric(port, "logagent_heap_bytes{state=\"in_use\"}", &in_use) ||
+            !it_metric(port, "logagent_heap_bytes{state=\"mmapped\"}", &mapped))
+            continue;
+        if (in_use + mapped < least_seen)
+            least_seen = in_use + mapped;
+    }
+    return least_seen;
+}
+
+/* An override document as large as one may be, pushed and explained, then
+ * replaced by a small one: neither the agent nor the control plane holds on
+ * to the room it took, beyond the 64 KiB a stream's buffers keep. The
+ * agent's subscription, the control plane's frame, its stream to each
+ * subscriber, its copy of the document and the page's answer each kept the
+ * capacity of the largest they had held, for the life of the process: a
+ * quarter of a megabyte on an agent sized to run in a few, and on the
+ * control plane a megabyte, and that again for every node subscribed. */
+static void scenario_cp_a_large_document_is_not_held_on_to(void)
+{
+    env e;
+    env_init(&e);
+
+    cp_env ce = { 0 };
+    if (!cp_env_start(&e, &ce, nullptr, "1s")) {
+        env_done(&e);
+        return;
+    }
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_cp_client_synced", 1, 8000));
+
+    const char *small = "overrides:\n"
+                        "  - match: {pod: noisy-0}\n"
+                        "    action: drop\n";
+    int   status      = 0;
+    char *resp        = it_http_send(ce.ui, "PUT", "/api/overrides", small, &status);
+    CHECK_U64(status, 200);
+    free(resp);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", 1, 8000));
+    unsigned long long agent_before = heap_held(e.port);
+    unsigned long long cp_before    = heap_held(ce.tel);
+
+    /* Two hundred rules of a thousand bytes each. */
+    enum { RULES = 200, GLOB = 1000 };
+    size_t cap  = 64 + (size_t)RULES * (GLOB + 64);
+    char  *big  = malloc(cap);
+    char  *glob = malloc(GLOB + 1);
+    CHECK(big && glob);
+    if (!big || !glob) {
+        free(big);
+        free(glob);
+        env_stop(&e);
+        unsetenv("NODE_NAME");
+        cp_env_stop(&ce);
+        env_done(&e);
+        return;
+    }
+    memset(glob, 'z', GLOB);
+    glob[GLOB] = '\0';
+    size_t len = (size_t)snprintf(big, cap, "overrides:\n");
+    for (int i = 0; i < RULES; i++)
+        len += (size_t)snprintf(big + len, cap - len,
+                                "  - match: {pod: \"%s-%03d\"}\n"
+                                "    action: drop\n",
+                                glob, i);
+    resp = it_http_send(ce.ui, "PUT", "/api/overrides", big, &status);
+    CHECK_U64(status, 200);
+    free(resp);
+    CHECK(it_wait_metric(e.port, "logagent_overlay_rules", RULES, 10000));
+
+    /* What the rules in force do: an answer naming every one of them, of
+     * more than a hundred kilobytes, and not kept once it has been sent. */
+    unsigned long long cp_unasked = heap_held(ce.tel);
+    resp = it_http_send(ce.ui, "POST", "/api/explain", "", &status);
+    CHECK_U64(status, 200);
+    CHECK(resp && strlen(resp) > 100 * 1024);
+    free(resp);
+    unsigned long long cp_answered = heap_held(ce.tel);
+    if (cp_answered > cp_unasked + 64 * 1024)
+        test_failf(__FILE__, __LINE__, "the control plane holds %llu bytes more once it answered",
+                   cp_answered - cp_unasked);
+
+    resp = it_http_send(ce.ui, "PUT", "/api/overrides", small, &status);
+    CHECK_U64(status, 200);
+    free(resp);
+    CHECK(it_wait_metric_below(e.port, "logagent_overlay_rules", 2, 10000));
+
+    unsigned long long agent_after = heap_held(e.port);
+    unsigned long long cp_after    = heap_held(ce.tel);
+    CHECK(agent_before != ULLONG_MAX && cp_before != ULLONG_MAX);
+    if (agent_after > agent_before + 192 * 1024)
+        test_failf(__FILE__, __LINE__, "the agent holds %llu bytes more than before",
+                   agent_after - agent_before);
+    if (cp_after > cp_before + 192 * 1024)
+        test_failf(__FILE__, __LINE__, "the control plane holds %llu bytes more than before",
+                   cp_after - cp_before);
+
+    free(big);
+    free(glob);
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
+/* A pod with an annotation of two hundred kilobytes -- a controller's
+ * last-applied-configuration is the whole manifest -- passes through an
+ * agent's watch, and the watch does not hold on to the room it took. Its
+ * line buffer kept the capacity of the largest event it had read for the
+ * life of the process. */
+static void scenario_k8s_a_large_pod_is_not_held_on_to(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_watch_by_version(&api);
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    write_lines(log, 1, "before");
+    CHECK(expect_lines(&e, 1, 8000));
+    unsigned long long before = heap_held(e.port);
+
+    enum { NOTE = 200 * 1024 };
+    char *event = malloc(NOTE + 1024);
+    CHECK(event != nullptr);
+    if (event) {
+        int at = snprintf(event, 1024,
+                          "{\"type\":\"MODIFIED\",\"object\":{\"metadata\":{\"uid\":\"" UID_A
+                          "\",\"namespace\":\"prod\",\"name\":\"api-0\","
+                          "\"resourceVersion\":\"2\",\"labels\":{\"app\":\"checkout\"},"
+                          "\"annotations\":{\"note\":\"");
+        memset(event + at, 'x', NOTE);
+        snprintf(event + at + NOTE, 1024 - (size_t)at, "\"}}}}\n");
+        it_stub_set_watch(&api, event);
+        free(event);
+    }
+    CHECK(it_wait_metric(e.port, "logagent_k8s_events_total", 1, 8000));
+
+    unsigned long long after = heap_held(e.port);
+    CHECK(before != ULLONG_MAX);
+    if (after > before + 128 * 1024)
+        test_failf(__FILE__, __LINE__, "the agent holds %llu bytes more than before",
+                   after - before);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 /* A save changes the one key and leaves the rest of the ConfigMap alone.
  * The object is the operator's: a chart puts its ownership labels on it,
  * another key can live beside this one, and a save that replaced the object
@@ -28562,6 +28751,9 @@ int main(int argc, char **argv)
     test_run("override from the configmap", scenario_override_from_the_configmap);
     test_run("route by message", scenario_route_by_message);
     test_run("override saved through the page", scenario_override_saved_through_the_page);
+    test_run("cp: a large document is not held on to",
+             scenario_cp_a_large_document_is_not_held_on_to);
+    test_run("k8s: a large pod is not held on to", scenario_k8s_a_large_pod_is_not_held_on_to);
     test_run("override save patches the configmap", scenario_override_save_patches_the_configmap);
     test_run("override refuses a catch-all", scenario_override_refuses_a_catchall);
     test_run("override save waits for the store's read",

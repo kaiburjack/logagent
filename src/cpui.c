@@ -1707,11 +1707,14 @@ done:
     config_logconfig_free(lcdoc);
     config_overlay_free(ov);
     config_free(sinkcfg);
-    if (!ok) {
+    if (ok)
+        (void)http_respond(c, 200, "OK", "application/json", b->p, b->len, r->head_only);
+    else
         reply_json(c, 503, "Service Unavailable", "error", "the answer did not fit", 0);
-        return HTTP_ROUTE_DONE;
-    }
-    (void)http_respond(c, 200, "OK", "application/json", b->p, b->len, r->head_only);
+    /* As for the state: http_respond() has copied the bytes, and a cluster's
+     * worth of pods is not kept between requests. */
+    buf_reset(b);
+    buf_shrink(b, 64u * 1024u);
     return HTTP_ROUTE_DONE;
 }
 

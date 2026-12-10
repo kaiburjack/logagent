@@ -291,6 +291,10 @@ int http_stream_begin(http_conn *c, const char *content_type)
     return 0;
 }
 
+/* What a subscription's output buffer keeps between frames: a pod's is a
+ * few KiB. */
+static constexpr size_t SERVER_STREAM_KEEP = 64u * 1024u;
+
 static void conn_flush(http_conn *c);
 
 void http_conn_defer(http_conn *c)
@@ -631,6 +635,7 @@ static void conn_flush(http_conn *c)
             if (c->streaming && c->sent > 0) {
                 buf_consume(&c->out, c->sent);
                 c->sent = 0;
+                buf_compact(&c->out, SERVER_STREAM_KEEP);
             }
             loop_mod_fd(c->srv->loop, c->fd, EPOLLOUT);
             return;
@@ -651,9 +656,12 @@ static void conn_flush(http_conn *c)
 
     /* A streaming connection is only just getting started. Drop what has been
      * sent so the buffer does not grow for the life of the subscription, and
-     * go back to waiting for the peer to hang up. */
+     * go back to waiting for the peer to hang up. Nor does it keep the room
+     * the largest frame took: a rules document is up to a megabyte, and it
+     * goes to every subscriber at once. */
     buf_consume(&c->out, c->sent);
     c->sent = 0;
+    buf_compact(&c->out, SERVER_STREAM_KEEP);
     loop_mod_fd(c->srv->loop, c->fd, EPOLLIN);
 }
 

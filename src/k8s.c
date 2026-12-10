@@ -740,6 +740,10 @@ static void handle_event(k8s *k, const char *line, size_t len)
     k->sink.put(k->sink.ud, obj);
 }
 
+/* What a watch's line buffer keeps between events: a pod's line is a few
+ * KiB, one with a large annotation up to the apiserver's limit. */
+static constexpr size_t K8S_STREAM_KEEP = 64u * 1024u;
+
 static bool watch_chunk(void *ud, const char *data, size_t len)
 {
     k8s *k = ud;
@@ -762,6 +766,10 @@ static bool watch_chunk(void *ud, const char *data, size_t len)
         memmove(k->stream.p, k->stream.p + start, k->stream.len - start);
         k->stream.len -= start;
     }
+    /* One pod with a large annotation grows this to its size, and a watch
+     * lives for the life of the process: what it no longer holds goes
+     * back. */
+    buf_compact(&k->stream, K8S_STREAM_KEEP);
     /* A single event larger than this is not one object, it is a problem. */
     return k->stream.len <= k->max_bytes;
 }
@@ -772,6 +780,7 @@ static void watch_done(void *ud, const http_response *r)
     uint64_t now = now_mono_ms();
 
     buf_reset(&k->stream);
+    buf_shrink(&k->stream, K8S_STREAM_KEEP);
 
     /* A watch ending is normal: the apiserver closes them on its own schedule.
      * What follows is another one, from where this left off -- and only a
@@ -845,6 +854,7 @@ static void start_watch(k8s *k, uint64_t now_ms)
     size_t      nh = auth_headers(k, hdrs, _Countof(hdrs));
 
     buf_reset(&k->stream);
+    buf_shrink(&k->stream, K8S_STREAM_KEEP);
     k->state            = K8S_WATCHING;
     k->watch_started_ms = now_ms;
     k->watch_delivered  = false;

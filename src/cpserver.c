@@ -183,6 +183,17 @@ static const char *logconfig_version(const cpserver *cp)
 
 /* ------------------------------------------------------------ delivering -- */
 
+/* The scratch buffer after a use: emptied, and its room given back past
+ * CPSERVER_SCRATCH_KEEP. A rules document or a pod with a large annotation
+ * grows it to its size, and nothing else would ever let that go. */
+static constexpr size_t CPSERVER_SCRATCH_KEEP = 64u * 1024u;
+
+static void scratch_settle(cpserver *cp)
+{
+    buf_reset(&cp->scratch);
+    buf_shrink(&cp->scratch, CPSERVER_SCRATCH_KEEP);
+}
+
 /* A node name for a log line. A pod that has not been scheduled has none. */
 static const char *or_none(const char *s)
 {
@@ -225,10 +236,9 @@ static void broadcast(cpserver *cp, const char *node, const char *p, size_t n)
     }
 }
 
-static void on_change(void *ud, podcache_op op, const pod_entry *e, const char *prev_node)
+static void announce_change(cpserver *cp, podcache_op op, const pod_entry *e,
+                            const char *prev_node)
 {
-    cpserver *cp = ud;
-
     metric_inc(cp->m_events);
 
     /* A pod is scheduled once and never migrates, but it does go from
@@ -236,9 +246,8 @@ static void on_change(void *ud, podcache_op op, const pod_entry *e, const char *
      * withdraw it from the old one before announcing it to the new. */
     /* A change that cannot be serialised is a change the subscribers on that
      * node never hear about, and nothing resends it: their view stays wrong
-     * until one of them reconnects. The buffer has been grown by every event
-     * before this one, so reaching here at all means memory is gone -- say so,
-     * rather than diverging in silence. */
+     * until one of them reconnects. Serialising fails only when memory does
+     * -- say so, rather than diverging in silence. */
     if (prev_node && (!e->node || strcmp(prev_node, e->node) != 0)) {
         if (emit_pod(&cp->scratch, e, "DELETED"))
             broadcast(cp, prev_node, cp->scratch.p, cp->scratch.len);
@@ -258,6 +267,13 @@ static void on_change(void *ud, podcache_op op, const pod_entry *e, const char *
         broadcast(cp, e->node, cp->scratch.p, cp->scratch.len);
     else
         log_warn("control plane: could not announce a change on node %s", or_none(e->node));
+}
+
+static void on_change(void *ud, podcache_op op, const pod_entry *e, const char *prev_node)
+{
+    cpserver *cp = ud;
+    announce_change(cp, op, e, prev_node);
+    scratch_settle(cp);
 }
 
 /* Whether the document frame in the scratch buffer can be delivered at all.
@@ -310,10 +326,9 @@ static void broadcast_all(cpserver *cp, const char *p, size_t n)
  * the fan-out would mean the control plane deciding which nodes a match
  * expression can reach -- a second, silent evaluation of the same rules, in a
  * different place, that has to agree with the agent's. */
-static void on_override_change(void *ud)
+static void push_overrides(cpserver *cp)
 {
-    cpserver *cp = ud;
-    size_t    n  = 0;
+    size_t      n    = 0;
     const char *text = cpstore_text(cp->overrides, &n);
 
     if (!emit_doc(&cp->scratch, "Override", cpstore_document_version(cp->overrides), text, n)) {
@@ -331,12 +346,18 @@ static void on_override_change(void *ud)
     broadcast_all(cp, cp->scratch.p, cp->scratch.len);
 }
 
-/* Same shape, same broadcast, same reasoning as the overrides: the compiled
- * LogConfig document is cluster-wide and self-describing. */
-static void on_logconfig_change(void *ud)
+static void on_override_change(void *ud)
 {
     cpserver *cp = ud;
-    size_t    n  = 0;
+    push_overrides(cp);
+    scratch_settle(cp);
+}
+
+/* Same shape, same broadcast, same reasoning as the overrides: the compiled
+ * LogConfig document is cluster-wide and self-describing. */
+static void push_logconfigs(cpserver *cp)
+{
+    size_t      n    = 0;
     const char *text = lcstore_text(cp->logconfigs, &n);
 
     if (!emit_doc(&cp->scratch, "LogConfig", logconfig_version(cp), text, n)) {
@@ -349,6 +370,13 @@ static void on_logconfig_change(void *ud)
     log_info("control plane: pushing %zu byte(s) of LogConfig rules to %u subscriber(s)", n,
              cp->sub_count);
     broadcast_all(cp, cp->scratch.p, cp->scratch.len);
+}
+
+static void on_logconfig_change(void *ud)
+{
+    cpserver *cp = ud;
+    push_logconfigs(cp);
+    scratch_settle(cp);
 }
 
 static void keepalive_tick(void *ud)
@@ -429,7 +457,7 @@ static bool token_ok(cpserver *cp, const http_request *r)
     return diff == 0;
 }
 
-static http_route_result on_subscribe(void *ud, const http_request *r, http_conn *c)
+static http_route_result subscribe(void *ud, const http_request *r, http_conn *c)
 {
     cpserver *cp = ud;
 
@@ -624,6 +652,13 @@ static http_route_result on_subscribe(void *ud, const http_request *r, http_conn
 
     log_info("control plane: %s subscribed for node %s (%u pod(s))", r->peer, node, n);
     return HTTP_ROUTE_STREAM;
+}
+
+static http_route_result on_subscribe(void *ud, const http_request *r, http_conn *c)
+{
+    http_route_result res = subscribe(ud, r, c);
+    scratch_settle(ud);
+    return res;
 }
 
 /* ---------------------------------------------------------- for the page -- */

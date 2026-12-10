@@ -287,6 +287,10 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
     podcache_put(cc->cache, obj);
 }
 
+/* What the subscription's line buffer keeps between frames: a pod's is a
+ * few KiB, a rules document's up to CPCLIENT_MAX_FRAME. */
+static constexpr size_t CPCLIENT_STREAM_KEEP = 64u * 1024u;
+
 static bool on_chunk(void *ud, const char *data, size_t len)
 {
     cpclient *cc = ud;
@@ -308,6 +312,9 @@ static bool on_chunk(void *ud, const char *data, size_t len)
         memmove(cc->stream.p, cc->stream.p + start, cc->stream.len - start);
         cc->stream.len -= start;
     }
+    /* A rules document is up to CPCLIENT_MAX_FRAME, and the subscription
+     * lives for the life of the process: what it no longer holds goes back. */
+    buf_compact(&cc->stream, CPCLIENT_STREAM_KEEP);
     return cc->stream.len <= CPCLIENT_MAX_FRAME;
 }
 
@@ -317,6 +324,7 @@ static void on_done(void *ud, const http_response *r)
     uint64_t  now = now_mono_ms();
 
     buf_reset(&cc->stream);
+    buf_shrink(&cc->stream, CPCLIENT_STREAM_KEEP);
     metric_set(cc->m_connected, 0);
 
     if (!r->ok) {
@@ -426,6 +434,7 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms)
      * anything the fresh snapshot does not mention is swept when it ends. */
     podcache_mark_unseen(cc->cache);
     buf_reset(&cc->stream);
+    buf_shrink(&cc->stream, CPCLIENT_STREAM_KEEP);
     cc->synced_this_conn = false;
 
     cc->state = CP_STREAMING;
@@ -480,6 +489,7 @@ static void subscribe_again(cpclient *cc)
      * nothing that is counted as a failure, and the next tick subscribes. */
     http_disconnect(cc->http);
     buf_reset(&cc->stream);
+    buf_shrink(&cc->stream, CPCLIENT_STREAM_KEEP);
     metric_set(cc->m_connected, 0);
     cc->synced_this_conn = false;
     cc->state            = CP_START;
