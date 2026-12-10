@@ -1595,12 +1595,16 @@ static bool loki_tick(sink *s, uint64_t now_ms)
 
 /* ------------------------------------------------------------- lifecycle -- */
 
+static void loki_put_down(sink *s)
+{
+    loki_sink *ls = (loki_sink *)s;
+    sink_put_down(s, ls->recs, ls->rec_count, "in flight");
+    ls->rec_count = 0;
+}
+
 static void loki_destroy(sink *s)
 {
     loki_sink *ls = (loki_sink *)s;
-
-    sink_put_down(s, ls->recs, ls->rec_count, "in flight");
-    ls->rec_count = 0;
 
     if (ls->timer)
         loop_timer_cancel(ls->loop, ls->timer);
@@ -1734,6 +1738,7 @@ static bool loki_oldest(const sink *s, uint32_t *read_ms)
 static const sink_vtable LOKI_VTABLE = {
     .type     = "loki",
     .tick     = loki_tick,
+    .put_down = loki_put_down,
     .destroy  = loki_destroy,
     .quiet    = loki_quiet,
     .flush    = loki_flush,

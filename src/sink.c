@@ -292,10 +292,11 @@ void sink_put_down(sink *s, record *const *recs, uint32_t n, const char *where)
         log_warn("sink %s: abandoning %u record(s) that were %s", s->name, t.abandoned, where);
 }
 
-void sink_destroy(sink *s)
+void sink_put_down_all(sink *s)
 {
-    if (!s)
-        return;
+    /* What is in hand first: it was read before anything still queued. */
+    if (s->vt->put_down)
+        s->vt->put_down(s);
     put_down_tally t = { 0 };
     for (record *r = rqueue_pop(&s->q); r; r = rqueue_pop(&s->q))
         put_down_one(s, r, &t);
@@ -303,6 +304,13 @@ void sink_destroy(sink *s)
     if (t.abandoned)
         log_warn("sink %s: discarding %u queued record(s) at shutdown", s->name, t.abandoned);
     sink_dropped(s, SINK_DROP_SHUTDOWN, t.abandoned);
+}
+
+void sink_destroy(sink *s)
+{
+    if (!s)
+        return;
+    sink_put_down_all(s);
     rqueue_free(&s->q);
     if (s->vt->destroy)
         s->vt->destroy(s);

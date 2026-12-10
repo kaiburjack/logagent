@@ -1575,14 +1575,19 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
 
 /* ------------------------------------------------------------- lifecycle -- */
 
-static void otlp_destroy(sink *s)
+static void otlp_put_down(sink *s)
 {
     otlp_sink *os = (otlp_sink *)s;
-
     sink_put_down(s, os->recs, os->rec_count, "in flight");
     os->rec_count = 0;
     if (os->back_count > os->back_at)
         sink_put_down(s, os->back + os->back_at, os->back_count - os->back_at, "set aside");
+    os->back_at = os->back_count = 0;
+}
+
+static void otlp_destroy(sink *s)
+{
+    otlp_sink *os = (otlp_sink *)s;
     free(os->back);
 
     if (os->timer)
@@ -1710,6 +1715,7 @@ static const sink_vtable OTLP_VTABLE = {
     .type     = "otlp",
     .adopt    = otlp_adopt,
     .tick     = otlp_tick,
+    .put_down = otlp_put_down,
     .destroy  = otlp_destroy,
     .quiet    = otlp_quiet,
     .flush    = otlp_flush,

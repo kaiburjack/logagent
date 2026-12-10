@@ -54,6 +54,12 @@ typedef struct {
     const char *type;
     /* Returns true if there is more to do right now. */
     bool (*tick)(sink *s, uint64_t now_ms);
+    /* Puts down, with sink_put_down, what it holds besides its queue: the
+     * batch in flight, the records set aside. Called before the queue is,
+     * which holds newer records, so that the sink taking over -- see
+     * sink.leaving -- is handed them in the order they were read. Optional;
+     * a sink with nothing of the kind has none. */
+    void (*put_down)(sink *s);
     void (*destroy)(sink *s);
     /* The descriptor of a local file this sink writes to, if any. Optional. */
     int (*local_fd)(const sink *s);
@@ -292,11 +298,15 @@ bool sink_holds_aside(const sink *s);
  * unbounded feedback loop, not merely duplicate data. */
 int sink_local_fd(const sink *s);
 
-/* Tears the sink down. What it still holds -- queued, or in hand -- goes as
+/* Tears the sink down. What it still holds -- in hand, then queued -- goes as
  * s->leaving says: to the sink that took its place while that has room,
  * else settled and counted as removed when leaving.settle is set, else
  * abandoned, so that the next start reads those lines again. */
 void sink_destroy(sink *s);
+
+/* What sink_destroy does with what the sink holds, without tearing it down:
+ * for a sink made of others, putting theirs down before its own queue. */
+void sink_put_down_all(sink *s);
 
 /* Moves what `from` has queued into `to`'s queue, oldest first, as far as
  * `to` has room: for a sink a reload replaced, so that the new settings take
@@ -308,7 +318,7 @@ uint32_t sink_pass_queue(sink *from, sink *to);
  * something. */
 void sink_zero_gauges(sink *s);
 
-/* The same for `n` records a sink holds outside its queue, for its destroy:
+/* The same for `n` records a sink holds outside its queue, for its put_down:
  * `where` is where they were -- "in flight", "set aside" -- for the line
  * that says what became of them. */
 void sink_put_down(sink *s, record *const *recs, uint32_t n, const char *where);

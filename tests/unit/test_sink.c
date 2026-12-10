@@ -1286,6 +1286,54 @@ static void test_put_down_hands_then_settles_or_abandons(void)
     teardown();
 }
 
+/* A sink with a batch in flight: what a destination sink holds outside its
+ * queue. */
+static record  *g_flight[4];
+static uint32_t g_flight_n;
+
+static void flight_put_down(sink *s)
+{
+    sink_put_down(s, g_flight, g_flight_n, "in flight");
+    g_flight_n = 0;
+}
+
+static const sink_vtable in_flight = { .type = "inert", .put_down = flight_put_down };
+
+/* Taken down, a sink hands the one that took its place what it has in
+ * flight before what it has queued: the batch was read first. Handed the
+ * queue first, the new sink sent the newer lines ahead of the older, and
+ * when it was short of room it was the older it had none for. */
+static void test_put_down_hands_what_is_in_flight_first(void)
+{
+    setup();
+    sink from, to;
+    two_of_a_name(&from, &to, 16, 16);
+    from.vt     = &in_flight;
+    g_flight[0] = make_record(10);
+    g_flight[1] = make_record(20);
+    g_flight_n  = 2;
+    record *queued = make_record(30);
+    CHECK(g_flight[0] && g_flight[1] && queued && sink_submit(&from, queued));
+
+    from.leaving.to     = &to;
+    from.leaving.settle = true;
+    record *f0 = g_flight[0], *f1 = g_flight[1];
+    sink_destroy(&from);
+    CHECK_U64(rqueue_len(&to.q), 3);
+    record *got[3];
+    for (unsigned i = 0; i < 3; i++)
+        got[i] = rqueue_pop(&to.q);
+    CHECK(got[0] == f0);
+    CHECK(got[1] == f1);
+    CHECK(got[2] == queued);
+    for (unsigned i = 0; i < 3; i++)
+        if (got[i])
+            record_release(got[i]);
+    CHECK_U64(g_src->safe_offset, 30);
+    sink_destroy(&to);
+    teardown();
+}
+
 void suite_sink(void)
 {
     test_run("sink/teardown-does-not-acknowledge", test_teardown_does_not_acknowledge);
@@ -1312,6 +1360,8 @@ void suite_sink(void)
              test_a_queue_is_passed_as_far_as_there_is_room);
     test_run("sink/put-down-hands-then-settles-or-abandons",
              test_put_down_hands_then_settles_or_abandons);
+    test_run("sink/put-down-hands-what-is-in-flight-first",
+             test_put_down_hands_what_is_in_flight_first);
     test_run("sink/rest-counted-from-the-first-empty-tick",
              test_rest_is_counted_from_the_first_empty_tick);
     buf_free(&g_rendered);

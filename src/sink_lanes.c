@@ -428,11 +428,23 @@ static void lanes_sample(sink *s, uint64_t now_ms, uint32_t *records, uint64_t *
     metric_set(ls->m_in_flight, out);
 }
 
+/* What the lanes hold, each as the sink they are lanes of was told to: it
+ * was all read before what that sink still has queued. */
+static void lanes_put_down(sink *s)
+{
+    lanes_sink *ls = (lanes_sink *)s;
+    for (uint32_t i = 0; i < ls->cap; i++)
+        if (ls->lane[i].s) {
+            ls->lane[i].s->leaving = s->leaving;
+            sink_put_down_all(ls->lane[i].s);
+        }
+}
+
 static void lanes_destroy(sink *s)
 {
     lanes_sink *ls = (lanes_sink *)s;
     /* The first last: the others may be using what is its. Each puts down
-     * what it holds as the sink they are lanes of was told to. */
+     * what it still holds as the sink they are lanes of was told to. */
     for (uint32_t i = ls->cap; i-- > 0;)
         if (ls->lane[i].s) {
             ls->lane[i].s->leaving = s->leaving;
@@ -447,6 +459,7 @@ static void lanes_destroy(sink *s)
 static const sink_vtable LANES_VT = {
     .type     = "lanes",
     .tick     = lanes_tick,
+    .put_down = lanes_put_down,
     .destroy  = lanes_destroy,
     .quiet    = lanes_quiet,
     .flush    = lanes_flush,

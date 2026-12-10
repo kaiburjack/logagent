@@ -1457,12 +1457,16 @@ static bool es_tick(sink *s, uint64_t now_ms)
 
 /* ------------------------------------------------------------- lifecycle -- */
 
+static void es_put_down(sink *s)
+{
+    es_sink *es = (es_sink *)s;
+    sink_put_down(s, es->recs, es->rec_count, "in flight");
+    es->rec_count = 0;
+}
+
 static void es_destroy(sink *s)
 {
     es_sink *es = (es_sink *)s;
-
-    sink_put_down(s, es->recs, es->rec_count, "in flight");
-    es->rec_count = 0;
 
     if (es->timer)
         loop_timer_cancel(es->loop, es->timer);
@@ -1557,6 +1561,7 @@ static const sink_vtable ES_VTABLE = {
     .type        = "elasticsearch",
     .adopt       = es_adopt,
     .tick        = es_tick,
+    .put_down    = es_put_down,
     .destroy     = es_destroy,
     .quiet       = es_quiet,
     .flush       = es_flush,

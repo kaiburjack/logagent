@@ -2901,12 +2901,16 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
 
 /* ------------------------------------------------------------ lifecycle -- */
 
+static void gcp_put_down(sink *s)
+{
+    gcp_sink *gs = (gcp_sink *)s;
+    sink_put_down(s, gs->recs, gs->rec_count, "in flight");
+    gs->rec_count = 0;
+}
+
 static void gcp_destroy(sink *s)
 {
     gcp_sink *gs = (gcp_sink *)s;
-
-    sink_put_down(s, gs->recs, gs->rec_count, "in flight");
-    gs->rec_count = 0;
 
     if (gs->timer)
         loop_timer_cancel(gs->loop, gs->timer);
@@ -2978,6 +2982,7 @@ static bool gcp_oldest(const sink *s, uint32_t *read_ms)
 static const sink_vtable GCP_VTABLE = {
     .type     = "cloud_logging",
     .tick     = gcp_tick,
+    .put_down = gcp_put_down,
     .destroy  = gcp_destroy,
     .quiet    = gcp_quiet,
     .flush    = gcp_flush,
