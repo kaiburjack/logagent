@@ -871,7 +871,8 @@ The Elasticsearch sink has no equivalent exposure: lifted fields go under
 | `401`, `403` | the batch is held and retried; the log says so once, with what to check |
 | `3xx` | the batch is held and retried; the log names where the server redirected to |
 | `413`, or any answer saying the message was larger than Loki's limit | the ceiling is lowered and the batch is re-cut into pushes that fit; see above |
-| `429`, `5xx`, no response | the same push is retried, with backoff and jitter |
+| `5xx` saying `invalid name` | dropped and counted, as a `4xx` is: Loki answers a push naming a label or metadata key it will not have with a `500`, and answers the same push the same way for ever |
+| `429`, any other `5xx`, no response | the same push is retried, with backoff and jitter |
 
 Retries do not give up. A batch is held until it is delivered, its queue fills,
 the pipeline starts refusing, and the tailer stops reading -- at which point
@@ -925,10 +926,12 @@ vocabulary is the same on every sink:
 | `removed` | held by a sink a reload took away or changed, whose destination then took nothing for `shutdown.drain_timeout`; see [Reload](#reload) |
 
 A drop is counted only when the destination will never take the record.
-Anything recoverable -- a `429`, a `5xx`, a held `401`, a document
-Elasticsearch refused for load -- is retried and never reaches this counter;
-it is visible as `logagent_sink_errors_total` and the per-sink retry
-counters. Neither is a request refused as too large whose records went again
+Anything recoverable -- a `429`, a `5xx` the sink's own rules call recoverable,
+a held `401`, a document Elasticsearch refused for load -- is retried and never
+reaches this counter; it is visible as `logagent_sink_errors_total` and the
+per-sink retry counters. Each sink's section says which answers those are
+(OTLP over HTTP, as its specification says, retries only `502`, `503` and
+`504` of the `5xx`). Neither is a request refused as too large whose records went again
 in smaller requests, which every HTTP sink does: those are counted in
 `logagent_sink_requests_split_total{sink}`. Elasticsearch's `logagent_es_items_rejected_total` counts documents
 refused for load and sent again, which are not drops; OTLP's
