@@ -20532,6 +20532,44 @@ static void scenario_logconfig_compiles_and_writes_status(void)
     env_done(&e);
 }
 
+/* A status write refused -- a role without patch on logconfigs/status --
+ * is said in the log, with the permission it needs: the verdicts are how a
+ * team learns why its resource is not in force, and a control plane that
+ * could not write them said so only at debug level. */
+static void scenario_logconfig_a_status_write_refused_is_said(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     api_port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, CP_TWO_PODS);
+    it_stub_set_logconfigs(&api, LC_LIST_TWO);
+    it_stub_logconfig_status_refuse(&api, 403);
+
+    setenv("POD_NAMESPACE", "logagent-ns", 1);
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    int     fan = cp_start(&e, &cp, api_port, &tel, "");
+    unsetenv("POD_NAMESPACE");
+    if (fan < 0) {
+        it_stub_stop(&api);
+        env_done(&e);
+        return;
+    }
+
+    CHECK(it_wait_metric(tel, "logagent_cp_logconfig_status_errors_total", 1, 8000));
+    CHECK(wait_said(&e, "needs patch on logconfigs/status", 5000));
+
+    it_kill(&cp);
+    it_stub_stop(&api);
+    env_done(&e);
+}
+
 static void scenario_cp_survives_sighup(void)
 {
     env e;
@@ -28839,6 +28877,8 @@ int main(int argc, char **argv)
     test_run("cp: a logconfig 404 is believed when it persists",
              scenario_cp_a_logconfig_404_is_believed_when_it_persists);
     test_run("logconfig compiles and writes status", scenario_logconfig_compiles_and_writes_status);
+    test_run("logconfig: a status write refused is said",
+             scenario_logconfig_a_status_write_refused_is_said);
     test_run("logconfig routes by label", scenario_logconfig_routes_by_label);
     test_run("cp: an older document does not roll an agent back",
              scenario_cp_an_older_document_does_not_roll_an_agent_back);

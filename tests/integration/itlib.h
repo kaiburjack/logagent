@@ -372,6 +372,10 @@ unsigned it_stub_logconfig_lists(const it_stub *s);
  * still land, and the list is what it reads. */
 void     it_stub_set_logconfig_watch(const it_stub *s, const char *ndjson);
 unsigned it_stub_logconfig_statuses(const it_stub *s);
+/* Apiserver mode: every LogConfig status write answered with this status,
+ * as a role without patch on logconfigs/status answers. Zero, the default,
+ * takes them. */
+void     it_stub_logconfig_status_refuse(const it_stub *s, int status);
 size_t   it_stub_logconfig_status_body(const it_stub *s, char *out, size_t cap);
 
 /* gRPC mode: the status to answer with, and an optional google.rpc.Status to

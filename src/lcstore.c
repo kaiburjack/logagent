@@ -144,7 +144,12 @@ struct lcstore {
     metric *m_generation;
     metric *m_status_writes;
     metric *m_status_errors;
+    /* Status writes failed in a row, for the cadence they are reported at. */
+    uint32_t status_failing;
 };
+
+/* A run of status writes that fail is said at its first and every tenth. */
+static constexpr uint32_t LC_COMPLAIN_EVERY = 10;
 
 /* ------------------------------------------------------------- verdicts -- */
 
@@ -1161,6 +1166,10 @@ static void patch_done(void *ud, const http_response *r)
 
     if (r->ok && (r->status == 200 || r->status == 201)) {
         metric_inc(s->m_status_writes);
+        if (s->status_failing)
+            log_info("logconfigs: status writes are taken again, after %u that failed",
+                     s->status_failing);
+        s->status_failing = 0;
         e->st_attempts = 0;
         /* The watch echo will confirm, but adopt now so the next compile does
          * not queue the same write again in the meantime. What is adopted is
@@ -1191,11 +1200,23 @@ static void patch_done(void *ud, const http_response *r)
         backoff = LC_WRITE_BACKOFF_MAX;
     e->st_attempts++;
     e->st_retry_ms = now_mono_ms() + jitter_ms(backoff);
-    if (r->ok)
-        log_debug("logconfigs: status write for %s: HTTP %d", e->origin, r->status);
+    /* The verdicts are how a team learns its resource was refused, and why:
+     * a control plane that cannot write them has to say so where the
+     * operator reads, not only in a counter. */
+    s->status_failing++;
+    log_level level =
+        s->status_failing == 1 || s->status_failing % LC_COMPLAIN_EVERY == 0 ? LOG_WARN : LOG_DEBUG;
+    if (r->ok && (r->status == 401 || r->status == 403))
+        log_msg(level,
+                "logconfigs: cannot write the status of %s: HTTP %d -- the service account needs "
+                "patch on logconfigs/status; the teams do not see their verdicts (%u failed)",
+                e->origin, r->status, s->status_failing);
+    else if (r->ok)
+        log_msg(level, "logconfigs: cannot write the status of %s: HTTP %d (%u failed)", e->origin,
+                r->status, s->status_failing);
     else
-        log_debug("logconfigs: status write for %s: %s", e->origin,
-                  r->error ? r->error : "no reply");
+        log_msg(level, "logconfigs: cannot write the status of %s: %s (%u failed)", e->origin,
+                r->error ? r->error : "no reply", s->status_failing);
 }
 
 static void start_patch(lcstore *s, lc_entry *e)

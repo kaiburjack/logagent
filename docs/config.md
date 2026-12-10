@@ -2566,7 +2566,10 @@ application rule should beat or lose to the team's own has no answer anyone agre
 its status — `Accepted`, or the reason it is not: an invalid selector, a sink no agent has, a
 duplicate default, the compiled document at its ceiling. One team's broken resource is skipped
 with its reason on it; every other team's stays in force. `logagent_cp_logconfigs_rejected`
-counts them, and the web interface lists them with their reasons.
+counts them, and the web interface lists them with their reasons. Writing a verdict needs
+`patch` on `logconfigs/status`; `logagent_cp_logconfig_status_writes_total` counts the writes
+taken and `logagent_cp_logconfig_status_errors_total` the ones that failed, which the log says
+too, naming the permission when it is the one missing.
 
 A sink no agent has is checked against the agents' ConfigMap, which the control plane reads only
 when `control_plane.agent_config` names it. Without it, or before it is read, a resource naming

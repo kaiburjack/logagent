@@ -2436,10 +2436,21 @@ static void stub_serve(it_stub *s, int lfd)
 
                 if (strstr(req.path, "/status")) {
                     /* A status patch: captured for the scenario to assert
-                     * on, answered with the empty object a client needs. */
+                     * on, answered with the empty object a client needs --
+                     * or refused, when the scenario says so. */
                     body[req.body_have < sizeof(body) ? req.body_have : sizeof(body) - 1] = '\0';
                     stub_append_file(s, "lcstatus", body);
                     stub_write_u64(s, "lcstatuses", stub_read_count(s, "lcstatuses") + 1);
+                    unsigned long refuse = stub_read_count(s, "lcstatusrefuse");
+                    if (refuse) {
+                        n = snprintf(resp, sizeof(resp),
+                                     "HTTP/1.1 %lu %s\r\nConnection: close\r\n"
+                                     "Content-Type: text/plain\r\nContent-Length: 9\r\n\r\nstub says",
+                                     refuse, stub_reason((int)refuse));
+                        if (write(fd, resp, (size_t)n) != n)
+                            break;
+                        continue;
+                    }
                     n = snprintf(resp, sizeof(resp),
                                  "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
                                  "Content-Length: 2\r\n\r\n{}");
@@ -3035,7 +3046,8 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
                                                           "keptdropped", "keepconns",
                                                           "katimeout", "clientclosed",
                                                           "serverclosed", "retryafter",
-                                                          "tokenbreak", nullptr };
+                                                          "tokenbreak", "lcstatusrefuse",
+                                                          nullptr };
          *what; what++) {
         char path[600];
         stub_file(s, *what, path, sizeof(path));
@@ -3446,6 +3458,11 @@ void it_stub_set_logconfig_watch(const it_stub *s, const char *ndjson)
 unsigned it_stub_logconfig_statuses(const it_stub *s)
 {
     return (unsigned)stub_read_count(s, "lcstatuses");
+}
+
+void it_stub_logconfig_status_refuse(const it_stub *s, int status)
+{
+    stub_write_u64(s, "lcstatusrefuse", (unsigned long long)status);
 }
 
 size_t it_stub_logconfig_status_body(const it_stub *s, char *out, size_t cap)
