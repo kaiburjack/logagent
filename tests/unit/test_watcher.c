@@ -2238,6 +2238,48 @@ static void test_a_rotated_file_that_cannot_be_read_is_not_held(void)
     env_done(&v);
 }
 
+/* The same, deleted: closed with what it held past the failure, which no
+ * later look can find, and that is counted with what was let go of deleted
+ * files unread -- not only said in a line about the read. */
+static void test_a_deleted_file_that_cannot_be_read_counts_what_it_held(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.linger_ms = 1;
+
+    uint64_t read_to = append_lines(v.log, "old", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(v.last_src != nullptr);
+    if (!v.last_src) {
+        env_done(&v);
+        return;
+    }
+    int with_it_open = open_fds();
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    uint64_t size = append_lines(rotated, "late", 1, 3);
+
+    /* From here every read fails, and fstat still says what the file is. */
+    int wfd = open(rotated, O_WRONLY | O_CLOEXEC);
+    CHECK(wfd >= 0 && dup2(wfd, v.last_src->fd) == v.last_src->fd);
+    close(wfd);
+    CHECK(unlink(rotated) == 0);
+
+    uint64_t before = rendered_total("logagent_deleted_bytes_abandoned_total");
+    watcher_scan(v.w);
+    for (int i = 0; i < 20 && open_fds() >= with_it_open; i++)
+        pump(&v);
+    CHECK(open_fds() < with_it_open);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK_U64(rendered_total("logagent_deleted_bytes_abandoned_total") - before, size - read_to);
+    env_done(&v);
+}
+
 /* A file still being written whose reads fail -- a disk answering with
  * errors -- is tried again when it changes, and at every scan, which is what
  * notices that it can be read again when nothing more is written to it. Not
@@ -3456,6 +3498,8 @@ void suite_watcher(void)
              test_a_directory_gone_unannounced_gives_its_watch_back);
     test_run("watcher/a-watcher-short-of-memory-frees-what-it-had",
              test_a_watcher_short_of_memory_frees_what_it_had);
+    test_run("watcher/a-deleted-file-that-cannot-be-read-counts-what-it-held",
+             test_a_deleted_file_that_cannot_be_read_counts_what_it_held);
     test_run("watcher/an-unreadable-directory-keeps-only-its-own-waiting",
              test_an_unreadable_directory_keeps_only_its_own_waiting);
     test_run("watcher/a-discarded-file-is-not-waiting-on-metadata",

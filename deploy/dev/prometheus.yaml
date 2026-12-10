@@ -193,7 +193,8 @@ data:
 
           # Logs given up on: the files the kubelet deleted, held open for a
           # sink that takes nothing, came to more than input.max_deleted_bytes,
-          # and the oldest were closed unread to keep the node's disk.
+          # and the oldest were closed unread to keep the node's disk; or a
+          # deleted file whose reads failed was closed with what was past them.
           - alert: LogagentBacklogAbandoned
             expr: increase(logagent_deleted_bytes_abandoned_total[10m]) > 0
             labels: {severity: warning}
@@ -201,9 +202,10 @@ data:
               summary: "{{ $labels.pod }} let go of {{ $value | humanize1024 }}B of deleted logs unread"
               description: >-
                 A sink has taken nothing for long enough that the rotated files the
-                kubelet deleted, still held open for it, passed input.max_deleted_bytes.
-                The oldest were closed with what was not read of them; those lines are
-                gone from the node. LogagentSinkFailing says which sink.
+                kubelet deleted, still held open for it, passed input.max_deleted_bytes,
+                or reads of a deleted file failed. The files were closed with what was
+                not read of them; those lines are gone from the node. LogagentSinkFailing
+                says which sink, and the agent's log names a file it could not read.
 
           # Positions that cannot be written: delivery goes on, but a restart
           # starts every file from the last position that was written. The

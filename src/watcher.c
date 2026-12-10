@@ -2251,6 +2251,20 @@ static void reap(watcher *w)
         /* So is a file nothing will be written to again, once quiet: held,
          * it would keep its slot for as long as the kubelet keeps the file. */
         if ((src->retired || src->finished) && quiet && src->fd >= 0) {
+            /* A deleted file a read failed on: what it held past the failure
+             * goes with it, and is counted with what was let go of deleted
+             * files unread. One still on the node is found again by a later
+             * scan and read on from where it stopped. */
+            struct stat st;
+            if (src->read_failed && src->unlinked && fstat(src->fd, &st) == 0 &&
+                (uint64_t)st.st_size > src->read_offset) {
+                uint64_t unread = (uint64_t)st.st_size - src->read_offset;
+                char     who[SOURCE_DESCRIBE_MAX];
+                log_warn("watcher: closing %s, deleted, with %llu byte(s) past a read that "
+                         "failed",
+                         source_describe(src, who, sizeof(who)), (unsigned long long)unread);
+                metric_add(w->m.deleted_abandoned, unread);
+            }
             tailer_flush(&w->t, src);
             /* A decided stop takes its position with it once what it sent
              * before is acknowledged (checkpoint_source()); a position
