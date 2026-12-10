@@ -128,6 +128,9 @@ typedef struct pod_entry {
      * UID and by nothing else, and left out of podcache_count and the walk.
      * See podcache_set_in_use. */
     bool     deleted;
+    /* Deleted only for want of a word since a restart: recalled, and a pod
+     * again when any snapshot lists it. See podcache_recall. */
+    bool     recalled;
     uint32_t deleted_seq; /* the order it was deleted in, for the ceiling */
 } pod_entry;
 
@@ -274,8 +277,8 @@ bool podcache_blob_next(const char **p, uint32_t *left, const char **key, const 
 [[nodiscard]] int podcache_save(const podcache *pc, buf *out);
 
 /* Takes back what podcache_save wrote, before the first snapshot: each pod
- * as a deleted one, kept while its files are read, and a pod again when the
- * snapshot puts it. A line that is not a pod, or one already held, is
+ * as a deleted one, kept while its files are read, and a pod again when a
+ * snapshot puts it -- at any version, older than the one recalled too. A line that is not a pod, or one already held, is
  * skipped, and no more are taken than podcache_set_in_use keeps. Returns how
  * many were taken. */
 uint32_t podcache_recall(podcache *pc, const char *text, size_t len);

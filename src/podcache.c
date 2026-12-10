@@ -561,9 +561,23 @@ bool podcache_put(podcache *pc, const json_value *pod)
     /* Older than what we hold: ignore it, but it is still evidence the pod
      * exists, so it must survive the sweep. Two control-plane replicas are not
      * at the same point in the apiserver's stream, and a reconnect can land on
-     * the further-behind one. */
+     * the further-behind one. A recalled pod it lists is a pod again, as one
+     * listed at its own version is below -- what is held of it is the newer,
+     * and stays -- unless the cache has no room for one more. One whose
+     * deletion was seen is not: the deletion is newer than this. */
     if (e && rv && e->rv && rv < e->rv) {
         e->seen = true;
+        if (e->deleted && e->recalled && pc->pod_count < pc->max_pods) {
+            e->deleted  = false;
+            e->recalled = false;
+            pc->deleted_count--;
+            pc->pod_count++;
+            relink(pc, e);
+            pc->generation++;
+            metric_set(pc->m_pods, pc->pod_count);
+            if (pc->observer)
+                pc->observer(pc->observer_ud, PODCACHE_UPSERT, e, e->node);
+        }
         return true;
     }
 
@@ -692,7 +706,8 @@ bool podcache_put(podcache *pc, const json_value *pod)
          * the deletion. A pod again, as one put after its removal always was;
          * the chains below take it back. */
         if (e->deleted) {
-            e->deleted = false;
+            e->deleted  = false;
+            e->recalled = false;
             pc->deleted_count--;
             pc->pod_count++;
         }
@@ -745,7 +760,11 @@ void podcache_remove(podcache *pc, const char *uid)
     pod_entry **pp = &pc->buckets[fnv(uid) & pc->mask];
     for (pod_entry *e = *pp; e; pp = &e->next, e = *pp) {
         if (strcmp(e->uid, uid) == 0) {
-            if (!e->deleted) {
+            if (e->deleted) {
+                /* A recalled one's deletion is seen now: no older listing
+                 * brings it back. */
+                e->recalled = false;
+            } else {
                 entry_delete(pc, pp, e);
                 metric_set(pc->m_pods, pc->pod_count);
             }
@@ -948,6 +967,7 @@ uint32_t podcache_recall(podcache *pc, const char *text, size_t len)
                 unlink_all(pc, e);
                 pc->pod_count--;
                 e->deleted     = true;
+                e->recalled    = true;
                 e->deleted_seq = ++pc->deleted_seq;
                 pc->deleted_count++;
                 taken++;

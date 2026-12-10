@@ -44,6 +44,7 @@ static json_value *pod(arena *a, const char *uid, const char *ns, const char *na
 }
 
 #define UUID_A "1f2e3d4c-5b6a-7890-abcd-ef0123456789"
+#define UUID_B "2a3b4c5d-6e7f-8091-a2b3-c4d5e6f70812"
 /* Thirty-two hex digits and no dashes: what the kubelet names a static pod's
  * directory with, and never a UID the apiserver issued. */
 #define HASH_A "0123456789abcdef0123456789abcdef"
@@ -882,6 +883,70 @@ static void test_a_deleted_pod_is_let_go_once_done_with(void)
     metrics_reset();
 }
 
+/* A pod recalled after a restart is a pod again when a snapshot lists it,
+ * at an older version than the one written down too: a control-plane replica
+ * further behind than the one the agent last heard from. Left deleted, it
+ * was not counted, not found by its name, and let go of by the ceiling on
+ * deleted pods or once nothing read its files, a running pod's labels gone
+ * with it. */
+static void test_a_recalled_pod_listed_behind_is_a_pod_again(void)
+{
+    metrics_reset();
+    arena a;
+    arena_init(&a, 1 << 16);
+    podcache *before = fresh(false);
+    podcache *pc     = fresh(false);
+    CHECK(before && pc);
+    if (!before || !pc) {
+        podcache_free(before);
+        podcache_free(pc);
+        arena_free(&a);
+        return;
+    }
+    CHECK(podcache_put(before, pod(&a, UUID_A, "prod", "web-0", "5", "{\"app\":\"a\"}", nullptr,
+                                   nullptr)));
+    buf saved = BUF_INIT;
+    CHECK(podcache_save(before, &saved) == 0);
+    podcache_free(before);
+
+    podcache_set_in_use(pc, files_read, nullptr);
+    g_read = true;
+    CHECK_U64(podcache_recall(pc, saved.p, saved.len), 1);
+    buf_free(&saved);
+    pod_meta m;
+    podcache_pod_meta(pc, &m);
+    CHECK_U64(podcache_count(pc), 0);
+    uint32_t gen = m.generation(m.ud);
+
+    CHECK(podcache_put(pc, pod(&a, UUID_A, "prod", "web-0", "3", "{\"app\":\"a\"}", nullptr,
+                               nullptr)));
+    CHECK_U64(podcache_count(pc), 1);
+    CHECK(m.generation(m.ud) != gen);
+    podcache_set_synced(pc, true); /* the snapshot is complete */
+    pod_identity by_name = id_of("prod", "web-0", HASH_A);
+    CHECK(m.known(m.ud, &by_name));
+
+    /* A pod, not a deleted one kept: nothing reading its files right now
+     * does not let it go. */
+    g_read = false;
+    podcache_reap(pc);
+    CHECK_U64(podcache_count(pc), 1);
+    g_read = true;
+
+    /* Recalled, and then its deletion seen: an older listing after that is
+     * stale, and does not bring it back. */
+    static const char one[] = "{\"metadata\":{\"uid\":\"" UUID_B "\",\"namespace\":\"prod\","
+                              "\"name\":\"web-1\",\"resourceVersion\":\"9\"}}\n";
+    CHECK_U64(podcache_recall(pc, one, sizeof(one) - 1), 1);
+    podcache_remove(pc, UUID_B);
+    CHECK(podcache_put(pc, pod(&a, UUID_B, "prod", "web-1", "8", nullptr, nullptr, nullptr)));
+    CHECK_U64(podcache_count(pc), 1);
+
+    podcache_free(pc);
+    arena_free(&a);
+    metrics_reset();
+}
+
 static unsigned g_deletes;
 
 static void count_deletes(void *ud, podcache_op op, const pod_entry *e, const char *prev_node)
@@ -1288,6 +1353,8 @@ void suite_podcache(void)
     test_run("podcache/deleted-pods-kept-ceiling", test_deleted_pods_kept_have_a_ceiling);
     test_run("podcache/a-deleted-pod-is-let-go-once-done-with",
              test_a_deleted_pod_is_let_go_once_done_with);
+    test_run("podcache/a-recalled-pod-listed-behind-is-a-pod-again",
+             test_a_recalled_pod_listed_behind_is_a_pod_again);
     test_run("podcache/written-down-comes-back", test_what_is_written_down_comes_back);
     test_run("podcache/ended-pods-leave-room", test_ended_pods_do_not_take_the_places_of_live_ones);
     test_run("podcache/finished-is-said", test_finished_is_said);
