@@ -480,12 +480,13 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
 
     /* A cut is a join the timeout ended: a group of one line is a complete
      * record that merely had no successor yet, so shipping it severs nothing.
-     * And a file that rotated away and drained holds a record whose successor
-     * starts the next file -- the watcher closes that group the moment the
-     * drain ends, so reaching the deadline here means only that the emission
-     * was refused then. Either way the file ended; no limit acted. */
+     * And a file that rotated away, or that nothing will write to again, and
+     * drained holds a record whose successor starts the next file or none --
+     * the watcher closes that group the moment the drain ends, so reaching
+     * the deadline here means only that the emission was refused then.
+     * Either way the file ended; no limit acted. */
     uint32_t lines      = src->join_lines;
-    bool     file_ended = (src->retired || src->superseded) && src->eof && !src->maybe_more;
+    bool     file_ended = (src->retired || src->finished) && src->eof && !src->maybe_more;
     if (!flush_group(t, src))
         return true; /* refused: the group survives and we try again */
     if (lines > 1 && !file_ended)

@@ -1113,6 +1113,31 @@ static void test_flush_expired_counts_only_joined_groups(void)
     tailer_free(&t);
 }
 
+/* A file nothing will write to again -- its container has terminated, or
+ * its pod has ended -- read to its end: a group the timeout closes ended with
+ * the file, as one in a rotated-away file did, and is no cut. */
+static void test_flush_expired_in_a_finished_file_is_no_cut(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    tailer_set_workload_labels(&t, false);
+    uint64_t cuts = metric_get(t.memo[TM_JOIN_LIMIT]);
+
+    source *src = feed(&t, TS " stdout F head\n" TS " stdout F   last words\n");
+    src->finished   = true;
+    src->eof        = true;
+    src->maybe_more = false;
+    CHECK(!tailer_flush_expired(&t, src, UINT64_MAX / 2));
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK(s.joined[0]);
+    CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
+    source_release(src);
+    tailer_free(&t);
+}
+
 /* A rotated-away file drained to its end: tailer_flush_eof ships the group at
  * once -- joined and whole -- and the cut counter stays put, because the
  * record ended with the file. A refused emission leaves the group for the
@@ -1271,6 +1296,8 @@ void suite_tailer(void)
     test_run("tailer/refused-partial-once", test_refused_partial_close_not_doubled);
     test_run("tailer/flush-expired-timing", test_flush_expired_timing);
     test_run("tailer/flush-expired-counts-joins-only", test_flush_expired_counts_only_joined_groups);
+    test_run("tailer/flush-expired-in-a-finished-file-is-no-cut",
+             test_flush_expired_in_a_finished_file_is_no_cut);
     test_run("tailer/flush-eof-not-a-cut", test_flush_eof_ships_the_group_without_a_cut);
     test_run("tailer/flush-expired-finished-file", test_flush_expired_on_a_finished_file);
     test_run("tailer/shrunken-file-restarts", test_shrunken_file_restarts);
