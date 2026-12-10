@@ -2176,6 +2176,61 @@ static void test_unknown_inode_after_a_crash_reads_from_zero(void)
     env_done(&v);
 }
 
+/* A rotated file a sink has not confirmed is held by its source after it is
+ * read and closed. The kubelet compresses or deletes it meanwhile, and the
+ * collector drops its position, the inode being gone. The position is not
+ * written back: under the name the file was read by, with the number it
+ * had, it would answer for the next file the filesystem hands that number to
+ * there -- and on a filesystem that keeps no birth times, start it where the
+ * gone one ended. */
+static void test_a_closed_files_collected_position_stays_collected(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.linger_ms = 1;
+
+    append_lines(v.log, "old", 1, 5);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 5);
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_lines(rotated, "late", 1, 3);
+    v.hold = true;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 8);
+
+    /* Quiet past its linger: closed, with the late lines still unconfirmed. */
+    struct timespec pause = { .tv_nsec = 20 * 1000 * 1000 };
+    nanosleep(&pause, nullptr);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    uint64_t off = 0;
+    CHECK(checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
+
+    /* Compressed away, and collected. */
+    CHECK(unlink(rotated) == 0);
+    checkpoint_gc(v.cp, nullptr);
+    CHECK(!checkpoint_lookup_rotated(v.cp, st.st_dev, st.st_ino, 0, rotated, &off));
+
+    /* The checkpoints that follow, while the sink holds the lines and once it
+     * confirms them, write nothing back for it. */
+    watcher_checkpoint(v.w);
+    CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, 0, v.log, &off));
+    ack_held(&v);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    CHECK(!checkpoint_lookup(v.cp, st.st_dev, st.st_ino, 0, v.log, &off));
+
+    env_done(&v);
+}
+
 /* A rotated file's position follows the file for as long as it holds bytes
  * no sink has acknowledged, at the last acknowledged byte, and answers for
  * the file at its rotated name -- that is what a restart drains it from. Once
@@ -3198,6 +3253,8 @@ void suite_watcher(void)
     test_run("watcher/rotated-file-position-follows-the-file",
              test_a_rotated_files_position_follows_the_file);
     test_run("watcher/rotated-file-keeps-its-identity", test_a_rotated_file_keeps_its_identity);
+    test_run("watcher/a-closed-files-collected-position-stays-collected",
+             test_a_closed_files_collected_position_stays_collected);
     test_run("watcher/discarded-rest-of-a-long-line-is-settled",
              test_the_discarded_rest_of_a_long_line_is_settled);
     test_run("watcher/kubelet-temp-and-gz-are-not-rotations",

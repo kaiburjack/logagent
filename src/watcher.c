@@ -2107,25 +2107,27 @@ static void checkpoint_source(watcher *w, source *src)
 {
     if (src->forget_position) {
         checkpoint_stopped(w, src);
+    } else if (src->retired && !src->excluded && src->unlinked) {
+        /* Gone: nothing for its position to be evidence about (below). */
+        checkpoint_forget(w->cp, src->dev, src->ino, src->birth_ns);
+    } else if (src->fd < 0) {
+        /* Closed, and written down as it closed (reap()): from here its
+         * entry is moved, and never made again. One that is not on the
+         * record any more was collected because its file is gone -- written
+         * back, under the name the file was read by and with the number it
+         * had, it would answer for the next file the filesystem hands that
+         * number to there, and start it where this one ended. */
+        (void)checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
+                                         src->safe_offset);
     } else if (src->retired && !src->excluded) {
-        /* Kept even when it is drained, at the end it was drained to. The
-         * entry used to be dropped here, on the grounds that a position with
-         * nothing left to read has no consumer -- but its absence is
-         * evidence, and dropping it destroyed that: a rotated file with no
-         * entry then meant either "already read" or "never seen", and
-         * adopt_rotated could only assume the first. A container that
-         * rotated twice while the agent was down had its middle file skipped
-         * entirely, up to containerd's whole rotation size. What made
-         * keeping it unsafe -- an entry answering for the next file handed
-         * the same inode number -- is what the birth time in the identity
-         * now settles.
-         *
-         * Unless the file is gone, in which case there is nothing for the
-         * evidence to be about. */
-        if (src->unlinked)
-            checkpoint_forget(w->cp, src->dev, src->ino, src->birth_ns);
-        else if (!checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
-                                             src->safe_offset))
+        /* Kept even when it is drained, at the end it was drained to: its
+         * absence is evidence. A rotated file with no entry is one nobody
+         * has seen, which adopt_rotated reads from its first byte -- the
+         * middle file of a container that rotated twice while the agent was
+         * down. An entry answering for the next file handed the same inode
+         * number is what the birth time in the identity settles. */
+        if (!checkpoint_update_position(w->cp, src->dev, src->ino, src->birth_ns,
+                                        src->safe_offset))
             checkpoint_update(w->cp, src);
     } else {
         checkpoint_update(w->cp, src);
