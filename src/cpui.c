@@ -615,7 +615,8 @@ static void put_lc_item(void *ud, const lcstore_item *it)
 
 static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscriber *subs,
                        uint32_t nsubs, uint64_t now, const config *sinkcfg,
-                       const config_overlay *ov, const char *parse_err)
+                       const config_overlay *ov, const char *parse_err,
+                       const config_logconfig *lc)
 {
     size_t      olen  = 0;
     const char *otext = ui->store ? cpstore_text(ui->store, &olen) : "";
@@ -766,17 +767,15 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
     }
 
     /* The LogConfig resources: each with its verdict, plus the compiled
-     * routes so the page can fold them into the one evaluation order. The
-     * document is re-parsed against the known sinks for the same reason the
-     * override document is: the store validated shape without them, and a
-     * mask built without sinks describes nothing. */
+     * routes so the page can fold them into the one evaluation order, from
+     * the document as build_state parsed it against the known sinks. */
     TRY(buf_puts(b, ",\"logconfigs\":{"));
     if (!ui->logconfigs) {
         TRY(buf_puts(b, "\"enabled\":false,\"ready\":false,\"generation\":0,\"bytes\":0,"
                         "\"resources\":[],\"routes\":[]}"));
     } else {
-        size_t      lclen  = 0;
-        const char *lctext = lcstore_text(ui->logconfigs, &lclen);
+        size_t lclen = 0;
+        (void)lcstore_text(ui->logconfigs, &lclen);
         TRY(buf_printf(b, "\"enabled\":true,\"ready\":%s,\"generation\":%u,\"bytes\":%zu",
                        lcstore_ready(ui->logconfigs) ? "true" : "false",
                        lcstore_generation(ui->logconfigs), lclen));
@@ -791,9 +790,6 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
 
         TRY(buf_puts(b, ",\"routes\":["));
         {
-            char              lerr[CONFIG_ERROR_MAX] = { 0 };
-            config_logconfig *lc = config_logconfig_parse(sinkcfg, lctext, lclen, lerr,
-                                                          sizeof(lerr));
             const route_table *lt = config_logconfig_routes(lc);
             for (uint32_t i = 0; lc && i < lt->count; i++) {
                 const route_rule *r = &lt->rules[i];
@@ -814,7 +810,6 @@ static bool emit_state(cpui *ui, buf *b, const survey *sv, const cpserver_subscr
                 ok = ok && put_json_string(b, a, strlen(a));
                 TRY(buf_putc(b, '}'));
             }
-            config_logconfig_free(lc);
         }
         TRY(buf_puts(b, "]}"));
     }
@@ -891,7 +886,10 @@ static bool build_state(cpui *ui, buf *b)
     uint32_t nsubs = ui->fanout ? cpserver_subscribers(ui->fanout, subs, _Countof(subs)) : 0;
 
     /* Owned here, because emit_state has a way out on every buffer append and
-     * cannot free anything on all of them. */
+     * cannot free anything on all of them: the sinks, and the two documents
+     * parsed against them. The LogConfig document is re-parsed for the same
+     * reason the override document is: the store validated shape without
+     * the sinks, and a mask built without them describes nothing. */
     config *sinkcfg = known_sinks(ui, subs, nsubs);
 
     size_t          olen  = 0;
@@ -901,10 +899,19 @@ static bool build_state(cpui *ui, buf *b)
     if (olen)
         ov = config_overlay_parse(sinkcfg, otext, olen, err, sizeof(err));
 
+    config_logconfig *lc = nullptr;
+    if (ui->logconfigs) {
+        size_t      lclen                  = 0;
+        const char *lctext                 = lcstore_text(ui->logconfigs, &lclen);
+        char        lerr[CONFIG_ERROR_MAX] = { 0 };
+        lc = config_logconfig_parse(sinkcfg, lctext, lclen, lerr, sizeof(lerr));
+    }
+
     uint64_t now = now_mono_ms();
     bool     ok  = emit_state(ui, b, pickers(ui, now), subs, nsubs, now, sinkcfg, ov,
-                              olen && !ov ? err : nullptr);
+                              olen && !ov ? err : nullptr, lc);
 
+    config_logconfig_free(lc);
     config_overlay_free(ov);
     config_free(sinkcfg);
     return ok;
