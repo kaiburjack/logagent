@@ -13794,6 +13794,68 @@ static void scenario_k8s_a_deleted_pod_keeps_its_routes(void)
     env_done(&e);
 }
 
+/* An ERROR ends a watch, whatever follows it in the same read: the lines
+ * after it are not applied, and the relist that follows says what is true.
+ * Applied, a pod the apiserver never listed was in the cache until the
+ * relist swept it, and the event counted as the watch working. */
+static void scenario_k8s_nothing_after_a_watch_error_is_applied(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub api;
+    int     port = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/apistub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&api, port, dir, 200, IT_STUB_APISERVER));
+    it_stub_set_pods(&api, POD_LIST("checkout"));
+    it_stub_set_watch(&api,
+                      "{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"status\":\"Failure\","
+                      "\"reason\":\"Expired\",\"code\":410}}\n"
+                      "{\"type\":\"ADDED\",\"object\":{\"metadata\":{\"uid\":\"" UID_B
+                      "\",\"namespace\":\"prod\",\"name\":\"api-1\",\"resourceVersion\":\"3\","
+                      "\"labels\":{\"app\":\"checkout\"}}}}\n");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char  token[PATH_MAX];
+    write_token(&e, token, sizeof(token));
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "enrich:\n"
+               "  kubernetes:\n"
+               "    enabled: true\n"
+               "    plaintext: true\n"
+               "    startup_grace: 200ms\n"
+               "    endpoint: \"127.0.0.1:%d\"\n"
+               "    token_file: \"%s\"\n"
+               "sinks:\n"
+               "  - { name: a, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [a] }\n",
+               port, token, e.out);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+
+    /* The ERROR expires a watch that had said nothing yet, so the relist
+     * waits a second or so: time to take the events away before it. */
+    CHECK(it_wait_metric(e.port, "logagent_k8s_events_total", 1, 8000));
+    CHECK_U64(metric_now(e.port, "logagent_k8s_pods"), 1);
+    it_stub_set_watch(&api, "");
+    CHECK(it_stub_watches(&api) == 1);
+    it_sleep_ms(2500);
+    CHECK(it_stub_watches(&api) >= 2);
+    CHECK_U64(metric_now(e.port, "logagent_k8s_events_total"), 1);
+    CHECK_U64(metric_now(e.port, "logagent_k8s_pods"), 1);
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    it_stub_stop(&api);
+    free(log);
+    env_done(&e);
+}
+
 /* Waits for a file to hold some text: for a case that must not act before
  * the agent has written something down. */
 static bool wait_file_holds(const char *path, const char *what, int timeout_ms)
@@ -29021,6 +29083,8 @@ int main(int argc, char **argv)
     test_run("k8s routing on a pod label", scenario_k8s_routing_on_a_label);
     test_run("k8s watch updates the label", scenario_k8s_watch_updates_the_label);
     test_run("k8s: a deleted pod keeps its routes", scenario_k8s_a_deleted_pod_keeps_its_routes);
+    test_run("k8s: nothing after a watch error is applied",
+             scenario_k8s_nothing_after_a_watch_error_is_applied);
     test_run("k8s: a deleted pod is let go once done with",
              scenario_k8s_a_deleted_pod_is_let_go_once_done_with);
     test_run("k8s: ended pods leave room for live ones",

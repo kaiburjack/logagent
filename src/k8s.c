@@ -760,6 +760,13 @@ static bool watch_chunk(void *ud, const char *data, size_t len)
         if (i > start)
             handle_event(k, k->stream.p + start, i - start);
         start = i + 1;
+        /* An ERROR ended the watch: what came after it in the same read is
+         * not this watch's to apply, and the relist says it anyway. */
+        if (k->state != K8S_WATCHING) {
+            buf_reset(&k->stream);
+            buf_shrink(&k->stream, K8S_STREAM_KEEP);
+            return true;
+        }
     }
 
     if (start > 0) {
