@@ -1141,6 +1141,44 @@ static void test_a_watcher_short_of_memory_frees_what_it_had(void)
     }
 }
 
+/* A directory gone with the kernel's word of it lost -- an inotify queue
+ * that overflowed drops IN_IGNORED with everything else -- gives its watch
+ * back at the next scan of the whole tree. Its entry stayed for as long as
+ * the agent ran, one for every directory that went while the queue was full.
+ * The directories still there keep theirs, and are still heard from. */
+static void test_a_directory_gone_unannounced_gives_its_watch_back(void)
+{
+    env v;
+    env_init(&v);
+    char other[320], side_dir[320];
+    make_log(&v, "sidecar", other, sizeof(other));
+    snprintf(side_dir, sizeof(side_dir), "%s/default_web-1_" UID "/sidecar", v.pods);
+    append_lines(v.log, "app", 1, 2);
+    append_lines(other, "side", 1, 2);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 4);
+    uint32_t held = watcher_watches(v.w);
+
+    /* Gone, and the scan runs before anything the kernel said of it is read. */
+    rmtree(side_dir);
+    watcher_scan(v.w);
+    CHECK_U64(watcher_watches(v.w), held - 1);
+
+    /* Nothing else is let go of: another scan keeps every watch there is,
+     * and a file new in a directory still there is heard of at once, not
+     * found by the periodic scan a minute on. */
+    watcher_scan(v.w);
+    CHECK_U64(watcher_watches(v.w), held - 1);
+    char next[400];
+    snprintf(next, sizeof(next), "%s/default_web-1_" UID "/app/1.log", v.pods);
+    append_lines(next, "next", 1, 2);
+    pump(&v);
+    CHECK(has_message(&v, "next-1"));
+    CHECK(has_message(&v, "next-2"));
+    env_done(&v);
+}
+
 static void test_a_filtered_containers_rotation_is_not_drained(void)
 {
     env v;
@@ -3414,6 +3452,8 @@ void suite_watcher(void)
     test_run("watcher/freed-while-not-listening", test_freed_while_not_listening);
     test_run("watcher/a-rotation-first-seen-later-was-never-read",
              test_a_rotation_first_seen_later_was_never_read);
+    test_run("watcher/a-directory-gone-unannounced-gives-its-watch-back",
+             test_a_directory_gone_unannounced_gives_its_watch_back);
     test_run("watcher/a-watcher-short-of-memory-frees-what-it-had",
              test_a_watcher_short_of_memory_frees_what_it_had);
     test_run("watcher/an-unreadable-directory-keeps-only-its-own-waiting",

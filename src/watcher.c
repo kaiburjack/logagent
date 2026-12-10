@@ -44,9 +44,13 @@ typedef enum {
 } watch_kind;
 
 typedef struct {
-    int        wd;
-    watch_kind kind;
-    source    *src; /* WATCH_FILE: borrowed, never a reference */
+    int     wd;
+    uint8_t kind; /* watch_kind */
+    /* WATCH_DIR: the latest scan watched it again. One that a scan of the
+     * whole tree did not is gone, and the kernel's word of it -- IN_IGNORED --
+     * was lost with a queue that overflowed. */
+    bool    seen;
+    source *src; /* WATCH_FILE: borrowed, never a reference */
 } watch_entry;
 
 /* A file we have found but cannot yet decide about, because a filter asks
@@ -296,9 +300,27 @@ static int add_watch(watcher *w, const char *path, uint32_t mask, watch_kind kin
         inotify_rm_watch(w->inotify_fd, wd);
         return -1;
     }
-    e->kind = kind;
+    e->kind = (uint8_t)kind;
+    e->seen = true;
     e->src  = src;
     return wd;
+}
+
+/* The directory watches the scan just made did not renew: their directories
+ * are gone. Only after a scan that saw the whole tree, which renews every one
+ * that is not. The kernel let go of each when its directory went; the call
+ * says so, and is made in case it did not. */
+static void sweep_dir_watches(watcher *w)
+{
+    for (size_t i = 0; i < w->watch_count;) {
+        watch_entry *e = &w->watches[i];
+        if (e->kind != WATCH_DIR || e->seen) {
+            i++;
+            continue;
+        }
+        (void)inotify_rm_watch(w->inotify_fd, e->wd);
+        watch_erase(w, e);
+    }
 }
 
 static void drop_watch(watcher *w, int wd)
@@ -341,6 +363,7 @@ static int add_file_watch(watcher *w, source *src)
     if (e->src && e->src != src)
         e->src->wd = -1;
     e->kind = WATCH_FILE;
+    e->seen = true;
     e->src  = src;
     return wd;
 }
@@ -1760,6 +1783,8 @@ void watcher_scan(watcher *w)
         w->sources[i]->seen = false;
     for (uint32_t i = 0; i < w->deferred_count; i++)
         w->deferred_files[i].seen = false;
+    for (size_t i = 0; i < w->watch_count; i++)
+        w->watches[i].seen = false;
     w->scan_filtered      = 0;
     w->scan_unrouted      = 0;
     w->scan_collect_off   = 0;
@@ -1789,6 +1814,8 @@ void watcher_scan(watcher *w)
         }
         closedir(d);
     }
+    if (!w->scan_incomplete)
+        sweep_dir_watches(w);
 
     /* Anything the scan did not find has been renamed or deleted. Keep reading
      * it -- the fd still refers to the original inode -- but stop expecting it
@@ -2816,6 +2843,11 @@ void watcher_sweep_series(watcher *w)
     size_t gone = metrics_sweep(SOURCE_LABEL_KEYS, SOURCE_LABEL_COUNT, SERIES_GRACE_SWEEPS);
     if (gone)
         log_debug("metrics: retired %zu series of workloads no longer on this node", gone);
+}
+
+uint32_t watcher_watches(const watcher *w)
+{
+    return (uint32_t)w->watch_count;
 }
 
 uint32_t watcher_deferred_count(const watcher *w)

@@ -206,4 +206,8 @@ void watcher_sweep_series(watcher *w);
  * are waiting for is worth acting on the moment it arrives. */
 uint32_t watcher_deferred_count(const watcher *w);
 
+/* The watches it holds, on directories and on files, for the tests: what the
+ * kernel holds for it, once every directory gone has been told of. */
+uint32_t watcher_watches(const watcher *w);
+
 #endif /* LOGAGENT_WATCHER_H */
