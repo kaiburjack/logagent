@@ -366,6 +366,20 @@ static bool lanes_retrying(const sink *s)
     return any_retrying((const lanes_sink *)s);
 }
 
+/* Whether some lane holds records aside, refused for something about them
+ * alone. Not asked by the lanes themselves -- aside_lane() is -- but by
+ * whoever has to know whether this sink can still deliver what it holds: a
+ * removed one that only holds such records is let go after
+ * shutdown.drain_timeout, as one that is retrying is. */
+static bool lanes_holds_aside(const sink *s)
+{
+    const lanes_sink *ls = (const lanes_sink *)s;
+    for (uint32_t i = 0; i < ls->cap; i++)
+        if (ls->lane[i].s && sink_holds_aside(ls->lane[i].s))
+            return true;
+    return false;
+}
+
 /* Every lane's queue and batch: the lanes are sinks of their own behind this
  * one's queue, which sink_oldest() has already looked at. */
 static bool lanes_oldest(const sink *s, uint32_t *read_ms)
@@ -437,8 +451,9 @@ static const sink_vtable LANES_VT = {
     .quiet    = lanes_quiet,
     .flush    = lanes_flush,
     .sample   = lanes_sample,
-    .retrying = lanes_retrying,
-    .oldest   = lanes_oldest,
+    .retrying    = lanes_retrying,
+    .holds_aside = lanes_holds_aside,
+    .oldest      = lanes_oldest,
     .check    = lanes_check,
 };
 

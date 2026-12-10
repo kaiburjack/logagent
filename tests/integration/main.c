@@ -3906,6 +3906,76 @@ static void scenario_es_a_forbidden_index_does_not_hold_the_other_lanes(void)
     env_done(&e);
 }
 
+/* Removed by a reload while a lane holds documents refused for a privilege,
+ * a sink with several batches in flight is let go of after
+ * shutdown.drain_timeout, as one with one batch is: what it holds cannot be
+ * delivered. Held on instead, it kept its lanes, their connections, the
+ * configuration they were built from and the records -- and through them
+ * the files they came from -- until Elasticsearch's own five minutes were
+ * up. */
+static void scenario_es_a_removed_sink_holding_aside_is_let_go(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start_mode(&stub, port, e.root, 200, IT_STUB_PARALLEL));
+    it_stub_set_reply(&stub, "{\"took\":3,\"errors\":false}");
+    it_stub_bulk_rule(&stub, 403, "security_exception", "\"_index\":\"logs-k8s-dev\"");
+
+    char *prod = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *dev  = it_make_container_dir(e.root, "dev", "try-0", UID_B, "app", "0.log");
+    static const char *const sinks_es =
+        "  - name: es\n"
+        "    type: elasticsearch\n"
+        "    url: \"http://127.0.0.1:%d\"\n"
+        "    index: \"logs-k8s-%%{namespace}\"\n"
+        "    batch_timeout: 100ms\n"
+        "    batches_in_flight: 4\n";
+    char es[512];
+    snprintf(es, sizeof(es), sinks_es, port);
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: keep, type: stdout, path: \"%s\" }\n"
+               "%s"
+               "routes:\n"
+               "  - { match: {}, sinks: [keep, es] }\n"
+               "shutdown: { drain_timeout: 1s }\n",
+               e.out, es);
+    env_start_config(&e);
+
+    it_append_cri(prod, TS, "stdout", "F", "prod one");
+    it_append_cri(dev, TS, "stdout", "F", "dev one");
+    it_append_cri(prod, TS, "stdout", "F", "prod two");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 2, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_es_items_rejected_total{sink=\"es\"}", 1, 10000));
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - { name: keep, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [keep] }\n"
+               "shutdown: { drain_timeout: 1s }\n",
+               e.out);
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    CHECK(wait_said(&e, "letting go of what it holds", 5000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_dropped_total{sink=\"es\",reason=\"removed\"}", 1,
+                         3000));
+    CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(prod);
+    free(dev);
+    env_done(&e);
+}
+
 /* The same when the first thing the sink sees is the forbidden namespace on
  * its own: nothing was taken in that request, so nothing yet says the
  * credential works -- and the attempts that follow take new documents with
@@ -28243,6 +28313,8 @@ int main(int argc, char **argv)
              scenario_es_a_forbidden_index_does_not_hold_the_others);
     test_run("es a forbidden index does not hold the other lanes",
              scenario_es_a_forbidden_index_does_not_hold_the_other_lanes);
+    test_run("es a removed sink holding aside is let go",
+             scenario_es_a_removed_sink_holding_aside_is_let_go);
     test_run("es a forbidden index seen first does not hold the others",
              scenario_es_a_forbidden_index_seen_first_does_not_hold_the_others);
     test_run("es halves a request called too large",
