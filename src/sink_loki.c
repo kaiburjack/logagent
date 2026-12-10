@@ -206,6 +206,8 @@ typedef struct {
      * the pod cache learns something. */
     uint32_t      memo_serial;
     int           memo_idx;
+    /* Label values the last record resolved had cut (fields_cut). */
+    uint32_t      labels_cut;
 
     /* The push as it goes on the wire. The protobuf is written into the
      * process's stream window (stream_window()) and compressed from there into
@@ -302,10 +304,11 @@ static int append_label(char *out, size_t cap, size_t at, bool *first, const cha
 }
 
 static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t cap, size_t *len,
-                         bool *none, bool *from_fields)
+                         bool *none, bool *from_fields, uint32_t *cut)
 {
     *none        = false;
     *from_fields = false;
+    *cut         = 0;
     size_t at    = 0;
     bool   first = true;
     int    v;
@@ -396,6 +399,7 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
             char   value[128];
             size_t n = lf.val_len < sizeof(value) - 1 ? lf.val_len : sizeof(value) - 1;
             n        = utf8_cut(lf.val, lf.val_len, n);
+            *cut += n < lf.val_len;
             memcpy(value, lf.val, n);
             value[n] = '\0';
             /* Loki validates stream-label values as UTF-8 and refuses the
@@ -478,6 +482,7 @@ static bool names_a_label_field(const loki_sink *ls, const record *r)
 
 static int stream_index_for(loki_sink *ls, const record *r)
 {
+    ls->labels_cut = 0;
     /* The memo holds while a file's records share a label set. With a field
      * as a label they need not: two consecutive lines from the same
      * container differ by their status code, and reusing the previous stream
@@ -495,7 +500,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
     char   labels[LOKI_LABELS_MAX];
     size_t len;
     bool   none, from_fields;
-    if (!build_labels(ls, r, labels, sizeof(labels), &len, &none, &from_fields))
+    if (!build_labels(ls, r, labels, sizeof(labels), &len, &none, &from_fields, &ls->labels_cut))
         return none ? STREAM_NO_LABELS : STREAM_UNLABELLABLE;
 
     for (uint32_t i = 0; i < ls->stream_count; i++) {
@@ -772,7 +777,7 @@ static bool name_says_something(const char *k, size_t len)
 }
 
 static bool put_metadata(buf *w, const char *key, size_t key_len, const char *val,
-                         size_t val_len)
+                         size_t val_len, bool *cut)
 {
     char safe[128];
     /* A lifted key nearly always is a label name already -- "level", "msg",
@@ -791,6 +796,7 @@ static bool put_metadata(buf *w, const char *key, size_t key_len, const char *va
     size_t safe_len = sanitize_key(key, key_len, safe, sizeof(safe));
     if (safe_len == 0 || !name_says_something(safe, safe_len))
         return true;
+    *cut = safe_len < key_len;
     return put_metadata_raw_to(w, safe, safe_len, val, val_len);
 }
 
@@ -935,13 +941,19 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r)
         record_field_iter it;
         log_field         f;
         const bool        plain = r->keys_plain; /* label names already */
-        for (record_fields_begin(r, &it); record_field_next(&it, &f);)
+        for (record_fields_begin(r, &it); record_field_next(&it, &f);) {
             /* Structured metadata is a string map like the labels above, so a
              * null has nowhere to go but into text. Left out instead. */
-            if (!(ls->lift_nulls && log_field_is_null(f.val, f.val_len)) &&
-                !(plain ? put_metadata_raw_to(w, f.key, f.key_len, f.val, f.val_len)
-                        : put_metadata(w, f.key, f.key_len, f.val, f.val_len)))
+            if (ls->lift_nulls && log_field_is_null(f.val, f.val_len))
+                continue;
+            bool cut = false;
+            if (!(plain ? put_metadata_raw_to(w, f.key, f.key_len, f.val, f.val_len)
+                        : put_metadata(w, f.key, f.key_len, f.val, f.val_len, &cut)))
                 return false;
+            /* Once: a retried push is written again. */
+            if (cut && ls->attempt == 0)
+                metric_inc(ls->base.m.fields_cut);
+        }
 
         /* Every fact that is *not* a stream label goes here instead, so that
          * narrowing `labels` narrows the index rather than losing information.
@@ -1544,6 +1556,8 @@ static bool loki_tick(sink *s, uint64_t now_ms)
 
         if (ls->rec_count == 0)
             ls->first_added_ms = now_ms;
+        /* Counted as the record is taken: one left queued is resolved again. */
+        metric_add(s->m.fields_cut, ls->labels_cut);
         batch_append(ls, rqueue_pop(&s->q), si, (uint32_t)est);
     }
 

@@ -155,7 +155,13 @@ typedef struct {
     size_t   id_split;
     uint64_t id_birth;
     uint32_t id_gen;
+    /* The index name in the memo was cut to fit (fields_cut). */
+    bool     id_cut;
     bool     doc_ids;
+    /* What the last document encoded had cut short to fit, counted once it
+     * is in a request: a document fitted to size is encoded again, and so is
+     * a batch that is retried. */
+    uint32_t doc_cuts;
     /* The node as an id names it: $NODE_NAME, or without one the host's own
      * name. */
     char     id_node[256];
@@ -433,8 +439,8 @@ static bool is_promoted(const es_sink *es, const char *key, size_t klen)
     return false;
 }
 
-/* The index this record's document goes to. */
-static size_t index_for(const es_sink *es, const record *r, char *dst, size_t cap)
+/* The index this record's document goes to, and whether its name was cut. */
+static size_t index_for(const es_sink *es, const record *r, char *dst, size_t cap, bool *cut)
 {
     const char *v[ES_INDEX_VALUES] = { nullptr };
     v[0] = r->src->pod.namespace_;
@@ -446,7 +452,7 @@ static size_t index_for(const es_sink *es, const record *r, char *dst, size_t ca
     v[6] = r->src->workload[WL_APP];
     v[7] = r->src->workload[WL_INSTANCE];
     v[8] = r->src->workload[WL_COMPONENT];
-    return es_index_render(&es->index, v, dst, cap);
+    return es_index_render_cut(&es->index, v, dst, cap, cut);
 }
 
 /* The action line, the newline, and the identity half of the document -- up
@@ -473,7 +479,7 @@ static bool identity_memo(es_sink *es, const record *r)
     buf *b = &es->id_memo;
 
     char   idx[ES_INDEX_MAX];
-    size_t idx_len = index_for(es, r, idx, sizeof(idx));
+    size_t idx_len = index_for(es, r, idx, sizeof(idx), &es->id_cut);
     if (idx_len == 0)
         return false;
 
@@ -667,6 +673,7 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
 {
     if (!identity_memo(es, r))
         return -1;
+    es->doc_cuts = es->id_cut;
     if (es->id_split) {
         if (buf_append(b, es->id_memo.p, es->id_split) != 0 ||
             put_u64(b, (uint64_t)r->end_offset) != 0 ||
@@ -750,6 +757,7 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         if (!promoted && field_mask_get(consumed, idx))
             continue;
         size_t vlen = utf8_cut(f.val, f.val_len, ES_FIELD_MAX);
+        es->doc_cuts += vlen < f.val_len;
         /* Everything not asked for by name lives under labels, which is where
          * ECS puts arbitrary key/values -- and, not coincidentally, the one
          * subtree an index template can map in a single rule. */
@@ -917,6 +925,8 @@ static bool encode_batch(es_sink *es)
         if (es->gzip && gzip_stream_take(es->gz, &es->packed) != 0)
             return encode_gave_up(es, written, i);
         es->raw_len += len;
+        if (es->attempt == 0)
+            metric_add(es->base.m.fields_cut, es->doc_cuts);
         uint64_t bit = 1ULL << (written % 64);
         if (len < was)
             es->cut_at[written / 64] |= bit;

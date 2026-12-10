@@ -941,6 +941,16 @@ refused for load and sent again, which are not drops; OTLP's
 which the specification says not to retry, so those are drops as well and
 appear here as `rejected`.
 
+A record that went without part of what it carried is not a drop either: a
+destination's limits cut a label or field short, or leave it out, and the
+record is sent. `logagent_sink_fields_cut_total{sink}` counts each one -- a Loki stream label
+value, or a structured metadata name that is not a label name already, past
+127 bytes; an Elasticsearch field value past a kilobyte, or an index name past
+255 bytes; an OTLP attribute key or value past a kilobyte; a Cloud Logging
+label past the 32 an entry carries, or with a name past 512 bytes. Each is
+counted once, as the record first goes into a request: a retry writes it
+again and counts nothing.
+
 `shutdown` is the one reason that is not a loss: those records were never
 acknowledged, so their offsets were never checkpointed, and the next start
 reads them again.

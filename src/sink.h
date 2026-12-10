@@ -122,6 +122,9 @@ struct sink {
         /* One series per reason, all resolved at init; see sink_dropped(). */
         metric *dropped[SINK_DROP_REASONS];
         metric *errors;
+        /* Labels, attributes and fields the destination's limits cut short
+         * or left out, as records were written into a request. */
+        metric *fields_cut;
         /* Requests refused as too large whose records went again in
          * smaller ones: see sink_ceiling. */
         metric *split;

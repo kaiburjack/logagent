@@ -216,6 +216,10 @@ typedef struct {
     record **recs;
     uint32_t rec_count; /* records held in recs[]: encoded prefix + carry */
     uint32_t enc_count; /* how many of them the current body encodes */
+    /* What the last entry encoded left out of its labels, counted once it is
+     * in a request: an entry fitted to size is encoded again, and so is a batch
+     * that is retried. */
+    uint32_t entry_cuts;
     /* What requests are held to, in bytes of body, and after a request was
      * refused as too large, in entries for the next one as well, or 0: see
      * too_large(). */
@@ -963,10 +967,14 @@ static int encode_app_labels(gcp_sink *gs, buf *b, const record *r, field_mask m
     const char *key;
     size_t      klen;
     json_scalar v;
-    while (n < GCP_APP_LABELS && json_scan_next(&sc, &key, &klen, &v) > 0) {
-        if (!v.s || v.kind == JSON_NULL || klen == 0 || klen > GCP_LABEL_KEY ||
-            label_taken(gs, r, mask, key, klen))
+    while (json_scan_next(&sc, &key, &klen, &v) > 0) {
+        if (!v.s || v.kind == JSON_NULL || klen == 0 || label_taken(gs, r, mask, key, klen))
             continue;
+        /* Past what an entry may carry: left out, and counted. */
+        if (n == GCP_APP_LABELS || klen > GCP_LABEL_KEY) {
+            gs->entry_cuts++;
+            continue;
+        }
         bool again = false;
         for (unsigned i = 0; i < n && !again; i++)
             again = same_name_as_sent(seen[i].k, seen[i].len, key, klen);
@@ -2027,6 +2035,7 @@ static bool encode_gave_up(gcp_sink *gs, uint32_t written, uint32_t from)
  * the first. */
 static int encode_one(gcp_sink *gs, const record *r, bool first)
 {
+    gs->entry_cuts = 0;
     if (is_grpc(gs))
         return encode_entry_pb(gs, &gs->body, r);
     if (!first && buf_puts_lit(&gs->body, ",") != 0)
@@ -2189,6 +2198,8 @@ static bool encode_batch(gcp_sink *gs)
             record_release(gs->recs[i]);
             continue;
         }
+        if (gs->attempt == 0)
+            metric_add(gs->base.m.fields_cut, gs->entry_cuts);
         /* Compact in place: the encoded survivors sit at the front, and
          * enc_count is what a response settles. */
         gs->recs[written++] = gs->recs[i];

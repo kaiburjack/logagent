@@ -174,6 +174,16 @@ void es_index_free(es_index *ix)
 
 size_t es_index_render(const es_index *ix, const char **values, char *dst, size_t cap)
 {
+    return es_index_render_cut(ix, values, dst, cap, nullptr);
+}
+
+size_t es_index_render_cut(const es_index *ix, const char **values, char *dst, size_t cap,
+                           bool *cut)
+{
+    bool cut_here = false;
+    if (!cut)
+        cut = &cut_here;
+    *cut = false;
     if (cap < ES_INDEX_MAX)
         return 0;
     if (ix->constant) {
@@ -187,8 +197,10 @@ size_t es_index_render(const es_index *ix, const char **values, char *dst, size_
         const es_segment *sg = &ix->seg[i];
 
         size_t n = sg->lit_len;
-        if (n > ES_INDEX_MAX - 1 - out)
-            n = ES_INDEX_MAX - 1 - out;
+        if (n > ES_INDEX_MAX - 1 - out) {
+            n    = ES_INDEX_MAX - 1 - out;
+            *cut = true;
+        }
         memcpy(dst + out, sg->lit, n);
         out += n;
 
@@ -207,6 +219,8 @@ size_t es_index_render(const es_index *ix, const char **values, char *dst, size_
                 c = (unsigned char)(c - 'A' + 'a');
             dst[out++] = NAME_BYTE[c] ? (char)c : '-';
         }
+        if (*v)
+            *cut = true;
     }
     dst[out] = '\0';
 

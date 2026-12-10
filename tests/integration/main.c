@@ -6552,6 +6552,130 @@ static void scenario_gcp_leaves_out_a_field_too_large_to_send(void)
     }
 }
 
+/* What a destination's limits cut from a record that is still sent is
+ * counted, per sink: a Loki label value past 127 bytes and a structured
+ * metadata name past 127 that is not a label name already, an Elasticsearch
+ * field value past a kilobyte, an OTLP attribute value past a kilobyte. The
+ * parser keeps fields up to 8 KB here, so the cuts are the sinks' own. Each
+ * is counted once, though every sink is refused twice first and writes the
+ * record again for each attempt. */
+static void scenario_sinks_count_the_fields_they_cut(void)
+{
+    env e;
+    env_init(&e);
+    it_stub loki, es, otlp;
+    int     lport = next_port(), eport = next_port(), oport = next_port();
+    char    dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/loki", e.root);
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&loki, lport, dir, 503));
+    snprintf(dir, sizeof(dir), "%s/es", e.root);
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&es, eport, dir, 503));
+    it_stub_set_reply(&es, "{\"took\":3,\"errors\":false}");
+    snprintf(dir, sizeof(dir), "%s/otlp", e.root);
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&otlp, oport, dir, 503));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  json:\n"
+               "    max_field_bytes: 8KB\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 100ms\n"
+               "    structured_metadata: true\n"
+               "    label_fields: [code]\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: logs-k8s\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: otlp\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki, es, otlp] }\n",
+               lport, eport, oport);
+    env_start_config(&e);
+
+    char line[4096];
+    char code[201], key[129], blob[2001]; /* a key the parser lifts: 128 bytes */
+    memset(code, 'c', sizeof(code) - 1);
+    code[sizeof(code) - 1] = '\0';
+    memset(key, 'k', sizeof(key) - 1);
+    key[0]                 = '-'; /* not a label name, so folded and cut */
+    key[sizeof(key) - 1]   = '\0';
+    memset(blob, 'b', sizeof(blob) - 1);
+    blob[sizeof(blob) - 1] = '\0';
+    snprintf(line, sizeof(line), "{\"msg\":\"cut\",\"code\":\"%s\",\"%s\":\"v\",\"blob\":\"%s\"}",
+             code, key, blob);
+    it_append_cri(log, TS, "stdout", "F", line);
+
+    CHECK(it_wait_metric(e.port, "logagent_loki_retries_total", 2, 15000));
+    CHECK(it_wait_metric(e.port, "logagent_es_retries_total", 2, 15000));
+    CHECK(it_wait_metric(e.port, "logagent_otlp_retries_total", 2, 15000));
+    it_stub_respond(&loki, 204);
+    it_stub_respond(&es, 200);
+    it_stub_respond(&otlp, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 1, 10000));
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"loki\"}"), 2);
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"es\"}"), 1);
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"otlp\"}"), 1);
+
+    env_stop(&e);
+    it_stub_stop(&loki);
+    it_stub_stop(&es);
+    it_stub_stop(&otlp);
+    free(log);
+    env_done(&e);
+}
+
+/* An application's labels past the 32 an entry carries, or with a name past
+ * 512 bytes, are left out of a Cloud Logging entry, and counted -- once,
+ * though the write is refused twice first. */
+static void scenario_gcp_counts_the_labels_it_leaves_out(void)
+{
+    env e;
+    env_init(&e);
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 503);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    char   line[4096];
+    size_t n = (size_t)snprintf(line, sizeof(line),
+                                "{\"message\":\"m\",\"logging.googleapis.com/labels\":{");
+    char   key[514];
+    memset(key, 'k', sizeof(key) - 1);
+    key[sizeof(key) - 1] = '\0';
+    n += (size_t)snprintf(line + n, sizeof(line) - n, "\"%s\":\"long\"", key);
+    for (int i = 0; i < 33; i++)
+        n += (size_t)snprintf(line + n, sizeof(line) - n, ",\"l%02d\":\"v\"", i);
+    snprintf(line + n, sizeof(line) - n, "}}");
+    it_append_cri(log, TS, "stdout", "F", line);
+
+    CHECK(it_wait_metric(e.port, "logagent_gcp_retries_total", 2, 15000));
+    it_stub_respond(&g.api, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"gcp\"}"), 2);
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "\"l31\"") != nullptr);
+    CHECK(strstr(body, "\"l32\"") == nullptr);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 /* What nothing makes fit is dropped here, and named, rather than refused
  * there for the whole batch to learn of. A request whose path alone is past
  * the limit is such an entry: the path is the httpRequest's, which is neither
@@ -29394,6 +29518,9 @@ int main(int argc, char **argv)
              scenario_es_settles_a_refusal_too_long_to_read);
     test_run("otlp settles an answer too long to read",
              scenario_otlp_settles_an_answer_too_long_to_read);
+    test_run("sinks count the fields they cut", scenario_sinks_count_the_fields_they_cut);
+    test_run("cloud logging counts the labels it leaves out",
+             scenario_gcp_counts_the_labels_it_leaves_out);
     test_run("loki settles an answer cut short", scenario_loki_settles_an_answer_cut_short);
     test_run("otlp settles an answer cut short", scenario_otlp_settles_an_answer_cut_short);
 #if LOGAGENT_HAVE_H2

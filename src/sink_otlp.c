@@ -515,14 +515,23 @@ static bool text_repair(buf *out, const char *s, size_t n)
     return true;
 }
 
+/* An attribute cut to fit, counted once: a retried batch is written again. */
+static void field_cut(otlp_sink *os)
+{
+    if (os->attempt == 0)
+        metric_inc(os->base.m.fields_cut);
+}
+
 /* An attribute the agent names: only its value came from outside, and only
  * the value is made safe for a proto3 string -- repaired into a buffer of its
  * own, because one bad byte makes a strict parser reject the whole request. */
 static int put_named_attr(otlp_sink *os, buf *b, uint32_t field, const char *key, size_t klen,
                           const char *val, size_t vlen)
 {
-    if (vlen > OTLP_ATTR_MAX)
+    if (vlen > OTLP_ATTR_MAX) {
         vlen = utf8_cut(val, vlen, OTLP_ATTR_MAX);
+        field_cut(os);
+    }
     if (!text_is_utf8(val, vlen)) {
         if (!text_repair(&os->fixup_val, val, vlen))
             return -1;
@@ -541,8 +550,10 @@ static int put_named_attr(otlp_sink *os, buf *b, uint32_t field, const char *key
 static int put_attr(otlp_sink *os, buf *b, uint32_t field, const char *key, size_t klen,
                     const char *val, size_t vlen)
 {
-    if (klen > OTLP_ATTR_MAX)
+    if (klen > OTLP_ATTR_MAX) {
         klen = utf8_cut(key, klen, OTLP_ATTR_MAX);
+        field_cut(os);
+    }
     if (!text_is_utf8(key, klen)) {
         if (!text_repair(&os->fixup_key, key, klen))
             return -1;

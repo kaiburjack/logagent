@@ -79,6 +79,9 @@ void es_index_free(es_index *ix);
  *
  * Returns 0 only if `cap` is smaller than ES_INDEX_MAX. */
 size_t es_index_render(const es_index *ix, const char **values, char *dst, size_t cap);
+/* The same, saying in *cut whether the name was cut at ES_INDEX_MAX. */
+size_t es_index_render_cut(const es_index *ix, const char **values, char *dst, size_t cap,
+                           bool *cut);
 
 /* ---------------------------------------------------- the bulk response -- */
 

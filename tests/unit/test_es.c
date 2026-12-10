@@ -155,6 +155,14 @@ static void test_length_is_capped(void)
     size_t n = es_index_render(&ix, v, out, sizeof(out));
     CHECK_U64(n, ES_INDEX_MAX - 1);
     CHECK_U64(strlen(out), n);
+
+    /* And says it was, which a name that fits exactly is not. */
+    bool cut = false;
+    CHECK_U64(es_index_render_cut(&ix, v, out, sizeof(out), &cut), ES_INDEX_MAX - 1);
+    CHECK(cut);
+    long_pod[ES_INDEX_MAX - 1 - 5] = '\0'; /* "logs-" and the rest, to the byte */
+    CHECK_U64(es_index_render_cut(&ix, v, out, sizeof(out), &cut), ES_INDEX_MAX - 1);
+    CHECK(!cut);
     es_index_free(&ix);
 }
 
