@@ -27,6 +27,7 @@
 #include "cpserver.h"
 #include "cpui.h"
 #include "config.h"
+#include "conn.h"
 #include "cpustat.h"
 #include "deflate.h"
 #include "k8s.h"
@@ -3095,6 +3096,7 @@ out:
     gzip_shared_free();
     lz4_shared_free();
     stream_window_free();
+    conn_crypto_free();
     glob_cache_free();
     metrics_reset();
     log_shutdown();

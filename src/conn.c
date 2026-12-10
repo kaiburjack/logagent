@@ -708,6 +708,14 @@ bool conn_tls_available(void)
     return true;
 }
 
+void conn_crypto_free(void)
+{
+    if (!g_crypto_ready)
+        return;
+    mbedtls_psa_crypto_free();
+    g_crypto_ready = false;
+}
+
 #else /* !LOGAGENT_HAVE_TLS */
 
 static bool tls_start(conn *c)
@@ -732,6 +740,8 @@ bool conn_tls_available(void)
 {
     return false;
 }
+
+void conn_crypto_free(void) {}
 
 #endif /* LOGAGENT_HAVE_TLS */
 

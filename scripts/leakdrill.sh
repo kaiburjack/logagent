@@ -43,8 +43,13 @@ $1
 sinks:
   - { name: out, type: stdout, path: "$R/out.ndjson" }
   - { name: other, type: stdout, path: "$R/other.ndjson" }
+  # TLS, to the agent's own telemetry, which does not speak it: the
+  # handshake fails, and the library's cryptography has been started for it.
+  - { name: tls, type: loki, url: "https://127.0.0.1:$PORT/loki/api/v1/push" }
 routes:
 $2
+shutdown:
+  drain_timeout: 2s
 YAML
 }
 
@@ -117,6 +122,10 @@ step "an expression decides per record" "" \
 
 step "a rule with a priority ahead of the table" "" \
      "  - { match: {pod: alpha}, sinks: [other] }
+  - { match: {}, sinks: [out] }"
+
+step "a sink over TLS, to a server that does not speak it" "" \
+     "  - { match: {pod: alpha}, sinks: [tls] }
   - { match: {}, sinks: [out] }"
 
 printf '  a container goes away\n'

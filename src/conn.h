@@ -128,4 +128,9 @@ void conn_tick(conn *c, uint64_t now_ms);
  * clear. */
 bool conn_tls_available(void);
 
+/* Lets go of the TLS library's cryptography, which the first TLS connection
+ * started and every one after shares: at exit, once no connection is left,
+ * so that the process frees everything it took. */
+void conn_crypto_free(void);
+
 #endif /* LOGAGENT_CONN_H */
