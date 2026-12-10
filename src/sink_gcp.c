@@ -2466,6 +2466,7 @@ static void gcp_done(void *ud, const http_response *r)
         char said[384];
         log_warn("sink %s: Cloud Logging took %u entr(ies) with %s; all are counted as written",
                  gs->base.name, gs->enc_count, http_response_reason(r, said, sizeof(said)));
+        metric_add(gs->base.m.unverified, gs->enc_count);
     }
 
     if ((r->ok || taken_unread) && r->status >= 200 && r->status < 300) {

@@ -1193,10 +1193,12 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
 
 /* A batch the receiver took with an answer not read in full. What is lost is
  * whether it refused some of it and why; what is known is that it took the
- * request, and sending it again would store the rest twice. */
+ * request, and sending it again would store the rest twice. A delivery, then,
+ * not a failed attempt: counted as one would hold up the sink's failing
+ * alert while every batch went in. */
 static void settle_unread(otlp_sink *os, const char *how)
 {
-    metric_inc(os->base.m.errors);
+    metric_add(os->base.m.unverified, os->rec_count);
     log_warn("sink %s: the receiver took %u record(s) %s; any it refused are counted as "
              "delivered",
              os->base.name, os->rec_count, how);

@@ -2661,6 +2661,14 @@ static size_t lines_saying(const env *e, const char *what)
     return n;
 }
 
+/* What a metric reads now, or 0 when the agent does not export it. */
+static unsigned long long metric_now(int port, const char *name)
+{
+    unsigned long long v = 0;
+    it_metric(port, name, &v);
+    return v;
+}
+
 /* Waits for the agent to say something, reading only its log: a scenario
  * about what the agent does with nobody asking must not ask. */
 static bool wait_said(const env *e, const char *what, int timeout_ms)
@@ -9552,10 +9560,12 @@ static void scenario_gcp_settles_an_answer_too_long_to_read(void)
                     &refused));
     CHECK_U64(refused, 3);
     CHECK(agent_said(&e, "not read in full", "counted as written"));
+    CHECK_U64(metric_now(e.port, "logagent_sink_sent_unverified_total{sink=\"gcp\"}"), 3);
 
     it_stub_reply_bytes(&g.api, 0);
     write_lines_at_once(log, 2, "and after it");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 5, 10000));
+    CHECK_U64(metric_now(e.port, "logagent_sink_sent_unverified_total{sink=\"gcp\"}"), 3);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -13144,14 +13154,6 @@ static void scenario_cri_unknown_tag(void)
     "\"metadata\":{\"uid\":\"" UID_A "\",\"namespace\":\"prod\",\"name\":\"api-0\","           \
     "\"resourceVersion\":\"1\",\"labels\":{\"app\":\"" app_value "\",\"tier\":\"backend\"},"   \
     "\"annotations\":{\"logagent.dev/note\":\"hello\"}}}]}"
-
-/* What a metric reads now, or 0 when the agent does not export it. */
-static unsigned long long metric_now(int port, const char *name)
-{
-    unsigned long long v = 0;
-    it_metric(port, name, &v);
-    return v;
-}
 
 /* The projected service-account token, as a file the test owns. An empty
  * setting is refused by the configuration binder -- deliberately -- so the way
@@ -25897,6 +25899,7 @@ static void scenario_otlp_settles_an_answer_too_long_to_read(void)
                              3, 15000));
         it_sleep_ms(600);
         CHECK_U64(it_stub_requests(&stub), 1);
+        uint64_t errors = metric_now(e.port, "logagent_sink_errors_total{sink=\"otlp\"}");
 
         /* Taken: whatever the receiver said about it in all those bytes --
          * a partial success, perhaps -- the batch is in, and is not sent
@@ -25910,6 +25913,10 @@ static void scenario_otlp_settles_an_answer_too_long_to_read(void)
         it_sleep_ms(600);
         CHECK_U64(it_stub_requests(&stub), 2);
         CHECK(agent_said(&e, "not read in full", "2 record"));
+        /* A delivery, not a failed attempt, and counted as one whose verdict
+         * was not seen. */
+        CHECK_U64(metric_now(e.port, "logagent_sink_errors_total{sink=\"otlp\"}"), errors);
+        CHECK_U64(metric_now(e.port, "logagent_sink_sent_unverified_total{sink=\"otlp\"}"), 2);
 
         env_stop(&e);
         it_stub_stop(&stub);

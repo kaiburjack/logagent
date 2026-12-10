@@ -69,6 +69,11 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
     }
     s->m.sent = series("logagent_sink_sent_total", METRIC_COUNTER,
                             "Records confirmed delivered by a sink.", s->name);
+    s->m.unverified =
+        series("logagent_sink_sent_unverified_total", METRIC_COUNTER,
+               "Records counted as sent on an answer that was not read in full: the "
+               "destination took the request, and which of them it refused, if any, is not known.",
+               s->name);
 
     /* Every reason resolved now rather than on first use, so a sink exposes
      * all of its zeroes from its first scrape: a rate() or increase() over a

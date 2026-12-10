@@ -901,9 +901,11 @@ connection closing or failing under it, or by `timeout`. A `4xx` not read in
 full is still a refusal and a `2xx` still a delivery: sent again, the one
 would be refused for ever and the other stored twice. What is lost is only
 what the body said, such as which records a partial success refused; the log
-line says the answer was not read in full, and why. Elasticsearch holds a
-`2xx` it cannot read, as it holds one it cannot match against the batch: its
-body is the verdict on each document.
+line says the answer was not read in full, and why. Such a `2xx` is no
+failed attempt; the records it took are counted as sent, and also in
+`logagent_sink_sent_unverified_total{sink}`, since any refused among them
+were not seen. Elasticsearch holds a `2xx` it cannot read, as it holds one it
+cannot match against the batch: its body is the verdict on each document.
 
 `timeout` bounds the server's silence rather than the whole exchange. It
 counts from the last byte the server accepted, so a large batch over a slow

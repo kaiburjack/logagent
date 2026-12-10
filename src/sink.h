@@ -116,6 +116,9 @@ struct sink {
          * batch, after the records are gone. */
         metric *submitted[LOG_SEV_FATAL + 1];
         metric *sent;
+        /* Of those, the ones taken with an answer not read in full: any it
+         * refused are not known (http.h). */
+        metric *unverified;
         /* One series per reason, all resolved at init; see sink_dropped(). */
         metric *dropped[SINK_DROP_REASONS];
         metric *errors;
