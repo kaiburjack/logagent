@@ -415,11 +415,16 @@ static void deferred_remove(watcher *w, dev_t dev, ino_t ino)
     }
 }
 
-/* Drops entries that the latest scan did not see: the file is gone. */
+static bool scan_missed(const watcher *w, const char *path);
+
+/* Drops entries that the latest scan did not see: the file is gone. Unless
+ * the scan could not see where it is, which says nothing about the file --
+ * and only that: one directory that cannot be read keeps its own entries,
+ * and the rest go as they would. */
 static void deferred_sweep(watcher *w)
 {
     for (uint32_t i = 0; i < w->deferred_count;) {
-        if (w->deferred_files[i].seen) {
+        if (w->deferred_files[i].seen || scan_missed(w, w->deferred_files[i].path)) {
             i++;
             continue;
         }
@@ -1859,8 +1864,7 @@ void watcher_scan(watcher *w)
 
     /* The same for a deferred file: dropping one the scan merely failed to
      * reach loses the offset it was recorded at, and with it its place. */
-    if (!w->scan_incomplete)
-        deferred_sweep(w);
+    deferred_sweep(w);
 
     order_containers(w);
 
@@ -2813,5 +2817,11 @@ void watcher_sweep_series(watcher *w)
 
 uint32_t watcher_deferred_count(const watcher *w)
 {
-    return w->deferred_count;
+    /* The files waiting on pod metadata. The table also holds the ones the
+     * rules discard, which wait for nothing: the scan that asks the rules
+     * again is the periodic one. */
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < w->deferred_count; i++)
+        n += !w->deferred_files[i].decided;
+    return n;
 }

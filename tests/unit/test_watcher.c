@@ -1042,6 +1042,61 @@ static void test_an_unreadable_directory_holds_back_only_its_own(void)
     env_done(&v);
 }
 
+/* The files waiting on pod metadata are let go of when they are deleted
+ * while another directory cannot be read -- its own entries are kept, as
+ * its files are. With one directory that could not be read stopping the
+ * sweep for the whole tree, every deleted file that had waited stayed in the
+ * table, until it was full and the next file waiting was turned away. */
+static void test_an_unreadable_directory_keeps_only_its_own_waiting(void)
+{
+    env v;
+    env_init(&v);
+    v.filtered   = true;
+    g_verdict    = FILTER_UNKNOWN;
+    g_unroutable = false;
+    char other[320], hidden_dir[320];
+    make_log(&v, "sidecar", other, sizeof(other));
+    snprintf(hidden_dir, sizeof(hidden_dir), "%s/default_web-1_" UID "/sidecar", v.pods);
+    append_lines(v.log, "app", 1, 3);
+    append_lines(other, "side", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+    CHECK_U64(watcher_deferred_count(v.w), 2);
+
+    CHECK(unlink(v.log) == 0);
+    CHECK(chmod(v.root, 0o755) == 0 && chmod(hidden_dir, 0) == 0);
+    CHECK(seteuid(65534) == 0);
+    watcher_scan(v.w);
+    CHECK(seteuid(0) == 0);
+    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+    CHECK(chmod(hidden_dir, 0o755) == 0);
+    CHECK_U64(watcher_deferred_count(v.w), 1);
+
+    g_verdict = FILTER_ACCEPT;
+    env_done(&v);
+}
+
+/* What the rules discard is in the same table, and is waiting for nothing:
+ * it is not counted as waiting on pod metadata, which is what has the agent
+ * scan the whole tree each time the pod cache changes. */
+static void test_a_discarded_file_is_not_waiting_on_metadata(void)
+{
+    env v;
+    env_init(&v);
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = true;
+    append_lines(v.log, "app", 1, 3);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+    CHECK_U64(watcher_deferred_count(v.w), 0);
+
+    g_unroutable = false;
+    env_done(&v);
+}
+
 static void test_a_filtered_containers_rotation_is_not_drained(void)
 {
     env v;
@@ -3315,6 +3370,10 @@ void suite_watcher(void)
     test_run("watcher/freed-while-not-listening", test_freed_while_not_listening);
     test_run("watcher/a-rotation-first-seen-later-was-never-read",
              test_a_rotation_first_seen_later_was_never_read);
+    test_run("watcher/an-unreadable-directory-keeps-only-its-own-waiting",
+             test_an_unreadable_directory_keeps_only_its_own_waiting);
+    test_run("watcher/a-discarded-file-is-not-waiting-on-metadata",
+             test_a_discarded_file_is_not_waiting_on_metadata);
     test_run("watcher/an-unreadable-directory-holds-back-only-its-own",
              test_an_unreadable_directory_holds_back_only_its_own);
     test_run("watcher/a-rotated-file-that-cannot-be-read-is-not-held",
