@@ -2491,10 +2491,6 @@ agent holds and none of them matches is the failure that is otherwise invisible.
 
 ### Metadata that is not known yet
 
-> **Label and annotation filters do not work yet.** They need the apiserver watch, which needs
-> the TLS client, which is milestone M3. Until then the agent says so at startup and the files
-> they apply to are held unread.
-
 This is the interesting case, and the design is deliberate. "Does this pod carry that label?"
 has three answers, not two: yes, no, and *not yet* — the pod cache is empty at startup and can
 go stale if the watch drops. Conflating the third with "no" would make an opt-in filter

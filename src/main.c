@@ -2891,12 +2891,10 @@ int main(int argc, char **argv)
     pipeline_configure(a.pipe, a.cfg, a.sinks, a.sink_count);
     pipeline_set_self(a.pipe, getenv("POD_NAMESPACE"), getenv("POD_NAME"));
 
-    /* A filter that asks about a pod label or annotation needs the apiserver
-     * watch, which does not exist yet. The files it applies to are set aside
-     * rather than guessed at, so they are not collected -- and are also not
-     * lost, since the offset they would have started from is remembered. Say
-     * this out loud: a filter that silently collects nothing is a support
-     * ticket waiting to happen. */
+    /* Pod metadata: the pods on this node, from the apiserver or from a
+     * control plane. A filter that asks about a label or annotation the cache
+     * cannot answer yet sets its files aside rather than guessing, and they
+     * are read from where they would have started once it can. */
     if (a.cfg->enrich.kubernetes && !getenv("NODE_NAME")) {
         /* Not an error: an agent running outside a cluster, or in a test, has
          * no node to select on and no apiserver to ask. It ships what the
